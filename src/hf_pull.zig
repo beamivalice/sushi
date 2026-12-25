@@ -26,6 +26,36 @@ pub fn hfUrl(allocator: std.mem.Allocator, base: []const u8, comptime tail_fmt: 
     return std.fmt.allocPrint(allocator, "{s}" ++ tail_fmt, .{base} ++ args);
 }
 
+fn relHasNext(raw_val: []const u8) bool {
+    const val = std.mem.trim(u8, raw_val, " \t");
+    const quoted = val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"';
+    const inner = if (quoted) val[1 .. val.len - 1] else val;
+    var found = false;
+    var i: usize = 0;
+    while (i < inner.len) {
+        var tok: [5]u8 = undefined;
+        var tok_len: usize = 0;
+        while (i < inner.len) {
+            var ch = inner[i];
+            i += 1;
+            if (quoted) {
+                if (ch == '\\') {
+                    if (i >= inner.len) return false;
+                    ch = inner[i];
+                    i += 1;
+                } else if (ch == '"') {
+                    return false;
+                }
+            }
+            if (ch == ' ' or ch == '\t') break;
+            if (tok_len < tok.len) tok[tok_len] = ch;
+            tok_len += 1;
+        }
+        if (tok_len == 4 and std.ascii.eqlIgnoreCase(tok[0..4], "next")) found = true;
+    }
+    return found;
+}
+
 /// Parses an HTTP response header dump (which may include redirect blocks separated by HTTP/ status lines)
 /// and returns the `rel="next"` URL from the final response block's `Link` header(s), or null.
 pub fn parseNextLink(headers: []const u8) ?[]const u8 {
@@ -50,9 +80,20 @@ pub fn parseNextLink(headers: []const u8) ?[]const u8 {
             rest = after_lt[gt + 1 ..];
 
             var in_quotes = false;
+            var escaped = false;
             var entry_end: usize = rest.len;
             for (rest, 0..) |ch, idx| {
-                if (ch == '"') in_quotes = !in_quotes else if (ch == ',' and !in_quotes) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (in_quotes and ch == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (ch == '"') {
+                    in_quotes = !in_quotes;
+                } else if (ch == ',' and !in_quotes) {
                     entry_end = idx;
                     break;
                 }
@@ -60,20 +101,34 @@ pub fn parseNextLink(headers: []const u8) ?[]const u8 {
             const params = rest[0..entry_end];
             rest = if (entry_end < rest.len) rest[entry_end + 1 ..] else "";
 
-            var p_it = std.mem.splitScalar(u8, params, ';');
-            while (p_it.next()) |raw_param| {
+            var p_start: usize = 0;
+            var p_in_quotes = false;
+            var p_escaped = false;
+            var p_idx: usize = 0;
+            while (p_idx <= params.len) : (p_idx += 1) {
+                if (p_idx < params.len) {
+                    const ch = params[p_idx];
+                    if (p_escaped) {
+                        p_escaped = false;
+                        continue;
+                    }
+                    if (p_in_quotes and ch == '\\') {
+                        p_escaped = true;
+                        continue;
+                    }
+                    if (ch == '"') {
+                        p_in_quotes = !p_in_quotes;
+                        continue;
+                    }
+                    if (ch != ';' or p_in_quotes) continue;
+                }
+                const raw_param = params[p_start..p_idx];
+                p_start = p_idx + 1;
                 const param = std.mem.trim(u8, raw_param, " \t");
                 const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
                 const key = std.mem.trim(u8, param[0..eq], " \t");
                 if (!std.ascii.eqlIgnoreCase(key, "rel")) continue;
-                var val = std.mem.trim(u8, param[eq + 1 ..], " \t");
-                if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
-                    val = val[1 .. val.len - 1];
-                }
-                var tok_it = std.mem.tokenizeAny(u8, val, " \t");
-                while (tok_it.next()) |tok| {
-                    if (std.ascii.eqlIgnoreCase(tok, "next") and url.len > 0) return url;
-                }
+                if (relHasNext(param[eq + 1 ..]) and url.len > 0) return url;
             }
         }
     }
@@ -160,9 +215,10 @@ pub fn indexedFiles(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) error
     if (map != .object) return error.InvalidIndex;
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (map.object.values()) |v| {
-        if (v != .string) return error.InvalidIndex;
+        if (v != .string or !safeRelative(v.string)) return error.InvalidIndex;
         try seen.put(arena, v.string, {});
     }
+    if (seen.count() == 0) return error.InvalidIndex;
     return seen.keys();
 }
 
@@ -233,12 +289,16 @@ pub fn parseTreeJson(allocator: std.mem.Allocator, json: []const u8) ![]RepoFile
         const p = obj.get("path") orelse continue;
         if (p != .string) continue;
         var size: u64 = 0;
+        var have_lfs_size = false;
         var oid: []const u8 = "";
         var lfs = false;
         if (obj.get("lfs")) |l| {
             if (l == .object) {
                 if (l.object.get("size")) |s| {
-                    if (s == .integer and s.integer > 0) size = @intCast(s.integer);
+                    if (s == .integer and s.integer >= 0) {
+                        size = @intCast(s.integer);
+                        have_lfs_size = true;
+                    }
                 }
                 if (l.object.get("oid")) |o| if (o == .string) {
                     oid = o.string;
@@ -251,7 +311,7 @@ pub fn parseTreeJson(allocator: std.mem.Allocator, json: []const u8) ![]RepoFile
                 oid = o.string;
             };
         }
-        if (size == 0) {
+        if (!have_lfs_size and size == 0) {
             if (obj.get("size")) |s| {
                 if (s == .integer and s.integer > 0) size = @intCast(s.integer);
             }
@@ -395,7 +455,7 @@ pub fn bytesPresent(io: std.Io, dir_path: []const u8, files: []const RepoFile) u
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const partial = std.fmt.bufPrint(&buf, "{s}.partial", .{f.path}) catch continue;
         const st = dir.statFile(io, partial, .{}) catch continue;
-        if (st.kind != .file) continue;
+        if (st.kind != .file or st.size > f.size) continue;
         if (partialKeyed(dir, io, partial, f)) {
             const done = pull_chunks.completedBytesInDir(io, dir, partial, f.oid, f.size, st.size) orelse @min(st.size, f.size);
             total +|= @min(done, f.size);
@@ -470,6 +530,7 @@ pub fn decide(f: RepoFile, old: ?RepoFile, have_manifest: bool, disk_size: ?u64)
 /// A manifest path is removable only when it stays inside the pack folder.
 pub fn safeRelative(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
@@ -966,4 +1027,108 @@ test "hf pull: bytesPresent and hashMatches refuse path traversal outside dir_pa
     var match = [_]bool{ true, true, true };
     hashMatches(io, pack_dir, &files, &match, null);
     try testing.expectEqualSlices(bool, &.{ false, false, false }, &match);
+}
+
+test "hf pull: indexedFiles rejects unsafe paths and empty weight_map" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":\"../outside.safetensors\"}}" });
+    try expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":\"/abs/shard.safetensors\"}}" });
+    try expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":\"sub\\\\shard.safetensors\"}}" });
+    try expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{}}" });
+    try expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+}
+
+test "hf pull: parseTreeJson preserves 0-byte LFS size instead of pointer size" {
+    const files = try parseTreeJson(testing.allocator,
+        \\[{"type":"file","path":"empty.bin","size":128,"oid":"ptr123","lfs":{"size":0,"oid":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}]
+    );
+    defer freeRepoFiles(testing.allocator, files);
+    try testing.expectEqual(@as(usize, 1), files.len);
+    try testing.expectEqual(@as(u64, 0), files[0].size);
+    try testing.expect(files[0].lfs);
+    try testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", files[0].oid);
+}
+
+test "hf pull: parseNextLink respects quoted semicolons and backslash-escaped quotes" {
+    // Quoted semicolon containing fake rel=next must not trigger false match.
+    const quoted_semi =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Link: <https://huggingface.co/fake>; title=\"foo;rel=next;bar\"; rel=\"prev\", " ++
+        "<https://huggingface.co/real-next>; rel=\"next\"\r\n\r\n";
+    try testing.expectEqualStrings("https://huggingface.co/real-next", parseNextLink(quoted_semi).?);
+
+    // Escaped quote inside parameter value must not invert quote state before comma or semicolon.
+    const escaped_quote =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Link: <https://huggingface.co/p1>; title=\"12\\\" model, v2\"; rel=\"prev\", " ++
+        "<https://huggingface.co/p2>; rel=\"next\"\r\n\r\n";
+    try testing.expectEqualStrings("https://huggingface.co/p2", parseNextLink(escaped_quote).?);
+
+    // Escaped quote followed by fake ;rel=next inside quotes.
+    const escaped_semi =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Link: <https://huggingface.co/fake>; title=\"12\\\";rel=next\"; rel=\"prev\"\r\n\r\n";
+    try testing.expect(parseNextLink(escaped_semi) == null);
+
+    // Escaped backslash immediately before closing quote closes the quoted string properly.
+    const escaped_backslash =
+        "HTTP/1.1 200 OK\r\n" ++
+        "Link: <https://huggingface.co/p1>; title=\"dir\\\\\"; rel=\"prev\", " ++
+        "<https://huggingface.co/p3>; rel=\"next\"\r\n\r\n";
+    try testing.expectEqualStrings("https://huggingface.co/p3", parseNextLink(escaped_backslash).?);
+
+    // Escaped character inside quoted rel value and unclosed/malformed rel value.
+    try testing.expectEqualStrings(
+        "https://huggingface.co/p4",
+        parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/p4>; rel=\"prev \\next\"\r\n\r\n").?,
+    );
+    try testing.expect(parseNextLink("HTTP/1.1 200 OK\r\nLink: <https://huggingface.co/p5>; rel=\"next\\\"\r\n\r\n") == null);
+}
+
+test "hf pull: bytesPresent credits 0 for oversized single-stream or parallel .partial files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const par_path = try std.fmt.allocPrint(testing.allocator, "{s}/par.safetensors.partial", .{dir});
+    defer testing.allocator.free(par_path);
+
+    // Oversized parallel .partial (12 bytes on disk vs expected 10 bytes) with valid chunk state.
+    try tmp.dir.writeFile(io, .{ .sub_path = "par.safetensors.partial", .data = "0123456789ab" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "par.safetensors.partial.oid", .data = "rev1 10\n" });
+    var st = try pull_chunks.ChunkState.init(testing.allocator, "rev1", 10, 4);
+    defer st.deinit(testing.allocator);
+    st.setDone(0);
+    try st.saveAtomic(testing.allocator, io, par_path);
+
+    // Oversized single-stream .partial (12 bytes on disk vs expected 10 bytes).
+    try tmp.dir.writeFile(io, .{ .sub_path = "seq.safetensors.partial", .data = "0123456789ab" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "seq.safetensors.partial.oid", .data = "rev2 10\n" });
+
+    const files = [_]RepoFile{
+        .{ .path = @constCast("par.safetensors"), .size = 10, .oid = @constCast("rev1") },
+        .{ .path = @constCast("seq.safetensors"), .size = 10, .oid = @constCast("rev2") },
+    };
+    try testing.expectEqual(@as(u64, 0), bytesPresent(io, dir, &files));
+}
+
+test "hf pull: safeRelative refuses backslash and NUL bytes" {
+    try testing.expect(!safeRelative("a\\b.safetensors"));
+    try testing.expect(!safeRelative("..\\outside.safetensors"));
+    try testing.expect(!safeRelative("a\x00b.safetensors"));
+    try testing.expect(!safeRelative(""));
+    try testing.expect(!safeRelative("/abs"));
+    try testing.expect(!safeRelative("./a"));
+    try testing.expect(safeRelative("mtp/weights.safetensors"));
 }

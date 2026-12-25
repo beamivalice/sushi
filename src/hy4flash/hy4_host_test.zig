@@ -236,3 +236,91 @@ test "hy4.1 flags: mtpDepthCap enforces DFly2.1 draft=7 and verify window=8" {
     try testing.expectEqual(@as(u32, 7), capped.max_depth);
     try testing.expectEqualStrings("hy_v4_flash's verify window", capped.label);
 }
+
+test "hy4.1 config: strict validation covers dense_layers, kv_lora, indexer, rope_theta, flags, tokens, and engram bounds" {
+    // V3-17: first_k_dense_replace > num_hidden_layers (even when all mlp_layer_types are "dense")
+    {
+        const all_dense =
+            \\"mlp_layer_types": ["dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense", "dense"],
+            \\  "first_k_dense_replace": 43
+        ;
+        const old_mlp =
+            \\"mlp_layer_types": ["dense", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse", "sparse"],
+            \\  "first_k_dense_replace": 1
+        ;
+        try expectError(error.UnsupportedHy4Config, parseEdited(old_mlp, all_dense));
+    }
+
+    // V3-18: kv_lora_rank not divisible by 16
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"kv_lora_rank\": 512", "\"kv_lora_rank\": 520"));
+
+    // V3-19: Engram head_dim overflow (`rowBytes()` 2*head_dim / head_dim+2) and multi-module totalRows u64 overflow
+    try expectError(error.UnsupportedHy4Config, parseEdited(
+        "\"engram_n_head_per_ngram\": 8, \"engram_n_embed_per_ngram\": 768",
+        "\"engram_n_head_per_ngram\": 1, \"engram_n_embed_per_ngram\": 2147483648",
+    ));
+    try expectError(error.UnsupportedHy4Config, parseEdited(
+        "\"engram_layer_head_vocab_sizes\": {\n   \"2\": [[10312007,",
+        "\"engram_layer_head_vocab_sizes\": {\n   \"2\": [[9223372036854775800,",
+    ));
+    // Defense-in-depth: Engram.rowBytes() and totalRows() saturate instead of panicking on synthetic structs.
+    var ov_eng: hy4_config.Engram = .{ .n = 2, .head_dim = 0x8000_0000 };
+    ov_eng.rows[0] = std.math.maxInt(u64) - 5;
+    ov_eng.rows[1] = 100;
+    try testing.expectEqual(std.math.maxInt(u32), ov_eng.rowBytes());
+    try testing.expectEqual(std.math.maxInt(u64), ov_eng.totalRows());
+
+    // V3-20: engram_seed + 10007 * hash_id u32 overflow
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"engram_seed\": 0", "\"engram_seed\": 4294967295"));
+
+    // V3-21: indexer group * group_topk exceeds c_int (2^31)
+    try expectError(error.UnsupportedHy4Config, parseEdited(
+        "\"compressed_indexer_compress_ratio\": 4, \"compressed_indexer_group_topk\": 512, \"compressed_indexer_candidate_topk\": 2048",
+        "\"compressed_indexer_compress_ratio\": 32768, \"compressed_indexer_group_topk\": 65536, \"compressed_indexer_candidate_topk\": 2147483648",
+    ));
+
+    // V3-22: rope_theta underflows to f32 0.0 or overflows to f32 +inf
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"rope_theta\": 10000,", "\"rope_theta\": 1e-60,"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"rope_theta\": 10000000,", "\"rope_theta\": 1e40,"));
+
+    // V3-33: flag() rejects non-boolean JSON values instead of silently returning false
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"attention_bias\": false", "\"attention_bias\": \"true\""));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"tie_word_embeddings\": false", "\"tie_word_embeddings\": 1"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"attention_bias\": false", "\"attention_bias\": null"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"use_mla\": true", "\"use_mla\": \"true\""));
+
+    // V3-34: special token IDs must be < vocab_size
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"eos_token_id\": 120025", "\"eos_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"bos_token_id\": 120000", "\"bos_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"pad_token_id\": 120002", "\"pad_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"engram_pad_id\": 120002", "\"engram_pad_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"image_token_id\": 120120", "\"image_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"image_start_token_id\": 120118", "\"image_start_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"image_end_token_id\": 120119", "\"image_end_token_id\": 120832"));
+    try expectError(error.UnsupportedHy4Config, parseEdited("\"image_newline_token_id\": 120121", "\"image_newline_token_id\": 120832"));
+}
+
+test "hy4.1 engram: declared per-head prime order propagates to runtime Hash.init and rejects seed overflow" {
+    const engram_types = @import("../engram_types.zig");
+    // Swap the first two primes in module "2" while preserving the exact row sum.
+    const c = try parseEdited(
+        "\"2\": [[10312007, 10312021,",
+        "\"2\": [[10312021, 10312007,",
+    );
+    try testing.expectEqual(@as(u64, 10312021), c.engram.primes[0][0]);
+    try testing.expectEqual(@as(u64, 10312007), c.engram.primes[0][1]);
+
+    var geo = c.engram.toGeometry(120818);
+    try testing.expect(geo.has_explicit_primes);
+    try testing.expectEqual(@as(u64, 10312021), geo.primes[0][0]);
+    try testing.expectEqual(@as(u64, 10312007), geo.primes[0][1]);
+
+    const h = try engram_types.Hash.init(geo, 120002);
+    try testing.expectEqual(@as(u64, 10312021), h.primes[0][0]);
+    try testing.expectEqual(@as(u64, 10312007), h.primes[0][1]);
+    try testing.expectEqual(@as(u64, 10312021), h.offsets[0][1]);
+
+    // V3-20: Hash.init also refuses derived seed overflow directly.
+    geo.seed = std.math.maxInt(u32);
+    try expectError(error.EngramGeometry, engram_types.Hash.init(geo, 120002));
+}

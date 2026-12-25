@@ -394,7 +394,7 @@ pub fn decodeRaggedScales(
                     const idx = r * cols + c;
                     const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
                     if (code != 3) {
-                        out_raw[idx] = base +% code;
+                        out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
                     } else {
                         if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
                         out_raw[idx] = esc_val[esc_pos];
@@ -2862,4 +2862,19 @@ test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction polic
     }
     try t.expectEqual(cache_mod.EvictionPolicy.lru, lru_lc.cache.policy);
     try t.expectEqual(@as(u16, 0), lru_lc.cache.protected_cap);
+}
+
+test "mistral5_stream: decodeRaggedScales mode 2 rejects wrapping base+code" {
+    var out: [4]u8 = @splat(0);
+    // Overflow: base=255 + code=1 wraps u8 -> must reject with error.InvalidScale.
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{0x01}, &.{255}, &.{}, &.{}, 1, 1, out[0..1]));
+    // Overflow: base=254 + code=2 wraps u8 -> must reject with error.InvalidScale.
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &.{0x02}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]));
+    // Boundary: base=254 + code=1 = 255 succeeds; base=255 + code=0 = 255 succeeds; code=3 escape with base=255 succeeds.
+    try decodeRaggedScales(2, &.{0x01}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]);
+    try std.testing.expectEqual(@as(u8, 255), out[0]);
+    const esc_idx = std.mem.toBytes(@as(u32, 1));
+    // col 0: code=0 (255+0=255), col 1: code=3 (escape -> 42). Packed byte: 0b00_00_11_00 = 0x0C.
+    try decodeRaggedScales(2, &.{0x0C}, &.{255}, &esc_idx, &.{42}, 1, 2, out[0..2]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 42 }, out[0..2]);
 }

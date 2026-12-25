@@ -60,7 +60,10 @@ pub fn detectCountingLoop(tail: []const u8) bool {
             const digits_start = idx + "m=".len;
             var end = digits_start;
             while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
-            if (end > digits_start) {
+            const trail_ok = (end == tail.len) or
+                (!std.ascii.isAlphanumeric(tail[end]) and tail[end] != '_' and
+                !(tail[end] == '.' and end + 1 < tail.len and std.ascii.isDigit(tail[end + 1])));
+            if (end > digits_start and trail_ok) {
                 const parsed = std.fmt.parseInt(u64, tail[digits_start..end], 10) catch break;
                 vals[n] = parsed;
                 n += 1;
@@ -349,10 +352,10 @@ pub const SseTurnAcc = struct {
 
         if (delta.get("tool_calls")) |tcv| if (tcv == .array) {
             if (tcv.array.items.len > 0) self.flushThinking();
-            for (tcv.array.items) |item| {
+            for (tcv.array.items, 0..) |item, item_i| {
                 if (item != .object) continue;
                 const iobj = item.object;
-                var idx: usize = 0;
+                var idx: usize = item_i;
                 if (iobj.get("index")) |iv| if (iv == .integer) {
                     idx = std.math.cast(usize, iv.integer) orelse continue;
                 };
@@ -675,4 +678,54 @@ test "sse_client: terminal SSE errors retain bounded detail and finish reason" {
     const prefix: [511]u8 = @splat('a');
     try t.expect(try SseTurnAcc.onLine(&acc, "data: {\"error\":\"" ++ prefix ++ "🙂\"}"));
     try t.expectEqualStrings(&prefix, acc.sse_error.items);
+}
+
+test "sse_client: V1-16 missing index in delta.tool_calls defaults to array position" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    var acc: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel };
+    defer acc.deinit();
+    const line =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},{"id":"call_b","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]}}]}
+    ;
+    try t.expect(try SseTurnAcc.onLine(&acc, line));
+    const calls = try materializeToolCalls(t.allocator, acc.tool_calls.items, 1);
+    defer t.allocator.free(calls);
+    defer for (calls) |call| call.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 2), calls.len);
+    try t.expectEqualStrings("call_a", calls[0].id);
+    try t.expectEqualStrings("read_file", calls[0].name);
+    try t.expectEqualStrings("{\"path\":\"a\"}", calls[0].arguments);
+    try t.expectEqualStrings("call_b", calls[1].id);
+    try t.expectEqualStrings("list_dir", calls[1].name);
+    try t.expectEqualStrings("{\"path\":\".\"}", calls[1].arguments);
+}
+
+test "sse_client: V1-17 detectCountingLoop enforces trailing boundary on units and decimals" {
+    const t = std.testing;
+    // Unit-labelled masses and identifier suffixes must NOT trip the counting-loop watchdog.
+    try t.expect(!detectCountingLoop("m=1kg, m=2g, m=3mg, m=4lb, m=5oz, m=6t"));
+    try t.expect(!detectCountingLoop("m=1a, m=2b, m=3c, m=4d, m=5e, m=6f"));
+    try t.expect(!detectCountingLoop("m=1_x, m=2_x, m=3_x, m=4_x, m=5_x, m=6_x"));
+    // Decimal numbers must NOT trip the counting-loop watchdog.
+    try t.expect(!detectCountingLoop("m=1.5, m=2.5, m=3.5, m=4.5, m=5.5, m=6.5"));
+    // Genuine standalone integer counting loops (including sentence-ending `.`) MUST trip.
+    try t.expect(detectCountingLoop("m=1, m=2, m=3, m=4, m=5, m=6"));
+    try t.expect(detectCountingLoop("try m=10. try m=11. try m=12. try m=13. try m=14. try m=15."));
+
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    var cancel: mcp_http.CancelSlot = .{};
+    var acc: SseTurnAcc = .{
+        .allocator = t.allocator,
+        .io = t.io,
+        .tel = &tel,
+        .cancel_slot = &cancel,
+    };
+    defer acc.deinit();
+    const keep = try SseTurnAcc.onLine(&acc, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"weights: m=1kg, m=2g, m=3mg, m=4lb, m=5oz, m=6t\"}}]}");
+    try t.expect(keep);
+    try t.expect(!acc.watchdog_tripped);
+    try t.expect(!cancel.isCancelled(t.io));
 }

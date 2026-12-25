@@ -1414,6 +1414,7 @@ pub const Generator = struct {
         } else {
             // Spec exit: `next_token_id` is decided but not in the cache. It goes in alone, as the pipelined state
             // forwarded it, so the forced ids take one width whichever state the bound fired in.
+            if (try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
             const tok_i32: i32 = @intCast(self.next_token_id);
             const tok_shape = [_]c_int{ 1, 1 };
             const tok_input = try idsArray(self.xfm, @ptrCast(&tok_i32), &tok_shape);
@@ -1958,7 +1959,11 @@ pub const Generator = struct {
             defer _ = mlx.mlx_array_free(step_logits);
             const t_sample = tick_prof.mark();
             const result: sampler.SampleResult = switch (self.forcedNext()) {
-                .sample => try self.sampleSync(step_logits),
+                .sample => blk: {
+                    const r = try self.sampleSync(step_logits);
+                    self.sampling.draw +%= 1;
+                    break :blk r;
+                },
                 .force => |id| .{ .token_id = id },
                 .choose => |ids| blk: {
                     const lazy = try self.sampleAmong(allocator, step_logits, ids);
@@ -1974,7 +1979,6 @@ pub const Generator = struct {
             if (self.top_logprobs) |lp_k| {
                 self.pending_logprob = try computeTokenLogprob(allocator, step_logits, self.xfm.outStream(), result.token_id, lp_k, self.tok.definedVocabSize());
             }
-            self.sampling.draw +%= 1;
             self.next_token_id = result.token_id;
             const more_after_next = if (self.top_logprobs != null) self.step + 1 < self.max_tokens else self.step < self.max_tokens;
             if (more_after_next) self.startAsyncForward(result.token_id);
@@ -2861,6 +2865,25 @@ test "computeTokenLogprobFromSlice: exact f64 log_softmax, descending order, and
     try testing.expectEqual(@as(u32, 2), res.top[1].token_id);
     try testing.expectApproxEqAbs(3.0 - z, res.top[0].logprob, 1e-12);
     try testing.expectApproxEqAbs(2.0 - z, res.top[1].logprob, 1e-12);
+}
+
+test "repro: computeTokenLogprobFromSlice clamps chosen_id past defined_vocab and preserves large-logit normalization" {
+    // V1-29: chosen_id >= defined_vocab must never read padded LM-head logits or yield positive logprob.
+    const padded = [_]f32{ 1.0, 3.0, 2.0, 100.0 };
+    const oob = try computeTokenLogprobFromSlice(testing.allocator, &padded, 3, 2, 3);
+    defer oob.deinit(testing.allocator);
+    try testing.expectEqual(@as(f64, -1e9), oob.logprob);
+    try testing.expect(oob.logprob <= 0.0);
+
+    // V1-34: tied huge logits must preserve -log(2) instead of cancelling log(sum_exp) against max_val.
+    for ([_][2]f32{ .{ 1e20, 1e20 }, .{ -1e20, -1e20 } }) |tied| {
+        const res = try computeTokenLogprobFromSlice(testing.allocator, &tied, 0, 2, 2);
+        defer res.deinit(testing.allocator);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.logprob, 1e-12);
+        try testing.expectEqual(@as(usize, 2), res.top.len);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.top[0].logprob, 1e-12);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.top[1].logprob, 1e-12);
+    }
 }
 
 // The pre-vector top-k: every element pushed through the k-element min-heap, no block prefilter.

@@ -242,12 +242,7 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
             return error.Hy4EngramMapsDiffer;
         }
     }
-    var geo: engram_mod.Geometry = .{ .n = e.n, .seed = e.seed, .max_ngram = e.max_ngram, .vocab_size = e.vocab_size, .heads = e.heads, .head_dim = e.head_dim, .pad_id = e.pad_id, .compressed_vocab = c_max + 1 };
-    for (0..e.n) |i| {
-        geo.layers[i] = e.layers[i];
-        geo.hash_ids[i] = e.hash_ids[i];
-        geo.rows[i] = e.rows[i];
-    }
+    const geo = e.toGeometry(c_max + 1);
     const pad_comp = if (e.pad_id < ctx.token_map.*.len) ctx.token_map.*[e.pad_id] else e.pad_id;
     ctx.hash.* = try engram_mod.Hash.init(geo, pad_comp);
     ctx.engram_store.* = try ctx.gpa.alloc(EngramW, e.n);

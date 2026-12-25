@@ -416,3 +416,446 @@ test "mistral5 consolidated index supports streamed MTP head detection for pair1
     defer no_cat.deinit();
     try testing.expect(!streaming.streamedHeadSupportedFromCatalog(io, a, &no_cat, &cfg));
 }
+
+test "V4-18: mistral5_stream decodeRaggedScales mode 2 rejects wrapping base+code" {
+    const stream_mod = @import("mistral5_stream.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    var out: [4]u8 = @splat(0);
+    try expectError(error.InvalidScale, stream_mod.decodeRaggedScales(2, &.{0x01}, &.{255}, &.{}, &.{}, 1, 1, out[0..1]));
+    try expectError(error.InvalidScale, stream_mod.decodeRaggedScales(2, &.{0x02}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]));
+    try stream_mod.decodeRaggedScales(2, &.{0x01}, &.{254}, &.{}, &.{}, 1, 1, out[0..1]);
+    try testing.expectEqual(@as(u8, 255), out[0]);
+    const esc_idx = std.mem.toBytes(@as(u32, 1));
+    try stream_mod.decodeRaggedScales(2, &.{0x0C}, &.{255}, &esc_idx, &.{42}, 1, 2, out[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 255, 42 }, out[0..2]);
+}
+
+test "V4-01: mistral5 Request.reset frees cache GPU buffers and initRequest enables defer_checkpoint_rows" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const state = @import("mistral5_state.zig");
+    const m5_sched = @import("mistral5_sched.zig");
+    const a = testing.allocator;
+
+    var m5c = try Config.parseParamsJson(a, fixtures.config);
+    defer m5c.deinit(a);
+    var mc: ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = true };
+    Config.set(&mc, m5c);
+    const sched_req = (try m5_sched.initRequest(a, &mc)).?;
+    try testing.expect(sched_req.defer_checkpoint_rows);
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var req: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 64 };
+    defer req.deinit();
+    try req.reserve(32);
+    req.cache.pos = 16;
+    try testing.expectEqual(@as(usize, 32), req.cache.capacity);
+    try testing.expect(req.residentBytes() > 0);
+
+    req.reset();
+    try testing.expectEqual(@as(usize, 0), req.cache.capacity);
+    try testing.expectEqual(@as(usize, 0), req.cache.pos);
+    try testing.expectEqual(@as(u64, 0), req.cache.residentBytes());
+    try testing.expectEqual(@as(u64, 0), req.residentBytes());
+    try testing.expect(req.cache.dsa[0].kv.ctx == null);
+    try testing.expect(req.cache.dsa[0].index.ctx == null);
+    try testing.expect(req.cache.gdp[0].state.ctx == null);
+}
+
+test "V4-01: mistral5 lean prefill/EOS checkpoints avoid 2x decode KV and 3x EOS spike and donate rows at commit" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const state = @import("mistral5_state.zig");
+    const prefix = @import("mistral5_prefix.zig");
+    const trunk = @import("../trunk.zig");
+    const a = testing.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 2, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var r: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 64, .defer_checkpoint_rows = true };
+    defer r.deinit();
+    try r.reserve(32);
+    r.cache.gdpSlice()[0].cold = false;
+    r.hidden = try api.zeros(&.{ 1, 4 }, .bfloat16);
+
+    var cps: std.ArrayList(trunk.SSMCheckpoint) = .empty;
+    defer {
+        for (cps.items) |*cp| cp.deinit(a);
+        cps.deinit(a);
+    }
+
+    r.cache.pos = 16;
+    try cps.append(a, try prefix.captureLeanRequest(a, &r, 16));
+    try testing.expect(cps.items[0].lean);
+    const fixed_plus_hid = spec.fixedBytes() + 4 * 2;
+    try testing.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+
+    // Write-through zero-copy lend and drop round-trip.
+    try testing.expect(try prefix.lendRowsForWriteThrough(&r, &cps.items[0]));
+    try testing.expect(!cps.items[0].lean);
+    const rows_16: u64 = 2 * 16 * (state.fp8_kv_width + state.index_width) + 15 * (state.bf16_kv_width + state.index_width);
+    try testing.expectEqual(fixed_plus_hid + rows_16, trunk.ssmCheckpointBytes(&cps.items[0]));
+    prefix.dropLentRows(&cps.items[0]);
+    try testing.expect(cps.items[0].lean);
+    try testing.expectEqual(fixed_plus_hid, trunk.ssmCheckpointBytes(&cps.items[0]));
+
+    // EOS capture stays lean (no 3x spike) and commit donation materializes once while releasing Request.cache.
+    r.cache.pos = 32;
+    try cps.append(a, try prefix.captureLeanRequest(a, &r, 32));
+    try testing.expect(cps.items[0].lean and cps.items[1].lean);
+    try prefix.attachRowsFromRequest(a, &r, &cps.items[1], true, true);
+    try testing.expect(cps.items[0].lean);
+    try testing.expect(!cps.items[1].lean);
+    const rows_32: u64 = 2 * 32 * (state.fp8_kv_width + state.index_width) + 31 * (state.bf16_kv_width + state.index_width);
+    try testing.expectEqual(fixed_plus_hid + rows_32, trunk.ssmCheckpointBytes(&cps.items[1]));
+    try testing.expectEqual(@as(u64, 0), r.cache.residentBytes());
+    try testing.expectEqual(@as(usize, 32), r.cache.pos);
+}
+
+test "V4-01: slotStateBytes accounts for legacy_gen.ssm_checkpoints" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const trunk = @import("../trunk.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const model_registry = @import("../model_registry.zig");
+    const a = testing.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = null;
+    lm.handle = null;
+    lm.prefix_cache = null;
+    lm.tokenizer = null;
+    const slot = try a.create(scheduler_mod.Slot);
+    slot.* = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+    defer slot.deinit();
+    try testing.expectEqual(@as(u64, 0), scheduler_mod.slotStateBytes(slot));
+
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    var gen = @import("../generate.zig").Generator.initForTest(&xfm, slot.ctx, &.{}, testing.io);
+    gen.ssm_checkpoint_alloc = a;
+    const layers = try a.alloc(trunk.SSMCacheEntrySnapshot, 1);
+    layers[0] = .{
+        .conv_state = try api.zeros(&.{ 16, 576 }, .uint8),
+        .ssm_state = try api.zeros(&.{ 16, 132 }, .uint8),
+        .initialized = true,
+    };
+    try gen.ssm_checkpoints.append(a, .{ .pos = 16, .layers = layers });
+    const cp_bytes = trunk.ssmCheckpointBytes(&gen.ssm_checkpoints.items[0]);
+    try testing.expectEqual(@as(u64, 16 * (576 + 132)), cp_bytes);
+    _ = slot.installDecodeState(gen);
+    try testing.expectEqual(cp_bytes, scheduler_mod.slotStateBytes(slot));
+}
+
+test "V4-01 & N2-4-1: prefix_cache_evict checkpointRowBytes, points_hold_state trimVictim, and keepTakenPrefix media clear" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const pc = @import("../prefix_cache.zig");
+    const evict = @import("../prefix_cache_evict.zig");
+    const kv_cache = @import("../kv_cache.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const mlx = @import("../tensor.zig");
+    const a = testing.allocator;
+
+    // 1. N2-4-1: keepTakenPrefix clears media_start and vision_key when cut <= media_start.
+    {
+        const prev_move = pc.shared().restore_move_override;
+        pc.shared().restore_move_override = true;
+        defer pc.shared().restore_move_override = prev_move;
+
+        var hc = pc.HotPrefixCache.initWithMem(a, 1, 0);
+        defer hc.deinit();
+        var cache = try kv_cache.KVCache.init(a, 0);
+        defer cache.deinit();
+
+        var tok1: [600]u32 = undefined;
+        for (&tok1, 0..) |*tok, i| tok.* = @intCast(i + 1);
+        cache.step = tok1.len;
+        try testing.expectEqual(pc.CommitStatus{ .ok = 600 }, try hc.commitWithMediaState(&cache, &tok1, false, 0xAA, 0, 520, null, null, tok1.len));
+
+        var tok2: [608]u32 = undefined;
+        for (0..500) |i| tok2[i] = @intCast(i + 1);
+        for (500..608) |i| tok2[i] = @intCast(100_000 + i);
+        var seq_off: usize = 0;
+        const res = try hc.lookupAndRestoreWithMedia(&cache, &seq_off, null, mlx.mlx_stream{}, &tok2, false, 0, null, &.{}, null, 42, false);
+        try testing.expectEqual(@as(usize, 500), res.matched);
+        try testing.expect(hc.checkoutRestored(42, true, &.{}));
+        hc.donateCheckout(42);
+
+        const e = &hc.entries.items[0];
+        try testing.expectEqual(@as(usize, 500), e.tokens.len);
+        try testing.expectEqual(@as(?usize, null), e.media_start);
+        try testing.expectEqual(@as(u64, 0), e.vision_key);
+
+        cache.step = tok2.len;
+        hc.commit_slot = 42;
+        const st2 = try hc.commitWithMediaState(&cache, &tok2, false, 0, 0, null, null, null, tok2.len);
+        hc.releaseCheckout(42, "finished");
+        try testing.expectEqual(pc.CommitStatus{ .ok = 608 }, st2);
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    }
+
+    // 2. V4-01: checkpointRowBytes + trimVictim on a points_hold_state [lean@512, full@1024] Mistral-5 entry.
+    {
+        var rec = plan.Recorder.begin(a);
+        defer rec.deinit();
+        var drv: plan.Driver = .{ .gpa = a };
+        defer drv.deinit();
+        try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+        defer api.core_mod.endRecording() catch unreachable;
+
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
+        defer hc.deinit();
+
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 2);
+        const l0 = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+        @memset(l0, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+        l0[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+        cps[0] = .{ .pos = 512, .layers = l0, .lean = true };
+
+        const l1 = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+        @memset(l1, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+        l1[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+        l1[1] = .{ .conv_state = try api.zeros(&.{ 1024, 576 }, .uint8), .ssm_state = try api.zeros(&.{ 1024, 132 }, .uint8), .initialized = true };
+        l1[2] = .{ .conv_state = try api.zeros(&.{ 1023, 1024 }, .uint8), .ssm_state = try api.zeros(&.{ 1023, 132 }, .uint8), .initialized = true };
+        cps[1] = .{ .pos = 1024, .layers = l1, .lean = false };
+
+        try testing.expectEqual(@as(u64, (576 + 132) + (1024 + 132)), evict.checkpointRowBytes(cps));
+
+        const toks = try a.alloc(u32, 1024);
+        for (toks, 0..) |*tok, i| tok.* = @intCast(i + 1);
+        const total_ssm = evict.checkpointListBytes(cps);
+        try hc.entries.append(a, .{
+            .tokens = toks,
+            .has_tools = false,
+            .snapshot = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense },
+            .last_used = 1,
+            .quant_config = .dense,
+            .kv_bytes = total_ssm,
+            .ssm_checkpoints = cps,
+            .ssm_bytes = total_ssm,
+        });
+        hc.current_kv_bytes = total_ssm;
+
+        const why = hc.trimVictim(0, "test", 400 * 1024);
+        try testing.expectEqual(@as(?[]const u8, null), why);
+        const e = &hc.entries.items[0];
+        try testing.expectEqual(@as(usize, 512), e.tokens.len);
+        const kept = e.ssm_checkpoints.?;
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expectEqual(@as(usize, 512), kept[0].pos);
+        try testing.expect(!kept[0].lean);
+        try testing.expectEqual(@as(c_int, 512), mlx.mlx_array_shape(kept[0].layers[1].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 512), mlx.mlx_array_shape(kept[0].layers[1].ssm_state)[0]);
+        try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].ssm_state)[0]);
+        try testing.expectEqual(e.ssm_bytes, e.kv_bytes);
+        try testing.expectEqual(e.kv_bytes, hc.current_kv_bytes);
+        try testing.expect(total_ssm - e.kv_bytes >= 400 * 1024);
+    }
+}
+
+test "V4-01: mistral5_sched commitOwn materializes newest lean checkpoint and cleans up on failure" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const state = @import("mistral5_state.zig");
+    const prefix = @import("mistral5_prefix.zig");
+    const m5_sched = @import("mistral5_sched.zig");
+    const m5_model = @import("mistral5_model.zig");
+    const trunk = @import("../trunk.zig");
+    const pc = @import("../prefix_cache_client.zig");
+    const scheduler_mod = @import("../scheduler.zig");
+    const model_registry = @import("../model_registry.zig");
+    const arch_sched = @import("../arch/sched.zig");
+    const a = testing.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var m: m5_model.Model = undefined;
+    m.s = .{};
+    m.kv_offload = null;
+    m.sidecar_slots = @splat(.{});
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
+    state.of(&xfm).model = @ptrCast(&m);
+
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &xfm.config;
+    lm.handle = @import("../arch/handle.zig").fixtureHandle(&xfm);
+    lm.prefix_cache = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    lm.tokenizer = null;
+    defer if (lm.prefix_cache) |*hc| hc.deinit();
+    const hc = &lm.prefix_cache.?;
+
+    // 1. Success path: commitOwn donates DSA rows onto newest lean checkpoint and returns false for standard commit.
+    {
+        const slot = try a.create(scheduler_mod.Slot);
+        slot.* = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        defer slot.deinit();
+        var req: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = true };
+        try req.reserve(32);
+        req.cache.gdpSlice()[0].cold = false;
+        req.cache.pos = 16;
+        const cps = try a.alloc(trunk.SSMCheckpoint, 2);
+        cps[0] = try prefix.captureLeanRequest(a, &req, 16);
+        req.cache.pos = 24;
+        cps[1] = try prefix.captureLeanRequest(a, &req, 24);
+        defer {
+            for (cps) |*cp| cp.deinit(a);
+            a.free(cps);
+        }
+        slot.request = try @import("../arch/sched_types.zig").NativeRequest.create(.mistral5, a, req);
+        var sv = arch_sched.slotView(slot, 0);
+        try testing.expect(!m5_sched.commitOwn(hc, &sv, null, &.{}, cps, 16));
+        try testing.expect(cps[0].lean);
+        try testing.expect(!cps[1].lean);
+        const r_live = slot.request.?.as(.mistral5, state.Request).?;
+        try testing.expectEqual(@as(u64, 0), r_live.cache.residentBytes());
+        try testing.expectEqual(spec.fixedBytes() + 24 * (state.fp8_kv_width + state.index_width), trunk.ssmCheckpointBytes(&cps[1]));
+    }
+
+    // 2. Error path: if Request.cache was already cleared (capacity == 0), commitOwn frees cps cleanly and returns true.
+    {
+        const slot = try a.create(scheduler_mod.Slot);
+        slot.* = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        defer slot.deinit();
+        var req: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = true };
+        try req.reserve(16);
+        req.cache.gdpSlice()[0].cold = false;
+        req.cache.pos = 16;
+        const cps = try a.alloc(trunk.SSMCheckpoint, 1);
+        cps[0] = try prefix.captureLeanRequest(a, &req, 16);
+        req.reset(); // capacity is now 0 -> attachRowsForCommit must fail cleanly
+        slot.request = try @import("../arch/sched_types.zig").NativeRequest.create(.mistral5, a, req);
+        var sv = arch_sched.slotView(slot, 0);
+        try testing.expect(m5_sched.commitOwn(hc, &sv, null, &.{}, cps, 16));
+    }
+}
+
+test "V4-01 hardening: dropLentRows cleans partial conv_state, attachRowsFromRequest cleans cache on donate error, and truncateCheckpointsCap slices row holders onto lean" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const state = @import("mistral5_state.zig");
+    const prefix = @import("mistral5_prefix.zig");
+    const evict = @import("../prefix_cache_evict.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const mlx = @import("../tensor.zig");
+    const a = testing.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    // 1. dropLentRows must free a dangling uint8 conv_state even if ssm_state failed and stayed api.none,
+    //    without touching float32 GDP layers.
+    {
+        const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+        var r: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = true };
+        defer r.deinit();
+        try r.reserve(16);
+        r.cache.gdpSlice()[0].cold = false;
+        r.cache.pos = 16;
+
+        var cp = try prefix.captureLeanRequest(a, &r, 16);
+        defer cp.deinit(a);
+        cp.layers[1].conv_state = try api.zeros(&.{ 16, state.fp8_kv_width }, .uint8);
+        cp.layers[1].ssm_state = api.none;
+        cp.lean = false;
+        prefix.dropLentRows(&cp);
+        try testing.expect(cp.lean);
+        try testing.expect(cp.layers[0].conv_state.ctx != null);
+        try testing.expect(cp.layers[0].ssm_state.ctx != null);
+        try testing.expect(cp.layers[1].conv_state.ctx == null);
+        try testing.expect(cp.layers[1].ssm_state.ctx == null);
+    }
+
+    // 2. attachRowsFromRequest with donate=true releases Request.cache cleanly if a mid-loop error occurs.
+    {
+        const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+        var r: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = true };
+        defer r.deinit();
+        try r.reserve(16);
+        r.cache.gdpSlice()[0].cold = false;
+        r.cache.pos = 16;
+        var cp = try prefix.captureLeanRequest(a, &r, 16);
+        defer cp.deinit(a);
+        // Simulate offload_rt attached with matching offload_kv=true but missing offload_slot -> fails mid-loop.
+        var dummy_rt: u8 = 0;
+        r.offload_rt = @ptrCast(&dummy_rt);
+        r.cache.offload_kv = true;
+        r.offload_slot = null;
+        try @import("../test_expect.zig").expectError(
+            error.InvalidSlot,
+            prefix.attachRowsFromRequest(a, &r, &cp, true, true),
+        );
+        try testing.expect(cp.lean);
+        try testing.expectEqual(@as(u64, 0), r.cache.residentBytes());
+        try testing.expectEqual(@as(usize, 0), r.cache.capacity);
+        r.offload_rt = null;
+    }
+
+    // 3. truncateCheckpointsCap slices 2-D uint8 rows from the dropped holder onto the kept lean checkpoint.
+    {
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 2);
+        const l0 = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+        @memset(l0, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+        l0[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+        cps[0] = .{ .pos = 512, .layers = l0, .lean = true };
+
+        const l1 = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+        @memset(l1, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+        l1[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+        l1[1] = .{ .conv_state = try api.zeros(&.{ 1024, 576 }, .uint8), .ssm_state = try api.zeros(&.{ 1024, 132 }, .uint8), .initialized = true };
+        l1[2] = .{ .conv_state = try api.zeros(&.{ 1023, 1024 }, .uint8), .ssm_state = try api.zeros(&.{ 1023, 132 }, .uint8), .initialized = true };
+        cps[1] = .{ .pos = 1024, .layers = l1, .lean = false };
+
+        const st = mlx.engine.stream();
+        defer _ = mlx.mlx_stream_free(st);
+        const kept = try evict.truncateCheckpointsCap(a, cps, 0, 512, st);
+        defer {
+            for (kept) |*cp| cp.deinit(a);
+            a.free(kept);
+        }
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expectEqual(@as(usize, 512), kept[0].pos);
+        try testing.expect(!kept[0].lean);
+        try testing.expectEqual(@as(c_int, 512), mlx.mlx_array_shape(kept[0].layers[1].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 512), mlx.mlx_array_shape(kept[0].layers[1].ssm_state)[0]);
+        try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].ssm_state)[0]);
+    }
+}

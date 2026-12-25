@@ -424,8 +424,9 @@
       e.preventDefault();
       if (state.saving || ctx.isOffline()) return;
 
-      const compactVal = Number(sCompactPct.value.trim());
-      const badCompact = !Number.isInteger(compactVal) || (compactVal !== 0 && (compactVal < 50 || compactVal > 98));
+      const compactRaw = sCompactPct.value.trim();
+      const compactVal = compactRaw === "" ? NaN : Number(compactRaw);
+      const badCompact = Boolean(sCompactPct.validity?.badInput) || !Number.isInteger(compactVal) || (compactVal !== 0 && (compactVal < 50 || compactVal > 98));
       compactRow.setError(badCompact ? "Enter 0 (off) or 50–98." : "");
 
       const wdRaw = sWatchdog.value.trim();
@@ -433,8 +434,9 @@
       const badWatchdog = Boolean(sWatchdog.validity?.badInput) || watchdogVal === undefined;
       watchdogRow.setError(badWatchdog ? "Enter a whole number from 0 to 524288." : "");
 
-      const turnsVal = Number(sMaxTurns.value.trim());
-      const badTurns = !Number.isInteger(turnsVal) || turnsVal < 1 || turnsVal > 256;
+      const turnsRaw = sMaxTurns.value.trim();
+      const turnsVal = turnsRaw === "" ? NaN : Number(turnsRaw);
+      const badTurns = Boolean(sMaxTurns.validity?.badInput) || !Number.isInteger(turnsVal) || turnsVal < 1 || turnsVal > 256;
       turnsRow.setError(badTurns ? "Enter a whole number from 1 to 256." : "");
 
       const wsCheck = (!state.workspaceRootSupported || state.workspaceRootLocked)

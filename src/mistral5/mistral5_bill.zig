@@ -79,10 +79,14 @@ pub fn offloadedLayerCount(c: *const Config, mtp_on: bool) u16 {
 
 /// RAM-resident page-index bytes per token (`u32` SSD offset per slab per offloaded layer).
 pub fn pageIndexBytesPerToken(c: *const Config, mtp_on: bool) u64 {
-    const off_l: u64 = offloadedLayerCount(c, mtp_on);
-    if (off_l == 0) return 0;
-    const rps: u64 = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab;
-    return std.math.divCeil(u64, off_l *| @sizeOf(u32), rps) catch unreachable;
+    const trunk_l: u64 = c.num_dsa_blocks;
+    const mtp_l: u64 = if (mtp_on) (if (c.mtp) |h| h.n_layers else 0) else 0;
+    if (trunk_l + mtp_l == 0) return 0;
+    const trunk_rps: u64 = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache).rows_per_slab;
+    const mtp_rps: u64 = if (mtp_l > 0) slab_layout.SlabLayout.init(c.mtp.?.dsa.fp8_kv_cache).rows_per_slab else trunk_rps;
+    const num = trunk_l *| @sizeOf(u32) *| mtp_rps +| mtp_l *| @sizeOf(u32) *| trunk_rps;
+    const den = trunk_rps *| mtp_rps;
+    return std.math.divCeil(u64, num, den) catch unreachable;
 }
 
 /// Strictly MLX-free host-tier `PageGeometry` for Mistral 5 (16 KiB slabs holding 28 sym_i8_gs16 rows
@@ -960,4 +964,38 @@ test "mistral5 PAIR1 NAX decode scratch covers ragged max_h=4096 when configured
     try std.testing.expect(pair1Scratch(chunk, top_k, h, l) >= ragged_4way_peak);
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, h, l));
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, 4096, l));
+}
+
+test "mistral5_bill: pageIndexBytesPerToken accounts for heterogeneous BF16 MTP slab density" {
+    const t = std.testing;
+    var nano = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer nano.deinit(t.allocator);
+    var flash = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer flash.deinit(t.allocator);
+
+    // Nano (8 INT8 trunk + 1 BF16 MTP): ceil(8*4/28 + 1*4/16) = ceil(1.393) = 2 B/tok.
+    try t.expectEqual(@as(u64, 2), pageIndexBytesPerToken(&nano, true));
+    // Flash (12 INT8 trunk + 1 BF16 MTP): ceil(12*4/28 + 1*4/16) = ceil(1.964) = 2 B/tok.
+    try t.expectEqual(@as(u64, 2), pageIndexBytesPerToken(&flash, true));
+
+    // Heterogeneous configs where trunk is INT8 (28 rows/slab) and MTP is BF16 (16 rows/slab):
+    // 6 trunk + 1 BF16 MTP: 6*4/28 + 4/16 = 31/28 -> ceil = 2 (old trunk-only formula returned 1).
+    nano.num_dsa_blocks = 6;
+    nano.dsa.fp8_kv_cache = true;
+    nano.mtp.?.dsa.fp8_kv_cache = false;
+    try t.expectEqual(@as(u64, 2), pageIndexBytesPerToken(&nano, true));
+    try t.expectEqual(@as(u64, 1), pageIndexBytesPerToken(&nano, false));
+    // 13 trunk + 1 BF16 MTP: 13*4/28 + 4/16 = 59/28 -> ceil = 3 (old formula returned 2).
+    nano.num_dsa_blocks = 13;
+    try t.expectEqual(@as(u64, 3), pageIndexBytesPerToken(&nano, true));
+    // 20 trunk + 1 BF16 MTP: 20*4/28 + 4/16 = 87/28 -> ceil = 4.
+    nano.num_dsa_blocks = 20;
+    try t.expectEqual(@as(u64, 4), pageIndexBytesPerToken(&nano, true));
+    // 27 trunk + 1 BF16 MTP: 27*4/28 + 4/16 = 115/28 -> ceil = 5.
+    nano.num_dsa_blocks = 27;
+    try t.expectEqual(@as(u64, 5), pageIndexBytesPerToken(&nano, true));
+    // MTP-only (0 trunk + 1 BF16 MTP) vs no DSA layers at all.
+    nano.num_dsa_blocks = 0;
+    try t.expectEqual(@as(u64, 1), pageIndexBytesPerToken(&nano, true));
+    try t.expectEqual(@as(u64, 0), pageIndexBytesPerToken(&nano, false));
 }

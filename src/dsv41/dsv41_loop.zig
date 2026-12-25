@@ -333,6 +333,10 @@ pub fn readMetaFromDir(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8)
 /// Validates a `LoopSpec` against an optional loaded `Meta` and backbone `layers`. Returns null when valid,
 /// or a launch refusal message naming the offending flag combination.
 pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
+    if (!std.math.isFinite(spec.cd_omega) or spec.cd_omega < 0 or spec.cd_omega > max_cd_omega)
+        return "--loopcd-omega must be a finite number in 0..4";
+    if (!std.math.isFinite(spec.exit_cos) or spec.exit_cos < 0 or spec.exit_cos > loop_spec.default_exit_cos)
+        return "--loop-exit-cos must be a finite number in 0..1";
     switch (bundle.checkCommonRefusal(spec, true)) {
         .stop => |msg| return msg,
         .active => {},
@@ -452,6 +456,46 @@ pub const Entry = struct {
     }
 };
 
+/// Combined content digest of `meta` plus optional `core/` and `coda/` adapter SHA-256 digests. Never 0.
+pub fn digestMeta(meta: Meta, core_sha: ?[32]u8, coda_sha: ?[32]u8) u64 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(format ++ "\x00");
+    h.update(&meta.entry_sha256);
+    for ([_]?[32]u8{ core_sha, coda_sha }) |sha| {
+        h.update(&[_]u8{@intFromBool(sha != null)});
+        if (sha) |x| h.update(&x);
+    }
+    h.update(std.mem.asBytes(&meta.core_start));
+    h.update(std.mem.asBytes(&meta.core_end));
+    h.update(std.mem.asBytes(&meta.passes));
+    h.update(std.mem.asBytes(&meta.lora_scale));
+    h.update(@tagName(meta.round));
+    h.update(&[_]u8{@intFromBool(meta.control)});
+    if (meta.delta_rms_match) h.update("delta_rms_match\x00");
+    return bundle.finishDigestU64(&h);
+}
+
+/// Combines a base content digest with `depth_t`, optional verified folded-trunk digest, and optional verified
+/// folded-DSpark digest. Bit-identical to `Loaded.digestWithFoldedAll` with zero drift. Never 0.
+pub fn digestFromBaseWithFoldedAll(base_digest: u64, depth_t: usize, folded_digest: ?u64, folded_dspark_digest: ?u64) u64 {
+    var d = bundle.digestAt(base_digest, depth_t);
+    if (folded_digest) |fd| {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_format ++ "\x00");
+        h.update(std.mem.asBytes(&d));
+        h.update(std.mem.asBytes(&fd));
+        d = bundle.finishDigestU64(&h);
+    }
+    if (folded_dspark_digest) |dd| {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_dspark_format ++ "\x00");
+        h.update(std.mem.asBytes(&d));
+        h.update(std.mem.asBytes(&dd));
+        d = bundle.finishDigestU64(&h);
+    }
+    return d;
+}
+
 /// A whole loaded loop export: checked `Meta`, parsed `entry.safetensors` entries for passes `1..passes-1`,
 /// and the optional `core/` and `coda/` LoRA adapters.
 pub const Loaded = struct {
@@ -471,21 +515,11 @@ pub const Loaded = struct {
 
     /// Combined content digest of `entry.safetensors`, `core/`, `coda/`, scale, rounding, and core span. Never 0.
     pub fn digest(self: *const Loaded) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(format ++ "\x00");
-        h.update(&self.meta.entry_sha256);
-        for ([_]?lora.Adapter{ self.core, self.coda }) |a| {
-            h.update(&[_]u8{@intFromBool(a != null)});
-            if (a) |x| h.update(&x.sha256);
-        }
-        h.update(std.mem.asBytes(&self.meta.core_start));
-        h.update(std.mem.asBytes(&self.meta.core_end));
-        h.update(std.mem.asBytes(&self.meta.passes));
-        h.update(std.mem.asBytes(&self.meta.lora_scale));
-        h.update(@tagName(self.meta.round));
-        h.update(&[_]u8{@intFromBool(self.meta.control)});
-        if (self.meta.delta_rms_match) h.update("delta_rms_match\x00");
-        return bundle.finishDigestU64(&h);
+        return digestMeta(
+            self.meta,
+            if (self.core) |x| x.sha256 else null,
+            if (self.coda) |x| x.sha256 else null,
+        );
     }
 
     /// Content digest combined with an explicit pass count `depth_t`. Never 0.
@@ -497,13 +531,7 @@ pub const Loaded = struct {
     /// Bit-identical to `digestAt(depth_t)` when `folded_digest == null` (live LoRA), and strictly
     /// distinct whenever a folded trunk is active so prefix-cache entries and sealed plans never collide.
     pub fn digestWithFolded(self: *const Loaded, depth_t: usize, folded_digest: ?u64) u64 {
-        const base = self.digestAt(depth_t);
-        const fd = folded_digest orelse return base;
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(folded_format ++ "\x00");
-        h.update(std.mem.asBytes(&base));
-        h.update(std.mem.asBytes(&fd));
-        return bundle.finishDigestU64(&h);
+        return digestFromBaseWithFoldedAll(self.digest(), depth_t, folded_digest, null);
     }
 
     /// Content digest combined with `depth_t`, optional verified folded-trunk digest, and optional verified
@@ -511,13 +539,7 @@ pub const Loaded = struct {
     /// `folded_dspark_digest == null`, and strictly distinct whenever `folded_dspark.safetensors` is active
     /// so DSpark stage windows in prefix caches and sealed plans never collide.
     pub fn digestWithFoldedAll(self: *const Loaded, depth_t: usize, folded_digest: ?u64, folded_dspark_digest: ?u64) u64 {
-        const base = self.digestWithFolded(depth_t, folded_digest);
-        const dd = folded_dspark_digest orelse return base;
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(folded_dspark_format ++ "\x00");
-        h.update(std.mem.asBytes(&base));
-        h.update(std.mem.asBytes(&dd));
-        return bundle.finishDigestU64(&h);
+        return digestFromBaseWithFoldedAll(self.digest(), depth_t, folded_digest, folded_dspark_digest);
     }
 
     /// Total F32 resident device weight bytes across all entry tensors plus `core/` and `coda/` adapters.
@@ -3576,4 +3598,54 @@ test "dsv41 loop: 1017 official adapter guard matches 1214 constant, refuses non
     try tmp.dir.writeFile(io, .{ .sub_path = "model/model-trunk-00.safetensors", .data = bad_shard });
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, true));
     try testing.expect(loop_spec.isOfficialAdapterIncompatibleWithModel(a, io, model_dir, loop_dir, &synth_entry, false));
+}
+
+test "dsv41 loop: digestMeta and digestFromBaseWithFoldedAll match Loaded and refusal rejects non-finite scalars" {
+    const mt: Meta = .{
+        .core_start = 24,
+        .core_end = 36,
+        .passes = 3,
+        .entry_rank = 128,
+        .dim = 5120,
+        .hc = 4,
+        .lora_scale = 2.0,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0x5a),
+        .has_core = true,
+        .has_coda = true,
+    };
+    const core_ad: lora.Adapter = .{ .gpa = testing.allocator, .rank = 1, .alpha = 1, .scale = 1, .layers = &.{}, .sha256 = @splat(0x11) };
+    const coda_ad: lora.Adapter = .{ .gpa = testing.allocator, .rank = 1, .alpha = 1, .scale = 1, .layers = &.{}, .sha256 = @splat(0x22) };
+    const loaded: Loaded = .{
+        .gpa = testing.allocator,
+        .meta = mt,
+        .entries = &.{},
+        .core = core_ad,
+        .coda = coda_ad,
+    };
+    const base = digestMeta(mt, core_ad.sha256, coda_ad.sha256);
+    try testing.expectEqual(loaded.digest(), base);
+    try testing.expect(base != digestMeta(mt, null, null));
+
+    for ([_]usize{ 1, 2, 3, 4 }) |depth| {
+        try testing.expectEqual(loaded.digestAt(depth), digestFromBaseWithFoldedAll(base, depth, null, null));
+        try testing.expectEqual(loaded.digestWithFolded(depth, 0xabcd_0001), digestFromBaseWithFoldedAll(base, depth, 0xabcd_0001, null));
+        try testing.expectEqual(
+            loaded.digestWithFoldedAll(depth, 0xabcd_0001, 0xdead_0002),
+            digestFromBaseWithFoldedAll(base, depth, 0xabcd_0001, 0xdead_0002),
+        );
+    }
+    try testing.expect(digestFromBaseWithFoldedAll(base, 2, null, null) != digestFromBaseWithFoldedAll(base, 3, null, null));
+    try testing.expect(digestFromBaseWithFoldedAll(base, 2, 0xabcd_0001, 0xdead_0002) != digestFromBaseWithFoldedAll(base, 3, 0xabcd_0001, 0xdead_0002));
+
+    // Non-finite or out-of-range cd_omega / exit_cos are refused.
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .cd_omega = std.math.nan(f32), .cd_omega_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .cd_omega = std.math.inf(f32), .cd_omega_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .cd_omega = -0.1, .cd_omega_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .cd_omega = max_cd_omega + 0.1, .cd_omega_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .exit_cos = std.math.nan(f32), .exit_cos_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .exit_cos = std.math.inf(f32), .exit_cos_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .exit_cos = -0.1, .exit_cos_given = true }, mt, 40) != null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .exit_cos = 1.1, .exit_cos_given = true }, mt, 40) != null);
 }

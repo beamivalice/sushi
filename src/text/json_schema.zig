@@ -341,7 +341,7 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
     try ctx.consumeVisit();
     if (ctx.refs.get(ref)) |slot| return slot;
     var cur_ref = ref;
-    var target = resolvePointer(ctx.root, cur_ref) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(ref)});
+    var target = (try resolvePointer(ctx.arena, ctx.root, cur_ref)) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(ref)});
     var hops: u8 = 0;
     while (target == .object) : (hops += 1) {
         const next = target.object.get("$ref") orelse break;
@@ -352,7 +352,7 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
             try ctx.refs.put(ctx.arena, ref, existing);
             return existing;
         }
-        target = resolvePointer(ctx.root, cur_ref) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(cur_ref)});
+        target = (try resolvePointer(ctx.arena, ctx.root, cur_ref)) orelse return ctx.relax("$ref '{s}' does not resolve to a local schema", .{clip(cur_ref)});
     }
     // What a ref back into this slot reads while its target parses: a cycle is never the schema `false`.
     const slot = try ctx.allocNode(.{ .kind = .any });
@@ -363,27 +363,31 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
 }
 
 /// A local JSON pointer into the root's objects; anything else is unresolved.
-fn resolvePointer(root: std.json.Value, ref: []const u8) ?std.json.Value {
+fn resolvePointer(arena: std.mem.Allocator, root: std.json.Value, ref: []const u8) ParseError!?std.json.Value {
     if (ref.len == 0 or ref[0] != '#') return null;
     if (ref.len == 1) return root;
     if (ref[1] != '/') return null;
     var node = root;
     var it = std.mem.splitScalar(u8, ref[2..], '/');
     while (it.next()) |escaped| {
-        var buf: [256]u8 = undefined;
+        if (node != .object) return null;
+        if (std.mem.indexOfScalar(u8, escaped, '~') == null) {
+            node = node.object.get(escaped) orelse return null;
+            continue;
+        }
+        var stack_buf: [256]u8 = undefined;
+        const dst: []u8 = if (escaped.len <= stack_buf.len) &stack_buf else try arena.alloc(u8, escaped.len);
         var len: usize = 0;
         var i: usize = 0;
         while (i < escaped.len) : (i += 1) {
-            if (len == buf.len) return null;
-            buf[len] = escaped[i];
+            dst[len] = escaped[i];
             if (escaped[i] == '~' and i + 1 < escaped.len and (escaped[i + 1] == '0' or escaped[i + 1] == '1')) {
-                buf[len] = if (escaped[i + 1] == '1') '/' else '~';
+                dst[len] = if (escaped[i + 1] == '1') '/' else '~';
                 i += 1;
             }
             len += 1;
         }
-        if (node != .object) return null;
-        node = node.object.get(buf[0..len]) orelse return null;
+        node = node.object.get(dst[0..len]) orelse return null;
     }
     return node;
 }
@@ -404,11 +408,30 @@ fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const N
     if (obj.get("anyOf")) |v| return try parseAnyOf(ctx, "anyOf", v, depth);
     if (obj.get("oneOf")) |v| return try parseAnyOf(ctx, "oneOf", v, depth);
 
-    // enum / const — one or more allowed literal values.
-    if (obj.get("const")) |v| return makeEnum(ctx, &.{v});
+    // enum / const — one or more allowed literal values, filtered by sibling constraints.
+    if (obj.get("const")) |v| {
+        if (obj.get("enum")) |ev| {
+            if (ev != .array) return ctx.invalid("'enum' must be an array", .{});
+            if (ev.array.items.len == 0) return ctx.invalid("'enum' lists no value", .{});
+            const c_canon = try canonicalJson(ctx, v);
+            var in_enum = false;
+            for (ev.array.items) |item| {
+                const i_canon = try canonicalJson(ctx, item);
+                if (std.mem.eql(u8, c_canon, i_canon)) {
+                    in_enum = true;
+                    break;
+                }
+            }
+            if (!in_enum) {
+                _ = try parseEnumSiblings(ctx, obj, depth);
+                return ctx.allocNode(.{ .kind = .never });
+            }
+        }
+        return makeEnum(ctx, obj, &.{v}, depth);
+    }
     if (obj.get("enum")) |v| {
         if (v != .array) return ctx.invalid("'enum' must be an array", .{});
-        return makeEnum(ctx, v.array.items);
+        return makeEnum(ctx, obj, v.array.items, depth);
     }
 
     // type — may be a string or an array of strings. Array form deduplicates and compiles to anyOf.
@@ -608,35 +631,408 @@ fn lessThanBytes(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+const EnumTypeMask = packed struct(u8) {
+    null_: bool = false,
+    boolean: bool = false,
+    integer: bool = false,
+    number: bool = false,
+    string: bool = false,
+    array: bool = false,
+    object: bool = false,
+    _pad: u1 = 0,
+
+    const all: EnumTypeMask = .{
+        .null_ = true,
+        .boolean = true,
+        .integer = true,
+        .number = true,
+        .string = true,
+        .array = true,
+        .object = true,
+    };
+
+    fn add(self: *EnumTypeMask, t: []const u8) bool {
+        if (std.mem.eql(u8, t, "null")) {
+            self.null_ = true;
+        } else if (std.mem.eql(u8, t, "boolean")) {
+            self.boolean = true;
+        } else if (std.mem.eql(u8, t, "integer")) {
+            self.integer = true;
+        } else if (std.mem.eql(u8, t, "number")) {
+            self.number = true;
+        } else if (std.mem.eql(u8, t, "string")) {
+            self.string = true;
+        } else if (std.mem.eql(u8, t, "array")) {
+            self.array = true;
+        } else if (std.mem.eql(u8, t, "object")) {
+            self.object = true;
+        } else return false;
+        return true;
+    }
+};
+
+const EnumSiblings = struct {
+    types: EnumTypeMask,
+    str_min: ?u32 = null,
+    str_max: ?u32 = null,
+    str_pattern: ?*const regex.Nfa = null,
+    arr_min: ?u32 = null,
+    arr_max: ?u32 = null,
+    arr_items: ?*const Node = null,
+    obj_node: ?Node = null,
+    num_min: ?f64 = null,
+    num_max: ?f64 = null,
+    num_excl_min: ?f64 = null,
+    num_excl_max: ?f64 = null,
+
+    fn matchesNumber(self: EnumSiblings, f: f64, is_int: bool) bool {
+        if (!std.math.isFinite(f)) return false;
+        if (!(self.types.number or (self.types.integer and is_int))) return false;
+        if (self.num_min) |lo| if (f < lo) return false;
+        if (self.num_max) |hi| if (f > hi) return false;
+        if (self.num_excl_min) |lo| if (f <= lo) return false;
+        if (self.num_excl_max) |hi| if (f >= hi) return false;
+        return true;
+    }
+
+    fn matches(self: EnumSiblings, ctx: *Ctx, v: std.json.Value) ParseError!bool {
+        return switch (v) {
+            .null => self.types.null_,
+            .bool => self.types.boolean,
+            .integer => |i| self.matchesNumber(@floatFromInt(i), true),
+            .float => |f| self.matchesNumber(f, std.math.isFinite(f) and @trunc(f) == f),
+            .number_string => |s| blk: {
+                const f = std.fmt.parseFloat(f64, s) catch break :blk false;
+                const is_int = (std.fmt.parseInt(i128, s, 10) catch null) != null or (std.math.isFinite(f) and @trunc(f) == f);
+                break :blk self.matchesNumber(f, is_int);
+            },
+            .string => |s| blk: {
+                if (!self.types.string) break :blk false;
+                if (self.str_min != null or self.str_max != null) {
+                    const cp_len = std.unicode.utf8CountCodepoints(s) catch break :blk false;
+                    if (self.str_min) |lo| if (cp_len < lo) break :blk false;
+                    if (self.str_max) |hi| if (cp_len > hi) break :blk false;
+                }
+                if (self.str_pattern) |nfa| {
+                    const matched = regex.search(ctx.arena, nfa, s) catch |err| return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => false,
+                    };
+                    if (!matched) break :blk false;
+                }
+                break :blk true;
+            },
+            .array => |arr| blk: {
+                if (!self.types.array) break :blk false;
+                if (self.arr_min) |lo| if (arr.items.len < lo) break :blk false;
+                if (self.arr_max) |hi| if (arr.items.len > hi) break :blk false;
+                if (self.arr_items) |item_schema| {
+                    for (arr.items) |elem| {
+                        if (!try nodeMatchesValue(ctx, item_schema, elem, 1)) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+            .object => blk: {
+                if (!self.types.object) break :blk false;
+                if (self.obj_node) |*on| {
+                    break :blk try nodeMatchesValue(ctx, on, v, 0);
+                }
+                break :blk true;
+            },
+        };
+    }
+};
+
+fn nodeMatchesNumber(node: *const Node, f: f64, is_int: bool) bool {
+    if (!std.math.isFinite(f)) return false;
+    if (node.kind == .integer and !is_int) return false;
+    if (node.num_min) |lo| if (f < lo) return false;
+    if (node.num_max) |hi| if (f > hi) return false;
+    if (node.num_excl_min) |lo| if (f <= lo) return false;
+    if (node.num_excl_max) |hi| if (f >= hi) return false;
+    return true;
+}
+
+fn nodeMatchesValue(ctx: *Ctx, node: *const Node, v: std.json.Value, depth: usize) ParseError!bool {
+    if (depth > max_schema_depth) return false;
+    return switch (node.kind) {
+        .any => true,
+        .never => false,
+        .null_ => v == .null,
+        .boolean => v == .bool,
+        .integer, .number => switch (v) {
+            .integer => |i| nodeMatchesNumber(node, @floatFromInt(i), true),
+            .float => |f| nodeMatchesNumber(node, f, std.math.isFinite(f) and @trunc(f) == f),
+            .number_string => |s| blk: {
+                const f = std.fmt.parseFloat(f64, s) catch break :blk false;
+                const is_int = (std.fmt.parseInt(i128, s, 10) catch null) != null or (std.math.isFinite(f) and @trunc(f) == f);
+                break :blk nodeMatchesNumber(node, f, is_int);
+            },
+            else => false,
+        },
+        .string => switch (v) {
+            .string => |s| blk: {
+                if (node.str_min_len != null or node.str_max_len != null) {
+                    const cp_len = std.unicode.utf8CountCodepoints(s) catch break :blk false;
+                    if (node.str_min_len) |lo| if (cp_len < lo) break :blk false;
+                    if (node.str_max_len) |hi| if (cp_len > hi) break :blk false;
+                }
+                if (node.str_pattern) |nfa| {
+                    const matched = regex.search(ctx.arena, nfa, s) catch |err| return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => false,
+                    };
+                    if (!matched) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        },
+        .array => switch (v) {
+            .array => |arr| blk: {
+                if (node.arr_min_items) |lo| if (arr.items.len < lo) break :blk false;
+                if (node.arr_max_items) |hi| if (arr.items.len > hi) break :blk false;
+                if (node.arr_items) |item_schema| {
+                    for (arr.items) |elem| {
+                        if (!try nodeMatchesValue(ctx, item_schema, elem, depth + 1)) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+            else => false,
+        },
+        .object => switch (v) {
+            .object => |obj| blk: {
+                for (node.obj_properties) |prop| {
+                    if (prop.required and !obj.contains(prop.name)) break :blk false;
+                }
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    const val = entry.value_ptr.*;
+                    var declared: ?*const Node = null;
+                    for (node.obj_properties) |prop| {
+                        if (std.mem.eql(u8, prop.name, key)) {
+                            declared = prop.schema;
+                            break;
+                        }
+                    }
+                    if (declared) |ps| {
+                        if (!try nodeMatchesValue(ctx, ps, val, depth + 1)) break :blk false;
+                    } else {
+                        if (!node.obj_additional) break :blk false;
+                        if (node.obj_additional_schema) |extra| {
+                            if (!try nodeMatchesValue(ctx, extra, val, depth + 1)) break :blk false;
+                        }
+                    }
+                }
+                break :blk true;
+            },
+            else => false,
+        },
+        .enum_ => switch (v) {
+            .string => |s| blk: {
+                for (node.enum_strings) |es| {
+                    if (std.mem.eql(u8, es, s)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => blk: {
+                const canon = canonicalJson(ctx, v) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => false,
+                };
+                for (node.enum_literals) |el| {
+                    if (std.mem.eql(u8, el, canon)) break :blk true;
+                }
+                break :blk false;
+            },
+        },
+        .any_of => blk: {
+            for (node.any_of_options) |opt| {
+                if (try nodeMatchesValue(ctx, opt, v, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn parseEnumObjectSibling(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node {
+    const arena = ctx.arena;
+    // Unlike standalone `parseObject` (OpenAI strict mode), an `enum`/`const` object schema without an
+    // explicit `additionalProperties` keyword allows undeclared keys on the literal enum values.
+    var additional = true;
+    var extra: ?*const Node = null;
+    if (obj.get("additionalProperties")) |ap| {
+        if (ap == .bool) additional = ap.bool else {
+            const s = try parseNode(ctx, ap, depth + 1);
+            additional = s.kind != .never;
+            if (additional) extra = s;
+        }
+    }
+
+    var required: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (obj.get("required")) |r| {
+        if (r != .array) return ctx.invalid("'required' must be an array of strings", .{});
+        if (r.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
+            return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        }
+        for (r.array.items) |item| {
+            try ctx.consumeVisit();
+            if (item != .string) return ctx.invalid("'required' must be an array of strings", .{});
+            try required.put(arena, item.string, {});
+        }
+    }
+    const declared: std.json.ObjectMap = if (obj.get("properties")) |pv| blk: {
+        if (pv != .object) return ctx.invalid("'properties' must be an object", .{});
+        break :blk pv.object;
+    } else .empty;
+    if (declared.count() > ctx.budget.limit -| ctx.budget.visited) {
+        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+    }
+
+    var props: std.ArrayListUnmanaged(Property) = .empty;
+    try props.ensureTotalCapacity(arena, declared.count() + required.count());
+    var it = declared.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const child = try parseNode(ctx, entry.value_ptr.*, depth + 1);
+        const is_required = required.contains(name);
+        props.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .schema = child, .required = is_required });
+    }
+    for (required.keys()) |name| {
+        if (declared.contains(name)) continue;
+        const req_schema: *const Node = if (!additional)
+            try ctx.allocNode(.{ .kind = .never })
+        else
+            extra orelse try ctx.allocNode(.{ .kind = .any });
+        props.appendAssumeCapacity(.{ .name = try arena.dupe(u8, name), .schema = req_schema, .required = true });
+    }
+    std.mem.sortUnstable(Property, props.items, {}, lessThanProperty);
+    return .{
+        .kind = .object,
+        .obj_properties = props.items,
+        .obj_additional = additional,
+        .obj_additional_schema = extra,
+        .obj_required = @intCast(required.count()),
+    };
+}
+
+fn parseEnumSiblings(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!EnumSiblings {
+    var types: EnumTypeMask = EnumTypeMask.all;
+    if (obj.get("type")) |type_val| {
+        types = .{};
+        if (type_val == .string) {
+            if (!types.add(type_val.string)) {
+                return ctx.unsupported("type '{s}' is not supported", .{type_val.string[0..@min(type_val.string.len, 48)]});
+            }
+        } else if (type_val == .array) {
+            if (type_val.array.items.len == 0) return ctx.invalid("'type' lists no type", .{});
+            if (type_val.array.items.len > max_type_list_len) {
+                return ctx.invalid("'type' lists more than {d} entries", .{max_type_list_len});
+            }
+            for (type_val.array.items) |t| {
+                if (t != .string) return ctx.invalid("'type' must be a string or an array of strings", .{});
+                if (!types.add(t.string)) {
+                    return ctx.unsupported("type '{s}' is not supported", .{t.string[0..@min(t.string.len, 48)]});
+                }
+            }
+        } else {
+            return ctx.invalid("'type' must be a string or an array of strings", .{});
+        }
+    }
+
+    var out: EnumSiblings = .{ .types = types };
+
+    if (types.string) {
+        if (obj.get("pattern")) |pv| {
+            if (pv != .string) return ctx.invalid("'pattern' must be a string", .{});
+            if (ctx.pattern_count >= max_schema_patterns) {
+                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum of {d} string 'pattern' constraints", .{max_schema_patterns});
+            }
+            const remaining = max_schema_regex_states -| ctx.regex_states_used;
+            if (remaining == 0) {
+                return ctx.refuse(error.InvalidPattern, "schema exceeds maximum compiled 'pattern' state budget ({d})", .{max_schema_regex_states});
+            }
+            const pattern_nfa = regex.compileWithStateLimit(ctx.arena, pv.string, remaining) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.RegexTooDeep => ctx.refuse(error.InvalidPattern, "string 'pattern' nesting exceeds maximum depth {d}", .{regex.max_parse_depth}),
+                else => ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile or exceeds state budget", .{pv.string[0..@min(pv.string.len, 48)]}),
+            };
+            ctx.pattern_count += 1;
+            ctx.regex_states_used += pattern_nfa.stateCount();
+            out.str_pattern = pattern_nfa;
+        }
+        out.str_min = try readCount(ctx, obj, "minLength");
+        out.str_max = try readCount(ctx, obj, "maxLength");
+        if (out.str_min != null and out.str_max != null and out.str_min.? > out.str_max.?) {
+            return ctx.invalid("'minLength' {d} exceeds 'maxLength' {d}", .{ out.str_min.?, out.str_max.? });
+        }
+    }
+
+    if (types.array) {
+        out.arr_min = try readCount(ctx, obj, "minItems");
+        out.arr_max = try readCount(ctx, obj, "maxItems");
+        if (obj.get("items")) |iv| {
+            if (iv == .array) return ctx.unsupported("array 'items' as a list of schemas (tuple form) is not supported", .{});
+            const items_node = try parseNode(ctx, iv, depth + 1);
+            if (items_node.kind == .never) {
+                if ((out.arr_min orelse 0) > 0) return ctx.invalid("'items' is false but 'minItems' is {d}", .{out.arr_min.?});
+                out.arr_max = 0;
+            } else out.arr_items = items_node;
+        }
+        if (out.arr_min != null and out.arr_max != null and out.arr_min.? > out.arr_max.?) {
+            return ctx.invalid("'minItems' {d} exceeds 'maxItems' {d}", .{ out.arr_min.?, out.arr_max.? });
+        }
+    }
+
+    if (types.object and (obj.contains("properties") or obj.contains("required") or obj.contains("additionalProperties"))) {
+        out.obj_node = try parseEnumObjectSibling(ctx, obj, depth);
+    }
+
+    if (types.number or types.integer) {
+        out.num_min = readF64(obj, "minimum");
+        out.num_max = readF64(obj, "maximum");
+        out.num_excl_min = readF64(obj, "exclusiveMinimum");
+        out.num_excl_max = readF64(obj, "exclusiveMaximum");
+    }
+
+    return out;
+}
+
 /// String members compare by decoded value, so they stay decoded; the rest match their canonical text.
-fn makeEnum(ctx: *Ctx, items: []const std.json.Value) ParseError!*const Node {
+fn makeEnum(ctx: *Ctx, obj: std.json.ObjectMap, items: []const std.json.Value, depth: usize) ParseError!*const Node {
     const arena = ctx.arena;
     if (items.len == 0) return ctx.invalid("'enum' lists no value", .{});
     if (items.len > ctx.budget.limit -| ctx.budget.visited) {
         return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
     }
-    var n_strings: usize = 0;
-    for (items) |v| n_strings += @intFromBool(v == .string);
-    const strings = try arena.alloc([]const u8, n_strings);
-    const literals = try arena.alloc([]const u8, items.len - n_strings);
-    var s: usize = 0;
-    var l: usize = 0;
+    const siblings = try parseEnumSiblings(ctx, obj, depth);
+    var strings_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var literals_list: std.ArrayListUnmanaged([]const u8) = .empty;
     for (items) |v| {
+        if (!try siblings.matches(ctx, v)) continue;
         if (v == .string) {
             try ctx.consumeVisit();
-            strings[s] = try arena.dupe(u8, v.string);
-            s += 1;
+            const duped = try arena.dupe(u8, v.string);
+            errdefer arena.free(duped);
+            try strings_list.append(arena, duped);
         } else {
-            literals[l] = canonicalJson(ctx, v) catch |err| return switch (err) {
+            const lit = canonicalJson(ctx, v) catch |err| return switch (err) {
                 error.InvalidSchema => if (ctx.detail != null and ctx.detail.?.len > 0) error.InvalidSchema else ctx.invalid("an 'enum' value nests deeper than {d}", .{max_schema_depth}),
                 else => err,
             };
-            l += 1;
+            errdefer arena.free(lit);
+            try literals_list.append(arena, lit);
         }
     }
-    std.mem.sortUnstable([]const u8, strings, {}, lessThanBytes);
-    std.mem.sortUnstable([]const u8, literals, {}, lessThanBytes);
-    return ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings, .enum_literals = literals });
+    if (strings_list.items.len == 0 and literals_list.items.len == 0) {
+        return ctx.allocNode(.{ .kind = .never });
+    }
+    std.mem.sortUnstable([]const u8, strings_list.items, {}, lessThanBytes);
+    std.mem.sortUnstable([]const u8, literals_list.items, {}, lessThanBytes);
+    return ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings_list.items, .enum_literals = literals_list.items });
 }
 
 /// Render a `std.json.Value` to canonical JSON text (no extraneous whitespace).

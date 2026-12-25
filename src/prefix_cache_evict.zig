@@ -91,6 +91,113 @@ pub fn snapshotRowBytes(snap: *const KVCacheSnapshot) u64 {
     return total;
 }
 
+/// Per-token row bytes of a `points_hold_state` checkpoint list whose newest row-holding
+/// checkpoint carries 2-D `uint8` attention row arrays (`[rows, width]`, e.g. Mistral-5 DSA KV + index).
+/// Derived directly from each 2-D `uint8` row array's width (`shape[1]`), returning 0 when no
+/// row-holding checkpoint carries 2-D `uint8` row arrays.
+pub fn checkpointRowBytes(cps: ?[]const SSMCheckpoint) u64 {
+    const list = cps orelse return 0;
+    var i = list.len;
+    while (i > 0) {
+        i -= 1;
+        const cp = &list[i];
+        if (cp.isReleased() or cp.lean or cp.layers.len == 0) continue;
+        var total: u64 = 0;
+        for (cp.layers) |l| {
+            inline for (.{ l.conv_state, l.ssm_state }) |arr| {
+                if (arr.ctx != null and mlx.mlx_array_dtype(arr) == .uint8 and mlx.mlx_array_ndim(arr) == 2) {
+                    const shape = mlx.mlx_array_shape(arr);
+                    if (shape[0] > 0 and shape[1] > 0) {
+                        total +|= @as(u64, @intCast(shape[1])) * @as(u64, mlx.mlx_array_itemsize(arr));
+                    }
+                }
+            }
+        }
+        return total;
+    }
+    return 0;
+}
+
+fn isRowArray2dU8(arr: mlx.mlx_array) bool {
+    if (arr.ctx == null or mlx.mlx_array_dtype(arr) != .uint8 or mlx.mlx_array_ndim(arr) != 2) return false;
+    const shape = mlx.mlx_array_shape(arr);
+    return shape[0] > 0 and shape[1] > 0;
+}
+
+fn slicedRowCount(src_rows: usize, holder_pos: usize, dst_pos: usize) usize {
+    if (src_rows == holder_pos) return dst_pos;
+    if (holder_pos > 0 and src_rows == holder_pos - 1) return dst_pos -| 1;
+    return @min(src_rows, dst_pos);
+}
+
+fn slicedRowHolderBytes(holder: *const SSMCheckpoint, dst: *const SSMCheckpoint) u64 {
+    if (!dst.lean) return ssmCheckpointBytes(dst);
+    if (dst.layers.len != holder.layers.len) return std.math.maxInt(u64);
+    var bytes = ssmCheckpointBytes(dst);
+    for (holder.layers) |hl| {
+        if (!isRowArray2dU8(hl.ssm_state)) continue;
+        inline for (.{ hl.conv_state, hl.ssm_state }) |arr| {
+            if (isRowArray2dU8(arr)) {
+                const shape = mlx.mlx_array_shape(arr);
+                const rows = slicedRowCount(@intCast(shape[0]), holder.pos, dst.pos);
+                bytes +|= @as(u64, rows) *| @as(u64, @intCast(shape[1])) *| @as(u64, mlx.mlx_array_itemsize(arr));
+            }
+        }
+    }
+    return bytes;
+}
+
+fn pickRowHoldingVictimTrimIdx(allow: u64, limit: usize, list: []const SSMCheckpoint, holder_idx: usize) ?usize {
+    const holder = &list[holder_idx];
+    var k: usize = holder_idx + 1;
+    while (k > 0) {
+        k -= 1;
+        const cp = &list[k];
+        if (cp.isReleased() or cp.pos > limit) continue;
+        if (cp.pos < MIN_TRIMMED_VICTIM_TOKENS) return null;
+        var total = slicedRowHolderBytes(holder, cp);
+        for (list[0..k]) |*prev| total +|= ssmCheckpointBytes(prev);
+        if (total <= allow) return k;
+    }
+    return null;
+}
+
+fn sliceRowHolderOntoLean(dst: *SSMCheckpoint, holder: *const SSMCheckpoint, stream: mlx.mlx_stream) !void {
+    if (!dst.lean) return;
+    if (dst.pos == 0 or dst.pos > holder.pos or dst.layers.len != holder.layers.len) return error.InvalidShape;
+    errdefer {
+        for (dst.layers, holder.layers) |*dl, hl| {
+            if (!isRowArray2dU8(hl.ssm_state)) continue;
+            if (dl.conv_state.ctx != null) _ = mlx.mlx_array_free(dl.conv_state);
+            if (dl.ssm_state.ctx != null) _ = mlx.mlx_array_free(dl.ssm_state);
+            dl.conv_state = mlx.mlx_array_new();
+            dl.ssm_state = mlx.mlx_array_new();
+            dl.initialized = false;
+        }
+        dst.lean = true;
+    }
+    for (dst.layers, holder.layers) |*dl, hl| {
+        if (!isRowArray2dU8(hl.ssm_state)) continue;
+        inline for (.{ .{ &dl.conv_state, hl.conv_state }, .{ &dl.ssm_state, hl.ssm_state } }) |pair| {
+            const dst_arr = pair[0];
+            const src_arr = pair[1];
+            if (isRowArray2dU8(src_arr)) {
+                const shape = mlx.mlx_array_shape(src_arr);
+                const rows = slicedRowCount(@intCast(shape[0]), holder.pos, dst.pos);
+                if (rows > @as(usize, @intCast(shape[0]))) return error.InvalidShape;
+                if (rows > 0) {
+                    var view = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(view);
+                    try mlx.check(mlx.mlx_slice(&view, src_arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(rows), shape[1] }, 2, &[_]c_int{ 1, 1 }, 2, stream));
+                    dst_arr.* = try ssm_cache.materializedOwnedCopy(stream, view);
+                }
+            }
+        }
+        dl.initialized = dl.ssm_state.ctx != null;
+    }
+    dst.lean = false;
+}
+
 /// Bytes of a snapshot's ringed layers: the window they keep whatever the length.
 pub fn ringedBytes(snap: *const KVCacheSnapshot) u64 {
     var total: u64 = 0;
@@ -382,9 +489,21 @@ pub fn truncateCheckpointsCap(allocator: std.mem.Allocator, cps: []SSMCheckpoint
     // Allocate the replacement slice BEFORE slicing QSA history so OOM leaves caller's `cps` completely unmutated.
     const shrunk = allocator.dupe(SSMCheckpoint, cps[0..kept]) catch return error.CheckpointListCopyFailed;
     errdefer allocator.free(shrunk);
-    if (kept > 0 and kept < cps.len and checkpointHasQsaPooled(&cps[cps.len - 1])) {
-        sliceQsaHistoryOntoCheckpoint(&shrunk[kept - 1], &cps[cps.len - 1], shrunk[kept - 1].pos, s) catch
-            return error.QsaHistorySliceFailed;
+    if (kept > 0 and kept < cps.len) {
+        if (checkpointHasQsaPooled(&cps[cps.len - 1])) {
+            sliceQsaHistoryOntoCheckpoint(&shrunk[kept - 1], &cps[cps.len - 1], shrunk[kept - 1].pos, s) catch
+                return error.QsaHistorySliceFailed;
+        } else if (shrunk[kept - 1].lean) {
+            var hi = cps.len;
+            while (hi > kept) {
+                hi -= 1;
+                if (!cps[hi].isReleased() and !cps[hi].lean and cps[hi].layers.len > 0 and checkpointRowBytes(cps[hi .. hi + 1]) > 0) {
+                    sliceRowHolderOntoLean(&shrunk[kept - 1], &cps[hi], s) catch
+                        return error.QsaHistorySliceFailed;
+                    break;
+                }
+            }
+        }
     }
     for (cps[kept..]) |*cp| cp.deinit(allocator);
     const full = disk_format.fullSlice(SSMCheckpoint, cps, cps_cap);
@@ -702,6 +821,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             e.tokens = tokens;
             e.stampHead();
             e.tokens_hash = disk_format.hashTokens(tokens);
+            if (e.media_start) |ms| if (ms >= keep) {
+                e.media_start = null;
+                e.vision_key = 0;
+            };
         }
 
         /// Bytes this cache still bills that `slot_id` now owns (its donated checkout). Inference thread only.
@@ -1001,7 +1124,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (need >= e.kv_bytes) return "needs more than the entry holds";
             const allow = e.kv_bytes - need;
             const row_bytes = snapshotRowBytes(&e.snapshot);
-            if (row_bytes == 0) return "no per-row price";
+            if (row_bytes == 0) {
+                if (old_snap_bytes == 0 and checkpointRowBytes(e.ssm_checkpoints) > 0) {
+                    return trimRowHoldingVictim(self, idx, reason, allow);
+                }
+                return "no per-row price";
+            }
             // A trim never keeps media rows, as the incoming candidate's does not.
             const limit = @min(e.tokens.len -| 1, e.media_start orelse e.tokens.len);
             var tl: usize = undefined;
@@ -1077,6 +1205,82 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + new_bytes;
             log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{
                 reason, e.cache_key, old_len, tl, @as(f64, @floatFromInt(old_bytes -| new_bytes)) / (1024.0 * 1024.0),
+            });
+            return null;
+        }
+
+        /// Trims a `points_hold_state` idle entry (e.g. Mistral-5) whose growing 2-D `uint8` attention rows
+        /// live on its newest row-holding checkpoint rather than `e.snapshot.entries`.
+        fn trimRowHoldingVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, allow: u64) ?[]const u8 {
+            const e = &self.entries.items[idx];
+            const list = e.ssm_checkpoints orelse return "no restore point fits";
+            var holder_idx: ?usize = null;
+            var hi = list.len;
+            while (hi > 0) {
+                hi -= 1;
+                if (!list[hi].isReleased() and !list[hi].lean and list[hi].layers.len > 0) {
+                    holder_idx = hi;
+                    break;
+                }
+            }
+            const h_idx = holder_idx orelse return "no restore point fits";
+            const limit = @min(e.tokens.len -| 1, e.media_start orelse e.tokens.len);
+            const keep_idx = pickRowHoldingVictimTrimIdx(allow, limit, list, h_idx) orelse return "no restore point fits";
+            const tl = list[keep_idx].pos;
+            const stream = types.arraysStream(self.arrays_on);
+            if (entryNeedsLazySpill(self.lazyDiskPersist(), e)) {
+                if (self.disk) |*d| {
+                    if (self.qsa_history_required) d.qsa_history_required = true;
+                    switch (persistEntryToDisk(d, e, stream, true)) {
+                        .persisted => {
+                            e.disk_dirty = false;
+                            if (d.last_store_id) |sid| e.disk_written_id = sid;
+                            self.lazy_eviction_spills += 1;
+                        },
+                        .skipped, .failed => {},
+                    }
+                }
+            }
+            const tokens = self.allocator.dupe(u32, e.tokens[0..tl]) catch return "token copy failed";
+            const shrunk = self.allocator.dupe(SSMCheckpoint, list[0 .. keep_idx + 1]) catch {
+                self.allocator.free(tokens);
+                return "CheckpointListCopyFailed";
+            };
+            const had_trim_err = mlx.errorPending();
+            if (shrunk[keep_idx].lean) {
+                sliceRowHolderOntoLean(&shrunk[keep_idx], &list[h_idx], stream) catch {
+                    mlx.dropLatchedErrorUnless(had_trim_err);
+                    self.allocator.free(shrunk);
+                    self.allocator.free(tokens);
+                    return "checkpoint row slice failed";
+                };
+            }
+            for (list[keep_idx + 1 ..]) |*cp| cp.deinit(self.allocator);
+            const full = disk_format.fullSlice(SSMCheckpoint, list, e.ssm_checkpoints_cap);
+            if (full.len > 0) self.allocator.free(full);
+
+            const ssm = checkpointListBytes(shrunk);
+            const old_len = e.tokens.len;
+            const old_bytes = e.kv_bytes;
+            self.allocator.free(e.tokens);
+            e.tokens = tokens;
+            e.stampHead();
+            e.tokens_hash = disk_format.hashTokens(tokens);
+            e.snapshot_gen = types.bumpCounter(&self.counter);
+            e.ssm_checkpoints = shrunk;
+            e.ssm_checkpoints_cap = 0;
+            e.ssm_bytes = ssm;
+            if (e.mtp) |*m| m.deinit();
+            e.mtp = null;
+            e.mtp_bytes = 0;
+            if (e.media_start != null) {
+                e.media_start = null;
+                e.vision_key = 0;
+            }
+            e.kv_bytes = ssm;
+            self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + ssm;
+            log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{
+                reason, e.cache_key, old_len, tl, @as(f64, @floatFromInt(old_bytes -| ssm)) / (1024.0 * 1024.0),
             });
             return null;
         }

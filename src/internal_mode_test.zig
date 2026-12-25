@@ -1545,3 +1545,45 @@ test "HTTP form/join reject ibv_devices filesystem paths and non-private coordin
         try t.expect(im.validCoordinator(coord));
     }
 }
+
+test "repro: main API-key auth gate fails closed on duplicate credential headers and query params" {
+    const http_head = @import("http_head.zig");
+    const http_conn = @import("http_conn.zig");
+
+    const dup_heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\nAuthorization: Bearer wrong\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-api-key: s3cret\r\nx-api-key: wrong\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-API-KEY: s3cret\r\nx-api-key: s3cret\r\n\r\n",
+        "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-goog-api-key: s3cret\r\nx-goog-api-key: wrong\r\n\r\n",
+        "GET /metrics?api_key=s3cret&api_key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?api%5Fkey=wrong&api_key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?key=s3cret&key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?api_key=s3cret&api_key=wrong HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\n\r\n",
+    };
+    for (dup_heads) |h| {
+        const parsed = try http_head.parse(h);
+        const target = parsed.request_line.target;
+        try t.expect(!http_conn.keyMatches("s3cret", h, target));
+        try t.expect(!http_conn.keyMatchesParsed("s3cret", parsed, target));
+        try t.expect(!http_conn.requestAuthorized("s3cret", "adm-key", true, true, false, false, h, target));
+        try t.expect(!http_conn.requestAuthorizedParsed("s3cret", "adm-key", true, true, false, false, parsed, target));
+    }
+
+    const ok_heads = [_][]const u8{
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-api-key: s3cret\r\n\r\n",
+        "POST /v1beta/models/m:generateContent HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nx-goog-api-key: s3cret\r\n\r\n",
+        "GET /metrics?api%5Fkey=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "GET /metrics?key=s3cret HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer wrong\r\nx-api-key: s3cret\r\n\r\n",
+    };
+    for (ok_heads) |h| {
+        const parsed = try http_head.parse(h);
+        const target = parsed.request_line.target;
+        try t.expect(http_conn.keyMatches("s3cret", h, target));
+        try t.expect(http_conn.keyMatchesParsed("s3cret", parsed, target));
+        try t.expect(http_conn.requestAuthorized("s3cret", "adm-key", true, true, false, false, h, target));
+        try t.expect(http_conn.requestAuthorizedParsed("s3cret", "adm-key", true, true, false, false, parsed, target));
+    }
+}

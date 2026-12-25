@@ -210,6 +210,9 @@ pub const Geometry = struct {
     head_dim: u32 = 0,
     pad_id: u32 = 0,
     compressed_vocab: u32 = 0,
+    /// When true, `Hash.init` uses `primes[l][0..cols()]` verbatim instead of generating sequential primes from `vocab_size`.
+    has_explicit_primes: bool = false,
+    primes: [max_modules][MAX_COLS]u64 = @splat(@splat(0)),
 
     pub fn cols(self: Geometry) u32 {
         return (self.max_ngram -| 1) * self.heads;

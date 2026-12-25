@@ -2627,3 +2627,123 @@ test "MarkupCut: streaming backtick-quoted or post-newline [TOOL_CALLS] prose ne
         try testing.expectEqual(sample.len, tsent);
     }
 }
+
+test "repro: ThinkScan diverges from streamThinkGate2 when chunk has think tags before unresolved code span" {
+    // Chunk 1 carries a complete `<think>...</think>` followed >16B later by an unclosed backtick span
+    // containing `<think>`; chunk 2 grows while still unresolved; chunk 3 closes the backtick.
+    const c1 = "<think>secret</think>0123456789abcdefghij`inside <think> still open";
+    const c2 = c1 ++ " more text inside backtick 0123456789abcdefghij";
+    const c3 = c2 ++ "` done";
+
+    var scan: ThinkScan = .{ .reading = .text };
+    try testing.expectEqual(streamThinkGate2(.text, c1, false, false, false), streamThinkGateScan(c1, false, false, false, &scan));
+    try testing.expectEqual(streamThinkGate2(.text, c2, false, false, false), streamThinkGateScan(c2, false, false, false, &scan));
+    const final_ref = streamThinkGate2(.text, c3, false, false, false);
+    const final_inc = streamThinkGateScan(c3, false, false, false, &scan);
+    try testing.expectEqual(StreamThinkGate.split_think, final_ref);
+    try testing.expectEqual(final_ref, final_inc);
+}
+
+test "repro: ThinkScan.scanCallMarkers latches <function_calls> and 512B <invoke name=> window" {
+    // Inside initial thought, `</think>` inside `<function_calls>` payload MUST hold (never split_think).
+    const fc_inside = "plan <function_calls><invoke name=\"bash\"><parameter name=\"cmd\">echo '</think>'</parameter></invoke></function_calls> done";
+    const fc_close_end = std.mem.indexOf(u8, fc_inside, "</think>").? + "</think>".len;
+    {
+        var scan: ThinkScan = .{ .reading = .text };
+        for (1..fc_inside.len + 1) |end| {
+            const p = fc_inside[0..end];
+            const got = streamThinkGateScan(p, true, false, true, &scan);
+            try testing.expectEqual(streamThinkGate2(.text, p, true, false, true), got);
+            if (end >= fc_close_end) try testing.expectEqual(StreamThinkGate.hold_thinking, got);
+        }
+    }
+
+    // `<invoke` with a 260B attribute before `name="bash"` (past 256B, within 512B `invokeReadsAsCall` window).
+    const pad: [260]u8 = @splat('a');
+    const inv_inside = "plan <invoke id=\"" ++ pad ++ "\" name=\"bash\"><parameter name=\"cmd\">echo '</think>'</parameter></invoke> done";
+    const inv_close_end = std.mem.indexOf(u8, inv_inside, "</think>").? + "</think>".len;
+    {
+        var scan: ThinkScan = .{ .reading = .text };
+        for (1..inv_inside.len + 1) |end| {
+            const p = inv_inside[0..end];
+            const got = streamThinkGateScan(p, true, false, true, &scan);
+            try testing.expectEqual(streamThinkGate2(.text, p, true, false, true), got);
+            if (end >= inv_close_end) try testing.expectEqual(StreamThinkGate.hold_thinking, got);
+        }
+    }
+}
+
+test "repro: truncated attribute <tool_call name=...> preserves attr_name and does not steal JSON name param" {
+    const tag_dispatch = @import("tool_calls/tag_dispatch.zig");
+    const a = testing.allocator;
+
+    const c1 = "<tool_call name=\"create_user\">{\"name\":\"Alice\",\"bio\":\"truncated";
+    var open1: ?[]u8 = null;
+    defer if (open1) |o| a.free(o);
+    const res1 = (try tag_dispatch.parseToolCallsOpen(.text, a, c1, null, &open1, .{})).?;
+    defer {
+        for (res1) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(res1);
+    }
+    try testing.expectEqual(@as(usize, 1), res1.len);
+    try testing.expectEqualStrings("create_user", res1[0].name);
+    try testing.expectEqualStrings("{}", res1[0].arguments);
+
+    const c2 = "<tool_call name=\"write_file\">{\"path\":\"a.zig\",\"content\":\"truncated";
+    var open2: ?[]u8 = null;
+    defer if (open2) |o| a.free(o);
+    const res2 = (try tag_dispatch.parseToolCallsOpen(.text, a, c2, null, &open2, .{})).?;
+    defer {
+        for (res2) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(res2);
+    }
+    try testing.expectEqual(@as(usize, 1), res2.len);
+    try testing.expectEqualStrings("write_file", res2[0].name);
+    try testing.expectEqualStrings("{}", res2[0].arguments);
+}
+
+test "repro: a1-truncated-escaped-name unescapes JSON tool names in tagged and bare truncated calls" {
+    const tag_dispatch = @import("tool_calls/tag_dispatch.zig");
+    const a = testing.allocator;
+
+    const complete = "<tool_call>{\"name\":\"r\\u0065ad\",\"arguments\":{\"path\":\"a.zig\"}}</tool_call>";
+    const trunc_tagged = "<tool_call>{\"name\":\"r\\u0065ad\",\"arguments\":{\"path\":\"unfin";
+    const trunc_bare = "{\"name\":\"r\\u0065ad\",\"arguments\":{\"path\":\"unfin";
+
+    var open_c: ?[]u8 = null;
+    defer if (open_c) |o| a.free(o);
+    const rc = (try tag_dispatch.parseToolCallsOpen(.text, a, complete, null, &open_c, .{})).?;
+    defer {
+        for (rc) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(rc);
+    }
+    try testing.expectEqualStrings("read", rc[0].name);
+
+    var open_t: ?[]u8 = null;
+    defer if (open_t) |o| a.free(o);
+    const rt = (try tag_dispatch.parseToolCallsOpen(.text, a, trunc_tagged, null, &open_t, .{})).?;
+    defer {
+        for (rt) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(rt);
+    }
+    try testing.expectEqualStrings("read", rt[0].name);
+
+    var open_b: ?[]u8 = null;
+    defer if (open_b) |o| a.free(o);
+    const rb = try tag_dispatch.parseToolCallsOpen(.text, a, trunc_bare, null, &open_b, .{});
+    try testing.expect(rb == null);
+    try testing.expect(open_b != null);
+    try testing.expectEqualStrings("read", open_b.?);
+}

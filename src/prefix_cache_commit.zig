@@ -386,6 +386,67 @@ pub fn cloneCheckpointsUpTo(
 
 // ── Top-level T-independent commit, checkpoint, donor, and SSD-flush helpers ──
 
+const CommitMedia = struct {
+    start: ?usize,
+    vision_key: u64,
+    chain: []const MediaSpan,
+};
+
+/// Trims a commit's `(media_start, vision_key, media_chain)` to `[0..covered_len)` so cleared or
+/// trimmed commits never carry stale `media_chain` spans into disk capture or checkpoint donor lookup.
+fn effectiveCommitMedia(
+    media_start: ?usize,
+    vision_key: u64,
+    media_chain: []const MediaSpan,
+    covered_len: usize,
+) CommitMedia {
+    if (vision_key == 0) return .{ .start = null, .vision_key = 0, .chain = &.{} };
+    if (media_start) |ms| {
+        if (ms >= covered_len) return .{ .start = null, .vision_key = 0, .chain = &.{} };
+        if (media_chain.len == 0) return .{ .start = ms, .vision_key = vision_key, .chain = &.{} };
+        var kept: usize = 0;
+        while (kept < media_chain.len and media_chain[kept].start < covered_len) : (kept += 1) {}
+        if (kept == 0) return .{ .start = null, .vision_key = 0, .chain = &.{} };
+        const trimmed = media_chain[0..kept];
+        return .{ .start = ms, .vision_key = prefix_policy.chainKey(trimmed), .chain = trimmed };
+    }
+    if (media_chain.len == 0) return .{ .start = null, .vision_key = vision_key, .chain = &.{} };
+    var kept: usize = 0;
+    while (kept < media_chain.len and media_chain[kept].start < covered_len) : (kept += 1) {}
+    if (kept == 0) return .{ .start = null, .vision_key = 0, .chain = &.{} };
+    const trimmed = media_chain[0..kept];
+    return .{ .start = null, .vision_key = prefix_policy.chainKey(trimmed), .chain = trimmed };
+}
+
+fn isOwnDonatedCheckout(e: *const Entry, commit_slot: ?usize) bool {
+    const slot = commit_slot orelse return false;
+    const c = e.checkout orelse return false;
+    return c.slot == slot and c.donated != null;
+}
+
+/// After an oversized trim changes effective media identity (`ms >= tl`), drop `replace_idx`
+/// unless it is `commit_slot`'s own donated checkout (which must still be reclaimed in place).
+fn replaceIdxAfterMediaTrim(entries: []const Entry, replace_idx: ?usize, commit_slot: ?usize) ?usize {
+    const idx = replace_idx orelse return null;
+    return if (isOwnDonatedCheckout(&entries[idx], commit_slot)) idx else null;
+}
+
+/// Maximum checkpoint/ring position from replaced entry `e` that remains valid for the incoming
+/// commit `(eff_tokens, eff_vision_key, eff_media_start, eff_media_chain)`.
+fn replaceKeepLimit(
+    e: *const Entry,
+    eff_tokens: []const u32,
+    eff_vision_key: u64,
+    eff_media_start: ?usize,
+    eff_media_chain: []const MediaSpan,
+    quant_config: kv_quant.KVQuantConfig,
+) usize {
+    if (!std.meta.eql(e.quant_config, quant_config)) return 0;
+    const mlimit = mediaShareLimit(e.vision_key, e.media_start, eff_vision_key, eff_media_start, eff_media_chain) orelse return 0;
+    const cap = @min(@min(e.tokens.len, eff_tokens.len), mlimit);
+    return prefix_policy.commonPrefixLen(e.tokens, eff_tokens, cap);
+}
+
 fn findReplaceTarget(
     entries: []const Entry,
     tokens: []const u32,
@@ -397,6 +458,9 @@ fn findReplaceTarget(
     _ = has_tools;
     var replace_idx: ?usize = null;
     for (entries, 0..) |*e, i| {
+        // Always reclaim `commit_slot`'s own donated checkout (its KV handles were already moved to
+        // the slot), even across text->media / multi-image continuations or early-cancelled prefixes.
+        if (isOwnDonatedCheckout(e, commit_slot)) return i;
         if (e.vision_key != eff_vision_key) continue;
         if (!std.meta.eql(e.quant_config, quant_config)) continue;
         // Never hijack another slot's (or any, when commit_slot is unknown) checked-out entry; prefer our own checkout.
@@ -1819,21 +1883,17 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }
 
-            var eff_media_start = media_start;
-            var eff_vision_key = vision_key;
-            if (media_start) |ms| {
-                if (ms >= tokens.len) {
-                    eff_media_start = null;
-                    eff_vision_key = 0;
-                }
-            }
+            const init_media = effectiveCommitMedia(media_start, vision_key, media_chain, tokens.len);
+            var eff_media_start = init_media.start;
+            var eff_vision_key = init_media.vision_key;
+            var eff_media_chain = init_media.chain;
 
             const disk_len = diskTextLen(tokens.len, eff_vision_key, eff_media_start);
             const lazy_disk = self.lazyDiskPersist();
             var record_taken = false;
             var oversized_pending = false;
             if (capturesLiveForDisk(self) and disk_len > 0) {
-                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, mtp, new_rings);
+                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, eff_media_chain, restored, prompt_len, ssm_cps, mtp, new_rings);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
             }
@@ -1905,7 +1965,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
                 if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
-                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, mtp, new_rings);
+                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, eff_media_chain, restored, prompt_len, eff_cps, mtp, new_rings);
                     if (self.pending_disk != null) {
                         self.disk_dirty = true;
                         oversized_pending = true;
@@ -1988,12 +2048,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         new_mtp_bytes = 0;
                     }
                     eff_tokens = tokens[0..tl];
-                    if (eff_media_start) |ms| {
-                        if (ms >= tl) {
-                            eff_media_start = null;
-                            eff_vision_key = 0;
-                            replace_idx = null;
-                        }
+                    const trimmed_media = effectiveCommitMedia(eff_media_start, eff_vision_key, eff_media_chain, tl);
+                    if (trimmed_media.start != eff_media_start or trimmed_media.vision_key != eff_vision_key or trimmed_media.chain.len != eff_media_chain.len) {
+                        eff_media_start = trimmed_media.start;
+                        eff_vision_key = trimmed_media.vision_key;
+                        eff_media_chain = trimmed_media.chain;
+                        replace_idx = replaceIdxAfterMediaTrim(self.entries.items, replace_idx, commit_slot);
                     }
                     new_kv_bytes = snapshotBytes(&new_snap);
                     new_ssm_bytes = 0;
@@ -2053,7 +2113,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             if (replace_idx == null) inherit: {
                 const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
-                const donor = bestCheckpointDonorInLean(self.entries.items, eff_tokens, has_tools, eff_vision_key, eff_media_start, media_chain, quant_config, prompt_cap, maxRowHolderPos(eff_cps)) orelse
+                const donor = bestCheckpointDonorInLean(self.entries.items, eff_tokens, has_tools, eff_vision_key, eff_media_start, eff_media_chain, quant_config, prompt_cap, maxRowHolderPos(eff_cps)) orelse
                     break :inherit;
                 const budget: ?u64 = if (self.max_kv_bytes == 0)
                     null
@@ -2133,7 +2193,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             if (replace_idx == null) ring_inherit: {
                 const cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
-                const donor = bestRingDonor(self, eff_tokens, has_tools, eff_vision_key, eff_media_start, media_chain, quant_config, cap) orelse
+                const donor = bestRingDonor(self, eff_tokens, has_tools, eff_vision_key, eff_media_start, eff_media_chain, quant_config, cap) orelse
                     break :ring_inherit;
                 const budget: ?u64 = if (self.max_kv_bytes == 0)
                     null
@@ -2159,6 +2219,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (replace_idx) |idx| {
                 const e = &self.entries.items[idx];
                 const old_tokens_len = e.tokens.len;
+                const keep_old_limit = replaceKeepLimit(e, eff_tokens, eff_vision_key, eff_media_start, eff_media_chain, quant_config);
 
                 var merged_cps_cap: usize = 0;
                 var merged_cps: ?[]SSMCheckpoint = blk: {
@@ -2169,8 +2230,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     var old_cap = e.ssm_checkpoints_cap;
                     e.ssm_checkpoints = null;
                     e.ssm_checkpoints_cap = 0;
-                    if (eff_tokens.len < old_tokens_len) {
-                        old = truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, types.arraysStream(self.arrays_on)) catch |err| {
+                    if (keep_old_limit == 0) {
+                        for (old) |*cp| cp.deinit(self.allocator);
+                        const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
+                        if (full_old.len > 0) self.allocator.free(full_old);
+                        merged_cps_cap = eff_cap;
+                        break :blk eff_cps;
+                    }
+                    if (keep_old_limit < old_tokens_len) {
+                        old = truncateCheckpointsCap(self.allocator, old, old_cap, keep_old_limit, types.arraysStream(self.arrays_on)) catch |err| {
                             for (old) |*cp| cp.deinit(self.allocator);
                             const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
                             if (full_old.len > 0) self.allocator.free(full_old);
@@ -2187,6 +2255,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             return err;
                         };
                         old_cap = 0;
+                        if (old.len == 0) {
+                            self.allocator.free(old);
+                            merged_cps_cap = eff_cap;
+                            break :blk eff_cps;
+                        }
                     }
                     const new = eff_cps orelse {
                         merged_cps_cap = old_cap;
@@ -2208,9 +2281,14 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.mtp = null;
                 var old_rings = e.ring_cps;
                 e.ring_cps = null;
-                if (old_rings) |r| if (eff_tokens.len < old_tokens_len) {
-                    old_rings = ringCpsUpTo(self.allocator, r, eff_tokens.len);
-                };
+                if (old_rings) |r| {
+                    if (keep_old_limit == 0) {
+                        freeRingCps(self.allocator, r);
+                        old_rings = null;
+                    } else if (keep_old_limit < old_tokens_len) {
+                        old_rings = ringCpsUpTo(self.allocator, r, keep_old_limit);
+                    }
+                }
                 const merged_rings = mergeRingCps(self.allocator, old_rings, new_rings);
                 new_rings = null;
                 e.ring_cps = merged_rings catch |err| blk: {
@@ -2245,7 +2323,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
                 const entry_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
                 e.disk_dirty = entry_dirty;
-                e.disk_restored = restored orelse e.disk_restored;
+                const kept_restored: ?kv_disk_cache.RestoredRows = if (e.disk_restored) |dr|
+                    if (dr.rows <= keep_old_limit) dr else null
+                else
+                    null;
+                e.disk_restored = restored orelse kept_restored;
                 e.disk_written_id = null;
                 e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_mtp_bytes + ring_bytes;
                 e.ssm_checkpoints = merged_cps;
@@ -2546,10 +2628,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             flush_bound: u64,
             s: mlx.mlx_stream,
         ) void {
-            const media_chain = takeCommitMeta(self).media_chain;
+            const raw_media_chain = takeCommitMeta(self).media_chain;
+            const eff_media = effectiveCommitMedia(if (media.start) |ms| @as(usize, ms) else null, media.key, raw_media_chain, prompt.len);
+            const eff_stamp = MediaStamp.of(eff_media.vision_key, eff_media.start);
             const d = if (self.disk) |*dd| dd else return;
             if (self.qsa_history_required) d.qsa_history_required = true;
-            writeThroughHybridImpl(d, media_chain, kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s);
+            writeThroughHybridImpl(d, eff_media.chain, kv_entries, config, prompt, has_tools, eff_stamp, restored, cps, live_ssm, flush_bound, s);
         }
 
         pub fn flushPendingRecord(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) void {
@@ -2846,4 +2930,336 @@ test "proof(CacheEvictionLedger.room_test): admissionExcessBytes handles u64.max
     try t.expectEqual(@as(?u64, 1), prefix_cache_evict.admissionExcessBytes(101, 0, 100));
     try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(50, 50, 100));
     try t.expectEqual(@as(?u64, null), prefix_cache_evict.admissionExcessBytes(max, 0, max));
+}
+
+test "effectiveCommitMedia: clears stale media_chain when cancelled/trimmed before media and truncates mid-chain" {
+    const t = std.testing;
+    const chain = [_]MediaSpan{
+        .{ .start = 50, .len = 10, .key = 0xAA },
+        .{ .start = 80, .len = 10, .key = 0xBB },
+    };
+
+    // 1. Cancelled/trimmed at or before media_start (ms >= tl): clears start, vision_key, and chain.
+    const cleared_before = effectiveCommitMedia(50, 0xBB, &chain, 40);
+    try t.expectEqual(@as(?usize, null), cleared_before.start);
+    try t.expectEqual(@as(u64, 0), cleared_before.vision_key);
+    try t.expectEqual(@as(usize, 0), cleared_before.chain.len);
+
+    const cleared_at = effectiveCommitMedia(50, 0xBB, &chain, 50);
+    try t.expectEqual(@as(?usize, null), cleared_at.start);
+    try t.expectEqual(@as(u64, 0), cleared_at.vision_key);
+    try t.expectEqual(@as(usize, 0), cleared_at.chain.len);
+
+    // 2. Cancelled mid-chain (span 0 covered, span 1 not covered): truncates chain and updates vision_key.
+    const mid = effectiveCommitMedia(50, 0xBB, &chain, 80);
+    try t.expectEqual(@as(?usize, 50), mid.start);
+    try t.expectEqual(@as(u64, 0xAA), mid.vision_key);
+    try t.expectEqual(@as(usize, 1), mid.chain.len);
+
+    // 3. Full coverage preserves all spans and full vision_key.
+    const full = effectiveCommitMedia(50, 0xBB, &chain, 120);
+    try t.expectEqual(@as(?usize, 50), full.start);
+    try t.expectEqual(@as(u64, 0xBB), full.vision_key);
+    try t.expectEqual(@as(usize, 2), full.chain.len);
+
+    // 3b. Text-only commit (`vision_key == 0`) with stale `media_start`/`media_chain` never resurrects media identity.
+    const text_only = effectiveCommitMedia(50, 0, &chain, 120);
+    try t.expectEqual(@as(?usize, null), text_only.start);
+    try t.expectEqual(@as(u64, 0), text_only.vision_key);
+    try t.expectEqual(@as(usize, 0), text_only.chain.len);
+
+    // 4. Cleared commit cannot inherit post-media SSM checkpoints from a media donor entry.
+    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    var toks: [120]u32 = undefined;
+    for (&toks, 0..) |*v, i| v.* = @intCast(i + 1);
+    var cps = [_]SSMCheckpoint{
+        .{ .pos = 30, .layers = &dummy_layer, .lean = false },
+    };
+    const donor_entries = [_]Entry{.{
+        .tokens = toks[0..100],
+        .tokens_hash = 0,
+        .has_tools = false,
+        .vision_key = 0xAA,
+        .media_start = 10,
+        .snapshot = .{ .allocator = t.allocator, .entries = &.{}, .step = 0, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = &cps,
+    }};
+    // Donor has image at token 10 and checkpoint at token 30 (post-media).
+    // Trimmed text-only commit (len=40, cleared media) must NOT inherit donor's post-media checkpoint@30.
+    try t.expect(bestCheckpointDonorInLean(&donor_entries, toks[0..40], false, cleared_before.vision_key, cleared_before.start, cleared_before.chain, kv_quant.KVQuantConfig.dense, 40, 0) == null);
+    // Ring donor lookup also rejects post-media ring checkpoints for the cleared commit.
+    var rings = [_]KVCacheSnapshot{
+        .{ .allocator = t.allocator, .entries = &.{}, .step = 30, .config = kv_quant.KVQuantConfig.dense },
+    };
+    const ring_entries = [_]Entry{.{
+        .tokens = toks[0..100],
+        .tokens_hash = 0,
+        .has_tools = false,
+        .vision_key = 0xAA,
+        .media_start = 10,
+        .snapshot = .{ .allocator = t.allocator, .entries = &.{}, .step = 0, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ring_cps = &rings,
+    }};
+    try t.expect(bestRingDonorIn(&ring_entries, toks[0..40], false, cleared_before.vision_key, cleared_before.start, cleared_before.chain, kv_quant.KVQuantConfig.dense, 40) == null);
+}
+
+test "findReplaceTarget & replaceKeepLimit: reclaims own donated checkout across text-to-media, multi-image, and early cancel" {
+    const t = std.testing;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var empty_kv = [_]trunk_mod.KVCacheEntry{};
+    const snap: KVCacheSnapshot = .{ .entries = &empty_kv, .step = 0, .allocator = t.allocator, .config = dense };
+
+    var tok_full: [700]u32 = undefined;
+    for (0..600) |i| tok_full[i] = @intCast(i + 1);
+    for (600..700) |i| tok_full[i] = @intCast(200_000 + i);
+
+    const donated_text = Entry{
+        .tokens = tok_full[0..600],
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .snapshot = snap,
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .checkout = .{ .slot = 7, .kind = .whole, .donated = 1024 },
+    };
+    const donated_img1 = Entry{
+        .tokens = tok_full[0..600],
+        .has_tools = false,
+        .vision_key = 0x1111,
+        .media_start = 100,
+        .snapshot = snap,
+        .last_used = 2,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .checkout = .{ .slot = 8, .kind = .whole, .donated = 1024 },
+    };
+    const other_idle = Entry{
+        .tokens = tok_full[0..300],
+        .has_tools = false,
+        .vision_key = 0x1111,
+        .media_start = 100,
+        .snapshot = snap,
+        .last_used = 3,
+        .quant_config = dense,
+        .kv_bytes = 0,
+    };
+    const entries = [_]Entry{ other_idle, donated_text, donated_img1 };
+
+    // 1. Text -> image continuation (vision_key 0 -> 0x1111): slot 7 reclaims its own donated entry (idx 1)
+    //    even though idx 0 matches vision_key 0x1111 as a non-checked-out prefix.
+    try t.expectEqual(@as(?usize, 1), findReplaceTarget(&entries, &tok_full, false, 0x1111, dense, 7));
+
+    // 2. Multi-image continuation (vision_key 0x1111 -> 0x2222): slot 8 reclaims its own donated entry (idx 2).
+    try t.expectEqual(@as(?usize, 2), findReplaceTarget(&entries, &tok_full, false, 0x2222, dense, 8));
+
+    // 3. Early-cancelled `.whole` checkout (`e.tokens.len = 600 > tokens.len = 400`): slot 7 reclaims idx 1.
+    try t.expectEqual(@as(?usize, 1), findReplaceTarget(&entries, tok_full[0..400], false, 0, dense, 7));
+
+    // 4. Another slot (slot 9) never hijacks slot 7 or slot 8's donated checkouts.
+    try t.expectEqual(@as(?usize, 0), findReplaceTarget(&entries, &tok_full, false, 0x1111, dense, 9));
+    try t.expectEqual(@as(?usize, null), findReplaceTarget(&entries, &tok_full, false, 0x2222, dense, 9));
+
+    // 5. replaceKeepLimit preserves all 600 tokens on text->image and multi-image continuations,
+    //    clamps to pre-media boundary (100) when a multimodal donated entry is trimmed to text-only,
+    //    and clamps to 400 on early-cancelled prefix.
+    const chain1 = [_]MediaSpan{.{ .start = 600, .len = 80, .key = 0x1111 }};
+    try t.expectEqual(@as(usize, 600), replaceKeepLimit(&donated_text, &tok_full, 0x1111, 600, &chain1, dense));
+    const chain2 = [_]MediaSpan{
+        .{ .start = 100, .len = 80, .key = 0x1111 },
+        .{ .start = 600, .len = 80, .key = 0x2222 },
+    };
+    try t.expectEqual(@as(usize, 600), replaceKeepLimit(&donated_img1, &tok_full, 0x2222, 100, &chain2, dense));
+    try t.expectEqual(@as(usize, 100), replaceKeepLimit(&donated_img1, tok_full[0..400], 0, null, &.{}, dense));
+    try t.expectEqual(@as(usize, 400), replaceKeepLimit(&donated_text, tok_full[0..400], 0, null, &.{}, dense));
+    const q8: kv_quant.KVQuantConfig = .{ .bits = 8, .group_size = 64 };
+    try t.expectEqual(@as(usize, 0), replaceKeepLimit(&donated_text, &tok_full, 0x1111, 600, &chain1, q8));
+
+    // 6. Oversized trim (:1995): keeps replace_idx iff it is commit_slot's own donated checkout.
+    try t.expectEqual(@as(?usize, 1), replaceIdxAfterMediaTrim(&entries, 1, 7));
+    try t.expectEqual(@as(?usize, null), replaceIdxAfterMediaTrim(&entries, 0, 7));
+    try t.expectEqual(@as(?usize, null), replaceIdxAfterMediaTrim(&entries, 2, 7));
+    try t.expectEqual(@as(?usize, null), replaceIdxAfterMediaTrim(&entries, 1, null));
+}
+
+test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-image1+2, and truncates post-divergence checkpoints" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const TestCache = struct {
+        entries: std.ArrayList(Entry) = .empty,
+        max_entries: u32 = 1,
+        max_kv_bytes: u64 = 0,
+        ssm_checkpoint_max: u32 = 8,
+        lean_points: ?prefix_arch.LeanPoints = null,
+        commit_end_note: []const u8 = "",
+        commit_restored: ?kv_disk_cache.RestoredRows = null,
+        commit_media_chain: []const MediaSpan = &.{},
+        commit_slot: ?usize = null,
+        current_kv_bytes: u64 = 0,
+        allocator: std.mem.Allocator,
+        counter: u64 = 0,
+        disk: ?kv_disk_cache.DiskTier = null,
+        arrays_on: ?mlx.mlx_stream = null,
+        disk_dirty: bool = false,
+        qsa_history_required: bool = false,
+        cp_thin: trunk_mod.ThinPolicy = .min_span,
+        ram_enabled: bool = true,
+        ssd_first: bool = true,
+        ssd_idle_mem: u64 = 0,
+        session_floor: u32 = 1,
+        pending_disk: ?PendingDiskFlush = null,
+        disk_only_written_id: ?u64 = null,
+        disk_only_written_seq: u64 = 0,
+        lazy_disk_persist: bool = false,
+        lazy_deferred_commits: u64 = 0,
+        lazy_eviction_spills: u64 = 0,
+        lazy_flush_writes: u64 = 0,
+        deferred_evicts: std.Deque(Entry) = .empty,
+        last_restored_entry_id: u64 = 0,
+        last_restored_snapshot_gen: u64 = 0,
+        last_restored_shared: usize = 0,
+
+        pub fn lazyDiskPersist(_: *const @This()) bool {
+            return false;
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.entries.items) |*e| {
+                self.allocator.free(e.tokens);
+                e.snapshot.deinit();
+                if (e.ssm_checkpoints) |cps| {
+                    for (cps) |*cp| cp.deinit(self.allocator);
+                    const full = disk_format.fullSlice(SSMCheckpoint, cps, e.ssm_checkpoints_cap);
+                    if (full.len > 0) self.allocator.free(full);
+                }
+                if (e.ring_cps) |r| freeRingCps(self.allocator, r);
+            }
+            self.entries.deinit(self.allocator);
+            self.deferred_evicts.deinit(self.allocator);
+        }
+    };
+    const restoreMoveOn = struct {
+        fn enabled() bool {
+            return true;
+        }
+    }.enabled;
+    const commit_ops = Ops(TestCache, restoreMoveOn);
+    const evict_ops = prefix_cache_evict.Ops(TestCache, restoreMoveOn);
+
+    const makeCps = struct {
+        fn run(al: std.mem.Allocator, positions: []const usize) ![]SSMCheckpoint {
+            const cps = try al.alloc(SSMCheckpoint, positions.len);
+            for (cps, positions) |*cp, pos| cp.* = .{ .pos = pos, .layers = &.{} };
+            return cps;
+        }
+    }.run;
+
+    var cache = try KVCache.init(a, 0);
+    defer cache.deinit();
+
+    var tok1: [600]u32 = undefined;
+    for (&tok1, 0..) |*v, i| v.* = @intCast(i + 1);
+    var tok2: [700]u32 = undefined;
+    @memcpy(tok2[0..600], &tok1);
+    for (600..700) |i| tok2[i] = @intCast(200_000 + i);
+
+    // Case 1: Text -> image continuation on own donated checkout (`max_entries == 1`).
+    {
+        var hc: TestCache = .{ .allocator = a, .max_entries = 1 };
+        defer hc.deinit();
+        cache.step = tok1.len;
+        const cps1 = try makeCps(a, &.{ 256, 512 });
+        const st1 = try commit_ops.commitWithMediaState(&hc, &cache, &tok1, false, 0, 0, null, cps1, null, tok1.len);
+        try t.expectEqual(CommitStatus{ .ok = 600 }, st1);
+        hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
+        evict_ops.donateCheckout(&hc, 7);
+
+        const chain1 = [_]MediaSpan{.{ .start = 600, .len = 80, .key = 0x1111 }};
+        cache.step = tok2.len;
+        hc.commit_slot = 7;
+        hc.commit_media_chain = &chain1;
+        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok2, false, 0x1111, 0, 600, null, null, tok2.len);
+        try t.expectEqual(CommitStatus{ .ok = 700 }, st2);
+        try t.expectEqual(@as(usize, 1), hc.entries.items.len);
+        const e = &hc.entries.items[0];
+        try t.expect(e.checkout == null);
+        try t.expectEqual(@as(u64, 0x1111), e.vision_key);
+        try t.expectEqual(@as(?usize, 600), e.media_start);
+        try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
+        try t.expectEqual(@as(usize, 256), e.ssm_checkpoints.?[0].pos);
+        try t.expectEqual(@as(usize, 512), e.ssm_checkpoints.?[1].pos);
+    }
+
+    // Case 2: Image 1 -> Image 1 + Image 2 continuation on own donated checkout preserves pre- and post-image1 checkpoints.
+    {
+        var hc: TestCache = .{ .allocator = a, .max_entries = 1 };
+        defer hc.deinit();
+        const chain1 = [_]MediaSpan{.{ .start = 100, .len = 80, .key = 0x1111 }};
+        cache.step = tok1.len;
+        hc.commit_media_chain = &chain1;
+        const cps1 = try makeCps(a, &.{ 64, 384 });
+        const st1 = try commit_ops.commitWithMediaState(&hc, &cache, &tok1, false, 0x1111, 0, 100, cps1, null, tok1.len);
+        try t.expectEqual(CommitStatus{ .ok = 600 }, st1);
+        hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
+        evict_ops.donateCheckout(&hc, 7);
+
+        const chain2 = [_]MediaSpan{
+            .{ .start = 100, .len = 80, .key = 0x1111 },
+            .{ .start = 600, .len = 80, .key = 0x2222 },
+        };
+        cache.step = tok2.len;
+        hc.commit_slot = 7;
+        hc.commit_media_chain = &chain2;
+        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok2, false, 0x2222, 0, 100, null, null, tok2.len);
+        try t.expectEqual(CommitStatus{ .ok = 700 }, st2);
+        try t.expectEqual(@as(usize, 1), hc.entries.items.len);
+        const e = &hc.entries.items[0];
+        try t.expect(e.checkout == null);
+        try t.expectEqual(@as(u64, 0x2222), e.vision_key);
+        try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
+        try t.expectEqual(@as(usize, 64), e.ssm_checkpoints.?[0].pos);
+        try t.expectEqual(@as(usize, 384), e.ssm_checkpoints.?[1].pos);
+    }
+
+    // Case 3: Post-divergence `merge_cap` truncation on own donated checkout drops incompatible checkpoints
+    // (both token divergence and incompatible image replacement at media_start).
+    {
+        var hc: TestCache = .{ .allocator = a, .max_entries = 1 };
+        defer hc.deinit();
+        cache.step = tok1.len;
+        const cps1 = try makeCps(a, &.{ 128, 450 });
+        const st1 = try commit_ops.commitWithMediaState(&hc, &cache, &tok1, false, 0x1111, 0, 200, cps1, null, tok1.len);
+        try t.expectEqual(CommitStatus{ .ok = 600 }, st1);
+        hc.entries.items[0].disk_restored = .{ .id = 42, .rows = 450 };
+        hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
+        evict_ops.donateCheckout(&hc, 7);
+
+        // Diverged multimodal commit with a different image (0x9999) at media_start=200:
+        // merge_cap == 200, so checkpoint@128 survives, post-media checkpoint@450 is truncated away,
+        // and stale disk_restored (rows=450 > 200) is cleared.
+        var tok_div: [500]u32 = undefined;
+        @memcpy(tok_div[0..300], tok1[0..300]);
+        for (300..500) |i| tok_div[i] = @intCast(500_000 + i);
+        const chain_new = [_]MediaSpan{.{ .start = 200, .len = 80, .key = 0x9999 }};
+        cache.step = tok_div.len;
+        hc.commit_slot = 7;
+        hc.commit_media_chain = &chain_new;
+        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok_div, false, 0x9999, 0, 200, null, null, tok_div.len);
+        try t.expectEqual(CommitStatus{ .ok = 500 }, st2);
+        try t.expectEqual(@as(usize, 1), hc.entries.items.len);
+        const e = &hc.entries.items[0];
+        try t.expect(e.checkout == null);
+        try t.expect(e.disk_restored == null);
+        try t.expectEqual(@as(u64, 0x9999), e.vision_key);
+        try t.expectEqual(@as(usize, 1), e.ssm_checkpoints.?.len);
+        try t.expectEqual(@as(usize, 128), e.ssm_checkpoints.?[0].pos);
+    }
 }

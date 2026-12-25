@@ -72,7 +72,9 @@ pub fn roleOf(c: *const hy4_config.Config, name: []const u8) Error!Entry {
     inline for (.{ ".trellis", ".suh", ".svh" }) |suffix| if (std.mem.endsWith(u8, name, suffix)) {
         var base_buf: [168]u8 = undefined;
         const base = std.fmt.bufPrint(&base_buf, "{s}.weight", .{name[0 .. name.len - suffix.len]}) catch return refuse(name, "too long");
-        return roleOf(c, base);
+        const entry = try roleOf(c, base);
+        if (!isStqQuantizable(entry, base)) return refuse(name, "not an STQ-quantizable tensor");
+        return entry;
     };
     if (std.mem.startsWith(u8, name, "vit.")) {
         const v = c.vision orelse return refuse(name, "the config declares no vision tower");
@@ -85,7 +87,7 @@ pub fn roleOf(c: *const hy4_config.Config, name: []const u8) Error!Entry {
     if (oneOf(name, "model.hc_head.", &.{ "hc_head_fn", "hc_head_base", "hc_head_scale" })) return .{ .role = .hc_head };
     const rest = stripPrefix(name, "model.layers.") orelse return refuse(name, "not a name the release ships");
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return refuse(name, "no layer index");
-    const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return refuse(name, "no layer index");
+    const layer = parseUnsignedIndex(u32, rest[0..dot]) orelse return refuse(name, "no layer index");
     if (layer >= c.layers) return refuse(name, "a layer past the config's count");
     const r = rest[dot + 1 ..];
     const at: Entry = .{ .role = .attention, .layer = layer };
@@ -204,11 +206,50 @@ const vision_fast8_scale_names = [_][]const u8{
     "mlp.dense_4h_to_h.scales",
 };
 
+const attention_stq_names = [_][]const u8{
+    "q_a_proj.weight", "q_b_proj.weight", "kv_a_proj_with_mqa.weight",
+    "kv_b_proj.weight", "o_proj.weight", "linear_gate.weight",
+};
+
+const dfly_stq_top_names = [_][]const u8{
+    "logit_correction.gate_proj.weight",
+    "logit_correction.up_proj.weight",
+    "logit_correction.down_proj.weight",
+    "logit_correction.out_proj.weight",
+    "mtp_fusion.eh_proj.weight",
+};
+
+const dfly_stq_mlp_names = [_][]const u8{
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+};
+
+fn isStqQuantizable(entry: Entry, base_weight_name: []const u8) bool {
+    return switch (entry.role) {
+        .embedding, .lm_head, .dense_ffn, .latent_proj, .shared_experts => true,
+        .attention => blk: {
+            const rest = stripPrefix(base_weight_name, "model.layers.") orelse break :blk false;
+            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse break :blk false;
+            break :blk oneOf(rest[dot + 1 ..], "self_attn.", &attention_stq_names);
+        },
+        .dfly2 => blk: {
+            const rest = stripPrefix(base_weight_name, "model.dfly_layers.") orelse break :blk false;
+            if (oneOf(rest, "", &dfly_stq_top_names)) break :blk true;
+            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse break :blk false;
+            _ = parseUnsignedIndex(u32, rest[0..dot]) orelse break :blk false;
+            const r = rest[dot + 1 ..];
+            break :blk oneOf(r, "self_attn.", &attention_stq_names) or oneOf(r, "", &dfly_stq_mlp_names);
+        },
+        .final_norm, .hc_head, .layer_norm, .hc_mix, .indexer, .router, .routed_experts, .ffn_norm, .engram_table, .engram, .vision => false,
+    };
+}
+
 /// True for a `FAST8` vision linear companion scale tensor (`vit.layers.<N>.*.scales`).
 pub fn isVisionFast8Scale(name: []const u8) bool {
     const rest = stripPrefix(name, "vit.layers.") orelse return false;
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-    _ = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    _ = parseUnsignedIndex(u32, rest[0..dot]) orelse return false;
     return oneOf(rest[dot + 1 ..], "", &vision_fast8_scale_names);
 }
 
@@ -217,7 +258,7 @@ fn vision(v: hy4_config.Vision, name: []const u8) Error!Entry {
     if (oneOf(rest, "", &vision_fixed_names)) return .{ .role = .vision };
     const layer_rest = stripPrefix(rest, "layers.") orelse return refuse(name, "not a vision tensor the release ships");
     const dot = std.mem.indexOfScalar(u8, layer_rest, '.') orelse return refuse(name, "no vision layer index");
-    const layer = std.fmt.parseInt(u32, layer_rest[0..dot], 10) catch return refuse(name, "no vision layer index");
+    const layer = parseUnsignedIndex(u32, layer_rest[0..dot]) orelse return refuse(name, "no vision layer index");
     if (layer >= v.layers) return refuse(name, "a vision layer past the config's count");
     if (oneOf(layer_rest[dot + 1 ..], "", &vision_layer_names)) return .{ .role = .vision };
     return refuse(name, "not a vision tensor the release ships");
@@ -227,7 +268,7 @@ fn dfly(c: *const hy4_config.Config, name: []const u8) Error!Entry {
     const rest = name["model.dfly_layers.".len..];
     if (oneOf(rest, "", &dfly_top_names)) return .{ .role = .dfly2 };
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return refuse(name, "not a name the release ships");
-    const i = std.fmt.parseInt(u32, rest[0..dot], 10) catch return refuse(name, "not a name the release ships");
+    const i = parseUnsignedIndex(u32, rest[0..dot]) orelse return refuse(name, "not a name the release ships");
     if (i >= c.dfly.layers) return refuse(name, "a DFly2.1 layer past the config's count");
     const r = rest[dot + 1 ..];
     if (stripPrefix(r, "self_attn.")) |a| if (oneOf(a, "", &attention_names)) return .{ .role = .dfly2 };
@@ -268,7 +309,7 @@ fn engramName(c: *const hy4_config.Config, e: []const u8) bool {
         const mid = stripPrefix(e, f.prefix) orelse continue;
         if (!std.mem.endsWith(u8, mid, f.suffix)) continue;
         const digits = mid[0 .. mid.len - f.suffix.len];
-        const i = std.fmt.parseInt(u32, digits, 10) catch continue;
+        const i = parseUnsignedIndex(u32, digits) orelse continue;
         if (i < f.n) return true;
     }
     return false;
@@ -287,8 +328,14 @@ fn stqExpertLeaf(leaf: []const u8) bool {
     if (it.next() != null) return false;
     if (!oneOf(proj, "", &.{ "gate_proj", "up_proj", "down_proj" })) return false;
     if (group.len < 2 or group[0] != 'g') return false;
-    _ = std.fmt.parseInt(u8, group[1..], 10) catch return false;
+    _ = parseUnsignedIndex(u8, group[1..]) orelse return false;
     return oneOf(part, "", &.{ "trellis_pm", "suh", "svh" });
+}
+
+fn parseUnsignedIndex(comptime T: type, s: []const u8) ?T {
+    if (s.len == 0) return null;
+    for (s) |ch| if (ch < '0' or ch > '9') return null;
+    return std.fmt.parseUnsigned(T, s, 10) catch null;
 }
 
 fn stripPrefix(s: []const u8, prefix: []const u8) ?[]const u8 {
@@ -304,4 +351,79 @@ fn oneOf(s: []const u8, prefix: []const u8, names: []const []const u8) bool {
 fn refuse(name: []const u8, why: []const u8) Error {
     if (!@import("builtin").is_test) log.err("hy_v4_flash: tensor {s}: {s}\n", .{ name, why });
     return error.UnknownHy4Tensor;
+}
+
+test "hy4.1 census: STQ suffixes are restricted to quantizable linear tensors" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    const refused = [_][]const u8{
+        // Non-STQ roles
+        "model.norm.trellis",
+        "model.norm.suh",
+        "model.layers.0.input_layernorm.trellis",
+        "model.layers.0.post_attention_layernorm.svh",
+        "model.layers.1.engram_layer.multi_head_embedding.embedding.trellis",
+        "model.layers.1.engram_layer.value_proj.trellis",
+        "model.layers.1.engram_layer.key_projs.0.suh",
+        "model.layers.1.mlp.gate.trellis",
+        "model.layers.1.mlp.combine_output_norm.trellis",
+        "model.layers.0.mlp.post_fc2_norm.svh",
+        "model.layers.0.self_attn.compressed_indexer.query_projection.trellis",
+        "vit.layers.0.self_attn.q_proj.trellis",
+        "vit.embeddings.patch_embedding.trellis",
+        // Non-STQ norms / heads inside STQ-bearing roles (attention & dfly2)
+        "model.layers.0.self_attn.q_a_layernorm.trellis",
+        "model.layers.0.self_attn.kv_a_layernorm.suh",
+        "model.layers.0.self_attn.post_proj_norm.svh",
+        "model.dfly_layers.final_norm.trellis",
+        "model.dfly_layers.confidence_head.proj.trellis",
+        "model.dfly_layers.logit_correction.embed_norm.trellis",
+        "model.dfly_layers.logit_correction.hidden_norm.suh",
+        "model.dfly_layers.mtp_fusion.enorm.trellis",
+        "model.dfly_layers.mtp_fusion.hnorm.svh",
+        "model.dfly_layers.0.input_layernorm.trellis",
+        "model.dfly_layers.0.post_attention_layernorm.suh",
+        "model.dfly_layers.0.self_attn.q_a_layernorm.trellis",
+        "model.dfly_layers.0.self_attn.post_proj_norm.svh",
+    };
+    for (refused) |name| try expectError(error.UnknownHy4Tensor, roleOf(&c, name));
+
+    const accepted = [_]struct { []const u8, Role }{
+        .{ "model.embed_tokens.trellis", .embedding },
+        .{ "lm_head.suh", .lm_head },
+        .{ "model.layers.0.self_attn.q_a_proj.trellis", .attention },
+        .{ "model.layers.0.self_attn.kv_b_proj.svh", .attention },
+        .{ "model.layers.0.self_attn.o_proj.suh", .attention },
+        .{ "model.layers.0.mlp.gate_proj.trellis", .dense_ffn },
+        .{ "model.layers.1.mlp.routed_expert_down_proj.trellis", .latent_proj },
+        .{ "model.layers.1.mlp.shared_experts.down_proj.suh", .shared_experts },
+        .{ "model.dfly_layers.mtp_fusion.eh_proj.trellis", .dfly2 },
+        .{ "model.dfly_layers.logit_correction.out_proj.trellis", .dfly2 },
+        .{ "model.dfly_layers.0.self_attn.q_b_proj.trellis", .dfly2 },
+        .{ "model.dfly_layers.0.mlp.down_proj.svh", .dfly2 },
+        .{ "model.layers.1.mlp.switch_mlp.gate_proj.g0.trellis_pm", .routed_experts },
+    };
+    for (accepted) |a| try testing.expectEqual(a[1], (try roleOf(&c, a[0])).role);
+}
+
+test "hy4.1 census: rejects signed and non-digit tensor indices" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    const refused = [_][]const u8{
+        "model.layers.+1.self_attn.q_a_proj.weight",
+        "model.layers.-0.self_attn.q_a_proj.weight",
+        "model.layers.1_0.self_attn.q_a_proj.weight",
+        "vit.layers.+0.self_attn.q_proj.weight",
+        "model.dfly_layers.+0.self_attn.q_a_proj.weight",
+        "model.layers.1.engram_layer.key_projs.+0.weight",
+        "model.layers.1.engram_layer.lookup_per_head_norms.+0.weight",
+        "model.layers.1.mlp.switch_mlp.gate_proj.g+0.trellis_pm",
+    };
+    for (refused) |name| try expectError(error.UnknownHy4Tensor, roleOf(&c, name));
+    try testing.expect(!isVisionFast8Scale("vit.layers.+0.self_attn.q_proj.scales"));
+    try testing.expect(isVisionFast8Scale("vit.layers.0.self_attn.q_proj.scales"));
 }

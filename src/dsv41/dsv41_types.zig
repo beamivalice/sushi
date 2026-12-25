@@ -37,6 +37,7 @@ const hck = @import("../hc_kernels.zig");
 const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
+pub const offload_max_kv_sources = dsv41_offload.max_kv_sources;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -1924,6 +1925,7 @@ pub const Loop = struct {
     folded_dspark_block_size: u32 = 0,
     folded_dspark_digest: u64 = 0,
     folded_dspark_rate_n: u32 = 0,
+    base_digest: u64 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -1974,6 +1976,16 @@ pub const Loop = struct {
 
     pub fn extraLayers(self: *const Loop) usize {
         return loop_mod.extraLayers(self.meta, self.depth);
+    }
+
+    pub fn computeDigest(self: *const Loop, depth_t: usize) u64 {
+        const base = if (self.base_digest != 0) self.base_digest else loop_mod.digestMeta(self.meta, null, null);
+        return loop_mod.digestFromBaseWithFoldedAll(
+            base,
+            depth_t,
+            if (self.folded_active) self.folded_digest else null,
+            if (self.folded_dspark_active) self.folded_dspark_digest else null,
+        );
     }
 };
 

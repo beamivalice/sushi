@@ -2863,3 +2863,95 @@ test "Grammar: MAX_STACK deep recursive multi-word seen, 512/513 boundary, mutua
         try testing.expectEqual(@as(u32, 0), g.seen_len);
     }
 }
+
+test "repro: enum and const honor sibling type, length, item, and numeric constraints" {
+    const a = testing.allocator;
+
+    // Codepoint maxLength filters out "éé" while keeping "é".
+    const s1 = "{\"type\":\"string\",\"enum\":[\"é\",\"éé\"],\"maxLength\":1}";
+    try testing.expect(try conforms(a, s1, "\"é\""));
+    try testing.expect(!try conforms(a, s1, "\"éé\""));
+
+    // Impossible const + maxLength collapses to `.never` (refused as false schema at root, pruned inside anyOf,
+    // and disallowed as an optional object property).
+    const s2 = "{\"type\":\"string\",\"const\":\"éé\",\"maxLength\":1}";
+    if (parseSchema(a, s2)) |ok| {
+        var s = ok;
+        s.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.InvalidSchema, err);
+    }
+    const s2_any = "{\"anyOf\":[{\"type\":\"string\",\"const\":\"éé\",\"maxLength\":1},{\"type\":\"null\"}]}";
+    var any_schema = try parseSchema(a, s2_any);
+    defer any_schema.deinit();
+    try testing.expectEqual(@as(usize, 1), any_schema.root.any_of_options.len);
+    try testing.expectEqual(.null_, any_schema.root.any_of_options[0].kind);
+    const s2_obj = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"const\":\"éé\",\"maxLength\":1}},\"additionalProperties\":false}";
+    try testing.expect(try conforms(a, s2_obj, "{}"));
+    try testing.expect(!try conforms(a, s2_obj, "{\"a\":\"éé\"}"));
+
+    // Sibling type filters out non-integer enum entries.
+    const s3 = "{\"type\":\"integer\",\"enum\":[1,\"bad\",1.5]}";
+    try testing.expect(try conforms(a, s3, "1"));
+    try testing.expect(!try conforms(a, s3, "\"bad\""));
+    try testing.expect(!try conforms(a, s3, "1.5"));
+
+    // Sibling array item bounds and numeric bounds filter enum entries.
+    const s4 = "{\"type\":\"array\",\"enum\":[[1],[1,2]],\"maxItems\":1}";
+    try testing.expect(try conforms(a, s4, "[1]"));
+    try testing.expect(!try conforms(a, s4, "[1,2]"));
+
+    const s5 = "{\"type\":\"number\",\"enum\":[0,5,10],\"minimum\":1,\"maximum\":9}";
+    try testing.expect(try conforms(a, s5, "5"));
+    try testing.expect(!try conforms(a, s5, "0"));
+    try testing.expect(!try conforms(a, s5, "10"));
+
+    // Non-string enum schemas ignore inapplicable string keywords (matching `parseSingleType`).
+    const s6 = "{\"type\":\"integer\",\"enum\":[1,2],\"pattern\":\"(unclosed\",\"minLength\":5,\"maxLength\":1}";
+    try testing.expect(try conforms(a, s6, "1"));
+    try testing.expect(!try conforms(a, s6, "3"));
+
+    // Disjoint const+enum still validates sibling keywords rather than masking invalid schema types.
+    if (parseSchema(a, "{\"const\":\"a\",\"enum\":[\"b\"],\"type\":\"bogus\"}")) |ok| {
+        var s = ok;
+        s.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.UnsupportedConstruct, err);
+    }
+
+    // Sibling array `items` and object `required`/`properties`/`additionalProperties` filter enum entries.
+    const s7 = "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"enum\":[[1],[\"bad\"],[1,2]]}";
+    try testing.expect(try conforms(a, s7, "[1]"));
+    try testing.expect(try conforms(a, s7, "[1,2]"));
+    try testing.expect(!try conforms(a, s7, "[\"bad\"]"));
+
+    const s8 = "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"integer\"}},\"enum\":[{},{\"a\":\"bad\"},{\"a\":1},{\"a\":1,\"b\":2}]}";
+    try testing.expect(!try conforms(a, s8, "{}"));
+    try testing.expect(!try conforms(a, s8, "{\"a\":\"bad\"}"));
+    try testing.expect(try conforms(a, s8, "{\"a\":1}"));
+    try testing.expect(try conforms(a, s8, "{\"a\":1,\"b\":2}"));
+
+    const s9 = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false,\"enum\":[{\"a\":1},{\"a\":1,\"b\":2}]}";
+    try testing.expect(try conforms(a, s9, "{\"a\":1}"));
+    try testing.expect(!try conforms(a, s9, "{\"a\":1,\"b\":2}"));
+
+    const s10 = "{\"type\":\"object\",\"enum\":[{\"a\":1}]}";
+    try testing.expect(try conforms(a, s10, "{\"a\":1}"));
+}
+
+test "repro: a1-long-local-ref resolves $defs $ref segments longer than 256 bytes" {
+    const a = testing.allocator;
+
+    const long_name: [257]u8 = @splat('x');
+    const schema_plain = "{\"$defs\":{\"" ++ long_name ++ "\":{\"type\":\"boolean\"}},\"$ref\":\"#/$defs/" ++ long_name ++ "\"}";
+    try testing.expect(try conforms(a, schema_plain, "true"));
+    try testing.expect(!try conforms(a, schema_plain, "null"));
+
+    // Escaped pointer segment (~1 -> '/') > 256 bytes.
+    const esc_prefix: [256]u8 = @splat('y');
+    const schema_esc = "{\"$defs\":{\"" ++ esc_prefix ++ "/z\":{\"type\":\"boolean\"}},\"$ref\":\"#/$defs/" ++ esc_prefix ++ "~1z\"}";
+    try testing.expect(try conforms(a, schema_esc, "false"));
+    try testing.expect(!try conforms(a, schema_esc, "null"));
+}

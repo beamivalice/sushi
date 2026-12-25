@@ -101,6 +101,30 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     ) catch null;
 }
 
+/// Header-only folded-trunk representation selector derived from `ModelConfig`, shared by
+/// `probeLoop` and `qwen4_load.residentLoadBytes` so BF16, affine8, and STQ trunks stay in parity
+/// with runtime `qwen4_loop_rt.repOfLinear` across both `qwen4_exp` and `qwen4_moe`.
+pub const FoldedRepCtx = struct {
+    has_stq: bool,
+    is_bf16: bool,
+
+    pub fn forConfig(config: *const model.ModelConfig) FoldedRepCtx {
+        return .{
+            .has_stq = config.trunk_quant != null,
+            .is_bf16 = config.quant_bits == 0,
+        };
+    }
+
+    pub fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
+        _ = lid;
+        const self: *const @This() = @ptrCast(@alignCast(ctx));
+        if (tgt == .moe_gate) return .bf16;
+        if (self.is_bf16 and !self.has_stq) return .bf16;
+        if (tgt == .gdn_a or tgt == .gdn_b) return if (self.is_bf16) .bf16 else .affine8;
+        return if (self.has_stq) .stq else .affine8;
+    }
+};
+
 /// Probes planned Qwen4 loop adapter geometry, header-only resident weight bytes, and manifest identity
 /// before streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
 pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
@@ -118,7 +142,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const resident = if (planned) blk_res: {
         // Folded trunk (when present + verified header-only) bills entry/mixers + folded
         // banks instead of every live LoRA; live estimate otherwise. Header-only probe
-        // uses config-derived reps (STQ trunk vs affine8 trunk for qwen4_exp/qwen4_moe parity)
+        // uses config-derived reps (STQ, affine8, or BF16 trunk for qwen4_exp/qwen4_moe parity)
         // and never hashes the base pack.
         const geom: qwen4_loop.Geometry = .{
             .layers = config.num_hidden_layers,
@@ -136,18 +160,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
             .num_experts = config.num_experts,
             .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
         };
-        const RepAll = struct {
-            has_stq: bool,
-            fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
-                _ = lid;
-                const self: *const @This() = @ptrCast(@alignCast(ctx));
-                if (tgt == .moe_gate) return .bf16;
-                if (tgt == .gdn_a or tgt == .gdn_b) return .affine8;
-                return if (self.has_stq) .stq else .affine8;
-            }
-        };
-        var rep_ctx: RepAll = .{ .has_stq = config.trunk_quant != null };
-        if (qwen4_loop.foldedProjList(gpa, mt, geom, RepAll.rep, @ptrCast(&rep_ctx))) |projs| {
+        var rep_ctx = FoldedRepCtx.forConfig(config);
+        if (qwen4_loop.foldedProjList(gpa, mt, geom, FoldedRepCtx.rep, @ptrCast(&rep_ctx))) |projs| {
             defer gpa.free(projs);
             if (qwen4_loop.probeFoldedTrunk(gpa, io, dir, mt, geom, projs)) |fp| {
                 folded_rate_n = fp.rate_n;

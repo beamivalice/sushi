@@ -74,17 +74,43 @@ pub const Engram = struct {
 
     /// On-disk & RowCache bytes per Engram row (`98` for `sym_i8_row`, `192` for BF16 on Hy4.1).
     pub fn rowBytes(self: Engram) u32 {
-        return if (self.sym_i8_row) self.head_dim + 2 else 2 * self.head_dim;
+        return if (self.sym_i8_row) self.head_dim +| 2 else self.head_dim *| 2;
     }
 
     pub fn primeCount(self: Engram) u32 {
-        return (self.max_ngram - 1) * self.heads;
+        return (self.max_ngram -| 1) *| self.heads;
     }
 
     pub fn totalRows(self: Engram) u64 {
         var t: u64 = 0;
-        for (self.rows[0..self.n]) |r| t += r;
+        for (self.rows[0..self.n]) |r| t +|= r;
         return t;
+    }
+
+    pub fn toGeometry(self: Engram, compressed_vocab: u32) engram_store.Geometry {
+        comptime {
+            std.debug.assert(max_engram <= engram_store.max_modules);
+            std.debug.assert(max_engram_primes <= engram_store.MAX_COLS);
+        }
+        var geo: engram_store.Geometry = .{
+            .n = self.n,
+            .seed = self.seed,
+            .max_ngram = self.max_ngram,
+            .vocab_size = self.vocab_size,
+            .heads = self.heads,
+            .head_dim = self.head_dim,
+            .pad_id = self.pad_id,
+            .compressed_vocab = compressed_vocab,
+            .has_explicit_primes = true,
+        };
+        const n_primes = @min(self.primeCount(), max_engram_primes);
+        for (0..self.n) |i| {
+            geo.layers[i] = self.layers[i];
+            geo.hash_ids[i] = self.hash_ids[i];
+            geo.rows[i] = self.rows[i];
+            for (0..n_primes) |c| geo.primes[i][c] = self.primes[i][c];
+        }
+        return geo;
     }
 };
 
@@ -256,11 +282,13 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     c.bos = try uint(u32, text, "bos_token_id");
     c.eos = try uint(u32, text, "eos_token_id");
     c.pad = try uint(u32, text, "pad_token_id");
+    if (c.bos >= c.vocab or c.eos >= c.vocab or c.pad >= c.vocab)
+        return refuse("special token id out of vocab (bos {d}, eos {d}, pad {d}, vocab {d})", .{ c.bos, c.eos, c.pad, c.vocab });
     if (!std.mem.eql(u8, try str(text, "hidden_act"), "silu")) return refuse("hidden_act is not silu", .{});
-    if (flag(text, "attention_bias")) return refuse("attention_bias is on", .{});
-    if (flag(text, "tie_word_embeddings")) return refuse("tie_word_embeddings is on", .{});
+    if (try flag(text, "attention_bias")) return refuse("attention_bias is on", .{});
+    if (try flag(text, "tie_word_embeddings")) return refuse("tie_word_embeddings is on", .{});
     inline for (.{ "use_mla", "gated_mla", "learnable_sink", "sandwich_norm", "qk_norm", "enable_ihc", "enable_lm_head_fp32", "use_dsa", "use_compressed_indexer", "moe_router_use_sigmoid", "moe_router_enable_expert_bias", "norm_topk_prob", "compressed_indexer_skip_fine_select" }) |key|
-        if (!flag(text, key)) return refuse(key ++ " is not on", .{});
+        if (!try flag(text, key)) return refuse(key ++ " is not on", .{});
     if (!std.mem.eql(u8, try str(text, "gating_type"), "elementwise")) return refuse("gating_type is not elementwise", .{});
     if ((try uint(u32, text, "num_nextn_predict_layers")) != 0) return refuse("num_nextn_predict_layers is not 0 (the release drafts with DFly2.1)", .{});
 
@@ -283,6 +311,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
 
     // FFN: the first `first_k_dense_replace` layers are dense, the rest MoE.
     c.dense_layers = try uint(u32, text, "first_k_dense_replace");
+    if (c.dense_layers > c.layers) return refuse("first_k_dense_replace {d} > num_hidden_layers {d}", .{ c.dense_layers, c.layers });
     c.dense_inter = try uint(u32, text, "intermediate_size");
     const mlp = try list(text, "mlp_layer_types");
     if (mlp.len != c.layers) return refuse("mlp_layer_types does not name {d} layers", .{c.layers});
@@ -306,7 +335,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         if ((try uint(u32, text, kv[0])) != @field(c, kv[1])) return refuse(kv[0] ++ " differs from the sparse layers'", .{});
     if ((try uint(u32, text, "swa_qk_head_dim")) != qk_dim) return refuse("swa_qk_head_dim is not nope + rope", .{});
     c.window = try uint(u32, text, "sliding_window");
-    if (c.sparse_heads == 0 or c.sliding_heads == 0 or c.q_lora == 0 or c.v_dim == 0 or c.rope_dim == 0 or c.rope_dim % 2 != 0 or c.kv_lora == 0 or c.window == 0 or c.dim % 32 != 0)
+    if (c.sparse_heads == 0 or c.sliding_heads == 0 or c.q_lora == 0 or c.v_dim == 0 or c.rope_dim == 0 or c.rope_dim % 2 != 0 or c.kv_lora == 0 or c.kv_lora % 16 != 0 or c.window == 0 or c.dim % 32 != 0)
         return refuse("attention geometry (heads {d}/{d}, rope {d}, latent {d}, window {d})", .{ c.sparse_heads, c.sliding_heads, c.rope_dim, c.kv_lora, c.window });
     const ws = try list(text, "window_size");
     if (ws.len != 2 or ws[0] != .integer or ws[0].integer != c.window - 1 or ws[1] != .integer or ws[1].integer != 0) return refuse("window_size is not [sliding_window - 1, 0]", .{});
@@ -322,9 +351,11 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         .group_topk = try uint(u32, text, "compressed_indexer_group_topk"),
     };
     if (!std.mem.eql(u8, try str(text, "compressed_indexer_key_pooling"), "gated")) return refuse("compressed_indexer_key_pooling is not gated", .{});
-    const cand_topk = std.math.mul(u32, c.indexer.group, c.indexer.group_topk) catch return refuse("indexer group x group_topk overflows u32", .{});
+    const cand_topk = std.math.mul(u32, c.indexer.group, c.indexer.group_topk) catch return refuse("indexer group x group_topk overflows c_int", .{});
+    if (c.indexer.group > std.math.maxInt(c_int) or c.indexer.group_topk > std.math.maxInt(c_int) or cand_topk > std.math.maxInt(c_int))
+        return refuse("indexer group x group_topk exceeds c_int", .{});
     if ((try uint(u32, text, "compressed_indexer_candidate_topk")) != cand_topk) return refuse("compressed_indexer_candidate_topk is not group x group_topk", .{});
-    if (c.indexer.heads == 0 or c.indexer.head_dim < c.rope_dim or c.indexer.group == 0 or c.indexer.group_topk == 0) return refuse("indexer geometry", .{});
+    if (c.indexer.heads == 0 or c.indexer.heads > std.math.maxInt(c_int) or c.indexer.head_dim < c.rope_dim or c.indexer.head_dim > std.math.maxInt(c_int) or c.indexer.group == 0 or c.indexer.group_topk == 0) return refuse("indexer geometry", .{});
 
     // MoE: sigmoid scores, bias picks only, one group, latent experts.
     c.experts = try uint(u32, text, "n_routed_experts");
@@ -360,6 +391,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     c.image_start_id = try uint(u32, root, "image_start_token_id");
     c.image_end_id = try uint(u32, root, "image_end_token_id");
     c.image_newline_id = try uint(u32, root, "image_newline_token_id");
+    if (c.image_id >= c.vocab or c.image_start_id >= c.vocab or c.image_end_id >= c.vocab or c.image_newline_id >= c.vocab)
+        return refuse("image token id out of vocab (vocab {d})", .{c.vocab});
     return c;
 }
 
@@ -426,7 +459,9 @@ fn parseRope(rope: std.json.ObjectMap, kind: []const u8) Error!Rope {
     const r = try obj(rope, kind);
     if (!std.mem.eql(u8, try str(r, "rope_type"), "default")) return refuse("rope_parameters.{s}.rope_type is not default", .{kind});
     const theta = try num(r, "rope_theta");
-    if (!std.math.isFinite(theta) or !(theta > 0)) return refuse("rope_parameters.{s}.rope_theta", .{kind});
+    const theta_f32: f32 = @floatCast(theta);
+    if (!std.math.isFinite(theta) or !(theta > 0) or !std.math.isFinite(theta_f32) or !(theta_f32 > 0))
+        return refuse("rope_parameters.{s}.rope_theta", .{kind});
     return .{ .theta = theta };
 }
 
@@ -444,10 +479,12 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
     const per_ngram = try uint(u32, text, "engram_n_embed_per_ngram");
     e.seed = try uint(u32, text, "engram_seed");
     e.pad_id = try uint(u32, text, "engram_pad_id");
+    if (e.pad_id >= c.vocab) return refuse("engram_pad_id {d} >= vocab_size {d}", .{ e.pad_id, c.vocab });
     if (e.max_ngram < 2 or e.heads == 0 or per_ngram == 0 or per_ngram % e.heads != 0) return refuse("Engram geometry (n-gram {d}, heads {d})", .{ e.max_ngram, e.heads });
     const n_primes = std.math.mul(u32, e.max_ngram - 1, e.heads) catch return refuse("Engram prime count overflows u32", .{});
     if (n_primes > max_engram_primes) return refuse("Engram geometry (n-gram {d}, heads {d})", .{ e.max_ngram, e.heads });
     e.head_dim = per_ngram / e.heads;
+    if (e.head_dim == 0 or e.head_dim > std.math.maxInt(c_int) / 2) return refuse("Engram head_dim {d} out of range", .{e.head_dim});
     const vocab = try list(text, "engram_vocab_size");
     if (vocab.len != e.max_ngram - 1) return refuse("engram_vocab_size does not name {d} orders", .{e.max_ngram - 1});
     for (vocab) |v| {
@@ -456,11 +493,14 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
         e.vocab_size = @intCast(v.integer);
     }
     const sizes = try obj(text, "engram_layer_head_vocab_sizes");
+    var total_rows: u64 = 0;
     for (ids, 0..) |v, i| {
         if (v != .integer or v.integer < 1 or v.integer > c.layers) return refuse("engram_layer_ids[{d}] is not a 1-based backbone layer", .{i});
         e.hash_ids[i] = @intCast(v.integer);
         e.layers[i] = e.hash_ids[i] - 1;
         if (i > 0 and e.hash_ids[i] <= e.hash_ids[i - 1]) return refuse("engram_layer_ids are not ascending", .{});
+        const seed_off = std.math.mul(u32, 10007, e.hash_ids[i]) catch return refuse("engram_seed + 10007 * hash_id overflows u32", .{});
+        _ = std.math.add(u32, e.seed, seed_off) catch return refuse("engram_seed + 10007 * hash_id overflows u32", .{});
         var key_buf: [8]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "{d}", .{e.hash_ids[i]}) catch unreachable;
         const orders = try list(sizes, key);
@@ -469,14 +509,17 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
         for (orders) |o| {
             if (o != .array or o.array.items.len != e.heads) return refuse("engram_layer_head_vocab_sizes.{s} does not hold {d} primes an order", .{ key, e.heads });
             for (o.array.items) |p| {
-                if (p != .integer or p.integer <= 0) return refuse("engram_layer_head_vocab_sizes.{s} holds a non-positive size", .{key});
+                if (p != .integer or p.integer < 2) return refuse("engram_layer_head_vocab_sizes.{s} holds a prime < 2", .{key});
                 const prime: u64 = @intCast(p.integer);
                 e.primes[i][at] = prime;
                 e.rows[i] = std.math.add(u64, e.rows[i], prime) catch return refuse("engram_layer_head_vocab_sizes.{s} overflows u64", .{key});
                 at += 1;
             }
         }
+        total_rows = std.math.add(u64, total_rows, e.rows[i]) catch return refuse("engram_layer_head_vocab_sizes total rows overflow u64", .{});
     }
+    const max_row_bytes: u64 = @max(@as(u64, e.head_dim) * 2, @as(u64, e.head_dim) + 2);
+    _ = std.math.mul(u64, total_rows, max_row_bytes) catch return refuse("Engram total table bytes overflow u64", .{});
     return e;
 }
 
@@ -573,9 +616,10 @@ fn field(o: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return if (v == .null) null else v;
 }
 
-fn flag(o: std.json.ObjectMap, key: []const u8) bool {
-    const v = field(o, key) orelse return false;
-    return v == .bool and v.bool;
+fn flag(o: std.json.ObjectMap, key: []const u8) Error!bool {
+    const v = o.get(key) orelse return false;
+    if (v != .bool) return refuse("{s} is not a bool", .{key});
+    return v.bool;
 }
 
 fn reqBool(o: std.json.ObjectMap, key: []const u8) Error!bool {

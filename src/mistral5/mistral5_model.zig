@@ -1331,7 +1331,9 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     if (shape.len != 2 or shape[0] != 1 or shape[1] <= 0) return error.InvalidMistral5Input;
     const scope = api.enter(m.s);
     defer scope.end();
-    if (ctx.cache.step == 0) r.reset();
+    if (ctx.cache.step == 0) {
+        if (r.cache.pos != 0 or r.verify != null or r.hidden.ctx != null) r.reset() else r.cache.reset();
+    }
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try m.ensureOffload(r);
     const flat = try api.astype(ids, .uint32);
@@ -1707,7 +1709,10 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     defer api.free(h);
     for (1..13) |n| {
         for (0..n) |accepted| {
-            r.reset();
+            r.dropVerify();
+            api.free(r.hidden);
+            r.hidden = api.none;
+            r.cache.reset();
             r.cache.pos = 2;
             r.hidden = try api.newData(&states, &.{ 1, 1 }, .uint8);
             const ids: [12]u32 = @splat(1);

@@ -520,3 +520,39 @@ test "settings_schema: pure CLI value parsers and memory-bill flag table enforce
     try testing.expectEqualStrings("/tmp/a.plan.bin", st.plan_envelope_path.?);
     try testing.expect(st.vision_on and st.mtp_off and st.vision_bf16 and st.mtp_head_kv_quant and st.json);
 }
+
+test "repro: kv_offload_dir and models_dir reject embedded NUL, control bytes, and parent traversal" {
+    const kv_spec = settings_schema.findKey(&settings_schema.server_keys, "kv_offload_dir").?;
+    const models_spec = settings_schema.findKey(&settings_schema.server_keys, "models_dir").?;
+
+    const bad_paths = [_][]const u8{
+        "",
+        "relative/dir",
+        "/var/kv\x00evil",
+        "/var/kv\nevil",
+        "/var/kv\x1fevil",
+        "/var/kv\x7fevil",
+        "/var/kv/../etc",
+        "/..",
+        "/var/\xff/badutf8",
+    };
+    for (bad_paths) |p| {
+        try testing.expect(!settings_schema.isValidAbsoluteDirSyntax(p));
+        try testing.expect(!settings_schema.isValidKvOffloadDirCli(p));
+        try expectError(error.InvalidSetting, model_settings.validate(kv_spec, .{ .string = p }));
+        try expectError(error.InvalidSetting, model_settings.validate(models_spec, .{ .string = p }));
+    }
+
+    // Valid absolute path passes both validate and CLI check.
+    try testing.expect(settings_schema.isValidAbsoluteDirSyntax("/var/kv"));
+    try testing.expect(settings_schema.isValidKvOffloadDirCli("/var/kv"));
+    try model_settings.validate(kv_spec, .{ .string = "/var/kv" });
+    try model_settings.validate(models_spec, .{ .string = "/var/kv" });
+
+    // File parser (`model_settings.server`) also rejects traversal/control bytes on disk.
+    var bad_file = try model_settings.parse(testing.allocator, "{\"server\":{\"kv_offload_dir\":\"/var/kv/../etc\",\"models_dir\":\"/var/m\\u0000x\"}}");
+    defer bad_file.deinit();
+    const srv_bad = model_settings.server(&bad_file);
+    try testing.expectEqual(@as(?[]const u8, null), srv_bad.kv_offload_dir);
+    try testing.expectEqual(@as(?[]const u8, null), srv_bad.models_dir);
+}

@@ -176,11 +176,14 @@ pub fn windowBytes(m: *hy4_model.Model, gpa: std.mem.Allocator, rows: u64, chunk
 /// The cheapest budget the streamed load accepts: what stays resident, the all-experts union a batch pins, one token's
 /// picks, the bounce buffers and two slots a layer.
 pub fn floorBudget(c: *const hy4_config.Config, resident: u64, per_expert: u64) !u64 {
-    const moe_layers: u64 = c.layers - c.dense_layers;
+    const moe_layers: u64 = c.layers -| c.dense_layers;
     const workspace = try std.math.mul(u64, c.experts, per_expert);
     const selected = try std.math.mul(u64, c.top_k, per_expert);
     const cache = try std.math.mul(u64, 2 * moe_layers, per_expert);
-    return resident + workspace + selected + cache + expert_plan.BOUNCE_BYTES;
+    var total = try std.math.add(u64, resident, workspace);
+    total = try std.math.add(u64, total, selected);
+    total = try std.math.add(u64, total, cache);
+    return try std.math.add(u64, total, expert_plan.BOUNCE_BYTES);
 }
 
 /// The largest batch, at most `batch_cap` windows of `rows` tokens, that fits `budget` beside the floor.
@@ -197,12 +200,12 @@ pub fn checkBatch(c: *const hy4_config.Config, budget: u64, floor: u64, rows: u6
 /// `head_row_bytes` is what the head's input rows add a token (0 when they are off).
 pub fn diskBytes(c: *const hy4_config.Config, tokens: u64, windows: u64, mlp_in_itemsize: u64, head_row_bytes: u64, lean: bool) u64 {
     if (windows == 0) return 0;
-    if (lean) return tokens * (head_row_bytes + 4) + windows * @as(u64, c.vocab) * 4;
-    const moe_layers: u64 = c.layers - c.dense_layers;
-    const per_token = moe_layers * (@as(u64, c.moe_inter) * mlp_in_itemsize + @as(u64, c.top_k) * 6) + 4 + head_row_bytes;
+    if (lean) return tokens *| (head_row_bytes +| 4) +| windows *| @as(u64, c.vocab) *| 4;
+    const moe_layers: u64 = c.layers -| c.dense_layers;
+    const per_token = moe_layers *| (@as(u64, c.moe_inter) *| mlp_in_itemsize +| @as(u64, c.top_k) *| 6) +| 4 +| head_row_bytes;
     var sums: u64 = 0;
-    for (0..c.layers + 1) |l| sums += layerSumsBytes(c, l);
-    return tokens * per_token + 2 * sums + windows * @as(u64, c.vocab) * 4;
+    for (0..c.layers + 1) |l| sums +|= layerSumsBytes(c, l);
+    return tokens *| per_token +| (2 *| sums) +| windows *| @as(u64, c.vocab) *| 4;
 }
 
 /// Capture output mode (`head_rows` is on by default; opt out via `SUSHI_HY4_HEAD_ROWS=0|false|off` or `--no-head-rows`).
@@ -805,4 +808,22 @@ test "capture audit: oversized FFN window scales reservation and fits alone" {
     try checkBatch(&c, budget, 0, rows, 0, 1);
     try @import("../test_expect.zig").expectError(error.Hy4CaptureBudgetTooSmall, batchWindows(&c, budget - 1, 0, rows, 0));
     try t.expectEqual(0, diskBytes(&c, 0, 0, 2, 4, false));
+}
+
+test "hy4 layer_major: V3-26 floorBudget returns error.Overflow on addition overflow" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    // resident + BOUNCE_BYTES overflows even when per_expert == 0.
+    try expectError(error.Overflow, floorBudget(&c, std.math.maxInt(u64), 0));
+
+    // Each individual mul fits in u64, but their sum overflows u64.
+    const per_expert: u64 = std.math.maxInt(u64) / @as(u64, c.experts);
+    try expectError(error.Overflow, floorBudget(&c, 0, per_expert));
+
+    // Normal call still returns exact sum.
+    const moe_layers: u64 = c.layers - c.dense_layers;
+    const want = 1000 + @as(u64, c.experts) * 64 + @as(u64, c.top_k) * 64 + 2 * moe_layers * 64 + expert_plan.BOUNCE_BYTES;
+    try t.expectEqual(want, try floorBudget(&c, 1000, 64));
 }

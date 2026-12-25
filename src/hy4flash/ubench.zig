@@ -69,7 +69,7 @@ fn project(s: api.Stream, x: Arr, b: Bank) !Arr {
 
 fn timeSpan(s: api.Stream, x0: Arr, gate: Bank, o: Bank, span: usize, per_span: bool, steps: usize) !f64 {
     const t: usize = @intCast(api.getShape(x0)[0]);
-    const parts = if (per_span) try std.heap.page_allocator.alloc(Arr, @max(1, (t + span - 1) / span)) else &[_]Arr{};
+    const parts: []Arr = if (per_span) try std.heap.page_allocator.alloc(Arr, @max(1, (t + span - 1) / span)) else &.{};
     defer if (per_span) std.heap.page_allocator.free(parts);
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);

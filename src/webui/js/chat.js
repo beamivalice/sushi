@@ -346,9 +346,20 @@ function applyEffortBudget() {
   box.placeholder = box.disabled ? "off" : budget == null ? "no cap" : `${Number(budget).toLocaleString("en-US")} (level cap)`;
   const key = `${model?.id ?? ""}|${effort}`;
   const filled = budget == null ? "" : String(budget);
-  if (box.dataset.budgetFor === key && (box.value !== box.dataset.auto || filled === box.dataset.auto)) return;
+  if (box.dataset.budgetFor === key) {
+    if (box.value !== box.dataset.auto) {
+      box.dataset.manual = "1";
+      box.dataset.auto = filled;
+      return;
+    }
+    if (box.dataset.manual === "1" || filled === box.dataset.auto) {
+      box.dataset.auto = filled;
+      return;
+    }
+  }
   box.dataset.budgetFor = key;
   box.dataset.auto = filled;
+  box.dataset.manual = "";
   box.value = filled;
   if (typeof checkChatNumbers === "function") checkChatNumbers();
 }

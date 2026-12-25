@@ -64,8 +64,15 @@ pub const encode = struct {
     }
 
     pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
-        if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return false;
-        return Code.of(dec, rate) != null or pairSearchable(dec, rate);
+        if (pairSearchable(dec, rate)) return true;
+        if (dec.codebook != .spec1) return false;
+        if (dec.window == .w16_18) return false;
+        const w = dec.window.bits();
+        if (w < 12 or w > 16) return false;
+        if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return false;
+        const kmax = (rate.n + 15) / 16;
+        if (kmax >= w) return false;
+        return Code.of(dec, rate) != null;
     }
 
     pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {

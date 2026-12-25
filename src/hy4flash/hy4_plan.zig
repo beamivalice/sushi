@@ -1037,12 +1037,54 @@ fn fwdFlagsMask() u32 {
     return mask;
 }
 
-fn trunkRatesHash(m: *const Model) [16]u8 {
+pub noinline fn trunkRatesHash(m: *const Model) [16]u8 {
+    const Lin = @import("hy4_forward_call.zig").stq.Lin;
     var d: manifest.Digest = .{};
+    if (m.lm_head_stq) |bank| {
+        hashBankRate(&d, bank);
+    } else {
+        hashLinRate(&d, .{ .w = m.lm_head, .stq = null });
+    }
+    if (m.embed_gpu) |g| {
+        d.addInt("embed_kind", 1);
+        hashBankRate(&d, g.bank);
+    } else if (m.embed_gather) |g| {
+        d.addInt("embed_kind", 2);
+        d.addInt("rate", g.n);
+    } else {
+        d.addInt("embed_kind", 0);
+        hashLinRate(&d, .{ .w = m.embed, .stq = null });
+    }
+    d.addInt("layers", m.config.layers);
     for (m.layers[0..m.config.layers]) |*layer| {
-        for ([_]@import("hy4_forward_call.zig").stq.Lin{ layer.attn.gate, layer.attn.o }) |lin| {
-            const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
-            d.addInt("bank", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
+        for ([_]Lin{
+            layer.attn.q_a,
+            layer.attn.q_b,
+            layer.attn.kv_a,
+            layer.attn.gate,
+            layer.attn.o,
+        }) |lin| {
+            hashLinRate(&d, lin);
+        }
+        switch (layer.ffn) {
+            .dense => |dense| {
+                d.addInt("ffn", 0);
+                for ([_]Lin{ dense.sw.gate, dense.sw.up, dense.sw.down }) |lin| {
+                    hashLinRate(&d, lin);
+                }
+            },
+            .moe => |moe| {
+                d.addInt("ffn", 1);
+                for ([_]Lin{
+                    moe.lat_down,
+                    moe.lat_up,
+                    moe.shared.gate,
+                    moe.shared.up,
+                    moe.shared.down,
+                }) |lin| {
+                    hashLinRate(&d, lin);
+                }
+            },
         }
     }
     return d.hex();
@@ -1086,11 +1128,15 @@ fn dflyTargetsHash(df: *const hy4_config.Dfly) [16]u8 {
     return d.hex();
 }
 
+noinline fn hashBankRate(d: *manifest.Digest, bank: @import("hy4_forward_call.zig").stq.Bank) void {
+    const sh: []const c_int = if (bank.w.ctx != null) api.getShape(bank.w) else &.{};
+    d.addInt("stq", 1);
+    d.addInt("rate", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
+}
+
 noinline fn hashLinRate(d: *manifest.Digest, lin: @import("hy4_forward_call.zig").stq.Lin) void {
     if (lin.stq) |bank| {
-        const sh: []const c_int = if (bank.w.ctx != null) api.getShape(bank.w) else &.{};
-        d.addInt("stq", 1);
-        d.addInt("rate", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
+        hashBankRate(d, bank);
     } else {
         d.addInt("stq", 0);
         d.addInt("rate", if (lin.w.ctx != null) @as(u32, @bitCast(@backingInt(api.dtype(lin.w)))) else 0);

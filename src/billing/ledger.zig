@@ -64,8 +64,7 @@ pub const Reservation = struct {
     }
 
     pub fn give(r: Reservation, l: *Ledger) void {
-        l.release(.state, r.state());
-        l.release(.media, r.media);
+        l.releaseMany(&.{ .{ .state, r.state() }, .{ .media, r.media } });
     }
 };
 
@@ -241,20 +240,48 @@ pub const Ledger = struct {
     /// Gives back what a `reserve` committed, once the owner has freed it. A release larger than the line holds is
     /// clamped to what it holds (and counted in `release_underflows`): no arithmetic here can wrap `u64` past zero.
     pub fn release(l: *Ledger, line: Line, bytes: u64) void {
-        const odd = l.writeLock();
-        const idx = @backingInt(line);
-        const prev_line = l.mut.by_line[idx].load(.monotonic);
-        const prev_total = l.mut.total.load(.monotonic);
-        const actual = @min(prev_line, bytes);
-        if (actual != bytes) _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
-        l.mut.by_line[idx].store(prev_line - actual, .seq_cst);
-        l.storeTotal(prev_total -| actual);
-        if (line == .state) l.dropLiveSeenLocked(actual, prev_line - actual);
-        l.writeUnlock(odd);
+        l.releaseMany(&.{.{ line, bytes }});
+    }
+
+    /// Gives back every `(line, bytes)` pair atomically under one seqlock critical section so readers never observe
+    /// a torn release (e.g. `.state` cleared while `.media` is still non-zero). Any item larger than its line holds
+    /// is clamped and counted in `release_underflows`.
+    pub fn releaseMany(l: *Ledger, items: []const struct { Line, u64 }) void {
+        const Underflow = struct { line: Line, asked: u64, held: u64, actual: u64 };
+        var underflows: [lines]Underflow = undefined;
+        var underflow_len: usize = 0;
+        {
+            const odd = l.writeLock();
+            defer l.writeUnlock(odd);
+            var vals: [lines]u64 = undefined;
+            for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+            var tot = l.mut.total.load(.monotonic);
+            var dropped_state: u64 = 0;
+            for (items) |it| {
+                const idx = @backingInt(it[0]);
+                const prev_line = vals[idx];
+                const actual = @min(prev_line, it[1]);
+                if (actual != it[1]) {
+                    _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
+                    if (underflow_len < underflows.len) {
+                        underflows[underflow_len] = .{ .line = it[0], .asked = it[1], .held = prev_line, .actual = actual };
+                        underflow_len += 1;
+                    }
+                }
+                vals[idx] = prev_line - actual;
+                tot -|= actual;
+                if (it[0] == .state) dropped_state +|= actual;
+            }
+            for (vals, &l.mut.by_line) |v, *line| {
+                if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+            }
+            l.storeTotal(tot);
+            if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
+        }
         // Never do stderr I/O under the seqlock's spinlock: readers and other writers spin on it.
-        if (actual != bytes) {
+        for (underflows[0..underflow_len]) |u| {
             std.log.warn("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
-                bytes, @tagName(line), prev_line, actual,
+                u.asked, @tagName(u.line), u.held, u.actual,
             });
         }
     }
@@ -708,7 +735,7 @@ pub fn decide(s: Snapshot, need: u64) Verdict {
     }.without;
     if (fits(s, need, 0)) return .admit;
     if (s.of(.parked) > 0 and fits(s, need, s.freeable(.parked))) return .release_parked;
-    if (s.of(.state) > 0 and fits(s, need, s.freeable(.running))) return .wait;
+    if ((s.of(.state) > 0 or s.of(.media) > 0) and fits(s, need, s.freeable(.running))) return .wait;
     return .refuse;
 }
 
