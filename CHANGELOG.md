@@ -7,6 +7,7 @@ earlier history is mlx-serve's, in that project's changelog.
 ## Unreleased
 
 - **Long prompts on Mistral 5 near the memory limit (`#1409`, `@ViRb3`)**: a long prefill no longer fails with `MetalCommand` when the pack leaves little GPU memory free, and a failed GPU pass now logs Metal's own reason.
+- **DeepSeek-V4.1 prefill on M5 Max**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
 
 ## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
 

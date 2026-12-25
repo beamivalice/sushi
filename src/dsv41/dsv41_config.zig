@@ -345,6 +345,8 @@ pub const Config = struct {
     /// The most rate groups one layer's routed experts span in an STQ pack (`ModelConfig.expert_rate_groups`, set
     /// once the pack's layout is read); 1 for an ungrouped pack.
     rate_groups: u8 = 1,
+    /// The pack's routed-expert tile order (`ModelConfig.expert_tile_order`, propagated by `adoptLayout`).
+    expert_tile_order: sushi_trellis.format.TileOrder = .pack,
     /// Whether a routed chain can read a spill pool beside each rate group's cache pool (`Ragged.initSplit`): a streamed
     /// plan's route does when an expert misses the cache; a resident plan's cache holds every expert, so its route makes
     /// none. The shape sum bills the pools the route makes. True until the plan says resident (`adoptPlan`, and the load's
@@ -893,6 +895,7 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     c.wide_arms = .of(true, sushi_trellis.kernels.gemmNaxOn());
     config.model_type = "deepseek_v41";
     config.weight_prefix = "";
+    c.expert_tile_order = config.expert_tile_order;
     config.text_prompt_bos = config.bos_token_id;
     config.hidden_act = .silu;
     config.num_experts = c.experts;
@@ -1310,6 +1313,7 @@ pub fn releaseStqForTest() !Config {
     c.expert_dec = try stqDecode(blocks.get("expert_quant").?);
     c.trunk_dec = try stqDecode(blocks.get("trunk_quant").?);
     c.rate_groups = 5;
+    c.expert_tile_order = .pair_major;
     return c;
 }
 

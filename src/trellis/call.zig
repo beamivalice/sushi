@@ -234,6 +234,9 @@ pub const kernels = struct {
     pub fn int8MoeEnabled() bool {
         return call("kernels_int8MoeEnabled", .{});
     }
+    pub fn int8MoeOverride() ?bool {
+        return call("kernels_int8MoeOverride", .{});
+    }
     pub fn int8NaxServes(dec: format.Decode, rate: format.Rate, out_dim: c_int) bool {
         return call("kernels_int8NaxServes", .{ dec, rate, out_dim });
     }

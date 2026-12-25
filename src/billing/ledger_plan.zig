@@ -1536,7 +1536,7 @@ fn requestPhasesWith(
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = bills_policy.prefillFfnWidth(config);
     const rows = decodeForwardRows(past);
-    return bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(config), bills_policy.prefillDequantWeightBytes(config), terms, .{
+    return bills_policy.requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(config, fwd), bills_policy.prefillDequantWeightBytes(config), terms, .{
         .prefill = bills_policy.forwardWidthBytes(config, kv_bits, fwd, seq, head),
         .decode = bills_policy.forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head),
         .both = if (config.expert_streaming) config.expert_fill_peak_bytes else 0,

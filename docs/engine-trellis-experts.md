@@ -138,6 +138,18 @@ Key policy constants and rules:
   retains FP16. `moe_i8_bn128.zig` (`BM=16, BN=128`, 4 SGs, 0 B TG) runs sparse verify (`n <= 4*E` pack / `<= 2*E`
   pair-major on uniform; `<= 16*E` on ragged via `moeI8ScheduleFor`). Unavailable NAX or
   `SUSHI_TRELLIS_ROUTED_NAX_OFF=1` keeps verify on SIMD decode.
+- **Class.s routed INT8 prefill gate (`policy.routedInt8PrefillOn`):** pair-major (`tile_major`) banks keep lossless
+  F16/bf16 sorted GEMM at every width; pack-order (`tile_major=false`) banks engage routed INT8 only at
+  `nslots >= 32 * E` (32 tokens/expert; DSv4.1 `E=384, k=6`: rows >= 2048), otherwise the existing prepared F16/bf16
+  sorted GEMM (`use_m16_f16=false`). Shared-expert INT8 stays capability-based, so a routed F16 fallback keeps shared
+  INT8 when it serves. `force_bf16`/`SUSHI_TRELLIS_M16_F16` win; `SUSHI_TRELLIS_INT8_MOE=1` forces routed INT8 past the
+  gate and `=0` disables it. The rate-grouped prefill bill (`billing.policy.rateGroupedPrefillBytesPerRow` via
+  `prefillStreamBytesPerToken(config, rows)`) follows the same gate at the actual forward width, so its bytes match
+  the selected storage. Measured on M5 Max (ReleaseFast, quiet `sushi-ubench`, `dsv41.experts` arms
+  `fused`/`fused_f16`/`fused_i8`, M5/M30 layouts, base `181ca7c2f` + this change): pair-major F16 beat routed INT8 at
+  rows 17..8192 (INT8 up to 33% slower on M5; M30 showed only narrow 3-13% wins at 2560..3072, 5-8% slower at 4096,
+  and parity within noise at 6144..8192); pack-order `dsv41.shared_prefill` INT8 was slower at rows 1024..1792 (up to
+  36%) and 8-15% faster at 2048..2560. The proposed `16 * E` floor was rejected because rows 1025..1792 were slower.
 - **Ruled out for NAX prefill (all slower at equal bytes):** 48/64-row FP16 windows, threadgroup double-buffered shared
   decode (prefill is MMA-bound ~72% of launch), prefetching tile `k+1` before MMA, threadgroup LUTs, unroll 4,
   per-k-step barriers, counting sort replacing argsort.
@@ -178,7 +190,8 @@ Key policy constants and rules:
 - `SUSHI_TRELLIS_GEMM_WIN`, `SUSHI_TRELLIS_WIN_ALIGN`: prefill window geometry overrides (legacy `SUSHI_EXL3_*`).
 - `SUSHI_TRELLIS_MOE_SHAPE_GRID=0`: disable `grid_yx` (column-tile-fastest) switching on gate/up tables with `>= 32768`
   padded rows.
-- `SUSHI_TRELLIS_INT8_MOE=0`, `SUSHI_TRELLIS_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
+- `SUSHI_TRELLIS_INT8_MOE=1|0`, `SUSHI_TRELLIS_INT8_PREFILL=0`: `=1` forces routed INT8 past the `Class.s` gate, `=0`
+  disables routed INT8 MoE, `INT8_PREFILL=0` disables shared/dense INT8 prefill.
 - `SUSHI_TRELLIS_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
 - `SUSHI_TRELLIS_M16_F16=0|1`: override lossless F16 `16×32×32` `KPAR=8/4` prefill (`GEMM_NAX_KPAR_TM_SOURCE`, default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`).
 - `SUSHI_TRELLIS_PAIR_NSG`, `SUSHI_TRELLIS_DOWN_NSG`, `SUSHI_TRELLIS_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`; defaults `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`).

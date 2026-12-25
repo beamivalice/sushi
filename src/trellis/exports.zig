@@ -134,6 +134,7 @@ pub const fns = struct {
     pub const kernels_innerGemmSortedTableOrderedI8 = kernels.innerGemmSortedTableOrderedI8;
     pub const kernels_int8MoeActive = kernels.int8MoeActive;
     pub const kernels_int8MoeEnabled = kernels.int8MoeEnabled;
+    pub const kernels_int8MoeOverride = kernels.int8MoeOverride;
     pub const kernels_int8NaxServes = kernels.int8NaxServes;
     pub const kernels_int8PrefillActive = kernels.int8PrefillActive;
     pub const kernels_int8PrefillEnabled = kernels.int8PrefillEnabled;

@@ -697,8 +697,9 @@ test "the 458k prefill's two unbilled terms are billed: retained checkpoints and
     try t.expectEqual(held, terms.checkpoint_bytes);
 
     // 3. The bill moved by more than 2.5 GB, toward a 503 instead of a corpse.
-    const with_terms = prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, prefillFfnWidth(&cfg), 8, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), terms);
-    const without = prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, prefillFfnWidth(&cfg), 8, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), .{});
+    const fwd = @min(chunk, @max(seq, 1));
+    const with_terms = prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, prefillFfnWidth(&cfg), 8, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg, fwd), prefillDequantWeightBytes(&cfg), terms);
+    const without = prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, prefillFfnWidth(&cfg), 8, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg, fwd), prefillDequantWeightBytes(&cfg), .{});
     try t.expect(with_terms > without + 2_500_000_000);
     // The filled default runs through the same path: an omitted max_tokens must not move the bill past the context.
     const filled: u64 = request_policy.filledMaxTokens(&cfg);
@@ -1086,9 +1087,10 @@ test "prefillRequestTerms: the admission bill's new terms are qwen4_exp-only" {
         try t.expectEqual(@as(u64, 0), terms.state_bytes);
         try t.expectEqual(@as(u64, 0), terms.shared_resident_bytes);
         // `.{}` is the identity: the whole bill is the previous expression.
+        const fwd = @min(chunk, @max(seq, 1));
         try t.expectEqual(
-            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), .{}),
-            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), terms),
+            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg, fwd), prefillDequantWeightBytes(&cfg), .{}),
+            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg, fwd), prefillDequantWeightBytes(&cfg), terms),
         );
     }
 
@@ -1950,7 +1952,7 @@ test "a WARM append bills the checkpoints its prefill CAPTURES, not the prompt's
     const fwd = bills_ledger.requestForwardRows(&cfg, seq, chunk, matched);
     try t.expectEqual(@as(u64, 575), fwd);
     const mlp: u64 = 8 * fwd * @max(cfg.hidden_size, prefillFfnWidth(&cfg)) * 2;
-    const envelope: u64 = @max(3 * mlp, mlp + fwd * prefillStreamBytesPerToken(&cfg));
+    const envelope: u64 = @max(3 * mlp, mlp + fwd * prefillStreamBytesPerToken(&cfg, fwd));
     try t.expect(envelope > 3 * mlp);
     const gross =
         seq * kv_per_tok +
@@ -2324,24 +2326,39 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
         defer nax.end();
         exl3.kernels.int8PrefillForcePtr().* = true;
         exl3.kernels.int8MoeForcePtr().* = false;
-        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg, rows) - prefillStreamBytesPerToken(&dense, rows)) * rows);
         exl3.kernels.int8MoeForcePtr().* = true;
-        try t.expectEqual(held_i8, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+        try t.expectEqual(held_i8, (prefillStreamBytesPerToken(&cfg, rows) - prefillStreamBytesPerToken(&dense, rows)) * rows);
     }
     {
         const no_nax = exl3.device.forceMatrix(false);
         defer no_nax.end();
         exl3.kernels.int8PrefillForcePtr().* = true;
         exl3.kernels.int8MoeForcePtr().* = true;
-        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+        try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg, rows) - prefillStreamBytesPerToken(&dense, rows)) * rows);
+    }
+    // Default gate on Class.s pack-order: F16 below 32*E (rows 1638), INT8 at/above (rows 1639).
+    {
+        const nax = exl3.device.forceMatrix(true);
+        defer nax.end();
+        const m5_max = exl3.device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false);
+        const scope = exl3.device.withProfile(m5_max);
+        defer scope.end();
+        cfg.expert_tile_order = .pack;
+        exl3.kernels.int8PrefillForcePtr().* = true;
+        exl3.kernels.int8MoeForcePtr().* = null;
+        const below_rows: u64 = 1638;
+        const at_rows: u64 = 1639;
+        try t.expectEqual(held / rows * below_rows, (prefillStreamBytesPerToken(&cfg, below_rows) - prefillStreamBytesPerToken(&dense, below_rows)) * below_rows);
+        try t.expectEqual(held_i8 / rows * at_rows, (prefillStreamBytesPerToken(&cfg, at_rows) - prefillStreamBytesPerToken(&dense, at_rows)) * at_rows);
     }
     exl3.kernels.int8PrefillForcePtr().* = false;
     exl3.kernels.int8MoeForcePtr().* = false;
-    try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense)) * rows);
+    try t.expectEqual(held, (prefillStreamBytesPerToken(&cfg, rows) - prefillStreamBytesPerToken(&dense, rows)) * rows);
     // Resident Cooler bank writes one combined down plane, staying inside the fitted gather-sort expansion.
     cfg.expert_streaming = false;
     const fitted = 4 * @as(u64, cfg.num_experts_per_tok) * 2 * (@as(u64, cfg.hidden_size) + cfg.moe_intermediate_size) * 2;
-    try t.expectEqual(fitted, prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense));
+    try t.expectEqual(fitted, prefillStreamBytesPerToken(&cfg, rows) - prefillStreamBytesPerToken(&dense, rows));
 }
 
 /// Every forward of the served warm's longest prompt at `chunk`-row chunks fits `headroom`, walked as the prefill runs

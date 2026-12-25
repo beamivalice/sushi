@@ -137,7 +137,10 @@ pub const load = @import("dsv41_load.zig");
 
 /// The pack's widest rate-grouped layer, which the forward cap's routing worst case reads.
 pub fn adoptLayout(config: *Config) void {
-    if (config_file.ofMut(config)) |c| c.rate_groups = config.expert_rate_groups;
+    if (config_file.ofMut(config)) |c| {
+        c.rate_groups = config.expert_rate_groups;
+        c.expert_tile_order = config.expert_tile_order;
+    }
 }
 
 /// The pools a routed chain makes follow the expert plan: a resident plan holds every expert in the cache, so no route spills.
@@ -154,6 +157,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
         const lc = config_file.ofPtr(loaded).?;
         c.wide_arms = lc.wide_arms;
         c.spill_pools = lc.spill_pools;
+        c.expert_tile_order = lc.expert_tile_order;
         c.dspark.block = lc.dspark.block;
         c.non_bos_mask = lc.non_bos_mask;
         c.comp_i8 = lc.comp_i8;

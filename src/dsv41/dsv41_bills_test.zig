@@ -3634,3 +3634,97 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     try std.testing.expect(st.held == null);
     try std.testing.expect(st.pinned == null);
 }
+
+test "dsv41 wide bytes: Class.s routed INT8 gate follows rows and tile order in fusedChain and combinedChain" {
+    const t = std.testing;
+    const sushi_trellis = @import("sushi_trellis");
+    const device = sushi_trellis.device;
+    const m5_max = device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false);
+    const m5_ultra = device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const was_pf = sushi_trellis.kernels.int8PrefillForcePtr().*;
+    defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_pf;
+    const was_moe = sushi_trellis.kernels.int8MoeForcePtr().*;
+    defer sushi_trellis.kernels.int8MoeForcePtr().* = was_moe;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+    sushi_trellis.kernels.int8MoeForcePtr().* = null;
+
+    var base = try dsv41_config.releaseStqForTest();
+    base.spill_pools = false;
+    const p_fused = base.rate_groups;
+    const p_comb = dsv41_wide_bytes.direct_planes + 1;
+    const Exp = struct { L: u64, fused_f16: u64, fused_i8: u64, comb_f16: u64, comb_i8: u64 };
+    const exps = [_]Exp{
+        .{ .L = 1024, .fused_f16 = 355_680_256, .fused_i8 = 346_259_456, .comb_f16 = 254_525_440, .comb_i8 = 193_576_960 },
+        .{ .L = 2047, .fused_f16 = 711_229_440, .fused_i8 = 692_371_456, .comb_f16 = 508_887_040, .comb_i8 = 386_990_080 },
+        .{ .L = 2048, .fused_f16 = 711_229_440, .fused_i8 = 692_371_456, .comb_f16 = 508_887_040, .comb_i8 = 386_990_080 },
+        .{ .L = 2049, .fused_f16 = 737_525_760, .fused_i8 = 716_570_624, .comb_f16 = 530_464_768, .comb_i8 = 404_504_576 },
+        .{ .L = 4096, .fused_f16 = 1_422_442_496, .fused_i8 = 1_384_710_144, .comb_f16 = 1_017_724_928, .comb_i8 = 773_931_008 },
+    };
+    {
+        const scope = device.withProfile(m5_max);
+        defer scope.end();
+        for (exps) |e| {
+            const pack_i8 = e.L * base.top_k >= 32 * @as(u64, base.experts);
+            // Forced arms: exact bytes, and both functions see the routed storage change (not masked by shared peak).
+            base.expert_tile_order = .pair_major;
+            sushi_trellis.kernels.int8MoeForcePtr().* = false;
+            try t.expectEqual(e.fused_f16, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_f16, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            sushi_trellis.kernels.int8MoeForcePtr().* = true;
+            try t.expectEqual(e.fused_i8, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_i8, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            // Pair-major Class.s default stays F16/bf16 at every width.
+            sushi_trellis.kernels.int8MoeForcePtr().* = null;
+            try t.expectEqual(e.fused_f16, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_f16, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            // Pack-order Class.s default switches at 32*E (rows 2048 for E=384, k=6).
+            base.expert_tile_order = .pack;
+            const want_fused = if (pack_i8) e.fused_i8 else e.fused_f16;
+            const want_comb = if (pack_i8) e.comb_i8 else e.comb_f16;
+            try t.expectEqual(want_fused, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(want_comb, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            // Explicit force/disable overrides.
+            sushi_trellis.kernels.int8MoeForcePtr().* = true;
+            try t.expectEqual(e.fused_i8, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_i8, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            sushi_trellis.kernels.int8MoeForcePtr().* = false;
+            try t.expectEqual(e.fused_f16, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_f16, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+            sushi_trellis.kernels.int8MoeForcePtr().* = null;
+        }
+    }
+    // Non-Class.s keeps INT8 on both layouts at every width.
+    {
+        const scope = device.withProfile(m5_ultra);
+        defer scope.end();
+        base.expert_tile_order = .pair_major;
+        for (exps) |e| {
+            try t.expectEqual(e.fused_i8, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_i8, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+        }
+        base.expert_tile_order = .pack;
+        for (exps) |e| {
+            try t.expectEqual(e.fused_i8, dsv41_wide_bytes.fusedChain(&base, e.L, p_fused));
+            try t.expectEqual(e.comb_i8, dsv41_wide_bytes.combinedChain(&base, e.L, p_comb));
+        }
+    }
+}
+
+test "dsv41 wide bytes: adoptLayout carries the pack tile order into the internal config" {
+    const t = std.testing;
+    const arch_config = @import("../arch/config.zig");
+    var m = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .trellis_k4,
+        .expert_tile_order = .pair_major,
+    };
+    var own = try dsv41_config.releaseStqForTest();
+    own.expert_tile_order = .pack;
+    m.setOwnConfig(own);
+    arch_config.adoptLayout(&m);
+    try t.expectEqual(@import("sushi_trellis").format.TileOrder.pair_major, dsv41_config.ofPtr(&m).?.expert_tile_order);
+    m.expert_tile_order = .pack;
+    arch_config.adoptLayout(&m);
+    try t.expectEqual(@import("sushi_trellis").format.TileOrder.pack, dsv41_config.ofPtr(&m).?.expert_tile_order);
+}

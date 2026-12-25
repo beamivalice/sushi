@@ -2,6 +2,7 @@
 //! from the shapes the forward makes, each at its pool size class. A layer's intermediates live in its scope to the
 //! layer's end, and its attention's and its routed sum's in child scopes of their own, so the fullest point is the end
 //! of one layer's attention or of its routed chain, at the layer that holds the most. `Config.forwardCap` bills it.
+const std = @import("std");
 const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("../fp8_block.zig");
 const fp8_int8_nax = @import("../fp8_int8_nax.zig");
@@ -55,16 +56,26 @@ fn trunkProjInt8Active(c: anytype, in_dim: u64, out_dim: u64) bool {
     return trunkInt8Active(c) and @rem(in_dim, 128) == 0 and @rem(out_dim, 128) == 0;
 }
 
-fn expertInt8Active(c: anytype) bool {
-    return c.expert_dec != null and sushi_trellis.kernels.int8MoeActive();
+fn expertInt8Active(c: anytype, rows: u64) bool {
+    if (c.expert_dec == null or !sushi_trellis.kernels.int8MoeActive()) return false;
+    const rows_c: c_int = std.math.cast(c_int, rows) orelse return false;
+    const topk_c: c_int = std.math.cast(c_int, c.top_k) orelse return false;
+    return sushi_trellis.policy.routedInt8PrefillOn(
+        sushi_trellis.device.current().class,
+        c.expert_tile_order == .pair_major,
+        rows_c,
+        c.experts,
+        topk_c,
+        sushi_trellis.kernels.int8MoeOverride(),
+    );
 }
 
 fn sharedInt8Active(c: anytype) bool {
     return trunkProjInt8Active(c, c.dim, c.moe_inter);
 }
 
-fn fusedChainInt8Active(c: anytype) bool {
-    return sharedInt8Active(c) and expertInt8Active(c);
+fn fusedChainInt8Active(c: anytype, rows: u64) bool {
+    return sharedInt8Active(c) and expertInt8Active(c, rows);
 }
 
 pub fn prepPeakBytes(active: bool, rows: u64, cols: u64) u64 {
@@ -688,7 +699,7 @@ fn fusedChainWith(c: anytype, L: u64, p: u64, win_pools: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    const routed_i8 = fusedChainInt8Active(c);
+    const routed_i8 = fusedChainInt8Active(c, L);
     const shared_i8 = sharedInt8Active(c);
     const shared_dec = decodedSharedWeight(c, L, D * I);
     var base: Tally = .{};
@@ -770,7 +781,7 @@ pub fn combinedChain(c: anytype, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    const use_i8 = expertInt8Active(c) and @rem(D, 128) == 0 and @rem(I, 128) == 0;
+    const use_i8 = expertInt8Active(c, L) and @rem(D, 128) == 0 and @rem(I, 128) == 0;
     // When `shared_fold` declines (e.g. staged or multi-plane past `direct_planes`), `applyScored` + `stqRouted*`
     // already hold `local` (`n * i32b`) and `flat` (`n * 4`) in `sc` when `shared.value` runs `sharedExpert`.
     var shared: Tally = .{};
