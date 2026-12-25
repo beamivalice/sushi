@@ -323,7 +323,7 @@ pub const HotPrefixCacheClient = struct {
 
     pub fn stepRestore(self: *HotPrefixCacheClient, max_bytes: u64) anyerror!bool {
         const p = self.pending_restore.?;
-        return p.step(p.ctx, max_bytes).unwrap();
+        return p.callStep(max_bytes);
     }
 
     pub fn finishRestore(self: *HotPrefixCacheClient, target_moe_seq_offset: *usize, failed: ?anyerror) ?LookupResult {
@@ -339,8 +339,7 @@ pub const HotPrefixCacheClient = struct {
         const p = self.pending_restore.?;
         self.pending_restore = null;
         self.setLastRestored(.{});
-        const status: err_name.Result(void) = if (failed) |e| .fail(e) else .of({});
-        const res = p.finish(p.ctx, status) orelse return null;
+        const res = p.callFinish(failed) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
     }
@@ -375,7 +374,7 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn poisonUnreadable(d: *kv_disk_client.DiskTier, idx: usize, err: anyerror, refusals_before: u64) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_poisonUnreadable", .{ @as(*anyopaque, @ptrCast(d)), idx, @errorName(err), refusals_before });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_poisonUnreadable", .{ @as(*anyopaque, @ptrCast(d)), idx, err_name.format(err), refusals_before });
         const dimpl: *@import("module_root").kv_cache_io_backend.kv_disk_cache.DiskTier = @ptrCast(@alignCast(d));
         local().HotPrefixCache.poisonUnreadable(dimpl, idx, err, refusals_before);
     }
@@ -444,13 +443,13 @@ pub const HotPrefixCacheClient = struct {
         if (comptime split.call_kv_cache_io_extern) {
             const Wrap = struct {
                 sp: *const prefix_policy.Speller,
-                fn isSpecial(ctx: *const anyopaque, id: u32) bool {
+                fn isSpecial(ctx: *const anyopaque, id: u32) callconv(.c) bool {
                     const w: *const @This() = @ptrCast(@alignCast(ctx));
                     return w.sp.is_special(w.sp.ctx, id);
                 }
-                fn decode(ctx: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) err_name.Result(void) {
+                fn decode(ctx: *const anyopaque, alloc: *const std.mem.Allocator, ids_ptr: [*]const u32, ids_len: usize, out: *std.ArrayList(u8)) callconv(.c) err_name.CResult {
                     const w: *const @This() = @ptrCast(@alignCast(ctx));
-                    return err_name.Result(void).from(w.sp.decode(w.sp.ctx, alloc, ids, out));
+                    return err_name.CResult.from(w.sp.decode(w.sp.ctx, alloc.*, ids_ptr[0..ids_len], out));
                 }
             };
             const wrap: Wrap = .{ .sp = &sp };

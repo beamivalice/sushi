@@ -1315,3 +1315,141 @@ test "memory_bill: dual --memory-budget-gb + --weight-budget-gb parse, validate 
     try testing.expect(over_alias == .err);
     try testing.expectEqual(memory_bill.ParseError.ConflictingFlags, over_alias.err.code);
 }
+
+test "splithunt_slice2: S1-1 buildHost preserves pure-CPU StateVTable, OfflineVTable, and SchedVTable hooks" {
+    const model_mod = @import("model.zig");
+    const arch_meta = @import("arch/meta.zig");
+    const arch_vtable = @import("arch/vtable.zig");
+    const arch_handle = @import("arch/handle.zig");
+    const arch_offline = @import("arch/offline.zig");
+
+    if (comptime @hasField(arch_meta.Tag, "mistral5")) {
+        const m5_cfg: model_mod.ModelConfig = .{ .model_type = "mistral5" };
+        try testing.expectEqual(@as(?usize, 8), arch_handle.verifyRowsMax(&m5_cfg));
+        try testing.expect(arch_handle.keepsRequest(.mistral5));
+        const st = arch_vtable.get(.mistral5).state;
+        try testing.expect(st.init_request != null);
+        try testing.expect(st.ctx_for_slot != null);
+        try testing.expect(st.request_of_ctx != null);
+    }
+    if (comptime @hasField(arch_meta.Tag, "dsv41")) {
+        try testing.expect(arch_handle.keepsRequest(.dsv41));
+        const st = arch_vtable.get(.dsv41).state;
+        try testing.expect(st.ctx_for_slot != null);
+        try testing.expect(st.request_of_ctx != null);
+        try testing.expect(arch_vtable.get(.dsv41).sched.cancelled_needs_checkpoints != null);
+    }
+    if (comptime @hasField(arch_meta.Tag, "qwen4")) {
+        const q4_cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .hidden_size = 2560, .hc_count = 4 };
+        try testing.expectEqual(@as(usize, 10240), arch_offline.hiddenCaptureWidth(&q4_cfg));
+        const naming = arch_offline.imatrixNaming("qwen4_exp") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("model.language_model.layers.", naming.layer_prefix);
+    }
+}
+
+test "splithunt_slice2: S1-4 vtable_builder.validateContracts does not gate Cooler checks on removed Mod.cooler decl" {
+    const src = @embedFile("arch/vtable_builder.zig");
+    try testing.expect(std.mem.indexOf(u8, src, "@hasDecl(Mod, \"cooler\")") == null);
+}
+
+test "splithunt_slice2: S1-5 arch cross-unit callback fields in sched_types, kv_offload, and handles use callconv(.c)" {
+    const sched_types = @import("arch/sched_types.zig");
+    const arch_kv = @import("arch/kv_offload.zig");
+    const arch_handles = @import("arch/handles.zig");
+
+    const Check = struct {
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            return c.@"fn".attrs.@"callconv".eql(.c);
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(sched_types.BatchCtx);
+    violations += Check.checkStruct(sched_types.LoadedView);
+    violations += Check.checkStruct(sched_types.SlotView);
+    violations += Check.checkStruct(arch_kv.KvpPinGuard);
+    violations += Check.checkStruct(arch_handles.RequestRef);
+    violations += Check.checkStruct(arch_handles.SlotRequest);
+    violations += Check.checkStruct(arch_handles.PrefixCacheState);
+
+    try testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "splithunt_slice2: S2-1a kv_cache_io and prefix_cache cross-unit callbacks use callconv(.c) and CResult" {
+    const err_name = @import("err_name.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+    const kv_disk_restore = @import("kv_disk_restore.zig");
+    const kv_disk_types = @import("kv_disk_types.zig");
+    const pc_types = @import("prefix_cache_types.zig");
+
+    const Check = struct {
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            return c.@"fn".attrs.@"callconv".eql(.c);
+        }
+
+        fn hasValidCabiReturn(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            const rt = c.@"fn".return_type orelse return false;
+            return rt == err_name.CResult or rt == bool;
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+                if (!hasValidCabiReturn(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(kv_call.PointSink);
+    violations += Check.checkStruct(kv_disk_restore.PointSink);
+    violations += Check.checkStruct(kv_call.AbiSpeller);
+    violations += Check.checkStruct(pc_types.PendingRestore);
+    violations += Check.checkStruct(kv_disk_types.MediaLimits.Rule);
+
+    try testing.expectEqual(@as(usize, 0), violations);
+}
+
+test "splithunt_slice2: S2-4 disk_placement_client, prefix_cache_client, and decode_tick preserve latched EngineFailed names" {
+    const dp_src = @embedFile("disk_placement_client.zig");
+    const pc_src = @embedFile("prefix_cache_client.zig");
+    const dt_src = @embedFile("scheduler/decode_tick.zig");
+
+    try testing.expect(std.mem.indexOf(u8, dp_src, "@errorName(") == null);
+    try testing.expect(std.mem.indexOf(u8, pc_src, "@errorName(") == null);
+    try testing.expect(std.mem.indexOf(u8, dt_src, "@errorName(") == null);
+}

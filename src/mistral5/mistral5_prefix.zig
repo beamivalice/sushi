@@ -374,8 +374,18 @@ const DiskInto = struct {
         return t.dtype == dt and std.mem.eql(c_int, t.shape, api.getShape(arr));
     }
 
-    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
-        return .from(destInner(ctx, li, field, row, t));
+    fn dest(ctx: *anyopaque, li: usize, field: u8, row: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("../err_name.zig").CResult {
+        const self: *DiskInto = @ptrCast(@alignCast(ctx));
+        if (field > 1) return .fail(self.fail(error.Mistral5CheckpointMismatch));
+        const res = destInner(ctx, li, @intCast(field), row, t.*) catch |e| return .fail(e);
+        if (res) |slice| {
+            out_ptr.* = slice.ptr;
+            out_len.* = slice.len;
+        } else {
+            out_ptr.* = null;
+            out_len.* = 0;
+        }
+        return .success();
     }
 
     fn destInner(ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
@@ -410,8 +420,16 @@ const DiskInto = struct {
         return raw[byte_off..][0..byte_len];
     }
 
-    fn auxDest(ctx: *anyopaque, li: usize, t: vt.Named) @import("../err_name.zig").Result(?[]u8) {
-        return .from(auxDestInner(ctx, li, t));
+    fn auxDest(ctx: *anyopaque, li: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("../err_name.zig").CResult {
+        const res = auxDestInner(ctx, li, t.*) catch |e| return .fail(e);
+        if (res) |slice| {
+            out_ptr.* = slice.ptr;
+            out_len.* = slice.len;
+        } else {
+            out_ptr.* = null;
+            out_len.* = 0;
+        }
+        return .success();
     }
 
     fn auxDestInner(ctx: *anyopaque, li: usize, t: vt.Named) anyerror!?[]u8 {
@@ -574,12 +592,13 @@ const DiskJob = struct {
     into: DiskInto,
     point: *disk.DiskTier.PointJob,
 
-    fn step(ctx: *anyopaque, max_bytes: u64) @import("../err_name.zig").Result(bool) {
+    fn step(ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) @import("../err_name.zig").CResult {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        return .from(job.point.step(max_bytes));
+        more_out.* = job.point.step(max_bytes) catch |e| return .fail(e);
+        return .success();
     }
 
-    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").Result(void)) ?pc.LookupResult {
+    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").CResult, out: *pc.LookupResult) callconv(.c) bool {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
         defer job.hc.allocator.destroy(job);
         defer job.point.deinit();
@@ -600,15 +619,16 @@ const DiskJob = struct {
             job.r.cache.pos = job.point.pointPos();
             job.target.step = job.point.pointPos();
             job.hc.last_restored_disk_id = job.entry_id;
-            return .{
+            out.* = .{
                 .matched = job.point.pointPos(),
                 .full_match = false,
                 .slot_owned = true,
                 .disk_restore = .{ .id = job.entry_id, .rows = job.point.pointPos() },
             };
+            return true;
         };
         failDiskRestore(job.d, job.r, job.target, job.old_step, job.entry_id, err, refusals, had_error);
-        return null;
+        return false;
     }
 };
 
@@ -765,7 +785,7 @@ test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed
         .tag = .mistral5,
         .ptr = &r,
         .position_fn = &struct {
-            fn f(p: *const anyopaque) usize {
+            fn f(p: *const anyopaque) callconv(.c) usize {
                 return @as(*const native.Request, @ptrCast(@alignCast(p))).cache.pos;
             }
         }.f,

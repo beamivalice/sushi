@@ -776,8 +776,8 @@ pub fn EngineBridge(comptime deps: struct {
         pub fn setPendingRestore(
             hc: Cache,
             ctx: *anyopaque,
-            step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
-            finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
+            step_fn: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+            finish_fn: *const fn (*anyopaque, err_name.CResult, *LookupResult) callconv(.c) bool,
         ) void {
             hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
         }
@@ -1233,14 +1233,15 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             into: A.DiskInto,
             point: B.PointJob,
 
-            fn step(ctx: *anyopaque, max_bytes: u64) err_name.Result(bool) {
+            fn step(ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) err_name.CResult {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 const sw = B.beginTimer(job.d);
                 defer job.ns += B.readTimer(sw);
-                return .from(job.point.step(max_bytes));
+                more_out.* = job.point.step(max_bytes) catch |e| return .fail(e);
+                return .success();
             }
 
-            fn finish(ctx: *anyopaque, failed: err_name.Result(void)) ?B.LookupResult {
+            fn finish(ctx: *anyopaque, failed: err_name.CResult, out: *B.LookupResult) callconv(.c) bool {
                 const job: *DiskJob = @ptrCast(@alignCast(ctx));
                 defer B.cacheAllocator(job.hc).destroy(job);
                 defer if (comptime @hasDecl(A.DiskInto, "deinit")) job.into.deinit();
@@ -1255,10 +1256,11 @@ pub fn Controller(comptime B: type, comptime A: type) type {
                 const err = failed_err orelse blk: {
                     A.installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
                     const point_pos = if (comptime @hasDecl(@typeInfo(@TypeOf(job.point)).pointer.child, "pointPos")) job.point.pointPos() else job.point.pos;
-                    return A.onDiskRestored(job.hc, job.m, job.entry_id, point_pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                    out.* = A.onDiskRestored(job.hc, job.m, job.entry_id, point_pos, job.ids.len, job.ns + B.readTimer(sw), latch);
+                    return true;
                 };
                 diskRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, latch);
-                return null;
+                return false;
             }
         };
 
@@ -1898,15 +1900,27 @@ pub fn PointPrefix(comptime Spec: type) type {
             rows: [max_layers][point_arrays]usize = @splat(@splat(0)),
             failed: ?anyerror = null,
 
-            fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: prefix_vfs_tensors.Named) @import("../err_name.zig").Result(?[]u8) {
-                const Res = @import("../err_name.zig").Result(?[]u8);
+            fn dest(ctx: *anyopaque, li: usize, field: u8, row: usize, t_ptr: *const prefix_vfs_tensors.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult {
                 const self: *Into = @ptrCast(@alignCast(ctx));
-                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return Res.of(null);
-                const i = snap_slots[li % per_layer][field] orelse return Res.fail(self.fail(Spec.PointMismatch));
+                const t = t_ptr.*;
+                if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) {
+                    out_ptr.* = null;
+                    out_len.* = 0;
+                    return .success();
+                }
+                if (field > 1) return .fail(self.fail(Spec.PointMismatch));
+                const i = snap_slots[li % per_layer][@as(u1, @intCast(field))] orelse return .fail(self.fail(Spec.PointMismatch));
                 const l = li / per_layer;
-                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return Res.fail(self.fail(e));
+                const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return .fail(self.fail(e));
                 self.rows[l][i] += @intCast(t.shape[0]);
-                return Res.of(out);
+                if (out) |slice| {
+                    out_ptr.* = slice.ptr;
+                    out_len.* = slice.len;
+                } else {
+                    out_ptr.* = null;
+                    out_len.* = 0;
+                }
+                return .success();
             }
 
             fn fail(self: *Into, e: anyerror) anyerror {
@@ -2167,8 +2181,21 @@ const TestLookupResult = struct {
 
 const TestPendingRestore = struct {
     ctx: *anyopaque,
-    step: *const fn (*anyopaque, u64) err_name.Result(bool),
-    finish: *const fn (*anyopaque, err_name.Result(void)) ?TestLookupResult,
+    step: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+    finish: *const fn (*anyopaque, err_name.CResult, *TestLookupResult) callconv(.c) bool,
+
+    fn callStep(self: TestPendingRestore, max_bytes: u64) anyerror!bool {
+        var more: bool = false;
+        try self.step(self.ctx, max_bytes, &more).unwrap();
+        return more;
+    }
+
+    fn callFinish(self: TestPendingRestore, failed: ?anyerror) ?TestLookupResult {
+        const status: err_name.CResult = if (failed) |e| .fail(e) else .success();
+        var out: TestLookupResult = undefined;
+        if (!self.finish(self.ctx, status, &out)) return null;
+        return out;
+    }
 };
 
 const TestRamMatch = struct {
@@ -2555,8 +2582,8 @@ const TestBridge = struct {
     pub fn setPendingRestore(
         hc: Cache,
         ctx: *anyopaque,
-        step_fn: *const fn (*anyopaque, u64) err_name.Result(bool),
-        finish_fn: *const fn (*anyopaque, err_name.Result(void)) ?LookupResult,
+        step_fn: *const fn (*anyopaque, u64, *bool) callconv(.c) err_name.CResult,
+        finish_fn: *const fn (*anyopaque, err_name.CResult, *LookupResult) callconv(.c) bool,
     ) void {
         hc.pending_restore = .{ .ctx = ctx, .step = step_fn, .finish = finish_fn };
     }
@@ -3316,9 +3343,9 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned.pending);
     const pr = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expect(try pr.step(pr.ctx, 4096).unwrap());
-    try testing.expect(!try pr.step(pr.ctx, 4096).unwrap());
-    const finished = pr.finish(pr.ctx, .of({})) orelse return error.TestExpectedFinish;
+    try testing.expect(try pr.callStep(4096));
+    try testing.expect(!try pr.callStep(4096));
+    const finished = pr.callFinish(null) orelse return error.TestExpectedFinish;
     try testing.expectEqual(@as(usize, 256), finished.matched);
     try testing.expectEqual(@as(u64, 103), finished.disk_restore.?.id);
     try testing.expectEqual(@as(usize, 2), disk.point_jobs_deinited);
@@ -3330,7 +3357,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     const pr_c = hc.pending_restore.?;
     hc.pending_restore = null;
     const resets_before = m.reset_calls;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.finish(pr_c.ctx, .fail(error.Cancelled)));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_c.callFinish(error.Cancelled));
     try testing.expectEqual(@as(usize, 0), disk.poisoned_ids.items.len);
     try testing.expectEqual(resets_before + 1, m.reset_calls);
     try testing.expectEqual(@as(usize, 3), disk.point_jobs_deinited);
@@ -3340,7 +3367,7 @@ test "prefix controller SSD restore: whole, stepped DiskJob, cancel without pois
     try testing.expect(planned_e.pending);
     const pr_e = hc.pending_restore.?;
     hc.pending_restore = null;
-    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.finish(pr_e.ctx, .fail(error.ReadCorrupt)));
+    try testing.expectEqual(@as(?TestLookupResult, null), pr_e.callFinish(error.ReadCorrupt));
     try testing.expectEqual(@as(usize, 1), disk.poisoned_ids.items.len);
     try testing.expectEqual(@as(u64, 103), disk.poisoned_ids.items[0]);
 
