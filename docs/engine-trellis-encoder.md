@@ -20,9 +20,9 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](e
 | Layer | Path | Allowed internal imports | Contents |
 |---|---|---|---|
 | Layer 0 | `src/bento/core/` | `core` | `metal_ctx`, `safetensors`, `safetensors_dir`, `shard`, `pack`, `source`, `calib`, `fisher`, `pool`, `stages`, `convert_threads`, `trunk_from`, `test_expect` |
-| Layer 1 | `src/bento/codecs/` | `core`, `codecs` | `encode_common`, `encode`, `pair_search`, `pair_kernel`, `spec1_kernel`, `metal_search`, `metal_ops`, `quantize`, `gpu_factor`, `target`, `affine`, `gptq`, `vision_affine`, `stq_tensor`, `fast_dense`, leaf `mxfp8` (`sushi_mxfp8`) |
+| Layer 1 | `src/bento/codecs/` | `core`, `codecs` | `encode_common`, `encode`, `pair_search`, `pair_kernel`, `spec1_kernel`, `metal_search`, `metal_ops`, `quantize`, `gpu_factor`, `target`, `affine`, `gptq`, `stq_tensor`, `fast_dense`, leaf `mxfp8` (`sushi_mxfp8`) |
 | Layer 2 | `src/bento/pipeline/` | `core`, `codecs`, `pipeline` | `convert`, `hessians`, `rate_plan`, `cooler_ops`, `stq_driver` |
-| Layer 3 | `src/bento/arch/` | `core`, `codecs`, `pipeline`, same arch family | `qwen4*`, `dsv41*`, `hy4`, `step5`, `mistral5_*` (zero cross-arch edges) |
+| Layer 3 | `src/bento/arch/` | `core`, `codecs`, `pipeline`, same arch family | `qwen4*`, `dsv41*`, `mistral5_*` (zero cross-arch edges) |
 | Parallel | `src/bento/tune/` | `core`, `tune` | `tune_*.zig` (`tune_nax_test.zig` split out to keep `tune_nax -> tune_ops` acyclic); compiled as standalone `bento_tune.o` via `src/bento/tune_unit.zig` (`sushi_bento_tune_run` C-ABI seam) |
 | Top-level | `src/bento/` | all | `root.zig`, `cli.zig`, `ubench.zig`, `tune_unit.zig` (`tune_unit.zig` transitive closure stays within `core/` + `tune/`) |
 
@@ -115,21 +115,21 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 ## Sources, affine/dense quantization, and writers
 
 - **Sources (`core/source.zig`, `core/safetensors_dir.zig`):** identifies supported architectures (`Arch`: `qwen4_exp`,
-  `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`, `mistral5`) and streams BF16, FP8 e4m3 (128×128
+  `deepseek_v41`, `mistral5`) and streams BF16, FP8 e4m3 (128×128
   block scales), and MXFP4 into f32 one tensor/expert at a time; `core/safetensors_dir.zig` provides indexed safetensors
   directory reads shared by Mistral 5 packing and tuning.
-- **Affine, FAST6/8 & MXFP8 quantization (`codecs/affine.zig`, `codecs/gptq.zig`, `codecs/vision_affine.zig`,
+- **Affine, FAST6/8 & MXFP8 quantization (`codecs/affine.zig`, `codecs/gptq.zig`,
   `codecs/fast_dense.zig`, `codecs/mxfp8.zig`):** pure-Zig SIMD affine quantization/dequant (`bits ∈ {2,3,4,5,6,8}`,
   `group_size ∈ {32,64,128}`), bit-for-bit identical to MLX's CPU `mlx_quantize(..., "affine")` with zero MLX
-  dependency, used by trunk RTN, `bento vision` (Hy4-Flash / Step-5 affine-8 vision), and GPTQ helpers.
+  dependency, used by trunk RTN and GPTQ helpers.
   `codecs/fast_dense.zig` holds reusable FAST8 / FAST6-G1 quantization primitives; leaf `codecs/mxfp8.zig`
   (`sushi_mxfp8`, standalone `test-host-mxfp8`) shares BF16→FP8 E4M3/UE8M0 rounding between the Mistral 5 loader and
   packer.
 - **Shard writers (`core/shard.zig`, `core/pack.zig`, `codecs/stq_tensor.zig`, `arch/*.zig`, `tune/tune_*.zig`):**
   `shard.writeLayer` writes a layer's 9 tensors (`trellis`/`suh`/`svh` for gate/up/down) to `layer-{L}.safetensors` or
   `mtp-{L}.safetensors` via temp file + `link` (refusing overwrite with `ShardExists`, leaving no truncated shards on
-  crash). Architecture drivers (`arch/qwen4.zig`, `arch/qwen4_trunk_stq.zig`, `arch/dsv41.zig`, `arch/hy4.zig`,
-  `arch/step5.zig`, `arch/mistral5_lossless_pack.zig`, `arch/mistral5_stq_pack.zig`), generic tensor STQ
+  crash). Architecture drivers (`arch/qwen4.zig`, `arch/qwen4_trunk_stq.zig`, `arch/dsv41.zig`,
+  `arch/mistral5_lossless_pack.zig`, `arch/mistral5_stq_pack.zig`), generic tensor STQ
   (`codecs/stq_tensor.zig`), adapter folding (`arch/dsv41_loop_fold.zig`, `arch/qwen4_loop_fold.zig`,
   `arch/dsv41_dspark_fold.zig`), and E2E KL tuning (`tune/tune_*.zig`, linked as `bento_tune.o`) build on the same core.
 

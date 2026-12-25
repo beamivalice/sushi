@@ -17,10 +17,10 @@ const loop_spec = @import("../loop_spec.zig");
 const unit_split = @import("../unit_split.zig");
 
 const archs = struct {
-    pub const dsv41 = struct { const name = "dsv41"; pub const mod = @import("../dsv41/arch.zig"); pub const forward_exports = @import("../dsv41/forward_exports.zig"); pub const kld_aux_exports = @import("../dsv41/kld_aux_exports.zig"); pub const host_policy_exports = @import("../dsv41/forward_host_policy_exports.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
-    pub const qwen4 = struct { const name = "qwen4"; pub const mod = @import("../qwen4/arch.zig"); pub const forward_exports = @import("../qwen4/forward_exports.zig"); pub const attn_exports = @import("../qwen4/attn_exports.zig"); pub const host_policy_exports = @import("../qwen4/forward_host_policy_exports.zig"); pub const attn_host_policy_exports = @import("../qwen4/attn_host_policy_exports.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); const ubench = @import("../qwen4/ubench_qwen4.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
-    pub const step5 = struct { const name = "step5"; pub const mod = @import("../step5/arch.zig"); pub const forward_exports = @import("../step5/forward_exports.zig"); pub const host_policy_exports = @import("../step5/forward_host_policy_exports.zig"); const chat = @import("../step5/step5_chat.zig"); const ubench = @import("../step5/ubench.zig"); pub const config = @import("../step5/step5_config.zig"); pub const census = @import("../step5/step5_census.zig"); }; // arch:step5
+    pub const dsv41 = struct { const name = "dsv41"; pub const mod = @import("../dsv41/arch.zig"); pub const forward_exports = @import("../dsv41/forward_exports.zig"); pub const kld_aux_exports = @import("../dsv41/kld_aux_exports.zig"); pub const host_policy_exports = @import("../dsv41/forward_host_policy_exports.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); pub const ubench = @import("../dsv41/ubench.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
+    pub const qwen4 = struct { const name = "qwen4"; pub const mod = @import("../qwen4/arch.zig"); pub const forward_exports = @import("../qwen4/forward_exports.zig"); pub const attn_exports = @import("../qwen4/attn_exports.zig"); pub const host_policy_exports = @import("../qwen4/forward_host_policy_exports.zig"); pub const attn_host_policy_exports = @import("../qwen4/attn_host_policy_exports.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const ubench = @import("../qwen4/ubench_qwen4.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
     pub const mistral5 = struct { const name = "mistral5"; pub const mod = @import("../mistral5/arch.zig"); pub const forward_exports = @import("../mistral5/forward_exports.zig"); pub const host_policy_exports = @import("../mistral5/forward_host_policy_exports.zig"); const chat = @import("../mistral5/mistral5_chat.zig"); pub const config = @import("../mistral5/mistral5_config.zig"); }; // arch:mistral5
+    pub const hy4flash = struct { const name = "hy4flash"; pub const mod = @import("../hy4flash/arch.zig"); pub const forward_exports = @import("../hy4flash/forward_exports.zig"); pub const aux_exports = @import("../hy4flash/aux_exports.zig"); pub const host_policy_exports = @import("../hy4flash/forward_host_policy_exports.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const ubench = @import("../hy4flash/ubench.zig"); pub const config = @import("../hy4flash/hy4_config.zig"); }; // arch:hy4flash
 };
 
 pub const registered_names = meta.registered_names;
@@ -128,6 +128,7 @@ fn exportArchForwardAll() void {
             if (@hasDecl(A, "forward_exports")) A.forward_exports.exportAll();
             if (@hasDecl(A, "attn_exports")) A.attn_exports.exportAll();
             if (@hasDecl(A, "kld_aux_exports")) A.kld_aux_exports.exportAll();
+            if (@hasDecl(A, "aux_exports")) A.aux_exports.exportAll();
         }
     }
 }
@@ -238,7 +239,7 @@ fn registerMixedTestAllC() callconv(.c) void {
 
 /// Exports `sushi_arch_register_all`, `sushi_arch_register_chat_all`, and
 /// `sushi_arch_register_prefix_all` for `-Dunits=true` test binaries with selective local
-/// architectures (`test-deepseek`, `test-qwen`, `test-step5`, `test-mistral5`): local
+/// architectures (`test-deepseek`, `test-qwen`, `test-mistral5`, `test-hy4`): local
 /// architectures build their `ArchVTable` and forward exports directly, while non-local
 /// architectures resolve `sushi_arch_vtable_<arch>` from their precompiled `*_test.o` units,
 /// and chat vtables resolve from `text_chat_test.o` when linked.
@@ -257,6 +258,10 @@ pub fn exportForTestUnits() void {
             const kld_aux_name = @tagName(t) ++ "_kld_aux";
             if (@hasDecl(A, "kld_aux_exports") and @hasField(unit_split.Unit, kld_aux_name) and unit_split.isLocal(@field(unit_split.Unit, kld_aux_name))) {
                 A.kld_aux_exports.exportAll();
+            }
+            const aux_name = @tagName(t) ++ "_aux";
+            if (@hasDecl(A, "aux_exports") and @hasField(unit_split.Unit, aux_name) and unit_split.isLocal(@field(unit_split.Unit, aux_name))) {
+                A.aux_exports.exportAll();
             }
         }
         if (unit_split.call_text_chat_extern) {

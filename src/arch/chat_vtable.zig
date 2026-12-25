@@ -35,7 +35,6 @@ pub const ChatVTable = struct {
     edits_late_system_for: ?*const fn ([]const u8) bool = null,
     has_late_system_template: bool = false,
     late_system_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
-    video_template: ?*const fn (std.mem.Allocator, []const u8) err_name.Result(?[]const u8) = null,
     order_messages: ?*const fn ([]chat.Message) void = null,
     pin: ?ChatPin = null,
     pretok_style: ?meta.PretokStyle = null,
@@ -166,11 +165,6 @@ pub fn build(comptime tag: Tag, comptime Chat: type) ChatVTable {
         .late_system_template = if (@hasDecl(Chat, "lateSystemTemplate")) &struct {
             fn call(a: std.mem.Allocator, tpl: []const u8) err_name.Result(?[]const u8) {
                 return .from(Chat.lateSystemTemplate(a, tpl));
-            }
-        }.call else null,
-        .video_template = if (@hasDecl(Chat, "videoTemplate")) &struct {
-            fn call(a: std.mem.Allocator, tpl: []const u8) err_name.Result(?[]const u8) {
-                return .from(Chat.videoTemplate(a, tpl));
             }
         }.call else null,
         .order_messages = if (@hasDecl(Chat, "orderMessages")) &struct {

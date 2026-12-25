@@ -86,6 +86,12 @@ comptime {
     assertIdenticalUnionLayout(es_cache.CacheUndo, expert_stream_types.CacheUndo);
     assertIdenticalLayout(es_cache.RouteScratch, expert_stream_types.RouteScratchClient);
     assertIdenticalLayout(es_cache.GroupCache, expert_stream_types.GroupCacheClient);
+    if (@sizeOf(es_cache.EvictionPolicy) != @sizeOf(expert_stream_types.EvictionPolicyClient) or
+        @backingInt(es_cache.EvictionPolicy.lru) != @backingInt(expert_stream_types.EvictionPolicyClient.lru) or
+        @backingInt(es_cache.EvictionPolicy.slru) != @backingInt(expert_stream_types.EvictionPolicyClient.slru))
+    {
+        @compileError("EvictionPolicy ABI mismatch between cache.zig and expert_stream_types.zig");
+    }
     assertIdenticalLayout(es_bias_auto.Calibrator, expert_stream_types.bias_auto.CalibratorClient);
     assertIdenticalLayout(es_bias_auto.Adaptive, expert_stream_types.bias_auto.AdaptiveClient);
     assertIdenticalLayout(es_slabs.SlabOperand, expert_stream_types.SlabOperand);
@@ -442,6 +448,16 @@ pub const Impl = struct {
         dst.* = try es_cache.GroupCache.init(allocator, capacity, expert_count);
     }
 
+    pub fn es_gcInitWithPolicy(allocator: std.mem.Allocator, capacity: u16, expert_count: u16, policy_raw: u8, out_gc: *anyopaque) anyerror!void {
+        const dst: *es_cache.GroupCache = @ptrCast(@alignCast(out_gc));
+        const policy: es_cache.EvictionPolicy = switch (policy_raw) {
+            @backingInt(es_cache.EvictionPolicy.lru) => .lru,
+            @backingInt(es_cache.EvictionPolicy.slru) => .slru,
+            else => .slru,
+        };
+        dst.* = try es_cache.GroupCache.initWithPolicy(allocator, capacity, expert_count, policy);
+    }
+
     pub fn es_gcDeinit(gc: *anyopaque) void {
         const ptr: *es_cache.GroupCache = @ptrCast(@alignCast(gc));
         ptr.deinit();
@@ -548,7 +564,7 @@ pub const Impl = struct {
     }
 
     pub fn es_rankPicks(score_raw: u8, logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(score_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(score_raw));
         switch (mode) {
             .sigmoid => es_prefetch_mod.rankPicks(.sigmoid, logits, bias, penalty, out, best),
             .sqrt_softplus => es_prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best),
@@ -741,7 +757,7 @@ pub const Impl = struct {
     }
 
     pub fn es_issueRankedPrefetch(eng: *anyopaque, mode_raw: u8, s: Stream, pred_layer: usize, pred_logits: Arr, bias: []const f32, top_k: usize, prefetch_n: u8, prefetch_m: u8) void {
-        const mode: es_prefetch_mod.PickScore = @enumFromInt(mode_raw);
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(mode_raw));
         switch (mode) {
             .sigmoid => asEng(eng).issueRankedPrefetch(.sigmoid, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),
             .sqrt_softplus => asEng(eng).issueRankedPrefetch(.sqrt_softplus, s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m),
@@ -933,6 +949,10 @@ pub const Impl = struct {
         return asEng(eng).startAsyncWarmCache();
     }
 
+    pub fn es_startPrefetch(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) anyerror!void {
+        return asEng(eng).startPrefetch(credit);
+    }
+
     pub fn es_startPrefetchWithProbe(eng: *anyopaque, tag: []const u8, pct: u8, auto: bool, lead_rows: u8, check_targets_zero: bool, out: *anyopaque) bool {
         const dst: *es_prefetch_mod.ProbeReading = @ptrCast(@alignCast(out));
         dst.* = asEng(eng).startPrefetchWithProbe(tag, pct, auto, lead_rows, check_targets_zero) orelse return false;
@@ -983,14 +1003,30 @@ pub const Impl = struct {
         asEng(eng).stopPrefetcher();
     }
 
-    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) void {
-        asEng(eng).setPrefetchCredit(credit);
+    pub fn es_setPrefetchCredit(eng: *anyopaque, credit: prefetch_plan.PrefetchCredit) bool {
+        return asEng(eng).setPrefetchCredit(credit);
+    }
+
+    pub fn es_prefetchCredit(eng: *const anyopaque, out: *anyopaque) bool {
+        const credit = asEngConst(eng).prefetchCredit() orelse return false;
+        const dst: *prefetch_plan.PrefetchCredit = @ptrCast(@alignCast(out));
+        dst.* = credit;
+        return true;
     }
 };
 
 const test_impl = struct {
     pub fn es_setIoPoolJobHook(eng: *anyopaque, hook: ?*const anyopaque) callconv(.c) void {
         asEng(eng).io_pool.?.job_hook = if (hook) |p| @ptrCast(@alignCast(p)) else null;
+    }
+
+    pub fn es_attachTestFillPool(eng: *anyopaque) callconv(.c) bool {
+        asEng(eng).attachTestFillPool() catch return false;
+        return true;
+    }
+
+    pub fn es_destroyTestFillPool(eng: *anyopaque) callconv(.c) void {
+        asEng(eng).destroyTestFillPool();
     }
 };
 
@@ -1000,6 +1036,8 @@ pub fn exportAll() void {
         unit_call.exportAll("sushi_expert_io_tp_", Impl);
         if (@import("build_options").test_seams) {
             @export(&test_impl.es_setIoPoolJobHook, .{ .name = "sushi_expert_io_tp_test_set_io_pool_job_hook", .visibility = .hidden });
+            @export(&test_impl.es_attachTestFillPool, .{ .name = "sushi_expert_io_tp_test_attach_fill_pool", .visibility = .hidden });
+            @export(&test_impl.es_destroyTestFillPool, .{ .name = "sushi_expert_io_tp_test_destroy_fill_pool", .visibility = .hidden });
         }
     }
 }

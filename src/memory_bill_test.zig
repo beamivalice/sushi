@@ -914,65 +914,6 @@ test "L-78: memory-bill --drop-expert returns built refusal in Report instead of
     try testing.expect(reason.len > 0);
 }
 
-test "R5B-02: resident memory-bill with MTP head bills drafter per-request state and resident concurrency" {
-    if (comptime !@hasField(arch_registry.Tag, "step5")) return error.SkipZigTest;
-    const a = testing.allocator;
-    const io = testing.io;
-    const m_ultra = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    // Minimal 8-layer + 3-MTP-layer resident static-bill fixture (no streaming expert banks -> streaming_layout == null).
-    const cfg =
-        \\{"model_type":"step5_vl","image_token_id":250,"image_token_len":4,"patch_token_len":1,"projector_bias":false,"vision_select_layer":-1,
-        \\ "text_config":{"model_type":"step5","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":8,"num_nextn_predict_layers":3,
-        \\  "rms_norm_eps":1e-5,"fp32_residual_connection":true,"max_position_embeddings":4096,"bos_token_id":0,"eos_token_id":2,
-        \\  "num_attention_heads":16,"num_attention_groups":4,"head_dim":192,"sliding_window":512,"use_head_wise_attn_gate":true,
-        \\  "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention"],
-        \\  "rope_theta":[10000.0,10000.0,10000.0,10000000.0,10000.0,10000.0,10000.0,10000000.0,10000.0,10000.0,10000.0],
-        \\  "partial_rotary_factors":[1.0,1.0,1.0,0.3333333333333333,1.0,1.0,1.0,0.3333333333333333,1.0,1.0,1.0],
-        \\  "swiglu_limits":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],"swiglu_limits_shared":[7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0,7.0],
-        \\  "rope_scaling":{"rope_type":"llama3","factor":1.0,"original_max_position_embeddings":4096,"low_freq_factor":1.0,"high_freq_factor":32.0},
-        \\  "yarn_only_types":["full_attention"],
-        \\  "use_moe":true,"moe_layer_list":[3,4,5,6],"moe_num_experts":8,"moe_top_k":2,"moe_intermediate_size":64,"share_expert_dim":64,
-        \\  "moe_router_scaling_factor":3.0,"norm_expert_weight":true,"use_moe_router_bias":true,"need_fp32_gate":true,
-        \\  "sparse_config":{"enabled":true,"proxy_dim":64,"sparse_indexer_rope_dim":32,"sparse_indexer_use_rope":true,"sparse_indexer_num_heads":16,
-        \\   "sparse_indexer_num_k_heads":1,"num_provider_groups":4,"topk":4,"region_block_size":8,"apply_to_layer_types":["full_attention"]}}}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg });
-
-    const trunk_bytes: usize = 8 * MiB;
-    const mtp_bytes: usize = 4 * MiB;
-    const hdr = try std.fmt.allocPrint(
-        a,
-        "{{\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}," ++
-            "\"model.layers.8.input_layernorm.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}}}",
-        .{ trunk_bytes / 2, trunk_bytes, mtp_bytes / 2, trunk_bytes, trunk_bytes + mtp_bytes },
-    );
-    defer a.free(hdr);
-    try writeSyntheticSafetensors(a, io, tmp.dir, "model-00001-of-00001.safetensors", hdr, trunk_bytes + mtp_bytes);
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "model.safetensors.index.json",
-        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\",\"model.layers.8.input_layernorm.weight\":\"model-00001-of-00001.safetensors\"}}",
-    });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-
-    var r_on = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = true, .max_concurrent = 4 }, m_ultra);
-    defer r_on.deinit(a);
-    var r_off = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false, .max_concurrent = 4 }, m_ultra);
-    defer r_off.deinit(a);
-
-    try testing.expect(r_on.resident_experts);
-    try testing.expect(r_on.mtp_on and r_on.weights_mtp_bytes == mtp_bytes);
-    try testing.expect(!r_off.mtp_on and r_off.weights_mtp_bytes == 0);
-    try testing.expect(r_on.request_fixed_bytes > r_off.request_fixed_bytes);
-    try testing.expectEqual(@as(u32, 4), r_on.max_concurrent);
-    try testing.expectEqual(@as(u32, 4), r_off.max_concurrent);
-}
-
 test "memory-bill: static-bill model with serve_defaults.context below window defaults to serve_defaults, admits explicit --ctx-size up to window, and refuses past window" {
     if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1373,4 +1314,439 @@ test "memory_bill: dual --memory-budget-gb + --weight-budget-gb parse, validate 
     const over_alias = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "48", "--ssd-budget-gb", "50" });
     try testing.expect(over_alias == .err);
     try testing.expectEqual(memory_bill.ParseError.ConflictingFlags, over_alias.err.code);
+}
+
+test "splithunt_slice2: S1-1 buildHost preserves pure-CPU StateVTable, OfflineVTable, and SchedVTable hooks" {
+    const model_mod = @import("model.zig");
+    const arch_meta = @import("arch/meta.zig");
+    const arch_vtable = @import("arch/vtable.zig");
+    const arch_handle = @import("arch/handle.zig");
+    const arch_offline = @import("arch/offline.zig");
+    const trunk_types = @import("trunk_types.zig");
+
+    if (comptime @hasField(arch_meta.Tag, "mistral5")) {
+        const m5_cfg: model_mod.ModelConfig = .{ .model_type = "mistral5" };
+        try testing.expectEqual(@as(?usize, 8), arch_handle.verifyRowsMax(&m5_cfg));
+        try testing.expect(arch_handle.keepsRequest(.mistral5));
+        const st = arch_vtable.get(.mistral5).state;
+        try testing.expect(st.init_request != null);
+        try testing.expect(st.ctx_for_slot != null);
+        try testing.expect(st.request_of_ctx != null);
+    }
+    if (comptime @hasField(arch_meta.Tag, "dsv41")) {
+        const dsv_cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+        try testing.expect(arch_handle.keepsRequest(.dsv41));
+        const st = arch_vtable.get(.dsv41).state;
+        const init_req = st.init_request orelse return error.TestUnexpectedResult;
+        try testing.expect(st.ctx_for_slot != null);
+        try testing.expect(st.request_of_ctx != null);
+        try testing.expect(st.request_ablated != null);
+        try testing.expect(st.stamp_request != null);
+
+        // OOM on SlotRequest.createHost must not leak; success path round-trips ctx_for_slot/request_of_ctx/ablation.
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try expectError(error.OutOfMemory, init_req(failing.allocator(), &dsv_cfg).unwrap());
+
+        var sr = (try init_req(testing.allocator, &dsv_cfg).unwrap()) orelse return error.TestUnexpectedResult;
+        defer sr.deinit();
+        try testing.expectEqual(@as(u64, 0), sr.residentBytes());
+        var fwd_ctx: trunk_types.ForwardCtx = undefined;
+        fwd_ctx.arch_ctx = arch_handle.ctxForSlot(&sr);
+        const req_ref = arch_handle.requestOf(&fwd_ctx) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(arch_meta.Tag.dsv41, req_ref.arch());
+        try testing.expectEqual(@as(usize, 0), req_ref.position());
+        try testing.expect(!st.request_ablated.?(sr.ptr));
+        st.stamp_request.?(sr.ptr, .{ .direction = &.{1.0}, .strength = 0.5, .profile_idx = 0, .hash = 1 }, @splat(0xab));
+        try testing.expect(st.request_ablated.?(sr.ptr));
+
+        const cancel_cp = arch_vtable.get(.dsv41).sched.cancelled_needs_checkpoints orelse return error.TestUnexpectedResult;
+        try testing.expect(cancel_cp());
+    }
+    if (comptime @hasField(arch_meta.Tag, "qwen4")) {
+        const q4_cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .hidden_size = 2560, .hc_count = 4 };
+        try testing.expectEqual(@as(usize, 10240), arch_offline.hiddenCaptureWidth(&q4_cfg));
+        const naming = arch_offline.imatrixNaming("qwen4_exp") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("model.language_model.layers.", naming.layer_prefix);
+
+        const pos = [_]i32{ 0, 1, 2, 0, 1, 2, 0, 1, 2 };
+        var ctx: arch_handle.Ctx = .{};
+        arch_handle.setMrope(&q4_cfg, &ctx, &pos, 3, -4);
+        const mpos = arch_handle.mropeOf(&ctx) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 3), mpos.total);
+        try testing.expectEqual(@as(i32, -4), mpos.delta);
+        arch_handle.setVerifyRows(&q4_cfg, &ctx, true);
+        arch_handle.setLayerCapture(&q4_cfg, &ctx, null, true);
+    }
+}
+
+test "splithunt_slice2: S1-4 vtable_builder.validateContracts does not gate Cooler checks on removed Mod.cooler decl" {
+    const src = @embedFile("arch/vtable_builder.zig");
+    try testing.expect(std.mem.indexOf(u8, src, "@hasDecl(Mod, \"cooler\")") == null);
+    try testing.expect(std.mem.indexOf(u8, src, "@hasDecl(Mod, \"cooler_contract\")") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "@hasDecl(Mod.sched, \"coolerRows\")") != null);
+}
+
+test "splithunt_slice2: S1-5 arch cross-unit callback fields in sched_types, kv_offload, and handles use callconv(.c)" {
+    const sched_types = @import("arch/sched_types.zig");
+    const arch_kv = @import("arch/kv_offload.zig");
+    const arch_handles = @import("arch/handles.zig");
+    const arch_meta = @import("arch/meta.zig");
+    const generate = @import("generate.zig");
+
+    const Check = struct {
+        fn isCabiValue(comptime T: type) bool {
+            if (T == std.mem.Allocator) return false;
+            return switch (@typeInfo(T)) {
+                .error_set, .error_union => false,
+                .pointer => |p| p.size != .slice,
+                .optional => |o| @typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size != .slice,
+                else => true,
+            };
+        }
+
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            if (!c.@"fn".attrs.@"callconv".eql(.c)) return false;
+            if (c.@"fn".return_type) |rt| {
+                if (!isCabiValue(rt)) return false;
+            }
+            inline for (c.@"fn".param_types) |pt_opt| {
+                if (pt_opt) |pt| {
+                    if (!isCabiValue(pt)) return false;
+                }
+            }
+            return true;
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(sched_types.BatchCtx);
+    violations += Check.checkStruct(sched_types.LoadedView);
+    violations += Check.checkStruct(sched_types.SlotView);
+    violations += Check.checkStruct(arch_kv.KvpPinGuard);
+    violations += Check.checkStruct(arch_handles.RequestRef);
+    violations += Check.checkStruct(arch_handles.SlotRequest);
+    violations += Check.checkStruct(arch_handles.PrefixCacheState);
+
+    try testing.expectEqual(@as(usize, 0), violations);
+
+    // Runtime C-ABI callback round-trip for SlotView.setFusedSample, LoadedView.syncParked, and BatchCtx.publishSpeculativeBlock.
+    var synced: usize = 0;
+    var fused: ?i32 = -1;
+    var pub_sum: u64 = 0;
+    var pub_len: usize = 0;
+    const Callbacks = struct {
+        fn sync(raw: *anyopaque) callconv(.c) void {
+            const p: *usize = @ptrCast(@alignCast(raw));
+            p.* += 1;
+        }
+        fn setFused(raw: *anyopaque, has: bool, tok: i32) callconv(.c) void {
+            const p: *?i32 = @ptrCast(@alignCast(raw));
+            p.* = if (has) tok else null;
+        }
+        fn publish(sch_raw: *anyopaque, slot_raw: *anyopaque, _: *generate.Generator, ptr: [*]const u32, len: usize) callconv(.c) void {
+            const sum_p: *u64 = @ptrCast(@alignCast(sch_raw));
+            const len_p: *usize = @ptrCast(@alignCast(slot_raw));
+            len_p.* = len;
+            for (ptr[0..len]) |t| sum_p.* += t;
+        }
+    };
+    const lv: sched_types.LoadedView = .{ .raw = @ptrCast(&synced), .sync_parked_fn = Callbacks.sync };
+    lv.syncParked();
+    try testing.expectEqual(@as(usize, 1), synced);
+
+    var sv: sched_types.SlotView = undefined;
+    sv.raw = @ptrCast(&fused);
+    sv.set_fused_sample_fn = Callbacks.setFused;
+    sv.setFusedSample(42);
+    try testing.expectEqual(@as(?i32, 42), fused);
+    sv.setFusedSample(null);
+    try testing.expectEqual(@as(?i32, null), fused);
+
+    sv.raw = @ptrCast(&pub_len);
+    const bc: sched_types.BatchCtx = .{ .io = testing.io, .sch_raw = @ptrCast(&pub_sum), .publish_spec_block_fn = Callbacks.publish };
+    var dummy_gen: generate.Generator = undefined;
+    bc.publishSpeculativeBlock(&sv, &dummy_gen, &.{ 7, 11, 13 });
+    try testing.expectEqual(@as(usize, 3), pub_len);
+    try testing.expectEqual(@as(u64, 31), pub_sum);
+
+    // SlotRequest / RequestRef / PrefixCacheState round-trip.
+    const tags = comptime std.meta.tags(arch_meta.Tag);
+    if (comptime tags.len > 0) {
+        const DummyReq = struct {
+            offset: usize = 19,
+            resets: usize = 0,
+            pub fn deinit(_: *@This()) void {}
+            pub fn reset(self: *@This()) void {
+                self.resets += 1;
+            }
+            pub fn residentBytes(_: *const @This()) u64 {
+                return 4096;
+            }
+        };
+        var sr = try arch_handles.SlotRequest.create(tags[0], testing.allocator, DummyReq{});
+        defer sr.deinit();
+        try testing.expectEqual(@as(usize, 19), sr.ref().position());
+        try testing.expectEqual(@as(u64, 4096), sr.residentBytes());
+        sr.reset();
+        try testing.expectEqual(@as(usize, 1), sr.as(tags[0], DummyReq).?.resets);
+    }
+}
+
+test "splithunt_slice2: S2-1a kv_cache_io and prefix_cache cross-unit callbacks use callconv(.c) and CResult" {
+    const err_name = @import("err_name.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+    const kv_disk_client = @import("kv_disk_client.zig");
+    const kv_disk_restore = @import("kv_disk_restore.zig");
+    const kv_disk_types = @import("kv_disk_types.zig");
+    const pc_types = @import("prefix_cache_types.zig");
+    const safetensors = @import("safetensors.zig");
+
+    comptime kv_disk_client.assertIdenticalLayout(kv_call.PointSink, kv_disk_restore.PointSink);
+
+    const Check = struct {
+        fn isCabiValue(comptime T: type) bool {
+            if (T == std.mem.Allocator) return false;
+            return switch (@typeInfo(T)) {
+                .error_set, .error_union => false,
+                .pointer => |p| p.size != .slice,
+                .optional => |o| @typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size != .slice,
+                else => true,
+            };
+        }
+
+        fn isCabiFnPtr(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            if (!c.@"fn".attrs.@"callconv".eql(.c)) return false;
+            inline for (c.@"fn".param_types) |pt_opt| {
+                if (pt_opt) |pt| {
+                    if (!isCabiValue(pt)) return false;
+                }
+            }
+            return true;
+        }
+
+        fn hasValidCabiReturn(comptime T: type) bool {
+            const inner = switch (@typeInfo(T)) {
+                .optional => |o| o.child,
+                else => T,
+            };
+            const p = @typeInfo(inner);
+            if (p != .pointer) return true;
+            const c = @typeInfo(p.pointer.child);
+            if (c != .@"fn") return true;
+            const rt = c.@"fn".return_type orelse return false;
+            return rt == err_name.CResult or rt == bool;
+        }
+
+        fn checkStruct(comptime S: type) usize {
+            var bad: usize = 0;
+            inline for (@typeInfo(S).@"struct".field_types) |ftype| {
+                if (!isCabiFnPtr(ftype)) bad += 1;
+                if (!hasValidCabiReturn(ftype)) bad += 1;
+            }
+            return bad;
+        }
+    };
+
+    var violations: usize = 0;
+    violations += Check.checkStruct(kv_call.PointSink);
+    violations += Check.checkStruct(kv_disk_restore.PointSink);
+    violations += Check.checkStruct(kv_call.AbiSpeller);
+    violations += Check.checkStruct(pc_types.PendingRestore);
+    violations += Check.checkStruct(kv_disk_types.MediaLimits.Rule);
+
+    try testing.expectEqual(@as(usize, 0), violations);
+
+    // Runtime round-trips for PointSink, PendingRestore, and MediaLimits.Rule.
+    var buf = [_]u8{ 1, 2, 3, 4 };
+    const SinkCtx = struct {
+        slice: []u8,
+        meta_layers: usize = 0,
+        fn dest(ctx: *anyopaque, li: usize, field: u8, _: usize, _: *const safetensors.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (li == 99) return .fail(error.DiskCacheCorruptSsm);
+            if (field == 1) {
+                out_ptr.* = null;
+                out_len.* = 0;
+                return .success();
+            }
+            out_ptr.* = s.slice.ptr;
+            out_len.* = s.slice.len;
+            return .success();
+        }
+        fn onMeta(ctx: *anyopaque, file_layers: usize) callconv(.c) err_name.CResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.meta_layers = file_layers;
+            return .success();
+        }
+    };
+    var sctx: SinkCtx = .{ .slice = &buf };
+    const sink: kv_call.PointSink = .{ .ctx = &sctx, .dest = SinkCtx.dest, .on_meta = SinkCtx.onMeta };
+    const named: safetensors.Named = .{ .key = "l0.conv", .dtype = .uint8, .shape = &.{4} };
+    try sink.callOnMeta(12);
+    try testing.expectEqual(@as(usize, 12), sctx.meta_layers);
+    try testing.expectEqual(@as(usize, 4), (try sink.callDest(0, 0, 0, named)).?.len);
+    try testing.expectEqual(@as(?[]u8, null), try sink.callDest(0, 1, 0, named));
+    try expectError(error.DiskCacheCorruptSsm, sink.callDest(99, 0, 0, named));
+    try expectError(error.DiskCacheCorruptSsm, sink.callAuxDest(0, named));
+
+    const PrCtx = struct {
+        steps: usize = 0,
+        fn step(ctx: *anyopaque, _: u64, more_out: *bool) callconv(.c) err_name.CResult {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.steps += 1;
+            if (s.steps == 3) return .fail(error.ReadCorrupt);
+            more_out.* = s.steps == 1;
+            return .success();
+        }
+        fn finish(_: *anyopaque, failed: err_name.CResult, out: *pc_types.LookupResult) callconv(.c) bool {
+            if (!failed.ok) return false;
+            out.* = .{ .matched = 512, .full_match = true };
+            return true;
+        }
+    };
+    var pctx: PrCtx = .{};
+    const pr: pc_types.PendingRestore = .{ .ctx = &pctx, .step = PrCtx.step, .finish = PrCtx.finish };
+    try testing.expect(try pr.callStep(1024));
+    try testing.expect(!(try pr.callStep(1024)));
+    try expectError(error.ReadCorrupt, pr.callStep(1024));
+    try testing.expectEqual(@as(usize, 512), pr.callFinish(null).?.matched);
+    try testing.expectEqual(@as(?pc_types.LookupResult, null), pr.callFinish(error.Cancelled));
+
+    const RuleCtx = struct {
+        fn limitFor(_: *const anyopaque, _: u64, has_start: bool, start: u32, out: *u32) callconv(.c) bool {
+            if (!has_start) return false;
+            out.* = start;
+            return true;
+        }
+    };
+    var rdummy: u8 = 0;
+    const limits: kv_disk_types.MediaLimits = .{ .rule = .{ .ctx = &rdummy, .limitFor = RuleCtx.limitFor } };
+    try testing.expectEqual(@as(usize, 0), limits.ceilingFor(1, null));
+    try testing.expectEqual(@as(usize, 128), limits.ceilingFor(1, 128));
+}
+
+test "splithunt_slice2: S2-4 disk_placement_client, prefix_cache_client, and decode_tick preserve latched EngineFailed names" {
+    const err_name = @import("err_name.zig");
+    const mlx = @import("tensor.zig");
+    const disk_placement_client = @import("disk_placement_client.zig");
+
+    const dp_src = @embedFile("disk_placement_client.zig");
+    const pc_src = @embedFile("prefix_cache_client.zig");
+    const dt_src = @embedFile("scheduler/decode_tick.zig");
+
+    try testing.expect(std.mem.indexOf(u8, dp_src, "@errorName(") == null);
+    try testing.expect(std.mem.indexOf(u8, pc_src, "@errorName(") == null);
+    try testing.expect(std.mem.indexOf(u8, dt_src, "@errorName(") == null);
+
+    // Runtime verification: unmapped cross-unit error latched behind `error.EngineFailed` survives
+    // `err_name.format`, `mlx.settledErrorName`, and `disk_placement_client.kvOffloadInitError`.
+    err_name.clearLast();
+    defer err_name.clearLast();
+    const unmapped = err_name.toError("CustomCrossUnitDecodeFault");
+    try testing.expectEqual(error.EngineFailed, unmapped);
+    try testing.expectEqualStrings("CustomCrossUnitDecodeFault", err_name.format(unmapped));
+    try testing.expectEqualStrings("CustomCrossUnitDecodeFault", mlx.settledErrorName(unmapped));
+
+    const passthrough = disk_placement_client.kvOffloadInitError("/tmp/nonexistent", unmapped);
+    try testing.expectEqual(error.EngineFailed, passthrough);
+    try testing.expectEqualStrings("CustomCrossUnitDecodeFault", err_name.format(passthrough));
+
+    try testing.expectEqual(error.KvOffloadDirInvalid, disk_placement_client.kvOffloadInitError("/tmp/nonexistent", error.DirInvalid));
+    try testing.expectEqualStrings("NoValidProtocolToken", err_name.format(error.NoValidProtocolToken));
+    try testing.expectEqualStrings("OutOfMemory", err_name.format(error.OutOfMemory));
+}
+
+test "billing ledger: decide waits on pending media release and Reservation.give releases state and media atomically" {
+    const ledger_mod = @import("billing/ledger.zig");
+
+    // 1. Media-only running bytes (state == 0, media > 0) must return .wait when freeing running bytes makes room.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(1000);
+        try l.reserve(.weights, 600, null);
+        try l.reserve(.media, 300, null);
+
+        const snap = l.snapshot();
+        try testing.expectEqual(@as(u64, 0), snap.of(.state));
+        try testing.expectEqual(@as(u64, 300), snap.of(.media));
+        try testing.expectEqual(ledger_mod.Verdict.admit, ledger_mod.decide(snap, 100));
+        try testing.expectEqual(ledger_mod.Verdict.wait, ledger_mod.decide(snap, 400));
+        try testing.expectEqual(ledger_mod.Verdict.refuse, ledger_mod.decide(snap, 401));
+    }
+
+    // 2. releaseMany clamps underflows, drops live_seen, and updates total atomically.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(2000);
+        try l.reserveMany(&.{ .{ .state, 400 }, .{ .media, 250 } }, null);
+        l.setLiveSeen(350);
+        l.releaseMany(&.{ .{ .state, 500 }, .{ .media, 250 } });
+        const snap = l.snapshot();
+        try testing.expectEqual(@as(u64, 0), snap.of(.state));
+        try testing.expectEqual(@as(u64, 0), snap.of(.media));
+        try testing.expectEqual(@as(u64, 0), snap.committed);
+        try testing.expectEqual(@as(u64, 0), l.liveSeen());
+        try testing.expectEqual(@as(u64, 1), l.releaseUnderflows());
+    }
+
+    // 3. Concurrent Reservation.take/give vs snapshot() never exposes a torn state/media pair or false .refuse.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(1000);
+        try l.reserve(.weights, 500, null);
+        const r: ledger_mod.Reservation = .{ .reach = 200, .media = 250 };
+
+        var done = std.atomic.Value(bool).init(false);
+        var torn = std.atomic.Value(u64).init(0);
+        var false_refuse = std.atomic.Value(u64).init(0);
+
+        const reader = try std.Thread.spawn(.{}, struct {
+            fn run(lp: *const ledger_mod.Ledger, stop: *const std.atomic.Value(bool), torn_cnt: *std.atomic.Value(u64), refuse_cnt: *std.atomic.Value(u64)) void {
+                while (!stop.load(.acquire)) {
+                    const s = lp.snapshot();
+                    const has_state = s.of(.state) != 0;
+                    const has_media = s.of(.media) != 0;
+                    if (has_state != has_media) _ = torn_cnt.fetchAdd(1, .monotonic);
+                    const v = ledger_mod.decide(s, 450);
+                    if (v == .refuse) _ = refuse_cnt.fetchAdd(1, .monotonic);
+                }
+            }
+        }.run, .{ &l, &done, &torn, &false_refuse });
+
+        var why: ledger_mod.Refusal = undefined;
+        for (0..20_000) |_| {
+            try r.take(&l, &why);
+            r.give(&l);
+        }
+        done.store(true, .release);
+        reader.join();
+
+        try testing.expectEqual(@as(u64, 0), torn.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), false_refuse.load(.monotonic));
+        try testing.expectEqual(@as(u64, 500), l.committed());
+    }
 }

@@ -83,6 +83,14 @@ fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedTool
     };
 }
 
+/// Whether `s` begins a JSON object with a quoted key (`{` + optional whitespace + `"`),
+/// matching `tool_reading.genericToolTagReadsAsCall` so empty `<tool name="X">`, `<tool name="X">{`,
+/// and prose mentions never fabricate a synthetic `{}` call.
+fn startsJsonObjectKey(s: []const u8) bool {
+    return std.mem.startsWith(u8, s, "{") and
+        std.mem.startsWith(u8, std.mem.trimStart(u8, s[1..], " \t\n\r"), "\"");
+}
+
 fn bareJsonEncloses(text: []const u8, target_pos: usize) bool {
     var prefix = std.mem.trimStart(u8, text[0..target_pos], " \t\n\r");
     if (std.mem.startsWith(u8, prefix, "```")) {
@@ -428,11 +436,23 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 search_pos = effective_text.len;
                 continue;
             }
-            // JSON dialect cut off INSIDE the object (EOS mid-string on a
-            // large edit): nothing balances, but a top-level `"name"` key is
-            // still the tool. NAME + `{}`, never a fragment.
-            if (truncatedJsonCallName(truncated_json_tail)) |name| {
-                const name_owned = try allocator.dupe(u8, name);
+            // Attribute shape (`<tool_call name="X">{...` cut off mid-body) takes
+            // precedence so a legitimate `"name"` parameter is never stolen as the tool name.
+            // Otherwise, JSON dialect cut off INSIDE the object (EOS mid-string on a
+            // large edit): nothing balances, but a top-level `"name"` key is still the tool.
+            // NAME + `{}`, never a fragment.
+            if (attr_name) |an| {
+                if (an.len > 0 and startsJsonObjectKey(truncated_json_tail)) {
+                    fallback = true;
+                    const name_owned = try allocator.dupe(u8, an);
+                    errdefer allocator.free(name_owned);
+                    const args_owned = try allocator.dupe(u8, "{}");
+                    errdefer allocator.free(args_owned);
+                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                    search_pos = effective_text.len;
+                    continue;
+                }
+            } else if (try truncatedJsonCallName(allocator, truncated_json_tail)) |name_owned| {
                 errdefer allocator.free(name_owned);
                 const args_owned = try allocator.dupe(u8, "{}");
                 errdefer allocator.free(args_owned);
@@ -561,7 +581,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     if (parsed_json or calls.items.len == 0) {
         const open = if (json_first) early_open else try appendBareJsonCalls(allocator, effective_text, &calls, sink);
         if (open) |tail| {
-            open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
+            open_bare.* = try truncatedJsonCallName(allocator, tail);
             owned_open_bare = open_bare.* != null;
         }
         // Everything appended in this block was inferred from BARE JSON — no

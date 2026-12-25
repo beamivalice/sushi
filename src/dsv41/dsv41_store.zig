@@ -130,6 +130,9 @@ pub const ring_slack: usize = cfg_mod.ring_slack;
 pub const max_verify_slack: usize = cfg_mod.max_verify_slack;
 pub const isValidVerifySlackCap = cfg_mod.isValidVerifySlackCap;
 pub const isValidWindowCap = cfg_mod.isValidWindowCap;
+pub const packed_slack_footer_magic = cfg_mod.packed_slack_footer_magic;
+pub const packed_slack_footer_bytes = cfg_mod.packed_slack_footer_bytes;
+pub const resolvePackedStateLayout = cfg_mod.resolvePackedStateLayout;
 /// Maximum rows of a single request's attention segment (`<= ring_slack` joined, `<= verify_rows` solo).
 pub const slot_row_cap: usize = @max(cfg_mod.verify_rows, cfg_mod.ring_slack);
 

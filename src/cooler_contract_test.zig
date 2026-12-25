@@ -560,7 +560,7 @@ fn layoutKey(config: *const model_mod.ModelConfig) u3 {
     const streamed = config.expert_streaming and !config.expert_resident;
     const pair_major = config.expert_tile_order == .pair_major;
     const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
-        .bf16_fused, .bf16_individual, .bf16_split => true,
+        .bf16_fused, .bf16_individual => true,
         .quantized_split, .trellis_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
     };
     return @as(u3, @intFromBool(streamed)) |
@@ -582,8 +582,7 @@ fn eachOf(comptime which: Which, comptime body: fn (comptime C: type, dir: []con
     const sel = selection();
     var set_buf: [16]bool = undefined;
     if (skipsUpFront(sel, fixturesSet(which, &set_buf))) return error.SkipZigTest;
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer test_support.restoreEngine(was_enabled);
     var tally: Tally = .{};
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
@@ -664,15 +663,15 @@ test "cooler contract runner: SUSHI_CONTRACT_FIXTURE names the fixtures a run ta
 test "cooler contract runner: a pair runs when the selection names either arch's fixture, and only where both fixtures are set" {
     const dsv41 = [_][:0]const u8{ "DSV41_STQ_TINY", "DSV41_STQ_TINY_PM", "DSV41_TINY" };
     const qwen4 = [_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL", "QWEN4_BF16_TINY" };
-    const step5 = [_][:0]const u8{"STEP5_BF16_TINY"};
-    try testing.expect(pairChosen(null, &dsv41, &step5, true, true));
-    try testing.expect(!pairChosen(null, &dsv41, &step5, true, false));
-    try testing.expect(!pairChosen(null, &dsv41, &step5, false, true));
-    try testing.expect(pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, true));
-    try testing.expect(pairChosen("STEP5_BF16_TINY", &step5, &dsv41, true, true));
-    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &qwen4, true, true));
+    const mistral5 = [_][:0]const u8{"MISTRAL5_TINY"};
+    try testing.expect(pairChosen(null, &dsv41, &mistral5, true, true));
+    try testing.expect(!pairChosen(null, &dsv41, &mistral5, true, false));
+    try testing.expect(!pairChosen(null, &dsv41, &mistral5, false, true));
+    try testing.expect(pairChosen("MISTRAL5_TINY", &dsv41, &mistral5, true, true));
+    try testing.expect(pairChosen("MISTRAL5_TINY", &mistral5, &dsv41, true, true));
+    try testing.expect(!pairChosen("MISTRAL5_TINY", &dsv41, &qwen4, true, true));
     try testing.expect(pairChosen("DSV41_STQ_TINY_PM", &dsv41, &qwen4, true, true));
-    try testing.expect(!pairChosen("STEP5_BF16_TINY", &dsv41, &step5, true, false));
+    try testing.expect(!pairChosen("MISTRAL5_TINY", &dsv41, &mistral5, true, false));
 }
 
 test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and streamed layouts stay distinct" {
@@ -1102,8 +1101,7 @@ fn qwenServedOn(envs: []const [:0]const u8, comptime body: fn (comptime Q: type,
 
 pub fn servedOn(comptime arch: []const u8, envs: []const [:0]const u8, comptime body: fn (comptime Q: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer test_support.restoreEngine(was_enabled);
     defer mlx.engine.fault.disarm();
     const Q = ContractOf(arch);
@@ -1416,4 +1414,42 @@ pub fn inUsePeak(ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!void) !
     try body(ctx);
     mlx.engine.close();
     return mlx.engine.poolPeak(.process) -| in0;
+}
+
+test "S4-3: mlx.resetDtypeTraceForTest trampolines across cooler_call" {
+    const tag = "s4_3_dtype_trace_cross_unit";
+    mlx.resetDtypeTraceForTest();
+    defer mlx.resetDtypeTraceForTest();
+    try testing.expect(mlx.dtypeTraceArm(tag));
+    try testing.expect(!mlx.dtypeTraceArm(tag));
+    mlx.resetDtypeTraceForTest();
+    try testing.expect(mlx.dtypeTraceArm(tag));
+}
+
+test "S4-4: core.doubleReleases trampolines across cooler_call and double_releases is private" {
+    const core = @import("tensor/core.zig");
+    comptime std.debug.assert(!@hasDecl(core, "double_releases"));
+    const before = core.doubleReleases();
+    var fake: core.Tensor = undefined;
+    fake.live = false;
+    core.release(&fake);
+    try testing.expect(mlx.takeErrorIf("released twice"));
+    try testing.expectEqual(before + 1, core.doubleReleases());
+}
+
+test "S4-5: core.rdma_cb_stride is private and route.setEnabled trampolines across cooler_call" {
+    const core = @import("tensor/core.zig");
+    const route = @import("tensor/route.zig");
+    comptime std.debug.assert(!@hasDecl(core, "rdma_cb_stride"));
+    const prev_stride = core.rdmaCbStride();
+    defer core.setRdmaCbStride(prev_stride);
+    core.setRdmaCbStride(2);
+    try testing.expectEqual(@as(u32, 2), core.rdmaCbStride());
+    const prev_enabled = route.setEnabled(true);
+    defer _ = route.setEnabled(prev_enabled);
+    try testing.expect(route.isEnabled());
+    try testing.expect(mlx.engine.isEnabled());
+    _ = mlx.engine.setEnabled(false);
+    try testing.expect(!route.isEnabled());
+    try testing.expect(!mlx.engine.isEnabled());
 }

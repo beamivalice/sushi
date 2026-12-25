@@ -28,9 +28,6 @@ pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
-pub const has_step5 = @hasField(@import("arch/meta.zig").Tag, "step5");
-pub const step5_config = if (has_step5) @import("arch/registry.zig").Mod(.step5).step5_config else struct {};
-pub const step5_census = if (has_step5) @import("arch/registry.zig").Mod(.step5).step5_census else struct {};
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
@@ -38,6 +35,13 @@ pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
 pub const mistral5_fixtures = @import("mistral5/mistral5_fixtures.zig");
+const hy4_decls = struct {
+    pub const config = @import("hy4flash/hy4_config.zig"); // arch:hy4flash
+    pub const census = @import("hy4flash/hy4_census.zig"); // arch:hy4flash
+};
+pub const has_hy4: bool = @hasDecl(hy4_decls, "config");
+pub const hy4_config = if (has_hy4) hy4_decls.config else struct {};
+pub const hy4_census = if (has_hy4) hy4_decls.census else struct {};
 
 comptime {
     _ = @import("test_rest.zig");

@@ -25,7 +25,6 @@ pub const ADMITTED_SAMPLE = spec.ADMITTED_SAMPLE;
 pub const kFromPackedDim = spec.kFromPackedDim;
 pub const TileOrder = spec.TileOrder;
 
-
 pub fn f16BitsToF32(bits: u16) f32 {
     return @floatCast(@as(f16, @bitCast(bits)));
 }

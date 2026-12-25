@@ -599,7 +599,9 @@ const SelLayer = struct {
     }
 };
 
-fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+const LayerFlip = enum { none, route, attn };
+
+fn layerFlipKind(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !LayerFlip {
     var cand_a = try SelLayer.load(sc, a, "cand", li);
     defer if (cand_a) |*x| x.deinit();
     var cand_b = if (cand_a != null) (try SelLayer.load(sc, b, "cand", li)) orelse return error.TraceMissing else null;
@@ -612,7 +614,8 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
     defer ra.deinit();
     var rb = try RouteLayer.load(sc, m, li, b);
     defer rb.deinit();
-    var flipped = false;
+    var attn_flipped = false;
+    var route_flipped = false;
     for (0..rows) |row| {
         if (cand_a) |*ca| {
             var x = try ca.rowAt(row);
@@ -621,7 +624,7 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("cand", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
         if (idx_a) |*ia| {
@@ -631,12 +634,18 @@ fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Tr
             defer y.deinit();
             if (!x.sameSet(&y)) {
                 try expectTie("index", li, &x, &y);
-                flipped = true;
+                attn_flipped = true;
             }
         }
-        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) flipped = true;
+        if (try routeRowDiffers(li, ra.rowAt(row), rb.rowAt(row))) route_flipped = true;
     }
-    return flipped;
+    if (attn_flipped) return .attn;
+    if (route_flipped) return .route;
+    return .none;
+}
+
+fn layerDiffers(sc: *Scope, m: *const model.Model, li: usize, a: *const w_mod.Trace, b: *const w_mod.Trace, rows: usize) !bool {
+    return (try layerFlipKind(sc, m, li, a, b, rows)) != .none;
 }
 
 fn cosine(a: []const f32, b: []const f32) f64 {
@@ -1119,7 +1128,7 @@ fn enablePrefetch(served: *StqServed, lead_rows: u8, n: u8, m: u8) !void {
     served.m.prefetch_m = m;
 }
 
-/// Every pool of a layer: recency, residency and the tick.
+/// Every pool of a layer: recency, residency, SLRU segments, and counters.
 fn poolState(layer: anytype) ![]expert_cache.GroupCache {
     const gl = layer.grouped.?;
     const out = try testing.allocator.alloc(expert_cache.GroupCache, gl.groups.count);
@@ -1129,6 +1138,8 @@ fn poolState(layer: anytype) ![]expert_cache.GroupCache {
         o.slot_to_expert = try testing.allocator.dupe(u16, c.slot_to_expert);
         o.ages = try testing.allocator.dupe(u64, c.ages);
         o.ready = try testing.allocator.dupe(bool, c.ready);
+        o.prefetch_seq = try testing.allocator.dupe(u64, c.prefetch_seq);
+        o.segments = try testing.allocator.dupe(u8, c.segments);
     }
     return out;
 }
@@ -1139,6 +1150,8 @@ fn freePoolState(pools: []expert_cache.GroupCache) void {
         testing.allocator.free(c.slot_to_expert);
         testing.allocator.free(c.ages);
         testing.allocator.free(c.ready);
+        testing.allocator.free(c.prefetch_seq);
+        testing.allocator.free(c.segments);
     }
     testing.allocator.free(pools);
 }
@@ -1150,7 +1163,11 @@ fn expectPoolsAre(want: []const expert_cache.GroupCache, layer: anytype) !void {
         try testing.expectEqualSlices(u16, w.slot_to_expert, c.slot_to_expert);
         try testing.expectEqualSlices(u64, w.ages, c.ages);
         try testing.expectEqualSlices(bool, w.ready, c.ready);
+        try testing.expectEqualSlices(u64, w.prefetch_seq, c.prefetch_seq);
+        try testing.expectEqualSlices(u8, w.segments, c.segments);
         try testing.expectEqual(w.tick, c.tick);
+        try testing.expectEqual(w.next_prefetch_seq, c.next_prefetch_seq);
+        try testing.expectEqual(w.protected_count, c.protected_count);
     }
 }
 
@@ -2491,21 +2508,72 @@ test "dsv41 stq: the served path is no farther from the f32 CPU truth than the G
     served.m.trace = null;
     defer _ = mlx.mlx_array_free(sl);
 
-    for (0..5) |li| for ([_][]const u8{ "attn_in", "attn", "ffn", "stream" }) |nm| {
-        var nb: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
-        const t = traceOf(&sc, &tt, name) catch continue;
-        defer testing.allocator.free(t);
-        const a = try traceOf(&sc, &wt, name);
-        defer testing.allocator.free(a);
-        const b = try traceOf(&sc, &st, name);
-        defer testing.allocator.free(b);
-        const twin_err = relErr(a, t);
-        const served_err = relErr(b, t);
-        if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq truth {s}: twin {e:.3} served {e:.3}\n", .{ name, twin_err, served_err });
-        const near_twin = !mlx.engine.tf32Units() or served_err <= twin_err + NO_WORSE_F16_ULPS * F16_ULP;
-        try testing.expect(near_twin and served_err < 2e-2);
-    };
+    // Under TF32, verify every layer up to the first verified top-k near-tie flip (`layerFlipKind` checks
+    // `expectTie` on any flipped index/cand pick and `routeRowDiffers` on any flipped route pick), plus
+    // every pre-flip trace on the flipped layer itself (`attn_in`/`sa_q`/`sa_kv` for an attention-selection
+    // flip, or `attn_in`/`attn`/`ffn_in` for a router-only flip so `attn` is never dropped).
+    var first_flip: usize = 5;
+    var first_flip_kind: LayerFlip = .none;
+    for (0..5) |li| {
+        const fk = try layerFlipKind(&sc, served.m, li, &st, &tt, ids.len);
+        if (fk != .none) {
+            first_flip = li;
+            first_flip_kind = fk;
+            break;
+        }
+    }
+    for (0..5) |li| {
+        if (li > first_flip) break;
+        const names: []const []const u8 = if (li == first_flip) switch (first_flip_kind) {
+            .attn => &.{ "attn_in", "sa_q", "sa_kv" },
+            .route => &.{ "attn_in", "attn", "ffn_in" },
+            .none => unreachable,
+        } else &.{ "attn_in", "attn", "ffn", "stream" };
+        for (names) |nm| {
+            var nb: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
+            const t = try traceOf(&sc, &tt, name);
+            defer testing.allocator.free(t);
+            const a = try traceOf(&sc, &wt, name);
+            defer testing.allocator.free(a);
+            const b = try traceOf(&sc, &st, name);
+            defer testing.allocator.free(b);
+            const twin_err = relErr(a, t);
+            const served_err = relErr(b, t);
+            if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq truth {s}: twin {e:.3} served {e:.3}\n", .{ name, twin_err, served_err });
+            const near_twin = !mlx.engine.tf32Units() or served_err <= twin_err + NO_WORSE_F16_ULPS * F16_ULP;
+            try testing.expect(near_twin and served_err < 2e-2);
+        }
+    }
+
+    // With exact f32 attention/indexer matmuls (`exact_matmul = true`, no TF32 near-tie flips), all 5 layers
+    // (`0..4`) must have zero selection/route flips and hold the strict `< 2e-2` bound against exact f32 truth.
+    if (first_flip < 5) {
+        w_mod.shared().exact_matmul = true;
+        defer w_mod.shared().exact_matmul = false;
+        var exact_served: StqServed = undefined;
+        try exact_served.initOwned(dir, .float32, false, false, 8, gs);
+        defer exact_served.deinit();
+        exact_served.m.fused = false;
+        var est: w_mod.Trace = .{ .gpa = testing.allocator };
+        defer est.deinit();
+        exact_served.m.trace = &est;
+        const esl = try model.extendSpan(exact_served.m, ids, .all, 64);
+        exact_served.m.trace = null;
+        defer _ = mlx.mlx_array_free(esl);
+        for (0..5) |li| try testing.expectEqual(LayerFlip.none, try layerFlipKind(&sc, exact_served.m, li, &est, &tt, ids.len));
+        for (0..5) |li| for ([_][]const u8{ "attn_in", "attn", "ffn", "stream" }) |nm| {
+            var nb: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}_{d}", .{ nm, li });
+            const t = try traceOf(&sc, &tt, name);
+            defer testing.allocator.free(t);
+            const b = try traceOf(&sc, &est, name);
+            defer testing.allocator.free(b);
+            const exact_err = relErr(b, t);
+            if (std.c.getenv("SUSHI_DSV41_STQ_REPORT") != null) std.debug.print("dsv41 stq exact truth {s}: served {e:.3}\n", .{ name, exact_err });
+            try testing.expect(exact_err < 2e-2);
+        };
+    }
 }
 
 /// INT8 NAX prefill parity bounds: per-128 Hadamard activation quantization and fixed codebook weight quantization
@@ -2815,7 +2883,7 @@ test "dsv41 stq: StqStream caller scratch ensure and fill makes 0 steady-state a
     try expectError(error.ExpertOutOfRange, st.fillPicks(failing.allocator(), &.{ 1, 16 }));
 }
 
-test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 5 engine allocations (5 CacheSnapshot + 0 inline Prepared.remapped) (DSV41_STQ_TINY)" {
+test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch allocations and 6 engine allocations (6 CacheSnapshot + 0 inline Prepared.remapped) (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();
     const s = mlx.gpuStream();
@@ -2864,7 +2932,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     const picks_cap_before = st.picks.capacity;
     const slots_cap_before = st.slots.capacity;
     // Second call repeats the exact hit picks at steady state: 0 caller scratch allocations
-    // CacheSnapshot copies both maps, ages, readiness and prefetch sequence numbers. Remapping stays inline.
+    // CacheSnapshot copies both maps, ages, readiness, prefetch sequence numbers, and SLRU segments. Remapping stays inline.
     const allocs_before = failing.alloc_index;
     const resizes_before = failing.resize_index;
     const out2 = try st.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
@@ -2876,7 +2944,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     try testing.expectEqual(slots_ptr_before, st.slots.items.ptr);
     try testing.expectEqual(picks_cap_before, st.picks.capacity);
     try testing.expectEqual(slots_cap_before, st.slots.capacity);
-    try testing.expectEqual(@as(usize, 5), alloc_delta);
+    try testing.expectEqual(@as(usize, 6), alloc_delta);
     try testing.expectEqual(@as(usize, 0), resize_delta);
 }
 

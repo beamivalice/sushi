@@ -1127,7 +1127,7 @@ pub const NgramTable = struct {
             return @alignCast(@fieldParentPtr("node", n));
         }
 
-        fn vtRetain(n: *engram_store.PrefetchNode) void {
+        fn vtRetain(n: *engram_store.PrefetchNode) callconv(.c) void {
             _ = fromNode(n).refs.fetchAdd(1, .monotonic);
         }
 
@@ -1142,11 +1142,11 @@ pub const NgramTable = struct {
             }
         }
 
-        fn vtRelease(n: *engram_store.PrefetchNode) void {
+        fn vtRelease(n: *engram_store.PrefetchNode) callconv(.c) void {
             fromNode(n).release();
         }
 
-        fn vtMarkEnded(n: *engram_store.PrefetchNode) void {
+        fn vtMarkEnded(n: *engram_store.PrefetchNode) callconv(.c) void {
             const io = std.Io.Threaded.global_single_threaded.io();
             const self = fromNode(n);
             self.mu.lockUncancelable(io);
@@ -1159,11 +1159,11 @@ pub const NgramTable = struct {
             self.stopped.store(true, .release);
         }
 
-        fn vtRequestStop(n: *engram_store.PrefetchNode) void {
+        fn vtRequestStop(n: *engram_store.PrefetchNode) callconv(.c) void {
             fromNode(n).requestStop();
         }
 
-        fn vtIsEnded(n: *const engram_store.PrefetchNode) bool {
+        fn vtIsEnded(n: *const engram_store.PrefetchNode) callconv(.c) bool {
             return fromNodeConst(n).ended.load(.acquire);
         }
 
@@ -1202,7 +1202,7 @@ pub const NgramTable = struct {
             return true;
         }
 
-        fn vtRunBody(n: *engram_store.PrefetchNode, core: *engram_store.PoolCore) void {
+        fn vtRunBody(n: *engram_store.PrefetchNode, core: *engram_store.PoolCore) callconv(.c) void {
             const self = fromNode(n);
             if (self.stopped.load(.acquire) or self.n_miss == 0) return;
             const active = @min(engram_store.maxParThreads(), self.n_miss);

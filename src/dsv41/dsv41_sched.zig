@@ -626,7 +626,7 @@ const GroupTraits = struct {
             if (!wants_draft[i]) continue;
             const gen = slot.decodeState().?;
             const verify_rows_max: usize = if (planned) dsv41_plan.groupVerifyMax(m) else dsv41_config.verifySlack();
-            const max_d = group_sched.slotMaxDrafts(gen, m.cfg.dspark.block, verify_rows_max, cap, n);
+            const max_d = group_sched.slotMaxDraftsForGroup(gen, m.cfg.dspark.block, verify_rows_max, cap, n, &gs.cost);
             var min_d: usize = 1;
             switch (gen.drafter_diag) {
                 .rows => |r| min_d = @min(max_d, @max(@as(usize, 1), r -| 1)),

@@ -1082,6 +1082,20 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
         try testing.expect(flash256.recommended);
         try testing.expectEqualStrings("sushi serve --model '/m/f'", flash256.launch.?);
     }
+    if (comptime @hasField(@import("arch/meta.zig").Tag, "hy4flash")) {
+        const hy225_64 = try row(arena, .{ .repo = "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw", .size = 1 }, 64);
+        try testing.expect(hy225_64.streams_experts and hy225_64.fits.? and hy225_64.recommended and hy225_64.tier_gb.? == 64);
+        try testing.expectEqualStrings("hy4.1-flash", hy225_64.name);
+        const hy225_96 = try row(arena, .{ .repo = "beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw", .size = 1 }, 96);
+        try testing.expect(hy225_96.fits.? and !hy225_96.recommended);
+        const hy4 = PackView{ .repo = "beamster/Hy4.1-Flash-Sushi-STQ", .size = 1, .installed = "/m/hy4" };
+        const hy4_64 = try row(arena, hy4, 64);
+        try testing.expect(hy4_64.streams_experts and !hy4_64.fits.? and !hy4_64.recommended and hy4_64.tier_gb.? == 96);
+        try testing.expectEqualStrings("hy4.1-flash", hy4_64.name);
+        const hy4_96 = try row(arena, hy4, 96);
+        try testing.expect(hy4_96.fits.? and hy4_96.recommended);
+        try testing.expectEqualStrings("sushi serve --model '/m/hy4'", hy4_96.launch.?);
+    }
     // A pack published after this build has no tier and no recipe: no verdict, never recommended, no launch line.
     const new = try row(arena, .{ .repo = "beamster/New-Sushi-3bpw", .size = 1, .installed = "/m/n" }, 128);
     try testing.expect(new.fits == null and new.tier_gb == null and !new.recommended and new.launch == null);

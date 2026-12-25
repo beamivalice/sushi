@@ -326,7 +326,9 @@ fn triUpdateLocked(ids: []const u32, prev_tail: []const u32) void {
             }
         }
         if (!matched) {
-            const victim = if (set[0].cnt1 + set[0].cnt2 <= set[1].cnt1 + set[1].cnt2) &set[0] else &set[1];
+            const sum0: u32 = @as(u32, set[0].cnt1) + @as(u32, set[0].cnt2);
+            const sum1: u32 = @as(u32, set[1].cnt1) + @as(u32, set[1].cnt2);
+            const victim = if (sum0 <= sum1) &set[0] else &set[1];
             victim.* = .{ .key_hi = h, .tok1 = nxt, .tok2 = sentinel, .cnt1 = 1, .cnt2 = 0 };
         }
     }
@@ -840,4 +842,49 @@ test "requested: defaults on and honors requested_override" {
     try testing.expect(!requested());
     st.requested_override = true;
     try testing.expect(requested());
+}
+
+test "repro: lookup_spec triUpdateLocked u16 victim sum overflow" {
+    resetForTestWith(.{ .global_tokens = 256 });
+    defer resetForTest();
+
+    const h1 = hash3(1, 2, 3);
+    const set_idx: usize = @intCast(h1 & (TRI_SETS - 1));
+    var c2: u32 = 1;
+    while (true) : (c2 += 1) {
+        const h = hash3(1000, 2000, c2);
+        if (@as(usize, @intCast(h & (TRI_SETS - 1))) == set_idx and h != h1) break;
+    }
+    const h2 = hash3(1000, 2000, c2);
+    var c3: u32 = c2 + 1;
+    while (true) : (c3 += 1) {
+        const h = hash3(1000, 2000, c3);
+        if (@as(usize, @intCast(h & (TRI_SETS - 1))) == set_idx and h != h1 and h != h2) break;
+    }
+    const h3 = hash3(1000, 2000, c3);
+
+    lockShared();
+    defer sharedState().lock.unlock();
+    const tri = ensureTriLocked() orelse return error.OutOfMemory;
+    const set = &tri[set_idx];
+
+    // Case 1: set[0] sum = 65535 + 1 = 65536 (would overflow u16 to 0) vs cooler set[1] sum = 5.
+    set[0] = .{ .key_hi = h1, .tok1 = 10, .tok2 = 11, .cnt1 = 65535, .cnt2 = 1 };
+    set[1] = .{ .key_hi = h2, .tok1 = 20, .tok2 = sentinel, .cnt1 = 5, .cnt2 = 0 };
+    triUpdateLocked(&.{ 1000, 2000, c3, 30 }, &.{});
+    try testing.expectEqual(h1, set[0].key_hi);
+    try testing.expectEqual(@as(u16, 65535), set[0].cnt1);
+    try testing.expectEqual(@as(u16, 1), set[0].cnt2);
+    try testing.expectEqual(h3, set[1].key_hi);
+    try testing.expectEqual(@as(u32, 30), set[1].tok1);
+
+    // Case 2: symmetric — set[1] sum = 65535 + 65535 = 131070 vs cooler set[0] sum = 100.
+    set[0] = .{ .key_hi = h2, .tok1 = 20, .tok2 = sentinel, .cnt1 = 100, .cnt2 = 0 };
+    set[1] = .{ .key_hi = h1, .tok1 = 10, .tok2 = 11, .cnt1 = 65535, .cnt2 = 65535 };
+    triUpdateLocked(&.{ 1000, 2000, c3, 31 }, &.{});
+    try testing.expectEqual(h3, set[0].key_hi);
+    try testing.expectEqual(@as(u32, 31), set[0].tok1);
+    try testing.expectEqual(h1, set[1].key_hi);
+    try testing.expectEqual(@as(u16, 65535), set[1].cnt1);
+    try testing.expectEqual(@as(u16, 65535), set[1].cnt2);
 }

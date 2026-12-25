@@ -22,6 +22,8 @@ pub const Terms = ledger.RequestTerms;
 pub const offload_pinned_tail_slabs: u8 = 3;
 /// Resolution windows pinned per offloaded layer (`PageGeometry.max_pinned_windows`).
 pub const offload_max_pinned_windows: u16 = 2;
+/// Maximum `isKvSource` layers supported by the DS4.1 SSD KV-offload runtime (`dsv41_offload.max_kv_sources`).
+pub const max_kv_sources: u16 = 16;
 
 /// Number of `isKvSource` compressed stores (`ls.comp`) offloaded to the slab pool.
 pub fn kvSourceCount(c: *const dsv41_config.Config) u16 {
@@ -89,7 +91,7 @@ pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeome
     const offloaded: u32 = n_src;
     const idx_per_tok = indexBytesPerToken(c);
     const page_idx = std.math.divCeil(u64, @as(u64, offloaded) * @sizeOf(u32), layout.rows_per_slab) catch unreachable;
-    if (layout.rows_per_slab > std.math.maxInt(u16) or offloaded > std.math.maxInt(u16) or
+    if (layout.rows_per_slab > std.math.maxInt(u16) or offloaded > max_kv_sources or
         idx_per_tok > std.math.maxInt(u32) or page_idx > std.math.maxInt(u32)) return .{};
     return .{
         .page_bytes = layout.page_bytes,
@@ -147,7 +149,7 @@ pub const kv_offload = struct {
             const rows: u64 = ctx_tokens / r;
             if (rows > 0) total_pages +|= (rows +| (rps - 1)) / rps;
         }
-        if (n_src == 0) return 0;
+        if (n_src == 0 or n_src > max_kv_sources) return 0;
         return kv_offload_types.kvp_header_bytes +| (total_pages *| @as(u64, layout.page_bytes));
     }
 };
@@ -302,7 +304,7 @@ pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_token
     // may release or already holds lent (`bills_policy.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On a Cooler load the engine's pool is the cap itself (its free
     // buffers are inside it).
-    const verify_peak: u64 = if (dsv41_config.burstEditConfig().enabled) dsv41_config.verifySlack() else dsv41_config.verify_rows;
+    const verify_peak: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
     const decode_end = seq +| max_tokens +| verify_peak;
     const capped = @max(forwardCapWith(c, verify_peak, decode_end, ablated), forwardCapWith(c, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
@@ -316,7 +318,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const c = dsv41_config.ofPtr(config) orelse return std.math.maxInt(u64);
     const chunk = bills_ledger.widestServedRung(config);
     const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
-    const verify: u64 = if (dsv41_config.burstEditConfig().enabled) dsv41_config.verifySlack() else dsv41_config.verify_rows;
+    const verify: u64 = if (dsv41_config.burstEditConfig().enabled) @max(@as(u64, dsv41_config.verify_rows), dsv41_config.verifySlack()) else dsv41_config.verify_rows;
     const end = @as(u64, prompt_len) +| max_tokens +| verify;
     const prefill = forwardCapWith(c, rows, prompt_len, true);
     var peak = @max(prefill, forwardCapWith(c, verify, end, true));

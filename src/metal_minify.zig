@@ -61,8 +61,8 @@ pub fn minify(alloc: std.mem.Allocator, src: []const u8) ![:0]u8 {
                 i += 1;
             },
             '"', '\'' => {
-                const prev = if (out.items.len > 0) out.items[out.items.len - 1] else 0;
-                const separator = c == '\'' and (std.ascii.isAlphanumeric(prev) or prev == '_');
+                const next_ch: ?u8 = if (i + 1 < s.len) s[i + 1] else null;
+                const separator = c == '\'' and isDigitSeparator(out.items, space, next_ch);
                 try token(alloc, &out, c, &space, directive);
                 at_line_start = false;
                 i += 1;
@@ -120,7 +120,7 @@ fn spaceIsOptional(items: []const u8, c: u8) bool {
     if (isOp(c) == isOp(last)) return false;
     if ((c == '+' or c == '-') and std.mem.indexOfScalar(u8, "eEpP", last) != null) {
         var start = items.len;
-        while (start > 0 and (isIdentChar(items[start - 1]) or items[start - 1] == '.')) start -= 1;
+        while (start > 0 and (isIdentChar(items[start - 1]) or items[start - 1] == '.' or items[start - 1] == '\'')) start -= 1;
         if (start < items.len and std.ascii.isDigit(items[start])) return false;
     }
     return true;
@@ -226,6 +226,7 @@ test "metal minify is idempotent" {
 /// together. Anything it cannot read as such stays, and so does the whole header when its braces do not balance or a
 /// macro pastes tokens.
 pub fn shake(alloc: std.mem.Allocator, header: []const u8, source: []const u8) ![:0]u8 {
+    if (hasTokenPasteDirective(source) or hasTokenPasteDirective(header)) return alloc.dupeSentinel(u8, header, 0);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -275,12 +276,45 @@ fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-/// The next identifier of `s` at or after `i.*`; numbers are skipped whole so `0x1E` or `1u` yield none.
+/// True iff `'` at the current position is a C++14 digit separator inside a numeric literal rather
+/// than the start of a character literal (so `return '+'`, `L'a'`, `u8'a'` return false while
+/// `1'000`, `0x1'000`, `0b1010'0101`, `.2'3`, `1e+1'0` return true).
+fn isDigitSeparator(buf: []const u8, pending_space: bool, next_ch: ?u8) bool {
+    if (pending_space or buf.len == 0) return false;
+    const next = next_ch orelse return false;
+    if (!std.ascii.isHex(next)) return false;
+    if (!std.ascii.isHex(buf[buf.len - 1])) return false;
+    var start = buf.len;
+    while (start > 0 and (isIdentChar(buf[start - 1]) or buf[start - 1] == '\'' or buf[start - 1] == '.')) {
+        start -= 1;
+    }
+    if (buf[start] == '.') return start + 1 < buf.len and std.ascii.isDigit(buf[start + 1]);
+    return std.ascii.isDigit(buf[start]);
+}
+
+fn hasTokenPasteDirective(text: []const u8) bool {
+    var in_directive = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (!in_directive) {
+            const trimmed = std.mem.trimStart(u8, line, " \t");
+            if (trimmed.len == 0 or trimmed[0] != '#') continue;
+            in_directive = true;
+        }
+        if (std.mem.indexOf(u8, line, "##") != null) return true;
+        in_directive = line.len > 0 and line[line.len - 1] == '\\';
+    }
+    return false;
+}
+
+/// The next identifier of `s` at or after `i.*`; numbers are skipped whole so `0x1E`, `1u` or `0x1'f00` yield none.
 fn nextIdent(s: []const u8, i: *usize) ?[]const u8 {
     while (i.* < s.len) {
         const c = s[i.*];
         if (std.ascii.isDigit(c)) {
-            while (i.* < s.len and (isIdentChar(s[i.*]) or s[i.*] == '.')) i.* += 1;
+            while (i.* < s.len and (isIdentChar(s[i.*]) or s[i.*] == '.' or
+                (s[i.*] == '\'' and i.* + 1 < s.len and std.ascii.isHex(s[i.* + 1])))) i.* += 1;
         } else if (isIdentStart(c)) {
             const start = i.*;
             while (i.* < s.len and isIdentChar(s[i.*])) i.* += 1;
@@ -321,8 +355,11 @@ fn splitItems(arena: std.mem.Allocator, text: []const u8) !?[]Item {
             switch (text[j]) {
                 '"', '\'' => {
                     const q = text[j];
+                    if (q == '\'' and isDigitSeparator(text[0..j], false, if (j + 1 < text.len) text[j + 1] else null)) continue;
                     j += 1;
-                    while (j < text.len and text[j] != q and text[j] != '\n') j += if (text[j] == '\\') 2 else 1;
+                    while (j < text.len and text[j] != q and text[j] != '\n') {
+                        j += if (text[j] == '\\' and j + 1 < text.len and text[j + 1] != '\n') 2 else 1;
+                    }
                 },
                 '(' => parens += 1,
                 ')' => {
@@ -365,61 +402,176 @@ fn hasWord(s: []const u8, word: []const u8) bool {
     return false;
 }
 
+fn skipBalanced(s: []const u8, start: usize, open: u8, close: u8) ?usize {
+    if (start >= s.len or s[start] != open) return null;
+    var depth: usize = 0;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"' or c == '\'') {
+            if (c == '\'' and isDigitSeparator(s[0..i], false, if (i + 1 < s.len) s[i + 1] else null)) continue;
+            i += 1;
+            while (i < s.len and s[i] != c and s[i] != '\n') {
+                i += if (s[i] == '\\' and i + 1 < s.len and s[i + 1] != '\n') 2 else 1;
+            }
+            if (i >= s.len or s[i] != c) return null;
+            continue;
+        }
+        if (c == open) {
+            depth += 1;
+        } else if (c == close) {
+            depth -= 1;
+            if (depth == 0) return i + 1;
+        }
+    }
+    return null;
+}
+
+fn skipTemplateArgs(s: []const u8, start: usize) ?usize {
+    if (start >= s.len or s[start] != '<') return null;
+    var angle: usize = 0;
+    var parens: usize = 0;
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        switch (s[i]) {
+            '"', '\'' => {
+                const q = s[i];
+                if (q == '\'' and isDigitSeparator(s[0..i], false, if (i + 1 < s.len) s[i + 1] else null)) continue;
+                i += 1;
+                while (i < s.len and s[i] != q and s[i] != '\n') {
+                    i += if (s[i] == '\\' and i + 1 < s.len and s[i + 1] != '\n') 2 else 1;
+                }
+                if (i >= s.len or s[i] != q) return null;
+            },
+            '(' => parens += 1,
+            ')' => {
+                if (parens == 0) return null;
+                parens -= 1;
+            },
+            '<' => if (parens == 0) {
+                angle += 1;
+            },
+            '>' => if (parens == 0) {
+                angle -= 1;
+                if (angle == 0) return i + 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn parseRecordName(r: []const u8, start: usize) ?[]const u8 {
+    var i = start;
+    var name: ?[]const u8 = null;
+    while (i < r.len) {
+        while (i < r.len and std.ascii.isWhitespace(r[i])) i += 1;
+        if (i >= r.len) return null;
+        switch (r[i]) {
+            '{', ';', ':', '<' => return name,
+            '[' => {
+                if (i + 1 >= r.len or r[i + 1] != '[') return null;
+                i = skipBalanced(r, i, '[', ']') orelse return null;
+            },
+            else => {
+                if (!isIdentStart(r[i])) return null;
+                const id_start = i;
+                while (i < r.len and isIdentChar(r[i])) i += 1;
+                const id = r[id_start..i];
+                if (std.mem.eql(u8, id, "alignas") or std.mem.eql(u8, id, "__attribute__") or std.mem.eql(u8, id, "__declspec")) {
+                    while (i < r.len and std.ascii.isWhitespace(r[i])) i += 1;
+                    i = skipBalanced(r, i, '(', ')') orelse return null;
+                    continue;
+                }
+                if (name != null and std.mem.eql(u8, id, "final")) continue;
+                if (name != null) return null;
+                name = id;
+            },
+        }
+    }
+    return null;
+}
+
 /// The name of a struct, a `using` alias or a function definition in `item`; null for anything else, which stays.
 fn definedName(item: []const u8) ?[]const u8 {
     if (std.mem.indexOfScalar(u8, item, '#') != null) return null;
     var r = item;
     if (std.mem.startsWith(u8, r, "template")) {
         var k: usize = "template".len;
-        while (k < r.len and r[k] == ' ') k += 1;
-        if (k >= r.len or r[k] != '<') return null;
-        var angle: usize = 0;
-        var parens: usize = 0;
-        while (k < r.len) : (k += 1) {
-            switch (r[k]) {
-                '(' => parens += 1,
-                ')' => parens -|= 1,
-                '<' => if (parens == 0) {
-                    angle += 1;
-                },
-                '>' => if (parens == 0) {
-                    angle -= 1;
-                    if (angle == 0) break;
-                },
-                else => {},
-            }
-        } else return null;
-        r = r[k + 1 ..];
+        while (k < r.len and std.ascii.isWhitespace(r[k])) k += 1;
+        k = skipTemplateArgs(r, k) orelse return null;
+        r = r[k..];
     }
     var i: usize = 0;
     const first = nextIdent(r, &i) orelse return null;
-    if (std.mem.eql(u8, first, "struct") or std.mem.eql(u8, first, "class")) return nextIdent(r, &i);
+    if (std.mem.eql(u8, first, "namespace") or std.mem.eql(u8, first, "extern")) return null;
+    if (std.mem.eql(u8, first, "struct") or std.mem.eql(u8, first, "class")) {
+        const name = parseRecordName(r, i) orelse return null;
+        if (std.mem.indexOfScalar(u8, r, '{') != null) {
+            const trimmed = std.mem.trimEnd(u8, r, " \t\r\n");
+            if (trimmed.len < 2 or trimmed[trimmed.len - 1] != ';') return null;
+            const before_semi = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
+            if (before_semi.len == 0 or before_semi[before_semi.len - 1] != '}') return null;
+        }
+        return name;
+    }
     if (std.mem.eql(u8, first, "using")) {
         const alias = nextIdent(r, &i) orelse return null;
         if (std.mem.eql(u8, alias, "namespace")) return null;
         return alias;
     }
-    if (r[r.len - 1] != '}') return null;
-    const open = std.mem.indexOfScalar(u8, r, '(') orelse return null;
-    if (std.mem.indexOfScalar(u8, r[0..open], '=') != null) return null;
+    if (r.len == 0 or r[r.len - 1] != '}') return null;
+    const first_brace = std.mem.indexOfScalar(u8, r, '{') orelse return null;
     var name: ?[]const u8 = null;
-    i = 0;
-    while (i < open) {
-        const id = nextIdent(r[0..open], &i) orelse break;
-        if (std.mem.eql(u8, id, "operator")) return null;
-        name = id;
-    }
-    var depth: usize = 0;
-    var close = open;
-    while (close < r.len) : (close += 1) {
-        if (r[close] == '(') depth += 1;
-        if (r[close] == ')') {
-            depth -= 1;
-            if (depth == 0) break;
+    var open: ?usize = null;
+    var pos: usize = 0;
+    while (pos < first_brace) {
+        const ch = r[pos];
+        if (std.ascii.isWhitespace(ch)) {
+            pos += 1;
+            continue;
         }
+        if (ch == '(') {
+            open = pos;
+            break;
+        }
+        if (ch == '=') return null;
+        if (ch == '<') {
+            pos = skipTemplateArgs(r[0..first_brace], pos) orelse return null;
+            continue;
+        }
+        if (ch == '[') {
+            if (pos + 1 >= first_brace or r[pos + 1] != '[') return null;
+            pos = skipBalanced(r[0..first_brace], pos, '[', ']') orelse return null;
+            continue;
+        }
+        if (std.ascii.isDigit(ch)) {
+            while (pos < first_brace and (isIdentChar(r[pos]) or r[pos] == '.' or
+                (r[pos] == '\'' and pos + 1 < first_brace and std.ascii.isHex(r[pos + 1]))))
+            {
+                pos += 1;
+            }
+            continue;
+        }
+        if (isIdentStart(ch)) {
+            const start = pos;
+            while (pos < first_brace and isIdentChar(r[pos])) pos += 1;
+            const id = r[start..pos];
+            if (std.mem.eql(u8, id, "operator") or std.mem.eql(u8, id, "namespace") or std.mem.eql(u8, id, "extern")) return null;
+            if (std.mem.eql(u8, id, "__attribute__") or std.mem.eql(u8, id, "alignas") or std.mem.eql(u8, id, "__declspec")) {
+                while (pos < first_brace and std.ascii.isWhitespace(r[pos])) pos += 1;
+                pos = skipBalanced(r[0..first_brace], pos, '(', ')') orelse return null;
+                continue;
+            }
+            name = id;
+            continue;
+        }
+        pos += 1;
     }
-    if (std.mem.indexOfScalarPos(u8, r, close, '{') == null) return null;
-    const tail = std.mem.trim(u8, r[close + 1 .. std.mem.indexOfScalarPos(u8, r, close, '{').?], " ");
+    const open_pos = open orelse return null;
+    const close_after = skipBalanced(r, open_pos, '(', ')') orelse return null;
+    const body_brace = std.mem.indexOfScalarPos(u8, r, close_after, '{') orelse return null;
+    const tail = std.mem.trim(u8, r[close_after..body_brace], " \t\r\n");
     if (tail.len != 0 and !std.mem.eql(u8, tail, "const")) return null;
     return name;
 }
@@ -459,4 +611,105 @@ test "metal shake leaves a header whose braces do not balance, or that pastes to
 
 test "metal shake drops nothing from a header with nothing to drop and returns an empty one empty" {
     try expectShaken("", "y=1;", "");
+}
+
+test "metal minify treats char literals after keywords and prefixes as literals, not digit separators" {
+    try expectMinified("char f(){return '+'; // plus\n}\nint x = 1;", "char f(){return '+';}int x=1;\n");
+    try expectMinified("char g(){return '\"'; // quote\n}\nint y = 2;", "char g(){return '\"';}int y=2;\n");
+    try expectMinified("char a = L'x'; // wide\nchar b = u8'a'; // utf8\nchar c = u'b'; char d = U'c';", "char a=L'x';char b=u8'a';char c=u'b';char d=U'c';\n");
+    try expectMinified("uint a = 1'000; uint b = 0x1'000; uint c = 0b1010'0101; // sep\n", "uint a=1'000;uint b=0x1'000;uint c=0b1010'0101;\n");
+    try expectMinified("uint d = 0x1'E - 1u;", "uint d=0x1'E -1u;\n");
+    const once = try minify(std.testing.allocator, "char f(){return '+';}char b=u8'a';uint n=1'000;");
+    defer std.testing.allocator.free(once);
+    try expectMinified(once, once);
+}
+
+test "metal shake handles C++14 digit separators without merging adjacent helpers" {
+    try expectShaken(
+        "static inline uint dead(){return 1'000u;}static inline uint live(){return 2'000u;}",
+        "out[0]=live();",
+        "static inline uint live(){return 2'000u;}\n",
+    );
+    try expectShaken(
+        "static inline uint dead(){return 0x1'000u;}static inline uint live(){return 0b1010'0101u;}",
+        "out[0]=live();",
+        "static inline uint live(){return 0b1010'0101u;}\n",
+    );
+}
+
+test "metal shake keeps explicit function template specializations" {
+    const h1 = "template<bool B>static inline uint f(uint x){return x;}template<>static inline uint f<true>(uint x){return x+1u;}static inline uint dead(uint x){return x;}";
+    try expectShaken(
+        h1,
+        "out[0]=f<1>(1u);",
+        "template<bool B>static inline uint f(uint x){return x;}template<>static inline uint f<true>(uint x){return x+1u;}\n",
+    );
+    const h2 = "template<typename T>static inline int bias(int x){return x;}template<>static inline int bias<int>(int x){return x+2;}";
+    try expectShaken(
+        h2,
+        "out[0]=bias<MyInt>(1);",
+        "template<typename T>static inline int bias(int x){return x;}template<>static inline int bias<int>(int x){return x+2;}\n",
+    );
+    const h3 = "template<typename T>static inline int g(int x){return x;}template<>static inline int g<A<B>>(int x){return x+3;}static inline int unused(int x){return x;}";
+    try expectShaken(
+        h3,
+        "out[0]=g<X>(1);",
+        "template<typename T>static inline int g(int x){return x;}template<>static inline int g<A<B>>(int x){return x+3;}\n",
+    );
+}
+
+test "metal shake parses aligned and attributed struct and class names" {
+    try expectShaken(
+        "struct alignas(16) Foo{float4 v;};struct alignas(16) Dead{float4 v;};",
+        "Foo x;",
+        "struct alignas(16) Foo{float4 v;};\n",
+    );
+    try expectShaken(
+        "struct __attribute__((aligned(16))) Bar{float4 v;};struct [[maybe_unused]] Baz final{int v;};struct Dead{int v;};",
+        "Bar a;Baz b;",
+        "struct __attribute__((aligned(16))) Bar{float4 v;};struct [[maybe_unused]] Baz final{int v;};\n",
+    );
+    try expectShaken(
+        "struct alignas(16){float4 v;}g;struct Dead{int v;};",
+        "out[0]=g.v.x;",
+        "struct alignas(16){float4 v;}g;\n",
+    );
+}
+
+test "metal shake preserves namespace and extern blocks instead of naming them after their first member" {
+    try expectShaken(
+        "namespace detail{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}static inline uint unused(uint x){return x;}",
+        "out[0]=detail::live(1u);",
+        "namespace detail{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}\n",
+    );
+    try expectShaken(
+        "inline namespace detail{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}static inline uint unused(uint x){return x;}",
+        "out[0]=live(1u);",
+        "inline namespace detail{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}\n",
+    );
+    try expectShaken(
+        "extern \"C\"{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}static inline uint unused(uint x){return x;}",
+        "out[0]=live(1u);",
+        "extern \"C\"{static inline uint dead(uint x){return x;}static inline uint live(uint x){return x+1u;}}\n",
+    );
+}
+
+test "metal shake keeps the whole header when kernel source or multiline header macro uses ## token pasting" {
+    const header = "static inline uint lane_1(uint x){return x;}static inline uint lane_2(uint x){return x+1u;}";
+    try expectShaken(
+        header,
+        "#define CALL(n) lane_##n(1u)\nout[0]=CALL(1);",
+        header,
+    );
+    try expectShaken(
+        header,
+        "#define CALL(n) \\\n  lane_##n(1u)\nout[0]=CALL(1);",
+        header,
+    );
+    const ml_header = "#define CALL(n) \\\n  lane_##n(1u)\nstatic inline uint lane_1(uint x){return x;}";
+    try expectShaken(
+        ml_header,
+        "out[0]=CALL(1);",
+        ml_header,
+    );
 }

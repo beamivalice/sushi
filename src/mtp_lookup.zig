@@ -499,7 +499,7 @@ pub const Index = struct {
         if (!bm.from_prediction and !m.locked_cursor and m.suffix < BURST_LOCK_SUFFIX) return;
         const end = std.math.sub(usize, m.pos, m.tail_len) catch return;
         self.cursor_proven = (self.cursor_proven and m.locked_cursor and self.last_match_view == m.view) or
-            bm.tier == .cursor_direct or bm.from_prediction;
+            bm.tier == .cursor_direct;
         self.cursor_pending_prove = !self.cursor_proven;
         self.last_match_end = end;
         self.last_match_view = m.view;
@@ -630,7 +630,7 @@ pub const Index = struct {
             const ptoks = pred.toks.items;
             if (ptoks.len > 1 and ptoks[0] == t1 and (self.last_match_end == null or self.last_match_view != PREDICTION_VIEW_ID)) {
                 // Only fire 1-token prefix prediction when we have just started or previous token matches nothing yet.
-                if (q.head.len == 0 or (q.len() >= 3 and self.cursorCandidateWithin(&.{ q.at(q.len() - 3), q.at(q.len() - 2), t1 }, 3, 64) == null)) {
+                if (q.len() < 3 or self.cursorCandidateWithin(&.{ q.at(q.len() - 3), q.at(q.len() - 2), t1 }, 3, 64) == null) {
                     const draft_end = @min(1 + @as(usize, max_draft), ptoks.len);
                     if (draft_end > 1) {
                         const m: Match = .{
@@ -664,7 +664,7 @@ pub const Index = struct {
             }
         }
 
-        // 3. Forward cursor resync after a short edit hunk (4-gram within 2048, or 3-gram within 512 when proven/prediction).
+        // 3. Forward cursor resync after a short edit hunk (4-gram within 2048, or 3-gram within 512 when proven).
         if (self.activeCursor(&.{t1})) |end| {
             if (self.cursorViewIndex()) |cview| {
                 const is_pred = cview.view_id == PREDICTION_VIEW_ID;
@@ -683,7 +683,7 @@ pub const Index = struct {
                         }
                     }
                 }
-                if ((self.cursor_proven or is_pred) and q.len() >= 3) {
+                if (self.cursor_proven and q.len() >= 3) {
                     const gram3 = [_]u32{ q.at(q.len() - 3), q.at(q.len() - 2), t1 };
                     if (cview.cursorCandidateWithin(&gram3, end + 1, BURST_RESYNC_3GRAM_WINDOW)) |p| {
                         var m = cview.matchAt(q, p, max_draft);
@@ -2061,4 +2061,35 @@ test "burst edit: AIMD BurstController ramps 15 -> 31 -> 63 on resident hardware
     try testing.expectEqual(@as(usize, 7), stale.propose(bm_pred, 63, 5, true, 7));
     stale.observe(7, 0, 63); // miss_period 2 -> 4, cooldown 2 -> must now pause!
     try testing.expectEqual(@as(usize, 0), stale.propose(bm_pred, 63, 5, true, 7));
+}
+
+test "burst edit: unproven prediction lock evicts immediately on 0-accept miss and 1-token prompt anchors prediction" {
+    // 1. Unproven prediction match: lockBurst must NOT mark cursor_proven, so a 0-accept miss clears cursor immediately.
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+    var pred_toks: [32]u32 = undefined;
+    for (&pred_toks, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.extend(&.{ 10, 11, 12, 13 }, TestLines{});
+    try idx.initPrediction(&pred_toks, TestLines{});
+
+    const m0 = idx.matchBurst(500, 15, 5) orelse return error.NoMatch;
+    try testing.expect(m0.from_prediction);
+    idx.lockBurst(m0);
+    try testing.expect(!idx.cursor_proven);
+    try testing.expect(idx.cursor_pending_prove);
+
+    // Commit only t1=500 (0 drafts accepted), then diverging token 999 -> cursor must clear immediately (not pin for 2048).
+    try idx.extend(&.{ 500, 999 }, TestLines{});
+    try testing.expectEqual(@as(?usize, null), idx.last_match_end);
+    try testing.expect(!idx.cursor_proven);
+
+    // 2. 1-token prompt (`q.head.len == 1, q.len() == 2 < 3`) still triggers 1-token prediction start anchor.
+    var short_idx = Index.init(testing.allocator);
+    defer short_idx.deinit();
+    try short_idx.extend(&.{42}, TestLines{});
+    try short_idx.initPrediction(&pred_toks, TestLines{});
+    const m_short = short_idx.matchBurst(500, 15, 5) orelse return error.NoMatch;
+    try testing.expect(m_short.from_prediction);
+    try testing.expectEqual(BurstTier.prediction, m_short.tier);
+    try testing.expectEqual(@as(u32, 501), m_short.match.draft[0]);
 }

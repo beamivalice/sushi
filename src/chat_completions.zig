@@ -2106,10 +2106,10 @@ test "chat_completions: parsePredictionContent supports OpenAI string, text-part
         raw[MAX_PREDICTION_BYTES - 1] = 0xE2;
         raw[MAX_PREDICTION_BYTES] = 0x82;
         raw[MAX_PREDICTION_BYTES + 1] = 0xAC;
-        var obj = std.json.ObjectMap.init(a);
-        defer obj.deinit();
-        try obj.put("type", .{ .string = "content" });
-        try obj.put("content", .{ .string = raw });
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(a);
+        try obj.put(a, "type", .{ .string = "content" });
+        try obj.put(a, "content", .{ .string = raw });
         const got = (try parsePredictionContent(a, .{ .object = obj })).?;
         defer a.free(got);
         try std.testing.expectEqual(@as(usize, MAX_PREDICTION_BYTES - 1), got.len);

@@ -127,7 +127,7 @@ test "loop catalog: official catalog matches exact arch + layer + hidden geometr
     try testing.expect(catalogEntryFor("qwen4_exp", 40, 2560) == null);
     try testing.expect(catalogEntryFor("deepseek_v41", 40, 2560) == null);
     try testing.expect(catalogEntryFor("deepseek_v41", 32, 5120) == null);
-    try testing.expect(catalogEntryFor("step5_vl", 45, 4096) == null);
+    try testing.expect(catalogEntryFor("mistral5", 45, 4096) == null);
     try testing.expect(catalogEntryFor("", 0, 0) == null);
 
     // Every catalog file path must be safe relative.

@@ -66,7 +66,7 @@ pub fn isValidSender(name: []const u8) bool {
 fn mentionStartsAt(text: []const u8, at: usize) bool {
     if (at == 0) return true;
     const prev = text[at - 1];
-    return !std.ascii.isAlphanumeric(prev) and prev != '_' and prev != '.';
+    return !std.ascii.isAlphanumeric(prev) and prev != '_' and prev != '.' and prev != '-' and prev != '+';
 }
 
 /// A mention identifier must end at end-of-text or before a byte that is neither an

@@ -271,6 +271,90 @@ pub fn isValidWindowCap(cap: usize, base_window: usize) bool {
     if (cap < base_window) return false;
     return isValidVerifySlackCap(cap - base_window);
 }
+
+/// Self-identifying footer appended by `dsv41_snapshot.packState` whenever `slack > ring_slack` so
+/// `unpackRestoredState` never suffers byte-length collisions across `(has_ds, slack)` pairs (e.g.
+/// `stq_tiny_config` where `layers=8, window=8, n_mtp=3` makes `(true, 16)` and `(false, 19)` identical
+/// in raw byte length). Legacy `slack in {0, ring_slack}` buffers stay untagged and wire-compatible.
+pub const packed_slack_footer_magic = "DS41SLK1";
+pub const packed_slack_footer_bytes: usize = packed_slack_footer_magic.len + 2;
+
+pub const PackedStateLayout = struct {
+    has_ds: bool,
+    slack: usize,
+    payload_len: usize,
+};
+
+pub fn packedStateTotalBytes(c: *const Config, base_non_win_bytes: usize, win_row_bytes: usize, has_ds: bool, slack: usize) usize {
+    const win_rows: usize = @as(usize, c.layers) * (@as(usize, c.window) + slack) +
+        (if (has_ds) @as(usize, c.n_mtp) * @as(usize, c.window) else 0);
+    return base_non_win_bytes + win_rows * win_row_bytes;
+}
+
+/// Unambiguously resolves `(has_ds, slack, payload_len)` for a packed state buffer:
+/// 1. Explicit `DS41SLK1` footer (`slack > ring_slack`, or any tagged buffer) verified against expected length.
+/// 2. Legacy untagged standard layouts `{(false, 0), (false, ring_slack), (true, ring_slack)}` (strictly
+///    ordered in byte length on every valid config, so `(true, 16)` never mis-matches `(false, 19)`).
+/// 3. Fallback untagged wider slacks `ring_slack + 1 ..= max_verify_slack`, accepted only when unique
+///    across all `(cand_ds, sl)` pairs (multi-match ambiguity returns `error.Dsv41CheckpointMismatch`).
+pub fn resolvePackedStateLayout(
+    c: *const Config,
+    base_non_win_bytes: usize,
+    win_row_bytes: usize,
+    dst_has_ds: bool,
+    dst_slack: usize,
+    src: []const u8,
+) error{Dsv41CheckpointMismatch}!PackedStateLayout {
+    if (src.len >= packed_slack_footer_bytes and
+        std.mem.eql(u8, src[src.len - packed_slack_footer_bytes ..][0..packed_slack_footer_magic.len], packed_slack_footer_magic))
+    {
+        const ds_byte = src[src.len - 2];
+        const sl_byte = src[src.len - 1];
+        const payload_len = src.len - packed_slack_footer_bytes;
+        if (ds_byte <= 1 and isValidVerifySlackCap(sl_byte)) {
+            const has_ds = ds_byte == 1;
+            if (!has_ds or c.n_mtp > 0) {
+                if (payload_len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, has_ds, sl_byte)) {
+                    return .{ .has_ds = has_ds, .slack = sl_byte, .payload_len = payload_len };
+                }
+            }
+        }
+    }
+
+    // Legacy standard layouts (`slack in {0, ring_slack}`): strictly distinct in byte length whenever
+    // `layers > 0`, `ring_slack > 0`, and (`n_mtp == 0` or `window > 0`). Check these before wider slacks
+    // so an untagged `(true, 16)` never collides with `(false, 19)` even when `dst` uses wider slack.
+    const legacy = [_]struct { has_ds: bool, slack: usize }{
+        .{ .has_ds = false, .slack = 0 },
+        .{ .has_ds = false, .slack = ring_slack },
+        .{ .has_ds = true, .slack = ring_slack },
+    };
+    for (legacy) |cand| {
+        if (cand.has_ds and c.n_mtp == 0) continue;
+        if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand.has_ds, cand.slack)) {
+            return .{ .has_ds = cand.has_ds, .slack = cand.slack, .payload_len = src.len };
+        }
+    }
+
+    // Untagged wider slacks (`17..=max_verify_slack`): scan all candidates and reject multi-match ambiguity.
+    // Check `(dst_has_ds, dst_slack)` only as part of the full uniqueness scan so colliding configs reject
+    // untagged ambiguous buffers instead of guessing.
+    _ = dst_has_ds;
+    _ = dst_slack;
+    var found: ?PackedStateLayout = null;
+    inline for ([_]bool{ false, true }) |cand_ds| {
+        if (!cand_ds or c.n_mtp > 0) {
+            var sl: usize = ring_slack + 1;
+            while (sl <= max_verify_slack) : (sl += 1) {
+                if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand_ds, sl)) {
+                    if (found != null) return error.Dsv41CheckpointMismatch;
+                    found = .{ .has_ds = cand_ds, .slack = sl, .payload_len = src.len };
+                }
+            }
+        }
+    }
+    return found orelse error.Dsv41CheckpointMismatch;
+}
 /// The exclusive upper bound of a `swiglu_limit`: the STQ paths narrow it to `c_int`, and the largest `f32` below
 /// `maxInt(c_int)` is the last value that narrowing takes.
 pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
@@ -897,7 +981,7 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
         d.targets[i] = lid;
     }
     d.n_targets = @intCast(targets.len);
-    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
+    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.rank > std.math.maxInt(c_int) or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
         return refuse("DSpark geometry (block {d}, {d} stages, rank {d}, experts {d}, top-k {d})", .{ d.block, c.n_mtp, d.rank, d.experts, d.top_k });
     return d;
 }
@@ -1036,13 +1120,20 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
+    const max_c_int: u32 = std.math.maxInt(c_int);
     const yarn_f32: f32 = @floatCast(c.yarn_factor);
     const rope_theta_f32: f32 = @floatCast(c.rope_theta);
     const comp_theta_f32: f32 = @floatCast(c.compress_rope_theta);
-    if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
-        c.head_dim > max_head_dim or c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
+    const q_proj_dim = std.math.mul(u64, c.heads, c.head_dim) catch std.math.maxInt(u64);
+    const o_lora_dim = std.math.mul(u64, c.o_groups, c.o_lora) catch std.math.maxInt(u64);
+    const hc_dim = std.math.mul(u64, 4, c.dim) catch std.math.maxInt(u64);
+    if (c.vocab == 0 or c.vocab > max_c_int or c.layers == 0 or c.layers > max_layers or
+        c.dim == 0 or c.dim > max_c_int or hc_dim > max_c_int or
+        c.heads == 0 or c.heads > max_c_int or c.head_dim == 0 or c.head_dim > max_head_dim or q_proj_dim > max_c_int or
+        c.q_lora == 0 or c.q_lora > max_c_int or c.o_lora == 0 or c.o_lora > max_c_int or o_lora_dim > max_c_int or
+        c.moe_inter == 0 or c.moe_inter > max_c_int or c.max_pos == 0 or c.max_pos > max_c_int or
         c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or c.window > max_window or
-        c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
+        c.experts == 0 or c.experts > std.math.maxInt(u16) or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
         !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
         !std.math.isFinite(rope_theta_f32) or !(rope_theta_f32 > 0) or
         !std.math.isFinite(comp_theta_f32) or !(comp_theta_f32 > 0) or
@@ -1062,8 +1153,9 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.index_heads = try uint(u32, text, "index_n_heads");
     c.index_head_dim = try uint(u32, text, "index_head_dim");
     c.index_topk = try uint(u32, text, "index_topk");
-    if (c.index_head_dim > max_index_head_dim or c.index_topk > max_index_topk)
-        return refuse("index geometry (head_dim {d}, top-k {d})", .{ c.index_head_dim, c.index_topk });
+    const idx_proj_dim = std.math.mul(u64, c.index_heads, c.index_head_dim) catch std.math.maxInt(u64);
+    if (c.index_heads > max_c_int or c.index_head_dim > max_index_head_dim or idx_proj_dim > max_c_int or c.index_topk > max_index_topk)
+        return refuse("index geometry (heads {d}, head_dim {d}, top-k {d})", .{ c.index_heads, c.index_head_dim, c.index_topk });
     if (field(text, "candidate_source_layer_id")) |v| {
         if (v != .integer) return refuse("candidate_source_layer_id is not an integer", .{});
         c.cand_source = std.math.cast(i32, v.integer) orelse return refuse("candidate_source_layer_id is out of range", .{});
@@ -1131,8 +1223,13 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             e.pad_id = try uint(u32, text, "engram_pad_token_id");
             e.compressed_vocab = try uint(u32, text, "engram_compressed_vocab_size");
             if (e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or
-                e.head_dim == 0 or e.head_dim % 32 != 0 or e.compressed_vocab == 0 or e.vocab_size == 0)
+                e.head_dim == 0 or e.head_dim > max_c_int / 2 or e.head_dim % 32 != 0 or
+                e.compressed_vocab == 0 or e.compressed_vocab > max_c_int or e.vocab_size == 0)
                 return refuse("engram geometry ({d}-grams, {d} heads x {d})", .{ e.max_ngram, e.heads, e.head_dim });
+            for (0..e.n) |i| {
+                const stride = std.math.mul(u32, 10007, e.hash_ids[i]) catch return refuse("engram seed overflow", .{});
+                _ = std.math.add(u32, e.seed, stride) catch return refuse("engram seed overflow", .{});
+            }
         }
         c.engram = e;
     }
@@ -1379,7 +1476,7 @@ pub fn releaseStqForTest() !Config {
 }
 
 /// `DSV41_STQ_TINY`'s config: the release's layout of layers at a tiny width, three rate groups a layer.
-const stq_tiny_config =
+pub const stq_tiny_config =
     \\{"model_type": "deepseek_v41", "image_token_id": 129264,
     \\ "text_config": {"vocab_size": 256, "hidden_size": 256, "moe_intermediate_size": 128, "num_hidden_layers": 8,
     \\  "num_attention_heads": 2, "num_key_value_heads": 1, "hidden_act": "silu", "head_dim": 128, "qk_rope_head_dim": 16,
@@ -1868,4 +1965,27 @@ test "dsv41 config: BurstEdit env parsing defaults off, clamps max_rows to [16..
     try testing.expectEqual(@as(u32, 48), verifySlack());
     seam.* = .{ .enabled = false, .max_rows = 64, .exact_t0 = true };
     try testing.expectEqual(ring_slack, verifySlack());
+}
+
+test "dsv41 config: rejects oversized c_int dimensions and u16 routed experts" {
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 3000000000" },
+        .{ .from = "\"n_routed_experts\": 384", .to = "\"n_routed_experts\": 70000" },
+        .{ .from = "\"hidden_size\": 5120", .to = "\"hidden_size\": 2147483648" },
+        .{ .from = "\"num_attention_heads\": 64", .to = "\"num_attention_heads\": 2147483648" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 2147483648" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 2147483648" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 2147483648" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 3000000000" },
+        .{ .from = "\"index_n_heads\": 32", .to = "\"index_n_heads\": 2147483648" },
+        .{ .from = "\"engram_head_dim\": 256", .to = "\"engram_head_dim\": 2147483648" },
+        .{ .from = "\"engram_compressed_vocab_size\": 99092", .to = "\"engram_compressed_vocab_size\": 3000000000" },
+        .{ .from = "\"dspark_markov_rank\": 256", .to = "\"dspark_markov_rank\": 2147483648" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, release_config));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
+    }
 }

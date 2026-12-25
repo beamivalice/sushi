@@ -897,8 +897,7 @@ test "fillSuppressMask: padding rows past the tokenizer's last defined id are su
 
 test "suppress_mask: the mask is an array of the stream it is built for, the engine's own on the engine's" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was_enabled);
     const ours = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.engine.stream());
     defer _ = mlx.mlx_array_free(ours);
@@ -908,8 +907,7 @@ test "suppress_mask: the mask is an array of the stream it is built for, the eng
 
 test "suppress_mask: a mask the engine could not apply fails the draw by its error, and the suppressed id is not drawn in its place" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -939,8 +937,7 @@ test "sampler: on the engine joined unseeded rows draw each row under its own re
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -976,8 +973,7 @@ test "sampler: on the engine a draft off a shortlist holding the target's kept i
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -1032,8 +1028,7 @@ test "sampler: on the engine a sampled step, the sync sampler and a block's rows
     try mlx.requireGpu();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was_enabled);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -2156,8 +2151,7 @@ test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and 
     }
 
     for ([_]bool{true}) |use_engine| {
-        const was_enabled = mlx.engine.enabled;
-        mlx.engine.enabled = use_engine;
+        const was_enabled = mlx.engine.setEnabled(use_engine);
         defer @import("test_support.zig").restoreEngine(was_enabled);
         const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
         const host = mlx.engine.enter(s);
@@ -2595,8 +2589,7 @@ test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invali
                 try testing.expectApproxEqAbs(@as(f32, 1.0), host_p[1], 1e-5);
             }
         }
-        const was = mlx.engine.enabled;
-        mlx.engine.enabled = true;
+        const was = mlx.engine.setEnabled(true);
         defer @import("tensor_helpers_test.zig").restoreEngine(was);
         const es = mlx.engine.stream();
         const got_minp = try sampler_draw.drawHost(a, es, &row01, 1, 2, .float32, 1.0, 1.0, 0, 2.0, &.{.{ 3, 5 }});

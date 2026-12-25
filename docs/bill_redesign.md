@@ -1,7 +1,7 @@
 # Static Cooler Bill & D97 Arena Architecture
 
 > [!NOTE]
-> **Status: Shipped (Stages 1–8 via Unified D97 Arenas).** Static-bill accounting (`src/billing/static_bill.zig`, `src/billing/ledger.zig`) and unified D97 first-fit arenas (`src/tensor/plan/`) serve `dsv41`, `qwen4`, and `step5`. Offline `sushi memory-bill <pack>` (`src/memory_bill.zig`) and S6 per-GPU margins (`src/billing/machine.zig`) are active.
+> **Status: Shipped (Stages 1–8 via Unified D97 Arenas).** Static-bill accounting (`src/billing/static_bill.zig`, `src/billing/ledger.zig`) and unified D97 first-fit arenas (`src/tensor/plan/`) serve `dsv41`, `qwen4`, and `hy4flash`. Offline `sushi memory-bill <pack>` (`src/memory_bill.zig`) and S6 per-GPU margins (`src/billing/machine.zig`) are active.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill), [engine-own-forward](engine-own-forward.md), [engine-arch-seam](engine-arch-seam.md).
 
@@ -13,8 +13,8 @@ Verified against `src/arch/registry.zig`, `src/arch/config.zig`, and `src/billin
 |---|---|---|---|---|---|
 | `dsv41` (`deepseek_v41`) | Cooler only | Yes | `dsv41_plan.zig` (`dsv41-halves-v4`) | `512..16384` (2048; widens to 8192 via `ledgerWideChunkMax`) | `dsv41_bill.zig`; tail-aliases wide arena on streamed STQ/CED; supports `--kv-offload` |
 | `qwen4` (`qwen4_exp`, `qwen4_moe`) | Cooler only | Yes (STQ/EXL3 & BF16) | `qwen4_plan.zig` (`qwen4-v6`) | `512..16384` (4096) | `qwen4_bill.zig`; `qwen4_cooler.coolerGap` refuses unsupported pack formats at load; supports `--kv-offload` |
-| `step5` (`step5_vl`) | Cooler only | Yes | `step5_plan.zig` (`step5-v2`) | `512..16384` (4096) | `step5_bill.zig`; supports `--kv-offload` |
 | `mistral5` (`mistral5`, `mistral_large5`) | Cooler only | **No** (off-ledger) | None yet | Dynamic (`prefillChunkCap`) | `mistral5_bill.zig` defines `ledgerTerms` internally, but `mistral5/arch.zig` routes via `request_bill` / `transient_reserve` on Cooler's pool (per-model `M` ceiling via `policy.effectiveCeilingForConfig` + `ModelRegistry.off_ledger_resident_bytes`); supports `--kv-offload` |
+| `hy4flash` (`hy_v4_flash`) | Cooler only | Yes | `hy4_plan.zig` (`hy4flash-v5`) | `512..16384` (8192) | `hy4_ledger.zig`; `sym_i8_gs16` (`704 B/tok/L`) / BF16 latent cache, DFly2.1 verify reservations, FAST8/BF16 vision encode arena |
 
 <a id="contract"></a>
 ## 1. Contract (C1–C5)
@@ -36,7 +36,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | Offline dry-load bill | `src/memory_bill.zig` (`sushi memory-bill <pack>`) + `src/arch/memory_bill.zig` (arch-agnostic seam via `registry.Tag`, host-tier) |
 | D97 plan & arena runtime | `src/tensor/plan/`: `plan_api.zig`, `plan_trace.zig`, `plan_region.zig`, `probe_driver.zig`, `arena_host.zig`, `dispatch.zig`, `cliffs.zig`, `envelope_hash.zig`, `fixed_ring.zig`, `sample_arena.zig`, `sample_binding.zig`, `encode_media.zig` |
 | Cached plan envelopes | `<key_hex32>.plan.bin` beside `manifest.bin` (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) |
-| Persistent state owners | `src/row_store.zig`, `src/tensor/plan/fixed_ring.zig`, `src/tensor/plan/encode_media.zig`, plus per-arch `dsv41_store.zig`, `qwen4_store.zig`, `step5_store.zig` |
+| Persistent state owners | `src/row_store.zig`, `src/tensor/plan/fixed_ring.zig`, `src/tensor/plan/encode_media.zig`, plus per-arch `dsv41_store.zig`, `qwen4_store.zig` |
 | Static lint guards | `scripts/lint/`: `bills_leaf_import.zig`, `ceiling_raw_read.zig`, `promise_active.zig`, `memory_bill_arch_seam.zig`, `errdefer_handover.zig`, `double_free.zig`, `cache_gpu_stream.zig`, `cache_room.zig` |
 
 <a id="memory-map"></a>
@@ -52,7 +52,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | `static` | Pool buffers kept past the warm (`h.pool -| b.held.pool`: tables, maps, kernel config arrays, pre-filled caches) | Seal (`ModelBill`) |
 | `pipelines` | Metal driver remainder (`Before.pipelinesSince`: `MTLDevice.currentAllocatedSize` delta minus counted engine and aliased buffers, crediting pre-load free buffers trimmed during warm) | Seal (`ModelBill`) |
 | `arena` | Exact Metal arena delta (`h.arena -| b.held.arena`: own `NarrowArena` + any shared wide arena growth) | Seal (`ModelBill`) |
-| `host` | Load-scoped host memory: Qwen4 SSD-first held restore points (`policy.heldPointsBill`); `0` on `dsv41`, `step5` | Seal (`ModelBill`) |
+| `host` | Load-scoped host memory: Qwen4 SSD-first held restore points (`policy.heldPointsBill`); `0` on `dsv41` | Seal (`ModelBill`) |
 | `margin` | Per-GPU S6 Metal driver/command-buffer margin (`machine.billMarginBytes()`: `128 MiB` on `applegpu_g17s`/`applegpu_g17d` with `> 32 GiB` RAM; `256 MiB` conservative default on `<= 32 GiB` or unmeasured GPUs) | Seal (`ModelBill`) |
 | `state` | Running requests' reserved conversation state + vision encode `Media` rows (+ ablation workspace if active) | Admission |
 | `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries; evictable on admission or donor cede | Request end / sync |
@@ -123,7 +123,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 <a id="state"></a>
 ## 7. Persistent state
 
-- **Append-only rows**: `src/row_store.zig` and per-arch stores (`dsv41_store.zig`, `qwen4_store.zig`, `step5_store.zig`) reserve capacity for the request's reach before forwards run and write appends eagerly in place (`tensor_pages.InPlace.landed`), eliminating lazy-update scratch escapes.
+- **Append-only rows**: `src/row_store.zig` and per-arch stores (`dsv41_store.zig`, `qwen4_store.zig`) reserve capacity for the request's reach before forwards run and write appends eagerly in place (`tensor_pages.InPlace.landed`), eliminating lazy-update scratch escapes.
 - **Fixed rings (`fixed_ring.zig`)**: logits, tokens, open groups, marks, handover, and restore-point slots are pre-allocated fixed blocks written in place. `plan_api.fixedWriteAction` forbids allocating or CoW-splitting a non-sole fixed block while `plan.arenaActive()` is true (`error.FixedBlocksHeld` instead of `PlanEscape`).
 - **Media (`encode_media.zig`)**: per-request `[1, rows, out_dim]` page-aligned `Media` buffers written in place by wide vision encodes (`ArenaHost.beginWide`) and billed on `.state` beside host f32 pixels on `.media`.
 - **Direct SSD restore**: `DiskTier.beginPoint` / `PointSink` reads persisted prefix points directly into reserved state blocks without staging copies.
@@ -158,7 +158,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 2. **Arenas are fixed at load and never grow mid-execution**; overflow refuses by name (`WideFull` / `PlanNeedsLease`), never falling back to the pool.
 3. **The pool stays closed on planned model turns after `warmEnded`** (`PoolClosed`); only explicit pre-admission state allocations run outside executions.
 4. **Owners reserve on `Ledger` before allocating**; `Ledger` never reads live GPU counters during admission.
-5. **Strict DAG & Cooler isolation (`scripts/lint/bills_leaf_import.zig`)**: `src/billing/` leaves form a strict acyclic DAG (Ranks 0..6), live Cooler modules (`static_bill.zig`, `cooler_warm.zig`, `src/qwen4/`, `src/step5/`, `src/dsv41/`) never import removed legacy bridge paths, and `src/billing/root.zig` carries zero forwarder shims.
+5. **Strict DAG & Cooler isolation (`scripts/lint/bills_leaf_import.zig`)**: `src/billing/` leaves form a strict acyclic DAG (Ranks 0..6), live Cooler modules (`static_bill.zig`, `cooler_warm.zig`, `src/qwen4/`, `src/dsv41/`) never import removed legacy bridge paths, and `src/billing/root.zig` carries zero forwarder shims.
 
 <a id="decisions"></a>
 ### Key settled decisions (D-log summary)

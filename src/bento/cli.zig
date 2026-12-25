@@ -14,10 +14,9 @@ const rate_plan = @import("pipeline/rate_plan.zig");
 const gpu_factor = codecs_call.gpu_factor;
 const source = @import("core/source.zig");
 const dsv41 = @import("arch/dsv41_call.zig");
-const step5 = @import("arch/step5_call.zig");
+const hy4 = @import("arch/hy4_call.zig");
 const mistral5 = @import("arch/mistral5_call.zig");
 const stq_tensor = codecs_call.stq_tensor;
-const vision_affine = codecs_call.vision_affine;
 const expectError = @import("core/test_expect.zig").expectError;
 
 pub const version = "sushi-encoder-1";
@@ -67,7 +66,6 @@ pub const Subcommand = enum {
     fold,
     fold_loop,
     fold_dspark,
-    vision,
     pack_mistral5,
     pack_mistral5_stq,
     backfill_mistral5_tokens,
@@ -101,12 +99,18 @@ pub const Options = struct {
     drafter_rate: ?format.Rate = null,
     /// DeepSeek-V4.1 only: the DSpark stages' routed-expert rate (`--drafter-experts-k`); null: the converter's own.
     drafter_experts_n: ?u32 = null,
+    /// Hy4.1-Flash only: ViT linear projection codec (`--vision-codec fast8|bf16`, default `fast8`).
+    vision_codec: ?hy4.VisionCodec = null,
+    /// Hy4.1-Flash only: Engram table codec (`--engram-codec sym_i8|bf16`, default `sym_i8`).
+    engram_codec: ?hy4.EngramCodec = null,
+    hy4_range: ?struct { lo: u32, hi: u32 } = null,
+    identity_hessian: bool = false,
     window: format.Window = .w16,
     window_given: bool = false,
     calib: []const u8 = "",
     calib_tokens: u32 = 65536,
     calib_ids: []const u8 = "",
-    /// A DeepSeek-V4.1 or Step-5 calibration capture's `calib/` directory.
+    /// A DeepSeek-V4.1 calibration capture's `calib/` directory.
     capture: []const u8 = "",
     prompts: []const u8 = "",
     calib_windows: []const u8 = "",
@@ -123,10 +127,6 @@ pub const Options = struct {
     resuming: bool = false,
     /// Overlap trunk CPU prep and async shard I/O across layers (default true; opt out with `--single-buffer`).
     double_buffer: bool = true,
-    /// Step-5 only: random trellis codes and RMS-matched scales, no calibration (a dev pack).
-    synthetic_codes: bool = false,
-    /// Step-5 only: every bank rounded against an identity Hessian (no calibration capture).
-    identity_hessian: bool = false,
     embed_bits: ?u32 = null,
     trunk_bits: ?u32 = null,
     trunk_group: ?u32 = null,
@@ -139,6 +139,7 @@ pub const Options = struct {
     /// `bento fold loop` options.
     fold_loop: dsv41.LoopFoldOptions = .{ .pack_dir = "" },
     fold_loop_max_tokens_given: bool = false,
+    fold_loop_expert_cache_given: bool = false,
     /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `bento fold loop` (auto-detected from
     /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
     qwen4_fold_loop: qwen4.LoopFoldOptions = .{ .pack_dir = "" },
@@ -158,7 +159,7 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, vision_codec, engram_codec, layer_range, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
@@ -171,6 +172,9 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--trunk-k", .trunk_k },
     .{ "--drafter-k", .drafter_k },
     .{ "--drafter-experts-k", .drafter_experts_k },
+    .{ "--vision-codec", .vision_codec },
+    .{ "--engram-codec", .engram_codec },
+    .{ "--layer-range", .layer_range },
     .{ "--window", .window },
     .{ "--pair1-window", .window },
     .{ "--calib", .calib },
@@ -197,7 +201,7 @@ pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--cpu-threads", .cpu_threads },
 };
 
-pub const switch_flags = [_][]const u8{ "--resume", "--fisher-swiglu", "--fisher-down-only", "--single-buffer", "--synthetic-codes", "--identity-hessian", "--help", "-h" };
+pub const switch_flags = [_][]const u8{ "--resume", "--identity-hessian", "--fisher-swiglu", "--fisher-down-only", "--single-buffer", "--help", "-h" };
 
 pub const min_calib_tokens: u32 = 2048;
 pub const max_batch: u32 = 64;
@@ -209,13 +213,12 @@ pub const USAGE =
     \\  bento <command> [options]
     \\
     \\commands:
-    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Qwen4, Step-5) into a Sushi STQ pack
+    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Hy4.1-Flash, Qwen4) into a Sushi STQ pack
     \\  quant        Quantize 2D/3D .safetensors tensors to STQ (SPEC1 or PAIR1)
     \\  dequant      Reconstruct STQ .safetensors back to BF16, F16, or F32
     \\  verify       Measure per-tensor and weighted NMSE of STQ tensors against a source
     \\  fold         Fold a LoRA loop or DSpark adapter into STQ weights (loop, dspark)
     \\  tune         Tune a pack against a captured teacher plan
-    \\  vision           Quantize a Step-5 pack's vision tower to affine 8
     \\  pack-mistral5-stq  Pack Mistral 5 PAIR1 experts (default 2.00 bpw)
     \\  probe-mistral5-stq  Estimate full-pack KLD from committed PAIR1 layers
     \\  pack-mistral5    Convert a Mistral 5 checkpoint
@@ -248,10 +251,10 @@ pub const USAGE_PACK =
     \\usage:
     \\  bento pack --model <dir> --out <dir> [options]
     \\
-    \\  Converts a DeepSeek-V4.1, Qwen4, or Step-5-Preview source
-    \\  checkpoint (BF16, FP8 block, or MXFP4) into a Sushi STQ pack: routed
-    \\  experts in PAIR1 or SPEC1, and every other tensor in the format that
-    \\  model's packs serve. Any other architecture or format is refused by name.
+    \\  Converts a DeepSeek-V4.1, Hy4.1-Flash or Qwen4 source checkpoint (BF16,
+    \\  FP8 block, or MXFP4) into a Sushi STQ pack: routed experts in PAIR1 or
+    \\  SPEC1, and every other tensor in the format that model's packs serve. Any
+    \\  other architecture or format is refused by name.
     \\
     \\options:
     \\  --model <dir>         source checkpoint directory
@@ -277,15 +280,22 @@ pub const USAGE_PACK =
     \\                        with --trunk stq, the trunk's table (default
     \\                        spec1-w15, the only one the trunk serves)
     \\  --trunk-k <4|5|6>     with --trunk stq, the rate of the trunk banks in bits
-    \\                        per weight (default 4; Step-5: 6, the
-    \\                        head and embedding included); lm_head is otherwise
-    \\                        always K6
-    \\  --drafter-k <4|5|6>   DeepSeek-V4.1 only: the rate of the
-    \\                        drafter's banks (DSpark's trunk) in bits per
-    \\                        weight (default: the trunk's rate)
+    \\                        per weight (default 4); lm_head is always K6
+    \\  --drafter-k <4|5|6>   Drafter bits per weight for DeepSeek-V4.1 DSpark
+    \\                        (defaults to trunk rate) or Hy4.1-Flash DFly
+    \\                        (default 4, output projection fixed at 6)
+    \\  --layer-range <lo-hi> Hy4.1-Flash, inclusive 0-41 (also lo..hi).
+    \\                        Use a complete capture on each host. Assemble
+    \\                        shards and --resume without a range to finalize.
+    \\  --identity-hessian    Hy4.1-Flash only, skip required --capture for
+    \\                        testing with identity Hessians
     \\  --drafter-experts-k <K>
     \\                        DeepSeek-V4.1 only: the rate of DSpark's routed
     \\                        experts, 1.5 to 4 in steps of 0.125 (default 2)
+    \\  --vision-codec <fast8|bf16>
+    \\                        Hy4.1-Flash only: ViT linear projection codec (default fast8)
+    \\  --engram-codec <sym_i8|bf16>
+    \\                        Hy4.1-Flash only: Engram table codec (default sym_i8)
     \\  --window <n>          trellis search window, 12 to 16 (default 16)
     \\  --pair1-window <16|18|16+18|auto>  18 requires pair1 at K2.75–4
     \\  --calib <file>        calibration text (default: a built-in 64k-token mix
@@ -294,11 +304,10 @@ pub const USAGE_PACK =
     \\  --calib-ids <file>    calibration token ids (little-endian u32), cut into
     \\                        the windows of --calib-windows (JSON lengths)
     \\  --calib-windows <file>
-    \\  --capture <dir>       DeepSeek-V4.1 and Step-5: the calib/
-    \\                        directory of a layer-major calibration capture (rows,
-    \\                        routes and trunk sums); experts default to PAIR1,
-    \\                        the trunk is SPEC1 at --trunk-k (default 4;
-    \\                        Step-5: 6), the head K6
+    \\  --capture <dir>       Hy4.1-Flash or DeepSeek-V4.1 layer-major
+    \\                        calibration capture (rows, routes and trunk sums);
+    \\                        DeepSeek experts default to PAIR1, trunk SPEC1 at
+    \\                        --trunk-k (default 4), the head K6
     \\  --trunk <mode>        how the trunk's linears are rounded: gptq (default)
     \\                        rounds each by GPTQ on its inputs as the quantized
     \\                        model computes them, layer by layer, in the
@@ -351,17 +360,6 @@ pub const USAGE_PACK =
     \\                        least 1; above the core count it is the core count
     \\                        (default: all cores); the pack bytes do not
     \\                        depend on it
-    \\  --synthetic-codes     Step-5 only, a dev pack: every trellis
-    \\                        bank gets random codes and scales matched to its
-    \\                        source tensor's RMS, with no calibration or search;
-    \\                        the pack is the real format and its config says
-    \\                        "synthetic": true. Uses pair1 experts; the trunk,
-    \\                        drafter, embedding and head are SPEC1 K6
-    \\  --identity-hessian    Step-5 only, a correctness fixture:
-    \\                        every bank is rounded by LDLQ and the trellis search
-    \\                        against an identity Hessian, with no calibration
-    \\                        capture; the config's quant blocks say
-    \\                        "hessian": "identity"
     \\  --resume              continue an interrupted conversion in --out
     \\  --single-buffer       DeepSeek-V4.1 only: disable inter-layer double-buffered
     \\                        trunk prep and async shard writes (lower RAM; the pack
@@ -486,22 +484,6 @@ pub const USAGE_FOLD_DSPARK =
     \\
 ;
 
-pub const USAGE_VISION =
-    \\usage:
-    \\  bento vision --pack <dir> --out <dir>
-    \\
-    \\  Writes a copy of a Step-5 pack whose vision tower is
-    \\  quantized to affine 8 (`model-vision.safetensors`, config `vision_quant`).
-    \\  `--out` must be a new folder on the same volume: the pack's other files
-    \\  are cloned copy-on-write and the source pack is never changed.
-    \\
-    \\options:
-    \\  --pack <dir>          source Step-5 pack directory (--model alias)
-    \\  --out <dir>           new output pack directory on the same volume
-    \\  -h, --help            print this text
-    \\
-;
-
 pub fn usageFor(sub: Subcommand) []const u8 {
     return switch (sub) {
         .top => USAGE,
@@ -514,7 +496,6 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         .fold_dspark => USAGE_FOLD_DSPARK,
         .tune => USAGE_TUNE,
         .backfill_mistral5_tokens => "bento backfill-mistral5-tokens --model <dir> --prompts <jsonl> --capture <calib-dir>\n",
-        .vision => USAGE_VISION,
         .probe_mistral5_stq =>
         \\bento probe-mistral5-stq --partial <dir> --base <lossless-pack> --ref <teacher-dir>
         \\  [--capture <Fisher-dir>] [--sushi <path>] [--baseline-kld <f64>]
@@ -570,7 +551,6 @@ fn subcommandLabel(sub: Subcommand) []const u8 {
         .fold_dspark => "fold dspark",
         .tune => "tune",
         .backfill_mistral5_tokens => "backfill-mistral5-tokens",
-        .vision => "vision",
         .pack_mistral5 => "pack-mistral5",
         .pack_mistral5_stq => "pack-mistral5-stq",
         .probe_mistral5_stq => "probe-mistral5-stq",
@@ -899,24 +879,6 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
     return o;
 }
 
-fn parseVisionArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
-    if (diag) |d| d.subcommand = .vision;
-    var o = Options{ .subcommand = .vision };
-    var i: usize = 0;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .vision };
-        const dst = if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) &o.model else if (std.mem.eql(u8, a, "--out")) &o.out else {
-            if (diag) |d| d.flag = a;
-            return error.UnknownFlag;
-        };
-        dst.* = try nextValue(args, &i, a, diag);
-    }
-    if (o.model.len == 0) return error.MissingModel;
-    if (o.out.len == 0) return error.MissingOut;
-    return o;
-}
-
 /// `bento fold <loop|dspark> ...`
 fn parseFoldArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (diag) |d| d.subcommand = .fold;
@@ -1040,6 +1002,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
             o.fold_loop.expert_cache_bytes = gb << 30;
+            o.fold_loop_expert_cache_given = true;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
@@ -1385,7 +1348,6 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     for ([_]Subcommand{ .pack_mistral5, .pack_mistral5_stq, .vision_mistral5, .backfill_mistral5_tokens }) |sub| {
         if (std.mem.eql(u8, args[0], subcommandLabel(sub))) return parseMistral5(args[1..], diag, sub);
     }
-    if (std.mem.eql(u8, args[0], "vision")) return parseVisionArgs(args[1..], diag);
     if (!std.mem.eql(u8, args[0], "pack")) return error.UnknownSubcommand;
     if (diag) |d| d.subcommand = .pack;
     var o = Options{ .subcommand = .pack };
@@ -1408,16 +1370,12 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.fisher_swiglu = true;
             continue;
         }
-        if (std.mem.eql(u8, a, "--single-buffer")) {
-            o.double_buffer = false;
-            continue;
-        }
-        if (std.mem.eql(u8, a, "--synthetic-codes")) {
-            o.synthetic_codes = true;
-            continue;
-        }
         if (std.mem.eql(u8, a, "--identity-hessian")) {
             o.identity_hessian = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--single-buffer")) {
+            o.double_buffer = false;
             continue;
         }
         var flag: ?Flag = null;
@@ -1469,6 +1427,23 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             },
             .drafter_experts_k => blk: {
                 o.drafter_experts_n = parseExpertsN(v) orelse break :blk true;
+                break :blk false;
+            },
+            .vision_codec => blk: {
+                o.vision_codec = std.meta.stringToEnum(hy4.VisionCodec, v) orelse break :blk true;
+                break :blk false;
+            },
+            .layer_range => blk: {
+                var parts = std.mem.splitSequence(u8, v, if (std.mem.indexOf(u8, v, "..") != null) ".." else "-");
+                if (std.mem.indexOfNone(u8, v, "0123456789.-") != null) break :blk true;
+                const lo = std.fmt.parseInt(u32, parts.first(), 10) catch break :blk true;
+                const hi = std.fmt.parseInt(u32, parts.next() orelse break :blk true, 10) catch break :blk true;
+                if (parts.next() != null or lo > hi or hi >= 42) break :blk true;
+                o.hy4_range = .{ .lo = lo, .hi = hi };
+                break :blk false;
+            },
+            .engram_codec => blk: {
+                o.engram_codec = std.meta.stringToEnum(hy4.EngramCodec, v) orelse break :blk true;
                 break :blk false;
             },
             .capture => blk: {
@@ -1651,7 +1626,7 @@ fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
 /// The sentence for an argument error. This module cannot import `src/cli_error.zig`, so it keeps its own.
 fn argMessage(err: ArgError) []const u8 {
     return switch (err) {
-        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `tune`, `vision`, `pack-mistral5`, `pack-mistral5-stq`, `probe-mistral5-stq`, `vision-mistral5`, or `backfill-mistral5-tokens` (see `bento --help`)",
+        error.MissingSubcommand => "a command is required: `pack`, `quant`, `dequant`, `verify`, `fold`, `tune`, `pack-mistral5`, `pack-mistral5-stq`, `probe-mistral5-stq`, `vision-mistral5`, or `backfill-mistral5-tokens` (see `bento --help`)",
         error.UnknownSubcommand => "unknown command (see `bento --help`)",
         error.UnknownFlag => "unrecognized flag",
         error.MissingFlagValue => "the flag is missing its value",
@@ -1708,7 +1683,7 @@ pub fn skipsMetalBoot(args: []const []const u8) bool {
 pub const RemoteBackends = struct {
     pub const qwen4 = @import("arch/qwen4_call.zig");
     pub const dsv41 = @import("arch/dsv41_call.zig");
-    pub const step5 = @import("arch/step5_call.zig");
+    pub const hy4 = @import("arch/hy4_call.zig");
     pub const mistral5 = @import("arch/mistral5_call.zig");
 
     pub fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.TuneConfig) !void {
@@ -1794,7 +1769,6 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
         };
         return;
     }
-    if (opts.subcommand == .vision) return convertVisionAffine(allocator, io, opts);
     if (opts.subcommand == .quant or opts.subcommand == .dequant or opts.subcommand == .verify) return convertStq(allocator, io, opts);
     if (opts.subcommand == .fold_loop) return convertFoldLoop(Backends, allocator, io, opts);
     if (opts.subcommand == .fold_dspark) return convertFoldDspark(Backends, allocator, io, opts);
@@ -1809,7 +1783,7 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Qwen4, Step-5-Preview)\n", .{ @errorName(err), opts.model });
+        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Hy4.1-Flash, Qwen4)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1844,13 +1818,8 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
         printOut("bento pack: {s}\n", .{text});
         std.process.exit(1);
     }
-    if (arch == .step5_vl) {
-        if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
-            return convertStep5(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
-        }
-        return error.ArchitectureNotConvertible;
-    }
     if (arch == .deepseek_v41) return convertDsv41(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (arch == .hy_v4_flash) return convertHy4(Backends, allocator, io, opts, model_abs, if (plan) |*p| p else null);
     if (opts.trunk == .stq) return convertStqTrunk(Backends, allocator, io, opts, model_abs, arch, trunk_abs);
 
     var windows: ?calib.Windows = null;
@@ -1927,20 +1896,24 @@ fn printConvertError(err: anyerror, context: []const u8) void {
 /// The refusal of a flag the source's arch does not honor, or null: every flag a convert takes is either used by
 /// that arch's writer or refused by name before anything runs.
 fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
-    if ((opts.synthetic_codes or opts.identity_hessian) and arch != .step5_vl)
-        return "DevCodesUnsupported (--synthetic-codes and --identity-hessian write Step-5 packs only)";
-    if (opts.drafter_rate != null and arch != .deepseek_v41)
-        return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1)";
+    if (opts.drafter_rate != null and arch != .deepseek_v41 and arch != .hy_v4_flash)
+        return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1 or Hy4.1-Flash)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
         return "DrafterExpertsKDsv41Only (--drafter-experts-k sets the DeepSeek-V4.1 DSpark experts' rate)";
+    if (opts.hy4_range != null and arch != .hy_v4_flash) return driverFlagRefusal("--layer-range");
+    if (opts.identity_hessian and arch != .hy_v4_flash) return driverFlagRefusal("--identity-hessian");
+    if (opts.vision_codec != null and arch != .hy_v4_flash)
+        return "VisionCodecHy4Only (--vision-codec sets the Hy4.1-Flash ViT codec)";
+    if (opts.engram_codec != null and arch != .hy_v4_flash)
+        return "EngramCodecHy4Only (--engram-codec sets the Hy4.1-Flash Engram codec)";
     if (opts.embed_bits != null and arch != .deepseek_v41)
         return "EmbedBitsDsv41Only (--embed-bits requires DeepSeek-V4.1)";
     if (opts.fisher_swiglu and arch != .deepseek_v41)
         return "FisherSwigluDsv41Only (--fisher-swiglu requires DeepSeek-V4.1)";
     if (!opts.double_buffer and arch != .deepseek_v41)
         return "SingleBufferDsv41Only (--single-buffer controls DeepSeek-V4.1 inter-layer double-buffering only)";
-    if (opts.trunk_from.len != 0 and (arch == .deepseek_v41 or arch == .step5_vl))
-        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; DeepSeek-V4.1 and Step-5 write theirs from the source)";
+    if (opts.trunk_from.len != 0 and (arch == .deepseek_v41 or arch == .hy_v4_flash))
+        return "TrunkFromUnsupported (--trunk-from takes a Qwen3.8-Flash-Next pack's trunk; DeepSeek-V4.1 and Hy4.1-Flash write their own from the source)";
     return unhonoredFlag(opts, arch);
 }
 
@@ -1948,17 +1921,17 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
 const DriverFlag = struct { name: []const u8, given: bool };
 
 /// The refusal of a flag only the generic driver reads, given to a writer that never calls it; `--calib*` is built
-/// for Qwen alone, and `--capture` is read by the DeepSeek-V4.1 and Step-5 writers alone.
+/// for Qwen alone, and `--capture` is read by the DeepSeek-V4.1 and Hy4.1-Flash writers.
 fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
-    const own_writer = arch == .deepseek_v41 or arch == .step5_vl;
+    const own_writer = arch == .deepseek_v41 or arch == .hy_v4_flash;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
-        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and arch != .deepseek_v41 },
+        .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and !own_writer },
         .{ .name = "--target-boundaries", .given = opts.target_boundaries.len != 0 },
         .{ .name = "--target", .given = opts.target != null },
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
-        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and arch != .deepseek_v41 },
+        .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and !own_writer },
         .{ .name = "--trunk", .given = (opts.trunk_given or opts.trunk != .gptq) and !(opts.trunk == .stq and opts.trunk_k_given) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
@@ -1990,7 +1963,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
 }
 
 fn driverFlagRefusal(flag: []const u8) []const u8 {
-    inline for (.{ "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens" }) |name| {
+    inline for (.{ "--layer-range", "--identity-hessian", "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens", "--expert-cache-gb" }) |name| {
         if (std.mem.eql(u8, flag, name)) return "FlagUnsupported (" ++ name ++ " is not read by this source's arch writer; see docs/flags.md)";
     }
     unreachable;
@@ -1999,6 +1972,7 @@ fn driverFlagRefusal(flag: []const u8) []const u8 {
 fn foldLoopQwen4Refusal(opts: Options) ?[]const u8 {
     if (opts.fold_loop.base_model_dir != null) return driverFlagRefusal("--base-model");
     if (opts.fold_loop_max_tokens_given) return driverFlagRefusal("--max-tokens");
+    if (opts.fold_loop_expert_cache_given) return driverFlagRefusal("--expert-cache-gb");
     return null;
 }
 
@@ -2037,14 +2011,6 @@ fn convertStqTrunk(comptime Backends: type, allocator: std.mem.Allocator, io: st
 
 fn formatErrName(err: anyerror) []const u8 {
     return if (comptime @hasDecl(host, "unit_call")) host.unit_call.err_name.format(err) else @errorName(err);
-}
-
-fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
-    const s = vision_affine.run(allocator, io, .{ .model_dir = opts.model, .out_dir = opts.out, .version = version }) catch |err| {
-        printOut("bento vision: {s} ({s})\n", .{ formatErrName(err), opts.model });
-        return err;
-    };
-    printOut("wrote {s} into {s}: {d} matrices affine 8 at group {d}, {d} matrices kept BF16 ({d} bytes, named in vision_quant.bf16_kept), {d} tensors as stored in all, {d} -> {d} bytes; {d} shards rewritten without the tower, {d} files cloned\n", .{ vision_affine.vision_file, opts.out, s.quantized, s.group, s.kept, s.kept_bytes, s.stored, s.bytes_before, s.bytes_after, s.rewritten, s.cloned });
 }
 
 fn isQwen4Pack(io: std.Io, allocator: std.mem.Allocator, pack_dir: []const u8) bool {
@@ -2152,62 +2118,6 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     }
 }
 
-fn convertStep5(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
-    const given = @as(u32, @intFromBool(opts.synthetic_codes)) + @intFromBool(opts.identity_hessian) + @intFromBool(opts.capture.len > 0);
-    if (given != 1) {
-        printOut("bento pack: Step5NeedsCodes (a step5_vl checkpoint converts with exactly one of --capture <calib dir>, --identity-hessian and --synthetic-codes)\n", .{});
-        return error.Step5NeedsCodes;
-    }
-    var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var cap_abs: []const u8 = "";
-    if (opts.capture.len > 0) {
-        var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
-            printOut("bento pack: cannot open --capture {s}: {s}\n", .{ opts.capture, @errorName(err) });
-            return err;
-        };
-        defer cap.close(io);
-        cap_abs = cap_buf[0..try cap.realPath(io, &cap_buf)];
-    }
-    const expert_dec: format.Decode = switch (opts.expert_codebook) {
-        .pair1, .spec1 => .{ .codebook = opts.expert_codebook, .window = opts.window, .table = codebook_tables.index(opts.expert_codebook_table.?) },
-        else => {
-            printOut("bento pack: Step5ExpertCodec (--expert-codebook pair1, or spec1 with its table)\n", .{});
-            return error.Step5ExpertCodec;
-        },
-    };
-    var only = std.ArrayList(u32).empty;
-    defer only.deinit(allocator);
-    if (std.c.getenv("SUSHI_ENCODER_STEP5_LAYERS")) |raw| {
-        var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
-        while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
-    }
-    pool.setCpuCap(opts.cpu_threads);
-    const started = std.Io.Timestamp.now(io, .awake);
-    const summary = Backends.step5.run(allocator, io, .{
-        .model_dir = model_abs,
-        .out_dir = opts.out,
-        .rate = .{ .n = opts.experts_n },
-        .plan = plan,
-        .codes = if (opts.synthetic_codes) .synthetic else if (opts.identity_hessian) .identity_hessian else .capture,
-        .capture_dir = cap_abs,
-        .pin_pass = opts.pin_pass,
-        .pair1_i8_aware = opts.pair1_i8_aware,
-        .batch = opts.batch,
-        .expert_dec = expert_dec,
-        .trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else step5.default_trunk_rate,
-        .only_layers = if (only.items.len > 0) only.items else null,
-        .version = version,
-        .resuming = opts.resuming,
-    }, .{ .write = progress }) catch |err| {
-        printConvertError(err, "step5_vl");
-        return err;
-    };
-    const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} MTP layers, {d} tensors as stored, {d} MTP tensors skipped, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.mtp_layers, summary.stored, summary.skipped_mtp, summary.bytes_written });
-    if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk, MTP or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
-    if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding, untapped MTP layers), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, step5.default_min_rows });
-}
-
 const Dsv41Rates = struct { trunk: format.Rate, drafter: ?format.Rate, drafter_experts: format.Rate };
 
 /// What the rate flags give a DeepSeek-V4.1 run; the converter's own rates where a flag is unset.
@@ -2271,6 +2181,82 @@ fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.I
         return err;
     };
     printOut("converted {d} layers ({d} reused) and {d} DSpark stages into {s}; identity Hessians: gate/up {d}, down {d}, trunk {d}\n", .{ summary.layers_written, summary.layers_reused, summary.stages_written, opts.out, summary.gate_up_identity, summary.down_identity, summary.trunk_identity });
+}
+
+fn validateHy4Capture(opts: Options) !void {
+    if (opts.capture.len == 0 and !opts.identity_hessian) return error.CaptureMissing;
+    if (opts.capture.len != 0 and opts.identity_hessian) return error.CaptureConflict;
+}
+
+fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+    validateHy4Capture(opts) catch |err| {
+        printOut("bento pack: {s} (Hy4.1-Flash requires --capture <dir> or --identity-hessian, exclusively)\n", .{@errorName(err)});
+        return err;
+    };
+    var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cap_abs: []const u8 = if (opts.capture.len != 0) blk: {
+        var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
+            printOut("bento pack: cannot open --capture {s}: {s}\n", .{ opts.capture, @errorName(err) });
+            return err;
+        };
+        defer cap.close(io);
+        break :blk cap_buf[0..try cap.realPath(io, &cap_buf)];
+    } else "";
+    var only = std.ArrayList(u32).empty;
+    defer only.deinit(allocator);
+    if (opts.hy4_range) |range| {
+        for (range.lo..range.hi + 1) |l| try only.append(allocator, @intCast(l));
+    } else if (std.c.getenv("SUSHI_ENCODER_HY4_LAYERS")) |raw| {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (trimmed.len > 0) {
+            var it = std.mem.splitScalar(u8, trimmed, ',');
+            while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+        }
+    }
+    pool.setCpuCap(opts.cpu_threads);
+    const trunk_rate = if (opts.trunk_k_given) opts.trunk_rate else hy4.default_trunk_rate;
+    const drafter_rate = opts.drafter_rate orelse hy4.default_drafter_rate;
+    const expert_dec: format.Decode = .{
+        .codebook = opts.expert_codebook,
+        .window = opts.window,
+        .table = if (opts.expert_codebook_table) |t| codebook_tables.index(t) else null,
+    };
+    const summary = Backends.hy4.run(allocator, io, .{
+        .model_dir = model_abs,
+        .out_dir = opts.out,
+        .rate = .{ .n = opts.experts_n },
+        .plan = plan,
+        .expert_dec = expert_dec,
+        .trunk_rate = trunk_rate,
+        .drafter_rate = drafter_rate,
+        .vision_codec = opts.vision_codec orelse .fast8,
+        .engram_codec = opts.engram_codec orelse .sym_i8,
+        .only_layers = if (only.items.len > 0) only.items else null,
+        .codes = if (cap_abs.len != 0) .capture else .identity_hessian,
+        .capture_dir = cap_abs,
+        .fisher_dir = if (opts.fisher_dir.len != 0) opts.fisher_dir else null,
+        .fisher_config = opts.fisher_config,
+        .batch = opts.batch,
+        .factor_precision = opts.factor_precision,
+        .pin_pass = opts.pin_pass,
+        .pair1_i8_aware = opts.pair1_i8_aware,
+        .resuming = opts.resuming,
+        .version = version,
+    }, .{ .write = progress }) catch |err| {
+        printConvertError(err, "hy_v4_flash");
+        return err;
+    };
+    printOut("converted {d} Hy4.1 layers ({d} resumed, {d} groups), {d} trunk banks, {d} vision fast8 banks, {d} engram tables into {s}; identity Hessians: untapped {d}, short {d}\n", .{
+        summary.expert_layers,
+        summary.experts_resumed,
+        summary.expert_groups,
+        summary.trunk_banks,
+        summary.vision_fast8_banks,
+        summary.engram_tables,
+        opts.out,
+        summary.untapped_banks,
+        summary.short_banks,
+    });
 }
 
 fn expectParse(args: []const []const u8) !Options {
@@ -2509,12 +2495,9 @@ test "convert cli: per-command --help routes cleanly, lists every pack flag, and
     try t.expectEqual(Subcommand.fold, (try expectParse(&.{ "fold", "--help" })).subcommand);
     try t.expectEqual(Subcommand.fold_loop, (try expectParse(&.{ "fold", "loop", "--help" })).subcommand);
     try t.expectEqual(Subcommand.fold_dspark, (try expectParse(&.{ "fold", "dspark", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.vision, (try expectParse(&.{ "vision", "--help" })).subcommand);
 
     for (value_flags) |row| try t.expect(std.mem.indexOf(u8, USAGE_PACK, row[0]) != null);
     for (switch_flags) |name| try t.expect(std.mem.indexOf(u8, USAGE_PACK, name) != null);
-    try t.expect(std.mem.indexOf(u8, USAGE_VISION, "bento vision --pack <dir> --out <dir>") != null);
-    try t.expect(std.mem.indexOf(u8, USAGE_VISION, "MLX") == null);
 
     try t.expect(skipsMetalBoot(&.{}));
     try t.expect(skipsMetalBoot(&.{"--help"}));
@@ -2523,7 +2506,6 @@ test "convert cli: per-command --help routes cleanly, lists every pack flag, and
     try t.expect(skipsMetalBoot(&.{ "pack", "--unknown" }));
     try t.expect(!skipsMetalBoot(&.{ "pack", "--model", "m", "--out", "o" }));
     try t.expect(!skipsMetalBoot(&.{ "quant", "--in", "a", "--out", "b" }));
-    try t.expect(!skipsMetalBoot(&.{ "vision", "--pack", "p", "--out", "o" }));
 }
 
 test "convert cli: --layer-cooldown and --cpu-threads default to off and parse whole positive counts" {
@@ -2578,27 +2560,6 @@ test "convert cli: a missing rate plan file is named as one, not as a calibratio
     try work.dir.writeFile(io, .{ .sub_path = "plan.json", .data = "{}" });
     opts.calib = calib_path;
     try t.expect(missingFile(io, cwd, opts) == null);
-}
-
-test "convert cli: vision takes --pack (or --model alias) and --out, and no flag of pack's" {
-    const t = std.testing;
-    const o = try expectParse(&.{ "vision", "--pack", "m", "--out", "o" });
-    try t.expectEqual(Subcommand.vision, o.subcommand);
-    try t.expectEqualStrings("m", o.model);
-    try t.expectEqualStrings("o", o.out);
-    const alias = try expectParse(&.{ "vision", "--model", "m2", "--out", "o2" });
-    try t.expectEqual(Subcommand.vision, alias.subcommand);
-    try t.expectEqualStrings("m2", alias.model);
-    try t.expectEqualStrings("o2", alias.out);
-    try t.expectEqual(Subcommand.pack, (try expectParse(&.{ "pack", "--model", "m", "--out", "o" })).subcommand);
-    try t.expect((try expectParse(&.{ "vision", "--help" })).help);
-    var diag = Diag{};
-    try expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--experts-k", "4" }, &diag));
-    try t.expectEqualStrings("--experts-k", diag.flag);
-    try expectError(error.UnknownFlag, parseArgs(&.{ "vision", "--pack", "m", "--out", "o", "--resume" }, null));
-    try expectError(error.MissingOut, parseArgs(&.{ "vision", "--pack", "m" }, null));
-    try expectError(error.MissingModel, parseArgs(&.{ "vision", "--out", "o" }, null));
-    try expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack" }, null));
 }
 
 test "convert cli: quant, dequant, and verify parse their clean verbs and defaults" {
@@ -2695,12 +2656,12 @@ test "convert cli: a flag the source's arch does not honor, --trunk-from among t
     try t.expect(archRefusal(o, .qwen4_exp) == null);
     o = .{};
     o.drafter_experts_n = 40;
-    try t.expect(std.mem.startsWith(u8, archRefusal(o, .step5_vl).?, "DrafterExpertsKDsv41Only"));
+    try t.expect(std.mem.startsWith(u8, archRefusal(o, .qwen4_exp).?, "DrafterExpertsKDsv41Only"));
     try t.expect(archRefusal(o, .deepseek_v41) == null);
-    try t.expect(archRefusal(.{}, .step5_vl) == null);
+    try t.expect(archRefusal(.{}, .deepseek_v41) == null);
 }
 
-test "convert cli: a flag only the generic driver reads is refused on the DeepSeek-V4.1 and Step-5 writers" {
+test "convert cli: a flag only the generic driver reads is refused on the DeepSeek-V4.1 writer" {
     const t = std.testing;
     const set = struct {
         fn cooldown(o: *Options) void {
@@ -2739,10 +2700,10 @@ test "convert cli: a flag only the generic driver reads is refused on the DeepSe
         }
     };
     const setters = [_]*const fn (*Options) void{ set.cooldown, set.calibFile, set.calibTokens, set.calibIds, set.fisher, set.boundaries, set.target, set.trunkMode, set.bits, set.group, set.precision };
-    for ([_]source.Arch{ .deepseek_v41, .step5_vl }) |arch| for (setters) |apply| {
+    for ([_]source.Arch{.deepseek_v41}) |arch| for (setters) |apply| {
         var o: Options = .{};
         apply(&o);
-        if (arch == .deepseek_v41 and (apply == set.precision or apply == set.fisher)) {
+        if (apply == set.precision or apply == set.fisher) {
             try t.expect(archRefusal(o, arch) == null);
         } else {
             try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
@@ -2763,30 +2724,18 @@ test "convert cli: --capture is refused on a source whose writer does not read i
     for ([_]source.Arch{ .qwen4_exp, .mistral5 }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
     try t.expect(archRefusal(o, .deepseek_v41) == null);
-    try t.expect(archRefusal(o, .step5_vl) == null);
-    o = .{};
-    o.trunk_from = "served";
-    try t.expect(std.mem.startsWith(u8, archRefusal(o, .step5_vl).?, "TrunkFromUnsupported"));
     o = .{};
     o.drafter_rate = .{ .n = 64 };
-    try t.expect(std.mem.startsWith(u8, archRefusal(o, .step5_vl).?, "DrafterKUnsupported"));
+    try t.expect(std.mem.startsWith(u8, archRefusal(o, .qwen4_exp).?, "DrafterKUnsupported"));
     o = .{};
     o.trunk = .stq;
     o.trunk_k_given = true;
     o.trunk_rate = .{ .n = 64 };
-    try t.expect(archRefusal(o, .step5_vl) == null);
+    try t.expect(archRefusal(o, .deepseek_v41) == null);
     o = .{};
     o.calib = "c.txt";
-    for ([_]source.Arch{ .step5_vl, .mistral5 }) |arch|
+    for ([_]source.Arch{ .deepseek_v41, .mistral5 }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
-
-    // `--synthetic-codes` and `--identity-hessian` use an arch-neutral refusal code outside Step-5.
-    for ([_]bool{ true, false }) |synth| {
-        o = .{ .synthetic_codes = synth, .identity_hessian = !synth };
-        for ([_]source.Arch{ .qwen4_exp, .deepseek_v41, .mistral5 }) |arch|
-            try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "DevCodesUnsupported"));
-        try t.expect(archRefusal(o, .step5_vl) == null);
-    }
 }
 
 test "convert cli: ResumeNothingToResume and ResumePackComplete carry actionable hints" {
@@ -2910,10 +2859,9 @@ test "convert cli: empty string flag values are refused across all verbs" {
         try t.expectEqualStrings(flag, diag.flag);
     }
 
-    // Dequant / verify / vision empty values must be refused as BadFlagValue.
+    // Dequant / verify empty values must be refused as BadFlagValue.
     try expectError(error.BadFlagValue, parseArgs(&.{ "dequant", "--in", "", "--out", "b" }, null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq", "" }, null));
-    try expectError(error.BadFlagValue, parseArgs(&.{ "vision", "--pack", "", "--out", "o" }, null));
 
     // Fold loop / fold dspark optional path flags: empty string must be refused at parse time.
     for ([_][]const u8{ "--loop", "--base-model", "--calib", "--out" }) |flag| {
@@ -2952,10 +2900,6 @@ test "convert cli: missing flag value followed by another flag returns MissingFl
     try t.expectEqualStrings("--in", diag.flag);
 
     diag = .{};
-    try expectError(error.MissingFlagValue, parseArgs(&.{ "vision", "--pack", "--out", "o" }, &diag));
-    try t.expectEqualStrings("--pack", diag.flag);
-
-    diag = .{};
     try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "--pack", "/tmp/p", "--out", "--rate", "80" }, &diag));
     try t.expectEqualStrings("--out", diag.flag);
 
@@ -2966,20 +2910,20 @@ test "convert cli: missing flag value followed by another flag returns MissingFl
 
 test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, explicit --trunk gptq, driver flags on qwen4 --trunk stq, and dsv41-only fold loop flags on qwen4" {
     const t = std.testing;
-    // 1. `--trunk stq --trunk-k 6 --calib-ids ... --calib-windows ...` must be refused on deepseek_v41, step5_vl.
+    // 1. `--trunk stq --trunk-k 6 --calib-ids ... --calib-windows ...` must be refused on deepseek_v41.
     const stq_calib = try expectParse(&.{
         "pack",     "--model", "m",         "--out", "o",           "--capture", "cap",
         "--trunk",  "stq",     "--trunk-k", "6",     "--calib-ids", "ids.u32",   "--calib-windows",
         "win.json",
     });
-    for ([_]source.Arch{ .deepseek_v41, .step5_vl }) |arch| {
+    for ([_]source.Arch{.deepseek_v41}) |arch| {
         const why = archRefusal(stq_calib, arch) orelse return error.TestUnexpectedResult;
         try t.expect(std.mem.startsWith(u8, why, "FlagUnsupported"));
     }
 
     // 2. Explicit `--trunk gptq` must be refused on own-writer archs (they always write STQ trunks, never GPTQ affine).
     const explicit_gptq = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--capture", "cap", "--trunk", "gptq" });
-    for ([_]source.Arch{ .deepseek_v41, .step5_vl }) |arch| {
+    for ([_]source.Arch{.deepseek_v41}) |arch| {
         const why = archRefusal(explicit_gptq, arch) orelse return error.TestUnexpectedResult;
         try t.expect(std.mem.startsWith(u8, why, "FlagUnsupported"));
     }
@@ -3088,13 +3032,10 @@ test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only"
     try std.testing.expectEqualStrings("fish", offline.fisher_dir);
     try std.testing.expect(archRefusal(offline, .deepseek_v41) == null);
     try std.testing.expect(archRefusal(offline, .qwen4_exp) == null);
-    for ([_]source.Arch{.step5_vl}) |arch| {
-        try std.testing.expect(archRefusal(offline, arch) != null);
-    }
     const local = try expectParse(&(base ++ [_][]const u8{"--fisher-swiglu"}));
     try std.testing.expect(local.fisher_swiglu and !offline.fisher_swiglu);
     try std.testing.expect(archRefusal(local, .deepseek_v41) == null);
-    for ([_]source.Arch{ .qwen4_exp, .step5_vl, .mistral5 }) |arch| {
+    for ([_]source.Arch{ .qwen4_exp, .mistral5 }) |arch| {
         try std.testing.expect(std.mem.startsWith(u8, archRefusal(local, arch) orelse return error.TestUnexpectedResult, "FisherSwigluDsv41Only"));
     }
     try expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));
@@ -3337,4 +3278,49 @@ test "tune_cli: --eigen-swa and --which eigen-swa" {
     try t.expect(skipsMetalBoot(&write));
     try t.expectEqual(tune_types.ExportWhich.eigen_swa, (try expectParse(&write)).tune.export_which);
     try expectError(error.BadFlagValue, parseArgs(&(tune_base ++ .{ "--which", "eigen_swa" }), null));
+}
+
+test "convert cli: Hy4 distributed capture" {
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    try expectError(error.CaptureMissing, validateHy4Capture(try expectParse(&base)));
+    try validateHy4Capture(try expectParse(&(base ++ [_][]const u8{"--identity-hessian"})));
+    try expectError(error.CaptureConflict, validateHy4Capture(try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--identity-hessian" }))));
+    for ([_][]const u8{ "0-13", "14..27", "28-41" }, 0..) |range, i| {
+        const opts = try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--layer-range", range }));
+        try validateHy4Capture(opts);
+        try std.testing.expect(opts.hy4_range.?.lo == i * 14 and opts.hy4_range.?.hi == i * 14 + 13);
+        try std.testing.expect(archRefusal(opts, .deepseek_v41) != null);
+    }
+    for ([_][]const u8{ "42-42", "2-1", "0-", "1-2-3", "+0..13", "1-2_3" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--layer-range", bad }), null));
+}
+
+test "convert cli: fold loop refuses DSv4.1-only --expert-cache-gb on Qwen4 packs" {
+    const t = std.testing;
+    const plain = try expectParse(&.{ "fold", "loop", "--pack", "p" });
+    try t.expectEqual(@as(?[]const u8, null), foldLoopQwen4Refusal(plain));
+    const with_cache = try expectParse(&.{ "fold", "loop", "--pack", "p", "--expert-cache-gb", "64" });
+    try t.expect(with_cache.fold_loop_expert_cache_given);
+    const refusal = foldLoopQwen4Refusal(with_cache) orelse return error.TestExpectedRefusal;
+    try t.expect(std.mem.indexOf(u8, refusal, "--expert-cache-gb") != null);
+}
+
+test "convert cli: encode.searchable rejects spec1 with narrow windows w8..w11 and invalid rates" {
+    const t = std.testing;
+    const spec1_tbl = codebook_tables.indexOf("spec1-w15");
+    const narrow = [_]format.Window{ .w8, .w9, .w10, .w11 };
+    for (narrow) |w| {
+        const dec = format.Decode{ .codebook = .spec1, .window = w, .table = spec1_tbl };
+        try t.expect(!encode.searchable(dec, .{ .n = 32 }));
+        try t.expect(!encode.searchable(dec, .{ .n = 64 }));
+    }
+    const wide = [_]format.Window{ .w12, .w13, .w14, .w15, .w16 };
+    for (wide) |w| {
+        const dec = format.Decode{ .codebook = .spec1, .window = w, .table = spec1_tbl };
+        try t.expect(encode.searchable(dec, .{ .n = 32 }));
+        try t.expect(!encode.searchable(dec, .{ .n = 33 }));
+    }
+    try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w18, .table = spec1_tbl }, .{ .n = 32 }));
+    try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w16_18, .table = spec1_tbl }, .{ .n = 32 }));
+    try t.expect(encode.searchable(.{ .codebook = .pair1, .window = .w16, .table = null }, .{ .n = 40 }));
 }

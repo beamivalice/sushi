@@ -353,7 +353,11 @@ pub fn finalizeSums(a: std.mem.Allocator, io: std.Io, calib: []const u8, layers:
         defer a.free(from);
         const to = if (layer) |l| try std.fmt.allocPrint(a, "{s}/trunk-{d:0>2}.safetensors", .{ calib, l }) else try std.fmt.allocPrint(a, "{s}/trunk-head.safetensors", .{calib});
         defer a.free(to);
-        try cwd.rename(from, cwd, to, io);
+        cwd.rename(from, cwd, to, io) catch |err| {
+            if (err != error.FileNotFound) return err;
+            // A previous finalization may have renamed this total before staging was published.
+            if ((try cwd.statFile(io, to, .{ .follow_symlinks = false })).kind != .file) return error.CalibSumsCorrupt;
+        };
     }
 }
 
@@ -385,6 +389,10 @@ pub const Ledger = struct {
     tokens_fd: std.c.fd_t = -1,
     records: []WindowRecord = &.{},
     committed_tokens: u64 = 0,
+    total_windows: ?usize = null,
+
+    const pending = "pending-batch.json";
+    const Pending = struct { start: usize, count: usize };
 
     /// Creates the staging directory bound to `expected`, or reopens one bound to it; another run's is refused.
     pub fn open(a: std.mem.Allocator, io: std.Io, staging: []const u8, calib: []const u8, expected: []const u8) !Ledger {
@@ -416,7 +424,21 @@ pub const Ledger = struct {
         self.log_fd = std.c.open(log_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o644));
         if (self.log_fd < 0) return error.CalibLogUnreadable;
         const arena = self.arena.allocator();
-        const body = try cwd.readFileAlloc(io, log_path, arena, .limited(1 << 30));
+        var body = try cwd.readFileAlloc(io, log_path, arena, .limited(1 << 30));
+        // Grams and imatrix have no intermediate generation inside a batch.
+        var dir = try cwd.openDir(io, staging, .{});
+        defer dir.close(io);
+        if (dir.readFileAlloc(io, pending, arena, .limited(128))) |raw| {
+            const batch = std.json.parseFromSliceLeaky(Pending, arena, raw, .{}) catch return error.CalibLogCorrupt;
+            const start = batch.start;
+            if (start > body.len or (start != 0 and body[start - 1] != '\n')) return error.CalibLogCorrupt;
+            if (std.mem.countScalar(u8, body[start..], '\n') < batch.count) {
+                try truncateFd(self.log_fd, start);
+                body = body[0..start];
+            }
+            try fullSyncLog(self.log_fd);
+            try dir.deleteFile(io, pending);
+        } else |err| if (err != error.FileNotFound) return err;
         // A line without its newline was being written when the run died; it commits nothing.
         const whole = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |e| e + 1 else 0;
         if (whole != body.len and std.c.ftruncate(self.log_fd, @intCast(whole)) != 0) return error.CalibLogUnreadable;
@@ -454,6 +476,7 @@ pub const Ledger = struct {
             if (!std.mem.eql(u8, r.ids_sha256, &ids_sha) or !std.mem.eql(u8, r.logits_sha256, &logits_sha)) return error.CalibWindowChanged;
             offset += r.tokens;
         }
+        self.total_windows = prompts.len;
         self.committed_tokens = offset;
         if (self.records.len == 0) return;
         const bytes = try self.a.alloc(u8, @intCast(offset * 4));
@@ -479,6 +502,14 @@ pub const Ledger = struct {
     pub fn commit(self: *Ledger, inputs: []const []u32, lines: []const WindowRecord) !void {
         for (inputs) |ids| try writeAll(self.tokens_fd, std.mem.sliceAsBytes(ids));
         try fullSync(self.tokens_fd);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const marker = try std.fmt.bufPrint(&buf, "{s}/" ++ pending, .{self.staging});
+        if (lines.len > 1) {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(self.log_fd, &st) != 0 or st.size < 0) return error.CalibLogUnreadable;
+            try util.json(self.a, self.io, self.staging, pending, Pending{ .start = @intCast(st.size), .count = lines.len });
+            try fullSyncPath(marker);
+        }
         for (lines) |r| {
             const line = try std.json.Stringify.valueAlloc(self.a, r, .{ .emit_null_optional_fields = false });
             defer self.a.free(line);
@@ -486,6 +517,7 @@ pub const Ledger = struct {
             self.committed_tokens += r.tokens;
         }
         try fullSyncLog(self.log_fd);
+        if (lines.len > 1) try std.Io.Dir.cwd().deleteFile(self.io, marker);
     }
 
     /// Removes the run's recoverable leftovers except those of the first `keep` windows: imatrix states in the staging
@@ -509,7 +541,12 @@ pub const Ledger = struct {
             defer dir.close(self.io);
             var it = dir.iterate();
             while (it.next(self.io) catch null) |entry| {
-                if (std.mem.startsWith(u8, entry.name, "trunk-") and !std.mem.endsWith(u8, entry.name, keep_sums)) dir.deleteFile(self.io, entry.name) catch {};
+                if (!std.mem.startsWith(u8, entry.name, "trunk-")) continue;
+                const dot = std.mem.indexOfScalar(u8, entry.name, '.') orelse continue;
+                const suffix = entry.name[dot..];
+                if (std.mem.eql(u8, suffix, keep_sums)) continue;
+                if (self.total_windows == keep and std.mem.eql(u8, suffix, ".safetensors")) continue;
+                dir.deleteFile(self.io, entry.name) catch {};
             }
         } else |_| {}
     }
@@ -701,4 +738,67 @@ test "kld_layer_major: restoredEntropy preserves exact entropy_mean, propagates 
     try t.expect(isFullFsyncUnsupported(@backingInt(std.c.E.NOTTY)));
     try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.IO)));
     try t.expect(!isFullFsyncUnsupported(@backingInt(std.c.E.BADF)));
+}
+
+test "capture audit: resume interrupted Gram finalization without losing totals" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var ledger: Ledger = .{ .a = a, .io = io, .staging = dir, .calib = dir, .arena = .init(a) };
+    defer ledger.close();
+    ledger.total_windows = 2;
+    try tmp.dir.writeFile(io, .{ .sub_path = "trunk-head.safetensors", .data = "stale" });
+    ledger.dropStale(1);
+    try expectError(error.FileNotFound, tmp.dir.access(io, "trunk-head.safetensors", .{}));
+    const names = [_][]const u8{ "trunk-00", "trunk-01", "trunk-head" };
+    for (0..names.len + 1) |renamed| {
+        inline for (names, 0..) |name, i| {
+            const path = if (i < renamed) name ++ ".safetensors" else name ++ ".000002.safetensors";
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = name });
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.000001.safetensors", .data = "old" });
+        ledger.dropStale(2);
+        try expectError(error.FileNotFound, tmp.dir.access(io, "trunk-00.000001.safetensors", .{}));
+        try finalizeSums(a, io, dir, 2, 2);
+        inline for (names) |name| {
+            const data = try tmp.dir.readFileAlloc(io, name ++ ".safetensors", a, .limited(32));
+            defer a.free(data);
+            try t.expectEqualStrings(name, data);
+            try expectError(error.FileNotFound, tmp.dir.access(io, name ++ ".000002.safetensors", .{}));
+            if (renamed < names.len) try tmp.dir.deleteFile(io, name ++ ".safetensors");
+        }
+    }
+    try tmp.dir.deleteFile(io, "trunk-head.safetensors");
+    try expectError(error.FileNotFound, finalizeSums(a, io, dir, 2, 2));
+}
+
+test "capture audit: interrupted multi-window commit restores previous batch" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = "{}" });
+    const line = "{\"window\":0,\"id\":\"a\",\"dir\":\"a\",\"tokens\":1,\"token_offset\":0,\"chosen\":1,\"nll_bits\":0,\"logits_dtype\":\"float32\",\"ids_sha256\":\"\",\"logits_sha256\":\"\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data = line ++ line ++ "{" });
+    try util.json(a, io, dir, Ledger.pending, Ledger.Pending{ .start = line.len, .count = 2 });
+    var ledger = try Ledger.open(a, io, dir, dir, "{}");
+    defer ledger.close();
+    try t.expectEqual(1, ledger.records.len);
+    try t.expectEqual(line.len, (try tmp.dir.statFile(io, "windows.jsonl", .{})).size);
+    var ids = [_]u32{1};
+    const rec = ledger.records[0];
+    try ledger.commit(&.{ &ids, &ids }, &.{ rec, rec });
+    try expectError(error.FileNotFound, tmp.dir.access(io, Ledger.pending, .{}));
+    // The last newline reached disk before the marker could be removed.
+    try util.json(a, io, dir, Ledger.pending, Ledger.Pending{ .start = line.len, .count = 2 });
+    var complete = try Ledger.open(a, io, dir, dir, "{}");
+    defer complete.close();
+    try t.expectEqual(3, complete.records.len);
 }

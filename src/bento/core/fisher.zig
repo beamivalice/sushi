@@ -342,7 +342,10 @@ pub fn scalesWithConfig(w: []const f32, in: usize, out: usize, f: []const f32, t
     var f_sum: f64 = 0;
     for (f) |v| f_sum += positive(v);
     const n_out: f64 = @floatFromInt(out);
-    var scaling = Scaling{ .cfg = cfg, .floor = cfg.damp * f_sum / n_out, .active = f_sum > 0 and cfg.enabled() };
+    const eff_damp: f64 = if (std.math.isFinite(cfg.damp) and cfg.damp > 0) cfg.damp else 1e-12;
+    const raw_floor = eff_damp * f_sum / n_out;
+    const floor = if (raw_floor > 0 and std.math.isFinite(raw_floor)) raw_floor else std.math.floatMin(f64);
+    var scaling = Scaling{ .cfg = cfg, .floor = floor, .active = f_sum > 0 and cfg.enabled() };
     // Without clipping the common factor cancels in the final normalization. Keep legacy rounding.
     if (scaling.active and cfg.max_ratio > 1) {
         var logs: f64 = 0;
@@ -817,4 +820,22 @@ test "fisher: normalization survives a common factor beyond f32 range" {
     var got: [9]f32 = undefined;
     scalesWithConfig(&w, 1, w.len, &f, &got, .{ .power = 0.5 });
     for (got) |v| try std.testing.expectApproxEqAbs(@as(f32, 1), v, 1e-6);
+}
+
+test "fisher: scalesWithConfig with zero or non-positive damp stays finite when some channels have zero Fisher" {
+    const t = std.testing;
+    const w = [_]f32{ 1.0, 2.0, 0.5, 1.5 };
+    const f = [_]f32{ 0.0, 1.0, 0.0, 4.0 };
+    for ([_]f64{ 0.0, -0.01, std.math.nan(f64) }) |d| {
+        for ([_]f64{ 0.0, 4.0 }) |max_ratio| {
+            var got: [4]f32 = undefined;
+            scalesWithConfig(&w, 1, 4, &f, &got, .{ .damp = d, .max_ratio = max_ratio });
+            var log_sum: f64 = 0;
+            for (got) |v| {
+                try t.expect(std.math.isFinite(v) and v > 0);
+                log_sum += @log(@as(f64, v));
+            }
+            try t.expectApproxEqAbs(@as(f64, 0), log_sum / 4.0, 1e-5);
+        }
+    }
 }

@@ -6,6 +6,7 @@ const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const fast8_dense = @import("../kernels/fast8_dense_msl.zig");
 const fast6_dense = @import("../kernels/fast6_dense_msl.zig");
+const qad_int4 = @import("../kernels/qad_int4_msl.zig");
 const matmul = @import("../kernels/msl/matmul.zig");
 const hc = @import("../kernels/msl/hc.zig");
 const sparse = @import("../kernels/msl/sparse.zig");
@@ -2594,10 +2595,12 @@ const static_specs = [_]KernelSpec{
 };
 
 pub const specs: []const KernelSpec = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs ++
-    fast8_dense.metallib_specs ++ fast6_dense.metallib_specs;
+    fast8_dense.metallib_specs ++ fast6_dense.metallib_specs ++ qad_int4.metallib_specs;
 
-/// Engine / Metal / Route contract self-test kernels (5 tiny contract-specific self-tests; excluded from
+/// Engine / Metal / Route contract self-test and ubench link kernels (excluded from
 /// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
+const link_dep_dtypes = floats ++ i32_u32;
+
 pub const test_specs: []const KernelSpec = &.{
     .{
         .name = "sushi_test_add",
@@ -2671,6 +2674,30 @@ pub const test_specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "G", .kind = .fc_int },
             .{ .name = "CTR", .kind = .fc_int },
+        },
+    },
+    // `trellis_ubench/bench_util.zig`'s chain link helper: copies `a` and waits on `d`, so
+    // dependent bench chains run on the zero-MLX Cooler engine (test/ubench metallibs only).
+    // Sentinel `64768.0f` (253 * 256) is exact in bf16/f16/f32/i32/u32 so LLVM cannot fold
+    // the `d[0]` load away on narrow float or integer dep buffers; `(LEN > 1)` guards `LEN == 1`.
+    .{
+        .name = "sushi_trellis_bench_link",
+        .source = if (custom.is_codegen)
+            \\const uint i = thread_position_in_grid.x;
+            \\if (LEN <= 0 || i >= uint(LEN)) return;
+            \\out[i] = a[i];
+            \\if (i == 0u && float(d[0]) == 64768.0f) out[0] = (LEN > 1) ? a[1] : -a[0];
+        else
+            "",
+        .inputs = &.{
+            .{ .name = "a", .ty = par("AT") },
+            .{ .name = "d", .ty = par("DT") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("AT") }},
+        .params = &.{
+            .{ .name = "AT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "DT", .kind = .io_dtype, .dtypes = &link_dep_dtypes },
+            .{ .name = "LEN", .kind = .fc_int },
         },
     },
 };
@@ -2775,4 +2802,110 @@ test "QSA split-K sym_i8 (QUANT=2) resolves solo and slots with fp16 scales" {
         .{ .name = "meta", .dtype = .int32 },
     };
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_attn_qsa256_qsplit_slots", &slots_ins, &.{ .float32, .float32 }, &targs, &out));
+}
+
+test "QAD INT4 resolves all 11 kernels across bf16/f16/f32 and u32/i32 embed ids" {
+    var out: custom.Resolved = undefined;
+    const x_bf = custom.RuntimeInput{ .name = "x", .dtype = .bfloat16 };
+    const x_f16 = custom.RuntimeInput{ .name = "x", .dtype = .float16 };
+    const xq = custom.RuntimeInput{ .name = "xq", .dtype = .int8 };
+    const xs = custom.RuntimeInput{ .name = "xs", .dtype = .float16 };
+    const xsum = custom.RuntimeInput{ .name = "xsum", .dtype = .float32 };
+    const wpk = custom.RuntimeInput{ .name = "w_pk", .dtype = .uint8 };
+    const wsc = custom.RuntimeInput{ .name = "w_sc", .dtype = .float16 };
+    const woff = custom.RuntimeInput{ .name = "w_off", .dtype = .float16 };
+    const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
+    const t_bf = custom.RuntimeTarg{ .name = "T", .value = cd(.bfloat16) };
+    const t_f16 = custom.RuntimeTarg{ .name = "T", .value = cd(.float16) };
+
+    try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_quant_a8_per_tok", &.{x_bf}, &.{ .int8, .float16, .float32 }, &.{t_bf}, &out));
+    for ([_][]const u8{
+        "sushi_qad_gemv_m1_nr2",
+        "sushi_qad_gemv_m1_splitk",
+        "sushi_qad_nax_kpar_f16_bn16",
+        "sushi_qad_nax_kpar_f16_bn32",
+        "sushi_qad_prefill_w4a16_f16_128x64",
+        "sushi_qad_smat_w4a16",
+    }) |name| {
+        for (floats) |odt| {
+            try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_bf, wpk, wsc, woff }, &.{odt}, &.{t_bf}, &out));
+            try std.testing.expect(custom.resolveSpecs(specs, name, &.{ x_f16, wpk, wsc, woff }, &.{odt}, &.{t_f16}, &out));
+        }
+    }
+    for (floats) |odt| {
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_gemv_w4a8_m1_nr4", &.{ xq, xs, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_nax_kpar_i8_bn32", &.{ xq, xs, xsum, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_prefill_w4a8_64x64_16x64", &.{ xq, xs, xsum, wpk, wsc, woff, m }, &.{odt}, &.{}, &out));
+    }
+    for (i32_u32) |idt| {
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_qad_embed_gather", &.{ wpk, wsc, woff, .{ .name = "ids", .dtype = idt } }, &.{.bfloat16}, &.{.{ .name = "IT", .value = cd(idt) }}, &out));
+    }
+}
+
+test "trellis bench link resolves across input and output dtypes" {
+    var out: custom.Resolved = undefined;
+    const a_bf = custom.RuntimeInput{ .name = "a", .dtype = .bfloat16 };
+    const a_f32 = custom.RuntimeInput{ .name = "a", .dtype = .float32 };
+    const a_u32 = custom.RuntimeInput{ .name = "a", .dtype = .uint32 };
+    const d_bf = custom.RuntimeInput{ .name = "d", .dtype = .bfloat16 };
+    const d_f16 = custom.RuntimeInput{ .name = "d", .dtype = .float16 };
+    const d_u32 = custom.RuntimeInput{ .name = "d", .dtype = .uint32 };
+    const d_i32 = custom.RuntimeInput{ .name = "d", .dtype = .int32 };
+    const len = custom.RuntimeTarg{ .name = "LEN", .value = ci(4096) };
+    const len1 = custom.RuntimeTarg{ .name = "LEN", .value = ci(1) };
+    try std.testing.expect(!custom.resolveSpecs(specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_f16 }, &.{.float32}, &.{len}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_u32 }, &.{.float32}, &.{len1}, &out));
+    try std.testing.expectEqual(@as(usize, 1), out.n_ints);
+    try std.testing.expect(custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_bf, d_i32 }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_f32, d_bf }, &.{.bfloat16}, &.{len}, &out));
+    try std.testing.expect(!custom.resolveSpecs(test_specs, "sushi_trellis_bench_link", &.{ a_u32, d_bf }, &.{.uint32}, &.{len}, &out));
+}
+
+test "metallib stripComments and emitter ignore commented shape/attributes after C++14 digit separators" {
+    const a = std.testing.allocator;
+    const s1 = try custom.stripComments(a, "uint n = 1'000u; // x_shape thread_position_in_grid\n");
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "x_shape") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "thread_position_in_grid") == null);
+
+    const s2 = try custom.stripComments(a, "uint m = 0x1'000u; char c = u8'a'; // x_strides\nconst char* u = \"unterminated\n// x_ndim\n");
+    defer a.free(s2);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "x_strides") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s2, "x_ndim") == null);
+
+    const demo_specs = [_]KernelSpec{.{
+        .name = "digit_sep_comment_demo",
+        .source = "uint n = 1'000u; // x_shape thread_position_in_grid\ny[0] = x[0] + float(n);",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "y", .ty = fix(.float32) }},
+    }};
+    var emitted: std.ArrayList(u8) = .empty;
+    defer emitted.deinit(a);
+    try custom.emitSpecsUnitSharded(&emitted, a, &demo_specs, false, .by_spec, 0, 1);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "x_shape [[buffer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "thread_position_in_grid [[thread_position_in_grid]]") == null);
+}
+
+test "metallib stripComments and emitter splice backslash-newline continuations in line comments" {
+    const a = std.testing.allocator;
+    const s1 = try custom.stripComments(a, "// unused \\\n x_shape\n// crlf \\\r\n thread_position_in_grid\n");
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "x_shape") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "thread_position_in_grid") == null);
+
+    const demo_specs = [_]KernelSpec{.{
+        .name = "line_splice_comment_demo",
+        .source = "// unused \\\n x_shape\n// crlf \\\r\n thread_position_in_grid\ny[0] = x[0];",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "y", .ty = fix(.float32) }},
+    }};
+    var emitted: std.ArrayList(u8) = .empty;
+    defer emitted.deinit(a);
+    try custom.emitSpecsUnitSharded(&emitted, a, &demo_specs, false, .by_spec, 0, 1);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "x_shape [[buffer") == null);
+    try std.testing.expect(std.mem.indexOf(u8, emitted.items, "thread_position_in_grid [[thread_position_in_grid]]") == null);
 }

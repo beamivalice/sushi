@@ -134,8 +134,8 @@ pub const LoadOverrides = struct {
     prefix_cache_disk_gb: ?u32 = null,
     /// Per-model `prefix_cache_mem_gb` in tenths of GiB (0 = off, null = inherit server/default).
     prefix_cache_mem_tenths: ?u32 = null,
-    /// model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
-    ssd_prefetch: ?u8 = null,
+    /// model-settings.json `ssd_prefetch` (`0..100` or `auto`); the flag wins (`ssdPrefetchMode`).
+    ssd_prefetch: ?SsdPrefetchMode = null,
     engram_cache_rows: ?flag_value.EngramRows = null,
     engram_resident_scales: ?bool = null,
     /// Per-model `loop` setting from `model-settings.json` (`null` = unset/default off, `true` = enable baked `<model-dir>/loop/`, `false` = force off).
@@ -1125,22 +1125,27 @@ pub const ModelConfig = struct {
         }, self.engram_env);
     }
 
+    /// Effective expert prefetch mode: launch flag outranks model-settings.json override, else default (`0`).
+    pub fn ssdPrefetchMode(self: *const ModelConfig) SsdPrefetchMode {
+        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse .{ .pct = default_ssd_prefetch };
+    }
+
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        const mode = self.ssd_prefetch orelse return self.overrides.ssd_prefetch orelse default_ssd_prefetch;
-        return switch (mode) {
+        return switch (self.ssdPrefetchMode()) {
             .pct => |p| p,
             // `auto` starts the adaptive credit at the plan's percent; the launch flag outranks the model setting.
             .auto => prefetch_plan.auto_start_pct,
         };
     }
 
-    /// Whether the launch flag was `--ssd-prefetch auto` (the adaptive credit).
+    /// Whether adaptive expert prefetch is active (`--ssd-prefetch auto` or `model-settings.json` `ssd_prefetch: "auto"`,
+    /// with an explicit launch flag outranking the model setting).
     pub fn ssdPrefetchAuto(self: *const ModelConfig) bool {
-        return if (self.ssd_prefetch) |mode| mode == .auto else false;
+        return self.ssdPrefetchMode() == .auto;
     }
 
-    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `--ssd-prefetch auto`
+    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `auto`
     /// (which starts at `prefetch_plan.auto_start_pct` and adapts).
     pub fn ssdPrefetchOn(self: *const ModelConfig) bool {
         return self.ssdPrefetchPct() > 0;

@@ -48,6 +48,7 @@ pub const SubmitParams = slot_mod.SubmitParams;
 pub const Slot = slot_mod.Slot;
 pub const ExecPhase = slot_mod.ExecPhase;
 pub const LoadParams = model_load_params.LoadParams;
+pub const MemResolver = model_load_params.MemResolver;
 pub const DiskResolver = model_load_params.DiskResolver;
 
 /// A session row with `request_id` 0 is a cached entry, not a request, so live ids start at 1.
@@ -277,7 +278,7 @@ pub const Scheduler = struct {
     drafter_block_size: u32,
     kv_quant: ?trunk.KVQuantConfig,
     ctx_size_flag: u32,
-    prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
+    prefix_cache_mem_resolver: ?MemResolver,
     prefix_cache_disk_resolver: ?DiskResolver,
     memory_budget_tenths: u32 = 0,
     weight_budget_tenths: u32 = 0,
@@ -491,7 +492,7 @@ pub const Scheduler = struct {
     }
 
     pub fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
-        return self.admin.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
+        return self.admin.post(self.allocator, self.localIo(), &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
     }
 
     pub fn setEndTurnForTest(self: *Scheduler, v: ?EndTurnForTest) void {

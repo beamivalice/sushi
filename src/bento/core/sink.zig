@@ -1,4 +1,4 @@
-//! Cross-unit progress callback (`Sink` / `CabiSink`) and shared STQ code-source enum (`Codes`)
+//! Cross-unit progress callback (`Sink` / `CabiSink`)
 //! used by `cli.zig`, `pipeline/stq_driver.zig`, and per-arch `bento_<arch>.o` units.
 //!
 //! `CabiSink` uses `callconv(.c)` with explicit `(ptr, len)` so Zig-ABI function pointers never
@@ -43,20 +43,5 @@ pub const Bridge = struct {
     fn writeLocal(raw: ?*anyopaque, line: []const u8) void {
         const self: *const Bridge = @ptrCast(@alignCast(raw.?));
         self.cabi.write(self.cabi.ctx, line.ptr, line.len);
-    }
-};
-
-pub const Codes = enum {
-    synthetic,
-    identity_hessian,
-    capture,
-
-    /// The `hessian` stamp of the pack's banks.
-    pub fn hessian(self: Codes) []const u8 {
-        return switch (self) {
-            .synthetic => "none",
-            .identity_hessian => "identity",
-            .capture => "capture",
-        };
     }
 };

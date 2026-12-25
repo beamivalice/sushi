@@ -135,7 +135,7 @@ fn unlimitedLoopCpKvCap(config: *const model_mod.ModelConfig, stride: u64) u64 {
 }
 
 pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, core_start: ?u32, core_end: ?u32) ?ledger.RequestTerms {
-    if (kvOffloadEffective(config) and slabLayoutOf(config, kv_bits) != null) return ledgerTermsOffloaded(config, kv_bits, chunk, core_start, core_end);
+    if (kvOffloadEffective(config) and pageGeometryFor(config, slabBits(kv_bits)).offloaded_layers > 0) return ledgerTermsOffloaded(config, kv_bits, chunk, core_start, core_end);
     const base_attn_layers: u64 = config.attnCacheLayerCount();
     const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
     const loop_extra = loopExtraLayerCounts(config, core_start, core_end);
@@ -477,6 +477,8 @@ pub fn fp8Scratch(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
 
 // ── SSD KV-offload (docs: plan-ssd-kv-offload §7.2, §8.2) ────────────────────────────────────────
 
+/// Maximum offloaded QSA layers supported by `qwen4_offload.Runtime` (comptime-checked in `arch.zig`).
+pub const max_offload_layers: u32 = 64;
 /// Slabs pinned in the pool per `(request, offloaded QSA layer)`: active incomplete tail + verify overflow.
 pub const offload_pinned_tail_slabs: u8 = 3;
 /// Encode-ahead windows whose slabs stay pinned at once (executing + resolving).
@@ -511,7 +513,7 @@ pub fn pageGeometryFor(config: *const model_mod.ModelConfig, kv_bits: u8) kv_off
     const layout = slabLayoutOf(config, kv_bits) orelse return .{};
     const base_attn: u64 = config.attnCacheLayerCount();
     const offloaded = base_attn;
-    if (offloaded == 0 or offloaded > std.math.maxInt(u16) or layout.page_tokens > std.math.maxInt(u16)) return .{};
+    if (offloaded == 0 or offloaded > max_offload_layers or layout.page_tokens > std.math.maxInt(u16)) return .{};
     const topk_blocks: u32 = @intCast(config.indexer_budget / @max(config.indexer_compress_ratio, 1));
     const qsa_per_tok: u64 = qsaStateBytesForLayers(config, offloaded);
     return .{
@@ -554,7 +556,7 @@ pub const kv_offload = struct {
         if (ctx_tokens == 0) return 0;
         const trunk_layout = slabLayoutOf(config, kv_bits) orelse return 0;
         const trunk_layers: u64 = config.attnCacheLayerCount();
-        if (trunk_layers == 0) return 0;
+        if (trunk_layers == 0 or trunk_layers > max_offload_layers or trunk_layout.page_tokens > std.math.maxInt(u16)) return 0;
         const trunk_pages = divCeilSat(ctx_tokens, trunk_layout.page_tokens);
         return kv_offload_types.kvp_header_bytes +| (trunk_layers *| trunk_pages *| @as(u64, trunk_layout.page_bytes));
     }
@@ -573,11 +575,11 @@ pub fn ledgerTermsOffloaded(
     core_start: ?u32,
     core_end: ?u32,
 ) ?ledger.RequestTerms {
-    _ = slabLayoutOf(config, kv_bits) orelse {
+    if (pageGeometryFor(config, slabBits(kv_bits)).offloaded_layers == 0) {
         var fallback_cfg = config.*;
         fallback_cfg.kv_offload_active = false;
         return ledgerTermsWithCore(&fallback_cfg, kv_bits, chunk, core_start, core_end);
-    };
+    }
     const base_attn_layers: u64 = config.attnCacheLayerCount();
     const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
     const loop_extra = loopExtraLayerCounts(config, core_start, core_end);

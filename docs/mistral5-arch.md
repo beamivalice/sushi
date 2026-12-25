@@ -8,7 +8,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 
 ## Status & Registry
 
-- **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = true`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
+- **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 2`, `guest = true`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
 - **Published Pack Aliases (`src/mistral5/arch.zig`):**
   - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
   - `nemochonk-nano:2.75bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` (`48 GB` tier/rec, streamed)
@@ -119,6 +119,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 
 - **Per-Token & Fixed State (`mistral5_bill.zig`, `mistral5_state.zig`):**
   - **Billing mode:** runs off-ledger on Cooler's pool via `billing_traits` (`request_bill`, `prefill_chunk_cap`, `session_bytes`, `slot_ring`, `transient_reserve`); `mistral5_bill.ledgerTerms` exists internally, but `src/mistral5/arch.zig` does not wire `billing_traits.ledger_terms` or a D97 `ArenaHost` planner yet.
+  - **Forward cap:** the bill counts bytes in use, Metal also counts the pool's free buffers. Every wide forward or large pool allocation (`forwardTrunk` via `ScopedWideCap` before `r.reserve`, `forwardPrefillRows` via `ScopedLiveCap` before `g.req.reserve`, `bindRows`, `captureCheckpoint`, and `Tower.encodeInto`) runs under `engine.budgetWide` at the live headroom, unwound with `defer` via `engine.liftWide(..., maxInt(u64))` on every exit (normal return, error, or cancellation) so neither KV reservation, mid-prefill checkpoint capture, nor vision encode can stack new allocations on top of an earlier wide chunk's in-flight `pool_free`, and MTP draft / joined decode never inherit a stale cap. The width pick, admission, load-time off-ledger sizers, and the cap read one ceiling (`policy.liveCeiling`: off the ledger, the working set less other processes' GPU memory plus 512 MiB where no wired limit is declared, ignoring `--wired-margin-gib`). `bindRows` reserves the request's rows before the first chunk is priced (rejecting mid-request position drift or open verify), and `row_caps` / `chunk_growth_bytes` / `room_after` report reserved capacity and offload-aware growth so `chunkRoom` never double-counts `r.cache`. `requestBill` includes `checkpointReserve`.
   - **Nano:** `5,664 B/tok` trunk (`8 × 708 B`) + `708 B/tok` `sym_i8_gs16` MTP (`1,156 B/tok` BF16); fixed GDP state `31,653,888 B` (`30.19 MiB`).
   - **Flash:** `8,496 B/tok` trunk (`12 × 708 B`) + `708 B/tok` `sym_i8_gs16` MTP (`1,156 B/tok` BF16); fixed GDP state `65,945,600 B` (`62.89 MiB`).
   - Prefill chunk cap (`prefillChunkCap`): allows up to `free / 2` for chunk scratch while reserving `ctx_kv_bytes + 512 MiB` safety floor; `prefillScratchBytesFor` keeps the non-NAX tail peak for shorter tails, and `requestBill` bounds `fwd` by `seq -| warm.matched_tokens`.

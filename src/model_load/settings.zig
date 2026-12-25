@@ -15,6 +15,7 @@ const depth_bounds = @import("../mtp_depth_bounds.zig");
 const expert_plan = @import("../expert_plan_types.zig");
 const spec_types = @import("../spec_types.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
+const disk_placement = @import("../disk_placement_client.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const bills_policy = @import("../billing/policy.zig");
 const arch_kv_offload = @import("../arch/kv_offload.zig");
@@ -418,6 +419,53 @@ pub fn modelDiskBytesFromCatalog(catalog: *const CheckpointCatalog) u64 {
     return total;
 }
 
+fn isSafeRelativeShardPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
+    }
+    return true;
+}
+
+/// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
+/// by the load pre-flight. Returns 0 if the dir can't be read (treated as
+/// "unknown" by the caller, which then skips the check). Symlinked weights
+/// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
+pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return modelDiskBytesFromCatalog(cat);
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    // A pack's index names the shards the loader reads (including subdirectory
+    // shards such as `mtp/weights.safetensors`); a stray shard beside them
+    // (issue #274) is dead weight and must not be billed.
+    var referenced: ?std.StringHashMapUnmanaged(void) = disk_placement.indexShardSet(io, dir);
+    defer if (referenced) |*r| disk_placement.freeShardSet(r);
+    var total: u64 = 0;
+    if (referenced) |r| {
+        var keys = r.keyIterator();
+        while (keys.next()) |k| {
+            const rel = k.*;
+            if (!isSafeRelativeShardPath(rel)) continue;
+            if (!std.mem.endsWith(u8, rel, ".safetensors")) continue;
+            const st = dir.statFile(io, rel, .{}) catch continue;
+            if (st.kind != .file) continue;
+            total +|= @intCast(st.size);
+        }
+        return total;
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        total +|= @intCast(st.size);
+    }
+    return total;
+}
+
 /// Opens the single-pass `CheckpointCatalog` once for a load or cold-load gate. Returns null when
 /// `model_dir` cannot be opened up front so earlier refusal paths keep their exact error precedence
 /// and real weight readers surface the underlying filesystem/header error directly.
@@ -621,12 +669,12 @@ test "the width a load warms its spec verify at is the one it resolved, a file k
 }
 
 test "a model-settings kv_quant an arch cannot store is dropped at stamping, never a refused load" {
-    try test_note.needArchs(&.{ "step5", "qwen4" });
-    var step5 = ModelConfig{ .model_type = "step5_vl" };
-    applyModelSettings(&step5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
-    try testing.expect(step5.overrides.kv_quant == null);
-    applyModelSettings(&step5, .{ .kv_quant = KVQuantConfig.affine(8) });
-    try testing.expectEqual(@as(u8, 8), step5.overrides.kv_quant.?.bits);
+    try test_note.needArchs(&.{ "mistral5", "qwen4" });
+    var m5 = ModelConfig{ .model_type = "mistral5" };
+    applyModelSettings(&m5, .{ .kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 32 } });
+    try testing.expect(m5.overrides.kv_quant == null);
+    applyModelSettings(&m5, .{ .kv_quant = KVQuantConfig.symI8() });
+    try testing.expectEqual(@as(u8, 8), m5.overrides.kv_quant.?.bits);
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = KVQuantConfig.affine(4) });
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
@@ -642,11 +690,6 @@ test "a saved expert_cache_bias auto on a model without cache_bias_auto falls ba
         var hy_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
-    }
-    if (@import("../arch/meta.zig").ofModelType("step5_vl") != null) {
-        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .trellis_k4 };
-        applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
-        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
     }
     if (@import("../arch/meta.zig").ofModelType("glm5_next") != null) {
         var glm = ModelConfig{ .model_type = "glm5_next" };
@@ -816,7 +859,7 @@ test "launchRefusal refuses --kv-offload on with default sym_i8 on unsupported a
     defer server_state.shared().kv_offload_flag = saved_mode;
     server_state.shared().kv_offload_flag = .on;
 
-    for ([_][]const u8{ "qwen4_exp", "step5_vl" }) |mt| {
+    for ([_][]const u8{"qwen4_exp"}) |mt| {
         if (@import("../arch/vtable.zig").ofModelType(mt) == null) continue;
         const cfg = ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
         const r_def = launchRefusal(&buf, &cfg, null, 0, false) orelse return error.TestExpectedRefusal;
@@ -1040,8 +1083,8 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
 }
 
 test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
-    var load_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
-    var trunk_cfg: ModelConfig = .{ .model_type = "step5_vl", .has_vision = true, .keeps_tower = true };
+    var load_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
+    var trunk_cfg: ModelConfig = .{ .model_type = "mistral5", .has_vision = true, .keeps_tower = true };
     clearMissingVisionTower(&load_cfg, &trunk_cfg);
     try testing.expect(!load_cfg.keeps_tower);
     try testing.expect(!trunk_cfg.keeps_tower);
@@ -1082,8 +1125,8 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
-    if (@import("../arch/vtable.zig").ofModelType("step5_vl") != null) {
-        var non_loop = ModelConfig{ .model_type = "step5_vl" };
+    if (@import("../arch/vtable.zig").ofModelType("mistral5") != null) {
+        var non_loop = ModelConfig{ .model_type = "mistral5" };
         stampLoopAvailability(io, &non_loop, root);
         try testing.expect(!non_loop.loop.baked_available);
 
@@ -1312,7 +1355,7 @@ test "model_settings.publishEffortTables skips unregistered arch families withou
     const effort = @import("../effort.zig");
     const chat_vtable = @import("../arch/chat_vtable.zig");
     const arch_meta = @import("../arch/meta.zig");
-    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "step5")) return;
+    if (comptime !@hasField(arch_meta.Tag, "qwen4") or !@hasField(arch_meta.Tag, "mistral5")) return;
     chat_vtable.ensureRegistered();
     const tbl = chat_vtable.table_cell.get();
     const saved_entries = tbl.entries;
@@ -1324,7 +1367,7 @@ test "model_settings.publishEffortTables skips unregistered arch families withou
         tbl.count = saved_count;
     }
 
-    // Drop qwen4 from runtime chat_vtable while leaving step5 registered.
+    // Drop qwen4 from runtime chat_vtable while leaving mistral5 registered.
     tbl.entries[@intFromEnum(@field(arch_meta.Tag, "qwen4"))] = null;
     var n: usize = 0;
     for (tbl.entries) |opt| {
@@ -1384,4 +1427,57 @@ test "model_parse does not infer omitted model_type when owning arch is not runt
             try testing.expect(!std.mem.eql(u8, rule.model_type, cfg.model_type));
         }
     }
+}
+
+test "modelDiskBytes fallback includes indexed subdirectory shards and skips stray or unsafe entries" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const makeShard = struct {
+        fn build(allocator: std.mem.Allocator, payload_len: usize) ![]u8 {
+            var hbuf: [128]u8 = undefined;
+            const hdr = try std.fmt.bufPrint(&hbuf, "{{\"w\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ payload_len, payload_len });
+            const out = try allocator.alloc(u8, 8 + hdr.len + payload_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8..][0..hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.build;
+
+    const top_shard = try makeShard(testing.allocator, 64);
+    defer testing.allocator.free(top_shard);
+    const mtp_shard = try makeShard(testing.allocator, 4096);
+    defer testing.allocator.free(mtp_shard);
+
+    try tmp.dir.createDirPath(io, "pack/mtp");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.safetensors", .data = "0123456789abcdef" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-00001.safetensors", .data = top_shard });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/mtp/weights.safetensors", .data = mtp_shard });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/stray.safetensors", .data = "ignored-stray-bytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/mtp/stray.safetensors", .data = "ignored-nested-stray" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pack/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"a\":\"model-00001.safetensors\",\"b\":\"mtp/weights.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const pack_dir = try std.fmt.allocPrint(testing.allocator, "{s}/pack", .{root});
+    defer testing.allocator.free(pack_dir);
+
+    var cat = try CheckpointCatalog.openWithOptions(testing.allocator, io, pack_dir, .{});
+    defer cat.deinit();
+    const expected: u64 = top_shard.len + mtp_shard.len;
+    try testing.expectEqual(expected, modelDiskBytesFromCatalog(&cat));
+    // Fallback path (no active scoped CheckpointCatalog) must match `modelDiskBytesFromCatalog`.
+    try testing.expectEqual(expected, modelDiskBytes(io, pack_dir));
+
+    // Unsafe traversal path in index must not be billed outside pack_dir.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pack/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"a\":\"model-00001.safetensors\",\"b\":\"mtp/weights.safetensors\",\"c\":\"../outside.safetensors\"}}",
+    });
+    try testing.expectEqual(expected, modelDiskBytes(io, pack_dir));
 }

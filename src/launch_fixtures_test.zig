@@ -26,7 +26,6 @@ const CachedWords = struct {
 
 var qwen4_cache: CachedWords = .{};
 var dsv41_cache: CachedWords = .{};
-var step5_cache: CachedWords = .{};
 
 pub fn qwen4Efforts() []const []const u8 {
     return qwen4_cache.get("qwen4_exp");
@@ -34,10 +33,6 @@ pub fn qwen4Efforts() []const []const u8 {
 
 pub fn dsv41Efforts() []const []const u8 {
     return dsv41_cache.get("deepseek_v41");
-}
-
-pub fn step5Efforts() []const []const u8 {
-    return step5_cache.get("step5_vl");
 }
 
 pub const on_off_efforts = [_][]const u8{ "off", "on" };

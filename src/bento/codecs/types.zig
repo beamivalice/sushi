@@ -64,8 +64,15 @@ pub const encode = struct {
     }
 
     pub fn searchable(dec: format.Decode, rate: format.Rate) bool {
-        if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return false;
-        return Code.of(dec, rate) != null or pairSearchable(dec, rate);
+        if (pairSearchable(dec, rate)) return true;
+        if (dec.codebook != .spec1) return false;
+        if (dec.window == .w16_18) return false;
+        const w = dec.window.bits();
+        if (w < 12 or w > 16) return false;
+        if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return false;
+        const kmax = (rate.n + 15) / 16;
+        if (kmax >= w) return false;
+        return Code.of(dec, rate) != null;
     }
 
     pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
@@ -439,30 +446,6 @@ pub const stq_tensor = struct {
     };
 
     pub const ReportFn = *const fn (ctx: ?*anyopaque, line: []const u8) void;
-};
-
-// ── Vision Affine types ──────────────────────────────────────────────────────────────────────────────
-
-pub const vision_affine = struct {
-    pub const vision_file = "model-vision.safetensors";
-
-    pub const Options = struct {
-        model_dir: []const u8,
-        out_dir: []const u8,
-        version: []const u8,
-    };
-
-    pub const Summary = struct {
-        quantized: usize = 0,
-        stored: usize = 0,
-        kept: usize = 0,
-        kept_bytes: u64 = 0,
-        rewritten: usize = 0,
-        cloned: usize = 0,
-        group: u32 = 0,
-        bytes_before: u64 = 0,
-        bytes_after: u64 = 0,
-    };
 };
 
 // ── Affine types ─────────────────────────────────────────────────────────────────────────────────────

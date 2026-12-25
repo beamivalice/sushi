@@ -1,7 +1,7 @@
 #!/bin/bash
 # sushi-test: tier=live boot=api
 # test_smoke_matrix.sh — quick hot smoke on the shared api boot, whichever arch the pass booted
-# (qwen4_exp, deepseek_v41, step5_vl, mistral5): request configs × every API surface. Not a bench and not a
+# (qwen4_exp, deepseek_v41, mistral5): request configs × every API surface. Not a bench and not a
 # correctness oracle: the bar per cell is "answers, no leak, no crash", so a checkpoint's choices (to think, to call
 # the tool) are branched on, never asserted.
 #
@@ -11,8 +11,8 @@
 # Configs are request fields on the one boot: default (the shipping kv8 and speculation) | off (kv_quant off) |
 # kv4 (kv_quant 4) | kv8 (kv_quant 8) | mtp (enable_mtp true, where a head ships and the experts do not stream) |
 # nospec (enable_mtp false). DeepSeek has no KV cache and streams its experts, so its
-# cells are default and nospec. Step-5 and Mistral 5 have no thinking-off mode: they ask reasoning_effort low and skip "thinking off".
-# A load on the static bill (Step-5; `/props` carries `memory.ledger`) serves only the KV width it loaded with, so
+# cells are default and nospec. Mistral 5 has no thinking-off mode: it asks reasoning_effort low and skips "thinking off".
+# A load on the static bill (`/props` carries `memory.ledger`) serves only the KV width it loaded with, so
 # an off/kv4/kv8 cell naming another is one named 400 per surface, never the override line; a cell naming the load's
 # own width runs as everywhere else.
 # Per cell: chat non-stream/stream, thinking on/off, tools, json_schema, logprobs refused, max_tokens cap, ignore_eos
@@ -47,12 +47,12 @@ except Exception: print('')" "$1" 2>/dev/null
 # The cell's request fields (CELL_FIELDS) and the arch's thinking defaults ride every body.
 NO_THINK_OFF=0
 case "$SUSHI_ARCH" in
-    step5_vl | mistral5) NO_THINK_OFF=1 ;;
+    mistral5) NO_THINK_OFF=1 ;;
 esac
 merge() { # $1 path, $2 JSON body
     python3 -I -c 'import json, os, sys
 path, d = sys.argv[1], json.loads(sys.argv[2])
-if os.environ["SUSHI_ARCH"] in ("step5_vl", "mistral5"):
+if os.environ["SUSHI_ARCH"] == "mistral5":
     # No thinking-off mode: ask the low effort in each surface'"'"'s own spelling, and leave room to finish the answer.
     if path == "/v1/chat/completions": d.setdefault("reasoning_effort", "low")
     elif path == "/v1/messages": d.setdefault("output_config", {"effort": "low"})
@@ -294,7 +294,7 @@ for cfg in "${WANT_CFG[@]}"; do
         nospec)
             check "nospec: no speculation engaged" "$([[ "$spec_delta" -eq 0 ]] && echo 0 || echo 1)" ;;
         default)
-            # MTP on Qwen, DSpark on DeepSeek, drafter on Step-5: whichever the boot ships.
+            # MTP on Qwen, DSpark on DeepSeek: whichever the boot ships.
             if (sushi_require spec > /dev/null); then
                 check "the default speculative mode engaged" "$([[ "$spec_delta" -ge 1 ]] && echo 0 || echo 1)"
             else

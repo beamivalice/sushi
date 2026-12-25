@@ -35,7 +35,7 @@ pub const PlanShape = struct { experts: usize, layers: u32 };
 fn textConfigInt(obj: std.json.ObjectMap, key: []const u8) error{SourceConfigInvalid}!usize {
     const v = obj.get(key) orelse return error.SourceConfigInvalid;
     if (v != .integer or v.integer <= 0) return error.SourceConfigInvalid;
-    return @intCast(v.integer);
+    return std.math.cast(usize, v.integer) orelse error.SourceConfigInvalid;
 }
 
 /// The routed experts per layer and the layer count a source config states, for reading a rate plan.
@@ -47,11 +47,11 @@ pub fn planShape(allocator: std.mem.Allocator, config_json: []const u8) (error{S
         if (tc != .object) return error.SourceConfigInvalid;
         break :blk tc.object;
     } else parsed.value.object;
-    // DeepSeek-V4.1 names its routed experts `n_routed_experts`; Step-5 names them `moe_num_experts`.
+    // DeepSeek-V4.1 names its routed experts `n_routed_experts`.
     const experts = textConfigInt(text_obj, "num_experts") catch
-        textConfigInt(text_obj, "n_routed_experts") catch
-        try textConfigInt(text_obj, "moe_num_experts");
-    return .{ .experts = experts, .layers = @intCast(try textConfigInt(text_obj, "num_hidden_layers")) };
+        try textConfigInt(text_obj, "n_routed_experts");
+    const layers = std.math.cast(u32, try textConfigInt(text_obj, "num_hidden_layers")) orelse return error.SourceConfigInvalid;
+    return .{ .experts = experts, .layers = layers };
 }
 
 fn rateOf(v: std.json.Value) ?format.Rate {
@@ -195,4 +195,15 @@ test "rate plan: a rate the GPU search cannot run is refused by name, and the en
     defer t.allocator.free(text);
     var plan = try parse(t.allocator, text, 2, 2);
     plan.deinit();
+}
+
+test "source: rate_plan planShape rejects num_hidden_layers above u32 max with SourceConfigInvalid" {
+    const t = std.testing;
+    try expectError(
+        error.SourceConfigInvalid,
+        planShape(t.allocator, "{\"num_experts\":8,\"num_hidden_layers\":5000000000}"),
+    );
+    const ok = try planShape(t.allocator, "{\"num_experts\":8,\"num_hidden_layers\":32}");
+    try t.expectEqual(@as(usize, 8), ok.experts);
+    try t.expectEqual(@as(u32, 32), ok.layers);
 }

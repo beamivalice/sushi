@@ -186,7 +186,7 @@ pub var phase: u8 = 0;
 /// Rich per-pass serving phase + batch shape metadata threaded into `SUSHI_TIMELINE_TRACE`.
 pub var pass_phase: timeline.PassPhase = .{};
 
-pub var rdma_cb_stride: u32 = 1;
+var rdma_cb_stride: u32 = 1;
 pub var use_input_coherent: bool = false;
 var rdma_sync: ?RdmaSync = null;
 var kv_offload_active: bool = false;
@@ -220,7 +220,7 @@ pub var execution_pass_bounds: pass_mod.PassBounds = .{};
 pub var free_cap: ?u64 = null;
 
 /// Releases of a tensor already released, since the process began: each was a defect in a caller's error path.
-pub var double_releases: u64 = 0;
+var double_releases: u64 = 0;
 /// The first ask the open or last region execution was refused (`WideFull`): what it wanted and the room available.
 pub var refused_wide: ?WideRefusal = null;
 /// The return addresses of the last dry host read refused (`DryReadback`): the site a classification is owed.
@@ -235,6 +235,11 @@ pub var pipelines_preloaded: u64 = 0;
 pub var sealed: bool = false;
 /// Where the inference thread is, for the late line: a caller's own words for the step that may make a pipeline.
 pub var late_where: []const u8 = "outside a forward";
+
+pub fn doubleReleases() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_doubleReleases", @TypeOf(doubleReleases), .{});
+    return double_releases;
+}
 
 pub fn isSealed() bool {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_isSealed", @TypeOf(isSealed), .{});

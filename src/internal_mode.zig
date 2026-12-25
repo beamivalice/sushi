@@ -4,6 +4,7 @@
 //! server hands `handle` a parsed request and the callbacks form or tear down the TP group.
 
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const err_name = @import("err_name.zig");
 
@@ -365,22 +366,22 @@ pub const Callbacks = struct {
     /// Start forming as rank 0 and return once the listener is open. The router sends `join` to the followers
     /// only after this returns, so it must not wait for them: report through `formed` or `formationFailed`.
     /// Admission stays closed and a teardown is held back until a start callback has returned.
-    onForm: *const fn (ctx: *anyopaque, spec: FormSpec) err_name.Result(void),
+    onForm: *const fn (ctx: *anyopaque, spec: *const FormSpec) callconv(.c) err_name.CResult,
     /// Start joining as a follower and return without waiting for the group; report through `formed` or
     /// `formationFailed`.
-    onJoin: *const fn (ctx: *anyopaque, spec: FormSpec) err_name.Result(void),
+    onJoin: *const fn (ctx: *anyopaque, spec: *const FormSpec) callconv(.c) err_name.CResult,
     /// Tear the formed group down and return with the box serving TP1. Never runs beside a start callback.
-    onTp1: *const fn (ctx: *anyopaque, n: u64) err_name.Result(void),
+    onTp1: *const fn (ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult,
     /// Cancel a formation in progress, or leave a formed group as a follower, and return with the box in TP1.
     /// Never runs beside a start callback.
-    onAbort: *const fn (ctx: *anyopaque, n: u64) err_name.Result(void),
+    onAbort: *const fn (ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult,
     /// Requests the server counts itself, added to those admitted through `enter`.
-    inFlight: ?*const fn (ctx: *anyopaque) u32 = null,
-    /// Free plus inactive memory; null when the query failed.
-    roomMib: *const fn (ctx: *anyopaque) ?u64,
-    buildId: *const fn (ctx: *anyopaque) []const u8,
-    /// A sum that moves while a held request makes progress; null when nothing reports one.
-    progress: ?*const fn (ctx: *anyopaque) ?u64 = null,
+    inFlight: ?*const fn (ctx: *anyopaque) callconv(.c) u32 = null,
+    /// Free plus inactive memory; false when the query failed.
+    roomMib: *const fn (ctx: *anyopaque, out: *u64) callconv(.c) bool,
+    buildId: *const fn (ctx: *anyopaque, out_len: *usize) callconv(.c) [*]const u8,
+    /// A sum that moves while a held request makes progress; false when nothing reports one.
+    progress: ?*const fn (ctx: *anyopaque, out: *u64) callconv(.c) bool = null,
 };
 
 comptime {
@@ -457,12 +458,12 @@ const Stall = struct {
     }
 };
 
-fn monotonicMs(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+fn monotonicMs(io: *const std.Io) callconv(.c) i64 {
+    return std.Io.Timestamp.now(io_util.local(io.*), .awake).toMilliseconds();
 }
 
-fn wallMs(io: std.Io) i64 {
-    return std.Io.Timestamp.now(io, .real).toMilliseconds();
+fn wallMs(io: *const std.Io) callconv(.c) i64 {
+    return std.Io.Timestamp.now(io_util.local(io.*), .real).toMilliseconds();
 }
 
 pub const InternalModeController = struct {
@@ -471,8 +472,8 @@ pub const InternalModeController = struct {
     /// sha256 of the `--internal-key-file` secret; null leaves `/v1/internal/*` nonexistent.
     key: ?[32]u8 = null,
     cache_rdma: bool = false,
-    now_fn: *const fn (std.Io) i64 = monotonicMs,
-    wall_fn: *const fn (std.Io) i64 = wallMs,
+    now_fn_c: *const fn (*const std.Io) callconv(.c) i64 = monotonicMs,
+    wall_fn_c: *const fn (*const std.Io) callconv(.c) i64 = wallMs,
     mu: std.Io.Mutex = .init,
     m: Attempt = .{},
     in_flight: u32 = 0,
@@ -484,12 +485,20 @@ pub const InternalModeController = struct {
         return .{ .io = io, .cb = cb };
     }
 
+    pub fn now_fn(self: *const InternalModeController, io: std.Io) i64 {
+        return self.now_fn_c(&io);
+    }
+
+    fn localIo(self: *const InternalModeController) std.Io {
+        return io_util.local(self.io);
+    }
+
     fn lock(self: *InternalModeController) void {
-        self.mu.lockUncancelable(self.io);
+        self.mu.lockUncancelable(self.localIo());
     }
 
     fn unlock(self: *InternalModeController) void {
-        self.mu.unlock(self.io);
+        self.mu.unlock(self.localIo());
     }
 
     fn inFlightLocked(self: *InternalModeController) u32 {
@@ -500,7 +509,10 @@ pub const InternalModeController = struct {
     fn snapshotLocked(self: *InternalModeController, now_ms: i64) Snapshot {
         self.m.tick(now_ms);
         const in_flight = self.inFlightLocked();
-        const progress: ?u64 = if (self.cb.progress) |p| p(self.cb.ctx) else null;
+        const progress: ?u64 = if (self.cb.progress) |p| blk: {
+            var out: u64 = 0;
+            break :blk if (p(self.cb.ctx, &out)) out else null;
+        } else null;
         const stalled_ms = if (progress) |sum| self.stall.observe(now_ms, in_flight, sum) else 0;
         const mode = self.m.mode();
         return .{
@@ -526,7 +538,7 @@ pub const InternalModeController = struct {
     pub fn snapshot(self: *InternalModeController) Snapshot {
         self.lock();
         defer self.unlock();
-        return self.snapshotLocked(self.now_fn(self.io));
+        return self.snapshotLocked(self.now_fn_c(&self.io));
     }
 
     /// `/health` is 503 for anything but `ok`.
@@ -549,7 +561,7 @@ pub const InternalModeController = struct {
     pub fn enter(self: *InternalModeController) bool {
         self.lock();
         defer self.unlock();
-        self.m.tick(self.now_fn(self.io));
+        self.m.tick(self.now_fn_c(&self.io));
         if (!self.m.admits()) return false;
         self.in_flight += 1;
         return true;
@@ -564,17 +576,17 @@ pub const InternalModeController = struct {
     /// True once no request remains while attempt `n` is still draining, waiting at most `wait_ms`. An attempt
     /// aborted, fenced or expired meanwhile is not drained, however empty the count.
     pub fn waitDrained(self: *InternalModeController, n: u64, wait_ms: i64) bool {
-        const deadline = monotonicMs(self.io) + wait_ms;
+        const deadline = monotonicMs(&self.io) + wait_ms;
         while (true) {
             self.lock();
-            self.m.tick(self.now_fn(self.io));
+            self.m.tick(self.now_fn_c(&self.io));
             const draining = self.m.n == n and self.m.state == .draining;
             const idle = self.inFlightLocked() == 0;
             self.unlock();
             if (!draining) return false;
             if (idle) return true;
-            if (monotonicMs(self.io) >= deadline) return false;
-            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+            if (monotonicMs(&self.io) >= deadline) return false;
+            std.Io.sleep(self.localIo(), .fromMilliseconds(1), .awake) catch {};
         }
     }
 
@@ -583,7 +595,7 @@ pub const InternalModeController = struct {
     pub fn formed(self: *InternalModeController, n: u64, peers: u8) bool {
         self.lock();
         defer self.unlock();
-        const now_ms = self.now_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
         self.m.tick(now_ms);
         if (!self.m.formed(n, now_ms)) return false;
         self.peers = peers;
@@ -595,7 +607,7 @@ pub const InternalModeController = struct {
     pub fn formationFailed(self: *InternalModeController, n: u64, why: Failure, rank: ?u32) bool {
         self.lock();
         defer self.unlock();
-        const now_ms = self.now_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
         self.m.tick(now_ms);
         if (!self.m.formationFailed(n, now_ms, why)) return false;
         self.failure_rank = rank;
@@ -607,7 +619,7 @@ pub const InternalModeController = struct {
     pub fn released(self: *InternalModeController, n: u64) bool {
         self.lock();
         defer self.unlock();
-        const now_ms = self.now_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
         self.m.tick(now_ms);
         if (!self.m.released(n, now_ms)) return false;
         log.info("[mode] released n={d}\n", .{n});
@@ -616,8 +628,8 @@ pub const InternalModeController = struct {
 
     /// Apply one router command.
     pub fn command(self: *InternalModeController, cmd: Cmd, p: Params) Reply {
-        const now_ms = self.now_fn(self.io);
-        const wall_ms = self.wall_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
+        const wall_ms = self.wall_fn_c(&self.io);
         const starts = cmd == .form or cmd == .join;
         const ahead_ms = formationWindowMs(p.deadline_ms, wall_ms) orelse return .{ .status = 400, .reason = "deadline", .snap = self.snapshot() };
         const deadline = wall_ms + ahead_ms;
@@ -653,7 +665,7 @@ pub const InternalModeController = struct {
             .none, .close_admission, .reopen_admission => return .{ .status = 200, .snap = snap },
             .start_formation => {
                 const start = if (role == .leader) self.cb.onForm else self.cb.onJoin;
-                const err: ?StartError = if (start(self.cb.ctx, .{
+                const spec: FormSpec = .{
                     .n = n,
                     .group = p.group,
                     .size = p.size,
@@ -661,7 +673,9 @@ pub const InternalModeController = struct {
                     .coordinator = p.coordinator,
                     .ibv_devices = p.ibv_devices,
                     .deadline_epoch_ms = deadline,
-                }).unwrapExact(StartError)) |_| null else |e| e;
+                };
+                const res = start(self.cb.ctx, &spec);
+                const err: ?StartError = if (res.ok) null else err_name.tryToErrorSet(StartError, res.err_ptr[0..res.err_len]) orelse error.Unavailable;
                 return self.startReturned(n, err);
             },
             .cancel_formation, .leave_group => return self.unwind(self.cb.onAbort, n, "abort_failed"),
@@ -672,7 +686,7 @@ pub const InternalModeController = struct {
     fn startReturned(self: *InternalModeController, n: u64, err: ?StartError) Reply {
         self.lock();
         defer self.unlock();
-        const now_ms = self.now_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
         self.m.tick(now_ms);
         self.m.started();
         const e = err orelse return .{ .status = 200, .snap = self.snapshotLocked(now_ms) };
@@ -687,25 +701,25 @@ pub const InternalModeController = struct {
     fn startSettled(self: *InternalModeController) bool {
         while (true) {
             self.lock();
-            self.m.tick(self.now_fn(self.io));
+            self.m.tick(self.now_fn_c(&self.io));
             const starting = self.m.starting;
             const expired = self.m.quarantined;
             self.unlock();
             if (!starting) return true;
             if (expired) return false;
-            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+            std.Io.sleep(self.localIo(), .fromMilliseconds(1), .awake) catch {};
         }
     }
 
-    const Teardown = *const fn (ctx: *anyopaque, n: u64) err_name.Result(void);
+    const Teardown = *const fn (ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult;
 
     /// Runs one teardown callback and ends the attempt. The box reopens only when it returned clean inside the
     /// unwind limit; anything else is quarantine.
     fn unwind(self: *InternalModeController, teardown: Teardown, n: u64, reason: []const u8) Reply {
         const ran = self.startSettled();
-        const clean = ran and if (teardown(self.cb.ctx, n).unwrapExact(TeardownError)) |_| true else |_| false;
+        const clean = ran and teardown(self.cb.ctx, n).ok;
         self.lock();
-        const now_ms = self.now_fn(self.io);
+        const now_ms = self.now_fn_c(&self.io);
         self.m.tick(now_ms);
         if (ran) self.m.unwound(now_ms, clean);
         const snap = self.snapshotLocked(now_ms);
@@ -765,10 +779,14 @@ pub const InternalModeController = struct {
             s.quarantined, s.admitting, s.in_flight, s.stalled_ms, @tagName(s.failure),
         });
         try writeOptional(w, s.failure_rank);
-        try w.print(",\"clock_ms\":{d},\"room_mib\":", .{self.wall_fn(self.io)});
-        try writeOptional(w, self.cb.roomMib(self.cb.ctx));
+        try w.print(",\"clock_ms\":{d},\"room_mib\":", .{self.wall_fn_c(&self.io)});
+        var room_val: u64 = 0;
+        const room: ?u64 = if (self.cb.roomMib(self.cb.ctx, &room_val)) room_val else null;
+        try writeOptional(w, room);
         try w.writeAll(",\"build_id\":");
-        const build = self.cb.buildId(self.cb.ctx);
+        var build_len: usize = 0;
+        const build_ptr = self.cb.buildId(self.cb.ctx, &build_len);
+        const build = build_ptr[0..build_len];
         try std.json.Stringify.encodeJsonString(build[0..@min(build.len, max_build_id)], .{}, w);
         try w.print(",\"cache_rdma\":{}}}", .{self.cache_rdma});
     }

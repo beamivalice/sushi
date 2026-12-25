@@ -28,7 +28,7 @@ ok()  { echo -e "  ${GREEN}PASS${NC} $1"; PASS=$((PASS+1)); }
 bad() { echo -e "  ${RED}FAIL${NC} $1"; shift; for l in "$@"; do echo "        $l"; done; FAIL=$((FAIL+1)); }
 
 case "${SUSHI_ARCH:-}" in
-    step5_vl | mistral5) NT='{"reasoning_effort": "low", "reasoning_budget_tokens": 16}' ;;
+    mistral5) NT='{"reasoning_effort": "low", "reasoning_budget_tokens": 16}' ;;
     *) NT='{"enable_thinking": false}' ;;
 esac
 

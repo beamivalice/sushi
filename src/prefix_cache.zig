@@ -489,7 +489,7 @@ pub const HotPrefixCache = struct {
     /// One step of the pending restore's reads (`PendingRestore.step`).
     pub fn stepRestore(self: *HotPrefixCache, max_bytes: u64) !bool {
         const p = self.pending_restore.?;
-        return p.step(p.ctx, max_bytes).unwrap();
+        return p.callStep(max_bytes);
     }
 
     /// Ends the pending restore (`PendingRestore.finish`): the result a lookup that restored whole would have
@@ -509,8 +509,7 @@ pub const HotPrefixCache = struct {
         self.pending_restore = null;
         // As the lookup that planned it left the record: other requests' commits ran since.
         self.setLastRestored(.{});
-        const status: @import("err_name.zig").Result(void) = if (failed) |e| .fail(e) else .of({});
-        const res = p.finish(p.ctx, status) orelse return null;
+        const res = p.callFinish(failed) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
     }
@@ -807,10 +806,11 @@ test "kvp budget: stepped restore hands eviction protection to the request pin" 
     d.enforceBudget();
     try testing.expect(d.budget_deferred);
     hc.pending_restore = .{ .ctx = d, .step = undefined, .finish = struct {
-        fn finish(raw: *anyopaque, _: @import("err_name.zig").Result(void)) ?LookupResult {
+        fn finish(raw: *anyopaque, _: @import("err_name.zig").CResult, out: *LookupResult) callconv(.c) bool {
             const disk: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(raw));
             disk.restoring = null;
-            return .{ .matched = 128, .full_match = true, .disk_restore = .{ .id = 1, .rows = 128 } };
+            out.* = .{ .matched = 128, .full_match = true, .disk_restore = .{ .id = 1, .rows = 128 } };
+            return true;
         }
     }.finish };
     try testing.expect(hc.restorePending());

@@ -119,7 +119,8 @@ pub const Manager = struct {
         if (!opts.geometry.valid() or opts.geometry.offloaded_layers == 0 or opts.max_slots == 0 or opts.max_pages == 0) return error.InvalidSlot;
         const root_dir = opts.dir orelse return error.NoStore;
         const required = opts.geometry.requiredSlabs(opts.max_slots, opts.lru_headroom_slabs);
-        if (opts.n_slabs < required) return error.PoolTooSmall;
+        const effective_slabs: u64 = if (opts.backing) |b| b.len / opts.geometry.page_bytes else opts.n_slabs;
+        if (effective_slabs < required) return error.PoolTooSmall;
         const gov = opts.gov orelse governor_mod.global();
         const max_fetch: u32 = if (opts.max_fetch != 0) opts.max_fetch else @max(opts.geometry.max_unique_pages_per_window, 1);
 
@@ -249,12 +250,25 @@ pub const Manager = struct {
     /// Takes ownership of `base` (closed on `endRequest`).
     pub fn attachExternalBase(self: *Manager, req_slot: u8, base: *store.Base, layer_base_limits: []const u32) Error!void {
         if (req_slot >= self.slots.len) return error.InvalidSlot;
+        if (base.page_bytes != self.st.page_bytes or base.layers != self.st.layers) return error.BadPageBytes;
+        const lim_n = @min(layer_base_limits.len, self.layers);
+        for (layer_base_limits[0..lim_n]) |lim| {
+            if (lim > base.max_pages or lim > self.st.max_pages) return error.InvalidArgument;
+        }
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
+        if (!self.slots[req_slot].active or self.slots[req_slot].closing or self.slots[req_slot].delta == null) {
+            return error.SlotInactive;
+        }
+        while (self.flush_inflight != 0 or self.read_inflight != 0) self.flush_cv.wait(io_, &self.mu) catch {};
         const s = &self.slots[req_slot];
         if (!s.active or s.closing) return error.SlotInactive;
         const d = s.delta orelse return error.SlotInactive;
+        const epoch_base = self.truncEpochIdx(req_slot, 0);
+        for (0..self.layers) |l| self.layer_trunc_epoch[epoch_base + l] +%= 1;
+        _ = self.pool.invalidateFromPage(req_slot, s.gen, 0);
+        _ = d.truncate(0);
         if (d.base) |old| old.close();
         d.base = base;
         d.setBaseLimits(layer_base_limits);
@@ -960,15 +974,19 @@ pub const Manager = struct {
     }
 
     pub fn replaceSealedPageWithTail(self: *Manager, req_slot: u8, req_gen: u32, layer_ord: u8, pg: u32, slab: SlabId) Error!void {
+        if (req_slot >= self.slots.len or layer_ord >= self.layers) return error.InvalidSlot;
         const io_ = io();
         self.flush_mu.lockUncancelable(io_);
         defer self.flush_mu.unlock(io_);
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        if (self.slots[req_slot].delta) |d| {
+        const s = &self.slots[req_slot];
+        if (!s.active or s.closing or s.gen != req_gen) return error.SlotInactive;
+        self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer_ord)] +%= 1;
+        if (s.delta) |d| {
             try d.lowerBaseLimit(layer_ord, pg);
         }
-        _ = self.pool.invalidateFromPageLayer(req_slot, req_gen, layer_ord, pg);
+        _ = self.pool.invalidatePage(req_slot, req_gen, layer_ord, pg);
         self.retagTail(slab, pg);
     }
 
@@ -2218,4 +2236,223 @@ test "kv_offload: Manager.create owns a heap copy of opts.dir past caller stack 
     const m = try createManagerFromStackDir(testing.allocator, root, &gov);
     defer m.destroy();
     try testing.expectEqualStrings(root, m.opts.dir.?);
+}
+
+test "kv_offload: Manager.create enforces requiredSlabs against external backing capacity (V2-19)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+
+    var opts = testOptions(root, &gov, 64);
+    const req = opts.geometry.requiredSlabs(opts.max_slots, opts.lru_headroom_slabs);
+    try testing.expect(req > 4);
+    const too_small = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), @as(usize, @intCast(req - 1)) * page_bytes);
+    defer testing.allocator.free(too_small);
+    opts.backing = too_small;
+    try expectError(error.PoolTooSmall, Manager.create(testing.allocator, opts));
+
+    const exact = try testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), @as(usize, @intCast(req)) * page_bytes);
+    defer testing.allocator.free(exact);
+    opts.backing = exact;
+    const m = try Manager.create(testing.allocator, opts);
+    defer m.destroy();
+    try testing.expectEqual(@as(u32, @intCast(req)), m.pool.nSlabs());
+}
+
+test "kv_offload: replaceSealedPageWithTail validates slot/layer/gen, preserves dirty pages above pg, and bumps trunc epoch (V2-03)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(root, &gov, 48));
+    defer m.destroy();
+
+    // Seed sealed entry 1 with pages 0..3 on layer 0.
+    try m.beginRequest(0, 1, null);
+    try writeTailPages(m, 0, 0, 0, 4, 1);
+    _ = try m.endRequest(0, 1);
+
+    // Restore slot 0 gen 2 from entry 1 (base_limit = 2), then write dirty unflushed page 2 and page 3.
+    try m.beginRequest(0, 2, .{ .entry_id = 1, .prefix_pages = 2 });
+    const s2 = try m.allocTail(0, 0, 2);
+    pattern(m.pool.slabBytes(s2), 20, 0, 2);
+    m.sealTail(s2);
+    const s3 = try m.allocTail(0, 0, 3);
+    pattern(m.pool.slabBytes(s3), 20, 0, 3);
+    m.sealTail(s3);
+
+    // Allocate replacement tail for page 0.
+    const repl = try m.allocTail(0, 0, std.math.maxInt(u32));
+    pattern(m.pool.slabBytes(repl), 99, 0, 0);
+
+    // Validation: OOB slot, OOB layer, inactive slot 1, stale gen 1, closing slot 0 must all fail without mutating base_limit.
+    try expectError(error.InvalidSlot, m.replaceSealedPageWithTail(9, 2, 0, 0, repl));
+    try expectError(error.InvalidSlot, m.replaceSealedPageWithTail(0, 2, 9, 0, repl));
+    try expectError(error.SlotInactive, m.replaceSealedPageWithTail(1, 2, 0, 0, repl));
+    try expectError(error.SlotInactive, m.replaceSealedPageWithTail(0, 1, 0, 0, repl));
+    m.setSlotClosingForTest(0, true);
+    try expectError(error.SlotInactive, m.replaceSealedPageWithTail(0, 2, 0, 0, repl));
+    m.setSlotClosingForTest(0, false);
+    try testing.expectEqual(@as(u32, 2), m.slots[0].delta.?.layerBaseLimit(0));
+
+    // Valid replacement on page 0 must bump layer_trunc_epoch, replace page 0, and preserve dirty pages 2 and 3.
+    const ep_before = m.layer_trunc_epoch[m.truncEpochIdx(0, 0)];
+    try m.replaceSealedPageWithTail(0, 2, 0, 0, repl);
+    m.sealTail(repl);
+    try testing.expectEqual(ep_before + 1, m.layer_trunc_epoch[m.truncEpochIdx(0, 0)]);
+
+    var phys: [4]SlabId = undefined;
+    _ = try m.fetch(0, 0, &.{ 0, 1, 2, 3 }, &phys, null);
+    defer m.unpin(&phys);
+    try expectSlab(m, phys[0], 99, 0, 0); // replaced page 0
+    try expectSlab(m, phys[1], 1, 0, 1); // materialized base suffix page 1
+    try expectSlab(m, phys[2], 20, 0, 2); // dirty unflushed page 2 survived!
+    try expectSlab(m, phys[3], 20, 0, 3); // dirty unflushed page 3 survived!
+    try m.pool.verify();
+
+    // Racing prefetch paused before acquirePrefetch must observe the trunc epoch bump and drop stale bytes.
+    try testing.expect(m.flushAll(5000));
+    _ = m.pool.invalidateFromPageLayer(0, 2, 0, 0);
+    const Hook = struct {
+        fn replacePage(manager: *Manager) Error!void {
+            const t = try manager.allocTail(0, 0, std.math.maxInt(u32));
+            pattern(manager.pool.slabBytes(t), 77, 0, 0);
+            try manager.replaceSealedPageWithTail(0, 2, 0, 0, t);
+            manager.sealTail(t);
+        }
+    };
+    m.test_before_bg_dispatch = Hook.replacePage;
+    defer m.test_before_bg_dispatch = null;
+    const pf = try m.prefetch(0, 0, &.{0});
+    try testing.expectEqual(@as(u32, 0), pf.misses);
+    var p0: [1]SlabId = undefined;
+    _ = try m.fetch(0, 0, &.{0}, &p0, null);
+    defer m.unpin(&p0);
+    try expectSlab(m, p0[0], 77, 0, 0);
+    try m.pool.verify();
+}
+
+test "kv_offload: attachExternalBase invalidates stale resident pages and validates geometry (V2-04, V2-05)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(root, &gov, 48));
+    defer m.destroy();
+
+    // Create two compatible sidecar bases (max_pages=4 < store.max_pages=512) with distinct content.
+    const kvp_dir = try std.fmt.allocPrint(testing.allocator, "{s}/kvp", .{root});
+    defer testing.allocator.free(kvp_dir);
+    var side_st = try store.Store.openAtDir(testing.allocator, kvp_dir, .{
+        .page_bytes = page_bytes,
+        .layers = 2,
+        .max_pages = 4,
+        .gov = &gov,
+        .verify_reads = true,
+    });
+    defer side_st.close();
+    for ([_]struct { id: u64, byte: u8 }{ .{ .id = 10, .byte = 1 }, .{ .id = 11, .byte = 2 } }) |spec| {
+        const d = try side_st.createDelta(10, @intCast(spec.id), null, 0);
+        defer d.destroy();
+        var buf: [page_bytes]u8 = @splat(spec.byte);
+        var crc: [1]u32 = undefined;
+        const w = try d.appendPages(&.{&buf}, &crc, true);
+        d.commit(0, 0, w.first_file_idx, crc[0]);
+        _ = try d.seal(spec.id);
+    }
+
+    // Create incompatible bases: wrong page_bytes (8192) and wrong layers (1).
+    var bad_tmp = testing.tmpDir(.{ .iterate = true });
+    defer bad_tmp.cleanup();
+    var bad_rb: [std.fs.max_path_bytes]u8 = undefined;
+    const bad_root = try tmpRoot(&bad_tmp, &bad_rb);
+    var bad_pb_st = try store.Store.open(testing.allocator, bad_root, .{
+        .page_bytes = page_bytes * 2,
+        .layers = 2,
+        .max_pages = 4,
+        .gov = &gov,
+    });
+    defer bad_pb_st.close();
+    {
+        const d = try bad_pb_st.createDelta(0, 1, null, 0);
+        defer d.destroy();
+        var buf: [page_bytes * 2]u8 = @splat(0x55);
+        var crc: [1]u32 = undefined;
+        const w = try d.appendPages(&.{&buf}, &crc, true);
+        d.commit(0, 0, w.first_file_idx, crc[0]);
+        _ = try d.seal(20);
+    }
+    var bad_layers_tmp = testing.tmpDir(.{ .iterate = true });
+    defer bad_layers_tmp.cleanup();
+    var bad_l_rb: [std.fs.max_path_bytes]u8 = undefined;
+    const bad_l_root = try tmpRoot(&bad_layers_tmp, &bad_l_rb);
+    var bad_l_st = try store.Store.open(testing.allocator, bad_l_root, .{
+        .page_bytes = page_bytes,
+        .layers = 1,
+        .max_pages = 4,
+        .gov = &gov,
+    });
+    defer bad_l_st.close();
+    {
+        const d = try bad_l_st.createDelta(0, 1, null, 0);
+        defer d.destroy();
+        var buf: [page_bytes]u8 = @splat(0x66);
+        var crc: [1]u32 = undefined;
+        const w = try d.appendPages(&.{&buf}, &crc, true);
+        d.commit(0, 0, w.first_file_idx, crc[0]);
+        _ = try d.seal(21);
+    }
+
+    try m.beginRequest(0, 1, null);
+
+    // V2-05: incompatible page_bytes, layers, or out-of-range limit must be rejected cleanly.
+    const bad_pb = try bad_pb_st.openBase(20);
+    defer bad_pb.close();
+    try expectError(error.BadPageBytes, m.attachExternalBase(0, bad_pb, &.{ 1, 0 }));
+
+    const bad_l = try bad_l_st.openBase(21);
+    defer bad_l.close();
+    try expectError(error.BadPageBytes, m.attachExternalBase(0, bad_l, &.{1}));
+
+    const b1_oob = try store.Store.openBaseAtDir(testing.allocator, kvp_dir, 10);
+    defer b1_oob.close();
+    try expectError(error.InvalidArgument, m.attachExternalBase(0, b1_oob, &.{ 5, 0 }));
+
+    // V2-04: attach base 10 (max_pages=4 < store.max_pages=512), warm page 0 into resident pool,
+    // then replace with base 11 -> must invalidate resident page 0 and serve bytes from base 11.
+    const b1 = try store.Store.openBaseAtDir(testing.allocator, kvp_dir, 10);
+    try m.attachExternalBase(0, b1, &.{ 1, 0 });
+    var phys: [1]SlabId = undefined;
+    _ = try m.fetch(0, 0, &.{0}, &phys, null);
+    try testing.expectEqual(@as(u8, 1), m.pool.slabBytes(phys[0])[0]);
+    m.unpin(&phys);
+
+    const ep0_before = m.layer_trunc_epoch[m.truncEpochIdx(0, 0)];
+    const ep1_before = m.layer_trunc_epoch[m.truncEpochIdx(0, 1)];
+    const b2 = try store.Store.openBaseAtDir(testing.allocator, kvp_dir, 11);
+    try m.attachExternalBase(0, b2, &.{ 1, 0 });
+    try testing.expectEqual(ep0_before + 1, m.layer_trunc_epoch[m.truncEpochIdx(0, 0)]);
+    try testing.expectEqual(ep1_before + 1, m.layer_trunc_epoch[m.truncEpochIdx(0, 1)]);
+
+    _ = try m.fetch(0, 0, &.{0}, &phys, null);
+    try testing.expectEqual(@as(u8, 2), m.pool.slabBytes(phys[0])[0]);
+    m.unpin(&phys);
+
+    // Committing a delta page on layer 0 page 0 and flushing it into `d.index` before attaching
+    // a replacement base must NOT allow the stale `d.index` entry to shadow the new base.
+    const t0 = try m.allocTail(0, 0, std.math.maxInt(u32));
+    @memset(m.pool.slabBytes(t0), 0x77);
+    try m.replaceSealedPageWithTail(0, 1, 0, 0, t0);
+    m.sealTail(t0);
+    try testing.expect(m.flushAll(5000));
+    const b3 = try store.Store.openBaseAtDir(testing.allocator, kvp_dir, 10);
+    try m.attachExternalBase(0, b3, &.{ 1, 0 });
+    _ = try m.fetch(0, 0, &.{0}, &phys, null);
+    defer m.unpin(&phys);
+    try testing.expectEqual(@as(u8, 1), m.pool.slabBytes(phys[0])[0]);
+    try m.pool.verify();
 }

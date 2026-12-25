@@ -990,7 +990,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
             .accepteds = tc.accepteds,
         }, reach, .zeros, .zeros);
         defer got.deinit();
-        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.lastPrepDeathsForTestPtr().*);
         try testing.expectEqual(@as(usize, 1), got.traces.len);
 
         var ref = try recordFinishVerifyJoinedViaExtendRows(m, testing.allocator, tc.groups, tc.accepteds, tc.n, reach);
@@ -1015,7 +1015,7 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
             .verify = true,
         }, reach, .zeros, .zeros);
         defer got.deinit();
-        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.lastPrepDeathsForTestPtr().*);
         try testing.expectEqual(@as(usize, 1), got.traces.len);
 
         var ref = try recordFinishVerifyViaVerify(m, testing.allocator, tc.rows, tc.keep, tc.n, reach);
@@ -1448,7 +1448,7 @@ test "R5A-02a dsv41 plan: runJoined refuses or handles unprobed p.joined==0 clea
     defer for (out_views) |v| if (v.ctx != null) {
         _ = mlx.mlx_array_free(v);
     };
-    // Expected: clean Dsv41RowsWidth guard (matching step5_plan.beginJoined), NOT narrow WideFull.
+    // Expected: clean Dsv41RowsWidth guard, NOT narrow WideFull.
     try expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, &segs, false, &out_views));
 }
 
@@ -2791,4 +2791,217 @@ test "dsv41 plan: packed prefill CED split preserves non-adjacent pre rows from 
         }
     };
     try dsv41_forward.testPackedInputs(Capture, &.{ 5, 6, 7, 8 }, 1);
+}
+
+test "dsv41 plan: sweepVisionRegionWithStats and regionAt cover unsplit vision dense boundaries and tails under simulated TP microbatching (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    // Enable vision splicing (`image_token_id` + per-layer `gate_bias_vl`) and force TP microbatching so
+    // text-only chunks split into `32 + 32` microbatches while vision chunks disable microbatching (`mb_half = null`).
+    const img_id: u32 = m.cfg.vocab - 1;
+    const saved_img_id = m.cfg.image_token_id;
+    const saved_tile = m.index_stream_tile;
+    const saved_force = dsv41_model.forceTpMicrobatchForTestPtr().*;
+    const saved_min = dsv41_model.tpMicrobatchMinRowsForTestPtr().*;
+    m.cfg.image_token_id = img_id;
+    m.index_stream_tile = 64;
+    dsv41_model.forceTpMicrobatchForTestPtr().* = true;
+    dsv41_model.tpMicrobatchMinRowsForTestPtr().* = 64;
+    defer {
+        m.cfg.image_token_id = saved_img_id;
+        m.index_stream_tile = saved_tile;
+        dsv41_model.forceTpMicrobatchForTestPtr().* = saved_force;
+        dsv41_model.tpMicrobatchMinRowsForTestPtr().* = saved_min;
+    }
+
+    const saved_vl = try testing.allocator.alloc(mlx.mlx_array, m.cfg.layers);
+    defer testing.allocator.free(saved_vl);
+    var vl_init: usize = 0;
+    defer for (m.layers[0..vl_init], saved_vl[0..vl_init]) |*ly, prev| {
+        if (ly.gate_bias_vl.ctx != null) _ = mlx.mlx_array_free(ly.gate_bias_vl);
+        ly.gate_bias_vl = prev;
+    };
+    for (m.layers[0..m.cfg.layers], 0..) |*ly, li| {
+        saved_vl[li] = ly.gate_bias_vl;
+        try mlx.check(mlx.mlx_array_eval(ly.gate_bias));
+        const bias = (mlx.mlx_array_data_float32(ly.gate_bias) orelse return error.InvalidTestOutput)[0..mlx.mlx_array_size(ly.gate_bias)];
+        const shifted = try testing.allocator.alloc(f32, bias.len);
+        defer testing.allocator.free(shifted);
+        for (bias, shifted, 0..) |b, *o, e| o.* = b + (if (e % 2 == 0) @as(f32, 4) else -4);
+        ly.gate_bias_vl = mlx.mlx_array_new_data(shifted.ptr, &[_]c_int{ 1, @intCast(bias.len) }, 2, .float32);
+        vl_init = li + 1;
+    }
+
+    const rows: usize = 64;
+    const ced_split = m.ced_split orelse return error.Dsv41NoCedSplit;
+    // Non-vacuous check: text-only 64-row chunks actively microbatch (`32 + 32`), whereas vision disables it.
+    try testing.expectEqual(@as(?usize, 32), dsv41_model.microbatchSplit(m, rows, dsv41_weights.SPAN, ced_split));
+
+    // 1. `sweepVisionRegionWithStats` matches exhaustive brute-force `has_img = true` sweep (plain + CED split)
+    //    across dense-to-streaming boundaries (`index_stream_tile = 64`, `reach = 512`), populating `ced_worst_at`.
+    {
+        const reach: usize = 512;
+        var pl: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = reach };
+        defer pl.deinit();
+        const fast = try dsv41_plan.sweepVisionRegionWithStats(m, &pl, rows);
+        try testing.expectEqual((reach - rows) / rows + 1, fast.starts);
+        try testing.expect(fast.ced_worst_at != null);
+
+        var brute: plan.region.Need = .{};
+        var start: usize = 0;
+        while (start + rows <= reach) : (start += rows) {
+            for ([_]bool{ false, true }) |ced_skip| {
+                var passes = try dsv41_plan.recordPasses(m, testing.allocator, .{
+                    .phase = .wide,
+                    .rows = rows,
+                    .n = start,
+                    .want = .last,
+                    .has_img = true,
+                    .ced_skip = ced_skip,
+                    .route_spec = false,
+                }, reach, .zeros, .zeros);
+                defer passes.deinit();
+                try plan.probe.foldNeedSplit(testing.allocator, &brute, &passes, pl.alignment, pl.guard, plan.region.wide_band_limit);
+            }
+        }
+        try testing.expectEqual(brute.scratch, fast.need.scratch);
+        try testing.expectEqual(brute.host, fast.need.host);
+    }
+
+    // 2. O(1) periodic scalability of `sweepVisionRegionWithStats` across 4k -> 16k reach.
+    {
+        const saved_cand = m.cfg.cand_source;
+        const saved_ced = m.ced_split;
+        m.cfg.cand_source = -1;
+        m.ced_split = null;
+        defer {
+            m.cfg.cand_source = saved_cand;
+            m.ced_split = saved_ced;
+        }
+        var pl_4k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 4096 };
+        defer pl_4k.deinit();
+        const v4k = try dsv41_plan.sweepVisionRegionWithStats(m, &pl_4k, rows);
+
+        var pl_16k: dsv41_plan.Plans = .{ .gpa = testing.allocator, .reach = 16384 };
+        defer pl_16k.deinit();
+        const v16k = try dsv41_plan.sweepVisionRegionWithStats(m, &pl_16k, rows);
+
+        try testing.expectEqual(@as(usize, (4096 - rows) / rows + 1), v4k.starts);
+        try testing.expectEqual(@as(usize, (16384 - rows) / rows + 1), v16k.starts);
+        try testing.expectEqual(v4k.dry_probes, v16k.dry_probes);
+        try testing.expect(v16k.dry_probes < 80);
+        try testing.expectEqual(v4k.need.scratch, v16k.need.scratch);
+    }
+
+    // 3. `regionAt` covers every aligned start, dense boundary, and `rows - 1` tail for BOTH text-only and
+    //    vision-spliced chunks under BOTH `.zeros/.zeros` and `.ramp/.spread`, AND live GPU replay under a closed
+    //    pool with canaries succeeds across dense-to-streaming vision chunks (`wideState` + `wideAhead`) + tail.
+    {
+        const reach: usize = 320;
+        const plans = try dsv41_plan.record(m, testing.allocator, reach, rows, 0);
+        defer {
+            m.plans = null;
+            plans.deinit();
+            testing.allocator.destroy(plans);
+        }
+        const region = plans.region;
+
+        // Dry verification across aligned starts (`0, 64, 128, 192, 256`) and `rows - 1 = 63` tail.
+        const check_starts = [_]usize{ 0, 64, 128, 192, 256 };
+        for (check_starts) |start| {
+            for ([_]bool{ false, true }) |has_img| {
+                for ([_]bool{ false, true }) |ced_skip| {
+                    inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                        var passes = try dsv41_plan.recordPasses(m, testing.allocator, .{
+                            .phase = .wide,
+                            .rows = rows,
+                            .n = start,
+                            .want = .last,
+                            .has_img = has_img,
+                            .ced_skip = ced_skip,
+                            .route_spec = false,
+                        }, reach, seed[0], seed[1]);
+                        defer passes.deinit();
+                        var one: plan.region.Need = .{};
+                        try plan.probe.foldNeedSplit(testing.allocator, &one, &passes, plans.alignment, plans.guard, plan.region.wide_band_limit);
+                        try testing.expect(one.scratch <= region.scratch);
+                        try testing.expect(one.host <= region.host);
+                    }
+                }
+            }
+        }
+        // Odd near-chunk vision tail (`rows - 1 = 63`).
+        inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+            var passes = try dsv41_plan.recordPasses(m, testing.allocator, .{
+                .phase = .wide,
+                .rows = rows - 1,
+                .n = reach - (rows - 1),
+                .want = .last,
+                .has_img = true,
+                .route_spec = false,
+            }, reach, seed[0], seed[1]);
+            defer passes.deinit();
+            var one: plan.region.Need = .{};
+            try plan.probe.foldNeedSplit(testing.allocator, &one, &passes, plans.alignment, plans.guard, plan.region.wide_band_limit);
+            try testing.expect(one.scratch <= region.scratch);
+            try testing.expect(one.host <= region.host);
+        }
+
+        // Live GPU replay with sealed pool + canaries across text microbatched chunk (pos 0), unsplit dense-boundary
+        // vision chunk (`wideState` at pos 64), streaming vision chunk (`wideState` at pos 128), and odd `rows - 1`
+        // vision tail (`wideAhead` at pos 192).
+        m.plans = plans;
+        try dsv41_plan.makeArena(m, plans);
+
+        var vis_rows = mlx.mlx_array_new();
+        defer if (vis_rows.ctx != null) {
+            _ = mlx.mlx_array_free(vis_rows);
+        };
+        {
+            const buf = try testing.allocator.alloc(f32, rows * m.cfg.dim);
+            defer testing.allocator.free(buf);
+            for (buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 17)) * 0.03 - 0.25;
+            const raw = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ @intCast(rows), @intCast(m.cfg.dim) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            try mlx.check(mlx.mlx_astype(&vis_rows, raw, m.act, m.s));
+            try mlx.check(mlx.mlx_array_eval(vis_rows));
+        }
+
+        var c_txt: [rows]u32 = undefined;
+        var c_vis: [rows]u32 = undefined;
+        const text_mod = m.cfg.vocab - 1;
+        for (&c_txt, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % text_mod);
+        for (&c_vis, 0..) |*t, i| t.* = if (i >= 4 and i < 20) img_id else @intCast((i * 11 + 5) % text_mod);
+
+        try dsv41_model.reserveNew(m, reach);
+        defer dsv41_model.resetState(m);
+
+        const pool_was = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+        core.testPtrs().arena_check_byte.* = 0xFF;
+        defer core.testPtrs().arena_check_byte.* = null;
+        const hits0 = core.testPtrs().arena_check_hits.*;
+        const ref0 = core.testPtrs().pool_refusals.*;
+        core.testPtrs().refused_wide.* = null;
+
+        try dsv41_plan.wideState(m, &c_txt, null, &.{});
+        try dsv41_plan.wideState(m, &c_vis, .{ .rows = vis_rows, .offset = 0 }, &.{});
+        try dsv41_plan.wideState(m, &c_vis, .{ .rows = vis_rows, .offset = 0 }, &.{});
+        const lg = try dsv41_plan.wideAhead(m, c_vis[0 .. rows - 1], .last, .{ .rows = vis_rows, .offset = 0 }, &.{});
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+
+        try testing.expectEqual(hits0, core.testPtrs().arena_check_hits.*);
+        try testing.expectEqual(ref0, core.testPtrs().pool_refusals.*);
+        try testing.expect(core.testPtrs().refused_wide.* == null);
+    }
 }

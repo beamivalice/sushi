@@ -383,3 +383,349 @@ test "M-09: repack resolvePack refuses short name when HOME is unset instead of 
     try testing.expectEqualStrings("/nonexistent/pack", abs);
     try expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases()[0].name, null));
 }
+
+fn makeRoutedShard(a: std.mem.Allocator, layer: usize) ![]u8 {
+    var hdr: std.ArrayList(u8) = .empty;
+    var body: std.ArrayList(u8) = .empty;
+    try hdr.appendSlice(a, "{\"__metadata__\":{\"k\":\"4\",\"codebook\":\"pair1\",\"window\":\"16\"}");
+    const projs = [_]struct { name: []const u8, in_t: usize, out_t: usize, suh_w: usize, svh_w: usize }{
+        .{ .name = "gate_proj", .in_t = 16, .out_t = 8, .suh_w = 256, .svh_w = 128 },
+        .{ .name = "up_proj", .in_t = 16, .out_t = 8, .suh_w = 256, .svh_w = 128 },
+        .{ .name = "down_proj", .in_t = 8, .out_t = 16, .suh_w = 128, .svh_w = 256 },
+    };
+    for (projs) |p| {
+        const t_bytes = p.in_t * p.out_t * 64 * 2;
+        try hdr.print(a, ",\"model.layers.{d}.mlp.switch_mlp.{s}.g0.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,{d},{d},64],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, p.in_t, p.out_t, body.items.len, body.items.len + t_bytes });
+        try body.appendNTimes(a, 0x11, t_bytes);
+        const suh_bytes = p.suh_w * 2;
+        try hdr.print(a, ",\"model.layers.{d}.mlp.switch_mlp.{s}.g0.suh\":{{\"dtype\":\"F16\",\"shape\":[1,{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, p.suh_w, body.items.len, body.items.len + suh_bytes });
+        try body.appendNTimes(a, 0x22, suh_bytes);
+        const svh_bytes = p.svh_w * 2;
+        try hdr.print(a, ",\"model.layers.{d}.mlp.switch_mlp.{s}.g0.svh\":{{\"dtype\":\"F16\",\"shape\":[1,{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, p.svh_w, body.items.len, body.items.len + svh_bytes });
+        try body.appendNTimes(a, 0x33, svh_bytes);
+    }
+    try hdr.append(a, '}');
+    const out = try a.alloc(u8, 8 + hdr.items.len + body.items.len);
+    std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+    @memcpy(out[8..][0..hdr.items.len], hdr.items);
+    @memcpy(out[8 + hdr.items.len ..], body.items);
+    return out;
+}
+
+fn appendRoutedWeightMap(a: std.mem.Allocator, out: *std.ArrayList(u8), first: *bool, layer: usize, shard_name: []const u8) !void {
+    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |p| {
+        for ([_][]const u8{ "trellis", "suh", "svh" }) |leaf| {
+            if (!first.*) try out.append(a, ',');
+            first.* = false;
+            try out.print(a, "\"model.layers.{d}.mlp.switch_mlp.{s}.g0.{s}\":\"{s}\"", .{ layer, p, leaf, shard_name });
+        }
+    }
+}
+
+test "V2-07: repackPack exact suffix strip prevents __pad__ stem collisions across distinct shards" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    const cfg =
+        \\{
+        \\ "model_type": "deepseek_v41",
+        \\ "text_config": {"hidden_size": 256, "moe_intermediate_size": 128},
+        \\ "expert_quant": {"format": "stq", "k": 4.0, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"}
+        \\}
+        \\
+    ;
+    try writeFile(tmp.path, "config.json", cfg);
+
+    // Distinct shards whose stems differ only in characters from ".safetensors".
+    const s_a = "experts-a.safetensors";
+    const s_e = "experts-e.safetensors";
+    try writeFile(tmp.path, s_a, try makeRoutedShard(a, 0));
+    try writeFile(tmp.path, s_e, try makeRoutedShard(a, 1));
+
+    var idx: std.ArrayList(u8) = .empty;
+    try idx.appendSlice(a, "{\"weight_map\":{");
+    var first = true;
+    try appendRoutedWeightMap(a, &idx, &first, 0, s_a);
+    try appendRoutedWeightMap(a, &idx, &first, 1, s_e);
+    try idx.appendSlice(a, "}}\n");
+    try writeFile(tmp.path, "model.safetensors.index.json", idx.items);
+
+    const outcome = try repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 });
+    try testing.expectEqual(repack.Outcome.repacked, outcome);
+
+    const new_idx = try readFile(a, tmp.path, "model.safetensors.index.json");
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, new_idx, .{ .duplicate_field_behavior = .@"error" });
+    const wm = parsed.object.get("weight_map").?.object;
+    try testing.expectEqualStrings(s_a, wm.get("__pad__.experts-a.0").?.string);
+    try testing.expectEqualStrings(s_e, wm.get("__pad__.experts-e.0").?.string);
+}
+
+test "V2-10: repack_stamp equalExceptStamp accepts non-first __metadata__ key order" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    try writeFile(tmp.path, "config.json", "{\"model_type\":\"tiny\"}\n");
+    const hdr = "{\"a.weight\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"__metadata__\":{\"format\":\"pt\"}}";
+    var raw: [8 + hdr.len + 4]u8 = undefined;
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    @memcpy(raw[8 + hdr.len ..], "ABCD");
+    try writeFile(tmp.path, "model-00001-of-00001.safetensors", &raw);
+
+    const report = try run(tmp.path, .{ .id = "2.0" });
+    try testing.expectEqual(@as(usize, 1), report.stamped);
+    const stamped = try readFile(a, tmp.path, "model-00001-of-00001.safetensors");
+    try testing.expectEqualStrings("2.0", (try stampOf(a, stamped)).?);
+    try testing.expectEqualStrings("ABCD", dataOf(stamped));
+    var check_rep: stamp.Report = .{};
+    try stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &check_rep);
+    try testing.expectEqual(@as(usize, 1), check_rep.stamped);
+}
+
+test "V2-11: repack_stamp discovers 1-level subdir shards and indexed nested shards matching pack_stamp" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    const pack_stamp = @import("pack_stamp.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Case 1: unindexed pack with 1-level-deep subdir shard mtp/weights.safetensors.
+    {
+        var tmp = try Tmp.make();
+        defer tmp.deinit();
+        try writeFile(tmp.path, "config.json", "{\"model_type\":\"tiny\"}\n");
+        try writeFile(tmp.path, "model-00001-of-00001.safetensors", try shardBytes(a, null, 1, 8));
+        try tmp.tmp.dir.createDirPath(io(), "mtp");
+        try writeFile(tmp.path, "mtp/weights.safetensors", try shardBytes(a, null, 2, 8));
+
+        const report = try run(tmp.path, .{ .id = "2.0" });
+        try testing.expectEqual(@as(usize, 2), report.stamped);
+        var check_rep: stamp.Report = .{};
+        try stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &check_rep);
+        try testing.expectEqual(@as(usize, 2), check_rep.stamped);
+
+        // Loader's pack_stamp.verify must accept the freshly stamped pack.
+        const cfg_raw = try readFile(a, tmp.path, "config.json");
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, cfg_raw, .{});
+        var rev = (try pack_stamp.fromConfig(testing.allocator, parsed.object)).?;
+        defer rev.deinit(testing.allocator);
+        try pack_stamp.verify(io(), testing.allocator, tmp.path, rev);
+    }
+
+    // Case 2: indexed nested shard weights/model.safetensors with stale revision is caught by checkPack,
+    // and unstamped matches both basename and pack-relative path.
+    {
+        var tmp = try Tmp.make();
+        defer tmp.deinit();
+        try writeFile(tmp.path, "config.json", "{\"pack_revision\":{\"id\":\"3\",\"unstamped\":[]}}\n");
+        try tmp.tmp.dir.createDirPath(io(), "weights");
+        try writeFile(tmp.path, "weights/model.safetensors", try shardBytes(a, "{\"pack_revision\":\"2\"}", 3, 8));
+        try writeFile(tmp.path, "model.safetensors.index.json", "{\"weight_map\":{\"w\":\"weights/model.safetensors\"}}");
+
+        var report: stamp.Report = .{};
+        try expectError(error.RepackStampConflict, stamp.checkPack(testing.allocator, io(), tmp.path, "3", &.{}, &report));
+
+        // Basename in unstamped admits the nested shard (consistent with pack_stamp.Revision.isUnstamped).
+        try writeFile(tmp.path, "config.json", "{\"pack_revision\":{\"id\":\"3\",\"unstamped\":[\"model.safetensors\"]}}\n");
+        try stamp.checkPack(testing.allocator, io(), tmp.path, "3", &.{}, &report);
+        try testing.expectEqual(@as(usize, 0), report.stamped);
+
+        // Indexed directory path is skipped instead of being treated as a shard file.
+        try writeFile(tmp.path, "config.json", "{\"pack_revision\":{\"id\":\"3\",\"unstamped\":[]}}\n");
+        try writeFile(tmp.path, "weights/model.safetensors", try shardBytes(a, "{\"pack_revision\":\"3\"}", 3, 8));
+        try writeFile(tmp.path, "model.safetensors.index.json", "{\"weight_map\":{\"w\":\"weights/model.safetensors\",\"dir\":\"weights\"}}");
+        try stamp.checkPack(testing.allocator, io(), tmp.path, "3", &.{}, &report);
+        try testing.expectEqual(@as(usize, 1), report.stamped);
+
+        // Unsafe path traversal in index is refused.
+        try writeFile(tmp.path, "model.safetensors.index.json", "{\"weight_map\":{\"w\":\"../outside.safetensors\"}}");
+        try expectError(error.InvalidSafetensorsIndex, stamp.checkPack(testing.allocator, io(), tmp.path, "3", &.{}, &report));
+    }
+}
+
+test "V2-12: repackPack accepts valid indexed subdir shards and rejects unsafe paths or empty weight_map" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    const cfg =
+        \\{
+        \\ "model_type": "deepseek_v41",
+        \\ "text_config": {"hidden_size": 256, "moe_intermediate_size": 128},
+        \\ "expert_quant": {"format": "stq", "k": 4.0, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"}
+        \\}
+        \\
+    ;
+    try writeFile(tmp.path, "config.json", cfg);
+    try tmp.tmp.dir.createDirPath(io(), "weights");
+    try tmp.tmp.dir.createDirPath(io(), "mtp");
+    try writeFile(tmp.path, "weights/experts-0.safetensors", try makeRoutedShard(a, 0));
+    try writeFile(tmp.path, "mtp/weights.safetensors", try shardBytes(a, null, 5, 8));
+
+    // Unsafe traversal path rejected.
+    try writeFile(tmp.path, "model.safetensors.index.json", "{\"weight_map\":{\"x\":\"../escape.safetensors\"}}");
+    try expectError(error.InvalidSafetensorsIndex, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 }));
+
+    // Empty weight_map rejected.
+    try writeFile(tmp.path, "model.safetensors.index.json", "{\"weight_map\":{}}");
+    try expectError(error.InvalidSafetensorsIndex, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 }));
+
+    // Valid pack-relative subdir shards (both routed and plain) succeed.
+    var idx: std.ArrayList(u8) = .empty;
+    try idx.appendSlice(a, "{\"metadata\":{},\"weight_map\":{");
+    var first = true;
+    try appendRoutedWeightMap(a, &idx, &first, 0, "weights/experts-0.safetensors");
+    try idx.appendSlice(a, ",\"a.weight\":\"mtp/weights.safetensors\"}}");
+    try writeFile(tmp.path, "model.safetensors.index.json", idx.items);
+
+    const out = try repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 });
+    try testing.expectEqual(repack.Outcome.repacked, out);
+    const new_idx = try readFile(a, tmp.path, "model.safetensors.index.json");
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, new_idx, .{ .duplicate_field_behavior = .@"error" });
+    const wm = parsed.object.get("weight_map").?.object;
+    try testing.expectEqualStrings("weights/experts-0.safetensors", wm.get("__pad__.weights_experts-0.0").?.string);
+}
+
+test "V2-13: repack.newConfig targets only top-level expert_quant and handles empty objects and escapes" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Direct unit checks: empty object omits trailing comma; escaped key is matched; string literal ignored.
+    const empty_out = try repack.newConfig(a, "{\"notes\": \"\\\"expert_quant\\\": {}\", \"expert_quant\": {}}");
+    const empty_parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, empty_out, .{ .duplicate_field_behavior = .@"error" });
+    try testing.expectEqualStrings("pair_major", empty_parsed.object.get("expert_quant").?.object.get("tile_order").?.string);
+
+    const esc_out = try repack.newConfig(a, "{\"expert\\u005fquant\": {\"format\": \"stq\"}}");
+    const esc_parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, esc_out, .{ .duplicate_field_behavior = .@"error" });
+    try testing.expectEqualStrings("pair_major", esc_parsed.object.get("expert_quant").?.object.get("tile_order").?.string);
+
+    // End-to-end repackPack with nested `"notes": {"expert_quant": {}}` before top-level `expert_quant`.
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+    const cfg =
+        \\{
+        \\ "model_type": "deepseek_v41",
+        \\ "notes": {"expert_quant": {}},
+        \\ "text_config": {"hidden_size": 256, "moe_intermediate_size": 128},
+        \\ "expert_quant": {"format": "stq", "k": 4.0, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"}
+        \\}
+        \\
+    ;
+    try writeFile(tmp.path, "config.json", cfg);
+    try writeFile(tmp.path, "model-00001-of-00001.safetensors", try makeRoutedShard(a, 0));
+    var idx: std.ArrayList(u8) = .empty;
+    try idx.appendSlice(a, "{\"weight_map\":{");
+    var first = true;
+    try appendRoutedWeightMap(a, &idx, &first, 0, "model-00001-of-00001.safetensors");
+    try idx.appendSlice(a, "}}");
+    try writeFile(tmp.path, "model.safetensors.index.json", idx.items);
+
+    const out = try repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 });
+    try testing.expectEqual(repack.Outcome.repacked, out);
+    const updated_cfg = try readFile(a, tmp.path, "config.json");
+    const parsed_cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, updated_cfg, .{ .duplicate_field_behavior = .@"error" });
+    try testing.expectEqual(@as(usize, 0), parsed_cfg.object.get("notes").?.object.get("expert_quant").?.object.count());
+    try testing.expectEqualStrings("pair_major", parsed_cfg.object.get("expert_quant").?.object.get("tile_order").?.string);
+}
+
+test "V2-14: stampedHead, stampPack, and repack.Info.read accept __metadata__: null" {
+    repack.skip_fsync_for_test = true;
+    defer repack.skip_fsync_for_test = false;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Unit check on stampedHead with __metadata__: null.
+    const raw_hdr = "{\"__metadata__\":null,\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    const head = try stamp.stampedHead(a, raw_hdr, "2.0", 8 + raw_hdr.len);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, head[8..], .{});
+    try testing.expectEqualStrings("2.0", parsed.object.get("__metadata__").?.object.get("pack_revision").?.string);
+
+    // End-to-end stampPack + checkPack on a shard with __metadata__: null (exercises equalExceptStamp).
+    {
+        var tmp = try Tmp.make();
+        defer tmp.deinit();
+        try writeFile(tmp.path, "config.json", "{\"model_type\":\"tiny\"}\n");
+        try writeFile(tmp.path, "model.safetensors", try shardBytes(a, "null", 4, 8));
+        const rep = try run(tmp.path, .{ .id = "2.0" });
+        try testing.expectEqual(@as(usize, 1), rep.stamped);
+        var check_rep: stamp.Report = .{};
+        try stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &check_rep);
+        try testing.expectEqual(@as(usize, 1), check_rep.stamped);
+    }
+
+    // End-to-end repackPack with a plain shard carrying __metadata__: null (exercises repack.Info.read).
+    {
+        var tmp = try Tmp.make();
+        defer tmp.deinit();
+        const cfg =
+            \\{
+            \\ "model_type": "deepseek_v41",
+            \\ "text_config": {"hidden_size": 256, "moe_intermediate_size": 128},
+            \\ "expert_quant": {"format": "stq", "k": 4.0, "codebook": "pair1", "window": 16, "codebook_table": "pair1-w16-v1", "codebook_digest": "c089b4eb"}
+            \\}
+            \\
+        ;
+        try writeFile(tmp.path, "config.json", cfg);
+        try writeFile(tmp.path, "experts.safetensors", try makeRoutedShard(a, 0));
+        try writeFile(tmp.path, "plain.safetensors", try shardBytes(a, "null", 5, 8));
+        var idx: std.ArrayList(u8) = .empty;
+        try idx.appendSlice(a, "{\"weight_map\":{");
+        var first = true;
+        try appendRoutedWeightMap(a, &idx, &first, 0, "experts.safetensors");
+        try idx.appendSlice(a, ",\"a.weight\":\"plain.safetensors\"}}");
+        try writeFile(tmp.path, "model.safetensors.index.json", idx.items);
+
+        const out = try repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 1, .free_bytes = 2 << 30 });
+        try testing.expectEqual(repack.Outcome.repacked, out);
+    }
+}
+
+test "V2-15: repack_stamp configRevision treats pack_revision.unstamped as optional" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.make();
+    defer tmp.deinit();
+
+    try writeFile(tmp.path, "config.json", "{\"model_type\":\"tiny\",\"pack_revision\":{\"id\":\"2.0\"}}\n");
+    try writeFile(tmp.path, "model.safetensors", try shardBytes(a, "{\"pack_revision\":\"2.0\"}", 1, 8));
+    var report: stamp.Report = .{};
+    try stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &report);
+    try testing.expectEqual(@as(usize, 1), report.stamped);
+
+    // Empty id is still rejected.
+    try writeFile(tmp.path, "config.json", "{\"model_type\":\"tiny\",\"pack_revision\":{\"id\":\"\"}}\n");
+    try expectError(error.InvalidConfig, stamp.checkPack(testing.allocator, io(), tmp.path, null, &.{}, &report));
+}
+
+test "V2-29: stampedConfig replaces JSON-escaped pack_revision key instead of duplicating" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = "{\"pack\\u005frevision\":{\"id\":\"1.0\",\"unstamped\":[]}}";
+    const updated = try stamp.stampedConfig(a, raw, "2.0", &.{"x.safetensors"});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, updated, .{ .duplicate_field_behavior = .@"error" });
+    const pr = parsed.object.get("pack_revision").?.object;
+    try testing.expectEqualStrings("2.0", pr.get("id").?.string);
+    try testing.expectEqual(@as(usize, 1), pr.get("unstamped").?.array.items.len);
+    try testing.expectEqualStrings("x.safetensors", pr.get("unstamped").?.array.items[0].string);
+}

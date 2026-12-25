@@ -1257,8 +1257,10 @@ test "DiskTier: concurrent commit thinning, ssm_budget, and held-point pruning s
     const base = try tmpRoot(&tmp, io, &buf);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;
@@ -1475,8 +1477,10 @@ test "DiskTier: PointRead rejects a grown segment whose row count does not match
     _ = try tier.fs.saveSafetensorsBytesNow(g1_path, img, .ssm);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;
@@ -1521,8 +1525,10 @@ test "DiskTier: dropSuperseded and concurrent commit spare restoring off-grid po
     try testing.expectEqualSlices(u32, &.{ 512, 600, 700 }, tier.entries.items[0].ssm_positions);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;
@@ -1602,8 +1608,10 @@ test "DiskTier: endPoint on points_hold_state skips stub chunk reads, resets cac
     try testing.expectEqual(@as(usize, 8), tier.entries.items[0].chunk_bytes.len);
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     var dummy: u8 = 0;
@@ -1809,8 +1817,9 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
     defer arena_state.deinit();
     const ScratchSink = struct {
         arena: std.mem.Allocator,
-        fn dest(ctx: *anyopaque, _: usize, _: u1, _: usize, t: vt.Named) @import("err_name.zig").Result(?[]u8) {
+        fn dest(ctx: *anyopaque, _: usize, _: u8, _: usize, t_ptr: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
             const s_ptr: *@This() = @ptrCast(@alignCast(ctx));
+            const t = t_ptr.*;
             var n: usize = switch (t.dtype) {
                 .bool_, .uint8, .int8 => 1,
                 .uint16, .int16, .float16, .bfloat16 => 2,
@@ -1818,7 +1827,10 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
                 .uint64, .int64, .float64, .complex64 => 8,
             };
             for (t.shape) |d| n *= @intCast(d);
-            return if (s_ptr.arena.alloc(u8, n)) |dst| .of(dst) else |e| .fail(e);
+            const dst = s_ptr.arena.alloc(u8, n) catch |e| return .fail(e);
+            out_ptr.* = dst.ptr;
+            out_len.* = dst.len;
+            return .success();
         }
     };
     var scratch: ScratchSink = .{ .arena = arena_state.allocator() };
@@ -2615,5 +2627,194 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         const rej_dir = kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic);
         try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
         try testing.expectEqual(rej_dir + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
+    }
+}
+
+test "kv_disk_restore: layer-0 uint8 row markers are checkpoint-only and reject hybrid, KV-prefix, orphan, or malformed chunks" {
+    try mlx.requireGpu();
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const safetensors = @import("safetensors.zig");
+    const restore_mod = @import("kv_disk_restore.zig");
+    const mlx_pages = @import("tensor_pages.zig");
+
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*tk, i| tk.* = @intCast(50 + i);
+
+    const buildMarkerCache = struct {
+        fn make(n_layers: u32, quant: kv_quant.KVQuantConfig, stream: mlx.mlx_stream) !KVCache {
+            var cache = try KVCache.initWithConfig(testing.allocator, n_layers, quant);
+            errdefer cache.deinit();
+            const e = &cache.entries[0];
+            const slots = if (quant.scheme == .sym_i8)
+                [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases }
+            else
+                [_]*mlx_pages.InPlace{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+            for (slots[0..quant.bufferCount()]) |slot| {
+                const zeros = blk: {
+                    var z = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(z);
+                    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 1, 1, 512, 1 }, 4, .uint8, stream));
+                    break :blk z;
+                };
+                slot.* = mlx_pages.InPlace.adopt(zeros, .paged);
+                try mlx.check(mlx.mlx_array_eval(slot.array));
+            }
+            e.offset = 512;
+            e.initialized = true;
+            cache.step = 512;
+            return cache;
+        }
+    }.make;
+
+    // 1. Uniform layer-0 [1,1,n,1] uint8 row markers succeed ONLY on checkpoint-only restores
+    //    (`restoreCheckpointInto` with SSM checkpoints) across dense/sym_i8/affine in both sequential and parallel
+    //    paths. Standard KV (`restorePrefixInto`) and hybrid real-KV+SSM restores (`restoreIntoHybrid`,
+    //    `restoreIntoKda`) MUST reject layer-0 uint8 marker chunks even when SSM checkpoints exist!
+    for ([_]kv_quant.KVQuantConfig{ kv_quant.KVQuantConfig.dense, kv_quant.KVQuantConfig.symI8(), kv_quant.KVQuantConfig.affine(4) }) |quant| {
+        for ([_]bool{ true, false }) |has_ssm| {
+            for ([_]bool{ true, false }) |force_seq| {
+                var tmp = testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                var buf: [512]u8 = undefined;
+                const base = try tmpRoot(&tmp, io, &buf);
+                var tier = try DiskTier.init(testing.allocator, io, base, "row-markers", 0, 128);
+                defer tier.deinit();
+
+                var cache = try buildMarkerCache(2, quant, s);
+                defer cache.deinit();
+                var ssm_src = buildHybridEntries(s, 1.0, 2.0);
+                defer freeHybridEntries(&ssm_src);
+                var cps = [1]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &ssm_src, 512, s)};
+                defer cps[0].deinit(testing.allocator);
+
+                _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, if (has_ssm) &cps else null, s);
+                try testing.expectEqual(@as(usize, 1), tier.entryCount());
+
+                const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+                defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+
+                // Standard KV restorePrefixInto must ALWAYS reject uint8 markers (even if has_ssm).
+                {
+                    var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                    defer dst.deinit();
+                    try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&dst, 0, 512, s));
+                    try testing.expectEqual(@as(usize, 0), dst.step);
+                }
+
+                if (has_ssm) {
+                    // Hybrid Qwen4/KDA paths have real attention KV alongside SSM and must NEVER accept uint8 markers.
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var ssm_dst = [3]trunk.SSMCacheEntry{
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                        };
+                        defer freeHybridEntries(&ssm_dst);
+                        try expectError(error.DiskCacheCorruptChunk, tier.restoreIntoHybrid(&dst, &ssm_dst, 0, 512, s));
+                        try testing.expectEqual(@as(usize, 0), dst.step);
+                        try testing.expect(!dst.entries[0].initialized);
+                        try testing.expect(!ssm_dst[0].initialized);
+                    }
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var ssm_dst = [3]trunk.SSMCacheEntry{
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                            .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                        };
+                        defer freeHybridEntries(&ssm_dst);
+                        try expectError(error.DiskCacheCorruptChunk, tier.restoreIntoKda(&dst, &ssm_dst, 0, 512, s));
+                        try testing.expectEqual(@as(usize, 0), dst.step);
+                        try testing.expect(!dst.entries[0].initialized);
+                        try testing.expect(!ssm_dst[0].initialized);
+                    }
+                    // Checkpoint-only restore (DSv4.1 / Mistral5 state-only cache) accepts uniform layer-0 markers.
+                    {
+                        var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+                        defer dst.deinit();
+                        var got = try tier.restoreCheckpointInto(&dst, 0, 512, ssm_src.len, s);
+                        defer got.deinit(testing.allocator);
+                        try testing.expectEqual(@as(usize, 512), dst.step);
+                        try testing.expect(dst.entries[0].initialized);
+                        try testing.expect(!dst.entries[1].initialized);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Malformed marker chunks (bad width=2, mixed dtype on l0, real l1 layer alongside l0 marker,
+    //    orphan l1.v without l1.k, extra tensor beyond n_layers, or orphan sym_i8 scale) must be rejected
+    //    even on checkpoint-only `restoreCheckpointInto`, in both sequential and parallel paths.
+    const BadCase = enum { bad_width, mixed_l0, multi_layer, orphan_l1_v, extra_beyond_layers, orphan_sym_i8_scale };
+    for ([_]BadCase{ .bad_width, .mixed_l0, .multi_layer, .orphan_l1_v, .extra_beyond_layers, .orphan_sym_i8_scale }) |case| {
+        const quant = if (case == .orphan_sym_i8_scale) kv_quant.KVQuantConfig.symI8() else kv_quant.KVQuantConfig.dense;
+        for ([_]bool{ true, false }) |force_seq| {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var buf: [512]u8 = undefined;
+            const base = try tmpRoot(&tmp, io, &buf);
+            var tier = try DiskTier.init(testing.allocator, io, base, "row-markers-bad", 0, 128);
+            defer tier.deinit();
+
+            var cache = try buildMarkerCache(2, quant, s);
+            defer cache.deinit();
+            var ssm_src = buildHybridEntries(s, 1.0, 2.0);
+            defer freeHybridEntries(&ssm_src);
+            var cps = [1]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &ssm_src, 512, s)};
+            defer cps[0].deinit(testing.allocator);
+            _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s);
+            const id = tier.entries.items[0].id;
+
+            const u8_1 = try testing.allocator.alloc(u8, 128);
+            defer testing.allocator.free(u8_1);
+            @memset(u8_1, 0);
+            const u8_2 = try testing.allocator.alloc(u8, 256);
+            defer testing.allocator.free(u8_2);
+            @memset(u8_2, 0);
+            const f32_1 = try testing.allocator.alloc(f32, 128);
+            defer testing.allocator.free(f32_1);
+            @memset(f32_1, 0);
+            const f16_1 = try testing.allocator.alloc(u16, 128);
+            defer testing.allocator.free(f16_1);
+            @memset(f16_1, 0);
+
+            const m1 = try mlx.newData(u8_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .uint8);
+            defer _ = mlx.mlx_array_free(m1);
+            const m2 = try mlx.newData(u8_2.ptr, &[_]c_int{ 1, 1, 128, 2 }, .uint8);
+            defer _ = mlx.mlx_array_free(m2);
+            const f1 = try mlx.newData(f32_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .float32);
+            defer _ = mlx.mlx_array_free(f1);
+            const h1 = try mlx.newData(f16_1.ptr, &[_]c_int{ 1, 1, 128, 1 }, .float16);
+            defer _ = mlx.mlx_array_free(h1);
+
+            const entries_slice: []const safetensors.Tensor = switch (case) {
+                .bad_width => &.{ .{ .key = "l0.k", .arr = m2 }, .{ .key = "l0.v", .arr = m2 } },
+                .mixed_l0 => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = f1 } },
+                .multi_layer => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l1.k", .arr = f1 }, .{ .key = "l1.v", .arr = f1 } },
+                .orphan_l1_v => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l1.v", .arr = f1 } },
+                .extra_beyond_layers => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l5.k", .arr = f1 } },
+                .orphan_sym_i8_scale => &.{ .{ .key = "l0.k", .arr = m1 }, .{ .key = "l0.v", .arr = m1 }, .{ .key = "l0.ks", .arr = m1 }, .{ .key = "l0.vs", .arr = m1 }, .{ .key = "l1.ks", .arr = h1 } },
+            };
+            const st = try safetensors.serialize(testing.allocator, entries_slice, &.{}, s);
+            defer testing.allocator.free(st);
+            for (0..4) |ci| {
+                const c_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ tier.root, id, ci });
+                defer testing.allocator.free(c_path);
+                tier.fs.deleteFile(c_path);
+                _ = try tier.fs.saveSafetensorsBytesNow(c_path, st, .kv);
+            }
+
+            const prev_seq = restore_mod.shared().test_force_sequential.swap(force_seq, .acq_rel);
+            defer restore_mod.shared().test_force_sequential.store(prev_seq, .release);
+            var dst = try KVCache.initWithConfig(testing.allocator, 2, quant);
+            defer dst.deinit();
+            try expectError(error.DiskCacheCorruptChunk, tier.restoreCheckpointInto(&dst, 0, 512, ssm_src.len, s));
+            try testing.expectEqual(@as(usize, 0), dst.step);
+        }
     }
 }

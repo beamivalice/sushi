@@ -1,4 +1,4 @@
-//! The drafter rounds, shared by every arch whose drafter drafts a block (DeepSeek's DSpark, Step-5's MTP-3): a
+//! The drafter rounds, shared by every arch whose drafter drafts a block (e.g. DeepSeek's DSpark): a
 //! block drafted from the pending token, a verify chunk `[t1, drafts]` read through the trunk, the longest prefix of
 //! drafts the trunk agrees with kept, and the model cut back to the kept rows. The arch supplies the model's side as
 //! hooks (`Rounds(A)`):
@@ -363,7 +363,7 @@ pub fn Rounds(comptime A: type) type {
         pub const drafterEligible = drafter_rows.eligible;
 
         /// Whether non-exact layouts (`fixed_rows != null`) may still gate speculation off via the cost gate
-        /// (running plain 1-row steps when fixed-width rounds lose to plain, e.g. Step-5 BF16 `bf16_split` packs).
+        /// (running plain 1-row steps when fixed-width rounds lose to plain).
         const gate_non_exact: bool = if (@hasDecl(A, "gate_non_exact")) A.gate_non_exact else false;
 
         fn plainAfter(self: *const Generator, fixed_rows: ?usize, steps: u32) bool {
@@ -2144,7 +2144,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
         try testing.expectEqual(@as(u64, 0), A.verify_plain_calls);
     }
 
-    // 2. Opt-in (`gate_non_exact = true`, e.g. Step-5 BF16): clamps draftMeasured to forced - 1 = 2 while
+    // 2. Opt-in (`gate_non_exact = true`): clamps draftMeasured to forced - 1 = 2 while
     //    speculating AND gates speculation off to plain 1-row rounds (`verifyPlain`) when losing to plain.
     {
         const A = makeAdapter(true);

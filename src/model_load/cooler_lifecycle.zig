@@ -580,7 +580,7 @@ test "cooler abortFailedLoad preserves resident manifest before await and clears
 
     // Second Cooler load fails BEFORE pipelines.await() (manifest_settled = false):
     // abortFailedLoad must NOT clobber resident model A's writtenKey/settledScope.
-    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: ModelConfig = .{ .model_type = "mistral5" };
     var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
     early_plan.deinit();
     arch_cooler.abortFailedLoad(&cfg, false);
@@ -637,7 +637,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a0. Early CPU-side refusal BEFORE armCoolerAbort
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -661,7 +661,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 1a. Failed Cooler load AFTER armCoolerAbort and BEFORE settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
@@ -697,7 +697,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
 
     // 2. Failed load AFTER settlePipelines
     {
-        var cfg: ModelConfig = .{ .model_type = "step5_vl" };
+        var cfg: ModelConfig = .{ .model_type = "mistral5" };
         defer cfg.deinit(a);
         var txn = LoadTransaction.init(a, &cfg, true);
         txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('c'), .build = @splat('3') }, 0);
@@ -715,7 +715,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
         defer reg.deinit();
         const entry = try reg.registerStub("txn-test", "/tmp/txn-test", 1);
-        const cpu = try testStubCpuState(a, .{ .model_type = "step5_vl" });
+        const cpu = try testStubCpuState(a, .{ .model_type = "mistral5" });
         const key_c: manifest.Key = .{ .scope = @splat('d'), .build = @splat('4') };
 
         var trace: LoadTransaction.RollbackTrace = .{};

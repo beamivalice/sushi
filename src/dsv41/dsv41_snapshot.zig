@@ -405,18 +405,21 @@ pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: boo
     for (st.ds) |ring| {
         try appendRing(gpa, &out, ring, pos, scrub);
     }
+    const src_slack: usize = if (st.layers.len > 0) st.layers[0].win.cap -| m.cfg.window else 0;
+    if (src_slack > store_mod.ring_slack) {
+        try out.appendSlice(gpa, store_mod.packed_slack_footer_magic);
+        try out.append(gpa, @intFromBool(st.ds.len > 0));
+        try out.append(gpa, @intCast(src_slack));
+    }
     return out.toOwnedSlice(gpa);
 }
 
-fn packedStateBytesWithSlack(m: *const Model, st: *const State, pos: usize, has_ds: bool, slack: usize) usize {
-    const win_cap = m.cfg.window + slack;
-    const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
+fn packedNonWindowBytes(m: *const Model, st: *const State, pos: usize) usize {
     var total: usize = 0;
     for (st.layers, 0..) |*ls, li| {
         const r = m.cfg.ratios[li];
         const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
         const used_rows: usize = if (r > 0) pos / r else 0;
-        total += win_cap * win_row_bytes;
         if (open_want > 0) {
             if (ls.pend_kv_buf) |b| total += store_mod.rowBytes(b, open_want);
             if (ls.pend_gate_buf) |b| total += store_mod.rowBytes(b, open_want);
@@ -435,15 +438,13 @@ fn packedStateBytesWithSlack(m: *const Model, st: *const State, pos: usize, has_
             if (rows.pack != null) total += store_mod.rowBytes(rows.sbuf.array, used_rows);
         };
     }
-    if (has_ds) {
-        total += m.cfg.n_mtp * m.cfg.window * win_row_bytes;
-    }
     return total;
 }
 
 /// Unpacks a broadcast state buffer from `packRestoredState` into Rank > 0's `State` at `pos`.
-/// Supports cross-`dspark` and cross-slack (`0`, `16..64`) transfer snapshots by detecting the source layout
-/// from `src.len` and remapping live trunk window rows across `window + src_slack` <-> `window + dst_slack`.
+/// Supports cross-`dspark` and cross-slack (`0`, `16..64`) transfer snapshots by resolving explicit
+/// `DS41SLK1` layout metadata (when `slack > ring_slack`) or unambiguous legacy byte length, then
+/// remapping live trunk window rows across `window + src_slack` <-> `window + dst_slack`.
 pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) !void {
     try moe_mod.pipeDrain(m.pipeCtx());
     const s = dsv41_model.stateStream(m);
@@ -456,23 +457,12 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
     try store_mod.emptyForRestoreWith(st, &m.cfg, m.act, dst_has_ds, dst_has_slack, @max(pos, goal), s);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
     const dst_slack: usize = if (st.layers.len > 0) st.layers[0].win.cap -| m.cfg.window else 0;
-    const SrcLayout = struct { has_ds: bool, slack: usize };
-    const src_layout: SrcLayout = blk: {
-        if (src.len == packedStateBytesWithSlack(m, st, pos, dst_has_ds, dst_slack)) break :blk .{ .has_ds = dst_has_ds, .slack = dst_slack };
-        if (src.len == packedStateBytesWithSlack(m, st, pos, false, 0)) break :blk .{ .has_ds = false, .slack = 0 };
-        inline for ([_]bool{ false, true }) |cand_ds| {
-            var sl: usize = store_mod.ring_slack;
-            while (sl <= store_mod.max_verify_slack) : (sl += 1) {
-                if (src.len == packedStateBytesWithSlack(m, st, pos, cand_ds, sl)) {
-                    break :blk .{ .has_ds = cand_ds, .slack = sl };
-                }
-            }
-        }
-        return error.Dsv41CheckpointMismatch;
-    };
+    const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
+    const base_non_win = packedNonWindowBytes(m, st, pos);
+    const src_layout = try store_mod.resolvePackedStateLayout(&m.cfg, base_non_win, win_row_bytes, dst_has_ds, dst_slack, src);
+    const payload = src[0..src_layout.payload_len];
     const src_has_ds = src_layout.has_ds;
     const src_win_cap = m.cfg.window + src_layout.slack;
-    const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
     const src_win_bytes = src_win_cap * win_row_bytes;
     var at: usize = 0;
     for (st.layers, 0..) |*ls, li| {
@@ -480,21 +470,21 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
         const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
         const used_rows: usize = if (r > 0) pos / r else 0;
         if (src_win_cap == ls.win.cap) {
-            try copyHostBytes(ls.win.buf.array, src, &at, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+            try copyHostBytes(ls.win.buf.array, payload, &at, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
         } else {
-            if (at + src_win_bytes > src.len) return error.Dsv41CheckpointMismatch;
+            if (at + src_win_bytes > payload.len) return error.Dsv41CheckpointMismatch;
             const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
             const dst_bytes: usize = @intCast(store_mod.arrayBytes(ls.win.buf.array));
             if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
-            store_mod.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src[at..][0..src_win_bytes], src_win_cap, pos);
+            store_mod.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, payload[at..][0..src_win_bytes], src_win_cap, pos);
             at += src_win_bytes;
         }
         ls.win.dt = m.act;
         if (open_want > 0) {
             const kv_dst = ls.pend_kv_buf orelse return error.Dsv41CheckpointMismatch;
             const gate_dst = ls.pend_gate_buf orelse return error.Dsv41CheckpointMismatch;
-            try copyHostBytes(kv_dst, src, &at, store_mod.rowBytes(kv_dst, open_want));
-            try copyHostBytes(gate_dst, src, &at, store_mod.rowBytes(gate_dst, open_want));
+            try copyHostBytes(kv_dst, payload, &at, store_mod.rowBytes(kv_dst, open_want));
+            try copyHostBytes(gate_dst, payload, &at, store_mod.rowBytes(gate_dst, open_want));
             ls.pend_kv = try store_mod.headRows(kv_dst, open_want, s);
             ls.pend_gate = try store_mod.headRows(gate_dst, open_want, s);
         }
@@ -504,16 +494,16 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
                 const slot = if (core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41CheckpointMismatch;
                 const w = offloadRowWidths(rows.*, rt.layout);
                 if (used_rows > 0) {
-                    if (at + used_rows * (w.codes + w.scales) > src.len) return error.Dsv41CheckpointMismatch;
+                    if (at + used_rows * (w.codes + w.scales) > payload.len) return error.Dsv41CheckpointMismatch;
                     const gpa = m.gpa;
                     const codes_bytes = try gpa.alloc(u8, used_rows * w.codes);
                     defer gpa.free(codes_bytes);
-                    @memcpy(codes_bytes, src[at..][0..codes_bytes.len]);
+                    @memcpy(codes_bytes, payload[at..][0..codes_bytes.len]);
                     at += codes_bytes.len;
                     const scales_bytes: []u8 = if (w.scales > 0) try gpa.alloc(u8, used_rows * w.scales) else &.{};
                     defer if (scales_bytes.len > 0) gpa.free(scales_bytes);
                     if (w.scales > 0) {
-                        @memcpy(scales_bytes, src[at..][0..scales_bytes.len]);
+                        @memcpy(scales_bytes, payload[at..][0..scales_bytes.len]);
                         at += scales_bytes.len;
                     }
                     try rt.writeRowsHost(slot, ord, used_rows, codes_bytes, scales_bytes);
@@ -525,34 +515,34 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
             };
             if (!unpacked) {
                 if (used_rows > 0) {
-                    try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
-                    if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+                    try copyHostBytes(rows.buf.array, payload, &at, store_mod.rowBytes(rows.buf.array, used_rows));
+                    if (rows.pack != null) try copyHostBytes(rows.sbuf.array, payload, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
                 }
                 rows.used = used_rows;
             }
         }
         if (ls.idx_k) |*rows| {
             if (used_rows > 0) {
-                try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
-                if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+                try copyHostBytes(rows.buf.array, payload, &at, store_mod.rowBytes(rows.buf.array, used_rows));
+                if (rows.pack != null) try copyHostBytes(rows.sbuf.array, payload, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
             }
             rows.used = used_rows;
         }
     }
     if (src_has_ds and dst_has_ds) {
         for (st.ds) |ring| {
-            try copyHostBytes(ring.buf.array, src, &at, @intCast(store_mod.arrayBytes(ring.buf.array)));
+            try copyHostBytes(ring.buf.array, payload, &at, @intCast(store_mod.arrayBytes(ring.buf.array)));
         }
     } else if (src_has_ds and !dst_has_ds) {
         const skip_ds = m.cfg.n_mtp * m.cfg.window * win_row_bytes;
-        if (at + skip_ds > src.len) return error.Dsv41CheckpointMismatch;
+        if (at + skip_ds > payload.len) return error.Dsv41CheckpointMismatch;
         at += skip_ds;
     } else if (!src_has_ds and dst_has_ds) {
         for (st.ds) |ring| {
             @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
         }
     }
-    if (at != src.len) return error.Dsv41CheckpointMismatch;
+    if (at != payload.len) return error.Dsv41CheckpointMismatch;
     if (m.hash != null) {
         try st.hist.ensureTotalCapacity(m.gpa, hist.len);
         st.hist.appendSliceAssumeCapacity(hist);

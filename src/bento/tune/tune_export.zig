@@ -30,7 +30,7 @@ fn isCode(name: []const u8) bool {
     return std.ascii.endsWithIgnoreCase(name, ".trellis") or std.ascii.endsWithIgnoreCase(name, ".trellis_pm");
 }
 fn isCodeDtype(dt: []const u8) bool {
-    for ([_][]const u8{ "U8", "U16", "U32", "I32", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" }) |code| {
+    for ([_][]const u8{ "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F8_E4M3", "F8_E4M3FN", "F8_E8M0" }) |code| {
         if (std.ascii.eqlIgnoreCase(dt, code)) return true;
     }
     return false;
@@ -502,4 +502,58 @@ test "tune_host: Mistral 5 Flash 422B 41-shard FAST6-G1 embed/output and 52-laye
     const check = try verifyTunedPack(a, t.io, src, out, &tuned_names);
     try t.expectEqual(@as(usize, 43), check.code_tensors_identical);
     try t.expectEqual(tuned_names.len, check.tuned_tensors);
+}
+
+test "tune_host: frozen I8 code tensors are refused, counted, and verified byte-for-byte" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "src", .default_dir);
+    const src = try tmp.dir.realPathFileAlloc(t.io, "src", a);
+    defer a.free(src);
+    const out = try std.fmt.allocPrint(a, "{s}-out", .{src});
+    defer a.free(out);
+    const file = "model.safetensors";
+    var dir = try tmp.dir.openDir(t.io, "src", .{});
+    defer dir.close(t.io);
+
+    var builder = pack.ShardBuilder.init(a);
+    defer builder.deinit();
+    try builder.add("dense.weight", "I8", &.{4}, "code");
+    try builder.add("scale", "F16", &.{1}, "ab");
+    try builder.flush(t.io, dir, file, &.{});
+    try dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{}" });
+
+    var bad_bytes = "XXXX".*;
+    const i8_patch = types.OwnedPatch{
+        .tensor_name = @constCast("dense.weight"),
+        .dtype = "I8",
+        .shape = .{ 4, 0, 0, 0 },
+        .ndim = 1,
+        .bytes = &bad_bytes,
+    };
+    try expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{i8_patch}, "{}"));
+    try expectError(error.FileNotFound, tmp.dir.access(t.io, "src-out", .{}));
+
+    var good_bytes = "xy".*;
+    const f16_patch = types.OwnedPatch{
+        .tensor_name = @constCast("scale"),
+        .dtype = "F16",
+        .shape = .{ 1, 0, 0, 0 },
+        .ndim = 1,
+        .bytes = &good_bytes,
+    };
+    const summary = try writeTunedPack(a, t.io, src, out, &.{f16_patch}, "{}");
+    try t.expectEqual(@as(usize, 1), summary.code_tensors_verified);
+    const check = try verifyTunedPack(a, t.io, src, out, &.{"scale"});
+    try t.expectEqual(@as(usize, 1), check.code_tensors_identical);
+
+    // Corrupt a frozen I8 byte: verifier must reject both untuned (TensorMismatch) and claimed-tuned (CodePatchRefused).
+    const data = try tmp.dir.readFileAlloc(t.io, "src-out/" ++ file, a, .limited(4096));
+    defer a.free(data);
+    data[data.len - 6] ^= 1;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src-out/" ++ file, .data = data });
+    try expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &.{"scale"}));
+    try expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{ "scale", "dense.weight" }));
 }

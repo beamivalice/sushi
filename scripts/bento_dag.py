@@ -3,7 +3,7 @@
 
 Layers under `src/bento/`:
   core/      (Layer 0) — pure utilities, safetensors, Metal ctx, pool, shard/pack IO
-  codecs/    (Layer 1) — trellis search, GPTQ/affine, FAST6/8 dense, MXFP8, vision_affine
+  codecs/    (Layer 1) — trellis search, GPTQ/affine, FAST6/8 dense, MXFP8
   pipeline/  (Layer 2) — convert, hessians, rate_plan, cooler_ops, stq_driver
   arch/      (Layer 3) — per-architecture pack/fold drivers (strictly isolated by arch family)
   tune/      (parallel) — standalone `bento_tune.o` trainer domain (may only import `core/` + `tune/`)
@@ -26,7 +26,7 @@ NAMED_MODULES = {
     "sushi_bento": "src/bento/root.zig",
 }
 
-ARCH_FAMILIES = ("qwen4", "dsv41", "step5", "mistral5")
+ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5", "hy4")
 
 
 def strip_line_comments(text):

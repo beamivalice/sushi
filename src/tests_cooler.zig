@@ -42,5 +42,4 @@ test {
     _ = @import("cooler_pool_test.zig");
     _ = @import("cooler_prefill_bill_test.zig");
     _ = @import("cooler_load_fault_test.zig");
-    if (comptime @hasField(@import("arch/meta.zig").Tag, "step5")) { _ = @import("step5/step5_late_test.zig"); } // arch:step5
 }

@@ -9,7 +9,6 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const model_settings = @import("../model_settings.zig");
-const disk_placement = @import("../disk_placement_client.zig");
 const mtp_depth_bounds = @import("../mtp_depth_bounds.zig");
 const expert_plan = @import("../expert_plan_types.zig");
 const expert_store_mod = @import("../expert_store_types.zig");
@@ -373,30 +372,7 @@ pub const BudgetPlanner = struct {
     }
 };
 
-/// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
-/// by the load pre-flight. Returns 0 if the dir can't be read (treated as
-/// "unknown" by the caller, which then skips the check). Symlinked weights
-/// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
-pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| return settings.modelDiskBytesFromCatalog(cat);
-    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
-    defer dir.close(io);
-    // A pack's index names the shards the loader reads; a stray shard beside
-    // them (issue #274) is dead weight and must not be billed.
-    var referenced: ?std.StringHashMapUnmanaged(void) = disk_placement.indexShardSet(io, dir);
-    defer if (referenced) |*r| disk_placement.freeShardSet(r);
-    var it = dir.iterate();
-    var total: u64 = 0;
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (referenced) |r| if (!r.contains(entry.name)) continue;
-        const st = dir.statFile(io, entry.name, .{}) catch continue;
-        if (st.kind != .file) continue;
-        total += @intCast(st.size);
-    }
-    return total;
-}
+pub const modelDiskBytes = settings.modelDiskBytes;
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, true);

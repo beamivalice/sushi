@@ -3656,3 +3656,35 @@ test "dsv41 tpConfigDigest distinguishes SUSHI_DSV41_BURST_EDIT and SUSHI_DSV41_
     try t.expect(!std.mem.eql(u8, &d_64, &d_32));
     try t.expect(!std.mem.eql(u8, &d_off, &d_32));
 }
+
+test "dsv41 bill: BurstEdit MAX_ROWS=16 never under-bills below verify_rows=17" {
+    const t = std.testing;
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .max_concurrent = 1,
+    };
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+
+    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved = seam.*;
+    defer seam.* = saved;
+
+    seam.* = .{ .enabled = false, .max_rows = 16, .exact_t0 = true };
+    const req_off = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_off = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+
+    seam.* = .{ .enabled = true, .max_rows = 16, .exact_t0 = true };
+    const req_16 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_16 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+
+    try t.expect(req_16 >= req_off);
+    try t.expect(abl_16 >= abl_off);
+
+    seam.* = .{ .enabled = true, .max_rows = 64, .exact_t0 = true };
+    const req_64 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_64 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+    try t.expect(req_64 >= req_16);
+    try t.expect(abl_64 >= abl_16);
+}

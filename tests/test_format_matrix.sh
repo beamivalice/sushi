@@ -4,7 +4,7 @@
 #
 # Live layer of the format test suite (the hermetic layer is
 # src/format_corpus_test.zig — run `zig build test -Dtest-filter="format corpus"`).
-# Attaches to the api boot of one model pass (qwen4_exp, deepseek_v41, step5_vl or mistral5) and asserts:
+# Attaches to the api boot of one model pass (qwen4_exp, deepseek_v41 or mistral5) and asserts:
 #
 #   1. Thinking OFF baseline: answer in content, no control-tag leak (archs with no off mode: a 400)
 #   2. Thinking ON truncated: reasoning_content only, content empty/clean
@@ -30,7 +30,7 @@
 # On any FAIL the slice's raw-output dump lines ("raw generated text before tool parse") are echoed for harvesting
 # into src/format_corpus_test.zig.
 #
-# Usage: tests/run.sh --tier live --only test_format_matrix.sh --model <qwen4|dsv41|step5|mistral5>
+# Usage: tests/run.sh --tier live --only test_format_matrix.sh --model <qwen4|dsv41|mistral5>
 
 set -u
 
@@ -50,7 +50,6 @@ NC='\033[0m'
 NO_THINK_OFF_EFFORTS=""
 case "${SUSHI_ARCH:-}" in
     mistral5) NO_THINK_OFF_EFFORTS="low, high, max" ;;
-    step5_vl) NO_THINK_OFF_EFFORTS="low, medium, high" ;;
 esac
 
 THINKS=$(curl -sf "$SUSHI_URL/v1/models" | python3 -I -c 'import json,sys

@@ -8,6 +8,11 @@ pub const sushi_unit = .cooler;
 pub const unit_split = @import("unit_split.zig");
 
 const std = @import("std");
+// Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29 with zero DWARF)
+// so kernel profiling, pool peak trace, dry-readback diagnostics, and FaultSites sweeps work in stripped ReleaseFast units.
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = true,
+};
 const shared_cell = @import("shared_cell.zig");
 const unit_call = @import("unit_call.zig");
 const cooler_call = @import("cooler_call.zig");
@@ -111,6 +116,7 @@ pub const fns = struct {
     pub const core_endDispatchGate = core.endDispatchGate;
     pub const core_endNoKick = core.endNoKick;
     pub const core_writeSharedWords = core.writeSharedWords;
+    pub const core_doubleReleases = core.doubleReleases;
     pub const core_dropPending = core.dropPending;
     pub const core_dryNoPipeline = core.dryNoPipeline;
     pub const core_dryOn = core.dryOn;
@@ -373,6 +379,7 @@ pub const fns = struct {
     pub const tensor_checkErrorDecode = tensor.checkErrorDecode;
     pub const tensor_checkLatch = tensor.checkLatch;
     pub const tensor_dtypeTraceArm = tensor.dtypeTraceArm;
+    pub const tensor_resetDtypeTraceForTest = tensor.resetDtypeTraceForTest;
     pub const tensor_errorLatched = tensor.errorLatched;
     pub const tensor_errorPending = tensor.errorPending;
     pub const tensor_eval = tensor.mlx_eval;

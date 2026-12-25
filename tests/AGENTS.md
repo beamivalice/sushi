@@ -42,7 +42,7 @@
 | Option | Effect |
 |---|---|
 | `-Dtest-filter=<substr>` | Run only tests whose name contains the substring (repeatable). Hermetic families: `"format corpus"`, `"tool traffic"`. |
-| `-Dmodel=<arch>` | Make one arch folder's step (`test-qwen`, `test-deepseek`, `test-step5`, `test-mistral5`) plus the shared steps. |
+| `-Dmodel=<arch>` | Make one arch folder's step (`test-qwen`, `test-deepseek`, `test-mistral5`) plus the shared steps. |
 | `-Dtest-step=<step>` / `-Dtest-skip-step=<step>` | Run only / leave out a run step named in `test-plan.json` (repeatable). |
 | `-Dfixture-cut=true` | Required when `QWEN4_TEST_MODEL` names a Qwen cut or pack: steps that load it declare 16 GiB. |
 | `-Dtest-profile=auto\|32g\|80g\|200g\|off` | Resource-lane concurrency; `-Dgpu-jobs=N` / `-Dpso-jobs=N` override the GPU / PSO-compile caps. |
@@ -62,8 +62,8 @@
 | `ram` | `api` + `--prefix-cache-mem 2GB --prefix-cache-disk off`. |
 | `knobs` | `--think medium`, both prefix caches off. |
 
-Step-5 (`step5_vl`, experimental) and Mistral 5 (`mistral5`/`mistral_large5`, NemoChonk) have no shared-boot pass; they
-are covered by pack-tier recipe tests, `tests/test_mistral5_prompt_tokens.sh` and their unit steps.
+Mistral 5 (`mistral5`/`mistral_large5`, NemoChonk) has no shared-boot pass; it is
+covered by `tests/test_mistral5_prompt_tokens.sh` and its unit steps.
 
 ## Matrix
 
@@ -262,7 +262,6 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/qwen4/test_qwen_vision_parity.sh` | pack | Qwen3-VL vision encoder parity with the mlx-vlm reference. |
 | `tests/dsv41/test_g13_rehearsal.sh` | pack | DeepSeek engine tests as an M1â€“M4 GPU runs them (`SUSHI_METAL_GPU_ARCH`). |
 | `tests/dsv41/test_pair_major_refusal.py` | host | An older build refuses a pair-major pack by name. |
-| `tests/test_step5_pack_recipe.sh` | pack | Step-5-Preview STQ pack recipe end to end on the tiny BF16 source (`STEP5_BF16_TINY_STQ`). |
 | `tests/test_mistral5_prompt_tokens.sh` | own mistral5 Ã—1 | `usage.prompt_tokens` over HTTP equals mistral_common's ids for the template cases (release pack or `MISTRAL5_TINY`). |
 
 ### Web UI (node; `needs=playwright` scripts skip without Chromium)
@@ -322,7 +321,6 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/dsv41/dump_dsv41_fixtures.py`, `tests/dsv41/dump_dsv41_template_cases.py`, `tests/dsv41/dump_dsv41_token_map.py`, `tests/dsv41/dump_dsv41_vision_fixtures.py` | DeepSeek-V4.1 model, chat-template, Engram token-map and vision oracles. |
 | `tests/dump_dsv41_expert_fixture.py` | Oracle for the encoder's DeepSeek routed-expert reader. |
 | `tests/build_dsv41_stq_tiny.py`, `tests/build_dsv41_kld_prompts.py` | Tiny DeepSeek STQ pack (`DSV41_STQ_TINY`) / DeepSeek KLD prompt files. |
-| `tests/dump_step5_fixtures.py`, `tests/dump_step5_template.py` | Step-5-Preview model oracle / chat-template reference. |
 | `tests/dump_mistral5_tiny.py`, `tests/dump_mistral5_template.py` | Tiny Mistral 5 checkpoint (`MISTRAL5_TINY`) / mistral_common template reference. |
 | `tests/dump_pair1_fixtures.py`, `tests/dump_pair1_search_fixtures.py`, `tests/dump_encoder_pinpass_fixture.py`, `tests/check_pair1_window_air.py` | Trellis/PAIR1 tile and encoder search fixtures; PAIR1 window specialization check of emitted Metal. |
 

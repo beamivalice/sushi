@@ -361,7 +361,6 @@ test "downloads: retired catalog filter excludes legacy packs while keeping STQ 
         "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw",
         "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw",
         "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
-        "beamster/Step-5-Sushi-STQ-3bpw",
     }) |active| {
         try testing.expect(!isRetiredCatalogPack(active));
     }
