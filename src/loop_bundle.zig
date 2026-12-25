@@ -576,7 +576,7 @@ pub fn addUniqueShard(
     seen.putAssumeCapacity(owned, {});
 }
 
-/// Collects every `model*.safetensors` regular file in `dir` into `shards`/`seen`.
+/// Collects every `model*.safetensors` regular file (including symlinks to regular files) in `dir` into `shards`/`seen`.
 pub fn collectModelShards(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -586,8 +586,9 @@ pub fn collectModelShards(
 ) !void {
     var it = dir.iterate();
     while (try it.next(io)) |e| {
-        if (e.kind != .file) continue;
+        if (e.kind != .file and e.kind != .sym_link) continue;
         if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+        if (e.kind == .sym_link and !isRegularFile(io, dir, e.name)) continue;
         try addUniqueShard(gpa, shards, seen, e.name);
     }
 }
@@ -975,4 +976,41 @@ test "loop_bundle: openSafetensorsHeaderFile, ShardHeaderCache, and hashSafetens
             _ = try cache.get("b.safetensors");
         }
     }.run, .{ io, tmp.dir });
+}
+
+test "loop_bundle: collectModelShards includes symlinked regular shards and skips broken or directory symlinks" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Mimic Hugging Face hub-cache layout: blobs/<hash> referenced by symlinks inside snapshots/rev/.
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.createDirPath(io, "snapshots/rev");
+    try tmp.dir.createDirPath(io, "blobs/some_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/shard_blob", .data = "stub" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "snapshots/rev/model-regular.safetensors", .data = "stub" });
+
+    var snap_dir = try tmp.dir.openDir(io, "snapshots/rev", .{ .iterate = true });
+    defer snap_dir.close(io);
+    try snap_dir.symLink(io, "../../blobs/shard_blob", "model-00001-of-00002.safetensors", .{});
+    try snap_dir.symLink(io, "../../blobs/shard_blob", "other.safetensors", .{});
+    try snap_dir.symLink(io, "../../blobs/missing_blob", "model-broken.safetensors", .{});
+    try snap_dir.symLink(io, "../../blobs/some_dir", "model-dir.safetensors", .{});
+
+    var shards: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shards.items) |s| a.free(s);
+        shards.deinit(a);
+    }
+    var seen = std.StringHashMap(void).init(a);
+    defer seen.deinit();
+
+    try collectModelShards(a, io, snap_dir, &shards, &seen);
+    try testing.expectEqual(@as(usize, 2), shards.items.len);
+    try testing.expect(seen.contains("model-00001-of-00002.safetensors"));
+    try testing.expect(seen.contains("model-regular.safetensors"));
+    try testing.expect(!seen.contains("other.safetensors"));
+    try testing.expect(!seen.contains("model-broken.safetensors"));
+    try testing.expect(!seen.contains("model-dir.safetensors"));
 }

@@ -107,7 +107,7 @@ const projectSpec = pair1_msl.projectSpec;
 const single_up = pair1_msl.single_up;
 const single_down = pair1_msl.single_down;
 const finish_spec = pair1_msl.finish_spec;
-const sort_spec = pair1_msl.sort_spec;
+pub const sort_spec = pair1_msl.sort_spec;
 pub const specs = pair1_msl.specs;
 
 pub const single_int8_rows = 512;

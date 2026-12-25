@@ -2028,7 +2028,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
             for (points.items) |pt| {
                 if (try refused[@intFromBool(pool)].fetchPut(a, pt.site, {}) != null) continue;
                 const base = H.inUse();
-                const doubles = core.double_releases;
+                const doubles = core.doubleReleases();
                 if (pool) mlx.engine.fault.armAt(pt) else mlx.fault.arm(pt.n);
                 const r = h.invoke();
                 const fired = if (pool) !mlx.engine.fault.armed() else mlx.fault.didFire();
@@ -2049,7 +2049,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
                     var said: [300]u8 = undefined;
                     _ = mlx.takeError(&said);
                 }
-                try std.testing.expectEqual(doubles, core.double_releases);
+                try std.testing.expectEqual(doubles, core.doubleReleases());
                 try std.testing.expectEqual(base, H.inUse());
                 const again = try H.bytesOf(try h.run());
                 defer a.free(again);

@@ -34,7 +34,7 @@ const OpsBuffers = struct {
     }
 
     fn opsBuf(self: *OpsBuffers, unit: OpsUnit) *std.ArrayList(u8) {
-        return &self.ops[@intFromEnum(unit)];
+        return &self.ops[@backingInt(unit)];
     }
 
     fn ensureBuilt(self: *OpsBuffers) !void {
@@ -269,9 +269,9 @@ fn emitCast(out: *std.ArrayList(u8), a: std.mem.Allocator, fn_name: []const u8, 
         else
             null;
         if (rhs) |expr| {
-            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}; break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, expr });
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}; break;\n", .{ indent, @backingInt(to), to.metalType(), dst, expr });
         } else {
-            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}(x); break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, to.metalType() });
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}(x); break;\n", .{ indent, @backingInt(to), to.metalType(), dst, to.metalType() });
         }
     }
     if (in_dtype == .bool_) {
@@ -344,7 +344,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                     \\    return;
                     \\  }}
                     \\
-                , .{ @intFromEnum(in_d), im, im, im, im });
+                , .{ @backingInt(in_d), im, im, im, im });
             }
             try out.print(a,
                 \\  const {s} x = in[sushi_loc(at, shape, s0, ndim)];
@@ -354,9 +354,9 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
             , .{im});
             for (Dtype.all) |to| {
                 if (to == .bool_ and (in_d == .float32 or in_d == .bfloat16)) {
-                    try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@intFromEnum(to)});
+                    try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@backingInt(to)});
                 } else {
-                    try out.print(a, "    case {d}: reinterpret_cast<device {s}*>(out)[dst] = {s}(x); break;\n", .{ @intFromEnum(to), to.metalType(), to.metalType() });
+                    try out.print(a, "    case {d}: reinterpret_cast<device {s}*>(out)[dst] = {s}(x); break;\n", .{ @backingInt(to), to.metalType(), to.metalType() });
                 }
             }
             try out.appendSlice(a, "  }\n}\n");
@@ -376,7 +376,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
         },
         .red => |d| {
             const mt = d.metalType();
-            const sum_id = @intFromEnum(spec.RedOp.sum);
+            const sum_id = @backingInt(spec.RedOp.sum);
             const is64 = d == .uint64 or d == .int64;
             const is_signed = d.isSignedInt();
             try out.print(a,
@@ -759,6 +759,144 @@ fn emitManifestFile(io: std.Io, gpa: std.mem.Allocator, out_path: []const u8) !v
     try cwd.writeFile(io, .{ .sub_path = out_path, .data = out.items });
 }
 
+fn hashLenPrefixed(hasher: *std.crypto.hash.Blake3, bytes: []const u8) void {
+    const len_le = std.mem.nativeToLittle(u64, bytes.len);
+    hasher.update(std.mem.asBytes(&len_le));
+    hasher.update(bytes);
+}
+
+fn hashFileContents(io: std.Io, hasher: *std.crypto.hash.Blake3, path: []const u8) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const st = try file.stat(io);
+    const size_le = std.mem.nativeToLittle(u64, st.size);
+    hasher.update(std.mem.asBytes(&size_le));
+    var read_buf: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &.{});
+    var total: u64 = 0;
+    while (true) {
+        const n = reader.interface.readSliceShort(&read_buf) catch |err| switch (err) {
+            error.ReadFailed => return reader.err.?,
+        };
+        if (n == 0) break;
+        hasher.update(read_buf[0..n]);
+        total += n;
+    }
+    if (total != st.size) return error.FileSizeChanged;
+}
+
+fn toolVersionKey(io: std.Io, a: std.mem.Allocator, tool_args: []const []const u8) ![]const u8 {
+    if (tool_args.len == 0) return error.MissingToolCommand;
+    var ver_argv: std.ArrayList([]const u8) = .empty;
+    if (std.mem.eql(u8, tool_args[0], "xcrun") and tool_args.len >= 4 and std.mem.eql(u8, tool_args[1], "-sdk")) {
+        try ver_argv.appendSlice(a, tool_args[0..4]);
+    } else {
+        try ver_argv.append(a, tool_args[0]);
+    }
+    try ver_argv.append(a, "--version");
+    const res = try std.process.run(a, io, .{ .argv = ver_argv.items });
+    switch (res.term) {
+        .exited => |code| if (code != 0) {
+            if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
+            return error.ToolVersionFailed;
+        },
+        else => return error.ToolVersionFailed,
+    }
+    return std.fmt.allocPrint(a, "{s}\x00{s}", .{ res.stdout, res.stderr });
+}
+
+fn runTool(io: std.Io, a: std.mem.Allocator, argv: []const []const u8) !void {
+    const res = try std.process.run(a, io, .{ .argv = argv });
+    if (res.stdout.len > 0) std.debug.print("{s}", .{res.stdout});
+    if (res.stderr.len > 0) std.debug.print("{s}", .{res.stderr});
+    switch (res.term) {
+        .exited => |code| if (code != 0) return error.ToolFailed,
+        else => return error.ToolFailed,
+    }
+}
+
+fn compileCached(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    cache_root: []const u8,
+    metal_src: []const u8,
+    out_path: []const u8,
+    tool_args: []const []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    if (tool_args.len == 0) return error.MissingToolCommand;
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("sushi-metal-cas-v1\x00");
+    hashLenPrefixed(&hasher, try toolVersionKey(io, a, tool_args));
+    for (tool_args) |tok| hashLenPrefixed(&hasher, tok);
+    try hashFileContents(io, &hasher, metal_src);
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const cas_path = try std.fmt.allocPrint(a, "{s}/metal-cas/compile-{s}.metallib", .{ cache_root, &hex });
+
+    if (cwd.copyFile(cas_path, cwd, out_path, io, .{ .replace = true })) {
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, tool_args);
+    try argv.append(a, metal_src);
+    try argv.append(a, "-o");
+    try argv.append(a, out_path);
+    try runTool(io, a, argv.items);
+    try cwd.copyFile(out_path, cwd, cas_path, io, .{ .make_path = true, .replace = true });
+}
+
+fn stitchCached(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    cache_root: []const u8,
+    out_path: []const u8,
+    tool_args: []const []const u8,
+    input_paths: []const []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = std.Io.Dir.cwd();
+
+    if (tool_args.len == 0) return error.MissingToolCommand;
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("sushi-metallib-stitch-cas-v1\x00");
+    hashLenPrefixed(&hasher, try toolVersionKey(io, a, tool_args));
+    for (tool_args) |tok| hashLenPrefixed(&hasher, tok);
+    const count_le = std.mem.nativeToLittle(u64, input_paths.len);
+    hasher.update(std.mem.asBytes(&count_le));
+    for (input_paths) |p| try hashFileContents(io, &hasher, p);
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const cas_path = try std.fmt.allocPrint(a, "{s}/metal-cas/stitch-{s}.metallib", .{ cache_root, &hex });
+
+    if (cwd.copyFile(cas_path, cwd, out_path, io, .{ .replace = true })) {
+        return;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, tool_args);
+    try argv.appendSlice(a, input_paths);
+    try argv.append(a, "-o");
+    try argv.append(a, out_path);
+    try runTool(io, a, argv.items);
+    try cwd.copyFile(out_path, cwd, cas_path, io, .{ .make_path = true, .replace = true });
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     var arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -779,6 +917,39 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--manifest")) {
             const out_path = args.next() orelse return error.MissingOutPath;
             try emitManifestFile(io, init.gpa, out_path);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--compile-cached")) {
+            const cache_root = args.next() orelse return error.MissingCacheRoot;
+            const metal_src = args.next() orelse return error.MissingInputPath;
+            const out_path = args.next() orelse return error.MissingOutPath;
+            const sep = args.next() orelse return error.MissingToolCommand;
+            if (!std.mem.eql(u8, sep, "--")) return error.ExpectedSeparator;
+            var tool_args: std.ArrayList([]const u8) = .empty;
+            while (args.next()) |tok| try tool_args.append(a, tok);
+            try compileCached(io, init.gpa, cache_root, metal_src, out_path, tool_args.items);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--stitch-cached")) {
+            const cache_root = args.next() orelse return error.MissingCacheRoot;
+            const out_path = args.next() orelse return error.MissingOutPath;
+            const sep = args.next() orelse return error.MissingToolCommand;
+            if (!std.mem.eql(u8, sep, "--")) return error.ExpectedSeparator;
+            var tool_args: std.ArrayList([]const u8) = .empty;
+            var input_paths: std.ArrayList([]const u8) = .empty;
+            var in_inputs = false;
+            while (args.next()) |tok| {
+                if (!in_inputs and std.mem.eql(u8, tok, "--inputs")) {
+                    in_inputs = true;
+                    continue;
+                }
+                if (in_inputs) {
+                    try input_paths.append(a, tok);
+                } else {
+                    try tool_args.append(a, tok);
+                }
+            }
+            try stitchCached(io, init.gpa, cache_root, out_path, tool_args.items, input_paths.items);
             return;
         }
         const out_path = args.next() orelse return error.MissingOutPath;

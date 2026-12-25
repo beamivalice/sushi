@@ -1226,3 +1226,126 @@ test "prefix/store: symlink guard blocks journal, snapshot, format.tmp, and snap
         }
     }
 }
+
+test "prefix/store: F_NOCACHE=1 and F_RDAHEAD=0 applied on pack create, LRU reopen, and attachPacks recovery" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    const n_packs: u32 = sut.max_open_packs + 2;
+    var block: [512]u8 = undefined;
+
+    // 1. Pack creation (`make = true` via createFileNoFollow) + LRU eviction reopen (`make = false` via pdir.openFile).
+    {
+        const s = try Store.open(ta, tio, root, .{ .pack_limit = 512 });
+        defer s.close();
+        try s.mkdirp("e1");
+
+        const nc_before_create = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_before_create = sut.test_counters.readahead_off.load(.monotonic);
+        for (0..n_packs) |i| {
+            fillPattern(&block, @truncate(i + 1));
+            var kb: [32]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kb, "e1/k{d}", .{i});
+            try s.writeBytes(k, .kv, &block);
+        }
+        const nc_after_create = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_after_create = sut.test_counters.readahead_off.load(.monotonic);
+        try testing.expect(nc_after_create - nc_before_create >= n_packs);
+        try testing.expectEqual(nc_after_create - nc_before_create, ra_after_create - ra_before_create);
+
+        // Pack 0 was evicted from the bounded open-pack cache; reading e1/k0 must reopen it (`make = false`).
+        try testing.expect(!s.testPackOpen(0));
+        const nc_before_reopen = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_before_reopen = sut.test_counters.readahead_off.load(.monotonic);
+        const got0 = try s.readBytes(ta, "e1/k0");
+        defer ta.free(got0);
+        fillPattern(&block, 1);
+        try testing.expectEqualSlices(u8, &block, got0);
+        const nc_after_reopen = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_after_reopen = sut.test_counters.readahead_off.load(.monotonic);
+        try testing.expect(nc_after_reopen > nc_before_reopen);
+        try testing.expectEqual(nc_after_reopen - nc_before_reopen, ra_after_reopen - ra_before_reopen);
+    }
+
+    // 2. RW recovery (`attachPacks`) configures every attached `.pack` FD.
+    {
+        const nc_before_attach = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_before_attach = sut.test_counters.readahead_off.load(.monotonic);
+        const s = try Store.open(ta, tio, root, .{ .pack_limit = 512 });
+        defer s.close();
+        const nc_after_attach = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_after_attach = sut.test_counters.readahead_off.load(.monotonic);
+        try testing.expect(nc_after_attach - nc_before_attach >= n_packs);
+        try testing.expectEqual(nc_after_attach - nc_before_attach, ra_after_attach - ra_before_attach);
+    }
+
+    // 3. RO recovery (`attachPacks`) and RO read (`openPackFile(..., false)`) both configure `.pack` FDs.
+    {
+        const nc_before_ro = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_before_ro = sut.test_counters.readahead_off.load(.monotonic);
+        const ro = try Store.open(ta, tio, root, .{ .read_only = true });
+        defer ro.close();
+        const nc_after_ro_attach = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_after_ro_attach = sut.test_counters.readahead_off.load(.monotonic);
+        try testing.expect(nc_after_ro_attach - nc_before_ro >= n_packs);
+        try testing.expectEqual(nc_after_ro_attach - nc_before_ro, ra_after_ro_attach - ra_before_ro);
+
+        const got = try ro.readBytes(ta, "e1/k0");
+        defer ta.free(got);
+        fillPattern(&block, 1);
+        try testing.expectEqualSlices(u8, &block, got);
+        const nc_after_ro_read = sut.test_counters.nocache_set.load(.monotonic);
+        const ra_after_ro_read = sut.test_counters.readahead_off.load(.monotonic);
+        try testing.expect(nc_after_ro_read > nc_after_ro_attach);
+        try testing.expectEqual(nc_after_ro_read - nc_after_ro_attach, ra_after_ro_read - ra_after_ro_attach);
+    }
+}
+
+test "prefix/store: read-only bytesBeyondEmpty reflects F_PUNCHHOLE-reclaimed pack holes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var b1: [8192]u8 = undefined;
+    var b2: [65536]u8 = undefined;
+    var b3: [8192]u8 = undefined;
+    fillPattern(&b1, 11);
+    fillPattern(&b2, 22);
+    fillPattern(&b3, 33);
+
+    var rw_after: u64 = 0;
+    var punched: bool = false;
+    {
+        const s = try Store.open(ta, tio, root, .{});
+        defer s.close();
+        try s.mkdirp("e1");
+        try s.writeBytes("e1/k1", .kv, &b1);
+        try s.writeBytes("e1/k2", .kv, &b2);
+        try s.writeBytes("e1/k3", .kv, &b3);
+        const before = s.bytesBeyondEmpty();
+        try s.delete("e1/k2");
+        const freed = s.reclaim();
+        try s.compact();
+        rw_after = s.bytesBeyondEmpty();
+        punched = !s.holes_refused and freed >= 65536 - 4096;
+        if (punched) {
+            try testing.expect(rw_after + 32768 < before);
+        }
+    }
+
+    const ro = try Store.open(ta, tio, root, .{ .read_only = true });
+    defer ro.close();
+    const ro_after = ro.bytesBeyondEmpty();
+    if (punched) {
+        // Read-only stat accounts for punched holes via st_blocks*512 rather than full logical pack st_size.
+        const pack_alloc = try packAllocatedBytes(root, 0);
+        try testing.expect(pack_alloc < b1.len + b2.len + b3.len);
+        try testing.expect(ro_after <= rw_after + 8192);
+        try testing.expect(ro_after + 32768 < b1.len + b2.len + b3.len);
+    } else {
+        try testing.expectEqual(rw_after, ro_after);
+    }
+}

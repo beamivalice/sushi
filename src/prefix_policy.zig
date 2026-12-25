@@ -813,27 +813,36 @@ pub fn respellMatchSegmented(
 
     const cand_starts = try scratch.prepareCand(a, prompt_spans.len);
     var got: RespelledSegmented = .{};
+    var safe_got: ?RespelledSegmented = null;
     var s_idx: usize = 0;
 
     while (true) {
         // Check caps BEFORE entering a media span so a span sitting at `p_cap` is never crossed.
-        if (got.prompt >= p_cap or got.record >= r_cap) return got;
+        if (got.prompt >= p_cap or got.record >= r_cap) return safe_got orelse got;
 
         if (s_idx < prompt_spans.len and got.prompt == prompt_spans[s_idx].start) {
             const span = prompt_spans[s_idx];
             // Stop before legacy/unknown-length spans or any span not fully within both caps.
-            if (span.len == 0 or span.len > p_cap - span.start) return got;
-            if (span.len > r_cap - got.record) return got;
+            if (span.len == 0 or span.len > p_cap - span.start) return safe_got orelse got;
+            if (span.len > r_cap - got.record) return safe_got orelse got;
             const p_atom = prompt[span.start .. span.start + span.len];
             const r_atom = record[got.record .. got.record + span.len];
-            if (!std.mem.eql(u32, p_atom, r_atom)) return got;
+            if (!std.mem.eql(u32, p_atom, r_atom)) return safe_got orelse got;
 
             // Partial-run guard: never slice mid-placeholder-run if `record` continues with the same
-            // special placeholder token while `prompt` moves on (or ends).
+            // special placeholder token while `prompt` moves on, hits `p_cap`, or fails to finish
+            // the run with a matching adjacent media span.
             const r_next = got.record + span.len;
             const p_next = span.start + span.len;
-            if (r_next < r_cap and record[r_next] == p_atom[0] and sp.isSpecial(record[r_next])) {
-                if (p_next >= prompt.len or prompt[p_next] != record[r_next]) return got;
+            const record_continues_run = r_next < r_cap and record[r_next] == p_atom[0] and sp.isSpecial(record[r_next]);
+            if (record_continues_run) {
+                const next_adjacent = s_idx + 1 < prompt_spans.len and prompt_spans[s_idx + 1].start == p_next;
+                if (p_next >= p_cap or prompt[p_next] != record[r_next] or !next_adjacent) {
+                    return safe_got orelse got;
+                }
+                if (safe_got == null) safe_got = got;
+            } else {
+                safe_got = null;
             }
 
             cand_starts[s_idx] = got.record;
@@ -1092,7 +1101,7 @@ pub fn chainKey(chain: []const MediaSpan) u64 {
 ///   it falls through to the pre-media boundary (preserves legacy `null` `req_start` callers while
 ///   blocking shifted content-addressed keys).
 /// - Prefix-`k` match (`entry_key == req_chain[k].key`, `k < req_chain.len - 1`): `req_chain[k + 1].start`
-///   when `entry_start == null or req_start == null or entry_start.? == req_start.?`.
+///   when `req_key != 0`, `eff_req_start == req_chain[0].start`, and `entry_start == null or entry_start.? == eff_req_start`.
 /// - Otherwise: null if either media side lacks a known start, else `@min` of whichever starts are non-null.
 pub fn mediaShareLimit(
     entry_key: u64,
@@ -1102,18 +1111,19 @@ pub fn mediaShareLimit(
     req_chain: []const MediaSpan,
 ) ?usize {
     if (entry_key == 0 and req_key == 0) return std.math.maxInt(usize);
-    const starts_agree = entry_start == null or req_start == null or entry_start.? == req_start.?;
+    const eff_req_start: ?usize = req_start orelse if (req_key != 0 and req_chain.len > 0) req_chain[0].start else null;
+    const starts_agree = entry_start == null or eff_req_start == null or entry_start.? == eff_req_start.?;
     if (entry_key == req_key and starts_agree) return std.math.maxInt(usize);
-    if (entry_key != 0 and req_chain.len > 1 and starts_agree) {
+    if (entry_key != 0 and req_key != 0 and req_chain.len > 1 and starts_agree and eff_req_start.? == req_chain[0].start) {
         for (req_chain[0 .. req_chain.len - 1], req_chain[1..]) |span, next| {
             if (span.key == entry_key) return next.start;
         }
     }
-    if ((entry_key != 0 and entry_start == null) or (req_key != 0 and req_start == null)) return null;
+    if ((entry_key != 0 and entry_start == null) or (req_key != 0 and eff_req_start == null)) return null;
     if (entry_start) |es| {
-        return if (req_start) |rs| @min(es, rs) else es;
+        return if (eff_req_start) |rs| @min(es, rs) else es;
     }
-    return req_start;
+    return eff_req_start;
 }
 
 /// Rows an entry keyed `entry_key` may share with a request under a different
@@ -2534,4 +2544,72 @@ test "S6 ringMarkPositions: SIMD @Vector(8, u32) matches scalar reference across
             try t.expectEqualSlices(usize, exp, got);
         }
     }
+}
+
+test "repro: respellMatchSegmented partial-run guard bypassed by adjacent media spans" {
+    const t = std.testing;
+    const a = t.allocator;
+    const P: u32 = 9; // special placeholder token (< 10 in TestWords)
+
+    // Prompt: respellable text [12] ("ab") + two adjacent 2-token media spans [P, P] and [P, P].
+    // Record: respelled text [10, 11] ("a"+"b") + ONE 3-token media placeholder run [P, P, P] + text [13].
+    const prompt = [_]u32{ 12, P, P, P, P };
+    const record = [_]u32{ 10, 11, P, P, P, 13 };
+    const spans = [_]MediaSpan{
+        .{ .start = 1, .len = 2, .key = 0x11 },
+        .{ .start = 3, .len = 2, .key = 0x22 },
+    };
+
+    // Case A: p_cap == 3 (as set by respellCaps when record matches prefix span 0).
+    // Matching span 0 [1..3) would slice record's 3-token run [2..5) at index 4; partial-run guard must stop before span 0.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const m = try respellMatchSegmented(a, &prompt, 3, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
+
+    // Case B: p_cap == prompt.len: prompt[3] belongs to span 1 (distinct image), NOT a continuation of span 0.
+    // Partial-run guard must roll back span 0 instead of slicing mid-placeholder-run of record[2..5).
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
+
+    // Case C: two adjacent 2-token spans against a 5-token placeholder run in record must roll back BOTH spans.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const rec5 = [_]u32{ 10, 11, P, P, P, P, P, 13 };
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &rec5, rec5.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 0), m.matched_spans);
+        try t.expectEqual(@as(usize, 1), m.prompt);
+        try t.expectEqual(@as(usize, 2), m.record);
+    }
+}
+
+test "repro: mediaShareLimit leaks post-media rows when req_start is null with multi-span req_chain" {
+    const t = std.testing;
+    const chain = [_]MediaSpan{
+        .{ .start = 50, .len = 10, .key = 0xAA },
+        .{ .start = 80, .len = 10, .key = 0xBB },
+    };
+
+    // Case A: text-only commit/request (req_key = 0, req_start = null, e.g. commitImpl after ms >= tl)
+    // against a media entry whose image starts at token 10. A text-only request must NEVER share past entry_start (10).
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xAA, 10, 0, null, &chain));
+    try t.expectEqual(@as(?usize, null), mediaShareLimit(0xAA, null, 0, null, &chain));
+
+    // Case B: shifted media request (req_key = 0xBB, req_start = null, chain[0].start = 50)
+    // against an entry whose image starts at token 10 (disagrees with chain[0].start = 50).
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xAA, 10, 0xBB, null, &chain));
+
+    // Case C: equal-key shifted media request with req_start = null and chain[0].start = 50 vs entry_start = 10.
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xBB, 10, 0xBB, null, &chain));
 }

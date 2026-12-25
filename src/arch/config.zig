@@ -533,6 +533,10 @@ test "a published pack knows whether a smaller pack of its model exists" {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
     }
+    if (comptime @hasField(Tag, "hy4flash")) {
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/Hy4.1-Flash-Sushi-STQ"));
+    }
     try std.testing.expectEqual(@as(?bool, null), smallerPack("/models/My-Own-Quant"));
 }
 

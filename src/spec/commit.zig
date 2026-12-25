@@ -1352,7 +1352,7 @@ fn sparseResidualWithQKind(
         };
         total_res += @max(0.0, @as(f64, pe.prob) - q_val);
     }
-    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    if (!(total_res > 0.0) or !std.math.isFinite(total_res)) return p_row.sample(p_logits, suppress, u);
     const target = @as(f64, u) * total_res;
     var cdf: f64 = 0.0;
     var last_pos: u32 = ps[ps.len - 1].id;
@@ -1599,7 +1599,7 @@ fn denseResidualWithQKind(
         }
     }
 
-    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    if (!(total_res > 0.0) or !std.math.isFinite(total_res)) return p_row.sample(p_logits, suppress, u);
     const target = @as(f64, u) * total_res;
     var cdf: f64 = 0.0;
     var last_pos: u32 = 0;
@@ -1883,7 +1883,7 @@ fn refSampleResidual(
         const id: u32 = @intCast(i);
         total_res += @max(0.0, p_row.probOf(p_logits, suppress, id) - q_row.probOf(q_logits, suppress, id));
     }
-    if (!(total_res > 1e-12)) return p_row.sample(p_logits, suppress, u);
+    if (!(total_res > 0.0) or !std.math.isFinite(total_res)) return p_row.sample(p_logits, suppress, u);
     const target = @as(f64, u) * total_res;
     var cdf: f64 = 0.0;
     var last_pos: u32 = 0;
@@ -2335,4 +2335,57 @@ test "splithunt3: spec/commit acceptProb must reject NaN and non-finite probabil
     try std.testing.expectEqual(@as(f32, 0.0), acceptProb(pinf, 0.5));
     try std.testing.expectEqual(@as(f32, 0.0), acceptProb(ninf, 0.5));
     try std.testing.expectEqual(@as(f32, 0.0), acceptProb(-0.1, 0.5));
+}
+
+test "repro: spec/commit tiny nonzero residual below 1e-12 samples positive residual token" {
+    const a = std.testing.allocator;
+    // Swapping tokens 1 and 2 at logit -27.8 yields total_res = exp(-27.8)/(1+exp(-27.8)) ~ 8.45e-13
+    // (0 < total_res <= 1e-12). On rejecting draft 1 (p(1)=0), the sole positive-residual token is 2.
+    {
+        const p_logits = [_]f32{ 0.0, -200.0, -27.8, -200.0 };
+        const q_logits = [_]f32{ 0.0, -27.8, -200.0, -200.0 };
+        const verify_logits = p_logits ++ p_logits;
+        const dense_sp: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 0, .top_p = 1.0, .min_p = 0.0 };
+
+        const rv = try rejectionSampleVerdict(a, &verify_logits, &q_logits, &.{1}, p_logits.len, dense_sp, null, 42, 0);
+        try std.testing.expectEqual(@as(u32, 0), rv.accepted);
+        try std.testing.expectEqual(@as(u32, 2), rv.pending);
+
+        var p_dense = try FilteredRow.init(a, &p_logits, null, dense_sp);
+        defer p_dense.deinit(a);
+        var q_dense = try FilteredRow.init(a, &q_logits, null, dense_sp);
+        defer q_dense.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.dense, p_dense.kind);
+        try std.testing.expectEqual(FilteredRow.Kind.dense, q_dense.kind);
+        for ([_]f32{ 1e-6, 0.5, 0.999999 }) |u| {
+            try std.testing.expectEqual(@as(u32, 2), sampleResidualFromRows(&p_dense, &p_logits, &q_dense, &q_logits, null, u));
+            try std.testing.expectEqual(@as(u32, 2), refSampleResidual(&p_dense, &p_logits, &q_dense, &q_logits, null, u));
+        }
+        // Identical distributions (total_res == 0.0) still fall back to P (id 0).
+        try std.testing.expectEqual(@as(u32, 0), sampleResidualFromRows(&p_dense, &p_logits, &p_dense, &p_logits, null, 0.5));
+    }
+
+    // Sparse FilteredRow variant (top_k = 4 on vocab = 5).
+    {
+        const p_logits = [_]f32{ 0.0, -200.0, -27.8, -200.0, -300.0 };
+        const q_logits = [_]f32{ 0.0, -27.8, -200.0, -200.0, -300.0 };
+        const verify_logits = p_logits ++ p_logits;
+        const sparse_sp: sampler.SamplingParams = .{ .temperature = 1.0, .top_k = 4, .top_p = 1.0, .min_p = 0.0 };
+
+        const rv = try rejectionSampleVerdict(a, &verify_logits, &q_logits, &.{1}, p_logits.len, sparse_sp, null, 42, 0);
+        try std.testing.expectEqual(@as(u32, 0), rv.accepted);
+        try std.testing.expectEqual(@as(u32, 2), rv.pending);
+
+        var p_sparse = try FilteredRow.init(a, &p_logits, null, sparse_sp);
+        defer p_sparse.deinit(a);
+        var q_sparse = try FilteredRow.init(a, &q_logits, null, sparse_sp);
+        defer q_sparse.deinit(a);
+        try std.testing.expectEqual(FilteredRow.Kind.sparse, p_sparse.kind);
+        try std.testing.expectEqual(FilteredRow.Kind.sparse, q_sparse.kind);
+        for ([_]f32{ 1e-6, 0.5, 0.999999 }) |u| {
+            try std.testing.expectEqual(@as(u32, 2), sampleResidualFromRows(&p_sparse, &p_logits, &q_sparse, &q_logits, null, u));
+            try std.testing.expectEqual(@as(u32, 2), refSampleResidual(&p_sparse, &p_logits, &q_sparse, &q_logits, null, u));
+        }
+        try std.testing.expectEqual(@as(u32, 0), sampleResidualFromRows(&p_sparse, &p_logits, &p_sparse, &p_logits, null, 0.5));
+    }
 }

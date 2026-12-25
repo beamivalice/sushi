@@ -50,7 +50,8 @@ pub const Config = struct {
         const max_units = @as(u64, r[r.len - 1]) * 100;
         const eff_min = if (self.floor_max_frac == 0) r[1] else r[0];
         const min_units = @as(u64, eff_min) * 100;
-        if (target_units > max_units or target_units < min_units) return error.InvalidRateTarget;
+        if (target_units > max_units or target_units < min_units or
+            (target_units == @as(u64, r[0]) * 100 and self.floor_max_frac < 1.0)) return error.InvalidRateTarget;
     }
 
     fn minimumIndex(self: *const Config, layer: []const Expert) usize {
@@ -69,7 +70,10 @@ pub const Config = struct {
     }
 
     fn floorLimit(self: Config, count: usize) usize {
-        return @intFromFloat(@as(f64, @floatFromInt(count)) * self.floor_max_frac);
+        if (self.floor_max_frac <= 0) return 0;
+        if (self.floor_max_frac >= 1) return count;
+        const scaled = @as(f64, @floatFromInt(count)) * self.floor_max_frac;
+        return @min(count, @as(usize, @intFromFloat(@floor(scaled + 1e-12))));
     }
 };
 
@@ -732,4 +736,33 @@ test "M5 PAIR1 widest fallback breaks equal-padded ties by descending live chann
         if (e.mean() == 32 and x.alive == 7168) floored_full += 1;
     }
     try t.expectEqual(1, floored_full);
+}
+
+test "M5 PAIR1 validate rejects floor-rate target under strict floor_max_frac and floorLimit avoids decimal truncation" {
+    const t = std.testing;
+    // V4-27: target equal to r[0] (28 => 1.75 bpw => target_tenths = 17.5) is infeasible when floor_max_frac < 1.0.
+    var cfg_floor = Recipe.nano20.config();
+    cfg_floor.target_tenths = 17.5;
+    cfg_floor.floor_max_frac = 0.30;
+    try expectError(error.InvalidRateTarget, cfg_floor.validate());
+    cfg_floor.floor_max_frac = 1.0;
+    try cfg_floor.validate();
+
+    // V4-31: 100 * 0.29 = 28.999999999999996 in IEEE-754 f64; floorLimit must admit 29 experts, not 28.
+    var cfg_29 = Config{
+        .latent = 768,
+        .hidden = 4096,
+        .rates = &.{ 32, 48 },
+        .target_tenths = 27.1,
+        .w1_bonus_n = 0,
+        .cap = 100_000_000_000,
+        .floor_max_frac = 0.29,
+    };
+    try t.expectEqual(@as(usize, 29), cfg_29.floorLimit(100));
+    const census: [100]Expert = @splat(.{ .alive = 128, .fisher = 1 });
+    const plan = try allocateConfig(t.allocator, cfg_29, &census, 100, .{});
+    defer plan.deinit(t.allocator);
+    var floors: usize = 0;
+    for (plan.entries) |e| floors += @intFromBool(e.mean() == 32);
+    try t.expectEqual(@as(usize, 29), floors);
 }

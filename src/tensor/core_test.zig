@@ -163,9 +163,9 @@ test "a second release of a tensor is refused by name: its box and its store are
     const a = try core.fresh(.uint8, &.{100});
     core.release(a);
     const free_bytes = core.poolFree();
-    const refused = core.double_releases;
+    const refused = core.doubleReleases();
     core.release(a);
-    try t.expectEqual(refused + 1, core.double_releases);
+    try t.expectEqual(refused + 1, core.doubleReleases());
     try t.expect(mlx.takeErrorIf("released twice"));
     try t.expectEqual(free_bytes, core.poolFree());
     const b = try core.fresh(.uint8, &.{100});
@@ -2027,9 +2027,9 @@ test "evict and poolStore(for_host) wait for rdma_done_buf even when gpu_waited_
     try mlx.requireGpu();
     const stock = @import("stock.zig");
     const s = try core.test_hooks.getState();
-    const was_stride = core.rdma_cb_stride;
-    core.rdma_cb_stride = 1;
-    defer core.rdma_cb_stride = was_stride;
+    const was_stride = core.rdmaCbStride();
+    core.setRdmaCbStride(1);
+    defer core.setRdmaCbStride(was_stride);
     const was_free_cap = core.free_cap;
     core.free_cap = null;
     defer core.free_cap = was_free_cap;
@@ -2341,11 +2341,11 @@ test "hostRead and waitWritten flush an open signal pass held by rdma_cb_stride 
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.sync() catch {};
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
     }
 
     const dev = try metal.device();
@@ -2381,7 +2381,7 @@ test "hostRead and waitWritten flush an open signal pass held by rdma_cb_stride 
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
     defer core.release(a);
@@ -2767,11 +2767,11 @@ test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^3
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.sync() catch {};
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
     }
 
     const dev = try metal.device();
@@ -2808,7 +2808,7 @@ test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^3
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     };
-    core.rdma_cb_stride = 1;
+    core.setRdmaCbStride(1);
     core.setRdmaSync(rs);
 
     // 1. Hardware fence token for seq 0x1_0000_0000 after epoch rollover is 1 (never 0).
@@ -2876,10 +2876,10 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
     try core.sync();
     core.trim();
 
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.setRdmaSync(null);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         pass_mod.test_pass_events = null;
         core.sync() catch {};
     }
@@ -2934,7 +2934,7 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     // Submit Pass A so flying.len > 0 when Pass B enters flushPassForRdma.
     const p1 = try ops.binary(.add, a, a);
@@ -2992,10 +2992,10 @@ test "drainRetired defers mapped aliases with pending RDMA under rdma_cb_stride 
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         core.sync() catch {};
     }
 
@@ -3037,7 +3037,7 @@ test "drainRetired defers mapped aliases with pending RDMA under rdma_cb_stride 
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
     const mapped = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
@@ -3105,12 +3105,12 @@ test "GuardCheck.handOut commits open RDMA pass before wait_fn under rdma_cb_str
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     const prev_guard = core.arena_check.byte;
     defer {
         core.arena_check.byte = prev_guard;
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         core.sync() catch {};
     }
 
@@ -3149,7 +3149,7 @@ test "GuardCheck.handOut commits open RDMA pass before wait_fn under rdma_cb_str
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
     defer core.narrowArenaDestroy(na) catch {};
@@ -3193,10 +3193,10 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         core.sync() catch {};
     }
 
@@ -3230,7 +3230,7 @@ test "discardOpenPass advances RDMA fences and restores gpu_waited_rdma after fl
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const s = try core.test_hooks.getState();
     const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
@@ -3319,14 +3319,14 @@ test "Pool.trimTo waits on minimum in-flight RDMA op for free buffers instead of
 
     const s = try core.test_hooks.getState();
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     const prev_free_cap = core.free_cap;
     const prev_limit = s.pool.pool_limit;
     defer {
         s.pool.pool_limit = prev_limit;
         core.free_cap = prev_free_cap;
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         core.sync() catch {};
     }
 
@@ -3370,7 +3370,7 @@ test "Pool.trimTo waits on minimum in-flight RDMA op for free buffers instead of
         .ctx = &ctx,
     });
     core.free_cap = null;
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const base_pool_bytes = s.stats.pool_bytes;
     const len: usize = 1 << 20;
@@ -3449,10 +3449,10 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
     core.trim();
 
     const prev_sync = core.test_hooks.rdmaSyncPtr().*;
-    const prev_stride = core.rdma_cb_stride;
+    const prev_stride = core.rdmaCbStride();
     defer {
         core.setRdmaSync(prev_sync);
-        core.rdma_cb_stride = prev_stride;
+        core.setRdmaCbStride(prev_stride);
         core.sync() catch {};
     }
 
@@ -3491,7 +3491,7 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     });
-    core.rdma_cb_stride = 4;
+    core.setRdmaCbStride(4);
 
     const src = try core.fresh(.float32, &.{4});
     defer core.release(src);
@@ -3524,8 +3524,8 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
     const ops = @import("ops.zig");
     try core.sync();
     const dev = try metal.device();
-    const prev_stride = core.rdma_cb_stride;
-    defer core.rdma_cb_stride = prev_stride;
+    const prev_stride = core.rdmaCbStride();
+    defer core.setRdmaCbStride(prev_stride);
 
     const slots: u32 = 2;
     const slot_bytes: usize = 32 * 1024;
@@ -3572,7 +3572,7 @@ test "RDMA coherent staging ring copies aligned and odd-tail GPU writes and fenc
         .wait_fn = Ctx.waitFn,
         .ctx = &ctx,
     };
-    core.rdma_cb_stride = 1;
+    core.setRdmaCbStride(1);
     core.setRdmaSync(rs);
     defer {
         core.sync() catch {};
@@ -3654,8 +3654,8 @@ test "RDMA staged submit of a chained collective source fences the prior RDMA wr
     const ops = @import("ops.zig");
     try core.sync();
     const dev = try metal.device();
-    const prev_stride = core.rdma_cb_stride;
-    defer core.rdma_cb_stride = prev_stride;
+    const prev_stride = core.rdmaCbStride();
+    defer core.setRdmaCbStride(prev_stride);
 
     const slots: u32 = 2;
     const slot_bytes: usize = 4 * 1024;
@@ -3685,7 +3685,7 @@ test "RDMA staged submit of a chained collective source fences the prior RDMA wr
         }
     };
     var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
-    core.rdma_cb_stride = 1;
+    core.setRdmaCbStride(1);
     core.setRdmaSync(.{
         .gpu_done_buf = gbuf,
         .rdma_done_buf = rbuf,

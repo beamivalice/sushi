@@ -29,6 +29,15 @@ assert.equal(page.adminSizeLine(475 * GiB, 475 * GiB, true), '475 GiB total');
 assert.equal(page.adminSizeLine(null, null, false), '');
 assert.equal(page.adminSizeLine(76.1 * GiB, null, true), '');
 
+// Issue #1365: deduplicated content-addressed caches display a muted logical sub-line only when logical exceeds
+// physical and formats differently.
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 437 * GiB), '437 GiB logical');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 184 * GiB), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 184 * GiB + 1024), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, 120 * GiB), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, null), '');
+assert.equal(page.adminCacheLogicalNote(184 * GiB, undefined), '');
+
 const now = 1_700_000_000_000;
 assert.equal(page.adminAgo(0, now), '-');
 assert.equal(page.adminAgo(now / 1000 - 30, now), 'just now');
@@ -37,7 +46,8 @@ assert.equal(page.adminAgo(now / 1000 - 7200, now), '2 h ago');
 assert.equal(page.adminAgo(now / 1000 - 3 * 86400, now), '3 days ago');
 
 const bool = { name: 'mtp', type: 'bool' };
-const int = { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 };
+const int = { name: 'ssd_budget_gb', type: 'int', min: 0, max: 100 };
+const prefetch = { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true };
 const num = { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 };
 const memBudget = { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 };
 const choice = { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] };
@@ -51,6 +61,24 @@ assert.equal(value(int, '101').ok, false);
 assert.equal(value(int, '1.5').ok, false);
 assert.equal(value(int, '1e2').ok, false, 'exponent notation is not a whole number');
 assert.equal(value(int, '0x10').ok, false);
+assert.deepEqual(value(prefetch, 'auto'), { ok: true, value: 'auto' });
+assert.deepEqual(value(prefetch, ' auto '), { ok: true, value: 'auto' });
+assert.deepEqual(value(prefetch, '0'), { ok: true, value: 0 });
+assert.deepEqual(value(prefetch, '00'), { ok: true, value: 0 });
+assert.deepEqual(value(prefetch, '+0'), { ok: true, value: 0 });
+assert.deepEqual(value(prefetch, '-0'), { ok: true, value: 0 });
+assert.deepEqual(value(prefetch, '+40'), { ok: true, value: 40 });
+assert.deepEqual(value(prefetch, '65'), { ok: true, value: 65 });
+assert.deepEqual(value(prefetch, '100'), { ok: true, value: 100 });
+assert.deepEqual(value(prefetch, ''), { ok: true, value: null });
+assert.equal(value(prefetch, '-1').ok, false);
+assert.equal(value(prefetch, '101').ok, false);
+assert.equal(value(prefetch, '6.5').ok, false, 'ssd_prefetch rejects floats');
+assert.equal(value(prefetch, '1e2').ok, false);
+assert.equal(value(prefetch, 'auto65').ok, false);
+assert.equal(value(prefetch, 'AUTO').ok, false, 'ssd_prefetch choice is case-sensitive');
+assert.equal(page.adminProblem(prefetch, '6.5'), 'Enter auto or a whole number from 0 to 100');
+assert.equal(page.adminProblem(prefetch, 'auto'), null);
 assert.equal(value(num, '1e1').ok, false);
 assert.deepEqual(value(num, 'off'), { ok: true, value: 'off' });
 assert.deepEqual(value(num, 'medium'), { ok: true, value: 'medium' });
@@ -121,7 +149,7 @@ assert.deepEqual(
 assert.equal(value(path, '/models').ok, true);
 
 // A Save sends only the keys whose control differs from the file, skips a flag-locked key, and removes a cleared one.
-const specs = [bool, int, num, choice];
+const specs = [bool, prefetch, num, choice];
 const settings = {
   mtp: { file: false, locked: false },
   ssd_prefetch: { file: 40, locked: false },
@@ -130,8 +158,15 @@ const settings = {
 };
 const changes = (texts) => JSON.parse(JSON.stringify(page.adminChanges(specs, settings, texts)));
 assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: 'high', kv_quant: '4' }), { set: {}, bad: null });
+assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: 'auto', expert_cache_bias: 'high', kv_quant: '4' }), { set: { ssd_prefetch: 'auto' }, bad: null });
 assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: 'high', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
 assert.deepEqual(changes({ ssd_prefetch: '900' }), { set: {}, bad: 'ssd_prefetch' });
+assert.deepEqual(changes({ ssd_prefetch: '6.5' }), { set: {}, bad: 'ssd_prefetch' });
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([prefetch], { ssd_prefetch: { file: 'auto', locked: false } }, { ssd_prefetch: 'auto' }))),
+  { set: {}, bad: null },
+  'saved ssd_prefetch auto matches control text auto',
+);
 
 const engramSpecs = [
   { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },
@@ -683,6 +718,51 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   const nullDrafts = Object.fromEntries(['off', 'low', 'medium', 'high', 'xhigh', 'max'].map((w) => [w, { offered: w === 'medium' || w === 'high', own: w === 'medium' || w === 'high', sends: '', cap: '' }]));
   assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(m5WithNullRows, 'medium', nullDrafts))), {
     head: 'medium needs a Sends value before it can be offered.',
+    text: '',
+  });
+}
+
+// Hy4.1-Flash thinking-effort family wiring (`hy_v4_flash`).
+{
+  const hy4 = {
+    reasoning_efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+    reasoning_effort_budgets: { low: 2048, medium: 16384 },
+    default_reasoning_effort: 'high',
+    meta: { architecture: 'hy_v4_flash' },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortSummary(hy4))), {
+    text: 'Thinking: high by default · low 2048 / medium 16384 tokens',
+    family: 'hy_v4_flash',
+  });
+  assert.equal(
+    page.effortTemplateText('hy_v4_flash', 'high'),
+    '<｜reasoning_mode:opensource｜>reasoning_effort:high',
+  );
+  const fam = {
+    family: 'hy_v4_flash',
+    sends: { kind: 'word', choices: ['high'] },
+    off_offerable: true,
+    default: { locked: false, value: 'high' },
+    rows: [
+      { word: 'off', builtin: { offered: true, sends: null, cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'low', builtin: { offered: true, sends: 'high', cap: 2048, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'medium', builtin: { offered: true, sends: 'high', cap: 16384, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'high', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'xhigh', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+      { word: 'max', builtin: { offered: true, sends: 'high', cap: null, fold_to: null }, value: { offered: true, sends_kind: 'word' } },
+    ],
+  };
+  assert.match(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'max', cap: '' }, 'high'), /Hy4\.1 Flash takes high/);
+  assert.doesNotMatch(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'max', cap: '' }, 'high'), /undefined/);
+  assert.equal(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'high', cap: '' }, 'high'), null);
+  assert.equal(page.effortRowProblem(fam, 'off', { offered: true, own: true, sends: '', cap: '' }, 'high'), null);
+  const drafts = Object.fromEntries(fam.rows.map((r) => [r.word, { offered: true, own: false, sends: '', cap: '' }]));
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(fam, 'low', drafts))), {
+    head: 'low sends "high"; cap 2048, then the thought is closed.',
+    text: '<｜reasoning_mode:opensource｜>reasoning_effort:high',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(fam, 'off', drafts))), {
+    head: 'off: thinking is off; the template closes the thought before the reply.',
     text: '',
   });
 }

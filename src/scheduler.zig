@@ -227,6 +227,7 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .decode_state = slot.decodeStateSlot(),
         .facts = slot.facts,
         .full_prompt = slot.full_prompt,
+        .prediction_ids = slot.prediction_ids,
         .sampling = slot.sampling,
         .eos_token_ids = slot.eos_token_ids,
         .max_tokens = slot.max_tokens,
@@ -345,6 +346,9 @@ const PrefixBridge = struct {
         } else {
             @import("module_root").model_load_billing_backend.static_bill.syncParked(model);
         }
+    }
+    fn syncParkedC(model: *LoadedModel) callconv(.c) void {
+        syncParked(model);
     }
     fn publishHotCacheResidency(sch_raw: *anyopaque) void {
         Scheduler_publishHotCacheResidency(@ptrCast(@alignCast(sch_raw)));
@@ -655,9 +659,17 @@ pub const Scheduler = state_mod.Scheduler;
 pub fn initImpl(
     allocator: std.mem.Allocator,
     io: std.Io,
-    params: state_mod.LoadParams,
+    params_in: state_mod.LoadParams,
     max_concurrent: u32,
 ) anyerror!*Scheduler {
+    const params = if (params_in.use_server_defaults)
+        (if (comptime split.call_model_load_billing_extern)
+            mlb_call.applyServerDefaults(params_in)
+        else
+            @import("module_root").model_load_billing_backend.applyServerDefaults(params_in))
+    else
+        params_in;
+
     const self = try allocator.create(Scheduler);
     errdefer allocator.destroy(self);
 
@@ -860,7 +872,12 @@ pub fn prefillHostImpl(self: *Scheduler) prefill_driver.PrefillHost {
     };
 }
 
-fn appendSeatedCachedSessions(entry: *LoadedModel, out: []metrics_mod.Session, n: *usize) void {
+fn parkedBesideLiveC(entry: *LoadedModel) callconv(.c) u64 {
+    return sched.parkedBesideLive(entry);
+}
+
+fn appendSeatedCachedSessions(entry: *LoadedModel, out_ptr: [*]metrics_mod.Session, out_cap: usize, n: *usize) callconv(.c) void {
+    const out = out_ptr[0..out_cap];
     const hc = if (entry.prefix_cache) |*h| h else return;
     const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
     var i: usize = 0;
@@ -884,7 +901,7 @@ pub fn residencyTargetImpl(self: *Scheduler) control_plane.ResidencyTarget {
         .digest_mu = &self.digest_mu,
         .cached_sessions = &self.cached_sessions,
         .cached_session_count = &self.cached_session_count,
-        .parked_beside_live = sched.parkedBesideLive,
+        .parked_beside_live = parkedBesideLiveC,
         .append_seated_sessions = appendSeatedCachedSessions,
     };
 }
@@ -895,7 +912,7 @@ pub fn budgetReviseTargetImpl(self: *Scheduler) control_plane.BudgetReviseTarget
         .current_model = self.current_model,
         .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
         .budget_revise_gen = &self.budget_revise_gen,
-        .sync_parked = PrefixBridge.syncParked,
+        .sync_parked = PrefixBridge.syncParkedC,
     };
 }
 

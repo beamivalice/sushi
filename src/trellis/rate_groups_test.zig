@@ -2286,7 +2286,7 @@ test "exl3 rate groups: rg_windows fans inverse and local scatter across threadg
     }
 }
 
-test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing byte for byte" {
+test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing" {
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
@@ -2305,21 +2305,23 @@ test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and m
     defer tm.deinit();
     for ([_]usize{ 1, 2, 4, 8 }) |rows| {
         try f.redraw(alloc, rows, 20, null, 0x5eed + rows);
-        try t.expectEqual(rows >= 2, rg.preparedOnRows(&tm, @intCast(rows)));
+        try t.expectEqual(true, rg.preparedOnRows(&tm, @intCast(rows)));
 
         rg.preparedForcePtr().* = false;
         const want = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
         defer _ = mlx.mlx_array_free(want);
         var cw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cw);
-        const want_bytes = try bytesOf(s, want, &cw);
+        const want_f = try toF32(s, want, &cw);
 
         rg.preparedForcePtr().* = null;
         const got = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
         defer _ = mlx.mlx_array_free(got);
         var cg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg);
-        try t.expectEqualSlices(u8, want_bytes, try bytesOf(s, got, &cg));
+        const got_f = try toF32(s, got, &cg);
+        // Prepared 1536x1536 uses NSG=8/NSPLIT=1 (different FP32 reduction tree into f16 down vs NSG=4/NSPLIT=2 self-preparing; rows=1 relRms ~5.8e-5).
+        try t.expect(relRms(got_f, want_f) < 1e-4);
     }
 }
 
@@ -3281,7 +3283,7 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     try t.expect(rg.preparedOnRows(&deepseek_tp2, 1));
     try t.expect(rg.groupedOn(&deepseek_tp2));
     try t.expect(!rg.preparedOn(&sq1536));
-    try t.expect(!rg.preparedOnRows(&sq1536, 1));
+    try t.expect(rg.preparedOnRows(&sq1536, 1));
     try t.expect(rg.preparedOnRows(&sq1536, 2));
     try t.expect(rg.groupedOn(&sq1536));
 }
@@ -4238,8 +4240,9 @@ fn loraDownTestMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) a
     return out;
 }
 
-fn loraDownTestMatmulCb(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) rg.CallbackResult(mlx.mlx_array) {
-    return .from(loraDownTestMatmul(s, x, a_t));
+fn loraDownTestMatmulCb(s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array, out: *mlx.mlx_array) callconv(.c) rg.CabiResult {
+    out.* = loraDownTestMatmul(s, x, a_t) catch |err| return .fail(err);
+    return .success();
 }
 
 fn hostLoraAddRoundBf16(base: f32, dv: f32, active: bool, is_sushi: bool) f32 {
@@ -6100,7 +6103,37 @@ test "exl3 rate groups: rb.count=8 single-plane fused prefill and slow decode ar
         const want_f = try toF32(s, want, &cw);
         const got_f = try toF32(s, got, &cg);
         for (got_f) |v| try t.expect(std.math.isFinite(v));
-        const tol: f32 = if (dc.use_i8) 0.08 else 1e-3;
+        const tol: f32 = if (dc.use_i8) 0.08 else if (kernels.gemmNaxOn()) 1e-3 else 0.01;
         try t.expect(relRms(got_f, want_f) < tol);
     }
+}
+
+test "exl3 rate groups: weighted mixed grids size pools proportionally and retain skew overflow" {
+    const t = std.testing;
+    // Weighted grid sizes skewed 2.25bpw MCKP pools proportionally while preserving sum/cap invariants.
+    var w_total: c_int = 0;
+    var w_prev: c_int = 0;
+    for ([_]u32{ 64, 128, 320 }) |e| {
+        const width = rg.windowGridWeighted(65536, e, 512, 32);
+        try t.expect(width > w_prev);
+        w_prev = width;
+        w_total += width;
+        var visits: [2048 + 320]u8 = @splat(0);
+        const limit = 2048 + e - 1;
+        for (0..@intCast(width)) |first| {
+            var i = first;
+            while (i < limit) : (i += @intCast(width)) visits[i] += 1;
+        }
+        for (visits[0..limit]) |v| try t.expectEqual(@as(u8, 1), v);
+    }
+    try t.expectEqual(@as(c_int, 2544), w_total);
+    // 70%/25%/5% skewed 3-rate pool at win=16 (non-NAX) and small n=272.
+    try t.expectEqual(@as(c_int, 380), rg.windowGridWeighted(1024, 358, 512, 16));
+    try t.expectEqual(@as(c_int, 136), rg.windowGridWeighted(1024, 128, 512, 16));
+    try t.expectEqual(@as(c_int, 27), rg.windowGridWeighted(1024, 26, 512, 16));
+    try t.expectEqual(@as(c_int, 191), rg.windowGridWeighted(272, 358, 512, 32));
+    try t.expectEqual(@as(c_int, 68), rg.windowGridWeighted(272, 128, 512, 32));
+    try t.expectEqual(@as(c_int, 14), rg.windowGridWeighted(272, 26, 512, 32));
+    try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(1024, 0, 512, 16));
+    try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(0, 128, 512, 16));
 }

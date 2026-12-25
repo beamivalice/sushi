@@ -681,6 +681,53 @@ test "dsv41 topk radix compact: K==0, n==0, all-identical rows, and compaction b
     }
 }
 
+test "dsv41 topkSplits: wide k=2048 solo splits from 262144, shared splits later, keeping the rows==1 floor" {
+    // The narrow k<=512 policy and rows>16 cap are unchanged.
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 131072, 512));
+    try testing.expectEqual(@as(usize, 8), topkSplits(4, 262144, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(17, 1048576, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 1048576, 2049));
+    // The old rows==1 wide arm stays below its 262144 upgrade.
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 16383, 2048));
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 16384, 2048));
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 262143, 2048));
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 262144, 2048));
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 1048576, 2048));
+    // Shared launches: rows <=4 split from 262144; rows 5..7 from 524288; rows 8..11 wait for 1M.
+    for ([_]usize{ 2, 3, 4 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262143, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 262144, 2048));
+    }
+    for ([_]usize{ 5, 7 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262144, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    for ([_]usize{ 8, 11 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 1048575, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    // Rows 12..16 split four ways from 524288, eight ways from 1M.
+    for ([_]usize{ 12, 16 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262144, 2048));
+        try testing.expectEqual(@as(usize, 4), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    try testing.expectEqual(@as(usize, 1), topkSplits(17, 1048576, 2048));
+    // Other widths above 512 keep the old single-row up-to-4 split.
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 262144, 1024));
+    try testing.expectEqual(@as(usize, 1), topkSplits(4, 262144, 1024));
+    // Solo launches split every row <=16 eight ways from 262144; the rows==1 floor below it is unchanged.
+    for ([_]usize{ 5, 8, 9, 12, 16 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), sel.topkSplitsWith(rows, 262143, 2048, .solo));
+        try testing.expectEqual(@as(usize, 8), sel.topkSplitsWith(rows, 262144, 2048, .solo));
+        try testing.expectEqual(@as(usize, 8), sel.topkSplitsWith(rows, 524288, 2048, .solo));
+    }
+    try testing.expectEqual(@as(usize, 4), sel.topkSplitsWith(1, 262143, 2048, .solo));
+    try testing.expectEqual(@as(usize, 1), sel.topkSplitsWith(17, 1048576, 2048, .solo));
+}
+
 test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long rows, ties and -inf included" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
@@ -766,6 +813,84 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
                 };
                 try testing.expectEqual(want, got[r * n_blocks + b]);
             }
+        }
+    }
+}
+
+test "dsv41 topk split: wide k=2048 splits match one threadgroup on ties, -inf and signed zeros" {
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    try probeTopk(sc.s);
+    const k: usize = 2048;
+    var prng = std.Random.DefaultPrng.init(0x70b7);
+    const rnd = prng.random();
+    for ([_]usize{ 16384 + 37, 131072 + 123, 262144 }) |n| {
+        const h = try testing.allocator.alloc(f32, 16 * n);
+        defer testing.allocator.free(h);
+        for (0..16) |row| {
+            const r = h[row * n ..][0..n];
+            switch (row % 4) {
+                // Quantized levels with ties, -inf gaps and signed zeros across every chunk edge.
+                0 => for (r, 0..) |*v, i| {
+                    v.* = if (i % 11 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 7 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else switch (i % 5) {
+                        0 => 0.25,
+                        1 => 0.5,
+                        2 => 1.0,
+                        3 => 2.0,
+                        else => -0.5,
+                    };
+                },
+                // Flat level with highs at both ends and a -inf prefix, so the cut falls inside one level.
+                1 => {
+                    @memset(r, 1.0);
+                    for (0..5) |j| {
+                        r[j] = 9.0 + @as(f32, @floatFromInt(j));
+                        r[n - 1 - j] = 7.0 + @as(f32, @floatFromInt(j));
+                    }
+                    r[n / 2] = 11.0;
+                    for (0..n / 5) |i| if (i % 3 == 0) {
+                        r[i] = -std.math.inf(f32);
+                    };
+                },
+                // Mostly -inf, sparse signed zeros above the tail and a 2000-value nonnegative tail whose cut includes zeros.
+                2 => {
+                    @memset(r, -std.math.inf(f32));
+                    for (n / 3..n - 2000) |i| if (i % 97 == 0) {
+                        r[i] = if (i % 2 == 0) 0.0 else -0.0;
+                    };
+                    for (n - 2000..n) |i| r[i] = @floatFromInt(i % 13);
+                },
+                // Quantized random levels with occasional -inf and signed zeros.
+                else => for (r, 0..) |*v, i| {
+                    v.* = if (i % 29 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 31 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else
+                        @as(f32, @floatFromInt(rnd.uintLessThan(u32, 32))) * 0.125 - 2.0;
+                },
+            }
+        }
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |L| {
+            const x = try sc.floats(h[0 .. L * n], &.{ ci(L), ci(n) });
+            try mlx.check(mlx.mlx_array_eval(x));
+            const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
+            defer testing.allocator.free(want);
+            try testing.expectEqual(L * k, want.len);
+            for ([_]usize{ 2, 4, 8 }) |splits| {
+                if (n < splits * k) continue;
+                const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, splits));
+                try testing.expectEqual(want.len, got.len);
+                try testing.expectEqualSlices(i32, want, got);
+            }
+            const via_policy = try sc_mod.hostI32(try topkIndices(&sc, x, k));
+            try testing.expectEqual(want.len, via_policy.len);
+            try testing.expectEqualSlices(i32, want, via_policy);
         }
     }
 }
@@ -3461,68 +3586,68 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
         // .bfloat16 and .float32, plus non-sole / undersized / wrong-dtype rejection leaving dst unmutated.
         {
             const D: c_int = 64;
-                const dsv41_store = @import("dsv41_store.zig");
-                const mlx_pages = @import("../tensor_pages.zig");
-                for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
-                    for ([_]c_int{ 2, 3, 4, 5, 6, @as(c_int, @intCast(w_mod.NARROW_ROWS + 1)) }) |L| {
-                        const x = try trialValues(&sc, &.{ L, 4, D }, dt, @intCast(300 + L), 1.25);
-                        const y = try trialValues(&sc, &.{ L, D }, dt, @intCast(340 + L), 0.9);
-                        const post = try trialValues(&sc, &.{ L, 4 }, .float32, @intCast(380 + L), 0.7);
-                        const comb = try trialValues(&sc, &.{ L, 4, 4 }, .float32, @intCast(420 + L), 0.5);
-                        const want = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
-                        const dst = (try mlx_pages.ringBuffer(&.{ L * 4 * D, 1 }, dt, s)).array;
-                        defer _ = mlx.mlx_array_free(dst);
-                        try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
-                        const view = try dsv41_store.viewFixed(dst, mlx.getShape(x), s);
-                        defer _ = mlx.mlx_array_free(view);
-                        const got_ip = try hostOf(&sc, view);
-                        try expectBitEqual("hcExpandFusedInto L/dt", got_ip, want);
-                    }
-                }
-                // Rejection checks: non-sole dst, undersized dst, wrong-dtype dst, wrong-dtype y must return false
-                // without mutating dst bytes.
-                const x_r = try trialValues(&sc, &.{ 3, 4, D }, .bfloat16, 450, 1.0);
-                const y_r = try trialValues(&sc, &.{ 3, D }, .bfloat16, 451, 1.0);
-                const y_f32 = try trialValues(&sc, &.{ 3, D }, .float32, 452, 1.0);
-                const post_r = try trialValues(&sc, &.{ 3, 4 }, .float32, 453, 0.5);
-                const comb_r = try trialValues(&sc, &.{ 3, 4, 4 }, .float32, 454, 0.5);
-                // a) Non-sole dst: an active view aliases dst, so hcExpandFusedInto returns false and dst stays zero.
-                {
-                    const dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+            const dsv41_store = @import("dsv41_store.zig");
+            const mlx_pages = @import("../tensor_pages.zig");
+            for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+                for ([_]c_int{ 2, 3, 4, 5, 6, @as(c_int, @intCast(w_mod.NARROW_ROWS + 1)) }) |L| {
+                    const x = try trialValues(&sc, &.{ L, 4, D }, dt, @intCast(300 + L), 1.25);
+                    const y = try trialValues(&sc, &.{ L, D }, dt, @intCast(340 + L), 0.9);
+                    const post = try trialValues(&sc, &.{ L, 4 }, .float32, @intCast(380 + L), 0.7);
+                    const comb = try trialValues(&sc, &.{ L, 4, 4 }, .float32, @intCast(420 + L), 0.5);
+                    const want = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
+                    const dst = (try mlx_pages.ringBuffer(&.{ L * 4 * D, 1 }, dt, s)).array;
                     defer _ = mlx.mlx_array_free(dst);
-                    const sentinel = try hostOf(&sc, dst);
-                    const alias = try dsv41_store.viewFixed(dst, &.{ 3, 4, D }, s);
-                    defer _ = mlx.mlx_array_free(alias);
-                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, dst, x_r, y_r, post_r, comb_r));
-                    const after = try hostOf(&sc, dst);
-                    try expectBitEqual("hcExpandFusedInto non-sole unmutated", after, sentinel);
-                }
-                // b) Undersized dst.
-                {
-                    const small = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D - 1, 1 }, .bfloat16, s)).array;
-                    defer _ = mlx.mlx_array_free(small);
-                    const sentinel = try hostOf(&sc, small);
-                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, small, x_r, y_r, post_r, comb_r));
-                    const after = try hostOf(&sc, small);
-                    try expectBitEqual("hcExpandFusedInto undersized unmutated", after, sentinel);
-                }
-                // c) Wrong-dtype dst and wrong-dtype y.
-                {
-                    const wrong_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .float32, s)).array;
-                    defer _ = mlx.mlx_array_free(wrong_dst);
-                    const sentinel = try hostOf(&sc, wrong_dst);
-                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, wrong_dst, x_r, y_r, post_r, comb_r));
-                    const after = try hostOf(&sc, wrong_dst);
-                    try expectBitEqual("hcExpandFusedInto wrong-dtype dst unmutated", after, sentinel);
-
-                    const ok_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
-                    defer _ = mlx.mlx_array_free(ok_dst);
-                    const sentinel2 = try hostOf(&sc, ok_dst);
-                    try testing.expect(!try kernels.hcExpandFusedInto(&sc, ok_dst, x_r, y_f32, post_r, comb_r));
-                    const after2 = try hostOf(&sc, ok_dst);
-                    try expectBitEqual("hcExpandFusedInto wrong-dtype y unmutated", after2, sentinel2);
+                    try testing.expect(try kernels.hcExpandFusedInto(&sc, dst, x, y, post, comb));
+                    const view = try dsv41_store.viewFixed(dst, mlx.getShape(x), s);
+                    defer _ = mlx.mlx_array_free(view);
+                    const got_ip = try hostOf(&sc, view);
+                    try expectBitEqual("hcExpandFusedInto L/dt", got_ip, want);
                 }
             }
+            // Rejection checks: non-sole dst, undersized dst, wrong-dtype dst, wrong-dtype y must return false
+            // without mutating dst bytes.
+            const x_r = try trialValues(&sc, &.{ 3, 4, D }, .bfloat16, 450, 1.0);
+            const y_r = try trialValues(&sc, &.{ 3, D }, .bfloat16, 451, 1.0);
+            const y_f32 = try trialValues(&sc, &.{ 3, D }, .float32, 452, 1.0);
+            const post_r = try trialValues(&sc, &.{ 3, 4 }, .float32, 453, 0.5);
+            const comb_r = try trialValues(&sc, &.{ 3, 4, 4 }, .float32, 454, 0.5);
+            // a) Non-sole dst: an active view aliases dst, so hcExpandFusedInto returns false and dst stays zero.
+            {
+                const dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                defer _ = mlx.mlx_array_free(dst);
+                const sentinel = try hostOf(&sc, dst);
+                const alias = try dsv41_store.viewFixed(dst, &.{ 3, 4, D }, s);
+                defer _ = mlx.mlx_array_free(alias);
+                try testing.expect(!try kernels.hcExpandFusedInto(&sc, dst, x_r, y_r, post_r, comb_r));
+                const after = try hostOf(&sc, dst);
+                try expectBitEqual("hcExpandFusedInto non-sole unmutated", after, sentinel);
+            }
+            // b) Undersized dst.
+            {
+                const small = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D - 1, 1 }, .bfloat16, s)).array;
+                defer _ = mlx.mlx_array_free(small);
+                const sentinel = try hostOf(&sc, small);
+                try testing.expect(!try kernels.hcExpandFusedInto(&sc, small, x_r, y_r, post_r, comb_r));
+                const after = try hostOf(&sc, small);
+                try expectBitEqual("hcExpandFusedInto undersized unmutated", after, sentinel);
+            }
+            // c) Wrong-dtype dst and wrong-dtype y.
+            {
+                const wrong_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .float32, s)).array;
+                defer _ = mlx.mlx_array_free(wrong_dst);
+                const sentinel = try hostOf(&sc, wrong_dst);
+                try testing.expect(!try kernels.hcExpandFusedInto(&sc, wrong_dst, x_r, y_r, post_r, comb_r));
+                const after = try hostOf(&sc, wrong_dst);
+                try expectBitEqual("hcExpandFusedInto wrong-dtype dst unmutated", after, sentinel);
+
+                const ok_dst = (try mlx_pages.ringBuffer(&.{ 3 * 4 * D, 1 }, .bfloat16, s)).array;
+                defer _ = mlx.mlx_array_free(ok_dst);
+                const sentinel2 = try hostOf(&sc, ok_dst);
+                try testing.expect(!try kernels.hcExpandFusedInto(&sc, ok_dst, x_r, y_f32, post_r, comb_r));
+                const after2 = try hostOf(&sc, ok_dst);
+                try expectBitEqual("hcExpandFusedInto wrong-dtype y unmutated", after2, sentinel2);
+            }
+        }
     }
 
     // 4. NAX indexer rows=3,5,6 with non-multiple-of-BS nb=100, BS=8 (including last partial block) + masked NAX attention.
@@ -6991,4 +7116,117 @@ test "dsv41 sym_i8 NAX decode and split-K: |Q| > 65504 and |ring K| > 65504 stay
         try expectLe("sym_i8 NAX decode large-|Q|/|K| max_abs", max_dec, tc.tol);
         try expectLe("sym_i8 NAX split-K large-|Q|/|K| max_abs", max_spk, tc.tol);
     }
+}
+
+test "dsv41 markovGridGroups: M5 Ultra occupancy-cliff cap and env precedence" {
+    const device = @import("sushi_device");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const V_FULL: usize = 129280;
+    const V_TP2: usize = 64640;
+    const TG: usize = 256;
+
+    const ok_os: device.Os = .{ .major = 26, .minor = 4 };
+    const m5u_80 = device.Profile.fromProbes(.{ .arch = "applegpu_g17d", .os = "26.4", .gpu_cores = 80 });
+    const m5u_64 = device.Profile.fromProbes(.{ .arch = "applegpu_g17d", .os = "26.4", .gpu_cores = 64 });
+    const m5u_0 = device.Profile.from("applegpu_g17d", ok_os, false);
+    const m5_max = device.Profile.from("applegpu_g17s", ok_os, false);
+    const m3_ultra = device.Profile.from("applegpu_g14d", ok_os, false);
+
+    // Edge cases: v=0, tg=0, overflow-free maxInt(usize).
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(0, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(V_FULL, 0, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 0), kernels.markovGridGroupsFor(0, 0, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, (std.math.maxInt(usize) - 1) / TG + 1), kernels.markovGridGroupsFor(std.math.maxInt(usize), TG, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(std.math.maxInt(usize), TG, m5u_80, true, null));
+
+    // Pure policy checks across device classes, matrix_g17, gpu_cores, and overrides.
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, false, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_TP2, TG, m5u_80, true, null));
+    try testing.expectEqual(@as(usize, 128), kernels.markovGridGroupsFor(V_FULL, TG, m5u_64, true, null));
+    try testing.expectEqual(@as(usize, 160), kernels.markovGridGroupsFor(V_FULL, TG, m5u_0, true, null));
+    try testing.expectEqual(@as(usize, 180), kernels.markovGridGroupsFor(V_FULL, TG, m5u_80, true, 180));
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m5_max, true, null));
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroupsFor(V_FULL, TG, m3_ultra, true, null));
+    try testing.expectEqual(@as(usize, 32), kernels.markovGridGroupsFor(32 * TG, TG, m5u_80, true, null));
+
+    // Env plumbing (pure stateless read; clean restore).
+    const cap_env: [*:0]const u8 = "SUSHI_DSV41_M5U_MARKOV_CAP";
+    const tgs_env: [*:0]const u8 = "SUSHI_DSV41_M5U_MARKOV_TGS";
+    const opt_env: [*:0]const u8 = "SUSHI_M5U_KERNEL_OPT";
+    const saved_cap = if (std.c.getenv(cap_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_cap) |v| {
+        _ = env.setenv(cap_env, v, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = env.unsetenv(cap_env);
+    };
+    const saved_tgs = if (std.c.getenv(tgs_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_tgs) |v| {
+        _ = env.setenv(tgs_env, v, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = env.unsetenv(tgs_env);
+    };
+    const saved_opt = if (std.c.getenv(opt_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_opt) |v| {
+        _ = env.setenv(opt_env, v, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = env.unsetenv(opt_env);
+    };
+
+    _ = env.unsetenv(cap_env);
+    _ = env.unsetenv(tgs_env);
+    _ = env.unsetenv(opt_env);
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+
+    const cur = device.current();
+    const is_m5u = cur.class == .d and cur.has(.matrix_g17);
+    const cur_default: usize = if (cur.gpu_cores > 0) @as(usize, cur.gpu_cores) * 2 else kernels.default_m5u_markov_tgs;
+
+    _ = env.setenv(cap_env, "1", 1);
+    try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+
+    // Whitespace-trimmed valid TGS and invalid TGS fallback (0, -5, abc).
+    _ = env.setenv(tgs_env, " 180 \n", 1);
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    for ([_][*:0]const u8{ "0", "-5", "abc", "" }) |bad| {
+        _ = env.setenv(tgs_env, bad, 1);
+        try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    }
+
+    // Precedence: explicit MARKOV_CAP=1 overrides M5U_KERNEL_OPT=0, and MARKOV_CAP=0 overrides M5U_KERNEL_OPT=1.
+    _ = env.setenv(tgs_env, "180", 1);
+    _ = env.setenv(opt_env, "0", 1);
+    _ = env.setenv(cap_env, "1", 1);
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    _ = env.unsetenv(cap_env);
+    _ = env.setenv(opt_env, "1", 1);
+    try testing.expectEqual(if (is_m5u) @as(usize, 180) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    _ = env.setenv(cap_env, "0", 1);
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+}
+
+test "dsv41 woPairRowsOkFor: Class.d, low-nsplit NAX, and L=0 guards" {
+    // L == 0 is always rejected; L == 1 is always allowed; L > 6 is always rejected.
+    try testing.expect(!mla_mod.woPairRowsOkFor(0, 2, .d, true, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(0, 4, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(1, 8, .s, false, false));
+    try testing.expect(!mla_mod.woPairRowsOkFor(7, 2, .d, true, true));
+
+    // TP4 (o_groups <= 2) keeps existing 2..6 behavior on all classes.
+    try testing.expect(mla_mod.woPairRowsOkFor(5, 2, .s, false, false));
+    try testing.expect(mla_mod.woPairRowsOkFor(6, 1, .c, false, false));
+
+    // TP2 (o_groups == 4) at L=2..6 requires opt_on, Class.d, and low-nsplit NAX wo_a.
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .d, false, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .s, true, true));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 4, .d, true, false));
+    try testing.expect(!mla_mod.woPairRowsOkFor(5, 8, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(2, 4, .d, true, true));
+    try testing.expect(mla_mod.woPairRowsOkFor(6, 4, .d, true, true));
 }

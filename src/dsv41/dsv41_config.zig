@@ -203,9 +203,158 @@ pub const max_ngram = engram.max_ngram;
 pub const max_heads = engram.max_heads;
 pub const max_targets = 8;
 pub const max_block = 16;
-/// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
-/// still rolls back to any accepted prefix.
+/// Default rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows
+/// and still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
+/// Maximum runtime verify slack when `SUSHI_DSV41_BURST_EDIT=1` widens verify passes (matches `NAX_ROWS_MAX`).
+pub const max_verify_slack: u32 = 64;
+
+/// Runtime BurstEdit & wide-verify configuration (`SUSHI_DSV41_BURST_EDIT=1`, optional `SUSHI_DSV41_BURST_MAX_ROWS`,
+/// optional `SUSHI_DSV41_BURST_EXACT_T0`). Off by default so baseline control runs stay bit-identical.
+pub const BurstEditConfig = struct {
+    enabled: bool = false,
+    max_rows: u32 = ring_slack,
+    exact_t0: bool = true,
+};
+
+fn parseEnvToggle(raw_opt: ?[]const u8, default: bool) bool {
+    const raw = raw_opt orelse return default;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return default;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return default;
+}
+
+pub fn parseBurstEditConfig(raw_on: ?[]const u8, raw_max_rows: ?[]const u8, raw_exact_t0: ?[]const u8) BurstEditConfig {
+    const enabled = parseEnvToggle(raw_on, false);
+    if (!enabled) return .{};
+    const requested_rows: u32 = if (raw_max_rows) |r| blk: {
+        const s = std.mem.trim(u8, r, " \t\r\n");
+        break :blk std.fmt.parseInt(u32, s, 10) catch max_verify_slack;
+    } else max_verify_slack;
+    return .{
+        .enabled = true,
+        .max_rows = std.math.clamp(requested_rows, ring_slack, max_verify_slack),
+        .exact_t0 = parseEnvToggle(raw_exact_t0, true),
+    };
+}
+
+pub fn burstEditConfig() BurstEditConfig {
+    if (comptime @import("build_options").test_seams) {
+        if (@import("../test_seam_cells.zig").state().burst_edit_override) |ov| {
+            return .{
+                .enabled = ov.enabled,
+                .max_rows = if (ov.enabled) std.math.clamp(ov.max_rows, ring_slack, max_verify_slack) else ring_slack,
+                .exact_t0 = ov.exact_t0,
+            };
+        }
+    }
+    const raw_on: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EDIT")) |p| std.mem.span(p) else null;
+    const raw_max: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_MAX_ROWS")) |p| std.mem.span(p) else null;
+    const raw_exact: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_BURST_EXACT_T0")) |p| std.mem.span(p) else null;
+    return parseBurstEditConfig(raw_on, raw_max, raw_exact);
+}
+
+/// Active verify ring slack (`16` when BurstEdit is off; up to `64` when `SUSHI_DSV41_BURST_EDIT=1`).
+pub fn verifySlack() u32 {
+    return burstEditConfig().max_rows;
+}
+
+/// True when `slack` is a valid verify rollback slack: `0` (no verify slack) or `ring_slack..=max_verify_slack`.
+pub fn isValidVerifySlackCap(slack: usize) bool {
+    return slack == 0 or (slack >= ring_slack and slack <= max_verify_slack);
+}
+
+/// True when `cap` is a valid window ring row capacity for `base_window`: `base_window + slack` for a valid verify slack.
+pub fn isValidWindowCap(cap: usize, base_window: usize) bool {
+    if (cap < base_window) return false;
+    return isValidVerifySlackCap(cap - base_window);
+}
+
+/// Self-identifying footer appended by `dsv41_snapshot.packState` whenever `slack > ring_slack` so
+/// `unpackRestoredState` never suffers byte-length collisions across `(has_ds, slack)` pairs (e.g.
+/// `stq_tiny_config` where `layers=8, window=8, n_mtp=3` makes `(true, 16)` and `(false, 19)` identical
+/// in raw byte length). Legacy `slack in {0, ring_slack}` buffers stay untagged and wire-compatible.
+pub const packed_slack_footer_magic = "DS41SLK1";
+pub const packed_slack_footer_bytes: usize = packed_slack_footer_magic.len + 2;
+
+pub const PackedStateLayout = struct {
+    has_ds: bool,
+    slack: usize,
+    payload_len: usize,
+};
+
+pub fn packedStateTotalBytes(c: *const Config, base_non_win_bytes: usize, win_row_bytes: usize, has_ds: bool, slack: usize) usize {
+    const win_rows: usize = @as(usize, c.layers) * (@as(usize, c.window) + slack) +
+        (if (has_ds) @as(usize, c.n_mtp) * @as(usize, c.window) else 0);
+    return base_non_win_bytes + win_rows * win_row_bytes;
+}
+
+/// Unambiguously resolves `(has_ds, slack, payload_len)` for a packed state buffer:
+/// 1. Explicit `DS41SLK1` footer (`slack > ring_slack`, or any tagged buffer) verified against expected length.
+/// 2. Legacy untagged standard layouts `{(false, 0), (false, ring_slack), (true, ring_slack)}` (strictly
+///    ordered in byte length on every valid config, so `(true, 16)` never mis-matches `(false, 19)`).
+/// 3. Fallback untagged wider slacks `ring_slack + 1 ..= max_verify_slack`, accepted only when unique
+///    across all `(cand_ds, sl)` pairs (multi-match ambiguity returns `error.Dsv41CheckpointMismatch`).
+pub fn resolvePackedStateLayout(
+    c: *const Config,
+    base_non_win_bytes: usize,
+    win_row_bytes: usize,
+    dst_has_ds: bool,
+    dst_slack: usize,
+    src: []const u8,
+) error{Dsv41CheckpointMismatch}!PackedStateLayout {
+    if (src.len >= packed_slack_footer_bytes and
+        std.mem.eql(u8, src[src.len - packed_slack_footer_bytes ..][0..packed_slack_footer_magic.len], packed_slack_footer_magic))
+    {
+        const ds_byte = src[src.len - 2];
+        const sl_byte = src[src.len - 1];
+        const payload_len = src.len - packed_slack_footer_bytes;
+        if (ds_byte <= 1 and isValidVerifySlackCap(sl_byte)) {
+            const has_ds = ds_byte == 1;
+            if (!has_ds or c.n_mtp > 0) {
+                if (payload_len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, has_ds, sl_byte)) {
+                    return .{ .has_ds = has_ds, .slack = sl_byte, .payload_len = payload_len };
+                }
+            }
+        }
+    }
+
+    // Legacy standard layouts (`slack in {0, ring_slack}`): strictly distinct in byte length whenever
+    // `layers > 0`, `ring_slack > 0`, and (`n_mtp == 0` or `window > 0`). Check these before wider slacks
+    // so an untagged `(true, 16)` never collides with `(false, 19)` even when `dst` uses wider slack.
+    const legacy = [_]struct { has_ds: bool, slack: usize }{
+        .{ .has_ds = false, .slack = 0 },
+        .{ .has_ds = false, .slack = ring_slack },
+        .{ .has_ds = true, .slack = ring_slack },
+    };
+    for (legacy) |cand| {
+        if (cand.has_ds and c.n_mtp == 0) continue;
+        if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand.has_ds, cand.slack)) {
+            return .{ .has_ds = cand.has_ds, .slack = cand.slack, .payload_len = src.len };
+        }
+    }
+
+    // Untagged wider slacks (`17..=max_verify_slack`): scan all candidates and reject multi-match ambiguity.
+    // Check `(dst_has_ds, dst_slack)` only as part of the full uniqueness scan so colliding configs reject
+    // untagged ambiguous buffers instead of guessing.
+    _ = dst_has_ds;
+    _ = dst_slack;
+    var found: ?PackedStateLayout = null;
+    inline for ([_]bool{ false, true }) |cand_ds| {
+        if (!cand_ds or c.n_mtp > 0) {
+            var sl: usize = ring_slack + 1;
+            while (sl <= max_verify_slack) : (sl += 1) {
+                if (src.len == packedStateTotalBytes(c, base_non_win_bytes, win_row_bytes, cand_ds, sl)) {
+                    if (found != null) return error.Dsv41CheckpointMismatch;
+                    found = .{ .has_ds = cand_ds, .slack = sl, .payload_len = src.len };
+                }
+            }
+        }
+    }
+    return found orelse error.Dsv41CheckpointMismatch;
+}
 /// The exclusive upper bound of a `swiglu_limit`: the STQ paths narrow it to `c_int`, and the largest `f32` below
 /// `maxInt(c_int)` is the last value that narrowing takes.
 pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
@@ -494,7 +643,7 @@ pub const Config = struct {
         const slack_on = has_dspark or has_verify_slack;
         if (!slack_on) return base;
         const ds_rows: u64 = if (has_dspark) @as(u64, self.n_mtp) *| self.window else 0;
-        const slack_rows: u64 = @as(u64, self.layers) *| ring_slack;
+        const slack_rows: u64 = @as(u64, self.layers) *| verifySlack();
         return base +| (ds_rows +| slack_rows) *| self.head_dim *| act_bytes;
     }
 
@@ -739,6 +888,55 @@ pub fn stochasticDraftEnabled() bool {
     return v;
 }
 
+/// Pure parser for cumulative survival cutoff env vars (`SUSHI_DSV41_SURV_CUTOFF`,
+/// `SUSHI_DSV41_VERIFY_MASK_TAU`): finite float in `(0.0, 1.0]` enables the cutoff,
+/// while null/empty/`0`/`off`/`false`/out-of-range disables (`0.0`).
+pub fn parseCutoffTau(raw: ?[]const u8) f32 {
+    const text = raw orelse return 0.0;
+    const s = std.mem.trim(u8, text, " \t\r\n");
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return 0.0;
+    const v = std.fmt.parseFloat(f32, s) catch return 0.0;
+    if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return 0.0;
+    return v;
+}
+
+var surv_cutoff_env: ?f32 = null;
+pub inline fn survCutoffForTestPtr() *?f32 {
+    return &@import("../test_seam_cells.zig").state().surv_cutoff_override;
+}
+
+/// Opt-in cumulative survival cutoff (`SUSHI_DSV41_SURV_CUTOFF`, default off = `0.0`):
+/// truncates DSpark verify rows whose cumulative survival `prod(p_1..p_k) < tau` before verify dispatch.
+pub fn survCutoff() f32 {
+    if (comptime @import("build_options").test_seams) {
+        if (survCutoffForTestPtr().*) |v| return v;
+    }
+    if (surv_cutoff_env) |v| return v;
+    const v = parseCutoffTau(if (std.c.getenv("SUSHI_DSV41_SURV_CUTOFF")) |raw| std.mem.span(raw) else null);
+    surv_cutoff_env = v;
+    return v;
+}
+
+var verify_mask_tau_env: ?f32 = null;
+pub inline fn verifyMaskTauForTestPtr() *?f32 {
+    return &@import("../test_seam_cells.zig").state().verify_mask_tau_override;
+}
+
+/// Opt-in in-graph MoE routing mask threshold (`SUSHI_DSV41_VERIFY_MASK_TAU`, default off = `0.0`):
+/// during verify passes, low-survival tail rows copy the last kept row's MoE expert picks so expert
+/// dedup skips loading dead-tail experts, while acceptance is strictly bounded to unmasked rows.
+/// Row-copy multiplicity inflation can introduce ~1-ULP EXL3 `p1PreparedArm` drift under `SGS > 4`;
+/// use `SUSHI_DSV41_SURV_CUTOFF` when strict `T=0` bit-exactness is required.
+pub fn verifyMaskTau() f32 {
+    if (comptime @import("build_options").test_seams) {
+        if (verifyMaskTauForTestPtr().*) |v| return v;
+    }
+    if (verify_mask_tau_env) |v| return v;
+    const v = parseCutoffTau(if (std.c.getenv("SUSHI_DSV41_VERIFY_MASK_TAU")) |raw| std.mem.span(raw) else null);
+    verify_mask_tau_env = v;
+    return v;
+}
+
 pub const vision_quant_group: u32 = 128;
 
 pub fn visionQuantizesAtLoad(key: []const u8, bf16: bool, shape: []const u64) bool {
@@ -832,7 +1030,7 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
         d.targets[i] = lid;
     }
     d.n_targets = @intCast(targets.len);
-    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
+    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.rank > std.math.maxInt(c_int) or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
         return refuse("DSpark geometry (block {d}, {d} stages, rank {d}, experts {d}, top-k {d})", .{ d.block, c.n_mtp, d.rank, d.experts, d.top_k });
     return d;
 }
@@ -971,13 +1169,20 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
+    const max_c_int: u32 = std.math.maxInt(c_int);
     const yarn_f32: f32 = @floatCast(c.yarn_factor);
     const rope_theta_f32: f32 = @floatCast(c.rope_theta);
     const comp_theta_f32: f32 = @floatCast(c.compress_rope_theta);
-    if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
-        c.head_dim > max_head_dim or c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
+    const q_proj_dim = std.math.mul(u64, c.heads, c.head_dim) catch std.math.maxInt(u64);
+    const o_lora_dim = std.math.mul(u64, c.o_groups, c.o_lora) catch std.math.maxInt(u64);
+    const hc_dim = std.math.mul(u64, 4, c.dim) catch std.math.maxInt(u64);
+    if (c.vocab == 0 or c.vocab > max_c_int or c.layers == 0 or c.layers > max_layers or
+        c.dim == 0 or c.dim > max_c_int or hc_dim > max_c_int or
+        c.heads == 0 or c.heads > max_c_int or c.head_dim == 0 or c.head_dim > max_head_dim or q_proj_dim > max_c_int or
+        c.q_lora == 0 or c.q_lora > max_c_int or c.o_lora == 0 or c.o_lora > max_c_int or o_lora_dim > max_c_int or
+        c.moe_inter == 0 or c.moe_inter > max_c_int or c.max_pos == 0 or c.max_pos > max_c_int or
         c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or c.window > max_window or
-        c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
+        c.experts == 0 or c.experts > std.math.maxInt(u16) or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
         !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
         !std.math.isFinite(rope_theta_f32) or !(rope_theta_f32 > 0) or
         !std.math.isFinite(comp_theta_f32) or !(comp_theta_f32 > 0) or
@@ -997,8 +1202,9 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.index_heads = try uint(u32, text, "index_n_heads");
     c.index_head_dim = try uint(u32, text, "index_head_dim");
     c.index_topk = try uint(u32, text, "index_topk");
-    if (c.index_head_dim > max_index_head_dim or c.index_topk > max_index_topk)
-        return refuse("index geometry (head_dim {d}, top-k {d})", .{ c.index_head_dim, c.index_topk });
+    const idx_proj_dim = std.math.mul(u64, c.index_heads, c.index_head_dim) catch std.math.maxInt(u64);
+    if (c.index_heads > max_c_int or c.index_head_dim > max_index_head_dim or idx_proj_dim > max_c_int or c.index_topk > max_index_topk)
+        return refuse("index geometry (heads {d}, head_dim {d}, top-k {d})", .{ c.index_heads, c.index_head_dim, c.index_topk });
     if (field(text, "candidate_source_layer_id")) |v| {
         if (v != .integer) return refuse("candidate_source_layer_id is not an integer", .{});
         c.cand_source = std.math.cast(i32, v.integer) orelse return refuse("candidate_source_layer_id is out of range", .{});
@@ -1066,8 +1272,13 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             e.pad_id = try uint(u32, text, "engram_pad_token_id");
             e.compressed_vocab = try uint(u32, text, "engram_compressed_vocab_size");
             if (e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or
-                e.head_dim == 0 or e.head_dim % 32 != 0 or e.compressed_vocab == 0 or e.vocab_size == 0)
+                e.head_dim == 0 or e.head_dim > max_c_int / 2 or e.head_dim % 32 != 0 or
+                e.compressed_vocab == 0 or e.compressed_vocab > max_c_int or e.vocab_size == 0)
                 return refuse("engram geometry ({d}-grams, {d} heads x {d})", .{ e.max_ngram, e.heads, e.head_dim });
+            for (0..e.n) |i| {
+                const stride = std.math.mul(u32, 10007, e.hash_ids[i]) catch return refuse("engram seed overflow", .{});
+                _ = std.math.add(u32, e.seed, stride) catch return refuse("engram seed overflow", .{});
+            }
         }
         c.engram = e;
     }
@@ -1314,7 +1525,7 @@ pub fn releaseStqForTest() !Config {
 }
 
 /// `DSV41_STQ_TINY`'s config: the release's layout of layers at a tiny width, three rate groups a layer.
-const stq_tiny_config =
+pub const stq_tiny_config =
     \\{"model_type": "deepseek_v41", "image_token_id": 129264,
     \\ "text_config": {"vocab_size": 256, "hidden_size": 256, "moe_intermediate_size": 128, "num_hidden_layers": 8,
     \\  "num_attention_heads": 2, "num_key_value_heads": 1, "hidden_act": "silu", "head_dim": 128, "qk_rope_head_dim": 16,
@@ -1766,4 +1977,92 @@ test "dsv41 config: layer 20 cannot borrow ratio-2 picks for ratio-1 rows" {
     _ = try parse(text, root);
     text.get("index_source_layer_ids").?.array.items[3].integer = 21;
     try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 config: BurstEdit env parsing defaults off, clamps max_rows to [16..64], and respects test_seam_cells override" {
+    // Off by default: ring_slack=16, exact_t0=true.
+    const off = parseBurstEditConfig(null, "64", "0");
+    try testing.expect(!off.enabled);
+    try testing.expectEqual(ring_slack, off.max_rows);
+    try testing.expect(off.exact_t0);
+
+    // Enabled default: max_rows=64, exact_t0=true.
+    const on = parseBurstEditConfig("1", null, null);
+    try testing.expect(on.enabled);
+    try testing.expectEqual(max_verify_slack, on.max_rows);
+    try testing.expect(on.exact_t0);
+
+    // Clamping and exact_t0=0.
+    const lo = parseBurstEditConfig("true", "8", "false");
+    try testing.expect(lo.enabled);
+    try testing.expectEqual(ring_slack, lo.max_rows);
+    try testing.expect(!lo.exact_t0);
+
+    const hi = parseBurstEditConfig("on", "128", "1");
+    try testing.expect(hi.enabled);
+    try testing.expectEqual(max_verify_slack, hi.max_rows);
+    try testing.expect(hi.exact_t0);
+
+    const mid = parseBurstEditConfig("1", "32", null);
+    try testing.expectEqual(@as(u32, 32), mid.max_rows);
+
+    // Test seam override controls verifySlack() cleanly.
+    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved = seam.*;
+    defer seam.* = saved;
+    seam.* = .{ .enabled = true, .max_rows = 48, .exact_t0 = true };
+    try testing.expectEqual(@as(u32, 48), verifySlack());
+    seam.* = .{ .enabled = false, .max_rows = 64, .exact_t0 = true };
+    try testing.expectEqual(ring_slack, verifySlack());
+}
+
+test "dsv41 config: parseCutoffTau and survCutoff/verifyMaskTau test overrides" {
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau(null));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau(""));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("0"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("off"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("FALSE"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("-0.12"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("1.01"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("nan"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("inf"));
+    try testing.expectEqual(@as(f32, 0.0), parseCutoffTau("bogus"));
+    try testing.expectApproxEqAbs(@as(f32, 0.05), parseCutoffTau("0.05"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.12), parseCutoffTau(" 0.12\n"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.20), parseCutoffTau("0.20"), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), parseCutoffTau("1.0"), 1e-6);
+
+    const prev_s = survCutoffForTestPtr().*;
+    const prev_m = verifyMaskTauForTestPtr().*;
+    defer {
+        survCutoffForTestPtr().* = prev_s;
+        verifyMaskTauForTestPtr().* = prev_m;
+    }
+    survCutoffForTestPtr().* = 0.12;
+    verifyMaskTauForTestPtr().* = 0.20;
+    try testing.expectApproxEqAbs(@as(f32, 0.12), survCutoff(), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.20), verifyMaskTau(), 1e-6);
+}
+
+test "dsv41 config: rejects oversized c_int dimensions and u16 routed experts" {
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 3000000000" },
+        .{ .from = "\"n_routed_experts\": 384", .to = "\"n_routed_experts\": 70000" },
+        .{ .from = "\"hidden_size\": 5120", .to = "\"hidden_size\": 2147483648" },
+        .{ .from = "\"num_attention_heads\": 64", .to = "\"num_attention_heads\": 2147483648" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 2147483648" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 2147483648" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 2147483648" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 3000000000" },
+        .{ .from = "\"index_n_heads\": 32", .to = "\"index_n_heads\": 2147483648" },
+        .{ .from = "\"engram_head_dim\": 256", .to = "\"engram_head_dim\": 2147483648" },
+        .{ .from = "\"engram_compressed_vocab_size\": 99092", .to = "\"engram_compressed_vocab_size\": 3000000000" },
+        .{ .from = "\"dspark_markov_rank\": 256", .to = "\"dspark_markov_rank\": 2147483648" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, release_config));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
+    }
 }

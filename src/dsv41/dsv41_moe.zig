@@ -555,8 +555,9 @@ fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 
-fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A) exl3.rate_groups.CallbackResult(A) {
-    return .from(loop_ops.loraDown(s, x, a_t));
+fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A, out: *A) callconv(.c) exl3.rate_groups.CallbackResult(void) {
+    out.* = loop_ops.loraDown(s, x, a_t) catch |err| return .fail(err);
+    return .success();
 }
 
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
@@ -871,11 +872,58 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
 
-/// `r`: the router's picks, made in the caller's scope so the hc split they may carry outlives this one.
+/// Pure host helper for in-graph MoE verify routing masking: builds `[0, 1, ..., exact - 1, exact - 1, ..., exact - 1]`
+/// when `1 <= exact_rows < rows <= ring_slack`, or returns `null` when masking is inactive.
+pub fn verifyMaskRowRemap(rows: usize, exact_rows: usize, out: *[cfg_mod.ring_slack]i32) ?[]const i32 {
+    if (exact_rows == 0 or exact_rows >= rows or rows > cfg_mod.ring_slack) return null;
+    for (0..rows) |row| {
+        out[row] = @intCast(if (row < exact_rows) row else exact_rows - 1);
+    }
+    return out[0..rows];
+}
+
+/// Copies row `exact - 1`'s routed expert picks (`idx`, and `local` when pre-mapped) onto masked tail
+/// rows `exact..rows-1` in-graph on GPU (zero host sync), so MoE expert dedup skips loading dead-tail
+/// experts while acceptance is strictly bounded to `0..exact-1`. Both TP2 ranks run this identically.
+/// Strictly opt-in (`SUSHI_DSV41_VERIFY_MASK_TAU`): because copying row `exact - 1`'s picks inflates
+/// its expert multiplicity in the verify batch, EXL3 `p1PreparedArm` under `SGS > 4` can introduce
+/// ~1-ULP drift relative to unmasked/serial decode (use `SUSHI_DSV41_SURV_CUTOFF` for 100% `T=0`
+/// bit-exactness and `T>0` distribution-exactness).
+/// When `sh` is provided, caches the 1D remap array once per forward on `Shared` so multi-layer forwards
+/// spend 1 host-ring allocation instead of one per layer.
+pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, sh: ?*Shared, r: kernels.Routes) !kernels.Routes {
+    if (li >= ctx.cfg.layers) return r;
+    var remap_buf: [cfg_mod.ring_slack]i32 = undefined;
+    const remap = verifyMaskRowRemap(rows, ctx.verify_mask_exact_rows, &remap_buf) orelse return r;
+    const remap_arr: A = blk: {
+        if (sh) |s_ptr| {
+            if (s_ptr.verify_mask_remap.ctx != null and s_ptr.verify_mask_rows == rows and s_ptr.verify_mask_exact == ctx.verify_mask_exact_rows) {
+                break :blk s_ptr.verify_mask_remap;
+            }
+            if (s_ptr.verify_mask_remap.ctx != null) {
+                _ = mlx.mlx_array_free(s_ptr.verify_mask_remap);
+                s_ptr.verify_mask_remap = none;
+            }
+            const made = try sc.ints(remap, &.{ci(rows)});
+            s_ptr.verify_mask_remap = sc.out(made);
+            s_ptr.verify_mask_rows = rows;
+            s_ptr.verify_mask_exact = ctx.verify_mask_exact_rows;
+            break :blk s_ptr.verify_mask_remap;
+        }
+        break :blk try sc.ints(remap, &.{ci(rows)});
+    };
+    var masked = r;
+    masked.idx = try sc.take(r.idx, remap_arr, 0);
+    if (r.local.ctx != null) masked.local = try sc.take(r.local, remap_arr, 0);
+    return masked;
+}
+
+/// `r_in`: the router's picks, made in the caller's scope so the hc split they may carry outlives this one.
 /// `ride`: arrays independent of the router (the FFN's hc split) that go out with its picks.
 /// `expand`: the stream the sum is expanded into, which the route-spec queue and a resident layer take (`foldsExpand`);
 /// the result is then the new stream.
-pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Routes, ride: []const A, expand: ?Expand) !A {
+pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r_in: kernels.Routes, ride: []const A, expand: ?Expand) !A {
+    const r = try applyVerifyRouteMask(sc, ctx, li, dim(h, 0), sh, r_in);
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const pf = ctx.prof(dim(h, 0));
@@ -2124,4 +2172,60 @@ test "dsv41 sqrtSoftplus matches sqrt(log1p(exp(x))) across finite, extreme, and
     try testing.expectEqual(@as(f32, 0.0), sqrtSoftplus(-std.math.inf(f32)));
     try testing.expect(std.math.isPositiveInf(sqrtSoftplus(std.math.inf(f32))));
     try testing.expect(std.math.isNan(sqrtSoftplus(std.math.nan(f32))));
+}
+
+test "dsv41 moe: verifyMaskRowRemap and applyVerifyRouteMask guard invariants" {
+    const testing = std.testing;
+    var buf: [cfg_mod.ring_slack]i32 = undefined;
+    try testing.expect(verifyMaskRowRemap(6, 0, &buf) == null);
+    try testing.expect(verifyMaskRowRemap(6, 6, &buf) == null);
+    try testing.expect(verifyMaskRowRemap(6, 7, &buf) == null);
+    try testing.expect(verifyMaskRowRemap(0, 0, &buf) == null);
+    try testing.expect(verifyMaskRowRemap(cfg_mod.ring_slack + 1, 2, &buf) == null);
+
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 2, 2, 2 }, verifyMaskRowRemap(6, 3, &buf).?);
+    try testing.expectEqualSlices(i32, &.{ 0, 0, 0, 0 }, verifyMaskRowRemap(4, 1, &buf).?);
+    try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 3, 4, 4 }, verifyMaskRowRemap(6, 5, &buf).?);
+
+    // Pure-host pass-through checks (no GPU stream needed): DSpark layers (li >= layers),
+    // disabled mask (exact == 0), and full exact width (exact >= rows) are zero-op pass-throughs.
+    const cfg: Config = .{ .layers = 4 };
+    var experts: Experts = .{ .resident = &.{} };
+    const routes: kernels.Routes = .{ .idx = none, .wts = none, .logits = none, .local = none };
+    var sc: Scope = .{ .a = testing.allocator, .s = .{ .ctx = null } };
+    var ctx: MoeCtx = .{
+        .gpa = testing.allocator,
+        .s = .{ .ctx = null },
+        .cfg = &cfg,
+        .layers = &.{},
+        .experts = &experts,
+        .dspark = null,
+        .act = .float32,
+        .fused = false,
+        .shared_fold = false,
+        .sync_layers = false,
+        .route_spec = false,
+        .route_spec_rebuilds = 0,
+        .prefetch_lead_rows = 0,
+        .prefetch_n = 0,
+        .prefetch_m = 0,
+        .pipe_depth = 0,
+        .rows = .{},
+        .prefill_int8 = false,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+        .verify_mask_exact_rows = 2,
+    };
+
+    const stage_res = try applyVerifyRouteMask(&sc, ctx, 4, 4, null, routes);
+    try testing.expectEqual(routes.idx.ctx, stage_res.idx.ctx);
+
+    ctx.verify_mask_exact_rows = 0;
+    const off_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, null, routes);
+    try testing.expectEqual(routes.idx.ctx, off_res.idx.ctx);
+
+    ctx.verify_mask_exact_rows = 4;
+    const full_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, null, routes);
+    try testing.expectEqual(routes.idx.ctx, full_res.idx.ctx);
 }

@@ -915,6 +915,7 @@ fn runResponsesGeneration(
         .kv_quant_override = cfg.kv_quant_override,
         .thought = armed.thoughtPtr().?,
         .request_id = req_id,
+        .return_progress = sink.progress != null,
     };
 
     if (cfg.is_stream) {
@@ -1243,6 +1244,8 @@ fn handleResponsesInner(
         .seq = seq_num,
         .surface_budget = armed.surface_budget,
         .request_tools = root.get("tools"),
+        .response_id = owned_echo.resp_id,
+        .progress = if (cfg.is_stream and req.returnProgress()) stream_pump.ProgressTracker.init(prompt_ids.len) else null,
     };
     defer sink.deinit();
 
@@ -1888,6 +1891,8 @@ const ResponsesSink = struct {
     allocator: std.mem.Allocator,
     stream: *Conn,
     seq: *u64,
+    response_id: []const u8 = "",
+    progress: ?stream_pump.ProgressTracker = null,
     surface_budget: i32 = -1,
     request_tools: ?std.json.Value = null,
     next_item_index: u32 = 0,
@@ -1900,6 +1905,29 @@ const ResponsesSink = struct {
     delivered_content: std.ArrayList(u8) = .empty,
     call_item_id: ?[]u8 = null,
     call_item_index: u32 = 0,
+
+    pub fn onOpen(self: *ResponsesSink) !void {
+        if (self.progress) |*tracker| try tracker.emitInitial(self.stream.io, self);
+    }
+
+    pub fn onIdleProgress(self: *ResponsesSink, slot: *const scheduler_mod.Slot) !bool {
+        if (self.progress) |*tracker| return tracker.onIdle(self.stream.io, slot, self);
+        return false;
+    }
+
+    pub fn onTokenProgress(self: *ResponsesSink, slot: *const scheduler_mod.Slot) !void {
+        if (self.progress) |*tracker| try tracker.onFirstToken(self.stream.io, slot, self);
+    }
+
+    pub fn emitProgress(self: *ResponsesSink, total: u64, cache: u64, processed: u64, time_ms: u64) !void {
+        const payload = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "response.in_progress",
+            .response = .{ .id = self.response_id, .object = "response", .status = "in_progress" },
+            .prompt_progress = .{ .total = total, .cache = cache, .processed = processed, .time_ms = time_ms },
+        }, .{});
+        defer self.allocator.free(payload);
+        try http_conn.sendResponsesEvent(self.allocator, self.stream, self.seq, "response.in_progress", payload);
+    }
 
     pub fn deinit(self: *ResponsesSink) void {
         if (self.streamed_reasoning_id) |id| self.allocator.free(id);
@@ -3047,7 +3075,7 @@ test "responses SSE characterization: created, reasoning, message, function_call
     var driver = Driver{ .sch = &sch, .tokens = seq_tokens.items };
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
     const req_body =
-        \\{"model":"m","input":"hi","stream":true,"store":false,"tools":[{"type":"function","name":"get_time","parameters":{"type":"object"}}]}
+        \\{"model":"m","input":"hi","stream":true,"store":false,"return_progress":true,"tools":[{"type":"function","name":"get_time","parameters":{"type":"object"}}]}
     ;
     handleResponses(a, &conn, req_body, &lm, .{}) catch |err| {
         driver.shutdown();
@@ -3084,17 +3112,28 @@ test "responses SSE characterization: created, reasoning, message, function_call
     try testing.expect(std.mem.indexOf(u8, raw, "\"text\":\"r\"") != null);
 
     var expected_seq: i64 = 0;
+    var progress_count: usize = 0;
+    const last_progress = std.mem.lastIndexOf(u8, raw, "\"prompt_progress\"").?;
+    try testing.expect(last_progress > in_prog and last_progress < rs);
     var lines = std.mem.splitScalar(u8, raw, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "data: {")) continue;
         const p = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
         defer p.deinit();
+        if (p.value.object.get("prompt_progress")) |progress| {
+            try testing.expectEqualStrings("response.in_progress", p.value.object.get("type").?.string);
+            const total = progress.object.get("total").?.integer;
+            try testing.expect(total > 0);
+            try testing.expectEqual(if (progress_count == 0) @as(i64, 0) else total, progress.object.get("processed").?.integer);
+            progress_count += 1;
+        }
         if (p.value.object.get("sequence_number")) |sn| {
             try testing.expectEqual(expected_seq, sn.integer);
             expected_seq += 1;
         }
     }
     try testing.expect(expected_seq > 5);
+    try testing.expectEqual(@as(usize, 2), progress_count);
 }
 
 fn initResponsesTestModel(
@@ -4832,8 +4871,8 @@ pub fn handleResponsesWebSocket(
 ) !void {
     ws_mod.handshake(ws_mod.Transport.from(Conn, stream), headers) catch |err| switch (err) {
         error.WsHandshake => {
-            log.warn("WS handshake refused: no Sec-WebSocket-Key\n", .{});
-            return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs its Sec-WebSocket-Key header", 400);
+            log.warn("WS handshake refused: missing or invalid Sec-WebSocket-Key\n", .{});
+            return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "A WebSocket upgrade needs a valid Sec-WebSocket-Key header", 400);
         },
         else => return err,
     };

@@ -464,6 +464,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var qwen4_35b = false;
     var dsv41 = false;
     var nano = false;
+    var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
         recommended += 1;
@@ -476,12 +477,18 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             qwen4_35b = true;
         } else if (std.mem.startsWith(u8, line, "deepseek-v4.1-flash:1.75bpw")) {
             dsv41 = true;
-        } else if (std.mem.startsWith(u8, line, "nemochonk-nano:lossless")) nano = true;
+        } else if (std.mem.startsWith(u8, line, "nemochonk-nano:lossless")) {
+            nano = true;
+        } else if (std.mem.startsWith(u8, line, "hy4.1-flash:2.25bpw")) {
+            hy4 = true;
+        }
     }
     try testing.expect(qwen and qwen4_35b and dsv41);
     const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
+    const has_hy4 = @hasField(@import("arch/registry.zig").Tag, "hy4flash");
     try testing.expectEqual(has_nano, nano);
-    try testing.expectEqual(@as(usize, if (has_nano) 4 else 3), recommended);
+    try testing.expectEqual(has_hy4, hy4);
+    try testing.expectEqual(@as(usize, 3) + @intFromBool(has_nano) + @intFromBool(has_hy4), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 
@@ -581,7 +588,8 @@ test "cli: every short name is a published Sushi pack" {
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
-            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
+            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
+            std.mem.startsWith(u8, a.repo, "beamster/Hy4.1-Flash-Sushi-STQ"));
     }
 }
 

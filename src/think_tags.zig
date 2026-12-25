@@ -2446,8 +2446,8 @@ pub const ThinkScan = struct {
     /// was real at token N is payload at token N+k. With no call opener the close is
     /// stable and latching is exact.
     saw_tool_marker: bool = false,
-    /// Latest `<function` / `<invoke` opener whose 256B `name=` window is still active, or null.
-    /// Avoids a 256B 6-pass lookback on every token when no attribute opener is nearby.
+    /// Latest `<function` / `<invoke` opener whose 512B `name=` window is still active, or null.
+    /// Avoids a 521B lookback on every token when no attribute opener is nearby.
     last_attr_opener: ?usize = null,
     /// Whether an initial thought may close from byte 0 (`(enable_thinking or prompt_opened_think) and !think_closed`).
     /// When false, only a closer after an opener in the buffer closes a thought, so stray closers in prose never latch.
@@ -2479,6 +2479,9 @@ pub const ThinkScan = struct {
     /// substring search needs so a needle split across two arrivals is caught.
     /// `<|channel>thought` is the longest at 17.
     const substr_overlap: usize = 16;
+
+    /// Attribute lookahead window matching `tool_reading.invokeReadsAsCall` (512B past the tag opener).
+    const attr_opener_win: usize = "<function".len + 512;
 
     pub fn reset(self: *ThinkScan) void {
         self.* = .{ .reading = self.reading };
@@ -2552,7 +2555,7 @@ pub const ThinkScan = struct {
                         self.saw_channel_close = true;
                 };
             }
-            // Scan only `buf[from..]` (16B overlap) plus any active `last_attr_opener` 256B `name=` window.
+            // Scan only `buf[from..]` (16B overlap) plus any active `last_attr_opener` window.
             if (!self.saw_tool_marker) self.scanCallMarkers(buf, from);
             self.followSpan(buf);
             // The open scan takes the FULL buffer with a start offset: it
@@ -2568,6 +2571,8 @@ pub const ThinkScan = struct {
                     self.close = tool_reading.outsideCalls(self.reading, self.opened, buf, @max(tags_from, cf), .think_close);
                 };
                 if (!self.saw_tool_marker) self.updateTrailingUnclosed(buf, tags_from);
+            } else {
+                self.floor = if (self.floor) |f| @min(f, from) else from;
             }
             self.checked_upto = buf.len;
         }
@@ -2605,7 +2610,7 @@ pub const ThinkScan = struct {
             return;
         }
     }
-    /// Single-pass call-marker check over `buf[start..]` plus any active `last_attr_opener` 256B window.
+    /// Single-pass call-marker check over `buf[start..]` plus any active `last_attr_opener` window.
     /// Enforces `<tool` follow-byte validation (`>`, ` `, `\t`, `\n`, `_`) so prose `<toolkit>`/`<toolbar>` never
     /// false-latches `saw_tool_marker` into O(N^2) rescans.
     fn scanCallMarkers(self: *ThinkScan, buf: []const u8, start: usize) void {
@@ -2614,13 +2619,13 @@ pub const ThinkScan = struct {
             return;
         }
         if (self.last_attr_opener) |op| {
-            const win_end = @min(buf.len, op + 256);
+            const win_end = @min(buf.len, op + attr_opener_win);
             const scan_start = @max(op, self.checked_upto -| 4);
             if (scan_start < win_end and std.mem.indexOf(u8, buf[scan_start..win_end], "name=") != null) {
                 self.saw_tool_marker = true;
                 return;
             }
-            if (buf.len >= op + 256) self.last_attr_opener = null;
+            if (buf.len >= op + attr_opener_win) self.last_attr_opener = null;
         }
         var pos = start;
         while (std.mem.indexOfScalarPos(u8, buf, pos, '<')) |p| {
@@ -2658,28 +2663,36 @@ pub const ThinkScan = struct {
                     }
                 },
                 'f' => {
+                    if (std.mem.startsWith(u8, rest, FUNCTION_CALLS_TAG)) {
+                        self.saw_tool_marker = true;
+                        return;
+                    }
                     if (std.mem.startsWith(u8, rest, "<function")) {
                         const after = p + "<function".len;
                         if (after < buf.len and buf[after] == '=') {
                             self.saw_tool_marker = true;
                             return;
                         }
-                        const win_end = @min(buf.len, p + 256);
+                        const win_end = @min(buf.len, p + attr_opener_win);
                         if (std.mem.indexOf(u8, buf[p..win_end], "name=") != null) {
                             self.saw_tool_marker = true;
                             return;
                         }
-                        if (buf.len < p + 256) self.last_attr_opener = p;
+                        if (buf.len < p + attr_opener_win) {
+                            self.last_attr_opener = if (self.last_attr_opener) |cur| @max(cur, p) else p;
+                        }
                     }
                 },
                 'i' => {
                     if (std.mem.startsWith(u8, rest, "<invoke")) {
-                        const win_end = @min(buf.len, p + 256);
+                        const win_end = @min(buf.len, p + attr_opener_win);
                         if (std.mem.indexOf(u8, buf[p..win_end], "name=") != null) {
                             self.saw_tool_marker = true;
                             return;
                         }
-                        if (buf.len < p + 256) self.last_attr_opener = p;
+                        if (buf.len < p + attr_opener_win) {
+                            self.last_attr_opener = if (self.last_attr_opener) |cur| @max(cur, p) else p;
+                        }
                     }
                 },
                 else => {},

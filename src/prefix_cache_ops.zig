@@ -34,7 +34,9 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
         const sub = std.fmt.bufPrint(&buf, "{s}/{s}", .{ root_abs, dent.name }) catch continue;
         switch (dent.name[0]) {
             'e' => {
-                out.bytes +|= disk_placement.dirBytes(io, sub, seen);
+                const eb = disk_placement.dirBytes(io, sub, seen);
+                out.bytes +|= eb;
+                out.logical_bytes +|= eb;
                 var meta_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const meta_path = std.fmt.bufPrint(&meta_buf, "{s}/meta.json", .{sub}) catch continue;
                 const meta = std.Io.Dir.cwd().statFile(io, meta_path, .{}) catch continue;
@@ -47,6 +49,7 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
             'k' => if (std.mem.eql(u8, dent.name, "kvp")) {
                 const kb = disk_placement.dirBytes(io, sub, seen);
                 out.bytes +|= kb;
+                out.logical_bytes +|= kb;
                 out.kvp_bytes +|= kb;
             },
             else => {},
@@ -54,11 +57,12 @@ fn scanRoot(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, seen
     }
 }
 
-/// A content-addressed layer's `e<id>` records as `scanRoot` lists plain ones: their files' sizes, a linked file
+/// A content-addressed layer's physical footprint (`bytesBeyondEmpty`) plus logical entry sizes, a linked file
 /// once, and an entry per manifest. Read without opening the layer for writes, since a live tier may hold it.
 fn scanLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, out: *Namespace) void {
     const v = prefix_store.Store.open(allocator, io, root_abs, .{ .read_only = true }) catch return;
     defer v.close();
+    out.bytes +|= v.bytesBeyondEmpty();
     const top = v.iterate(allocator, "") catch return;
     defer prefix_store.Store.freeEntries(allocator, top);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -72,7 +76,7 @@ fn scanLayer(allocator: std.mem.Allocator, io: std.Io, root_abs: []const u8, out
             if (f.is_dir) continue;
             const st = v.stat(std.fmt.bufPrint(&buf, "{s}/{s}", .{ d.name, f.name }) catch continue) orelse continue;
             if (st.nlink > 1 and (seen.fetchPut(allocator, st.ino, {}) catch null) != null) continue;
-            out.bytes +|= st.size;
+            out.logical_bytes +|= st.size;
         }
         const meta = v.stat(std.fmt.bufPrint(&buf, "{s}/meta.json", .{d.name}) catch continue) orelse continue;
         out.entries += 1;

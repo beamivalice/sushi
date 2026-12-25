@@ -795,9 +795,19 @@ function tiers(rows, tc) {
  put($('tiers-foot'), t.cap ? cacheVolumeText(t.volume) : '');
 }
 
-const SPEC_MODES = [['mtp', 'MTP'], ['dspark', 'DSpark']];
-const BLOCK_MODES = [['dspark', 'DSpark']];
-const blockRows = (sp) => (BLOCK_MODES.map(([k]) => sp[k]).find((m) => m?.rounds) || sp.dspark)?.rows || {};
+const SPEC_MODES = [['mtp', 'MTP'], ['dspark', 'DSpark'], ['dfly2', 'DFly2.1']];
+const BLOCK_MODES = [['dspark', 'DSpark'], ['dfly2', 'DFly2.1']];
+function blockRows(sp) {
+ const out = {};
+ for (const [k] of BLOCK_MODES) {
+  const rows = sp[k]?.rows;
+  if (!rows) continue;
+  for (const [r, n] of Object.entries(rows)) {
+   if (n > 0) out[r] = (out[r] || 0) + n;
+  }
+ }
+ return out;
+}
 function specModes(sp) {
  if (!sp) { setHtml($('spec-modes'), ''); put($('spec-modes-foot'), ''); return; }
  const rows = [];
@@ -817,7 +827,7 @@ function specModes(sp) {
 function specRows(rows) {
  if (!rows) { bars('spec-rows', [], NOT_REPORTED); return; }
  const list = Object.entries(rows).map(([r, n]) => [+r, n]).sort((a, b) => a[0] - b[0]), total = list.reduce((a, [, n]) => a + n, 0);
- bars('spec-rows', list.map(([r, n]) => [r === 1 ? '1 token (no draft)' : `${r} tokens`, n, fmtInt(n), '--c4', { t: r === 1 ? '1 token verified (no draft)' : `${r} tokens verified`, rows: [['Rounds', `${fmtInt(n)} (${fmt(100 * n / total, 0)}%)`]], h: "One token is the model's own; every extra one is a drafted token being verified.", term: 'verifier rows per round' }]), 'No DSpark round yet');
+ bars('spec-rows', list.map(([r, n]) => [r === 1 ? '1 token (no draft)' : `${r} tokens`, n, fmtInt(n), '--c4', { t: r === 1 ? '1 token verified (no draft)' : `${r} tokens verified`, rows: [['Rounds', `${fmtInt(n)} (${fmt(100 * n / total, 0)}%)`]], h: "One token is the model's own; every extra one is a drafted token being verified.", term: 'verifier rows per round' }]), 'No DSpark / DFly2.1 round yet');
 }
 
 function acceptChart(id, evs, tEnd, size) {

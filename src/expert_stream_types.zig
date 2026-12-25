@@ -955,6 +955,18 @@ pub const EngineClient = struct {
         f(@ptrCast(self), hook);
     }
 
+    pub fn attachTestFillPool(self: *EngineClient) !void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) bool, .{ .name = "sushi_expert_io_tp_test_attach_fill_pool" });
+        if (!f(@ptrCast(self))) return error.OutOfMemory;
+    }
+
+    pub fn destroyTestFillPool(self: *EngineClient) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) void, .{ .name = "sushi_expert_io_tp_test_destroy_fill_pool" });
+        f(@ptrCast(self));
+    }
+
     pub fn acquireAliasLease(self: *EngineClient) !void {
         return call_mod.call("es_acquireAliasLease", .{@as(*anyopaque, @ptrCast(self))});
     }
@@ -1045,7 +1057,7 @@ pub const EngineClient = struct {
         const Wrap = struct {
             ctx: *anyopaque,
             ready: *const fn (*anyopaque, usize) anyerror!void,
-            fn trampoline(raw: *anyopaque, group: usize) err_name.Result(void) {
+            fn trampoline(raw: *anyopaque, group: usize) callconv(.c) err_name.CResult {
                 const w: *@This() = @ptrCast(@alignCast(raw));
                 return .from(w.ready(w.ctx, group));
             }
@@ -1304,6 +1316,10 @@ pub const EngineClient = struct {
         return call_mod.call("es_startAsyncWarmCache", .{@as(*anyopaque, @ptrCast(self))});
     }
 
+    pub fn startPrefetch(self: *EngineClient, credit: PrefetchCredit) !void {
+        return call_mod.call("es_startPrefetch", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
     pub fn startPrefetchWithProbe(self: *EngineClient, tag: []const u8, pct: u8, auto: bool, lead_rows: u8, check_targets_zero: bool) ?ProbeReadingClient {
         var out: ProbeReadingClient = undefined;
         if (!call_mod.call("es_startPrefetchWithProbe", .{ @as(*anyopaque, @ptrCast(self)), tag, pct, auto, lead_rows, check_targets_zero, @as(*anyopaque, @ptrCast(&out)) })) return null;
@@ -1350,8 +1366,14 @@ pub const EngineClient = struct {
         call_mod.call("es_stopPrefetcher", .{@as(*anyopaque, @ptrCast(self))});
     }
 
-    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) void {
-        call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) bool {
+        return call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
+    pub fn prefetchCredit(self: *const EngineClient) ?PrefetchCredit {
+        var out: PrefetchCredit = undefined;
+        if (!call_mod.call("es_prefetchCredit", .{ @as(*const anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(&out)) })) return null;
+        return out;
     }
 };
 

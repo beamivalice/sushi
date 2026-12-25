@@ -6,6 +6,7 @@ pub const tests = .{
     @import("mistral5_state.zig"),
     @import("mistral5_wide_res.zig"),
     @import("mistral5_gdp.zig"),
+    @import("mistral5_gdp_trace.zig"),
     @import("mistral5_attn.zig"),
     @import("mistral5_index.zig"),
     @import("mistral5_mlp.zig"),
@@ -37,4 +38,5 @@ pub const host_tests = .{
     @import("mistral5_flags.zig"),
     @import("mistral5_slab_layout.zig"),
     @import("mistral5_bill.zig"),
+    @import("mistral5_tp.zig"),
 };

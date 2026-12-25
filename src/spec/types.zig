@@ -22,21 +22,22 @@ pub const SpecParadigm = enum {
 };
 
 /// How an arch drafts, each its own drafter: `mtp` runs an autoregressive MTP head,
-/// and `dspark` runs parallel block drafter rounds (`blockDrafter`).
+/// while `dspark` and `dfly2` run parallel block drafter rounds (`blockDrafter`).
 pub const Kind = enum {
     mtp,
     dspark,
+    dfly2,
 
     /// Drafts a block from the pending token and verifies it in the shared block-drafter rounds.
     pub fn blockDrafter(k: Kind) bool {
-        return k == .dspark;
+        return k == .dspark or k == .dfly2;
     }
 
     /// The speculation paradigm this drafter kind runs under.
     pub fn paradigm(k: Kind) SpecParadigm {
         return switch (k) {
             .mtp => .autoregressive_mtp,
-            .dspark => .parallel_block,
+            .dspark, .dfly2 => .parallel_block,
         };
     }
 
@@ -45,6 +46,7 @@ pub const Kind = enum {
         return switch (k) {
             .mtp => "the MTP head",
             .dspark => "DSpark",
+            .dfly2 => "DFly2.1",
         };
     }
 };
@@ -229,7 +231,7 @@ pub fn exactPrefix(p: []const f32, q: ?[]const f32, prng: *std.Random.DefaultPrn
 pub const max_rows: usize = 64;
 
 /// Drafts a sampled drafter round can verify, with room past a stage block.
-pub const max_drafts: usize = 16;
+pub const max_drafts: usize = 63;
 
 /// The block a drafter-round policy assumes before a model says its own.
 pub const default_block: u32 = 5;

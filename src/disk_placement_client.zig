@@ -1,5 +1,6 @@
 //! Lightweight client facade for `src/disk_placement.zig` (`kv_cache_io.o`).
 const std = @import("std");
+const err_name = @import("err_name.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const kv_cells = @import("kv_cache_io_cells.zig");
 const split = @import("unit_split.zig");
@@ -136,7 +137,7 @@ pub fn defaultBaseDir(allocator: std.mem.Allocator) anyerror![]u8 {
 
 pub fn kvOffloadInitError(dir: []const u8, err: anyerror) anyerror {
     if (comptime split.call_kv_cache_io_extern) {
-        kv_call.call("dp_kvOffloadInitError", .{ dir, @errorName(err) }) catch |e| return e;
+        kv_call.call("dp_kvOffloadInitError", .{ dir, err_name.format(err) }) catch |e| return e;
         return err;
     }
     return local().kvOffloadInitError(dir, err);

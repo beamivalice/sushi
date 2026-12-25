@@ -31,7 +31,7 @@ pub const DiskResolver = @import("params.zig").DiskResolver;
 /// by the load and by a later re-arm of a tier the load declined. Per-model disk and RAM budgets live
 /// on `config.prefix_cache.plan`.
 pub const CacheAttach = struct {
-    mem_resolver: ?*const fn (*ModelConfig, u64, BudgetRevise, *u64) u64,
+    mem_resolver: ?control_plane.MemResolver,
     disk_resolver: ?DiskResolver,
     ssm_checkpoint_stride: u32,
     ssm_checkpoint_max: u32,
@@ -120,7 +120,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         const base = disk_placement.defaultBaseDir(allocator) catch break :attach;
         defer allocator.free(base);
         const plan: disk_placement.DefaultDiskBudget = if (p.disk_resolver) |resolve|
-            resolve(config, base, disk_placement.tierBytes(io, base, fp), mode == .rearm) orelse break :attach
+            control_plane.callDiskResolver(resolve, config, base, disk_placement.tierBytes(io, base, fp), mode == .rearm) orelse break :attach
         else
             .{ .bytes = disk_bytes, .bound = .flag, .cap = disk_bytes };
         disk_tier = kv_disk_cache.DiskTier.initWith(
@@ -211,7 +211,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             const hc = &entry.prefix_cache.?;
             var ssd_idle_mem: u64 = 0;
             const budget = if (p.mem_resolver) |resolve|
-                resolve(config, ram_ask.bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
+                control_plane.callMemResolver(resolve, config, ram_ask.bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
             else
                 ram_ask.bytes;
             if (seats_ram) {
@@ -242,7 +242,12 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.prefix_cache.?.disk = tier;
             // Published at attach: a model owns its namespace while it loads, before the publisher reads it ready.
             const d = &entry.prefix_cache.?.disk.?;
-            entry.disk_stats.publish(.{ .budget = d.max_bytes, .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root) });
+            entry.disk_stats.publish(.{
+                .budget = d.max_bytes,
+                .used = d.diskBytes(),
+                .entries = @intCast(d.entryCount()),
+                .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root),
+            });
         }
         entry.prefix_cache.?.arrays_on = prefix_arch.arraysOn(config);
         if (entry.prefix_cache.?.disk) |*d| {
@@ -586,7 +591,7 @@ test "attachPrefixCache: a tier the resolver refuses is recorded as declined, an
     defer f.deinit();
     f.setPlan(false, 0, 1 << 30);
     var s = AttachFixture.settings();
-    s.disk_resolver = Refuse.resolve;
+    s.disk_resolver = control_plane.wrapDiskResolver(Refuse.resolve);
     attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
     try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
@@ -629,7 +634,7 @@ fn declinedFixture(f: *AttachFixture, ram: bool, ram_bytes: u64, free: u64) !Cac
     f.config.prefix_cache.setDiskAsk(disk_ask);
     f.config.prefix_cache.stamped = true;
     var s = AttachFixture.settings();
-    s.disk_resolver = RoomProbe.refuse;
+    s.disk_resolver = control_plane.wrapDiskResolver(RoomProbe.refuse);
     attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
     try testing.expect(f.config.prefix_cache.diskDeclined());
     RoomProbe.free = free;
@@ -658,7 +663,7 @@ test "rearmDiskTier: a declined SSD tier stays off without room above the reserv
     try testing.expect(f.entry.prefix_cache == null);
 
     RoomProbe.free = disk_placement.DISK_FREE_RESERVE + (8 << 30);
-    s.disk_resolver = RoomProbe.refuse;
+    s.disk_resolver = control_plane.wrapDiskResolver(RoomProbe.refuse);
     try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
     try testing.expect(f.config.prefix_cache.diskDeclined());
     try testing.expect(f.entry.prefix_cache == null);
@@ -764,8 +769,8 @@ test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existi
     };
     f.config.prefix_cache.stamped = true;
     var s = AttachFixture.settings();
-    s.mem_resolver = Resolver.resolve;
-    s.disk_resolver = RoomProbe.refuse;
+    s.mem_resolver = control_plane.wrapMemResolver(Resolver.resolve);
+    s.disk_resolver = control_plane.wrapDiskResolver(RoomProbe.refuse);
     s.ssm_checkpoint_stride = 256;
     attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
     try testing.expect(f.config.prefix_cache.diskDeclined());
@@ -824,7 +829,7 @@ test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on
         f.config.overrides.prefix_cache_disk_gb = 500;
         settings_resolve.resolvePrefixCache(&f.config);
         var s = AttachFixture.settings();
-        s.disk_resolver = CapGate.resolve;
+        s.disk_resolver = control_plane.wrapDiskResolver(CapGate.resolve);
         attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
         try testing.expect(f.config.prefix_cache.diskDeclined());
         try testing.expectEqual(@as(u64, 500 << 30), CapGate.last_bytes);
@@ -849,7 +854,7 @@ test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on
         f.config.overrides.prefix_cache_disk_gb = 500;
         settings_resolve.resolvePrefixCache(&f.config);
         var s = AttachFixture.settings();
-        s.disk_resolver = CapGate.resolve;
+        s.disk_resolver = control_plane.wrapDiskResolver(CapGate.resolve);
         attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
         try testing.expect(f.config.prefix_cache.diskDeclined());
         const calls_after_load = CapGate.calls;
@@ -994,8 +999,8 @@ test "attachPrefixCache: static-ledger SSD-first load preserves requested ssd_id
     };
     f.config.prefix_cache.stamped = true;
     var s = AttachFixture.settings();
-    s.mem_resolver = LedgerResolver.resolve;
-    s.disk_resolver = RoomProbe.refuse;
+    s.mem_resolver = control_plane.wrapMemResolver(LedgerResolver.resolve);
+    s.disk_resolver = control_plane.wrapDiskResolver(RoomProbe.refuse);
     s.ssm_checkpoint_stride = 256;
     attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
     try testing.expect(f.config.prefix_cache.diskDeclined());

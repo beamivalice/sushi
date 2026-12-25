@@ -134,8 +134,8 @@ pub const LoadOverrides = struct {
     prefix_cache_disk_gb: ?u32 = null,
     /// Per-model `prefix_cache_mem_gb` in tenths of GiB (0 = off, null = inherit server/default).
     prefix_cache_mem_tenths: ?u32 = null,
-    /// model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
-    ssd_prefetch: ?u8 = null,
+    /// model-settings.json `ssd_prefetch` (`0..100` or `auto`); the flag wins (`ssdPrefetchMode`).
+    ssd_prefetch: ?SsdPrefetchMode = null,
     engram_cache_rows: ?flag_value.EngramRows = null,
     engram_resident_scales: ?bool = null,
     /// Per-model `loop` setting from `model-settings.json` (`null` = unset/default off, `true` = enable baked `<model-dir>/loop/`, `false` = force off).
@@ -1125,22 +1125,27 @@ pub const ModelConfig = struct {
         }, self.engram_env);
     }
 
+    /// Effective expert prefetch mode: launch flag outranks model-settings.json override, else default (`0`).
+    pub fn ssdPrefetchMode(self: *const ModelConfig) SsdPrefetchMode {
+        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse .{ .pct = default_ssd_prefetch };
+    }
+
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        const mode = self.ssd_prefetch orelse return self.overrides.ssd_prefetch orelse default_ssd_prefetch;
-        return switch (mode) {
+        return switch (self.ssdPrefetchMode()) {
             .pct => |p| p,
             // `auto` starts the adaptive credit at the plan's percent; the launch flag outranks the model setting.
             .auto => prefetch_plan.auto_start_pct,
         };
     }
 
-    /// Whether the launch flag was `--ssd-prefetch auto` (the adaptive credit).
+    /// Whether adaptive expert prefetch is active (`--ssd-prefetch auto` or `model-settings.json` `ssd_prefetch: "auto"`,
+    /// with an explicit launch flag outranking the model setting).
     pub fn ssdPrefetchAuto(self: *const ModelConfig) bool {
-        return if (self.ssd_prefetch) |mode| mode == .auto else false;
+        return self.ssdPrefetchMode() == .auto;
     }
 
-    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `--ssd-prefetch auto`
+    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `auto`
     /// (which starts at `prefetch_plan.auto_start_pct` and adapts).
     pub fn ssdPrefetchOn(self: *const ModelConfig) bool {
         return self.ssdPrefetchPct() > 0;
@@ -1339,7 +1344,7 @@ pub const ModelConfig = struct {
             @backingInt(self.expert_quant_window),
             trunk_quant_rate_enc,
             self.drop_expert,
-            @intFromBool(self.keeps_tower),
+            @intFromBool(if (self.fact("tp_vision_rank0_only")) (self.has_vision and (self.overrides.vision orelse true)) else self.keeps_tower),
             @intFromBool(self.drafterOn()),
             self.max_concurrent,
             @intFromBool(self.adaptive_tp),
@@ -1376,17 +1381,25 @@ pub const ModelConfig = struct {
         const layers = std.math.cast(u16, self.num_hidden_layers) orelse return error.InvalidExpertGeometry;
         const experts = std.math.cast(u16, self.num_experts) orelse return error.InvalidExpertGeometry;
         const first_moe = std.math.cast(u16, self.first_k_dense_replace) orelse return error.InvalidExpertGeometry;
+        var experts_local = experts;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
+        var tp_exp: ?expert_quant.TpExpertRange = null;
         if (self.tpSlicePlan() catch null) |pl| {
-            if (pl.moeRange()) |mr| {
+            if (self.fact("tp_shards_experts_by_id")) {
+                if (experts == 0 or experts % pl.size != 0) return error.InvalidExpertGeometry;
+                const per: u16 = @intCast(experts / pl.size);
+                const lo: u16 = @intCast(pl.rank * per);
+                experts_local = per;
+                tp_exp = .{ .lo = lo, .hi = lo + per, .total = experts };
+            } else if (pl.moeRange()) |mr| {
                 inter = (mr.hi - mr.lo) * 128;
                 tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
             } else |_| {}
         }
         return .{
             .layers = layers,
-            .experts = experts,
+            .experts = experts_local,
             .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
             .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",
             .union_within_cache = self.expert_union_within_cache,
@@ -1400,23 +1413,34 @@ pub const ModelConfig = struct {
             .shape = self.expert_shape,
             .drop_n = self.drop_expert,
             .tp_moe_slice = tp_moe,
+            .tp_expert_range = tp_exp,
         };
     }
 
     /// The routed-expert geometry every streamed store, cache and bill reads.
     pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
         if (self.checkedExpertGeometry()) |g| return g else |_| {}
+        const experts = std.math.cast(u16, self.num_experts) orelse std.math.maxInt(u16);
+        var experts_local = experts;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
+        var tp_exp: ?expert_quant.TpExpertRange = null;
         if (self.tpSlicePlan() catch null) |pl| {
-            if (pl.moeRange()) |mr| {
+            if (self.fact("tp_shards_experts_by_id")) {
+                if (experts > 0 and experts % pl.size == 0) {
+                    const per: u16 = @intCast(experts / pl.size);
+                    const lo: u16 = @intCast(pl.rank * per);
+                    experts_local = per;
+                    tp_exp = .{ .lo = lo, .hi = lo + per, .total = experts };
+                }
+            } else if (pl.moeRange()) |mr| {
                 inter = (mr.hi - mr.lo) * 128;
                 tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
             } else |_| {}
         }
         return .{
             .layers = std.math.cast(u16, self.num_hidden_layers) orelse std.math.maxInt(u16),
-            .experts = std.math.cast(u16, self.num_experts) orelse std.math.maxInt(u16),
+            .experts = experts_local,
             .hidden = if (self.expert_hidden != 0) self.expert_hidden else self.hidden_size,
             .fused_prefix = self.expert_key_prefix orelse "model.language_model.layers.",
             .union_within_cache = self.expert_union_within_cache,
@@ -1430,6 +1454,7 @@ pub const ModelConfig = struct {
             .shape = self.expert_shape,
             .drop_n = self.drop_expert,
             .tp_moe_slice = tp_moe,
+            .tp_expert_range = tp_exp,
         };
     }
 

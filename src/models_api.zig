@@ -387,6 +387,7 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     if (c.has_audio) try append_cap(allocator, &caps, &n_caps, "audio");
     if (c.has_reasoning) try append_cap(allocator, &caps, &n_caps, "reasoning");
     if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "json_schema");
+    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "responses_prompt_progress");
     try caps.append(allocator, ']');
     return caps;
 }
@@ -714,6 +715,7 @@ fn renderModelSnapshot(
                     try add(allocator, &b, &n, "tool_use");
                     try add(allocator, &b, &n, "streaming");
                     try add(allocator, &b, &n, "json_schema");
+                    try add(allocator, &b, &n, "responses_prompt_progress");
                 }
                 if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
                 try b.append(allocator, ']');
@@ -1630,15 +1632,16 @@ pub fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
     };
 }
 
-/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`),
+/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`, `dfly2`),
 /// else `none`. An MTP head is `settings.mtp`'s to describe.
 fn drafterPropsName(head: ?@import("spec_types.zig").Kind) []const u8 {
     if (head) |kind| if (kind != .mtp) return @tagName(kind);
     return "none";
 }
 
-test "/props names the drafter a load drafts with: the arch's own for a DSpark head, none for an MTP head" {
+test "/props names the drafter a load drafts with: the arch's own for a block drafter, none for an MTP head" {
     try testing.expectEqualStrings("dspark", drafterPropsName(.dspark));
+    try testing.expectEqualStrings("dfly2", drafterPropsName(.dfly2));
     try testing.expectEqualStrings("none", drafterPropsName(.mtp));
     try testing.expectEqualStrings("none", drafterPropsName(null));
 }
@@ -2863,6 +2866,70 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") == null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") != null);
     try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
+}
+
+test "models_api: unloaded stub advertises mtp_available from arch index head markers" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const t = std.testing;
+    defer model_discovery.clearStubMetaCache(t.io);
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const hy4_cfg =
+        \\{"model_type":"hy_v4_flash","vocab_size":512,"hidden_size":256,"num_hidden_layers":8,
+        \\ "max_position_embeddings":2048,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128}
+    ;
+    try tmp.dir.createDirPath(t.io, "hy4-dfly");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hy4-dfly/config.json", .data = hy4_cfg });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "hy4-dfly/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.dfly_layers.0.self_attn.q_a_proj.weight\":\"model-00001.safetensors\"}}",
+    });
+    try tmp.dir.createDirPath(t.io, "hy4-plain");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hy4-plain/config.json", .data = hy4_cfg });
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "hy4-plain/model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001.safetensors\"}}",
+    });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root_abs);
+    const dfly_path = try std.fmt.allocPrint(t.allocator, "{s}/hy4-dfly", .{root_abs});
+    defer t.allocator.free(dfly_path);
+    const plain_path = try std.fmt.allocPrint(t.allocator, "{s}/hy4-plain", .{root_abs});
+    defer t.allocator.free(plain_path);
+
+    var entry: LoadedModel = .{
+        .allocator = t.allocator,
+        .id = "hy4-dfly",
+        .path = dfly_path,
+        .bytes_on_disk = 1 << 30,
+        .arch_hint = .static("hy_v4_flash"),
+        .streaming_index_complete = true,
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    const dfly_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(dfly_row);
+    try t.expect(std.mem.indexOf(u8, dfly_row, "\"mtp_available\":true") != null);
+
+    entry.id = "hy4-plain";
+    entry.path = plain_path;
+    const plain_row = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(plain_row);
+    try t.expect(std.mem.indexOf(u8, plain_row, "\"mtp_available\":false") != null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;

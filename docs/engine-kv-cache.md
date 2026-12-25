@@ -22,6 +22,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 - **Per-arch KV width rules**:
   - **Mistral 5 (`mistral5`)**: requires `kv8` (`--kv-quant 8` only) for its `sym_i8_gs16` DSA cache; its MTP head KV defaults to `sym_i8_gs16` (`src/mistral5/mistral5_flags.zig`).
   - **DeepSeek-V4.1 (`deepseek_v41`)**: defaults to stock NVFP4 compressed KV (`288 B/row`) when `--kv-quant` is omitted, accepts explicit `--kv-quant 8` (`sym_i8_gs16`, `576 B/row`, f16 scales; skips FP4 QAT on `comp` KV unless `SUSHI_DSV41_I8_KEEP_FP4_QAT=1`), and refuses `4`/`6`/`off`/`16`.
+  - **Hy4.1-Flash (`hy_v4_flash`)**: defaults to `kv8` (`sym_i8_gs16`: `c_codes: i8 [512]` + `c_scales: f16 [32]` + `k_pe: bf16 [64]` = `704 B/tok/L`, zero biases), accepts `off`/`0`/`16` (BF16), and refuses `4`/`6` (`src/hy4flash/hy4_flags.zig`).
 
 ## The kv-quant contract
 
@@ -35,7 +36,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 - **Packed readers**:
   - `qwen4` QSA decode/verify arms can gather packed rows and dequantize the selected subset ([qwen4-qsa-long-context](qwen4-qsa-long-context.md)).
   - All other paths use the dense view.
-- **Dequant scratch billing**: static-bill Cooler loads (`billing/ledger_plan.ledgerArch`: `qwen4`, `dsv41`) size dequant scratch inside the D97 shared wide arena via dry probes (`mistral5` runs Cooler-only off-ledger via per-hook `billing_traits`).
+- **Dequant scratch billing**: static-bill Cooler loads (`billing/ledger_plan.ledgerArch`: `qwen4`, `dsv41`, `hy4flash`) size dequant scratch inside the D97 shared wide arena via dry probes (`mistral5` runs Cooler-only off-ledger via per-hook `billing_traits`).
 - **Historical quality & throughput (affine KV, M5 Max)**:
   - KLD to first EOS: Qwen3.8-Flash-Next `kv8` 0.1143 / `kv6` 0.1156 (+1.2%) / `kv4` 0.1239 (+8.4%).
   - Serial decode at 2k–64k: `kv6` stays within ~2% of `kv8` on Qwen.
@@ -47,7 +48,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 - **Paging lifecycle (`src/kv_offload/mod.zig`)**:
   - D97 sizes the RAM slab pool (`n_slabs` over `MTLStorageModeShared` backing) and checks free disk space minus the 4 GiB reserve (`arch/kv_offload.loadSpillBill`) before load, shrinking auto-context if needed.
   - Tokens append into a pinned tail frame (`allocTail`); full pages seal as dirty (`sealTail`). Background flushing begins only above `flush_watermark_percent` (75%, zero SSD writes while active pages fit) when `ssd_io_governor` reports no active reads.
-  - Sparse attention `fetch` pins resident slab hits for free and reads offset-sorted misses in `W <= 16` batches straight into slabs. `endRequest` seals the delta `.kvp`/`.kvi` sidecar (paired with prefix cache manifest v13 `kvp_bytes`/`kvp_base`) via `rename()` or discards it. Restored base chains keep one `.kvp` descriptor per chain entry; `Base.close()` (and failed opens) release all descriptors.
+  - Sparse attention `fetch` pins resident slab hits for free and reads offset-sorted misses in `W <= 16` batches straight into slabs. `endRequest` seals the delta `.kvp`/`.kvi` sidecar (paired with prefix cache manifest v13 `kvp_bytes`/`kvp_base`) via `rename()` or discards it; `Delta.seal` flattens inherited chains at `max_chain_depth` (8) or ancestor ID reuse into a fresh depth-1 root entry. Restored base chains keep one `.kvp` descriptor per chain entry; `Base.close()` (and failed opens) release all descriptors.
 - Qwen4 SSD page offload requires `--kv-quant 4`, `6`, or `16`. Its slab writer requires affine or dense storage. Ordinary SSD prefix caching supports symmetric KV8.
 - **Arch-specific constraints**:
   - `qwen4`: offloads trunk attention while keeping its optional MTP head RAM-only bounded to `indexer_budget` (priming only the trailing half-budget); extra loop passes keep KV/checkpoints in RAM. `qwen4` and `dsv41` prefill prompts individually while offloading; 16-slot projected attention requires dense cache views, while projected slices up to 64 rows append/resolve their own pages.
@@ -70,7 +71,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 
 - Greedy byte-identity requires: no speculation + `--kv-quant off` (or `8` against `8`) + `--prefix-cache-mem off --prefix-cache-disk off`.
 - INT4 long-greedy divergence is expected float-noise; hybrid prefix restores are not bit-identical ([engine-prefix-cache](engine-prefix-cache.md)).
-- Multi-chunk prompts are byte-stable only at a fixed prefill chunk width: static-bill Cooler loads (`ledgerArch`: `qwen4`, `dsv41`) fix `static_prefill_chunk` once at load within `--prefill-chunk-min`..`--prefill-chunk-max`; off-ledger Cooler `mistral5` narrows per request via `prefill_chunk_cap` when memory is tight.
+- Multi-chunk prompts are byte-stable only at a fixed prefill chunk width: static-bill Cooler loads (`ledgerArch`: `qwen4`, `dsv41`, `hy4flash`) fix `static_prefill_chunk` once at load within `--prefill-chunk-min`..`--prefill-chunk-max`; off-ledger Cooler `mistral5` narrows per request via `prefill_chunk_cap` when memory is tight.
 
 ## Guards
 

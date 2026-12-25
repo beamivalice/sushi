@@ -48,6 +48,7 @@ pub fn parseArgs(args: []const []const u8) Command {
                 refusal = .{ .refused = .{ .arg = a, .reason = .missing_value } };
                 continue;
             }
+            if (std.mem.eql(u8, args[i + 1], "--help") or std.mem.eql(u8, args[i + 1], "-h")) return .help;
             i += 1;
             port = parsePort(args[i]) orelse {
                 refusal = .{ .refused = .{ .arg = a, .reason = .bad_port } };
@@ -64,6 +65,8 @@ pub fn parseArgs(args: []const []const u8) Command {
 }
 
 fn parsePort(text: []const u8) ?u16 {
+    if (text.len == 0) return null;
+    for (text) |c| if (!std.ascii.isDigit(c)) return null;
     const n = std.fmt.parseInt(u16, text, 10) catch return null;
     return if (n == 0) null else n;
 }
@@ -118,7 +121,14 @@ fn prefillOf(v: std.json.Value) ?Prefill {
     inline for (.{ "total", "cache", "processed", "time_ms" }) |name| {
         if (obj.get(name)) |n| @field(out, name) = switch (n) {
             .integer => |i| std.math.cast(u64, i) orelse return null,
-            .float => |f| if (!(f >= 0) or f >= 0x1p64) return null else @intFromFloat(@floor(f)),
+            .float => |f| blk: {
+                if (!(f >= 0) or f >= 0x1p64) return null;
+                const floored = @floor(f);
+                if (comptime !std.mem.eql(u8, name, "time_ms")) {
+                    if (floored != f) return null;
+                }
+                break :blk @intFromFloat(floored);
+            },
             else => return null,
         };
     }
@@ -1491,24 +1501,48 @@ const ProcArgs = struct {
     }
 };
 
-/// The key the server was started with: `--api-key <key>`, or `--api-key-env <VAR>` read from the server's own
-/// environment; the last of them wins, as the server reads them. Null with none or an empty one.
+/// The key the server was started with: `--admin-key <key>` / `--admin-key-env <VAR>` (preferred, since an admin
+/// key authorizes both admin and inference/metrics routes) or `--api-key <key>` / `--api-key-env <VAR>` read from
+/// the server's own environment; within each pair the last flag wins, as the server reads them. Null with none or empty.
 pub fn argsApiKey(args: []const u8) ?[]const u8 {
     var it = ProcArgs.init(args) orelse return null;
     var prev: []const u8 = "";
-    var key: ?[]const u8 = null;
-    var var_name: ?[]const u8 = null;
-    while (it.next()) |a| : (prev = a) {
-        if (std.mem.eql(u8, prev, "--api-key")) {
-            key = a;
-            var_name = null;
+    var api_key: ?[]const u8 = null;
+    var api_var: ?[]const u8 = null;
+    var admin_key: ?[]const u8 = null;
+    var admin_var: ?[]const u8 = null;
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, prev, "--admin-key")) {
+            admin_key = a;
+            admin_var = null;
+            prev = "";
+        } else if (std.mem.eql(u8, prev, "--admin-key-env")) {
+            admin_var = a;
+            admin_key = null;
+            prev = "";
+        } else if (std.mem.eql(u8, prev, "--api-key")) {
+            api_key = a;
+            api_var = null;
+            prev = "";
         } else if (std.mem.eql(u8, prev, "--api-key-env")) {
-            var_name = a;
-            key = null;
+            api_var = a;
+            api_key = null;
+            prev = "";
+        } else {
+            prev = a;
         }
     }
-    if (var_name) |n| key = it.env(n);
-    const k = key orelse return null;
+    const env_start = it;
+    if (admin_var) |n| {
+        var env_it = env_start;
+        admin_key = env_it.env(n);
+    }
+    if (admin_key) |k| if (k.len > 0) return k;
+    if (api_var) |n| {
+        var env_it = env_start;
+        api_key = env_it.env(n);
+    }
+    const k = api_key orelse return null;
     return if (k.len > 0) k else null;
 }
 
@@ -1517,14 +1551,22 @@ pub fn argsServe(args: []const u8, port: u16) bool {
     var want: [8]u8 = undefined;
     const port_text = std.fmt.bufPrint(&want, "{d}", .{port}) catch return false;
     var serving = false;
-    var port_ok = false;
+    var last_port: ?[]const u8 = null;
     var prev: []const u8 = "";
     while (it.next()) |a| {
-        if (std.mem.eql(u8, a, "--serve")) serving = true;
-        if (std.mem.eql(u8, prev, "--port") and std.mem.eql(u8, a, port_text)) port_ok = true;
+        if (std.mem.eql(u8, prev, "--port")) {
+            last_port = a;
+            prev = "";
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--serve")) {
+            serving = true;
+        } else if (std.mem.startsWith(u8, a, "--port=")) {
+            last_port = a["--port=".len..];
+        }
         prev = a;
     }
-    return serving and port_ok;
+    return serving and last_port != null and std.mem.eql(u8, last_port.?, port_text);
 }
 
 /// The value of `--log-file` in a process's arguments; the last one wins, as the server reads them.
@@ -4133,4 +4175,64 @@ test "tracker: saturates u64 token deltas across decode sessions without overflo
     tr.observe(1000, s1);
     tr.observe(2000, s2);
     try std.testing.expect(tr.live != null and std.math.isFinite(tr.live.?));
+}
+
+test "V1-11: sushibar argsApiKey honors --admin-key and --admin-key-env and prefers admin key" {
+    try std.testing.expectEqualStrings("adm1", argsApiKey(procargs(&.{ "sushi", "--serve", "--admin-key", "adm1" })).?);
+    try std.testing.expectEqualStrings("adm-env", argsApiKey(procargsEnv(&.{ "sushi", "--serve", "--admin-key-env", "ADM" }, &.{"ADM=adm-env"})).?);
+    // Split flags: admin key wins regardless of flag order so admin endpoints never 401.
+    try std.testing.expectEqualStrings("adm", argsApiKey(procargs(&.{ "sushi", "--serve", "--api-key", "api", "--admin-key", "adm" })).?);
+    try std.testing.expectEqualStrings("adm", argsApiKey(procargs(&.{ "sushi", "--serve", "--admin-key", "adm", "--api-key", "api" })).?);
+    // Last flag wins within the admin pair.
+    try std.testing.expectEqualStrings("adm2", argsApiKey(procargsEnv(&.{ "sushi", "--admin-key-env", "A", "--admin-key", "adm2" }, &.{"A=adm1"})).?);
+    try std.testing.expectEqualStrings("adm1", argsApiKey(procargsEnv(&.{ "sushi", "--admin-key", "adm2", "--admin-key-env", "A" }, &.{"A=adm1"})).?);
+    // Missing/empty admin env falls back cleanly to api env even when env order differs.
+    try std.testing.expectEqualStrings("api-env", argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "API_K", "--admin-key-env", "ADM_K" }, &.{ "API_K=api-env", "ADM_K=" })).?);
+    try std.testing.expectEqualStrings("api-env", argsApiKey(procargsEnv(&.{ "sushi", "--api-key-env", "API_K", "--admin-key-env", "ADM_K" }, &.{"API_K=api-env"})).?);
+    // Consumed flag values never masquerade as the next flag.
+    try std.testing.expectEqualStrings("--admin-key", argsApiKey(procargs(&.{ "sushi", "--api-key", "--admin-key", "--port", "8080" })).?);
+}
+
+test "V1-12: sushibar argsServe uses last --port occurrence" {
+    try std.testing.expect(!argsServe(procargs(&.{ "sushi", "--serve", "--port", "8080", "--port", "9090" }), 8080));
+    try std.testing.expect(argsServe(procargs(&.{ "sushi", "--serve", "--port", "8080", "--port", "9090" }), 9090));
+    try std.testing.expect(!argsServe(procargs(&.{ "sushi", "--serve", "--port=8080", "--port", "9090" }), 8080));
+    try std.testing.expect(argsServe(procargs(&.{ "sushi", "--serve", "--port=8080", "--port", "9090" }), 9090));
+    try std.testing.expect(!argsServe(procargs(&.{ "sushi", "--serve", "--port", "8080", "--port=9090" }), 8080));
+    try std.testing.expect(argsServe(procargs(&.{ "sushi", "--serve", "--port", "8080", "--port=9090" }), 9090));
+}
+
+test "V1-35: sushibar parseArgs does not swallow --help or -h after --port" {
+    try std.testing.expectEqual(Command.help, parseArgs(&.{ "--port", "--help" }));
+    try std.testing.expectEqual(Command.help, parseArgs(&.{ "--port", "-h" }));
+    try std.testing.expectEqual(Command.help, parseArgs(&.{ "--port", "--help", "--unknown" }));
+}
+
+test "V1-36: sushibar prefillOf rejects fractional token counts while flooring fractional time_ms" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_][]const u8{
+        "{\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{\"total\":10.5,\"cache\":0,\"processed\":9,\"time_ms\":12}}]}",
+        "{\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{\"total\":10,\"cache\":1.5,\"processed\":9,\"time_ms\":12}}]}",
+        "{\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{\"total\":10,\"cache\":0,\"processed\":9.2,\"time_ms\":12}}]}",
+    }) |bad| {
+        const s = try parseMetrics(a, bad);
+        try std.testing.expectEqual(@as(?Read, null), s.read);
+    }
+
+    // Whole floats on token fields and fractional time_ms are accepted.
+    const ok = try parseMetrics(a, "{\"sessions\":[{\"request_id\":1,\"phase\":\"prefill\",\"prefill\":{\"total\":10.0,\"cache\":0.0,\"processed\":9.0,\"time_ms\":12.7}}]}");
+    try std.testing.expect(ok.read != null);
+    try std.testing.expectEqual(@as(u8, 90), ok.read.?.percent);
+}
+
+test "V1-37: sushibar parsePort rejects underscores and leading plus" {
+    try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{ "--port", "8_0" }).refused.reason);
+    try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{ "--port", "+80" }).refused.reason);
+    try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{"--port=8_0"}).refused.reason);
+    try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{"--port=+80"}).refused.reason);
+    try std.testing.expect(parsePortText("8_0") == null);
+    try std.testing.expect(parsePortText("+80") == null);
 }

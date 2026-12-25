@@ -25,6 +25,7 @@ const m5_vision = @import("mistral5_vision.zig");
 const m5_offload = @import("mistral5_offload.zig");
 const m5_load = @import("mistral5_load.zig");
 const m5_calib = @import("mistral5_calib_capture.zig");
+const m5_tp = @import("mistral5_tp.zig");
 const m5_mlp = @import("mistral5_mlp.zig");
 const metallib = @import("metallib.zig");
 
@@ -60,7 +61,7 @@ inline fn asTower(op: *TowerOpaque) *m5_vision.Tower {
     return @ptrCast(@alignCast(op));
 }
 
-fn unpinKvpBridge(ctx: ?*anyopaque, entry_id: u64) void {
+fn unpinKvpBridge(ctx: ?*anyopaque, entry_id: u64) callconv(.c) void {
     types.callUpper("unpinKvp", .{ ctx, entry_id });
 }
 
@@ -92,6 +93,9 @@ pub const fns = struct {
     }
     pub fn offloadTruncateSlot(op: *OffloadRuntimeOpaque, slot: u8, pos: usize, mtp_pos: usize) anyerror!void {
         return asOffload(op).truncateSlot(slot, pos, mtp_pos);
+    }
+    pub fn tpLeadDropReq(rid: u64) void {
+        m5_tp.leadDropReq(rid);
     }
 
     // ── Model lifecycle & accessors ──
@@ -281,6 +285,50 @@ pub const fns = struct {
     }
     pub fn loadResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) anyerror!?u64 {
         return m5_load.residentLoadBytes(io_util.local(io), allocator, model_dir, config, load_vision, mtp_on);
+    }
+    pub fn loadFollowUntilWarmDone(xfm: *Trunk) anyerror!void {
+        return m5_load.followUntilWarmDone(xfm);
+    }
+
+    // ── TP leader/follower RPC ──
+    pub fn tpFollowLoop(xfm: *Trunk) anyerror!void {
+        return m5_tp.followLoop(xfm);
+    }
+    pub fn tpLeadVerifyPlain(op: *const ModelOpaque, r: *Request, id: u32) anyerror!void {
+        return m5_tp.leadVerifyPlain(asModelConst(op), r, id);
+    }
+    pub fn tpLeadVerify(op: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
+        return m5_tp.leadVerify(asModelConst(op), r, ids);
+    }
+    pub fn tpLeadFinishVerify(op: *const ModelOpaque, r: *Request, accepted: usize) anyerror!void {
+        return m5_tp.leadFinishVerify(asModelConst(op), r, accepted);
+    }
+    pub fn tpLeadAbortVerify(op: *const ModelOpaque, r: *Request) anyerror!void {
+        return m5_tp.leadAbortVerify(asModelConst(op), r);
+    }
+    pub fn tpLeadBeginGroupVerify(op: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
+        return m5_tp.leadBeginGroupVerify(asModelConst(op), r, ids);
+    }
+    pub fn tpLeadForwardPrefillGroups(op: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
+        return m5_tp.leadForwardPrefillGroups(asModelConst(op), groups, goals, resets, ids);
+    }
+    pub fn tpOnSnapLean(id: u64) void {
+        m5_tp.onSnapLean(id);
+    }
+    pub fn tpReqIdOf(op: *const ModelOpaque, r: *const Request) u64 {
+        return m5_tp.reqIdOf(asModelConst(op), r);
+    }
+    pub fn tpLeadSnapTakeWithPeerGdp(op: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool, want_peer_gdp: bool) anyerror!types.SnapTakeResult {
+        return m5_tp.leadSnapTakeWithPeerGdp(asModelConst(op), r, pos, want_kv, want_peer_gdp);
+    }
+    pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
+        return &m5_tp.snap_hooks;
+    }
+    pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
+        return m5_tp.leadSnapRestore(r, cp_snap_id, rows_snap_id);
+    }
+    pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
+        return m5_tp.leadDiskRestore(r, pos, peer_gdp);
     }
 
     // ── Calibration / KLD ──

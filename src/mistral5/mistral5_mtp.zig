@@ -39,9 +39,10 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
 }
 
-pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?@import("../drafter_rows.zig").CostPriors {
+pub fn soloCostPriorsForTp(hidden_size: usize, expert_resident: bool, has_g17: bool, tp_on: bool) ?@import("../drafter_rows.zig").CostPriors {
     if (!expert_resident) return null;
     if (has_g17) {
+        if (tp_on and hidden_size <= 4096) return .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 };
         return if (hidden_size <= 4096)
             .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
         else
@@ -53,9 +54,13 @@ pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: boo
         .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 };
 }
 
+pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?@import("../drafter_rows.zig").CostPriors {
+    return soloCostPriorsForTp(hidden_size, expert_resident, has_g17, false);
+}
+
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
-    return soloCostPriorsFor(xfm.config.hidden_size, xfm.config.expert_resident, has_g17);
+    return soloCostPriorsForTp(xfm.config.hidden_size, xfm.config.expert_resident, has_g17, @import("../tp_types.zig").on());
 }
 
 pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
@@ -311,7 +316,7 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
                 const b = sub_start + i;
                 const cache = &req.cache.dsaSlice()[mtp_slot];
                 const pos_u = req.cache.pos - 1 + step;
-                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u));
+                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, @intCast(pos_u), .shared);
                 if (req.offload_rt) |raw_rt| {
                     const rt = asOffload(raw_rt);
                     if (batch_rt == null) batch_rt = rt;
@@ -353,7 +358,7 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
         defer tmp.deinit();
         const cache = &req.cache.dsaSlice()[mtp_slot];
         const pos: c_int = @intCast(req.cache.pos - 1 + step);
-        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos);
+        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(b), 1, cache.index, pos, .shared);
         defer if (picks) |ids| api.free(ids);
         var a: [3]Arr = undefined;
         for (qkv, &a) |v, *dst| dst.* = try tmp.own(try model_mod.rows(v, b, b + 1));

@@ -358,7 +358,7 @@ pub fn completedBytesInDir(
     };
     defer st.deinit(std.heap.page_allocator);
     if (oid.len > 0 and !st.matches(oid, expected_size)) return 0;
-    if (expected_size > 0 and st.size != expected_size) return 0;
+    if (expected_size > 0 and (st.size != expected_size or partial_disk_size > expected_size)) return 0;
     st.clampToPartialSize(partial_disk_size);
     return st.completedBytes();
 }
@@ -509,8 +509,9 @@ test "pull_chunks: ChunkState bitmap round-trips through JSON and atomic disk sa
     try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"f0\"}"));
     try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"\",\"size\":10,\"chunk_size\":3,\"done\":\"01\"}"));
 
-    // loadResult distinguishes .present, .corrupt, and .absent; completedBytesInDir returns 0 (not null) on corrupt/mismatched .state.
+    // loadResult distinguishes .present, .corrupt, and .absent; completedBytesInDir returns 0 (not null) on corrupt/mismatched/oversized .state.
     try testing.expectEqual(@as(?u64, 4), completedBytesInDir(testing.io, tmp.dir, "shard.safetensors.partial", "sha256abc", 10, 10));
+    try testing.expectEqual(@as(?u64, 0), completedBytesInDir(testing.io, tmp.dir, "shard.safetensors.partial", "sha256abc", 10, 12));
     try testing.expectEqual(@as(?u64, 0), completedBytesInDir(testing.io, tmp.dir, "shard.safetensors.partial", "other-oid", 10, 10));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "shard.safetensors.partial.state", .data = "{\"version\":1,\"oid\":\"sha256abc\"" });
     try testing.expect(ChunkState.loadResult(testing.allocator, testing.io, partial) == .corrupt);

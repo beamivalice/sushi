@@ -26,7 +26,7 @@ NAMED_MODULES = {
     "sushi_bento": "src/bento/root.zig",
 }
 
-ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5")
+ARCH_FAMILIES = ("qwen4", "dsv41", "mistral5", "hy4")
 
 
 def strip_line_comments(text):

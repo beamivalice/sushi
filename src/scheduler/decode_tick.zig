@@ -535,14 +535,16 @@ pub fn runSingleTick(sch: *Scheduler, slot: *Slot, guards: Guards) !void {
         // A reasoning-protocol dead end is this request's failure; the tick
         // error path would fail every active slot.
         error.NoValidProtocolToken, error.InvalidProtocolTransition, error.InvalidProtocolPayload => {
-            log.err("[grammar] reasoning protocol failed ({s}); failing this request only req={d}\n", .{ @errorName(e), slot.request_id });
-            slot.markError(@errorName(e));
+            const ename = err_name.format(e);
+            log.err("[grammar] reasoning protocol failed ({s}); failing this request only req={d}\n", .{ ename, slot.request_id });
+            slot.markError(ename);
         },
         else => inner_err = e,
     };
     mlx.checkErrorDecode() catch |mlx_err| {
-        log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving req={d}\n", .{ @errorName(mlx_err), slot.request_id });
-        slot.markError(@errorName(mlx_err));
+        const ename = mlx.settledErrorName(mlx_err);
+        log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving req={d}\n", .{ ename, slot.request_id });
+        slot.markError(ename);
         if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after MLX decode failure\n", .{recovered});
         return;
     };
@@ -615,8 +617,9 @@ fn runJoinedRows(sch: *Scheduler, active: []*Slot) !?*Slot {
     var alone: ?*Slot = null;
     if (runBatchedDecodeTickInner(sch, active)) |row| alone = row else |e| inner_err = e;
     mlx.checkErrorDecode() catch |mlx_err| {
-        log.err("[scheduler] batched decode aborted: MLX failure ({s}) — failing all {d} slots in the group\n", .{ @errorName(mlx_err), active.len });
-        for (active) |s| s.markError(@errorName(mlx_err));
+        const ename = mlx.settledErrorName(mlx_err);
+        log.err("[scheduler] batched decode aborted: MLX failure ({s}) — failing all {d} slots in the group\n", .{ ename, active.len });
+        for (active) |s| s.markError(ename);
         if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after MLX batched decode failure\n", .{recovered});
         return null;
     };
@@ -891,7 +894,7 @@ pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
 
         const emit = gen.next_token_id;
         gen.generated_ids.append(slot.allocator, emit) catch |err| {
-            slot.markError(@errorName(err));
+            slot.markError(err_name.format(err));
             continue;
         };
         gen.advanceStep(1);

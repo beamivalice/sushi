@@ -146,9 +146,10 @@ pub const RESERVED_WORDS = [_][]const u8{
     "only",
     "actives",
     "idlers",
+    "ended",
 };
 
-/// Full reserved agent identifiers (including hyphenated broadcast groups).
+/// Full reserved agent identifiers (including hyphenated broadcast groups and bulk selectors).
 pub const RESERVED_AGENT_NAMES = [_][]const u8{
     "all",
     "coordinator",
@@ -158,6 +159,7 @@ pub const RESERVED_AGENT_NAMES = [_][]const u8{
     "idlers",
     "only-actives",
     "only-idlers",
+    "ended",
 };
 
 fn comptimeEql(a: []const u8, b: []const u8) bool {
@@ -631,7 +633,7 @@ test "namer: reserve guarantees collision-free monotonic names and never reuses 
     try testing.expectEqual(@as(u64, 9), namer.nextSeq());
 
     // Reserved and malformed explicit names are rejected cleanly.
-    for ([_][]const u8{ "all", "ALL", "coordinator", "user", "only", "actives", "idlers", "only-actives", "only-idlers" }) |res| {
+    for ([_][]const u8{ "all", "ALL", "coordinator", "user", "only", "actives", "idlers", "only-actives", "only-idlers", "ended", "ENDED" }) |res| {
         try expectError(error.ReservedName, namer.reserveNext(res));
     }
     for ([_][]const u8{ "UpperCase", "-leading", "bad name", "a/b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }) |bad| {

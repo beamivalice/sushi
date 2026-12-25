@@ -7,6 +7,7 @@ const dr = @import("../drafter_round.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const types = @import("mistral5_types.zig");
 const mtp = fwd_call.drafter;
+const tp = @import("../tp_types.zig");
 const Trunk = trunk.Trunk;
 const Ctx = trunk.ForwardCtx;
 
@@ -105,13 +106,18 @@ pub const Hooks = struct {
     }
 
     pub fn verifyPlain(xfm: *Trunk, ctx: *Ctx, id: u32) !api.Arr {
+        if (tp.isLost()) return error.TpLost;
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        if (r.cache.pos + 1 > r.limit) return error.Mistral5ContextExceeded;
+        if (id >= fwd_call.modelConfig(m).vocab_size) return error.InvalidMistral5Input;
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
+        if (tp.canLeadLive()) try fwd_call.tpLeadVerifyPlain(m, r, id);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, 1))
             try fwd_call.modelVerifyPlainGreedy(m, r, id, xfm.suppress_mask)
         else
@@ -121,6 +127,7 @@ pub const Hooks = struct {
     }
 
     pub fn verify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !api.Arr {
+        if (tp.isLost()) return error.TpLost;
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
         if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
@@ -131,6 +138,7 @@ pub const Hooks = struct {
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
+        if (tp.canLeadLive()) try fwd_call.tpLeadVerify(m, r, ids);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, ids.len))
             try fwd_call.modelForwardVerifyGreedy(m, r, ids, xfm.suppress_mask)
         else
@@ -144,15 +152,20 @@ pub const Hooks = struct {
         const r = fwd_call.modelRequest(m, ctx);
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
+        if (tp.canLeadLive()) fwd_call.tpLeadAbortVerify(m, r) catch {};
         r.abortVerify();
         ctx.cache.step = r.cache.pos;
     }
 
     pub fn finish(xfm: *Trunk, ctx: *Ctx, accepted: usize) !void {
+        if (tp.isLost()) return error.TpLost;
         const m = try fwd_call.of(xfm);
         const r = fwd_call.modelRequest(m, ctx);
+        const v = if (r.verify) |*p| p else return error.Mistral5VerifyNotOpen;
+        if (accepted >= v.n) return error.SpecDecodeUnsupported;
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
+        if (tp.canLeadLive()) try fwd_call.tpLeadFinishVerify(m, r, accepted);
         try fwd_call.modelFinishVerify(m, r, accepted);
         ctx.cache.step = r.cache.pos;
     }
@@ -171,12 +184,15 @@ pub const Hooks = struct {
 };
 
 pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
+    if (tp.isLost()) return error.TpLost;
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
     if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
     const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
     try r.beginVerify(ids);
+    errdefer r.abortVerify();
+    if (tp.canLeadLive()) try fwd_call.tpLeadBeginGroupVerify(m, r, ids);
 }
 
 pub const finishGroupVerify = Hooks.finish;

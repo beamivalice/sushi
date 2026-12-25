@@ -21,7 +21,7 @@ const Stream = tensor_types.Stream;
 const DType = tensor_types.Dtype;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
-pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) err_name.Result(void);
+pub const StagedReadyAbiFn = *const fn (ctx: *anyopaque, group: usize) callconv(.c) err_name.CResult;
 
 pub const Sigs = struct {
     // ── TP runtime (`tp.zig`) ──────────────────────────────────────────────
@@ -86,8 +86,10 @@ pub const Sigs = struct {
     pub const estore_hasGroupedTrellisIndex = fn (std.mem.Allocator, std.Io, []const u8) bool;
     pub const estore_isRoutedExpertKey = fn (expert_geometry.Layout, []const u8) bool;
     pub const estore_mxfp4RaggedResidentBytes = fn (*const CheckpointCatalog, *const catalog_mod.TensorEntry) u64;
+    pub const estore_mxfp4RaggedResidentBytesRange = fn (*const CheckpointCatalog, *const catalog_mod.TensorEntry, ?expert_geometry.TpExpertRange) u64;
     pub const estore_mxfp4W12BillFromCatalog = fn (std.mem.Allocator, *const CheckpointCatalog, expert_geometry.Geometry, expert_geometry.Layout, *anyopaque) anyerror!void;
     pub const estore_pair1Layer = fn (*const CheckpointCatalog, *const catalog_mod.TensorEntry, u32, *anyopaque) anyerror!void;
+    pub const estore_pair1LayerRange = fn (*const CheckpointCatalog, *const catalog_mod.TensorEntry, u32, ?expert_geometry.TpExpertRange, *anyopaque) anyerror!void;
     pub const estore_writeTinyMxfp4IndividualCheckpoint = fn (std.mem.Allocator, std.Io.Dir, u16, u32, u32) anyerror![]u8;
     pub const estore_expertStoreOpen = fn (std.mem.Allocator, []const u8, expert_geometry.Geometry, *anyopaque) anyerror!void;
     pub const estore_expertStoreDeinit = fn (*anyopaque) void;
@@ -214,6 +216,7 @@ pub const Sigs = struct {
     pub const es_stageScales = fn (*anyopaque, *anyopaque) anyerror!void;
     pub const es_startAsyncResidentLoad = fn (*anyopaque) anyerror!void;
     pub const es_startAsyncWarmCache = fn (*anyopaque) anyerror!void;
+    pub const es_startPrefetch = fn (*anyopaque, prefetch_plan.PrefetchCredit) anyerror!void;
     pub const es_startPrefetchWithProbe = fn (*anyopaque, []const u8, u8, bool, u8, bool, *anyopaque) bool;
     pub const es_startPrefillSplit = fn (*anyopaque, u16) anyerror!void;
     pub const es_swapGroupedMisses = fn (*anyopaque, u16, []u16, []const f32, f32, usize) anyerror!u32;
@@ -226,7 +229,8 @@ pub const Sigs = struct {
     pub const es_warmCache = fn (*anyopaque) anyerror!void;
     pub const es_logPrefetchStats = fn (*const anyopaque) void;
     pub const es_stopPrefetcher = fn (*anyopaque) void;
-    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) void;
+    pub const es_setPrefetchCredit = fn (*anyopaque, prefetch_plan.PrefetchCredit) bool;
+    pub const es_prefetchCredit = fn (*const anyopaque, *anyopaque) bool;
 };
 
 pub inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {

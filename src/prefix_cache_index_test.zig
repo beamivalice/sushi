@@ -2319,8 +2319,10 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
     const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 
     const NoopSink = struct {
-        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) @import("err_name.zig").Result(?[]u8) {
-            return .of(null);
+        fn dest(_: *anyopaque, _: usize, _: u8, _: usize, _: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("err_name.zig").CResult {
+            out_ptr.* = null;
+            out_len.* = 0;
+            return .success();
         }
     };
     const PendingJob = struct {
@@ -2329,17 +2331,19 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
         point: *kv_disk_cache.DiskTier.PointJob,
         stream: mlx.mlx_stream,
 
-        fn step(ctx: *anyopaque, max_bytes: u64) @import("err_name.zig").Result(bool) {
+        fn step(ctx: *anyopaque, max_bytes: u64, more_out: *bool) callconv(.c) @import("err_name.zig").CResult {
             const j: *@This() = @ptrCast(@alignCast(ctx));
-            return .from(j.point.step(max_bytes));
+            more_out.* = j.point.step(max_bytes) catch |e| return .fail(e);
+            return .success();
         }
 
-        fn finish(ctx: *anyopaque, failed: @import("err_name.zig").Result(void)) ?pc.LookupResult {
+        fn finish(ctx: *anyopaque, failed: @import("err_name.zig").CResult, out: *pc.LookupResult) callconv(.c) bool {
             const j: *@This() = @ptrCast(@alignCast(ctx));
             defer j.point.deinit();
-            if (!failed.ok) return null;
-            j.d.endPoint(j.point, j.cache, j.stream) catch return null;
-            return .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
+            if (!failed.ok) return false;
+            j.d.endPoint(j.point, j.cache, j.stream) catch return false;
+            out.* = .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
+            return true;
         }
     };
 
@@ -2468,11 +2472,12 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
 
     var dummy: u8 = 0;
     const Hooks = struct {
-        fn step(_: *anyopaque, _: u64) @import("err_name.zig").Result(bool) {
-            return .of(false);
+        fn step(_: *anyopaque, _: u64, more_out: *bool) callconv(.c) @import("err_name.zig").CResult {
+            more_out.* = false;
+            return .success();
         }
-        fn finish(_: *anyopaque, _: @import("err_name.zig").Result(void)) ?pc.LookupResult {
-            return null;
+        fn finish(_: *anyopaque, _: @import("err_name.zig").CResult, _: *pc.LookupResult) callconv(.c) bool {
+            return false;
         }
     };
     cache.pending_restore = .{ .ctx = &dummy, .step = Hooks.step, .finish = Hooks.finish };

@@ -48,6 +48,54 @@ const custom_warn_suppress = [_][]const u8{
     "-Wno-sometimes-uninitialized",
 };
 
+const CachedCompile = struct {
+    step: *std.Build.Step,
+    part: std.Build.LazyPath,
+};
+
+/// Compiles one generated `.metal` unit via `gen-metallib --compile-cached`, keying the cache on
+/// compiler version, exact flags, and `.metal` content bytes (not Zig's `.zig-cache/o/<hash>/` path).
+fn addCachedMetalCompile(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    step_name: []const u8,
+    metal_src: std.Build.LazyPath,
+    out_name: []const u8,
+    warn_suppress: bool,
+) CachedCompile {
+    const compile = b.addRunArtifact(gen_exe);
+    compile.addArg("--compile-cached");
+    compile.addDirectoryArg(std.Build.LazyPath.cache_root);
+    compile.addFileArg2(metal_src, .{});
+    const part = compile.addOutputFileArg2(out_name, .{});
+    compile.addArg("--");
+    compile.addArgs(&custom_metal_flags);
+    if (warn_suppress) {
+        compile.addArgs(&custom_warn_suppress);
+    }
+    compile.setName(step_name);
+    return .{ .step = &compile.step, .part = part };
+}
+
+/// Stitches precompiled `.metallib` parts via `gen-metallib --stitch-cached`, keying the cache on
+/// linker version, exact flags, and every input part's content bytes.
+fn addCachedMetallibStitch(
+    b: *std.Build,
+    gen_exe: *std.Build.Step.Compile,
+    step_name: []const u8,
+    out_name: []const u8,
+    parts: []const std.Build.LazyPath,
+) std.Build.LazyPath {
+    const stitch = b.addRunArtifact(gen_exe);
+    stitch.addArg("--stitch-cached");
+    stitch.addDirectoryArg(std.Build.LazyPath.cache_root);
+    const out = stitch.addOutputFileArg2(out_name, .{});
+    stitch.addArgs(&.{ "--", "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking", "--inputs" });
+    for (parts) |p| stitch.addFileArg2(p, .{});
+    stitch.setName(step_name);
+    return out;
+}
+
 pub fn addSushiMetallib(
     b: *std.Build,
     built_archs: []const []const u8,
@@ -189,22 +237,11 @@ pub fn addSushiMetallib(
         run.setName(b.fmt("generate sushi.metallib sources ({s})", .{@tagName(tag)}));
         gen_runs[i] = run;
     }
-    // Let the 3 heaviest Trellis buckets (6+5+6 = 17 shards) claim P-cores first, then release medium
-    // (`nax_small`, `med_rows`), then the 24 tiny `light`/stock units (0.05s–5s), preventing
-    // `std.Io.Threaded.groupAsync` from stalling heavy shards behind short jobs or synchronous dispatch.
-    inline for (.{ GenBucket.nax_small, GenBucket.med_rows }) |bkt| {
-        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.fz_nax)].step);
-        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.rg_simd)].step);
-        gen_runs[@backingInt(bkt)].step.dependOn(&gen_runs[@backingInt(GenBucket.fz_simd)].step);
-    }
-    gen_runs[@backingInt(GenBucket.light)].step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
-    gen_runs[@backingInt(GenBucket.light)].step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
+    // Run all 6 `gen_runs` in parallel (never serialize source generation behind heavy buckets);
+    // keep the Wave 1 -> Wave 2 -> Wave 3 P-core prioritization on the `compile` steps below.
     const stock_gate = &gen_runs[@backingInt(GenBucket.light)].step;
-
-    const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
-    link.setName("metallib stitch sushi.metallib");
-    const link_tests = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
-    link_tests.setName("metallib stitch sushi.metallib (tests)");
+    var ship_parts: std.ArrayList(std.Build.LazyPath) = .empty;
+    var test_parts: std.ArrayList(std.Build.LazyPath) = .empty;
 
     // Register generated shards before deferred static stock units so the heaviest Trellis/NAX
     // shards claim P-cores immediately after `gen_runs` instead of waiting behind 17 short stock jobs.
@@ -212,16 +249,28 @@ pub fn addSushiMetallib(
         const gen_run = gen_runs[@backingInt(u.bucket)];
         gen_run.addArg(u.name);
         const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{u.name}), .{});
-        const compile = b.addSystemCommand(&custom_metal_flags);
-        compile.setName(b.fmt("metal sushi_{s}.metal", .{u.name}));
-        if (!std.mem.startsWith(u8, u.name, "ops_")) {
-            compile.addArgs(&custom_warn_suppress);
+        const compiled = addCachedMetalCompile(
+            b,
+            gen_exe,
+            b.fmt("metal sushi_{s}.metal", .{u.name}),
+            metal_src,
+            b.fmt("sushi_gen_{s}.metallib", .{u.name}),
+            !std.mem.startsWith(u8, u.name, "ops_"),
+        );
+        switch (u.bucket) {
+            .fz_nax, .rg_simd, .fz_simd => {},
+            .nax_small, .med_rows => {
+                compiled.step.dependOn(&gen_runs[@backingInt(GenBucket.fz_nax)].step);
+                compiled.step.dependOn(&gen_runs[@backingInt(GenBucket.rg_simd)].step);
+                compiled.step.dependOn(&gen_runs[@backingInt(GenBucket.fz_simd)].step);
+            },
+            .light => {
+                compiled.step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
+                compiled.step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
+            },
         }
-        compile.addFileArg2(metal_src, .{});
-        compile.addArg("-o");
-        const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{u.name}), .{});
-        link.addFileArg2(part, .{});
-        link_tests.addFileArg2(part, .{});
+        ship_parts.append(b.allocator, compiled.part) catch @panic("OOM");
+        test_parts.append(b.allocator, compiled.part) catch @panic("OOM");
     }
 
     // Defer static stock shaders behind `gen_runs[.light]` so their 17 short `xcrun metal` jobs (0.05s–5s)
@@ -232,6 +281,8 @@ pub fn addSushiMetallib(
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal {s}.metal", .{stem}));
         compile.step.dependOn(stock_gate);
+        compile.step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
+        compile.step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("sushi_{s}.d", .{stem}), .{});
@@ -239,14 +290,16 @@ pub fn addSushiMetallib(
         compile.addDirectoryArg2(b.path("src/tensor/metallib"), .{ .prefix = "-I" });
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("sushi_{s}.metallib", .{stem}), .{});
-        link.addFileArg2(part, .{});
-        link_tests.addFileArg2(part, .{});
+        ship_parts.append(b.allocator, part) catch @panic("OOM");
+        test_parts.append(b.allocator, part) catch @panic("OOM");
     }
 
     for (vendored_whole_files) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal mlx/{s}.metal", .{stem}));
         compile.step.dependOn(stock_gate);
+        compile.step.dependOn(&gen_runs[@backingInt(GenBucket.nax_small)].step);
+        compile.step.dependOn(&gen_runs[@backingInt(GenBucket.med_rows)].step);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("mlx_{s}.d", .{stem}), .{});
@@ -254,8 +307,8 @@ pub fn addSushiMetallib(
         compile.addDirectoryArg2(b.path("src/tensor/metallib"), .{ .prefix = "-I" });
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("mlx_{s}.metallib", .{stem}), .{});
-        link.addFileArg2(part, .{});
-        link_tests.addFileArg2(part, .{});
+        ship_parts.append(b.allocator, part) catch @panic("OOM");
+        test_parts.append(b.allocator, part) catch @panic("OOM");
     }
 
     // Dedicated tiny unit for test & ubench-only kernels (~16 fns): compiled and stitched only for
@@ -264,24 +317,24 @@ pub fn addSushiMetallib(
     gen_test_run.setName("generate sushi_test_kernels.metal");
     gen_test_run.addArg("test_kernels");
     const test_metal_src = gen_test_run.addOutputFileArg2("sushi_test_kernels.metal", .{});
-    const compile_test = b.addSystemCommand(&custom_metal_flags);
-    compile_test.setName("metal sushi_test_kernels.metal");
-    compile_test.addArgs(&custom_warn_suppress);
-    compile_test.addFileArg2(test_metal_src, .{});
-    compile_test.addArg("-o");
-    const test_part = compile_test.addOutputFileArg2("sushi_gen_test_kernels.metallib", .{});
-    link_tests.addFileArg2(test_part, .{});
+    const compiled_test = addCachedMetalCompile(
+        b,
+        gen_exe,
+        "metal sushi_test_kernels.metal",
+        test_metal_src,
+        "sushi_gen_test_kernels.metallib",
+        true,
+    );
+    test_parts.append(b.allocator, compiled_test.part) catch @panic("OOM");
 
     const gen_manifest_run = b.addRunArtifact(gen_exe);
     gen_manifest_run.setName("generate sushi.metallib.manifest.json");
     gen_manifest_run.addArg("--manifest");
     const manifest_path = gen_manifest_run.addOutputFileArg2("sushi.metallib.manifest.json", .{});
 
-    link.addArg("-o");
-    link_tests.addArg("-o");
     return .{
-        .ship = link.addOutputFileArg2("sushi.metallib", .{}),
-        .with_tests = link_tests.addOutputFileArg2("sushi.metallib", .{}),
+        .ship = addCachedMetallibStitch(b, gen_exe, "metallib stitch sushi.metallib", "sushi.metallib", ship_parts.items),
+        .with_tests = addCachedMetallibStitch(b, gen_exe, "metallib stitch sushi.metallib (tests)", "sushi.metallib", test_parts.items),
         .gen_exe = gen_exe,
         .manifest = manifest_path,
     };
@@ -339,23 +392,27 @@ pub fn addLiteMetallib(
 
     const gen_run = b.addRunArtifact(gen_exe);
     gen_run.setName(b.fmt("generate litegpu ({s}) metallib sources", .{@tagName(lite_arch)}));
-    const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
-    link.setName(b.fmt("metallib stitch litegpu_{s}.metallib", .{@tagName(lite_arch)}));
+    var parts: std.ArrayList(std.Build.LazyPath) = .empty;
 
     for (units.items) |unit| {
         gen_run.addArg(unit);
         const metal_src = gen_run.addOutputFileArg2(b.fmt("sushi_{s}.metal", .{unit}), .{});
-        const compile = b.addSystemCommand(&custom_metal_flags);
-        compile.setName(b.fmt("metal sushi_{s}.metal", .{unit}));
-        if (!std.mem.startsWith(u8, unit, "ops_")) {
-            compile.addArgs(&custom_warn_suppress);
-        }
-        compile.addFileArg2(metal_src, .{});
-        compile.addArg("-o");
-        const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{unit}), .{});
-        link.addFileArg2(part, .{});
+        const compiled = addCachedMetalCompile(
+            b,
+            gen_exe,
+            b.fmt("metal sushi_{s}.metal", .{unit}),
+            metal_src,
+            b.fmt("sushi_gen_{s}.metallib", .{unit}),
+            !std.mem.startsWith(u8, unit, "ops_"),
+        );
+        parts.append(b.allocator, compiled.part) catch @panic("OOM");
     }
 
-    link.addArg("-o");
-    return link.addOutputFileArg2(b.fmt("litegpu_{s}.metallib", .{@tagName(lite_arch)}), .{});
+    return addCachedMetallibStitch(
+        b,
+        gen_exe,
+        b.fmt("metallib stitch litegpu_{s}.metallib", .{@tagName(lite_arch)}),
+        b.fmt("litegpu_{s}.metallib", .{@tagName(lite_arch)}),
+        parts.items,
+    );
 }

@@ -56,13 +56,32 @@ const commonPrefixLen = types.commonPrefixLen;
 /// it over.
 pub const PointSink = struct {
     ctx: *anyopaque,
-    dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) err_name.Result(?[]u8),
+    dest: *const fn (ctx: *anyopaque, li: usize, field: u8, row: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult,
     /// Optional sink for unsegmented `.aux` tensors (e.g. Mistral 5 MTP handover `l0.aux`).
-    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: vt.Named) err_name.Result(?[]u8) = null,
+    aux_dest: ?*const fn (ctx: *anyopaque, li: usize, t: *const vt.Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) err_name.CResult = null,
     /// Optional alternate snapshot layer count accepted from the point file (e.g. DSV4.1 with vs without DSpark stages).
     alt_n_layers: ?usize = null,
     /// Optional metadata callback invoked once the point file's `layers` header is validated.
-    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) err_name.Result(void) = null,
+    on_meta: ?*const fn (ctx: *anyopaque, file_layers: usize) callconv(.c) err_name.CResult = null,
+
+    pub fn callDest(self: PointSink, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8 {
+        var out_ptr: ?[*]u8 = null;
+        var out_len: usize = 0;
+        try self.dest(self.ctx, li, field, row, &t, &out_ptr, &out_len).unwrap();
+        return if (out_ptr) |p| p[0..out_len] else null;
+    }
+
+    pub fn callAuxDest(self: PointSink, li: usize, t: vt.Named) anyerror!?[]u8 {
+        const cb = self.aux_dest orelse return error.DiskCacheCorruptSsm;
+        var out_ptr: ?[*]u8 = null;
+        var out_len: usize = 0;
+        try cb(self.ctx, li, &t, &out_ptr, &out_len).unwrap();
+        return if (out_ptr) |p| p[0..out_len] else null;
+    }
+
+    pub fn callOnMeta(self: PointSink, file_layers: usize) anyerror!void {
+        if (self.on_meta) |cb| try cb(self.ctx, file_layers).unwrap();
+    }
 };
 
 /// A read's stream, and the handles a read makes without one (maps, vectors) on that stream's side until `end`. Every
@@ -114,7 +133,7 @@ pub const PointRead = struct {
             return error.DiskCacheSsmLayerMismatch;
         }
         r.file_layers = recorded;
-        if (r.sink.on_meta) |cb| try cb(r.sink.ctx, recorded).unwrap();
+        try r.sink.callOnMeta(recorded);
         const k = metaValue(pairs, "grown") orelse "0";
         r.grown = std.fmt.parseInt(u32, k, 10) catch return error.DiskCacheCorruptSsm;
     }
@@ -129,8 +148,7 @@ pub const PointRead = struct {
         if (li >= max_layers) return error.DiskCacheCorruptSsm;
         if (std.mem.eql(u8, name, "aux")) {
             if (r.segment > 0) return error.DiskCacheCorruptSsm;
-            const cb = r.sink.aux_dest orelse return error.DiskCacheCorruptSsm;
-            return cb(r.sink.ctx, li, t).unwrap();
+            return r.sink.callAuxDest(li, t);
         }
         const field: u1 = if (std.mem.eql(u8, name, "conv")) 0 else if (std.mem.eql(u8, name, "ssm")) 1 else return error.DiskCacheCorruptSsm;
         // A growing array's rows past the segments sit in the point's own file (`encodePoint`); a fixed one is whole.
@@ -147,7 +165,7 @@ pub const PointRead = struct {
             const span_off = std.math.mul(usize, @as(usize, grown), r.span) catch return error.DiskCacheCorruptSsm;
             break :blk span_off / div;
         } else 0;
-        return r.sink.dest(r.sink.ctx, li, field, row, t).unwrap();
+        return r.sink.callDest(li, field, row, t);
     }
 };
 

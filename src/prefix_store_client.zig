@@ -52,6 +52,12 @@ pub const StoreClient = opaque {
         return impl.physicalBytes();
     }
 
+    pub fn bytesBeyondEmpty(self: *StoreClient) u64 {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_bytesBeyondEmpty", .{@as(*anyopaque, @ptrCast(self))});
+        const impl: *local().Store = @ptrCast(@alignCast(self));
+        return impl.bytesBeyondEmpty();
+    }
+
     pub fn stat(self: *StoreClient, path: []const u8) ?Stat {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_stat", .{ @as(*anyopaque, @ptrCast(self)), path });
         const impl: *local().Store = @ptrCast(@alignCast(self));

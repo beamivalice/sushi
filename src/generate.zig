@@ -243,6 +243,8 @@ pub const Generator = struct {
     // `init` returns. `generated_ids` (above) tracks post-prefill tokens; `prompt_ids_owned` is the
     // immutable prefix.
     prompt_ids_owned: []u32 = &.{},
+    /// Optional client-supplied OpenAI `prediction` token buffer for lossless BurstEdit lookup drafting.
+    prediction_ids_owned: []u32 = &.{},
     /// Allocator that owns `prompt_ids_owned`. Stored so `deinit` can free it
     /// without requiring callers to thread the allocator a second time. (Other
     /// owned slices are freed via the `allocator` argument to `deinit` for
@@ -285,6 +287,7 @@ pub const Generator = struct {
     /// Null: the widest exactly verified block.
     drafter_copy_rows: ?usize = null,
     drafter_copy_backoff: mtp_lookup.CopyBackoff = .{},
+    drafter_burst: mtp_lookup.BurstController = .{},
     /// A head-less lookup round ran for this request (`lookup_spec`): its output joins the cross-request index at `deinit`.
     lookup_spec_used: bool = false,
 
@@ -534,7 +537,7 @@ pub const Generator = struct {
         }
         return switch (mode) {
             .none => .{},
-            .dspark => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
+            .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
             .mtp => .{
                 .rounds = self.mtp_attempted + self.mtp_lookup.rounds,
@@ -727,6 +730,8 @@ pub const Generator = struct {
         /// server's KV-cache-reuse path to forward only the trailing tokens
         /// while still giving the lookup the full prompt for matching.
         lookup_prompt: ?[]const u32 = null,
+        /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit drafting.
+        prediction_ids: []const u32 = &.{},
         /// Per-slot forward context (Phase 2 concurrent batching). When null,
         /// `initWithOptions` builds one from `xfm.defaultCtx()` so the legacy
         /// single-slot path is unchanged. Phase 2 callers pass a ForwardCtx
@@ -1096,6 +1101,10 @@ pub const Generator = struct {
         if (self.prompt_ids_alloc) |a| {
             a.free(self.prompt_ids_owned);
             self.prompt_ids_owned = &.{};
+            if (self.prediction_ids_owned.len > 0) {
+                a.free(self.prediction_ids_owned);
+                self.prediction_ids_owned = &.{};
+            }
             self.prompt_ids_alloc = null;
         }
         arch_state.markTablesStale(self.xfm);
@@ -1414,6 +1423,7 @@ pub const Generator = struct {
         } else {
             // Spec exit: `next_token_id` is decided but not in the cache. It goes in alone, as the pipelined state
             // forwarded it, so the forced ids take one width whichever state the bound fired in.
+            if (try self.checkStop()) return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = true };
             const tok_i32: i32 = @intCast(self.next_token_id);
             const tok_shape = [_]c_int{ 1, 1 };
             const tok_input = try idsArray(self.xfm, @ptrCast(&tok_i32), &tok_shape);
@@ -1627,8 +1637,15 @@ pub const Generator = struct {
             self.generated_ids.items,
             allocator,
         );
-        if (fresh) idx.buildShadow(self.tok, spec_commit.LookupLines{ .tok = self.tok }, self.prompt_ids_owned) catch
-            log.debug("[lookup] shadow views skipped\n", .{});
+        if (fresh) {
+            const lines = spec_commit.LookupLines{ .tok = self.tok };
+            idx.buildShadow(self.tok, lines, self.prompt_ids_owned) catch
+                log.debug("[lookup] shadow views skipped\n", .{});
+            if (self.prediction_ids_owned.len > 0) {
+                idx.initPrediction(self.prediction_ids_owned, lines) catch
+                    log.debug("[lookup] prediction view skipped\n", .{});
+            }
+        }
         return idx;
     }
 
@@ -1958,7 +1975,11 @@ pub const Generator = struct {
             defer _ = mlx.mlx_array_free(step_logits);
             const t_sample = tick_prof.mark();
             const result: sampler.SampleResult = switch (self.forcedNext()) {
-                .sample => try self.sampleSync(step_logits),
+                .sample => blk: {
+                    const r = try self.sampleSync(step_logits);
+                    self.sampling.draw +%= 1;
+                    break :blk r;
+                },
                 .force => |id| .{ .token_id = id },
                 .choose => |ids| blk: {
                     const lazy = try self.sampleAmong(allocator, step_logits, ids);
@@ -1974,7 +1995,6 @@ pub const Generator = struct {
             if (self.top_logprobs) |lp_k| {
                 self.pending_logprob = try computeTokenLogprob(allocator, step_logits, self.xfm.outStream(), result.token_id, lp_k, self.tok.definedVocabSize());
             }
-            self.sampling.draw +%= 1;
             self.next_token_id = result.token_id;
             const more_after_next = if (self.top_logprobs != null) self.step + 1 < self.max_tokens else self.step < self.max_tokens;
             if (more_after_next) self.startAsyncForward(result.token_id);
@@ -2861,6 +2881,25 @@ test "computeTokenLogprobFromSlice: exact f64 log_softmax, descending order, and
     try testing.expectEqual(@as(u32, 2), res.top[1].token_id);
     try testing.expectApproxEqAbs(3.0 - z, res.top[0].logprob, 1e-12);
     try testing.expectApproxEqAbs(2.0 - z, res.top[1].logprob, 1e-12);
+}
+
+test "repro: computeTokenLogprobFromSlice clamps chosen_id past defined_vocab and preserves large-logit normalization" {
+    // V1-29: chosen_id >= defined_vocab must never read padded LM-head logits or yield positive logprob.
+    const padded = [_]f32{ 1.0, 3.0, 2.0, 100.0 };
+    const oob = try computeTokenLogprobFromSlice(testing.allocator, &padded, 3, 2, 3);
+    defer oob.deinit(testing.allocator);
+    try testing.expectEqual(@as(f64, -1e9), oob.logprob);
+    try testing.expect(oob.logprob <= 0.0);
+
+    // V1-34: tied huge logits must preserve -log(2) instead of cancelling log(sum_exp) against max_val.
+    for ([_][2]f32{ .{ 1e20, 1e20 }, .{ -1e20, -1e20 } }) |tied| {
+        const res = try computeTokenLogprobFromSlice(testing.allocator, &tied, 0, 2, 2);
+        defer res.deinit(testing.allocator);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.logprob, 1e-12);
+        try testing.expectEqual(@as(usize, 2), res.top.len);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.top[0].logprob, 1e-12);
+        try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), res.top[1].logprob, 1e-12);
+    }
 }
 
 // The pre-vector top-k: every element pushed through the k-element min-heap, no block prefilter.

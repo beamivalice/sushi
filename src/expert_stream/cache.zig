@@ -159,7 +159,9 @@ pub const GroupCache = struct {
     prefetch_seq: []u64,
     segments: []u8,
     swap_starved: []u8,
-    tick: u64 = 0,
+    /// Starts at `1` so demand ages produced by `nextTick()` are always `>= 2`, leaving age `1` exclusively
+    /// for speculative `lru_tail` prefetches (avoiding a cold-start age-1 tie on the first demand resident).
+    tick: u64 = 1,
     next_prefetch_seq: u64 = 0,
     protected_cap: u16 = 0,
     protected_count: u16 = 0,
@@ -231,7 +233,7 @@ pub const GroupCache = struct {
     }
 
     pub fn reset(self: *GroupCache) void {
-        self.tick = 0;
+        self.tick = 1;
         self.next_prefetch_seq = 0;
         self.protected_count = 0;
         @memset(self.expert_to_slot, -1);
@@ -287,7 +289,7 @@ pub const GroupCache = struct {
 
     inline fn nextTick(self: *GroupCache) u64 {
         self.tick +%= 1;
-        if (self.tick == 0) self.tick = 1;
+        if (self.tick <= 1) self.tick = 2;
         return self.tick;
     }
 
@@ -375,6 +377,7 @@ pub const GroupCache = struct {
         if (self.protected_cap > 0) {
             var best_prob: ?u16 = null;
             var best_prob_age: u64 = std.math.maxInt(u64);
+            var best_prob_pf: bool = false;
             var best_prot: ?u16 = null;
             var best_prot_age: u64 = std.math.maxInt(u64);
             for (0..n) |i| {
@@ -382,9 +385,11 @@ pub const GroupCache = struct {
                 if (skip_unready and !self.ready[i]) continue;
                 const a = self.ages[i];
                 if (self.segments[i] == 0) {
-                    if (best_prob == null or a < best_prob_age) {
+                    const pf = self.isUnconsumedPrefetch(i);
+                    if (best_prob == null or a < best_prob_age or (a == best_prob_age and pf and !best_prob_pf)) {
                         best_prob = @intCast(i);
                         best_prob_age = a;
+                        best_prob_pf = pf;
                     }
                 } else {
                     if (best_prot == null or a < best_prot_age) {
@@ -397,13 +402,16 @@ pub const GroupCache = struct {
         }
         var best: ?u16 = null;
         var best_age: u64 = std.math.maxInt(u64);
+        var best_pf: bool = false;
         for (0..n) |i| {
             if (self.isPinned(i, pinned_last)) continue;
             if (skip_unready and !self.ready[i]) continue;
             const a = self.ages[i];
-            if (best == null or a < best_age) {
+            const pf = self.isUnconsumedPrefetch(i);
+            if (best == null or a < best_age or (a == best_age and pf and !best_pf)) {
                 best = @intCast(i);
                 best_age = a;
+                best_pf = pf;
             }
         }
         return best;
@@ -1167,7 +1175,7 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .slot_to_expert = .{ max_u16, max_u16 },
             .ages = .{ 0, 0 },
             .ready = .{ false, false },
-            .tick = 0,
+            .tick = 1,
         },
         .{
             .occurrences = &.{ 1, 3, 1 },
@@ -1183,9 +1191,9 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ -1, 1, -1, 0, -1 },
             .slot_to_expert = .{ 3, 1 },
-            .ages = .{ 1, 2 },
+            .ages = .{ 2, 3 },
             .ready = .{ true, true },
-            .tick = 2,
+            .tick = 3,
         },
         .{
             .occurrences = &.{ 3, 1, 3 },
@@ -1201,12 +1209,12 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ -1, 1, -1, 0, -1 },
             .slot_to_expert = .{ 3, 1 },
-            .ages = .{ 4, 3 },
+            .ages = .{ 5, 4 },
             .ready = .{ true, true },
-            .tick = 4,
+            .tick = 5,
         },
         .{
-            // Pure LRU evicts oldest slot 1 (age 3 < age 4).
+            // Pure LRU evicts oldest slot 1 (age 4 < age 5).
             .occurrences = &.{2},
             .union_ids = &.{2},
             .remapped = &.{0},
@@ -1219,9 +1227,9 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ -1, -1, 1, 0, -1 },
             .slot_to_expert = .{ 3, 2 },
-            .ages = .{ 4, 5 },
+            .ages = .{ 5, 6 },
             .ready = .{ true, true },
-            .tick = 5,
+            .tick = 6,
         },
         .{
             // Workspace burst: expert 3 hits (slot 0); highest-count miss expert 4 (count=3) is admitted
@@ -1241,12 +1249,12 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = true,
             .expert_to_slot = .{ -1, -1, -1, 0, 1 },
             .slot_to_expert = .{ 3, 4 },
-            .ages = .{ 6, 7 },
+            .ages = .{ 7, 8 },
             .ready = .{ true, true },
-            .tick = 7,
+            .tick = 8,
         },
         .{
-            // Demand miss on expert 0 evicts oldest slot 0 (age 6 < age 7).
+            // Demand miss on expert 0 evicts oldest slot 0 (age 7 < age 8).
             .occurrences = &.{0},
             .mark_ready = false,
             .union_ids = &.{0},
@@ -1260,9 +1268,9 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ 0, -1, -1, -1, 1 },
             .slot_to_expert = .{ 0, 4 },
-            .ages = .{ 8, 7 },
+            .ages = .{ 9, 8 },
             .ready = .{ false, true },
-            .tick = 8,
+            .tick = 9,
         },
         .{
             // Unready slot 0 is evicted first -> re-admitted into empty slot 0.
@@ -1278,9 +1286,9 @@ test "expert stream GroupCache.resolve characterization over empty, misses, hits
             .workspace = false,
             .expert_to_slot = .{ 0, -1, -1, -1, 1 },
             .slot_to_expert = .{ 0, 4 },
-            .ages = .{ 9, 7 },
+            .ages = .{ 10, 8 },
             .ready = .{ true, true },
-            .tick = 9,
+            .tick = 10,
         },
     };
 
@@ -1394,9 +1402,9 @@ test "expert cache: invalidateUnready, reset, and tick wraparound preserve LRU i
     cache.tick = std.math.maxInt(u64);
     var r1 = try cache.resolve(t.allocator, &.{ 0, 1 });
     defer r1.deinit(t.allocator);
-    // Wraparound skips 0 so ages stay strictly positive.
-    try t.expectEqual(@as(u64, 1), cache.ages[0]);
-    try t.expectEqual(@as(u64, 2), cache.ages[1]);
+    // Wraparound skips 0 and 1 (reserved for empty and lru_tail prefetch) so demand ages stay >= 2.
+    try t.expectEqual(@as(u64, 2), cache.ages[0]);
+    try t.expectEqual(@as(u64, 3), cache.ages[1]);
     cache.markReady(0);
 
     // invalidateUnready drops slot 1 (unready) while preserving ready slot 0.
@@ -1407,10 +1415,10 @@ test "expert cache: invalidateUnready, reset, and tick wraparound preserve LRU i
     try t.expect(!cache.ready[1]);
     try t.expectEqual(std.math.maxInt(u16), cache.slot_to_expert[1]);
 
-    // reset clears all maps, ages, ready flags, starvation counts, and tick.
+    // reset clears all maps, ages, ready flags, starvation counts, and restores tick baseline to 1.
     cache.swap_starved[2] = 3;
     cache.reset();
-    try t.expectEqual(@as(u64, 0), cache.tick);
+    try t.expectEqual(@as(u64, 1), cache.tick);
     for (cache.expert_to_slot) |s| try t.expectEqual(@as(i32, -1), s);
     for (cache.slot_to_expert) |e| try t.expectEqual(std.math.maxInt(u16), e);
     for (cache.ages) |a| try t.expectEqual(@as(u64, 0), a);
@@ -2949,4 +2957,52 @@ test "SLRU: parseEvictionPolicy handles empty, case-insensitive lru/slru, whites
     try t.expectEqual(@as(?EvictionPolicy, .lru), parseEvictionPolicy("lru"));
     try t.expectEqual(@as(?EvictionPolicy, .lru), parseEvictionPolicy("\tLRU "));
     try t.expectEqual(@as(?EvictionPolicy, null), parseEvictionPolicy("fifo"));
+}
+
+test "SLRU: cold-start demand miss evicts unused prefetch before first demand resident" {
+    const t = std.testing;
+    for ([_]EvictionPolicy{ .slru, .lru }) |policy| {
+        var cache = try GroupCache.initWithPolicy(t.allocator, 4, 16, policy);
+        defer cache.deinit();
+
+        // Run both on fresh init and after reset() to verify both paths preserve tick >= 1 baseline.
+        for (0..2) |_| {
+            // First demand resident takes slot 0 with age >= 2 (strictly newer than lru_tail prefetch age 1).
+            var d0 = try cache.resolve(t.allocator, &.{0});
+            defer d0.deinit(t.allocator);
+            markResolvedReady(&cache, &d0);
+            try t.expectEqual(@as(i32, 0), cache.expert_to_slot[0]);
+            try t.expect(cache.ages[0] >= 2);
+
+            // Fill remaining 3 empty slots with speculative prefetches at lru_tail (age 1).
+            var pf = try cache.resolvePrefetch(t.allocator, &.{ 1, 2, 3 });
+            defer pf.deinit(t.allocator);
+            try t.expectEqual(@as(usize, 0), pf.declined);
+            markResolvedReady(&cache, &pf);
+            for ([_]u16{ 1, 2, 3 }) |e| try t.expectEqual(@as(u64, 1), cache.ages[@intCast(cache.expert_to_slot[e])]);
+
+            // Demand miss on expert 4 MUST evict an unused prefetch (slot 1 / expert 1), NOT first demand resident 0!
+            var d1 = try cache.resolve(t.allocator, &.{4});
+            defer d1.deinit(t.allocator);
+            markResolvedReady(&cache, &d1);
+            try t.expectEqual(@as(i32, 0), cache.expert_to_slot[0]);
+            try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+            try t.expect(cache.expert_to_slot[4] >= 0);
+
+            cache.reset();
+        }
+
+        // Equal-age tiebreaker: even if a non-prefetch slot shares age 1, pickLruVictim prefers unconsumed prefetch.
+        var d0 = try cache.resolve(t.allocator, &.{0});
+        defer d0.deinit(t.allocator);
+        markResolvedReady(&cache, &d0);
+        var pf = try cache.resolvePrefetch(t.allocator, &.{ 1, 2, 3 });
+        defer pf.deinit(t.allocator);
+        markResolvedReady(&cache, &pf);
+        cache.ages[0] = 1; // synthetic tie on lower-index non-prefetch slot 0
+        var d2 = try cache.resolve(t.allocator, &.{5});
+        defer d2.deinit(t.allocator);
+        try t.expectEqual(@as(i32, 0), cache.expert_to_slot[0]);
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+    }
 }

@@ -308,7 +308,7 @@ pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, windo
         if (@abs(rate_k * 16.0 - scaled) > 1e-6) return error.TrellisShardStampMismatch;
         if (scaled < format.Rate.min_n or scaled > format.Rate.max_n) return error.TrellisShardStampMismatch;
         const rate = format.kFromPackedDim(@intFromFloat(scaled)) orelse return error.TrellisShardStampMismatch;
-        if (rate.n > spec.rate.n or ((spec.window == .w18 or spec.window == .w16_18) and !rate.in(spec.rates))) return error.TrellisShardStampMismatch;
+        if (rate.n > spec.rate.n or !rate.in(spec.rates)) return error.TrellisShardStampMismatch;
         expected = spec.window.effectiveForRate(rate);
     }
     if (window) |bits| {
@@ -348,9 +348,16 @@ pub const WindowTable = struct {
     starts: Arr,
     nlives: Arr,
     nwin: c_int,
+    /// Packed single-expert windows. A smaller grid strides over the full segment.
+    group_grid: ?c_int = null,
     sparse_verify: bool = false,
     f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
+
+    /// WIN bits 16 and 17 select grid transpose and single-expert grid striding.
+    pub fn encodedWin(win: c_int, yx: bool, grouped: bool) c_int {
+        return win | (@as(c_int, @intFromBool(yx)) << 16) | (@as(c_int, @intFromBool(grouped)) << 17);
+    }
 };
 
 pub const GroupArm = struct { prepared: bool, group: ?c_int };
@@ -678,7 +685,43 @@ pub fn bankShape(bank: Bank, hidden: c_int) ?BankShape {
 
 pub const Pool = struct { slots: u32, rates: [3]u32 };
 
+pub const CabiResult = extern struct {
+    pub const is_err_name_result: bool = true;
+
+    ok: bool = true,
+    err_ptr: [*]const u8 = "",
+    err_len: usize = 0,
+
+    pub inline fn success() CabiResult {
+        return .{ .ok = true };
+    }
+
+    pub inline fn fail(err: anyerror) CabiResult {
+        const name = if (comptime @hasDecl(host, "unit_call")) host.unit_call.err_name.format(err) else @errorName(err);
+        return .{ .ok = false, .err_ptr = name.ptr, .err_len = name.len };
+    }
+
+    pub inline fn from(res: anyerror!void) CabiResult {
+        res catch |err| return fail(err);
+        return success();
+    }
+
+    pub fn unwrap(self: CabiResult) anyerror!void {
+        if (self.ok) return;
+        const name = self.err_ptr[0..self.err_len];
+        if (comptime @hasDecl(host, "unit_call")) {
+            return host.unit_call.err_name.toError(name);
+        }
+        const Fallback = error{ OutOfMemory, TensorError, MetalCommand, MetalBuffer, MetalCompile, TensorShape, TensorDtype, CacheFillDry, PoolOverBudget, EngineFailed };
+        inline for (@typeInfo(Fallback).error_set.error_names.?) |ename| {
+            if (std.mem.eql(u8, name, ename)) return @field(Fallback, ename);
+        }
+        return error.EngineFailed;
+    }
+};
+
 pub fn CallbackResult(comptime T: type) type {
+    if (T == void) return CabiResult;
     return struct {
         pub const is_err_name_result: bool = true;
 
@@ -715,7 +758,7 @@ pub fn CallbackResult(comptime T: type) type {
     };
 }
 
-pub const LoraDownFn = *const fn (s: mlx.mlx_stream, x: Arr, a_t: Arr) CallbackResult(Arr);
+pub const LoraDownFn = *const fn (s: mlx.mlx_stream, x: Arr, a_t: Arr, out: *Arr) callconv(.c) CabiResult;
 
 pub const SharedLora = struct {
     mid_g: ?Arr = null,
@@ -914,8 +957,8 @@ pub const SharedExpert = struct { bank: Bank, dec: format.Decode, lane: ?*const 
 /// Remote mirror of `rate_groups.FillStages` (layout verified via `assertIdenticalLayout` in `exports.zig`).
 pub const FillStages = struct {
     ctx: *anyopaque,
-    scales: *const fn (ctx: *anyopaque) CallbackResult(*const Ragged),
-    group: *const fn (ctx: *anyopaque, group: usize) CallbackResult(void),
+    scales: *const fn (ctx: *anyopaque, out: **const Ragged) callconv(.c) CabiResult,
+    group: *const fn (ctx: *anyopaque, group: usize) callconv(.c) CabiResult,
 };
 
 // ── STQ bank & embed descriptors (`stq_bank.zig`, `stq_embed.zig`) ───────────────────────────────

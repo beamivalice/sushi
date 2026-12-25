@@ -39,6 +39,21 @@ pub const Choice = struct {
 /// exact, and a verify's cost is certain where its tokens are not.
 const ROW_TIE: f32 = 0.02;
 
+/// Cumulative survival cutoff: returns the number of leading drafts (`0..p.len`) whose
+/// cumulative acceptance probability `prod_{j=0..k} clamp(p[j], 0, 1)` stays `>= tau`.
+/// Returns `p.len` when `tau <= 0` or non-finite.
+pub fn survivalDraftCount(p: []const f32, tau: f32) usize {
+    if (!std.math.isFinite(tau) or tau <= 0.0) return p.len;
+    var alive: f32 = 1.0;
+    var kept: usize = 0;
+    for (p) |pk| {
+        alive *= unitProbF32(pk);
+        if (alive < tau) break;
+        kept += 1;
+    }
+    return kept;
+}
+
 /// The row count with the best expected tokens per unit cost. `p[k]` is the probability that draft k is
 /// accepted given drafts 0..k-1 were.
 pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
@@ -195,6 +210,7 @@ pub const SoloPolicy = struct {
     const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
     const ladder_start_rung: u8 = 1;
     const ladder_down_streak: u8 = 2;
+    const group_burst_up_streak: u8 = 2;
 
     comptime {
         std.debug.assert(draft_ladder.len == ladder_up_thresh.len);
@@ -234,6 +250,14 @@ pub const SoloPolicy = struct {
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
     group_accept_prior: f32 = group_prior_init,
+    /// Grouped wide-block (`max_d > default_block`) burst ladder state: keeps grouped slots at
+    /// `default_block` (5) by default so single-slot flukes or plain-pruned slots never tax all
+    /// concurrent slots in batched drafting (`max(widths)` Markov steps + extra stage/LM-head rows).
+    /// Widens past `default_block` only after `group_burst_up_streak` consecutive full-rung saturations
+    /// and immediately steps back down on any round that does not use the widened tail or gets plain-pruned.
+    group_draft_rung: u8 = ladder_start_rung,
+    group_burst_streak: u8 = 0,
+    group_low_streak: u8 = 0,
     range: Range = .{ .max_rows = spec_types.default_block + 1 },
 
     const group_prior_init: f32 = 0.75;
@@ -331,6 +355,92 @@ pub const SoloPolicy = struct {
         return if (self.low_stages == 3 and self.allowShortDraftClamp()) short_drafts else null;
     }
 
+    /// Grouped draft-width cap for this slot under the live grouped `allow_short_clamp` decision.
+    /// Strictly identical to `draftLimit()` when `max_d <= default_block` (zero behavior change on `B <= 5` packs)
+    /// or when `--mtp-min-depth` / pinned depth is set (`min_rows != 1`). For wide-block (`B > 5`) packs,
+    /// floors resident loads at `default_block` (5) and widens past 5 only via `group_draft_rung`.
+    pub fn groupDraftLimit(self: *const SoloPolicy, allow_short_clamp: bool) ?u32 {
+        if (self.range.min_rows != 1) return null;
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block) return self.draftLimit();
+        const top = ladderTopRung(max_d);
+        const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
+        const r = @min(@max(self.group_draft_rung, floor_rung), top);
+        return if (r >= top) null else draft_ladder[r];
+    }
+
+    /// Updates the grouped wide-block burst ladder after a verified stage-drafter slot round.
+    /// No-op when `max_d <= default_block` or `min_rows != 1`.
+    pub fn observeGroupDraftOutcome(self: *SoloPolicy, accepted: u32, pld_extended_full: bool, allow_short_clamp: bool) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        const top = ladderTopRung(max_d);
+        const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
+        if (self.group_draft_rung > top) self.group_draft_rung = top;
+        if (self.group_draft_rung < floor_rung) self.group_draft_rung = floor_rung;
+        if (self.group_draft_rung <= floor_rung) self.group_low_streak = 0;
+        const r = self.group_draft_rung;
+        if (r < ladder_start_rung) {
+            self.group_burst_streak = 0;
+            if (accepted >= ladder_up_thresh[r]) {
+                self.group_draft_rung = r + 1;
+                self.group_low_streak = 0;
+            }
+            return;
+        }
+        if (r == ladder_start_rung) {
+            if (r < top and accepted >= ladder_up_thresh[r]) {
+                self.group_low_streak = 0;
+                self.group_burst_streak +|= 1;
+                if (self.group_burst_streak >= group_burst_up_streak) {
+                    self.group_draft_rung = r + 1;
+                    self.group_burst_streak = 0;
+                }
+            } else {
+                self.group_burst_streak = 0;
+                if (r > floor_rung and accepted < ladder_down_thresh[r]) {
+                    if (pld_extended_full) return;
+                    self.group_low_streak +|= 1;
+                    if (self.group_low_streak >= ladder_down_streak) {
+                        self.group_draft_rung = r - 1;
+                        self.group_low_streak = 0;
+                    }
+                } else {
+                    self.group_low_streak = 0;
+                }
+            }
+            return;
+        }
+        // Widened grouped rung (`r > ladder_start_rung`): keep widening only while actually accepting
+        // tokens past the lower rung (`accepted > draft_ladder[r - 1]`), else drop back one rung
+        // immediately so non-bursting slots stop taxing all sibling slots in `draftBatch`.
+        self.group_low_streak = 0;
+        const prev_rung_w = draft_ladder[r - 1];
+        if (r < top and accepted >= ladder_up_thresh[r]) {
+            self.group_burst_streak +|= 1;
+            if (self.group_burst_streak >= group_burst_up_streak) {
+                self.group_draft_rung = r + 1;
+                self.group_burst_streak = 0;
+            }
+            return;
+        }
+        self.group_burst_streak = 0;
+        if (accepted <= prev_rung_w and !pld_extended_full) {
+            self.group_draft_rung = r - 1;
+        }
+    }
+
+    /// Immediately resets any widened grouped rung (`> default_block`) back to `default_block` (5)
+    /// when a drafted slot is pruned to a 1-row plain step by confidence allocation.
+    pub fn observeGroupPlainPrune(self: *SoloPolicy) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        if (self.group_draft_rung > ladder_start_rung) {
+            self.group_draft_rung = ladder_start_rung;
+        }
+        self.group_burst_streak = 0;
+    }
+
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
         return switch (diag) {
             .rows, .sweep => null,
@@ -346,15 +456,30 @@ pub const SoloPolicy = struct {
         };
     }
 
-    pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(conf.len, p.len);
+    /// Calibrated per-draft acceptance probabilities from raw confidence logits `conf`.
+    pub fn calibratedProbs(self: *const SoloPolicy, conf: []const f32, out: []f32) usize {
+        const n = @min(conf.len, out.len);
         const split_tail = !self.isStreamedCost();
-        for (conf[0..n], p[0..n], 0..) |c, *o, k| {
+        for (conf[0..n], out[0..n], 0..) |c, *o, k| {
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
             o.* = cal.probability(sigmoidF32(c));
         }
-        const m = @min(n, self.range.max_rows - 1);
+        return n;
+    }
+
+    pub fn rows(self: *const SoloPolicy, conf: []const f32) u32 {
+        return self.rowsWithCutoff(conf, 0.0);
+    }
+
+    /// Adaptive verify width with an optional cumulative survival cutoff `surv_cutoff` (`<= 0` disables):
+    /// tail drafts whose cumulative calibrated survival `prod_{j=0..k} p[j] < surv_cutoff` are truncated
+    /// before cost-model selection (still respecting `range.min_rows..range.max_rows`).
+    pub fn rowsWithCutoff(self: *const SoloPolicy, conf: []const f32, surv_cutoff: f32) u32 {
+        var p: [MAX_DRAFTS]f32 = undefined;
+        const n = self.calibratedProbs(conf, &p);
+        const max_d: usize = @min(n, self.range.max_rows - 1);
+        const min_d: usize = @min(max_d, self.range.min_rows -| 1);
+        const m: usize = @max(min_d, survivalDraftCount(p[0..max_d], surv_cutoff));
         const costs = self.cost.costs();
         var chosen = chooseRows(p[0..m], &costs).rows;
         // Once a block is already drafted, avoid dismissing it to 1 row when verifying `d1`
@@ -381,6 +506,13 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
+        self.observeRoundBounded(conf, verified, verified, accepted, draft_ms, verify_ms);
+    }
+
+    /// Records a verify round whose GPU forward ran `verified` rows while only `exact_rows` (`<= verified`)
+    /// were unmasked and eligible for acceptance: calibration observes `exact_rows` so masked tail drafts
+    /// are never recorded as false rejections, while the latency model observes the true `verified` width.
+    pub fn observeRoundBounded(self: *SoloPolicy, conf: []const f32, verified: u32, exact_rows: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
         const max_d: u32 = self.range.max_rows -| 1;
         const wide_block = max_d > spec_types.default_block and self.range.min_rows == 1;
         const pre_rung = if (wide_block) @min(@max(self.draft_rung, self.ladderFloorRung()), ladderTopRung(max_d)) else 0;
@@ -403,7 +535,8 @@ pub const SoloPolicy = struct {
                 }
             }
         }
-        self.observeGroupedRound(conf, verified, accepted);
+        const eff_exact: u32 = if (exact_rows >= 1 and exact_rows <= verified) exact_rows else verified;
+        self.observeGroupedRound(conf, eff_exact, accepted);
         const round_ms: f32 = draft_ms + verify_ms;
         // Defer streamed fast-backoff until the first serial probe or an un-clamped serial plain sample.
         const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured)
@@ -1022,6 +1155,7 @@ pub const PendingTickObs = union(enum) {
         total_tokens: u32,
         any_forced: bool,
         lookup_only: bool = false,
+        wide_draft: bool = false,
         epoch_moved: bool,
     },
 };
@@ -1388,13 +1522,30 @@ pub const GroupSchedState = struct {
         lookup_only: bool,
         epoch_moved: bool,
     ) void {
+        self.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, fill_ms, total_tokens, any_forced, lookup_only, false, epoch_moved);
+    }
+
+    pub fn observeVerifyWithLookupFillWide(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        wide_draft: bool,
+        epoch_moved: bool,
+    ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
         self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         const prev_row_ms = self.cost.row_ms;
         const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
-        self.cost.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms);
+        self.cost.observeVerifyWithFillWide(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms, wide_draft and !lookup_only);
         if (!lookup_only) self.predraft_skip_streak = 0;
         if (!was_probe) {
             self.plain_gain_streak = 0;
@@ -1528,7 +1679,7 @@ pub const GroupSchedState = struct {
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerifyWithLookupFill(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
+                self.observeVerifyWithLookupFillWide(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.wide_draft, v.epoch_moved);
             },
         }
     }
@@ -1761,4 +1912,255 @@ test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owe
     try t.expectEqual(.rounds, g.mode);
     try t.expect(!g.trial and !g.strike);
     try t.expectEqual(g.cfg.retrial_tokens, g.retrial);
+}
+
+test "planner: survivalDraftCount and SoloPolicy.rowsWithCutoff truncate dead tail drafts losslessly" {
+    const t = std.testing;
+
+    // 1. survivalDraftCount exact cumulative product & edge cases.
+    const probs = [_]f32{ 0.80, 0.50, 0.40, 0.20, 0.10 };
+    // Cumulative survivals: 0.80, 0.40, 0.16, 0.032, 0.0032
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, 0.0));
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, -0.1));
+    try t.expectEqual(@as(usize, 5), survivalDraftCount(&probs, std.math.nan(f32)));
+    try t.expectEqual(@as(usize, 3), survivalDraftCount(&probs, 0.12));
+    try t.expectEqual(@as(usize, 3), survivalDraftCount(&probs, 0.16));
+    try t.expectEqual(@as(usize, 2), survivalDraftCount(&probs, 0.20));
+    try t.expectEqual(@as(usize, 1), survivalDraftCount(&probs, 0.50));
+    try t.expectEqual(@as(usize, 0), survivalDraftCount(&probs, 0.90));
+
+    // 2. SoloPolicy.rowsWithCutoff on TP2 resident priors (plain=16, step=1.2, draft=2.0).
+    var p = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
+    // Raw logits -> sigmoid ≈ [0.80, 0.50, 0.40, 0.20, 0.10]
+    const conf = [_]f32{ 1.3863, 0.0, -0.4055, -1.3863, -2.1972 };
+    // Disabled cutoff matches rows() identically.
+    try t.expectEqual(p.rows(&conf), p.rowsWithCutoff(&conf, 0.0));
+    // Cutoff 0.20 trims to <= 3 rows (2 surviving drafts: 0.80, 0.40).
+    try t.expectEqual(@as(u32, 3), p.rowsWithCutoff(&conf, 0.20));
+    // Cutoff 0.50 trims to 2 rows (1 surviving draft: 0.80).
+    try t.expectEqual(@as(u32, 2), p.rowsWithCutoff(&conf, 0.50));
+    // Cutoff 0.90 cuts even d1 (bypassing r2 > r1 rescue) down to 1 plain row.
+    try t.expectEqual(@as(u32, 1), p.rowsWithCutoff(&conf, 0.90));
+
+    // 3. Respects range.min_rows floor.
+    p.range.min_rows = 3;
+    try t.expectEqual(@as(u32, 3), p.rowsWithCutoff(&conf, 0.90));
+}
+
+test "planner: observeRoundBounded never records masked tail drafts as false rejections" {
+    const t = std.testing;
+    var p = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
+    const conf = [_]f32{ 2.0, 2.0, -1.0, -1.0, -1.0 };
+    const bin_tail = Calibration.bin(sigmoidF32(conf[2]));
+    const hit_before = p.calib_tail.hit[bin_tail];
+    const seen_before = p.calib_tail.seen[bin_tail];
+
+    // Forward ran 6 rows, masked to exact_rows=3 (only d0, d1 judged), and both d0 & d1 accepted (accepted=2).
+    // d2 (index 2, conf=-1.0) was masked and MUST NOT be observed as rejected in calib_tail.
+    p.observeRoundBounded(&conf, 6, 3, 2, 2.0, 22.0);
+    try t.expectEqual(hit_before, p.calib_tail.hit[bin_tail]);
+    try t.expectEqual(seen_before, p.calib_tail.seen[bin_tail]);
+}
+
+test "SoloPolicy grouped wide-block burst ladder holds B=5 unchanged, floors resident B=8 at 5, widens on sustained bursts, and drops immediately on miss or plain prune" {
+    const t = std.testing;
+
+    // 1. Stock B=5: groupDraftLimit is strictly identical to draftLimit() (100% no-op).
+    {
+        var b5 = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(false));
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(true));
+        b5.observeGroupDraftOutcome(5, false, false);
+        b5.observeGroupDraftOutcome(5, false, false);
+        b5.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, null), b5.groupDraftLimit(false));
+        b5.low_stages = 3;
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(false));
+    }
+
+    // 2. Resident B=8 with stale solo priors (3.0 / 14.5 >= 0.20): grouped ladder uses live
+    //    grouped allow_short_clamp=false -> never demotes 5 -> 2 on misses, needs 2 consecutive
+    //    5-accept rounds to widen 5 -> 8, stays at 8 while accepted >= 6, and drops back to 5
+    //    immediately on accepted <= 5 or plain pruning.
+    {
+        var g8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+
+        // Repeated zero-accept rounds never demote below 5 on fast resident grouped loads.
+        for (0..5) |_| g8.observeGroupDraftOutcome(0, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 1), g8.group_draft_rung);
+
+        // Single 5-accept fluke stays at 5; next non-saturating round clears burst streak.
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(4, false, false);
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+
+        // Two consecutive 5-accept rounds widen 5 -> 8 (top rung -> null).
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 2), g8.group_draft_rung);
+
+        // Accepting >= 6 drafts sustains rung 2 (width 8).
+        g8.observeGroupDraftOutcome(6, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(8, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Copy-extended full prefix does not spuriously demote.
+        g8.observeGroupDraftOutcome(5, true, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Single round with accepted <= 5 immediately steps back 8 -> 5 with cleared streak (no ping-pong).
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Plain pruning immediately resets widened rung 8 -> 5 and clears burst streak.
+        g8.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 1), g8.group_draft_rung);
+        try t.expectEqual(@as(u8, 0), g8.group_burst_streak);
+    }
+
+    // 3. Streamed/spiky B=8 (allow_short_clamp=true) retains 5 -> 2 clamp after 2 zero-accept rounds
+    //    and recovers to 5 on accepted >= 2, then respects floor=5 once allow_short_clamp turns false.
+    {
+        var s8 = SoloPolicy.init(.{}, 8);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+        s8.observeGroupDraftOutcome(0, false, true);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+        s8.observeGroupDraftOutcome(0, false, true);
+        try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), s8.groupDraftLimit(true));
+        // If cost transitions to resident/non-spiky, floor immediately lifts back to 5.
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(false));
+        s8.observeGroupDraftOutcome(2, false, true);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+    }
+
+    // 4. Explicit --mtp-min-depth / pinned depth bypasses grouped ladder cap (returns null).
+    {
+        var pinned = SoloPolicy.init(.{ .min = 8, .max = 8 }, 8);
+        try t.expectEqual(@as(?u32, null), pinned.groupDraftLimit(false));
+        var floored = SoloPolicy.init(.{ .min = 2, .max = 8 }, 8);
+        try t.expectEqual(@as(?u32, null), floored.groupDraftLimit(false));
+    }
+
+    // 5. GroupCost.allowShortDraftClamp tracks stream_mode, draft_ms >= 0.20 * plainAt(n),
+    //    guards zero/negative/non-finite/out-of-range inputs, and isolates wide-rung (> 5) bursts
+    //    via base_draft_ms so wide drafts cannot falsely clamp sibling slots 5 -> 2.
+    {
+        const policy: cost_model.CostPolicy = .{
+            .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        };
+        var res = cost_model.GroupCost.forLoad(policy, true);
+        try t.expect(!res.allowShortDraftClamp(0));
+        try t.expect(!res.allowShortDraftClamp(max_rows + 1));
+        try t.expect(!res.allowShortDraftClamp(5));
+        try t.expect(!res.allowShortDraftClamp(8));
+        res.plain_ms[5] = 32.0;
+        res.draft_ms = 6.4; // exact 20%
+        try t.expect(res.allowShortDraftClamp(5));
+        res.draft_ms = 6.3;
+        try t.expect(!res.allowShortDraftClamp(5));
+
+        // Zero, negative, and non-finite costs never falsely trigger clamping (no 0 >= 0 or NaN bypass).
+        const bad_cases = [_][2]f64{
+            .{ 0.0, 0.0 },
+            .{ 0.0, 4.5 },
+            .{ -20.0, 4.5 },
+            .{ 24.0, 0.0 },
+            .{ 24.0, -1.0 },
+            .{ std.math.nan(f64), 4.5 },
+            .{ 24.0, std.math.nan(f64) },
+            .{ 24.0, std.math.inf(f64) },
+            .{ std.math.inf(f64), std.math.inf(f64) },
+        };
+        for (bad_cases) |pair| {
+            var bad = cost_model.GroupCost.forLoad(.{
+                .resident = .{ .base_ms = pair[0], .row_ms = 0.0, .draft_ms = pair[1] },
+                .streamed = policy.streamed,
+            }, true);
+            bad.plain_ms[4] = pair[0];
+            try t.expect(!bad.allowShortDraftClamp(4));
+        }
+
+        // Wide-rung (B=8) burst draft_ms >= 0.20 * plainAt(4) must NOT trip allowShortDraftClamp(4)
+        // for sibling slots, while genuine B=5 spikiness still adapts base_draft_ms and enables clamping.
+        var gs: GroupSchedState = .{};
+        gs.ensure(.{
+            .resident = .{ .base_ms = 16.0, .row_ms = 2.0, .draft_ms = 3.8 },
+            .streamed = policy.streamed,
+        }, true);
+        gs.cost.plain_ms[4] = 24.0; // 20% threshold = 4.8 ms
+        try t.expect(!gs.cost.allowShortDraftClamp(4));
+        for (0..12) |_| {
+            gs.pending_tick_obs = .{ .verify = .{
+                .n = 4,
+                .total_rows = 24,
+                .draft_ms = 6.5,
+                .verify_only_ms = 36.0,
+                .finish_overhead_ms = 1.0,
+                .pre_ns = 44_000_000,
+                .total_tokens = 18,
+                .any_forced = false,
+                .wide_draft = true,
+                .epoch_moved = false,
+            } };
+            gs.completePendingTick(44_000_000);
+        }
+        try t.expect(gs.cost.draft_ms >= 0.20 * gs.cost.plainAt(4));
+        try t.expect(!gs.cost.allowShortDraftClamp(4));
+        for (0..16) |_| {
+            gs.observeVerifyWithLookupFillWide(4, 20, 5.5, 34.0, 1.0, null, 12, false, false, false, false);
+        }
+        try t.expect(gs.cost.allowShortDraftClamp(4));
+
+        const str = cost_model.GroupCost.forLoad(policy, false);
+        try t.expect(str.allowShortDraftClamp(5));
+    }
+
+    // 6. Multi-rung wide blocks (B=6, 7, 12, 15, 16): clean bounds safety and no burst-streak leak
+    //    when a copy-extended full prefix breaks consecutive saturation at an intermediate rung.
+    {
+        var g12 = SoloPolicy.initWithPriors(.{}, 12, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        g12.observeGroupDraftOutcome(5, false, false);
+        g12.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false)); // rung 2 (8), top is rung 3 (12)
+        g12.observeGroupDraftOutcome(7, false, false); // burst_streak = 1 toward rung 3
+        try t.expectEqual(@as(u8, 1), g12.group_burst_streak);
+        // Copy-extended capped prefix (accepted=5 <= prev_rung_w=5) must hold rung 2 AND clear burst_streak.
+        g12.observeGroupDraftOutcome(5, true, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 0), g12.group_burst_streak);
+        // Single 7-accept after the break must NOT promote to rung 3; a 2nd consecutive 7-accept promotes.
+        g12.observeGroupDraftOutcome(7, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        g12.observeGroupDraftOutcome(7, false, false);
+        try t.expectEqual(@as(?u32, null), g12.groupDraftLimit(false)); // top rung 3 -> null (12)
+        try t.expectEqual(@as(u8, 3), g12.group_draft_rung);
+        // Accepted == 9 (> 8) sustains rung 3; accepted == 8 (<= 8) drops to rung 2 (8).
+        g12.observeGroupDraftOutcome(9, false, false);
+        try t.expectEqual(@as(?u32, null), g12.groupDraftLimit(false));
+        g12.observeGroupDraftOutcome(8, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        // Plain prune drops straight from any widened rung to 5.
+        g12.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, 5), g12.groupDraftLimit(false));
+
+        inline for (.{ 6, 7, 8, 12, 15, 16 }) |b| {
+            var pol = SoloPolicy.initWithPriors(.{}, b, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+            try t.expectEqual(@as(?u32, 5), pol.groupDraftLimit(false));
+            for (0..8) |_| pol.observeGroupDraftOutcome(b, false, false);
+            try t.expectEqual(@as(?u32, null), pol.groupDraftLimit(false));
+            pol.observeGroupPlainPrune();
+            try t.expectEqual(@as(?u32, 5), pol.groupDraftLimit(false));
+        }
+    }
 }

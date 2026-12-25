@@ -6,7 +6,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [bill_redesign](bill_redes
 
 ## Where the bills live
 
-Static-bill Cooler loads (`dsv41`, `qwen4`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
+Static-bill Cooler loads (`dsv41`, `qwen4`, `hy4flash`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
 
 `src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, zero legacy bridge imports, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host`:
 
@@ -25,7 +25,7 @@ Supporting modules:
 - `src/gpu_mem.zig`: live Metal/Cooler counters (panics on `host_tier` so host tests never touch the GPU).
 - `src/memory_bill.zig` & `src/arch/memory_bill.zig`: offline `sushi memory-bill <pack>` dry-load breakdown (host-tier).
 - `src/model_load/streaming.zig` & `src/model_load/cooler_lifecycle.zig`: load-time streaming planner, preflight settling, `LoadTransaction`, ledger open/seal, and donor-cede execution.
-- Per-arch bills: `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig`, `src/mistral5/mistral5_bill.zig`.
+- Per-arch bills: `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig`, `src/mistral5/mistral5_bill.zig`, `src/hy4flash/hy4_ledger.zig`.
 
 `--log-level debug` prints per-term bills (`[ledger] model bill ...` on static-bill loads, `[bill] prefill ...` on off-ledger loads).
 
@@ -74,14 +74,14 @@ Supporting modules:
   - **Monotonic prefill chunk solver & mount-room guard**: `ledger_plan.streamedLedgerArenaChunk` (and `streamedOffLedgerArenaChunk` for off-ledger streamed loads) walks candidate rungs **ascending** (`ascendStreamedArenaChunk`), accepting rung `c` only when `expert_cache_bytes >= streamedArenaCacheRatio(c) * total_delta` or `step_delta <= per_slot` and stopping at the first non-qualifying rung so prefill arena reservations are strictly monotonic in `W`. Inside `evaluateWeightsBudgetWith`, `SolveConstraints.machine_room_bytes` guards tail-aliasing streamed loads (`canTailAliasNow`) against mount-room inversions (`unaliased_arena > room -| W -| kv_offload_slab_bytes`) for the reserved rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min` asks higher), keeping tight 64 GB budgets monotonic without sacrificing expert cache slots to chase an unaliased 8192-row arena on 128 GB (`M = 114`).
   - `resolveStreamedColdLoadGateWith`: aligns Stage-1 registry eviction estimates with Stage-2 load requirements using the same `SolveConstraints`.
 - **Per-model off-ledger ceiling (`policy.effectiveCeilingForConfig`)**: for off-ledger models (`static_ledger == null`, e.g. `mistral5`) with `expert_memory_budget_tenths > 0`, `effectiveCeilingForConfig` caps the model's ceiling to `min(machine_ceiling, otherModelsPromised(config) + M)`. `otherModelsPromised` sums sibling static ledgers' full budgets (`ledger.heldBudgetBeside`) plus lock-free `ModelRegistry.off_ledger_resident_bytes` minus `config`'s own tracked residency (`setEntryOffLedgerResidentLocked` keeps `off_ledger_resident_bytes` synced to both `entry.config` and `arch_handle.trunk(h).config` across state transitions). Global cache-transfer staging (`policy.transferHeadroomNow`) stays uncapped by any single model's `M` (using `currentGpuMemoryCeiling` and `promisedActive(..., null)`).
-- **RAM tiers** (`budget.RamTier`): when no budget flag or setting is given on a pack with `serve_defaults.ram_budget`, Macs within ±3% of `48, 64, 96, 128, 192, 256, 512 GiB` (plus `32, 36 GiB` for `pair1_w12` layouts) pick a default via `ramDefaultAtLoadForPlan` / `resolveRamDefaultWithKvOffload` (48/64/192/256/512 and 32/36 `pair1_w12` aim for resident first and step down to the largest fitting streamed budget; 96/128 stream by default, with 128 GiB stepping up when `iogpu.wired_limit_mb >= 120,000 MiB`). Untiered RAM sizes refuse with `ExpertStreamingRequired`.
+- **RAM tiers** (`budget.RamTier`): when no budget flag or setting is given on a pack with `serve_defaults.ram_budget`, Macs within ±3% of `32, 36, 48, 64, 96, 128, 192, 256, 512 GiB` pick a default via `ramDefaultAtLoadForPlan` / `resolveRamDefaultWithKvOffload` (32/36/48/64/192/256/512 aim for resident first and step down to the largest fitting streamed budget; 96/128 stream by default, with 128 GiB stepping up when `iogpu.wired_limit_mb >= 120,000 MiB`). Untiered RAM sizes refuse with `ExpertStreamingRequired`.
 
 ## Context and chunk
 
 ### Static-bill chunk selection (`src/billing/ledger_plan.zig`)
 
 - Static-bill loads fix their prefill chunk **once at load** on `settings_resolve.static_chunk_rungs`: **`16384, 8192, 4096, 2048, 1024, 512`** (`--prefill-chunk` is removed; `--prefill-chunk-max` and `--prefill-chunk-min` bound the search and refuse non-rung values or `min > max`).
-- Default max (`settings_resolve.defaultChunkMaxForMem`): arch's `static_chunk_default` (`4096` on `qwen4`; `2048` on `dsv41`, widened to `8192` via `dsv41_bill.ledgerWideChunkMax`), widening up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` hosts.
+- Default max (`settings_resolve.defaultChunkMaxForMem`): arch's `static_chunk_default` (`4096` on `qwen4`; `2048` on `dsv41`, widened to `8192` via `dsv41_bill.ledgerWideChunkMax`; `8192` on `hy4flash`), widening up to `min(static_chunk_max, prefillStartWidth)` on `>= 384 GiB` hosts.
 - `chooseLedgerPrefillChunk`:
   - Probes `b.max` first when it differs from `b.min` to skip redundant `b.min` probes on roomy hosts.
   - Explicit/pinned context (`ctx.source != .auto`) sizes beside `max(1, max_concurrent) * terms.at(ctx)` (falling back to `b.min` if 1 request fits but fewer than `max_concurrent` fit).

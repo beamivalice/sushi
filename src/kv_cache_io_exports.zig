@@ -166,6 +166,10 @@ pub const fns = struct {
         const self: *prefix_store.Store = @ptrCast(@alignCast(raw));
         return self.physicalBytes();
     }
+    pub fn ps_bytesBeyondEmpty(raw: *anyopaque) u64 {
+        const self: *prefix_store.Store = @ptrCast(@alignCast(raw));
+        return self.bytesBeyondEmpty();
+    }
     pub fn ps_stat(raw: *anyopaque, path: []const u8) ?kv_call.PrefixStoreStat {
         const self: *prefix_store.Store = @ptrCast(@alignCast(raw));
         const st = self.stat(path) orelse return null;
@@ -761,7 +765,7 @@ pub const fns = struct {
             }
             fn decode(ctx: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
                 const u: *const @This() = @ptrCast(@alignCast(ctx));
-                return u.sp.decode(u.sp.ctx, alloc, ids, out).unwrap();
+                return u.sp.decode(u.sp.ctx, &alloc, ids.ptr, ids.len, out).unwrap();
             }
         };
         const uw: Unwrap = .{ .sp = &abi_sp };

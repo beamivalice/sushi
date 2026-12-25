@@ -126,11 +126,10 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
     }
     const teacher_log_sum = @log(teacher_sum);
     const candidate_log_sum = @log(candidate_sum);
-    const candidate_log_z = candidate_max + candidate_log_sum;
     const kld = weighted_diff / teacher_sum + (candidate_log_sum - teacher_log_sum);
     return .{
         .kld = kld,
-        .nll = candidate_log_z - model[token],
+        .nll = (candidate_max - @as(f64, model[token])) + candidate_log_sum,
         .top1 = scan.candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
@@ -379,7 +378,7 @@ pub fn rowNllAndEntropy(row: []const f32, chosen: u32) RowStats {
     const log_z = @log(sum);
     const ent = log_z - weighted / sum;
     return .{
-        .nll = max + log_z - @as(f64, row[chosen]),
+        .nll = (max - @as(f64, row[chosen])) + log_z,
         .entropy = if (ent < 0 and ent > -1e-12) 0 else ent,
     };
 }
@@ -721,8 +720,8 @@ pub const Rope = struct {
         return .{
             .yarn = std.mem.eql(u8, method, "yarn"),
             .factor = @floatCast(floatField(o, "factor")),
-            .original = @intCast(intField(o, "original")),
-            .window = @intCast(intField(o, "window")),
+            .original = parseU32Field(o, "original") catch return null,
+            .window = parseU32Field(o, "window") catch return null,
             .source = source,
         };
     }
@@ -805,13 +804,25 @@ fn floatField(obj: std.json.ObjectMap, key: []const u8) f64 {
     return 0;
 }
 
-fn intField(obj: std.json.ObjectMap, key: []const u8) u64 {
-    if (obj.get(key)) |v| switch (v) {
-        .integer => |n| return std.math.cast(u64, n) orelse 0,
-        .float => |f| return if (f < 0) 0 else @intFromFloat(f),
-        else => {},
+fn parseU64Field(obj: std.json.ObjectMap, key: []const u8) error{BadBaselineJson}!u64 {
+    const v = obj.get(key) orelse return 0;
+    return switch (v) {
+        .integer => |n| std.math.cast(u64, n) orelse return error.BadBaselineJson,
+        .number_string => |s| std.fmt.parseInt(u64, s, 10) catch return error.BadBaselineJson,
+        .float => |f| {
+            if (!std.math.isFinite(f) or f < 0 or f >= @as(f64, 0x1p64) or @trunc(f) != f) return error.BadBaselineJson;
+            return @intFromFloat(f);
+        },
+        else => return error.BadBaselineJson,
     };
-    return 0;
+}
+
+fn parseU32Field(obj: std.json.ObjectMap, key: []const u8) error{BadBaselineJson}!u32 {
+    return std.math.cast(u32, try parseU64Field(obj, key)) orelse return error.BadBaselineJson;
+}
+
+fn parseUsizeField(obj: std.json.ObjectMap, key: []const u8) error{BadBaselineJson}!usize {
+    return std.math.cast(usize, try parseU64Field(obj, key)) orelse return error.BadBaselineJson;
 }
 
 pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !Baseline {
@@ -834,9 +845,9 @@ pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !
     b.kv_cache_format = try dupStringField(allocator, root, "kv_cache_format");
     b.inference_profile = try dupStringField(allocator, root, "inference_profile");
     b.prompt_set = try dupStringField(allocator, root, "prompt_set");
-    b.tokens_per_prompt = @intCast(intField(root, "tokens_per_prompt"));
-    b.top_k = @intCast(intField(root, "top_k"));
-    b.ssd_budget_gb = intField(root, "ssd_budget_gb");
+    b.tokens_per_prompt = try parseU32Field(root, "tokens_per_prompt");
+    b.top_k = try parseU32Field(root, "top_k");
+    b.ssd_budget_gb = try parseU64Field(root, "ssd_budget_gb");
     if (root.get("rope")) |r| b.rope = Rope.fromJson(r);
     const arr = switch (root.get("prompts") orelse return error.BadBaselineJson) {
         .array => |a| a,
@@ -863,8 +874,8 @@ pub fn readBaseline(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) !
         try prompts.append(allocator, .{
             .id = id,
             .dir = sub,
-            .prompt_tokens = @intCast(intField(obj, "prompt_tokens")),
-            .generated_tokens = @intCast(intField(obj, "generated_tokens")),
+            .prompt_tokens = try parseUsizeField(obj, "prompt_tokens"),
+            .generated_tokens = try parseUsizeField(obj, "generated_tokens"),
             .strict_nll_mean = floatField(obj, "strict_nll_mean"),
             .strict_perplexity = floatField(obj, "strict_perplexity"),
             .entropy_mean = floatField(obj, "entropy_mean"),
@@ -2149,10 +2160,9 @@ fn scoreRowScalarRef(teacher: []const f32, model: []const f32, token: u32) !RowS
     }
     const teacher_log_sum = @log(teacher_sum);
     const candidate_log_sum = @log(candidate_sum);
-    const candidate_log_z = candidate_max + candidate_log_sum;
     return .{
         .kld = weighted_diff / teacher_sum + (candidate_log_sum - teacher_log_sum),
-        .nll = candidate_log_z - model[token],
+        .nll = (candidate_max - @as(f64, model[token])) + candidate_log_sum,
         .top1 = candidate_top == token,
         .cosine_similarity = cosine_similarity,
         .cosine_loss = 1.0 - cosine_similarity,
@@ -2176,7 +2186,7 @@ fn rowNllAndEntropyScalarRef(row: []const f32, chosen: u32) RowStats {
     const log_z = @log(sum);
     const ent = log_z - weighted / sum;
     return .{
-        .nll = max + log_z - @as(f64, row[chosen]),
+        .nll = (max - @as(f64, row[chosen])) + log_z,
         .entropy = if (ent < 0 and ent > -1e-12) 0 else ent,
     };
 }
@@ -2281,4 +2291,81 @@ test "kld_fixture: expNegF64x4, scoreRow, and rowNllAndEntropy match scalar acro
     try expectError(error.NonFinite, scoreRow(&nan_row, &nan_row, 0));
     try expectError(error.NonFinite, scoreRow(&inf_row, &inf_row, 0));
     try expectError(error.NonFinite, scoreRow(&ninf_row, &ninf_row, 0));
+}
+
+test "kld_fixture: readBaseline rejects overflowing ints/floats, round-trips maxInt(u64), and NLL is shift-invariant" {
+    const t = testing;
+    const io = t.io;
+
+    // 1. V4-24: overflowing u32/u64/float fields return BadBaselineJson cleanly instead of panicking.
+    const bad_jsons = [_][]const u8{
+        "{\"tokens_per_prompt\":5000000000,\"top_k\":1,\"prompts\":[]}",
+        "{\"tokens_per_prompt\":1,\"top_k\":5000000000,\"prompts\":[]}",
+        "{\"tokens_per_prompt\":1e30,\"top_k\":1,\"prompts\":[]}",
+        "{\"tokens_per_prompt\":1,\"top_k\":1,\"ssd_budget_gb\":18446744073709551616,\"prompts\":[]}",
+        "{\"tokens_per_prompt\":-1,\"top_k\":1,\"prompts\":[]}",
+        "{\"tokens_per_prompt\":1,\"top_k\":1,\"prompts\":[{\"id\":\"p\",\"dir\":\"d\",\"prompt_tokens\":1e30}]}",
+    };
+    for (bad_jsons) |body| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "baseline.json", .data = body });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        try expectError(error.BadBaselineJson, readBaseline(t.allocator, io, dir));
+    }
+
+    // 1b. Sibling Rope.fromJson rejects overflowing original/window cleanly (returns null instead of panicking).
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "baseline.json",
+            .data = "{\"tokens_per_prompt\":1,\"top_k\":1,\"rope\":{\"method\":\"native\",\"factor\":1,\"original\":5000000000,\"window\":1024,\"override\":\"none\"},\"prompts\":[]}",
+        });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        var base = try readBaseline(t.allocator, io, dir);
+        defer base.deinit();
+        try t.expectEqual(@as(?Rope, null), base.rope);
+    }
+
+    // 2. V4-32: maxInt(u64) round-trips through writeBaselineImpl -> readBaseline via .number_string.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        try writeBaseline(t.allocator, io, dir, .{
+            .label = "t",
+            .model = "m",
+            .run = "r",
+            .kv_cache_format = "bf16",
+            .inference_profile = "greedy",
+            .prompt_set = "p",
+            .ssd_budget_gb = std.math.maxInt(u64),
+            .tokens_per_prompt = 1,
+            .top_k = 1,
+            .elapsed_secs = 0,
+        }, &.{});
+        var base = try readBaseline(t.allocator, io, dir);
+        defer base.deinit();
+        try t.expectEqual(std.math.maxInt(u64), base.ssd_budget_gb);
+    }
+
+    // 3. V4-25: large constant logit shift (1e18) preserves exact NLL = ln(V) for both scoreRow and rowNllAndEntropy.
+    {
+        const shift: f32 = 1e18;
+        const unif2 = [_]f32{ shift, shift };
+        const s2 = try scoreRow(&unif2, &unif2, 0);
+        try t.expectApproxEqRel(@log(@as(f64, 2.0)), s2.nll, 1e-12);
+        const r2 = rowNllAndEntropy(&unif2, 0);
+        try t.expectApproxEqRel(@log(@as(f64, 2.0)), r2.nll, 1e-12);
+
+        const unif4 = [_]f32{ shift, shift, shift, shift };
+        const s4 = try scoreRow(&unif4, &unif4, 3);
+        try t.expectApproxEqRel(@log(@as(f64, 4.0)), s4.nll, 1e-12);
+        const r4 = rowNllAndEntropy(&unif4, 3);
+        try t.expectApproxEqRel(@log(@as(f64, 4.0)), r4.nll, 1e-12);
+    }
 }

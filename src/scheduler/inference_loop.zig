@@ -73,23 +73,24 @@ pub const FillWaitCtx = struct {
     hosted_overshoot_ns: u64 = 0,
     hosted_ticks: u64 = 0,
 
-    fn hasReady(ctx_: *anyopaque, host_model: usize) bool {
+    fn hasReady(ctx_: *anyopaque, host_model: usize) callconv(.c) bool {
         const self: *@This() = @ptrCast(@alignCast(ctx_));
         return hasReadyHostedSlot(self.sch, host_model);
     }
 
-    fn yieldTick(ctx_: *anyopaque, host_model: usize) ?u64 {
+    fn yieldTick(ctx_: *anyopaque, host_model: usize, out_ns: *u64) callconv(.c) bool {
         const self: *@This() = @ptrCast(@alignCast(ctx_));
-        const ns = runHostedNarrowTick(self.sch, self.model_share, host_model) orelse return null;
+        const ns = runHostedNarrowTick(self.sch, self.model_share, host_model) orelse return false;
         self.hosted_ns +|= ns;
         self.hosted_ticks += 1;
         // Mark suspended decode slots epoch-moved and non-solo so intra-tick speculative round timers
         // (DSpark/MTP) never record a round polluted by hosted ticks into their cost models.
         for (self.host_slots) |hs| hs.markHostedYield();
-        return ns;
+        out_ns.* = ns;
+        return true;
     }
 
-    pub fn noteOvershoot(ctx_: *anyopaque, overshoot_ns: u64) void {
+    pub fn noteOvershoot(ctx_: *anyopaque, overshoot_ns: u64) callconv(.c) void {
         const self: *@This() = @ptrCast(@alignCast(ctx_));
         self.hosted_overshoot_ns +|= overshoot_ns;
     }

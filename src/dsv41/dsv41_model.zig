@@ -333,7 +333,7 @@ pub fn newState(m: *const Model) !State {
     errdefer st.deinit();
     // With DSpark or head-less lookup speculation on, the rings hold the rows of a verify chunk beyond the window,
     // so a rejected row never overwrites a row a later query still reads.
-    const slack: usize = if (m.hasVerifySlack()) cfg_mod.ring_slack else 0;
+    const slack: usize = if (m.hasVerifySlack()) cfg_mod.verifySlack() else 0;
     st.verify_slack = m.hasVerifySlack();
     // The rings are made where the forwards write them: a ring of MLX's would be copied or written in place by the
     // engine's first step, by whether MLX had finished making it.
@@ -1896,6 +1896,7 @@ pub fn attachLoopWithFolded(
         },
     };
 
+    const base_digest = ex.digest();
     lp.* = .{
         .meta = mt,
         .depth = depth,
@@ -1913,7 +1914,9 @@ pub fn attachLoopWithFolded(
         .folded_dspark_block_size = folded_dspark_block_size,
         .folded_dspark_digest = folded_dspark_digest,
         .folded_dspark_rate_n = folded_dspark_rate_n,
-        .digest = ex.digestWithFoldedAll(
+        .base_digest = base_digest,
+        .digest = loop_mod.digestFromBaseWithFoldedAll(
+            base_digest,
             depth,
             if (folded_active) folded_digest else null,
             if (folded_dspark_active) folded_dspark_digest else null,
@@ -1948,6 +1951,7 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
     if (m.dec_state != null) return error.LoopAttachLate;
     restoreLoopStock(m, lp);
     lp.depth = depth;
+    lp.digest = lp.computeDigest(depth);
     lp.cd_omega = if (depth > 1) cd_omega else 0;
     lp.cd_ref = cd_ref;
     lp.early_exit_cos = if (depth >= 3 and !tp.on() and std.math.isFinite(exit_cos) and exit_cos > 0.0 and exit_cos < default_exit)
@@ -3456,7 +3460,7 @@ pub fn advancePass(m: *Model, p: *Pass) !void {
             // Read only by `finishVerify`'s lazy commit, from targets the layers already evaluated.
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = none;
-            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, msc.s);
+            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.verifySlack()), ci(c.dspark.n_targets * c.dim) }, msc.s);
             v.mh = try store_mod.headRows(p.st.verify_mh.?, L, msc.s);
         } else try commitMain(&msc, m, p.st, main_rows, p.p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
     }

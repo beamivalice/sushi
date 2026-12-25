@@ -7,6 +7,7 @@ const rep_stage = @import("../rep_stage.zig");
 
 const sparse = @import("../sparse_select.zig");
 pub const topk = 2048;
+pub const TopkLoad = sparse.TopkLoad;
 
 const msl = @import("msl.zig").idx;
 pub const fp8_header = msl.fp8_header;
@@ -50,7 +51,7 @@ pub fn forwardWithEps(s: api.Stream, x: A, w: Weights, cache: A, p0: c_int, eps:
     try capacity(cache, 132, p0, dims[0]);
     var proj = try projectBatch(s, x, w, eps, p0 + dims[0] > topk);
     defer proj.deinit();
-    return selectFromBatch(s, &proj, 0, dims[0], cache, p0);
+    return selectFromBatch(s, &proj, 0, dims[0], cache, p0, .solo);
 }
 
 pub const BatchProj = struct {
@@ -153,7 +154,7 @@ pub fn quantizeBatch(keys: A, row_off: c_int, rows: c_int, caches: []const A, me
     try api.launchInPlace(try mlp.kernel(specs[5]), &.{ kn, meta_arr }, &cfg, &dsts);
 }
 
-fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t: c_int, cache: A, p0: c_int) !A {
+fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t: c_int, cache: A, p0: c_int, load: TopkLoad) !A {
     const view = @import("mistral5_model.zig").rows;
     const start = try api.newData(&p0, &.{1}, .int32);
     defer api.free(start);
@@ -166,7 +167,7 @@ fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t:
     defer api.free(weights);
     if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
     const tile = scoreQTile(n);
-    if (t <= tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads);
+    if (t <= tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads, load);
 
     const allocator = std.heap.c_allocator;
     const parts = try allocator.alloc(A, @intCast(@divTrunc(t - 1, tile) + 1));
@@ -183,7 +184,7 @@ fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t:
         defer api.free(queries);
         const w_chunk = try api.slice(weights, &.{ row, 0 }, &.{ row + chunk, n_heads }, &.{ 1, 1 });
         defer api.free(w_chunk);
-        parts[count] = try selectTile(s, queries, cache, w_chunk, offset, pos, chunk, n_heads);
+        parts[count] = try selectTile(s, queries, cache, w_chunk, offset, pos, chunk, n_heads, .shared);
         count += 1;
         row += chunk;
     }
@@ -200,6 +201,7 @@ pub fn selectWave(
     row_counts: []const c_int,
     kv_meta: A,
     picks_out: []?A,
+    load: TopkLoad,
 ) !void {
     if (caches.len < 2 or caches.len > batch_wave or positions.len != caches.len or row_counts.len != caches.len or picks_out.len != caches.len) return error.TensorShape;
     var req_offs: [batch_wave]c_int = undefined;
@@ -284,7 +286,7 @@ pub fn selectWave(
         try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
         const scores_all = try api.launch1(try mlp.kernel(specs[6]), &inputs, &cfg);
         defer api.free(scores_all);
-        const picks_all = try sparse.topkIndices(s, scores_all, topk);
+        const picks_all = try sparse.topkIndicesWith(s, scores_all, topk, waveBatchLoad(load, use_batch_score, is_cand[0..caches.len], positions, row_counts));
         defer api.free(picks_all);
         const view = @import("mistral5_model.zig").rows;
         for (0..caches.len) |i| {
@@ -295,11 +297,20 @@ pub fn selectWave(
     for (0..caches.len) |i| {
         if (use_batch_score and is_cand[i]) continue;
         if (positions[i] + row_counts[i] <= topk) continue;
-        picks_out[i] = try selectScoresForSlot(s, proj, row_off + req_offs[i], row_counts[i], caches[i], positions[i]);
+        picks_out[i] = try selectScoresForSlot(s, proj, row_off + req_offs[i], row_counts[i], caches[i], positions[i], .shared);
     }
 }
 
-pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, rows: c_int, cache: A, p0: c_int) !?A {
+/// The batched wave top-k is solo only when it is the wave's sole top-k launch: any sparse fallback slot queues another.
+fn waveBatchLoad(load: TopkLoad, use_batch_score: bool, is_cand: []const bool, positions: []const c_int, row_counts: []const c_int) TopkLoad {
+    if (load == .shared or !use_batch_score) return .shared;
+    for (is_cand, positions, row_counts) |c, p0, t| {
+        if (!c and p0 + t > topk) return .shared;
+    }
+    return .solo;
+}
+
+pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, rows: c_int, cache: A, p0: c_int, load: TopkLoad) !?A {
     const t = rows;
     try capacity(cache, 132, p0, t);
     const n = p0 + t;
@@ -308,7 +319,7 @@ pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, ro
     defer api.free(start);
     try quantizeSlice(proj.kn, row_off, t, cache, start);
     if (n <= topk) return null;
-    return try selectScoresForSlot(s, proj, row_off, t, cache, p0);
+    return try selectScoresForSlot(s, proj, row_off, t, cache, p0, load);
 }
 
 const q_tile: c_int = 512;
@@ -341,7 +352,7 @@ fn scoreGridFor(t: c_int, n: c_int, is_nax: bool) [3]c_int {
         .{ @divTrunc(n + 31, 32) * 256, @divTrunc(t + 63, 64), 1 };
 }
 
-fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t: c_int, n_heads: c_int) !A {
+fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t: c_int, n_heads: c_int, load: TopkLoad) !A {
     const n = scoreWidth(p0, t);
     const mma = t >= 8;
     const is_nax = mma and @import("sushi_device").current().has(.matrix_g17);
@@ -368,7 +379,7 @@ fn selectTile(s: api.Stream, fq: A, cache: A, weights: A, start: A, p0: c_int, t
         defer api.free(lens);
         return try sparse.topkIndicesBelow(s, scores, @intCast(t), topk, lens);
     }
-    return try sparse.topkIndices(s, scores, topk);
+    return try sparse.topkIndicesWith(s, scores, topk, load);
 }
 
 pub const Block = extern struct { data: [128]u8, scale: f32 };
@@ -501,6 +512,25 @@ test "mistral5 index causal tile widths and partial MMA groups" {
     try std.testing.expectEqualDeep([3]c_int{ 257 * 32, 2, 1 }, scoreGrid(7, 2049));
 }
 
+test "mistral5_index wave batch top-k is solo only when no fallback top-k shares the wave" {
+    const all_cand = [_]bool{ true, true, true };
+    const cand = [_]bool{ true, true, false };
+    const pos = [_]c_int{ topk + 1, topk + 1, topk + 1 };
+    const rc = [_]c_int{ 4, 4, 8 };
+    try std.testing.expectEqual(TopkLoad.solo, waveBatchLoad(.solo, true, &all_cand, &pos, &rc));
+    try std.testing.expectEqual(TopkLoad.shared, waveBatchLoad(.shared, true, &all_cand, &pos, &rc));
+    try std.testing.expectEqual(TopkLoad.shared, waveBatchLoad(.solo, true, &cand, &pos, &rc));
+    const dense_pos = [_]c_int{ topk + 1, topk + 1, 1 };
+    const dense_rc = [_]c_int{ 4, 4, 1 };
+    try std.testing.expectEqual(TopkLoad.solo, waveBatchLoad(.solo, true, &cand, &dense_pos, &dense_rc));
+    try std.testing.expectEqual(TopkLoad.shared, waveBatchLoad(.solo, false, &all_cand, &pos, &rc));
+    // Partial wave (< batch_wave): fixed [batch_wave]bool buffer must be sliced to active count.
+    var full_cand: [batch_wave]bool = @splat(false);
+    full_cand[0] = true;
+    full_cand[1] = true;
+    try std.testing.expectEqual(TopkLoad.solo, waveBatchLoad(.solo, true, full_cand[0..2], pos[0..2], rc[0..2]));
+}
+
 test "mistral5_index joined projections match serial dense, crossing and decode slots" {
     try api.requireGpu();
     const was = api.engine.enabled;
@@ -544,7 +574,7 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
         defer api.free(slot);
         const expected = try forwardWithEps(s, slot, w, a, pos, 1e-5);
         defer if (expected) |ids| api.free(ids);
-        const actual = try selectFromBatch(s, &batch, off, t, b, pos);
+        const actual = try selectFromBatch(s, &batch, off, t, b, pos, .solo);
         defer if (actual) |ids| api.free(ids);
         const prime = try api.newData(&prefix, &.{ prefix.len, 132 }, .uint8);
         defer api.free(prime);
@@ -589,11 +619,11 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
     defer api.free(kv_meta);
     var wave_picks: [4]?A = .{ null, null, null, null };
     defer for (wave_picks) |p| if (p) |a| api.free(a);
-    try selectWave(s, &batch, 0, &c_wav, &w_pos, &w_rc, kv_meta, &wave_picks);
+    try selectWave(s, &batch, 0, &c_wav, &w_pos, &w_rc, kv_meta, &wave_picks, .solo);
 
     var s_off: c_int = 0;
     for (0..4) |ci| {
-        const ser_pick = try selectFromBatch(s, &batch, s_off, w_rc[ci], c_ser[ci], w_pos[ci]);
+        const ser_pick = try selectFromBatch(s, &batch, s_off, w_rc[ci], c_ser[ci], w_pos[ci], .solo);
         defer if (ser_pick) |a| api.free(a);
         try std.testing.expectEqualSlices(u8, try api.data(u8, c_ser[ci]), try api.data(u8, c_wav[ci]));
         if (w_pos[ci] + w_rc[ci] <= topk) {
