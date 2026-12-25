@@ -338,15 +338,20 @@ fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: Mtp
     const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     if (remaining == 0) return null;
-    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.shared().active);
+    const bounds = depth_bounds.shared().active;
+    const base_draft_cap = mtp_policy.mtpLookupDraftCap(&self.xfm.config);
+    const base_cap = depth_bounds.lookupCap(base_draft_cap, bounds);
     const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
     if (lookup_cap == 0) return null;
     const got = idx.matchBest(t1, lookup_cap);
     const kv = self.mtpKvLen();
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
     const price_width = if (group_max_width != null) plan.m_lo else mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
-    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.shared().active, lookup_cap)) return null;
+    const gate_k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
+    if (gate_k == 0) return null;
+    const weak_cap = if (bounds.max != 0) @min(base_draft_cap, bounds.max) else lookup_cap;
+    const k = @min(gate_k, mtp_lookup.capForMatch(lookup_cap, weak_cap, got.?.suffix));
+    if (k == 0 or k < depth_bounds.floorFor(bounds, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
     };

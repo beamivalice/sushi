@@ -482,14 +482,16 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_mtp => out.mtp_override.apply(false),
                 .mtp => out.mtp_override.apply(true),
-                .mtp_min_depth, .mtp_max_depth => {
+                .mtp_min_depth, .mtp_max_depth, .mtp_lookup_max_depth => {
                     const is_min = flag == .mtp_min_depth;
                     i += 1;
                     const text = args[i];
                     const n = depth_bounds.parseDepth(text, mtp_mod.MAX_DEPTH) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "{s}: expected an integer in 1..{d}; got '{s}'", .{ arg, mtp_mod.MAX_DEPTH, text }) };
                     };
-                    if (is_min) depth_bounds.shared().active.min = n else depth_bounds.shared().active.max = n;
+                    if (flag == .mtp_lookup_max_depth) {
+                        depth_bounds.shared().active.lookup_max = n;
+                    } else if (is_min) depth_bounds.shared().active.min = n else depth_bounds.shared().active.max = n;
                 },
                 .max_mtp_ctx => {
                     i += 1;
@@ -1636,6 +1638,25 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
     }
 
     const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+
+    // --mtp-lookup-max-depth parses into the lookup-only cap without touching MTP bounds.
+    {
+        const saved_bounds = depth_bounds.shared().active;
+        defer depth_bounds.shared().active = saved_bounds;
+        depth_bounds.shared().active = .{};
+        switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7" }, 1)) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(u32, 2), depth_bounds.shared().active.max);
+        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
+        try std.testing.expect(refusedParse: {
+            switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-lookup-max-depth", "0" }, 1)) {
+                .refused => break :refusedParse true,
+                else => break :refusedParse false,
+            }
+        });
+    }
 
     // --mtp / --no-mtp conflicts in both orders.
     for ([_][]const []const u8{

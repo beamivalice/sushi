@@ -196,9 +196,11 @@ pub fn plannerWidth(width: u32, cap: u32, b: Bounds) u32 {
     return @min(@max(width, b.min), cap);
 }
 
-/// The widest prompt-lookup draft: its own cap, held to an explicit `--mtp-max-depth`.
+/// The widest prompt-lookup draft: its own cap, held to `--mtp-lookup-max-depth` when set, else to an explicit
+/// `--mtp-max-depth`.
 pub fn lookupCap(base: u32, b: Bounds) u32 {
-    return if (b.max != 0) @min(base, b.max) else base;
+    const limit = if (b.lookup_max != 0) b.lookup_max else b.max;
+    return if (limit != 0) @min(base, limit) else base;
 }
 
 // ── Exact speculative rejection-sampling acceptance ──

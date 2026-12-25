@@ -118,4 +118,6 @@ test "mtp depth bounds: a lookup draft is held to an explicit max only" {
     try std.testing.expectEqual(@as(u32, 8), lookupCap(8, .{ .min = 3 }));
     try std.testing.expectEqual(@as(u32, 4), lookupCap(8, .{ .max = 4 }));
     try std.testing.expectEqual(@as(u32, 7), lookupCap(7, .{ .max = 8 }));
+    try std.testing.expectEqual(@as(u32, 7), lookupCap(7, .{ .max = 2, .lookup_max = 7 }));
+    try std.testing.expectEqual(@as(u32, 5), lookupCap(7, .{ .max = 2, .lookup_max = 5 }));
 }
