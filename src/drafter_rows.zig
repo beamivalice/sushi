@@ -24,6 +24,7 @@ pub const Cost = cost_model.SoloCost;
 pub const Range = planner.Range;
 pub const CostPriors = cost_model.SoloCostPriors;
 pub const Policy = planner.SoloPolicy;
+pub const survivalDraftCount = planner.survivalDraftCount;
 
 const sigmoid = planner.sigmoidF32;
 

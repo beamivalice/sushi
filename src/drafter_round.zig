@@ -612,7 +612,8 @@ pub fn Rounds(comptime A: type) type {
             };
             // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed,
             // and adaptive selection never exceeds the initialized entries in `ids_buf[0..block_len]`.
-            const stage_rows: usize = if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
+            const surv_cutoff: f32 = if (comptime @hasDecl(A, "survCutoff")) A.survCutoff() else 0.0;
+            const stage_rows: usize = if (forced) |f| f else @min(policy.rowsWithCutoff(conf_buf[0 .. block_len - 1], surv_cutoff), block_len);
             var wanted: usize = stage_rows;
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;
@@ -665,7 +666,29 @@ pub fn Rounds(comptime A: type) type {
                 if (lookup_verify_active) A.beginLookupVerify(xfm, rows, lookup_pick.surv[0..rows]);
             }
             var exact_rows: usize = rows;
+            var verify_mask_active = false;
+            if (comptime @hasDecl(A, "verifyMaskTau") and @hasDecl(A, "beginVerifyMask") and @hasDecl(A, "endVerifyMask")) {
+                if (!lookup_mode and rows > 1 and rows <= max_verify_rows and !rows_masked and block != null and stage_conf_len > 0) {
+                    const mask_tau = A.verifyMaskTau();
+                    if (mask_tau > 0.0) {
+                        var cal_p: [max_drafts]f32 = undefined;
+                        const n_p = policy.calibratedProbs(conf_buf[0..@min(stage_conf_len, rows - 1)], &cal_p);
+                        const kept = drafter_rows.survivalDraftCount(cal_p[0..n_p], mask_tau);
+                        if (kept < n_p) {
+                            const mask_exact: usize = @max(@as(usize, 1), @min(rows, 1 + kept));
+                            if (mask_exact < rows) {
+                                exact_rows = mask_exact;
+                                verify_mask_active = true;
+                                A.beginVerifyMask(xfm, mask_exact);
+                            }
+                        }
+                    }
+                }
+            }
             const logits = blk_lg: {
+                defer if (comptime @hasDecl(A, "endVerifyMask")) {
+                    if (verify_mask_active) A.endVerifyMask(xfm);
+                };
                 errdefer if (comptime @hasDecl(A, "endLookupVerify")) {
                     if (lookup_verify_active) _ = A.endLookupVerify(xfm, rows);
                 };
@@ -690,7 +713,7 @@ pub fn Rounds(comptime A: type) type {
                     mlx.mlx_array_new();
                 const has_draft_q = block != null and (draft_gpu.ctx != null or block.?.logits.len > 0);
                 if (stochastic_on and !rows_masked and has_draft_q and mlx.mlx_array_dtype(logits) == .float32) {
-                    break :blk_v try sampleRejectionVerdict(self, allocator, logits, ids_buf[0..rows], block.?.logits, draft_gpu, vocab, stochastic_round_root, stochastic_draw_base);
+                    break :blk_v try sampleRejectionVerdict(self, allocator, logits, ids_buf[0..exact_rows], block.?.logits, draft_gpu, vocab, stochastic_round_root, stochastic_draw_base);
                 }
                 break :blk_v try sampleVerdictBounded(self, logits, ids_buf[0..rows], exact_rows, if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
             } else try sampleVerdictBounded(self, logits, ids_buf[0..rows], exact_rows, if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
@@ -744,7 +767,7 @@ pub fn Rounds(comptime A: type) type {
                 if (lookup_mode and self.spec_cost_solo and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
-                        policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
+                        policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(exact_rows), accepted);
                     }
                 } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
@@ -756,7 +779,7 @@ pub fn Rounds(comptime A: type) type {
                 } else {
                     const pld_extended = rows > 1 + stage_conf_len;
                     if (!pld_extended) self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
-                    if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
+                    if (block == null) policy.observePlain(verify_ms) else policy.observeRoundBounded(conf_buf[0..stage_conf_len], @intCast(rows), @intCast(exact_rows), accepted, draft_ms, verify_ms);
                 }
             }
             if (meter) |m| {
@@ -1076,12 +1099,25 @@ pub fn Rounds(comptime A: type) type {
             if (rows == 0 or rows > sampler_draw.max_rows) return error.SpecDecodeUnsupported;
             const host = mlx.engine.enter(s);
             defer host.end();
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            const src_logits = blk_slice: {
+                const sh = mlx.getShape(logits);
+                if (sh.len == 3 and sh[0] == 1 and sh[1] > @as(c_int, @intCast(rows))) {
+                    const start = [_]c_int{ 0, 0, 0 };
+                    const stop = [_]c_int{ 1, @intCast(rows), sh[2] };
+                    const strides = [_]c_int{ 1, 1, 1 };
+                    try mlx.check(mlx.mlx_slice(&sliced, logits, &start, 3, &stop, 3, &strides, 3, s));
+                    break :blk_slice sliced;
+                }
+                break :blk_slice logits;
+            };
             var masked = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(masked);
             const cur = if (self.sampling.suppress_mask) |sm| blk: {
-                try sampler.applySuppressMask(&masked, logits, sm, s);
+                try sampler.applySuppressMask(&masked, src_logits, sm, s);
                 break :blk masked;
-            } else logits;
+            } else src_logits;
             const rows2d = try spec_types.verifyRows2d(cur, @intCast(rows - 1), s);
             defer _ = mlx.mlx_array_free(rows2d);
             var draft_ids: [sampler_draw.max_rows]u32 = @splat(0);
@@ -3939,5 +3975,325 @@ test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits a
         const ids = [_]u32{ 1, 1, 1 };
         const verdict = try R.sampleRejectionVerdict(&gen, testing.allocator, v_dt, &ids, &.{}, d_dt, 8, 0x1234, 0);
         try testing.expect(verdict.pending != 0);
+    }
+}
+
+test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy parity and bounded stochastic rejection" {
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const Harness = struct {
+        var surv_tau: f32 = 0.0;
+        var mask_tau: f32 = 0.0;
+        var last_verify_rows: usize = 0;
+        var last_mask_exact: usize = 0;
+        var active_mask_exact: usize = 0;
+        var begin_mask_calls: usize = 0;
+        var end_mask_calls: usize = 0;
+        // Deterministic target sequence: 10 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7
+        // Drafts from t1=0: [0, 1, 2, 3, 4, 5] with confidence logits:
+        //   d0 (tok 1): +3.0 (~0.95), d1 (tok 2): +3.0 (~0.95),
+        //   d2 (tok 3): -3.0 (~0.047 -> cum surv ~0.043 < 0.12), d3: -3.0, d4: -3.0
+        var corrupt_masked_tail: bool = false;
+        var target_seq = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 0 };
+        var pos: usize = 0;
+
+        fn reset() void {
+            surv_tau = 0.0;
+            mask_tau = 0.0;
+            last_verify_rows = 0;
+            last_mask_exact = 0;
+            active_mask_exact = 0;
+            begin_mask_calls = 0;
+            end_mask_calls = 0;
+            corrupt_masked_tail = false;
+            pos = 0;
+        }
+    };
+
+    const MaskAdapter = struct {
+        pub const max_verify_rows: u8 = 6;
+        pub const copy_narrow: usize = 6;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_MASK";
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
+        pub const Draft = struct {
+            gpa: std.mem.Allocator,
+            ids: []u32,
+            logits: []f32,
+            conf: []f32,
+            pub fn deinit(self: *Draft) void {
+                self.gpa.free(self.ids);
+                self.gpa.free(self.logits);
+                self.gpa.free(self.conf);
+            }
+        };
+        pub fn survCutoff() f32 {
+            return Harness.surv_tau;
+        }
+        pub fn verifyMaskTau() f32 {
+            return Harness.mask_tau;
+        }
+        pub fn beginVerifyMask(_: *Trunk, exact_rows: usize) void {
+            Harness.begin_mask_calls += 1;
+            Harness.active_mask_exact = exact_rows;
+            Harness.last_mask_exact = exact_rows;
+        }
+        pub fn endVerifyMask(_: *Trunk) void {
+            Harness.end_mask_calls += 1;
+            Harness.active_mask_exact = 0;
+        }
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, t1: u32, limit: ?u32, _: ?*RoundMeter) !Draft {
+            const b: usize = @min(@as(usize, 5), limit orelse 5);
+            const ids = try testing.allocator.alloc(u32, 1 + b);
+            errdefer testing.allocator.free(ids);
+            const conf = try testing.allocator.alloc(f32, b);
+            errdefer testing.allocator.free(conf);
+            ids[0] = t1;
+            for (0..b) |k| {
+                ids[1 + k] = Harness.target_seq[(Harness.pos + k) % Harness.target_seq.len];
+                conf[k] = if (k < 2) 3.0 else -3.0;
+            }
+            return .{ .gpa = testing.allocator, .ids = ids, .logits = &.{}, .conf = conf };
+        }
+        pub fn draftMeasuredSampled(
+            _: *Trunk,
+            _: *@import("trunk.zig").ForwardCtx,
+            t1: u32,
+            limit: ?u32,
+            sampling: sampler.SamplingParams,
+            draw_root: u64,
+            draw_base: u64,
+            _: ?*RoundMeter,
+        ) !Draft {
+            const b: usize = @min(@as(usize, 5), limit orelse 5);
+            const V: usize = 8;
+            const ids = try testing.allocator.alloc(u32, 1 + b);
+            errdefer testing.allocator.free(ids);
+            const lg = try testing.allocator.alloc(f32, b * V);
+            errdefer testing.allocator.free(lg);
+            const conf = try testing.allocator.alloc(f32, b);
+            errdefer testing.allocator.free(conf);
+            ids[0] = t1;
+            const row_lg = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+            for (0..b) |k| {
+                @memcpy(lg[k * V .. (k + 1) * V], &row_lg);
+                ids[1 + k] = try spec_commit.sampleFromLogits(testing.allocator, &row_lg, null, sampling, draw_root, draw_base +% k);
+                conf[k] = if (k < 2) 3.0 else -3.0;
+            }
+            return .{ .gpa = testing.allocator, .ids = ids, .logits = lg, .conf = conf };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            Harness.last_verify_rows = ids.len;
+            const rows: usize = ids.len;
+            const V: usize = 8;
+            var data: [6 * 8]f32 = @splat(-10.0);
+            for (0..rows) |r| {
+                const is_masked = Harness.active_mask_exact > 0 and r >= Harness.active_mask_exact;
+                if (is_masked and Harness.corrupt_masked_tail) {
+                    // Intentionally put huge logit on the draft token (or bogus token 7) to prove masked rows can NEVER be accepted!
+                    const bogus: usize = if (r + 1 < rows) ids[r + 1] else 7;
+                    data[r * V + bogus] = 20.0;
+                } else {
+                    const tok = Harness.target_seq[(Harness.pos + r) % Harness.target_seq.len];
+                    data[r * V + tok] = 10.0;
+                }
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(V) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, ctx: *@import("trunk.zig").ForwardCtx, accepted: usize) !void {
+            Harness.pos += accepted + 1;
+            ctx.cache.step += accepted + 1;
+        }
+        pub fn verdictStream(_: *Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, st: mlx.mlx_stream) !mlx.mlx_array {
+            _ = sampling;
+            _ = logits;
+            var draws: [6]i32 = @splat(0);
+            const raw = mlx.mlx_array_new_data(&draws, &[_]c_int{@intCast(rows)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .int32, st));
+            return out;
+        }
+        pub fn vocab(_: *Trunk) usize {
+            return 8;
+        }
+        pub fn stageBlock(_: *Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *Trunk) bool {
+            return true;
+        }
+    };
+
+    const R = Rounds(MaskAdapter);
+
+    // Helper to run 5 generated tokens of greedy decode under a given (surv_tau, mask_tau, diag) config.
+    const runGreedy = struct {
+        fn go(st: mlx.mlx_stream, s_tau: f32, m_tau: f32, diag: drafter_rows.Diag, corrupt_tail: bool) !struct {
+            emitted: [8]u32,
+            len: usize,
+            first_verify_rows: usize,
+            first_mask_exact: usize,
+            begin_calls: usize,
+            end_calls: usize,
+        } {
+            Harness.reset();
+            Harness.surv_tau = s_tau;
+            Harness.mask_tau = m_tau;
+            Harness.corrupt_masked_tail = corrupt_tail;
+
+            var xfm = @import("test_support.zig").testTrunk("");
+            xfm.s = st;
+            _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+            var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+            defer cache.deinit();
+            var moe_off: usize = 64;
+            var gen = Generator.initForTest(&xfm, .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null }, &.{}, testing.io);
+            defer gen.deinit(testing.allocator);
+            gen.drafter_on = true;
+            gen.drafter_copy = false;
+            gen.drafter_diag = diag;
+            gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 0.5, .draft_ms = 2.0, .streamed = false });
+            gen.sampling = .{ .temperature = 0.0, .seed = null };
+            gen.max_tokens = 6;
+            gen.next_token_id = 0;
+
+            var emitted: [8]u32 = @splat(0);
+            var len: usize = 0;
+            var first_vr: usize = 0;
+            var first_me: usize = 0;
+            var round: usize = 0;
+            while (!gen.done and round < 6) : (round += 1) {
+                const res = (try R.measuredRound(&gen, testing.allocator, null)) orelse break;
+                defer testing.allocator.free(res.tokens);
+                if (round == 0) {
+                    first_vr = Harness.last_verify_rows;
+                    first_me = Harness.last_mask_exact;
+                }
+                for (res.tokens) |tok| {
+                    if (len < emitted.len) {
+                        emitted[len] = tok;
+                        len += 1;
+                    }
+                }
+            }
+            return .{
+                .emitted = emitted,
+                .len = len,
+                .first_verify_rows = first_vr,
+                .first_mask_exact = first_me,
+                .begin_calls = Harness.begin_mask_calls,
+                .end_calls = Harness.end_mask_calls,
+            };
+        }
+    }.go;
+
+    // 1. Baseline greedy (no cutoff, no mask, forced 6 rows).
+    const base = try runGreedy(s, 0.0, 0.0, .{ .rows = 6 }, false);
+    try testing.expectEqual(@as(usize, 6), base.first_verify_rows);
+    try testing.expectEqual(@as(usize, 0), base.begin_calls);
+
+    // 2. Option 1 (survCutoff = 0.12): dynamically truncates verify to 3 rows (t1 + 2 high-conf drafts) BEFORE verify
+    //    and produces bit-exact greedy token parity with baseline!
+    const opt1 = try runGreedy(s, 0.12, 0.0, .off, false);
+    try testing.expectEqual(@as(usize, 3), opt1.first_verify_rows);
+    try testing.expectEqual(@as(usize, 0), opt1.begin_calls);
+    try testing.expectEqualSlices(u32, base.emitted[0..base.len], opt1.emitted[0..opt1.len]);
+
+    // 3. Option 2 (verifyMaskTau = 0.12 on fixed 6-row verify with CORRUPTED masked tail logits):
+    //    arms mask at exact_rows=3, disarms cleanly (begin==end), NEVER accepts corrupted tail rows,
+    //    and preserves bit-exact greedy token parity with baseline!
+    const opt2 = try runGreedy(s, 0.0, 0.12, .{ .rows = 6 }, true);
+    try testing.expectEqual(@as(usize, 6), opt2.first_verify_rows);
+    try testing.expectEqual(@as(usize, 3), opt2.first_mask_exact);
+    try testing.expect(opt2.begin_calls > 0 and opt2.begin_calls == opt2.end_calls);
+    try testing.expectEqualSlices(u32, base.emitted[0..base.len], opt2.emitted[0..opt2.len]);
+
+    // 4. Stochastic rejection sampling (T=1.0) under Option 2 with corrupted tail logits:
+    //    bounds accepted <= exact_rows - 1 = 2 and never samples from corrupted masked rows!
+    {
+        Harness.reset();
+        Harness.mask_tau = 0.12;
+        Harness.corrupt_masked_tail = true;
+        var xfm = @import("test_support.zig").testTrunk("");
+        xfm.s = s;
+        _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+        var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+        defer cache.deinit();
+        var moe_off: usize = 64;
+        var gen = Generator.initForTest(&xfm, .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null }, &.{}, testing.io);
+        defer gen.deinit(testing.allocator);
+        gen.drafter_on = true;
+        gen.drafter_copy = false;
+        gen.drafter_diag = .{ .rows = 6 };
+        gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 0.5, .draft_ms = 2.0, .streamed = false });
+        gen.sampling = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .seed = 42, .draw_root = 0xCAFE };
+        gen.max_tokens = 16;
+        gen.next_token_id = 0;
+
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(usize, 6), Harness.last_verify_rows);
+        try testing.expectEqual(@as(usize, 3), Harness.last_mask_exact);
+        try testing.expectEqual(Harness.begin_mask_calls, Harness.end_mask_calls);
+        // Must NEVER accept beyond exact_rows - 1 = 2, even with corrupted tail logits!
+        try testing.expect(res.accepted_tokens <= 2);
+        // Pending bonus/residual token must come from valid unmasked target rows (1, 2, or 3), never bogus token 7!
+        try testing.expect(gen.next_token_id != 7);
+    }
+
+    // 5. All-masked edge case (`exact_rows == 1`, mask_tau = 0.99 > first draft survival):
+    //    greedy preserves baseline parity; stochastic rejection accepts 0 drafts, advances draw by 1, and never picks 7.
+    {
+        const opt2_one = try runGreedy(s, 0.0, 0.99, .{ .rows = 6 }, true);
+        try testing.expectEqual(@as(usize, 6), opt2_one.first_verify_rows);
+        try testing.expectEqual(@as(usize, 1), opt2_one.first_mask_exact);
+        try testing.expect(opt2_one.begin_calls > 0 and opt2_one.begin_calls == opt2_one.end_calls);
+        try testing.expectEqualSlices(u32, base.emitted[0..base.len], opt2_one.emitted[0..opt2_one.len]);
+
+        Harness.reset();
+        Harness.mask_tau = 0.99;
+        Harness.corrupt_masked_tail = true;
+        var xfm = @import("test_support.zig").testTrunk("");
+        xfm.s = s;
+        _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+        var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+        defer cache.deinit();
+        var moe_off: usize = 64;
+        var gen = Generator.initForTest(&xfm, .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null }, &.{}, testing.io);
+        defer gen.deinit(testing.allocator);
+        gen.drafter_on = true;
+        gen.drafter_copy = false;
+        gen.drafter_diag = .{ .rows = 6 };
+        gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 0.5, .draft_ms = 2.0, .streamed = false });
+        gen.sampling = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .seed = 42, .draw_root = 0xCAFE };
+        gen.max_tokens = 16;
+        gen.next_token_id = 0;
+
+        const draw_before = gen.sampling.draw;
+        const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+        defer testing.allocator.free(res.tokens);
+        try testing.expectEqual(@as(usize, 6), Harness.last_verify_rows);
+        try testing.expectEqual(@as(usize, 1), Harness.last_mask_exact);
+        try testing.expectEqual(Harness.begin_mask_calls, Harness.end_mask_calls);
+        try testing.expectEqual(@as(usize, 0), res.accepted_tokens);
+        try testing.expectEqual(draw_before + 1, gen.sampling.draw);
+        try testing.expect(gen.next_token_id != 7);
     }
 }

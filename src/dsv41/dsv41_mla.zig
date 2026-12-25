@@ -10,6 +10,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
+const device = @import("sushi_device");
 const mla_joined = @import("dsv41_mla_joined.zig");
 const exl3 = @import("sushi_trellis");
 const store_mod = @import("dsv41_store.zig");
@@ -2320,15 +2321,25 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         };
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
-    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, 4x fewer K-blocks),
+    // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, or TP2 `o_groups <= 4`
+    // under opt-in `SUSHI_DSV41_M5U_WO_PAIR=1` on M5 Ultra `Class.d` when `wo_a` resolves to low-split NAX),
     // the second sums the first's partials where it reads its input, eliminating the intermediate finish dispatch.
-    const pair_rows_ok = L == 1 or (L <= 6 and ctx.cfg.o_groups <= 2);
-    if (pair_rows_ok and ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
-        if (expand) |q| if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
-            q.done = true;
-            return sc.keep(x1);
-        };
-        if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, null)) |y| return sc.keep(y);
+    if (ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
+        const opt_on = woPairOptOn();
+        const gpu_class = device.current().class;
+        const woa_low_nsplit: bool = if (L >= 2 and L <= 6 and ctx.cfg.o_groups > 2 and ctx.cfg.o_groups <= 4 and opt_on and gpu_class == .d) blk: {
+            const ta = mlx.getShape(qa.p.trellis);
+            if (ta.len != 4 or ta[0] <= 0 or ta[1] <= 0 or ta[2] <= 0 or ta[3] <= 0 or @rem(ta[1], 8) != 0 or @rem(ta[2], 8) != 0) break :blk false;
+            const ga = exl3.project_rows.rowsGeometry(ta[1] * 16, ta[2] * 16, ci(L), ta[0], ta[3], sc.rows);
+            break :blk ga.nax and ga.nsplit <= 4;
+        } else false;
+        if (woPairRowsOkFor(L, ctx.cfg.o_groups, gpu_class, opt_on, woa_low_nsplit)) {
+            if (expand) |q| if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
+                q.done = true;
+                return sc.keep(x1);
+            };
+            if (try exl3.linear.linearPair(sc.s, obg, qa.p, qb.p, qa.dec, qb.dec, .{ .rows = sc.rows }, null)) |y| return sc.keep(y);
+        }
     };
     // From two rows the first projection's finish lays its banks side by side in each row, as the second reads them.
     const side: ?A = if (L > 1 and ctx.tap == null) if (ly.wo_a.stq) |q| try exl3.linear.linearGroupedRows(sc.s, obg, q.p, q.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = cfg_mod.trunk_decoded_max_weights }) else null else null;
@@ -2340,6 +2351,20 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         return sc.keep(x1);
     };
     return ly.wo_b.apply(sc, mid);
+}
+
+fn woPairOptOn() bool {
+    const raw = std.c.getenv("SUSHI_DSV41_M5U_WO_PAIR") orelse return false;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn woPairRowsOkFor(L: usize, o_groups: usize, class: device.Class, opt_on: bool, woa_low_nsplit: bool) bool {
+    if (L == 0) return false;
+    if (L == 1) return true;
+    if (L > 6) return false;
+    if (o_groups <= 2) return true;
+    return opt_on and class == .d and o_groups <= 4 and woa_low_nsplit;
 }
 
 // ── TP vocabulary shard stitching ───────────────────────────────────────

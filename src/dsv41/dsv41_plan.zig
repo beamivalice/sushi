@@ -56,6 +56,7 @@ pub const Probe = struct {
     ns: []const usize = &.{},
     accepteds: []const usize = &.{},
     ablated: bool = false,
+    verify_mask_exact_rows: usize = 0,
 };
 
 /// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
@@ -726,6 +727,9 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
                     try dsv41_forward.extendState(m, ids_buf[0..probe.rows], dsv41_weights.SPAN, vr, &.{});
                     try dsv41_moe.pipeDrain(m.pipeCtx());
                 } else if (probe.verify) {
+                    const prev_mask = m.verify_mask_exact_rows;
+                    defer m.verify_mask_exact_rows = prev_mask;
+                    m.verify_mask_exact_rows = probe.verify_mask_exact_rows;
                     const lg = try dsv41_forward.verify(m, ids_buf[0..probe.rows]);
                     _ = mlx.mlx_array_free(lg);
                 } else {
@@ -914,6 +918,28 @@ pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.r
     return most;
 }
 
+pub fn verifyMaskProbeWidths(v_max: usize, spec_v_max: usize, nax_avail: bool, out: *[plan_host.cliffs.verify_buf_len + 2]usize) []const usize {
+    if (v_max < 2) return out[0..0];
+    var len: usize = 0;
+    const add = struct {
+        fn push(dst: []usize, n: *usize, w: usize) void {
+            if (w < 2) return;
+            for (dst[0..n.*]) |prev| if (prev == w) return;
+            dst[n.*] = w;
+            n.* += 1;
+        }
+    }.push;
+    add(out, &len, spec_v_max);
+    add(out, &len, v_max);
+    if (!nax_avail) {
+        var cliff_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
+        for (plan_host.cliffs.verifyCliffWidths(v_max, &cliff_buf)) |vrows| {
+            add(out, &len, vrows);
+        }
+    }
+    return out[0..len];
+}
+
 fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const t0 = @import("../load_clock.zig").now();
     const gpa = p.gpa;
@@ -1004,6 +1030,27 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 if ((vrows == v_max or vrows == spec_v_max) and spec_off_differs) {
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false });
                     probes += 1;
+                }
+            }
+            if (cfg_mod.verifyMaskTau() > 0.0) {
+                var mask_rows_buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+                for (verifyMaskProbeWidths(v_max, spec_v_max, exl3.kernels.gemmNaxOn(), &mask_rows_buf)) |vrows| {
+                    const max_v = reach -| vrows;
+                    const pend_v = pendPos(max_v, max_r);
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                    probes += 1;
+                    if (max_v != pend_v) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                    }
+                    if (spec_off_differs) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                        if (max_v != pend_v) {
+                            try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                            probes += 1;
+                        }
+                    }
                 }
             }
             const max_v = reach -| v_max;
@@ -3061,6 +3108,9 @@ pub const DrySession = struct {
                             try dsv41_forward.extendState(mdl, sess.ids_buf[0..pr.rows], dsv41_weights.SPAN, vr, &.{});
                             try dsv41_moe.pipeDrain(mdl.pipeCtx());
                         } else if (pr.verify) {
+                            const prev_mask = mdl.verify_mask_exact_rows;
+                            defer mdl.verify_mask_exact_rows = prev_mask;
+                            mdl.verify_mask_exact_rows = pr.verify_mask_exact_rows;
                             const lg = try dsv41_forward.verify(mdl, sess.ids_buf[0..pr.rows]);
                             _ = mlx.mlx_array_free(lg);
                         } else {
@@ -3586,6 +3636,10 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
                 probes += 1;
             }
+            if (r == 2 and cfg_mod.verifyMaskTau() > 0.0) {
+                try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 }, .spread);
+                probes += 1;
+            }
         }
     }
 
@@ -3851,6 +3905,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         !m.attn_nax and dsv41_kernels.attnSmatOn(),
         dsv41_kernels.indexSmatOn(),
         m.lookup_spec and m.dspark == null,
+        cfg_mod.verifyMaskTau() > 0.0,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -4618,4 +4673,39 @@ test "dsv41_plan envelopeKeyFor: toggling lookup_spec and changing width_cap inv
     lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
     const k_lookup4 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_lookup8, &k_lookup4));
+}
+
+test "dsv41_plan verifyMask: verifyMaskProbeWidths covers cliffs and envelopeKeyFor keys verifyMaskTau boolean" {
+    const t = std.testing;
+    var buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, verifyMaskProbeWidths(1, 1, true, &buf));
+    try t.expectEqualSlices(usize, &.{6}, verifyMaskProbeWidths(6, 6, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16 }, verifyMaskProbeWidths(16, 8, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16, 2, 6, 9 }, verifyMaskProbeWidths(16, 8, false, &buf));
+
+    const prev_tau = cfg_mod.verifyMaskTauForTestPtr().*;
+    defer cfg_mod.verifyMaskTauForTestPtr().* = prev_tau;
+
+    var m: Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try cfg_mod.parseText(cfg_mod.release_config),
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    const mk: manifest.Key = .{ .scope = "0123456789abcdef".*, .build = "fedcba9876543210".* };
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.0;
+    const k_off = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.12;
+    const k_on1 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.25;
+    const k_on2 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_off, &k_on1));
+    try t.expectEqualSlices(u8, &k_on1, &k_on2);
 }

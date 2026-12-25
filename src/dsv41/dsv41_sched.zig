@@ -898,7 +898,15 @@ const GroupTraits = struct {
                     @memset(prob_buf[i][n_conf..n_drafts], p_copy);
                 }
             }
-            prob_slices[i] = prob_buf[i][0..n_drafts];
+            const surv_tau = dsv41_config.survCutoff();
+            if (surv_tau > 0.0 and n_drafts > 0) {
+                const kept = group_policy.survivalDraftCount(prob_buf[i][0..n_drafts], surv_tau);
+                const surv_rows = @max(min_rows_slot[i], 1 + kept);
+                if (surv_rows < max_rows_slot[i]) {
+                    max_rows_slot[i] = surv_rows;
+                }
+            }
+            prob_slices[i] = prob_buf[i][0..@min(n_drafts, max_rows_slot[i] -| 1)];
         }
     }
 
@@ -3454,4 +3462,95 @@ test "dsv41 packed prefill admits cold text with or without LoopCD and respects 
     try testing.expect(!packedPrefillEligible(&slot.asConst()));
     xfm.config.static_prefill_chunk = 0;
     try testing.expectEqual(0, packedMaxTokens(&xfm));
+}
+
+test "dsv41_sched: fillSlotBounds applies SUSHI_DSV41_SURV_CUTOFF per stream while honoring min_rows_slot" {
+    const testing = std.testing;
+    const prev_tau = dsv41_config.survCutoffForTestPtr().*;
+    defer dsv41_config.survCutoffForTestPtr().* = prev_tau;
+
+    var m: dsv41_model.Model = undefined;
+    m.cfg = .{ .dspark = .{ .block = 5 } };
+    m.plans = null;
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+
+    var gen_a: Generator = undefined;
+    gen_a.drafter_on = true;
+    gen_a.done = false;
+    gen_a.spec_disabled_runtime = false;
+    gen_a.drafter_copy = false;
+    gen_a.drafter_copy_rows = null;
+    gen_a.drafter_round_ends_at = null;
+    gen_a.opts = .{};
+    gen_a.drafter_diag = .off;
+    gen_a.drafter_policy = .{ .range = .{ .min_rows = 1, .max_rows = 6 } };
+    gen_a.sampling = .{ .temperature = 0.0, .seed = null };
+    gen_a.max_tokens = 64;
+    gen_a.completion_tokens = 0;
+    gen_a.eos_token_ids = &.{2};
+    gen_a.generated_ids = .empty;
+    gen_a.prompt_ids_owned = &.{};
+
+    var box_a: TestSlotBox = .{};
+    const slot_a = box_a.init(null, null, null);
+    box_a.gen = gen_a;
+    defer box_a.gen.?.generated_ids.deinit(testing.allocator);
+
+    var box_b: TestSlotBox = .{};
+    const slot_b = box_b.init(null, null, null);
+    box_b.gen = gen_a;
+    defer box_b.gen.?.generated_ids.deinit(testing.allocator);
+
+    var scope: GroupTraits.DraftScope = .{};
+    defer scope.deinit();
+    // Slot 0 (low tail confidence: p ≈ [0.75, 0.10, 0.10, 0.10, 0.10] -> surv = [0.75, 0.075, ...]).
+    for (0..6) |j| scope.ids_buf[0][j] = @intCast(10 + j);
+    scope.ids_len[0] = 6;
+    scope.blocks[0] = .{
+        .gpa = testing.allocator,
+        .ids = try testing.allocator.dupe(u32, scope.ids_buf[0][0..6]),
+        .logits = &.{},
+        .conf = try testing.allocator.dupe(f32, &.{ 1.1, -2.2, -2.2, -2.2, -2.2 }),
+    };
+    scope.block_idx[0] = 0;
+    scope.dspark_drafts[0] = 5;
+    scope.slot_draft_idx[0] = 0;
+    scope.n_dspark_blocks = 1;
+    // Slot 1 (high confidence: p ≈ [0.99, 0.99, 0.99, 0.99, 0.99] -> all 5 survive).
+    for (0..6) |j| scope.ids_buf[1][j] = @intCast(30 + j);
+    scope.ids_len[1] = 6;
+    scope.blocks[1] = .{
+        .gpa = testing.allocator,
+        .ids = try testing.allocator.dupe(u32, scope.ids_buf[1][0..6]),
+        .logits = &.{},
+        .conf = try testing.allocator.dupe(f32, &.{ 5.0, 5.0, 5.0, 5.0, 5.0 }),
+    };
+    scope.block_idx[1] = 1;
+    scope.dspark_drafts[1] = 5;
+    scope.slot_draft_idx[1] = 1;
+    scope.n_dspark_blocks = 2;
+    scope.n_drafting = 2;
+
+    const batch = [_]*Slot{ slot_a, slot_b };
+    var min_rows = [_]usize{ 1, 1 };
+    var max_rows_slot = [_]usize{ 1, 1 };
+    var prob_buf: [max_rows][max_rows]f32 = undefined;
+    var prob_slices: [2][]const f32 = .{ &.{}, &.{} };
+    var unused = [_]usize{ 0, 0 };
+
+    // Cutoff off: both slots keep full 6 rows.
+    dsv41_config.survCutoffForTestPtr().* = 0.0;
+    GroupTraits.fillSlotBounds(&m, &gs, &batch, &scope, 32, 2, &min_rows, &max_rows_slot, &prob_buf, &prob_slices, &unused);
+    try testing.expectEqual(@as(usize, 6), max_rows_slot[0]);
+    try testing.expectEqual(@as(usize, 6), max_rows_slot[1]);
+
+    // Cutoff = 0.12: slot 0 truncates to 2 rows (1 surviving draft), slot 1 keeps all 6 rows.
+    dsv41_config.survCutoffForTestPtr().* = 0.12;
+    GroupTraits.fillSlotBounds(&m, &gs, &batch, &scope, 32, 2, &min_rows, &max_rows_slot, &prob_buf, &prob_slices, &unused);
+    try testing.expectEqual(@as(usize, 2), max_rows_slot[0]);
+    try testing.expectEqual(@as(usize, 1), prob_slices[0].len);
+    try testing.expectEqual(@as(usize, 6), max_rows_slot[1]);
+    try testing.expectEqual(@as(usize, 5), prob_slices[1].len);
 }
