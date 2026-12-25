@@ -4,35 +4,45 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## v2.0.0-preview2 — Hy4.1-Flash STQ Architecture, 2-Segment SLRU, Live RAM/UBC Fixes & 138-Bug Hardening (2026-12-25)
+## v2.0.0-preview2 — Hy4.1-Flash STQ, B=8 DSpark & SLRU Expert Streaming (2026-12-25)
 
-### Highlights
+![Hy4.1 Flash on Sushi](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/hy41-flash-banner.jpg)
 
-- **Hy4.1-Flash STQ Architecture (`#1484`, `#1486`, `#1487`, `#1488`, `#1489`)**:
-  - **Full native Cooler support for [Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash)** on both Apple M5 NAX and M1–M4 non-NAX hardware, including native **DFly2.1** streaming speculative decoding, **FAST8** vision tower, **`sym_i8_row` SSD-streamed Engram tables** (`60.24 GiB` excluded from RAM budgets, `0.45 GB` default RAM row cache), and `bento pack` conversion (`#1484`).
-  - **Two public STQ packs** ready via `sushi list` / `sushi pull`:
-    - `hy4.1-flash:4bpw` ([beamster/Hy4.1-Flash-Sushi-STQ](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ), `96 GB+` Mac, 8-cat KLD **`0.01523`**, `97.02%` top-1)
-    - `hy4.1-flash:2.25bpw` ([beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw), `64 GB+` Mac, 8-cat KLD **`0.07210`**, `93.07%` top-1)
-  - **Metal 3 non-NAX & Metal 4 NAX tuning**: redesigned non-NAX `hy4_attn`, eliminated `hy4_hc` bank conflicts & Metal 3 MaxThr cliff, halved joined TG SRAM, warmed non-NAX & BF16 steel kernels (`#1488`, `#1489`), and added WebUI DFly2.1 dashboard, effort family, cache-bias guard, and `256K/512K` Engram cache dropdown (`#1486`, `#1487`).
-- **2-Segment SLRU Expert Streaming & Live Settings (`#1474`, `#1487`, `#1490`)**:
-  - Replaced pure LRU with **2-segment SLRU eviction** (75% protected / 25% probationary, `SUSHI_EXPERT_CACHE_POLICY=slru|lru`) across DeepSeek-V4.1, Qwen4, and Mistral 5 to protect hot decode experts from prefill scans (`#1474`).
-  - Added `--ssd-prefetch auto` and restored live `POST /v1/settings` hot-swap (`pub Live.applyModelEdits`), fixed `prefetchTargets` underflow, and fit `counted_rms` TG SRAM `<= 8 KiB` (`#1487`, `#1490`).
-  - Added wide-block speculative draft ladder (`B > 5` drafters, resident floor 5, zero/wide-rung cost guards) for DeepSeek-V4.1 `B=8` DSpark and DFly2.1 (`#1472`, `#1477`, `#1483`).
-- **Live RAM / UBC P0 Fixes & 138-Bug Hardening (`#1409`, `#1454`, `#1467`, `#1469`, `#1482`, `#1485`, `#1491`)**:
-  - **Darwin `F_NOCACHE=1` / `F_RDAHEAD=0` on prefix CAS `.pack` descriptors**: eliminates 36–57 GiB macOS UBC RAM bloat across all 4 model serving stacks while leaving metadata files cached (`#1491`).
-  - **Mistral 5 `2×` active KV amplification & `3×` EOS spike fix**: deferred lean checkpoint capture (`defer_checkpoint_rows`), zero-copy write-through lend/drop, single-copy/zero-copy end-of-request row donation, eager GPU KV release in `Request.reset()`, accurate `kv_cache_bytes`, and `points_hold_state` RAM trimming (`#1491`), plus long-prefill GPU memory limit safety (`#1409`, `@ViRb3`).
-  - **138 verified bugs fixed across Runtime/HTTP/WS/Grammar/WebUI/MCP/CLI/Sushibar, Prefix/KV-Offload/Repack/Billing, DSv4.1/Qwen4/Hy4.1/Engram, and Trellis/MetalMinify/Bento/KLD** (`#1485`, `#1491`), plus `consolidated.safetensors.index.json` support (`#1482`), vision-spliced wide-chunk sweep (`#1454`), and optional `folded_trunk` 404 handling (`#1469`).
+### 1. Hy4.1-Flash STQ Packs (64 GB & 96 GB+ Macs)
 
-### Release Bench & Quality Gate (Apple M5 Ultra 80-core, 256 GB, `ReleaseFast`)
+Full native Apple Silicon support for [Tencent's Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash) on both M5 (NAX) and M1–M4 Macs, with DFly2.1 speculative decoding, vision input, SSD-streamed Engram tables (`60.2 GB` kept off RAM, `0.45 GB` default RAM row cache), WebUI dashboard controls, and `bento` packing:
+
+- **[Hy4.1-Flash-Sushi-STQ (4bpw)](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ)** (`135.9 GB` on disk, fits `96 GB+` Macs, 8-cat KLD `0.01523` / `97.02%` top-1): `sushi pull hy4.1-flash:4bpw`
+- **[Hy4.1-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw)** (`104.8 GB` on disk, fits `64 GB+` Macs, 8-cat KLD `0.07210` / `93.07%` top-1): `sushi pull hy4.1-flash:2.25bpw`
+
+### 2. `@STRML`'s New DeepSeek-V4.1 `B=8` DSpark Drafter
+
+Retrained 8-token DSpark drop-in for **[DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw)** ([PR #3](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw/discussions/3)), paired with Sushi's new grouped `5 ↔ 8` speculative draft ladder (`+4.6%` code decode and `+2.9%` prose decode at `b=1` with `0` KLD change on the target model).
+
+- **How to download:** Run `sushi pull deepseek-v4.1-flash:2.7bpw` (or click **Update** in the WebUI Models page). Existing pulls only download the 4 updated files (`478.7 MB` total — all 40 main layers and Engram shards stay untouched).
+- **How to use:** Launch `sushi serve` (or select the model in the WebUI) as usual — Sushi detects `block_size=8` automatically and enables the wider speculative ladder with no extra flags needed.
+
+### 3. Expert Streaming Optimization (2-Segment SLRU — `@odokododok`)
+
+Replaced plain LRU with **2-segment SLRU eviction** (75% protected / 25% probationary, configurable via `SUSHI_EXPERT_CACHE_POLICY=slru|lru`) across DeepSeek-V4.1, Qwen4, and Mistral 5. New experts and prefetches enter the probationary segment and only promote to protected on a repeat hit, so long prefill scans no longer flush hot decode experts (`+7.8%` post-scan decode speed and `-11.3%` SSD reads on streamed Mistral 5 Nano, with `-5.1 GB` fewer total SSD reads across multi-turn sessions).
+
+### Other Highlights
+
+- **Memory pressure & stability fixes**: Disabled macOS file caching on prefix-cache pack files to eliminate 36–57 GB of phantom RAM growth during long sessions across all models, fixed Mistral 5 KV memory spikes and long-prefill GPU limits, restored live WebUI setting hot-swaps without reloading models, added `--ssd-prefetch auto`, and landed over 130 bug fixes across serving, prefix caching, KV offload, WebUI, MCP Board, and `bento`.
+- **Zero-MLX 2.0 foundation**: Builds on the 2.0 zero-MLX Cooler engine (zero C++ or Homebrew runtime dependencies, symmetric `sushi-int8` KV cache, macOS 26.2+) supporting Hy4.1-Flash, DeepSeek-V4.1, Mistral 5 (NemoChonk Nano & Flash), and Qwen4 / Qwen3.8-Flash-Next. Legacy 1.x models remain available side-by-side via `brew install beamivalice/tap/sushi@1`.
+
+### Performance (M5 Ultra 80-core, 256 GB)
 
 | Pack | Code Prefill (4k → 128k tok/s) | Code Decode (4k / 16k / 64k / 128k tok/s) | 8-cat KLD (to-EOS) |
 |---|---|---:|---:|
-| **Hy4.1-Flash-Sushi-STQ (4bpw)** | 2,541 – 3,590 | 193.9 / 190.1 / 145.4 / 163.1 | 0.01523 (97.02% top-1) |
-| **Hy4.1-Flash-Sushi-STQ-2.25bpw** | 2,945 – 3,627 | 212.9 / 190.3 / 154.6 / 165.8 | 0.07210 (93.07% top-1) |
-| **DeepSeek-V4.1-Flash-1214 (2.7bpw)** | 4,700 – 6,019 | 225.7 / 155.6 / 154.7 / 124.1 | 0.07797 (92.49% top-1) |
-| **Qwen3.8-Flash-Next (4bpw)** | 4,912 – 5,631 | 293.2 / 227.9 / 272.1 / 204.9 | — |
+| **Hy4.1-Flash STQ 4bpw** | 2,541 – 3,590 | 193.9 / 190.1 / 145.4 / 163.1 | 0.01523 (97.02% top-1) |
+| **Hy4.1-Flash STQ 2.25bpw** | 2,945 – 3,627 | 212.9 / 190.3 / 154.6 / 165.8 | 0.07210 (93.07% top-1) |
+| **DeepSeek-V4.1-Flash-1214 2.7bpw** | 4,700 – 6,019 | 225.7 / 155.6 / 154.7 / 124.1 | 0.07797 (92.49% top-1) |
+| **Qwen3.8-Flash-Next 4bpw** | 4,912 – 5,631 | 293.2 / 227.9 / 272.1 / 204.9 | — |
 | **NemoChonk-Nano-95B (lossless)** | 4,518 – 6,119 | 369.0 / 416.7 / 398.9 / 370.8 | 0.00757 (96.88% top-1) |
-| **NemoChonk-Flash-422B (2.4bpw)** | 1,536 – 2,271 | 127.5 / 131.4 / 132.1 / 125.6 | 0.06329 (93.77% top-1) |
+| **NemoChonk-Flash-422B 2.4bpw** | 1,536 – 2,271 | 127.5 / 131.4 / 132.1 / 125.6 | 0.06329 (93.77% top-1) |
+
+- **Thanks**: `@STRML`, `@odokododok`, `@ViRb3`, `@rdbell`, `@Cuteshy`, `@jasontitus`, and `@ashe-wb`.
 
 ---
 
