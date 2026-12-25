@@ -26,7 +26,7 @@ const KEYS = [
   { name: 'mtp', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
-  { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
+  { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
   { name: 'temperature', type: 'number', min: 0, max: 2, reaches_load: false },
@@ -330,10 +330,11 @@ async function main() {
       await context.close();
     }
 
-    for (const [id, choices, perM, expected] of [
-      ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M (4.6 GB)'],
-      ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K (0.1 GB)'],
-      ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M (1.1 GB)'],
+    for (const [id, choices, perM, pickVal, expected] of [
+      ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M', '8M (4.6 GB)'],
+      ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K', '256K (0.1 GB)'],
+      ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M', '4M (1.1 GB)'],
+      ['Hy4-Flash', ['256K', '512K', '1M', '2M', '4M', '8M'], 448 * 2 ** 20, '256K', '256K (0.1 GB)'],
     ]) {
       const server = makeServer({ limits: true });
       const m = server.state.models[2];
@@ -349,25 +350,25 @@ async function main() {
       }
       const { page, context } = await open(browser, server, '/models#' + id, { mode: 'advanced' });
       const rows = '.ui-domain-pane[data-domain="memory"] .ui-tuning-body ' + row('engram_cache_rows');
-      await page.waitForSelector(rows + ' .seg button');
-      const labels = await page.locator(rows + ' .seg button:visible').allTextContents();
+      await page.waitForSelector(rows + ' select');
+      const labels = await page.locator(rows + ' select option:not([hidden])').allTextContents();
       assert.equal(labels.length, choices.length + 2);
       if (id === 'Deep-C') assert.equal(labels[0], 'Auto (0.57 GB)');
       assert.ok(labels.includes(expected), labels.join(', '));
       assert.ok(labels.every(label => / \(.* GB\)$/.test(label)));
-      await page.click(rows + ' button:text-is("' + expected + '")');
+      await page.selectOption(rows + ' select', pickVal);
       if (id === 'Deep-C') {
         await page.click(row('engram_resident_scales') + ' button:text-is("On (1.5 GB)")');
-        await page.waitForSelector(rows + ' button:text-is("8M (4.4 GB)")');
+        await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((o) => o.textContent === '8M (4.4 GB)'), rows + ' select option:not([hidden])');
         await page.click(row('engram_resident_scales') + ' button:text-is("Off (0 GB)")');
-        await page.waitForSelector(rows + ' button:text-is("8M (4.6 GB)")');
+        await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].some((o) => o.textContent === '8M (4.6 GB)'), rows + ' select option:not([hidden])');
       } else assert.equal(await page.locator(row('engram_resident_scales') + ' button:visible').count(), 0);
-      await page.click(rows + ' button:text-is("Off (0 GB)")');
+      await page.selectOption(rows + ' select', 'off');
       await page.click('.savebar button:text-is("Save")');
       await settle(page);
       const post = server.calls.find((c) => c.path === '/v1/settings' && c.method === 'POST');
       assert.deepEqual(post.body, { model: id, set: { engram_cache_rows: 'off', ...(id === 'Deep-C' ? { engram_resident_scales: false } : {}) } });
-      assert.equal(await page.getAttribute(rows + ' button:text-is("Off (0 GB)")', 'aria-pressed'), 'true');
+      assert.equal(await page.locator(rows + ' select').inputValue(), 'off');
       await context.close();
     }
 

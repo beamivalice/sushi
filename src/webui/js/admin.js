@@ -198,6 +198,13 @@ function adminControlValue(spec, text, badInput) {
   if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
   if (spec.type === "choice") {
     if (!spec.choices || spec.choices.includes(text)) return { ok: true, value: text };
+    if (spec.allow_int) {
+      if (/^[+-]?\d+$/.test(text)) {
+        const x = Number(text);
+        if (Number.isFinite(x) && x >= spec.min && x <= spec.max) return { ok: true, value: x === 0 ? 0 : x };
+      }
+      return { ok: false };
+    }
     if (spec.min != null && spec.max != null && /^[+-]?(\d+\.?\d*|\.\d+)$/.test(text)) {
       const x = Number(text);
       if (Number.isFinite(x) && x >= spec.min && x <= spec.max) return { ok: true, value: x };
@@ -219,6 +226,7 @@ function adminControlValue(spec, text, badInput) {
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
   const ui = adminUiSpec(spec);
+  if (ui.allow_int && ui.choices?.length) return `Enter ${ui.choices.join(", ")} or a whole number from ${ui.min} to ${ui.max}`;
   if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
   if (ui.min_exclusive) return `Enter a number above ${ui.min} and at most ${ui.max}`;
   const noun = ui.type === "int" ? "a whole number" : "a number";
@@ -403,8 +411,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
     engram_resident_scales: ["Keep Engram scales in RAM", "Auto keeps scales in RAM on >=256 GiB DeepSeek and reads from SSD below 256 GiB. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
       "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
-    ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
-      "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default.", "expert prefetch"],
+    ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed (0–100, or auto for adaptive credit). 0 turns it off.", "--ssd-prefetch",
+      "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default; auto starts at 65% and adapts to hit and waste rates.", "expert prefetch"],
     preserve_thinking: ["Keep earlier thinking", "Keeps the model's earlier thinking in the conversation it rereads each turn.", "--preserve-thinking",
       "Can help long, multi-step tasks, but fills the context faster. The default follows the model's own chat format.", ""],
     vision: ["Vision (image input)", "Loads the part of the model that reads images. Off saves its memory.", "--vision",
@@ -446,7 +454,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
-  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" }, engram_cache_rows: { off: "Off" }, ssd_prefetch: { auto: "Auto" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -520,7 +528,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   const flagShown = (spec, flag) => {
     if (spec.type !== "choice") return PCT_KEYS[spec.name] ? adminFileText(flag, spec.name) : String(flag);
     if (spec.name === "engram_cache_rows" && flag === "auto") return "Auto";
-    const text = adminFileText(flag), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
+    if (spec.allow_int) return adminFileText(flag, spec.name);
+    const text = adminFileText(flag, spec.name), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
     return hit ? choiceLabel(spec.name, hit) : "Set at launch";
   };
 
@@ -869,7 +878,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const ok = await confirmAction({ title: `Discard unsaved changes to ${cur}?`, body: `${n} unsaved change${n === 1 ? "" : "s"} will be lost.`, confirm: "Discard", cancel: "Keep editing" });
     if (ok) {
       Object.assign(per(cur), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" });
-      if (A.form?.id === cur) for (const S of A.form.sets.values()) S.control.node.removeAttribute?.("aria-invalid");
+      if (A.form?.id === cur) for (const S of A.form.sets.values()) controlInput(S.control)?.removeAttribute?.("aria-invalid");
       syncRowEditDot(cur, false);
     }
     return ok;
@@ -1083,29 +1092,106 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         lock: (on, flag) => { box.disabled = on; box.checked = on ? flag !== undefined && !isOff(flag) : cur !== "false"; } };
     }
     const rows = key === "engram_cache_rows", scales = key === "engram_resident_scales";
-    if (rows || spec.type === "bool") {
-      const names = rows ? [["", "Auto"], ...spec.choices.map(v => [v, v === "off" ? "Off" : v])]
-        : [["", "Auto"], ["true", "On"], ["false", "Off"]];
-      let cur = "";
-      const paint = v => btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === v)));
-      const btns = names.map(([v, text]) => h("button", { type: "button", text, onclick: () => { cur = v; paint(v); onChange(); } }));
-      const node = h("div", { class: rows || scales ? "seg engram" : "tri", role: "group", "aria-label": label }, ...btns);
-      return { node, get: () => cur, set: v => { cur = v; paint(v); }, focused: () => false,
-        def: t => { if (!rows && !scales) setText(btns[0], t); },
-        lock(on, flag) {
-          btns.forEach(b => { b.disabled = on; });
-          paint(!on || flag === undefined ? cur : flag === "auto" ? "" : rows ? adminFileText(flag, key) : isOff(flag) ? "false" : "true");
+    if (rows) {
+      const names = [["", "Auto"], ...spec.choices.map((v) => [v, v === "off" ? "Off" : v])];
+      const opts = names.map(([v, text]) => h("option", { value: v, text }));
+      const node = h("select", { "aria-label": label, onchange: () => onChange() }, ...opts);
+      const extra = h("option", { value: "\0" });
+      return {
+        node,
+        get: () => node.value,
+        badInput: () => false,
+        focused: () => document.activeElement === node,
+        def: () => {},
+        set: (v) => {
+          if (v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true }));
+          node.value = v;
         },
-        costs: rows || scales ? (limits, mode, cap) => {
+        lock: (on, flag) => {
+          node.disabled = on;
+          if (!on) { extra.remove(); return; }
+          if (flag === undefined) return;
+          setText(extra, flagShown(spec, flag));
+          if (extra.parentNode !== node) node.append(extra);
+          node.value = "\0";
+        },
+        costs: (limits, mode) => {
           const lim = limits?.[key], meta = limits?.engram_resident_scales;
-          const auto = v => limits.engram_cache_rows?.auto_scales?.[v] ?? meta?.auto_on;
-          const costs = rows ? null : { auto: auto(cap) ? meta.on_bytes : 0, true: meta?.on_bytes, false: 0 };
+          const auto = (v) => limits.engram_cache_rows?.auto_scales?.[v] ?? meta?.auto_on;
+          opts.forEach((opt, i) => {
+            const [v, title] = names[i];
+            const excluded = !!(v && lim?.choices && !lim.choices.includes(v));
+            setHidden(opt, excluded);
+            opt.disabled = excluded;
+            const resident = mode ? !isOff(mode) : auto(v);
+            const bill = (!resident && lim?.disk_bytes) || lim?.bytes;
+            setText(opt, adminRamLabel(title, bill?.[v || "auto"]));
+          });
+        },
+      };
+    }
+    if (key === "ssd_prefetch") {
+      let locked = false;
+      const input = h("input", {
+        type: "text",
+        inputmode: "numeric",
+        autocomplete: "off",
+        placeholder: "Default (0)",
+        "aria-label": label,
+        oninput: () => { syncAuto(); onChange(); },
+      });
+      const autoBtn = h("button", {
+        type: "button",
+        class: "btn sm",
+        text: "Auto",
+        "aria-pressed": "false",
+        onclick: () => {
+          if (locked) return;
+          input.value = input.value.trim() === "auto" ? "" : "auto";
+          syncAuto();
+          onChange();
+        },
+      });
+      const syncAuto = () => {
+        autoBtn.setAttribute("aria-pressed", String(input.value.trim() === "auto"));
+      };
+      const node = h("div", { class: "row-in" }, input, autoBtn);
+      return {
+        node,
+        input,
+        get: () => input.value,
+        badInput: () => false,
+        focused: () => document.activeElement === input,
+        def: (t) => { if (input.placeholder !== t) input.placeholder = t; },
+        set: (v) => { input.value = v; syncAuto(); },
+        lock: (on, flag) => {
+          locked = on;
+          input.disabled = on;
+          autoBtn.disabled = on;
+          if (on && flag !== undefined) input.value = flagShown(spec, flag);
+          syncAuto();
+        },
+      };
+    }
+    if (spec.type === "bool") {
+      const names = [["", "Auto"], ["true", "On"], ["false", "Off"]];
+      let cur = "";
+      const paint = (v) => btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === v)));
+      const btns = names.map(([v, text]) => h("button", { type: "button", text, onclick: () => { cur = v; paint(v); onChange(); } }));
+      const node = h("div", { class: scales ? "seg engram" : "tri", role: "group", "aria-label": label }, ...btns);
+      return { node, get: () => cur, set: (v) => { cur = v; paint(v); }, focused: () => false,
+        def: (t) => { if (!scales) setText(btns[0], t); },
+        lock(on, flag) {
+          btns.forEach((b) => { b.disabled = on; });
+          paint(!on || flag === undefined ? cur : flag === "auto" ? "" : isOff(flag) ? "false" : "true");
+        },
+        costs: scales ? (limits, _mode, cap) => {
+          const meta = limits?.engram_resident_scales;
+          const auto = (v) => limits.engram_cache_rows?.auto_scales?.[v] ?? meta?.auto_on;
+          const bill = { auto: auto(cap) ? meta?.on_bytes : 0, true: meta?.on_bytes, false: 0 };
           btns.forEach((b, i) => {
             const [v, title] = names[i];
-            setHidden(b, !!(v && lim?.choices && !lim.choices.includes(v)));
-            const resident = mode ? !isOff(mode) : auto(v);
-            const bill = costs || (!resident && lim?.disk_bytes || lim?.bytes);
-            setText(b, adminRamLabel(title, bill?.[v || "auto"]));
+            setText(b, adminRamLabel(title, bill[v || "auto"]));
           });
         } : null };
     }
@@ -1147,9 +1233,10 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   }
   const BUDGET_KEYS = ["memory_budget_gb", "weight_budget_gb", "ssd_budget_gb"];
   const BUDGET_KEY_SET = new Set(BUDGET_KEYS);
+  const controlInput = (c) => c?.input ?? (c?.node?.tagName === "INPUT" ? c.node : null);
   function singleFieldProblem(S, m, text, badIn) {
     const key = S.spec.name;
-    const problem = S.spec.type === "choice" || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
+    const problem = (S.spec.type === "choice" && !S.spec.allow_int) || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
     const uiMax = adminUiSpec(S.spec).max;
     return problem ? (!badIn && m.limits?.[key]?.max != null && Number(text) > uiMax ? m.limits[key].why || `This model's maximum is ${uiMax}.` : problem) : "";
   }
@@ -1236,7 +1323,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     }
     if (!(key in P.texts)) return;
     P.errors[key] = singleFieldProblem(S, m, P.texts[key], !!P.badInput[key]);
-    if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
+    controlInput(S.control)?.setAttribute("aria-invalid", String(!!P.errors[key]));
   }
   function makeSet(F, spec) {
     const key = spec.name, S = { spec, ...setRow(key, KEY[key][0], null, KEY[key][3], keyTerm(key)) };
@@ -1295,6 +1382,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
+    if (key === "ssd_prefetch" && !locked && !why && !P.errors[key] && text.trim() === "auto") hint = "Adaptive (starts at 65%)";
     if (key === "expert_cache_bias" && !locked && text !== "" && S.spec.choices && !S.spec.choices.includes(text)) hint = `Custom value (${text}); pick a preset to replace.`;
     if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
     if (key === "loop_exit_cos" && !locked && !why && !P.errors[key] && text !== "") {
@@ -1442,7 +1530,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
 
     F.saveMsg = h("span", { class: "msg" });
     F.saveImpact = UI.StatusPill.create({ label: "", tone: "neutral", hidden: true });
-    F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" }); for (const S of F.sets.values()) S.control.node.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
+    F.discard = h("button", { class: "btn sm ghost", type: "button", text: "Discard", onclick: () => { Object.assign(per(F.id), { texts: {}, errors: {}, refused: {}, badInput: {}, saveError: "" }); for (const S of F.sets.values()) controlInput(S.control)?.removeAttribute?.("aria-invalid"); patchDetail(info(F.id)); } });
     F.save = h("button", { class: "btn sm primary", type: "button", text: "Save", onclick: () => saveModel(F) });
     F.saveReload = h("button", { class: "btn sm primary", type: "button", text: "Save & Reload", hidden: true, onclick: () => saveModel(F, { reloadAfter: true }) });
     F.savebar = h("div", { class: "savebar", "data-dirty-count": "0", "data-invalid-count": "0", "data-reload-needed": "false", hidden: true },

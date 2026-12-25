@@ -37,7 +37,8 @@ assert.equal(page.adminAgo(now / 1000 - 7200, now), '2 h ago');
 assert.equal(page.adminAgo(now / 1000 - 3 * 86400, now), '3 days ago');
 
 const bool = { name: 'mtp', type: 'bool' };
-const int = { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 };
+const int = { name: 'ssd_budget_gb', type: 'int', min: 0, max: 100 };
+const prefetch = { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true };
 const num = { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 };
 const memBudget = { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 };
 const choice = { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] };
@@ -51,6 +52,18 @@ assert.equal(value(int, '101').ok, false);
 assert.equal(value(int, '1.5').ok, false);
 assert.equal(value(int, '1e2').ok, false, 'exponent notation is not a whole number');
 assert.equal(value(int, '0x10').ok, false);
+assert.deepEqual(value(prefetch, 'auto'), { ok: true, value: 'auto' });
+assert.deepEqual(value(prefetch, '0'), { ok: true, value: 0 });
+assert.deepEqual(value(prefetch, '65'), { ok: true, value: 65 });
+assert.deepEqual(value(prefetch, '100'), { ok: true, value: 100 });
+assert.deepEqual(value(prefetch, ''), { ok: true, value: null });
+assert.equal(value(prefetch, '-1').ok, false);
+assert.equal(value(prefetch, '101').ok, false);
+assert.equal(value(prefetch, '6.5').ok, false, 'ssd_prefetch rejects floats');
+assert.equal(value(prefetch, '1e2').ok, false);
+assert.equal(value(prefetch, 'auto65').ok, false);
+assert.equal(page.adminProblem(prefetch, '6.5'), 'Enter auto or a whole number from 0 to 100');
+assert.equal(page.adminProblem(prefetch, 'auto'), null);
 assert.equal(value(num, '1e1').ok, false);
 assert.deepEqual(value(num, 'off'), { ok: true, value: 'off' });
 assert.deepEqual(value(num, 'medium'), { ok: true, value: 'medium' });
@@ -121,7 +134,7 @@ assert.deepEqual(
 assert.equal(value(path, '/models').ok, true);
 
 // A Save sends only the keys whose control differs from the file, skips a flag-locked key, and removes a cleared one.
-const specs = [bool, int, num, choice];
+const specs = [bool, prefetch, num, choice];
 const settings = {
   mtp: { file: false, locked: false },
   ssd_prefetch: { file: 40, locked: false },
@@ -130,8 +143,15 @@ const settings = {
 };
 const changes = (texts) => JSON.parse(JSON.stringify(page.adminChanges(specs, settings, texts)));
 assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: 'high', kv_quant: '4' }), { set: {}, bad: null });
+assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: 'auto', expert_cache_bias: 'high', kv_quant: '4' }), { set: { ssd_prefetch: 'auto' }, bad: null });
 assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: 'high', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
 assert.deepEqual(changes({ ssd_prefetch: '900' }), { set: {}, bad: 'ssd_prefetch' });
+assert.deepEqual(changes({ ssd_prefetch: '6.5' }), { set: {}, bad: 'ssd_prefetch' });
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([prefetch], { ssd_prefetch: { file: 'auto', locked: false } }, { ssd_prefetch: 'auto' }))),
+  { set: {}, bad: null },
+  'saved ssd_prefetch auto matches control text auto',
+);
 
 const engramSpecs = [
   { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },

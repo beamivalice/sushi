@@ -36,7 +36,7 @@ const ALL_SPECS = [
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 },
   { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },
   { name: 'engram_resident_scales', type: 'bool' },
-  { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
+  { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true },
   { name: 'preserve_thinking', type: 'bool' },
   { name: 'vision', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
@@ -405,7 +405,8 @@ async function main() {
     ['deepseek_v41', '4M', 2218786816, '4M (2.2 GB)'],
     ['qwen4_exp', '256K', 86114304, '256K (0.1 GB)'],
     ['qwen4_moe', '1M', 277348352, '1M (0.3 GB)'],
-    ['hy_v4_flash', '1M', 840957952, '1M (0.84 GB)'],
+    ['hy_v4_flash', '256K', 112_000_000, '256K (0.1 GB)'],
+    ['hy_v4_flash_512k', '512K', 224_000_000, '512K (0.2 GB)'],
   ]) {
     const keys = ['engram_cache_rows'];
     const limits = { engram_cache_rows: { choices: ['off', pick], bytes: { off: 0, auto: bytes, [pick]: bytes } } };
@@ -417,40 +418,47 @@ async function main() {
       limits.engram_cache_rows.disk_bytes = { auto: 545 * 2 ** 20, off: 0, [pick]: 2285895680 };
     }
     const settings = allSettings({ engram_cache_rows: keyState({ file: '0', source: 'file' }) });
-    const model = { id, state: 'unloaded', bytes_on_disk: GiB, context_length: 8192, meta: { architecture: id } };
+    const arch = id.startsWith('hy_v4_flash') ? 'hy_v4_flash' : id;
+    const model = { id, state: 'unloaded', bytes_on_disk: GiB, context_length: 8192, meta: { architecture: arch } };
     const h = bootModelsHarness({ models: [model], settingsModels: [{ ...model, path: '/models/' + id, keys, limits, settings }] });
     h.win.sushiAdmin.show('models');
     await flushMicrotasks();
+    const sel = h.document.querySelector('.set[data-key="engram_cache_rows"] select');
+    assert.ok(sel, `engram_cache_rows must render a <select> dropdown for ${id}`);
+    assert.equal(h.document.querySelectorAll('.set[data-key="engram_cache_rows"] .seg button').length, 0, 'engram_cache_rows must not render a segmented button bar');
+    const visibleOpts = () => [...sel.options].filter(o => !o.hidden);
+    const hiddenOpts = () => [...sel.options].filter(o => o.hidden);
     const buttons = key => [...h.document.querySelectorAll('.set[data-key="' + key + '"] .seg button')].filter(b => !b.hidden);
-    const list = () => buttons('engram_cache_rows');
     const click = b => b.dispatchEvent({ type: 'click', bubbles: true });
+    const pickOpt = (val) => { sel.value = val; sel.dispatchEvent({ type: 'change', bubbles: true }); };
     const autoLabel = { deepseek_v41: 'Auto (0.57 GB)' }[id] || label.replace(pick, 'Auto');
-    assert.deepEqual(list().map(b => b.textContent), [autoLabel, 'Off (0 GB)', id === 'deepseek_v41' ? '4M (2.3 GB)' : label]);
-    assert.equal(list()[1].getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(visibleOpts().map(o => o.textContent), [autoLabel, 'Off (0 GB)', id === 'deepseek_v41' ? '4M (2.3 GB)' : label]);
+    assert.ok(hiddenOpts().every(o => o.disabled), 'excluded engram_cache_rows options are both hidden and disabled');
+    assert.equal(sel.value, 'off');
     const scales = buttons('engram_resident_scales');
     if (id === 'deepseek_v41') {
       assert.deepEqual(scales.map(b => b.textContent), ['Auto (0 GB)', 'On (1.5 GB)', 'Off (0 GB)']);
-      click(list()[2]);
+      pickOpt(pick);
       assert.equal(scales[0].textContent, 'Auto (0 GB)');
-      assert.equal(list()[2].textContent, '4M (2.3 GB)');
+      assert.equal(visibleOpts()[2].textContent, '4M (2.3 GB)');
       click(scales[1]);
-      assert.equal(list()[0].textContent, 'Auto (0.55 GB)');
-      assert.equal(list()[2].textContent, label);
+      assert.equal(visibleOpts()[0].textContent, 'Auto (0.55 GB)');
+      assert.equal(visibleOpts()[2].textContent, label);
       click(scales[2]);
-      assert.equal(list()[2].textContent, '4M (2.3 GB)');
+      assert.equal(visibleOpts()[2].textContent, '4M (2.3 GB)');
     } else assert.equal(scales.length, 0);
     const save = async () => {
       click([...h.document.querySelectorAll('.savebar button')].find(b => b.textContent === 'Save'));
       await flushMicrotasks();
       await flushMicrotasks();
     };
-    click(list()[2]);
+    pickOpt(pick);
     await save();
-    click(list()[1]);
+    pickOpt('off');
     await save();
     const posts = h.requests.filter(r => r.method === 'POST' && r.url === '/v1/settings');
     assert.deepEqual(posts.map(r => r.body.set.engram_cache_rows), [pick, 'off']);
-    click(list()[0]);
+    pickOpt('');
     await save();
     assert.equal(h.requests.filter(r => r.method === 'POST' && r.url === '/v1/settings').at(-1).body.set.engram_cache_rows, null);
   }
@@ -473,15 +481,61 @@ async function main() {
     const h = bootModelsHarness({ models: [model], settingsModels: [{ ...model, path: '/models/' + id, keys, limits, settings }] });
     h.win.sushiAdmin.show('models');
     await flushMicrotasks();
-    const buttons = key => [...h.document.querySelectorAll('.set[data-key="' + key + '"] .seg button')].filter(b => !b.hidden);
-    const list = () => buttons('engram_cache_rows');
-    const scales = () => buttons('engram_resident_scales');
+    const sel = h.document.querySelector('.set[data-key="engram_cache_rows"] select');
+    const visibleOpts = () => [...sel.options].filter(o => !o.hidden);
+    const scales = [...h.document.querySelectorAll('.set[data-key="engram_resident_scales"] .seg button')].filter(b => !b.hidden);
     const click = b => b.dispatchEvent({ type: 'click', bubbles: true });
-    assert.deepEqual(list().map(b => b.textContent), ['Auto (2.2 GB)', 'Off (0 GB)', '4M (2.2 GB)']);
-    assert.deepEqual(scales().map(b => b.textContent), ['Auto (1.5 GB)', 'On (1.5 GB)', 'Off (0 GB)']);
+    assert.deepEqual(visibleOpts().map(o => o.textContent), ['Auto (2.2 GB)', 'Off (0 GB)', '4M (2.2 GB)']);
+    assert.deepEqual(scales.map(b => b.textContent), ['Auto (1.5 GB)', 'On (1.5 GB)', 'Off (0 GB)']);
     // Explicit Off switches row estimates from resident-scale bytes (2.2 GB) to disk-scale bytes (2.3 GB).
-    click(scales()[2]);
-    assert.deepEqual(list().map(b => b.textContent), ['Auto (2.3 GB)', 'Off (0 GB)', '4M (2.3 GB)']);
+    click(scales[2]);
+    assert.deepEqual(visibleOpts().map(o => o.textContent), ['Auto (2.3 GB)', 'Off (0 GB)', '4M (2.3 GB)']);
+  }
+
+  // ssd_prefetch: keyApplyMode and WebUI Auto toggle / typed % / launch lock.
+  {
+    const ctx = vm.createContext({});
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+    vm.runInContext(modelsCode, ctx);
+    const SM = ctx.SushiModels;
+    const readyAt = (loaded) => ({ state: 'ready', settings: allSettings(), loaded_with: { ssd_prefetch: loaded }, defaults: { ssd_prefetch: 0 } });
+    assert.equal(SM.keyApplyMode(readyAt(0), 'ssd_prefetch', 'auto'), 'next-load', '0 -> auto needs reload');
+    assert.equal(SM.keyApplyMode(readyAt(0), 'ssd_prefetch', '40'), 'next-load', '0 -> 40 needs reload');
+    assert.equal(SM.keyApplyMode(readyAt(0), 'ssd_prefetch', '0'), 'now', '0 -> 0 is live');
+    assert.equal(SM.keyApplyMode(readyAt(40), 'ssd_prefetch', 'auto'), 'now', '40 -> auto hot-swaps credit live');
+    assert.equal(SM.keyApplyMode(readyAt('auto'), 'ssd_prefetch', '40'), 'now', 'auto -> 40 hot-swaps credit live');
+    assert.equal(SM.keyApplyMode(readyAt('auto'), 'ssd_prefetch', '0'), 'now', 'auto -> 0 stops prefetcher live');
+    assert.equal(SM.keyApplyMode(readyAt('auto'), 'ssd_prefetch', ''), 'now', 'auto -> default(0) stops prefetcher live');
+    assert.equal(SM.keyApplyMode(readyAt('auto'), 'ssd_prefetch', '6.5'), 'next-load', 'invalid float does not claim live');
+
+    const model = { id: 'Hy4.1-Flash', state: 'unloaded', bytes_on_disk: 64 * GiB, context_length: 131072, meta: { architecture: 'hy_v4_flash' } };
+    const h = bootModelsHarness({
+      models: [model],
+      settingsModels: [{ ...model, path: '/models/hy4', keys: ['ssd_prefetch'], limits: {}, settings: allSettings() }],
+    });
+    h.win.sushiAdmin.show('models');
+    await flushMicrotasks();
+    const pfRow = h.document.querySelector('.set[data-key="ssd_prefetch"]');
+    const pfInput = pfRow.querySelector('input');
+    const autoBtn = pfRow.querySelector('button');
+    const click = (b) => b.dispatchEvent({ type: 'click', bubbles: true });
+    assert.ok(pfInput && autoBtn, 'ssd_prefetch renders text input + Auto toggle button');
+    assert.equal(autoBtn.getAttribute('aria-pressed'), 'false');
+    click(autoBtn);
+    assert.equal(pfInput.value, 'auto');
+    assert.equal(autoBtn.getAttribute('aria-pressed'), 'true');
+    click([...h.document.querySelectorAll('.savebar button')].find(b => b.textContent === 'Save'));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const lastPost = h.requests.filter(r => r.method === 'POST' && r.url === '/v1/settings').at(-1);
+    assert.deepEqual(lastPost.body, { model: 'Hy4.1-Flash', set: { ssd_prefetch: 'auto' } });
+    // Typing a float triggers inline validation and blocks Save.
+    pfInput.value = '6.5';
+    pfInput.dispatchEvent({ type: 'input', bubbles: true });
+    assert.equal(autoBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(pfInput.getAttribute('aria-invalid'), 'true');
+    assert.match(pfRow.querySelector('.bad').textContent, /Enter auto or a whole number from 0 to 100/);
   }
 
   // Expert cache bias segmented control respects limits.expert_cache_bias.choices (hides Auto on Hy4.1-Flash, shows Auto when allowed).

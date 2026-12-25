@@ -2159,7 +2159,9 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {
     var config = ModelConfig{};
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
-    config.overrides.ssd_prefetch = 30;
+    config.overrides.ssd_prefetch = .{ .pct = 30 };
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
+    config.overrides.ssd_prefetch = .auto;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
     config.ssd_prefetch = .{ .pct = 50 };
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);
