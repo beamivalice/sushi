@@ -311,7 +311,7 @@ const shared =
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <level|n>
     \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-    \\                        and Mistral 5 streamed packs only
+    \\                        Mistral 5, and Hy4.1-Flash streamed packs only
     \\                        (default: off = exact routing).
     \\                        Accepts a calibrated preset (off, low, medium, high,
     \\                        max, auto) or a raw flat router penalty (0..2);
@@ -468,10 +468,12 @@ fn appendThinkRefusalFor(buf: []u8, pos: *usize, vt: *const vtable.ArchVTable) v
         .table => |table| {
             appendSlice(buf, pos, table.label);
             appendSlice(buf, pos, " ");
-            if (table.off_offerable) appendSlice(buf, pos, "off|");
-            for (table.words, 0..) |w, i| {
-                if (i > 0) appendSlice(buf, pos, "|");
+            var first = true;
+            for (table.table.rows, @import("effort_types.zig").table_words) |r, w| {
+                if (!r.offered) continue;
+                if (!first) appendSlice(buf, pos, "|");
                 appendSlice(buf, pos, @tagName(w));
+                first = false;
             }
         },
         .fixed => |arms| {
@@ -691,19 +693,19 @@ test "--help covers every LaunchFlag, arch_flags option, and settings_schema key
 }
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
+    if (std.meta.tags(meta.Tag).len != 4) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text());
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
+    if (std.meta.tags(meta.Tag).len != 4) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
-        "qwen4_exp (Qwen3.8-Flash-Next), deepseek_v41 (DeepSeek-V4.1-Flash), and mistral5 (Mistral 5)",
+        "qwen4_exp (Qwen3.8-Flash-Next), deepseek_v41 (DeepSeek-V4.1-Flash), mistral5 (Mistral 5), and hy_v4_flash (Hy4.1-Flash)",
         packs.served_list,
     );
-    try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41 or mistral5", packs.served_types_or);
-    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Qwen off|low|medium|xhigh", thinkValues());
-    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag], nemochonk-nano[:tag], nemochonk-flash[:tag]", packs.pull_short_names);
+    try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41, mistral5 or hy_v4_flash", packs.served_types_or);
+    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Hy4.1 Flash off|low|medium|high|xhigh|max, Qwen off|low|medium|xhigh", thinkValues());
+    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag], nemochonk-nano[:tag], nemochonk-flash[:tag], hy4.1-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", knownCommands());
 }
 

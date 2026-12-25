@@ -328,9 +328,9 @@ pub const attn = struct {
         \\
     ;
 
-    /// At NSG=16 each pair splits the heads and covers two adjacent 32-channel slices. Each SG adds
-    /// the two partials locally in the original reduction order, halving score scratch without a barrier.
-    /// Fragment index r selects a slice there and an eight-head block at narrower widths.
+    /// Each simdgroup owns 64 latent channels (`DT = 8` 8x8 tiles) across `HB = 8` heads and `KT = 16` keys,
+    /// keeping `L = 512` at `NSG = 8` (256 threads/TG, ~4.7 KiB TG memory) so Metal 3 GPUs (M1/M2) run well
+    /// below their per-PSO threadgroup cap with zero register spills and zero `sp` bank conflicts.
     const simd_head: [:0]const u8 =
         \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
         \\const ushort lane = thread_index_in_simdgroup;
@@ -339,63 +339,53 @@ pub const attn = struct {
         \\const int H = ql_shape[0];
         \\const int p0 = meta[0], window = meta[1], N = meta[2], S = meta[3], row0 = meta[5], T = meta[6];
         \\const float scale2 = as_type<float>(meta[4]) * 1.4426950408889634f;
-        \\constexpr int RT = HB / 8, KC = KT / 8, DT = 4;
-        \\constexpr bool paired = NSG == 16;
-        \\constexpr int PARTS = paired ? 2 : 1, GROUPS = NSG / PARTS;
-        \\const int group = int(sg) / PARTS;
-        \\constexpr int HEAD_STEP = paired ? 0 : 8, SLICE_STEP = paired ? 1 : 0;
-        \\const int head_base = paired ? (int(sg) & 1) * 8 : 0;
-        \\constexpr bool all_work = (NSG * 32 >= HB * 16);
+        \\constexpr int KC = KT / 8, DT = 8;
+        \\constexpr bool all_work = (NSG * 32 >= HB * KT);
         \\const bool work = all_work || (int(sg) < NSG);
-        \\const int d0 = group * PARTS * 32;
+        \\const int d0 = int(sg) * 64;
         \\const short2 rc = hy4_simd_coord(lane);
         \\const int fn = int(rc.x), fm = int(rc.y);
-        \\threadgroup float sp[GROUPS * HB * KT];
+        \\threadgroup float sp[NSG * HB * KT];
         \\alignas(8) threadgroup float pf[HB * KT];
         \\threadgroup float cr[HB], rl[HB];
-        \\threadgroup int rsrc[2][KT];
         \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
         \\const bool soft = int(tid) < HB * KT;
         \\const float sink_val = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * 1.4426950408889634f : -INFINITY;
         \\const bool sink_fin = soft && metal::isfinite(sink_val);
         \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
-        \\float2 qf[RT][DT];
-        \\float2 qr[RT];
-        \\const bool has_rope = work && (group * PARTS * 8 < R);
+        \\float2 qf[DT];
+        \\float2 qr;
+        \\const int rd0 = int(sg) * 8;
+        \\const bool has_rope = work && (rd0 < R);
         \\{
         \\  const size_t qs0 = size_t(ql_strides[0]), qs1 = size_t(ql_strides[1]), qs2 = size_t(ql_strides[2]);
         \\  const size_t ps0 = size_t(qp_strides[0]), ps1 = size_t(qp_strides[1]), ps2 = size_t(qp_strides[2]);
+        \\  const int head0 = h0 + fn, head1 = head0 + 1;
+        \\  const size_t qrow0 = size_t(head0 < H ? head0 : 0) * qs0 + size_t(row0 + l) * qs1;
+        \\  const size_t qrow1 = size_t(head1 < H ? head1 : 0) * qs0 + size_t(row0 + l) * qs1;
         \\  #pragma clang loop unroll(full)
-        \\  for (int r = 0; r < RT; ++r) {
-        \\    const int head0 = h0 + head_base + r * HEAD_STEP + fn, head1 = head0 + 1;
-        \\    const size_t qrow0 = size_t(head0 < H ? head0 : 0) * qs0 + size_t(row0 + l) * qs1;
-        \\    const size_t qrow1 = size_t(head1 < H ? head1 : 0) * qs0 + size_t(row0 + l) * qs1;
-        \\    #pragma clang loop unroll(full)
-        \\    for (int d = 0; d < DT; ++d) {
-        \\      const int ch = d0 + r * SLICE_STEP * 32 + d * 8 + fm;
-        \\      float v0 = 0.0f, v1 = 0.0f;
-        \\      if (work) {
-        \\        if (head0 < H) v0 = ql[qrow0 + size_t(ch) * qs2];
-        \\        if (head1 < H) v1 = ql[qrow1 + size_t(ch) * qs2];
-        \\      }
-        \\      qf[r][d] = float2(v0, v1);
+        \\  for (int d = 0; d < DT; ++d) {
+        \\    const int ch = d0 + d * 8 + fm;
+        \\    float v0 = 0.0f, v1 = 0.0f;
+        \\    if (work) {
+        \\      if (head0 < H) v0 = ql[qrow0 + size_t(ch) * qs2];
+        \\      if (head1 < H) v1 = ql[qrow1 + size_t(ch) * qs2];
         \\    }
-        \\    float rv0 = 0.0f, rv1 = 0.0f;
-        \\    const int rch = (group * PARTS + r * SLICE_STEP) * 8 + fm;
-        \\    if (has_rope && rch < R) {
-        \\      const size_t prow0 = size_t(head0 < H ? head0 : 0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2;
-        \\      const size_t prow1 = size_t(head1 < H ? head1 : 0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2;
-        \\      if (head0 < H) rv0 = qp[prow0];
-        \\      if (head1 < H) rv1 = qp[prow1];
-        \\    }
-        \\    qr[r] = float2(rv0, rv1);
+        \\    qf[d] = float2(v0, v1);
         \\  }
+        \\  float rv0 = 0.0f, rv1 = 0.0f;
+        \\  const int rch = rd0 + fm;
+        \\  if (has_rope && rch < R) {
+        \\    const size_t prow0 = size_t(head0 < H ? head0 : 0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2;
+        \\    const size_t prow1 = size_t(head1 < H ? head1 : 0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2;
+        \\    if (head0 < H) rv0 = qp[prow0];
+        \\    if (head1 < H) rv1 = qp[prow1];
+        \\  }
+        \\  qr = float2(rv0, rv1);
         \\}
-        \\float2 o[RT][DT];
+        \\float2 o[DT];
         \\#pragma clang loop unroll(full)
-        \\for (int r = 0; r < RT; ++r)
-        \\  #pragma clang loop unroll(full)
-        \\  for (int d = 0; d < DT; ++d) o[r][d] = float2(0.0f);
+        \\for (int d = 0; d < DT; ++d) o[d] = float2(0.0f);
     ;
 
     const simd_range_rows: [:0]const u8 =
@@ -411,14 +401,15 @@ pub const attn = struct {
 
     const simd_picks_rows: [:0]const u8 =
         \\const int total = S;
+        \\threadgroup int rsrc[2][KT];
         \\const device uint* r_row = rows + size_t(l) * size_t(S);
         \\const device bool* k_row = keep + size_t(l) * size_t(S);
         \\const uint uN = N > 0 ? uint(N) : 0u;
         \\#define SSRC(t) ((t) < S && k_row[(t)] && r_row[(t)] < uN ? int(r_row[(t)]) : -1)
         \\#define STSRC(jj) rsrc[bb][(jj)]
         \\#define SPRELUDE if (tid < KT) rsrc[0][tid] = SSRC(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\// SG 8 is free during softmax on the paired path.
-        \\const int pre = int(tid) - (paired ? HB * KT : 0);
+        \\// SG 4 is free during softmax at NSG=8 (256 threads; softmax uses tid < 128).
+        \\const int pre = int(tid) - (NSG > 4 ? HB * KT : 0);
         \\#define SPREFETCH if (uint(pre) < KT) rsrc[bb ^ 1][pre] = SSRC(t0 + KT + pre);
     ;
 
@@ -427,89 +418,69 @@ pub const attn = struct {
         \\int bb = 0;
         \\SPRELUDE
         \\for (int t0 = 0; t0 < total; t0 += KT, bb ^= 1) {
-        \\  uint kf[KC][PARTS * DT];
+        \\  uint kf[KC][DT];
         \\  if (work) {
         \\    const int src0 = STSRC(fm);
         \\    const int src1 = STSRC(8 + fm);
         \\    if (src0 >= 0) {
         \\      const device bfloat16_t* krow0 = kc_d + size_t(src0) * size_t(L);
         \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < PARTS * DT; ++d) kf[0][d] = *(const device uint*)(krow0 + d * 8);
+        \\      for (int d = 0; d < DT; ++d) kf[0][d] = *(const device uint*)(krow0 + d * 8);
         \\    } else {
         \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < PARTS * DT; ++d) kf[0][d] = 0u;
+        \\      for (int d = 0; d < DT; ++d) kf[0][d] = 0u;
         \\    }
         \\    if (src1 >= 0) {
         \\      const device bfloat16_t* krow1 = kc_d + size_t(src1) * size_t(L);
         \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < PARTS * DT; ++d) kf[1][d] = *(const device uint*)(krow1 + d * 8);
+        \\      for (int d = 0; d < DT; ++d) kf[1][d] = *(const device uint*)(krow1 + d * 8);
         \\    } else {
         \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < PARTS * DT; ++d) kf[1][d] = 0u;
+        \\      for (int d = 0; d < DT; ++d) kf[1][d] = 0u;
         \\    }
-        \\    constexpr int SR = paired ? 1 : RT;
-        \\    float2 s[KC][SR];
+        \\    float2 s[KC] = { float2(0.0f), float2(0.0f) };
         \\    #pragma clang loop unroll(full)
-        \\    for (int sr = 0; sr < SR; ++sr) { s[0][sr] = float2(0.0f); s[1][sr] = float2(0.0f); }
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < RT; ++r) {
-        \\      const int sr = paired ? 0 : r;
-        \\      const int part = r * SLICE_STEP;
-        \\      const int rd = (group * PARTS + part) * 8;
-        \\      const int rcol = rd + fn;
+        \\    for (int d = 0; d < DT; ++d) {
+        \\      hy4_simd_mma(s[0], hy4_bf16_u1_f2(kf[0][d]), qf[d]);
+        \\      hy4_simd_mma(s[1], hy4_bf16_u1_f2(kf[1][d]), qf[d]);
+        \\    }
+        \\    if (has_rope) {
+        \\      const int rcol = rd0 + fn;
         \\      uint rw0 = 0u, rw1 = 0u;
-        \\      if (has_rope && rcol < R) {
+        \\      if (rcol < R) {
         \\        rw0 = (src0 >= 0) ? *(const device uint*)(kp + size_t(src0) * size_t(R) + size_t(rcol)) : 0u;
         \\        rw1 = (src1 >= 0) ? *(const device uint*)(kp + size_t(src1) * size_t(R) + size_t(rcol)) : 0u;
         \\      }
-        \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < DT; ++d) {
-        \\        hy4_simd_mma(s[0][sr], hy4_bf16_u1_f2(kf[0][part * DT + d]), qf[r][d]);
-        \\        hy4_simd_mma(s[1][sr], hy4_bf16_u1_f2(kf[1][part * DT + d]), qf[r][d]);
-        \\      }
-        \\      if (has_rope && rd < R) {
-        \\        hy4_simd_mma(s[0][sr], hy4_bf16_u1_f2(rw0), qr[r]);
-        \\        hy4_simd_mma(s[1][sr], hy4_bf16_u1_f2(rw1), qr[r]);
-        \\      }
+        \\      hy4_simd_mma(s[0], hy4_bf16_u1_f2(rw0), qr);
+        \\      hy4_simd_mma(s[1], hy4_bf16_u1_f2(rw1), qr);
         \\    }
-        \\    if (!paired && has_rope && NSG * 8 < R) {
+        \\    if (has_rope && NSG * 8 < R) {
         \\      const size_t ps0 = size_t(qp_strides[0]), ps1 = size_t(qp_strides[1]), ps2 = size_t(qp_strides[2]);
+        \\      const int head0 = h0 + fn, head1 = head0 + 1;
         \\      for (int rd = (int(sg) + NSG) * 8; rd < R; rd += NSG * 8) {
         \\        const int rch = rd + fm;
         \\        const int rc2 = rd + fn;
-        \\        float2 qx[RT];
-        \\        #pragma clang loop unroll(full)
-        \\        for (int r = 0; r < RT; ++r) {
-        \\          const int head0 = h0 + r * 8 + fn, head1 = head0 + 1;
-        \\          float v0 = 0.0f, v1 = 0.0f;
-        \\          if (rch < R) {
-        \\            if (head0 < H) v0 = qp[size_t(head0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2];
-        \\            if (head1 < H) v1 = qp[size_t(head1) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2];
-        \\          }
-        \\          qx[r] = float2(v0, v1);
+        \\        float v0 = 0.0f, v1 = 0.0f;
+        \\        if (rch < R) {
+        \\          if (head0 < H) v0 = qp[size_t(head0) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2];
+        \\          if (head1 < H) v1 = qp[size_t(head1) * ps0 + size_t(row0 + l) * ps1 + size_t(rch) * ps2];
         \\        }
+        \\        const float2 qx = float2(v0, v1);
         \\        const uint xw0 = (src0 >= 0 && rc2 < R) ? *(const device uint*)(kp + size_t(src0) * size_t(R) + size_t(rc2)) : 0u;
         \\        const uint xw1 = (src1 >= 0 && rc2 < R) ? *(const device uint*)(kp + size_t(src1) * size_t(R) + size_t(rc2)) : 0u;
-        \\        const float2 rkv0 = hy4_bf16_u1_f2(xw0);
-        \\        const float2 rkv1 = hy4_bf16_u1_f2(xw1);
-        \\        hy4_simd_mma(s[0][0], rkv0, qx[0]);
-        \\        hy4_simd_mma(s[0][SR > 1 ? 1 : 0], rkv0, qx[1]);
-        \\        hy4_simd_mma(s[1][0], rkv1, qx[0]);
-        \\        hy4_simd_mma(s[1][SR > 1 ? 1 : 0], rkv1, qx[1]);
+        \\        hy4_simd_mma(s[0], hy4_bf16_u1_f2(xw0), qx);
+        \\        hy4_simd_mma(s[1], hy4_bf16_u1_f2(xw1), qx);
         \\      }
         \\    }
         \\    #pragma clang loop unroll(full)
         \\    for (int c = 0; c < KC; ++c) {
-        \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < SR; ++r) {
-        \\        const int h = head_base + r * 8 + fn;
-        \\        // XOR within each head pair so the four even heads hit distinct banks.
-        \\        const int j = (c * 8 + fm) ^ ((h & 6) * 4);
-        \\        const int base = (group * HB + h) * KT;
-        \\        const float2 v = s[c][r];
-        \\        sp[base + j] = v.x;
-        \\        sp[base + (j ^ KT)] = v.y;
-        \\      }
+        \\      const int h = fn;
+        \\      // XOR within each head pair so the four even heads hit distinct banks.
+        \\      const int j = (c * 8 + fm) ^ ((h & 6) * 4);
+        \\      const int base = (int(sg) * HB + h) * KT;
+        \\      const float2 v = s[c];
+        \\      sp[base + j] = v.x;
+        \\      sp[base + (j ^ KT)] = v.y;
         \\    }
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -521,7 +492,7 @@ pub const attn = struct {
         \\      const threadgroup float* spp = sp + score_idx;
         \\      constexpr int SP_STEP = HB * KT;
         \\      float a;
-        \\      if (paired) {
+        \\      if (NSG == 8) {
         \\        const float s0 = spp[0 * SP_STEP] + spp[1 * SP_STEP];
         \\        const float s1 = spp[2 * SP_STEP] + spp[3 * SP_STEP];
         \\        const float s2 = spp[4 * SP_STEP] + spp[5 * SP_STEP];
@@ -530,7 +501,7 @@ pub const attn = struct {
         \\      } else {
         \\        a = 0.0f;
         \\        #pragma clang loop unroll(full)
-        \\        for (int g = 0; g < GROUPS; ++g) a += spp[g * SP_STEP];
+        \\        for (int g = 0; g < NSG; ++g) a += spp[g * SP_STEP];
         \\      }
         \\      v = a * scale2;
         \\      if (!metal::isfinite(v)) v = -INFINITY;
@@ -553,61 +524,29 @@ pub const attn = struct {
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  if (work) {
-        \\    if (paired) {
-        \\      const float c_r = cr[head_base + fm];
-        \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < RT; ++r)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int d = 0; d < DT; ++d) o[r][d] *= c_r;
-        \\      const int h = head_base + fm;
-        \\      const int h_base = (h * KT + fn) ^ ((h & 6) * 4);
-        \\      const float2 a0 = *(const threadgroup float2*)(pf + h_base);
-        \\      const float2 a1 = *(const threadgroup float2*)(pf + (h_base ^ 8));
-        \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < RT; ++r)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int d = 0; d < DT; ++d) hy4_simd_mma(o[r][d], a0, hy4_bf16_u1_f2(kf[0][r * DT + d]));
-        \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < RT; ++r)
-        \\        #pragma clang loop unroll(full)
-        \\        for (int d = 0; d < DT; ++d) hy4_simd_mma(o[r][d], a1, hy4_bf16_u1_f2(kf[1][r * DT + d]));
-        \\    } else {
-        \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < RT; ++r) {
-        \\        const float c_r = cr[r * 8 + fm];
-        \\        #pragma clang loop unroll(full)
-        \\        for (int d = 0; d < DT; ++d) o[r][d] *= c_r;
-        \\      }
-        \\      #pragma clang loop unroll(full)
-        \\      for (int c = 0; c < KC; ++c) {
-        \\        #pragma clang loop unroll(full)
-        \\        for (int r = 0; r < RT; ++r) {
-        \\          const int h = r * 8 + fm;
-        \\          const int pi = (h * KT + c * 8 + fn) ^ ((h & 6) * 4);
-        \\          const float2 a = *(const threadgroup float2*)(pf + pi);
-        \\          #pragma clang loop unroll(full)
-        \\          for (int d = 0; d < DT; ++d) {
-        \\            hy4_simd_mma(o[r][d], a, hy4_bf16_u1_f2(kf[c][d]));
-        \\          }
-        \\        }
-        \\      }
-        \\    }
+        \\    const float c_r = cr[fm];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) o[d] *= c_r;
+        \\    const int h = fm;
+        \\    const int h_base = (h * KT + fn) ^ ((h & 6) * 4);
+        \\    const float2 a0 = *(const threadgroup float2*)(pf + h_base);
+        \\    const float2 a1 = *(const threadgroup float2*)(pf + (h_base ^ 8));
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) hy4_simd_mma(o[d], a0, hy4_bf16_u1_f2(kf[0][d]));
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) hy4_simd_mma(o[d], a1, hy4_bf16_u1_f2(kf[1][d]));
         \\  }
         \\}
         \\if (soft && sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\if (work) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (int r = 0; r < RT; ++r) {
-        \\    const int h = head_base + r * HEAD_STEP + fm;
-        \\    const int head = h0 + h;
-        \\    if (head < H) {
-        \\      const float inv = rl[h];
-        \\      device float* dst = out + (size_t(head) * size_t(T) + size_t(l)) * size_t(L) + size_t(d0 + r * SLICE_STEP * 32 + fn);
-        \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < DT; ++d) {
-        \\        *(device float2*)(dst + d * 8) = o[r][d] * inv;
-        \\      }
+        \\  const int head = h0 + fm;
+        \\  if (head < H) {
+        \\    const float inv = rl[fm];
+        \\    device float* dst = out + (size_t(head) * size_t(T) + size_t(l)) * size_t(L) + size_t(d0 + fn);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT; ++d) {
+        \\      *(device float2*)(dst + d * 8) = o[d] * inv;
         \\    }
         \\  }
         \\}
@@ -3347,8 +3286,9 @@ pub const chain = struct {
         \\simdgroup_float8x8 res;
         \\res.thread_elements()[0] = v0;
         \\res.thread_elements()[1] = v1;
-        \\simdgroup_store(res, s1 + size_t(sg * 8) * N + key0, N);
-        \\simdgroup_store(rope, s2 + size_t(sg * 8) * N + key0, N);
+        \\const int n_keys = int(c_shape[CA]);
+        \\simdgroup_store(res, s1 + size_t(sg * 8) * n_keys + key0, n_keys);
+        \\simdgroup_store(rope, s2 + size_t(sg * 8) * n_keys + key0, n_keys);
     ;
 
     pub const steel_values_source: [:0]const u8 =
@@ -3359,14 +3299,15 @@ pub const chain = struct {
         \\const ulong cs = ulong(c_strides[CA]);
         \\const device float* prow = pp + size_t(sg * 8) * size_t(ps);
         \\const device float* ccol = c + d0;
-        \\const int ksteps = PK / 8;
+        \\const int pk = int(c_shape[CA]) / NPART;
+        \\const int ksteps = pk / 8;
         \\float v0 = 0.0f, v1 = 0.0f;
         \\for (int p = 0; p < NPART; ++p) {
         \\  simdgroup_float8x8 ap = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         \\  int kb = 0;
         \\  for (; kb + 4 <= ksteps; kb += 4) {
         \\    simdgroup_float8x8 a0, b0, a1, b1, a2, b2, a3, b3;
-        \\    const int k0 = p * PK + kb * 8;
+        \\    const int k0 = p * pk + kb * 8;
         \\    simdgroup_load(b0, ccol + size_t(k0 + 0) * size_t(cs), cs);
         \\    simdgroup_load(a0, prow + k0 + 0, ps);
         \\    simdgroup_load(b1, ccol + size_t(k0 + 8) * size_t(cs), cs);
@@ -3382,7 +3323,7 @@ pub const chain = struct {
         \\  }
         \\  for (; kb < ksteps; ++kb) {
         \\    simdgroup_float8x8 a0, b0;
-        \\    const int k0 = p * PK + kb * 8;
+        \\    const int k0 = p * pk + kb * 8;
         \\    simdgroup_load(b0, ccol + size_t(k0) * size_t(cs), cs);
         \\    simdgroup_load(a0, prow + k0, ps);
         \\    simdgroup_multiply_accumulate(ap, a0, b0, ap);

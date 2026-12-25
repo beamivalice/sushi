@@ -50,7 +50,7 @@ When neither `--memory-budget-gb`, `--weight-budget-gb` (nor alias `--ssd-budget
 |---|---|
 | `96 GB` | Streamed default: `80 GiB` |
 | `128 GB` | Streamed default: `96 GiB` (`108 GiB` when `iogpu.wired_limit_mb >= 120000`) |
-| `48`, `64`, `192`, `256`, `512 GB` (and `32`/`36 GB` for `pair1_w12`) | Try fully resident first; otherwise largest streamed budget admitted by limits and free RAM |
+| `32`, `36`, `48`, `64`, `192`, `256`, `512 GB` | Try fully resident first; otherwise largest streamed budget admitted by limits and free RAM |
 | Unlisted RAM sizes | Requires explicit `--memory-budget-gb` (`budget_required_message`) |
 
 `ramDefaultAtLoad` bounds the default by `min(wired_limit or working_set, vm.global_user_wire_limit, vm.user_wire_limit)` minus margins, 1M request terms (`ledgerTerms`), image encode overhead, and live free RAM at load.

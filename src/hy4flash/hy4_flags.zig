@@ -21,7 +21,7 @@ pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
 }
 
 pub const think_rank = 1;
-pub const think_help = "Hy4 off|high;\n";
+pub const think_help = "Hy4.1 Flash off|low|medium|high|xhigh|max (default high);\n";
 
 /// Whether the latent cache stores `kv`: `sym_i8` gs=16 (the default, `--kv-quant 8`) or BF16 (`off`/`16`).
 pub fn storesKv(kv: kv_quant.KVQuantConfig) bool {
