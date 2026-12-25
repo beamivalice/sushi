@@ -171,8 +171,10 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
     const hc: c_int = @intCast(c.hc_mult);
     var ids_buf: [max_rows]u32 = undefined;
     var p0: [max_rows]c_int = undefined;
+    var rope_pos: [max_rows]c_int = undefined;
     for (segs, 0..) |sg, i| {
         p0[i] = @intCast(sg.request.pos);
+        rope_pos[i] = sg.request.ropePosition(sg.request.pos);
         ids_buf[i] = sg.id;
         sg.request.dropPicks();
     }
@@ -219,7 +221,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
             const mixed = ahead orelse try fwd.mixNorm(&o, hs, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
             const x_joined = mixed.x;
             const project = if (self.tap == null) &fwd.projectRowsJoined else &fwd.projectRowsJoinedFull;
-            const proj = try project(&o, x_joined, L.attn, L.geometry, p0[0..n], .bfloat16, .float32);
+            const proj = try project(&o, x_joined, L.attn, L.geometry, rope_pos[0..n], .bfloat16, .float32);
             const gate_joined = try fwd.linearSpans(&o, x_joined, L.attn.gate, self.span_rows);
             const keys_joined: ?Arr = if (L.indexer) |iw| try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry()) else null;
             const can_join = n >= 2 and L.indexer == null and self.tap == null and same_kv and kv.scheme != .off and
@@ -505,7 +507,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         start[i] = at;
         for (g.ids, 0..) |id, k| {
             ids_buf[at + k] = id;
-            flat_pos[at + k] = p0[i] + @as(c_int, @intCast(k));
+            flat_pos[at + k] = g.request.ropePosition(g.request.pos + k);
         }
         at += g.ids.len;
         g.request.dropPicks();
@@ -771,7 +773,8 @@ const Wave = struct {
         defer o.deinit();
         const req = slot.req;
         const st = &req.state[l];
-        const ig = self.indexerGeometry();
+        var ig = self.indexerGeometry();
+        ig.rotary = req.rotary();
         const end = slot.start + slot.t;
         const n = slot.p0 + slot.t;
         const journal = self.kvEnv().journals(slot.t);

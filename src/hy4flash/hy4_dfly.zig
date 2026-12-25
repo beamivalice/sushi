@@ -758,7 +758,7 @@ pub const Drafter = struct {
         const t: c_int = @intCast(q_len);
         const req_ = m.reqConst();
         const h = req_.last_hidden orelse return error.Hy4DflyNoHandover;
-        const p0: c_int = @intCast(req_.pos);
+        const p0: c_int = req_.ropePosition(req_.pos);
         const ids = [_]u32{ t1, c.dfly.mask_id };
         const dim: c_int = @intCast(c.dim);
 
@@ -936,7 +936,7 @@ pub const Drafter = struct {
 
         var flat_pos: [64]c_int = undefined;
         for (reqs, 0..) |req_i, i| {
-            const p0: c_int = @intCast(req_i.pos);
+            const p0: c_int = req_i.ropePosition(req_i.pos);
             for (0..q_len) |k| flat_pos[i * q_len + k] = p0 + @as(c_int, @intCast(k));
         }
 

@@ -640,6 +640,7 @@ const base_specs: []const KernelSpec = &.{
         .inputs = &.{
             .{ .name = "x", .ty = .{ .param = "T" } },
             .{ .name = "pos", .ty = .{ .fixed = .int32 } },
+            .{ .name = "thw", .ty = .{ .fixed = .int32 } },
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
         .params = &.{
@@ -1197,6 +1198,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "ckv", .ty = .{ .param = "T" } },
             .{ .name = "w", .ty = .{ .param = "TW" } },
             .{ .name = "pos", .ty = .{ .fixed = .int32 } },
+            .{ .name = "thw", .ty = .{ .fixed = .int32 } },
         },
         .outputs = &.{
             .{ .name = "c_out", .ty = .{ .param = "OT" } },
@@ -1222,6 +1224,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "ckv", .ty = .{ .param = "T" } },
             .{ .name = "w", .ty = .{ .param = "TW" } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+            .{ .name = "thw", .ty = .{ .fixed = .int32 } },
         },
         .outputs = &.{
             .{ .name = "c_dst", .ty = .{ .fixed = .bfloat16 } },
@@ -1245,6 +1248,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "ckv", .ty = .{ .param = "T" } },
             .{ .name = "w", .ty = .{ .param = "TW" } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+            .{ .name = "thw", .ty = .{ .fixed = .int32 } },
         },
         .outputs = &.{
             .{ .name = "c_dst", .ty = .{ .fixed = .uint8 } },
@@ -1273,6 +1277,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "w", .ty = .{ .param = "TW" } },
             .{ .name = "meta", .ty = .{ .fixed = .int32 } },
             .{ .name = "wsc", .ty = .{ .fixed = .float32 } },
+            .{ .name = "thw", .ty = .{ .fixed = .int32 } },
         },
         .outputs = &.{.{ .name = "scores", .ty = .{ .fixed = .float32 } }},
         .params = &.{

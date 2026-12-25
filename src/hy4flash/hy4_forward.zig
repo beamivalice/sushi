@@ -1082,14 +1082,14 @@ pub fn rope(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int) !Arr {
 
 /// `rope` with row t at position `(pos0 + t) · step`: the indexer's group keys sit at their groups' first slots.
 pub fn ropeScaled(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int) !Arr {
-    return ropeScaledAs(o, x, rope_dims, theta, pos0, step, .float32);
+    return ropeScaledAs(o, x, rope_dims, theta, pos0, step, .float32, .{});
 }
 
 /// Whether a GPU stream rotates through `hy4_rope.tail`'s one launch rather than the slice, rope and concat. A test
 /// seam: both give the same bytes.
 /// `ropeScaled` cast to `out_dt` (the kernel writes it so).
-fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype) !Arr {
-    if (hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.tail(o.s, x, rope_dims, theta, pos0, step, out_dt));
+fn ropeScaledAs(o: *Ops, x: Arr, rope_dims: c_int, theta: f32, pos0: c_int, step: c_int, out_dt: api.Dtype, rotary: types.Rotary) !Arr {
+    if (hy4_rope.applies(o.s, x, rope_dims)) return o.own(try hy4_rope.mapped(o.s, x, rope_dims, theta, pos0, step, out_dt, false, rotary));
     return o.cast(try ropeChain(o, x, rope_dims, theta, pos0, step), out_dt);
 }
 
@@ -1132,7 +1132,7 @@ pub fn projectAsQ(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: 
 
 fn soloRopeRows(o: *Ops, q: Arr, g: AttnGeometry, pos0: c_int) !Arr {
     const tail = try o.slice(q, 2, g.nope, g.nope + g.rope);
-    return o.own(try hy4_rope.tailRows(o.s, tail, g.rope, g.theta, pos0, 1, .float32));
+    return o.own(try hy4_rope.mapped(o.s, tail, g.rope, g.theta, pos0, 1, .float32, true, g.rotary));
 }
 
 /// `projectAsQ` writing BF16 `c` and rotated `k_pe` directly into `into` (ring or sparse store) in one launch when
@@ -1152,27 +1152,27 @@ fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api
     const ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
     // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
     if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
-        try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst);
+        try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst, g.rotary);
         if (dst.isKv8() and t <= verify_rows_max and g.nope == 192 and g.rope == 64 and g.latent == 512 and absorbServes(o.s, w.kv_b, g, t)) {
             // Absorb reads f32. Widen stored verify rows before the transpose so the cast reads contiguous rows.
             const raw = if (api.dtype(q) == .float32) q else try o.transpose(try o.reshape(try o.cast(qb_raw, .float32), &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
             return .{ .q = try soloRopeRows(o, q, g, pos0), .q_raw = raw, .c = undefined, .k_pe = undefined, .q_resid = q_resid, .stored_into = true };
         }
-        return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = undefined, .k_pe = undefined, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null, .stored_into = true };
+        return .{ .q = try ropeScaledAs(o, q, g.rope, g.theta, pos0, 1, .float32, g.rotary), .c = undefined, .k_pe = undefined, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null, .stored_into = true };
     };
     if (use_front and hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope)) {
-        const f = try hy4_front.run(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, c_dt);
+        const f = try hy4_front.run(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, c_dt, g.rotary);
         const c = o.own(f.c) catch |e| {
             api.free(f.k_pe);
             return e;
         };
         const k_pe = try o.own(f.k_pe);
-        return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = c, .k_pe = k_pe, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null };
+        return .{ .q = try ropeScaledAs(o, q, g.rope, g.theta, pos0, 1, .float32, g.rotary), .c = c, .k_pe = k_pe, .q_resid = q_resid, .q_raw = if (t == 1 and hy4_rope.applies(o.s, q, g.rope)) q else null };
     }
     const c = try normAs(o, try o.slice(ckv, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
     const k_pe = try o.reshape(try o.slice(ckv, 1, g.latent, g.latent + g.rope), &.{ 1, t, g.rope });
-    const k_rot = try o.reshape(try ropeScaledAs(o, k_pe, g.rope, g.theta, pos0, 1, k_dt), &.{ t, g.rope });
-    return .{ .q = try rope(o, q, g.rope, g.theta, pos0), .c = c, .k_pe = k_rot, .q_resid = q_resid };
+    const k_rot = try o.reshape(try ropeScaledAs(o, k_pe, g.rope, g.theta, pos0, 1, k_dt, g.rotary), &.{ t, g.rope });
+    return .{ .q = try ropeScaledAs(o, q, g.rope, g.theta, pos0, 1, .float32, g.rotary), .c = c, .k_pe = k_rot, .q_resid = q_resid };
 }
 
 /// Joined attention projections for `T` rows at distinct positions `positions[0..T]`:
@@ -1227,7 +1227,7 @@ fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: [
         const ckv_r = try o.contiguous(try o.slice(ckv, 0, ri, ri + 1));
         cs[r] = try normAs(o, try o.slice(ckv_r, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
         const kpe = try o.reshape(try o.slice(ckv_r, 1, g.latent, g.latent + g.rope), &.{ 1, 1, g.rope });
-        kpes[r] = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16), &.{ 1, g.rope });
+        kpes[r] = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16, .{}), &.{ 1, g.rope });
     }
     return .{
         .q_raw = q_raw,
@@ -1278,7 +1278,7 @@ pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeom
         const ckv_r = try o.contiguous(try o.slice(ckv, 0, ri, ri + 1));
         const c_r = try normAs(o, try o.slice(ckv_r, 1, 0, g.latent), null, w.kv_a_norm, g.eps, c_dt);
         const kpe = try o.reshape(try o.slice(ckv_r, 1, g.latent, g.latent + g.rope), &.{ 1, 1, g.rope });
-        const kpe_r = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16), &.{ 1, g.rope });
+        const kpe_r = try o.reshape(try ropeScaledAs(o, kpe, g.rope, g.theta, positions[r], 1, .bfloat16, .{}), &.{ 1, g.rope });
         const qr_r = try o.contiguous(try o.slice(q_resid, 0, ri, ri + 1));
         out[r] = .{ .q = q_rot, .c = c_r, .k_pe = kpe_r, .q_resid = qr_r, .q_raw = q_r };
     }
@@ -2340,7 +2340,7 @@ pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Index
         const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
         return .{ .groups = try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), .logits = logits };
     }
-    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    const q = try ropeScaledAs(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0, 1, .float32, g.rotary);
     const k = try rotateGroupKeys(o, pooled, g);
     const relu = try o.binary(.max, try o.binary(.mm, q, try o.transpose(try o.cast(k, .float32), &.{ 1, 0 })), try o.scalar(0, .float32)); // [H, T, G]
     const hw = try o.binary(.mul, try linearF32Prefill(o, x, w.head_weight), try o.scalar(scale, .float32)); // [T, H]
@@ -2357,7 +2357,7 @@ fn indexQueryRows(o: *Ops, q_rows: Arr, g: IndexerGeometry, p0: c_int) !Arr {
     const t = api.getShape(q_rows)[0];
     const q = try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 });
     if (hy4_rope.applies(o.s, q, g.rope))
-        return o.own(try hy4_rope.tailRows(o.s, q, g.rope, g.theta, p0, 1, .float32));
+        return o.own(try hy4_rope.mapped(o.s, q, g.rope, g.theta, p0, 1, .float32, true, g.rotary));
     return o.contiguous(try o.transpose(try rope(o, q, g.rope, g.theta, p0), &.{ 1, 0, 2 }));
 }
 
@@ -2367,7 +2367,7 @@ fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometr
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     // The query's and the keys' rotations ride the score launch.
     if (hy4_index.scoresApply(o.s, q_rows, pooled, g.heads, g.rope))
-        return o.own(try hy4_index.scores(o.s, try o.contiguous(q_rows), try o.contiguous(pooled), try o.contiguous(hw), g.heads, g.rope, g.theta, scale, p0, g.ratio));
+        return o.own(try hy4_index.scores(o.s, try o.contiguous(q_rows), try o.contiguous(pooled), try o.contiguous(hw), g.heads, g.rope, g.theta, scale, p0, g.ratio, g.rotary));
     const qt = try indexQueryRows(o, q_rows, g, p0);
     // The kernel counts the groups row l sees as (meta0 + l + 1) / ratio: from p0 - 1 that is the row's own group,
     // which the indexer never scores (it is forced in below).
@@ -2404,7 +2404,7 @@ pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: Inde
         return .{ .rows = sel.rows, .keep = sel.keep };
     }
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
-    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    const q = try ropeScaledAs(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0, 1, .float32, g.rotary);
     const k = try rotateGroupKeys(o, pooled, g);
     const relu = try o.binary(.max, try o.binary(.mm, q, try o.transpose(try o.cast(k, .float32), &.{ 1, 0 })), try o.scalar(0, .float32));
     const hw_s = try o.binary(.mul, hw, try o.scalar(scale, .float32));
@@ -2505,7 +2505,7 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
 /// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.
 fn rotateGroupKeys(o: *Ops, pooled: Arr, g: IndexerGeometry) !Arr {
     const groups = api.getShape(pooled)[0];
-    return o.reshape(try ropeScaled(o, try o.reshape(pooled, &.{ 1, groups, g.dim }), g.rope, g.theta, 0, g.ratio), &.{ groups, g.dim });
+    return o.reshape(try ropeScaledAs(o, try o.reshape(pooled, &.{ 1, groups, g.dim }), g.rope, g.theta, 0, g.ratio, .float32, g.rotary), &.{ groups, g.dim });
 }
 
 // ── Engram ──────────────────────────────────────────────────────────────────────────────────────────────────────────

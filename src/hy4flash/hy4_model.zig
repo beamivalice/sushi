@@ -61,6 +61,9 @@ pub const Request = struct {
     state: [max_layers]LayerState = @splat(.{}),
     history: std.ArrayList(u32) = .empty,
     pos: usize = 0,
+    /// Borrowed from the slot, not the KV state: survives cold reset and stays with the slot across seat swaps.
+    mrope_ctx: ?@import("../mrope.zig").PositionContext = null,
+    mrope_table: ?Arr = null,
     kv: kv_quant.KVQuantConfig = .engine_default,
     last_hidden: ?Arr = null,
     hidden_fixed: ?Arr = null,
@@ -95,6 +98,35 @@ pub const Request = struct {
 
     pub fn init(gpa: std.mem.Allocator, _: usize) !Request {
         return .{ .gpa = gpa };
+    }
+
+    pub fn ensureMropeTable(self: *Request) !void {
+        const ctx = self.mrope_ctx orelse return;
+        if (self.mrope_table != null) return;
+        if (ctx.total == 0 or ctx.total > std.math.maxInt(c_int) or ctx.pos.len != 3 * ctx.total) return error.InvalidHy4Input;
+        // Billed request state, like the KV stores; never allocate inside the forward arena.
+        const owned = api.engine.widePhase();
+        defer owned.end();
+        self.mrope_table = try api.newData(ctx.pos.ptr, &.{ 3, @intCast(ctx.total) }, .int32);
+    }
+
+    pub fn clearMrope(self: *Request) void {
+        if (self.mrope_table) |a| api.free(a);
+        self.mrope_table = null;
+        self.mrope_ctx = null;
+    }
+
+    fn swapMrope(self: *Request, other: *Request) void {
+        std.mem.swap(@TypeOf(self.mrope_ctx), &self.mrope_ctx, &other.mrope_ctx);
+        std.mem.swap(?Arr, &self.mrope_table, &other.mrope_table);
+    }
+
+    pub fn rotary(self: *const Request) @import("hy4_forward_types.zig").Rotary {
+        return .{ .table = self.mrope_table, .delta = if (self.mrope_ctx) |ctx| ctx.delta else 0 };
+    }
+
+    pub fn ropePosition(self: *const Request, physical: usize) c_int {
+        return if (self.mrope_ctx) |ctx| ctx.axisPosition(0, physical) else @intCast(physical);
     }
 
     pub fn kvMut(self: *Request) hy4_kv.ReqMut {
@@ -150,6 +182,7 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        self.clearMrope();
         // A request that goes while it holds a seat leaves the conversation there; a seat's own parked request holds
         // none (a flush lends it, which leaves `model` set).
         if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) m.parkSeat(self);
@@ -235,6 +268,7 @@ pub const Request = struct {
         };
         var arrays: [hy4_kv.max_state_arrays]Arr = undefined;
         for (self.state[0..layers]) |*st| for (hy4_kv.stateArrays(st, &arrays)) |a| try helper.take(gpa, seen, bytes, a);
+        if (self.mrope_table) |a| try helper.take(gpa, seen, bytes, a);
         if (self.last_hidden) |h| try helper.take(gpa, seen, bytes, h);
         if (self.hidden_fixed) |h| try helper.take(gpa, seen, bytes, h);
         for (self.last_picks[0..layers]) |pk| if (pk) |p| {
@@ -448,6 +482,7 @@ pub const Model = struct {
     /// parks and gives it back at its end (`parkSeat`).
     pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
         arch_seats.swapTake(Request, Model, Arr, self.seats, &self.seat_clock, self.bound, self, r, i);
+        r.swapMrope(&self.seats[i].req);
     }
 
     /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
@@ -473,6 +508,7 @@ pub const Model = struct {
             r.reset();
         }
         arch_seats.swapPark(Request, Arr, self.seats, &self.seat_clock, &self.bound, r);
+        r.swapMrope(&self.seats[seat_idx].req);
     }
 
     /// True when `r` is the parked backing `Request` of one of `self.seats` (not a live slot request holding it).
@@ -1448,6 +1484,7 @@ pub const Model = struct {
     pub fn indexerGeometry(self: *const Model) fwd.IndexerGeometry {
         const c = self.config;
         return .{
+            .rotary = self.reqConst().rotary(),
             .heads = @intCast(c.indexer.heads),
             .dim = @intCast(c.indexer.head_dim),
             .rope = @intCast(c.rope_dim),
@@ -1678,7 +1715,9 @@ pub const Model = struct {
                         }
                     }
                 }
-                pp = try fwd.projectAsQInto(&o, xx_bf, L.attn, L.geometry, p0, if (at == null) .bfloat16 else .float32, q_dt, into_dst);
+                var geometry = L.geometry;
+                geometry.rotary = req_.rotary();
+                pp = try fwd.projectAsQInto(&o, xx_bf, L.attn, geometry, p0, if (at == null) .bfloat16 else .float32, q_dt, into_dst);
             }
             try fwd.At.input(at, .attn_in, xx);
             try fwd.At.input(at, .q_lora, pp.q_resid);

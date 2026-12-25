@@ -12,7 +12,25 @@ const Trunk = trunk.Trunk;
 pub var joined_ticks_for_test: u64 = 0;
 
 pub const Ctx = struct {
+    const PositionContext = @import("../mrope.zig").PositionContext;
+
     request: ?*hy4_model.Request = null,
+    unbound_mrope: ?PositionContext = null,
+
+    pub fn mrope(self: *const Ctx) ?PositionContext {
+        return if (self.request) |r| r.mrope_ctx else self.unbound_mrope;
+    }
+
+    pub fn setMrope(self: *Ctx, pos: ?[]const i32, total: usize, delta: i32) void {
+        const next: ?PositionContext = if (pos) |p| .{ .pos = p, .total = total, .delta = delta } else null;
+        if (self.request) |r| {
+            // A slot rebinds the same immutable table on each ForwardCtx refresh.
+            if (r.mrope_ctx) |prev| {
+                if (pos == null or prev.pos.ptr != pos.?.ptr or prev.pos.len != pos.?.len or prev.total != total) r.clearMrope();
+            }
+            r.mrope_ctx = next;
+        } else self.unbound_mrope = next;
+    }
 };
 
 const empty_state: State = .{};
@@ -86,6 +104,11 @@ pub const State = struct {
         return self.model != null;
     }
 
+    /// Admission leaves grouped state after binding positions and before prefix lookup. A full hit can skip prefill.
+    pub fn releaseGroup(_: *Trunk, ctx: *trunk.ForwardCtx) anyerror!void {
+        if (requestOf(ctx)) |r| try r.ensureMropeTable();
+    }
+
     pub fn servedWarmBegin(self: *State) void {
         const m = self.model orelse return;
         if (m.serves_requests and m.bound == null) self.own_run = m.lendOwn();
@@ -135,4 +158,51 @@ pub fn dropVerifyReq(m: *hy4_model.Model, r: *hy4_model.Request, reset: bool) vo
     r.verify = null;
     if (v.mark) |*mk| m.dropMark(mk);
     if (reset) m.reset();
+}
+
+test "hy4 M-RoPE follows the slot across a restored seat and cold reset, never the parked conversation" {
+    const api = @import("../tensor/api.zig");
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+    const m = try a.create(hy4_model.Model);
+    defer a.destroy(m);
+    m.seats = try a.alloc(hy4_model.Model.Seat, 1);
+    defer a.free(m.seats);
+    const seat = &m.seats[0];
+    seat.* = .{ .req = .{ .pos = 2 } };
+    m.seat_clock = 0;
+    m.bound = null;
+    const r = try a.create(hy4_model.Request);
+    defer a.destroy(r);
+    r.* = try hy4_model.Request.init(a, 0);
+    defer r.deinit();
+    var ctx: trunk.ForwardCtx = undefined;
+    ctx.arch_ctx = .{};
+    const c = ctxOf(&ctx);
+    c.request = r;
+    const pos = [_]i32{ 0, 0, 0, 1, 0, 1 };
+    const t = try a.create(Trunk);
+    defer a.destroy(t);
+    c.setMrope(pos[0..5], 2, -1);
+    try @import("../test_expect.zig").expectError(error.InvalidHy4Input, State.releaseGroup(t, &ctx));
+    c.setMrope(&pos, 2, -1);
+    try State.releaseGroup(t, &ctx);
+    const table = r.mrope_table.?;
+    try std.testing.expectEqualSlices(c_int, &.{ 3, 2 }, api.getShape(table));
+    try std.testing.expectEqualSlices(i32, &pos, try api.data(i32, table));
+    m.takeSeat(r, 0);
+    try std.testing.expect(seat.req.mrope_ctx == null and seat.req.mrope_table == null);
+    try std.testing.expectEqual(@as(c_int, 1), r.ropePosition(r.pos));
+    m.parkSeat(r);
+    try std.testing.expect(seat.req.mrope_ctx == null and seat.req.mrope_table == null);
+    r.reset();
+    c.setMrope(&pos, 2, -1);
+    try r.ensureMropeTable();
+    try std.testing.expectEqual(table.ctx, r.mrope_table.?.ctx);
+    try std.testing.expectEqual(@as(c_int, 0), r.ropePosition(1));
+    c.setMrope(null, 0, 0);
+    m.takeSeat(r, 0);
+    try std.testing.expect(c.mrope() == null and r.mrope_table == null);
+    try std.testing.expectEqual(@as(c_int, 2), r.ropePosition(r.pos));
 }

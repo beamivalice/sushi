@@ -27,6 +27,7 @@ pub const tests = .{
     @import("hy4_rope.zig"),
     @import("hy4_route.zig"),
     @import("hy4_row.zig"),
+    @import("hy4_media.zig"),
     @import("hy4_vision_test.zig"),
     @import("hy4_drafter.zig"),
     @import("hy4_layer_major.zig"),
