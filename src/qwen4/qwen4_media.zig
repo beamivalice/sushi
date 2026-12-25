@@ -13,6 +13,19 @@ pub const mode = .qwen;
 pub const Tower = qwen_vision.QwenVision;
 pub const scratchBytes = qwen_vision.encodeScratchBytes;
 pub const quantGroupAtLoad = qwen_vision.quantGroupAtLoad;
+pub const hasVisionWeights = qwen_vision.hasVisionWeights;
+pub const visionAttachBytes = qwen_vision.visionAttachBytes;
+
+pub fn attachTower(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
+    return Tower.attachDynamic(io, allocator, model_dir, config);
+}
+
+pub fn initDryTowerForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !Tower {
+    var tower = try Tower.initDry(allocator, config);
+    errdefer tower.deinit();
+    try tower.warmEngineDry();
+    return tower;
+}
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
     if (!config.qwen_vision) return null;

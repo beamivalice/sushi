@@ -608,8 +608,13 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
     const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
-    const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.keeps_tower)
-        (if (loaded_tower) |t| t.as(.qwen4, @import("qwen_vision.zig").QwenVision) else null)
+    var fallback_dry: ?@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.vision_dynamic and loaded_tower == null)
+        try @import("qwen_vision.zig").QwenVision.initDry(xfm.allocator, xfm.config)
+    else
+        null;
+    defer if (fallback_dry) |*dt| dt.deinit();
+    const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.visionEnabled())
+        (if (loaded_tower) |t| t.as(.qwen4, @import("qwen_vision.zig").QwenVision) else if (fallback_dry) |*dt| dt else null)
     else
         null;
     const max_patches: u64 = if (vision_tower != null) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;

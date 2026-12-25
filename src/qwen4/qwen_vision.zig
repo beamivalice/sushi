@@ -10,6 +10,11 @@
 
 const std = @import("std");
 const mlx = @import("../tensor.zig");
+const core = @import("../tensor/core.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
+const probe_driver = @import("../tensor/plan/probe_driver.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const expert_io = @import("../expert_io_types.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
@@ -118,6 +123,19 @@ const QBlock = struct {
             q.* = null;
         }
     }
+
+    fn releaseDry(self: *QBlock) void {
+        for ([_]*mlx.mlx_array{
+            &self.norm1_w, &self.norm1_b, &self.norm2_w, &self.norm2_b,
+            &self.qkv_w,   &self.qkv_b,   &self.proj_w,  &self.proj_b,
+            &self.fc1_w,   &self.fc1_b,   &self.fc2_w,   &self.fc2_b,
+        }) |a| {
+            if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a.*);
+                a.* = .{ .ctx = null };
+            }
+        }
+    }
 };
 
 /// The bf16 tower matrices a load requantizes to affine 8-bit, by pack key. The group is 128 where the input width
@@ -147,15 +165,19 @@ pub fn quantGroupAtLoad(key: []const u8, bf16: bool, shape: []const u64) ?u32 {
 
 /// What the tower's load did: the matrices it requantized, their bytes before and after.
 const Load = struct {
+    allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
+    to_own: *std.ArrayList(mlx.mlx_array),
     linears: u32 = 0,
     g64: u32 = 0,
     bf16_bytes: u64 = 0,
     quant_bytes: u64 = 0,
     keep: bool = false,
 
-    /// Requantizes the bf16 matrix `w` (pack key `key`) when the rule asks, frees its copy from `weights`.
+    /// Requantizes the bf16 matrix `w` (pack key `key`) when the rule asks, frees its copy from `weights`,
+    /// and queues the affine outputs for a single batch slab move (`ownInPlaceBatch` / `ownInPlaceBatchUnpinned`).
     fn requantize(self: *Load, weights: *Weights, key: []const u8, w: *mlx.mlx_array, q: *?common.AffineLinear) !void {
+        if (q.* != null or w.ctx == null) return;
         const shape = mlx.getShape(w.*);
         if (shape.len != 2 or mlx.mlx_array_dtype(w.*) != .bfloat16) return;
         const dims = [2]u64{ @intCast(shape[0]), @intCast(shape[1]) };
@@ -165,12 +187,10 @@ const Load = struct {
             return;
         }
         q.* = try common.requantize(w.*, group, self.s);
-        if (q.*) |*lin| {
-            try model_weights.ownInPlace(lin.w);
-            try model_weights.ownInPlace(lin.scales);
-            try model_weights.ownInPlace(lin.biases);
+        if (q.*) |lin| {
+            try self.to_own.appendSlice(self.allocator, &.{ lin.w, lin.scales, lin.biases });
         }
-        _ = mlx.mlx_array_free(weights.take(key).?);
+        if (weights.take(key)) |stored| _ = mlx.mlx_array_free(stored);
         w.* = .{ .ctx = null };
         self.linears += 1;
         if (group == 64) self.g64 += 1;
@@ -178,6 +198,23 @@ const Load = struct {
         self.quant_bytes += common.quantizedBytes(dims[0], dims[1], group);
     }
 };
+
+/// Options controlling `QwenVision.initWithOptions`.
+pub const InitOptions = struct {
+    quantize: bool = true,
+    /// Dynamic on-demand attach: runs requantize + optional `patch_embed` transpose inside
+    /// `core.widePhase()` + `core.uncapped()` and packs all outputs into unpinned slabs via
+    /// `model_weights.ownInPlaceBatchUnpinned(...)` (0 `mlock` calls, 0 pool bytes stranded).
+    unpinned: bool = false,
+    /// When false (dynamic attach after load seal), does not unseal Cooler so late PSOs stay forbidden.
+    allow_unseal: bool = true,
+};
+
+const PreQuantMap = std.StringHashMap(common.AffineLinear);
+
+/// Maximum BF16 source chunk read concurrently during dynamic affine-8 attach so physical peak
+/// stays at or below `visionAttachBytes` (~639 MB including transient `merger.fc1`, never ~900+ MB).
+const DYNAMIC_REQUANT_CHUNK_BYTES: u64 = 32 << 20;
 
 /// An image encode on the engine that manages its own whole-encode pool bill (`encode_billed`), from before its first
 /// patch array to its last span: no forward installs or lifts a cap of its own inside it.
@@ -187,6 +224,8 @@ pub const QwenVision = struct {
     s: mlx.mlx_stream,
     /// The tower runs on Sushi Cooler, the engine of our own.
     own: bool = false,
+    /// Zero-byte dry phantom tower used only for load-time `planRecord` + cold PSO warmup.
+    is_dry: bool = false,
     allocator: std.mem.Allocator,
     /// Evaluate the stream after every block and the output at the end, so one
     /// block's buffers are the encode's peak (`encodeScratchBytes`).
@@ -216,6 +255,8 @@ pub const QwenVision = struct {
     merger_fc2_b: mlx.mlx_array,
     merger_fc1_q: ?common.AffineLinear = null,
     merger_fc2_q: ?common.AffineLinear = null,
+    /// Backing vision-only unpinned weights owned by dynamically attached towers (freed in `deinit()`).
+    owned_weights: ?Weights = null,
 
     /// The serving tower: its big bf16 matrices are requantized to affine 8-bit and their copies leave `weights`.
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !QwenVision {
@@ -224,11 +265,27 @@ pub const QwenVision = struct {
 
     /// `quantize` false keeps every matrix bf16 (parity tests against the reference).
     pub fn initWith(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, quantize: bool) !QwenVision {
+        return initWithOptions(allocator, config, weights, .{ .quantize = quantize });
+    }
+
+    /// Full initialization supporting both resident pinned loading and dynamic unpinned loading
+    /// (`core.widePhase()` + `core.uncapped()` + `model_weights.ownInPlaceBatchUnpinned`).
+    pub fn initWithOptions(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, opts: InitOptions) !QwenVision {
+        return initFromLoaded(allocator, config, weights, null, opts);
+    }
+
+    fn initFromLoaded(
+        allocator: std.mem.Allocator,
+        config: ModelConfig,
+        weights: *Weights,
+        prequant: ?*PreQuantMap,
+        opts: InitOptions,
+    ) !QwenVision {
         // The tower runs on Sushi Cooler: every op below takes the engine's stream.
         const own = true;
         if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
-        // The requantization's kernels are this load's to make, as the warm's are.
-        const making = @import("../arch/handle.zig").making(own);
+        // The requantization's kernels are this load's to make on resident load; dynamic attach stays sealed.
+        const making = if (opts.allow_unseal) @import("../arch/handle.zig").making(own) else null;
         defer if (making) |seal| seal.end();
         const s = mlx.engine.stream();
         var buf: [256]u8 = undefined;
@@ -248,6 +305,28 @@ pub const QwenVision = struct {
                 };
             }
         }.f;
+
+        const takePreQuant = struct {
+            fn f(pq_opt: ?*PreQuantMap, w: *const Weights, b: *[256]u8, name: []const u8, out_q: *?common.AffineLinear) !mlx.mlx_array {
+                if (pq_opt) |pq| {
+                    if (pq.fetchRemove(name)) |kv| {
+                        pq.allocator.free(kv.key);
+                        out_q.* = kv.value;
+                        return .{ .ctx = null };
+                    }
+                }
+                out_q.* = null;
+                return must(w, b, name);
+            }
+        }.f;
+
+        var to_own: std.ArrayList(mlx.mlx_array) = .empty;
+        defer to_own.deinit(allocator);
+
+        const wide = if (opts.unpinned) core.widePhase() else null;
+        defer if (wide) |w| w.end();
+        const unc = if (opts.unpinned) core.uncapped() else null;
+        defer if (unc) |u| core.capped(u);
 
         // patch_embed.proj.weight is a Conv3d whose STORED axis order is the
         // converter's choice. Either way it ends flattened to
@@ -276,7 +355,7 @@ pub const QwenVision = struct {
                     try mlx.check(mlx.mlx_reshape(&patch_w, transposed, &flat_shape, 2, s));
                     // The flattened copy replaces the stored weight, which the resident bill names once.
                     try mlx.check(mlx.mlx_array_eval(patch_w));
-                    try @import("../model_weights.zig").ownInPlace(patch_w);
+                    try to_own.append(allocator, patch_w);
                     if (weights.take(fmtKey(&kbuf, prefix, "patch_embed.proj.weight"))) |stored| _ = mlx.mlx_array_free(stored);
                 },
                 // Already [out, C, kT, ps, ps] — flatten as-is.
@@ -288,23 +367,46 @@ pub const QwenVision = struct {
 
         const depth = config.qv_depth;
         var blocks = try allocator.alloc(QBlock, depth);
-        errdefer allocator.free(blocks);
+        var built_blocks: usize = 0;
+        errdefer {
+            for (blocks[0..built_blocks]) |*blk| blk.release();
+            allocator.free(blocks);
+        }
         for (0..depth) |i| {
-            blocks[i] = .{
+            var blk = QBlock{
                 .norm1_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "norm1.weight")),
                 .norm1_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "norm1.bias")),
                 .norm2_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "norm2.weight")),
                 .norm2_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "norm2.bias")),
-                .qkv_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "attn.qkv.weight")),
+                .qkv_w = .{ .ctx = null },
                 .qkv_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "attn.qkv.bias")),
-                .proj_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "attn.proj.weight")),
+                .proj_w = .{ .ctx = null },
                 .proj_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "attn.proj.bias")),
-                .fc1_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "mlp.linear_fc1.weight")),
+                .fc1_w = .{ .ctx = null },
                 .fc1_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "mlp.linear_fc1.bias")),
-                .fc2_w = try must(weights, &buf, fmtLayer(&buf, prefix, i, "mlp.linear_fc2.weight")),
+                .fc2_w = .{ .ctx = null },
                 .fc2_b = try must(weights, &buf, fmtLayer(&buf, prefix, i, "mlp.linear_fc2.bias")),
             };
+            errdefer blk.release();
+            blk.qkv_w = try takePreQuant(prequant, weights, &buf, fmtLayer(&kbuf, prefix, i, "attn.qkv.weight"), &blk.qkv_q);
+            blk.proj_w = try takePreQuant(prequant, weights, &buf, fmtLayer(&kbuf, prefix, i, "attn.proj.weight"), &blk.proj_q);
+            blk.fc1_w = try takePreQuant(prequant, weights, &buf, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc1.weight"), &blk.fc1_q);
+            blk.fc2_w = try takePreQuant(prequant, weights, &buf, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc2.weight"), &blk.fc2_q);
+            blocks[i] = blk;
+            built_blocks = i + 1;
         }
+
+        var merger_fc1_q: ?common.AffineLinear = null;
+        errdefer if (merger_fc1_q) |*q| q.deinit();
+        var merger_fc2_q: ?common.AffineLinear = null;
+        errdefer if (merger_fc2_q) |*q| q.deinit();
+
+        const merger_norm_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.norm.weight"));
+        const merger_norm_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.norm.bias"));
+        const merger_fc1_w = try takePreQuant(prequant, weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc1.weight"), &merger_fc1_q);
+        const merger_fc1_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc1.bias"));
+        const merger_fc2_w = try takePreQuant(prequant, weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight"), &merger_fc2_q);
+        const merger_fc2_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.bias"));
 
         var self = QwenVision{
             .s = s,
@@ -322,34 +424,468 @@ pub const QwenVision = struct {
             .patch_b = patch_b,
             .pos_embed = pos_embed,
             .blocks = blocks,
-            .merger_norm_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.norm.weight")),
-            .merger_norm_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.norm.bias")),
-            .merger_fc1_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc1.weight")),
-            .merger_fc1_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc1.bias")),
-            .merger_fc2_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight")),
-            .merger_fc2_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "merger.linear_fc2.bias")),
+            .merger_norm_w = merger_norm_w,
+            .merger_norm_b = merger_norm_b,
+            .merger_fc1_w = merger_fc1_w,
+            .merger_fc1_b = merger_fc1_b,
+            .merger_fc2_w = merger_fc2_w,
+            .merger_fc2_b = merger_fc2_b,
+            .merger_fc1_q = merger_fc1_q,
+            .merger_fc2_q = merger_fc2_q,
         };
-        if (!quantize and !common.shared().vision_bf16) return self;
+        // Ownership of `merger_fc*_q` moved into `self`; prevent double-free on errdefer below.
+        merger_fc1_q = null;
+        merger_fc2_q = null;
+        built_blocks = 0;
         errdefer self.release();
-        var ld: Load = .{ .s = s, .keep = !quantize };
-        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-        for (self.blocks, 0..) |*blk, i| {
-            try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "attn.qkv.weight"), &blk.qkv_w, &blk.qkv_q);
-            try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "attn.proj.weight"), &blk.proj_w, &blk.proj_q);
-            try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc1.weight"), &blk.fc1_w, &blk.fc1_q);
-            try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc2.weight"), &blk.fc2_w, &blk.fc2_q);
+
+        if (opts.quantize or common.shared().vision_bf16) {
+            var ld: Load = .{ .allocator = allocator, .s = s, .to_own = &to_own, .keep = !opts.quantize };
+            var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+            for (self.blocks, 0..) |*blk, i| {
+                try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "attn.qkv.weight"), &blk.qkv_w, &blk.qkv_q);
+                try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "attn.proj.weight"), &blk.proj_w, &blk.proj_q);
+                try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc1.weight"), &blk.fc1_w, &blk.fc1_q);
+                try ld.requantize(weights, fmtLayer(&kbuf, prefix, i, "mlp.linear_fc2.weight"), &blk.fc2_w, &blk.fc2_q);
+            }
+            try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc1.weight"), &self.merger_fc1_w, &self.merger_fc1_q);
+            try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight"), &self.merger_fc2_w, &self.merger_fc2_q);
+            if (ld.keep and ld.bf16_bytes > 0) log.info("[vision] tower kept bf16 (--vision-bf16): {d:.2} GB\n", .{@as(f64, @floatFromInt(ld.bf16_bytes)) / 1e9});
+            if (ld.linears > 0) log.info("[vision] tower requantized at load: bf16 {d:.2} GB -> affine{d} {s} {d:.2} GB ({d} linears, {d} ms)\n", .{
+                @as(f64, @floatFromInt(ld.bf16_bytes)) / 1e9,
+                common.QUANT_BITS,
+                if (ld.g64 == 0) "g128" else if (ld.g64 == ld.linears) "g64" else "g128/g64",
+                @as(f64, @floatFromInt(ld.quant_bytes)) / 1e9,
+                ld.linears,
+                clock.read() / std.time.ns_per_ms,
+            });
         }
-        try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc1.weight"), &self.merger_fc1_w, &self.merger_fc1_q);
-        try ld.requantize(weights, fmtKey(&kbuf, prefix, "merger.linear_fc2.weight"), &self.merger_fc2_w, &self.merger_fc2_q);
-        if (ld.keep and ld.bf16_bytes > 0) log.info("[vision] tower kept bf16 (--vision-bf16): {d:.2} GB\n", .{@as(f64, @floatFromInt(ld.bf16_bytes)) / 1e9});
-        if (ld.linears > 0) log.info("[vision] tower requantized at load: bf16 {d:.2} GB -> affine{d} {s} {d:.2} GB ({d} linears, {d} ms)\n", .{
-            @as(f64, @floatFromInt(ld.bf16_bytes)) / 1e9,
-            common.QUANT_BITS,
-            if (ld.g64 == 0) "g128" else if (ld.g64 == ld.linears) "g64" else "g128/g64",
-            @as(f64, @floatFromInt(ld.quant_bytes)) / 1e9,
-            ld.linears,
-            clock.read() / std.time.ns_per_ms,
+
+        if (to_own.items.len > 0) {
+            if (opts.unpinned) {
+                try model_weights.ownInPlaceBatchUnpinned(allocator, to_own.items);
+                mlx.engine.trim();
+            } else {
+                try model_weights.ownInPlaceBatch(allocator, to_own.items);
+            }
+        }
+        return self;
+    }
+
+    /// Dynamic on-demand attach: opens ONLY the 1–3 shards carrying `VISION_PREFIXES` weights with `F_NOCACHE=1`,
+    /// reads kept tensors into unpinned `WeightArena.allocateRegionsUnpinned()` slabs, streams requantized BF16
+    /// matrices in bounded chunks inside `core.widePhase()` + `core.uncapped()` packed via
+    /// `model_weights.ownInPlaceBatchUnpinned(...)` (0 `mlock` calls, 0 bytes stranded in Cooler pool), and stores
+    /// `owned_weights` inside the returned `QwenVision` so `deinit()` frees both tower & weights cleanly.
+    pub fn attachDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: ModelConfig) !QwenVision {
+        if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
+        if (!config.qwen_vision) return error.MissingVisionWeights;
+        const s = mlx.engine.stream();
+        const quantize = !common.shared().vision_bf16;
+
+        var cat = try catalog_mod.CheckpointCatalog.openSelected(allocator, io, model_dir, {}, isVisionKeyFilter);
+        defer cat.deinit();
+        const prefix = resolveCatalogPrefix(&cat) orelse return error.MissingVisionWeights;
+
+        const KeptItem = struct {
+            fd_idx: u32,
+            entry: *const catalog_mod.TensorEntry,
+            is_transient: bool = false,
+            slot: ?model_weights.WeightArena.Slot = null,
+            region: ?*model_weights.MappedRegion = null,
+            host: ?[]u8 = null,
+        };
+        const RequantItem = struct {
+            fd_idx: u32,
+            entry: *const catalog_mod.TensorEntry,
+            group: u32,
+        };
+
+        var open_fds: std.ArrayList(std.c.fd_t) = .empty;
+        defer {
+            for (open_fds.items) |fd| _ = std.c.close(fd);
+            open_fds.deinit(allocator);
+        }
+        var kept_items: std.ArrayList(KeptItem) = .empty;
+        defer {
+            for (kept_items.items) |*it| {
+                if (it.region) |r| model_weights.destroyRegion(r);
+                if (it.host) |h| allocator.free(h);
+            }
+            kept_items.deinit(allocator);
+        }
+        var requant_items: std.ArrayList(RequantItem) = .empty;
+        defer requant_items.deinit(allocator);
+
+        for (cat.shards, 0..) |shard, si| {
+            const tensors = cat.shardTensors(@intCast(si));
+            var fd_idx: ?u32 = null;
+            for (tensors) |*entry| {
+                if (cat.get(entry.name) != entry) continue;
+                if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+                const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.SafetensorsTensorOutOfBounds;
+                if (entry_end > shard.file_size) return error.SafetensorsTensorOutOfBounds;
+                if (fd_idx == null) {
+                    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ cat.dir_path, shard.name }, 0);
+                    defer allocator.free(path);
+                    const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+                    errdefer _ = std.c.close(fd);
+                    const next_idx: u32 = @intCast(open_fds.items.len);
+                    try open_fds.append(allocator, fd);
+                    fd_idx = next_idx;
+                }
+                if (quantize and entry.ndim == 2) {
+                    if (quantGroupAtLoad(entry.name, entry.wire_dtype == .bf16, entry.shapeSlice())) |group| {
+                        try requant_items.append(allocator, .{ .fd_idx = fd_idx.?, .entry = entry, .group = group });
+                        continue;
+                    }
+                }
+                var is_transient = false;
+                if (entry.ndim == 5 and std.mem.endsWith(u8, entry.name, "patch_embed.proj.weight")) {
+                    var sh: [catalog_mod.MAX_DIMS]c_int = undefined;
+                    if (patchProjLayout(entry.shapeCInt(&sh), config.qv_temporal_patch, config.qv_patch) == .channels_last) {
+                        is_transient = true;
+                    }
+                }
+                try kept_items.append(allocator, .{ .fd_idx = fd_idx.?, .entry = entry, .is_transient = is_transient });
+            }
+        }
+        if (kept_items.items.len == 0) return error.MissingVisionWeights;
+
+        std.mem.sortUnstable(KeptItem, kept_items.items, {}, struct {
+            fn lt(_: void, a: KeptItem, b: KeptItem) bool {
+                if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+                if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+                return std.mem.lessThan(u8, a.entry.name, b.entry.name);
+            }
+        }.lt);
+        std.mem.sortUnstable(RequantItem, requant_items.items, {}, struct {
+            fn lt(_: void, a: RequantItem, b: RequantItem) bool {
+                if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+                if (a.entry.file_offset != b.entry.file_offset) return a.entry.file_offset < b.entry.file_offset;
+                return std.mem.lessThan(u8, a.entry.name, b.entry.name);
+            }
+        }.lt);
+
+        var weights = Weights.init(allocator);
+        errdefer weights.deinit();
+
+        var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+        defer io_pool.deinit();
+
+        // 1. Load all kept (non-requantized, or all under `--vision-bf16`) tensors into unpinned WeightArena slabs.
+        {
+            var arena = model_weights.WeightArena.init(allocator);
+            defer arena.deinit();
+            for (kept_items.items) |*it| {
+                const nbytes: usize = @intCast(it.entry.nbytes);
+                if (nbytes == 0) {
+                    it.host = try allocator.alloc(u8, 1);
+                } else if (!it.is_transient and model_weights.WeightArena.packsSize(nbytes)) {
+                    it.slot = try arena.reserve(nbytes);
+                } else {
+                    it.region = try model_weights.ownedRegionUnpinned(nbytes);
+                }
+            }
+            try arena.allocateRegionsUnpinned();
+
+            var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+            defer reads.deinit(allocator);
+            try reads.ensureTotalCapacity(allocator, kept_items.items.len);
+            for (kept_items.items) |*it| {
+                const nbytes: usize = @intCast(it.entry.nbytes);
+                if (nbytes == 0) continue;
+                const dst: []u8 = if (it.slot) |slot|
+                    arena.sliceBytes(slot, nbytes)
+                else if (it.region) |region|
+                    region.ptr[0..nbytes]
+                else
+                    it.host.?[0..nbytes];
+                reads.appendAssumeCapacity(.{ .fd = open_fds.items[it.fd_idx], .offset = it.entry.file_offset, .dst = dst });
+            }
+            try io_pool.readBatch(reads.items);
+            try arena.commitToEngine();
+
+            var narrowed_to_own: std.ArrayList(mlx.mlx_array) = .empty;
+            defer narrowed_to_own.deinit(allocator);
+
+            const wide = core.widePhase();
+            defer wide.end();
+            const unc = core.uncapped();
+            defer core.capped(unc);
+
+            for (kept_items.items) |*it| {
+                const nbytes: usize = @intCast(it.entry.nbytes);
+                var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+                const shape = it.entry.shapeCInt(&shape_buf);
+                const wrapped = if (it.slot) |slot|
+                    try arena.wrapSlot(slot, nbytes, shape, it.entry.dtype)
+                else if (it.region) |region| blk: {
+                    it.region = null;
+                    break :blk try model_weights.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
+                } else blk: {
+                    break :blk try model_weights.wrapSmallHostBytes(it.host.?, nbytes, shape, it.entry.dtype);
+                };
+                var arr = wrapped.array;
+                errdefer _ = mlx.mlx_array_free(arr);
+                if (model_weights.narrowsLoadedF16(it.entry.name, it.entry.ndim, it.entry.dtype)) {
+                    const cast = try common.astype(arr, .bfloat16, s);
+                    errdefer _ = mlx.mlx_array_free(cast);
+                    try mlx.check(mlx.mlx_array_eval(cast));
+                    _ = mlx.mlx_array_free(arr);
+                    arr = cast;
+                    try narrowed_to_own.append(allocator, arr);
+                }
+                const key_owned = try allocator.dupe(u8, it.entry.name);
+                errdefer allocator.free(key_owned);
+                try weights.map.put(key_owned, arr);
+            }
+            if (narrowed_to_own.items.len > 0) {
+                try model_weights.ownInPlaceBatchUnpinned(allocator, narrowed_to_own.items);
+                mlx.engine.trim();
+            }
+        }
+
+        // 2. Stream requantized BF16 matrices in bounded chunks inside `widePhase() + uncapped()`,
+        //    freeing each BF16 source immediately and packing affine-8 outputs into unpinned slabs.
+        var prequant = PreQuantMap.init(allocator);
+        defer {
+            var it = prequant.iterator();
+            while (it.next()) |e| {
+                allocator.free(e.key_ptr.*);
+                e.value_ptr.deinit();
+            }
+            prequant.deinit();
+        }
+
+        if (requant_items.items.len > 0) {
+            var clock = io_util.Stopwatch.init(io);
+            var total_bf16: u64 = 0;
+            var total_quant: u64 = 0;
+            var g64_count: u32 = 0;
+
+            const wide = core.widePhase();
+            defer wide.end();
+            const unc = core.uncapped();
+            defer core.capped(unc);
+
+            var chunk_regions: std.ArrayList(?*model_weights.MappedRegion) = .empty;
+            defer {
+                for (chunk_regions.items) |r_opt| if (r_opt) |r| model_weights.destroyRegion(r);
+                chunk_regions.deinit(allocator);
+            }
+            var chunk_reads: std.ArrayList(expert_io.ReadOp) = .empty;
+            defer chunk_reads.deinit(allocator);
+            var chunk_to_own: std.ArrayList(mlx.mlx_array) = .empty;
+            defer chunk_to_own.deinit(allocator);
+
+            var idx: usize = 0;
+            while (idx < requant_items.items.len) {
+                var end = idx;
+                var chunk_bytes: u64 = 0;
+                while (end < requant_items.items.len) {
+                    const b = requant_items.items[end].entry.nbytes;
+                    if (end > idx and chunk_bytes +| b > DYNAMIC_REQUANT_CHUNK_BYTES) break;
+                    chunk_bytes +|= b;
+                    end += 1;
+                }
+                const slice = requant_items.items[idx..end];
+                chunk_regions.clearRetainingCapacity();
+                chunk_reads.clearRetainingCapacity();
+                chunk_to_own.clearRetainingCapacity();
+                try chunk_regions.ensureTotalCapacity(allocator, slice.len);
+                try chunk_reads.ensureTotalCapacity(allocator, slice.len);
+
+                for (slice) |rq| {
+                    const nbytes: usize = @intCast(rq.entry.nbytes);
+                    const region = try model_weights.ownedRegionUnpinned(nbytes);
+                    chunk_regions.appendAssumeCapacity(region);
+                    chunk_reads.appendAssumeCapacity(.{
+                        .fd = open_fds.items[rq.fd_idx],
+                        .offset = rq.entry.file_offset,
+                        .dst = region.ptr[0..nbytes],
+                    });
+                }
+                try io_pool.readBatch(chunk_reads.items);
+
+                for (slice, 0..) |rq, ci| {
+                    const nbytes: usize = @intCast(rq.entry.nbytes);
+                    var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+                    const shape = rq.entry.shapeCInt(&shape_buf);
+                    const region = chunk_regions.items[ci].?;
+                    chunk_regions.items[ci] = null;
+                    const wrapped = try model_weights.wrapFilledRegion(region, nbytes, shape, rq.entry.dtype);
+                    const src = wrapped.array;
+                    var q = blk: {
+                        defer _ = mlx.mlx_array_free(src);
+                        break :blk try common.requantize(src, rq.group, s);
+                    };
+                    errdefer q.deinit();
+                    try chunk_to_own.appendSlice(allocator, &.{ q.w, q.scales, q.biases });
+                    const key_owned = try allocator.dupe(u8, rq.entry.name);
+                    errdefer allocator.free(key_owned);
+                    try prequant.put(key_owned, q);
+                    total_bf16 += rq.entry.nbytes;
+                    total_quant += common.quantizedBytes(rq.entry.shape[0], rq.entry.shape[1], rq.group);
+                    if (rq.group == 64) g64_count += 1;
+                }
+                try model_weights.ownInPlaceBatchUnpinned(allocator, chunk_to_own.items);
+                mlx.engine.trim();
+                idx = end;
+            }
+            log.info("[vision] dynamic tower requantized: bf16 {d:.2} GB -> affine{d} {s} {d:.2} GB ({d} linears, {d} ms)\n", .{
+                @as(f64, @floatFromInt(total_bf16)) / 1e9,
+                common.QUANT_BITS,
+                if (g64_count == 0) "g128" else if (g64_count == requant_items.items.len) "g64" else "g128/g64",
+                @as(f64, @floatFromInt(total_quant)) / 1e9,
+                requant_items.items.len,
+                clock.read() / std.time.ns_per_ms,
+            });
+        }
+
+        var self = try initFromLoaded(allocator, config, &weights, &prequant, .{
+            .quantize = quantize,
+            .unpinned = true,
+            .allow_unseal = false,
         });
+        self.owned_weights = weights;
+        return self;
+    }
+
+    /// Zero-SSD-I/O, zero-GPU-byte dry phantom tower matching `config` + `--vision-bf16` for Cooler
+    /// load-time `planRecord` (`p.encode`) and cold PSO warmup (`warmEngineDry`) before `core.seal(true)`.
+    pub fn initDry(allocator: std.mem.Allocator, config: ModelConfig) !QwenVision {
+        if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
+        if (!config.qwen_vision or config.qv_depth == 0 or config.qv_hidden == 0 or config.qv_heads == 0 or
+            config.qv_intermediate == 0 or config.qv_merge == 0 or config.qv_patch == 0 or
+            config.qv_temporal_patch == 0 or config.qv_num_pos_emb == 0 or config.qv_out_hidden == 0)
+        {
+            return error.InvalidQwen4Geometry;
+        }
+        const s = mlx.engine.stream();
+        const quantize = !common.shared().vision_bf16;
+        const h: c_int = @intCast(config.qv_hidden);
+        const inter: c_int = @intCast(config.qv_intermediate);
+        const merge2: u32 = config.qv_merge * config.qv_merge;
+        const m: c_int = @intCast(config.qv_hidden * merge2);
+        const o: c_int = @intCast(config.qv_out_hidden);
+        const feat: c_int = @intCast(3 * config.qv_temporal_patch * config.qv_patch * config.qv_patch);
+        const num_pos: c_int = @intCast(config.qv_num_pos_emb);
+        const head_dim: u32 = if (config.qv_head_dim != 0) config.qv_head_dim else config.qv_hidden / config.qv_heads;
+
+        const blocks = try allocator.alloc(QBlock, config.qv_depth);
+        for (blocks) |*blk| blk.* = .{
+            .norm1_w = .{ .ctx = null },
+            .norm1_b = .{ .ctx = null },
+            .norm2_w = .{ .ctx = null },
+            .norm2_b = .{ .ctx = null },
+            .qkv_w = .{ .ctx = null },
+            .qkv_b = .{ .ctx = null },
+            .proj_w = .{ .ctx = null },
+            .proj_b = .{ .ctx = null },
+            .fc1_w = .{ .ctx = null },
+            .fc1_b = .{ .ctx = null },
+            .fc2_w = .{ .ctx = null },
+            .fc2_b = .{ .ctx = null },
+        };
+
+        var self = QwenVision{
+            .s = s,
+            .own = true,
+            .is_dry = true,
+            .allocator = allocator,
+            .depth = config.qv_depth,
+            .hidden = config.qv_hidden,
+            .heads = config.qv_heads,
+            .head_dim = head_dim,
+            .intermediate = config.qv_intermediate,
+            .merge = config.qv_merge,
+            .num_grid_per_side = @intFromFloat(@sqrt(@as(f64, @floatFromInt(config.qv_num_pos_emb)))),
+            .out_hidden = config.qv_out_hidden,
+            .patch_w = .{ .ctx = null },
+            .patch_b = .{ .ctx = null },
+            .pos_embed = .{ .ctx = null },
+            .blocks = blocks,
+            .merger_norm_w = .{ .ctx = null },
+            .merger_norm_b = .{ .ctx = null },
+            .merger_fc1_w = .{ .ctx = null },
+            .merger_fc1_b = .{ .ctx = null },
+            .merger_fc2_w = .{ .ctx = null },
+            .merger_fc2_b = .{ .ctx = null },
+        };
+        errdefer self.deinit();
+
+        const dryArr = struct {
+            fn f(shape: []const c_int, dtype: mlx.mlx_dtype) !mlx.mlx_array {
+                var a = mlx.mlx_array_new();
+                errdefer if (a.ctx != null) {
+                    _ = mlx.mlx_array_free(a);
+                };
+                try mlx.check(mlx.engine.freshArray(&a, shape, dtype));
+                return a;
+            }
+        }.f;
+
+        const fillDryLinear = struct {
+            fn f(out_dim: c_int, in_dim: c_int, key: []const u8, do_quant: bool, w_out: *mlx.mlx_array, q_out: *?common.AffineLinear) !void {
+                const dims = [2]u64{ @intCast(out_dim), @intCast(in_dim) };
+                if (do_quant) if (quantGroupAtLoad(key, true, &dims)) |group| {
+                    const g: c_int = @intCast(group);
+                    var q = common.AffineLinear{
+                        .w = .{ .ctx = null },
+                        .scales = .{ .ctx = null },
+                        .biases = .{ .ctx = null },
+                        .bits = common.QUANT_BITS,
+                        .group_size = group,
+                    };
+                    errdefer {
+                        if (q.w.ctx != null) _ = mlx.mlx_array_free(q.w);
+                        if (q.scales.ctx != null) _ = mlx.mlx_array_free(q.scales);
+                        if (q.biases.ctx != null) _ = mlx.mlx_array_free(q.biases);
+                    }
+                    q.w = try dryArr(&.{ out_dim, @divExact(in_dim, 4) }, .uint32);
+                    q.scales = try dryArr(&.{ out_dim, @divExact(in_dim, g) }, .bfloat16);
+                    q.biases = try dryArr(&.{ out_dim, @divExact(in_dim, g) }, .bfloat16);
+                    q_out.* = q;
+                    w_out.* = .{ .ctx = null };
+                    return;
+                };
+                w_out.* = try dryArr(&.{ out_dim, in_dim }, .bfloat16);
+                q_out.* = null;
+            }
+        }.f;
+
+        var rec = plan_api.Recorder.begin(allocator);
+        defer rec.deinit();
+        var drv: plan_api.Driver = .{ .gpa = allocator };
+        defer drv.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &drv } }, &rec);
+        defer core.endRecording() catch {};
+
+        self.patch_w = try dryArr(&.{ h, feat }, .bfloat16);
+        self.patch_b = try dryArr(&.{h}, .bfloat16);
+        self.pos_embed = try dryArr(&.{ num_pos, h }, .bfloat16);
+        self.merger_norm_w = try dryArr(&.{h}, .bfloat16);
+        self.merger_norm_b = try dryArr(&.{h}, .bfloat16);
+        self.merger_fc1_b = try dryArr(&.{m}, .bfloat16);
+        self.merger_fc2_b = try dryArr(&.{o}, .bfloat16);
+        try fillDryLinear(m, m, "vision_tower.merger.linear_fc1.weight", quantize, &self.merger_fc1_w, &self.merger_fc1_q);
+        try fillDryLinear(o, m, "vision_tower.merger.linear_fc2.weight", quantize, &self.merger_fc2_w, &self.merger_fc2_q);
+
+        for (self.blocks) |*blk| {
+            blk.norm1_w = try dryArr(&.{h}, .bfloat16);
+            blk.norm1_b = try dryArr(&.{h}, .bfloat16);
+            blk.norm2_w = try dryArr(&.{h}, .bfloat16);
+            blk.norm2_b = try dryArr(&.{h}, .bfloat16);
+            blk.qkv_b = try dryArr(&.{3 * h}, .bfloat16);
+            blk.proj_b = try dryArr(&.{h}, .bfloat16);
+            blk.fc1_b = try dryArr(&.{inter}, .bfloat16);
+            blk.fc2_b = try dryArr(&.{h}, .bfloat16);
+            try fillDryLinear(3 * h, h, "vision_tower.blocks.0.attn.qkv.weight", quantize, &blk.qkv_w, &blk.qkv_q);
+            try fillDryLinear(h, h, "vision_tower.blocks.0.attn.proj.weight", quantize, &blk.proj_w, &blk.proj_q);
+            try fillDryLinear(inter, h, "vision_tower.blocks.0.mlp.linear_fc1.weight", quantize, &blk.fc1_w, &blk.fc1_q);
+            try fillDryLinear(h, inter, "vision_tower.blocks.0.mlp.linear_fc2.weight", quantize, &blk.fc2_w, &blk.fc2_q);
+        }
         return self;
     }
 
@@ -363,9 +899,27 @@ pub const QwenVision = struct {
 
     pub fn deinit(self: *QwenVision) void {
         self.release();
-        _ = mlx.mlx_array_free(self.patch_w);
+        if (self.patch_w.ctx != null) _ = mlx.mlx_array_free(self.patch_w);
+        if (self.is_dry) {
+            for (self.blocks) |*blk| blk.releaseDry();
+            for ([_]*mlx.mlx_array{
+                &self.patch_b,       &self.pos_embed,
+                &self.merger_norm_w, &self.merger_norm_b,
+                &self.merger_fc1_w,  &self.merger_fc1_b,
+                &self.merger_fc2_w,  &self.merger_fc2_b,
+            }) |a| {
+                if (a.ctx != null) {
+                    _ = mlx.mlx_array_free(a.*);
+                    a.* = .{ .ctx = null };
+                }
+            }
+        }
         self.allocator.free(self.blocks);
         if (!self.own) _ = mlx.mlx_stream_free(self.s);
+        if (self.owned_weights) |*w| {
+            w.deinit();
+            self.owned_weights = null;
+        }
     }
 
     fn bf16Scalar(self: *QwenVision, v: f32) !mlx.mlx_array {
@@ -875,12 +1429,162 @@ pub const QwenVision = struct {
     /// Warms that ran in this process: a test reads it to see that a load from a manifest ran none.
     pub var warms: u32 = 0;
 
+    fn warmKey(self: *const QwenVision, buf: *[96]u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{s}/{d}.{d}.{d}.{d}.{d}/w3", .{
+            if (self.blocks[0].qkv_q != null) "q8" else "bf16",
+            self.hidden,
+            self.heads,
+            self.intermediate,
+            self.merge,
+            self.out_hidden,
+        });
+    }
+
+    /// Pre-compiles dynamic-attach helper PSOs (`mlx_quantize` for both `g=128` and `g=64`, 5D `patch_embed`
+    /// transpose+reshape, and 1D F16->BF16 cast) dry before `core.seal(true)` so first-image attach hits 0 late PSOs.
+    fn warmAttachOpsDry(self: *QwenVision, stage: *probe_driver.DryStage) !void {
+        const Body = struct {
+            tower: *QwenVision,
+            fn run(ctx: @This()) !void {
+                const s = ctx.tower.s;
+                const scope = mlx.engine.enter(s);
+                defer scope.end();
+
+                var dummy = mlx.mlx_array_new();
+                defer if (dummy.ctx != null) {
+                    _ = mlx.mlx_array_free(dummy);
+                };
+                try mlx.check(mlx.engine.freshArray(&dummy, &[_]c_int{ 128, 128 }, .bfloat16));
+                for ([_]u32{ 128, 64 }) |group| {
+                    var q = try common.requantize(dummy, group, s);
+                    q.deinit();
+                }
+
+                // 5D `channels_last` patch_embed transpose `{0, 4, 1, 2, 3}` + reshape.
+                var conv = mlx.mlx_array_new();
+                defer if (conv.ctx != null) {
+                    _ = mlx.mlx_array_free(conv);
+                };
+                try mlx.check(mlx.engine.freshArray(&conv, &[_]c_int{ 2, 2, 2, 2, 3 }, .bfloat16));
+                const perm = [_]c_int{ 0, 4, 1, 2, 3 };
+                var transposed = mlx.mlx_array_new();
+                defer if (transposed.ctx != null) {
+                    _ = mlx.mlx_array_free(transposed);
+                };
+                try mlx.check(mlx.mlx_transpose_axes(&transposed, conv, &perm, 5, s));
+                var flat = mlx.mlx_array_new();
+                defer if (flat.ctx != null) {
+                    _ = mlx.mlx_array_free(flat);
+                };
+                try mlx.check(mlx.mlx_reshape(&flat, transposed, &[_]c_int{ 2, 24 }, 2, s));
+                try mlx.check(mlx.mlx_array_eval(flat));
+
+                // 1D F16 -> BF16 cast parity with `model_weights.narrowsLoadedF16`.
+                var f16_1d = mlx.mlx_array_new();
+                defer if (f16_1d.ctx != null) {
+                    _ = mlx.mlx_array_free(f16_1d);
+                };
+                try mlx.check(mlx.engine.freshArray(&f16_1d, &[_]c_int{16}, .float16));
+                const bf16_1d = try common.astype(f16_1d, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(bf16_1d);
+                try mlx.check(mlx.mlx_array_eval(bf16_1d));
+            }
+        };
+        _ = try stage.run(Body{ .tower = self }, Body.run);
+    }
+
+    /// Cold-boot dry PSO warmup for a dry phantom tower (`initDry`): compiles all ViT image/video/context
+    /// pipelines plus `mlx_quantize(g=128|64)` and 5D `patch_embed` transpose before `core.seal(true)` with
+    /// zero GPU weight bytes and zero SSD I/O. Skips in 0 ms when the manifest or process already warmed `key`.
+    pub fn warmEngineDry(self: *QwenVision) !void {
+        if (!self.own or self.blocks.len == 0) return;
+        var key_buf: [96]u8 = undefined;
+        const key = self.warmKey(&key_buf) catch return error.TensorShape;
+        const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
+        warms += 1;
+        const making = @import("../arch/handle.zig").making(true).?;
+        defer making.end();
+        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        const made_before = mlx.engine.pipelinesMade().count;
+        const feat: usize = @intCast(mlx.getShape(self.patch_w)[1]);
+        const all = self.blocks;
+        self.blocks = all[0..1];
+        defer self.blocks = all;
+
+        core.holdDryStorePool();
+        defer core.releaseDryStorePool();
+        var stage = probe_driver.DryStage.init(self.allocator);
+        defer stage.deinit();
+
+        const PatchBody = struct {
+            tower: *QwenVision,
+            n: u32,
+            feat: usize,
+            video: bool,
+            fn run(ctx: @This()) !void {
+                const scope = mlx.engine.enter(ctx.tower.s);
+                defer scope.end();
+                var patches = mlx.mlx_array_new();
+                defer if (patches.ctx != null) {
+                    _ = mlx.mlx_array_free(patches);
+                };
+                try mlx.check(mlx.engine.freshArray(&patches, &[_]c_int{ @intCast(ctx.n), @intCast(ctx.feat) }, .float32));
+                const out = if (ctx.video)
+                    try ctx.tower.forwardVideo(patches, 2, ctx.tower.merge, ctx.tower.merge)
+                else
+                    try ctx.tower.forward(patches, ctx.n / ctx.tower.merge, ctx.tower.merge);
+                _ = mlx.mlx_array_free(out);
+            }
+        };
+        for (warm_patches ++ [_]u32{0}) |n_or_video| {
+            const video = n_or_video == 0;
+            const n: u32 = if (video) 2 * self.merge * self.merge else n_or_video;
+            _ = try stage.run(PatchBody{ .tower = self, .n = n, .feat = feat, .video = video }, PatchBody.run);
+        }
+
+        const ContextBody = struct {
+            tower: *QwenVision,
+            keys: u32,
+            fn run(ctx: @This()) !void {
+                const s = ctx.tower.s;
+                const scope = mlx.engine.enter(s);
+                defer scope.end();
+                var scores = mlx.mlx_array_new();
+                defer if (scores.ctx != null) {
+                    _ = mlx.mlx_array_free(scores);
+                };
+                try mlx.check(mlx.engine.freshArray(&scores, &[_]c_int{ @intCast(ctx.tower.heads), 4, @intCast(ctx.keys) }, .float32));
+                var vh = mlx.mlx_array_new();
+                defer if (vh.ctx != null) {
+                    _ = mlx.mlx_array_free(vh);
+                };
+                try mlx.check(mlx.engine.freshArray(&vh, &[_]c_int{ @intCast(ctx.tower.heads), @intCast(ctx.keys), @intCast(ctx.tower.head_dim) }, .float32));
+                var probs = mlx.mlx_array_new();
+                defer if (probs.ctx != null) {
+                    _ = mlx.mlx_array_free(probs);
+                };
+                try mlx.check(mlx.mlx_softmax_axis(&probs, scores, -1, true, s));
+                var out = mlx.mlx_array_new();
+                defer if (out.ctx != null) {
+                    _ = mlx.mlx_array_free(out);
+                };
+                try mlx.check(mlx.mlx_matmul(&out, probs, vh, s));
+                try mlx.check(mlx.mlx_array_eval(out));
+            }
+        };
+        _ = try stage.run(ContextBody{ .tower = self, .keys = context_patches }, ContextBody.run);
+        try self.warmAttachOpsDry(&stage);
+        log.info("[vision] engine tower dry-warmed: {d} pipelines, {d} ms\n", .{ mlx.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
+        cooler_pipelines.recordVisionWarmMarker(key);
+    }
+
     /// A Cooler load's tower, before the load seals: one block at each of `warm_patches`, so an image compiles nothing
     /// inside a request. A manifest of the tower's key that holds the warm makes its pipelines instead.
     pub fn warmEngine(self: *QwenVision) !void {
         if (!self.own or self.blocks.len == 0) return;
         var key_buf: [96]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{s}/{d}.{d}.{d}.{d}.{d}/w2", .{ if (self.blocks[0].qkv_q != null) "q8" else "bf16", self.hidden, self.heads, self.intermediate, self.merge, self.out_hidden }) catch return error.TensorShape;
+        const key = self.warmKey(&key_buf) catch return error.TensorShape;
         const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
         if (cooler_pipelines.takeVisionWarmMarker(key)) return;
         warms += 1;
@@ -910,6 +1614,9 @@ pub const QwenVision = struct {
             _ = mlx.mlx_array_free(out);
         }
         try self.warmContext(context_patches);
+        var stage = probe_driver.DryStage.init(self.allocator);
+        defer stage.deinit();
+        try self.warmAttachOpsDry(&stage);
         mlx.engine.trim();
         log.info("[vision] engine tower warmed: {d} pipelines, {d} ms\n", .{ mlx.engine.pipelinesMade().count - made_before, clock.read() / std.time.ns_per_ms });
         cooler_pipelines.recordVisionWarmMarker(key);
@@ -1164,6 +1871,99 @@ pub fn resolveVisionPrefix(weights: *const Weights) ?[]const u8 {
         if (weights.get(fmtKey(&buf, p, "patch_embed.proj.weight")) != null) return p;
     }
     return null;
+}
+
+/// True when `key` belongs to any supported Qwen vision tower prefix (`vision_tower.` or `model.visual.`).
+pub fn isVisionKey(key: []const u8) bool {
+    for (VISION_PREFIXES) |p| if (std.mem.startsWith(u8, key, p)) return true;
+    return false;
+}
+
+fn isVisionKeyFilter(key: []const u8, _: void) bool {
+    return isVisionKey(key);
+}
+
+/// Zero-I/O prefix probe against an open `CheckpointCatalog`.
+pub fn resolveCatalogPrefix(catalog: *const catalog_mod.CheckpointCatalog) ?[]const u8 {
+    var buf: [256]u8 = undefined;
+    for (VISION_PREFIXES) |p| {
+        if (catalog.hasWeight(fmtKey(&buf, p, "patch_embed.proj.weight"))) return p;
+    }
+    return null;
+}
+
+/// Zero-I/O check whether the checkpoint catalog ships a Qwen vision tower (`patch_embed.proj.weight` under
+/// `VISION_PREFIXES`) for `config` (works identically for `qwen4_exp` and `qwen4_moe`).
+pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, config: *const ModelConfig) bool {
+    if (!config.qwen_vision) return false;
+    return resolveCatalogPrefix(catalog) != null;
+}
+
+/// Exact peak dynamic-attach bytes `B_attach` computed from `catalog` (zero I/O):
+/// - Default affine-8: unpinned slab-packed kept tensors + requantized Q8 slabs + peak transient BF16 source
+///   (e.g. `~639 MB` on 27L Qwen3.8-Flash-Next including transient `merger.linear_fc1.weight`).
+/// - `--vision-bf16`: unpinned slab-packed BF16 tower + optional `channels_last` `patch_embed` transpose
+///   (e.g. `~898 MB` on 27L Qwen3.8-Flash-Next).
+/// - Returns `null` when vision weights are absent or `config.qwen_vision` is false.
+pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const ModelConfig, vision_bf16: bool) ?u64 {
+    if (!config.qwen_vision) return null;
+    const prefix = resolveCatalogPrefix(catalog) orelse return null;
+    const page: u64 = @intCast(expert_io.pageSize());
+    const SlabAcc = struct {
+        total: u64 = 0,
+        cur: u64 = 0,
+
+        fn add(self: *@This(), nbytes: u64, pg: u64) void {
+            if (nbytes == 0) return;
+            if (!model_weights.WeightArena.packsSize(@intCast(@min(nbytes, std.math.maxInt(usize))))) {
+                self.total +|= expert_io.pageRoundUp(nbytes);
+                return;
+            }
+            const aligned = std.mem.alignForward(u64, nbytes, model_weights.WeightArena.suballoc_align);
+            if (self.cur > 0 and (self.cur > model_weights.WeightArena.max_slab_bytes or aligned > model_weights.WeightArena.max_slab_bytes - self.cur)) {
+                self.total +|= std.mem.alignForward(u64, self.cur, pg);
+                self.cur = 0;
+            }
+            self.cur +|= aligned;
+        }
+
+        fn finish(self: *@This(), pg: u64) u64 {
+            if (self.cur > 0) self.total +|= std.mem.alignForward(u64, self.cur, pg);
+            self.cur = 0;
+            return self.total;
+        }
+    };
+
+    var kept: SlabAcc = .{};
+    var quant: SlabAcc = .{};
+    var max_transient: u64 = 0;
+    var found: usize = 0;
+    for (catalog.tensors) |*entry| {
+        if (catalog.get(entry.name) != entry) continue;
+        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
+        found += 1;
+        if (!vision_bf16 and entry.ndim == 2) {
+            const dims = entry.shapeSlice();
+            if (quantGroupAtLoad(entry.name, entry.wire_dtype == .bf16, dims)) |group| {
+                const w_bytes: u64 = dims[0] * dims[1] * common.QUANT_BITS / 8;
+                const side_bytes: u64 = 2 * dims[0] * (dims[1] / group);
+                quant.add(w_bytes, page);
+                quant.add(side_bytes, page);
+                quant.add(side_bytes, page);
+                max_transient = @max(max_transient, expert_io.pageRoundUp(entry.nbytes));
+                continue;
+            }
+        }
+        kept.add(entry.nbytes, page);
+        if (entry.ndim == 5 and std.mem.endsWith(u8, entry.name, "patch_embed.proj.weight")) {
+            var sh: [catalog_mod.MAX_DIMS]c_int = undefined;
+            if (patchProjLayout(entry.shapeCInt(&sh), config.qv_temporal_patch, config.qv_patch) == .channels_last) {
+                max_transient = @max(max_transient, expert_io.pageRoundUp(entry.nbytes));
+            }
+        }
+    }
+    if (found == 0) return null;
+    return kept.finish(page) +| quant.finish(page) +| max_transient;
 }
 
 test "qwen vision tower prefix and patch_embed layout are PROBED, not hardcoded" {
@@ -1942,7 +2742,6 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
     const a = std.testing.allocator;
     defer mlx.fault.disarm();
     defer mlx.engine.fault.disarm();
-    const core = @import("../tensor/core.zig");
     const H = struct {
         t: *QwenVision,
         p: mlx.mlx_array,
