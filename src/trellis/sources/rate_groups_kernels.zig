@@ -180,6 +180,211 @@ fn foldPairTiles(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
     return out.toOwnedSliceSentinel(a, 0);
 }
 
+const OLD_G2_SELECT_LR =
+    \\uint members[GROUP];
+    \\#pragma clang loop unroll(full)
+    \\for (uint j = 0u; j < uint(GROUP); j++) members[j] = first;
+    \\uint rank = 0u;
+    \\uint m = 0u;
+    \\for (uint i = 0u; i < NW; i++) {
+    \\  const bool hit = i * 32u + lane < grp_nslots && uint(slots[i * 32u + lane]) == eid;
+    \\  const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    \\  const uint below = first >= (i + 1u) * 32u ? 0xffffffffu : (first <= i * 32u ? 0u : (1u << (first - i * 32u)) - 1u);
+    \\  rank += popcount(word & below);
+    \\  if (first < (i + 1u) * 32u && rank % uint(GROUP) != 0u) return;
+    \\  uint rem = word & ~below;
+    \\  while (rem != 0u && m < uint(GROUP)) {
+    \\    const uint at = i * 32u + ctz(rem);
+    \\    if constexpr (uint(GROUP) == 2u) {
+    \\      if (m == 0u) members[0] = at; else members[1] = at;
+    \\    } else {
+    \\      members[m] = at;
+    \\    }
+    \\    m++;
+    \\    rem &= rem - 1u;
+    \\  }
+    \\  if (m == uint(GROUP)) break;
+    \\}
+    \\if (rank % uint(GROUP) != 0u) return;
+;
+
+const OLD_G2_SELECT_REG =
+    \\uint2 members = uint2(first);
+    \\uint rank = 0u;
+    \\uint m = 1u;
+    \\for (uint i = 0u; i < NW; i++) {
+    \\  const bool hit = i * 32u + lane != first && i * 32u + lane < grp_nslots && uint(slots[i * 32u + lane]) == eid;
+    \\  const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    \\  const uint below = first >= (i + 1u) * 32u ? 0xffffffffu : (first <= i * 32u ? 0u : (1u << (first - i * 32u)) - 1u);
+    \\  rank += popcount(word & below);
+    \\  if (first < (i + 1u) * 32u && rank % uint(GROUP) != 0u) return;
+    \\  uint rem = word & ~below;
+    \\  while (rem != 0u && m < uint(GROUP)) {
+    \\    const uint at = i * 32u + ctz(rem);
+    \\    members[1] = at;
+    \\    m++;
+    \\    rem &= rem - 1u;
+    \\  }
+    \\  if (m == uint(GROUP)) break;
+    \\}
+    \\if (rank % uint(GROUP) != 0u) return;
+;
+
+const SELECT_G2_BODY =
+    \\uint m = 1u;
+    \\{
+    \\  const uint first_w = first >> 5u;
+    \\  const uint fb = first & 31u;
+    \\  uint parity = 0u;
+    \\  for (uint i = 0u; i < first_w; i++) {
+    \\    const bool hit = uint(slots[i * 32u + lane]) == eid;
+    \\    parity ^= uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    \\  }
+    \\  {
+    \\    const uint s_idx = first_w * 32u + lane;
+    \\    const bool hit = (s_idx < grp_nslots) && (uint(slots[s_idx]) == eid);
+    \\    const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    \\    const uint below = (1u << fb) - 1u;
+    \\    if ((popcount(parity ^ (word & below)) & 1u) != 0u) return;
+    \\    const uint rem = word & ~(below | (1u << fb));
+    \\    if (rem != 0u) {
+    \\      members[1] = first_w * 32u + ctz(rem);
+    \\      m = 2u;
+    \\    }
+    \\  }
+    \\  if (m == 1u) {
+    \\    for (uint i = first_w + 1u; i < NW; i++) {
+    \\      const uint s_idx = i * 32u + lane;
+    \\      const bool hit = (s_idx < grp_nslots) && (uint(slots[s_idx]) == eid);
+    \\      const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
+    \\      if (word != 0u) {
+    \\        members[1] = i * 32u + ctz(word);
+    \\        m = 2u;
+    \\        break;
+    \\      }
+    \\    }
+    \\  }
+    \\}
+;
+
+const NEW_G2_SELECT_LR =
+    \\uint members[GROUP];
+    \\members[0] = first;
+    \\if constexpr (uint(GROUP) == 2u) members[1] = first;
+    \\
+++ SELECT_G2_BODY;
+
+const NEW_G2_SELECT_REG =
+    \\uint2 members = uint2(first);
+    \\
+++ SELECT_G2_BODY;
+
+const OLD_LR_PARTIAL_DECL = "threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];";
+const NEW_LR_PARTIAL_DECL = "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP);\nalignas(16) threadgroup float partial[4u * PLANE];";
+const OLD_LR_REDUCE_M1 =
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {
+    \\  const uint j = t / (16u * uint(OTPT));
+    \\  const uint o = (t >> 4u) % uint(OTPT);
+    \\  const uint e = t & 15u;
+    \\  const uint mj = members[0];
+    \\  float sum = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint g = 0u; g < SGS; g++) {
+    \\    sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];
+    \\  }
+    \\  y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e] = (trellis_out(sum));
+    \\}
+;
+const NEW_LR_REDUCE_M1 =
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane < 4u * uint(OTPT)) {
+    \\  const uint o = lane >> 2u;
+    \\  const uint q = lane & 3u;
+    \\  const uint mj = members[0];
+    \\  const threadgroup float4 *p4 = (const threadgroup float4 *)(partial + o * 16u + q * 4u);
+    \\  float4 sum = float4(0.0f);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint g = 0u; g < SGS; g++) sum += p4[g * (PLANE / 4u)];
+    \\  *(device float4 *)(y + (size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+    \\}
+;
+const OLD_LR_REDUCE_M2 =
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {
+    \\  const uint j = t / (16u * uint(OTPT));
+    \\  const uint o = (t >> 4u) % uint(OTPT);
+    \\  const uint e = t & 15u;
+    \\  const uint mj = (j == 0u ? members[0] : members[1]);
+    \\  float sum = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint g = 0u; g < SGS; g++) {
+    \\    sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];
+    \\  }
+    \\  y[(size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + e] = (trellis_out(sum));
+    \\}
+;
+const NEW_LR_REDUCE_M2 =
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane < 8u * uint(OTPT)) {
+    \\  const uint to = lane >> 2u;
+    \\  const uint j = (uint(OTPT) == 1u) ? to : (uint(OTPT) == 2u ? (to >> 1u) : (to / uint(OTPT)));
+    \\  const uint o = (uint(OTPT) == 1u) ? 0u : (uint(OTPT) == 2u ? (to & 1u) : (to % uint(OTPT)));
+    \\  const uint q = lane & 3u;
+    \\  const uint mj = (j == 0u ? members[0] : members[1]);
+    \\  const threadgroup float4 *p4 = (const threadgroup float4 *)(partial + to * 16u + q * 4u);
+    \\  float4 sum = float4(0.0f);
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint g = 0u; g < SGS; g++) sum += p4[g * (PLANE / 4u)];
+    \\  *(device float4 *)(y + (size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+    \\}
+;
+
+const NEW_G2_SELECT_LR_TMPL = "uint members[GROUP];\nuint m = 0u;\nif constexpr (uint(GROUP) == 2u) {\nmembers[0] = first;\nmembers[1] = first;\nm = 1u;\n" ++
+    SELECT_G2_BODY[std.mem.indexOf(u8, SELECT_G2_BODY, "{\n").?..] ++
+    "} else {\n" ++
+    OLD_G2_SELECT_LR[std.mem.indexOf(u8, OLD_G2_SELECT_LR, "#pragma").?..] ++
+    "}\n";
+
+/// Ballot-parity G2 member selection: accumulates XOR parity before `first >> 5u`, single `popcount`
+/// at `first`'s word, and scans forward without `below` masking for `members[1]`.
+fn rewriteG2Select(a: std.mem.Allocator, text: []const u8, comptime template_guard: bool) ![]u8 {
+    if (std.mem.indexOf(u8, text, OLD_G2_SELECT_REG) != null) {
+        return replaceOnce(a, text, OLD_G2_SELECT_REG, NEW_G2_SELECT_REG);
+    }
+    if (std.mem.indexOf(u8, text, OLD_G2_SELECT_LR) != null) {
+        if (template_guard) {
+            // `GROUP` is a template parameter in metallib sources; only specialize `GROUP == 2`.
+            if (std.mem.indexOf(u8, text, "if (m == 1u)") == null) return a.dupe(u8, text);
+            return replaceOnce(a, text, OLD_G2_SELECT_LR, NEW_G2_SELECT_LR_TMPL);
+        }
+        return replaceOnce(a, text, OLD_G2_SELECT_LR, NEW_G2_SELECT_LR);
+    }
+    return a.dupe(u8, text);
+}
+
+/// Contiguous `sg * PLANE + to * 16 + pcol` partial layout + `float4` SG-0 reduce and `float4` device stores
+/// for `pair_prepared_g2_lr` (`SGS = 4u`, `proj` split across `grid.z`).
+fn rewriteG2LrPartials(a: std.mem.Allocator, text: []const u8) ![:0]u8 {
+    if (std.mem.indexOf(u8, text, OLD_LR_PARTIAL_DECL) == null or
+        std.mem.indexOf(u8, text, OLD_LR_REDUCE_M1) == null or
+        std.mem.indexOf(u8, text, OLD_LR_REDUCE_M2) == null)
+    {
+        return a.dupeSentinel(u8, text, 0);
+    }
+    const r0 = try replaceOnce(a, text, OLD_LR_PARTIAL_DECL, NEW_LR_PARTIAL_DECL);
+    defer a.free(r0);
+    const r1 = try replaceEvery(a, r0, "partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol]", "partial[sg * PLANE + (j * uint(OTPT) + o) * 16u + pcol]");
+    defer a.free(r1);
+    const r2 = try replaceEvery(a, r1, "partial[((j * uint(OTPT) + o) * SGS + sg) * 16u + pcol + 8u]", "partial[sg * PLANE + (j * uint(OTPT) + o) * 16u + pcol + 8u]");
+    defer a.free(r2);
+    const r3 = try replaceEvery(a, r2, OLD_LR_REDUCE_M1, NEW_LR_REDUCE_M1);
+    defer a.free(r3);
+    const r4 = try replaceEvery(a, r3, OLD_LR_REDUCE_M2, NEW_LR_REDUCE_M2);
+    defer a.free(r4);
+    return a.dupeSentinel(u8, r4, 0);
+}
+
 /// Metallib-folded variant of `residentBody`: uses `OT_STRIDE`/`OT_LO` function constants that
 /// default to 0 on TP1 so Metal PSO specialization eliminates the conditional with zero overhead.
 pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules) ![:0]u8 {
@@ -191,14 +396,36 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     if (rules.mixed_kind == .pair_prepared and std.mem.indexOf(u8, patched, "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;") != null and
         std.mem.indexOf(u8, patched, "for (uint tile = 0u; tile < uint(OTPT); tile++) {\nfloat acc[1u][1u][4]") != null)
     {
-        const reduced = try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}");
+        const reduced = if (std.mem.indexOf(u8, patched, " = (trellis_out(sum));\n}\n" ++ barrier) != null)
+            try replaceEvery(a, patched, " = (trellis_out(sum));\n}\n" ++ barrier, " = (trellis_out(sum));\n}")
+        else
+            try a.dupe(u8, patched);
         defer a.free(reduced);
-        const result = try foldPairTiles(a, reduced);
+        const tiled = try foldPairTiles(a, reduced);
+        defer a.free(tiled);
+        const sel = try rewriteG2Select(a, tiled, true);
+        defer a.free(sel);
+        const result = try rewriteG2LrPartials(a, sel);
         a.free(patched);
         return result;
     }
 
-    if (rules.mixed_kind == .pair_prepared or rules.mixed_kind == .pair_split) return patched;
+    if (rules.mixed_kind == .pair_prepared) {
+        const sel = try rewriteG2Select(a, patched, true);
+        defer a.free(sel);
+        const partial_old = "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];";
+        if (std.mem.indexOf(u8, sel, partial_old) != null) {
+            const shrunk = try replaceOnce(a, sel, partial_old, "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;");
+            defer a.free(shrunk);
+            const result = try a.dupeSentinel(u8, shrunk, 0);
+            a.free(patched);
+            return result;
+        }
+        const result = try a.dupeSentinel(u8, sel, 0);
+        a.free(patched);
+        return result;
+    }
+    if (rules.mixed_kind == .pair_split) return patched;
 
     // Stage down in the same lane order as pair. The scalar fallback uses the
     // same permutation, including the upper pair of each four-half vector.
@@ -221,15 +448,18 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     defer if (decode) |d| a.free(d.text);
     if (decode) |d| if (d.hits != 0b0111111 and d.hits != 0b1011111) return error.RateGroupSourceAnchor;
 
+    const sel_down = if (rules.mixed_kind == .down_prepared) try rewriteG2Select(a, if (decode) |d| d.text else patched, true) else null;
+    defer if (sel_down) |sd| a.free(sd);
+
     // The FC selects one live allocation at PSO specialization, as in pair_split.
-    const small = try replaceMatched(a, if (decode) |d| d.text else patched, .{
+    const small = try replaceMatched(a, sel_down orelse if (decode) |d| d.text else patched, .{
         .{ "for (uint pj = 0u; pj < 2u; pj++) {", "#pragma clang loop unroll(full)\n    for (uint pj = 0u; pj < 2u; pj++) {" },
         .{ "alignas(16) threadgroup half prepared[7680];", "alignas(16) threadgroup half prep_s[1536], prep_l[7680];\nthreadgroup half *prepared = KSPAN <= 768u ? prep_s : prep_l;" },
         .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
         .{ " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\n" ++ barrier, " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}" },
     });
     defer a.free(small.text);
-    if (small.hits == 0 and decode == null) return patched;
+    if (small.hits == 0 and decode == null and sel_down == null) return patched;
     const result = try a.dupeSentinel(u8, small.text, 0);
     a.free(patched);
     return result;
@@ -419,7 +649,9 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
     defer alloc.free(raw_base);
     const nsg_base = if (nsg) try src_fused.withNsgAlloc(alloc, raw_base) else null;
     defer if (nsg_base) |nb| alloc.free(nb);
-    const base: []const u8 = nsg_base orelse raw_base;
+    const sel_base = if (group == 2) try rewriteG2Select(alloc, nsg_base orelse raw_base, false) else null;
+    defer if (sel_base) |sb| alloc.free(sb);
+    const base: []const u8 = sel_base orelse nsg_base orelse raw_base;
     const n_decl = "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n";
     const d = std.mem.indexOf(u8, base, n_decl) orelse return error.RateGroupSourceAnchor;
     const t = std.mem.indexOf(u8, base, "const uint prow = ") orelse return error.RateGroupSourceAnchor;
@@ -455,7 +687,17 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
             }
         }
         try out.appendSlice(alloc, "default: break;\n}\n");
-        return out.toOwnedSliceSentinel(alloc, 0);
+        const raw_out = try out.toOwnedSliceSentinel(alloc, 0);
+        if (group == 2 and !snax and lowreg) {
+            defer alloc.free(raw_out);
+            const nobar = if (std.mem.indexOf(u8, raw_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);") != null)
+                try replaceEvery(alloc, raw_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);", " = (trellis_out(sum));\n}")
+            else
+                try alloc.dupe(u8, raw_out);
+            defer alloc.free(nobar);
+            return rewriteG2LrPartials(alloc, nobar);
+        }
+        return raw_out;
     }
     try out.appendSlice(alloc, base[d + n_decl.len .. t]);
     try out.appendSlice(alloc, "switch (meta[eid * 8u + 2u]) {\n");
@@ -1456,10 +1698,10 @@ fn i8QuantStore4(
         "  const float m = simd_max(ga);\n" ++
         "  const bool pre = " ++ pre_scaled_expr ++ ";\n" ++
         "  const bool tiny = fin && !pre && (m > 0.0f) && (m < 0x1.0p-110f);\n" ++
-        "  const float mu = tiny ? ldexp(m, 64) : m;\n" ++
+        "  const float mu = tiny ? (m * 0x1.0p64f) : m;\n" ++
         "  const float inv = (fin && mu > 0.0f) ? (127.0f / mu) : 0.0f;\n" ++
         "  float4 gq = g;\n" ++
-        "  if (tiny) gq = float4(ldexp(g.x, 64), ldexp(g.y, 64), ldexp(g.z, 64), ldexp(g.w, 64));\n" ++
+        "  if (tiny) gq = g * 0x1.0p64f;\n" ++
         "  *(device char4 *)(" ++ out_name ++ " + " ++ out_idx ++ ") = char4(clamp(int4(metal::rint(gq * inv)), int4(-127), int4(127)));\n" ++
         "  if (lane == 0u) {\n" ++
         "    const float st = mu * (sc / 127.0f);\n" ++
@@ -1690,7 +1932,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\  const float sc = 0.08838834764831845f;
     \\  const bool multi = (ig0 != ig1);
     \\  uint prev_eid = 0xffffffffu;
-    \\  float4 shg = 0.0f, shu = 0.0f, shd = 0.0f;
+    \\  half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);
     \\  const device half *ig = ig0;
     \\  const device half *iu = iu0;
     \\  for (uint r = 0u; r < 8u; r++) {
@@ -1706,9 +1948,9 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
 ++ planePick("ig", "ig") ++ planePick("iu", "iu") ++
     \\      }
     \\      const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
-    \\      shg = float4(*(const device half4 *)(svhg + sb + lane4));
-    \\      shu = float4(*(const device half4 *)(svhu + sb + lane4));
-    \\      shd = float4(*(const device half4 *)(suhd + sb + lane4));
+    \\      shg = *(const device half4 *)(svhg + sb + lane4);
+    \\      shu = *(const device half4 *)(svhu + sb + lane4);
+    \\      shd = *(const device half4 *)(suhd + sb + lane4);
     \\    }
     \\    const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
     \\    float4 vg = float4(*(const device half4 *)(ig + xb));
@@ -1727,7 +1969,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\        vg.w = lower ? vg.w + p3 : p3 - vg.w;
     \\      }
     \\    }
-    \\    float4 g = vg * sc * shg;
+    \\    float4 g = vg * sc * float4(shg);
     \\    float4 vu = float4(*(const device half4 *)(iu + xb));
     \\    {
     \\      const float s0 = vu.x + vu.y, s1 = vu.x - vu.y, s2 = vu.z + vu.w, s3 = vu.z - vu.w;
@@ -1744,7 +1986,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\        vu.w = lower ? vu.w + p3 : p3 - vu.w;
     \\      }
     \\    }
-    \\    float4 u = vu * sc * shu;
+    \\    float4 u = vu * sc * float4(shu);
     \\    if (lim > 0 && lim <= 128) {
     \\      const float fl = float(lim);
     \\      g = min(g, fl);
@@ -1758,7 +2000,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\      silu = min(silu, plim);
     \\      u = clamp(u, -plim, plim);
     \\    }
-    \\    float4 v = (silu * u) * shd;
+    \\    float4 v = (silu * u) * float4(shd);
     \\    {
     \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
     \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
@@ -2448,4 +2690,66 @@ test "folded split projection rejects an incomplete two-member rung" {
         defer a.free(b);
         return error.ExpectedMissingAnchor;
     } else |err| try std.testing.expectEqual(error.RateGroupSourceAnchor, err);
+}
+
+test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply cleanly and are idempotent" {
+    const a = std.testing.allocator;
+    const classes = [_]RateClass{.{ .gate = 32, .up = 40 }};
+    const down_classes = [_]RateClass{.{ .gate = 32 }};
+
+    // JIT path: pair_prepared g2 lowreg gets SELECT_G2 + PLANE float4 partials, no trailing barrier.
+    const lr = try mixedGroupedSource(a, .pair_prepared, &classes, 2, true, false, true);
+    defer a.free(lr);
+    try std.testing.expect(std.mem.indexOf(u8, lr, "const uint first_w = first >> 5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr, "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr, "sum += p4[g * (PLANE / 4u)];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr, "*(device float4 *)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr, "partial[((j * uint(OTPT) + o) * SGS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, lr, OLD_G2_SELECT_LR) == null);
+
+    // Metallib path (foldResidentBody) on raw lowreg body matches and is idempotent on already-rewritten text.
+    const lr_raw = try src_fused.pairPreparedGroupedLowRegSourceAlloc(a, 2);
+    defer a.free(lr_raw);
+    const lr_raw_proj = try replaceOnce(a, lr_raw, "const uint split = uint(threadgroup_position_in_grid.z);", "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\nconst uint split = uint(threadgroup_position_in_grid.z) >> 1u;");
+    defer a.free(lr_raw_proj);
+    const lr_raw_loop = try replaceEvery(a, lr_raw_proj, PAIR_LOOP, "{\n");
+    defer a.free(lr_raw_loop);
+    const lr_folded = try foldResidentBody(a, lr_raw_loop, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(lr_folded);
+    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "if constexpr (uint(GROUP) == 2u) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "const uint first_w = first >> 5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "sum += p4[g * (PLANE / 4u)];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lr_folded, "*(device float4 *)") != null);
+    const lr_folded2 = try foldResidentBody(a, lr_folded, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(lr_folded2);
+    try std.testing.expectEqualStrings(lr_folded, lr_folded2);
+
+    // JIT + metallib path: pair_prepared g2 (non-lr) gets SELECT_G2 and part_s/part_l TG shrink.
+    const g2 = try mixedGroupedSource(a, .pair_prepared, &classes, 2, true, true, false);
+    defer a.free(g2);
+    try std.testing.expect(std.mem.indexOf(u8, g2, "const uint first_w = first >> 5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g2, OLD_G2_SELECT_REG) == null);
+    const g2_nsg = try mixedGroupedSourceNsg(a, .pair_prepared, &classes, 2, true, true, false, true);
+    defer a.free(g2_nsg);
+    const g2_folded = try foldResidentBody(a, g2_nsg, .mixed(.pair_prepared, 2, false, true));
+    defer a.free(g2_folded);
+    try std.testing.expect(std.mem.indexOf(u8, g2_folded, "part_s[4u * PLANE]") != null);
+
+    // JIT path: down_prepared g2 gets SELECT_G2.
+    const dg2 = try mixedGroupedSource(a, .down_prepared, &down_classes, 2, true, true, false);
+    defer a.free(dg2);
+    try std.testing.expect(std.mem.indexOf(u8, dg2, "const uint first_w = first >> 5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dg2, OLD_G2_SELECT_REG) == null);
+
+    // g4 must stay untouched by G2 selection rewrite.
+    const g4 = try mixedGroupedSource(a, .pair_prepared, &classes, 4, true, true, false);
+    defer a.free(g4);
+    try std.testing.expect(std.mem.indexOf(u8, g4, "const uint first_w = first >> 5u;") == null);
+
+    // Prefill bit-exact optimizations present (keep `simd_sum` anchor for `metallib_trellis_moe.foldPrepI8Max`).
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "const bool fin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "m * 0x1.0p64f") != null);
+    try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "const bool fin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);") != null);
 }

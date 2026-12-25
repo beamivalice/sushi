@@ -86,13 +86,17 @@ pub fn inputs(comptime ring: bool, comptime kv8: bool) []const []const u8 {
     return &all;
 }
 
-fn select(comptime prefix: []const u8, comptime size: usize) []const u8 {
-    var expr: []const u8 = prefix ++ "01234567"[size - 1 .. size];
+fn selectSwitch(comptime size: usize, comptime kv8: bool) []const u8 {
+    const last = "01234567"[size - 1 .. size];
+    var body: []const u8 = "auto codes = c" ++ last ++ ";\nauto rope = p" ++ last ++ ";\n" ++
+        (if (kv8) "auto scales = s" ++ last ++ ";\n" else "") ++
+        "switch (slot) {\n";
     for (0..size - 1) |i| {
         const digit = "01234567"[i..][0..1];
-        expr = "slot == " ++ digit ++ " ? " ++ prefix ++ digit ++ " : " ++ expr;
+        body = body ++ "  case " ++ digit ++ ": codes = c" ++ digit ++ "; rope = p" ++ digit ++ ";" ++
+            (if (kv8) " scales = s" ++ digit ++ ";" else "") ++ " break;\n";
     }
-    return expr;
+    return body ++ "  default: break;\n}\n";
 }
 
 // Eight SIMD groups partition one head. Keep both the QK product and the online
@@ -103,12 +107,15 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
     \\const int lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\const int h = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
     \\const device int *m = meta + 2 + 6*r;
-    \\const int slot = m[0], count = m[1];
-    \\const int row = r + meta[0], q = row * H + h;
-    \\using F = metal::vec<float,4>;
+    \\const int meta_off = meta[0], meta_total = meta[1];
+    \\const int slot = m[0], count = m[1], m_base = m[2];
     \\
-    ++ "const auto codes = " ++ select("c", size) ++ ";\nconst auto rope = " ++ select("p", size) ++ ";\n" ++
-        (if (kv8) "const auto scales = " ++ select("s", size) ++ ";\n" else "") ++
+    ++ (if (ring) "const int m_p0 = m[3], m_fresh = m[4];\n" else "const int m_pick = m[5];\n") ++
+        \\const int row = r + meta_off, q = row * H + h;
+        \\using F = metal::vec<float,4>;
+        \\using B2 = metal::vec<bfloat16_t,2>;
+        \\
+    ++ selectSwitch(size, kv8) ++
         \\const device float *query = ql + q*512;
         \\const device float *tail = qp + q*64;
         \\F x[4], acc[4];
@@ -122,34 +129,35 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\for (int i=sg; i<count; i+=8) {
         \\
     ++ (if (ring)
-        \\  const int pos = m[2]+i;
-        \\  const bool fresh = pos >= m[3];
-        \\  const int j = fresh ? m[4]+pos-m[3] : pos % W;
+        \\  const int pos = m_base+i;
+        \\  const bool fresh = pos >= m_p0;
+        \\  const int wrap = ((W & (W - 1)) == 0) ? (pos & (W - 1)) : (pos % W);
+        \\  const int j = fresh ? m_fresh+pos-m_p0 : wrap;
         \\  const auto cv = fresh ? cf : codes;
         \\  const auto pv = fresh ? pf : rope;
         \\
     else
-        \\  const int pick = m[5];
-        \\  if (pick >= 0 && !keep[pick+i]) continue;
-        \\  const int col = m[2]+i;
-        \\  const int j = pick < 0 ? (col >= count ? col-count : col) : int(picks[pick+i]);
+        \\  if (m_pick >= 0 && !keep[m_pick+i]) continue;
+        \\  const int col = m_base+i;
+        \\  const int j = m_pick < 0 ? (col >= count ? col-count : col) : int(picks[m_pick+i]);
         \\  const auto cv = codes;
         \\  const auto pv = rope;
         \\
     ) ++ (if (kv8) (if (ring) "  const auto sv = fresh ? sf : scales;\n" else "  const auto sv = scales;\n") ++
-        \\  const half sc = sv[j*32+lane];
+        \\  const float s = float(sv[j*32+lane]);
         \\  const auto words = ((const device uint4*)cv)[j*32+lane];
         \\
     else "") ++
+        \\  const B2 rp = B2(pv[j*64+lane], pv[j*64+lane+32]);
         \\  F v[4];
         \\  float d = 0.0f;
         \\  #pragma unroll
         \\  for (int k=0; k<4; ++k) {
         \\
-    ++ (if (kv8) "    v[k] = hy4_kv8_unpack4(words[k], sc);\n" else "    v[k] = F(((const device metal::vec<bfloat16_t,4>*)cv)[j*128+lane*4+k]);\n") ++
+    ++ (if (kv8) "    v[k] = F(as_type<metal::char4>(words[k])) * s;\n" else "    v[k] = F(((const device metal::vec<bfloat16_t,4>*)cv)[j*128+lane*4+k]);\n") ++
         \\    d += metal::dot(x[k], v[k]);
         \\  }
-        \\  d += a*float(pv[j*64+lane]) + b*float(pv[j*64+lane+32]);
+        \\  d += a*float(rp[0]) + b*float(rp[1]);
         \\  const float score = simd_sum(d) * 0.0625f;
         \\  const float next = metal::max(mx, score);
         \\  const float factor = metal::precise::exp(-metal::abs(mx-score));
@@ -182,7 +190,7 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\    denom += w*sums[i];
         \\    num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*128+sg*32+lane]);
         \\  }
-        \\  ((device F*)out)[(h*meta[1]+row)*128+col] = num/denom;
+        \\  ((device F*)out)[(h*meta_total+row)*128+col] = num/denom;
         \\}
     ;
 }

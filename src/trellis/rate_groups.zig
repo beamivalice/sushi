@@ -2435,6 +2435,7 @@ const GroupWindows = struct {
     local: mlx.mlx_array,
     per_all: c_int,
     n: c_int,
+    non_nax: bool = false,
     sparse_verify: bool = false,
     f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
@@ -2891,7 +2892,7 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     const tab: kernels.WindowTable = .{
         .starts = seg.starts,
         .nlives = seg.nlives,
-        .nwin = seg.len,
+        .nwin = if (w.non_nax) packedWindowBound(w.n, rb.experts_of[g], win) else seg.len,
         .group_grid = if (rb.count == 1) seg.len else windowGrid(w.n, w.per_all, rb.experts_of[g], rb.count),
         .sparse_verify = w.sparse_verify,
         .f16_kpar = w.f16_kpar,
@@ -3109,6 +3110,31 @@ const PlaneSource = union(enum) {
 
 const GateUp = struct { gate: GroupPlanes, up: GroupPlanes };
 
+// Both scans pack live windows first. Each active expert costs one slot for its
+// first window and WIN more for each additional window, even under maximal skew.
+fn packedWindowBound(n: c_int, experts: u32, win: c_int) c_int {
+    if (experts == 0) return 1; // Empty pools still need a nonzero grid.
+    const active = @min(n, @as(c_int, @intCast(experts)));
+    return active + @divTrunc(n - active, win);
+}
+
+var gemm_win_pinned: ?bool = null;
+
+// Keep an explicit WIN=32 usable for parity runs even though it equals the default.
+fn prefillWindowRows(n: c_int, experts: u32, nax: bool, i8_act: bool) c_int {
+    if (i8_act) return kernels.GEMM_I8_WINDOW_MAX_ROWS;
+    const win = kernels.gemmWindowRows();
+    if (nax or win != kernels.GEMM_WINDOW_ROWS) return win;
+    if (gemm_win_pinned == null)
+        gemm_win_pinned = kernels.resolveGemmWindowRows(policy.trellisEnvSlice("GEMM_WIN")) != null;
+    return routedWindowRows(n, experts, gemm_win_pinned.?);
+}
+
+fn routedWindowRows(n: c_int, experts: u32, pinned: bool) c_int {
+    if (!pinned and n <= 16 * @as(i64, experts)) return 16;
+    return kernels.GEMM_WINDOW_ROWS;
+}
+
 /// Routed SwiGLU over prefill rows `x` [rows, hidden]: the served prefill chain (token prepare, gate
 /// and up GEMMs, SwiGLU mid, down GEMM, inverse-indexed finish) with each GEMM run once per group.
 pub fn moePrefill(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int) anyerror!mlx.mlx_array {
@@ -3156,10 +3182,12 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const active_dec = kernels.activeDecode();
     const policy_experts = rb.policyExperts();
     const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
+    const nax = kernels.gemmNaxOn();
+    const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
-    const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
+    const win = prefillWindowRows(n, policy_experts, nax, use_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.non_nax = !nax;
     sw.w.f16_kpar = !use_i8 and use_m16_f16;
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
@@ -3494,12 +3522,14 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const n = rows * topk;
     const policy_experts = rb.policyExperts();
     const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
+    const nax = kernels.gemmNaxOn();
+    const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
     const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     logEngaged(.prefill, rb, 0, 0);
-    const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
+    const win = prefillWindowRows(n, policy_experts, nax, routed_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.non_nax = !nax;
     sw.w.f16_kpar = !routed_i8 and use_m16_f16;
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
@@ -3829,4 +3859,22 @@ test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast pa
     defer _ = mlx.mlx_stream_free(s);
     try expectError(error.BadTrellisShape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, 0, .float32));
     try expectError(error.BadTrellisShape, prefillReduceTo(s, downs, nil, &rb, nil, nil, nil, se, 1, kernels.REDUCE_MAX_TOPK, .float32));
+}
+
+test "exl3 rate groups: sparse routed windows use slot density only off NAX" {
+    const t = std.testing;
+    try t.expectEqual(16, routedWindowRows(2336, 512, false));
+    try t.expectEqual(16, routedWindowRows(8192, 512, false));
+    try t.expectEqual(32, routedWindowRows(8193, 512, false));
+    try t.expectEqual(64, prefillWindowRows(2336, 512, true, true));
+    try t.expectEqual(32, routedWindowRows(2336, 512, true));
+}
+
+test "exl3 rate groups: packed window bound covers skew and short groups" {
+    const t = std.testing;
+    try t.expectEqual(1, packedWindowBound(8, 0, 16));
+    try t.expectEqual(32, packedWindowBound(32, 512, 16));
+    try t.expectEqual(626, packedWindowBound(2336, 512, 16));
+    try t.expectEqual(2, packedWindowBound(17, 1, 16));
+    try t.expectEqual(3, packedWindowBound(18, 2, 16));
 }

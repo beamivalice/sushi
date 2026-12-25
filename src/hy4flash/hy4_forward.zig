@@ -357,6 +357,11 @@ fn wideInt8Tail(rows: c_int) bool {
     return rows > joinedRowsMax() and rows >= @import("sushi_trellis").kernels.DENSE_I8_FAST_MIN_ROWS;
 }
 
+fn simdBankTail(full: c_int, tail: c_int, joined_max: c_int, window: c_int) bool {
+    // Keep the sorted GEMM's window starts and live counts, including its last partial window.
+    return tail > joined_max and @rem(full, window) == 0;
+}
+
 /// `linearStored` of `x`'s rows as attention spans of `span` rows give each row its own span's launch: the whole spans
 /// in one launch, its product chosen as for one span, and a short last span in a launch of its own (a launch of a few
 /// rows takes the vector kernels, other sums).
@@ -369,6 +374,9 @@ pub fn linearSpans(o: *Ops, x: Arr, lin: Lin, span: c_int) !Arr {
     if (lin.stq) |b| {
         if (wideInt8Tail(t - full) and hy4_stq.wideInnerApplies(x, b) and hy4_stq.bankInt8Serves(b))
             return linearStored(o, x, lin);
+        const kernels = @import("sushi_trellis").kernels;
+        if (api.isStream(o.s) and !kernels.gemmNaxOn() and simdBankTail(full, t - full, joinedRowsMax(), kernels.gemmWindowRows()) and
+            hy4_stq.wideInnerApplies(x, b)) return linearStored(o, x, lin);
     }
     const whole = if (full > span) try linearStoredAs(o, try o.slice(x, 0, 0, full), lin, span) else try linearStored(o, try o.slice(x, 0, 0, full), lin);
     return o.concat(&.{ whole, try linearStored(o, try o.slice(x, 0, full, t), lin) }, 0);
@@ -408,13 +416,22 @@ fn linearF32Prefill(o: *Ops, x: Arr, w: Arr) !Arr {
     return linearF32As(o, x, w, if (t > hy4_row.max_rows) t else null);
 }
 
-/// `linearF32` over `x`'s rows in launches of `span` rows each (`linearF32As`), the tail its own: a row's bytes do not
-/// depend on how many rows run beside it.
+// Steel NT: N > K rules out split K, and both widths below the class-d tile boundary
+// use the same fused tile. Keep blocked weight widening and the short-row kernels separate.
+fn indexQueryTail(span: c_int, tail: c_int, n: c_int, k: c_int) bool {
+    return tail > hy4_row.max_rows and n > k and @as(i64, span) * n < 1 << 20 and
+        @as(u64, @intCast(n)) * @as(u64, @intCast(k)) * 4 <= widen_block_bytes;
+}
+
+/// Keep each span's product order, separating the tail when it can select different arithmetic.
 pub fn linearF32Spans(o: *Ops, x: Arr, w: Arr, span: c_int) !Arr {
     const t = api.getShape(x)[0];
     if (t <= span) return linearF32Prefill(o, x, w);
     const full = t - @rem(t, span);
     if (full == t) return linearF32As(o, x, w, span);
+    const ws = api.getShape(w);
+    if (indexQueryTail(span, t - full, ws[0], ws[1]) and api.isStream(o.s) and !router_pf_nax.naxHardwareAvailable())
+        return linearF32As(o, x, w, span);
     const whole = if (full > span) try linearF32As(o, try o.slice(x, 0, 0, full), w, span) else try linearF32Prefill(o, try o.slice(x, 0, 0, full), w);
     return o.concat(&.{ whole, try linearF32Prefill(o, try o.slice(x, 0, full, t), w) }, 0);
 }
@@ -2285,6 +2302,14 @@ pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Index
     return .{ .groups = try o.concat(&.{ try o.cast(try o.slice(order, 1, 0, take), .float32), own }, 1), .logits = masked };
 }
 
+fn indexQueryRows(o: *Ops, q_rows: Arr, g: IndexerGeometry, p0: c_int) !Arr {
+    const t = api.getShape(q_rows)[0];
+    const q = try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 });
+    if (hy4_rope.applies(o.s, q, g.rope))
+        return o.own(try hy4_rope.tailRows(o.s, q, g.rope, g.theta, p0, 1, .float32));
+    return o.contiguous(try o.transpose(try rope(o, q, g.rope, g.theta, p0), &.{ 1, 0, 2 }));
+}
+
 /// `recallAt`'s scores on a GPU stream over pre-projected `q_rows` [T, H·d] f32 and `hw` [T, H] f32.
 fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometry, p0: c_int) !Arr {
     const t = api.getShape(q_rows)[0];
@@ -2292,10 +2317,9 @@ fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometr
     // The query's and the keys' rotations ride the score launch.
     if (hy4_index.scoresApply(o.s, q_rows, pooled, g.heads, g.rope))
         return o.own(try hy4_index.scores(o.s, try o.contiguous(q_rows), try o.contiguous(pooled), try o.contiguous(hw), g.heads, g.rope, g.theta, scale, p0, g.ratio));
-    const q = try rope(o, try o.transpose(try o.reshape(q_rows, &.{ t, g.heads, g.dim }), &.{ 1, 0, 2 }), g.rope, g.theta, p0);
+    const qt = try indexQueryRows(o, q_rows, g, p0);
     // The kernel counts the groups row l sees as (meta0 + l + 1) / ratio: from p0 - 1 that is the row's own group,
     // which the indexer never scores (it is forced in below).
-    const qt = try o.contiguous(try o.transpose(try o.cast(q, .float32), &.{ 1, 0, 2 }));
     const k_rot = try rotateGroupKeys(o, pooled, g);
     if (t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, k_rot, hw))
         return o.own(try hy4_index.wideScoresNax(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
@@ -2384,18 +2408,13 @@ pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: I
     const t = api.getShape(x)[0];
     const take = @min(g.group_topk - 1, api.getShape(pooled)[0]);
     if (!api.streamIsGpu(o.s) or !api.isStream(o.s) or take <= 0 or span <= verify_rows_max or t - r0 <= span) return null;
-    const rows = t - r0;
     const xs = if (r0 == 0) x else try o.slice(x, 0, r0, t);
     const qs = if (r0 == 0) q_resid else try o.slice(q_resid, 0, r0, t);
     var query_input = PrefillInput{ .x = qs };
     var head_input = PrefillInput{ .x = xs };
     const q_rows = try query_input.project(o, w.query, span);
     const hw = try o.cast(try head_input.project(o, w.head_weight, span), .float32);
-    const q_in = try o.transpose(try o.reshape(q_rows, &.{ rows, g.heads, g.dim }), &.{ 1, 0, 2 });
-    const qt = if (hy4_rope.applies(o.s, q_in, g.rope))
-        try o.own(try hy4_rope.tailRows(o.s, q_in, g.rope, g.theta, p0 + r0, 1, .float32))
-    else
-        try o.contiguous(try o.transpose(try o.cast(try rope(o, q_in, g.rope, g.theta, p0 + r0), .float32), &.{ 1, 0, 2 }));
+    const qt = try indexQueryRows(o, q_rows, g, p0 + r0);
     const k_rot = try rotateGroupKeys(o, pooled, g);
     return .{ .r0 = r0, .qt = qt, .hw = hw, .k_rot = k_rot };
 }
@@ -2771,6 +2790,39 @@ test "hy4 wide INT8 projection keeps short span tails separate" {
     const min = @max(joinedRowsMax() + 1, @import("sushi_trellis").kernels.DENSE_I8_FAST_MIN_ROWS);
     try std.testing.expect(!wideInt8Tail(min - 1));
     try std.testing.expect(wideInt8Tail(min));
+}
+
+test "hy4 SIMD span joins preserve GEMM windows and index query tiles" {
+    try std.testing.expect(simdBankTail(256, 17, 16, 32));
+    try std.testing.expect(!simdBankTail(256, 16, 16, 32));
+    try std.testing.expect(!simdBankTail(255, 17, 16, 32));
+    try std.testing.expect(indexQueryTail(32, 17, 2048, 1024));
+    try std.testing.expect(!indexQueryTail(32, 16, 2048, 1024));
+    try std.testing.expect(!indexQueryTail(32, 17, 16, 3072));
+    try std.testing.expect(!indexQueryTail(32, 17, 2048, 2048));
+    try std.testing.expect(!indexQueryTail(32, 17, 32768, 64));
+}
+
+test "hy4 index prefill preserves split projection and head-major rotation bytes" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var o: Ops = .{ .s = api.stream() };
+    defer o.deinit();
+    const g: IndexerGeometry = .{ .heads = 2, .dim = 128, .rope = 64, .theta = 1e7, .ratio = 4, .group_topk = 2, .eps = 1e-6 };
+    const x = try o.reshape(try arangeFrom(&o, -3000, 49 * 128), &.{ 49, 128 });
+    const w = try o.cast(try o.reshape(try arangeFrom(&o, -12000, 256 * 128), &.{ 256, 128 }), .bfloat16);
+    const got = try indexQueryRows(&o, try linearF32Spans(&o, x, w, 32), g, 2049);
+    const first = try linearF32Prefill(&o, try o.slice(x, 0, 0, 32), w);
+    const last = try linearF32Prefill(&o, try o.slice(x, 0, 32, 49), w);
+    const q = try o.transpose(try o.reshape(try o.concat(&.{ first, last }, 0), &.{ 49, 2, 128 }), &.{ 1, 0, 2 });
+    const want = try o.contiguous(try o.transpose(try rope(&o, q, g.rope, g.theta, 2049), &.{ 1, 0, 2 }));
+    try api.evalAll(&.{ got, want });
+    try std.testing.expectEqualSlices(c_int, &.{ 49, 2, 128 }, api.getShape(got));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, want)), std.mem.sliceAsBytes(try api.data(f32, got)));
 }
 
 test "hy4 Engram paired RMS preserves key times query bytes in one dispatch" {

@@ -684,10 +684,14 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     if (opts.rows.thru_bf16) {
         var inner_opts = opts;
         inner_opts.rows.thru_bf16 = false;
-        var xb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xb);
-        try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
-        const y = try run(s, xb, p, dec, groups, rows, inner_opts);
+        const y = if (mlx.mlx_array_dtype(x) == .bfloat16)
+            try run(s, x, p, dec, groups, rows, inner_opts)
+        else blk: {
+            var xb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xb);
+            try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
+            break :blk try run(s, xb, p, dec, groups, rows, inner_opts);
+        };
         defer _ = mlx.mlx_array_free(y);
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
@@ -706,22 +710,20 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
         defer prepared.deinit();
         return kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, p.columns, out_dt, false);
     }
-    var prepared_f16: ?mlx.mlx_array = null;
-    defer if (prepared_f16) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
     const inner = if (use_i8) blk: {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
         break :blk try kernels.innerDenseNaxI8OnTheFly(s, prepared, p.trellis, p.columns);
     } else blk: {
         const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
-        prepared_f16 = prepared;
+        defer _ = mlx.mlx_array_free(prepared);
         if (p.columns) |tiles| {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights))
                 break :blk try trunk_gemm.innerDenseColumns(s, prepared, p.trellis, tiles.ot_lo, tiles.ot);
             if (kernels.gemmNaxOn())
                 break :blk try kernels.residentGemmSorted(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
+            if (tiles.ot_lo == 0 and tiles.ot == tsh[2])
+                break :blk try kernels.innerGemmSortedTable(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab);
             const sub = try sliceTrellisView(s, p.trellis, tiles, .pack);
             defer _ = mlx.mlx_array_free(sub);
             break :blk try kernels.innerGemmSortedTable(s, prepared, sub, slots, kernels.gemmWindowRows(), true, inputs.tab);
@@ -745,7 +747,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
 pub const GemmInputs = types.GemmInputs;
 
 const GemmKey = types.GemmKey;
-const gemm_cache_len = 8;
+const gemm_cache_len = 32;
 const GemmRing = struct {
     entries: [gemm_cache_len]?struct { key: GemmKey, inputs: GemmInputs } = @splat(null),
     next: usize = 0,
