@@ -681,6 +681,53 @@ test "dsv41 topk radix compact: K==0, n==0, all-identical rows, and compaction b
     }
 }
 
+test "dsv41 topkSplits: wide k=2048 solo splits from 262144, shared splits later, keeping the rows==1 floor" {
+    // The narrow k<=512 policy and rows>16 cap are unchanged.
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 131072, 512));
+    try testing.expectEqual(@as(usize, 8), topkSplits(4, 262144, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(17, 1048576, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 1048576, 2049));
+    // The old rows==1 wide arm stays below its 262144 upgrade.
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 16383, 2048));
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 16384, 2048));
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 262143, 2048));
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 262144, 2048));
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 1048576, 2048));
+    // Shared launches: rows <=4 split from 262144; rows 5..7 from 524288; rows 8..11 wait for 1M.
+    for ([_]usize{ 2, 3, 4 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262143, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 262144, 2048));
+    }
+    for ([_]usize{ 5, 7 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262144, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    for ([_]usize{ 8, 11 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 1048575, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    // Rows 12..16 split four ways from 524288, eight ways from 1M.
+    for ([_]usize{ 12, 16 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), topkSplits(rows, 262144, 2048));
+        try testing.expectEqual(@as(usize, 4), topkSplits(rows, 524288, 2048));
+        try testing.expectEqual(@as(usize, 8), topkSplits(rows, 1048576, 2048));
+    }
+    try testing.expectEqual(@as(usize, 1), topkSplits(17, 1048576, 2048));
+    // Other widths above 512 keep the old single-row up-to-4 split.
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 262144, 1024));
+    try testing.expectEqual(@as(usize, 1), topkSplits(4, 262144, 1024));
+    // Solo launches split every row <=16 eight ways from 262144; the rows==1 floor below it is unchanged.
+    for ([_]usize{ 5, 8, 9, 12, 16 }) |rows| {
+        try testing.expectEqual(@as(usize, 1), sel.topkSplitsWith(rows, 262143, 2048, .solo));
+        try testing.expectEqual(@as(usize, 8), sel.topkSplitsWith(rows, 262144, 2048, .solo));
+        try testing.expectEqual(@as(usize, 8), sel.topkSplitsWith(rows, 524288, 2048, .solo));
+    }
+    try testing.expectEqual(@as(usize, 4), sel.topkSplitsWith(1, 262143, 2048, .solo));
+    try testing.expectEqual(@as(usize, 1), sel.topkSplitsWith(17, 1048576, 2048, .solo));
+}
+
 test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long rows, ties and -inf included" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
@@ -766,6 +813,84 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
                 };
                 try testing.expectEqual(want, got[r * n_blocks + b]);
             }
+        }
+    }
+}
+
+test "dsv41 topk split: wide k=2048 splits match one threadgroup on ties, -inf and signed zeros" {
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    try probeTopk(sc.s);
+    const k: usize = 2048;
+    var prng = std.Random.DefaultPrng.init(0x70b7);
+    const rnd = prng.random();
+    for ([_]usize{ 16384 + 37, 131072 + 123, 262144 }) |n| {
+        const h = try testing.allocator.alloc(f32, 16 * n);
+        defer testing.allocator.free(h);
+        for (0..16) |row| {
+            const r = h[row * n ..][0..n];
+            switch (row % 4) {
+                // Quantized levels with ties, -inf gaps and signed zeros across every chunk edge.
+                0 => for (r, 0..) |*v, i| {
+                    v.* = if (i % 11 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 7 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else switch (i % 5) {
+                        0 => 0.25,
+                        1 => 0.5,
+                        2 => 1.0,
+                        3 => 2.0,
+                        else => -0.5,
+                    };
+                },
+                // Flat level with highs at both ends and a -inf prefix, so the cut falls inside one level.
+                1 => {
+                    @memset(r, 1.0);
+                    for (0..5) |j| {
+                        r[j] = 9.0 + @as(f32, @floatFromInt(j));
+                        r[n - 1 - j] = 7.0 + @as(f32, @floatFromInt(j));
+                    }
+                    r[n / 2] = 11.0;
+                    for (0..n / 5) |i| if (i % 3 == 0) {
+                        r[i] = -std.math.inf(f32);
+                    };
+                },
+                // Mostly -inf, sparse signed zeros above the tail and a 2000-value nonnegative tail whose cut includes zeros.
+                2 => {
+                    @memset(r, -std.math.inf(f32));
+                    for (n / 3..n - 2000) |i| if (i % 97 == 0) {
+                        r[i] = if (i % 2 == 0) 0.0 else -0.0;
+                    };
+                    for (n - 2000..n) |i| r[i] = @floatFromInt(i % 13);
+                },
+                // Quantized random levels with occasional -inf and signed zeros.
+                else => for (r, 0..) |*v, i| {
+                    v.* = if (i % 29 == 0)
+                        -std.math.inf(f32)
+                    else if (i % 31 == 0)
+                        (if (i % 2 == 0) -0.0 else 0.0)
+                    else
+                        @as(f32, @floatFromInt(rnd.uintLessThan(u32, 32))) * 0.125 - 2.0;
+                },
+            }
+        }
+        for ([_]usize{ 1, 2, 4, 8, 16 }) |L| {
+            const x = try sc.floats(h[0 .. L * n], &.{ ci(L), ci(n) });
+            try mlx.check(mlx.mlx_array_eval(x));
+            const want = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, 1)));
+            defer testing.allocator.free(want);
+            try testing.expectEqual(L * k, want.len);
+            for ([_]usize{ 2, 4, 8 }) |splits| {
+                if (n < splits * k) continue;
+                const got = try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, splits));
+                try testing.expectEqual(want.len, got.len);
+                try testing.expectEqualSlices(i32, want, got);
+            }
+            const via_policy = try sc_mod.hostI32(try topkIndices(&sc, x, k));
+            try testing.expectEqual(want.len, via_policy.len);
+            try testing.expectEqualSlices(i32, want, via_policy);
         }
     }
 }

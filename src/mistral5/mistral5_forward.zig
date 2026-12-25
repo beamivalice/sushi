@@ -974,7 +974,7 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
                 const r = g.req;
                 const cache = &r.cache.dsaSlice()[slot];
                 const p: c_int = @intCast(r.cache.pos);
-                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p, .shared);
                 if (r.offload_rt) |raw_rt| {
                     const rt = asOffload(raw_rt);
                     if (batch_rt == null) batch_rt = rt;
@@ -1034,7 +1034,8 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
             defer tmp.deinit();
             const cache = &r.cache.dsaSlice()[slot];
             const p: c_int = @intCast(r.cache.pos);
-            const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(base_off), @intCast(g.rows), cache.index, p);
+            const load: idx_mod.TopkLoad = if (groups.len <= attn_mod.batch_wave) .solo else .shared;
+            const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(base_off), @intCast(g.rows), cache.index, p, load);
             defer if (picks) |ids| api.free(ids);
             const a = try rowViews(&tmp, qkv, base_off, end);
             try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(base_off));
@@ -1074,7 +1075,7 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
                 defer tmp.deinit();
                 const cache = &r.cache.dsaSlice()[slot];
                 const p: c_int = @intCast(r.cache.pos);
-                const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p, .shared);
                 defer if (picks) |ids| api.free(ids);
                 const a = try rowViews(&tmp, qkv, off, end);
                 try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
@@ -1099,7 +1100,8 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
         defer api.free(kv_meta);
         var picks_arr: [attn_mod.batch_wave]?Arr = @splat(null);
         defer for (picks_arr[0..sub.len]) |p| if (p) |ids| api.free(ids);
-        try idx_mod.selectWave(o.s, &proj, @intCast(base_off), idx_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], kv_meta, picks_arr[0..sub.len]);
+        const wave_load: idx_mod.TopkLoad = if (groups.len <= attn_mod.batch_wave) .solo else .shared;
+        try idx_mod.selectWave(o.s, &proj, @intCast(base_off), idx_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], kv_meta, picks_arr[0..sub.len], wave_load);
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
         const a = try rowViews(&tmp, qkv, base_off, base_off + sub_rows);
