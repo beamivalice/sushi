@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const pool_mod = @import("../core/pool.zig");
 const format = @import("sushi_trellis").format;
 const encode = @import("encode.zig");
@@ -101,12 +102,12 @@ fn envDefaultOn(name: [*:0]const u8) bool {
 }
 
 pub fn svhRefitEnabled() bool {
-    if (builtin.is_test) if (svh_refit_override) |v| return v;
+    if (build_options.test_seams) if (svh_refit_override) |v| return v;
     return envDefaultOn("SUSHI_BENTO_SVH_REFIT");
 }
 
 pub fn gScaleV2Enabled() bool {
-    if (builtin.is_test) if (g_scale_v2_override) |v| return v;
+    if (build_options.test_seams) if (g_scale_v2_override) |v| return v;
     return envDefaultOn("SUSHI_BENTO_GSCALE_V2");
 }
 

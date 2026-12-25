@@ -204,7 +204,7 @@ pub fn sidecarMtpTokensWithBacking(
     return mtp;
 }
 
-fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) callconv(.c) void {
     const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
     tier.unpinKvpEntry(entry_id);
 }

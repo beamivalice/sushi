@@ -1409,11 +1409,24 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     var c = ModelConfig{};
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
     try t.expect(!c.ssdPrefetchAuto());
-    c.overrides.ssd_prefetch = 30;
+    c.overrides.ssd_prefetch = .{ .pct = 30 };
     try t.expectEqual(@as(u8, 30), c.ssdPrefetchPct());
+    try t.expect(!c.ssdPrefetchAuto());
+    // Model-settings `ssd_prefetch: "auto"` enables adaptive prefetch starting at 65%.
+    c.overrides.ssd_prefetch = .auto;
+    try t.expectEqual(@as(u8, 65), c.ssdPrefetchPct());
+    try t.expect(c.ssdPrefetchAuto());
+    try t.expect(c.ssdPrefetchOn());
+    // Explicit CLI flag still outranks model-settings `"auto"`.
     c.ssd_prefetch = .{ .pct = 0 };
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
-    // `auto` outranks the model setting: the adaptive credit starts at the plan's 65%.
+    try t.expect(!c.ssdPrefetchAuto());
+    try t.expect(!c.ssdPrefetchOn());
+    c.ssd_prefetch = .{ .pct = 40 };
+    try t.expectEqual(@as(u8, 40), c.ssdPrefetchPct());
+    try t.expect(!c.ssdPrefetchAuto());
+    // CLI `auto` outranks fixed model-settings override.
+    c.overrides.ssd_prefetch = .{ .pct = 30 };
     c.ssd_prefetch = .auto;
     try t.expectEqual(@as(u8, 65), c.ssdPrefetchPct());
     try t.expect(c.ssdPrefetchAuto());

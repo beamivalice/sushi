@@ -24,7 +24,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_cache_admin.zig` | Namespace listing, queued model clear, stale-root sweep, live `set_cap` |
 | `src/cache_stats.zig`, `src/disk_write_stats.zig` | Process-wide tier hit/eviction/residency atomics and per-kind SSD write/stored byte counters |
 | `src/restore_dump.zig`, `src/restore_tape.zig` | Restore diagnostics (`tests/diff_restore_dump.py`) and JSONL tape (`SUSHI_RESTORE_TAPE`, `tests/diff_restore_tape.py`) |
-| `src/<arch>/<arch>_prefix.zig` | Per-arch prefix adapters: `qwen4`, `dsv41`, `mistral5` |
+| `src/<arch>/*_prefix.zig` | Per-arch prefix adapters: `qwen4`, `dsv41`, `mistral5`, `hy4flash` (`hy4_prefix.zig`) |
 
 <a id="policy-format"></a>
 ## Policy and wire format
@@ -53,10 +53,10 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 - **`arraysOn(config)`**: Cooler stream (`cooler_side.stream`) for cached tensors, overriding caller streams so `prefix_vfs_tensors.loadTensors` scatters verified CAS blocks directly into Cooler Metal buffers (`engine.hostFilled`).
 - **`ramBacking(xfm)`**:
   - **`.snapshots`** (`qwen4`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
-  - **`.seats`** (served `dsv41` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
+  - **`.seats`** (served `dsv41` and `hy4flash` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
 - **Seat selection (`src/arch/prefix_controller.zig`)**: `take(views)` picks the free seat continuing the prompt furthest (`Turn.ownFrom`, ties to most recently used), else an unparked seat, else the LRU parked seat (flushed to SSD before reuse). `release(views, spare)` evicts the LRU parked seat, sparing the waiting prompt's continuation seat until last.
 - **Whole-state split-row tiers (`setDiskGrownSpec`, `points_hold_state = true`)**:
-  - `dsv41`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
+  - `dsv41` / `hy4flash`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
   - `mistral5`: `checkpoint_stride = 4096`, `points_hold_state = true`; a prefill holds `checkpointMax = 1` detached point + incoming, a RAM entry up to `entry_checkpoint_cap = 8` with [lean points](#lean-points).
   - When `--kv-offload on` is active, `dsv41`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
 
@@ -122,6 +122,7 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
   - `qwen4`: `gdn-f32-state-v1` (default) or `gdn-gate-f32-v1` (`--qwen-gdn 16`), plus `-loop-v2-t{T}-{digest}`, `-kvoff1`, `-pick`/`-cbias` when non-zero.
   - `dsv41`: includes `--drop-expert` digest, non-zero `-pick`/`-cbias`, drafter state, and kv-offload mode.
   - `mistral5`: `mistral5-gdp-dsa[-mtp][-i8gs16]-v3[-kvoff1]` + `-cbias` when non-zero.
+  - `hy4flash`: `hy41-state-v1` (`sym_i8_gs16` / BF16, zero `c_biases`) + `-cbias` when non-zero.
   - KV quant width is matched per manifest entry, not in the namespace.
 - **Media chain (`request_media.zig`, `prefix_policy.mediaShareLimit`)**: multimodal prompts key each entry by the cumulative content hash of its covered image/video spans plus first placeholder start (`MediaStamp`), allowing follow-up turns to reuse KV across earlier images. For images that still fall past the restored KV prefix (e.g. rolling-window pruning of an earlier image), each loaded `VisionEncoder` maintains a bounded host-RAM LRU embedding cache (`src/vision_emb_cache.zig`, 128 MiB–1 GiB scaled by system RAM, freed on unload) keyed by SHA-256 of the image payload + patch grid so unchanged images skip both encode-stage decode and GPU vision encoding with zero Metal wired-memory overhead.
 - **Stream discipline**: cache array ops run on `arraysStream` (Cooler engine stream when loaded on Cooler); lint `cache-gpu-stream` bans direct `gpuStream()` in `prefix_cache*.zig` and `ssm_cache.zig`.

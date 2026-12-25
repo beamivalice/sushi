@@ -581,7 +581,8 @@ test "cli: every short name is a published Sushi pack" {
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
-            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));
+            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
+            std.mem.startsWith(u8, a.repo, "beamster/Hy4.1-Flash-Sushi-STQ"));
     }
 }
 

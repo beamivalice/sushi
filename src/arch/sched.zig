@@ -59,7 +59,7 @@ pub const SlotConstView = sched_types.SlotConstView;
 pub const PublishCtx = sched_types.PublishCtx;
 pub const BatchCtx = sched_types.BatchCtx;
 
-fn syncParkedRaw(raw: *anyopaque) void {
+fn syncParkedRaw(raw: *anyopaque) callconv(.c) void {
     const entry: *model_registry.LoadedModel = @ptrCast(@alignCast(raw));
     if (comptime split.call_model_load_billing_extern) {
         billing_call.staticBillSyncParked(entry);
@@ -68,16 +68,16 @@ fn syncParkedRaw(raw: *anyopaque) void {
     }
 }
 
-fn setFusedSampleRaw(raw: *anyopaque, token: ?i32) void {
+fn setFusedSampleRaw(raw: *anyopaque, has_token: bool, token: i32) callconv(.c) void {
     const slot: *Slot = @ptrCast(@alignCast(raw));
-    slot.setFusedSample(token);
+    slot.setFusedSample(if (has_token) token else null);
 }
 
-fn publishSpecBlockRaw(sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *Generator, tokens: []const u32) void {
+fn publishSpecBlockRaw(sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *Generator, tokens_ptr: [*]const u32, tokens_len: usize) callconv(.c) void {
     if (comptime split.call_scheduler_extern) unreachable;
     const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
     const slot: *Slot = @ptrCast(@alignCast(slot_raw));
-    @import("module_root").scheduler_backend.scheduler.publishSpeculativeBlock(sch, slot, gen, tokens);
+    @import("module_root").scheduler_backend.scheduler.publishSpeculativeBlock(sch, slot, gen, tokens_ptr[0..tokens_len]);
 }
 
 pub fn batchCtx(sch: *Scheduler) BatchCtx {

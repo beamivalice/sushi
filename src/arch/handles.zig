@@ -102,7 +102,7 @@ pub const VerifyQsaSavedBox = OpaqueBox(256, 8);
 pub const RequestRef = struct {
     tag: Tag,
     ptr: *anyopaque,
-    position_fn: *const fn (*const anyopaque) usize,
+    position_fn: *const fn (*const anyopaque) callconv(.c) usize,
 
     pub fn arch(self: RequestRef) Tag {
         return self.tag;
@@ -122,30 +122,64 @@ pub const SlotRequest = struct {
     tag: Tag,
     ptr: *anyopaque,
     allocator: std.mem.Allocator,
-    deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
-    reset_fn: *const fn (*anyopaque) void,
-    resident_bytes_fn: *const fn (*const anyopaque) u64,
-    position_fn: *const fn (*const anyopaque) usize,
+    deinit_fn: *const fn (*anyopaque, *const std.mem.Allocator) callconv(.c) void,
+    reset_fn: *const fn (*anyopaque) callconv(.c) void,
+    resident_bytes_fn: *const fn (*const anyopaque) callconv(.c) u64,
+    position_fn: *const fn (*const anyopaque) callconv(.c) usize,
 
     pub fn create(comptime tag: Tag, allocator: std.mem.Allocator, value: anytype) !SlotRequest {
         const T = @TypeOf(value);
         const p = try allocator.create(T);
         p.* = value;
         const Ops = struct {
-            fn deinitImpl(raw: *anyopaque, a: std.mem.Allocator) void {
+            fn deinitImpl(raw: *anyopaque, a: *const std.mem.Allocator) callconv(.c) void {
                 const typed: *T = @ptrCast(@alignCast(raw));
                 typed.deinit();
                 a.destroy(typed);
             }
-            fn resetImpl(raw: *anyopaque) void {
+            fn resetImpl(raw: *anyopaque) callconv(.c) void {
                 const typed: *T = @ptrCast(@alignCast(raw));
                 typed.reset();
             }
-            fn residentBytesImpl(raw: *const anyopaque) u64 {
+            fn residentBytesImpl(raw: *const anyopaque) callconv(.c) u64 {
                 const typed: *const T = @ptrCast(@alignCast(raw));
                 return typed.residentBytes();
             }
-            fn positionImpl(raw: *const anyopaque) usize {
+            fn positionImpl(raw: *const anyopaque) callconv(.c) usize {
+                const typed: *const T = @ptrCast(@alignCast(raw));
+                return if (comptime @hasDecl(T, "position")) typed.position() else typed.offset;
+            }
+        };
+        return .{
+            .tag = tag,
+            .ptr = p,
+            .allocator = allocator,
+            .deinit_fn = &Ops.deinitImpl,
+            .reset_fn = &Ops.resetImpl,
+            .resident_bytes_fn = &Ops.residentBytesImpl,
+            .position_fn = &Ops.positionImpl,
+        };
+    }
+
+    /// Host-only (`vtable_builder.buildHost`) constructor: omits GPU forward teardown
+    /// (`typed.deinit()` / `typed.reset()`) so CPU-only host test binaries that do not link
+    /// `*_forward.o` can exercise `init_request` without unresolved `sushi_<arch>_forward_*` externs.
+    pub fn createHost(comptime tag: Tag, allocator: std.mem.Allocator, value: anytype) !SlotRequest {
+        comptime if (!@import("builtin").is_test) @compileError("SlotRequest.createHost is host-test-only");
+        const T = @TypeOf(value);
+        const p = try allocator.create(T);
+        p.* = value;
+        const Ops = struct {
+            fn deinitImpl(raw: *anyopaque, a: *const std.mem.Allocator) callconv(.c) void {
+                const typed: *T = @ptrCast(@alignCast(raw));
+                a.destroy(typed);
+            }
+            fn resetImpl(_: *anyopaque) callconv(.c) void {}
+            fn residentBytesImpl(raw: *const anyopaque) callconv(.c) u64 {
+                const typed: *const T = @ptrCast(@alignCast(raw));
+                return typed.residentBytes();
+            }
+            fn positionImpl(raw: *const anyopaque) callconv(.c) usize {
                 const typed: *const T = @ptrCast(@alignCast(raw));
                 return if (comptime @hasDecl(T, "position")) typed.position() else typed.offset;
             }
@@ -180,7 +214,7 @@ pub const SlotRequest = struct {
     }
 
     pub fn deinit(self: *SlotRequest) void {
-        self.deinit_fn(self.ptr, self.allocator);
+        self.deinit_fn(self.ptr, &self.allocator);
     }
 
     pub fn reset(self: *SlotRequest) void {
@@ -213,7 +247,7 @@ pub const PrefixCacheState = struct {
     tag: ?Tag = null,
     ptr: ?*anyopaque = null,
     type_hash: u64 = 0,
-    deinit_fn: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+    deinit_fn: ?*const fn (*anyopaque, *const std.mem.Allocator) callconv(.c) void = null,
 
     pub fn get(self: *const PrefixCacheState, comptime tag: Tag, comptime T: type) ?*const T {
         const expected = comptime opaque_box.typeIdentityHash(T);
@@ -237,9 +271,9 @@ pub const PrefixCacheState = struct {
         p.* = .{};
         if (self.ptr != null) self.deinit(allocator);
         const Ops = struct {
-            fn destroy(raw: *anyopaque, a: std.mem.Allocator) void {
+            fn destroy(raw: *anyopaque, a: *const std.mem.Allocator) callconv(.c) void {
                 const typed: *T = @ptrCast(@alignCast(raw));
-                typed.deinit(a);
+                typed.deinit(a.*);
                 a.destroy(typed);
             }
         };
@@ -252,7 +286,7 @@ pub const PrefixCacheState = struct {
 
     pub fn deinit(self: *PrefixCacheState, allocator: std.mem.Allocator) void {
         if (self.ptr) |p| {
-            if (self.deinit_fn) |f| f(p, allocator);
+            if (self.deinit_fn) |f| f(p, &allocator);
         }
         self.* = .{};
     }

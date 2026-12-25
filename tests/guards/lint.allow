@@ -6,7 +6,6 @@ undefined-nested-write src/qwen4/qwen4_generate_test.zig:MTP_continuation_releas
 conn-read-unbounded src/http_conn.zig:rebindLocalIoIf swaps read_state.interface.vtable across compile units without reading from the socket
 conn-read-unbounded src/http_conn.zig:restore restores read_state.interface.vtable on cross-unit exit without reading from the socket
 std-xxhash3 src/xxh3.zig:- the short inputs (240 bytes and under) and the tests' reference values
-scope-state src/dsv41/dsv41_pipelines.zig:init a test fixture's load, in a file that is not a test file: it turns the engine on for its tests' span
 template-superlinear-std src/template/template.zig:expectLimit a test helper: finds the expected words in a diagnostic
 template-superlinear-std src/template/template.zig:expectFinderAgrees a test helper: std.mem is the oracle the finder must agree with
 json-unchecked-shape src/completions.zig:completeIds parses the object literal it formats one line above
@@ -38,8 +37,6 @@ array-unowned-across-try src/cooler_warm.zig:spliceAhead spliceVisionRows takes 
 array-unowned-across-try src/ubench_shared.zig:runTrunkPrefill a bench setup that fails ends the ubench process, which holds no pool beyond it
 array-unowned-across-try src/trellis_ubench/ubench.zig:runTrunkRows a bench setup that fails ends the ubench process, which holds no pool beyond it
 array-unowned-across-try src/trellis_ubench/ubench.zig:runLaunchTable a bench setup that fails ends the ubench process, which holds no pool beyond it
-caught-error-unsettled src/scheduler/decode_tick.zig:runSingleTick the reasoning protocol's own errors, raised by host code; the checkErrorDecode right after reads the tick's latch
-caught-error-unsettled src/scheduler/decode_tick.zig:runBatchedDecodeTickInner a host append after the group's forward: a latch pending then is the group's, which runBatchedDecodeTick's checkErrorDecode reads for every row
 promise-active src/kld.zig:runCompareSummary a report of the memory a KLD run measured, no promise
 promise-active src/server.zig:sampleGauges the metrics gauges report the allocators' counters, no promise
 promise-active src/prefill_job.zig:prefillMem the prefill-trace log line reports the counters, no promise

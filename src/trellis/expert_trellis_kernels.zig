@@ -45,8 +45,8 @@ pub fn prefillFastOn() bool {
     return prefill_fast_override orelse true;
 }
 
-/// A narrowing routed NAX GEMM (`out_dim < in_dim`: gate and up) runs column tiles fastest once its window table holds
-/// at least this many padded rows (`nwin * win`); below it, and on down, windows run fastest. The table's size follows
+/// Narrowing GEMMs and the Ultra 1536-square path run column tiles fastest once the table holds
+/// at least this many padded rows (`nwin * win`). Below it, windows run fastest. The table's size follows
 /// only the chunk's rows and the group's expert count, so the warm's widest and narrowest chunks make both pipelines.
 /// Tests lower it to reach the column-tiles arm on a small fixture.
 pub var gemm_xy_min_padded_rows: c_int = 32768;
@@ -69,8 +69,8 @@ fn shapeGridOn() bool {
 /// transpose). Grid order changes no product: every arm writes the same bytes.
 pub fn gemmGridYx(in_dim: c_int, out_dim: c_int, nwin: c_int, win: c_int) bool {
     if (!prefillFastOn() or nwin <= 1) return false;
-    if (!shapeGridOn() or out_dim >= in_dim) return true;
-    return @as(i64, nwin) * win < gemm_xy_min_padded_rows;
+    if (!shapeGridOn()) return true;
+    return policy.gemmWindowsFirst(in_dim, out_dim, nwin, win, gemm_xy_min_padded_rows, device.current().class);
 }
 
 /// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
@@ -454,11 +454,11 @@ const FinishKey = struct { dim: c_int, topk: c_int, out_dt: mlx.mlx_dtype };
 
 var finish_cfgs: kernel_src.CfgCache(FinishKey, 8) = .{};
 
-var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_sorted_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
-var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_simdmat_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
-var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 8) = .{};
+var gemm_nax_cfgs: kernel_src.CfgCache(GemmSortedKey, 64) = .{};
 
 const GemmNaxI8Key = struct { in_dim: c_int, out_dim: c_int, rows: c_int, win: c_int, n: u32, inv_sw_h_bits: u16 };
 
@@ -544,13 +544,13 @@ pub fn m16F16KparForce() ?bool {
     return env_m16_f16_kpar.getDual("SUSHI_TRELLIS_M16_F16", "SUSHI_EXL3_M16_F16");
 }
 
-/// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128` unfused / `BM=32, BN=128` fused) on/off (`null` = ON).
+/// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128`) on/off (`null` = ON).
 var dense_i8_fast_force_local: ?bool = null;
 pub inline fn denseI8FastForcePtr() *?bool {
     return if (comptime build_options.test_seams) &types.testFlags().dense_i8_fast_force else &dense_i8_fast_force_local;
 }
 
-/// Minimum row count where decode-once dense INT8 NAX (`BM=32`) amortizes over zero-scratch on-the-fly decode.
+/// Minimum row count where decode-once dense INT8 NAX amortizes over zero-scratch on-the-fly decode.
 pub const DENSE_I8_FAST_MIN_ROWS: c_int = 32;
 
 /// Default maximum weight count for direct `innerDenseNaxI8View` decode-once (`1 << 26` weights = `64 MiB` of `int8`,
@@ -593,7 +593,7 @@ pub fn denseI8FastEnabled() bool {
     return denseI8FastForcePtr().* orelse true;
 }
 
-/// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG unfused / `BM=32, BN=128` 4-SG fused) can serve
+/// Whether the decode-once dense INT8 NAX path (`BM=64, BN=128` 8-SG) can serve
 /// stream `s`. Cooler (`host_side.of(s) == 1`) requires `sushi_trellis_dense_i8_decode` / `sushi_trellis_dense_i8_gemm` /
 /// `sushi_trellis_dense_i8_gemm_fused` registered in `metallib_trellis_dense.zig`.
 pub fn denseI8FastServes(s: mlx.mlx_stream) bool {
@@ -985,7 +985,15 @@ fn getGemmSimdmatKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_
     };
 }
 
-fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 8), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
+/// Maps a sorted-GEMM window limit and row count to the tightest precompiled
+/// `k4_gemm_simdmat` / `_tm` `WIN` variant (`16` or `32` in `metallib_trellis_moe.zig`).
+/// `GEMM_SIMDMAT_SOURCE` drops any window with `wnlive > WIN` and caps its switch at 32 rows,
+/// so `16` is safe iff `win <= 16` or `n <= 16` (cutting EstRegs ~325->~281 and O2 stack 432B->168B).
+pub fn simdmatWindowRows(n: c_int, win: c_int) c_int {
+    return if (win <= 16 or n <= 16) 16 else 32;
+}
+
+fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 64), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
     if (cache.get(key)) |c| return c;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -1337,7 +1345,8 @@ pub fn residentGemmSortedFor(
     if (!use_f16_kpar and @rem(out_dim, 128) != 0) return error.BadTrellisShape;
     const sparse = want_bm16 and bn128.serves(tiles, order);
     const grid_yx = gemmGridYx(sh[1], out_dim, tab.nwin, win);
-    const eff_win: c_int = if (grid_yx) win + 65536 else win;
+    const grouped = use_f16_kpar and tab.group_grid != null;
+    const eff_win = WindowTable.encodedWin(win, grid_yx, grouped);
     const tg_threads: c_int = if (use_f16_kpar) 256 else 128;
     const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw, .threads = tg_threads };
     const cfg = resident_gemm_cfgs.get(key) orelse blk: {
@@ -1353,8 +1362,9 @@ pub fn residentGemmSortedFor(
     };
     if (use_f16_kpar or (xs != null and !sparse)) {
         const col_tgs = @divExact(out_dim, 32);
-        const gx = std.math.mul(c_int, if (grid_yx) tab.nwin else col_tgs, tg_threads) catch return error.BadTrellisShape;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (grid_yx) col_tgs else tab.nwin, 1));
+        const width = if (grouped) tab.group_grid.? else tab.nwin;
+        const gx = std.math.mul(c_int, if (grid_yx) width else col_tgs, tg_threads) catch return error.BadTrellisShape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (grid_yx) col_tgs else width, 1));
     } else {
         const dims = try bn128.grid(out_dim, tab.nwin, grid_yx);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dims[0], dims[1], 1));
@@ -1798,7 +1808,7 @@ pub fn innerDenseNaxI8FastW(s: mlx.mlx_stream, x: PreparedI8, a: DenseI8Args, w:
     return out;
 }
 
-/// Decode-once `BM=32, BN=128` 4-SG dense INT8 NAX GEMM with fused `half`-rounded `H128 * svh` epilogue,
+/// Decode-once `BM=64, BN=128` 8-SG dense INT8 NAX GEMM with fused `half`-rounded `H128 * svh` epilogue,
 /// returning `[rows, groups * out_dim]` when `row_major_out` else `[groups * rows, out_dim]` in `out_dt`.
 pub fn denseNaxI8FastFused(
     s: mlx.mlx_stream,
@@ -1959,9 +1969,12 @@ fn gemmSortedInto(
         mlx.dropLatchedErrorUnless(had_error);
     }
     // x feeds `simdgroup_matrix<half>` as stored, so only f16 activations take the matrix body.
-    if ((gemm_simdmat_force orelse true) and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
-        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, key);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
+    if ((gemm_simdmat_force orelse true) and @rem(out_dim, 64) == 0 and mlx.mlx_array_dtype(x) == .float16) {
+        const smat_win = simdmatWindowRows(n, win);
+        const smat_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = smat_win, .n = rate.n };
+        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, smat_key);
+        const gx = std.math.mul(c_int, @divExact(out_dim, 64), 128) catch return error.BadTrellisShape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, tab.nwin, 1));
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {
             gemm_simdmat_engaged = true;
@@ -2010,7 +2023,7 @@ pub fn prepareIndexedI8(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_arr
     const in_dim = xsh[xsh.len - 1];
     if (topk <= 0 or in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadTrellisShape;
     if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadTrellisShape;
-    const grid_y = try gridSlotsY(topk);
+    const grid_y = src_i8.prepareI8GridY(topk);
     var x = x_in;
     var owned = false;
     if (xsh.len == 1) {

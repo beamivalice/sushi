@@ -925,8 +925,8 @@ const Into = struct {
         }
     }
 
-    fn onMeta(ctx: *anyopaque, file_layers: usize) @import("../err_name.zig").Result(void) {
-        const Res = @import("../err_name.zig").Result(void);
+    fn onMeta(ctx: *anyopaque, file_layers: usize) callconv(.c) @import("../err_name.zig").CResult {
+        const Res = @import("../err_name.zig").CResult;
         const self: *Into = @ptrCast(@alignCast(ctx));
         const cur_has_ds = self.m.dspark != null;
         const extra = if (model.currentState(self.m) catch null) |st| st.extra_rings.len else 0;
@@ -934,13 +934,13 @@ const Into = struct {
         if (file_layers == cur_layers) {
             self.saved_has_ds = cur_has_ds;
             self.cross_dspark = false;
-            return Res.of({});
+            return Res.success();
         }
         const alt_layers = 2 * store.slotCountWithExtra(&self.m.cfg, !cur_has_ds, extra);
         if (self.m.cfg.n_mtp > 0 and file_layers == alt_layers) {
             self.saved_has_ds = !cur_has_ds;
             self.cross_dspark = true;
-            return Res.of({});
+            return Res.success();
         }
         return Res.fail(self.fail(error.Dsv41CheckpointMismatch));
     }
@@ -958,9 +958,19 @@ const Into = struct {
         return buf;
     }
 
-    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../safetensors.zig").Named) @import("../err_name.zig").Result(?[]u8) {
-        const Res = @import("../err_name.zig").Result(?[]u8);
-        return Res.from(destInner(ctx, li, field, row, t));
+    fn dest(ctx: *anyopaque, li: usize, field: u8, row: usize, t: *const @import("../safetensors.zig").Named, out_ptr: *?[*]u8, out_len: *usize) callconv(.c) @import("../err_name.zig").CResult {
+        const Res = @import("../err_name.zig").CResult;
+        const self: *Into = @ptrCast(@alignCast(ctx));
+        if (field > 1) return Res.fail(self.fail(error.Dsv41CheckpointMismatch));
+        const res = destInner(ctx, li, @intCast(field), row, t.*) catch |e| return Res.fail(e);
+        if (res) |slice| {
+            out_ptr.* = slice.ptr;
+            out_len.* = slice.len;
+        } else {
+            out_ptr.* = null;
+            out_len.* = 0;
+        }
+        return Res.success();
     }
 
     fn destInner(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../safetensors.zig").Named) anyerror!?[]u8 {
@@ -1143,7 +1153,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
     try finishDiskRestore(d, m, job, ids, all_counts);
 }
 
-fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
+fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) callconv(.c) void {
     const tier: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(ctx.?));
     tier.unpinKvpEntry(entry_id);
 }

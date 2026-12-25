@@ -56,14 +56,14 @@ fn capDownDevicePreparedNsg(targs: []const custom.RuntimeTarg) bool {
     return nsg == 4 or ((nsg == 6 or nsg == 8 or nsg == 16) and @rem(k_tiles, 2 * @as(i64, nsg)) == 0);
 }
 
-fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool, comptime lowreg: bool, comptime nsg: bool) ![]u8 {
+fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool, comptime nsg: bool) ![]u8 {
     const down = (kind == .down or kind == .down_prepared);
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
     const rates: []const i32 = &common.served_scalar_rates;
 
     const base_str: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
-            2 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 2) else if (lowreg) try src_fused.pairPreparedGroupedLowRegSourceAlloc(a, 2) else try src_fused.pairPreparedGroupedSourceAlloc(a, 2),
+            2 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 2) else try src_fused.pairPreparedGroupedSourceAlloc(a, 2),
             4 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 4) else try src_fused.pairPreparedGroupedSourceAlloc(a, 4),
             else => unreachable,
         },
@@ -190,6 +190,11 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         );
     }
 
+    const unified_g2 = (group == 2) and (kind == .pair_prepared or kind == .down_prepared);
+    if (unified_g2) {
+        body = try rg_kernels.stripG2PerArmEpilogue(a, body, !down);
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     if (split_proj) {
@@ -206,9 +211,14 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         for (rates, 0..) |r, ri| {
             try out.print(a, "case {d}u: if (((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, common.fc_rate_mask_u, ri, r });
             try out.appendSlice(a, body);
-            try out.appendSlice(a, "\n} break;\n");
+            try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
-        try out.appendSlice(a, "default: break;\n}\n");
+        if (unified_g2) {
+            try out.appendSlice(a, "default: return;\n}\n");
+            try out.appendSlice(a, rg_kernels.g2UnifiedEpilogue(true, nsg));
+        } else {
+            try out.appendSlice(a, "default: break;\n}\n");
+        }
         if (group == 0) try out.appendSlice(a, base[z + 1 ..]);
         return out.toOwnedSlice(a);
     }
@@ -220,9 +230,14 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         for (rates, 0..) |r, ri| {
             try out.print(a, "case {d}u: if ((as_type<uint>(FC_I{d}) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, ri, r });
             try out.appendSlice(a, body);
-            try out.appendSlice(a, "\n} break;\n");
+            try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
-        try out.appendSlice(a, "default: break;\n}\n");
+        if (unified_g2) {
+            try out.appendSlice(a, "default: return;\n}\n");
+            try out.appendSlice(a, rg_kernels.g2UnifiedEpilogue(false, nsg));
+        } else {
+            try out.appendSlice(a, "default: break;\n}\n");
+        }
     } else {
         // Single MSL projection loop with one 30-case rate switch instead of Zig-unrolling 2x copies.
         // The combined FC_I46|FC_I47 guard lets Metal PSO specialization DCE every inactive rate first,
@@ -304,7 +319,7 @@ fn srcRg(comptime kind: common.RgKind, comptime group: u32, comptime lowreg: boo
     const use_nsg = (kind == .pair_prepared and !lowreg and group <= 2) or (kind == .down_prepared and group <= 2);
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const full = try buildMixedRateBody(a, kind, group, false, lowreg, use_nsg);
+            const full = try buildMixedRateBody(a, kind, group, false, use_nsg);
             defer a.free(full);
             var folded: []const u8 = try rg_kernels.foldResidentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
             if (kind == .pair and group == 0) {
@@ -411,7 +426,7 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
     const use_nsg = group <= 4;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true, false, use_nsg);
+            const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true, use_nsg);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, routed, "threadgroups_per_grid.y", "FZ_AY") else routed;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
@@ -491,7 +506,7 @@ fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false, false);
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
@@ -574,11 +589,11 @@ const pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM &
     \\
 ;
 
-fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime lowreg: bool) ?custom.SourceFn {
+fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, lowreg, false);
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const lane_b = try buildFzPartBArm(a, if (is_down) src_fused.DOWN_LANE_COOP_SOURCE else src_fused.LANE_PAIR_SOURCE, null);
             const one_b = try buildFzPartBArm(a, if (is_down) src_fused.ONE_ROW_COOP_SOURCE else src_fused.ONE_ROW_PAIR_SOURCE, null);
@@ -717,7 +732,7 @@ fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime wi
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_body: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false, false, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -795,7 +810,7 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_raw: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false, false, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -873,7 +888,7 @@ fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, compti
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_raw: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false, false, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -1017,7 +1032,7 @@ fn fzPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
     return .{
         .name = "sushi_trellis_fz_pair" ++ g_s,
         .header_fn = hdrFzStage(),
-        .source_fn = srcFzStage(false, group, lowreg),
+        .source_fn = srcFzStage(false, group),
         .inputs = &.{
             common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),  common.inSlot("s_slots", common.fix(.uint32)),
@@ -1038,7 +1053,7 @@ fn fzDownSpec(comptime group: u32) KernelSpec {
     return .{
         .name = "sushi_trellis_fz_down" ++ g_s,
         .header_fn = hdrFzStage(),
-        .source_fn = srcFzStage(true, group, false),
+        .source_fn = srcFzStage(true, group),
         .inputs = &.{
             common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_slots", common.fix(.uint32)),

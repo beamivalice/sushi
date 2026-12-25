@@ -1,7 +1,7 @@
 # Static Cooler Bill & D97 Arena Architecture
 
 > [!NOTE]
-> **Status: Shipped (Stages 1–8 via Unified D97 Arenas).** Static-bill accounting (`src/billing/static_bill.zig`, `src/billing/ledger.zig`) and unified D97 first-fit arenas (`src/tensor/plan/`) serve `dsv41` and `qwen4`. Offline `sushi memory-bill <pack>` (`src/memory_bill.zig`) and S6 per-GPU margins (`src/billing/machine.zig`) are active.
+> **Status: Shipped (Stages 1–8 via Unified D97 Arenas).** Static-bill accounting (`src/billing/static_bill.zig`, `src/billing/ledger.zig`) and unified D97 first-fit arenas (`src/tensor/plan/`) serve `dsv41`, `qwen4`, and `hy4flash`. Offline `sushi memory-bill <pack>` (`src/memory_bill.zig`) and S6 per-GPU margins (`src/billing/machine.zig`) are active.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill), [engine-own-forward](engine-own-forward.md), [engine-arch-seam](engine-arch-seam.md).
 
@@ -14,6 +14,7 @@ Verified against `src/arch/registry.zig`, `src/arch/config.zig`, and `src/billin
 | `dsv41` (`deepseek_v41`) | Cooler only | Yes | `dsv41_plan.zig` (`dsv41-halves-v4`) | `512..16384` (2048; widens to 8192 via `ledgerWideChunkMax`) | `dsv41_bill.zig`; tail-aliases wide arena on streamed STQ/CED; supports `--kv-offload` |
 | `qwen4` (`qwen4_exp`, `qwen4_moe`) | Cooler only | Yes (STQ/EXL3 & BF16) | `qwen4_plan.zig` (`qwen4-v6`) | `512..16384` (4096) | `qwen4_bill.zig`; `qwen4_cooler.coolerGap` refuses unsupported pack formats at load; supports `--kv-offload` |
 | `mistral5` (`mistral5`, `mistral_large5`) | Cooler only | **No** (off-ledger) | None yet | Dynamic (`prefillChunkCap`) | `mistral5_bill.zig` defines `ledgerTerms` internally, but `mistral5/arch.zig` routes via `request_bill` / `transient_reserve` on Cooler's pool (per-model `M` ceiling via `policy.effectiveCeilingForConfig` + `ModelRegistry.off_ledger_resident_bytes`); supports `--kv-offload` |
+| `hy4flash` (`hy_v4_flash`) | Cooler only | Yes | `hy4_plan.zig` (`hy4flash-v5`) | `512..16384` (8192) | `hy4_ledger.zig`; `sym_i8_gs16` (`704 B/tok/L`) / BF16 latent cache, DFly2.1 verify reservations, FAST8/BF16 vision encode arena |
 
 <a id="contract"></a>
 ## 1. Contract (C1–C5)

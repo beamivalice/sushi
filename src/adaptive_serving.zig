@@ -67,7 +67,7 @@ pub const Runtime = struct {
             .onAbort = onAbortCb,
             .inFlight = detachedWork,
             .roomMib = roomMib,
-            .buildId = buildId,
+            .buildId = buildIdCb,
         });
         self.distributed = .init(false);
         self.budget_lock = .init;
@@ -146,7 +146,7 @@ fn cast(ctx: *anyopaque) *Runtime {
     return @ptrCast(@alignCast(ctx));
 }
 
-pub fn distributedActive(ctx: *anyopaque) bool {
+pub fn distributedActive(ctx: *anyopaque) callconv(.c) bool {
     return cast(ctx).distributed.load(.acquire);
 }
 
@@ -154,9 +154,15 @@ fn buildId(_: *anyopaque) []const u8 {
     return @import("round_cost.zig").engineBuildId();
 }
 
+fn buildIdCb(ctx: *anyopaque, out_len: *usize) callconv(.c) [*]const u8 {
+    const id = buildId(ctx);
+    out_len.* = id.len;
+    return id.ptr;
+}
+
 // The controller holds its admission lock. A disconnected Responses request may
 // still occupy a scheduler slot after its handler has left.
-fn detachedWork(ctx: *anyopaque) u32 {
+fn detachedWork(ctx: *anyopaque) callconv(.c) u32 {
     const rt = cast(ctx);
     const sch = rt.scheduler;
     sch.queue_mu.lockUncancelable(sch.io);
@@ -164,12 +170,13 @@ fn detachedWork(ctx: *anyopaque) u32 {
     return sch.in_flight -| rt.controller.in_flight;
 }
 
-fn roomMib(_: *anyopaque) ?u64 {
+fn roomMib(_: *anyopaque, out: *u64) callconv(.c) bool {
     const bytes = (if (comptime split.call_model_load_billing_extern)
         billing_call.billingPreflightAvailableNow()
     else
-        @import("module_root").model_load_billing_backend.billing_machine.preflightAvailableNow()) orelse return null;
-    return bytes >> 20;
+        @import("module_root").model_load_billing_backend.billing_machine.preflightAvailableNow()) orelse return false;
+    out.* = bytes >> 20;
+    return true;
 }
 
 const Work = struct {
@@ -204,7 +211,7 @@ const Work = struct {
         of(ctx).signal(null);
     }
 
-    fn cancelled(ctx: *anyopaque) void {
+    fn cancelled(ctx: *anyopaque) callconv(.c) void {
         const w = of(ctx);
         defer w.drop();
         if (w.action != .release) _ = w.runtime.controller.formationFailed(w.spec.n, .cancelled, null);
@@ -232,7 +239,7 @@ const Work = struct {
         return true;
     }
 
-    fn run(ctx: *anyopaque) void {
+    fn run(ctx: *anyopaque) callconv(.c) void {
         const w = of(ctx);
         defer w.drop();
         if (w.action == .release) {
@@ -355,16 +362,16 @@ fn onAbort(ctx: *anyopaque, n: u64) mode.TeardownError!void {
     return onTp1(ctx, n);
 }
 
-fn onFormCb(ctx: *anyopaque, spec: mode.FormSpec) err_name.Result(void) {
-    return .from(onForm(ctx, spec));
+fn onFormCb(ctx: *anyopaque, spec: *const mode.FormSpec) callconv(.c) err_name.CResult {
+    return .from(onForm(ctx, spec.*));
 }
-fn onJoinCb(ctx: *anyopaque, spec: mode.FormSpec) err_name.Result(void) {
-    return .from(onJoin(ctx, spec));
+fn onJoinCb(ctx: *anyopaque, spec: *const mode.FormSpec) callconv(.c) err_name.CResult {
+    return .from(onJoin(ctx, spec.*));
 }
-fn onTp1Cb(ctx: *anyopaque, n: u64) err_name.Result(void) {
+fn onTp1Cb(ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult {
     return .from(onTp1(ctx, n));
 }
-fn onAbortCb(ctx: *anyopaque, n: u64) err_name.Result(void) {
+fn onAbortCb(ctx: *anyopaque, n: u64) callconv(.c) err_name.CResult {
     return .from(onAbort(ctx, n));
 }
 
@@ -381,26 +388,29 @@ fn budget(rt: *Runtime) transfer.Budget {
     return .{ .ctx = rt, .acquire = reserveCb, .relinquish = relinquish };
 }
 
-fn identityCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
-    return .from(identity(ctx));
+fn identityCb(ctx: *anyopaque, out: *transfer.Identity) callconv(.c) err_name.CResult {
+    out.* = identity(ctx) catch |err| return .fail(err);
+    return .success();
 }
-fn exportIdentityCb(ctx: *anyopaque) err_name.Result(transfer.Identity) {
-    return .from(exportIdentity(ctx));
+fn exportIdentityCb(ctx: *anyopaque, out: *transfer.Identity) callconv(.c) err_name.CResult {
+    out.* = exportIdentity(ctx) catch |err| return .fail(err);
+    return .success();
 }
-fn headroomCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+fn headroomCb(ctx: *anyopaque, bytes: u64) callconv(.c) err_name.CResult {
     return .from(headroom(ctx, bytes));
 }
-fn reserveCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+fn reserveCb(ctx: *anyopaque, bytes: u64) callconv(.c) err_name.CResult {
     return .from(reserve(ctx, bytes));
 }
-fn reserveParkCb(ctx: *anyopaque, bytes: u64) err_name.Result(void) {
+fn reserveParkCb(ctx: *anyopaque, bytes: u64) callconv(.c) err_name.CResult {
     return .from(reservePark(ctx, bytes));
 }
-fn exportSessionCb(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms: ?u64) err_name.Result(transfer.Snapshot) {
-    return .from(exportSession(ctx, a, session, ms));
+fn exportSessionCb(ctx: *anyopaque, a: *const std.mem.Allocator, session_ptr: [*]const u8, session_len: usize, has_ms: bool, ms: u64, out: *transfer.Snapshot) callconv(.c) err_name.CResult {
+    out.* = exportSession(ctx, a.*, session_ptr[0..session_len], if (has_ms) ms else null) catch |err| return .fail(err);
+    return .success();
 }
-fn importSessionCb(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, ms: ?u64) err_name.Result(void) {
-    return .from(importSession(ctx, session, view, ms));
+fn importSessionCb(ctx: *anyopaque, session_ptr: [*]const u8, session_len: usize, view: *const transfer.Decoded, has_ms: bool, ms: u64) callconv(.c) err_name.CResult {
+    return .from(importSession(ctx, session_ptr[0..session_len], view.*, if (has_ms) ms else null));
 }
 
 fn identity(ctx: *anyopaque) !transfer.Identity {
@@ -458,7 +468,7 @@ fn reserveChecked(rt: *Runtime, bytes: u64, check: *const fn (*anyopaque, u64) a
     }
 }
 
-fn relinquish(_: *anyopaque, bytes: u64) void {
+fn relinquish(_: *anyopaque, bytes: u64) callconv(.c) void {
     if (bytes == 0) return;
     if (comptime split.call_model_load_billing_extern) {
         billing_call.billingTransferBytesSub(bytes);
@@ -493,7 +503,7 @@ const SnapshotWork = struct {
         } else w.output = try arch_sched.capture(arch_sched.loadedView(lm), w.allocator, w.session, budget(w.rt));
     }
 
-    fn run(ctx: *anyopaque) void {
+    fn run(ctx: *anyopaque) callconv(.c) void {
         const w: *SnapshotWork = @ptrCast(@alignCast(ctx));
         w.execute() catch |err| {
             w.failure = err;
@@ -501,7 +511,7 @@ const SnapshotWork = struct {
         w.done.set(w.rt.scheduler.io);
     }
 
-    fn cancel(ctx: *anyopaque) void {
+    fn cancel(ctx: *anyopaque) callconv(.c) void {
         const w: *SnapshotWork = @ptrCast(@alignCast(ctx));
         w.failure = error.Unavailable;
         w.done.set(w.rt.scheduler.io);

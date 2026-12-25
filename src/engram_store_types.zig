@@ -744,12 +744,12 @@ pub const TaskBridge = struct {
 };
 
 pub const PrefetchVTable = struct {
-    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) void,
-    retain: *const fn (node: *PrefetchNode) void,
-    release: *const fn (node: *PrefetchNode) void,
-    mark_ended: *const fn (node: *PrefetchNode) void,
-    request_stop: *const fn (node: *PrefetchNode) void,
-    is_ended: *const fn (node: *const PrefetchNode) bool,
+    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) callconv(.c) void,
+    retain: *const fn (node: *PrefetchNode) callconv(.c) void,
+    release: *const fn (node: *PrefetchNode) callconv(.c) void,
+    mark_ended: *const fn (node: *PrefetchNode) callconv(.c) void,
+    request_stop: *const fn (node: *PrefetchNode) callconv(.c) void,
+    is_ended: *const fn (node: *const PrefetchNode) callconv(.c) bool,
 };
 
 pub const PrefetchNode = struct {

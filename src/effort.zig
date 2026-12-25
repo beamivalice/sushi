@@ -45,6 +45,7 @@ pub const Family = enum {
     qwen4_moe,
     deepseek_v41,
     mistral5,
+    hy_v4_flash,
 
     pub fn of(model_type: []const u8) ?Family {
         const offer = arch_chat.effortOffer(model_type) orelse return null;
@@ -811,6 +812,7 @@ test "every served model type offers the effort arms it always did" {
         .{ .model_type = "qwen4_moe", .arms = "off low:=low medium:->high high:=high xhigh:=xhigh max:->xhigh ", .section = "qwen4_moe" },
         .{ .model_type = "deepseek_v41", .arms = "off low:=50 medium:=62 high:=75 xhigh:=87 max:=100 ", .section = "deepseek_v41" },
         .{ .model_type = "mistral5", .arms = "low:=low high:=high max:=max ", .section = "mistral5" },
+        .{ .model_type = "hy_v4_flash", .arms = "off low:cap2048:=high medium:cap16384:=high high:=high xhigh:=high max:=high minimal:cap2048:=high on:=high ", .section = "hy_v4_flash" },
     }) |c| {
         const arms = effortArms(c.model_type) orelse continue;
         const text = try armsText(testing.allocator, arms);
@@ -829,7 +831,7 @@ test "every served model type offers the effort arms it always did" {
 }
 
 test "effort table: all_built is true when all served arches are built" {
-    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("mistral5")) {
+    if (arch_meta.has("qwen4") and arch_meta.has("dsv41") and arch_meta.has("mistral5") and arch_meta.has("hy4flash")) {
         try testing.expect(all_built);
     }
 }

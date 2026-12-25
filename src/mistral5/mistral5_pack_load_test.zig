@@ -346,3 +346,73 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../bento/arch/mistral5_
 
     try testing.expect(split.trunk >= plan_payload);
 }
+
+test "mistral5 consolidated index supports streamed MTP head detection for pair1 STQ packs" {
+    if (@import("../arch/vtable.zig").ofModelType("mistral5") == null) return error.SkipZigTest;
+    const streaming = @import("../model_load/streaming.zig");
+    const arch_load = @import("../arch/handle.zig");
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg = ModelConfig{
+        .model_type = "mistral5",
+        .num_hidden_layers = 40,
+        .hidden_size = 3072,
+        .num_experts = 512,
+        .num_experts_per_tok = 10,
+    };
+
+    // Valid empty safetensors file (8-byte LE header len=2, "{}") so CheckpointCatalog.open succeeds.
+    const empty_st = "\x02\x00\x00\x00\x00\x00\x00\x00{}";
+
+    try tmp.dir.createDirPath(io, "with-mtp");
+    var with_dir = try tmp.dir.openDir(io, "with-mtp", .{});
+    defer with_dir.close(io);
+    try with_dir.writeFile(io, .{ .sub_path = "consolidated-00001.safetensors", .data = empty_st });
+    try with_dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"layers.5.experts.pair1_meta":"consolidated-00001.safetensors",
+        \\"layers.5.experts.g0.w1.trellis_pm":"consolidated-00001.safetensors",
+        \\"mtp_linear.weight":"consolidated-00001.safetensors"
+        \\}}
+        ,
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const with_path = path_buf[0..try with_dir.realPath(io, &path_buf)];
+
+    // Direct directory probe (before catalog scope).
+    try testing.expectEqual(@as(?bool, true), arch_load.shipsHead(io, a, &cfg, with_path));
+    try testing.expect(streaming.streamedHeadSupportedAt(io, a, &cfg, with_path));
+
+    // Active CheckpointCatalog probe (load-time path).
+    var with_cat = try CheckpointCatalog.open(a, io, with_path);
+    defer with_cat.deinit();
+    try testing.expect(streaming.streamedHeadSupportedFromCatalog(io, a, &with_cat, &cfg));
+
+    // Pack without mtp_linear.weight must report false on both paths.
+    try tmp.dir.createDirPath(io, "no-mtp");
+    var no_dir = try tmp.dir.openDir(io, "no-mtp", .{});
+    defer no_dir.close(io);
+    try no_dir.writeFile(io, .{ .sub_path = "consolidated-00001.safetensors", .data = empty_st });
+    try no_dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"layers.5.experts.pair1_meta":"consolidated-00001.safetensors",
+        \\"layers.5.experts.g0.w1.trellis_pm":"consolidated-00001.safetensors"
+        \\}}
+        ,
+    });
+    var no_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const no_path = no_path_buf[0..try no_dir.realPath(io, &no_path_buf)];
+
+    try testing.expectEqual(@as(?bool, false), arch_load.shipsHead(io, a, &cfg, no_path));
+    try testing.expect(!streaming.streamedHeadSupportedAt(io, a, &cfg, no_path));
+    var no_cat = try CheckpointCatalog.open(a, io, no_path);
+    defer no_cat.deinit();
+    try testing.expect(!streaming.streamedHeadSupportedFromCatalog(io, a, &no_cat, &cfg));
+}

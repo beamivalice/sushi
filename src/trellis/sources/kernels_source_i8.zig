@@ -353,21 +353,21 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
     \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg * 8u;
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
-    \\float4 shg = 0.0f;
-    \\float4 shu = 0.0f;
+    \\half4 shg = 0.0h;
+    \\half4 shu = 0.0h;
     \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid >= uint(suhg_shape[0])) continue;
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
     \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;
-    \\    shg = float4(*(const device half4 *)(suhg + sb));
-    \\    shu = float4(*(const device half4 *)(suhu + sb));
+    \\    shg = *(const device half4 *)(suhg + sb);
+    \\    shu = *(const device half4 *)(suhu + sb);
     \\  }
     \\  const uint orig = uint(order[slot]);
     \\  const uint row = orig / uint(TOPK);
@@ -397,7 +397,7 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  } else {
     \\    x4 = float4(*(const device float4 *)(x + xb));
     \\  }
-    \\  float4 v = x4 * shg;
+    \\  float4 v = x4 * float4(shg);
     \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
     \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
@@ -408,8 +408,9 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  {
     \\    const float4 va = metal::abs(v);
     \\    const float ga = max(max(va.x, va.y), max(va.z, va.w));
-    \\    const bool gfin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);
-    \\    const float gm = simd_max(ga);
+    \\    const uint gbits = simd_max(as_type<uint>(ga));
+    \\    const bool gfin = gbits < 0x7f800000u;
+    \\    const float gm = as_type<float>(gbits);
     \\    const bool gtiny = gfin && !x_pre && (gm > 0.0f) && (gm < 0x1.0p-110f);
     \\    const float gmu = gtiny ? ldexp(gm, 64) : gm;
     \\    const float gi = (gfin && gmu > 0.0f) ? (127.0f / gmu) : 0.0f;
@@ -421,7 +422,7 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\      yg_s[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = gfin ? ((gmu > 0.0f && (x_pre || gtiny)) ? -gst : gst) : NAN;
     \\    }
     \\  }
-    \\  v = x4 * shu;
+    \\  v = x4 * float4(shu);
     \\  const float t0 = v.x + v.y, t1 = v.x - v.y, t2 = v.z + v.w, t3 = v.z - v.w;
     \\  v = float4(t0 + t2, t1 + t3, t0 - t2, t1 - t3);
     \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
@@ -432,8 +433,9 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\  {
     \\    const float4 va = metal::abs(v);
     \\    const float ua = max(max(va.x, va.y), max(va.z, va.w));
-    \\    const bool ufin = (simd_sum(uint(!metal::isfinite(ua))) == 0u);
-    \\    const float um = simd_max(ua);
+    \\    const uint ubits = simd_max(as_type<uint>(ua));
+    \\    const bool ufin = ubits < 0x7f800000u;
+    \\    const float um = as_type<float>(ubits);
     \\    const bool utiny = ufin && !x_pre && (um > 0.0f) && (um < 0x1.0p-110f);
     \\    const float umu = utiny ? ldexp(um, 64) : um;
     \\    const float ui = (ufin && umu > 0.0f) ? (127.0f / umu) : 0.0f;
@@ -448,6 +450,12 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// Give each SIMD group one row for short batches. Longer runs reuse suh across eight rounds.
+pub fn prepareI8GridY(rows: c_int) c_int {
+    const tile: c_int = if (rows <= 32) 4 else 32;
+    return 1 + @divFloor(rows - 1, tile);
+}
+
 /// `PREPARE_SOURCE` emitting row-major `int8_t` (`y`) + per-128-block `float` scale (`scales`) with `HAD_SCALE` deferred into `scales`,
 /// using coalesced `H_32 x H_4` (`bf4`/`half4`/`float4` loads, single-pass `as_type<float>(u << 16)`, `fscale` multiply, `char4` store).
 pub const PREPARE_I8_SOURCE: [:0]const u8 =
@@ -456,13 +464,13 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(slots_shape[0]);
     \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint tile = nslots <= 32u ? 4u : 32u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * tile + sg;
     \\const float sc = 0.08838834764831845f;
     \\uint prev_eid = 0xffffffffu;
     \\float4 sh = 0.0f;
-    \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
-    \\  if (slot >= nslots) break;
+    \\const uint end = min(nslots, slot0 + tile);
+    \\for (uint slot = slot0; slot < end; slot += 4u) {
     \\  const uint eid = uint(slots[slot]);
     \\  if (eid != prev_eid) {
     \\    prev_eid = eid;
@@ -514,19 +522,52 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\  *(device char4 *)(y + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
     \\  if (lane == 0u) {
     \\    const float ost = omu * (sc / 127.0f);
-    \\    scales[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
+    \\    scales[xb >> 7u] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
     \\  }
     \\}
 ;
 
 pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.MID_MULTI_SOURCE,
-    \\  yd[xb + lane] = half((s0 + s2) * sc);
-    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(
+            src_f16.MID_MULTI_SOURCE,
+            \\float4 shg = 0.0f;
+            \\float4 shu = 0.0f;
+            \\float4 shd = 0.0f;
+        ,
+            \\half4 hg = 0.0h, hu = 0.0h, hd = 0.0h;
+        ),
+        \\    // Resident views can offset the scale row in half elements.
+        \\    shg = float4(*(const device packed_half4 *)(svhg + sb));
+        \\    shu = float4(*(const device packed_half4 *)(svhu + sb));
+        \\    shd = float4(*(const device packed_half4 *)(suhd + sb));
+        \\  }
+    ,
+        \\    // Copy a vector without requiring eight-byte alignment on resident views.
+        \\    __builtin_memcpy(&hg, svhg + sb, sizeof(hg));
+        \\    __builtin_memcpy(&hu, svhu + sb, sizeof(hu));
+        \\    __builtin_memcpy(&hd, suhd + sb, sizeof(hd));
+        \\  }
+        \\  const float4 shg = float4(hg), shu = float4(hu), shd = float4(hd);
+    ),
+    \\  *(device half4 *)(yd + xb) = half4(v * sc);
 ,
-    i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"),
+    \\  const float4 va = metal::abs(v);
+    \\  const float oa = max(max(va.x, va.y), max(va.z, va.w));
+    \\  const uint obits = simd_max(as_type<uint>(oa));
+    \\  const bool ofin = obits < 0x7f800000u;
+    \\  const float om = as_type<float>(obits);
+    \\  const bool otiny = ofin && (om > 0.0f) && (om < 0x1.0p-110f);
+    \\  const float omu = otiny ? ldexp(om, 64) : om;
+    \\  const float oi = (ofin && omu > 0.0f) ? (127.0f / omu) : 0.0f;
+    \\  float4 vq = v;
+    \\  if (otiny) vq = float4(ldexp(v.x, 64), ldexp(v.y, 64), ldexp(v.z, 64), ldexp(v.w, 64));
+    \\  *(device char4 *)(yd + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
+    \\  if (lane == 0u) {
+    \\    const float ost = omu * (sc / 127.0f);
+    \\    yd_s[(size_t)slot * (size_t)(uint(ODIM) / 128u) + block] = ofin ? ((omu > 0.0f && otiny) ? -ost : ost) : NAN;
+    \\  }
+,
 );
 
 /// Row-1..32 dense INT8 NAX projection reading L2-resident pre-quantized `(x, xs)` from `PREPARE_I8_SOURCE`,
@@ -556,6 +597,7 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\const uint col_off = sg * 16u + uint(origin.x);
     \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
     \\const device uint *wp = trellis_g + ((size_t)(kb0 * 8u) * (size_t)OT + (size_t)(ob * 8u + sg)) * PACKED_W;
+    \\// Split outputs are always f32 and origin.x starts an aligned four-column fragment.
     \\threadgroup float ep[16 * 128];
     \\if (uint(ROWS) <= 16u) {
     \\  constexpr auto desc_mul = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
@@ -579,9 +621,9 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    for (uint sub = 0u; sub < 4u; sub++) {
     \\      const uint k_off = kb * 128u + sub * 32u;
     \\      ap[0] = *(const device uint *)(x0 + k_off);
-    \\      ap[1] = *(const device uint *)(x1 + k_off);
+    \\      ap[1] = uint(ROWS) > 8u ? *(const device uint *)(x1 + k_off) : 0u;
     \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
-    \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\      ap[3] = uint(ROWS) > 8u ? *(const device uint *)(x1 + k_off + 16u) : 0u;
     \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
     \\      wp += 2u * (size_t)OT * PACKED_W;
@@ -589,7 +631,8 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      if (sub == 0u) op_mul.run(left, right, cT);
     \\      else op_acc.run(left, right, cT);
     \\    }
-    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
+    \\    const float s0 = xs[xsb0 + kb];
+    \\    const float s1 = uint(ROWS) > 8u ? xs[xsb1 + kb] : 0.0f;
     \\    const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
     \\    const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
     \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
@@ -622,18 +665,12 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      trellis_store(y + y0 + 0u, s0v.x);
-    \\      trellis_store(y + y0 + 1u, s0v.y);
-    \\      trellis_store(y + y0 + 2u, s0v.z);
-    \\      trellis_store(y + y0 + 3u, s0v.w);
+    \\      *((device float4 *)y + (y0 >> 2u)) = s0v;
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      trellis_store(y + y1 + 0u, s1v.x);
-    \\      trellis_store(y + y1 + 1u, s1v.y);
-    \\      trellis_store(y + y1 + 2u, s1v.z);
-    \\      trellis_store(y + y1 + 3u, s1v.w);
+    \\      *((device float4 *)y + (y1 >> 2u)) = s1v;
     \\    }
     \\  }
     \\} else {
@@ -650,11 +687,10 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\  const device int8_t *x1 = x + (size_t)(row_base + r1) * (size_t)IDIM + uint(origin.x);
     \\  const device int8_t *x2 = x + (size_t)(row_base + r2) * (size_t)IDIM + uint(origin.x);
     \\  const device int8_t *x3 = x + (size_t)(row_base + r3) * (size_t)IDIM + uint(origin.x);
-    \\  const size_t xsb0 = (size_t)(row_base + r0) * (size_t)KB_TOT;
-    \\  const size_t xsb1 = (size_t)(row_base + r1) * (size_t)KB_TOT;
-    \\  const size_t xsb2 = (size_t)(row_base + r2) * (size_t)KB_TOT;
-    \\  const size_t xsb3 = (size_t)(row_base + r3) * (size_t)KB_TOT;
+    \\  // Four lanes share each NAX row. Fetch one scale per lane and broadcast by fragment row.
+    \\  const size_t scale_base = (size_t)(row_base + min(lane, last_r)) * (size_t)KB_TOT;
     \\  for (uint kb = kb0; kb < kb1; kb++) {
+    \\    const float lane_scale = xs[scale_base + kb];
     \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
     \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
@@ -668,9 +704,9 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
     \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
     \\      ap[4] = *(const device uint *)(x2 + k_off);
-    \\      ap[5] = *(const device uint *)(x3 + k_off);
+    \\      ap[5] = uint(ROWS) > 24u ? *(const device uint *)(x3 + k_off) : 0u;
     \\      ap[6] = *(const device uint *)(x2 + k_off + 16u);
-    \\      ap[7] = *(const device uint *)(x3 + k_off + 16u);
+    \\      ap[7] = uint(ROWS) > 24u ? *(const device uint *)(x3 + k_off + 16u) : 0u;
     \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
     \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
     \\      wp += 2u * (size_t)OT * PACKED_W;
@@ -679,16 +715,16 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\      else op_acc.run(left, right, cT);
     \\    }
     \\    // Consume each fragment with its scale to shorten their live ranges in the 32-row path.
-    \\    const float s0 = xs[xsb0 + kb];
+    \\    const float s0 = simd_shuffle(lane_scale, ushort(origin.y));
     \\    const float4 v0 = float4(cT[0], cT[1], cT[2], cT[3]);
     \\    acc0 = __builtin_expect(s0 < 0.0f, 0) ? acc0 + ldexp(v0 * (-s0), int4(-64)) : metal::fma(v0, float4(s0), acc0);
-    \\    const float s1 = xs[xsb1 + kb];
+    \\    const float s1 = simd_shuffle(lane_scale, ushort(origin.y + 8));
     \\    const float4 v1 = float4(cT[4], cT[5], cT[6], cT[7]);
     \\    acc1 = __builtin_expect(s1 < 0.0f, 0) ? acc1 + ldexp(v1 * (-s1), int4(-64)) : metal::fma(v1, float4(s1), acc1);
-    \\    const float s2 = xs[xsb2 + kb];
+    \\    const float s2 = simd_shuffle(lane_scale, ushort(origin.y + 16));
     \\    const float4 v2 = float4(cT[8], cT[9], cT[10], cT[11]);
     \\    acc2 = __builtin_expect(s2 < 0.0f, 0) ? acc2 + ldexp(v2 * (-s2), int4(-64)) : metal::fma(v2, float4(s2), acc2);
-    \\    const float s3 = xs[xsb3 + kb];
+    \\    const float s3 = uint(ROWS) > 24u ? simd_shuffle(lane_scale, ushort(origin.y + 24)) : 0.0f;
     \\    const float4 v3 = float4(cT[12], cT[13], cT[14], cT[15]);
     \\    acc3 = __builtin_expect(s3 < 0.0f, 0) ? acc3 + ldexp(v3 * (-s3), int4(-64)) : metal::fma(v3, float4(s3), acc3);
     \\  }
@@ -720,34 +756,22 @@ pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
     \\    if (uint(origin.y) < uint(ROWS)) {
     \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s0v = acc0 * sw_f32;
-    \\      trellis_store(y + y0 + 0u, s0v.x);
-    \\      trellis_store(y + y0 + 1u, s0v.y);
-    \\      trellis_store(y + y0 + 2u, s0v.z);
-    \\      trellis_store(y + y0 + 3u, s0v.w);
+    \\      *((device float4 *)y + (y0 >> 2u)) = s0v;
     \\    }
     \\    if (uint(origin.y) + 8u < uint(ROWS)) {
     \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s1v = acc1 * sw_f32;
-    \\      trellis_store(y + y1 + 0u, s1v.x);
-    \\      trellis_store(y + y1 + 1u, s1v.y);
-    \\      trellis_store(y + y1 + 2u, s1v.z);
-    \\      trellis_store(y + y1 + 3u, s1v.w);
+    \\      *((device float4 *)y + (y1 >> 2u)) = s1v;
     \\    }
     \\    if (uint(origin.y) + 16u < uint(ROWS)) {
     \\      const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s2v = acc2 * sw_f32;
-    \\      trellis_store(y + y2 + 0u, s2v.x);
-    \\      trellis_store(y + y2 + 1u, s2v.y);
-    \\      trellis_store(y + y2 + 2u, s2v.z);
-    \\      trellis_store(y + y2 + 3u, s2v.w);
+    \\      *((device float4 *)y + (y2 >> 2u)) = s2v;
     \\    }
     \\    if (uint(origin.y) + 24u < uint(ROWS)) {
     \\      const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
     \\      const float4 s3v = acc3 * sw_f32;
-    \\      trellis_store(y + y3 + 0u, s3v.x);
-    \\      trellis_store(y + y3 + 1u, s3v.y);
-    \\      trellis_store(y + y3 + 2u, s3v.z);
-    \\      trellis_store(y + y3 + 3u, s3v.w);
+    \\      *((device float4 *)y + (y3 >> 2u)) = s3v;
     \\    }
     \\  }
     \\}
@@ -1007,10 +1031,6 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 /// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
 /// Use the same 32-row fragment order as GEMM_NAX_I8_DENSE_SOURCE: both 16-row halves
 /// share one B load per K slice, at the cost of keeping 32 integer results live per lane.
-/// `ep_tg` is the exact `[BM][128]` tile (8,192 B at `BM=32`): the old `+8`-half row padding (136-wide,
-/// 8,704 B, 3 TG/core) is replaced by a bijective `half4`-chunk XOR swizzle, `chunk ^ ((row & 7) << 2)`,
-/// applied identically on the write and read sides (bit-exact), so one SG's fragment writes and the
-/// per-row `half4` reads do not share threadgroup banks.
 pub const DenseI8Tile = struct {
     sgm: u32,
     sgn: u32,
@@ -1054,7 +1074,6 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
         \\const uint sg_n = sg % SGN;
         \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
         \\const bool active = sg_row_in_grp < rows;
-        \\const uint nlive = active ? min(RPS, rows - sg_row_in_grp) : 0u;
         \\const uint row0 = grp * rows + sg_row_in_grp;
         \\const uint rem_rows = active ? (rows - 1u - sg_row_in_grp) : 0u;
         \\uint x_off[2u * NP];
@@ -1143,6 +1162,7 @@ fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]c
 pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
     return denseI8FastBody(t,
         \\if (active) {
+        \\  const uint nlive = min(RPS, rows - sg_row_in_grp);
         \\  #pragma clang loop unroll(full)
         \\  for (uint h = 0u; h < NP; h++) {
         \\    if (nlive > 16u * h) nax_i8_store16(acc + 4u * h, y, row0 + 16u * h, uint(ODIM), output_base + sg_n * 32u, origin, nlive - 16u * h, sw_f32);
@@ -1151,19 +1171,13 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
     );
 }
 
-/// `denseI8FastSource` plus the fused `half`-rounded `H128 * svh` epilogue (`BN == 128`, `BM <= 32`): the
-/// accumulators round to `half4` through a `[BM][128]` threadgroup tile (matching `nax_i8_store16` + `FINISH_SOURCE`),
-/// then each row's Walsh-Hadamard butterfly runs in one SG. Rows are XOR-swizzled on the `half4` chunk
-/// index, `swz_chunk = chunk ^ ((row & 7) << 2)` (`chunk = col / 4` in `0..31`), identically on write
-/// and read, instead of the former `+8`-half padding: 8,192 B (4 TG/core) rather than 8,704 B (3 TG/core).
-/// `bT_tg` in `GEMM_NAX_I8_SOURCE` / `GEMM_NAX_I8_DENSE_SOURCE` is deliberately left unswizzled: both its
-/// writer (`lane`-consecutive `uint` stores per SG) and its readers (`lane`-consecutive `uint` loads)
-/// already touch all 32 banks exactly once per access, so a swizzle could only add inner-loop ALU.
+/// Stage one 32-row stripe at a time so both halves share 8 KiB. The half4 XOR swizzle
+/// spreads fragment stores across banks and cancels on read before the H128 butterfly.
 pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
-    if (t.bm() > 32) @compileError("fused dense INT8 epilogue needs BM <= 32");
+    if (t.rps != 32) @compileError("fused dense INT8 epilogue needs 32 rows per SIMD group");
     const defs =
-        \\alignas(16) threadgroup half4 ep_tg[BM][32];
+        \\alignas(16) threadgroup half4 ep_tg[RPS][32];
         \\
     ;
     return denseI8FastBody(t, defs ++
@@ -1171,43 +1185,100 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
         \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
-        \\// Stage complete fragments. Tail rows use clamped inputs and m_live excludes them on read.
+        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\#pragma clang loop unroll(full)
-        \\for (uint h = 0u; h < NP; h++) {
-        \\  const uint r = (sg_m * NP + h) * 16u + uint(origin.y);
-        \\  #pragma clang loop unroll(full)
-        \\  for (uint ct = 0u; ct < 2u; ct++) {
-        \\    const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
-        \\    const uint swz = chunk ^ ((r & 7u) << 2u);
-        \\    const uint aoff = h * 4u + ct * 2u;
-        \\    ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
-        \\    ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
-        \\  }
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (row_in_grp < rows) {
-        \\  const uint m_live = min(BM, rows - row_in_grp);
-        \\  const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
-        \\  for (uint r = sg; r < m_live; r += NSG) {
-        \\    const uint swz = lane ^ ((r & 7u) << 2u);
-        \\    float4 v = float4(ep_tg[r][swz]);
-        \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\      const float4 p = simd_shuffle_xor(v, bit);
-        \\      const bool lower = (lane & bit) == 0u;
-        \\      v = lower ? (v + p) : (p - v);
+        \\for (uint phase = 0u; phase < SGM; phase++) {
+        \\  const uint stripe = row_in_grp + phase * RPS;
+        \\  if (stripe < rows) {
+        \\    if (phase != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg_m == phase) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint h = 0u; h < NP; h++) {
+        \\        const uint r = h * 16u + uint(origin.y);
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint ct = 0u; ct < 2u; ct++) {
+        \\          const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
+        \\          const uint swz = chunk ^ ((r & 7u) << 2u);
+        \\          const uint aoff = h * 4u + ct * 2u;
+        \\          ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
+        \\          ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
+        \\        }
+        \\      }
         \\    }
-        \\    const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_in_grp + r) : (grp * rows + row_in_grp + r);
-        \\    *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    const uint m_live = min(RPS, rows - stripe);
+        \\    for (uint r = sg; r < m_live; r += NSG) {
+        \\      const uint swz = lane ^ ((r & 7u) << 2u);
+        \\      float4 v = float4(ep_tg[r][swz]);
+        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\        const float4 p = simd_shuffle_xor(v, bit);
+        \\        const bool lower = (lane & bit) == 0u;
+        \\        v = lower ? (v + p) : (p - v);
+        \\      }
+        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (stripe + r) : (grp * rows + stripe + r);
+        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\    }
         \\  }
         \\}
     );
 }
 
-/// The shipped tilings: 8 SGs `BM=64, BN=128` unfused; 4 SGs `BM=32, BN=128` fused (`BN` is the Hadamard block).
 pub const dense_i8_tile: DenseI8Tile = .{ .sgm = 2, .sgn = 4, .rps = 32 };
-pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
+pub const dense_i8_fused_tile = dense_i8_tile;
 
 pub const GEMM_NAX_I8_FAST_SOURCE: [:0]const u8 = denseI8FastSource(dense_i8_tile);
 pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
+
+test "prepare i8 spreads small batches across four SIMD groups per threadgroup" {
+    for (1..33) |n| {
+        const rows: c_int = @intCast(n);
+        try std.testing.expectEqual(@divFloor(rows + 3, 4), prepareI8GridY(rows));
+    }
+    try std.testing.expectEqual(2, prepareI8GridY(33));
+    try std.testing.expectEqual(2, prepareI8GridY(64));
+    try std.testing.expectEqual(67108864, prepareI8GridY(std.math.maxInt(c_int)));
+}
+
+test "dense i8 fused BM64 preserves every half4 entering H128 across scratch reuse" {
+    const t = dense_i8_fused_tile;
+    try std.testing.expectEqual(64, t.bm());
+    try std.testing.expectEqual(128, t.bn());
+    try std.testing.expectEqual(256, t.threads());
+
+    // A unique tag per half4 checks the entire input permutation before the unchanged butterfly.
+    var scratch: [t.rps][32]u64 = undefined;
+    try std.testing.expectEqual(8192, @sizeOf(@TypeOf(scratch)));
+    for (1..65) |rows| {
+        var flushed: usize = 0;
+        for (0..t.sgm) |phase| {
+            const base = phase * t.rps;
+            if (base >= rows) continue;
+            for (0..t.sgn) |n| {
+                for (0..32) |lane| {
+                    const x = ((lane >> 2) & 2) | (lane & 1);
+                    const y = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+                    for (0..4) |j| {
+                        const r = y + j * 8;
+                        for (0..2) |ct| {
+                            const chunk = n * 8 + ct * 4 + x;
+                            scratch[r][chunk ^ ((r & 7) << 2)] = (base + r) * 32 + chunk;
+                        }
+                    }
+                }
+            }
+            const nsg = t.threads() / 32;
+            for (0..nsg) |sg| {
+                var r = sg;
+                while (r < @min(t.rps, rows - base)) : (r += nsg) {
+                    for (0..32) |lane| {
+                        try std.testing.expectEqual((base + r) * 32 + lane, scratch[r][lane ^ ((r & 7) << 2)]);
+                    }
+                    flushed += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(rows, flushed);
+    }
+}

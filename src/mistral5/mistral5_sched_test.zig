@@ -722,9 +722,9 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     }
     defer for (boxes) |*box| box.out_buf.deinit(a);
     const PublishCb = struct {
-        fn publish(_: *anyopaque, slot_raw: *anyopaque, _: *@import("../generate.zig").Generator, tokens: []const u32) void {
+        fn publish(_: *anyopaque, slot_raw: *anyopaque, _: *@import("../generate.zig").Generator, tokens_ptr: [*]const u32, tokens_len: usize) callconv(.c) void {
             const box: *SlotBox = @ptrCast(@alignCast(slot_raw));
-            box.out_buf.appendSlice(box.allocator, tokens) catch {};
+            box.out_buf.appendSlice(box.allocator, tokens_ptr[0..tokens_len]) catch {};
         }
     };
     var dummy_sch: u8 = 0;

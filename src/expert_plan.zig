@@ -466,12 +466,13 @@ pub fn biasPenalty(host_map: []const i32, bias: f32, out: []f32) void {
     const F = @Vector(8, f32);
     const zero: F = @splat(0);
     const neg: F = @splat(-bias);
+    const n = @min(host_map.len, out.len);
     var i: usize = 0;
-    while (i + 8 <= out.len) : (i += 8) {
+    while (i + 8 <= n) : (i += 8) {
         const slot: V = host_map[i..][0..8].*;
         out[i..][0..8].* = @select(f32, slot >= @as(V, @splat(0)), zero, neg);
     }
-    while (i < out.len) : (i += 1) out[i] = if (host_map[i] >= 0) 0 else -bias;
+    while (i < n) : (i += 1) out[i] = if (host_map[i] >= 0) 0 else -bias;
 }
 
 pub const PICK_STARVE_LIMIT: u8 = 3;
@@ -624,6 +625,32 @@ test "biasPenalty: the 8-lane sign select matches the scalar over edge lengths a
                 try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
             }
         }
+    }
+}
+
+test "biasPenalty: expert_plan_types matches expert_plan when out.len < host_map.len and out.len > host_map.len" {
+    const t = std.testing;
+    const plan_types = @import("expert_plan_types.zig");
+    const sentinel: f32 = 999.25;
+
+    // out.len < host_map.len (both scalar < 8 and SIMD >= 8 paths).
+    const long_map = [_]i32{ 0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14, -1 };
+    for ([_]usize{ 5, 9 }) |out_len| {
+        var want_buf: [16]f32 = @splat(sentinel);
+        var got_buf: [16]f32 = @splat(sentinel);
+        biasPenalty(&long_map, 0.75, want_buf[0..out_len]);
+        plan_types.biasPenalty(&long_map, 0.75, got_buf[0..out_len]);
+        try t.expectEqualSlices(f32, want_buf[0..], got_buf[0..]);
+    }
+
+    // out.len > host_map.len (both scalar < 8 and SIMD >= 8 paths): tail stays untouched.
+    for ([_]usize{ 5, 9 }) |map_len| {
+        var want_buf: [16]f32 = @splat(sentinel);
+        var got_buf: [16]f32 = @splat(sentinel);
+        biasPenalty(long_map[0..map_len], 0.75, &want_buf);
+        plan_types.biasPenalty(long_map[0..map_len], 0.75, &got_buf);
+        try t.expectEqualSlices(f32, &want_buf, &got_buf);
+        for (got_buf[map_len..]) |v| try t.expectEqual(sentinel, v);
     }
 }
 

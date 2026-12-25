@@ -297,13 +297,23 @@ pub fn keepOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) Error!
 
 /// Writes rows `[start, stop)` of `joined` (`[total_rows, vocab]`) into the next sole logits block of
 /// `blocks` (`[rows, vocab]`) and returns a `[1, stop - start, vocab]` view.
+/// Outside a Cooler plan (`!plan.planned()`), `joined` is a refcounted pool buffer (not backed by a
+/// transient D97 narrow/wide arena), so a zero-copy reshaped slice view is returned directly without
+/// allocating `blocks` or dispatching `sushi_ops_copy_into_f32`.
 pub fn writeGroupBlock(blocks: *[2]?Arr, turn_ptr: *u1, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) Error!Arr {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("fixed_ring_writeGroupBlock", @TypeOf(writeGroupBlock), .{ blocks, turn_ptr, joined, start, stop, rows, s });
     const vocab: c_int = mlx.getShape(joined)[1];
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     try mlx.check(mlx.mlx_slice(&row, joined, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    const turn = try pickSolePair(blocks, turn_ptr, s, plan.planned());
+    if (!plan.planned()) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        const shape = [3]c_int{ 1, stop - start, vocab };
+        try mlx.check(mlx.mlx_reshape(&out, row, &shape, 3, s));
+        return out;
+    }
+    const turn = try pickSolePair(blocks, turn_ptr, s, true);
     const block = &blocks[turn];
     try writeFixed(block, row, &.{ rows, vocab }, s);
     var view = mlx.mlx_array_new();

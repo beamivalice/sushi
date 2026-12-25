@@ -127,7 +127,7 @@ fn buildImpl(
             .lm_head_for_draft = &hostStubLmHead,
             .owns_module_decode_state = &hostStubOwnsDecode,
         } else Mod.runtime_traits,
-        .state = if (host_only) .{} else buildState(tag, Mod),
+        .state = if (host_only) buildStateHost(tag, Mod) else buildState(tag, Mod),
         .prefix = buildPrefix(tag, Mod, host_only),
         .drafter = if (host_only) buildDrafterHost(tag, Mod) else buildDrafter(tag, Mod),
         .spec_rounds = if (host_only) .{} else Mod.spec_round_traits,
@@ -135,21 +135,19 @@ fn buildImpl(
         .sched = buildSched(Mod, host_only),
         .kv_offload = buildKvOffload(Mod),
         .memory_bill = buildMemoryBill(Mod),
-        .offline = if (host_only) .{} else buildOffline(Mod),
+        .offline = if (host_only) buildOfflineHost(Mod) else buildOffline(Mod),
     };
 }
 
 fn validateContracts(comptime tag: meta.Tag, comptime Mod: type) void {
     // Cooler contract checks (previously in `arch/config.zig`).
-    if (@hasDecl(Mod, "cooler")) {
-        if (!@hasDecl(Mod, "cooler_contract")) @compileError(@tagName(tag) ++ " is on Sushi Cooler without cooler_contract");
-        if (@hasDecl(Mod, "drafter")) for (Mod.drafter.kinds) |k| {
-            for ([_][]const u8{ "specTokens", "specTokensWith" }) |decl| {
-                if (!@hasDecl(Mod.cooler_contract, decl)) @compileError(@tagName(tag) ++ " serves " ++ @tagName(k) ++ " drafts on Sushi Cooler without cooler_contract." ++ decl);
-            }
-        };
-        if (!@hasDecl(Mod.sched, "coolerRows")) @compileError(@tagName(tag) ++ " is on Sushi Cooler without sched.coolerRows");
-    }
+    if (!@hasDecl(Mod, "cooler_contract")) @compileError(@tagName(tag) ++ " is on Sushi Cooler without cooler_contract");
+    if (@hasDecl(Mod, "drafter")) for (Mod.drafter.kinds) |k| {
+        for ([_][]const u8{ "specTokens", "specTokensWith" }) |decl| {
+            if (!@hasDecl(Mod.cooler_contract, decl)) @compileError(@tagName(tag) ++ " serves " ++ @tagName(k) ++ " drafts on Sushi Cooler without cooler_contract." ++ decl);
+        }
+    };
+    if (!@hasDecl(Mod.sched, "coolerRows")) @compileError(@tagName(tag) ++ " is on Sushi Cooler without sched.coolerRows");
 
     // Spec round contract checks (previously in `arch/spec_dispatch.zig`).
     const st = Mod.spec_traits;
@@ -270,6 +268,95 @@ fn buildFlags(comptime Mod: type, comptime host_only: bool) vtable.FlagsVTable {
 
 fn hasDecl(comptime T: type, comptime name: []const u8) bool {
     return T != void and @hasDecl(T, name);
+}
+
+pub fn buildStateHost(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
+    comptime if (!@import("builtin").is_test) @compileError("vtable_builder.buildStateHost is host-test-only");
+    const C = if (@hasDecl(Mod, "Ctx")) Mod.Ctx else void;
+    const keeps_req = C != void and @hasField(C, "request");
+
+    return .{
+        .mrope_of = if (hasDecl(C, "mrope")) &struct {
+            fn call(box: *const handles.CtxBox) ?mrope.PositionContext {
+                const c = box.get(C) orelse return null;
+                return c.mrope();
+            }
+        }.call else null,
+        .set_layer_capture = if (hasDecl(C, "setLayerCapture")) &struct {
+            fn call(box: *handles.CtxBox, input: ?mlx.mlx_array, skip_ple: bool) void {
+                box.ensure(tag, C).setLayerCapture(input, skip_ple);
+            }
+        }.call else null,
+        .set_mrope = if (hasDecl(C, "setMrope")) &struct {
+            fn call(box: *handles.CtxBox, pos: ?[]const i32, total: usize, delta: i32) void {
+                box.ensure(tag, C).setMrope(pos, total, delta);
+            }
+        }.call else null,
+        .set_verify_rows = if (hasDecl(C, "setVerifyRows")) &struct {
+            fn call(box: *handles.CtxBox, on: bool) void {
+                box.ensure(tag, C).setVerifyRows(on);
+            }
+        }.call else null,
+        .verify_rows_max = if (hasDecl(C, "verifyRowsMax")) &struct {
+            fn call(cfg: *const ModelConfig) ?usize {
+                return C.verifyRowsMax(cfg);
+            }
+        }.call else null,
+        .keeps_request = keeps_req,
+        .init_request = if (keeps_req and @hasDecl(Mod.sched, "initRequest")) &struct {
+            fn call(allocator: std.mem.Allocator, config: *const ModelConfig) err_name.Result(?handles.SlotRequest) {
+                const req = (Mod.sched.initRequest(allocator, config) catch |e| return .fail(e)) orelse return .of(null);
+                const sr = handles.SlotRequest.createHost(tag, allocator, req) catch |e| return .fail(e);
+                return .of(sr);
+            }
+        }.call else null,
+        .ctx_for_slot = if (keeps_req) &struct {
+            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
+            fn call(req: *handles.SlotRequest) handles.CtxBox {
+                var out: handles.CtxBox = .{ .tag = tag };
+                var c: C = .{};
+                if (req.as(tag, ReqT)) |typed| {
+                    c.request = typed;
+                    out.request_ptr = req.ptr;
+                }
+                out.set(tag, c);
+                return out;
+            }
+        }.call else null,
+        .request_of_ctx = if (keeps_req) &struct {
+            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
+            fn posFn(raw: *const anyopaque) callconv(.c) usize {
+                const typed: *const ReqT = @ptrCast(@alignCast(raw));
+                return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
+            }
+            fn call(box: *const handles.CtxBox) ?handles.RequestRef {
+                const c = box.get(C) orelse return null;
+                const r = c.request orelse return null;
+                return .{ .tag = tag, .ptr = @ptrCast(r), .position_fn = &posFn };
+            }
+        }.call else null,
+        .request_ablated = if (keeps_req) blk: {
+            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
+            if (!@hasField(ReqT, "ablation")) break :blk null;
+            break :blk &struct {
+                fn call(raw: *const anyopaque) bool {
+                    const r: *const ReqT = @ptrCast(@alignCast(raw));
+                    return r.ablation != null;
+                }
+            }.call;
+        } else null,
+        .stamp_request = if (keeps_req) blk: {
+            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
+            if (!@hasField(ReqT, "ablation")) break :blk null;
+            break :blk &struct {
+                fn call(raw: *anyopaque, active: ?ablation.Active, session: [32]u8) void {
+                    const r: *ReqT = @ptrCast(@alignCast(raw));
+                    r.ablation = active;
+                    r.session_tag = session;
+                }
+            }.call;
+        } else null,
+    };
 }
 
 pub fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
@@ -459,7 +546,7 @@ pub fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable
         }.call else null,
         .request_of_ctx = if (keeps_req) &struct {
             const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            fn posFn(raw: *const anyopaque) usize {
+            fn posFn(raw: *const anyopaque) callconv(.c) usize {
                 const typed: *const ReqT = @ptrCast(@alignCast(raw));
                 return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
             }
@@ -940,6 +1027,7 @@ fn buildSched(comptime Mod: type, comptime host_only: bool) vtable.SchedVTable {
             .joined_rows_min = if (@hasDecl(S, "joined_rows_min")) S.joined_rows_min else 1,
             .check_kv_quant = if (@hasDecl(S, "checkKvQuant")) adapt(*const fn (*const ModelConfig, KVQuantConfig) err_name.Result(void), S.checkKvQuant) else null,
             .cold_load_bill = if (@hasDecl(S, "coldLoadBill")) adapt(*const fn (sched_abi.ColdLoad) err_name.Result(?u64), S.coldLoadBill) else null,
+            .cancelled_needs_checkpoints = if (@hasDecl(S, "cancelledNeedsCheckpoints")) &S.cancelledNeedsCheckpoints else null,
             .prepare_commit_label = if (@hasDecl(S, "prepare_commit_label")) S.prepare_commit_label else null,
             .cancelled_entry_label = if (@hasDecl(S, "cancelled_entry_label")) S.cancelled_entry_label else null,
             .thought_grid = if (@hasDecl(S, "thoughtGrid")) adapt(*const fn (*const generate_types.GeneratorOpaque) ?u32, S.thoughtGrid) else null,
@@ -1043,6 +1131,15 @@ fn buildMemoryBill(comptime Mod: type) vtable.MemoryBillVTable {
                 MB.applyConfig(st, cfg);
             }
         }.call else null,
+    };
+}
+
+fn buildOfflineHost(comptime Mod: type) vtable.OfflineVTable {
+    if (!@hasDecl(Mod, "kld")) return .{};
+    const K = Mod.kld;
+    return .{
+        .hidden_capture_width = if (@hasDecl(K, "hiddenCaptureWidth")) &K.hiddenCaptureWidth else null,
+        .imatrix_naming = if (@hasDecl(K, "imatrix_naming")) K.imatrix_naming else null,
     };
 }
 

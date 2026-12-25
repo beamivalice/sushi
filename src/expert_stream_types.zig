@@ -1045,7 +1045,7 @@ pub const EngineClient = struct {
         const Wrap = struct {
             ctx: *anyopaque,
             ready: *const fn (*anyopaque, usize) anyerror!void,
-            fn trampoline(raw: *anyopaque, group: usize) err_name.Result(void) {
+            fn trampoline(raw: *anyopaque, group: usize) callconv(.c) err_name.CResult {
                 const w: *@This() = @ptrCast(@alignCast(raw));
                 return .from(w.ready(w.ctx, group));
             }
@@ -1350,8 +1350,8 @@ pub const EngineClient = struct {
         call_mod.call("es_stopPrefetcher", .{@as(*anyopaque, @ptrCast(self))});
     }
 
-    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) void {
-        call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) bool {
+        return call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
     }
 };
 

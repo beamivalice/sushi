@@ -311,7 +311,7 @@ const shared =
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <level|n>
     \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-    \\                        and Mistral 5 streamed packs only
+    \\                        Mistral 5, and Hy4.1-Flash streamed packs only
     \\                        (default: off = exact routing).
     \\                        Accepts a calibrated preset (off, low, medium, high,
     \\                        max, auto) or a raw flat router penalty (0..2);
@@ -468,10 +468,12 @@ fn appendThinkRefusalFor(buf: []u8, pos: *usize, vt: *const vtable.ArchVTable) v
         .table => |table| {
             appendSlice(buf, pos, table.label);
             appendSlice(buf, pos, " ");
-            if (table.off_offerable) appendSlice(buf, pos, "off|");
-            for (table.words, 0..) |w, i| {
-                if (i > 0) appendSlice(buf, pos, "|");
+            var first = true;
+            for (table.table.rows, @import("effort_types.zig").table_words) |r, w| {
+                if (!r.offered) continue;
+                if (!first) appendSlice(buf, pos, "|");
                 appendSlice(buf, pos, @tagName(w));
+                first = false;
             }
         },
         .fixed => |arms| {
@@ -691,18 +693,72 @@ test "--help covers every LaunchFlag, arch_flags option, and settings_schema key
 }
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
+    if (std.meta.tags(meta.Tag).len != 4) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text());
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (std.meta.tags(meta.Tag).len != 3) return error.SkipZigTest;
+    if (std.meta.tags(meta.Tag).len != 4) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
-        "qwen4_exp (Qwen3.8-Flash-Next), deepseek_v41 (DeepSeek-V4.1-Flash), and mistral5 (Mistral 5)",
+        "qwen4_exp (Qwen3.8-Flash-Next), deepseek_v41 (DeepSeek-V4.1-Flash), mistral5 (Mistral 5), and hy_v4_flash (Hy4.1-Flash)",
         packs.served_list,
     );
-    try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41 or mistral5", packs.served_types_or);
-    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Qwen off|low|medium|xhigh", thinkValues());
-    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag]", packs.pull_short_names);
+    try std.testing.expectEqualStrings("qwen4_exp, deepseek_v41, mistral5 or hy_v4_flash", packs.served_types_or);
+    try std.testing.expectEqualStrings("Mistral 5 low|high|max, Hy4.1 Flash off|low|medium|high|xhigh|max, Qwen off|low|medium|xhigh", thinkValues());
+    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], deepseek-v4.1-flash[:tag], nemochonk-nano[:tag], nemochonk-flash[:tag], hy4.1-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", knownCommands());
+}
+
+test "arch meta publishes every pack family with its pull short names" {
+    if (comptime !meta.has("mistral5")) return error.SkipZigTest;
+    try std.testing.expect(comptime meta.isPublished(.mistral5));
+    try std.testing.expect(std.mem.indexOf(u8, meta.pull_short_names, "nemochonk-nano[:tag]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta.pull_short_names, "nemochonk-flash[:tag]") != null);
+}
+
+test "every serving and bento unit root enables allow_stack_tracing" {
+    const t = std.testing;
+    const io = t.io;
+    const cwd = std.Io.Dir.cwd();
+    const main_src = try cwd.readFileAlloc(io, "src/main.zig", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(main_src);
+    try t.expect(std.mem.indexOf(u8, main_src, "allow_stack_tracing = true") != null);
+
+    var checked: usize = 0;
+    const checkUnitFile = struct {
+        fn run(dir: std.Io.Dir, rel: []const u8, allow_main_forward: bool) !void {
+            const bytes = try dir.readFileAlloc(std.testing.io, rel, std.testing.allocator, .limited(1 << 20));
+            defer std.testing.allocator.free(bytes);
+            const has_direct = std.mem.indexOf(u8, bytes, "allow_stack_tracing = true") != null;
+            const has_forward = allow_main_forward and std.mem.indexOf(u8, bytes, "pub const std_options = main_mod.std_options;") != null;
+            if (!has_direct and !has_forward) {
+                std.debug.print("unit root missing allow_stack_tracing = true: {s}\n", .{rel});
+                return error.MissingAllowStackTracing;
+            }
+        }
+    }.run;
+
+    var src_dir = try cwd.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var src_it = src_dir.iterate();
+    while (try src_it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, "_unit.zig")) continue;
+        try checkUnitFile(src_dir, entry.name, std.mem.eql(u8, entry.name, "host_http_unit.zig"));
+        checked += 1;
+    }
+
+    try checkUnitFile(cwd, "src/trellis/unit.zig", false);
+    checked += 1;
+
+    var bento_dir = try cwd.openDir(io, "src/bento", .{ .iterate = true });
+    defer bento_dir.close(io);
+    var bento_it = bento_dir.iterate();
+    while (try bento_it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.eql(u8, entry.name, "unit.zig") and !std.mem.endsWith(u8, entry.name, "_unit.zig")) continue;
+        try checkUnitFile(bento_dir, entry.name, false);
+        checked += 1;
+    }
+
+    try t.expect(checked >= 20);
 }

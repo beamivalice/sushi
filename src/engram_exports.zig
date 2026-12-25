@@ -335,6 +335,18 @@ pub const engram_fns = struct {
     pub fn table_openBf16(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
         return st.bitReinterpret(et.Table, try engram.Table.openBf16(gpa, dir_path, name, rows, head_dim));
     }
+    pub fn table_openSymI8RowFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+        return st.bitReinterpret(et.Table, try engram.Table.openSymI8RowFromCatalog(gpa, catalog, name, rows, head_dim));
+    }
+    pub fn table_openSymI8Row(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+        return st.bitReinterpret(et.Table, try engram.Table.openSymI8Row(gpa, dir_path, name, rows, head_dim));
+    }
+    pub fn table_openAutoFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+        return st.bitReinterpret(et.Table, try engram.Table.openAutoFromCatalog(gpa, catalog, name, rows, head_dim));
+    }
+    pub fn table_openAuto(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) anyerror!et.Table {
+        return st.bitReinterpret(et.Table, try engram.Table.openAuto(gpa, dir_path, name, rows, head_dim));
+    }
     pub fn table_readSharded(self: *const et.Table, gpa: std.mem.Allocator, ids: []const u32, ex: et.ShardExchange) anyerror!et.Table.Raw {
         const impl: *const engram.Table = @ptrCast(@alignCast(self));
         return impl.readSharded(gpa, ids, ex);
