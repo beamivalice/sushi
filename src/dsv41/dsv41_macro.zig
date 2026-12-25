@@ -51,6 +51,318 @@ pub fn macroMaxRows() usize {
     return 16384;
 }
 
+/// Minimum allowed trailing partial sub-batch width in macro prefill: must exceed both
+/// `DECODE_ROWS_MAX` (wide MoE) and `window` (so chunked CED also engages `cedRows` on the
+/// trailing chunk and shares the exact same `sh.floor = p0 + N - window`).
+pub fn minTailRows(window: usize) usize {
+    return @max(window, exl3.kernels.DECODE_ROWS_MAX);
+}
+
+/// Number of consecutive sub-batches starting at `sub_lens[0]` (`1..@min(sub_lens.len, 16)`)
+/// that may merge into one `stqRoutedEarly` dispatch up to `moe_batch_max` rows without
+/// crossing `policy.preferM16F16Kpar`'s FP16 KPAR <-> INT8 boundary.
+/// When `sub_max` or `sub_lens[0]` triggers `preferM16F16Kpar`, returns `1` so FP16 KPAR
+/// sub-batches run unmerged and stay bit-exact with chunked prefill.
+pub fn moeMergeCount(
+    class: exl3.device.Class,
+    is_pair1: bool,
+    tile_major: bool,
+    experts: u32,
+    top_k: usize,
+    sub_max: usize,
+    moe_batch_max: usize,
+    sub_lens: []const usize,
+    force: ?bool,
+) usize {
+    if (sub_lens.len <= 1 or moe_batch_max <= sub_max) return 1;
+    if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_max), experts, ci(top_k), force)) return 1;
+    const f16_0 = exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(sub_lens[0]), experts, ci(top_k), force);
+    if (f16_0) return 1;
+    var count: usize = 1;
+    var batch_rows: usize = sub_lens[0];
+    while (count < sub_lens.len and count < 16 and batch_rows + sub_lens[count] <= moe_batch_max) : (count += 1) {
+        const next_len = sub_lens[count];
+        const next_rows = batch_rows + next_len;
+        if (exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_len), experts, ci(top_k), force) != f16_0 or
+            exl3.policy.preferM16F16Kpar(class, is_pair1, tile_major, ci(next_rows), experts, ci(top_k), force) != f16_0)
+        {
+            break;
+        }
+        batch_rows = next_rows;
+    }
+    return count;
+}
+
+/// Candidate merged-MoE batch widths strictly above `wide_chunk` (up to `moe_max`) that can enter a
+/// new `moeI8ScheduleFor` tier or flip `gemmGridYx` (`WIN = 65600` -> `WIN = 64`) on any rate group.
+pub fn mergedWarmWidths(
+    wide_chunk: usize,
+    moe_max: usize,
+    experts: u32,
+    top_k: usize,
+    class: exl3.device.Class,
+    nax: bool,
+) [6]usize {
+    var out: [6]usize = @splat(0);
+    if (moe_max <= wide_chunk or experts == 0 or top_k == 0) return out;
+    const moe_cut = exl3.policy.moeI8CutoverWarmRowsFor(moe_max, experts, ci(top_k), class);
+    const k: u64 = top_k;
+    const e: u64 = experts;
+    const bm32_lo: usize = if (class != .d and nax) blk: {
+        const lo = @max(@as(u64, exl3.policy.DECODE_ROWS_MAX + 1), (16 * e) / k + 1);
+        const hi = (24 * e) / k;
+        break :blk if (lo <= hi and lo < moe_max) @intCast(lo) else 0;
+    } else 0;
+    const bm32_hi: usize = if (class != .d and nax and bm32_lo > 0) blk: {
+        const hi = (24 * e) / k;
+        break :blk if (hi > bm32_lo and hi < moe_max) @intCast(hi) else 0;
+    } else 0;
+    const bm64_8sg_lo: usize = if (class != .d and nax) blk: {
+        const lo = (24 * e) / k + 1;
+        break :blk if (lo <= moe_max) @intCast(lo) else 0;
+    } else 0;
+    const raw = [_]usize{ moe_cut[0], moe_cut[1], bm32_lo, bm32_hi, bm64_8sg_lo, moe_max };
+    var n_out: usize = 0;
+    for (raw) |w| {
+        if (w <= wide_chunk or w > moe_max) continue;
+        var dup = false;
+        for (out[0..n_out]) |prev| if (prev == w) {
+            dup = true;
+            break;
+        };
+        if (!dup) {
+            out[n_out] = w;
+            n_out += 1;
+        }
+    }
+    return out;
+}
+
+const WarmLayerSig = struct {
+    const max_groups = expert_stream.quant.rate_group_limit;
+    resident: bool,
+    tile_major: bool,
+    count: u8,
+    routed_rates: [max_groups][3]u32,
+    experts_of: [max_groups]u32,
+    cache_experts_of: [max_groups]u32,
+    shared_rates: [3]c_int,
+    shared_dec_cb: u8,
+    has_lora: bool,
+
+    fn of(ly: *const w_mod.Layer, rb: *const exl3.Ragged, cache_rb: ?*const exl3.Ragged, resident: bool) WarmLayerSig {
+        var routed_rates: [max_groups][3]u32 = @splat(.{ 0, 0, 0 });
+        var experts_of: [max_groups]u32 = @splat(0);
+        var cache_experts_of: [max_groups]u32 = @splat(0);
+        const cnt: usize = @min(rb.count, max_groups);
+        for (0..cnt) |g| {
+            routed_rates[g] = rb.rates[g];
+            experts_of[g] = rb.experts_of[g];
+            if (cache_rb) |crb| {
+                if (g < crb.count) cache_experts_of[g] = crb.experts_of[g];
+            }
+        }
+        var shared_rates: [3]c_int = .{ 0, 0, 0 };
+        var shared_dec_cb: u8 = 255;
+        for (0..3) |j| {
+            if (ly.shared[j].stq) |sq| {
+                const tsh = mlx.getShape(sq.p.trellis);
+                if (tsh.len == 4) shared_rates[j] = tsh[3];
+                if (j == 0) shared_dec_cb = @intFromEnum(sq.dec.codebook);
+            }
+        }
+        return .{
+            .resident = resident,
+            .tile_major = rb.tile_major,
+            .count = @intCast(cnt),
+            .routed_rates = routed_rates,
+            .experts_of = experts_of,
+            .cache_experts_of = cache_experts_of,
+            .shared_rates = shared_rates,
+            .shared_dec_cb = shared_dec_cb,
+            .has_lora = ly.lora != null,
+        };
+    }
+};
+
+/// Dry-discovers Metal PSOs for merged encoder MoE widths `(sub_max .. moe_max]` when macro prefill
+/// is statically eligible on `eng`, so `run`'s Band-1 merged `stqRoutedEarly` compiles zero late pipelines
+/// after Cooler seals (`moeI8ScheduleFor` tiers and `gemmGridYx` `WIN = 65600`/`WIN = 64` transitions across
+/// `union_ragged`, `Ragged.initSplit` split banks, and resident layers).
+/// Caller must hold `plan.DryMakesGuard` (`core.dry_makes = true`) and own `m`'s engine stream.
+pub fn dryWarmMergedMoe(m: *Model, gpa: std.mem.Allocator, eng: *const expert_stream.Engine, wide_chunk: usize) !usize {
+    return dryWarmMergedMoeAt(m, gpa, eng, wide_chunk, 512);
+}
+
+/// Like `dryWarmMergedMoe`, with an explicit minimum `sub_max` threshold (`512` in production; tests on
+/// tiny fixtures pass `sub_rows` to exercise `dryWarmMergedMoe` live under `warm_cache_only = true` + `seal`).
+pub fn dryWarmMergedMoeAt(m: *Model, gpa: std.mem.Allocator, eng: *const expert_stream.Engine, wide_chunk: usize, min_sub_max: usize) !usize {
+    if (!enabled() or wide_chunk < min_sub_max or !staticEligibleFor(m, eng, true)) return 0;
+    const p = types.forwardPlans(m) orelse m.recorded orelse return 0;
+    const sub_max = if (p.region_rows > 0) @min(wide_chunk, p.region_rows) else wide_chunk;
+    if (sub_max < min_sub_max) return 0;
+    const c = &m.cfg;
+    const split = m.ced_split orelse return 0;
+    var stage = plan.DryStage.init(gpa);
+    defer stage.deinit();
+    // Macro-only stock ops (`storeFixed` on i32 indices/topk, and on vision models `.bool_` + 2-way bool concat)
+    // run even when merged MoE is disabled or FP16-KPAR keeps every sub-batch unmerged.
+    {
+        var op_ctx = m;
+        _ = try stage.runDriven(&op_ctx, struct {
+            fn f(m_ptr: **Model, stg: *plan.DryStage, drv: *plan.Driver) !void {
+                try stg.recordOne(drv, .zeros, m_ptr, struct {
+                    fn exec(mp: **Model) !void {
+                        const mdl = mp.*;
+                        const armed = mdl.arm(.prefill);
+                        defer armed.end();
+                        var sc = mdl.scope();
+                        defer sc.deinit();
+                        var i32_buf: ?A = try allocRing1D(4, .int32, sc.s);
+                        defer if (i32_buf) |b| {
+                            _ = mlx.mlx_array_free(b);
+                        };
+                        const z_i32 = try sc.zeros(&.{4}, .int32);
+                        const vi = try store_mod.storeFixed(&i32_buf, z_i32, 4, sc.s);
+                        defer _ = mlx.mlx_array_free(vi);
+                        try sc_mod.evalAll(&.{vi});
+                        if (mdl.cfg.vision != null and mdl.cfg.image_token_id != 0) {
+                            var b_buf: ?A = try allocRing1D(4, .bool_, sc.s);
+                            defer if (b_buf) |b| {
+                                _ = mlx.mlx_array_free(b);
+                            };
+                            const z_b = try sc.zeros(&.{4}, .bool_);
+                            const vb = try store_mod.storeFixed(&b_buf, z_b, 4, sc.s);
+                            defer _ = mlx.mlx_array_free(vb);
+                            const cat_b = try sc.concat(&.{ z_b, z_b }, 0);
+                            try sc_mod.evalAll(&.{ vb, cat_b });
+                        }
+                    }
+                }.exec);
+            }
+        }.f);
+    }
+    const top_k = m.layers[0].top_k;
+    const moe_max = macroMoeMaxRows(sub_max, c.dim, c.moe_inter, top_k, m.act, p.layout().g, p.layout().h);
+    if (moe_max <= sub_max) return 0;
+    const class = exl3.device.current().class;
+    const is_pair1 = c.expert_dec.?.codebook == .pair1;
+    const f16_force = exl3.kernels.m16F16KparForce();
+    const widths = mergedWarmWidths(sub_max, moe_max, c.experts, top_k, class, exl3.kernels.gemmNaxOn());
+    var probes: usize = 0;
+    const Ctx = struct {
+        m: *Model,
+        eng: *const expert_stream.Engine,
+        split: usize,
+        rows: usize,
+        top_k: usize,
+        sub_max: usize,
+        class: exl3.device.Class,
+        is_pair1: bool,
+        f16_force: ?bool,
+        warmed_any: bool = false,
+    };
+    for (widths) |rw| {
+        if (rw == 0) continue;
+        var ctx: Ctx = .{
+            .m = m,
+            .eng = eng,
+            .split = split,
+            .rows = rw,
+            .top_k = top_k,
+            .sub_max = sub_max,
+            .class = class,
+            .is_pair1 = is_pair1,
+            .f16_force = f16_force,
+        };
+        _ = try stage.runDriven(&ctx, struct {
+            fn f(c_in: *Ctx, stg: *plan.DryStage, drv: *plan.Driver) !void {
+                try stg.recordOne(drv, .zeros, c_in, struct {
+                    fn exec(x: *Ctx) !void {
+                        const mdl = x.m;
+                        const armed = mdl.arm(.prefill);
+                        defer armed.end();
+                        const gscope = try GemmScope.begin();
+                        defer gscope.end();
+                        var sc = mdl.scope();
+                        defer sc.deinit();
+                        const h = try sc.zeros(&.{ ci(x.rows), ci(mdl.cfg.dim) }, mdl.act);
+                        const slots = try sc.zeros(&.{ ci(x.rows), ci(x.top_k) }, .int32);
+                        const wts = try sc.zeros(&.{ ci(x.rows), ci(x.top_k) }, .float32);
+                        var seen: [64]WarmLayerSig = undefined;
+                        var n_seen: usize = 0;
+                        for (0..x.split) |li| {
+                            if (x.eng.residentRoute(@intCast(li))) |rr| {
+                                const rb = rr.bank;
+                                if (rb.meta.ctx == null) continue;
+                                if (exl3.policy.preferM16F16Kpar(x.class, x.is_pair1, rb.tile_major, ci(x.sub_max), rb.policyExperts(), ci(x.top_k), x.f16_force)) continue;
+                                const sig = WarmLayerSig.of(&mdl.layers[li], rb, null, true);
+                                var dup = false;
+                                for (seen[0..n_seen]) |prev| if (std.meta.eql(prev, sig)) {
+                                    dup = true;
+                                    break;
+                                };
+                                if (dup) continue;
+                                if (n_seen < seen.len) {
+                                    seen[n_seen] = sig;
+                                    n_seen += 1;
+                                }
+                                var lsc = sc.child();
+                                defer lsc.deinit();
+                                const y = try moe_mod.stqRoutedEarly(&lsc, mdl.cfg.expert_dec.?, @intFromFloat(mdl.cfg.swiglu_limit), rb, h, slots, wts, .{ .layer = mdl.sharedLayer(li, null) }, null, null);
+                                try mlx.check(mlx.mlx_array_eval(y));
+                                x.warmed_any = true;
+                                continue;
+                            }
+                            const gl = x.eng.layers[li].grouped orelse continue;
+                            const union_rb = &gl.union_ragged;
+                            const cache_rb = &gl.cache_ragged;
+                            if (union_rb.meta.ctx == null or union_rb.count != cache_rb.count) continue;
+                            if (exl3.policy.preferM16F16Kpar(x.class, x.is_pair1, union_rb.tile_major, ci(x.sub_max), union_rb.policyExperts(), ci(x.top_k), x.f16_force)) continue;
+                            const sig = WarmLayerSig.of(&mdl.layers[li], union_rb, cache_rb, false);
+                            var dup = false;
+                            for (seen[0..n_seen]) |prev| if (std.meta.eql(prev, sig)) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup) continue;
+                            if (n_seen < seen.len) {
+                                seen[n_seen] = sig;
+                                n_seen += 1;
+                            }
+                            {
+                                var lsc = sc.child();
+                                defer lsc.deinit();
+                                const y = try moe_mod.stqRoutedEarly(&lsc, mdl.cfg.expert_dec.?, @intFromFloat(mdl.cfg.swiglu_limit), union_rb, h, slots, wts, .{ .layer = mdl.sharedLayer(li, null) }, null, null);
+                                try mlx.check(mlx.mlx_array_eval(y));
+                            }
+                            if (cache_rb.meta.ctx != null) {
+                                var lsc = sc.child();
+                                defer lsc.deinit();
+                                var overflow_buf: [expert_stream.quant.rate_group_limit]u32 = @splat(0);
+                                const count = cache_rb.count;
+                                const overflow = expert_stream.drySplitOverflow(
+                                    union_rb.experts_of[0..count],
+                                    cache_rb.experts_of[0..count],
+                                    exl3.rate_groups.PREFILL_MAX_EXPERTS,
+                                    &overflow_buf,
+                                );
+                                var split_rb = try exl3.Ragged.initSplit(lsc.s, cache_rb, union_rb, overflow);
+                                defer split_rb.deinit();
+                                const y = try moe_mod.stqRoutedEarly(&lsc, mdl.cfg.expert_dec.?, @intFromFloat(mdl.cfg.swiglu_limit), &split_rb, h, slots, wts, .{ .layer = mdl.sharedLayer(li, null) }, null, null);
+                                try mlx.check(mlx.mlx_array_eval(y));
+                            }
+                            x.warmed_any = true;
+                        }
+                    }
+                }.exec);
+            }
+        }.f);
+        if (ctx.warmed_any) probes += 1;
+    }
+    return probes;
+}
+
 /// Conservative per-row wide GPU scratch estimate for merged `stqRoutedEarly` (`moePrefillSharedFusedFromWith`
 /// under BF16 + `prefillFastOn()`): accounts for `h_cat`, `prep_g`/`prep_u`, shared `sprep`/`sg`/`su`,
 /// routed gate+up planes, `mid`/`smid`/`sd`/`down`, `y_raw`/`y`, and sorting metadata with 25% headroom.
@@ -227,6 +539,10 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
 }
 
 pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
+    return staticEligibleFor(m, eng, false);
+}
+
+fn staticEligibleFor(m: *const Model, eng: *const expert_stream.Engine, allow_warm_cache_only: bool) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
     // DSpark is compatible with macro prefill when every target layer lies in the CED decoder
@@ -236,13 +552,14 @@ pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     // `dsv41_forward.extendState`'s contract. `Config.cedSplit` already enforces `targets >= split`;
     // keep the guard explicit here so `staticEligible` holds even for a manually set `m.ced_split`.
     if (m.dspark != null) {
+        if (m.cfg.dspark.n_targets == 0 or m.cfg.dspark.n_targets > m.cfg.dspark.targets.len) return false;
         for (m.cfg.dspark.targets[0..m.cfg.dspark.n_targets]) |tl| {
-            if (tl < split) return false;
+            if (tl < split or tl >= m.cfg.layers) return false;
         }
     }
     if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or types.weightsShared().width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
-    if (eng.geometry.drop != null or eng.warm_cache_only) return false;
+    if (eng.geometry.drop != null or (!allow_warm_cache_only and eng.warm_cache_only)) return false;
     if (m.cfg.expert_dec == null or projection.projectionHasSpans()) return false;
     if (m.cfg.index_topk > 0 and !m.cfg.isIndexSource(split)) return false;
     if (m.cfg.cand_source >= 0 and @as(usize, @intCast(m.cfg.cand_source)) < split) return false;
@@ -278,7 +595,7 @@ pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine
     if (sub_max < 512 or sub_max < m.cfg.window or n <= sub_max or n <= m.cfg.window) return false;
     if (!staticEligible(m, eng)) return false;
     const rem = n % sub_max;
-    if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return false;
+    if (rem != 0 and rem <= minTailRows(m.cfg.window)) return false;
     const st = (dsv41_model.currentState(m) catch null) orelse return false;
     // `m.drafting(st)` is intentionally allowed: `dec_pass` in `run` refreshes the DSpark window rings.
     if (st.verify != null or st.ablation != null) return false;
@@ -404,7 +721,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     const N = ids.len;
     if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
     const rem = N % sub_max;
-    if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return error.Dsv41NoCedSplit;
+    if (rem != 0 and rem <= minTailRows(c.window)) return error.Dsv41NoCedSplit;
     const K = (N + sub_max - 1) / sub_max;
     const s = m.s;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -754,16 +1071,25 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         ssd_wait_ns += @intCast(@max(@as(i96, 0), t_ssd.untilNow(io, .boot).nanoseconds));
 
         // Sub-Phase C: Routed MoE + hcExpand across `k = 0..K-1` against the pinned bank (no extra SSD I/O).
-        // When `moe_batch_max > sub_max`, merges consecutive sub-batches into one `stqRoutedEarly` call.
+        // When `moe_batch_max > sub_max`, merges consecutive sub-batches into one `stqRoutedEarly` call
+        // without ever crossing `policy.preferM16F16Kpar`'s FP16 KPAR <-> INT8 boundary.
         const t_moe = std.Io.Timestamp.now(io, .boot);
+        const dev_class = exl3.device.current().class;
+        const is_pair1 = c.expert_dec.?.codebook == .pair1;
+        const policy_experts = rb.policyExperts();
+        const f16_force = exl3.kernels.m16F16KparForce();
         var k0: usize = 0;
         while (k0 < K) {
             var k1: usize = k0 + 1;
             var batch_rows: usize = subs[k0].len;
             if (use_merged_moe) {
-                while (k1 < K and (k1 - k0) < 16 and batch_rows + subs[k1].len <= moe_batch_max) : (k1 += 1) {
-                    batch_rows += subs[k1].len;
-                }
+                var sub_lens_buf: [16]usize = undefined;
+                const avail_k = @min(K - k0, sub_lens_buf.len);
+                for (0..avail_k) |j| sub_lens_buf[j] = subs[k0 + j].len;
+                const merge_n = moeMergeCount(dev_class, is_pair1, rb.tile_major, policy_experts, top_k, sub_max, moe_batch_max, sub_lens_buf[0..avail_k], f16_force);
+                k1 = k0 + merge_n;
+                batch_rows = 0;
+                for (subs[k0..k1]) |*sb| batch_rows += sb.len;
             }
             if (k1 - k0 == 1) {
                 const sb = &subs[k0];
@@ -1247,4 +1573,122 @@ test "dsv41 macro: macroAvailFor deducts Engram host RAM only from static_ledger
     try t.expectEqual(@as(u64, 2560 * mib), live_bound);
     try t.expect(capSubBatchesForHeadroom(8, spec, ceiling, live_bound) >= 4);
     try t.expectEqual(@as(u64, 0), macroAvailFor(4096 * mib, 256 * mib, 545 * mib));
+}
+
+test "dsv41 macro: canRun rejects rem <= window (17..128 for window=128) and enforces DSpark target bounds" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 128), minTailRows(128));
+    try t.expectEqual(@as(usize, exl3.kernels.DECODE_ROWS_MAX), minTailRows(8));
+
+    var layers: [4]w_mod.Layer = undefined;
+    for (&layers) |*ly| {
+        ly.* = undefined;
+        ly.top_k = 6;
+    }
+    var dummy_gl: @typeInfo(@typeInfo(@TypeOf(@as(expert_stream.LayerState, undefined).grouped)).optional.child).pointer.child = undefined;
+    var eng_layers: [4]expert_stream.LayerState = undefined;
+    for (&eng_layers) |*el| {
+        el.* = undefined;
+        el.active = true;
+        el.borrowed = false;
+        el.aliased = false;
+        el.grouped = &dummy_gl;
+    }
+    var dummy_union: [expert_stream.quant.component_count]@typeInfo(@TypeOf(@as(expert_stream.Engine, undefined).grouped_union)).pointer.child = undefined;
+    var eng: expert_stream.Engine = undefined;
+    eng.plan = .{ .slots_per_layer = 2, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
+    eng.grouped_union = &dummy_union;
+    eng.geometry = std.mem.zeroes(@TypeOf(eng.geometry));
+    eng.warm_cache_only = false;
+    eng.layers = &eng_layers;
+
+    var plans: store_mod.Plans = undefined;
+    plans.region_rows = 2048;
+
+    var st: store_mod.State = undefined;
+    st.verify = null;
+    st.ablation = null;
+    var m: Model = undefined;
+    m.cfg = std.mem.zeroes(@TypeOf(m.cfg));
+    m.cfg.layers = 4;
+    m.cfg.window = 128;
+    m.cfg.cand_source = -1;
+    m.cfg.expert_dec = .{ .codebook = .pair1, .window = .w16 };
+    m.ced_split = 2;
+    m.dspark = null;
+    m.kv_offload = null;
+    m.loop = null;
+    m.tap = null;
+    m.trace = null;
+    m.profile = null;
+    m.bound = null;
+    m.lessee = null;
+    m.own_lent = true;
+    m.layers = &layers;
+    m.experts = .{ .hook = undefined };
+    m.plans = &plans;
+    m.dec_state = st;
+
+    // Exact multiple and trailing rem > window=128 are accepted.
+    try t.expect(canRun(&m, 4096, null, &eng));
+    try t.expect(canRun(&m, 2048 + 129, null, &eng));
+    try t.expect(canRun(&m, 4096 + 129, null, &eng));
+
+    // Every trailing rem in 1..128 (including 17..128 above DECODE_ROWS_MAX) must be rejected so
+    // macro prefill never diverges from chunked CED's `sh.floor = null` on the trailing `<= window` chunk.
+    for ([_]usize{ 1, 16, 17, 32, 64, 127, 128 }) |rem| {
+        try t.expect(!canRun(&m, 2048 + rem, null, &eng));
+        try t.expect(!canRun(&m, 4096 + rem, null, &eng));
+    }
+
+    // DSpark guard hardening: n_targets == 0, tl < split, and tl >= layers are all rejected.
+    m.dspark = @as(@typeInfo(@TypeOf(m.dspark)).optional.child, undefined);
+    m.cfg.dspark.n_targets = 0;
+    try t.expect(!staticEligible(&m, &eng));
+    m.cfg.dspark.n_targets = 2;
+    m.cfg.dspark.targets[0] = 2;
+    m.cfg.dspark.targets[1] = 3;
+    try t.expect(staticEligible(&m, &eng));
+    try t.expect(canRun(&m, 4096, null, &eng));
+    m.cfg.dspark.targets[0] = 1; // < split
+    try t.expect(!staticEligible(&m, &eng));
+    m.cfg.dspark.targets[0] = 4; // >= layers
+    try t.expect(!staticEligible(&m, &eng));
+}
+
+test "dsv41 macro: moeMergeCount never merges across preferM16F16Kpar FP16/INT8 boundary" {
+    const t = std.testing;
+    // Class.d DSv4.1-Flash (E=384, k=6, tile_major=true, pair1): FP16 KPAR cut is 16*384/6 = 1024.
+    // 1. All-INT8 sub-batches (> 1024) merge up to moe_batch_max.
+    try t.expectEqual(@as(usize, 4), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 2048, 2048 }, null));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1500 }, null));
+    // 2. Trailing sub-batch <= 1024 (FP16 KPAR) splits out to run unmerged.
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 1024 }, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 500, 500 }, null));
+    // 3. When sub_max itself triggers preferM16F16Kpar (<= 1024), merged MoE is disabled so every sub stays FP16 KPAR.
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 1024, 4096, &.{ 1024, 1024 }, null));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 512, 4096, &.{ 512, 512 }, null));
+    // 4. Tiny pair_major fixture (E=8, k=3, cut=42): sub_max=24 stays unmerged in FP16 KPAR.
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, null));
+    // 5. Explicit `force` env overrides match rate_groups.zig (`force=false` allows merging; `force=true` keeps FP16 KPAR unmerged).
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, false));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, true, 8, 3, 24, 96, &.{ 24, 24 }, false));
+    try t.expectEqual(@as(usize, 1), moeMergeCount(.d, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048 }, true));
+    // 6. Pack-order (tile_major=false) or non-Class.d never triggers preferM16F16Kpar, so merging stays enabled.
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.d, true, false, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
+    try t.expectEqual(@as(usize, 2), moeMergeCount(.d, true, false, 8, 3, 24, 96, &.{ 24, 24 }, null));
+    try t.expectEqual(@as(usize, 3), moeMergeCount(.s, true, true, 384, 6, 2048, 8192, &.{ 2048, 2048, 500 }, null));
+}
+
+test "dsv41 macro: mergedWarmWidths covers schedule tiers and grid_yx transitions above wide_chunk" {
+    const t = std.testing;
+    // Class.d DSv4.1-Flash at wide_chunk=2048, moe_max=8192: cutover 1024/1025 already warmed, warms 8192 for grid_yx=false.
+    try t.expectEqual([6]usize{ 8192, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 8192, 384, 6, .d, true));
+    // Class.d at wide_chunk=512, moe_max=8192: warms cutover 1024/1025 and 8192.
+    try t.expectEqual([6]usize{ 1024, 1025, 8192, 0, 0, 0 }, mergedWarmWidths(512, 8192, 384, 6, .d, true));
+    // Non-Ultra (Class.s) at wide_chunk=1024, moe_max=8192: warms bm32 edges (1025, 1536), bm64_8sg lo (1537), and 8192.
+    try t.expectEqual([6]usize{ 1025, 1536, 1537, 8192, 0, 0 }, mergedWarmWidths(1024, 8192, 384, 6, .s, true));
+    // No merge above wide_chunk: returns all zeros.
+    try t.expectEqual([6]usize{ 0, 0, 0, 0, 0, 0 }, mergedWarmWidths(2048, 2048, 384, 6, .d, true));
 }

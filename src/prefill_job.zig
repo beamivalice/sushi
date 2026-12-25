@@ -868,7 +868,8 @@ pub const PrefillJob = struct {
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
             const rem_tail = (end - self.pos) % base_step;
-            if (rem_tail > 0 and rem_tail <= exl3.kernels.DECODE_ROWS_MAX) {
+            const min_tail: usize = @max(if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0, exl3.kernels.DECODE_ROWS_MAX);
+            if (rem_tail > 0 and rem_tail <= min_tail) {
                 end = self.pos + ((end - self.pos) / base_step) * base_step;
             }
         }

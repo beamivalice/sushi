@@ -3581,7 +3581,7 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
 /// Dry-discovers Metal pipelines for `cooler_warm` (`narrow`, `wide`, `beside`, `narrow_after`, and vision)
 /// using a single reusable `DrySession` with `core.dry_makes = true`, avoiding real GPU forwards and SSD reads.
 /// Returns false when no plans exist, under TP, or after `core.sealed`.
-pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize, eng: ?*const expert_stream.Engine) !bool {
     const p = m.plans orelse m.recorded orelse return false;
     if (!plan.dryWarmEligibleNow(true, true, tp.on())) return false;
     if (m.plans) |pl| try pl.releaseAliasLease();
@@ -3670,6 +3670,12 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
             try session.runProbe(.{ .phase = .wide, .rows = rw, .n = 0, .want = .last, .ced_skip = true, .route_spec = m.route_spec }, .spread);
             probes += 1;
         }
+    }
+
+    // 2a. Merged encoder MoE widths above `wide_chunk` when macro prefill is eligible on `eng`,
+    // covering any higher `moeI8ScheduleFor` tier or `gemmGridYx` (`WIN=65600` -> `WIN=64`) transition.
+    if (eng) |e| {
+        probes += try @import("dsv41_macro.zig").dryWarmMergedMoe(m, gpa, e, wide_chunk);
     }
 
     // 2b. Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
