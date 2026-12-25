@@ -261,15 +261,16 @@ test "prefillMemoryNeeded: the wider chunk bills every chunk-scaled term at the 
     const kv_bits: u64 = 8;
     const seq: u64 = 300_000;
     const ffn: u64 = bills_policy.prefillFfnWidth(&cfg);
-    const stream: u64 = bills_policy.prefillStreamBytesPerToken(&cfg);
+    const stream_narrow: u64 = bills_policy.prefillStreamBytesPerToken(&cfg, 4096);
+    const stream_wide: u64 = bills_policy.prefillStreamBytesPerToken(&cfg, 8192);
     const dq: u64 = bills_policy.prefillDequantWeightBytes(&cfg);
     const keys: u64 = cfg.prefillAttnKeys(seq);
 
-    const narrow = bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, ffn, kv_bits, 4096, keys, stream, dq, .{});
-    const wide = bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, ffn, kv_bits, 8192, keys, stream, dq, .{});
+    const narrow = bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, ffn, kv_bits, 4096, keys, stream_narrow, dq, .{});
+    const wide = bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, ffn, kv_bits, 8192, keys, stream_wide, dq, .{});
 
     const mlp_step: u64 = 8 * 4096 * @max(@as(u64, cfg.hidden_size), ffn) * 2;
-    const envelope_step: u64 = @max(3 * mlp_step, mlp_step + 4096 * stream);
+    const envelope_step: u64 = @max(3 * mlp_step, mlp_step + 4096 * stream_wide);
     try t.expect(wide >= narrow + envelope_step * 5 / 4);
     try t.expect(bills_policy.qsaMaskBytes(&cfg, 8192, seq) > bills_policy.qsaMaskBytes(&cfg, 4096, seq));
 }
@@ -1072,7 +1073,7 @@ test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightB
     try fixtures.pinConfigs("prefillWidths", &.{ 7040, 614400, 108134400, 15360, 0, 0 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills_policy.prefillFfnWidth(c));
-            g.add(bills_policy.prefillStreamBytesPerToken(c));
+            g.add(bills_policy.prefillStreamBytesPerToken(c, @max(c.pinned_prefill_chunk, 1)));
             g.add(bills_policy.prefillDequantWeightBytes(c));
         }
     }.run);
@@ -1089,7 +1090,7 @@ test "bill pin: prefillMemoryNeeded" {
             const terms = bills_policy.PrefillRequestTerms{ .reserved_kv_bytes = 1 << 20, .state_bytes = 2 << 20, .checkpoint_bytes = 3 << 20, .shared_resident_bytes = 1 << 19, .grow_coexist_bytes = 5, .qsa_ring_bytes = 7, .mtp_head_kv_bytes = 11, .uplift_16ths = 16, .dequant_scratch_bytes = 17 << 20 };
             for ([_]u64{ 1000, 70_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| for (fixtures.pin_bits) |b| {
                 for ([_]bills_policy.PrefillRequestTerms{ .{}, terms }) |t|
-                    g.add(bills_policy.prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, c.kvBytesPerToken(), c.head_dim, c.prefillScoreHeadDim(), c.hidden_size, bills_policy.prefillFfnWidth(c), b, chunk, c.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(c), bills_policy.prefillDequantWeightBytes(c), t));
+                    g.add(bills_policy.prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, c.kvBytesPerToken(), c.head_dim, c.prefillScoreHeadDim(), c.hidden_size, bills_policy.prefillFfnWidth(c), b, chunk, c.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(c, @min(chunk, @max(seq, 1))), bills_policy.prefillDequantWeightBytes(c), t));
             };
         }
     }.run);
@@ -2421,4 +2422,131 @@ test "R4M-05: fittingMaxTokensBy handles maxInt(u32) without u32 midpoint overfl
     try testing.expectEqual(@as(u32, 1 << 20), res);
     // Also verify exact upper-bound convergence when every token count fits.
     try testing.expectEqual(std.math.maxInt(u32), bills.fittingMaxTokensBy(std.math.maxInt(u32), std.math.maxInt(u64), Need{}));
+}
+
+test "bill: Class.s rate-grouped prefill bills the routed INT8 gate at its actual forward rows" {
+    const trellis = @import("sushi_trellis");
+    const device = trellis.device;
+    const t = std.testing;
+    const m5_max = device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false);
+    const m5_ultra = device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const was_pf = trellis.kernels.int8PrefillForcePtr().*;
+    defer trellis.kernels.int8PrefillForcePtr().* = was_pf;
+    const was_moe = trellis.kernels.int8MoeForcePtr().*;
+    defer trellis.kernels.int8MoeForcePtr().* = was_moe;
+    trellis.kernels.int8PrefillForcePtr().* = true;
+    trellis.kernels.int8MoeForcePtr().* = null;
+
+    const Case = struct {
+        experts: u32,
+        topk: u32,
+        hidden: u32,
+        inter: u32,
+        tile_order: trellis.format.TileOrder,
+        rows: u64,
+        want_i8: bool,
+    };
+    const rate = struct {
+        fn grouped(c: *const model_mod.ModelConfig, rows: u64, int8: bool) u64 {
+            const groups: u64 = c.expert_rate_groups;
+            const pools: u64 = @min(2 * groups, trellis.group_layout.max_groups);
+            const down: u64 = if (!c.expert_streaming or pools == 1) 1 else pools + 1;
+            const top_k: u64 = @max(@as(u64, c.num_experts_per_tok), 1);
+            const h: u64 = c.hidden_size;
+            const i: u64 = c.moe_intermediate_size;
+            _ = rows;
+            return if (int8)
+                top_k * (2 * (h + h / 32) + down * h * 2 + 2 * i * 2 + (i + i / 32))
+            else
+                top_k * 2 * (h * (2 + down) + 3 * i);
+        }
+        fn bill(c: *const model_mod.ModelConfig, rows: u64, want_i8: bool) u64 {
+            const ffn = bills_policy.prefillFfnWidth(c);
+            const mlp_row: u64 = 8 * @max(@as(u64, c.hidden_size), ffn) * 2;
+            const stream = grouped(c, rows, want_i8);
+            return bills_policy.PREFILL_RUNTIME_FLOOR_BYTES + rows * (mlp_row + stream);
+        }
+        fn make(experts: u32, topk: u32, hidden: u32, inter: u32, tile_order: trellis.format.TileOrder) model_mod.ModelConfig {
+            return .{
+                .model_type = "not_a_served_arch",
+                .num_hidden_layers = 0,
+                .has_sliding_window = false,
+                .hidden_size = hidden,
+                .moe_intermediate_size = inter,
+                .num_experts = experts,
+                .num_experts_per_tok = topk,
+                .expert_layout = .trellis_k4,
+                .expert_streaming = true,
+                .expert_rate_groups = 11,
+                .expert_tile_order = tile_order,
+                .expert_fill_peak_bytes = 0,
+            };
+        }
+    };
+    const cases = [_]Case{
+        // DSv4.1 geometry: E=384, k=6 -> 32*E = 12288 slots, rows 2047 is below, 2048 is the floor.
+        .{ .experts = 384, .topk = 6, .hidden = 2560, .inter = 1024, .tile_order = .pack, .rows = 2047, .want_i8 = false },
+        .{ .experts = 384, .topk = 6, .hidden = 2560, .inter = 1024, .tile_order = .pack, .rows = 2048, .want_i8 = true },
+        .{ .experts = 384, .topk = 6, .hidden = 2560, .inter = 1024, .tile_order = .pack, .rows = 2049, .want_i8 = true },
+        // Pair-major Class.s stays F16/bf16 at wide rows, including above the floor.
+        .{ .experts = 384, .topk = 6, .hidden = 2560, .inter = 1024, .tile_order = .pair_major, .rows = 2048, .want_i8 = false },
+        .{ .experts = 384, .topk = 6, .hidden = 2560, .inter = 1024, .tile_order = .pair_major, .rows = 8192, .want_i8 = false },
+        // Qwen4 geometry: E=512, k=10 -> 32*E = 16384 slots, rows 1638 below, 1639 at the floor.
+        .{ .experts = 512, .topk = 10, .hidden = 2560, .inter = 1024, .tile_order = .pack, .rows = 1638, .want_i8 = false },
+        .{ .experts = 512, .topk = 10, .hidden = 2560, .inter = 1024, .tile_order = .pack, .rows = 1639, .want_i8 = true },
+        .{ .experts = 512, .topk = 10, .hidden = 2560, .inter = 1024, .tile_order = .pair_major, .rows = 4096, .want_i8 = false },
+    };
+    {
+        const scope = device.withProfile(m5_max);
+        defer scope.end();
+        for (cases) |c| {
+            const cfg = rate.make(c.experts, c.topk, c.hidden, c.inter, c.tile_order);
+            trellis.kernels.int8MoeForcePtr().* = null;
+            const got = bills_policy.prefillTransientReserveAtKv(&cfg, 16, c.rows, c.rows);
+            const want = rate.bill(&cfg, c.rows, c.want_i8);
+            errdefer std.debug.print("rows={d} tile={s} want_i8={} got={d} want={d}\n", .{ c.rows, @tagName(c.tile_order), c.want_i8, got, want });
+            try t.expectEqual(want, got);
+        }
+        // Explicit force/disable overrides win on both layouts.
+        for ([_]struct { order: trellis.format.TileOrder, force: ?bool, want_i8: bool }{
+            .{ .order = .pair_major, .force = true, .want_i8 = true },
+            .{ .order = .pair_major, .force = false, .want_i8 = false },
+            .{ .order = .pack, .force = true, .want_i8 = true },
+            .{ .order = .pack, .force = false, .want_i8 = false },
+        }) |ov| {
+            const cfg = rate.make(384, 6, 2560, 1024, ov.order);
+            trellis.kernels.int8MoeForcePtr().* = ov.force;
+            const got = bills_policy.prefillTransientReserveAtKv(&cfg, 16, 2048, 2048);
+            const want = rate.bill(&cfg, 2048, ov.want_i8);
+            errdefer std.debug.print("force={?} tile={s} want_i8={} got={d} want={d}\n", .{ ov.force, @tagName(ov.order), ov.want_i8, got, want });
+            try t.expectEqual(want, got);
+        }
+    }
+    // Other classes keep their pre-gate INT8 selection on both layouts and at every width.
+    {
+        const scope = device.withProfile(m5_ultra);
+        defer scope.end();
+        trellis.kernels.int8MoeForcePtr().* = null;
+        for ([_]trellis.format.TileOrder{ .pack, .pair_major }) |order| {
+            const cfg = rate.make(384, 6, 2560, 1024, order);
+            for ([_]u64{ 17, 2048, 8192 }) |rows| {
+                const got = bills_policy.prefillTransientReserveAtKv(&cfg, 16, rows, rows);
+                try t.expectEqual(rate.bill(&cfg, rows, true), got);
+            }
+        }
+    }
+    // Generic request billing (`prefillNeededAtChunk`) and chunk-ladder transient reserve (`prefillTransientReserve`)
+    // stay monotonic across Class.s pack-order 32*E gates (`1638 -> 1639` on E=512 k=10; `1023 -> 1024` on E=256 k=8).
+    {
+        const scope = device.withProfile(m5_max);
+        defer scope.end();
+        trellis.kernels.int8MoeForcePtr().* = null;
+        const cfg = rate.make(512, 10, 2560, 1024, .pack);
+        const bill_1638 = bills_ledger.prefillNeededAtChunk(&cfg, 1638, 16, 16, 2048, .{});
+        const bill_1639 = bills_ledger.prefillNeededAtChunk(&cfg, 1639, 16, 16, 2048, .{});
+        try t.expect(bill_1639 >= bill_1638);
+        const qwen35 = rate.make(256, 8, 2560, 1024, .pack);
+        try t.expect(bills_policy.prefillTransientReserveAtKv(&qwen35, 16, 1023, 1023) > bills_policy.prefillTransientReserveAtKv(&qwen35, 16, 1024, 1024));
+        try t.expect(bills_policy.prefillTransientReserve(&qwen35, 16, 1024) >= bills_policy.prefillTransientReserve(&qwen35, 16, 1023));
+    }
 }

@@ -60,6 +60,7 @@ pub const Sigs = struct {
     pub const kernels_innerGemmSortedTableOrderedI8 = fn (Stream, types.PreparedI8, Arr, Arr, c_int, bool, types.WindowTable, types.TileOrder) anyerror!Arr;
     pub const kernels_int8MoeActive = fn () bool;
     pub const kernels_int8MoeEnabled = fn () bool;
+    pub const kernels_int8MoeOverride = fn () ?bool;
     pub const kernels_int8NaxServes = fn (format.Decode, format.Rate, c_int) bool;
     pub const kernels_int8PrefillActive = fn () bool;
     pub const kernels_int8PrefillEnabled = fn () bool;

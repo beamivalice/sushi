@@ -15,7 +15,7 @@ pub const bf16_nax_max: usize = @intCast(trellis_policy.ROWS_NAX_BF16_MAX);
 pub const plain_joined_buf_len: usize = 8;
 pub const narrow_buf_len: usize = 9;
 pub const verify_buf_len: usize = 9;
-pub const wide_buf_len: usize = 13;
+pub const wide_buf_len: usize = 14;
 pub const lm_span_buf_len: usize = 9;
 
 fn appendUnique(out: []usize, len: *usize, value: usize, min_val: usize) void {
@@ -130,6 +130,8 @@ pub const WideCliffOpts = struct {
     pre_thresholds: [3]usize = .{ 0, 0, 0 },
     /// Optional mid-tier MoE INT8 `.bm32_bn64` warm width when `rows` crosses into `.bm64_bn64_8sg`.
     moe_bm32_tail: usize = 0,
+    /// Optional widest lossless F16 width (`floor - 1`) below `Class.s` pack-order's `32 * E` routed INT8 gate.
+    moe_i8_gate_tail: usize = 0,
 };
 
 /// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
@@ -149,6 +151,9 @@ pub fn wideCliffWidths(opts: WideCliffOpts, out: []usize) []usize {
         }
         if (opts.moe_bm32_tail > 0 and opts.moe_bm32_tail < opts.rows) {
             appendUnique(out, &len, opts.moe_bm32_tail, 1);
+        }
+        if (opts.moe_i8_gate_tail > 0 and opts.moe_i8_gate_tail < opts.rows) {
+            appendUnique(out, &len, opts.moe_i8_gate_tail, 1);
         }
     } else {
         appendUnique(out, &len, @min(project_rows_max, opts.rows), 1);
@@ -218,11 +223,11 @@ test "plan cliffs: narrowCliffWidths and verifyCliffWidths cover non-NAX 8->9 an
 
 test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidths cover NAX INT8 and non-NAX cliffs" {
     const t = std.testing;
-    var wbuf: [9]usize = undefined;
+    var wbuf: [10]usize = undefined;
     try t.expectEqualSlices(
         usize,
-        &.{ 512, 17, 511, 31, 64, 255, 128, 63 },
-        wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = true, .pre_thresholds = .{ 255, 128, 63 } }, &wbuf),
+        &.{ 512, 17, 511, 31, 64, 255, 128, 63, 400 },
+        wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = true, .pre_thresholds = .{ 255, 128, 63 }, .moe_i8_gate_tail = 400 }, &wbuf),
     );
     try t.expectEqualSlices(
         usize,

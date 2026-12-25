@@ -1700,6 +1700,8 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const want_i8 = dp.wantsRoutedI8(rows, kernels.int8MoeForcePtr().*);
     const single_plane_ok = kernels.prefillFastOn() and mlx.engine.isEnabled() and mlx.engine.isStream(s);
     if ((want_i8 or dp.routed_nax_prefill) and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and (single_plane_ok or rb.count <= DIRECT_PLANES) and sharedServed(se, rb)) {
+        // Keep `use_i8` capability/override based: the occupancy gate lives in `moePrefillSharedFusedFromWith`,
+        // so a gated routed F16 fallback keeps shared INT8 when it serves.
         const use_i8 = want_i8 and rateGroupsInt8Serves(rb, kernels.activeDecode()) and sharedInt8Serves(se, rb);
         if (use_i8 or dp.routed_nax_prefill) {
             if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, !use_i8, .float32)) |y| {
@@ -3253,7 +3255,8 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const test_i8_pin = build_options.test_seams and (bn128.moe_i8_bn128_force != null or kernels.int8PrefillForcePtr().* != null or kernels.int8MoeForcePtr().* != null or int8_bn64_force != null);
     const nax = kernels.gemmNaxOn();
     const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
-    const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
+    const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec) and
+        policy.routedInt8PrefillOn(device.current().class, rb.tile_major, rows, policy_experts, topk, kernels.int8MoeOverride());
     const win = prefillWindowRows(n, policy_experts, nax, use_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.non_nax = !nax;
@@ -3594,7 +3597,8 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const nax = kernels.gemmNaxOn();
     const use_m16_f16 = !test_i8_pin and nax and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
-    const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
+    const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8 and
+        policy.routedInt8PrefillOn(device.current().class, rb.tile_major, rows, policy_experts, topk, kernels.int8MoeOverride());
     logEngaged(.prefill, rb, 0, 0);
     const win = prefillWindowRows(n, policy_experts, nax, routed_i8);
     var sw = try sortAndWindows(s, rb, slots, n, win);

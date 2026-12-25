@@ -569,7 +569,14 @@ pub inline fn int8MoeForcePtr() *?bool {
     return if (comptime build_options.test_seams) &types.testFlags().int8_moe_force else &int8_moe_force_local;
 }
 
-var int8_moe_env: ?bool = null;
+var env_int8_moe: EnvBool = .{};
+
+/// Explicit routed INT8 MoE override: the test seam first, else `SUSHI_TRELLIS_INT8_MOE` (legacy `SUSHI_EXL3_INT8_MOE`).
+/// `true` forces routed INT8 past the Class.s occupancy floor, `false` disables it, `null` follows policy (default on).
+pub fn int8MoeOverride() ?bool {
+    if (int8MoeForcePtr().*) |v| return v;
+    return env_int8_moe.getDual("SUSHI_TRELLIS_INT8_MOE", "SUSHI_EXL3_INT8_MOE");
+}
 
 pub fn int8PrefillEnabled() bool {
     if (int8PrefillForcePtr().*) |v| return v;
@@ -606,14 +613,7 @@ pub fn denseI8FastServesDims(s: mlx.mlx_stream, rows: usize, in_dim: c_int, out_
 }
 
 pub fn int8MoeEnabled() bool {
-    if (int8MoeForcePtr().*) |v| return v;
-    if (int8_moe_env) |v| return v;
-    const off = if (policy.trellisEnvSlice("INT8_MOE")) |s|
-        std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")
-    else
-        false;
-    int8_moe_env = !off;
-    return !off;
+    return int8MoeOverride() orelse true;
 }
 
 /// A NAX launch has worked in this process. A launch that fails after that is the launch's own failure (a pass the

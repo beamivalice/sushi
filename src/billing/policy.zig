@@ -805,11 +805,49 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     return QSA_MASK_BYTES_PER_KEY * fwd * kv;
 }
 
+fn rateGroupedRoutedI8(config: *const model_mod.ModelConfig, rows: u64) bool {
+    if (!sushi_trellis.kernels.int8MoeActive()) return false;
+    const h: u64 = config.hidden_size;
+    const i: u64 = config.moe_intermediate_size;
+    if (@rem(h, 128) != 0 or @rem(i, 128) != 0) return false;
+    const rows_c: c_int = std.math.cast(c_int, rows) orelse std.math.maxInt(c_int);
+    const topk_c: c_int = std.math.cast(c_int, config.num_experts_per_tok) orelse std.math.maxInt(c_int);
+    return sushi_trellis.policy.routedInt8PrefillOn(
+        sushi_trellis.device.current().class,
+        config.expert_tile_order == .pair_major,
+        rows_c,
+        config.num_experts,
+        topk_c,
+        sushi_trellis.kernels.int8MoeOverride(),
+    );
+}
+
+/// Widest lossless F16/bf16 prefill width (`floor - 1`) strictly below `rows` when `rows` crosses
+/// `Class.s` pack-order's `32 * E` routed INT8 gate (`0` when unused). Because F16 uses more transient
+/// bytes per row than INT8, a multi-chunk tail or `seq - 1` forward below the gate can peak higher than `rows`.
+pub fn routedInt8GateBelow(config: *const model_mod.ModelConfig, rows: u64) u64 {
+    if (config.expert_layout != .trellis_k4 or !sushi_trellis.kernels.int8MoeActive()) return 0;
+    const h: u64 = config.hidden_size;
+    const i: u64 = config.moe_intermediate_size;
+    if (@rem(h, 128) != 0 or @rem(i, 128) != 0) return 0;
+    const rows_u: usize = @intCast(@min(rows, std.math.maxInt(usize)));
+    const topk_c: c_int = std.math.cast(c_int, config.num_experts_per_tok) orelse return 0;
+    return sushi_trellis.policy.routedInt8GateWarmRowsFor(
+        rows_u,
+        config.num_experts,
+        topk_c,
+        sushi_trellis.device.current().class,
+        config.expert_tile_order == .pair_major,
+        sushi_trellis.kernels.int8MoeOverride(),
+    )[0];
+}
+
 /// Bytes per prefill row an EXL3 MoE layer holds at its down projection (`rate_groups.moePrefill`), f16 over every
 /// sorted row: the gate and up inputs, the gate, up and SwiGLU planes, and the down plane, each as tall as every
 /// sorted row. MLX, or a streamed bank, holds a down plane per pool and their combine where there is more than one;
-/// a streamed bank serves a group as two pools.
-pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
+/// a streamed bank serves a group as two pools. `rows` is the actual prefill forward width: the routed INT8 gate
+/// depends on occupancy (`nslots >= 32 * E`), tile order, hardware class, and the explicit override.
+pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig, rows: u64) u64 {
     if (config.expert_layout != .trellis_k4) return 0;
     const groups: u64 = config.expert_rate_groups;
     const pools: u64 = if (config.expert_streaming) @min(2 * groups, sushi_trellis.group_layout.max_groups) else groups;
@@ -819,7 +857,7 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
     const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
     const h: u64 = config.hidden_size;
     const i: u64 = config.moe_intermediate_size;
-    if (sushi_trellis.kernels.int8MoeActive() and @rem(h, 128) == 0 and @rem(i, 128) == 0) {
+    if (rateGroupedRoutedI8(config, rows)) {
         return top_k * (2 * (h + h / 32) + down * h * 2 + 2 * i * 2 + (i + i / 32));
     }
     return top_k * 2 * (h * (2 + down) + 3 * i);
@@ -1613,8 +1651,8 @@ pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64,
 }
 
 /// Per-token bytes of prefill working set outside the MLP envelope (linear-attention streams,
-/// MoE gather-sort / rate-grouped planes, and ringed sliding staging).
-pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
+/// MoE gather-sort / rate-grouped planes, and ringed sliding staging) at the actual forward width `rows`.
+pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig, rows: u64) u64 {
     var per_tok: u64 = 0;
     const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| config.attnCacheLayerCount();
     if (config.linear_num_value_heads > 0 and linear_layers > 0) {
@@ -1627,7 +1665,7 @@ pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
         const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
         const expansion = MOE_PREFILL_COEXIST * top_k * 2 *
             (@as(u64, config.hidden_size) + config.moe_intermediate_size) * 2;
-        per_tok += @max(expansion, rateGroupedPrefillBytesPerRow(config));
+        per_tok += @max(expansion, rateGroupedPrefillBytesPerRow(config, rows));
     }
     per_tok += config.swaStreamBytesPerToken(
         @as(u64, trunk.Trunk.PREFILL_EVAL_CADENCE_DEFAULT) + 1,
@@ -1673,8 +1711,12 @@ pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64,
 }
 
 /// The prefill working set that is not the KV cache, bounded by the prefill chunk.
+/// On `Class.s` pack-order STQ banks, crossing `32 * E` lowers per-row MoE scratch, so also bound
+/// by `floor - 1` right below the gate to keep chunk-ladder reservations monotonic with D97 arenas.
 pub fn prefillTransientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
-    return prefillTransientReserveAtKv(config, kv_bits, chunk, chunk);
+    const base = prefillTransientReserveAtKv(config, kv_bits, chunk, chunk);
+    const below = routedInt8GateBelow(config, chunk);
+    return if (below > 0) @max(base, prefillTransientReserveAtKv(config, kv_bits, below, chunk)) else base;
 }
 
 /// `prefillTransientReserve` with the KV length made explicit.
@@ -1700,7 +1742,7 @@ pub fn prefillTransientReserveAtKv(
         kv_bits,
         chunk,
         config.prefillAttnKeys(seq),
-        prefillStreamBytesPerToken(config),
+        prefillStreamBytesPerToken(config, fwd),
         prefillDequantWeightBytes(config),
         .{
             .state_bytes = if (mtpHeadDefaultOn(config)) mtpHeadRingBytes(config) else 0,

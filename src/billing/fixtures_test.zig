@@ -204,7 +204,7 @@ pub const TierGuard = struct {
 
 /// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
 pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills_policy.PrefillRequestTerms) u64 {
-    return bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(cfg), bills_policy.prefillDequantWeightBytes(cfg), terms) +
+    return bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(cfg, @min(chunk, @max(seq, 1))), bills_policy.prefillDequantWeightBytes(cfg), terms) +
         bills_policy.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
 }
 
