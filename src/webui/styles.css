@@ -587,6 +587,8 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .set .ctl, .set.ui-field[data-layout="row"] .ctl.ui-field-ctl { grid-row: 1 / span 2; grid-column: 2; align-self: center; align-items: stretch; display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
 .set .ctl input, .set .ctl select { height: var(--h-ctl); }
 .set .ctl .row-in { display: flex; align-items: center; gap: var(--s2); }
+.set .ctl .row-in input { flex: 1 1 0; min-width: 0; }
+.set .ctl .row-in button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-fill); }
 .set .ctl .hint { font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
 .set .ctl .bad { font-size: var(--fs-xs); color: var(--err); }
 .set .ctl .warn { font-size: var(--fs-xs); color: var(--warn); }

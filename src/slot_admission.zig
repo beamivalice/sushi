@@ -1190,7 +1190,7 @@ test "the pad-waste cap reads the arch's TRUE attention KV length, not cache.ste
     try testing.expectEqualSlices(u32, &[_]u32{ 1_000, 1_000, 60_000 }, &kv_lens);
 
     // Every other hybrid keeps `cache.step` (the cap stays dead there, pending a multi-stream measurement).
-    for ([_][]const u8{ "step5_vl", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{"not_a_served_arch"}) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt };
         for (caches[0..]) |*c| try testing.expectEqual(@as(u32, 0), batchKvLenOf(c, &cfg));
     }

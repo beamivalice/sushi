@@ -34,15 +34,7 @@ const Model = dsv41_model.Model;
 const Want = dsv41_weights.Want;
 const Heads = dsv41_forward.Heads;
 
-pub const Phase = enum {
-    forward,
-    joined,
-    draft,
-    draft_batch,
-    finish_verify,
-    finish_verify_joined,
-    wide,
-};
+pub const Phase = @import("dsv41_types.zig").PlanPhase;
 
 pub const Probe = struct {
     phase: Phase = .forward,
@@ -237,7 +229,10 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
 }
 
 /// Tests: transient tensor frees (`prep_rec.deaths`) recorded during `recordOnePass`'s setup pass.
-pub var last_prep_deaths_for_test: u32 = 0;
+pub inline fn lastPrepDeathsForTestPtr() *u32 {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().last_prep_deaths_for_test;
+}
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
     return recordPassesCached(m, gpa, probe, reach, fill, ids_kind, null);
@@ -682,14 +677,14 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         };
         if (opts.cache) |cache| {
             try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
-            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
         } else {
             var prep_rec = plan.Recorder.begin(gpa);
             defer prep_rec.deinit();
             try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
             defer core.endRecording() catch {};
             try prepProbePass(&ps);
-            if (comptime @import("build_options").test_seams) last_prep_deaths_for_test = prep_rec.deaths;
+            if (comptime @import("build_options").test_seams) shared().last_prep_deaths_for_test = prep_rec.deaths;
         }
     }
 
@@ -853,7 +848,10 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
     return max_p0 - (rem + 1);
 }
 
-pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
+pub inline fn shardedProbesForTestPtr() *[std.enums.values(Phase).len]usize {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &shared().sharded_probes_for_test;
+}
 
 threadlocal var narrow_cache_tls: ?*DryStateCache = null;
 
@@ -864,7 +862,9 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
 fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
-    if (@import("build_options").test_seams and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
+    if (comptime @import("build_options").test_seams) if (m.adaptive_tp and tp.shared().planned_size > 1) {
+        shared().sharded_probes_for_test[@intFromEnum(probe.phase)] += 1;
+    };
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
@@ -914,6 +914,28 @@ pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.r
         }
     }
     return most;
+}
+
+pub fn verifyMaskProbeWidths(v_max: usize, spec_v_max: usize, nax_avail: bool, out: *[plan_host.cliffs.verify_buf_len + 2]usize) []const usize {
+    if (v_max < 2) return out[0..0];
+    var len: usize = 0;
+    const add = struct {
+        fn push(dst: []usize, n: *usize, w: usize) void {
+            if (w < 2) return;
+            for (dst[0..n.*]) |prev| if (prev == w) return;
+            dst[n.*] = w;
+            n.* += 1;
+        }
+    }.push;
+    add(out, &len, spec_v_max);
+    add(out, &len, v_max);
+    if (!nax_avail) {
+        var cliff_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
+        for (plan_host.cliffs.verifyCliffWidths(v_max, &cliff_buf)) |vrows| {
+            add(out, &len, vrows);
+        }
+    }
+    return out[0..len];
 }
 
 fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
@@ -1009,12 +1031,24 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 }
             }
             if (cfg_mod.verifyMaskTau() > 0.0) {
-                const max_v = reach -| v_max;
-                try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
-                probes += 1;
-                if (spec_off_differs) {
-                    try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                var mask_rows_buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+                for (verifyMaskProbeWidths(v_max, spec_v_max, exl3.kernels.gemmNaxOn(), &mask_rows_buf)) |vrows| {
+                    const max_v = reach -| vrows;
+                    const pend_v = pendPos(max_v, max_r);
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
                     probes += 1;
+                    if (max_v != pend_v) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                    }
+                    if (spec_off_differs) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                        if (max_v != pend_v) {
+                            try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                            probes += 1;
+                        }
+                    }
                 }
             }
             const max_v = reach -| v_max;
@@ -1431,11 +1465,15 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         try foldWide(p, &most, &passes);
     }
     // The band's span temporaries grow with the start until the indexer streams, so the last dense start bounds them.
+    // Probe both zero and spread token seeds so routed-MoE window padding across all rate groups is covered at each
+    // dense-to-streaming boundary, not only at `p0_hi`.
     var dense_buf: [8]usize = undefined;
     for (lastDenseStarts(m, rows, p0_hi, &dense_buf)) |p0| {
-        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
-        defer passes.deinit();
-        try foldWide(p, &most, &passes);
+        inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+            var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+            defer passes.deinit();
+            try foldWide(p, &most, &passes);
+        }
     }
     // Near-chunk tails (final span, chunk - 1, rows = 64 for BM=64 MXFP8 INT8 & Class.d Split-K NAX partials,
     // and both edges of mid-tier BM=32 BN=64 MoE INT8 NAX width whenever `rows` enters `.bm32_bn64`).
@@ -1457,18 +1495,65 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
         if (dup) continue;
         const p0 = p.reach -| extra_rows;
-        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
-        defer passes.deinit();
-        try foldWide(p, &most, &passes);
+        if (extra_rows == rows -| 1) {
+            inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+        } else {
+            var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
+            defer passes.deinit();
+            try foldWide(p, &most, &passes);
+        }
     }
-    // Vision-spliced wide chunk.
-    if (hasVisionRows(m) and p.reach >= rows) {
-        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
-        defer passes.deinit();
-        try foldWide(p, &most, &passes);
+    const has_vision = hasVisionRows(m) and p.reach >= rows;
+    const ced_active = m.ced_split != null and rows > m.cfg.window and p.reach >= rows;
+
+    // Vision-spliced wide chunk (deepest start + dense-to-streaming boundaries + near-chunk tail; vision disables
+    // 2-microbatch TP overlap via `microEligible`, so dense starts run the full unsplit `rows`-row encoder plus
+    // per-row `gate_bias_vl`, and odd non-SPAN-aligned tails also fall off `engramShardFits`/`spIndexFits`).
+    if (has_vision) {
+        inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+            var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+            defer passes.deinit();
+            try foldWide(p, &most, &passes);
+        }
+        if (ced_active) {
+            const vis_ced_p0s = [_]usize{ 0, p0_hi };
+            for (vis_ced_p0s, 0..) |p0, pi| {
+                if (pi > 0 and p0 == 0) continue;
+                inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                    var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .has_img = true, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                    defer passes.deinit();
+                    try foldWide(p, &most, &passes);
+                }
+            }
+        }
+        for (lastDenseStarts(m, rows, p0_hi, &dense_buf)) |p0| {
+            inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .has_img = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+            if (ced_active) {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .has_img = true, .ced_skip = true, .route_spec = false }, p.reach, .ramp, .spread, &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+        }
+        const vis_tail = rows -| 1;
+        if (vis_tail > 16 and vis_tail < rows) {
+            const tail_p0 = p.reach -| vis_tail;
+            inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = vis_tail, .n = tail_p0, .want = .last, .has_img = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+        }
     }
     // CED split wide chunk.
-    if (m.ced_split != null and rows > m.cfg.window and p.reach >= rows) {
+    if (ced_active) {
         const p0s = [_]usize{ 0, p0_hi };
         for (p0s, 0..) |p0, pi| {
             if (pi > 0 and p0 == 0) continue;
@@ -1481,16 +1566,73 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     }
 
     // The band's own first fit still moves its peak with the start, so the region holds every aligned start.
-    most = most.max(try sweepRegion(m, p, rows, most));
+    const sweep = try sweepRegion(m, p, rows, most);
+    most = most.max(sweep.need);
+    var moving_ask = sweep.moving_ask;
+    // `sweepRegion` runs `.zeros/.zeros` probes across starts; also probe each mode's worst start with
+    // `.ramp/.spread` so multi-expert / multi-rate-group routing scratch at that start is folded into `most`.
+    if (sweep.plain_worst_at != p0_hi and sweep.plain_worst_at + rows <= p.reach) {
+        var spread_passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = sweep.plain_worst_at, .want = .last, .route_spec = false }, p.reach, .ramp, .spread, &cache);
+        defer spread_passes.deinit();
+        try foldWide(p, &most, &spread_passes);
+    }
+    if (ced_active) if (sweep.ced_worst_at) |ced_at| {
+        if (ced_at != 0 and ced_at != p0_hi and ced_at + rows <= p.reach) {
+            var ced_spread = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = ced_at, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, .ramp, .spread, &cache);
+            defer ced_spread.deinit();
+            try foldWide(p, &most, &ced_spread);
+        }
+    };
+    // Vision-spliced chunks disable 2-microbatch encoder overlap (`microEligible` requires `p.img.ctx == null`),
+    // keep `img` live across all layers, and allocate `[rows, E]` FP32 `gate_bias_vl` in every layer's router.
+    // Sweep aligned starts with `has_img = true` (plain + CED split) so dense-indexer starts like `pos = 65536`
+    // are covered under the unsplit encoder path rather than only at `p0_hi`.
+    if (has_vision) {
+        const vis_sweep = try sweepVisionRegion(m, p, rows, most);
+        most = most.max(vis_sweep.need);
+        moving_ask = @max(moving_ask, vis_sweep.moving_ask);
+        if (vis_sweep.plain_worst_at != p0_hi and vis_sweep.plain_worst_at + rows <= p.reach) {
+            var vis_spread = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = vis_sweep.plain_worst_at, .want = .last, .has_img = true, .route_spec = false }, p.reach, .ramp, .spread, &cache);
+            defer vis_spread.deinit();
+            try foldWide(p, &most, &vis_spread);
+        }
+        if (ced_active) if (vis_sweep.ced_worst_at) |ced_at| {
+            if (ced_at != 0 and ced_at != p0_hi and ced_at + rows <= p.reach) {
+                var vis_ced_spread = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = ced_at, .want = .last, .has_img = true, .ced_skip = true, .route_spec = false }, p.reach, .ramp, .spread, &cache);
+                defer vis_ced_spread.deinit();
+                try foldWide(p, &most, &vis_ced_spread);
+            }
+        };
+    }
     // A live wide chunk keeps one Split.low.high and one Split.band.high across all layers, while each dry
     // probe pins every layer to one `plan.choose` branch (e.g. all `.cache` vs all `.split`). Mixing branches
     // across layers inside one chunk reaches `max(low) + max(band)`.
-    return most.withBranchHalves();
+    // When a start-dependent ask outgrows `wide_band_limit` (e.g. 64K `index_stream_tile` dense score tiles),
+    // `Split` places it in `low` and large blocks can shift again across starts; add explicit displacement slack.
+    return applyMovingAskSlack(most.withBranchHalves(), moving_ask, plan.region.wide_band_limit, p.alignment);
+}
+
+fn alignedMovingAskSlack(moving_ask: u64, alignment: u64) u64 {
+    const align_unit: u64 = if (alignment > 0 and std.math.isPowerOfTwo(alignment)) alignment else 1;
+    if (moving_ask > std.math.maxInt(u64) - (align_unit - 1)) return std.math.maxInt(u64);
+    return std.mem.alignForward(u64, moving_ask, align_unit);
+}
+
+/// Adds explicit wide-scratch displacement slack when a start-dependent ask exceeds `band_limit`
+/// (breaking `Split`'s fixed-offset guarantee in `low`). Exact no-op whenever `moving_ask <= band_limit`.
+pub fn applyMovingAskSlack(need: plan.region.Need, moving_ask: u64, band_limit: u64, alignment: u64) plan.region.Need {
+    if (moving_ask <= band_limit or need.scratch == 0) return need;
+    const slack = alignedMovingAskSlack(moving_ask, alignment);
+    var out = need;
+    out.scratch = out.scratch +| slack;
+    return out;
 }
 
 pub const SweepStats = struct {
     need: plan.region.Need = .{},
     worst_at: usize = 0,
+    plain_worst_at: usize = 0,
+    ced_worst_at: ?usize = null,
     moving_ask: u64 = 0,
     starts: usize = 0,
     dry_probes: usize = 0,
@@ -1514,12 +1656,12 @@ const AffineAsk = struct {
     slope: i128,
 };
 
-fn recordSweepAt(m: *Model, p: *const Plans, rows: usize, start: usize, ced_skip: bool, stats: *SweepStats) !Passes {
+fn recordSweepAt(m: *Model, p: *const Plans, rows: usize, start: usize, ced_skip: bool, has_img: bool, stats: *SweepStats) !Passes {
     stats.dry_probes += 1;
     const prev_skip = dsv41_model.dry_skip_greedy_choose_tls.get().*;
     if (m.cfg.vocab > 1024) dsv41_model.dry_skip_greedy_choose_tls.get().* = true;
     defer dsv41_model.dry_skip_greedy_choose_tls.get().* = prev_skip;
-    return recordPassesCached(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros, narrow_cache_tls);
+    return recordPassesCached(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .has_img = has_img, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros, narrow_cache_tls);
 }
 
 fn foldSweepTrace(
@@ -1668,6 +1810,7 @@ fn sweepProg(
     p: *const Plans,
     rows: usize,
     ced_skip: bool,
+    has_img: bool,
     k_lo: usize,
     lo_passes: *const Passes,
     k_hi: usize,
@@ -1680,15 +1823,15 @@ fn sweepProg(
     if (d_k <= 1) return;
     const d_m = d_k / 2;
     const k_mid = k_lo + d_m * step_k;
-    var mid_passes = try recordSweepAt(m, p, rows, k_mid * rows, ced_skip, stats);
+    var mid_passes = try recordSweepAt(m, p, rows, k_mid * rows, ced_skip, has_img, stats);
     defer mid_passes.deinit();
     _ = try foldSweepPasses(p, &mid_passes, k_mid * rows, fixed_sizes, stats);
     if (d_k == 2) return;
     if (try tryEvalAffineInterval(p, rows, k_lo, lo_passes, k_mid, &mid_passes, k_hi, hi_passes, step_k, fixed_sizes, stats)) {
         return;
     }
-    try sweepProg(m, p, rows, ced_skip, k_lo, lo_passes, k_mid, &mid_passes, step_k, fixed_sizes, stats);
-    try sweepProg(m, p, rows, ced_skip, k_mid, &mid_passes, k_hi, hi_passes, step_k, fixed_sizes, stats);
+    try sweepProg(m, p, rows, ced_skip, has_img, k_lo, lo_passes, k_mid, &mid_passes, step_k, fixed_sizes, stats);
+    try sweepProg(m, p, rows, ced_skip, has_img, k_mid, &mid_passes, k_hi, hi_passes, step_k, fixed_sizes, stats);
 }
 
 fn addCutPoint(gpa: std.mem.Allocator, cuts: *std.ArrayList(usize), k: usize, lo_k: usize, hi_k: usize) !void {
@@ -1746,6 +1889,7 @@ fn sweepRange(
     p: *const Plans,
     rows: usize,
     ced_skip: bool,
+    has_img: bool,
     lo_k: usize,
     hi_k: usize,
     step_k: usize,
@@ -1828,7 +1972,7 @@ fn sweepRange(
     const uniq = cuts.items[0..unique_n];
 
     for (uniq, 0..) |c, ci| {
-        var cut_passes = try recordSweepAt(m, p, rows, c * rows, ced_skip, stats);
+        var cut_passes = try recordSweepAt(m, p, rows, c * rows, ced_skip, has_img, stats);
         defer cut_passes.deinit();
         _ = try foldSweepPasses(p, &cut_passes, c * rows, fixed_sizes, stats);
         if (ci + 1 >= uniq.len) break;
@@ -1841,25 +1985,25 @@ fn sweepRange(
             const k_lo = gap_lo + delta_lo;
             if (k_lo > gap_hi) continue;
             const k_hi = k_lo + ((gap_hi - k_lo) / step_k) * step_k;
-            var lo_passes = try recordSweepAt(m, p, rows, k_lo * rows, ced_skip, stats);
+            var lo_passes = try recordSweepAt(m, p, rows, k_lo * rows, ced_skip, has_img, stats);
             defer lo_passes.deinit();
             _ = try foldSweepPasses(p, &lo_passes, k_lo * rows, fixed_sizes, stats);
             if (k_hi == k_lo) continue;
-            var hi_passes = try recordSweepAt(m, p, rows, k_hi * rows, ced_skip, stats);
+            var hi_passes = try recordSweepAt(m, p, rows, k_hi * rows, ced_skip, has_img, stats);
             defer hi_passes.deinit();
             _ = try foldSweepPasses(p, &hi_passes, k_hi * rows, fixed_sizes, stats);
-            try sweepProg(m, p, rows, ced_skip, k_lo, &lo_passes, k_hi, &hi_passes, step_k, fixed_sizes, stats);
+            try sweepProg(m, p, rows, ced_skip, has_img, k_lo, &lo_passes, k_hi, &hi_passes, step_k, fixed_sizes, stats);
         }
     }
 }
 
-fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *SweepStats) !void {
+fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, has_img: bool, stats: *SweepStats) !void {
     const gpa = p.gpa;
     const p0_hi = p.reach -| rows;
     const k_max = p0_hi / rows;
 
     // Build `fixed_sizes` from this mode's own deepest aligned start so CED-only asks never false-warn.
-    var ref_passes = try recordSweepAt(m, p, rows, k_max * rows, ced_skip, stats);
+    var ref_passes = try recordSweepAt(m, p, rows, k_max * rows, ced_skip, has_img, stats);
     defer ref_passes.deinit();
     var fixed_sizes: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer fixed_sizes.deinit(gpa);
@@ -1872,7 +2016,7 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
     if (k_max <= 8) {
         var k: usize = 0;
         while (k < k_max) : (k += 1) {
-            var passes = try recordSweepAt(m, p, rows, k * rows, ced_skip, stats);
+            var passes = try recordSweepAt(m, p, rows, k * rows, ced_skip, has_img, stats);
             defer passes.deinit();
             _ = try foldSweepPasses(p, &passes, k * rows, &fixed_sizes, stats);
         }
@@ -1881,7 +2025,11 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
 
     const ced_active = m.ced_split != null and rows > m.cfg.window;
     const end_layer = if (ced_skip) m.ced_split.? else m.cfg.layers;
-    const mb_half = if (m.ced_split) |sp| dsv41_model.microbatchSplit(m, rows, dsv41_weights.SPAN, sp) else null;
+    // `microEligible` disables 2-microbatch encoder overlap whenever `p.img.ctx != null`.
+    const mb_half = if (!has_img)
+        if (m.ced_split) |sp| dsv41_model.microbatchSplit(m, rows, dsv41_weights.SPAN, sp) else null
+    else
+        null;
     const T = @max(m.index_stream_tile, 1);
     const cs = m.cfg.cand_source;
     const bs: usize = if (cs >= 0) m.cfg.cand_block_size else 0;
@@ -1980,17 +2128,17 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
 
     const use_period = period_k > 0 and aligned_period_tokens <= 4 *| period_tokens and k_max > steady_end_k + 2;
     if (!use_period) {
-        try sweepRange(m, p, rows, ced_skip, 0, k_max - 1, step_k, specs, &fixed_sizes, stats);
+        try sweepRange(m, p, rows, ced_skip, has_img, 0, k_max - 1, step_k, specs, &fixed_sizes, stats);
         return;
     }
 
-    try sweepRange(m, p, rows, ced_skip, 0, steady_end_k, step_k, specs, &fixed_sizes, stats);
+    try sweepRange(m, p, rows, ced_skip, has_img, 0, steady_end_k, step_k, specs, &fixed_sizes, stats);
 
     // Verify periodic invariance live against `[steady_floor_k, steady_end_k)` at both `k_max` and `k_max - 1`.
     // Scratch is 2-tile periodic because `submitAll` recycles tile buffers; host ring asks grow monotonically with
     // tile count so `k_max` (already folded above) bounds every earlier aligned start.
     const twin_k = steady_floor_k + ((k_max - steady_floor_k) % period_k);
-    var twin_passes = try recordSweepAt(m, p, rows, twin_k * rows, ced_skip, stats);
+    var twin_passes = try recordSweepAt(m, p, rows, twin_k * rows, ced_skip, has_img, stats);
     defer twin_passes.deinit();
     var twin_need: plan.region.Need = .{};
     try foldWide(p, &twin_need, &twin_passes);
@@ -2000,12 +2148,12 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
         ref_need.band == twin_need.band and
         ref_need.host >= twin_need.host;
 
-    var prev_passes = try recordSweepAt(m, p, rows, (k_max - 1) * rows, ced_skip, stats);
+    var prev_passes = try recordSweepAt(m, p, rows, (k_max - 1) * rows, ced_skip, has_img, stats);
     defer prev_passes.deinit();
     const prev_need = try foldSweepPasses(p, &prev_passes, (k_max - 1) * rows, &fixed_sizes, stats);
     if (periodic_ok) {
         const twin_prev_k = steady_floor_k + (((k_max - 1) - steady_floor_k) % period_k);
-        var twin_prev = try recordSweepAt(m, p, rows, twin_prev_k * rows, ced_skip, stats);
+        var twin_prev = try recordSweepAt(m, p, rows, twin_prev_k * rows, ced_skip, has_img, stats);
         defer twin_prev.deinit();
         var twin_prev_need: plan.region.Need = .{};
         try foldWide(p, &twin_prev_need, &twin_prev);
@@ -2024,22 +2172,22 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
     // Non-periodic growth past `steady_end_k` (e.g. non-NAX growing bool candidate mask): sweep every remaining aligned
     // start via affine interval verification (`O(reach / T)` dry probes instead of `O(reach / rows)`).
     if (steady_end_k + 1 <= k_max - 2) {
-        try sweepRange(m, p, rows, ced_skip, steady_end_k + 1, k_max - 2, step_k, specs, &fixed_sizes, stats);
+        try sweepRange(m, p, rows, ced_skip, has_img, steady_end_k + 1, k_max - 2, step_k, specs, &fixed_sizes, stats);
     }
 }
 
-/// Sweeps every aligned multiple of `rows` below reach (plain and CED split) using exact structural boundaries,
-/// verified affine trace interpolation, and live-verified steady-state periodicity so cold-load stays O(1) in reach.
-pub fn sweepRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats {
+fn sweepModePairWithStats(m: *Model, p: *const Plans, rows: usize, has_img: bool) !SweepStats {
     core.holdDryStorePool();
     defer core.releaseDryStorePool();
     var total: SweepStats = .{};
     const ced = m.ced_split != null and rows > m.cfg.window;
-    try sweepMode(m, p, rows, false, &total);
+    try sweepMode(m, p, rows, false, has_img, &total);
+    total.plain_worst_at = total.worst_at;
     const plain_starts = total.starts;
     if (ced) {
         var ced_stats: SweepStats = .{};
-        try sweepMode(m, p, rows, true, &ced_stats);
+        try sweepMode(m, p, rows, true, has_img, &ced_stats);
+        total.ced_worst_at = ced_stats.worst_at;
         if (ced_stats.need.scratch > total.need.scratch) total.worst_at = ced_stats.worst_at;
         total.need = total.need.max(ced_stats.need);
         total.moving_ask = @max(total.moving_ask, ced_stats.moving_ask);
@@ -2049,20 +2197,43 @@ pub fn sweepRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats
     return total;
 }
 
-/// The most a chunk at any multiple of `rows` below reach needs (plain and CED split). Warns when an ask whose size
-/// changes with the start outgrows the band; `SUSHI_DSV41_REGION_SWEEP` logs the sweep against the `sampled` region.
-fn sweepRegion(m: *Model, p: *Plans, rows: usize, sampled: plan.region.Need) !plan.region.Need {
-    const res = try sweepRegionWithStats(m, p, rows);
+/// Sweeps every aligned multiple of `rows` below reach (plain and CED split) using exact structural boundaries,
+/// verified affine trace interpolation, and live-verified steady-state periodicity so cold-load stays O(1) in reach.
+pub fn sweepRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats {
+    return sweepModePairWithStats(m, p, rows, false);
+}
+
+/// Vision-spliced counterpart to `sweepRegionWithStats`: sweeps every aligned multiple of `rows` below reach with
+/// `has_img = true` (unsplit encoder path, live `img` mask, and per-row `gate_bias_vl`).
+pub fn sweepVisionRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats {
+    return sweepModePairWithStats(m, p, rows, true);
+}
+
+fn logSweepResult(label: []const u8, rows: usize, res: SweepStats, sampled: plan.region.Need, alignment: u64) void {
     if (res.moving_ask > plan.region.wide_band_limit) {
-        log.warn("[dsv41-plan] rows={d}: an ask of {d} B changes with the chunk start past the {d} B band limit, so large blocks can move again\n", .{ rows, res.moving_ask, plan.region.wide_band_limit });
+        const slack = alignedMovingAskSlack(res.moving_ask, alignment);
+        log.warn("[dsv41-plan] {s} rows={d}: an ask of {d} B changes with the chunk start past the {d} B band limit, so large blocks can move again (up to +{d} B slack)\n", .{ label, rows, res.moving_ask, plan.region.wide_band_limit, slack });
     }
     if (@import("../io_util.zig").diagEnvOn("SUSHI_DSV41_REGION_SWEEP")) {
         const sampled_ok = if (res.need.scratch <= sampled.scratch) "ok" else "OVER";
-        log.info("[dsv41-plan] region sweep rows={d}: {d} starts ({d} dry probes), worst at {d}: scratch {d} B against the sampled starts' {d} ({s}); largest start-dependent ask {d} B\n", .{
-            rows, res.starts, res.dry_probes, res.worst_at, res.need.scratch, sampled.scratch, sampled_ok, res.moving_ask,
+        log.info("[dsv41-plan] {s} rows={d}: {d} starts ({d} dry probes), worst at {d}: scratch {d} B against the sampled starts' {d} ({s}); largest start-dependent ask {d} B\n", .{
+            label, rows, res.starts, res.dry_probes, res.worst_at, res.need.scratch, sampled.scratch, sampled_ok, res.moving_ask,
         });
     }
-    return res.need;
+}
+
+/// The most a chunk at any multiple of `rows` below reach needs (plain and CED split). Warns when an ask whose size
+/// changes with the start outgrows the band; `SUSHI_DSV41_REGION_SWEEP` logs the sweep against the `sampled` region.
+fn sweepRegion(m: *Model, p: *Plans, rows: usize, sampled: plan.region.Need) !SweepStats {
+    const res = try sweepRegionWithStats(m, p, rows);
+    logSweepResult("region sweep", rows, res, sampled, p.alignment);
+    return res;
+}
+
+fn sweepVisionRegion(m: *Model, p: *Plans, rows: usize, sampled: plan.region.Need) !SweepStats {
+    const res = try sweepVisionRegionWithStats(m, p, rows);
+    logSweepResult("vision region sweep", rows, res, sampled, p.alignment);
+    return res;
 }
 
 pub const Encode = struct {
@@ -3430,6 +3601,10 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
                 probes += 1;
             }
+            if (r == 2 and cfg_mod.verifyMaskTau() > 0.0) {
+                try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 }, .spread);
+                probes += 1;
+            }
         }
     }
 
@@ -3666,6 +3841,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         !m.attn_nax and dsv41_kernels.attnSmatOn(),
         dsv41_kernels.indexSmatOn(),
         m.lookup_spec and m.dspark == null,
+        cfg_mod.verifyMaskTau() > 0.0,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -3674,7 +3850,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
 }
 
 /// Revision of the TP wide-prefill layout (microbatch, SP indexer, engram shard, defer expand): bumping it retires every cached TP envelope.
-const tp_prefill_rev: u32 = 8;
+const tp_prefill_rev: u32 = 9;
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     const joined_max: usize = @intCast(exl3.policy.NAX_WIDE_JOINED_MAX);
@@ -3689,7 +3865,9 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     }
     var d = cooler_pipelines.beginEnvelopeDigest(envelope_arch, norm.manifest_key, norm.reach, norm.joined, joined_max);
     if (norm.tp != .off) d.addInt("tp prefill rev", tp_prefill_rev);
+    if (norm.has_vision) d.addInt("vision wide sweep", 1);
     if (norm.kv_offload.enabled) d.addInt("split verify windows", 1);
+    d.addInt("wide dense spread slack", 1);
     d.addInt("async settle", 1);
     cooler_pipelines.hashStruct(&d, norm);
     return d.final();
@@ -3932,6 +4110,10 @@ test "dsv41 plan: envelopeKey normalizes joined, logits_rows, and degenerate TP1
     var tp2 = base;
     tp2.tp = .{ .sharded = .{ .size = 2, .prefill = prefill } };
     try t.expect(!std.mem.eql(u8, &envelopeKey(tp_ad), &envelopeKey(tp2)));
+
+    var vis = base;
+    vis.has_vision = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(vis)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
@@ -4139,6 +4321,33 @@ test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from trig
     };
     try t.expect(!plain_fixed.contains(ced_only_fixed));
     try t.expect(ced_fixed.contains(ced_only_fixed));
+}
+
+test "dsv41 plan: applyMovingAskSlack is a no-op within wide_band_limit and adds aligned slack past it" {
+    const t = std.testing;
+    const base: plan.region.Need = .{ .scratch = 6 * (1 << 30), .host = 16 * (1 << 20) };
+    const limit = plan.region.wide_band_limit;
+    const align_b: u64 = 256;
+
+    // Within or at wide_band_limit: exact no-op.
+    try t.expectEqual(base, applyMovingAskSlack(base, 0, limit, align_b));
+    try t.expectEqual(base, applyMovingAskSlack(base, limit, limit, align_b));
+    // Zero scratch stays zero.
+    try t.expectEqual(plan.region.Need{}, applyMovingAskSlack(.{}, limit + 4096, limit, align_b));
+
+    // Past wide_band_limit (e.g. 64K stream-tile 124 MiB dense indexer score ask): adds aligned displacement slack.
+    const moving: u64 = 130_023_424 + 1;
+    const got = applyMovingAskSlack(base, moving, limit, align_b);
+    try t.expectEqual(base.host, got.host);
+    try t.expectEqual(base.scratch + std.mem.alignForward(u64, moving, align_b), got.scratch);
+
+    // Zero or non-power-of-two alignment falls back to 1-byte alignment without panic.
+    try t.expectEqual(base.scratch + moving, applyMovingAskSlack(base, moving, limit, 0).scratch);
+    try t.expectEqual(base.scratch + moving, applyMovingAskSlack(base, moving, limit, 300).scratch);
+
+    // Values near maxInt(u64) saturate cleanly instead of panicking in alignForward.
+    const near_max = std.math.maxInt(u64) - 5;
+    try t.expectEqual(std.math.maxInt(u64), applyMovingAskSlack(base, near_max, limit, align_b).scratch);
 }
 
 test "dsv41 engram: row-sharded TP2 and TP4 match unsharded bit-exact (plain and ablated)" {
@@ -4399,4 +4608,39 @@ test "dsv41_plan envelopeKeyFor: toggling lookup_spec and changing width_cap inv
     lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
     const k_lookup4 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_lookup8, &k_lookup4));
+}
+
+test "dsv41_plan verifyMask: verifyMaskProbeWidths covers cliffs and envelopeKeyFor keys verifyMaskTau boolean" {
+    const t = std.testing;
+    var buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, verifyMaskProbeWidths(1, 1, true, &buf));
+    try t.expectEqualSlices(usize, &.{6}, verifyMaskProbeWidths(6, 6, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16 }, verifyMaskProbeWidths(16, 8, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16, 2, 6, 9 }, verifyMaskProbeWidths(16, 8, false, &buf));
+
+    const prev_tau = cfg_mod.verifyMaskTauForTestPtr().*;
+    defer cfg_mod.verifyMaskTauForTestPtr().* = prev_tau;
+
+    var m: Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try cfg_mod.parseText(cfg_mod.release_config),
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    const mk: manifest.Key = .{ .scope = "0123456789abcdef".*, .build = "fedcba9876543210".* };
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.0;
+    const k_off = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.12;
+    const k_on1 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.25;
+    const k_on2 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_off, &k_on1));
+    try t.expectEqualSlices(u8, &k_on1, &k_on2);
 }

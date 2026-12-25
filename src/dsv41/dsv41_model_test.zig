@@ -4041,7 +4041,7 @@ test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState 
     // When pipeDrain fails, abortVerifyReq must fall back cleanly to resetState without UB or leaks.
     try beginVerifyReq(m, &req, 2);
     req.state.?.n = 5;
-    m.drain_fault = error.OutOfMemory;
+    m.drain_fault = .out_of_memory;
     defer m.drain_fault = null;
     abortVerifyReq(m, &req);
     try testing.expect(req.state == null);
@@ -4151,7 +4151,7 @@ test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and fa
     var req0: Request = .{ .model = m };
     defer req0.deinit();
     req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
-    m.drain_fault = error.OutOfMemory;
+    m.drain_fault = .out_of_memory;
     defer m.drain_fault = null;
     req0.dropState();
     m.drain_fault = null;

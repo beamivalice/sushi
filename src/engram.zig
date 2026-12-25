@@ -524,7 +524,7 @@ pub const Hash = struct {
     /// yielding bit-exact `n % d` in one branchless subtract+select (zero `udiv`).
     fn computeRecip(d: u64) Recip {
         std.debug.assert(d >= 2);
-        if (d == 2) return .{ .m = @as(u64, 1) << 63, .s = 0 };
+        if (d & (d - 1) == 0) return .{ .m = @as(u64, 1) << 63, .s = @intCast(@ctz(d) - 1) };
         const s: u6 = @intCast(63 - @clz(d));
         const m: u64 = @intCast((@as(u128, 1) << (@as(u7, 64) + s)) / d);
         return .{ .m = m, .s = s };
@@ -540,24 +540,39 @@ pub const Hash = struct {
     /// `pad` is the compressed id of the config's pad token. Refuses a config whose prime buckets do
     /// not add up to its declared table rows.
     pub fn init(e: Geometry, pad: u32) !Hash {
+        return initWithPrimes(e, pad, null);
+    }
+
+    /// Like `init`, but when `explicit_primes` is non-null uses `explicit_primes.?[l][0..cols()]`
+    /// verbatim instead of generating sequential primes starting from `e.vocab_size`.
+    pub fn initWithPrimes(e: Geometry, pad: u32, explicit_primes: ?*const [max_modules][MAX_COLS]u64) !Hash {
         var h: Hash = .{ .n_layers = e.n, .max_ngram = e.max_ngram, .heads = e.heads, .pad = pad };
         if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or e.compressed_vocab == 0 or e.vocab_size == 0) return error.EngramGeometry;
         const bound = (@as(u64, std.math.maxInt(i64)) / e.compressed_vocab) / 2;
         if (bound <= 1 << 32) return error.EngramGeometry;
         var p = e.vocab_size - 1;
         for (0..e.n) |l| {
-            var rng = NumpyRng.init(e.seed + 10007 * e.hash_ids[l]);
+            const seed_off = std.math.mul(u32, 10007, e.hash_ids[l]) catch return error.EngramGeometry;
+            const layer_seed = std.math.add(u32, e.seed, seed_off) catch return error.EngramGeometry;
+            var rng = NumpyRng.init(layer_seed);
             for (0..h.max_ngram) |k| h.mult[l][k] = rng.below(bound) * 2 + 1;
             var off: u64 = 0;
             for (0..h.cols()) |c| {
-                p += 1;
-                while (!isPrime(p)) p += 1;
-                h.primes[l][c] = p;
-                const rc = computeRecip(p);
+                const head_p: u64 = if (explicit_primes) |ep_table| blk: {
+                    const ep = ep_table[l][c];
+                    if (ep < 2) return error.EngramGeometry;
+                    break :blk ep;
+                } else blk: {
+                    p = std.math.add(u64, p, 1) catch return error.EngramGeometry;
+                    while (!isPrime(p)) p = std.math.add(u64, p, 1) catch return error.EngramGeometry;
+                    break :blk p;
+                };
+                h.primes[l][c] = head_p;
+                const rc = computeRecip(head_p);
                 h.recip[l][c] = rc.m;
                 h.rshift[l][c] = rc.s;
                 h.offsets[l][c] = off;
-                off += p;
+                off = std.math.add(u64, off, head_p) catch return error.EngramTableRows;
             }
             if (off != e.rows[l]) return error.EngramTableRows;
         }
@@ -617,17 +632,23 @@ pub const Hash = struct {
     }
 };
 
+pub const Encoding = Table.Encoding;
+
 /// One module's table, read per lookup from the shard that holds it: e4m3 code bytes `[rows, head_dim]`
-/// and one e8m0 scale byte per 32 columns `[rows, head_dim / 32]`.
+/// with one e8m0 scale byte per 32 columns `[rows, head_dim / 32]`, BF16 `[rows, head_dim]`, or
+/// single-tensor `sym_i8_row` (`U8 [rows, head_dim + 2]`, `head_dim` signed `i8` codes + LE `f16` scale).
 pub const Table = struct {
+    /// On-disk row encoding, derived from `(sdim, w_row, head_dim)` without changing `Table`'s C-ABI layout.
+    pub const Encoding = enum(u8) { fp8_e8m0, bf16, sym_i8_row };
+
     fd: c_int,
     rows: u64,
     head_dim: u32,
     w_off: u64,
     s_off: u64,
-    /// Scale bytes a row; 0 for a BF16 table, which stores its rows as values.
+    /// Scale bytes a row; 0 for BF16 and `sym_i8_row` tables (single `pread` per row).
     sdim: u32,
-    /// Bytes a row of `w`: `head_dim` FP8 codes, or twice that as BF16.
+    /// Bytes a row of `w`: `head_dim` FP8 codes, `2 * head_dim` BF16 bytes, or `head_dim + 2` `sym_i8_row` bytes.
     w_row: u32,
     /// Optional RAM-resident `[rows, sdim]` e8m0 scale table; null reads scales from `fd` at `s_off`.
     scales_buf: ?*ScaleBuf = null,
@@ -655,6 +676,13 @@ pub const Table = struct {
     row_cache_cap_rows: u64 = 0,
     cache_sdim: u32 = 0,
     had_cache: bool = false,
+
+    /// Derived on-disk row encoding (`fp8_e8m0`, `bf16`, or `sym_i8_row`).
+    pub inline fn encoding(self: *const Table) Table.Encoding {
+        if (self.sdim > 0) return .fp8_e8m0;
+        if (self.head_dim != 2 and self.w_row == self.head_dim +| 2) return .sym_i8_row;
+        return .bf16;
+    }
 
     pub fn hasResidentScales(self: *const Table) bool {
         return self.scales_buf != null;
@@ -994,6 +1022,73 @@ pub const Table = struct {
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_path, w.file }, 0);
         const fd = try openShardFd(path);
         return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim };
+    }
+
+    fn openSingleTensorRow(gpa: std.mem.Allocator, dir_path: []const u8, w: TensorAt, rows: u64, head_dim: u32, enc: Table.Encoding) !Table {
+        if (head_dim == 0) return error.EngramTableGeometry;
+        if (w.shape[0] != rows) return error.EngramTableSize;
+        const w_row: u32 = switch (enc) {
+            .bf16 => blk: {
+                if (w.shape[1] != head_dim) return error.EngramTableGeometry;
+                break :blk std.math.mul(u32, head_dim, 2) catch return error.EngramTableGeometry;
+            },
+            .sym_i8_row => blk: {
+                // Reject head_dim == 2 so `head_dim + 2` never aliases BF16's `2 * head_dim`.
+                if (head_dim == 2) return error.EngramTableGeometry;
+                const wr = std.math.add(u32, head_dim, 2) catch return error.EngramTableGeometry;
+                if (w.shape[1] != wr) return error.EngramTableGeometry;
+                break :blk wr;
+            },
+            .fp8_e8m0 => return error.EngramTableHeader,
+        };
+        const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir_path, w.file }, 0);
+        defer gpa.free(path);
+        const fd = try openShardFd(path);
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = w_row };
+    }
+
+    /// The `sym_i8_row` table `name` (`U8 [rows, head_dim + 2]`: `i8` codes + LE `f16` scale) from an opened catalog.
+    pub fn openSymI8RowFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) !Table {
+        const w = try locateInCatalog(catalog, name, &.{"U8"});
+        return openSingleTensorRow(gpa, catalog.dir_path, w, rows, head_dim, .sym_i8_row);
+    }
+
+    /// The `sym_i8_row` table `name` (`U8 [rows, head_dim + 2]`: `i8` codes + LE `f16` scale) in `dir_path`.
+    pub fn openSymI8Row(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) !Table {
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            return openSymI8RowFromCatalog(gpa, cat, name, rows, head_dim);
+        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const w = try locate(arena.allocator(), dir_path, name, &.{"U8"});
+        return openSingleTensorRow(gpa, dir_path, w, rows, head_dim, .sym_i8_row);
+    }
+
+    /// Auto-detects `BF16 [rows, head_dim]` vs `sym_i8_row` (`U8 [rows, head_dim + 2]`) from an opened catalog.
+    pub fn openAutoFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) !Table {
+        const w = try locateInCatalog(catalog, name, &.{ "BF16", "U8" });
+        const enc: Table.Encoding = switch (w.dtype) {
+            0 => .bf16,
+            1 => .sym_i8_row,
+            else => return error.EngramTableHeader,
+        };
+        return openSingleTensorRow(gpa, catalog.dir_path, w, rows, head_dim, enc);
+    }
+
+    /// Auto-detects `BF16 [rows, head_dim]` vs `sym_i8_row` (`U8 [rows, head_dim + 2]`) in `dir_path`.
+    pub fn openAuto(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) !Table {
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            return openAutoFromCatalog(gpa, cat, name, rows, head_dim);
+        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const w = try locate(arena.allocator(), dir_path, name, &.{ "BF16", "U8" });
+        const enc: Table.Encoding = switch (w.dtype) {
+            0 => .bf16,
+            1 => .sym_i8_row,
+            else => return error.EngramTableHeader,
+        };
+        return openSingleTensorRow(gpa, dir_path, w, rows, head_dim, enc);
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
@@ -1360,10 +1455,124 @@ pub const Table = struct {
         return job.readRange(0, n, parts);
     }
 
+    /// IEEE round-to-nearest-even `f32 -> bf16` bit conversion for finite values.
+    inline fn f32ToBf16Bits(x: f32) u16 {
+        const u: u32 = @bitCast(x);
+        const round_bias: u32 = 0x7fff + ((u >> 16) & 1);
+        return @truncate((u +% round_bias) >> 16);
+    }
+
+    inline fn f32Vec8ToBf16Bits(v: @Vector(8, f32)) @Vector(8, u16) {
+        const u: @Vector(8, u32) = @bitCast(v);
+        const one: @Vector(8, u32) = @splat(1);
+        const sh16: @Vector(8, u5) = @splat(16);
+        const bias: @Vector(8, u32) = @as(@Vector(8, u32), @splat(0x7fff)) + ((u >> sh16) & one);
+        return @truncate((u +% bias) >> sh16);
+    }
+
+    fn dequantSymI8RowInto(comptime target_dt: mlx.mlx_dtype, raw_w: []const u8, n: usize, d: usize, w_row: usize, out: []u8) void {
+        const elem_bytes: usize = if (target_dt == .float32) 4 else 2;
+        const V8i8 = @Vector(8, i8);
+        const V8f32 = @Vector(8, f32);
+        const f16_max_v: V8f32 = @splat(65504.0);
+        const f16_min_v: V8f32 = @splat(-65504.0);
+        for (0..n) |r| {
+            const src_row = raw_w[r * w_row ..][0..w_row];
+            const dst_row = out[r * d * elem_bytes ..][0 .. d * elem_bytes];
+            const sc_bits = std.mem.readInt(u16, src_row[d..][0..2], .little);
+            const sc_f16: f16 = @bitCast(sc_bits);
+            const scale: f32 = if (std.math.isFinite(sc_f16)) @floatCast(sc_f16) else 0.0;
+            if (scale == 0.0) {
+                @memset(dst_row, 0);
+                continue;
+            }
+            const sv: V8f32 = @splat(scale);
+            var c: usize = 0;
+            while (c + 8 <= d) : (c += 8) {
+                const raw8: [8]u8 = src_row[c..][0..8].*;
+                const q8: V8i8 = @bitCast(raw8);
+                const v8: V8f32 = @as(V8f32, @floatFromInt(q8)) * sv;
+                switch (target_dt) {
+                    .float32 => {
+                        const arr: [8]f32 = v8;
+                        @memcpy(dst_row[c * 4 ..][0..32], std.mem.asBytes(&arr));
+                    },
+                    .bfloat16 => {
+                        const b8: [8]u16 = f32Vec8ToBf16Bits(v8);
+                        if (comptime builtin.cpu.arch.endian() == .little) {
+                            @memcpy(dst_row[c * 2 ..][0..16], std.mem.asBytes(&b8));
+                        } else {
+                            for (b8, 0..) |bits, j| std.mem.writeInt(u16, dst_row[(c + j) * 2 ..][0..2], bits, .little);
+                        }
+                    },
+                    .float16 => {
+                        const clamped = @min(@max(v8, f16_min_v), f16_max_v);
+                        const h8: [8]f16 = @as(@Vector(8, f16), @floatCast(clamped));
+                        if (comptime builtin.cpu.arch.endian() == .little) {
+                            @memcpy(dst_row[c * 2 ..][0..16], std.mem.asBytes(&h8));
+                        } else {
+                            for (h8, 0..) |h, j| std.mem.writeInt(u16, dst_row[(c + j) * 2 ..][0..2], @bitCast(h), .little);
+                        }
+                    },
+                    else => unreachable,
+                }
+            }
+            while (c < d) : (c += 1) {
+                const qi: i8 = @bitCast(src_row[c]);
+                const val: f32 = @as(f32, @floatFromInt(qi)) * scale;
+                switch (target_dt) {
+                    .float32 => @memcpy(dst_row[c * 4 ..][0..4], std.mem.asBytes(&val)),
+                    .bfloat16 => std.mem.writeInt(u16, dst_row[c * 2 ..][0..2], f32ToBf16Bits(val), .little),
+                    .float16 => {
+                        const h: f16 = @floatCast(std.math.clamp(val, -65504.0, 65504.0));
+                        std.mem.writeInt(u16, dst_row[c * 2 ..][0..2], @bitCast(h), .little);
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+    }
+
+    fn dequantSymI8RowAs(self: *const Table, raw_w: []const u8, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+        const d: usize = self.head_dim;
+        const w_row: usize = self.w_row;
+        const need_src = std.math.mul(usize, n, w_row) catch return error.EngramRead;
+        if (raw_w.len < need_src) return error.EngramRead;
+        const rows: c_int = @intCast(n);
+        const cols: c_int = @intCast(d);
+        const direct_dt: mlx.mlx_dtype = switch (dt) {
+            .float32, .bfloat16, .float16 => dt,
+            else => .float32,
+        };
+        const elem_bytes: usize = if (direct_dt == .float32) 4 else 2;
+        const total_bytes = std.math.mul(usize, std.math.mul(usize, n, d) catch return error.EngramRead, elem_bytes) catch return error.EngramRead;
+        var stack_buf: [16 * 1024]u8 align(4) = undefined;
+        const heap_buf: ?[]align(4) u8 = if (total_bytes > stack_buf.len)
+            try std.heap.page_allocator.alignedAlloc(u8, .@"4", total_bytes)
+        else
+            null;
+        defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+        const out = heap_buf orelse stack_buf[0..total_bytes];
+        if (n > 0) switch (direct_dt) {
+            .float32 => dequantSymI8RowInto(.float32, raw_w, n, d, w_row, out),
+            .bfloat16 => dequantSymI8RowInto(.bfloat16, raw_w, n, d, w_row, out),
+            .float16 => dequantSymI8RowInto(.float16, raw_w, n, d, w_row, out),
+            else => unreachable,
+        };
+        const va = try mlx.newData(out.ptr, &[_]c_int{ rows, cols }, direct_dt);
+        if (direct_dt == dt) return va;
+        defer _ = mlx.mlx_array_free(va);
+        var wide = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(wide);
+        try mlx.check(mlx.mlx_astype(&wide, va, dt, s));
+        return wide;
+    }
+
     /// The first `n` rows of `raw` dequantized to `dt`: `[n, head_dim]` (the caller frees).
     pub fn dequantAs(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
         const rows: c_int = @intCast(n);
         if (self.sdim == 0) {
+            if (self.encoding() == .sym_i8_row) return self.dequantSymI8RowAs(raw.w, n, dt, s);
             const va = try mlx.newData(raw.w.ptr, &[_]c_int{ rows, @intCast(self.head_dim) }, .bfloat16);
             if (dt == .bfloat16) return va;
             defer _ = mlx.mlx_array_free(va);
@@ -1694,27 +1903,27 @@ pub const Prefetch = struct {
         return @alignCast(@fieldParentPtr("pf_node", node));
     }
 
-    fn vtRunBody(node: *engram_store.PrefetchNode, core: *store_types.PoolCore) void {
+    fn vtRunBody(node: *engram_store.PrefetchNode, core: *store_types.PoolCore) callconv(.c) void {
         fromNode(node).runBody(PoolCore.fromHandle(core));
     }
 
-    fn vtRetain(node: *engram_store.PrefetchNode) void {
+    fn vtRetain(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).retain();
     }
 
-    fn vtRelease(node: *engram_store.PrefetchNode) void {
+    fn vtRelease(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).release();
     }
 
-    fn vtMarkEnded(node: *engram_store.PrefetchNode) void {
+    fn vtMarkEnded(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).markEnded();
     }
 
-    fn vtRequestStop(node: *engram_store.PrefetchNode) void {
+    fn vtRequestStop(node: *engram_store.PrefetchNode) callconv(.c) void {
         fromNode(node).requestStop();
     }
 
-    fn vtIsEnded(node: *const engram_store.PrefetchNode) bool {
+    fn vtIsEnded(node: *const engram_store.PrefetchNode) callconv(.c) bool {
         return fromNodeConst(node).ended.load(.acquire);
     }
 
@@ -1948,7 +2157,12 @@ pub const Prefetch = struct {
     fn readSpan(self: *Prefetch, core: ?*PoolCore, g: *const Grid, table: *const Table, layer: usize, k: usize) !Result {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
-        const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
+        // Shard.initOwned retains its IDs. Local reads only borrow them for this call.
+        const sharded = if (self.shard_exchange) |ex| ex.size > 1 else false;
+        var stack: [16 * MAX_COLS]u32 = undefined;
+        const count = (hi - lo) * self.nc;
+        const heap = sharded or count > stack.len;
+        const mine = if (heap) try self.gpa.alloc(u32, count) else stack[0..count];
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
         const ctx: Table.ReadCtx = .{
             .core = core,
@@ -1959,7 +2173,7 @@ pub const Prefetch = struct {
             .imminent = core != null and self.pf_node.priority and layer == 0 and (self.layer_major or k == 0),
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
-        defer self.gpa.free(mine);
+        defer if (heap) self.gpa.free(mine);
         return .{ .raw = try table.readWithCtx(self.gpa, mine, ctx) };
     }
 
@@ -3067,19 +3281,22 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
     try expectPatternRows(cached, &probe);
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
 
-    // Pooled Prefetch serves multiple grids on the persistent worker without spawning.
-    var pf_ids: [4 * 2 * 2]u32 = undefined;
-    for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+    // Exercise both a split grid and a joined verify span beyond sixteen tokens.
     const tables = [_]*const Table{ &table, &table };
-    const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
-    defer pf.finish();
-    for (0..2) |layer| for (0..2) |k| {
-        const raw = try pf.take(0, layer, k);
-        defer raw.deinit(testing.allocator);
-        var want: [4]u32 = undefined;
-        for (0..2) |t| @memcpy(want[t * 2 ..][0..2], pf_ids[((k * 2 + t) * 2 + layer) * 2 ..][0..2]);
-        try expectPatternRows(raw, &want);
-    };
+    inline for (.{ 2, 17 }) |span| {
+        const tokens = if (span == 2) 4 else span;
+        var pf_ids: [tokens * 2 * 2]u32 = undefined;
+        for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+        const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = tokens, .ids = &pf_ids }}, 2, span);
+        defer pf.finish();
+        for (0..2) |layer| for (0..tokens / span) |k| {
+            const raw = try pf.take(0, layer, k);
+            defer raw.deinit(testing.allocator);
+            var want: [span * 2]u32 = undefined;
+            for (0..span) |t| @memcpy(want[t * 2 ..][0..2], pf_ids[((k * span + t) * 2 + layer) * 2 ..][0..2]);
+            try expectPatternRows(raw, &want);
+        };
+    }
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
 }
 
@@ -5585,4 +5802,295 @@ test "engram: engram_types.Table.rowBytes/tableBytes match engram.Table and Hash
     var zero_vocab = Geometry{ .n = 1, .max_ngram = 3, .heads = 2, .vocab_size = 0, .compressed_vocab = 1000 };
     zero_vocab.rows[0] = 10;
     try expectError(error.EngramGeometry, Hash.init(zero_vocab, 0));
+
+    // Explicit per-head primes are honored verbatim (including custom/reordered primes and power-of-2 buckets).
+    var custom = Geometry{
+        .n = 1,
+        .hash_ids = .{ 2, 0, 0, 0 },
+        .seed = 0,
+        .max_ngram = 3,
+        .heads = 2,
+        .vocab_size = 1000,
+        .compressed_vocab = 1000,
+    };
+    var explicit_primes: [max_modules][MAX_COLS]u64 = @splat(@splat(0));
+    explicit_primes[0][0] = 10312021;
+    explicit_primes[0][1] = 10312007;
+    explicit_primes[0][2] = 10312039;
+    explicit_primes[0][3] = 16;
+    custom.rows[0] = 10312021 + 10312007 + 10312039 + 16;
+    const h = try Hash.initWithPrimes(custom, 0, &explicit_primes);
+    try testing.expectEqual(@as(u64, 10312021), h.primes[0][0]);
+    try testing.expectEqual(@as(u64, 10312007), h.primes[0][1]);
+    try testing.expectEqual(@as(u64, 10312039), h.primes[0][2]);
+    try testing.expectEqual(@as(u64, 16), h.primes[0][3]);
+    try testing.expectEqual(@as(u64, 10312021), h.offsets[0][1]);
+
+    // Verify fastRem + Hash.rows produces bit-exact `% prime + offset` for both custom prime order and power-of-2 bucket (16).
+    const ids = [_]u32{ 17, 42, 99, 123 };
+    var out_custom: [ids.len * 4]u32 = undefined;
+    h.rows(&.{}, &ids, &out_custom);
+    for (0..ids.len) |i| {
+        const t0: u64 = ids[i];
+        const t1: u64 = if (i >= 1) ids[i - 1] else 0;
+        const t2: u64 = if (i >= 2) ids[i - 2] else 0;
+        const r2 = (t0 *% h.mult[0][0]) ^ (t1 *% h.mult[0][1]);
+        const r3 = r2 ^ (t2 *% h.mult[0][2]);
+        try testing.expectEqual(@as(u32, @intCast(r2 % 10312021 + h.offsets[0][0])), out_custom[i * 4 + 0]);
+        try testing.expectEqual(@as(u32, @intCast(r2 % 10312007 + h.offsets[0][1])), out_custom[i * 4 + 1]);
+        try testing.expectEqual(@as(u32, @intCast(r3 % 10312039 + h.offsets[0][2])), out_custom[i * 4 + 2]);
+        try testing.expectEqual(@as(u32, @intCast(r3 % 16 + h.offsets[0][3])), out_custom[i * 4 + 3]);
+    }
+    var swapped_primes = explicit_primes;
+    swapped_primes[0][0] = 10312007;
+    swapped_primes[0][1] = 10312021;
+    const h_swapped = try Hash.initWithPrimes(custom, 0, &swapped_primes);
+    var out_swapped: [ids.len * 4]u32 = undefined;
+    h_swapped.rows(&.{}, &ids, &out_swapped);
+    try testing.expect(!std.mem.eql(u32, &out_custom, &out_swapped));
+
+    // Invalid explicit prime (< 2) and row-sum mismatch are refused cleanly.
+    var bad_primes = explicit_primes;
+    bad_primes[0][0] = 1;
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(custom, 0, &bad_primes));
+    var bad_rows = custom;
+    bad_rows.rows[0] += 1;
+    try expectError(error.EngramTableRows, Hash.initWithPrimes(bad_rows, 0, &explicit_primes));
+
+    // Derived seed overflow (`seed + 10007 * hash_ids[l]`) returns EngramGeometry instead of panicking.
+    var seed_ov = custom;
+    seed_ov.seed = std.math.maxInt(u32);
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(seed_ov, 0, &explicit_primes));
+    var hash_id_ov = custom;
+    hash_id_ov.hash_ids[0] = std.math.maxInt(u32);
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(hash_id_ov, 0, &explicit_primes));
+}
+
+fn writeSymI8RowFixture(io: std.Io, dir: std.Io.Dir, name: []const u8, rows: usize, head_dim: usize) !void {
+    const w_row = head_dim + 2;
+    const total = rows * w_row;
+    const hdr = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"__metadata__\":{{\"engram_format\":\"sym_i8_row\"}},\"{s}\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ name, rows, w_row, total },
+    );
+    defer testing.allocator.free(hdr);
+    const shard = try testing.allocator.alloc(u8, 8 + hdr.len + total);
+    defer testing.allocator.free(shard);
+    std.mem.writeInt(u64, shard[0..8], hdr.len, .little);
+    @memcpy(shard[8..][0..hdr.len], hdr);
+    const data = shard[8 + hdr.len ..];
+    for (0..rows) |r| {
+        const row = data[r * w_row ..][0..w_row];
+        if (r == 0) {
+            // Zero-scale row with non-zero code bytes must still dequantize to exact zeros.
+            @memset(row[0..head_dim], 0x55);
+            std.mem.writeInt(u16, row[head_dim..][0..2], 0, .little);
+        } else if (r == 1) {
+            // Non-finite scale (NaN) must dequantize cleanly to exact zeros.
+            @memset(row[0..head_dim], 0x7f);
+            std.mem.writeInt(u16, row[head_dim..][0..2], 0x7e00, .little);
+        } else if (r == 2) {
+            // Large finite scale: tests f16 clamping without Inf in `.float16` output.
+            for (0..head_dim) |c| {
+                const code: i8 = if (c % 2 == 0) 127 else -127;
+                row[c] = @bitCast(code);
+            }
+            const huge: f16 = 65504.0;
+            std.mem.writeInt(u16, row[head_dim..][0..2], @bitCast(huge), .little);
+        } else {
+            for (0..head_dim) |c| {
+                const v: i32 = @as(i32, @intCast((r * 17 + c * 5) % 255)) - 127;
+                row[c] = @bitCast(@as(i8, @intCast(v)));
+            }
+            const sc: f16 = @floatCast(0.015625 * @as(f32, @floatFromInt((r % 4) + 1)));
+            std.mem.writeInt(u16, row[head_dim..][0..2], @bitCast(sc), .little);
+        }
+    }
+    try dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = shard });
+}
+
+test "engram: sym_i8_row open/openAuto/catalog, encoding(), F_NOCACHE, and geometry checks" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const name = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    var td_i8 = testing.tmpDir(.{});
+    defer td_i8.cleanup();
+    try writeSymI8RowFixture(io, td_i8.dir, name, 8, 96);
+    var buf1: [512]u8 = undefined;
+    const dir_i8 = buf1[0..try td_i8.dir.realPath(io, &buf1)];
+
+    var t_i8 = try Table.openSymI8Row(testing.allocator, dir_i8, name, 8, 96);
+    defer t_i8.close();
+    try testing.expectEqual(Table.Encoding.sym_i8_row, t_i8.encoding());
+    try testing.expectEqual(@as(u32, 98), t_i8.rowBytes());
+    try testing.expectEqual(@as(u32, 0), t_i8.sdim);
+    try testing.expectEqual(@as(u64, 8 * 98), t_i8.tableBytes());
+    try t_i8.loadResidentScales(testing.allocator);
+    try testing.expect(!t_i8.hasResidentScales());
+    try testing.expectEqual(@as(u64, 0), t_i8.residentScaleBytes());
+
+    var t_auto = try Table.openAuto(testing.allocator, dir_i8, name, 8, 96);
+    defer t_auto.close();
+    try testing.expectEqual(Table.Encoding.sym_i8_row, t_auto.encoding());
+    try testing.expectEqual(@as(u32, 98), t_auto.rowBytes());
+
+    var cat_i8 = try CheckpointCatalog.open(testing.allocator, io, dir_i8);
+    defer cat_i8.deinit();
+    var t_cat_i8 = try Table.openSymI8RowFromCatalog(testing.allocator, &cat_i8, name, 8, 96);
+    defer t_cat_i8.close();
+    var t_cat_auto = try Table.openAutoFromCatalog(testing.allocator, &cat_i8, name, 8, 96);
+    defer t_cat_auto.close();
+    try testing.expectEqual(Table.Encoding.sym_i8_row, t_cat_i8.encoding());
+    try testing.expectEqual(Table.Encoding.sym_i8_row, t_cat_auto.encoding());
+
+    try expectError(error.EngramTableSize, Table.openSymI8Row(testing.allocator, dir_i8, name, 9, 96));
+    try expectError(error.EngramTableGeometry, Table.openSymI8Row(testing.allocator, dir_i8, name, 8, 64));
+    try expectError(error.EngramTableGeometry, Table.openSymI8Row(testing.allocator, dir_i8, name, 8, 2));
+    try expectError(error.EngramTableGeometry, Table.openAuto(testing.allocator, dir_i8, name, 8, 2));
+
+    // Verify openAuto also detects BF16 seamlessly.
+    var td_bf = testing.tmpDir(.{});
+    defer td_bf.cleanup();
+    const hdr_bf = "{\"layers.1.engram.weight\":{\"dtype\":\"BF16\",\"shape\":[4,64],\"data_offsets\":[0,512]}}";
+    var shard_bf: [8 + hdr_bf.len + 512]u8 = undefined;
+    std.mem.writeInt(u64, shard_bf[0..8], hdr_bf.len, .little);
+    @memcpy(shard_bf[8..][0..hdr_bf.len], hdr_bf);
+    @memset(shard_bf[8 + hdr_bf.len ..], 0x3f);
+    try td_bf.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = &shard_bf });
+    var buf2: [512]u8 = undefined;
+    const dir_bf = buf2[0..try td_bf.dir.realPath(io, &buf2)];
+    var t_bf = try Table.openAuto(testing.allocator, dir_bf, "layers.1.engram.weight", 4, 64);
+    defer t_bf.close();
+    try testing.expectEqual(Table.Encoding.bf16, t_bf.encoding());
+    try testing.expectEqual(@as(u32, 128), t_bf.rowBytes());
+}
+
+test "engram: sym_i8_row dequantAs (f32/bf16/f16), zero/NaN scale safety, and SIMD tail" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    const name = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    for ([_]usize{ 12, 96 }) |d| {
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        try writeSymI8RowFixture(io, td.dir, name, 6, d);
+        var buf: [512]u8 = undefined;
+        var t = try Table.openSymI8Row(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], name, 6, @intCast(d));
+        defer t.close();
+
+        const ids = [_]u32{ 0, 1, 2, 3, 5, 4 };
+        const raw = try t.read(testing.allocator, &ids);
+        defer raw.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), raw.s.len);
+        try testing.expectEqual(ids.len * (d + 2), raw.w.len);
+
+        const a_f32 = try t.dequantAs(raw, ids.len, .float32, s);
+        defer _ = mlx.mlx_array_free(a_f32);
+        try mlx.check(mlx.mlx_array_eval(a_f32));
+        const pf = mlx.mlx_array_data_float32(a_f32).?;
+
+        const a_bf16 = try t.dequantAs(raw, ids.len, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(a_bf16);
+        try mlx.check(mlx.mlx_array_eval(a_bf16));
+        const pb: [*]const u16 = @ptrCast(mlx.mlx_array_data_bfloat16(a_bf16).?);
+
+        const a_f16 = try t.dequantAs(raw, ids.len, .float16, s);
+        defer _ = mlx.mlx_array_free(a_f16);
+        try mlx.check(mlx.mlx_array_eval(a_f16));
+        const ph: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(a_f16).?);
+
+        for (ids, 0..) |row_id, i| {
+            for (0..d) |c| {
+                const idx = i * d + c;
+                try testing.expect(std.math.isFinite(pf[idx]));
+                const h: f16 = @bitCast(ph[idx]);
+                try testing.expect(std.math.isFinite(h));
+                const bf_f32: f32 = @bitCast(@as(u32, pb[idx]) << 16);
+                try testing.expect(std.math.isFinite(bf_f32));
+                if (row_id == 0 or row_id == 1) {
+                    try testing.expectEqual(@as(f32, 0.0), pf[idx]);
+                    try testing.expectEqual(@as(u16, 0), pb[idx]);
+                    try testing.expectEqual(@as(u16, 0), ph[idx]);
+                } else if (row_id == 2) {
+                    const want: f32 = (if (c % 2 == 0) @as(f32, 127.0) else -127.0) * 65504.0;
+                    try testing.expectEqual(want, pf[idx]);
+                    try testing.expectEqual(if (c % 2 == 0) @as(f16, 65504.0) else -65504.0, h);
+                } else {
+                    const code: i8 = @intCast(@as(i32, @intCast((row_id * 17 + c * 5) % 255)) - 127);
+                    const sc: f16 = @floatCast(0.015625 * @as(f32, @floatFromInt((row_id % 4) + 1)));
+                    const want: f32 = @as(f32, @floatFromInt(code)) * @as(f32, @floatCast(sc));
+                    try testing.expectEqual(want, pf[idx]);
+                    try testing.expectEqual(Table.f32ToBf16Bits(want), pb[idx]);
+                }
+            }
+        }
+        try expectError(error.EngramRead, t.dequantAs(raw, ids.len + 1, .float32, s));
+    }
+}
+
+test "engram: sym_i8_row RowCache hit/miss and ShardExchange parity" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = testing.allocator;
+    const rows = 256;
+    const d = 96;
+    const name = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeSymI8RowFixture(io, td.dir, name, rows, d);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    var plain = try Table.openSymI8Row(gpa, dir, name, rows, d);
+    defer plain.close();
+    var cache = try RowCache.init(gpa, rows * 8, plain.w_row, plain.sdim);
+    defer cache.deinit();
+    var reads = std.atomic.Value(u64).init(0);
+    var cached = plain;
+    cached.cache = &cache;
+    cached.rows_read = &reads;
+
+    const probe = [_]u32{ 5, 0, 12, 5, 255, 1, 2, 12 };
+    const want = try plain.read(gpa, &probe);
+    defer want.deinit(gpa);
+    try testing.expect((try cached.tryReadCached(gpa, &probe)) == null);
+    const got1 = try cached.read(gpa, &probe);
+    defer got1.deinit(gpa);
+    try testing.expectEqualSlices(u8, want.w, got1.w);
+    try testing.expectEqual(@as(usize, 0), got1.s.len);
+    try testing.expectEqual(@as(u64, 6), reads.load(.monotonic)); // 6 distinct rows read once each
+
+    const got2 = (try cached.tryReadCached(gpa, &probe)).?;
+    defer got2.deinit(gpa);
+    try testing.expectEqualSlices(u8, want.w, got2.w);
+    try testing.expectEqual(@as(u64, 6), reads.load(.monotonic)); // 0 extra reads on warm cache
+
+    // Verify ShardExchange parity (cold and warm) with sdim == 0, w_row == 98.
+    var ids: [192]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(99);
+    for (&ids) |*id| id.* = prng.random().uintLessThan(u32, rows);
+    const ref_wide = try plain.read(gpa, &ids);
+    defer ref_wide.deinit(gpa);
+    const uniq = try gpa.dupe(u32, &ids);
+    defer gpa.free(uniq);
+    std.mem.sortUnstable(u32, uniq, {}, std.sort.asc(u32));
+    var distinct: usize = 0;
+    for (uniq, 0..) |id, i| if (i == 0 or id != uniq[i - 1]) {
+        uniq[distinct] = id;
+        distinct += 1;
+    };
+    for ([_][2]u32{ .{ 2, 0 }, .{ 4, 2 } }) |world| {
+        var scache = try RowCache.init(gpa, rows * 8, plain.w_row, plain.sdim);
+        defer scache.deinit();
+        var sharded = plain;
+        sharded.cache = &scache;
+        var peers: StripePeers = .{ .plain = &plain, .uniq = uniq[0..distinct], .size = world[0], .rank = world[1] };
+        const ex: ShardExchange = .{ .rank = world[1], .size = world[0], .ctx = &peers, .all_gather = StripePeers.gather };
+        for ([_]bool{ false, true }) |warm| {
+            try testing.expectEqual(warm, scache.hasAll(&ids));
+            const got = try sharded.readSharded(gpa, &ids, ex);
+            defer got.deinit(gpa);
+            try testing.expectEqualSlices(u8, ref_wide.w, got.w);
+            try testing.expectEqual(@as(usize, 0), got.s.len);
+        }
+    }
 }

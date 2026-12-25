@@ -1760,7 +1760,7 @@ test "only the models with per-slot head state are admitted to the MTP slot grou
     t.arch_state = .{};
     t.moe_layers = &.{};
     t.expert_stream = null;
-    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl", "qwen3_moe", "" }) |model_type| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "qwen3_moe", "" }) |model_type| {
         t.config = .{ .model_type = model_type, .full_attention_interval = 4 };
         const admitted = sched.modelBatches(&t);
         const per_slot_head = std.mem.eql(u8, model_type, "qwen4_exp");
@@ -3297,8 +3297,6 @@ test "observeGroupRound records only verified chain.m depths in mtp_pooled_accep
         generate_mod.MtpHeadRef.ofName("qwen4", &xfm)
     else if (comptime drafter_arch.Drafter.has("dsv41"))
         generate_mod.MtpHeadRef.of("dsv41", &xfm)
-    else if (comptime drafter_arch.Drafter.has("step5"))
-        generate_mod.MtpHeadRef.of("step5", &xfm)
     else
         return error.SkipZigTest;
 

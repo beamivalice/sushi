@@ -111,16 +111,18 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
         const start = std.math.cast(usize, lo.integer) orelse return error.TruncatedSafetensors;
         const end = std.math.cast(usize, hi.integer) orelse return error.TruncatedSafetensors;
         if (end > data.len or start > end) return error.TruncatedSafetensors;
-        // Every known dtype tensor span must hold a whole number of elements.
-        // Alignment is checked at the typed slice boundary (`trySlice`) so unpadded MLX / disk_format files still parse.
-        if (dtypeBytes(dtype.string)) |width| {
-            if ((end - start) % width != 0) return error.BadSafetensorsHeader;
-        }
         var shape = try allocator.alloc(usize, shape_v.array.items.len);
         errdefer allocator.free(shape);
         for (shape_v.array.items, 0..) |d, i| {
             if (d != .integer) return error.TruncatedSafetensors;
             shape[i] = std.math.cast(usize, d.integer) orelse return error.TruncatedSafetensors;
+        }
+        // Every known dtype tensor span must match `product(shape) * width` bytes exactly.
+        // Alignment is checked at the typed slice boundary (`trySlice`) so unpadded MLX / disk_format files still parse.
+        if (dtypeBytes(dtype.string)) |width| {
+            var expected: usize = width;
+            for (shape) |dim| expected = std.math.mul(usize, expected, dim) catch return error.BadSafetensorsHeader;
+            if (end - start != expected) return error.BadSafetensorsHeader;
         }
         try file.tensors.ensureUnusedCapacity(1);
         const key = try allocator.dupe(u8, entry.key_ptr.*);
@@ -282,4 +284,21 @@ test "safetensors: trySlice and slice keep element-aligned views sliceable" {
     try t.expectEqualSlices(f32, &.{0}, try trySlice(f32, f.tensors.get("b").?));
     try t.expectEqualSlices(u16, &.{ 1, 0 }, slice(u16, f.tensors.get("a").?));
     try t.expectEqualSlices(f32, &.{0}, slice(f32, f.tensors.get("b").?));
+}
+
+test "source: safetensors parse refuses byte spans that disagree with declared shape product or overflow" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        // One F32 (4 bytes) cannot fill shape [2] (needs 8 bytes).
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}",
+        // Two F32 (8 bytes) cannot fill shape [1] (needs 4 bytes).
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,8]}}",
+        // Overflowing shape product must return BadSafetensorsHeader cleanly.
+        "{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,4]}}",
+    };
+    for (cases) |hdr| {
+        const buf = try image(t.allocator, hdr, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+        defer t.allocator.free(buf);
+        try expectError(error.BadSafetensorsHeader, parse(t.allocator, buf));
+    }
 }

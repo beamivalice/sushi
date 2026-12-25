@@ -37,6 +37,7 @@ const hck = @import("../hc_kernels.zig");
 const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
+pub const offload_max_kv_sources = dsv41_offload.max_kv_sources;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -90,6 +91,23 @@ pub const HcExpandMode = enum { chain, tf32, fp32 };
 pub const ReadSite = enum { settle, settle_last, picks_sync, engram, state, head };
 const read_sites = std.enums.values(ReadSite).len;
 
+pub const RoutePicks = [cfg_mod.max_layers]A;
+pub const ProjectionForTest = struct { cap: u64 = 0, inter: u32 = 0 };
+
+pub const DrainFault = enum(u8) {
+    out_of_memory,
+    dsv41_test_drain_fault,
+    adaptive_test_drain,
+
+    pub fn toError(self: DrainFault) anyerror {
+        return switch (self) {
+            .out_of_memory => error.OutOfMemory,
+            .dsv41_test_drain_fault => error.Dsv41TestDrainFault,
+            .adaptive_test_drain => error.AdaptiveTestDrain,
+        };
+    }
+};
+
 pub const WeightsSharedState = struct {
     exact_matmul: bool = false,
     width_probe: ?*Trace = null,
@@ -101,6 +119,12 @@ pub const WeightsSharedState = struct {
     read_total: [read_sites]u64 = @splat(0),
     settle_site: ReadSite = .settle,
     index_arrays_built: std.atomic.Value(usize) = .init(0),
+    // Cross-unit test seams (0 bytes in production `-Dunits=true` builds where `test_seams == false`).
+    route_picks_for_test: if (build_options.test_seams) ?*RoutePicks else void = if (build_options.test_seams) null else {},
+    layer_inputs_for_test: if (build_options.test_seams) ?*[cfg_mod.max_layers]usize else void = if (build_options.test_seams) null else {},
+    split_every_layer: if (build_options.test_seams) bool else void = if (build_options.test_seams) false else {},
+    dry_greedy_heads_for_test: if (build_options.test_seams) usize else void = if (build_options.test_seams) 0 else {},
+    projection_for_test: if (build_options.test_seams) ProjectionForTest else void = if (build_options.test_seams) .{} else {},
 };
 pub const weights_state_cell = shared_cell.SharedOwned(.dsv41_forward, WeightsSharedState, "dsv41_weights_state", .{});
 pub inline fn weightsShared() *WeightsSharedState {
@@ -617,15 +641,15 @@ pub const Profile = struct {
         try mlx.check(mlx.mlx_eval(vec));
         const now = std.Io.Timestamp.now(self.io, .boot);
         const into = if (self.decoder) &self.dec else &self.ns;
-        into[@backingInt(stage)] += @intCast(self.last.durationTo(now).nanoseconds);
+        into[@intFromEnum(stage)] += @intCast(self.last.durationTo(now).nanoseconds);
         self.last = now;
     }
 
     pub fn hostShare(self: *Profile, host_ns: u64) void {
         const into = if (self.decoder) &self.dec else &self.ns;
-        const moved = @min(host_ns, into[@backingInt(Stage.routed)]);
-        into[@backingInt(Stage.routed)] -= moved;
-        into[@backingInt(Stage.fill)] += moved;
+        const moved = @min(host_ns, into[@intFromEnum(Stage.routed)]);
+        into[@intFromEnum(Stage.routed)] -= moved;
+        into[@intFromEnum(Stage.fill)] += moved;
     }
 
     pub fn report(self: *Profile, rows: usize, p0: usize) void {
@@ -635,7 +659,7 @@ pub const Profile = struct {
             var total: u64 = 0;
             for (arr, 0..) |v, i| {
                 total += v;
-                w.print(" {s}={d:.1}", .{ @tagName(@as(Stage, @fromBackingInt(@intCast(i)))), @as(f64, @floatFromInt(v)) / 1e6 }) catch {};
+                w.print(" {s}={d:.1}", .{ @tagName(@as(Stage, @enumFromInt(i))), @as(f64, @floatFromInt(v)) / 1e6 }) catch {};
             }
             if (total > 0) log.info("[dsv41-prof{s}] pos={d} rows={d} total_ms={d:.1}{s}\n", .{ tag, p0, rows, @as(f64, @floatFromInt(total)) / 1e6, w.buffered() });
             arr.* = @splat(0);
@@ -750,7 +774,7 @@ pub fn setReadDiag(on: bool) void {
 }
 
 pub fn readsAt(site: ReadSite) u64 {
-    return weightsShared().read_total[@backingInt(site)];
+    return weightsShared().read_total[@intFromEnum(site)];
 }
 
 pub fn readStart() u64 {
@@ -761,10 +785,10 @@ pub fn readStart() u64 {
 
 pub fn readDone(site: ReadSite, t0: u64) void {
     const st = weightsShared();
-    st.read_total[@backingInt(site)] += 1;
+    st.read_total[@intFromEnum(site)] += 1;
     if (!st.read_diag) return;
-    st.read_n[@backingInt(site)] += 1;
-    st.read_ns[@backingInt(site)] += readStart() -| t0;
+    st.read_n[@intFromEnum(site)] += 1;
+    st.read_ns[@intFromEnum(site)] += readStart() -| t0;
 }
 
 pub fn reportReads(L: usize) void {
@@ -1484,7 +1508,7 @@ pub const PipeCtx = struct {
     s: S,
     pipe: *Inflight,
     pipe_depth: usize,
-    drain_fault: if (build_options.test_seams) *?anyerror else void,
+    drain_fault: if (build_options.test_seams) *?DrainFault else void,
 };
 
 pub const SpecGate = struct {
@@ -1908,6 +1932,7 @@ pub const Loop = struct {
     folded_dspark_block_size: u32 = 0,
     folded_dspark_digest: u64 = 0,
     folded_dspark_rate_n: u32 = 0,
+    base_digest: u64 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -1958,6 +1983,16 @@ pub const Loop = struct {
 
     pub fn extraLayers(self: *const Loop) usize {
         return loop_mod.extraLayers(self.meta, self.depth);
+    }
+
+    pub fn computeDigest(self: *const Loop, depth_t: usize) u64 {
+        const base = if (self.base_digest != 0) self.base_digest else loop_mod.digestMeta(self.meta, null, null);
+        return loop_mod.digestFromBaseWithFoldedAll(
+            base,
+            depth_t,
+            if (self.folded_active) self.folded_digest else null,
+            if (self.folded_dspark_active) self.folded_dspark_digest else null,
+        );
     }
 };
 
@@ -2056,7 +2091,7 @@ pub const Model = struct {
     dec_state: ?State = null,
     bound: ?*Request = null,
     lessee: ?*const Request = null,
-    drain_fault: if (build_options.test_seams) ?anyerror else void = if (build_options.test_seams) null else {},
+    drain_fault: if (build_options.test_seams) ?DrainFault else void = if (build_options.test_seams) null else {},
     trace: ?*Trace = null,
     tap: ?Tap = null,
     fused: bool = true,
@@ -2869,11 +2904,23 @@ pub fn nextCoveringTotal(cur: usize, limit: usize) usize {
     return @min(((cur / 32) + 1) * 32, limit);
 }
 
+pub const PlanPhase = enum {
+    forward,
+    joined,
+    draft,
+    draft_batch,
+    finish_verify,
+    finish_verify_joined,
+    wide,
+};
+
 /// Plan test counters and test-seam flags owned by `dsv41_kld_aux.o` (`dsv41_plan.zig`).
 pub const PlanSharedState = struct {
     group_wide_ticks_for_test: usize = 0,
     group_plan_ticks_for_test: usize = 0,
     force_alias_for_test: bool = false,
+    last_prep_deaths_for_test: if (build_options.test_seams) u32 else void = if (build_options.test_seams) 0 else {},
+    sharded_probes_for_test: if (build_options.test_seams) [std.enums.values(PlanPhase).len]usize else void = if (build_options.test_seams) @splat(0) else {},
 };
 pub const plan_state_cell = shared_cell.SharedOwned(.dsv41_kld_aux, PlanSharedState, "dsv41_plan_state", .{});
 pub const envelope_arch = "dsv41-halves-v4";

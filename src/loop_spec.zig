@@ -1113,20 +1113,98 @@ fn jsonU32(val: ?std.json.Value) ?u32 {
     };
 }
 
-/// Validates safetensors header framing and computes the streaming SHA-256 digest of `sub_path` inside `dir`.
+fn safetensorsDtypeItemSize(name: []const u8) ?u64 {
+    const table = [_]struct { []const u8, u64 }{
+        .{ "BOOL", 1 },
+        .{ "U8", 1 },
+        .{ "UINT8", 1 },
+        .{ "I8", 1 },
+        .{ "F8_E4M3", 1 },
+        .{ "F8_E4M3FN", 1 },
+        .{ "F8_E5M2", 1 },
+        .{ "F8_E8M0", 1 },
+        .{ "U16", 2 },
+        .{ "I16", 2 },
+        .{ "F16", 2 },
+        .{ "BF16", 2 },
+        .{ "U32", 4 },
+        .{ "UINT32", 4 },
+        .{ "I32", 4 },
+        .{ "F32", 4 },
+        .{ "U64", 8 },
+        .{ "I64", 8 },
+        .{ "F64", 8 },
+        .{ "C64", 8 },
+    };
+    for (table) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
+    return null;
+}
+
+/// Validates safetensors header framing, JSON structure, dtype, shape*dtype byte span, and
+/// `data_offsets` bounds on an already-open regular file using positional reads.
+fn verifySafetensorsFramingFromOpenFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    f: std.Io.File,
+    file_size: u64,
+) VerifyError!void {
+    if (file_size < 8) return error.InvalidSafetensors;
+    var hdr_len_bytes: [8]u8 = undefined;
+    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
+    if (n_hdr != 8) return error.InvalidSafetensors;
+    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > file_size - 8) return error.InvalidSafetensors;
+
+    const hdr = try allocator.alloc(u8, @intCast(hdr_len));
+    defer allocator.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return error.InvalidSafetensors) != hdr.len) return error.InvalidSafetensors;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, hdr, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSafetensors,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSafetensors;
+
+    const data_len: u64 = file_size - 8 - hdr_len;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
+            if (kv.value_ptr.* == .null) continue;
+            if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+            continue;
+        }
+        if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+        const entry = kv.value_ptr.object;
+        const dt = entry.get("dtype") orelse return error.InvalidSafetensors;
+        if (dt != .string or dt.string.len == 0) return error.InvalidSafetensors;
+        const item_size = safetensorsDtypeItemSize(dt.string) orelse return error.InvalidSafetensors;
+        const sh = entry.get("shape") orelse return error.InvalidSafetensors;
+        if (sh != .array) return error.InvalidSafetensors;
+        var expected_bytes: u64 = item_size;
+        for (sh.array.items) |dim_v| {
+            if (dim_v != .integer or dim_v.integer < 0) return error.InvalidSafetensors;
+            const dim = std.math.cast(u64, dim_v.integer) orelse return error.InvalidSafetensors;
+            expected_bytes = std.math.mul(u64, expected_bytes, dim) catch return error.InvalidSafetensors;
+        }
+        const off = entry.get("data_offsets") orelse return error.InvalidSafetensors;
+        if (off != .array or off.array.items.len != 2) return error.InvalidSafetensors;
+        if (off.array.items[0] != .integer or off.array.items[1] != .integer) return error.InvalidSafetensors;
+        const lo = std.math.cast(u64, off.array.items[0].integer) orelse return error.InvalidSafetensors;
+        const hi = std.math.cast(u64, off.array.items[1].integer) orelse return error.InvalidSafetensors;
+        if (lo > hi or hi > data_len) return error.InvalidSafetensors;
+        if (hi - lo != expected_bytes) return error.InvalidSafetensors;
+    }
+}
+
+/// Validates safetensors header framing/tensors and computes the streaming SHA-256 digest of `sub_path` inside `dir`.
 fn verifySafetensorsSha256(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, expected: [32]u8) VerifyError!void {
     if (!safeRelativePath(sub_path)) return error.InvalidManifest;
     const f = dir.openFile(io, sub_path, .{}) catch return error.MissingFile;
     defer f.close(io);
     const st = f.stat(io) catch return error.MissingFile;
     if (st.kind != .file) return error.MissingFile;
-    if (st.size < 8) return error.InvalidSafetensors;
-
-    var hdr_len_bytes: [8]u8 = undefined;
-    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
-    if (n_hdr != 8) return error.InvalidSafetensors;
-    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
-    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
+    try verifySafetensorsFramingFromOpenFile(allocator, io, f, st.size);
 
     var rbuf: [4096]u8 = undefined;
     var reader = f.reader(io, &rbuf);
@@ -1172,7 +1250,7 @@ fn verifySplitLoraDir(
     try verifySafetensorsSha256(allocator, io, sub, "adapter.safetensors", expected);
 }
 
-/// Validates safetensors header framing, JSON structure, and tensor `data_offsets` bounds
+/// Validates safetensors header framing, JSON structure, dtype, shape*dtype span, and tensor `data_offsets` bounds
 /// of `sub_path` inside `dir` (without hashing the body).
 fn verifySafetensorsFraming(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) VerifyError!void {
     if (!safeRelativePath(sub_path)) return error.InvalidManifest;
@@ -1180,47 +1258,7 @@ fn verifySafetensorsFraming(allocator: std.mem.Allocator, io: std.Io, dir: std.I
     defer f.close(io);
     const st = f.stat(io) catch return error.MissingFile;
     if (st.kind != .file) return error.MissingFile;
-    if (st.size < 8) return error.InvalidSafetensors;
-    var hdr_len_bytes: [8]u8 = undefined;
-    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
-    if (n_hdr != 8) return error.InvalidSafetensors;
-    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
-    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
-
-    const hdr = try allocator.alloc(u8, @intCast(hdr_len));
-    defer allocator.free(hdr);
-    if ((f.readPositionalAll(io, hdr, 8) catch return error.InvalidSafetensors) != hdr.len) return error.InvalidSafetensors;
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, hdr, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidSafetensors,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSafetensors;
-
-    const data_len: u64 = st.size - 8 - hdr_len;
-    var it = parsed.value.object.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
-            if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
-            continue;
-        }
-        if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
-        const entry = kv.value_ptr.object;
-        const dt = entry.get("dtype") orelse return error.InvalidSafetensors;
-        if (dt != .string or dt.string.len == 0) return error.InvalidSafetensors;
-        const sh = entry.get("shape") orelse return error.InvalidSafetensors;
-        if (sh != .array) return error.InvalidSafetensors;
-        for (sh.array.items) |dim_v| {
-            if (dim_v != .integer or dim_v.integer < 0) return error.InvalidSafetensors;
-        }
-        const off = entry.get("data_offsets") orelse return error.InvalidSafetensors;
-        if (off != .array or off.array.items.len != 2) return error.InvalidSafetensors;
-        if (off.array.items[0] != .integer or off.array.items[1] != .integer) return error.InvalidSafetensors;
-        const lo = std.math.cast(u64, off.array.items[0].integer) orelse return error.InvalidSafetensors;
-        const hi = std.math.cast(u64, off.array.items[1].integer) orelse return error.InvalidSafetensors;
-        if (lo > hi or hi > data_len) return error.InvalidSafetensors;
-    }
+    try verifySafetensorsFramingFromOpenFile(allocator, io, f, st.size);
 }
 
 /// Validates every downloaded file in `staged_dir` against `entry`'s expected format, model geometry,
@@ -2311,4 +2349,101 @@ test "loop spec: parseCdOmega canonicalizes -0.0 to +0.0" {
     const v = parseCdOmega("-0.0") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(v)));
     try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(parseCdOmega("0").?)));
+}
+
+test "loop spec: verifySafetensorsFraming validates dtype, exact byte span, and accepts null __metadata__" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const writeSt = struct {
+        fn run(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, hdr_json: []const u8, payload_len: usize) ![]u8 {
+            const buf = try alloc.alloc(u8, 8 + hdr_json.len + payload_len);
+            @memset(buf, 0);
+            std.mem.writeInt(u64, buf[0..8], hdr_json.len, .little);
+            @memcpy(buf[8 .. 8 + hdr_json.len], hdr_json);
+            try dir.writeFile(io_, .{ .sub_path = name, .data = buf });
+            return buf;
+        }
+    }.run;
+
+    // 1. Valid Python/MLX `"__metadata__": null`, 0-D scalar, and 0-element tensors pass.
+    {
+        const raw = try writeSt(
+            a,
+            io,
+            tmp.dir,
+            "ok_null_meta.safetensors",
+            "{\"__metadata__\":null,\"scalar\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]},\"empty\":{\"dtype\":\"BF16\",\"shape\":[0,8],\"data_offsets\":[4,4]}}",
+            4,
+        );
+        defer a.free(raw);
+        try verifySafetensorsFraming(a, io, tmp.dir, "ok_null_meta.safetensors");
+    }
+
+    // 2. Unknown dtype, span != product(shape) * itemSize, and overflowing shape product are rejected.
+    const bad_cases = [_]struct { name: []const u8, hdr: []const u8, payload: usize }{
+        .{ .name = "bad_dtype.safetensors", .hdr = "{\"w\":{\"dtype\":\"NOT_A_DTYPE\",\"shape\":[2],\"data_offsets\":[0,4]}}", .payload = 4 },
+        .{ .name = "bad_span.safetensors", .hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}", .payload = 8 },
+        .{ .name = "overflow_shape.safetensors", .hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}", .payload = 0 },
+        .{ .name = "bad_meta_type.safetensors", .hdr = "{\"__metadata__\":[1,2]}", .payload = 0 },
+    };
+    for (bad_cases) |tc| {
+        const raw = try writeSt(a, io, tmp.dir, tc.name, tc.hdr, tc.payload);
+        defer a.free(raw);
+        try expectError(error.InvalidSafetensors, verifySafetensorsFraming(a, io, tmp.dir, tc.name));
+    }
+
+    // 3. Required safetensors files in verifyStagedDir enforce full header/offset validation even when SHA-256 matches.
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, staged_subdir);
+    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged);
+
+    const trunc_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
+    const trunc_bytes = try writeSt(a, io, tmp.dir, staged_subdir ++ "/loop_adapter_mlx.safetensors", trunc_hdr, 4);
+    defer a.free(trunc_bytes);
+    const trunc_sha = sha256Hex(trunc_bytes);
+    const manifest = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"req-v1\",\"num_passes\":2,\"core_start\":2,\"core_end\":4,\"hidden_size\":64,\"sha256\":\"{s}\"}}",
+        .{&trunc_sha},
+    );
+    defer a.free(manifest);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
+
+    const req_files = [_]CatalogFile{
+        .{ .remote_path = "loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" },
+        .{ .remote_path = "loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" },
+    };
+    const entry: CatalogEntry = .{
+        .model_types = &.{"req_arch"},
+        .num_hidden_layers = 8,
+        .hidden_size = 64,
+        .repo = "org/req",
+        .approx_bytes = 16,
+        .format = .single_bundle,
+        .manifest_format = "req-v1",
+        .manifest_remote_path = "loop_adapter_mlx.json",
+        .version = "v1",
+        .fingerprint = trunc_sha,
+        .files = &req_files,
+    };
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Also reject corrupt non-JSON header in required file even if SHA-256 matches.
+    const bad_json = "{corrupt";
+    const bad_json_bytes = try writeSt(a, io, tmp.dir, staged_subdir ++ "/loop_adapter_mlx.safetensors", bad_json, 0);
+    defer a.free(bad_json_bytes);
+    const bad_json_sha = sha256Hex(bad_json_bytes);
+    const manifest2 = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"req-v1\",\"num_passes\":2,\"core_start\":2,\"core_end\":4,\"hidden_size\":64,\"sha256\":\"{s}\"}}",
+        .{&bad_json_sha},
+    );
+    defer a.free(manifest2);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest2 });
+    try expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 }

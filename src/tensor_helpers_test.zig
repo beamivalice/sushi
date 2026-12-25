@@ -12,7 +12,6 @@ const sushi_trellis = @import("sushi_trellis");
 /// nothing of this one's.
 pub fn restoreEngine(was: bool) void {
     _ = mlx.engine.setEnabled(was);
-    mlx.engine.enabled = was;
     if (!was) {
         sushi_trellis.dropHostArrays(0);
         if (!mlx.engine.holding()) sushi_trellis.dropHostArrays(1);

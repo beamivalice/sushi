@@ -259,12 +259,13 @@ pub fn biasPenalty(host_map: []const i32, bias: f32, out: []f32) void {
     const zero: F = @splat(0);
     const neg: F = @splat(-bias);
     const z_i: V = @splat(0);
+    const n = @min(host_map.len, out.len);
     var i: usize = 0;
-    while (i + 8 <= host_map.len) : (i += 8) {
+    while (i + 8 <= n) : (i += 8) {
         const m: V = host_map[i..][0..8].*;
         out[i..][0..8].* = @select(f32, m >= z_i, zero, neg);
     }
-    while (i < host_map.len) : (i += 1) {
+    while (i < n) : (i += 1) {
         out[i] = if (host_map[i] >= 0) 0 else -bias;
     }
 }

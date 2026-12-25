@@ -50,6 +50,10 @@ pub const Request = struct {
     offload_rt: ?*OffloadRuntimeOpaque = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
+    /// When true (scheduler-managed slots), prefill/EOS checkpoints stay lean (GDP + hidden only)
+    /// while `cache` holds the append-only DSA rows, avoiding `2x` active KV amplification during
+    /// decode and `3x` EOS copy spikes; rows are attached/donated once at commit or lent for write-through.
+    defer_checkpoint_rows: bool = false,
 
     pub fn init(_: Allocator, _: usize) !Request {
         return .{};
@@ -98,6 +102,7 @@ pub const Request = struct {
         if (self.verify) |*v| {
             if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
+        if (self.cache.pos != 0 and self.cache.capacity == 0) return error.Mistral5CachePositionMismatch;
         var next = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
         errdefer next.deinit();
         if (self.cache.pos != 0) {
@@ -129,7 +134,9 @@ pub const Request = struct {
         self.dropVerify();
         api.free(self.hidden);
         self.hidden = api.none;
-        self.cache.reset();
+        // Free GPU KV/index/GDP buffers immediately on `releaseState -> request.reset()` so idle/draining
+        // slots return GPU KV memory before HTTP response teardown calls `Slot.deinit()`.
+        self.cache.deinit();
         self.last_kvp_restored_entry = 0;
         // Release the offload slot immediately on `releaseState -> request.reset()` so the next
         // queued request can acquire it before HTTP response teardown calls `Slot.deinit()`.
@@ -437,6 +444,17 @@ pub const Cache = struct {
         self.* = .{};
     }
 
+    /// Frees all GPU arrays owned by this cache while preserving `pos` and `spec`
+    /// (used after commit donates/copies DSA rows so `residentBytes()` drops to 0 immediately
+    /// while post-commit sidecar hooks can still read `pos`).
+    pub fn releaseBuffersKeepPos(self: *Cache) void {
+        for (self.gdp[0..self.spec.gdp_count]) |*layer| layer.deinit();
+        for (self.dsa[0..self.layerCount()]) |*slot| slot.deinit();
+        self.capacity = 0;
+        self.mtp = false;
+        self.offload_kv = false;
+    }
+
     pub fn position(self: *const Cache) usize {
         return self.pos;
     }
@@ -532,4 +550,38 @@ test "Mistral slot rejects overrun and invalidates active GDP state on reset" {
     slot.reset();
     try std.testing.expectEqual(@as(usize, 0), slot.position());
     for (slot.gdpSlice()) |layer| try std.testing.expect(layer.cold);
+}
+
+test "Mistral Request.reset releases cache GPU buffers and drops residentBytes to zero immediately" {
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const a = std.testing.allocator;
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var req: Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 64 };
+    defer req.deinit();
+    try req.reserve(32);
+    req.cache.pos = 16;
+    try std.testing.expectEqual(@as(usize, 32), req.cache.capacity);
+    try std.testing.expect(req.cache.residentBytes() > 0);
+    try std.testing.expectEqual(req.cache.residentBytes(), req.residentBytes());
+
+    req.reset();
+    try std.testing.expectEqual(@as(usize, 0), req.cache.capacity);
+    try std.testing.expectEqual(@as(usize, 0), req.cache.pos);
+    try std.testing.expectEqual(@as(u64, 0), req.cache.residentBytes());
+    try std.testing.expectEqual(@as(u64, 0), req.residentBytes());
+    try std.testing.expect(req.cache.dsa[0].kv.ctx == null);
+    try std.testing.expect(req.cache.dsa[0].index.ctx == null);
+    try std.testing.expect(req.cache.gdp[0].state.ctx == null);
+
+    // Re-reserving after reset works cleanly.
+    try req.reserve(16);
+    try std.testing.expectEqual(@as(usize, 16), req.cache.capacity);
+    try std.testing.expect(req.residentBytes() > 0);
 }

@@ -113,6 +113,23 @@ budget.value = '5000';
 show(capped(5000));
 assert.equal(budget.value, '5000');
 
+// V1-25: clearing a custom budget after a server cap refresh on an initially uncapped effort must not restore the cap.
+pick('low');
+show(capped(null));
+store['sushi-effort'] = 'medium';
+show(capped(null));
+assert.equal(budget.value, '', 'initially uncapped effort starts empty');
+budget.value = '3000';
+show(capped(5000));
+assert.equal(budget.value, '3000', 'custom budget survives server cap update from uncapped to 5000');
+assert.equal(budget.placeholder, '5,000 (level cap)');
+budget.value = '';
+show(capped(5000));
+assert.equal(budget.value, '', 'V1-25: manually cleared budget stays empty on refresh instead of restoring 5000');
+assert.equal(request.buildRequest('qwen', []).reasoning_budget_tokens, undefined, 'V1-25: cleared budget sends no reasoning_budget_tokens');
+assert.equal(pick('low'), '2048', 'V1-25: switching effort resets manual override');
+assert.equal(pick('medium'), '5000', 'V1-25: returning to medium picks up the server cap again');
+
 // Every request names the selected effort, and the box's budget when it holds one.
 store['sushi-effort'] = 'default';
 show(models.mimo);

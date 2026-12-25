@@ -547,3 +547,24 @@ test "pack state: truncated, corrupt, or missing ngram_table.bin and swapped wei
     try testing.expectEqual(Kind.changed, fx.state().kind);
     try testing.expect(!fx.state().loadable());
 }
+
+test "pack state: weights index path traversal and empty weight_map are never loadable" {
+    var outer = try Fixture.init();
+    defer outer.deinit();
+    try outer.write("outside.safetensors", "secret");
+    try outer.write("pack/config.json", "{}");
+    try outer.write("pack/model.safetensors.index.json", "{\"weight_map\":{\"a\":\"../outside.safetensors\"}}");
+
+    const pack_path = try std.fmt.allocPrint(testing.allocator, "{s}/pack", .{outer.path});
+    defer testing.allocator.free(pack_path);
+
+    const traversal = of(testing.io, pack_path);
+    try testing.expectEqual(Kind.unsealed, traversal.kind);
+    try testing.expect(!traversal.loadable());
+
+    // Empty weight_map with zero weight files must also be refused.
+    try outer.write("pack/model.safetensors.index.json", "{\"weight_map\":{}}");
+    const empty_map = of(testing.io, pack_path);
+    try testing.expectEqual(Kind.unsealed, empty_map.kind);
+    try testing.expect(!empty_map.loadable());
+}

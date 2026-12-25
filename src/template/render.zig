@@ -743,6 +743,14 @@ pub const Renderer = struct {
         var args = try self.evalArgs(c.args, frame);
         self.pos = e.pos;
         if (caller) |cv| {
+            for (args.keywords) |kw| {
+                if (std.mem.eql(u8, kw.name, "caller")) {
+                    return switch (callee) {
+                        .macro => |m| self.fail("macro '{s}' was invoked with two values for the special caller argument", .{m.node.name}),
+                        else => self.fail("got multiple values for keyword argument 'caller'", .{}),
+                    };
+                }
+            }
             const kws = try self.arena.alloc(Kw, args.keywords.len + 1);
             @memcpy(kws[0..args.keywords.len], args.keywords);
             kws[args.keywords.len] = .named("caller", cv);
@@ -775,16 +783,25 @@ pub const Renderer = struct {
         for (node.params, 0..) |p, i| if (i < args.len) try scope.vars.put(self.arena, p.name, args[i]);
         const extra = try self.arena.create(value.Dict);
         extra.* = .{};
+        var saw_caller_kw = false;
         for (kws) |kw| {
             const index = for (node.params, 0..) |p, i| {
                 if (std.mem.eql(u8, p.name, kw.name)) break i;
             } else null;
             if (index) |i| {
-                if (i < args.len) return self.fail("macro '{s}' got multiple values for argument '{s}'", .{ node.name, kw.name });
+                if (i < args.len or scope.vars.contains(kw.name)) return self.fail("macro '{s}' got multiple values for argument '{s}'", .{ node.name, kw.name });
                 try scope.vars.put(self.arena, kw.name, kw.value);
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller and reads.caller) {
+                if (scope.vars.contains("caller")) return self.fail("macro '{s}' was invoked with two values for the special caller argument", .{node.name});
                 try scope.vars.put(self.arena, "caller", kw.value);
             } else if (reads.kwargs) {
+                if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller) {
+                    if (saw_caller_kw) return self.fail("macro '{s}' was invoked with two values for the special caller argument", .{node.name});
+                    saw_caller_kw = true;
+                }
+                if ((try extra.get(&self.meter, .{ .string = kw.key })) != null) {
+                    return self.fail("macro '{s}' got multiple values for keyword argument '{s}'", .{ node.name, kw.name });
+                }
                 try extra.put(&self.meter, self.arena, .{ .string = kw.key }, kw.value);
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller) {
                 return self.fail("macro '{s}' was invoked with two values for the special caller argument", .{node.name});

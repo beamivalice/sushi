@@ -1008,11 +1008,11 @@ pub fn gemmTile(g: Gpu, dtype: core.Dtype, transpose_a: bool, transpose_b: bool,
         if (nt) t = nt_tile else if (half) t = half_tile;
     } else if (g.class == .d) {
         if (batch_out * m * n >= 1 << 20) {
-            if (half) {
-                t = if (2 * @max(m, n) > k) half_tile else if (nt) nt_tile else .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 };
+            if (half and 2 * @max(m, n) <= k) {
+                t = if (nt) nt_tile else .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 };
             }
         } else if (half) {
-            t = if (nt) nt_tile else half_tile;
+            if (nt) t = nt_tile;
         } else {
             t = if (nt) .{ .bm = 32, .bn = 64, .bk = 16, .wm = 1, .wn = 2 } else nt_tile;
         }
@@ -1338,7 +1338,7 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
 /// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,
 /// covering both the `M = 4..64` small-M Split-K NAX regime and the general high-`K` Split-K NAX branch of
 /// `steelPath` for any `M >= 4` (`M <= 3` uses `gemvWide` / `gemv` with zero partials on aligned transposed weights).
-/// Used by static-ledger vision arena estimators (mirrored in host math in `step5_bill`).
+/// Used by static-ledger vision arena estimators.
 pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
     if (m < 4 or n == 0 or k == 0) return 0;
     const big = @max(m, n);

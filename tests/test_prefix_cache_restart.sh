@@ -38,7 +38,7 @@ pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then echo "  ok   $1"; pass=$((pass + 1)); else echo "  FAIL $1: got '$2' want '$3'"; fail=$((fail + 1)); fi; }
 ge() { [ "$1" -ge "$2" ] 2> /dev/null && echo 1 || echo 0; }
 
-case "$ARCH" in step5_vl | mistral5) THINK='{"reasoning_effort":"low"}' ;; *) THINK='{"enable_thinking":false}' ;; esac
+case "$ARCH" in mistral5) THINK='{"reasoning_effort":"low"}' ;; *) THINK='{"enable_thinking":false}' ;; esac
 case "$ARCH" in qwen4_exp) THINK=$(jq -c '. + {enable_mtp:false}' <<< "$THINK") ;; esac
 FD_ARM=0
 [ "$ARCH" = qwen4_exp ] && FD_ARM=1

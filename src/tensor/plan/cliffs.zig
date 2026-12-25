@@ -73,18 +73,24 @@ pub fn plainJoinedArmWidths(joined: usize, max_slots: usize, out: []usize) []usi
 }
 
 /// Extra `draftBatch` step widths below `n_use` covering the `9..16`-row BF16 NAX arm (`bf16_nax_max`)
-/// and `<= 8`-row SIMD arm (`project_rows_max`) whenever `slots * (n_use + 1)` crosses either cliff.
-pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usize {
+/// and `<= 8`-row SIMD arm (`project_rows_max`) whenever `slots * (n_use + per_slot_extra)` crosses either cliff.
+/// (`per_slot_extra = 0` for DFly2.1 `sample_from_anchor = true`, `1` for legacy `n_use + 1` query blocks.)
+pub fn draftBatchClampedWidthsFor(slots: usize, n_use: usize, per_slot_extra: usize, out: *[2]usize) []usize {
     if (slots == 0 or n_use <= 1) return out[0..0];
-    const total = slots * (n_use + 1);
+    const total = slots * (n_use + per_slot_extra);
     var len: usize = 0;
     for ([_]usize{ bf16_nax_max, project_rows_max }) |cap| {
         if (total <= cap) continue;
-        const w = @min(n_use, cap / slots -| 1);
+        const w = @min(n_use, cap / slots -| per_slot_extra);
         if (w < 1 or w >= n_use) continue;
         appendUnique(out, &len, w, 1);
     }
     return out[0..len];
+}
+
+/// Extra `draftBatch` step widths below `n_use` for DFly2.1 (`per_slot_extra = 0`, `total = slots * n_use`).
+pub fn draftBatchClampedWidths(slots: usize, n_use: usize, out: *[2]usize) []usize {
+    return draftBatchClampedWidthsFor(slots, n_use, 0, out);
 }
 
 /// Bounded narrow forward cliff widths covering `{1, 2, 8, 9, max_narrow}` (`PROJECT_ROWS_MAX` 8->9
@@ -239,9 +245,28 @@ test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidt
     try t.expectEqualSlices(usize, &.{8}, lmSpanCliffWidths(8, 8, 8, false, &lbuf));
 
     var cbuf: [2]usize = undefined;
-    try t.expectEqualSlices(usize, &.{1}, draftBatchClampedWidths(4, 3, &cbuf));
-    try t.expectEqualSlices(usize, &.{ 4, 1 }, draftBatchClampedWidths(3, 5, &cbuf));
-    try t.expectEqualSlices(usize, &.{}, draftBatchClampedWidths(2, 3, &cbuf));
+    // DFly2.1 (`per_slot_extra = 0`, `total = slots * n_use`):
+    try t.expectEqualSlices(usize, &.{ 4, 2 }, draftBatchClampedWidths(4, 7, &cbuf));
+    try t.expectEqualSlices(usize, &.{ 5, 2 }, draftBatchClampedWidths(3, 7, &cbuf));
+    try t.expectEqualSlices(usize, &.{4}, draftBatchClampedWidths(2, 7, &cbuf));
+    try t.expectEqualSlices(usize, &.{}, draftBatchClampedWidths(2, 4, &cbuf));
+    // Legacy `n_use + 1` query blocks (`per_slot_extra = 1`):
+    try t.expectEqualSlices(usize, &.{1}, draftBatchClampedWidthsFor(4, 3, 1, &cbuf));
+    try t.expectEqualSlices(usize, &.{ 4, 1 }, draftBatchClampedWidthsFor(3, 5, 1, &cbuf));
+    try t.expectEqualSlices(usize, &.{}, draftBatchClampedWidthsFor(2, 3, 1, &cbuf));
+}
+
+test "plan cliffs: draftBatchClampedWidths hits DFly2.1 BF16 NAX and SIMD ceilings (H2-3)" {
+    const t = std.testing;
+    var buf: [2]usize = undefined;
+    // At slots=4, n_use=7 (total=28 INT8 NAX), BF16 NAX max is cw=4 (4*4=16) and SIMD max is cw=2 (4*2=8).
+    try t.expectEqualSlices(usize, &.{ 4, 2 }, draftBatchClampedWidths(4, 7, &buf));
+    // At slots=3, n_use=7 (total=21 INT8 NAX), BF16 NAX max is cw=5 (3*5=15) and SIMD max is cw=2 (3*2=6).
+    try t.expectEqualSlices(usize, &.{ 5, 2 }, draftBatchClampedWidths(3, 7, &buf));
+    // At slots=2, n_use=7 (total=14 BF16 NAX), SIMD max is cw=4 (2*4=8).
+    try t.expectEqualSlices(usize, &.{4}, draftBatchClampedWidths(2, 7, &buf));
+    // Explicit legacy extra=1 matches `slots * (n_use + 1)` boundaries.
+    try t.expectEqualSlices(usize, &.{ 3, 1 }, draftBatchClampedWidthsFor(4, 7, 1, &buf));
 }
 
 test "plan cliffs: lowered SMAT threshold overrides inject min_r - 1 and min_r bounded by valid rows" {

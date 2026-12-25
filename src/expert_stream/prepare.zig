@@ -305,7 +305,8 @@ pub fn PrepareFor(comptime Deps: type) type {
             var hosted_ns: u64 = 0;
             var hosted_ticks: u64 = 0;
             while (!task.done.load(.acquire) and hook.has_ready(hook.ctx, hook.host_model)) {
-                const tick_ns = hook.yield_tick(hook.ctx, hook.host_model) orelse break;
+                var tick_ns: u64 = 0;
+                if (!hook.yield_tick(hook.ctx, hook.host_model, &tick_ns)) break;
                 hosted_ns +|= tick_ns;
                 hosted_ticks += 1;
                 _ = self.hosted_ticks_total.fetchAdd(1, .release);

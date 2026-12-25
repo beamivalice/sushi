@@ -117,20 +117,24 @@ pub const MediaLimits = struct {
     /// The caller's rule, closed over the request's own media chain.
     pub const Rule = struct {
         ctx: *const anyopaque,
-        /// What a record holding media `(vision_key, media_start)` may share; null = nothing.
-        limitFor: *const fn (ctx: *const anyopaque, vision_key: u64, media_start: ?u32) ?u32,
+        /// What a record holding media `(vision_key, media_start)` may share; false = nothing.
+        limitFor: *const fn (ctx: *const anyopaque, vision_key: u64, has_media_start: bool, media_start: u32, out: *u32) callconv(.c) bool,
     };
 
     /// The tokens a record holding media `(vision_key, media_start)` may share with the request: 0 when none.
     pub fn ceilingFor(self: MediaLimits, vision_key: u64, media_start: ?u32) usize {
         const r = self.rule orelse return UNBOUNDED;
-        return r.limitFor(r.ctx, vision_key, media_start) orelse 0;
+        var out: u32 = 0;
+        if (!r.limitFor(r.ctx, vision_key, media_start != null, media_start orelse 0, &out)) return 0;
+        return out;
     }
 
     /// `e`'s ceiling, or null when it may share nothing at all.
     pub fn at(self: MediaLimits, e: *const IndexEntry) ?u32 {
         const r = self.rule orelse return UNBOUNDED;
-        return r.limitFor(r.ctx, e.vision_key, e.media_start);
+        var out: u32 = 0;
+        if (!r.limitFor(r.ctx, e.vision_key, e.media_start != null, e.media_start orelse 0, &out)) return null;
+        return out;
     }
 };
 

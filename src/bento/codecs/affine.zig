@@ -201,6 +201,15 @@ fn quantizeGroupsRange(
             }
         }
 
+        const bf16_max: f32 = @bitCast(@as(u32, 0x7F7F_0000));
+        const max_scale: f32 = comptime blk: {
+            var b = bf16FromF32(std.math.floatMax(f32) / n_bins);
+            if (!std.math.isFinite(bf16ToF32(b) * n_bins)) b -= 1;
+            break :blk @min(bf16_max, bf16ToF32(b));
+        };
+        scale = std.math.clamp(scale, -max_scale, max_scale);
+        bias = std.math.clamp(bias, -bf16_max, bf16_max);
+
         const scale_v: Vec4 = @splat(scale);
         const bias_v: Vec4 = @splat(bias);
         const inf_v: Vec4 = @splat(std.math.inf(f32));
@@ -686,4 +695,29 @@ test "source: trunk affine quantization matches mlx_quantize bit for bit" {
         try t.expectEqualSlices(u16, want_s, triple.scales);
         try t.expectEqualSlices(u16, want_b, triple.biases);
     }
+}
+
+test "source: affine finite F32 inputs near floatMax stay finite in BF16 scales, biases, and dequantization" {
+    const a = testing.allocator;
+    const gs: usize = 64;
+    const cols: usize = 3 * gs;
+    var src: [cols]f32 = undefined;
+    // Group 0: constant +floatMax(f32) (> bf16_max = 3.38953139e38).
+    for (0..gs) |i| src[i] = std.math.floatMax(f32);
+    // Group 1: constant -floatMax(f32).
+    for (gs..2 * gs) |i| src[i] = -std.math.floatMax(f32);
+    // Group 2: alternating +-floatMax(f32).
+    for (2 * gs..3 * gs) |i| src[i] = if (i % 2 == 0) -std.math.floatMax(f32) else std.math.floatMax(f32);
+
+    var q = try quantizeF32(a, &src, 1, cols, 4, gs, null);
+    defer q.deinit(a);
+    for (0..3) |g| {
+        const sc = bf16ToF32(q.scales[g]);
+        const bi = bf16ToF32(q.biases[g]);
+        try testing.expect(std.math.isFinite(sc) and sc != 0.0);
+        try testing.expect(std.math.isFinite(bi));
+    }
+    var out: [cols]f32 = undefined;
+    try dequantizeToF32(q.weight, q.scales, q.biases, 1, cols, 4, gs, &out);
+    for (out) |v| try testing.expect(std.math.isFinite(v));
 }

@@ -7,9 +7,7 @@ const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const mlx = @import("tensor.zig");
 const vision_queue = @import("media_types.zig");
-const split = @import("unit_split.zig");
 const scheduler_call = @import("scheduler_call.zig");
-const mlb_call = @import("model_load_billing_call.zig");
 const scheduler = @import("scheduler.zig");
 const state = @import("scheduler/state.zig");
 const offline_runner = @import("offline_runner.zig");
@@ -48,14 +46,7 @@ const Trunk = trunk.Trunk;
 
 pub const fns = struct {
     pub fn scheduler_init(allocator: std.mem.Allocator, io: std.Io, params_in: LoadParams, max_concurrent: u32) anyerror!*Scheduler {
-        const params = if (params_in.use_server_defaults)
-            (if (comptime split.call_model_load_billing_extern)
-                mlb_call.applyServerDefaults(params_in)
-            else
-                @import("module_root").model_load_billing_backend.applyServerDefaults(params_in))
-        else
-            params_in;
-        return scheduler.initImpl(allocator, io, params, max_concurrent);
+        return scheduler.initImpl(allocator, io, params_in, max_concurrent);
     }
     pub fn scheduler_deinit(self: *Scheduler) void {
         return scheduler.deinitImpl(self);

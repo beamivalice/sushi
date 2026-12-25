@@ -57,6 +57,21 @@ const wiredLimitFloor = machine.wiredLimitFloor;
 const wiredMarginRefusal = machine.wiredMarginRefusal;
 const wiredUnplannedBytes = machine.wiredUnplannedBytes;
 
+test "Ceiling.unheld: holds off only GPU floor plus slack when no limit is declared, ignoring wired margin" {
+    const t = std.testing;
+    const c: machine.Ceiling = .{
+        .total_ram = 128 << 30,
+        .margin = 10 << 30,
+        .gpu_floor = 1 << 30,
+        .unplanned = 10 << 30,
+        .working_set = 107 << 30,
+    };
+    try t.expectEqual((@as(u64, 1 << 30)) + machine.GPU_FLOOR_SLACK_BYTES, c.unheld());
+    var declared = c;
+    declared.declared = 110 << 30;
+    try t.expectEqual(@as(u64, 0), declared.unheld());
+}
+
 test "a load with no model resident lowers a GPU floor other processes have released, never raises it" {
     const t = std.testing;
     const mb: u64 = 1 << 20;

@@ -99,11 +99,11 @@ pub const BatchCtx = struct {
 
     io: std.Io,
     sch_raw: ?*anyopaque = null,
-    publish_spec_block_fn: ?*const fn (sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *generate.Generator, tokens: []const u32) void = null,
+    publish_spec_block_fn: ?*const fn (sch_raw: *anyopaque, slot_raw: *anyopaque, gen: *generate.Generator, tokens_ptr: [*]const u32, tokens_len: usize) callconv(.c) void = null,
 
     pub fn publishSpeculativeBlock(self: BatchCtx, slot: *SlotView, gen: *generate.Generator, tokens: []const u32) void {
         if (self.publish_spec_block_fn) |f| {
-            if (self.sch_raw) |sr| f(sr, slot.raw, gen, tokens);
+            if (self.sch_raw) |sr| f(sr, slot.raw, gen, tokens.ptr, tokens.len);
         }
     }
 };
@@ -122,7 +122,7 @@ pub const LoadedView = struct {
     trunk: ?*trunk.Trunk = null,
     prefix_cache: ?*pc.HotPrefixCache = null,
     tokenizer: ?*const @import("../text_chat.zig").tokenizer.Tokenizer = null,
-    sync_parked_fn: ?*const fn (*anyopaque) void = null,
+    sync_parked_fn: ?*const fn (*anyopaque) callconv(.c) void = null,
 
     pub fn syncParked(self: LoadedView) void {
         if (self.sync_parked_fn) |f| {
@@ -183,7 +183,7 @@ pub const SlotView = struct {
     /// `slot.ledger.?.state()` when a ledger reservation is attached, else 0.
     ledger_state_bytes: u64 = 0,
     /// Callback forwarding `slot.setFusedSample(tok)` back onto the concrete `Slot`.
-    set_fused_sample_fn: ?*const fn (raw: *anyopaque, token: ?i32) void = null,
+    set_fused_sample_fn: ?*const fn (raw: *anyopaque, has_token: bool, token: i32) callconv(.c) void = null,
 
     pub fn decodeState(self: *SlotView) ?*generate.Generator {
         return if (self.legacy_gen.*) |*g| g else null;
@@ -202,7 +202,7 @@ pub const SlotView = struct {
     }
 
     pub fn setFusedSample(self: *SlotView, token: ?i32) void {
-        if (self.set_fused_sample_fn) |f| f(self.raw, token);
+        if (self.set_fused_sample_fn) |f| f(self.raw, token != null, token orelse 0);
     }
 
     pub fn asConst(self: *const SlotView) SlotConstView {

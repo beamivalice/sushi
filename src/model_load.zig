@@ -111,7 +111,7 @@ pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_layers: u32, hidden_size: u32)
     return bills_policy.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
 }
 
-/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages, Step-5's MTP-3?
+/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages?
 pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
     const probe = ModelConfig{ .model_type = model_type };
     if (arch_load.shipsHead(io, allocator, &probe, model_dir)) |ships| return ships;
@@ -612,7 +612,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 min_want +| bills_ledger.ledgerBesideLoadBytes(params.config);
             _ = cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true, donor_protect.hook());
         }
-        if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
+        if (params.expert_cache_fit_resolver) |fit| if (streaming_budget_mod.callFitResolver(fit, params.config, streaming_resident_bytes.?)) |refused| {
             // Static GPU working-set / declared wired-limit / SSD-budget refusals are unconditional.
             // Pure free-RAM refusals (`.check == .preflight`) wait for `settleAvailableBytes` and honor `--skip-mem-preflight`.
             if (refused.refusal.check == .preflight) {
@@ -765,7 +765,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return error.InsufficientMemory;
         }
-        if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
+        if (deferred_expert_fit_need > 0) if (params.expert_cache_fit_resolver) |fit| if (streaming_budget_mod.callFitResolver(fit, params.config, streaming_resident_bytes.?)) |refused| {
             return failExpertCacheRefusal(sch, params, refused, active_budget, planned_pack, load_vision, planned_assistant, if (streaming_geom) |*g| g else null);
         };
     } else if (params.config.kv_offload_active) {
@@ -1447,7 +1447,7 @@ test "Cooler eviction commits even when unhealthy and recovers a stalled queue b
 test "Cooler eviction drains retired mappings and the free pool during a JobTurn" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
-    const cfg: ModelConfig = .{ .model_type = "step5_vl" };
+    const cfg: ModelConfig = .{ .model_type = "mistral5" };
     const enabled = mlx.engine.enabled;
     defer @import("test_support.zig").restoreEngine(enabled);
     const job = cooler_lifecycle.JobTurn.begin(null, &cfg);

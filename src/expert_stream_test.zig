@@ -299,7 +299,7 @@ test "expert stream warm cache fills lowest experts in every active layer and is
     try t.expectEqual(@as(u64, 8), engine.fill_experts_total);
     try t.expectEqual(@as(usize, 0), engine.layers[0].slabs.len);
     try t.expect(!engine.layers[0].active);
-    try t.expectEqual(@as(u64, 0), engine.layers[0].cache.tick);
+    try t.expectEqual(@as(u64, 1), engine.layers[0].cache.tick);
     try t.expectEqual(@as(u64, 71), engine.layers[1].stats.groups);
     try t.expectEqual(@as(u64, 72), engine.layers[1].stats.hits);
     try t.expectEqual(@as(u64, 73), engine.layers[1].stats.misses);
@@ -310,7 +310,7 @@ test "expert stream warm cache fills lowest experts in every active layer and is
 
     for (1..3) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
-        try t.expectEqual(@as(u64, warm_count), engine.layers[layer].cache.tick);
+        try t.expectEqual(@as(u64, 1) + warm_count, engine.layers[layer].cache.tick);
         for (0..warm_count) |expert_usize| {
             const expert: u16 = @intCast(expert_usize);
             const raw_slot = engine.layers[layer].cache.expert_to_slot[expert];
@@ -997,7 +997,11 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u16, want.slot_to_expert, cache.slot_to_expert);
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
+    try t.expectEqualSlices(u64, want.prefetch_seq, cache.prefetch_seq);
+    try t.expectEqualSlices(u8, want.segments, cache.segments);
     try t.expectEqual(want.tick, cache.tick);
+    try t.expectEqual(want.next_prefetch_seq, cache.next_prefetch_seq);
+    try t.expectEqual(want.protected_count, cache.protected_count);
 }
 
 fn writeGroupedTrellisFixture(dir: std.Io.Dir) !void {
@@ -2414,11 +2418,10 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
     defer t.allocator.free(source_file);
 
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was_enabled = mlx.engine.setEnabled(true);
     defer {
         mlx.engine.close();
-        mlx.engine.enabled = was_enabled;
+        _ = mlx.engine.setEnabled(was_enabled);
     }
     const s = mlx.engine.stream();
     const geometry: Geometry = .{
@@ -2446,15 +2449,16 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     const IdleCtx = struct {
         has_calls: u64 = 0,
         yield_calls: u64 = 0,
-        fn hasReady(p: *anyopaque, _: usize) bool {
+        fn hasReady(p: *anyopaque, _: usize) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.has_calls += 1;
             return false;
         }
-        fn yieldTick(p: *anyopaque, _: usize) ?u64 {
+        fn yieldTick(p: *anyopaque, _: usize, out_ns: *u64) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.yield_calls += 1;
-            return 1_000_000;
+            out_ns.* = 1_000_000;
+            return true;
         }
     };
     {
@@ -2503,11 +2507,11 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
                 _ = std.c.nanosleep(&ts, null);
             }
         }
-        fn hasReady(p: *anyopaque, _: usize) bool {
+        fn hasReady(p: *anyopaque, _: usize) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             return self.ticks < self.max_ticks;
         }
-        fn yieldTick(p: *anyopaque, host_model: usize) ?u64 {
+        fn yieldTick(p: *anyopaque, host_model: usize, out_ns: *u64) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.host_model_seen = host_model;
             if (!core.isSuspended()) self.saw_suspended = false;
@@ -2525,12 +2529,14 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
             if (tick_sleep_ms > 0) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(tick_sleep_ms * std.time.ns_per_ms) };
                 _ = std.c.nanosleep(&ts, null);
-                return tick_sleep_ms * std.time.ns_per_ms;
+                out_ns.* = tick_sleep_ms * std.time.ns_per_ms;
+                return true;
             }
             // Report 5 ms hosted tick (independent of SSD fill_ns).
-            return 5 * std.time.ns_per_ms;
+            out_ns.* = 5 * std.time.ns_per_ms;
+            return true;
         }
-        fn noteOvershoot(p: *anyopaque, ns: u64) void {
+        fn noteOvershoot(p: *anyopaque, ns: u64) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(p));
             self.overshoot_ns +|= ns;
         }
@@ -2709,121 +2715,6 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
     }
 }
 
-test "expert stream bf16_split skips dense prefix and trailing dense layer, imports three slabs, and reads back exact bytes" {
-    const t = std.testing;
-    try mlx.requireGpu();
-    const expert_store_mod = @import("expert_store.zig");
-
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    // 5 layers: dense prefix layer 0, MoE layers 1..3, trailing dense layer 4.
-    const geometry = Geometry{
-        .layers = 5,
-        .experts = 4,
-        .hidden = 32,
-        .intermediate = 16,
-        .first_moe_layer = 1,
-        .last_moe_layer_excl = 4,
-    };
-    const raw = try expert_store_mod.writeTinyBf16SplitCheckpoint(t.allocator, tmp.dir, geometry);
-    defer t.allocator.free(raw);
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
-    const per_expert = try plan_mod.expertBytesFor(t.allocator, path, geometry, .bf16_split);
-    try t.expectEqual(@as(u64, 3 * 16 * 32 * 2), per_expert);
-
-    // 2 slots per active MoE layer (3 active layers -> 6 slots total + 1 union workspace).
-    var engine = try Engine.initWithOptions(t.allocator, path, geometry, 3 * 2 * per_expert, mlx.gpuStream(), .{
-        .io_workers = 1,
-        .bounce_size = 1 << 20,
-        .layout = .bf16_split,
-    });
-    defer engine.deinit();
-
-    // 3 active layers * 3 slabs + 1 union set * 3 slabs = 12 slab imports; layers 0 and 4 have no slabs.
-    try t.expectEqual(@as(u64, 12), engine.slab_imports);
-    try t.expect(!engine.layers[0].active);
-    try t.expectEqual(@as(usize, 0), engine.layers[0].slabs.len);
-    try t.expect(!engine.layers[4].active);
-    try t.expectEqual(@as(usize, 0), engine.layers[4].slabs.len);
-    for ([_]u16{ 1, 2, 3 }) |l| {
-        try t.expect(engine.layers[l].active);
-        try t.expectEqual(@as(usize, quant.component_count), engine.layers[l].slabs.len);
-    }
-    try expectError(error.ExpertLayerAbsent, engine.prepareHost(0, &.{0}));
-    try expectError(error.ExpertLayerAbsent, engine.prepareHost(4, &.{0}));
-    try expectError(error.ExpertLayerAbsent, engine.prepareDry(0, &.{0}, false));
-    try expectError(error.ExpertLayerAbsent, engine.prepareDry(4, &.{0}, false));
-
-    // Cache-resident route on layer 2: exact 3 present BF16 operands, scales/biases null, bytes identical to shard.
-    {
-        var prepared = try engine.prepareHost(2, &.{ 1, 3 });
-        defer prepared.deinit();
-        try t.expect(prepared.quantized);
-        try t.expect(!prepared.workspace);
-        for (0..quant.component_count) |ci| {
-            const c: quant.Component = @fromBackingInt(@intCast(ci));
-            const operand = prepared.quantOperand(c);
-            if (quant.partOf(c) == .weight) {
-                try t.expect(operand.ctx != null);
-                try t.expect(engine.layers[2].slabs[ci].present);
-                for ([_]usize{ 0, 1 }) |idx| {
-                    const eid: u16 = if (idx == 0) 1 else 3;
-                    const slot = prepared.remapped[idx];
-                    const span_v = engine.store.spanAt(2, eid, ci);
-                    try t.expectEqualSlices(u8, raw[@intCast(span_v.offset)..][0..@intCast(span_v.len)], engine.cacheSlotBytesAt(2, slot, ci));
-                }
-            } else {
-                try t.expect(operand.ctx == null);
-                try t.expect(!engine.layers[2].slabs[ci].present);
-            }
-        }
-    }
-
-    // Overflow route (3 distinct experts > 2 cache slots) uses union workspace cleanly and preserves bytes.
-    {
-        var wide = try engine.prepareHost(3, &.{ 0, 2, 3 });
-        defer wide.deinit();
-        try t.expect(wide.quantized);
-        try t.expect(wide.workspace);
-        for ([_]quant.Component{ .gate_w, .up_w, .down_w }) |c| {
-            const ci = @backingInt(c);
-            try t.expect(wide.quantOperand(c).ctx != null);
-            const shape = mlx.getShape(wide.quantOperand(c));
-            try t.expectEqual(@as(usize, 3), shape.len);
-            try t.expectEqual(@as(c_int, 4), shape[0]);
-            for ([_]u16{ 0, 2, 3 }, 0..) |eid, idx| {
-                const slot = wide.remapped[idx];
-                const span_v = engine.store.spanAt(3, eid, ci);
-                const got = engine.union_slabs[ci].slotBytes(slot);
-                try t.expectEqualSlices(u8, raw[@intCast(span_v.offset)..][0..@intCast(span_v.len)], got);
-            }
-        }
-    }
-
-    // Dry planning works for both cache and workspace modes with zero SSD fills.
-    const fills_before = engine.fill_experts_total;
-    {
-        var dry_cache = try engine.prepareDry(1, &.{ 0, 2 }, false);
-        defer dry_cache.deinit();
-        try t.expect(dry_cache.quantized);
-        try t.expect(!dry_cache.workspace);
-        try t.expect(dry_cache.quantOperand(.gate_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.up_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.down_w).ctx != null);
-        try t.expect(dry_cache.quantOperand(.gate_s).ctx == null);
-    }
-    {
-        var dry_ws = try engine.prepareDry(1, &.{ 0, 1, 2 }, true);
-        defer dry_ws.deinit();
-        try t.expect(dry_ws.quantized);
-        try t.expect(dry_ws.workspace);
-        try t.expect(dry_ws.quantOperand(.down_w).ctx != null);
-    }
-    try t.expectEqual(fills_before, engine.fill_experts_total);
-}
-
 test "expert stream: visit schedule isolates per-visit speculative picks and prefetches repeated layers without thrashing" {
     const t = std.testing;
     var pools: OneSlotPools = undefined;
@@ -2950,9 +2841,8 @@ test "expert stream: bf16_fused cachePenalty and cachePenaltyHost score cached v
 test "expert stream: Cooler fixSpecMaps pins bf16_fused spec_pen in place only when bias is active and non-resident" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const s = mlx.engine.stream();
 
     var tmp = t.tmpDir(.{});

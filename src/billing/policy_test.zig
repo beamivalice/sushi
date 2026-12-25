@@ -1,6 +1,5 @@
 // Unit tests for src/billing/policy.zig.
 const std = @import("std");
-const arch_config = @import("../arch/config.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
@@ -29,7 +28,6 @@ const expertStreamingGateBytes = policy.expertStreamingGateBytes;
 const gateEstimateBytes = policy.gateEstimateBytes;
 const hotCacheDisabledLine = policy.hotCacheDisabledLine;
 const kvBytesPerTokenAtBits = policy.kvBytesPerTokenAtBits;
-const loadStagingBytes = policy.loadStagingBytes;
 const manualContext = policy.manualContext;
 const memoryContextForMargined = policy.memoryContextForMargined;
 const pooledCacheBytes = policy.pooledCacheBytes;
@@ -464,17 +462,6 @@ test "a streamed Flash-Next load bills no expert fill peak; other archs keep the
     try testing.expectEqual(fill, billedFillPeakBytes(&other, fill));
 }
 
-test "a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {
-    try test_note.needArchs(&.{"step5"});
-    const fill: u64 = 3_500_000_000;
-    const workspace: u64 = 1_821_392_896;
-    const step5 = model_mod.ModelConfig{ .model_type = "step5_vl", .expert_streaming = true };
-    try testing.expect(arch_config.fact(&step5, "fills_slabs_in_place"));
-    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&step5, fill));
-    try testing.expectEqual(@as(u64, 0), loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), 0));
-    try testing.expectEqual(workspace, loadStagingBytes(&step5, billedFillPeakBytes(&step5, fill), workspace));
-}
-
 test "settings precedence: a prefix-cache number the operator named is used as given" {
     const config = model_mod.ModelConfig{};
     const default = launch_state.PREFIX_CACHE_MEM_DEFAULT;
@@ -575,10 +562,10 @@ test "a takeover's warm credit is the capacity it writes in place, up to the res
 }
 
 test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYTES and pooledCacheBytes covers pool size classes" {
-    try test_note.needArchs(&.{"step5"});
+    try test_note.needArchs(&.{"mistral5"});
     try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
 
-    const cooler_cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
+    const cooler_cfg = model_mod.ModelConfig{ .model_type = "mistral5" };
 
     try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
 

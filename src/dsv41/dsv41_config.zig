@@ -776,6 +776,8 @@ pub inline fn verifyMaskTauForTestPtr() *?f32 {
 /// Opt-in in-graph MoE routing mask threshold (`SUSHI_DSV41_VERIFY_MASK_TAU`, default off = `0.0`):
 /// during verify passes, low-survival tail rows copy the last kept row's MoE expert picks so expert
 /// dedup skips loading dead-tail experts, while acceptance is strictly bounded to unmasked rows.
+/// Row-copy multiplicity inflation can introduce ~1-ULP EXL3 `p1PreparedArm` drift under `SGS > 4`;
+/// use `SUSHI_DSV41_SURV_CUTOFF` when strict `T=0` bit-exactness is required.
 pub fn verifyMaskTau() f32 {
     if (comptime @import("build_options").test_seams) {
         if (verifyMaskTauForTestPtr().*) |v| return v;
@@ -879,7 +881,7 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
         d.targets[i] = lid;
     }
     d.n_targets = @intCast(targets.len);
-    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
+    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.rank > std.math.maxInt(c_int) or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
         return refuse("DSpark geometry (block {d}, {d} stages, rank {d}, experts {d}, top-k {d})", .{ d.block, c.n_mtp, d.rank, d.experts, d.top_k });
     return d;
 }
@@ -1018,13 +1020,20 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
+    const max_c_int: u32 = std.math.maxInt(c_int);
     const yarn_f32: f32 = @floatCast(c.yarn_factor);
     const rope_theta_f32: f32 = @floatCast(c.rope_theta);
     const comp_theta_f32: f32 = @floatCast(c.compress_rope_theta);
-    if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
-        c.head_dim > max_head_dim or c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
+    const q_proj_dim = std.math.mul(u64, c.heads, c.head_dim) catch std.math.maxInt(u64);
+    const o_lora_dim = std.math.mul(u64, c.o_groups, c.o_lora) catch std.math.maxInt(u64);
+    const hc_dim = std.math.mul(u64, 4, c.dim) catch std.math.maxInt(u64);
+    if (c.vocab == 0 or c.vocab > max_c_int or c.layers == 0 or c.layers > max_layers or
+        c.dim == 0 or c.dim > max_c_int or hc_dim > max_c_int or
+        c.heads == 0 or c.heads > max_c_int or c.head_dim == 0 or c.head_dim > max_head_dim or q_proj_dim > max_c_int or
+        c.q_lora == 0 or c.q_lora > max_c_int or c.o_lora == 0 or c.o_lora > max_c_int or o_lora_dim > max_c_int or
+        c.moe_inter == 0 or c.moe_inter > max_c_int or c.max_pos == 0 or c.max_pos > max_c_int or
         c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or c.window > max_window or
-        c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
+        c.experts == 0 or c.experts > std.math.maxInt(u16) or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
         !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
         !std.math.isFinite(rope_theta_f32) or !(rope_theta_f32 > 0) or
         !std.math.isFinite(comp_theta_f32) or !(comp_theta_f32 > 0) or
@@ -1044,8 +1053,9 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.index_heads = try uint(u32, text, "index_n_heads");
     c.index_head_dim = try uint(u32, text, "index_head_dim");
     c.index_topk = try uint(u32, text, "index_topk");
-    if (c.index_head_dim > max_index_head_dim or c.index_topk > max_index_topk)
-        return refuse("index geometry (head_dim {d}, top-k {d})", .{ c.index_head_dim, c.index_topk });
+    const idx_proj_dim = std.math.mul(u64, c.index_heads, c.index_head_dim) catch std.math.maxInt(u64);
+    if (c.index_heads > max_c_int or c.index_head_dim > max_index_head_dim or idx_proj_dim > max_c_int or c.index_topk > max_index_topk)
+        return refuse("index geometry (heads {d}, head_dim {d}, top-k {d})", .{ c.index_heads, c.index_head_dim, c.index_topk });
     if (field(text, "candidate_source_layer_id")) |v| {
         if (v != .integer) return refuse("candidate_source_layer_id is not an integer", .{});
         c.cand_source = std.math.cast(i32, v.integer) orelse return refuse("candidate_source_layer_id is out of range", .{});
@@ -1113,8 +1123,13 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             e.pad_id = try uint(u32, text, "engram_pad_token_id");
             e.compressed_vocab = try uint(u32, text, "engram_compressed_vocab_size");
             if (e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or
-                e.head_dim == 0 or e.head_dim % 32 != 0 or e.compressed_vocab == 0 or e.vocab_size == 0)
+                e.head_dim == 0 or e.head_dim > max_c_int / 2 or e.head_dim % 32 != 0 or
+                e.compressed_vocab == 0 or e.compressed_vocab > max_c_int or e.vocab_size == 0)
                 return refuse("engram geometry ({d}-grams, {d} heads x {d})", .{ e.max_ngram, e.heads, e.head_dim });
+            for (0..e.n) |i| {
+                const stride = std.math.mul(u32, 10007, e.hash_ids[i]) catch return refuse("engram seed overflow", .{});
+                _ = std.math.add(u32, e.seed, stride) catch return refuse("engram seed overflow", .{});
+            }
         }
         c.engram = e;
     }
@@ -1841,4 +1856,27 @@ test "dsv41 config: parseCutoffTau and survCutoff/verifyMaskTau test overrides" 
     verifyMaskTauForTestPtr().* = 0.20;
     try testing.expectApproxEqAbs(@as(f32, 0.12), survCutoff(), 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.20), verifyMaskTau(), 1e-6);
+}
+
+test "dsv41 config: rejects oversized c_int dimensions and u16 routed experts" {
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 3000000000" },
+        .{ .from = "\"n_routed_experts\": 384", .to = "\"n_routed_experts\": 70000" },
+        .{ .from = "\"hidden_size\": 5120", .to = "\"hidden_size\": 2147483648" },
+        .{ .from = "\"num_attention_heads\": 64", .to = "\"num_attention_heads\": 2147483648" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 2147483648" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 2147483648" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 2147483648" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 3000000000" },
+        .{ .from = "\"index_n_heads\": 32", .to = "\"index_n_heads\": 2147483648" },
+        .{ .from = "\"engram_head_dim\": 256", .to = "\"engram_head_dim\": 2147483648" },
+        .{ .from = "\"engram_compressed_vocab_size\": 99092", .to = "\"engram_compressed_vocab_size\": 3000000000" },
+        .{ .from = "\"dspark_markov_rank\": 256", .to = "\"dspark_markov_rank\": 2147483648" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, release_config));
+        try expectError(error.UnsupportedDsv41Config, parseText(json));
+    }
 }

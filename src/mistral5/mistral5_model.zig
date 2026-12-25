@@ -1294,6 +1294,36 @@ fn primeRest(ctx: *const trunk.ForwardCtx) usize {
     return if (ctx.holds_point) 0 else ctx.prefill_rest;
 }
 
+/// Scopes `engine.budgetWide` to a single wide forward (`n > verify_max`) or cache-growing reserve
+/// so free pool buffers stay within the live headroom and are always lifted on exit (normal return,
+/// error, or cancellation) before checkpoint capture, MTP draft, joined decode, or vision encode.
+pub const ScopedWideCap = struct {
+    slot: *api.engine.BudgetSlot,
+    armed: bool = false,
+
+    pub fn enter(xfm: *trunk.Trunk, n: usize) !ScopedWideCap {
+        return enterIf(xfm, n > verify_max);
+    }
+
+    pub fn enterIf(xfm: *trunk.Trunk, arm: bool) !ScopedWideCap {
+        const live = !api.core_mod.dryOn();
+        var self: ScopedWideCap = .{ .slot = &xfm.cooler_budget, .armed = arm and live and !xfm.cooler_budget.wide };
+        errdefer self.end();
+        if (self.armed) {
+            const room = @import("../billing/policy.zig").headroomNow(&xfm.config, 0).bound();
+            try api.engine.budgetWide(self.slot, room);
+        } else if (!arm and live and self.slot.wide) {
+            api.engine.liftWide(self.slot, std.math.maxInt(u64)) catch {};
+        }
+        return self;
+    }
+
+    pub fn end(self: ScopedWideCap) void {
+        if (!self.armed) return;
+        api.engine.liftWide(self.slot, std.math.maxInt(u64)) catch {};
+    }
+};
+
 pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     const m = try of(xfm);
     const r = m.request(ctx);
@@ -1301,13 +1331,22 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     if (shape.len != 2 or shape[0] != 1 or shape[1] <= 0) return error.InvalidMistral5Input;
     const scope = api.enter(m.s);
     defer scope.end();
-    if (ctx.cache.step == 0) r.reset();
+    if (ctx.cache.step == 0) {
+        if (r.cache.pos != 0 or r.verify != null or r.hidden.ctx != null) r.reset() else r.cache.reset();
+    }
     if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
     try m.ensureOffload(r);
     const flat = try api.astype(ids, .uint32);
     defer api.free(flat);
     const mode = headMode(ctx, m.greedyEnabled(), xfm.suppress_mask != null);
-    if (ctx.cache.end_tokens > 0) try r.reserve(@min(r.limit, ctx.cache.end_tokens));
+    const n: usize = @intCast(shape[1]);
+    const reserve_need = if (ctx.cache.end_tokens > 0) @min(r.limit, ctx.cache.end_tokens) else r.cache.pos +| n;
+    const will_reserve = reserve_need > 0 and (reserve_need > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null));
+    // Arm BEFORE `r.reserve` so cache growth cannot stack on top of stale wide `pool_free`;
+    // `in_use_0 + (ceiling - active_0)` yields the exact same `pool_limit` after `r.reserve` allocates.
+    const wide_cap = try ScopedWideCap.enterIf(xfm, n > verify_max or will_reserve);
+    defer wide_cap.end();
+    if (reserve_need > 0) try r.reserve(reserve_need);
     const vision: ?types.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
     const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{
         .kind = if (shape[1] > 1) .prefill else .decode,
@@ -1385,6 +1424,96 @@ test "mistral5 refuses invalid verify widths and context overflow before allocat
     r.limit = 1;
     try expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
     try std.testing.expectEqual(0, r.residentBytes());
+}
+
+test "mistral5 a forward wider than a verify block scopes its pool cap and unwinds on exit and error" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    m.mtp_enabled = false;
+    m.greedy_head = false;
+    m.weights = undefined;
+    m.weights.output = .{ .weight = api.none, .mode = .bf16 };
+    m.config = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer m.config.deinit(a);
+    var r: Request = .{ .limit = 64, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    config.Config.set(&xfm.config, m.config);
+    xfm.arch_state = .{};
+    xfm.suppress_mask = null;
+    xfm.cooler_budget = .{};
+    defer api.engine.forgetSlot(&xfm.cooler_budget);
+    state.of(&xfm).model = @ptrCast(&m);
+    var cache = try trunk.KVCache.init(a, 0);
+    defer cache.deinit();
+    var moe_offset: usize = 0;
+    var ctx: trunk.ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &moe_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    state.ctxOf(&ctx).request = &r;
+
+    // Wide scope arms the slot cap while active and lifts it on end().
+    {
+        const sc = try ScopedWideCap.enter(&xfm, 64);
+        try std.testing.expect(xfm.cooler_budget.wide);
+        try std.testing.expect(xfm.cooler_budget.cap != null);
+        sc.end();
+        try std.testing.expect(!xfm.cooler_budget.wide);
+        try std.testing.expect(xfm.cooler_budget.cap == null);
+    }
+
+    // An id past the vocabulary stops each forward before its first block: neither wide nor narrow leaks a cap.
+    const bad: [64]u32 = @splat(m.config.vocab_size);
+    for ([_]c_int{ 64, 1 }) |n| {
+        if (n == 1) xfm.cooler_budget.wide = true; // verify narrow defensively clears a stale wide flag
+        const ids = try api.newData(&bad, &.{ 1, n }, .uint32);
+        defer api.free(ids);
+        if (forwardTrunk(&xfm, &ctx, ids)) |out| {
+            api.free(out);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expect(!xfm.cooler_budget.wide);
+        try std.testing.expect(xfm.cooler_budget.cap == null);
+    }
+
+    // Reserve inside forwardTrunk runs under ScopedWideCap (cannot grow uncapped past live headroom) and unwinds.
+    const bills_machine = @import("../billing/machine.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
+    const wired_was = bills_machine.wiredLimitMbOverride().*;
+    const act_was = gpu_mem.shared().active_bytes_override;
+    const free_was = gpu_mem.shared().engine_free_override;
+    defer {
+        bills_machine.wiredLimitMbOverride().* = wired_was;
+        gpu_mem.shared().active_bytes_override = act_was;
+        gpu_mem.shared().engine_free_override = free_was;
+        api.engine.budget(std.math.maxInt(u64)) catch {};
+    }
+    bills_machine.wiredLimitMbOverride().* = 10 * 1024;
+    gpu_mem.shared().engine_free_override = 0;
+    gpu_mem.shared().active_bytes_override = 0;
+    const base_room = bills_policy.headroomNow(&xfm.config, 0).bound();
+    try std.testing.expect(base_room >= 8 << 20);
+    gpu_mem.shared().active_bytes_override = base_room - 64 * 1024;
+    try std.testing.expectEqual(@as(u64, 64 * 1024), bills_policy.headroomNow(&xfm.config, 0).bound());
+    var r_grow: Request = .{ .limit = 4096, .spec = .{ .gdp_count = 0, .dsa_count = 1 } };
+    defer r_grow.deinit();
+    state.ctxOf(&ctx).request = &r_grow;
+    cache.end_tokens = 4096;
+    const one_id = try api.newData(&[_]u32{0}, &.{ 1, 1 }, .uint32);
+    defer api.free(one_id);
+    try expectError(error.PoolOverBudget, forwardTrunk(&xfm, &ctx, one_id));
+    try std.testing.expect(!xfm.cooler_budget.wide);
+    try std.testing.expect(xfm.cooler_budget.cap == null);
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {
@@ -1580,7 +1709,10 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     defer api.free(h);
     for (1..13) |n| {
         for (0..n) |accepted| {
-            r.reset();
+            r.dropVerify();
+            api.free(r.hidden);
+            r.hidden = api.none;
+            r.cache.reset();
             r.cache.pos = 2;
             r.hidden = try api.newData(&states, &.{ 1, 1 }, .uint8);
             const ids: [12]u32 = @splat(1);

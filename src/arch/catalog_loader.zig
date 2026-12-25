@@ -176,7 +176,9 @@ pub fn CatalogLoader(comptime Spec: type) type {
         ) !?model_weights.ResidentSplit {
             const c = Spec.ownConfig(config) orelse return error.InvalidModelConfig;
             const res = try scanSplit(catalog, c, streamed, want_vision, mtp_on and Spec.hasMtpConfig(c), false);
-            return res.split;
+            var split = res.split;
+            split.trunk +|= embedExtra(config, res.embed_bank);
+            return split;
         }
 
         fn embedExtra(config: *const ModelConfig, embed_bank: bool) u64 {
@@ -320,4 +322,93 @@ test "CatalogLoader: scanSplit sums buckets for streamed vs resident without dou
     try testing.expectEqual(@as(u64, 0), resident.split.vision);
     try testing.expectEqual(@as(u64, 0), resident.split.mtp);
     try testing.expect(Loader.shipsHead(io, a, dir_path));
+}
+
+test "CatalogLoader: catalogResidentSplit adds embedExtra identically to streamedSplitFromCatalog and residentLoadBytesFromCatalog" {
+    const EmbedCacheExtra: u64 = 4096;
+    const EmbedSpec = struct {
+        pub const OwnConfig = FakeOwn;
+        pub const log_name = "fake_embed_arch";
+        pub const UnknownErr = error.FakeTensorUnknown;
+        pub const index_head_markers: []const []const u8 = &.{"\"mtp.0."};
+
+        pub fn ownConfig(_: *const ModelConfig) ?*const FakeOwn {
+            return &.{};
+        }
+        pub fn hasMtpConfig(c: *const FakeOwn) bool {
+            return c.mtp_layers > 0;
+        }
+        pub fn bucketOf(_: *const FakeOwn, key: []const u8) !Bucket {
+            if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) return .trunk;
+            if (std.mem.startsWith(u8, key, "trunk.")) return .trunk;
+            if (std.mem.startsWith(u8, key, "exp.")) return .routed_expert;
+            return error.FakeTensorUnknown;
+        }
+        pub fn entryHeldBytes(entry: *const TensorEntry) !u64 {
+            return entry.nbytes;
+        }
+        pub fn shipsHeadFromCatalog(_: *const CheckpointCatalog) bool {
+            return false;
+        }
+        pub fn embedCacheBytes(_: *const ModelConfig, embed_bank: bool) u64 {
+            return if (embed_bank) EmbedCacheExtra else 0;
+        }
+    };
+    const Loader = CatalogLoader(EmbedSpec);
+    const a = testing.allocator;
+    const io = testing.io;
+    var config: ModelConfig = .{ .expert_streaming = true };
+
+    // 1. Pack with STQ `model.embed_tokens.trellis`: all three entry points must include EmbedCacheExtra.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const hdr =
+            "{\"model.embed_tokens.trellis\":{\"dtype\":\"U8\",\"shape\":[100],\"data_offsets\":[0,100]}," ++
+            "\"exp.a\":{\"dtype\":\"BF16\",\"shape\":[250],\"data_offsets\":[100,600]}}";
+        const payload_len: usize = 600;
+        const raw = try a.alloc(u8, 8 + hdr.len + payload_len);
+        defer a.free(raw);
+        std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+        @memcpy(raw[8..][0..hdr.len], hdr);
+        @memset(raw[8 + hdr.len ..], 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw });
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        var cat = try CheckpointCatalog.open(a, io, dir_path);
+        defer cat.deinit();
+
+        const cat_streamed = (try Loader.catalogResidentSplit(a, &cat, &config, true, false, false, false)).?;
+        const streamed = try Loader.streamedSplitFromCatalog(&cat, &config);
+        const load_bytes = try Loader.residentLoadBytesFromCatalog(&cat, &config, false, false);
+        try testing.expectEqual(@as(u64, 100 + EmbedCacheExtra), cat_streamed.trunk);
+        try testing.expectEqual(streamed.trunk, cat_streamed.trunk);
+        try testing.expectEqual(load_bytes, cat_streamed.trunk);
+
+        const cat_resident = (try Loader.catalogResidentSplit(a, &cat, &config, false, false, false, false)).?;
+        try testing.expectEqual(@as(u64, 600 + EmbedCacheExtra), cat_resident.trunk);
+    }
+
+    // 2. Pack without `model.embed_tokens.trellis`: embedExtra must be 0.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const hdr = "{\"trunk.a\":{\"dtype\":\"BF16\",\"shape\":[50],\"data_offsets\":[0,100]}}";
+        const payload_len: usize = 100;
+        const raw = try a.alloc(u8, 8 + hdr.len + payload_len);
+        defer a.free(raw);
+        std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+        @memcpy(raw[8..][0..hdr.len], hdr);
+        @memset(raw[8 + hdr.len ..], 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw });
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        var cat = try CheckpointCatalog.open(a, io, dir_path);
+        defer cat.deinit();
+
+        const cat_split = (try Loader.catalogResidentSplit(a, &cat, &config, true, false, false, false)).?;
+        try testing.expectEqual(@as(u64, 100), cat_split.trunk);
+    }
 }

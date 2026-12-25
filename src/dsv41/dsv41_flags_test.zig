@@ -90,7 +90,7 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     try std.testing.expectEqual(dsv41_loop.CdRef.first, mt.effectiveCdRef(.{ .enabled = true, .cd_ref = .first, .cd_ref_given = true }));
 
     // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
-    for ([_][]const u8{ "qwen4_exp", "step5_vl", "mistral5" }) |other| {
+    for ([_][]const u8{ "qwen4_exp", "mistral5" }) |other| {
         if (meta.ofModelType(other) == null) continue;
         const cfg = model.ModelConfig{ .model_type = other };
         try std.testing.expect(dsv41_flags.loopBootLine(&cfg, .{ .loop = .{ .enabled = true } }, mt, &line_buf) == null);
@@ -205,4 +205,59 @@ test "dsv41 kv preflight prices only an explicit 8" {
     try std.testing.expect(dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers > 0);
     i8_cfg.comp_i8 = true;
     try std.testing.expectEqual(@as(u16, 0), dsv41_bill.pageGeometryFor(&i8_cfg).offloaded_layers);
+}
+
+test "dsv41 bill: pageGeometryFor and spillBytesPerRequest cap offloaded layers at max_kv_sources (16)" {
+    const cfg = @import("dsv41_config.zig");
+    const dsv41_bill = @import("dsv41_bill.zig");
+    var c = cfg.Config{
+        .layers = 20,
+        .head_dim = 512,
+        .index_head_dim = 128,
+        .index_topk = 64,
+    };
+    for (0..20) |l| c.ratios[l] = 2;
+
+    // Exactly 16 KV sources succeeds.
+    c.kv_sources = (@as(u64, 1) << dsv41_bill.max_kv_sources) - 1;
+    c.index_sources = c.kv_sources;
+    const g16 = dsv41_bill.pageGeometryFor(&c);
+    try std.testing.expectEqual(dsv41_bill.max_kv_sources, g16.offloaded_layers);
+    var mc16 = model.ModelConfig{ .model_type = "deepseek_v41" };
+    mc16.setOwnConfig(c);
+    try std.testing.expect(dsv41_bill.kv_offload.spillBytesPerRequest(&mc16, 4, 1024) > 0);
+
+    // 17 KV sources exceeds runtime max_kv_sources (16) and must return empty geometry / 0 spill.
+    c.kv_sources = (@as(u64, 1) << (dsv41_bill.max_kv_sources + 1)) - 1;
+    c.index_sources = c.kv_sources;
+    const g17 = dsv41_bill.pageGeometryFor(&c);
+    try std.testing.expectEqual(@as(u16, 0), g17.offloaded_layers);
+    var mc17 = model.ModelConfig{ .model_type = "deepseek_v41" };
+    mc17.setOwnConfig(c);
+    try std.testing.expectEqual(@as(u64, 0), dsv41_bill.kv_offload.spillBytesPerRequest(&mc17, 4, 1024));
+}
+
+test "dsv41 config host: parse rejects oversized c_int dimensions and u16 routed experts" {
+    const cfg = @import("dsv41_config.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 3000000000" },
+        .{ .from = "\"n_routed_experts\": 384", .to = "\"n_routed_experts\": 70000" },
+        .{ .from = "\"hidden_size\": 5120", .to = "\"hidden_size\": 2147483648" },
+        .{ .from = "\"num_attention_heads\": 64", .to = "\"num_attention_heads\": 2147483648" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 2147483648" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 2147483648" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 2147483648" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 3000000000" },
+        .{ .from = "\"index_n_heads\": 32", .to = "\"index_n_heads\": 2147483648" },
+        .{ .from = "\"engram_head_dim\": 256", .to = "\"engram_head_dim\": 2147483648" },
+        .{ .from = "\"engram_compressed_vocab_size\": 99092", .to = "\"engram_compressed_vocab_size\": 3000000000" },
+        .{ .from = "\"dspark_markov_rank\": 256", .to = "\"dspark_markov_rank\": 2147483648" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, std.testing.allocator, cfg.release_config, case.from, case.to);
+        defer std.testing.allocator.free(json);
+        try std.testing.expect(!std.mem.eql(u8, json, cfg.release_config));
+        try expectError(error.UnsupportedDsv41Config, cfg.parseText(json));
+    }
 }

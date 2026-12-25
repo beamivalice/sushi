@@ -555,8 +555,9 @@ fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
     return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
 }
 
-fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A) exl3.rate_groups.CallbackResult(A) {
-    return .from(loop_ops.loraDown(s, x, a_t));
+fn loraDownCb(s: mlx.mlx_stream, x: A, a_t: A, out: *A) callconv(.c) exl3.rate_groups.CallbackResult(void) {
+    out.* = loop_ops.loraDown(s, x, a_t) catch |err| return .fail(err);
+    return .success();
 }
 
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
@@ -825,7 +826,7 @@ pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
 /// Returns at once with nothing in flight, so decode and verify passes pay no stream sync for it.
 pub fn pipeDrain(pc: PipeCtx) !void {
-    if (comptime build_options.test_seams) if (pc.drain_fault.*) |e| return e;
+    if (comptime build_options.test_seams) if (pc.drain_fault.*) |f| return f.toError();
     if (pc.pipe.n == 0) return;
     var first: ?anyerror = null;
     while (pc.pipe.pop()) |x| w_mod.waitFree(x) catch |e| {
@@ -883,7 +884,11 @@ pub fn verifyMaskRowRemap(rows: usize, exact_rows: usize, out: *[cfg_mod.ring_sl
 
 /// Copies row `exact - 1`'s routed expert picks (`idx`, and `local` when pre-mapped) onto masked tail
 /// rows `exact..rows-1` in-graph on GPU (zero host sync), so MoE expert dedup skips loading dead-tail
-/// experts while rows `0..exact-1` keep their exact routing. Both TP2 ranks run this identically.
+/// experts while acceptance is strictly bounded to `0..exact-1`. Both TP2 ranks run this identically.
+/// Strictly opt-in (`SUSHI_DSV41_VERIFY_MASK_TAU`): because copying row `exact - 1`'s picks inflates
+/// its expert multiplicity in the verify batch, EXL3 `p1PreparedArm` under `SGS > 4` can introduce
+/// ~1-ULP drift relative to unmasked/serial decode (use `SUSHI_DSV41_SURV_CUTOFF` for 100% `T=0`
+/// bit-exactness and `T>0` distribution-exactness).
 /// When `sh` is provided, caches the 1D remap array once per forward on `Shared` so multi-layer forwards
 /// spend 1 host-ring allocation instead of one per layer.
 pub fn applyVerifyRouteMask(sc: *Scope, ctx: MoeCtx, li: usize, rows: usize, sh: ?*Shared, r: kernels.Routes) !kernels.Routes {

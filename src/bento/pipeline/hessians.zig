@@ -92,13 +92,13 @@ inline fn splat(x: f32) Vec {
     return @splat(x);
 }
 
-fn swiglu(act: []f32, up: []const f32, limit: f32, post: bool) void {
+fn swiglu(act: []f32, up: []const f32, limit: f32) void {
     var i: usize = 0;
     while (i + 8 <= act.len) : (i += 8) {
         var g: Vec = act[i..][0..8].*;
         var u: Vec = up[i..][0..8].*;
         if (limit > 0) {
-            if (!post) g = @select(f32, g > splat(limit), splat(limit), g);
+            g = @select(f32, g > splat(limit), splat(limit), g);
             u = @select(f32, u > splat(limit), splat(limit), u);
             u = @select(f32, u < splat(-limit), splat(-limit), u);
         }
@@ -106,15 +106,13 @@ fn swiglu(act: []f32, up: []const f32, limit: f32, post: bool) void {
         // cancellation in an off-diagonal Gram entry.
         const inactive = g <= splat(-88);
         const gc = @select(f32, inactive, splat(0), g);
-        var s = gc / (splat(1) + @exp(-gc));
-        if (limit > 0 and post) s = @select(f32, s > splat(limit), splat(limit), s);
+        const s = gc / (splat(1) + @exp(-gc));
         act[i..][0..8].* = s * u;
     }
     for (act[i..], up[i..]) |*g, u| {
-        const gc = if (limit > 0 and !post and g.* > limit) limit else g.*;
+        const gc = if (limit > 0 and g.* > limit) limit else g.*;
         const s = if (gc <= -88) 0 else gc / (1 + @exp(-gc));
-        const sc = if (limit > 0 and post and s > limit) limit else s;
-        g.* = sc * (if (limit > 0) std.math.clamp(u, -limit, limit) else u);
+        g.* = s * (if (limit > 0) std.math.clamp(u, -limit, limit) else u);
     }
 }
 
@@ -180,11 +178,10 @@ pub const RowsHessians = struct {
     down_rows: ?*RowsHessians = null,
     starts: []usize,
     order: []i32,
-    /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit,
-    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41).
+    /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit
+    /// pre-SiLU and up clipped to +-limit.
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
-    post_silu_clamp: bool = false,
     max_rows: usize = 0,
     allow_bf16_down: bool = false,
     gram: GramPolicy = .{},
@@ -358,7 +355,7 @@ pub const RowsHessians = struct {
                 for ([_][]f32{ act, up }, 0..) |dst, p| {
                     blas.cblas_sgemm(row_major, no_trans, no_trans, @intCast(m), dim, k, 1, x.ptr, k, weights.ptr + p * weight_len, dim, 0, dst.ptr, dim);
                 }
-                swiglu(act, up, self.limit, self.post_silu_clamp);
+                swiglu(act, up, self.limit);
             }
             cblas_ssyrk(row_major, lower, trans, dim, @intCast(m), scale, act.ptr, dim, if (first == 0) 0 else 1, out.ptr, dim);
         }
@@ -588,7 +585,7 @@ pub const RowsHessians = struct {
         metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, gq_w.buf, 0, g_entry.buf, 0, eff, i, hid, 1.0, 0.0);
         metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, uq_w.buf, 0, u_entry.buf, 0, eff, i, hid, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_q_entry.buf, 0, eff, i, self.limit, self.post_silu_clamp);
+        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_q_entry.buf, 0, eff, i, self.limit);
         metal_ops.barrierIfM3(pass);
         metal_ops.encodeSyrkAta(pass, pipes, act_q_entry.buf, 0, .f32, h_entry.buf, 0, eff, i, 1.0, 0.0);
 
@@ -598,7 +595,7 @@ pub const RowsHessians = struct {
         metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, gf_w.buf, 0, g_entry.buf, 0, eff, i, hid, 1.0, 0.0);
         metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, uf_w.buf, 0, u_entry.buf, 0, eff, i, hid, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_f_entry.buf, 0, eff, i, self.limit, self.post_silu_clamp);
+        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_f_entry.buf, 0, eff, i, self.limit);
         metal_ops.barrierIfM3(pass);
         metal_ops.encodeGemmF32(pass, pipes, .nn, act_f_entry.buf, 0, wd_w.buf, 0, x_entry.buf, 0, eff, hid, i, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
@@ -685,7 +682,7 @@ pub const RowsHessians = struct {
             metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, eff, i_dim, h_dim);
             metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(u16), u_entry.buf, 0, eff, i_dim, h_dim);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
+            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit);
             metal_ops.barrierIfM3(pass);
             metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, gram_entry.buf, 0, eff, i_dim, self.gramScale(m_total), 0.0);
             try waitPass(pass);
@@ -706,7 +703,7 @@ pub const RowsHessians = struct {
             metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
             metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit, self.post_silu_clamp);
+            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit);
             metal_ops.barrierIfM3(pass);
             metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, gram_entry.buf, 0, eff, i_dim, self.gramScale(m_total), 0.0);
             try waitPass(pass);
@@ -1001,7 +998,7 @@ pub const RowsHessians = struct {
                 metal_ops.barrierIfM3(pass);
                 metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit, self.post_silu_clamp);
+                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit);
                 metal_ops.barrierIfM3(pass);
                 metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
                 try waitPass(pass);
@@ -1043,7 +1040,7 @@ pub const RowsHessians = struct {
                 metal_ops.barrierIfM3(pass);
                 metal_ops.encodeGemmF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit, self.post_silu_clamp);
+                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit);
                 metal_ops.barrierIfM3(pass);
                 metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
                 try waitPass(pass);
@@ -1328,44 +1325,6 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     try expectGramClose(want, got, I);
 }
 
-test "hessians: post-SiLU clamping differs from pre-SiLU clamping and matches Step-5 min(silu(g), limit) * clamp(u, -limit, limit)" {
-    try metal_ctx.requireGpu();
-    const t = std.testing;
-    const ctx = try metal_ctx.default();
-    const pipes = try metal_ops.pipelines(ctx);
-    // Choose g = [7.2, -2.0, 20.0, 0.5] and u = [10.0, -9.0, 2.0, 3.0] with limit = 7.0:
-    // At g = 7.2: pre-SiLU gives silu(7.0) = 6.9936; post-SiLU gives min(silu(7.2), 7.0) = 7.0!
-    const g_vals = [_]f32{ 7.2, -2.0, 20.0, 0.5 };
-    const u_vals = [_]f32{ 10.0, -9.0, 2.0, 3.0 };
-    var mg = try metal_ops.uploadF32(ctx, &g_vals, 1, 4);
-    defer mg.deinit();
-    var mu = try metal_ops.uploadF32(ctx, &u_vals, 1, 4);
-    defer mu.deinit();
-    const post_entry = try ctx.acquirePooled(4 * @sizeOf(f32));
-    defer ctx.releasePooled(post_entry);
-    const pre_entry = try ctx.acquirePooled(4 * @sizeOf(f32));
-    defer ctx.releasePooled(pre_entry);
-
-    const pass = try ctx.beginSecondary();
-    metal_ops.encodeSwiglu(pass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, post_entry.buf, 0, 1, 4, 7.0, true);
-    metal_ops.encodeSwiglu(pass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, pre_entry.buf, 0, 1, 4, 7.0, false);
-    try pass.commit().wait();
-
-    const got_post: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, post_entry.buf.bytes()[0 .. 4 * @sizeOf(f32)]));
-    const got_pre: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, pre_entry.buf.bytes()[0 .. 4 * @sizeOf(f32)]));
-
-    for (g_vals, u_vals, got_post, got_pre) |gv, uv, pv, qv| {
-        const u_c = std.math.clamp(uv, -7.0, 7.0);
-        const want_post = @min(gv / (1.0 + @exp(-gv)), @as(f32, 7.0)) * u_c;
-        const g_c = @min(gv, @as(f32, 7.0));
-        const want_pre = (g_c / (1.0 + @exp(-g_c))) * u_c;
-        try t.expectApproxEqAbs(want_post, pv, 1e-4);
-        try t.expectApproxEqAbs(want_pre, qv, 1e-4);
-    }
-    // Index 0 (g=7.2, u=10.0) distinguishes post-SiLU (7.0 * 7.0 = 49.0) from pre-SiLU (silu(7.0) * 7.0 ~ 48.955).
-    try t.expect(@abs(got_post[0] - got_pre[0]) > 0.03);
-}
-
 test "hessians: direct-Metal FP32 Grams are immune to MLX_ENABLE_TF32=1" {
     try metal_ctx.requireGpu();
     const t = std.testing;
@@ -1567,9 +1526,8 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
     try expectError(error.MissingTensor, rh.gramCpu(0, dn[0 .. I * I], true));
     try t.expectEqual(original, Blas.BLASGetThreading());
     rh.layer = 0;
-    for ([_]f32{ 0, 0.2, 0.2 }, 0..) |limit, mode| {
+    for ([_]f32{ 0, 0.2 }, 0..) |limit, mode| {
         rh.limit = limit;
-        rh.post_silu_clamp = mode == 2;
         if (mode == 1) {
             rh.x.dtype = .bf16;
             rh.host_bytes = std.mem.sliceAsBytes(&bf);
@@ -1628,7 +1586,7 @@ test "hessians_cpu: routed f32 and bf16 Grams match scalar f64 with both clamp o
                     }
                     if (mode == 1) g = @min(g, limit);
                     const s = g / (1 + @exp(-g));
-                    act[j] = (if (mode == 2) @min(s, limit) else s) * (if (mode == 0) u else std.math.clamp(u, -limit, limit));
+                    act[j] = s * (if (mode == 0) u else std.math.clamp(u, -limit, limit));
                 }
                 for (0..I) |i| for (0..I) |j| {
                     ga[i * I + j] += scale * act[i] * act[j];
@@ -1646,16 +1604,16 @@ test "hessians_cpu: SIMD SwiGLU handles exponent boundaries, clamp order and tai
     const t = std.testing;
     const values = [_]f32{ -100, -88, -87.99, -40, -12, -1, -0.35, -0.01, 0, 0.3, 0.5, 1, 3, 20, 88, 1000, -0.7 };
     const up: [values.len]f32 = @splat(2.5);
-    for ([_]f32{ 0, 0.5, 0.5 }, 0..) |limit, mode| {
+    for ([_]f32{ 0, 0.5 }, 0..) |limit, mode| {
         var act = values;
-        swiglu(&act, &up, limit, mode == 2);
+        swiglu(&act, &up, limit);
         for (values, act) |v, got| {
             const g: f64 = if (mode == 1) @min(v, limit) else v;
             const s = if (g <= -88) 0 else g / (1 + @exp(-g));
-            const want = (if (mode == 2) @min(s, limit) else s) * (if (mode == 0) @as(f64, 2.5) else limit);
+            const want = s * (if (mode == 0) @as(f64, 2.5) else limit);
             try t.expectApproxEqRel(want, @as(f64, got), 1e-6);
             var scalar = [_]f32{v};
-            swiglu(&scalar, up[0..1], limit, mode == 2);
+            swiglu(&scalar, up[0..1], limit);
             try t.expectEqual(scalar[0], got);
         }
     }

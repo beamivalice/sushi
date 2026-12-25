@@ -486,8 +486,8 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const x1 = ffn_in.x1;
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
-    if (build_options.test_seams) {
-        if (route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
+    if (comptime build_options.test_seams) {
+        if (w_mod.shared().route_picks_for_test) |picks| try store_mod.shareInto(&picks[li], r.idx);
     }
     if (m.route_stats) |stats| {
         if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.current().mode != .dry)
@@ -1896,6 +1896,7 @@ pub fn attachLoopWithFolded(
         },
     };
 
+    const base_digest = ex.digest();
     lp.* = .{
         .meta = mt,
         .depth = depth,
@@ -1913,7 +1914,9 @@ pub fn attachLoopWithFolded(
         .folded_dspark_block_size = folded_dspark_block_size,
         .folded_dspark_digest = folded_dspark_digest,
         .folded_dspark_rate_n = folded_dspark_rate_n,
-        .digest = ex.digestWithFoldedAll(
+        .base_digest = base_digest,
+        .digest = loop_mod.digestFromBaseWithFoldedAll(
+            base_digest,
             depth,
             if (folded_active) folded_digest else null,
             if (folded_dspark_active) folded_dspark_digest else null,
@@ -1948,6 +1951,7 @@ pub fn setLoopParams(m: *Model, depth: usize, cd_omega: f32, cd_ref: loop_mod.Cd
     if (m.dec_state != null) return error.LoopAttachLate;
     restoreLoopStock(m, lp);
     lp.depth = depth;
+    lp.digest = lp.computeDigest(depth);
     lp.cd_omega = if (depth > 1) cd_omega else 0;
     lp.cd_ref = cd_ref;
     lp.early_exit_cos = if (depth >= 3 and !tp.on() and std.math.isFinite(exit_cos) and exit_cos > 0.0 and exit_cos < default_exit)
@@ -3201,15 +3205,21 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
 }
 
 // Retain the actual picks until the head completes without changing dispatch through a tap.
-pub const RoutePicks = [cfg_mod.max_layers]A;
-pub var route_picks_for_test: ?*RoutePicks = null;
+pub const RoutePicks = types.RoutePicks;
+pub inline fn routePicksForTestPtr() *?*RoutePicks {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().route_picks_for_test;
+}
 
-pub var layer_inputs_for_test: ?*[cfg_mod.max_layers]usize = null;
+pub inline fn layerInputsForTestPtr() *?*[cfg_mod.max_layers]usize {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().layer_inputs_for_test;
+}
 
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
 pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList(A), wait: bool) !void {
-    if (build_options.test_seams) {
-        if (layer_inputs_for_test) |counts| counts[li] += 1;
+    if (comptime build_options.test_seams) {
+        if (w_mod.shared().layer_inputs_for_test) |counts| counts[li] += 1;
     }
     const gpa = m.gpa;
     const L = p.ids.len;
@@ -3494,7 +3504,10 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
     w_mod.reportReads(rows);
 }
 
-pub var dry_greedy_heads_for_test: usize = 0;
+pub inline fn dryGreedyHeadsForTestPtr() *usize {
+    comptime std.debug.assert(build_options.test_seams);
+    return &w_mod.shared().dry_greedy_heads_for_test;
+}
 /// Set by `dsv41_plan.recordSweepAt`: `headLogits` runs after all 40 layers on `want == .last` (1 row),
 /// independent of chunk start `p0`. `wideNeed`'s `p0_hi` probe covers both greedy and non-greedy branches.
 pub const dry_skip_greedy_choose_tls = types.dry_skip_greedy_choose_tls;
@@ -3511,7 +3524,9 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
         (if (m.adaptive_tp) (!(dry_skip_greedy_choose_tls.get().* and plan_api.current().mode == .dry) and plan_api.choose(@src(), bool, greedy)) else greedy and plan_api.current().mode != .dry))
     {
-        if (build_options.test_seams and plan_api.current().mode == .dry) dry_greedy_heads_for_test += 1;
+        if (comptime build_options.test_seams) if (plan_api.current().mode == .dry) {
+            w_mod.shared().dry_greedy_heads_for_test += 1;
+        };
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

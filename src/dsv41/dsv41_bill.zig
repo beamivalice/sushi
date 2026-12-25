@@ -22,6 +22,8 @@ pub const Terms = ledger.RequestTerms;
 pub const offload_pinned_tail_slabs: u8 = 3;
 /// Resolution windows pinned per offloaded layer (`PageGeometry.max_pinned_windows`).
 pub const offload_max_pinned_windows: u16 = 2;
+/// Maximum `isKvSource` layers supported by the DS4.1 SSD KV-offload runtime (`dsv41_offload.max_kv_sources`).
+pub const max_kv_sources: u16 = 16;
 
 /// Number of `isKvSource` compressed stores (`ls.comp`) offloaded to the slab pool.
 pub fn kvSourceCount(c: *const dsv41_config.Config) u16 {
@@ -89,7 +91,7 @@ pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeome
     const offloaded: u32 = n_src;
     const idx_per_tok = indexBytesPerToken(c);
     const page_idx = std.math.divCeil(u64, @as(u64, offloaded) * @sizeOf(u32), layout.rows_per_slab) catch unreachable;
-    if (layout.rows_per_slab > std.math.maxInt(u16) or offloaded > std.math.maxInt(u16) or
+    if (layout.rows_per_slab > std.math.maxInt(u16) or offloaded > max_kv_sources or
         idx_per_tok > std.math.maxInt(u32) or page_idx > std.math.maxInt(u32)) return .{};
     return .{
         .page_bytes = layout.page_bytes,
@@ -147,7 +149,7 @@ pub const kv_offload = struct {
             const rows: u64 = ctx_tokens / r;
             if (rows > 0) total_pages +|= (rows +| (rps - 1)) / rps;
         }
-        if (n_src == 0) return 0;
+        if (n_src == 0 or n_src > max_kv_sources) return 0;
         return kv_offload_types.kvp_header_bytes +| (total_pages *| @as(u64, layout.page_bytes));
     }
 };

@@ -14,7 +14,7 @@ N=$SUSHI_NONCE
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 case "${SUSHI_ARCH:-}" in
-    step5_vl | mistral5)
+    mistral5)
         NT_CHAT='"reasoning_effort":"low","reasoning_budget_tokens":16'
         NT_MSG='"thinking":{"type":"enabled","budget_tokens":16}'
         NT_RESP='"reasoning":{"effort":"low"},"reasoning_budget_tokens":16'

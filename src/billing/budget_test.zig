@@ -690,29 +690,49 @@ test "the 96, 128, 192 and 256 GB tiers choose what they chose before the 48 and
     }
 }
 
-test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB Mac has none and its load refuses by name" {
+test "32, 36, 48 and 64 GB Macs are RAM tiers within 3% of their size; an untiered Mac refuses by name" {
     const t = testing;
     const GiB: u64 = 1 << 30;
+    try t.expectEqual(@as(?RamTier, .gb32), ramTier(32 * GiB));
+    try t.expectEqual(@as(?RamTier, .gb36), ramTier(36 * GiB));
     try t.expectEqual(@as(?RamTier, .gb64), ramTier(64 * GiB));
     try t.expectEqual(@as(?RamTier, .gb48), ramTier(48 * GiB));
     try t.expectEqual(@as(?RamTier, .gb64), ramTier(64 * GiB * 103 / 100));
     try t.expectEqual(@as(?RamTier, .gb64), ramTier(621 * GiB / 10));
     try t.expectEqual(@as(?RamTier, null), ramTier(614 * GiB / 10));
-    try t.expectEqual(@as(?RamTier, null), ramTier(32 * GiB));
-    try t.expectEqual(@as(?RamTier, null), ramTier(36 * GiB));
-    // A model that asks for a RAM default takes it on the Mac the machine reports, and a load with no budget source on a
-    // Mac with no tier refuses.
+    try t.expectEqual(@as(?RamTier, null), ramTier(24 * GiB));
+    try t.expectEqual(@as(?RamTier, null), ramTier(16 * GiB));
+    // A model that asks for a RAM default takes it on the Mac the machine reports (including 32/36 GB Macs
+    // regardless of expert_layout), and a load with no budget source on an untiered Mac refuses.
     const asks = ModelConfig{ .serve_defaults = .{ .ram_budget = true } };
     const was = status.shared().total_mem_override;
     defer status.shared().total_mem_override = was;
+    status.shared().total_mem_override = 32 * GiB;
+    try t.expectEqual(@as(?RamTier, .gb32), ramDefaultTierFor(&asks));
+    try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
+    status.shared().total_mem_override = 36 * GiB;
+    try t.expectEqual(@as(?RamTier, .gb36), ramDefaultTierFor(&asks));
+    try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.shared().total_mem_override = 64 * GiB;
     try t.expectEqual(@as(?RamTier, .gb64), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.shared().total_mem_override = 512 * GiB;
     try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
-    status.shared().total_mem_override = 36 * GiB;
+    status.shared().total_mem_override = 24 * GiB;
     try @import("../test_expect.zig").expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
+
+    // 32 GB Mac: loads a 24 GiB pack resident under a raised 28 GiB wired limit, or steps down to streamed under 21 GiB default working set.
+    const tp0: TestPreflight = .{};
+    const m1_default = bills_machine.BudgetLimits{ .ceiling = 21 * GiB, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
+    const stepped32 = ramDefaultBudget(.gb32, 26 * GiB, 2 * GiB, m1_default, tp0.needPlanner());
+    try t.expect(!stepped32.resident);
+    try t.expectEqual(18 * GiB, stepped32.bytes);
+    try t.expectEqualStrings("the GPU working set", stepped32.bound_by);
+    const m1_wired = bills_machine.BudgetLimits{ .wired_limit = 28_000 << 20, .ceiling = 28_000 << 20, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
+    const res32 = ramDefaultBudget(.gb32, 24 * GiB, 2 * GiB, m1_wired, tp0.needPlanner());
+    try t.expect(res32.resident);
+    try t.expectEqual(24 * GiB, res32.bytes);
 }
 
 /// A streamed plan's preflight need as the user's 64 GB Mac read it: a budget holds the pack resident from 46 GiB (47.2
@@ -782,7 +802,6 @@ test "a 64 GB Mac with no budget flag loads the pack resident where it fits, els
 test "only a model with serve defaults takes a RAM-tier default, and the load lines name the arm" {
     const t = testing;
     try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "qwen4_exp" }));
-    try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "step5_vl" }));
     var buf: [160]u8 = undefined;
     const GiB: u64 = 1 << 30;
     try t.expectEqualStrings("[expert-stream] ssd budget: resident (RAM default)", budgetOriginLine(&buf, .{ .bytes = 130 * GiB, .origin = .ram_default, .setting_ignored = false }, true));
@@ -1166,7 +1185,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     try testing.expectEqual(pack_mtp.split.trunk - rerank_bill, pack_no_mtp.split.trunk);
 
     // Other streamed archs without buildDraftRerank must bill 0 for streamedRerankCoarseBill.
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "mistral5" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5" }) |mt| {
         var other = ModelConfig{ .model_type = mt, .vocab_size = 248_320, .hidden_size = 2560, .stream_mtp_head = true };
         try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &other));
     }

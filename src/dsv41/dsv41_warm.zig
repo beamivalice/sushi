@@ -915,6 +915,14 @@ fn warmRound(m: *Model, t1: u32, w: usize) !void {
     var round: [cfg_mod.ring_slack]u32 = undefined;
     round[0] = t1;
     for (round[1..w], 0..) |*id, i| id.* = d.ids[@min(i, d.ids.len - 1)];
+    if (w == 2 and cfg_mod.verifyMaskTau() > 0.0) {
+        const prev_mask = m.verify_mask_exact_rows;
+        defer m.verify_mask_exact_rows = prev_mask;
+        m.verify_mask_exact_rows = 1;
+        try warmRun(try dsv41_forward.verify(m, round[0..w]));
+        try dsv41_forward.finishVerify(m, 0);
+        try warmBudget(m, w);
+    }
     try warmRun(try dsv41_forward.verify(m, round[0..w]));
     try dsv41_forward.finishVerify(m, w - 1);
 }

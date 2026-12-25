@@ -172,20 +172,49 @@ pub const GroupResolution = struct {
     }
 };
 
+pub const EvictionPolicyClient = enum(u8) {
+    lru,
+    slru,
+};
+
+pub const EnvPolicy = struct {
+    policy: EvictionPolicy,
+    explicit: bool,
+    unknown: ?[]const u8 = null,
+};
+
+/// Parses `SUSHI_EXPERT_CACHE_POLICY` (`""` or `"slru"` -> `.slru`, `"lru"` -> `.lru`; `null` if unknown).
+pub fn parseEvictionPolicy(raw: []const u8) ?EvictionPolicy {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "slru")) return .slru;
+    if (std.ascii.eqlIgnoreCase(s, "lru")) return .lru;
+    return null;
+}
+
+/// Reads `SUSHI_EXPERT_CACHE_POLICY` (`lru` or `slru`; default `slru`).
+pub fn policyFromEnv() EnvPolicy {
+    const raw = std.c.getenv("SUSHI_EXPERT_CACHE_POLICY") orelse return .{ .policy = .slru, .explicit = false };
+    const s = std.mem.span(raw);
+    if (parseEvictionPolicy(s)) |p| return .{ .policy = p, .explicit = true };
+    return .{ .policy = .slru, .explicit = true, .unknown = s };
+}
+
 pub const CacheSnapshot = struct {
     expert_to_slot: []i32,
     slot_to_expert: []u16,
     ages: []u64,
     ready: []bool,
     prefetch_seq: []u64,
+    segments: []u8,
     tick: u64,
     next_prefetch_seq: u64,
+    protected_count: u16,
 };
 
-pub const AgedSlot = struct { slot: u16, age: u64 };
+pub const AgedSlot = struct { slot: u16, seg: u8 = 0, age: u64 };
 
 pub const CacheUndo = union(enum) {
-    touched: struct { tick: u64, first: usize, end: usize },
+    touched: struct { tick: u64, protected_count: u16, first: usize, end: usize },
     full: CacheSnapshot,
 };
 
@@ -222,9 +251,13 @@ pub const GroupCacheClient = struct {
     ages: []u64,
     ready: []bool,
     prefetch_seq: []u64,
+    segments: []u8,
     swap_starved: []u8,
     tick: u64 = 0,
     next_prefetch_seq: u64 = 0,
+    protected_cap: u16 = 0,
+    protected_count: u16 = 0,
+    policy: EvictionPolicyClient = .slru,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCacheClient {
         return .{
@@ -234,6 +267,7 @@ pub const GroupCacheClient = struct {
             .ages = &.{},
             .ready = &.{},
             .prefetch_seq = &.{},
+            .segments = &.{},
             .swap_starved = &.{},
         };
     }
@@ -241,6 +275,12 @@ pub const GroupCacheClient = struct {
     pub fn init(allocator: std.mem.Allocator, capacity: u16, expert_count: u16) !GroupCacheClient {
         var out: GroupCacheClient = undefined;
         try call_mod.call("es_gcInit", .{ allocator, capacity, expert_count, @as(*anyopaque, @ptrCast(&out)) });
+        return out;
+    }
+
+    pub fn initWithPolicy(allocator: std.mem.Allocator, capacity: u16, expert_count: u16, policy: EvictionPolicyClient) !GroupCacheClient {
+        var out: GroupCacheClient = undefined;
+        try call_mod.call("es_gcInitWithPolicy", .{ allocator, capacity, expert_count, @as(u8, @backingInt(policy)), @as(*anyopaque, @ptrCast(&out)) });
         return out;
     }
 
@@ -515,6 +555,7 @@ pub const GroupedLayerClient = struct {
     union_ragged: Ragged = .{},
     tile_major: bool = false,
     source_tile_major: bool = false,
+    policy: EvictionPolicyClient = .slru,
 
     pub fn expertCount(self: *const GroupedLayerClient) usize {
         const last = self.groups.count - 1;
@@ -595,7 +636,7 @@ pub fn rankPicks(
     out: []u16,
     best: []f32,
 ) void {
-    call_mod.call("es_rankPicks", .{ @as(u8, @intFromEnum(mode)), logits, bias, penalty, out, best });
+    call_mod.call("es_rankPicks", .{ @as(u8, @backingInt(mode)), logits, bias, penalty, out, best });
 }
 
 pub const Prefetcher = struct {
@@ -914,6 +955,18 @@ pub const EngineClient = struct {
         f(@ptrCast(self), hook);
     }
 
+    pub fn attachTestFillPool(self: *EngineClient) !void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) bool, .{ .name = "sushi_expert_io_tp_test_attach_fill_pool" });
+        if (!f(@ptrCast(self))) return error.OutOfMemory;
+    }
+
+    pub fn destroyTestFillPool(self: *EngineClient) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) void, .{ .name = "sushi_expert_io_tp_test_destroy_fill_pool" });
+        f(@ptrCast(self));
+    }
+
     pub fn acquireAliasLease(self: *EngineClient) !void {
         return call_mod.call("es_acquireAliasLease", .{@as(*anyopaque, @ptrCast(self))});
     }
@@ -1004,7 +1057,7 @@ pub const EngineClient = struct {
         const Wrap = struct {
             ctx: *anyopaque,
             ready: *const fn (*anyopaque, usize) anyerror!void,
-            fn trampoline(raw: *anyopaque, group: usize) err_name.Result(void) {
+            fn trampoline(raw: *anyopaque, group: usize) callconv(.c) err_name.CResult {
                 const w: *@This() = @ptrCast(@alignCast(raw));
                 return .from(w.ready(w.ctx, group));
             }
@@ -1062,7 +1115,7 @@ pub const EngineClient = struct {
     }
 
     pub fn issueRankedPrefetch(self: *EngineClient, comptime mode: PickScore, s: Stream, pred_layer: usize, pred_logits: Arr, bias: []const f32, top_k: usize, prefetch_n: u8, prefetch_m: u8) void {
-        call_mod.call("es_issueRankedPrefetch", .{ @as(*anyopaque, @ptrCast(self)), @as(u8, @intFromEnum(mode)), s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m });
+        call_mod.call("es_issueRankedPrefetch", .{ @as(*anyopaque, @ptrCast(self)), @as(u8, @backingInt(mode)), s, pred_layer, pred_logits, bias, top_k, prefetch_n, prefetch_m });
     }
 
     pub fn keepScales(self: *EngineClient) !void {
@@ -1263,6 +1316,10 @@ pub const EngineClient = struct {
         return call_mod.call("es_startAsyncWarmCache", .{@as(*anyopaque, @ptrCast(self))});
     }
 
+    pub fn startPrefetch(self: *EngineClient, credit: PrefetchCredit) !void {
+        return call_mod.call("es_startPrefetch", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
     pub fn startPrefetchWithProbe(self: *EngineClient, tag: []const u8, pct: u8, auto: bool, lead_rows: u8, check_targets_zero: bool) ?ProbeReadingClient {
         var out: ProbeReadingClient = undefined;
         if (!call_mod.call("es_startPrefetchWithProbe", .{ @as(*anyopaque, @ptrCast(self)), tag, pct, auto, lead_rows, check_targets_zero, @as(*anyopaque, @ptrCast(&out)) })) return null;
@@ -1309,8 +1366,14 @@ pub const EngineClient = struct {
         call_mod.call("es_stopPrefetcher", .{@as(*anyopaque, @ptrCast(self))});
     }
 
-    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) void {
-        call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) bool {
+        return call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
+    pub fn prefetchCredit(self: *const EngineClient) ?PrefetchCredit {
+        var out: PrefetchCredit = undefined;
+        if (!call_mod.call("es_prefetchCredit", .{ @as(*const anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(&out)) })) return null;
+        return out;
     }
 };
 
@@ -1320,6 +1383,7 @@ pub const Breakdown = if (split.call_expert_io_tp_extern) BreakdownClient else @
 pub const LayerStats = if (split.call_expert_io_tp_extern) LayerStatsClient else @import("module_root").expert_io_tp_backend.es_metrics.LayerStats;
 pub const Clock = if (split.call_expert_io_tp_extern) ClockClient else @import("module_root").expert_io_tp_backend.es_metrics.Clock;
 pub const RouteScratch = if (split.call_expert_io_tp_extern) RouteScratchClient else @import("module_root").expert_io_tp_backend.es_cache.RouteScratch;
+pub const EvictionPolicy = if (split.call_expert_io_tp_extern) EvictionPolicyClient else @import("module_root").expert_io_tp_backend.es_cache.EvictionPolicy;
 pub const GroupCache = if (split.call_expert_io_tp_extern) GroupCacheClient else @import("module_root").expert_io_tp_backend.es_cache.GroupCache;
 pub const GroupedLayer = if (split.call_expert_io_tp_extern) GroupedLayerClient else @import("module_root").expert_io_tp_backend.es_slabs.GroupedLayer;
 pub const LayerState = if (split.call_expert_io_tp_extern) LayerStateClient else @import("module_root").expert_io_tp_backend.es_slabs.LayerState;

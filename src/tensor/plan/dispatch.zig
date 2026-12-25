@@ -1,5 +1,5 @@
-//! Canonical narrow-vs-wide & drafter arena dispatch gate shared across all 4 Cooler architectures
-//! (`dsv41`, `mistral5`, `qwen4`, `step5`).
+//! Canonical narrow-vs-wide & drafter arena dispatch gate shared across all 3 Cooler architectures
+//! (`dsv41`, `mistral5`, `qwen4`).
 //!
 //! Unifies:
 //! - `ExecKind` (`.narrow` vs `.wide`) and `narrowForwardFits` so every arch gates narrow arena entry

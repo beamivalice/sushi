@@ -4992,7 +4992,7 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "mistral5", "not_a_served_arch" }) |model_type| {
         try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
@@ -6822,7 +6822,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
 
-        const dr0 = core.double_releases;
+        const dr0 = core.doubleReleases();
         var hit_err = false;
         var step_n: u32 = 1;
         while (step_n <= 24) : (step_n += 1) {
@@ -6837,7 +6837,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             }
         }
         try testing.expect(hit_err);
-        try testing.expectEqual(dr0, core.double_releases);
+        try testing.expectEqual(dr0, core.doubleReleases());
         // Retry without fault must succeed cleanly via direct rollback with 0 copy_into even if a prior fault nulled ssm_state.
         try mlx.check(mlx.mlx_synchronize(s));
         core.resetKernelProfile();

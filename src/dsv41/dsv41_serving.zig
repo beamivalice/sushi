@@ -768,7 +768,10 @@ pub fn loopCdFor(ctx: *const ForwardCtx, req: ?*dsv41_model.Request) bool {
 
 // Plain plans have a resident arena. An ablated pass uses an eager pool
 // alongside it, including on followers and on loads without an expert stream.
-pub var projection_for_test: struct { cap: u64 = 0, inter: u32 = 0 } = .{};
+pub inline fn projectionForTestPtr() *@import("dsv41_types.zig").ProjectionForTest {
+    comptime std.debug.assert(@import("build_options").test_seams);
+    return &@import("dsv41_types.zig").weightsShared().projection_for_test;
+}
 
 const ProjectionBudget = struct {
     const core = @import("../tensor/core.zig");
@@ -788,7 +791,7 @@ const ProjectionBudget = struct {
         const guard: ProjectionBudget = .{ .previous = core.uncapped() };
         errdefer guard.end();
         try core.budget(bytes);
-        if (@import("build_options").test_seams) projection_for_test = .{ .cap = bytes, .inter = inter };
+        if (comptime @import("build_options").test_seams) @import("dsv41_types.zig").weightsShared().projection_for_test = .{ .cap = bytes, .inter = inter };
         return guard;
     }
 
@@ -2196,7 +2199,9 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {
     var config = ModelConfig{};
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
-    config.overrides.ssd_prefetch = 30;
+    config.overrides.ssd_prefetch = .{ .pct = 30 };
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
+    config.overrides.ssd_prefetch = .auto;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
     config.ssd_prefetch = .{ .pct = 50 };
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);

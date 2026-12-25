@@ -13,9 +13,9 @@ pub const ROOFLINE_GBPS: f64 = 540.0;
 var link_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const LINK_SOURCE: [:0]const u8 =
     \\const uint i = thread_position_in_grid.x;
-    \\if (i >= uint(LEN)) return;
+    \\if (LEN <= 0 || i >= uint(LEN)) return;
     \\out[i] = a[i];
-    \\if (i == 0u && float(d[0]) == 1.5e30f) out[0] = a[1];
+    \\if (i == 0u && float(d[0]) == 64768.0f) out[0] = (LEN > 1) ? a[1] : -a[0];
 ;
 
 /// A copy of `x0` that waits on `y`: the next step's input, so steps run one after another.

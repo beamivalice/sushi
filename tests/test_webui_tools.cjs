@@ -527,6 +527,57 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
     return true;
   }, 'W5: mid-stream socket drop maps to a page-owned error and preserves partial text');
 
+  // V1-24: post-[DONE] (or post-finish_reason) transport error must not turn a completed reply into an interrupted error.
+  {
+    let readCalls = 0;
+    let cancelCalls = 0;
+    broken.api = async () => ({
+      ok: true,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => {
+            readCalls += 1;
+            if (readCalls === 1) {
+              return {
+                done: false,
+                value: Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content: 'done answer' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`),
+              };
+            }
+            throw new TypeError('network error');
+          },
+          cancel: async () => { cancelCalls += 1; },
+        }),
+      },
+    });
+    const reply = await broken.streamReply('test', [], { aborted: false }, null);
+    assert.equal(reply.text, 'done answer', 'V1-24: reply after [DONE] succeeds despite post-DONE transport reset');
+    assert.equal(readCalls, 1, 'V1-24: reader.read() stops immediately after [DONE]');
+    assert.equal(cancelCalls, 1, 'V1-24: reader.cancel() called once when breaking on [DONE]');
+  }
+  {
+    let step = 0;
+    broken.api = async () => ({
+      ok: true,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (step++ === 0) {
+              return {
+                done: false,
+                value: Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content: 'finished' }, finish_reason: 'stop' }] })}\n\n`),
+              };
+            }
+            throw new TypeError('network error');
+          },
+        }),
+      },
+    });
+    const reply = await broken.streamReply('test', [], { aborted: false }, null);
+    assert.equal(reply.text, 'finished', 'V1-24: post-finish_reason transport error treats stream as EOF');
+  }
+
   const messages = [{ role: 'user', content: 'q' }];
   broken.streamReply = async () => { throw Object.assign(new Error('Metal OOM'), { partial: { text: 'half an answer', reasoning: 'thought' } }); };
   await assert.rejects(broken.runResearchTurn('test', messages, { aborted: false }, undefined, false), /Metal OOM/);

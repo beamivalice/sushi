@@ -1337,6 +1337,7 @@ test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and om
     m5_cfg.Config.set(&xfm.config, c);
     xfm.config.prefix_cache.setRamActive(true);
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     @import("mistral5_state.zig").of(&xfm).model = @ptrCast(&m);
 
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1481,6 +1482,7 @@ test "mistral5 prefix: captureDecodeEndPoint enforces exact pos, pending, verify
     var xfm: trunk.Trunk = undefined;
     xfm.config = .{ .model_type = "mistral5" };
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     m5_state.of(&xfm).model = @ptrCast(&m);
 
     var empty_kv = try trunk.KVCache.init(a, 0);
@@ -1564,6 +1566,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
     var xfm: trunk.Trunk = undefined;
     xfm.config = cfg;
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     m5_state.of(&xfm).model = @ptrCast(&m);
 
     var tokens: [700]u32 = undefined;
@@ -1691,28 +1694,33 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         hc.commit_end_note = mtp_plan.EndPoint.taken.label();
         try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
         hc.flushPendingDisk(s);
-        if (hc.disk.?.writer) |w| w.fence(null);
+        if (hc.disk.?.writer) |w| w.drain();
 
         const turn2 = try decodeEndTestLookup(&hc, tokens[0..660], s);
         try t.expectEqual(decode_end_pos, turn2.matched);
         try t.expectEqualSlices(u8, &end_digest, &turn2.digest);
     }
 
-    // 4. P1-1 regression: [FULL@prompt_end, FULL@decode_end] with 0.5*budget < full_cp < budget
-    //    and lazy_disk_persist=true leans prompt_end BEFORE budget check so it commits decode_end
-    //    without triggering a false oversized trim or eager SSD spill; conversely, when
-    //    FULL@prompt_end <= budget < FULL@decode_end, prompt_end stays full for trim fallback.
+    // 4. Tight-budget & oversized-trim regression: `buildTurnCheckpoints` produces
+    //    `[lean@prompt_end, FULL@decode_end]` (because `captureDecodeEndPoint` leans the prior
+    //    prefill checkpoint immediately):
+    //    4a. Tight budget `lean@prompt_end + FULL@decode_end + 64 < FULL@prompt_end + FULL@decode_end`
+    //        with `lazy_disk_persist=true` commits `decode_end` cleanly with zero false trim or eager SSD spill.
+    //    4b. Oversized budget `FULL@prompt_end + 64 < FULL@decode_end` trims `[lean@prompt_end, FULL@decode_end]`
+    //        cleanly to `prompt_end` via `trimLenForRowHoldingBudget` + `sliceRowHolderOntoLean`, restoring
+    //        bit-exact `prompt_digest`.
     {
+        try decodeEndStampPoint(a, &src, prompt_cp_pos, 3);
+        var full_prompt_cp = try m5_prefix.captureRequest(a, &src, prompt_cp_pos, s);
+        const full_prompt_bytes = trunk.ssmCheckpointBytes(&full_prompt_cp);
+        full_prompt_cp.deinit(a);
+
         const probe_cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        const full_prompt_bytes = trunk.ssmCheckpointBytes(&probe_cps[0]);
+        try t.expect(probe_cps[0].lean and !probe_cps[1].lean);
+        const lean_prompt_bytes = trunk.ssmCheckpointBytes(&probe_cps[0]);
         const full_end_bytes = trunk.ssmCheckpointBytes(&probe_cps[1]);
-        var lean_probe = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
-        m5_prefix.leanPoints(lean_probe);
-        const lean_prompt_bytes = trunk.ssmCheckpointBytes(&lean_probe[0]);
         for (probe_cps) |*cp| cp.deinit(a);
         a.free(probe_cps);
-        for (lean_probe) |*cp| cp.deinit(a);
-        a.free(lean_probe);
         try t.expect(lean_prompt_bytes + full_end_bytes < full_prompt_bytes + full_end_bytes);
 
         // 4a. Tight budget: lean@prompt_end + FULL@decode_end <= budget < FULL@prompt_end + FULL@decode_end.
@@ -1742,10 +1750,10 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         try t.expect(e.ssm_checkpoints.?[0].lean and e.ssm_checkpoints.?[0].pos == prompt_cp_pos);
         try t.expect(!e.ssm_checkpoints.?[1].lean and e.ssm_checkpoints.?[1].pos == decode_end_pos);
 
-        // 4b. Inverse case: FULL@prompt_end <= budget < FULL@decode_end must NOT lean prompt_end
-        //     early, so oversized trim falls back cleanly to prompt_end instead of declining.
-        try t.expect(full_prompt_bytes < full_end_bytes);
-        const fallback_budget = full_prompt_bytes + (full_end_bytes - full_prompt_bytes) / 2;
+        // 4b. Oversized budget: FULL@prompt_end + 64 < FULL@decode_end trims `[lean@prompt_end, FULL@decode_end]`
+        //     cleanly to `prompt_end` via `trimLenForRowHoldingBudget` + `sliceRowHolderOntoLean`.
+        const fallback_budget = full_prompt_bytes + 64;
+        try t.expect(fallback_budget < full_end_bytes);
         var hc_fb = pc.HotPrefixCache.initWithMem(a, 4, fallback_budget);
         hc_fb.arrays_on = s;
         hc_fb.cp_thin = .min_span_recency;
@@ -1761,4 +1769,59 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
         try t.expectEqual(prompt_cp_pos, fb_turn.matched);
         try t.expectEqualSlices(u8, &prompt_digest, &fb_turn.digest);
     }
+}
+
+test "mistral5 prefix: captureDecodeEndPoint leans prior full prefill checkpoint to avoid retaining two full copies" {
+    const t = testing;
+    const a = t.allocator;
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const spec: m5_state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+    var r: m5_state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = false };
+    defer r.deinit();
+    try r.reserve(32);
+    r.cache.gdpSlice()[0].cold = false;
+
+    var m: m5_model.Model = undefined;
+    m.s = .{};
+    m.kv_offload = null;
+    m.sidecar_slots = @splat(.{});
+    var xfm: trunk.Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
+    m5_state.of(&xfm).model = @ptrCast(&m);
+
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    var moe_off: usize = 0;
+    var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    m5_state.ctxOf(&ctx).request = &r;
+
+    var cps: std.ArrayList(trunk.SSMCheckpoint) = .empty;
+    defer {
+        for (cps.items) |*cp| cp.deinit(a);
+        cps.deinit(a);
+    }
+
+    // Full prefill checkpoint at pos=16.
+    r.cache.pos = 16;
+    empty_kv.step = 16;
+    try cps.append(a, (try m5_prefix.captureCheckpoint(a, &xfm, &ctx, 16, false)).?);
+    try t.expect(!cps.items[0].lean);
+
+    // EOS capture at pos=24 must lean cps[0] so only cps[1] holds DSA rows.
+    r.cache.pos = 24;
+    empty_kv.step = 24;
+    try t.expectEqual(@import("../mtp_plan.zig").EndPoint.taken, m5_prefix.captureDecodeEndPoint(a, &xfm, &ctx, 24, false, 24, false, &cps));
+    try t.expectEqual(@as(usize, 2), cps.items.len);
+    try t.expect(cps.items[0].lean);
+    try t.expect(!cps.items[1].lean);
+    try t.expectEqual(spec.fixedBytes(), trunk.ssmCheckpointBytes(&cps.items[0]));
 }

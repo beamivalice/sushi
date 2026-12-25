@@ -721,12 +721,12 @@ pub fn testCase05() !void {
     const out: usize = 129280;
     const rig = try RowsRig.init(alloc, 0x1ead, 5120, out, 1, d.n);
     try std.testing.expect(!rowsGeometry(5120, 129280, 9, 1, 64, .{ .exact = true, .wide = true }).nax);
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
     const pool: usize = @intCast(NAX_ROWS_MAX);
     const row_counts = [_]usize{ 9, 13, 16, 17, 25, 32 };
     {
-        mlx.engine.enabled = true;
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -775,9 +775,9 @@ pub fn testCase06() !void {
     const n: u32 = 96;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
-    mlx.engine.enabled = true;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -834,12 +834,12 @@ pub fn testCase07() !void {
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     defer pr.dyn_rows = false;
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
     const max_r: usize = @intCast(ROWS_NAX_BF16_MAX);
     // A bank on the folded launch and a deep k split through the finish (all 1..16 rows on Cooler sushi.metallib).
     {
-        mlx.engine.enabled = true;
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -1002,11 +1002,11 @@ pub fn testCase10() !void {
         .{ .kph = 4, .nsplit = 3 },
     };
     const row_list = [_]usize{ 1, 8, 12 };
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
     // Full 2 n x 4 (kph,nsplit) x 3 rows matrix on Cooler (sushi.metallib) in one eval per n.
     {
-        mlx.engine.enabled = true;
+        _ = mlx.engine.setEnabled(true);
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
@@ -1049,9 +1049,9 @@ pub fn testCase10() !void {
 pub fn testCase11() !void {
     try mlx.requireGpu();
     const t = std.testing;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     defer kernels.setDecodeParams(.mul1);
 
     const s = mlx.engine.stream();
@@ -1184,9 +1184,9 @@ pub fn testCase12() !void {
     try mlx.requireGpu();
     const t = std.testing;
     const s = mlx.engine.stream();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
 
     const g: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 256, .nax = true, .unr = 2, .r32 = true, .sw = true };
     const base_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 8, .groups = 1, .n = 64, .out_dt = .float32, .thru = true };
@@ -1291,8 +1291,8 @@ pub fn testCase13() !void {
     const dec = exl3.Decode.tabled(.spec1, .w15);
     try dec.requireTable();
     kernels.setDecodeParams(dec);
-    const prev_eng = mlx.engine.enabled;
-    defer mlx.engine.enabled = prev_eng;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
     // n=96 exercises folded kph=1,nsplit=1 on M5 Ultra; n=64 exercises nsplit=2 (ROWS_FINISH_SOURCE) on all NAX GPUs.
     // Full 2 dims x 2 rates x 2 rows (1, 9) x 2 dtypes matrix runs on Cooler (sushi.metallib) uploading each 300-500 MB
     // trellis ONCE and batching (y_ref, y_nax, y) per launch; MLX JIT cross-checks 3072x120832 n=64 rows=9 f16.
@@ -1308,7 +1308,7 @@ pub fn testCase13() !void {
             for (rig.xh, xf32_host) |bits, *f| f.* = exl3.f16BitsToF32(bits);
 
             {
-                mlx.engine.enabled = true;
+                _ = mlx.engine.setEnabled(true);
                 const s = mlx.engine.stream();
                 const scope = mlx.engine.enter(s);
                 defer scope.end();
@@ -1646,14 +1646,14 @@ pub fn testCase14() !void {
     const bf16_max: usize = @intCast(ROWS_NAX_BF16_MAX);
     const full_rows = [_]usize{ 2, 9, bf16_max, 17, max_rows };
     const full_dyn = [_]usize{ 1, 2, 9, bf16_max };
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
 
     // Cooler (precompiled sushi.metallib): full 1..32 row sweep across all unsegmented, segmented, and folded shapes.
     {
-        const prev_eng = mlx.engine.enabled;
-        defer mlx.engine.enabled = prev_eng;
-        mlx.engine.enabled = true;
+        const prev_eng = mlx.engine.isEnabled();
+        defer _ = mlx.engine.setEnabled(prev_eng);
+        _ = mlx.engine.setEnabled(true);
         const es = mlx.engine.stream();
         const scope = mlx.engine.enter(es);
         defer scope.end();
@@ -1701,9 +1701,9 @@ pub fn testCase16() !void {
     defer kernels.setDecodeParams(prev_dec);
     kernels.setDecodeParams(dec);
 
-    const was = mlx.engine.enabled;
-    defer mlx.engine.enabled = was;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(was);
+    _ = mlx.engine.setEnabled(true);
     const es = mlx.engine.stream();
     const eng = mlx.engine.enter(es);
     defer eng.end();
@@ -1815,9 +1815,9 @@ pub fn testCase16() !void {
 pub fn testCase17() !void {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -1940,9 +1940,9 @@ pub fn testCase18() !void {
     const simd_scope = device.forceMatrix(false);
     defer simd_scope.end();
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -2034,9 +2034,9 @@ pub fn testCase19() !void {
     const simd_scope = device.forceMatrix(false);
     defer simd_scope.end();
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -2120,9 +2120,9 @@ pub fn testCase20() !void {
     const t = std.testing;
     try mlx.requireGpu();
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -2626,9 +2626,9 @@ pub fn testCase20() !void {
 pub fn testCase21() !void {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -2999,9 +2999,9 @@ pub fn testCase26() !void {
     const prev = kernels.activeDecode();
     defer kernels.setDecodeParams(prev);
     kernels.setDecodeParams(dec);
-    const enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = enabled;
+    const enabled = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(enabled);
     const s = mlx.engine.stream();
     const eng = mlx.engine.enter(s);
     defer eng.end();
@@ -3152,9 +3152,9 @@ pub fn testCase27() !void {
     defer kernels.setDecodeParams(prev_dec);
     kernels.setDecodeParams(dec);
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer mlx.engine.enabled = was;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
     const es = mlx.engine.stream();
     const eng = mlx.engine.enter(es);
     defer eng.end();

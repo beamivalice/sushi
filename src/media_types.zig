@@ -583,6 +583,8 @@ pub const MediaEncodeHandle = opaque {};
 pub const MediaEncode = struct {
     handle: ?*MediaEncodeHandle = null,
 
+    /// Starts encoding into `self`. `self` must already be initialized (e.g. `.{}`):
+    /// `self.end()` runs first so re-using a live wrapper releases its previous handle.
     pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!void {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);

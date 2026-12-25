@@ -313,7 +313,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     try mode.rebindTpMode(&m, 0, 1);
     try checkAdaptiveArena(&m);
     const baseline = m.owned.items.len;
-    m.drain_fault = error.AdaptiveTestDrain;
+    m.drain_fault = .adaptive_test_drain;
     try expectError(error.AdaptiveTestDrain, mode.rebindTpMode(&m, 1, 2));
     try t.expect(m.layers.ptr == &layers and fixture.active == null);
     try mode.rebindTpMode(&m, 0, 1);

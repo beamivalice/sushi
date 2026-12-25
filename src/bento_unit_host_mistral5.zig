@@ -1,7 +1,7 @@
 //! Minimal scoped `tensor_host` root for `bento_mistral5.o` (`src/bento/arch_mistral5_unit.zig`).
 //!
 //! Exposes core host leaves + `tokenizer` + Mistral-5 calibration token-backfill hook.
-//! Imports ZERO `qwen4/*`, ZERO `dsv41/*`, ZERO `step5/*`, ZERO `kld`,
+//! Imports ZERO `qwen4/*`, ZERO `dsv41/*`, ZERO `kld`,
 //! ZERO `imatrix`, ZERO `trunk`, and ZERO `model*`.
 pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");

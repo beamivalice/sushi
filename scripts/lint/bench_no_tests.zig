@@ -100,7 +100,7 @@ test "bench-no-tests catches named, unnamed, identifier, tabbed, and nested test
     try t.expectEqual(@as(usize, 1), try runCase("src/ubench_shared.zig", "test bench_ident {}\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/qwen4/ubench_qwen4.zig", "\ttest \"tabbed\" {}\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/hy4flash/ubench.zig", "const S = struct { test \"nested\" {} };\n"));
-    try t.expectEqual(@as(usize, 1), try runCase("src/step5/ubench.zig", "test \"step5\" {}\n"));
+    try t.expectEqual(@as(usize, 1), try runCase("src/mistral5/ubench.zig", "test \"mistral5\" {}\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/glm5/glm5_rows_ubench.zig", "test {}\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/trellis_ubench/bench_util.zig", "test \"util\" {}\n"));
 }

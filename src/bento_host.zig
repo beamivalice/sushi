@@ -2,11 +2,7 @@
 //!
 //! Exposes only the host modules `sushi_bento`, `sushi_trellis`, and `bento_main.zig` need
 //! (zero HTTP/WebUI/MCP/scheduler/vision-codec/GLM/MiMo/MLX). Compiled with
-//! `archs = &.{ "qwen4", "dsv41" }`, while directly exposing pure-host `step5_*`
-//! config/census leaves so `bento` converts all supported model families without pulling their
-//! runtime forward graphs.
-const std = @import("std");
-const registry = @import("arch/registry.zig");
+//! `archs = &.{ "qwen4", "dsv41" }`.
 
 pub const tensor = @import("tensor.zig");
 pub const metal = @import("metal.zig");
@@ -33,22 +29,19 @@ pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
-/// `bento` compiles only `qwen4` and `dsv41` into `registry.Tag`, yet still converts `step5` packs
-/// via pure-host `step5_config` + `step5_census` whenever `step5` is registered in the tree.
-pub const has_step5 = blk: {
-    for (registry.registered_names) |name| {
-        if (std.mem.eql(u8, name, "step5")) break :blk true;
-    }
-    break :blk false;
-};
-pub const step5_config = registry.RegisteredDecl("step5", "config");
-pub const step5_census = registry.RegisteredDecl("step5", "census");
 pub const expert_io = @import("expert_io_types.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
+const hy4_decls = struct {
+    pub const config = @import("hy4flash/hy4_config.zig"); // arch:hy4flash
+    pub const census = @import("hy4flash/hy4_census.zig"); // arch:hy4flash
+};
+pub const has_hy4: bool = @hasDecl(hy4_decls, "config");
+pub const hy4_config = if (has_hy4) hy4_decls.config else struct {};
+pub const hy4_census = if (has_hy4) hy4_decls.census else struct {};
 
 // Entrypoint helpers consumed by `src/bento_main.zig` (kept in `bento_host` so `src/` files
 // belong to a single Zig module).

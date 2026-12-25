@@ -1520,7 +1520,7 @@ test "deepseek_v41 layer-major capture: flags it takes and refuses, and the batc
     const ok = kld.Options{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 };
     try testing.expect(try accepts(&cfg, ok));
     try testing.expect(!try accepts(&cfg, .{ .command = .capture, .no_template = true, .tokens = 1, .ssd_budget_bytes = 100 << 30 }));
-    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "step5_vl" }, ok));
+    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "mistral5" }, ok));
     var bad = ok;
     bad.tokens = 4;
     try expectError(error.Dsv41LayerMajorNeedsOneRow, accepts(&cfg, bad));
