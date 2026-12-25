@@ -3698,6 +3698,14 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 try session.runProbe(.{ .phase = .finish_verify, .rows = burst_v, .n = pend_v, .keep = 1, .verify = true }, .spread);
                 probes += 1;
             }
+            if (burst_v > cfg_mod.ring_slack + 1) {
+                const unaligned_v: usize = cfg_mod.ring_slack + 1;
+                const n_unaligned = p.reach -| unaligned_v;
+                try session.runProbe(.{ .phase = .wide, .rows = unaligned_v, .n = n_unaligned, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+                try session.runProbe(.{ .phase = .finish_verify, .rows = unaligned_v, .n = n_unaligned, .keep = 2, .verify = true }, .spread);
+                probes += 1;
+            }
         }
     }
 

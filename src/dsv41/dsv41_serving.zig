@@ -659,6 +659,15 @@ pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
             try mlx.check(mlx.mlx_array_eval(rej));
         }
     }
+    if (dsv41_config.burstEditConfig().enabled and dsv41_config.verifySlack() > dsv41_config.ring_slack) {
+        const rows: usize = dsv41_config.verifySlack();
+        var logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_zeros(&logits, &[_]c_int{ 1, @intCast(rows), vocab }, 3, .float32, s));
+        const draws = try sampledDraws(.{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .suppress_mask = mask, .draw_root = warm_root }, logits, rows, s);
+        defer _ = mlx.mlx_array_free(draws);
+        try mlx.check(mlx.mlx_array_eval(draws));
+    }
 }
 
 /// The serial sampler's chains on the engine over a forward's `[1, 1, vocab]` logits, and the penalty shifts of a verify
@@ -710,6 +719,9 @@ pub fn warmSerialSampler(mdl: *dsv41_model.Model) !void {
     try sampler.applyGrammarMask(a, &masked_logits, logits, grammar, s);
     try mlx.check(mlx.mlx_array_eval(masked_logits));
     for (1..dsv41_config.ring_slack + 1) |rows| try warmShiftRows(mdl, rows);
+    if (dsv41_config.burstEditConfig().enabled and dsv41_config.verifySlack() > dsv41_config.ring_slack) {
+        try warmShiftRows(mdl, dsv41_config.verifySlack());
+    }
 }
 
 /// A verify block of `rows` rows under the penalties and a row mask.
@@ -720,7 +732,7 @@ fn warmShiftRows(mdl: *dsv41_model.Model, rows: usize) !void {
     var block = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(block);
     try mlx.check(mlx.mlx_zeros(&block, &[_]c_int{ 1, @intCast(rows), vocab }, 3, .float32, s));
-    var ids_host: [dsv41_config.ring_slack]i32 = undefined;
+    var ids_host: [dsv41_config.max_verify_slack]i32 = undefined;
     for (ids_host[0..rows], 0..) |*id, i| id.* = @intCast(i + 1);
     const ids = try mlx.newData(&ids_host, &[_]c_int{ 1, @intCast(rows) }, .int32);
     defer _ = mlx.mlx_array_free(ids);

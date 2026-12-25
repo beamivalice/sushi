@@ -390,6 +390,7 @@ pub fn archWarmMarker(
         d.addInt("tp rank", tp.shared().rank);
         d.addInt("tp world_size", tp.shared().size);
     }
+    if (config_file.burstEditConfig().enabled and m.hasVerifySlack()) d.addInt("burst edit slack", config_file.verifySlack());
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
         d.addInt("loop core start", lp.meta.core_start);

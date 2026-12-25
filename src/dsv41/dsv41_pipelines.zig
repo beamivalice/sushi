@@ -114,6 +114,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     if (dsv41_config.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
+    if (dsv41_config.burstEditConfig().enabled) d.addInt("burst edit slack", dsv41_config.verifySlack());
     if (c.lookupSpecOn(config.drafterOn())) {
         d.addInt("lookup spec", 1);
         d.addInt("lookup width", @import("../lookup_spec.zig").params().width_cap);
