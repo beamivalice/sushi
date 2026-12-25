@@ -67,6 +67,7 @@ pub const Sigs = struct {
     pub const kernels_isOneRowCoopOff = fn () bool;
     pub const kernels_lanePairCoopWith = fn (Stream, Arr, Arr, Arr, Arr, Arr, bool) anyerror!?[2]Arr;
     pub const kernels_lanePairPrepare = fn (Stream, Arr, Arr, Arr, Arr, ?Arr, c_int, c_int, c_int) anyerror!struct { Arr, Arr };
+    pub const kernels_m16F16KparForce = fn () ?bool;
     pub const kernels_moeFixture = fn (std.mem.Allocator, types.MoeCase) anyerror!types.MoeFixture;
     pub const kernels_oneRowCoopServes = types.method_sigs.kernels_oneRowCoopServes;
     pub const kernels_prefillFastOn = fn () bool;

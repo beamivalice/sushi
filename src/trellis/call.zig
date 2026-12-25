@@ -255,6 +255,9 @@ pub const kernels = struct {
     pub fn lanePairPrepare(s: Stream, x: Arr, suhg: Arr, suhu: Arr, slots: Arr, order: ?Arr, in_dim: c_int, nslots: c_int, topk: c_int) anyerror!struct { Arr, Arr } {
         return call("kernels_lanePairPrepare", .{ s, x, suhg, suhu, slots, order, in_dim, nslots, topk });
     }
+    pub fn m16F16KparForce() ?bool {
+        return call("kernels_m16F16KparForce", .{});
+    }
     pub fn moeFixture(alloc: std.mem.Allocator, c: MoeCase) anyerror!MoeFixture {
         return call("kernels_moeFixture", .{ alloc, c });
     }

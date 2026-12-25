@@ -18,7 +18,7 @@ const trellis_ubench = @import("sushi_trellis_ubench").ubench;
 
 const ubench_joined = @import("ubench_joined.zig");
 
-pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, hc_expand, hc_expand_decode, hc_stages, launch_fusions, markov_chain, reduce_expand, settle_redo, seg_ffn_decode, ubench_joined.bench, ubench_joined.shape_bench, @import("ubench_experts.zig").bench };
+pub const benches = [_]report.Bench{ index_decode, index_peak, index_block_peak, rows_growth, attn_span, attn_decode, picks_span, attn_epilogue, picks_glue, topk, topk_splits, hc_expand, hc_expand_decode, hc_stages, launch_fusions, markov_chain, reduce_expand, settle_redo, seg_ffn_decode, ubench_joined.bench, ubench_joined.shape_bench, @import("ubench_experts.zig").bench };
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -802,6 +802,90 @@ fn runTopk(run: *report.Run) anyerror!void {
                     const ctx_label = if (std.mem.eql(u8, sh.name, "gathered")) "" else try std.fmt.allocPrint(run.a, "ctx {d} ", .{ctx});
                     const label = try std.fmt.allocPrint(run.a, "{s}{s} rows {d} x{d}", .{ ctx_label, sh.name, L, batch });
                     try run.interleave(label, &c, sampleTopk);
+                }
+            }
+        }
+    }
+}
+
+// ── dsv41.topk_splits ───────────────────────────────────────────────────
+
+pub const topk_splits: report.Bench = .{
+    .name = "dsv41.topk_splits",
+    .scope = .dsv41,
+    .what = "the wide decode top-k (k=2048) split across 1, 2, 4 or 8 chunks a row on token-width (n=ctx) and block-width (n=ctx/8) scores, one or eight slots in one eval, bit-identical outputs checked",
+    .unit = .us,
+    .steps = 1,
+    .axes = &.{
+        .{ .name = "ctx", .values = &.{ "32768", "65536", "131072", "262144", "524288", "1048576" } },
+        .{ .name = "shape", .values = &.{ "token", "blocks" }, .numeric = false },
+        .{ .name = "rows", .values = &.{ "1", "2", "4", "8", "16" } },
+        .{ .name = "batch", .values = &.{ "1", "8" } },
+    },
+    .arms = &.{ "s1", "s2", "s4", "s8", "served" },
+    .ref = "s1",
+    .run = runTopkSplits,
+};
+
+const topk_split_arms = [_]usize{ 1, 2, 4, 8 };
+
+const TopkSplitsSample = struct { gpu: mlx.mlx_stream, xs: *const [8]A, batch: usize, rows: usize, k: usize };
+
+fn sampleTopkSplits(c: *const TopkSplitsSample, arm: usize) anyerror!f64 {
+    var t = Scope.plain(alloc, c.gpu);
+    defer t.deinit();
+    var outs: [8]A = undefined;
+    var sw = io_util.Stopwatch.init(io());
+    for (outs[0..c.batch], c.xs[0..c.batch]) |*o, x| o.* = if (arm < topk_split_arms.len)
+        try kernels.topkIndicesSplit(&t, x, c.k, topk_split_arms[arm])
+    else
+        try kernels.topkIndices(&t, x, c.k);
+    try evalAll(outs[0..c.batch]);
+    return @as(f64, @floatFromInt(sw.read())) / @as(f64, @floatFromInt(c.batch));
+}
+
+fn runTopkSplits(run: *report.Run) anyerror!void {
+    const gpu = mlx.gpuStream();
+    const k: usize = 2048;
+    var ctx_buf: [8]usize = undefined;
+    var rows_buf: [8]usize = undefined;
+    var batch_buf: [8]usize = undefined;
+    for (try axisInts(run, "ctx", &ctx_buf)) |ctx| {
+        const shapes = [_]struct { name: []const u8, n: usize }{
+            .{ .name = "token", .n = ctx },
+            .{ .name = "blocks", .n = ctx / 8 },
+        };
+        for (shapes) |sh| {
+            if (!listed(run.axis("shape"), sh.name)) continue;
+            // Each chunk needs at least k scores: skip a rung an arm in force cannot serve.
+            var fits = true;
+            for (run.plan.arms) |ai| if (ai < topk_split_arms.len and topk_split_arms[ai] * k > sh.n) {
+                fits = false;
+                break;
+            };
+            if (!fits) continue;
+            for (try axisInts(run, "rows", &rows_buf)) |L| {
+                var sc = Scope.plain(alloc, gpu);
+                defer sc.deinit();
+                var xs: [8]A = undefined;
+                for (&xs, 0..) |*x, i| x.* = try sc.add(try kernels.randn(&sc, &.{ ci(L), ci(sh.n) }, .float32, 90 + i, 1.0), try sc.f(@floatFromInt(i)));
+                try evalAll(&xs);
+                // The harness times arms without reading them back: check every arm on every sample and row against one threadgroup here.
+                for (xs) |x| {
+                    const ref = try sc_mod.hostI32(try kernels.topkIndicesSplit(&sc, x, k, 1));
+                    for (run.plan.arms) |ai| {
+                        const got = try sc_mod.hostI32(if (ai < topk_split_arms.len)
+                            try kernels.topkIndicesSplit(&sc, x, k, topk_split_arms[ai])
+                        else
+                            try kernels.topkIndices(&sc, x, k));
+                        if (got.len != ref.len or !std.mem.eql(i32, ref, got)) run.invalid("a split arm's picks differ from one threadgroup's");
+                    }
+                }
+                for (try axisInts(run, "batch", &batch_buf)) |batch| {
+                    if (batch > xs.len) return error.BatchOverEight;
+                    const c: TopkSplitsSample = .{ .gpu = gpu, .xs = &xs, .batch = batch, .rows = L, .k = k };
+                    const label = try std.fmt.allocPrint(run.a, "ctx {d} {s} rows {d} x{d}", .{ ctx, sh.name, L, batch });
+                    try run.interleave(label, &c, sampleTopkSplits);
                 }
             }
         }

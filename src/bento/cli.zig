@@ -139,6 +139,7 @@ pub const Options = struct {
     /// `bento fold loop` options.
     fold_loop: dsv41.LoopFoldOptions = .{ .pack_dir = "" },
     fold_loop_max_tokens_given: bool = false,
+    fold_loop_expert_cache_given: bool = false,
     /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `bento fold loop` (auto-detected from
     /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
     qwen4_fold_loop: qwen4.LoopFoldOptions = .{ .pack_dir = "" },
@@ -1001,6 +1002,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.BadFlagValue;
             }
             o.fold_loop.expert_cache_bytes = gb << 30;
+            o.fold_loop_expert_cache_given = true;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
@@ -1961,7 +1963,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
 }
 
 fn driverFlagRefusal(flag: []const u8) []const u8 {
-    inline for (.{ "--layer-range", "--identity-hessian", "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens" }) |name| {
+    inline for (.{ "--layer-range", "--identity-hessian", "--layer-cooldown", "--fisher-dir", "--target-boundaries", "--target", "--trunk-bits", "--trunk-group", "--factor-precision", "--trunk", "--calib", "--calib-tokens", "--calib-ids", "--calib-windows", "--capture", "--rate-plan", "--batch", "--base-model", "--max-tokens", "--expert-cache-gb" }) |name| {
         if (std.mem.eql(u8, flag, name)) return "FlagUnsupported (" ++ name ++ " is not read by this source's arch writer; see docs/flags.md)";
     }
     unreachable;
@@ -1970,6 +1972,7 @@ fn driverFlagRefusal(flag: []const u8) []const u8 {
 fn foldLoopQwen4Refusal(opts: Options) ?[]const u8 {
     if (opts.fold_loop.base_model_dir != null) return driverFlagRefusal("--base-model");
     if (opts.fold_loop_max_tokens_given) return driverFlagRefusal("--max-tokens");
+    if (opts.fold_loop_expert_cache_given) return driverFlagRefusal("--expert-cache-gb");
     return null;
 }
 
@@ -3290,4 +3293,34 @@ test "convert cli: Hy4 distributed capture" {
     }
     for ([_][]const u8{ "42-42", "2-1", "0-", "1-2-3", "+0..13", "1-2_3" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--layer-range", bad }), null));
+}
+
+test "convert cli: fold loop refuses DSv4.1-only --expert-cache-gb on Qwen4 packs" {
+    const t = std.testing;
+    const plain = try expectParse(&.{ "fold", "loop", "--pack", "p" });
+    try t.expectEqual(@as(?[]const u8, null), foldLoopQwen4Refusal(plain));
+    const with_cache = try expectParse(&.{ "fold", "loop", "--pack", "p", "--expert-cache-gb", "64" });
+    try t.expect(with_cache.fold_loop_expert_cache_given);
+    const refusal = foldLoopQwen4Refusal(with_cache) orelse return error.TestExpectedRefusal;
+    try t.expect(std.mem.indexOf(u8, refusal, "--expert-cache-gb") != null);
+}
+
+test "convert cli: encode.searchable rejects spec1 with narrow windows w8..w11 and invalid rates" {
+    const t = std.testing;
+    const spec1_tbl = codebook_tables.indexOf("spec1-w15");
+    const narrow = [_]format.Window{ .w8, .w9, .w10, .w11 };
+    for (narrow) |w| {
+        const dec = format.Decode{ .codebook = .spec1, .window = w, .table = spec1_tbl };
+        try t.expect(!encode.searchable(dec, .{ .n = 32 }));
+        try t.expect(!encode.searchable(dec, .{ .n = 64 }));
+    }
+    const wide = [_]format.Window{ .w12, .w13, .w14, .w15, .w16 };
+    for (wide) |w| {
+        const dec = format.Decode{ .codebook = .spec1, .window = w, .table = spec1_tbl };
+        try t.expect(encode.searchable(dec, .{ .n = 32 }));
+        try t.expect(!encode.searchable(dec, .{ .n = 33 }));
+    }
+    try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w18, .table = spec1_tbl }, .{ .n = 32 }));
+    try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w16_18, .table = spec1_tbl }, .{ .n = 32 }));
+    try t.expect(encode.searchable(.{ .codebook = .pair1, .window = .w16, .table = null }, .{ .n = 40 }));
 }

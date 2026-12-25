@@ -492,7 +492,7 @@ pub const Scheduler = struct {
     }
 
     pub fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
-        return self.admin.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
+        return self.admin.post(self.allocator, self.localIo(), &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
     }
 
     pub fn setEndTurnForTest(self: *Scheduler, v: ?EndTurnForTest) void {

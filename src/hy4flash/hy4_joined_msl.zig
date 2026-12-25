@@ -157,32 +157,48 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\  #pragma unroll
         \\  for (int k=0; k<4; ++k) acc[k] = acc[k]*old + v[k]*weight;
         \\}
-        \\// Each merging SIMD group keeps its own vector in registers. Group seven uses its vacant slot.
-        \\F own(0.0f);
-        \\threadgroup F partial[7*128];
+        \\// Two-pass reduction halves TG SRAM (14.4 KiB -> 7.2 KiB <= 8 KiB) while preserving exact merge order.
+        \\threadgroup F partial[7*64];
         \\threadgroup float maxima[8], sums[8];
         \\if (lane == 0) { maxima[sg] = mx; sums[sg] = sum; }
-        \\// Literal indices let AIR scalarize acc across the conditional stores.
-        \\if (sg == 0) own = acc[0]; else partial[(sg == 7 ? 0 : sg)*128+0+lane] = acc[0];
-        \\if (sg == 1) own = acc[1]; else partial[(sg == 7 ? 1 : sg)*128+32+lane] = acc[1];
-        \\if (sg == 2) own = acc[2]; else partial[(sg == 7 ? 2 : sg)*128+64+lane] = acc[2];
-        \\if (sg == 3) own = acc[3]; else partial[(sg == 7 ? 3 : sg)*128+96+lane] = acc[3];
+        \\if (sg != 0) partial[(sg == 7 ? 0 : sg)*64+lane] = acc[0];
+        \\if (sg != 1) partial[(sg == 7 ? 1 : sg)*64+32+lane] = acc[1];
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\float top = -INFINITY, denom = 0.0f;
         \\if (sg < 4) {
         \\  const float sink_raw = float(sinks[h]);
         \\  const bool sink_fin = metal::isfinite(sink_raw);
         \\  const float sink = sink_fin ? sink_raw : -INFINITY;
-        \\  float top = sink;
+        \\  top = sink;
         \\  for (int i=0; i<8; ++i) top = metal::max(top, maxima[i]);
-        \\  float denom = sink_fin ? metal::precise::exp(sink-top) : 0.0f;
-        \\  F num(0.0f);
-        \\  const int col = lane*4+sg;
+        \\  denom = sink_fin ? metal::precise::exp(sink-top) : 0.0f;
         \\  for (int i=0; i<8; ++i) {
         \\    const float w = (sums[i] > 0.0f) ? metal::precise::exp(maxima[i]-top) : 0.0f;
         \\    denom += w*sums[i];
-        \\    num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*128+sg*32+lane]);
         \\  }
-        \\  ((device F*)out)[(h*meta_total+row)*128+col] = (denom > 0.0f) ? (num/denom) : F(0.0f);
+        \\  if (sg < 2) {
+        \\    F num(0.0f);
+        \\    const F own = (sg == 0) ? acc[0] : acc[1];
+        \\    for (int i=0; i<8; ++i) {
+        \\      const float w = (sums[i] > 0.0f) ? metal::precise::exp(maxima[i]-top) : 0.0f;
+        \\      num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*64+sg*32+lane]);
+        \\    }
+        \\    ((device F*)out)[(h*meta_total+row)*128+lane*4+sg] = (denom > 0.0f) ? (num/denom) : F(0.0f);
+        \\  }
+        \\}
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\if (sg != 2) partial[(sg == 7 ? 2 : sg)*64+lane] = acc[2];
+        \\if (sg != 3) partial[(sg == 7 ? 3 : sg)*64+32+lane] = acc[3];
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\if (sg >= 2 && sg < 4) {
+        \\  F num(0.0f);
+        \\  const int p = sg - 2;
+        \\  const F own = (sg == 2) ? acc[2] : acc[3];
+        \\  for (int i=0; i<8; ++i) {
+        \\    const float w = (sums[i] > 0.0f) ? metal::precise::exp(maxima[i]-top) : 0.0f;
+        \\    num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*64+p*32+lane]);
+        \\  }
+        \\  ((device F*)out)[(h*meta_total+row)*128+lane*4+sg] = (denom > 0.0f) ? (num/denom) : F(0.0f);
         \\}
     ;
 }

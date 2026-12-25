@@ -1303,8 +1303,8 @@ const COUNTED_NORM: [:0]const u8 =
     \\    constexpr uint PAIRS = uint(ROWS) * NB;
     \\    constexpr uint PP = (PAIRS + SGS - 1u) / SGS;
     \\    static_assert(NB <= 32u, "a row's block sums are one simdgroup's lanes");
-    \\    threadgroup float t_sums[uint(ROWS) * 32u];
-    \\    threadgroup float t_inv[ROWS];
+    \\    threadgroup float *const t_sums = tgm;
+    \\    threadgroup float *const t_inv = tgm + uint(ROWS) * 32u;
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     \\    if (lid == 0u) {

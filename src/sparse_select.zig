@@ -376,14 +376,35 @@ fn probeTopkOnce(s: mlx.mlx_stream) !void {
     try mlx.check(mlx.mlx_eval(vec));
 }
 
+/// Whether a top-k launch is alone on the GPU (`solo`) or shares it with other queued top-k launches (`shared`).
+pub const TopkLoad = enum { solo, shared };
+
 /// Chunks a row of `n` scores splits into for its top-k. Past these sizes one threadgroup a row leaves the GPU idle;
-/// below them, or at a wide k, the merge costs what the split saves (`sushi-ubench run dsv41.topk`).
+/// below them, or at a wide k, the merge costs what the split saves (`sushi-ubench run dsv41.topk`, `dsv41.topk_splits`).
+/// Shared launches split wide rows less eagerly because concurrent calls already fill the GPU.
 pub fn topkSplits(rows: usize, n: usize, k: usize) usize {
+    return topkSplitsWith(rows, n, k, .shared);
+}
+
+/// `topkSplits` for an explicit `load`: a solo wide k=2048 launch splits 8 ways from 262144; a shared one waits
+/// longer for rows above 4, splits rows 12..16 four ways from 524288, and splits every row from 1048576.
+pub fn topkSplitsWith(rows: usize, n: usize, k: usize, load: TopkLoad) usize {
     if (rows > topk_split_rows) return 1;
     if (k <= topk_split_max_k) {
         if (n >= (if (rows == 1) topk_split_min_n_one_row else topk_split_min_n)) return topk_splits;
         if (rows == 1 and n >= 32768) return @max(@as(usize, 2), @min(@as(usize, 8), n / 4096));
         return 1;
+    }
+    if (k == 2048) {
+        if (rows <= 4 and n >= topk_split_min_n) return topk_splits;
+        if (n >= topk_split_min_n) {
+            if (load == .solo) return topk_splits;
+            if (n >= 4 * topk_split_min_n) return topk_splits;
+            if (n >= 2 * topk_split_min_n) {
+                if (rows <= 7) return topk_splits;
+                if (rows >= 12) return 4;
+            }
+        }
     }
     if (rows == 1 and k <= 2048 and n >= 16384) {
         const s = @min(@as(usize, 4), n / k);
@@ -400,7 +421,12 @@ pub const topk_splits: usize = 8;
 
 /// The indices of the `k` largest of each row of `x` `[L, n]` (f32), ascending, ties to the lower index.
 pub fn topkIndices(s: mlx.mlx_stream, x: A, k: usize) !A {
-    return topkIndicesSplit(s, x, k, topkSplits(dim(x, 0), dim(x, 1), k));
+    return topkIndicesWith(s, x, k, .shared);
+}
+
+/// `topkIndices` for an explicit `load` (`topkSplitsWith`).
+pub fn topkIndicesWith(s: mlx.mlx_stream, x: A, k: usize, load: TopkLoad) !A {
+    return topkIndicesSplit(s, x, k, topkSplitsWith(dim(x, 0), dim(x, 1), k, load));
 }
 
 /// `topkIndices` of `x` `[rows, n]`, which `topkSplits` leaves in one threadgroup a row, with every pick not under its

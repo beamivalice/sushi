@@ -70,8 +70,8 @@ pub const RolePreset = enum {
 };
 
 /// Validates a human-friendly worker name: `1..=32` lowercase ASCII bytes (`[a-z0-9][a-z0-9_-]*`)
-/// and never a reserved broadcast or system name (`all`, `coordinator`, `user`, `only`,
-/// `actives`, `idlers`, `only-actives`, `only-idlers`).
+/// and never a reserved broadcast, selector, or system name (`all`, `coordinator`, `user`, `only`,
+/// `actives`, `idlers`, `only-actives`, `only-idlers`, `ended`).
 pub fn isValidWorkerName(name: []const u8) bool {
     return mcp_board.isValidSender(name) and !mcp_namer.isReservedName(name);
 }
@@ -782,6 +782,7 @@ pub const WorkerPool = struct {
         const MatchedWorker = struct {
             w: *Worker,
             filter: native_worker.NativeWorker.StateFilter,
+            skip_paused: bool,
         };
         var matched: [MAX_WORKERS]MatchedWorker = undefined;
         var matched_len: usize = 0;
@@ -810,18 +811,22 @@ pub const WorkerPool = struct {
                     }
                 }
 
-                const filter: native_worker.NativeWorker.StateFilter = if (explicit_target or mention_all or (mention_only_actives and mention_only_idlers))
-                    .any
-                else if (mention_only_actives) blk: {
-                    if (st != .running) continue;
-                    break :blk .only_running;
-                } else if (mention_only_idlers) blk: {
-                    if (st == .running) continue;
-                    break :blk .only_idle;
-                } else continue;
+                const match_spec: struct { filter: native_worker.NativeWorker.StateFilter, skip_paused: bool } =
+                    if (explicit_target or mention_all)
+                        .{ .filter = .any, .skip_paused = false }
+                    else if (mention_only_actives and mention_only_idlers) blk: {
+                        if (st == .paused) continue;
+                        break :blk .{ .filter = .any, .skip_paused = true };
+                    } else if (mention_only_actives) blk: {
+                        if (st != .running) continue;
+                        break :blk .{ .filter = .only_running, .skip_paused = true };
+                    } else if (mention_only_idlers) blk: {
+                        if (st != .idle and st != .@"error") continue;
+                        break :blk .{ .filter = .only_idle, .skip_paused = true };
+                    } else continue;
 
                 w.retain();
-                matched[matched_len] = .{ .w = w, .filter = filter };
+                matched[matched_len] = .{ .w = w, .filter = match_spec.filter, .skip_paused = match_spec.skip_paused };
                 matched_len += 1;
             }
         }
@@ -837,7 +842,11 @@ pub const WorkerPool = struct {
 
         for (matched[0..matched_len]) |m| {
             const nw = m.w.native orelse continue;
-            if (nw.deliverBoardMessageWithSeqFiltered(seq, clear_gen, msg, mode, m.filter)) |outcome| {
+            const res = if (m.filter == .any and m.skip_paused)
+                nw.deliverBoardMessageWithSeqNotPaused(seq, clear_gen, msg, mode)
+            else
+                nw.deliverBoardMessageWithSeqFiltered(seq, clear_gen, msg, mode, m.filter);
+            if (res) |outcome| {
                 switch (outcome) {
                     .steered => summary.steered += 1,
                     .woken => summary.woken += 1,

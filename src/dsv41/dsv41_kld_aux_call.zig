@@ -75,7 +75,7 @@ pub const Sigs = struct {
     pub const saveEnvelope = fn (*Plans) void;
     pub const ensureSpecFixed = fn (*Model) anyerror!void;
     pub const makeGroupPipelines = fn (*Model, std.mem.Allocator) anyerror!bool;
-    pub const makeWarmPipelines = fn (*Model, std.mem.Allocator, usize, usize) anyerror!bool;
+    pub const makeWarmPipelines = fn (*Model, std.mem.Allocator, usize, usize, ?*const expert_stream.Engine) anyerror!bool;
     pub const dryWarmWidePlans = fn (*Model, *Plans, []const [2]usize, usize) anyerror!void;
     pub const moeI8Bm32WarmEdges = fn (usize, u32, c_int, exl3.device.Class) [2]usize;
     pub const wideState = fn (*Model, []const u32, ?VisionRows, []const u32) anyerror!void;
@@ -187,8 +187,8 @@ pub fn ensureSpecFixed(m: *Model) anyerror!void {
 pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) anyerror!bool {
     return call("makeGroupPipelines", .{ m, gpa });
 }
-pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) anyerror!bool {
-    return call("makeWarmPipelines", .{ m, gpa, chunk, beside });
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize, eng: ?*const expert_stream.Engine) anyerror!bool {
+    return call("makeWarmPipelines", .{ m, gpa, chunk, beside, eng });
 }
 pub fn dryWarmWidePlans(m: *Model, p: *Plans, plans: []const [2]usize, eff_width: usize) anyerror!void {
     return call("dryWarmWidePlans", .{ m, p, plans, eff_width });

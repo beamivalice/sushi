@@ -56,6 +56,7 @@ pub const Probe = struct {
     ns: []const usize = &.{},
     accepteds: []const usize = &.{},
     ablated: bool = false,
+    verify_mask_exact_rows: usize = 0,
 };
 
 /// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
@@ -180,20 +181,22 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
             v.pend_kv[li] = .{ .ctx = null };
             v.pend_gate[li] = .{ .ctx = null };
+            const vslack = cfg_mod.verifySlack();
             if (st.verify_pend_kv[li] == null) {
-                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             if (st.verify_pend_gate[li] == null) {
-                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
             v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, s);
             v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
         }
         if (m.drafting(st)) {
+            const vslack = cfg_mod.verifySlack();
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = .{ .ctx = null };
             if (st.verify_mh == null) {
-                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(cfg_mod.ring_slack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
+                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(vslack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
             }
             v.mh = try store_mod.headRows(st.verify_mh.?, rows, s);
         }
@@ -417,7 +420,7 @@ const PrepState = struct {
     own_seeded: *bool,
     probe_suppress: *?mlx.mlx_array,
     make_fixed_blocks: bool,
-    seg_ids: *[store_mod.max_joined_slots][cfg_mod.ring_slack]u32,
+    seg_ids: *[store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32,
     segs: *[store_mod.max_joined_slots]dsv41_forward.Seg,
     rptrs: *[store_mod.max_joined_slots]*dsv41_model.Request,
     t1s: *[store_mod.max_joined_slots]u32,
@@ -648,7 +651,7 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
     const own_seeded: *bool = if (opts.cache) |c| &c.own_seeded else &local_own_seeded;
     const probe_suppress: *?mlx.mlx_array = if (opts.cache) |c| &c.probe_suppress else &local_probe_suppress;
 
-    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined;
     var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
     var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
     var t1s: [store_mod.max_joined_slots]u32 = undefined;
@@ -724,6 +727,9 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
                     try dsv41_forward.extendState(m, ids_buf[0..probe.rows], dsv41_weights.SPAN, vr, &.{});
                     try dsv41_moe.pipeDrain(m.pipeCtx());
                 } else if (probe.verify) {
+                    const prev_mask = m.verify_mask_exact_rows;
+                    defer m.verify_mask_exact_rows = prev_mask;
+                    m.verify_mask_exact_rows = probe.verify_mask_exact_rows;
                     const lg = try dsv41_forward.verify(m, ids_buf[0..probe.rows]);
                     _ = mlx.mlx_array_free(lg);
                 } else {
@@ -912,6 +918,28 @@ pub fn measureModes(m: *Model, args: anytype, comptime measure: anytype) !plan.r
     return most;
 }
 
+pub fn verifyMaskProbeWidths(v_max: usize, spec_v_max: usize, nax_avail: bool, out: *[plan_host.cliffs.verify_buf_len + 2]usize) []const usize {
+    if (v_max < 2) return out[0..0];
+    var len: usize = 0;
+    const add = struct {
+        fn push(dst: []usize, n: *usize, w: usize) void {
+            if (w < 2) return;
+            for (dst[0..n.*]) |prev| if (prev == w) return;
+            dst[n.*] = w;
+            n.* += 1;
+        }
+    }.push;
+    add(out, &len, spec_v_max);
+    add(out, &len, v_max);
+    if (!nax_avail) {
+        var cliff_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
+        for (plan_host.cliffs.verifyCliffWidths(v_max, &cliff_buf)) |vrows| {
+            add(out, &len, vrows);
+        }
+    }
+    return out[0..len];
+}
+
 fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const t0 = @import("../load_clock.zig").now();
     const gpa = p.gpa;
@@ -1002,6 +1030,27 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 if ((vrows == v_max or vrows == spec_v_max) and spec_off_differs) {
                     try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false });
                     probes += 1;
+                }
+            }
+            if (cfg_mod.verifyMaskTau() > 0.0) {
+                var mask_rows_buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+                for (verifyMaskProbeWidths(v_max, spec_v_max, exl3.kernels.gemmNaxOn(), &mask_rows_buf)) |vrows| {
+                    const max_v = reach -| vrows;
+                    const pend_v = pendPos(max_v, max_r);
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                    probes += 1;
+                    if (max_v != pend_v) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                    }
+                    if (spec_off_differs) {
+                        try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                        probes += 1;
+                        if (max_v != pend_v) {
+                            try measureProbe(m, p, .{ .phase = .forward, .rows = vrows, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .verify_mask_exact_rows = 1 });
+                            probes += 1;
+                        }
+                    }
                 }
             }
             const max_v = reach -| v_max;
@@ -1514,6 +1563,36 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
                 var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
                 defer passes.deinit();
                 try foldWide(p, &most, &passes);
+            }
+        }
+    }
+
+    // Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // fold full-vocab wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify` into
+    // `wideNeed` so wide solo verify rounds never overflow the wide arena.
+    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
+        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+        if (burst_v > cfg_mod.ring_slack) {
+            const bv_hi = p.reach -| burst_v;
+            const bv_pend = pendPos(bv_hi, max_r);
+            inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = burst_v, .n = bv_hi, .want = .all, .verify = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+            if (bv_pend != bv_hi) {
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = burst_v, .n = bv_pend, .want = .all, .verify = true, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
+                defer passes.deinit();
+                try foldWide(p, &most, &passes);
+            }
+            const fv_pos = [_]usize{ bv_pend, bv_hi };
+            for (fv_pos, 0..) |p0, pi| {
+                if (pi > 0 and p0 == fv_pos[0]) continue;
+                for ([_]usize{ 1, burst_v }) |keep| {
+                    var passes = try recordPassesCached(m, gpa, .{ .phase = .finish_verify, .rows = burst_v, .n = p0, .keep = keep, .verify = true }, p.reach, .zeros, .zeros, &cache);
+                    defer passes.deinit();
+                    try foldWide(p, &most, &passes);
+                }
             }
         }
     }
@@ -2899,7 +2978,7 @@ pub const DrySession = struct {
             s: *DrySession,
             probe: Probe,
             ids_kind: Ids,
-            seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined,
+            seg_ids: [store_mod.max_joined_slots][cfg_mod.max_verify_slack]u32 = undefined,
             segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined,
             rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined,
             t1s: [store_mod.max_joined_slots]u32 = undefined,
@@ -3029,6 +3108,9 @@ pub const DrySession = struct {
                             try dsv41_forward.extendState(mdl, sess.ids_buf[0..pr.rows], dsv41_weights.SPAN, vr, &.{});
                             try dsv41_moe.pipeDrain(mdl.pipeCtx());
                         } else if (pr.verify) {
+                            const prev_mask = mdl.verify_mask_exact_rows;
+                            defer mdl.verify_mask_exact_rows = prev_mask;
+                            mdl.verify_mask_exact_rows = pr.verify_mask_exact_rows;
                             const lg = try dsv41_forward.verify(mdl, sess.ids_buf[0..pr.rows]);
                             _ = mlx.mlx_array_free(lg);
                         } else {
@@ -3499,7 +3581,7 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
 /// Dry-discovers Metal pipelines for `cooler_warm` (`narrow`, `wide`, `beside`, `narrow_after`, and vision)
 /// using a single reusable `DrySession` with `core.dry_makes = true`, avoiding real GPU forwards and SSD reads.
 /// Returns false when no plans exist, under TP, or after `core.sealed`.
-pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize, eng: ?*const expert_stream.Engine) !bool {
     const p = m.plans orelse m.recorded orelse return false;
     if (!plan.dryWarmEligibleNow(true, true, tp.on())) return false;
     if (m.plans) |pl| try pl.releaseAliasLease();
@@ -3554,6 +3636,10 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
                 probes += 1;
             }
+            if (r == 2 and cfg_mod.verifyMaskTau() > 0.0) {
+                try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec, .verify_mask_exact_rows = 1 }, .spread);
+                probes += 1;
+            }
         }
     }
 
@@ -3583,6 +3669,49 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         if (rw == wide_chunk and m.ced_split != null and rw > m.cfg.window) {
             try session.runProbe(.{ .phase = .wide, .rows = rw, .n = 0, .want = .last, .ced_skip = true, .route_spec = m.route_spec }, .spread);
             probes += 1;
+        }
+    }
+
+    // 2a. Merged encoder MoE widths above `wide_chunk` when macro prefill is eligible on `eng`,
+    // covering any higher `moeI8ScheduleFor` tier or `gemmGridYx` (`WIN=65600` -> `WIN=64`) transition.
+    if (eng) |e| {
+        probes += try @import("dsv41_macro.zig").dryWarmMergedMoe(m, gpa, e, wide_chunk);
+    }
+
+    // 2b. Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // dry-discover Metal pipelines for wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify`.
+    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
+        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+        if (burst_v > cfg_mod.ring_slack) {
+            const n_deep = p.reach -| burst_v;
+            const n_short = @min(@as(usize, 1), n_deep);
+            try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = n_short, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+            probes += 1;
+            if (n_deep != n_short) {
+                try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = n_deep, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+            }
+            const pend_v = pendPos(n_deep, max_r);
+            if (pend_v != n_deep and pend_v != n_short) {
+                try session.runProbe(.{ .phase = .wide, .rows = burst_v, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+            }
+            for ([_]usize{ 1, burst_v }) |keep| {
+                try session.runProbe(.{ .phase = .finish_verify, .rows = burst_v, .n = n_deep, .keep = keep, .verify = true }, .spread);
+                probes += 1;
+            }
+            if (pend_v != n_deep) {
+                try session.runProbe(.{ .phase = .finish_verify, .rows = burst_v, .n = pend_v, .keep = 1, .verify = true }, .spread);
+                probes += 1;
+            }
+            if (burst_v > cfg_mod.ring_slack + 1) {
+                const unaligned_v: usize = cfg_mod.ring_slack + 1;
+                const n_unaligned = p.reach -| unaligned_v;
+                try session.runProbe(.{ .phase = .wide, .rows = unaligned_v, .n = n_unaligned, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false }, .spread);
+                probes += 1;
+                try session.runProbe(.{ .phase = .finish_verify, .rows = unaligned_v, .n = n_unaligned, .keep = 2, .verify = true }, .spread);
+                probes += 1;
+            }
         }
     }
 
@@ -3790,6 +3919,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         !m.attn_nax and dsv41_kernels.attnSmatOn(),
         dsv41_kernels.indexSmatOn(),
         m.lookup_spec and m.dspark == null,
+        cfg_mod.verifyMaskTau() > 0.0,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -3983,6 +4113,7 @@ pub fn restoreFromEnvelope(
         masks,
         rows_max,
     );
+    p.sample.solo_rows_max = @min(rows_max, @as(u8, @intCast(cfg_mod.ring_slack)));
 
     cooler_pipelines.logEnvelopeRestored("[dsv41-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped dry probes");
     return p;
@@ -4556,4 +4687,39 @@ test "dsv41_plan envelopeKeyFor: toggling lookup_spec and changing width_cap inv
     lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
     const k_lookup4 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_lookup8, &k_lookup4));
+}
+
+test "dsv41_plan verifyMask: verifyMaskProbeWidths covers cliffs and envelopeKeyFor keys verifyMaskTau boolean" {
+    const t = std.testing;
+    var buf: [plan_host.cliffs.verify_buf_len + 2]usize = undefined;
+    try t.expectEqualSlices(usize, &.{}, verifyMaskProbeWidths(1, 1, true, &buf));
+    try t.expectEqualSlices(usize, &.{6}, verifyMaskProbeWidths(6, 6, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16 }, verifyMaskProbeWidths(16, 8, true, &buf));
+    try t.expectEqualSlices(usize, &.{ 8, 16, 2, 6, 9 }, verifyMaskProbeWidths(16, 8, false, &buf));
+
+    const prev_tau = cfg_mod.verifyMaskTauForTestPtr().*;
+    defer cfg_mod.verifyMaskTauForTestPtr().* = prev_tau;
+
+    var m: Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try cfg_mod.parseText(cfg_mod.release_config),
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    const mk: manifest.Key = .{ .scope = "0123456789abcdef".*, .build = "fedcba9876543210".* };
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.0;
+    const k_off = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.12;
+    const k_on1 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    cfg_mod.verifyMaskTauForTestPtr().* = 0.25;
+    const k_on2 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_off, &k_on1));
+    try t.expectEqualSlices(u8, &k_on1, &k_on2);
 }

@@ -6,7 +6,6 @@ const is_macos = builtin.os.tag == .macos;
 // ── macOS Mach externs ──
 
 extern "c" var mach_task_self_: u32;
-extern "c" fn mach_host_self() u32;
 extern "c" fn task_info(task: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
 extern "c" fn host_statistics(host: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
 extern "c" fn host_statistics64(host: u32, flavor: u32, info: [*]i32, cnt: *u32) i32;
@@ -195,11 +194,27 @@ fn totalMemBytesRaw() u64 {
     return total_mem;
 }
 
+/// Runs one host query on a fresh `mach_host_self` send right and releases it: each call adds a reference the
+/// kernel never reclaims, so no other code here may ask for the port.
+fn queryHost(comptime query: anytype, args: anytype) bool {
+    const host = std.c.mach_host_self();
+    if (host == std.c.MACH.PORT.NULL) return false;
+    defer _ = std.c.mach_port_deallocate(std.c.mach_task_self(), host);
+    return @call(.auto, query, .{host} ++ args) == 0;
+}
+
+fn readVmStats() ?VmStats64 {
+    var vm = std.mem.zeroes(VmStats64);
+    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
+    if (!queryHost(host_statistics64, .{ @as(u32, 4), @as([*]i32, @ptrCast(&vm)), &count })) return null;
+    return vm;
+}
+
 fn hostPageSize() usize {
     const cached = cached_page_size.load(.monotonic);
     if (cached != 0) return cached;
     var page: usize = 0;
-    if (host_page_size(mach_host_self(), &page) != 0) return 0;
+    if (!queryHost(host_page_size, .{&page})) return 0;
     if (page != 0) cached_page_size.store(page, .monotonic);
     return page;
 }
@@ -214,15 +229,9 @@ pub fn getTotalMemBytes() u64 {
 pub fn getWiredMemBytes() u64 {
     const page = hostPageSize();
     if (page == 0) return 0;
-    var vm = std.mem.zeroes(VmStats64);
-    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
-    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
+    const vm = readVmStats() orelse return 0;
     return @as(u64, vm.wire_count) * page;
 }
-
-/// Test seam: the reclaimable bytes `getAvailableMemBytes` reads, in place of the machine's, which other processes move
-/// between two reads.
-
 
 pub fn getAvailableMemBytes() u64 {
     if (shared().available_mem_override) |bytes| return bytes;
@@ -232,9 +241,7 @@ pub fn getAvailableMemBytes() u64 {
     const page = hostPageSize();
     if (page == 0) return 0;
 
-    var vm = std.mem.zeroes(VmStats64);
-    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
-    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
+    const vm = readVmStats() orelse return 0;
 
     return computeAvailableBytes(total_mem, vm.free_count, vm.speculative_count, vm.external_page_count, vm.wire_count, vm.compressor_page_count, vm.purgeable_count, page, readVmPressureLevel());
 }
@@ -321,9 +328,7 @@ pub fn getSysMemPct() u32 {
     const page = hostPageSize();
     if (page == 0) return 0;
 
-    var vm = std.mem.zeroes(VmStats64);
-    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
-    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
+    const vm = readVmStats() orelse return 0;
 
     const used: u64 = (@as(u64, vm.active_count) + vm.wire_count + vm.compressor_page_count) * page;
     return @intCast(used * 100 / total_mem);
@@ -332,7 +337,7 @@ pub fn getSysMemPct() u32 {
 pub fn getCpuPct() u32 {
     var info = std.mem.zeroes(CpuLoadInfo);
     var count: u32 = 4;
-    if (host_statistics(mach_host_self(), 3, @ptrCast(&info), &count) != 0) return 0;
+    if (!queryHost(host_statistics, .{ @as(u32, 3), @as([*]i32, @ptrCast(&info)), &count })) return 0;
 
     var total: u64 = 0;
     var idle: u64 = 0;
@@ -451,6 +456,43 @@ pub fn getGpuCoreCount() u32 {
     if (comptime !is_macos) return 0;
     _ = ensureAgx();
     return shared().agx_gpu_cores.load(.acquire);
+}
+
+extern "c" fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *u32) i32;
+
+test "every host statistics reader releases its host port send right" {
+    if (comptime !is_macos) return;
+    const mach_port_right_send: u32 = 0;
+    const task = std.c.mach_task_self();
+    const host = std.c.mach_host_self();
+    defer _ = std.c.mach_port_deallocate(task, host);
+
+    const Readers = struct {
+        fn uncachedPageSize() void {
+            cached_page_size.store(0, .monotonic);
+            _ = hostPageSize();
+        }
+        fn wired() void {
+            _ = getWiredMemBytes();
+        }
+        fn available() void {
+            _ = getAvailableMemBytes();
+        }
+        fn sysMem() void {
+            _ = getSysMemPct();
+        }
+        fn cpu() void {
+            _ = getCpuPct();
+        }
+    };
+    inline for (.{ Readers.uncachedPageSize, Readers.wired, Readers.available, Readers.sysMem, Readers.cpu }) |read| {
+        var before: u32 = 0;
+        var after: u32 = 0;
+        try std.testing.expectEqual(@as(i32, 0), mach_port_get_refs(task, host, mach_port_right_send, &before));
+        for (0..64) |_| read();
+        try std.testing.expectEqual(@as(i32, 0), mach_port_get_refs(task, host, mach_port_right_send, &after));
+        try std.testing.expectEqual(before, after);
+    }
 }
 
 test "getAppMemFootprintMb returns a plausible nonzero footprint" {

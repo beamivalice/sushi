@@ -130,7 +130,7 @@ pub const Runtime = struct {
         .worker_err = error.Dsv41OffloadWorkerError,
         .fast_tail_truncate = false,
         .write_host_keep_all_tails = false,
-        .write_host_check_transition = false,
+        .write_host_check_transition = true,
         .has_prefill_retain_seq = true,
     };
     const Engine = arch_kv.OffloadEngine(Runtime);
@@ -846,4 +846,5 @@ pub const Runtime = struct {
 
 comptime {
     std.debug.assert(@sizeOf(Runtime) > 0);
+    std.debug.assert(Runtime.engine_cfg.write_host_check_transition);
 }

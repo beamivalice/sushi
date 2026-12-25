@@ -4,6 +4,7 @@ const log = @import("../log.zig");
 const model_mod = @import("../model.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const qwen4_config = @import("qwen4_config.zig");
+const qwen4_flags = @import("qwen4_flags.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_mtp = @import("qwen4_forward_call.zig");
 const qwen4_state = @import("qwen4_state.zig");
@@ -67,18 +68,8 @@ pub fn residentLoadBytes(
             .num_experts = config.num_experts,
             .shared_expert_intermediate_size = config.shared_expert_intermediate_size,
         };
-        const RepAll = struct {
-            has_stq: bool,
-            fn rep(ctx: *anyopaque, lid: u32, tgt: qwen4_loop.Target) ?qwen4_loop.FoldedRep {
-                _ = lid;
-                const self: *const @This() = @ptrCast(@alignCast(ctx));
-                if (tgt == .moe_gate) return .bf16;
-                if (tgt == .gdn_a or tgt == .gdn_b) return .affine8;
-                return if (self.has_stq) .stq else .affine8;
-            }
-        };
-        var rep_ctx: RepAll = .{ .has_stq = config.trunk_quant != null };
-        if (qwen4_loop.foldedProjList(allocator, mt, geom, RepAll.rep, @ptrCast(&rep_ctx))) |projs| {
+        var rep_ctx = qwen4_flags.FoldedRepCtx.forConfig(config);
+        if (qwen4_loop.foldedProjList(allocator, mt, geom, qwen4_flags.FoldedRepCtx.rep, @ptrCast(&rep_ctx))) |projs| {
             defer allocator.free(projs);
             if (qwen4_loop.probeFoldedTrunk(allocator, io, dir, mt, geom, projs)) |fp| {
                 return base +| fp.resident_bytes +| (16 << 20);

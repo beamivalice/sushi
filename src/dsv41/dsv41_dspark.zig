@@ -55,6 +55,34 @@ pub const Hooks = struct {
         return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
     }
 
+    /// BurstEdit & wide-verify arm (`SUSHI_DSV41_BURST_EDIT=1`): returns null when disabled so baseline runs stay untouched.
+    /// On resident M5 Ultra NAX loads, allows up to `min(verifySlack(), NAX_ROWS_MAX)` (64) verify rows for unseeded
+    /// sampled requests (exact point-mass rejection sampling) while keeping `T=0`/seeded requests (unless
+    /// `SUSHI_DSV41_BURST_EXACT_T0=0`) and streamed loads (`!resident`, avoiding wide-arena tail-alias slab thrash)
+    /// capped at `exactVerifyRows()` (`<= 16`, inside the narrow arena).
+    pub fn burstArm(xfm: *Trunk, sampling: @import("../sampler.zig").SamplingParams) ?drafter_round.BurstArm {
+        const cfg = dsv41_config.burstEditConfig();
+        if (!cfg.enabled) return null;
+        const m = dsv41_state.modelOf(xfm) orelse return null;
+        if (!m.widthExact() or !m.hasVerifySlack()) return null;
+        const exl3 = @import("sushi_trellis");
+        const resident = switch (m.experts) {
+            .resident => true,
+            .hook => |hk| if (hk.all_resident) |f| f(hk.ctx) else false,
+        };
+        const hw_rows: usize = @intCast(exl3.project_rows.rowsMax(m.rowsOf(.verify)));
+        const exact_rows = m.exactVerifyRows();
+        const strict_exact = cfg.exact_t0 and (@import("../sampler.zig").isGreedyTemperature(sampling.temperature) or sampling.seed != null);
+        const max_rows = @min(@as(usize, cfg.max_rows), if (strict_exact or !resident) exact_rows else hw_rows);
+        if (max_rows <= 1) return null;
+        return .{
+            .max_rows = max_rows,
+            .exact_rows = exact_rows,
+            .block = m.cfg.dspark.block,
+            .resident = resident,
+        };
+    }
+
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (m.plans == null) return null;
@@ -75,6 +103,26 @@ pub const Hooks = struct {
         if (@import("../tp_types.zig").on()) return rows;
         if (dsv41_state.stqExpertsOf(xfm)) |stq| return @min(rows, @import("dsv41_forward_call.zig").stqStreamEndVerifyRows(stq));
         return rows;
+    }
+
+    /// Opt-in cumulative survival cutoff (`SUSHI_DSV41_SURV_CUTOFF`, default `0.0` = disabled).
+    pub fn survCutoff() f32 {
+        return dsv41_config.survCutoff();
+    }
+
+    /// Opt-in in-graph MoE routing mask cutoff (`SUSHI_DSV41_VERIFY_MASK_TAU`, default `0.0` = disabled).
+    pub fn verifyMaskTau() f32 {
+        return dsv41_config.verifyMaskTau();
+    }
+
+    /// Arms in-graph MoE routing masking for the upcoming verify pass (`1 <= exact_rows < rows`; works on TP1 and TP2).
+    pub fn beginVerifyMask(xfm: *Trunk, exact_rows: usize) void {
+        if (dsv41_state.modelOf(xfm)) |m| m.verify_mask_exact_rows = exact_rows;
+    }
+
+    /// Disarms in-graph MoE routing masking after the verify pass completes or fails.
+    pub fn endVerifyMask(xfm: *Trunk) void {
+        if (dsv41_state.modelOf(xfm)) |m| m.verify_mask_exact_rows = 0;
     }
 };
 
@@ -260,4 +308,18 @@ test "dsv41 widthExact and copyArm gate early_exit_cos and pick_tolerance while 
     try t.expect(Hooks.copyArm(&xfm) != null);
     mock.penalty = false;
     try t.expect(m.widthExact());
+
+    // 5. BurstArm caps streamed loads (`!resident`) at exact_rows (`<= 16`, inside narrow arena)
+    //    even for unseeded sampled requests with `max_rows = 64`.
+    const burst_seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved_burst = burst_seam.*;
+    defer burst_seam.* = saved_burst;
+    burst_seam.* = .{ .enabled = true, .max_rows = 64, .exact_t0 = true };
+    m.lookup_spec = true;
+    const sampled: @import("../sampler.zig").SamplingParams = .{ .temperature = 0.8 };
+    mock.resident = false;
+    const streamed_arm = Hooks.burstArm(&xfm, sampled) orelse return error.TestUnexpectedResult;
+    try t.expect(!streamed_arm.resident);
+    try t.expectEqual(streamed_arm.exact_rows, streamed_arm.max_rows);
+    try t.expect(streamed_arm.max_rows <= dsv41_config.ring_slack);
 }

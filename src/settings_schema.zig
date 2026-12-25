@@ -190,6 +190,17 @@ pub fn isValidWorkspaceRootSyntax(raw: []const u8) bool {
     return true;
 }
 
+/// Validates raw absolute directory setting syntax (`kv_offload_dir`, `models_dir`):
+/// non-empty, <= `std.fs.max_path_bytes`, absolute, valid UTF-8, no NUL or ASCII control bytes,
+/// and no `..` parent-traversal components.
+pub fn isValidAbsoluteDirSyntax(raw: []const u8) bool {
+    if (raw.len == 0 or raw.len > std.fs.max_path_bytes) return false;
+    if (!std.fs.path.isAbsolute(raw)) return false;
+    if (!std.unicode.utf8ValidateSlice(raw) or hasControlBytes(raw)) return false;
+    if (hasParentTraversal(raw)) return false;
+    return true;
+}
+
 pub fn parseWorkspaceRootJson(v: std.json.Value) ?[]const u8 {
     return switch (v) {
         .string => |s| if (isValidWorkspaceRootSyntax(s)) s else null,
@@ -404,10 +415,10 @@ pub fn parseKvOffloadMode(s: []const u8) ?kv_offload_types.Mode {
     return std.meta.stringToEnum(kv_offload_types.Mode, s);
 }
 
-/// `--kv-offload-dir <path>`: syntactic check only (absolute, bounded, no control bytes); an unusable
-/// directory is refused at load as `KvOffloadDirInvalid`.
+/// `--kv-offload-dir <path>`: syntactic check only (absolute, bounded, valid UTF-8, no control bytes or `..`);
+/// an unusable directory is refused at load as `KvOffloadDirInvalid`.
 pub fn isValidKvOffloadDirCli(s: []const u8) bool {
-    return std.fs.path.isAbsolute(s) and s.len < std.fs.max_path_bytes and !hasControlBytes(s);
+    return isValidAbsoluteDirSyntax(s) and s.len < std.fs.max_path_bytes;
 }
 
 /// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.

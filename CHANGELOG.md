@@ -6,8 +6,49 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
-- **Long prompts on Mistral 5 near the memory limit (`#1409`, `@ViRb3`)**: a long prefill no longer fails with `MetalCommand` when the pack leaves little GPU memory free, and a failed GPU pass now logs Metal's own reason.
-- **DeepSeek-V4.1 prefill on M5 Max**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
+- **STQ routed MoE prefill on M5 Max (`#1481`, `@Cuteshy`)**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
+
+## v2.0.0-preview2 — Hy4.1-Flash STQ, B=8 DSpark & SLRU Expert Streaming (2026-12-25)
+
+![Hy4.1 Flash on Sushi](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/hy41-flash-banner.jpg)
+
+### 1. Hy4.1-Flash STQ Packs (64 GB & 96 GB+ Macs)
+
+Full native Apple Silicon support for [Tencent's Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash) on both M5 (NAX) and M1–M4 Macs, with DFly2.1 speculative decoding, vision input, SSD-streamed Engram tables (`60.2 GB` kept off RAM, `0.45 GB` default RAM row cache), WebUI dashboard controls, and `bento` packing:
+
+- **[Hy4.1-Flash-Sushi-STQ (4bpw)](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ)** (`135.9 GB` on disk, fits `96 GB+` Macs, 8-cat KLD `0.01523` / `97.02%` top-1): `sushi pull hy4.1-flash:4bpw`
+- **[Hy4.1-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4.1-Flash-Sushi-STQ-2.25bpw)** (`104.8 GB` on disk, fits `64 GB+` Macs, 8-cat KLD `0.07210` / `93.07%` top-1): `sushi pull hy4.1-flash:2.25bpw`
+
+### 2. `@STRML`'s New DeepSeek-V4.1 `B=8` DSpark Drafter
+
+Retrained 8-token DSpark drop-in for **[DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw)** ([PR #3](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw/discussions/3)), paired with Sushi's new grouped `5 ↔ 8` speculative draft ladder (`+4.6%` code decode and `+2.9%` prose decode at `b=1` with `0` KLD change on the target model).
+
+- **How to download:** Run `sushi pull deepseek-v4.1-flash:2.7bpw` (or click **Update** in the WebUI Models page). Existing pulls only download the 4 updated files (`478.7 MB` total — all 40 main layers and Engram shards stay untouched).
+- **How to use:** Launch `sushi serve` (or select the model in the WebUI) as usual — Sushi detects `block_size=8` automatically and enables the wider speculative ladder with no extra flags needed.
+
+### 3. Expert Streaming Optimization (2-Segment SLRU — `@odokododok`)
+
+Replaced plain LRU with **2-segment SLRU eviction** (75% protected / 25% probationary, configurable via `SUSHI_EXPERT_CACHE_POLICY=slru|lru`) across DeepSeek-V4.1, Qwen4, and Mistral 5. New experts and prefetches enter the probationary segment and only promote to protected on a repeat hit, so long prefill scans no longer flush hot decode experts (`+7.8%` post-scan decode speed and `-11.3%` SSD reads on streamed Mistral 5 Nano, with `-5.1 GB` fewer total SSD reads across multi-turn sessions).
+
+### Other Highlights
+
+- **Memory pressure & stability fixes**: Disabled macOS file caching on prefix-cache pack files to eliminate 36–57 GB of phantom RAM growth during long sessions across all models, fixed Mistral 5 KV memory spikes and long-prefill GPU limits, restored live WebUI setting hot-swaps without reloading models, added `--ssd-prefetch auto`, and landed over 130 bug fixes across serving, prefix caching, KV offload, WebUI, MCP Board, and `bento`.
+- **Zero-MLX 2.0 foundation**: Builds on the 2.0 zero-MLX Cooler engine (zero C++ or Homebrew runtime dependencies, symmetric `sushi-int8` KV cache, macOS 26.2+) supporting Hy4.1-Flash, DeepSeek-V4.1, Mistral 5 (NemoChonk Nano & Flash), and Qwen4 / Qwen3.8-Flash-Next. Legacy 1.x models remain available side-by-side via `brew install beamivalice/tap/sushi@1`.
+
+### Performance (M5 Ultra 80-core, 256 GB)
+
+| Pack | Code Prefill (4k → 128k tok/s) | Code Decode (4k / 16k / 64k / 128k tok/s) | 8-cat KLD (to-EOS) |
+|---|---|---:|---:|
+| **Hy4.1-Flash STQ 4bpw** | 2,541 – 3,590 | 193.9 / 190.1 / 145.4 / 163.1 | 0.01523 (97.02% top-1) |
+| **Hy4.1-Flash STQ 2.25bpw** | 2,945 – 3,627 | 212.9 / 190.3 / 154.6 / 165.8 | 0.07210 (93.07% top-1) |
+| **DeepSeek-V4.1-Flash-1214 2.7bpw** | 4,700 – 6,019 | 225.7 / 155.6 / 154.7 / 124.1 | 0.07797 (92.49% top-1) |
+| **Qwen3.8-Flash-Next 4bpw** | 4,912 – 5,631 | 293.2 / 227.9 / 272.1 / 204.9 | — |
+| **NemoChonk-Nano-95B (lossless)** | 4,518 – 6,119 | 369.0 / 416.7 / 398.9 / 370.8 | 0.00757 (96.88% top-1) |
+| **NemoChonk-Flash-422B 2.4bpw** | 1,536 – 2,271 | 127.5 / 131.4 / 132.1 / 125.6 | 0.06329 (93.77% top-1) |
+
+- **Thanks**: `@STRML`, `@odokododok`, `@ViRb3`, `@rdbell`, `@Cuteshy`, `@jasontitus`, and `@ashe-wb`.
+
+---
 
 ## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
 

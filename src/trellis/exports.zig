@@ -141,6 +141,7 @@ pub const fns = struct {
     pub const kernels_isOneRowCoopOff = kernels.isOneRowCoopOff;
     pub const kernels_lanePairCoopWith = kernels.lanePairCoopWith;
     pub const kernels_lanePairPrepare = kernels.lanePairPrepare;
+    pub const kernels_m16F16KparForce = kernels.m16F16KparForce;
     pub const kernels_moeFixture = kernels.moeFixture;
     pub const kernels_oneRowCoopServes = kernels.oneRowCoopServes;
     pub const kernels_prefillFastOn = kernels.prefillFastOn;

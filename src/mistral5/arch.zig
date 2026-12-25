@@ -8,6 +8,7 @@ const traits = @import("../arch/traits.zig");
 const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const native = @import("mistral5_state.zig");
+const tp = @import("../tp_types.zig");
 pub const mistral5_config = @import("mistral5_config.zig");
 pub const Config = @import("../model.zig").ModelConfig;
 pub const OwnConfig = mistral5_config.Config;
@@ -60,6 +61,8 @@ pub const config_facts: ac.Facts = .{
     .fills_slabs_in_place = true,
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
+    .tp_shards_experts_by_id = true,
+    .tp_vision_rank0_only = true,
 };
 
 pub fn serveDefaults(comptime D: type) D {
@@ -121,6 +124,84 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
 pub fn drafterOn(config: *const Config) bool {
     const c = OwnConfig.ofPtr(config) orelse return false;
     return config.stream_mtp_head and c.mtp != null;
+}
+
+pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/slice_plan.zig").SlicePlan {
+    const tp_slice = @import("../tp/slice_plan.zig");
+    const c = OwnConfig.ofPtr(self) orelse return error.SushiTpUnsupportedArch;
+    if (c.n_heads % size != 0 or
+        c.gdp.n_v_heads % size != 0 or
+        c.gdp.n_qk_heads % size != 0 or
+        (c.gdp.n_v_heads * c.gdp.v_head_dim) % (128 * size) != 0 or
+        c.hidden_dim % (128 * size) != 0 or
+        c.moe.expert_hidden_dim % (128 * size) != 0 or
+        (c.moe.num_shared_experts * c.moe.expert_hidden_dim) % (128 * size) != 0 or
+        c.moe.num_experts % size != 0 or
+        c.moe.num_experts / size < c.moe.top_k)
+        return error.SushiTpGeometry;
+    return try tp_slice.SlicePlan.initFull(rank, size, c.n_heads, c.moe.expert_hidden_dim, 0, true);
+}
+
+pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, _: ?*const Config.TpDigestEnvForTest) void {
+    const c = OwnConfig.ofPtr(self) orelse return;
+    const mf = [_]u64{
+        c.n_blocks,
+        c.n_sublayers,
+        c.dim,
+        c.hidden_dim,
+        c.n_heads,
+        c.n_kv_heads,
+        c.head_dim,
+        c.vocab_size,
+        @as(u32, @bitCast(c.clamp_scale)),
+        @as(u32, @bitCast(c.norm_eps)),
+        c.wide_res.num_streams,
+        @as(u32, @bitCast(c.wide_res.max_forget)),
+        c.gdp.n_qk_heads,
+        c.gdp.n_v_heads,
+        c.gdp.qk_head_dim,
+        c.gdp.v_head_dim,
+        c.gdp.conv_kernel_size,
+        c.gdp.num_householder,
+        @intFromBool(c.gdp.lower_bound != null),
+        if (c.gdp.lower_bound) |lb| @as(u32, @bitCast(lb)) else 0,
+        c.dsa.n_heads,
+        c.dsa.head_dim,
+        c.dsa.topk,
+        @as(u32, @bitCast(c.dsa.norm_eps)),
+        @intFromBool(c.dsa.fp8_kv_cache),
+        c.moe.num_experts,
+        c.moe.top_k,
+        c.moe.expert_hidden_dim,
+        c.moe.latent_dim,
+        c.moe.num_shared_experts,
+        @intFromBool(c.moe.bias_on_score),
+        @as(u32, @bitCast(c.moe.routed_scale)),
+        @intFromBool(c.moe.shortcut_moe),
+        @intFromBool(c.moe.use_load_balancing_bias),
+        @intFromBool(c.moe.mxfp4),
+        @intFromBool(c.fp8_trunk),
+        @intFromBool(c.quantize_attn_projections),
+        @intFromBool(c.quantize_indexer_q_projection),
+        @intFromBool(c.pack != null),
+        if (c.pack) |pk| @backingInt(pk.expert_format) else 0,
+        if (c.pack) |pk| @intFromBool(pk.hybrid_probe) else 0,
+        if (c.pack) |pk| @backingInt(pk.trunk_codec) else 0,
+        if (c.pack) |pk| @backingInt(pk.output_codec) else 0,
+        if (c.pack) |pk| @backingInt(pk.vision_codec) else 0,
+        if (c.pack) |pk| @backingInt(pk.embedding_codec) else 0,
+        @intFromBool(c.mtp != null),
+        @intFromBool(self.expert_resident),
+        @intFromBool(self.expert_streaming),
+    };
+    for (mf) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
+    for (c.layerSlice()) |l| {
+        const tag: u64 = @as(u64, @backingInt(l.mixer)) |
+            (@as(u64, @backingInt(l.ffn)) << 4) |
+            (@as(u64, @intFromBool(l.use_sparse)) << 8) |
+            (@as(u64, @intFromBool(l.has_indexer)) << 9);
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, tag)));
+    }
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
@@ -232,11 +313,21 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, ada
 }
 
 pub fn deinit(xfm: Model) void {
+    if (tp.on() and tp.isLead()) {
+        tp.markShutdown();
+        tp.lead(.shutdown, .{}, &.{}) catch {};
+    }
+    tp.cancelForShutdown();
     native.of(xfm).deinit(xfm.allocator);
     host.deinitHost(xfm);
+    tp.deinit();
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try tp.lead(.reset_cache, .{}, &.{});
+    }
     const m = try fwd_call.of(xfm);
     const own = fwd_call.modelOwn(m);
     own.reset();
@@ -250,11 +341,19 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
 }
 
 pub fn warmup(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
+    const was_suppressed = tp.leadSuppressed();
+    const suppressed = tp.on();
+    if (suppressed) tp.setSuppressLead(true);
+    defer if (suppressed) tp.setSuppressLead(was_suppressed);
     const m = try fwd_call.of(xfm);
     const prev_warm = fwd_call.modelStreamWarmState(m, true);
     defer _ = fwd_call.modelStreamWarmState(m, prev_warm);
     try host.warmupHost(xfm);
     try fwd_call.warmHeadRows();
+}
+pub fn followLoop(xfm: Model) !void {
+    return fwd_call.tpFollowLoop(xfm);
 }
 pub const forward = fwd_call.forwardTrunk;
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
@@ -269,9 +368,14 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = OwnConfig.ofPtr(config) orelse return @splat('0');
     const mtp_on = drafterOn(config);
+    const tp_plan = config.tpSlicePlan() catch null;
     const resolved_slots: u64 = if (types.isStreamingActive(config)) (if (config.expert_cache_slots > 0) config.expert_cache_slots else 2) else 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
+    if (tp_plan) |pl| {
+        d.addInt("tp rank", pl.rank);
+        d.addInt("tp world_size", pl.size);
+    }
     for ([_]struct { []const u8, u64 }{
         .{ "blocks", c.n_blocks },
         .{ "sublayers", c.n_sublayers },
@@ -365,6 +469,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     if (std.c.getenv("SUSHI_M5_P1_UP_NSG")) |v| d.add("SUSHI_M5_P1_UP_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_DOWN_NSG")) |v| d.add("SUSHI_M5_P1_DOWN_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_SPLITK")) |v| d.add("SUSHI_M5_P1_SPLITK", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_GDP_TRACE_TILE8")) |v| d.add("SUSHI_M5_GDP_TRACE_TILE8", std.mem.span(v));
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
@@ -417,11 +522,13 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .deinit = deinit,
     .reset_cache = resetCache,
     .warmup = warmup,
+    .follow_loop = followLoop,
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .load_follow_until_warm_done = load.followUntilWarmDone,
     .reconfig_seats = reconfigSeats,
     .apply_cache_bias = applyCacheBias,
 });
@@ -686,6 +793,16 @@ pub fn exportUpperHooks() void {
             pub fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
                 prefix.unpinKvp(ctx, entry_id);
             }
+            pub fn prefixLeanCheckpoint(cp: *types.CheckpointOpaque) bool {
+                return prefix.leanCheckpoint(@ptrCast(@alignCast(cp)));
+            }
+            pub fn prefixCaptureRequestWithKv(a: std.mem.Allocator, r: *types.RequestOpaque, pos: usize, s: api.Stream, want_kv: bool, out_cp: *types.CheckpointOpaque) anyerror!void {
+                const dst: *trunk.SSMCheckpoint = @ptrCast(@alignCast(out_cp));
+                dst.* = try prefix.captureRequestWithKv(a, @ptrCast(@alignCast(r)), pos, s, want_kv);
+            }
+            pub fn prefixInstall(r: *types.RequestOpaque, cp: *const types.CheckpointOpaque, rows_cp: *const types.CheckpointOpaque) anyerror!void {
+                return prefix.install(@ptrCast(@alignCast(r)), @ptrCast(@alignCast(cp)), @ptrCast(@alignCast(rows_cp)));
+            }
         };
         unit_call.verifySigs(types.UpperHookSigs, UpperHooks);
         unit_call.exportAll("sushi_mistral5_upper_", UpperHooks);
@@ -695,7 +812,6 @@ pub fn exportUpperHooks() void {
 comptime {
     if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.mistral5)) exportUpperHooks();
 }
-
 
 test "mistral5 coolerPipelineScope separates expert_cache_slots, float specialization constants, and SUSHI_M5_NAX_MIN_ROWS" {
     const t = std.testing;
@@ -741,6 +857,7 @@ test "mistral5 coolerPipelineScope separates expert_cache_slots, float specializ
         "SUSHI_M5_P1_UP_NSG",
         "SUSHI_M5_P1_DOWN_NSG",
         "SUSHI_M5_P1_SPLITK",
+        "SUSHI_M5_GDP_TRACE_TILE8",
         "SUSHI_TRELLIS_M16_F16",
         "SUSHI_TRELLIS_PAIR_NSG",
         "SUSHI_TRELLIS_DOWN_NSG",

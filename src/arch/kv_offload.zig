@@ -46,7 +46,7 @@ pub fn maxContextForSsdBytes(config: *const model.ModelConfig, kv_bits: u8, budg
     var lo: u32 = 0;
     var hi: u32 = window_cap;
     while (lo < hi) {
-        const mid: u32 = lo + (hi - lo + 1) / 2;
+        const mid: u32 = lo + (hi - lo) / 2 + ((hi - lo) & 1);
         if (spillBytesForContext(config, kv_bits, mid, max_concurrent) <= budget_bytes) {
             lo = mid;
         } else {
@@ -1595,6 +1595,9 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     const orig_hi = ls.direct_unsealed_hi;
                     const rps: usize = rt.rowsPerSlab(ord);
                     const full_pages: u32 = @intCast(ls.used_rows / rps);
+                    const rem: usize = ls.used_rows % rps;
+                    const used_pages: u32 = full_pages + @intFromBool(rem > 0);
+                    ls.tails.dropFrom(rt.manager, all_lut[lut..][0..rt.max_pages], used_pages);
                     const hi: usize = @min(@as(usize, orig_hi), @as(usize, rt.max_pages));
                     var pg: usize = 0;
                     while (pg < hi) : (pg += 1) {
@@ -1603,7 +1606,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                             if (pg < full_pages) {
                                 rt.manager.sealTail(@intCast(raw_id));
                                 ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
-                            } else if (ls.used_rows > 0 and pg == (ls.used_rows - 1) / rps) {
+                            } else if (rem > 0 and pg == full_pages) {
                                 if (@as(usize, ls.tails.len) >= max_tail_frames) {
                                     _ = sealOldestFullTail(rt, ls, full_pages);
                                 }
@@ -1611,16 +1614,13 @@ pub fn OffloadEngine(comptime Rt: type) type {
                                     rt.manager.sealTail(@intCast(raw_id));
                                     ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
                                 };
-                            } else if (@as(u64, pg) * rps >= ls.used_rows) {
-                                rt.manager.releaseTail(@intCast(raw_id));
                             } else {
-                                rt.manager.sealTail(@intCast(raw_id));
-                                ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
+                                rt.manager.releaseTail(@intCast(raw_id));
                             }
                         }
                         all_lut[lut + pg] = -1;
                     }
-                    const seal_below: u32 = @min(if (orig_hi > keep) orig_hi - keep else 0, full_pages);
+                    const seal_below: u32 = @min(if (used_pages > keep) used_pages - keep else 0, full_pages);
                     var i: usize = 0;
                     while (i < ls.tails.len) {
                         const f = ls.tails.frames[i];
@@ -1825,6 +1825,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
         }
 
         pub fn flushEpoch(rt: *Rt) !void {
+            if (comptime @hasDecl(Rt, "flushEpochOverride")) return rt.flushEpochOverride();
             return flushEpochOnStream(rt, api.stream());
         }
 
@@ -1942,7 +1943,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
             if (new_rows == 0) {
                 try flushEpoch(rt);
                 if (comptime cfg.fast_tail_truncate) {
-                    rt.seals.flushForSlot(rt.manager, req_slot, 0, false);
+                    rt.seals.flushForSlotFiltered(rt.manager, req_slot, layer_ord, 0, false);
                 } else {
                     rt.seals.flushAll(rt.manager);
                 }
@@ -2655,4 +2656,280 @@ test "arch/kv_offload: EpochSet, DeferredSealQueueOf queries, and atomicFetchMax
     try testing.expectEqual(@as(u64, 10), m.load(.monotonic));
     atomicFetchMax(&m, 25);
     try testing.expectEqual(@as(u64, 25), m.load(.monotonic));
+}
+
+test "arch/kv_offload: maxContextForSsdBytes avoids u32 midpoint overflow at maxInt(u32) (V3-14)" {
+    if (comptime !@hasField(meta.Tag, "qwen4")) return error.SkipZigTest;
+    const testing = std.testing;
+    const cfg: model.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 2048,
+        .max_position_embeddings = 1_048_576,
+    };
+    const budget: u64 = 1024 * 1024;
+    const got = maxContextForSsdBytes(&cfg, 8, budget, 1, std.math.maxInt(u32));
+    try testing.expect(got > 0 and got < std.math.maxInt(u32));
+    try testing.expect(spillBytesForContext(&cfg, 8, got, 1) <= budget);
+    try testing.expect(spillBytesForContext(&cfg, 8, @as(u64, got) + 1, 1) > budget);
+}
+
+test "arch/kv_offload: fast_tail_truncate releases rolled-back tails in transitionDirectToSsd and filters truncateLayer(0) seals (V3-01)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+
+    const page_bytes: u32 = 4096;
+    const rps: usize = 16;
+    const geom: types.PageGeometry = .{
+        .page_bytes = page_bytes,
+        .page_tokens = rps,
+        .offloaded_layers = 2,
+        .pinned_tail_slabs_per_layer = 2,
+        .max_unique_pages_per_window = 2,
+        .max_pinned_windows = 1,
+    };
+    const mgr = try kv_offload_mod.Manager.create(a, .{
+        .geometry = geom,
+        .n_slabs = 20,
+        .max_slots = 1,
+        .max_pages = 8,
+        .dir = dir,
+        .lru_headroom_slabs = 2,
+    });
+    defer mgr.destroy();
+    try mgr.beginRequest(0, 1, null);
+
+    const FakeLut = struct { ptr: [*]u8 };
+    const FakeSlabs = struct { page_lut_ext: *FakeLut };
+    const FakeRt = struct {
+        pub const Job = struct { seq: u64 = 0, drain_only: bool = false, is_prefill: bool = false, req_slot: u8 = 0, layer_ord: u8 = 0, page_count: u32 = 0 };
+        pub const engine_cfg: EngineConfig = .{
+            .max_slots_cap = 1,
+            .max_layers_cap = 2,
+            .tail_overflow_err = error.TestTailOverflow,
+            .worker_err = error.TestWorkerError,
+            .fast_tail_truncate = true,
+        };
+        gpa: std.mem.Allocator,
+        manager: *kv_offload_mod.Manager,
+        slabs: FakeSlabs,
+        layers: []LayerState(error.TestTailOverflow),
+        seals: DeferredSealQueue = .{},
+        ctr: AtomicCounters = .{},
+        slot_free: [1]bool = .{false},
+        n_layers: u32 = 2,
+        max_slots: u8 = 1,
+        max_pages: u32 = 8,
+        keep_unsealed_tails: u8 = 2,
+        direct_lut_enabled: bool = true,
+        next_seq: u64 = 0,
+        ev_gpu_step: struct {
+            pub fn signaledValue(_: @This()) u64 {
+                return 0;
+            }
+        } = .{},
+        pub fn rowsPerSlab(_: *const @This(), _: u8) usize {
+            return rps;
+        }
+        pub fn flushEpochOverride(_: *@This()) !void {}
+    };
+    const Engine = OffloadEngine(FakeRt);
+
+    var lut_backing: [16]i32 = @splat(-1);
+    var fake_lut: FakeLut = .{ .ptr = @ptrCast(&lut_backing) };
+    const layers = try Engine.initLayers(a, 2, 4);
+    defer Engine.deinitLayers(a, layers);
+    for (layers) |*ls| ls.active = true;
+
+    var rt: FakeRt = .{
+        .gpa = a,
+        .manager = mgr,
+        .slabs = .{ .page_lut_ext = &fake_lut },
+        .layers = layers,
+    };
+
+    // Case A (rem > 0): layer 0 writes 3 pages (0, 1, 2) in Direct-LUT, rolls back into page 0 (8 rows),
+    // leaving pages 1 and 2 in ls.tails and all_lut. transitionDirectToSsd must release both rolled-back slabs.
+    const free_initial = mgr.stats().free_slabs;
+    for (0..3) |pg| {
+        const s = try mgr.allocTail(0, 0, @intCast(pg));
+        try layers[0].tails.append(.{ .page_id = @intCast(pg), .slab = s, .mode = .pinned_direct });
+        lut_backing[pg] = @intCast(s);
+    }
+    layers[0].used_rows = 3 * rps;
+    layers[0].direct_unsealed_hi = 3;
+
+    try Engine.truncateLayer(&rt, 0, 0, 8);
+    try testing.expectEqual(@as(usize, 8), layers[0].used_rows);
+    try testing.expectEqual(@as(u8, 3), layers[0].tails.len); // fast path retained rolled-back tails
+
+    Engine.transitionDirectToSsd(&rt);
+    try testing.expect(!rt.direct_lut_enabled);
+    // 2 rolled-back slabs freed; only active partial page 0 remains pinned in tails!
+    try testing.expectEqual(free_initial - 1, mgr.stats().free_slabs);
+    try testing.expectEqual(@as(u8, 1), layers[0].tails.len);
+    try testing.expectEqual(@as(u32, 0), layers[0].tails.frames[0].page_id);
+    try testing.expect(layers[0].tails.frames[0].mode == .sealed_file);
+    try testing.expectEqual(@as(u32, 0), layers[0].max_sealed_page);
+    for (lut_backing[0..8]) |v| try testing.expectEqual(@as(i32, -1), v);
+
+    // Case B (rem == 0): re-enable Direct-LUT on layer 1 with 3 pages, roll back to 1 full page (16 rows)
+    // by simulating retained tails 1..2, then transitionDirectToSsd -> pages 1 and 2 released, page 0 sealed.
+    rt.direct_lut_enabled = true;
+    const free_before_b = mgr.stats().free_slabs;
+    for (0..3) |pg| {
+        const s = try mgr.allocTail(0, 1, @intCast(pg));
+        try layers[1].tails.append(.{ .page_id = @intCast(pg), .slab = s, .mode = .pinned_direct });
+        lut_backing[8 + pg] = @intCast(s);
+    }
+    layers[1].used_rows = rps; // 1 full page, rem == 0, pages 1 & 2 stale
+    layers[1].direct_unsealed_hi = 3;
+    Engine.transitionDirectToSsd(&rt);
+    try testing.expect(!rt.direct_lut_enabled);
+    // Pages 1 & 2 released (+2 free); page 0 kept as tail (used_pages=1 <= keep=2, seal_below=0).
+    try testing.expectEqual(free_before_b - 1, mgr.stats().free_slabs);
+    try testing.expectEqual(@as(u8, 1), layers[1].tails.len);
+    try testing.expectEqual(@as(u32, 0), layers[1].tails.frames[0].page_id);
+
+    // Case C (sibling bug kv_offload.zig:1945): truncateLayer(slot=0, layer=0, 0) must drop ONLY layer 0's
+    // deferred seals and preserve layer 1's deferred seal intact.
+    const ds0 = try mgr.allocTail(0, 0, 5);
+    const ds1 = try mgr.allocTail(0, 1, 5);
+    try testing.expect(rt.seals.pushOrTry(.{ .slab = ds0, .ready_seq = 10, .req_slot = 0, .layer_ord = 0, .page_id = 5 }));
+    try testing.expect(rt.seals.pushOrTry(.{ .slab = ds1, .ready_seq = 10, .req_slot = 0, .layer_ord = 1, .page_id = 5 }));
+    try Engine.truncateLayer(&rt, 0, 0, 0);
+    try testing.expect(!rt.seals.hasForLayerFrom(0, 0, 0));
+    try testing.expect(rt.seals.hasForLayerFrom(0, 1, 5));
+
+    rt.seals.flushForSlot(mgr, 0, null, true);
+    layers[0].tails.releaseAll(mgr);
+    layers[1].tails.releaseAll(mgr);
+    _ = try mgr.endRequest(0, null);
+}
+
+test "arch/kv_offload: writePagesHost transitions Direct-LUT to SSD on pool exhaustion (V3-06)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+
+    const page_bytes: u32 = 4096;
+    const rps: usize = 16;
+    const row_bytes: usize = page_bytes / rps;
+    const geom: types.PageGeometry = .{
+        .page_bytes = page_bytes,
+        .page_tokens = rps,
+        .offloaded_layers = 1,
+        .pinned_tail_slabs_per_layer = 2,
+        .max_unique_pages_per_window = 2,
+        .max_pinned_windows = 1,
+    };
+    const n_slabs: u32 = 10;
+    const mgr = try kv_offload_mod.Manager.create(a, .{
+        .geometry = geom,
+        .n_slabs = n_slabs,
+        .max_slots = 1,
+        .max_pages = 32,
+        .dir = dir,
+        .lru_headroom_slabs = 2,
+    });
+    defer mgr.destroy();
+    try mgr.beginRequest(0, 1, null);
+
+    const FakeLut = struct { ptr: [*]u8 };
+    const FakeSlabs = struct { page_lut_ext: *FakeLut };
+    const FakeRt = struct {
+        pub const Job = struct { seq: u64 = 0, drain_only: bool = false, is_prefill: bool = false, req_slot: u8 = 0, layer_ord: u8 = 0, page_count: u32 = 0 };
+        pub const engine_cfg: EngineConfig = .{
+            .max_slots_cap = 1,
+            .max_layers_cap = 1,
+            .tail_overflow_err = error.TestTailOverflow,
+            .worker_err = error.TestWorkerError,
+            .fast_tail_truncate = false,
+            .write_host_keep_all_tails = false,
+            .write_host_check_transition = true,
+        };
+        gpa: std.mem.Allocator,
+        manager: *kv_offload_mod.Manager,
+        slabs: FakeSlabs,
+        layers: []LayerState(error.TestTailOverflow),
+        seals: DeferredSealQueue = .{},
+        ctr: AtomicCounters = .{},
+        slot_free: [1]bool = .{false},
+        n_layers: u32 = 1,
+        max_slots: u8 = 1,
+        max_pages: u32 = 32,
+        lru_headroom_slabs: u32 = 2,
+        keep_unsealed_tails: u8 = 2,
+        direct_lut_enabled: bool = true,
+        next_seq: u64 = 0,
+        ev_gpu_step: struct {
+            pub fn signaledValue(_: @This()) u64 {
+                return 0;
+            }
+        } = .{},
+        pub fn rowsPerSlab(_: *const @This(), _: u8) usize {
+            return rps;
+        }
+        pub fn flushEpochOverride(_: *@This()) !void {}
+    };
+    const Engine = OffloadEngine(FakeRt);
+
+    var lut_backing: [32]i32 = @splat(-1);
+    var fake_lut: FakeLut = .{ .ptr = @ptrCast(&lut_backing) };
+    const layers = try Engine.initLayers(a, 1, 4);
+    defer Engine.deinitLayers(a, layers);
+    layers[0].active = true;
+
+    var rt: FakeRt = .{
+        .gpa = a,
+        .manager = mgr,
+        .slabs = .{ .page_lut_ext = &fake_lut },
+        .layers = layers,
+    };
+
+    // Write 16 pages (256 rows) > n_slabs (10): must seamlessly transition Direct-LUT -> SSD and preserve all rows.
+    const n_rows: usize = 16 * rps;
+    const src = try a.alloc(u8, n_rows * row_bytes);
+    defer a.free(src);
+    for (src, 0..) |*b, idx| b.* = @truncate(idx *% 37 +% 11);
+
+    const WCtx = struct { src: []const u8, rb: usize };
+    try Engine.writePagesHost(&rt, 0, 0, n_rows, WCtx{ .src = src, .rb = row_bytes }, struct {
+        fn copy(ctx: WCtx, dst: []u8, row0: usize, rows_here: usize) void {
+            @memcpy(dst[0 .. rows_here * ctx.rb], ctx.src[row0 * ctx.rb ..][0 .. rows_here * ctx.rb]);
+        }
+    }.copy);
+
+    try testing.expect(!rt.direct_lut_enabled);
+    try testing.expectEqual(@as(u64, 1), rt.ctr.direct_to_ssd_transitions.load(.acquire));
+    try testing.expectEqual(n_rows, layers[0].used_rows);
+
+    // Flush to SSD and read every single row back bit-identically.
+    try testing.expect(mgr.flushAll(5000));
+    const dst = try a.alloc(u8, n_rows * row_bytes);
+    defer a.free(dst);
+    @memset(dst, 0);
+    const RCtx = struct { dst: []u8, rb: usize };
+    try Engine.readPagesHost(&rt, 0, 0, n_rows, RCtx{ .dst = dst, .rb = row_bytes }, struct {
+        fn copy(ctx: RCtx, s: []const u8, row0: usize, rows_here: usize) void {
+            @memcpy(ctx.dst[row0 * ctx.rb ..][0 .. rows_here * ctx.rb], s[0 .. rows_here * ctx.rb]);
+        }
+    }.copy);
+    try testing.expectEqualSlices(u8, src, dst);
+
+    layers[0].tails.releaseAll(mgr);
+    _ = try mgr.endRequest(0, null);
 }

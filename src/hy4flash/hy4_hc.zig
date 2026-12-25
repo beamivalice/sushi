@@ -414,13 +414,15 @@ fn decodePipe(raw: []const u8) ?Pipe {
     if (raw.len != pipe_encoded_len) return null;
     const form = std.enums.fromInt(Form, raw[0]) orelse return null;
     if (raw[1] > 1) return null;
+    const hc = std.mem.readInt(i32, raw[2..6], .little);
+    const d = std.mem.readInt(i32, raw[6..10], .little);
     const tg = std.mem.readInt(i32, raw[10..14], .little);
-    if (!validTg(tg)) return null;
+    if (hc <= 0 or d <= 0 or !validTg(tg)) return null;
     return .{
         .form = form,
         .wide = raw[1] != 0,
-        .hc = std.mem.readInt(i32, raw[2..6], .little),
-        .d = std.mem.readInt(i32, raw[6..10], .little),
+        .hc = hc,
+        .d = d,
         .tg = tg,
         .eps = std.mem.readInt(i32, raw[14..18], .little),
         .osplit = std.mem.readInt(i32, raw[18..22], .little),
@@ -494,6 +496,7 @@ pub fn decodeGrantsFor(bytes: []const u8, hc: c_int, d: c_int) !bool {
 }
 
 fn decodeGrantsImpl(bytes: []const u8, expect: ?struct { hc: c_int, d: c_int }) !bool {
+    if (expect) |ex| if (ex.hc <= 0 or ex.d <= 0) return false;
     if (bytes.len < 8) return false;
     const ng: usize = std.mem.readInt(u32, bytes[0..4], .little);
     const g_bytes = std.math.mul(usize, ng, pipe_encoded_len + 1) catch return false;
@@ -520,7 +523,8 @@ fn decodeGrantsImpl(bytes: []const u8, expect: ?struct { hc: c_int, d: c_int }) 
         if (p.wide) return false;
         if (expect) |ex| if (p.hc != ex.hc or p.d != ex.d) return false;
         at += pipe_encoded_len;
-        if (!validTg(std.mem.readInt(i32, bytes[at..][0..4], .little))) return false;
+        const tg = std.mem.readInt(i32, bytes[at..][0..4], .little);
+        if (!validTg(tg) or tg > p.tg) return false;
         at += 4;
     }
 
@@ -1034,7 +1038,15 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
     defer wide_on = true;
     forgetGrants();
     defer forgetGrants();
-    for ([_]usize{ 1024, 512 }) |tg| for ([_]c_int{ 3072, 128 }) |d| {
+    for ([_]struct { tg: usize, d: c_int }{
+        .{ .tg = 1024, .d = 3072 },
+        .{ .tg = 1024, .d = 128 },
+        .{ .tg = 512, .d = 3072 },
+        .{ .tg = 512, .d = 128 },
+        .{ .tg = 256, .d = 384 },
+    }) |cfg| {
+        const tg = cfg.tg;
+        const d = cfg.d;
         hck.shared().hc_tg = tg;
         // A GPU that grants the fused mixes less (an M1) runs every kernel of the case at what it grants.
         try probeForms(es, d);
@@ -1044,7 +1056,7 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
             const osplit: c_int = if (d == 3072) 32 else 16;
             const c = try FormCase.init(&o, t, d, osplit, @intCast(11 * t + d + @as(c_int, @intCast(tg))));
             try testing.expect(takesWide(es, t, 4));
-            const forms = [_]Form{ .plain, .expand, .back, .expand_parts, .expand_rows };
+            const forms = [_]Form{ .plain, .expand, .back, .back_inner, .expand_norm, .expand_parts, .expand_rows };
             var wants: [forms.len]Normed = undefined;
             var gots: [forms.len]Normed = undefined;
             var eval_buf: [forms.len * 3]Arr = undefined;
@@ -1087,7 +1099,7 @@ test "hy4 hc: the wide launch gives the one-threadgroup launch's bytes for every
                 if (wants[fi].m) |m| try testing.expectEqualSlices(u8, try f32Bytes(m), try f32Bytes(gots[fi].m.?));
             }
         }
-    };
+    }
 }
 
 test "hy4 hc: where the GPU grants the wide mix fewer threads a group than hc_tg, each row runs one threadgroup with the same bytes, from then on" {
@@ -1479,10 +1491,13 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    var o: Ops = .{ .s = es };
-    defer o.deinit();
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     const t: c_int = 64;
     const d: c_int = 3072;
+    try probeForms(es, d);
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
     const h = try o.contiguous(try randomArr(&o, &.{ t, 4, d }, .float32, 301, 1));
     const y_raw = try o.contiguous(try randomArr(&o, &.{ t, d }, .bfloat16, 302, 0.8));
     const pin = try o.contiguous(try randomArr(&o, &.{ t, 4 }, .float32, 303, 1));
@@ -1573,4 +1588,77 @@ test "hy4 hc: encodeGrants and decodeGrants round-trip bit-exact and reject corr
     std.mem.writeInt(i32, bad[n_off + pipe_encoded_len ..][0..4], 96, .little); // non-power-of-2 tg
     try t.expect(!(try decodeGrants(bad)));
     try t.expectEqual(@as(usize, 0), grants.count());
+}
+
+test "hy4 hc: V3-25 decodeGrants rejects narrow_tg exceeding pipe.tg and non-positive hc or d" {
+    const t = std.testing;
+    const saved = try encodeGrants(t.allocator, 4, 2048);
+    defer t.allocator.free(saved);
+    defer {
+        forgetGrants();
+        _ = decodeGrants(saved) catch {};
+    }
+
+    forgetGrants();
+    const p_narrow: Pipe = .{ .form = .plain, .wide = false, .hc = 4, .d = 2048, .tg = 64, .eps = 0, .osplit = 0, .dts = @splat(0xff) };
+    try narrow_tgs.put(gpa, p_narrow, 64);
+    const enc = try encodeGrants(t.allocator, 4, 2048);
+    defer t.allocator.free(enc);
+
+    const bad = try t.allocator.dupe(u8, enc);
+    defer t.allocator.free(bad);
+    const n_off = 4 + 4; // ng == 0
+
+    // narrow_tg (256) > pipe.tg (64) must be rejected without mutating maps.
+    forgetGrants();
+    std.mem.writeInt(i32, bad[n_off + pipe_encoded_len ..][0..4], 256, .little);
+    try t.expect(!(try decodeGrants(bad)));
+    try t.expect(!(try decodeGrantsFor(bad, 4, 2048)));
+    try t.expectEqual(@as(usize, 0), narrow_tgs.count());
+
+    // Non-positive hc (0 and -1) rejected.
+    for ([_]i32{ 0, -1 }) |bad_hc| {
+        @memcpy(bad, enc);
+        std.mem.writeInt(i32, bad[n_off + 2 ..][0..4], bad_hc, .little);
+        try t.expect(!(try decodeGrants(bad)));
+        try t.expect(!(try decodeGrantsFor(bad, bad_hc, 2048)));
+        try t.expectEqual(@as(usize, 0), narrow_tgs.count());
+    }
+
+    // Non-positive d (0 and -1) rejected.
+    for ([_]i32{ 0, -1 }) |bad_d| {
+        @memcpy(bad, enc);
+        std.mem.writeInt(i32, bad[n_off + 6 ..][0..4], bad_d, .little);
+        try t.expect(!(try decodeGrants(bad)));
+        try t.expect(!(try decodeGrantsFor(bad, 4, bad_d)));
+        try t.expectEqual(@as(usize, 0), narrow_tgs.count());
+    }
+}
+
+test "hy4 vision: V3-27 towerForward validates grid overflow and merge==0 before @intCast" {
+    const hy4_vision = @import("hy4_vision.zig");
+    const hy4_config = @import("hy4_config.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var tower: hy4_vision.Tower = .{
+        .gpa = std.testing.allocator,
+        .v = c.vision.?,
+        .edge = 0,
+        .patch = api.none,
+        .patch_b = api.none,
+        .pos = api.none,
+        .blocks = &.{},
+        .merge_norm = api.none,
+        .merge = api.none,
+        .merge_b = api.none,
+        .out = api.none,
+        .out_b = api.none,
+        .newline = api.none,
+    };
+    var o: Ops = .{ .s = .{ .ctx = null } };
+    try expectError(error.Hy4VisionGrid, hy4_vision.towerForward(&tower, &o, api.none, 65536, 65536, null));
+    try expectError(error.Hy4VisionGrid, hy4_vision.towerForward(&tower, &o, api.none, 50000, 50000, null));
+    try expectError(error.Hy4VisionGrid, hy4_vision.towerForward(&tower, &o, api.none, 0, 2, null));
+    try expectError(error.Hy4VisionGrid, hy4_vision.towerForward(&tower, &o, api.none, 3, 2, null));
+    tower.v.merge = 0;
+    try expectError(error.Hy4VisionGrid, hy4_vision.towerForward(&tower, &o, api.none, 2, 2, null));
 }

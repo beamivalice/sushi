@@ -940,6 +940,26 @@ test "pair1 window 16+18 resolves every admitted rate and validates layer stamps
     try expectError(error.TrellisShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
 }
 
+test "shardStampAgrees rejects out-of-table rates for pair1 w16 and std1 w15" {
+    const t = std.testing;
+    const pair1_spec = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"codebook\":\"pair1\",\"window\":16,\"k\":3" ++ PAIR1_TABLE ++ "}}");
+    try shardStampAgrees(pair1_spec, "1.5", "pair1", "16");
+    try shardStampAgrees(pair1_spec, "3", "pair1", "16");
+    try expectError(error.TrellisShardStampMismatch, shardStampAgrees(pair1_spec, "1", "pair1", "16"));
+    try expectError(error.TrellisShardStampMismatch, shardStampAgrees(pair1_spec, "1.375", "pair1", "16"));
+
+    const std1_spec = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"codebook\":\"std1\",\"window\":15,\"k\":3" ++ STD1_TABLE ++ "}}");
+    try shardStampAgrees(std1_spec, "1.5", "std1", "15");
+    try shardStampAgrees(std1_spec, "3", "std1", "15");
+    try expectError(error.TrellisShardStampMismatch, shardStampAgrees(std1_spec, "1", "std1", "15"));
+    try expectError(error.TrellisShardStampMismatch, shardStampAgrees(std1_spec, "1.375", "std1", "15"));
+
+    // Untabled codebooks carry spec.rates == null and still admit every valid rate up to spec.rate.n.
+    const mcg_spec = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"exl3\",\"codebook\":\"mcg\",\"window\":16,\"k\":3}}");
+    try shardStampAgrees(mcg_spec, "1", "mcg", "16");
+    try expectError(error.TrellisShardStampMismatch, shardStampAgrees(mcg_spec, "3.5", "mcg", "16"));
+}
+
 test {
     _ = sources.policy;
     _ = sources.format;

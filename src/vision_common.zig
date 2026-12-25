@@ -253,6 +253,11 @@ pub fn normalizeRgbU8ToChw(
     );
 }
 
+fn checkedRgbByteLen(h: u32, w: u32) ?usize {
+    const plane = std.math.mul(usize, h, w) catch return null;
+    return std.math.mul(usize, plane, 3) catch return null;
+}
+
 /// Pillow-compatible resize of interleaved RGB, followed by float32 CHW
 /// normalization (mean/std 0.5 — both processors use it). Each separable pass
 /// is quantized to uint8, matching the reference's `PIL.Image.resize` boundary.
@@ -266,11 +271,11 @@ pub fn resizeRgbNormalizedChw(
     target_w: u32,
     filter: Filter,
 ) !void {
-    const source_plane: usize = @as(usize, source_h) * source_w;
-    const target_plane: usize = @as(usize, target_h) * target_w;
     if (source_h == 0 or source_w == 0 or target_h == 0 or target_w == 0)
         return error.InvalidImageDimensions;
-    if (rgb.len != source_plane * 3 or dst.len != target_plane * 3)
+    const expected_src = checkedRgbByteLen(source_h, source_w) orelse return error.InvalidImageBuffer;
+    const expected_dst = checkedRgbByteLen(target_h, target_w) orelse return error.InvalidImageBuffer;
+    if (rgb.len != expected_src or dst.len != expected_dst)
         return error.InvalidImageBuffer;
     const resized = try resizeRgbU8(allocator, rgb, source_h, source_w, target_h, target_w, filter);
     defer allocator.free(resized);
@@ -290,12 +295,14 @@ pub fn resizeRgbU8(
 ) ![]u8 {
     if (source_h == 0 or source_w == 0 or target_h == 0 or target_w == 0)
         return error.InvalidImageDimensions;
-    if (rgb.len != @as(usize, source_h) * source_w * 3) return error.InvalidImageBuffer;
+    const expected_src = checkedRgbByteLen(source_h, source_w) orelse return error.InvalidImageBuffer;
+    if (rgb.len != expected_src) return error.InvalidImageBuffer;
+    const out_len = checkedRgbByteLen(target_h, target_w) orelse return error.InvalidImageDimensions;
 
     var horizontal_owned: ?[]u8 = null;
     defer if (horizontal_owned) |buffer| allocator.free(buffer);
     const horizontal: []const u8 = if (target_w != source_w) resize: {
-        const horizontal_len = try std.math.mul(usize, @as(usize, source_h) * target_w, 3);
+        const horizontal_len = checkedRgbByteLen(source_h, target_w) orelse return error.InvalidImageDimensions;
         const buffer = try allocator.alloc(u8, horizontal_len);
         horizontal_owned = buffer;
 
@@ -376,7 +383,7 @@ pub fn resizeRgbU8(
         break :resize buffer;
     } else rgb;
 
-    const out = try allocator.alloc(u8, @as(usize, target_h) * target_w * 3);
+    const out = try allocator.alloc(u8, out_len);
     errdefer allocator.free(out);
     if (target_h != source_h) {
         var coefficients = try buildResampleCoefficients(allocator, source_h, target_h, filter);
@@ -1280,4 +1287,19 @@ pub fn loadHouse(allocator: std.mem.Allocator, io: std.Io) !House {
     const rgb = try allocator.alloc(u8, px * 3);
     for (0..px) |i| @memcpy(rgb[i * 3 ..][0..3], rgba[i * 4 ..][0..3]);
     return .{ .rgb = rgb, .w = @intCast(w), .h = @intCast(h) };
+}
+
+test "vision_common: resizeRgbU8 and resizeRgbNormalizedChw reject overflowing u32 dimension products without panicking" {
+    const expectError = @import("test_expect.zig").expectError;
+    const max_u32 = std.math.maxInt(u32);
+    const one_px = [_]u8{ 10, 20, 30 };
+    var dst_one = [_]f32{ 0, 0, 0 };
+
+    // Overflowing source h * w * 3 fails cleanly with InvalidImageBuffer instead of panicking or wrapping.
+    try expectError(error.InvalidImageBuffer, resizeRgbU8(std.testing.failing_allocator, &one_px, max_u32, max_u32, 1, 1, .bicubic));
+    try expectError(error.InvalidImageBuffer, resizeRgbNormalizedChw(std.testing.failing_allocator, &dst_one, &one_px, max_u32, max_u32, 1, 1, .bicubic));
+
+    // Overflowing target h * w * 3 fails cleanly before allocating.
+    try expectError(error.InvalidImageDimensions, resizeRgbU8(std.testing.failing_allocator, &one_px, 1, 1, max_u32, max_u32, .bicubic));
+    try expectError(error.InvalidImageBuffer, resizeRgbNormalizedChw(std.testing.failing_allocator, &dst_one, &one_px, 1, 1, max_u32, max_u32, .bicubic));
 }

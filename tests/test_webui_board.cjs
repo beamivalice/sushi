@@ -272,8 +272,33 @@ async function main() {
     assert.equal(requests.some((r) => r.url === '/api/board/workers/spawn'), false, 'traversal cwd must not submit');
     assert.equal(document.getElementById('boardCreateCwd').getAttribute('aria-invalid'), 'true');
 
-    // Valid spawn submits exact 1.10 payload
+    // V1-07: empty or badInput compact_threshold_pct / max_turns must not coerce "" -> 0 or submit
     document.getElementById('boardCreateCwd').value = 'packages/api';
+    const createCompact = document.getElementById('boardCreateCompactAt');
+    const createTurns = document.getElementById('boardCreateMaxTurns');
+    createCompact.value = '';
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.url === '/api/board/workers/spawn'), false, 'empty compact_threshold_pct must not submit 0');
+    assert.equal(createCompact.getAttribute('aria-invalid'), 'true');
+
+    createCompact.value = '';
+    createCompact.validity = { badInput: true };
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.url === '/api/board/workers/spawn'), false, 'badInput compact_threshold_pct must not submit');
+    assert.equal(createCompact.getAttribute('aria-invalid'), 'true');
+    delete createCompact.validity;
+
+    createCompact.value = '88';
+    createTurns.validity = { badInput: true };
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.url === '/api/board/workers/spawn'), false, 'badInput max_turns must not submit');
+    assert.equal(createTurns.getAttribute('aria-invalid'), 'true');
+    delete createTurns.validity;
+
+    // Valid spawn submits exact 1.10 payload
     document.getElementById('boardCreateWorktree').checked = true;
     document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
     await flushMicrotasks();
@@ -292,6 +317,17 @@ async function main() {
     });
     assert.equal(createPane.hidden, true, 'pane closes after successful spawn');
 
+    // Explicit "0" (off) remains valid for Create Worker compact_threshold_pct
+    createBtn.click();
+    document.getElementById('boardCreateName').value = 'zero-compact-1';
+    document.getElementById('boardCreatePrompt').value = 'Explicit off check';
+    createCompact.value = '0';
+    document.getElementById('boardCreateForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    const zeroSpawnReq = requests.filter((r) => r.method === 'POST' && r.url === '/api/board/workers/spawn').at(-1);
+    assert.equal(zeroSpawnReq?.body?.compact_threshold_pct, 0, 'explicit "0" still submits compact_threshold_pct: 0');
+    assert.equal(createPane.hidden, true);
+
     // Mutually exclusive panes: opening Create then clicking Fast Model chip closes Create & opens Settings
     createBtn.click();
     assert.equal(createPane.hidden, false);
@@ -307,9 +343,35 @@ async function main() {
     assert.equal(watchdog.getAttribute('placeholder'), '64000 (0 = off)');
     assert.equal(document.getElementById(watchdog.getAttribute('aria-describedby')).textContent,
       'Default 64000 (nudge at 50%, cancel at 100%, 0 = off)');
+
+    // V1-07: empty or badInput default_compact_pct / default_max_turns must not coerce "" -> 0 or submit
+    const settingCompact = document.getElementById('boardSettingCompactPct');
+    const settingTurns = document.getElementById('boardSettingMaxTurns');
+    settingCompact.value = '';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, 'empty default_compact_pct must not submit 0');
+    assert.equal(settingCompact.getAttribute('aria-invalid'), 'true');
+
+    settingCompact.value = '';
+    settingCompact.validity = { badInput: true };
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, 'badInput default_compact_pct must not submit');
+    assert.equal(settingCompact.getAttribute('aria-invalid'), 'true');
+    delete settingCompact.validity;
+
+    settingCompact.value = '85';
+    settingTurns.validity = { badInput: true };
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    assert.equal(requests.some((r) => r.method === 'POST' && r.url === '/v1/settings'), false, 'badInput default_max_turns must not submit');
+    assert.equal(settingTurns.getAttribute('aria-invalid'), 'true');
+    delete settingTurns.validity;
+
     watchdog.value = '0';
-    document.getElementById('boardSettingCompactPct').value = '85';
-    document.getElementById('boardSettingMaxTurns').value = '64';
+    settingCompact.value = '85';
+    settingTurns.value = '64';
     document.getElementById('boardSettingDefaultAccess').value = 'full_access';
     document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
     await flushMicrotasks();
@@ -326,6 +388,15 @@ async function main() {
         },
       },
     });
+    assert.equal(settingsPane.hidden, true);
+
+    // Explicit "0" (off) remains valid for Board Settings default_compact_pct
+    settingsBtn.click();
+    settingCompact.value = '0';
+    document.getElementById('boardSettingsForm').dispatchEvent({ type: 'submit' });
+    await flushMicrotasks();
+    const zeroSaveReq = requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1);
+    assert.equal(zeroSaveReq?.body?.server?.board?.default_compact_pct, 0, 'explicit "0" still submits default_compact_pct: 0');
     assert.equal(settingsPane.hidden, true);
 
     // 0 loaded models disables + Create button with clear tooltip

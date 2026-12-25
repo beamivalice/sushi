@@ -299,7 +299,7 @@ test "expert stream warm cache fills lowest experts in every active layer and is
     try t.expectEqual(@as(u64, 8), engine.fill_experts_total);
     try t.expectEqual(@as(usize, 0), engine.layers[0].slabs.len);
     try t.expect(!engine.layers[0].active);
-    try t.expectEqual(@as(u64, 0), engine.layers[0].cache.tick);
+    try t.expectEqual(@as(u64, 1), engine.layers[0].cache.tick);
     try t.expectEqual(@as(u64, 71), engine.layers[1].stats.groups);
     try t.expectEqual(@as(u64, 72), engine.layers[1].stats.hits);
     try t.expectEqual(@as(u64, 73), engine.layers[1].stats.misses);
@@ -310,7 +310,7 @@ test "expert stream warm cache fills lowest experts in every active layer and is
 
     for (1..3) |layer_usize| {
         const layer: u16 = @intCast(layer_usize);
-        try t.expectEqual(@as(u64, warm_count), engine.layers[layer].cache.tick);
+        try t.expectEqual(@as(u64, 1) + warm_count, engine.layers[layer].cache.tick);
         for (0..warm_count) |expert_usize| {
             const expert: u16 = @intCast(expert_usize);
             const raw_slot = engine.layers[layer].cache.expert_to_slot[expert];

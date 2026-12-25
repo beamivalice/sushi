@@ -231,7 +231,7 @@ pub fn exactPrefix(p: []const f32, q: ?[]const f32, prng: *std.Random.DefaultPrn
 pub const max_rows: usize = 64;
 
 /// Drafts a sampled drafter round can verify, with room past a stage block.
-pub const max_drafts: usize = 16;
+pub const max_drafts: usize = 63;
 
 /// The block a drafter-round policy assumes before a model says its own.
 pub const default_block: u32 = 5;

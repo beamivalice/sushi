@@ -231,9 +231,17 @@ fn remember(arena: Allocator, io: std.Io, path: []const u8, entry: CacheEntry) v
     update.writeJsonAtomic(arena, io, path, Cache{ .packs = keep.items }) catch |err| log.debug("[pack-update] cache write: {t}\n", .{err});
 }
 
+/// Seconds remaining before a cached check at `checked_at` expires, or null when a fresh check is due.
+fn remainingWait(checked_at: i64, now: i64) ?i64 {
+    if (now < checked_at) return null;
+    const age: u64 = @as(u64, @bitCast(now)) -% @as(u64, @bitCast(checked_at));
+    if (age >= @as(u64, @intCast(day_s))) return null;
+    return day_s - @as(i64, @intCast(age));
+}
+
 /// An answer is reused for a day; one stamped in the future (a clock set back) is not.
 fn due(checked_at: i64, now: i64) bool {
-    return now < checked_at or now - checked_at >= day_s;
+    return remainingWait(checked_at, now) == null;
 }
 
 const Fetch = *const fn (Allocator, std.Io, []const u8) ?[]const u8;
@@ -250,7 +258,9 @@ const Remote = struct { revision: ?[]const u8, wait_s: i64 };
 /// `wait_s` is how long until it is worth looking again.
 fn remoteRevision(arena: Allocator, io: std.Io, repo: []const u8, env: Env) Remote {
     if (env.cache_path) |path| for (readCache(arena, io, path).packs) |e| {
-        if (std.mem.eql(u8, e.repo, repo) and !due(e.checked_at, env.now)) return .{ .revision = e.revision, .wait_s = e.checked_at + day_s - env.now };
+        if (std.mem.eql(u8, e.repo, repo)) {
+            if (remainingWait(e.checked_at, env.now)) |wait_s| return .{ .revision = e.revision, .wait_s = wait_s };
+        }
     };
     const rev = revisionOf(arena, env.fetch(arena, io, repo) orelse return .{ .revision = null, .wait_s = retry_s }) orelse return .{ .revision = null, .wait_s = retry_s };
     if (env.cache_path) |path| remember(arena, io, path, .{ .repo = repo, .checked_at = env.now, .revision = rev });
@@ -365,7 +375,10 @@ pub fn autoOn() bool {
 
 /// Whether a loop wakes into a look; a `next_at` more than a day ahead is a clock set back.
 fn looksNow(on: bool, now: i64, next_at: i64) bool {
-    return on and (now >= next_at or next_at - now > day_s);
+    if (!on) return false;
+    if (now >= next_at) return true;
+    const rem: u64 = @as(u64, @bitCast(next_at)) -% @as(u64, @bitCast(now));
+    return rem > @as(u64, @intCast(day_s));
 }
 
 /// Seconds until the next wake, or null to park while automatic checks are off.
@@ -373,7 +386,8 @@ fn looksNow(on: bool, now: i64, next_at: i64) bool {
 fn nextWatchSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
     if (!on) return null;
     if (looksNow(true, now, next_at)) return 0;
-    return std.math.clamp(next_at - now, 1, max_sleep_s);
+    const rem: u64 = @as(u64, @bitCast(next_at)) -% @as(u64, @bitCast(now));
+    return std.math.clamp(@as(i64, @intCast(rem)), 1, max_sleep_s);
 }
 
 /// False under `--no-update-check`.
@@ -435,7 +449,7 @@ fn watchLoop(i: usize) void {
             const l = look(arena_state.allocator(), io, known, path);
             record(io, path, l.status);
             if (l.status == .available) log.info("[pack-update] {s}: revision {s} is available (you have {s}): run `{s}`\n", .{ std.fs.path.basename(path), l.status.available.latest, l.status.available.local, l.status.available.command });
-            next_at = now + @max(l.wait_s, 60);
+            next_at = now +| @max(l.wait_s, 60);
         }
         wake_mu.lockUncancelable(io);
         const sleep_s = nextWatchSleepSecs(autoOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
@@ -928,4 +942,53 @@ test "pack update: cross-origin redirect strips Authorization while same-origin 
 test "M-09: resolveHfToken returns null when HOME and HF_* are all unset instead of reading /tmp" {
     const got = try resolveHfToken(testing.allocator, testing.io, .{});
     try testing.expectEqual(@as(?[]u8, null), got);
+}
+
+test "pack update: due, remoteRevision, and watch sleep handle extreme i64 timestamps without overflow" {
+    const min_i64 = std.math.minInt(i64);
+    const max_i64 = std.math.maxInt(i64);
+
+    try testing.expect(due(min_i64, 1_700_000_000));
+    try testing.expect(due(max_i64, 1_700_000_000));
+    try testing.expect(due(min_i64, max_i64));
+    try testing.expect(!due(max_i64 - 100, max_i64));
+    try testing.expectEqual(@as(?i64, day_s - 100), remainingWait(max_i64 - 100, max_i64));
+
+    try testing.expect(looksNow(true, min_i64, max_i64));
+    try testing.expect(looksNow(true, max_i64, min_i64));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, min_i64, max_i64));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, max_i64, min_i64));
+    try testing.expectEqual(@as(?i64, 100), nextWatchSleepSecs(true, max_i64 - 100, max_i64));
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpCachePath(&tmp, a);
+    try tmp.dir.createDirPath(testing.io, ".sushi");
+
+    // 1) Malformed cache with minInt(i64) triggers a fresh fetch without panicking.
+    const min_json = try std.fmt.allocPrint(a, "{{\"packs\":[{{\"repo\":\"beamster/X\",\"checked_at\":{d},\"revision\":\"1.0\"}}]}}", .{min_i64});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".sushi/pack-update-check.json", .data = min_json });
+    test_fetches = 0;
+    test_body = "{\"pack_revision\":{\"id\":\"2.0\"}}";
+    const from_min = remoteRevision(a, testing.io, "beamster/X", .{ .cache_path = path, .now = 1_700_000_000, .fetch = countingFetch });
+    try testing.expectEqualStrings("2.0", from_min.revision.?);
+    try testing.expectEqual(@as(usize, 1), test_fetches);
+
+    // 2) Malformed cache with maxInt(i64) also triggers a fresh fetch without panicking.
+    const max_json = try std.fmt.allocPrint(a, "{{\"packs\":[{{\"repo\":\"beamster/X\",\"checked_at\":{d},\"revision\":\"1.0\"}}]}}", .{max_i64});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".sushi/pack-update-check.json", .data = max_json });
+    const from_max = remoteRevision(a, testing.io, "beamster/X", .{ .cache_path = path, .now = 1_700_000_000, .fetch = countingFetch });
+    try testing.expectEqualStrings("2.0", from_max.revision.?);
+    try testing.expectEqual(@as(usize, 2), test_fetches);
+
+    // 3) Cached entry near maxInt(i64) when now == maxInt(i64) computes wait_s without overflowing `checked_at + day_s`.
+    const near_max_json = try std.fmt.allocPrint(a, "{{\"packs\":[{{\"repo\":\"beamster/X\",\"checked_at\":{d},\"revision\":\"2.5\"}}]}}", .{max_i64 - 100});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".sushi/pack-update-check.json", .data = near_max_json });
+    const cached_near_max = remoteRevision(a, testing.io, "beamster/X", .{ .cache_path = path, .now = max_i64, .fetch = countingFetch });
+    try testing.expectEqualStrings("2.5", cached_near_max.revision.?);
+    try testing.expectEqual(day_s - 100, cached_near_max.wait_s);
+    try testing.expectEqual(@as(usize, 2), test_fetches);
 }

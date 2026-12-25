@@ -308,7 +308,7 @@ pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, windo
         if (@abs(rate_k * 16.0 - scaled) > 1e-6) return error.TrellisShardStampMismatch;
         if (scaled < format.Rate.min_n or scaled > format.Rate.max_n) return error.TrellisShardStampMismatch;
         const rate = format.kFromPackedDim(@intFromFloat(scaled)) orelse return error.TrellisShardStampMismatch;
-        if (rate.n > spec.rate.n or ((spec.window == .w18 or spec.window == .w16_18) and !rate.in(spec.rates))) return error.TrellisShardStampMismatch;
+        if (rate.n > spec.rate.n or !rate.in(spec.rates)) return error.TrellisShardStampMismatch;
         expected = spec.window.effectiveForRate(rate);
     }
     if (window) |bits| {

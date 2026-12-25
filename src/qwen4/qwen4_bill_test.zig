@@ -4027,10 +4027,12 @@ test "qwen4_bill: pageGeometryFor rejects counts outside the u16 boundary" {
 
     cfg.indexer_compress_ratio = 65535;
     cfg.full_attention_interval = 1;
-    cfg.num_hidden_layers = 65535;
+    cfg.num_hidden_layers = qb.max_offload_layers;
     const valid = qb.pageGeometryFor(&cfg, 8);
     try std.testing.expectEqual(65535, valid.page_tokens);
-    try std.testing.expectEqual(65535, valid.offloaded_layers);
+    try std.testing.expectEqual(qb.max_offload_layers, valid.offloaded_layers);
+    cfg.num_hidden_layers = qb.max_offload_layers + 1;
+    try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
     cfg.num_hidden_layers = 65536;
     try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
 }
@@ -4617,4 +4619,338 @@ test "router_pf_nax keeps softmax normalization in logits precision before the e
         try std.testing.expectEqual(activation, score(false, activation));
         try std.testing.expectEqual(dt.float32, score(true, activation));
     }
+}
+
+test "qwen4_bill: pageGeometryFor, spillBytesPerRequest, ledgerTerms, and kvOffloadEffective cap offloaded QSA layers at max_offload_layers (64)" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const qarch = @import("arch.zig");
+    const qoff = @import("qwen4_offload.zig");
+    try t.expectEqual(@as(usize, qb.max_offload_layers), qoff.max_offload_layers);
+
+    const saved_flag = launch_state.shared().kv_offload_flag;
+    defer launch_state.shared().kv_offload_flag = saved_flag;
+    launch_state.shared().kv_offload_flag = .on;
+
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mtype| {
+        var cfg = fixtures.qwen4DeployedTestConfig();
+        cfg.model_type = mtype;
+        cfg.full_attention_interval = 2;
+        cfg.kv_offload_active = false;
+
+        // 64 QSA layers (128 layers, interval 2): admitted everywhere.
+        cfg.num_hidden_layers = 128;
+        try t.expectEqual(@as(u32, 64), cfg.attnCacheLayerCount());
+        const g64 = qb.pageGeometryFor(&cfg, 16);
+        try t.expectEqual(@as(u16, 64), g64.offloaded_layers);
+        try t.expect(qb.kv_offload.spillBytesPerRequest(&cfg, 16, 128) > 0);
+        try t.expect(qarch.kvOffloadEffective(&cfg));
+
+        // 65 QSA layers (130 layers, interval 2): rejected cleanly before Runtime.create.
+        cfg.num_hidden_layers = 130;
+        try t.expectEqual(@as(u32, 65), cfg.attnCacheLayerCount());
+        const g65 = qb.pageGeometryFor(&cfg, 16);
+        try t.expectEqual(@as(u16, 0), g65.offloaded_layers);
+        try t.expectEqual(@as(u64, 0), qb.kv_offload.spillBytesPerRequest(&cfg, 16, 128));
+        try t.expect(!qarch.kvOffloadEffective(&cfg));
+
+        // Even if kv_offload_active was toggled on a 65-QSA config, kvOffloadEffective stays false and ledgerTerms falls back to dense RAM billing.
+        cfg.kv_offload_active = false;
+        const ram_terms = qb.ledgerTerms(&cfg, 8, 4096).?;
+        cfg.kv_offload_active = true;
+        try t.expect(!qarch.kvOffloadEffective(&cfg));
+        const off_terms = qb.ledgerTerms(&cfg, 8, 4096).?;
+        try t.expectEqual(ram_terms.per_token, off_terms.per_token);
+        try t.expectEqual(ram_terms.fixed, off_terms.fixed);
+    }
+
+    // Spill billing must also return 0 when page_tokens overflows u16 (matching pageGeometryFor).
+    var wide_page = fixtures.qwen4DeployedTestConfig();
+    wide_page.num_hidden_layers = 4;
+    wide_page.full_attention_interval = 4;
+    wide_page.num_key_value_heads = 1;
+    wide_page.head_dim = 1;
+    wide_page.indexer_budget = 65536;
+    wide_page.indexer_compress_ratio = 65536;
+    try t.expectEqual(@as(u16, 0), qb.pageGeometryFor(&wide_page, 8).offloaded_layers);
+    try t.expectEqual(@as(u64, 0), qb.kv_offload.spillBytesPerRequest(&wide_page, 8, 128));
+}
+
+test "qwen4_bill: V3-03 verifyQsaRestore truncates SSD offload on primary and loop-extra entries (including keep=0)" {
+    const t = std.testing;
+    const err_name = @import("../err_name.zig");
+    const mlx = @import("../tensor.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const MockOffload = struct {
+        calls: usize = 0,
+        last_slot: u8 = 0,
+        last_ord: u8 = 0,
+        last_keep: usize = std.math.maxInt(usize),
+        fail: bool = false,
+        released: usize = 0,
+
+        fn truncate(raw: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) err_name.Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.last_slot = req_slot;
+            self.last_ord = layer_ord;
+            self.last_keep = keep_pos;
+            return if (self.fail) .fail(error.InvalidSlot) else .of({});
+        }
+        fn release(raw: *anyopaque, _: u8, _: u8) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.released += 1;
+        }
+    };
+    const vt: qwen4_qsa_state.OffloadVTable = .{
+        .truncate = MockOffload.truncate,
+        .release = MockOffload.release,
+    };
+    const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
+
+    var mock_primary: MockOffload = .{};
+    var entry: ssm_cache.SSMCacheEntry = .{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+        .qsa_ratio = 4,
+        .qsa_hist_rows = 64,
+    };
+    defer qwen4_qsa_state.ssmFreeQsaState(&entry);
+    qwen4_qsa_state.qsaAccel(&entry).bindOffload(&mock_primary, &vt, 2, 5);
+
+    var saved: qwen4_qsa_state.VerifyQsaSaved = .{};
+    qwen4_qsa_state.verifyQsaRestore(&entry, &saved, dummy_stream);
+    try t.expectEqual(@as(usize, 1), mock_primary.calls);
+    try t.expectEqual(@as(u8, 2), mock_primary.last_slot);
+    try t.expectEqual(@as(u8, 5), mock_primary.last_ord);
+    try t.expectEqual(@as(usize, 64), mock_primary.last_keep);
+
+    // Rollback to empty history (`qsa_hist_rows == 0`) still invokes `truncateOffload(0)`.
+    entry.qsa_hist_rows = 0;
+    qwen4_qsa_state.verifyQsaRestore(&entry, &saved, dummy_stream);
+    try t.expectEqual(@as(usize, 2), mock_primary.calls);
+    try t.expectEqual(@as(usize, 0), mock_primary.last_keep);
+
+    // Multi-pass loop `extra_ssm` entry bound to offload also truncates during `verifyQsaRestore`.
+    var mock_extra: MockOffload = .{};
+    const le = try qwen4_qsa_state.ensureLoopLayerExtra(&entry, t.allocator, 1, null);
+    le.extra_ssm[0].qsa_ratio = 4;
+    le.extra_ssm[0].qsa_hist_rows = 96;
+    qwen4_qsa_state.qsaAccel(&le.extra_ssm[0]).bindOffload(&mock_extra, &vt, 2, 17);
+
+    const saved_le = try t.allocator.create(qwen4_qsa_state.VerifyQsaSaved.LoopExtraSaved);
+    saved_le.* = .{
+        .allocator = t.allocator,
+        .ssm = try t.allocator.alloc(qwen4_qsa_state.VerifyQsaSaved.LoopExtraSsm, 1),
+    };
+    saved_le.ssm[0] = .{
+        .snap = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = 48 },
+        .qsa = .{},
+    };
+    var saved_loop: qwen4_qsa_state.VerifyQsaSaved = .{ .loop_extra = saved_le };
+    defer qwen4_qsa_state.verifyQsaDeinit(&saved_loop);
+
+    entry.qsa_hist_rows = 48;
+    // Also verify offload truncate failure on primary does not abort loop-extra rollback.
+    mock_primary.fail = true;
+    qwen4_qsa_state.verifyQsaRestore(&entry, &saved_loop, dummy_stream);
+    try t.expectEqual(@as(usize, 3), mock_primary.calls);
+    try t.expectEqual(@as(usize, 48), mock_primary.last_keep);
+    try t.expectEqual(@as(usize, 1), mock_extra.calls);
+    try t.expectEqual(@as(u8, 17), mock_extra.last_ord);
+    try t.expectEqual(@as(usize, 48), mock_extra.last_keep);
+    try t.expectEqual(@as(c_int, 48), le.extra_ssm[0].qsa_hist_rows);
+}
+
+test "qwen4_bill: V3-08 BF16 probeLoop and residentLoadBytes recognize folded_trunk.safetensors across qwen4_exp and qwen4_moe" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    const qflags = @import("qwen4_flags.zig");
+    const qload = @import("qwen4_load.zig");
+    const qloop = @import("qwen4_loop.zig");
+
+    // 1. FoldedRepCtx parity across BF16, affine8, and STQ configs.
+    {
+        var bf16_cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .quant_bits = 0, .trunk_quant = null };
+        var ctx = qflags.FoldedRepCtx.forConfig(&bf16_cfg);
+        for (std.enums.values(qloop.Target)) |tgt| {
+            try t.expectEqual(qloop.FoldedRep.bf16, qflags.FoldedRepCtx.rep(@ptrCast(&ctx), 0, tgt).?);
+        }
+
+        var aff_cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .quant_bits = 8, .trunk_quant = null };
+        var aff_ctx = qflags.FoldedRepCtx.forConfig(&aff_cfg);
+        try t.expectEqual(qloop.FoldedRep.bf16, qflags.FoldedRepCtx.rep(@ptrCast(&aff_ctx), 0, .moe_gate).?);
+        try t.expectEqual(qloop.FoldedRep.affine8, qflags.FoldedRepCtx.rep(@ptrCast(&aff_ctx), 0, .gdn_a).?);
+        try t.expectEqual(qloop.FoldedRep.affine8, qflags.FoldedRepCtx.rep(@ptrCast(&aff_ctx), 0, .gdn_qkv).?);
+
+        var stq_cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8, .trunk_quant = .{ .codebook = .spec1, .window = .w15, .table = 0 } };
+        var stq_ctx = qflags.FoldedRepCtx.forConfig(&stq_cfg);
+        try t.expectEqual(qloop.FoldedRep.bf16, qflags.FoldedRepCtx.rep(@ptrCast(&stq_ctx), 0, .moe_gate).?);
+        try t.expectEqual(qloop.FoldedRep.affine8, qflags.FoldedRepCtx.rep(@ptrCast(&stq_ctx), 0, .gdn_a).?);
+        try t.expectEqual(qloop.FoldedRep.stq, qflags.FoldedRepCtx.rep(@ptrCast(&stq_ctx), 0, .gdn_qkv).?);
+        try t.expectEqual(qloop.FoldedRep.stq, qflags.FoldedRepCtx.rep(@ptrCast(&stq_ctx), 0, .attn_q).?);
+    }
+
+    // 2. Synthetic BF16 model + folded_trunk.safetensors probed by both `probeLoop` and `residentLoadBytes`.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_hdr = "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}}";
+    var base_st: [8 + base_hdr.len + 32]u8 = @splat(0);
+    std.mem.writeInt(u64, base_st[0..8], base_hdr.len, .little);
+    @memcpy(base_st[8 .. 8 + base_hdr.len], base_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &base_st });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"metadata\":{},\"weight_map\":{\"language_model.model.embed_tokens.weight\":\"model.safetensors\"}}",
+    });
+
+    try tmp.dir.createDirPath(io, "loop");
+    const manifest =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1",
+        \\"sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"num_passes":2,"core_start":1,"core_end":2,"hc_count":1,"hidden_size":16,"mixer_layers":[],
+        \\"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"dtype":"bfloat16","tensor_count":1}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ qloop.manifest_filename, .data = manifest });
+    // Put a malformed live weights file so falling back to live LoRA fails loudly instead of passing.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ qloop.weights_filename, .data = "bad" });
+
+    const folded_hdr =
+        \\{"__metadata__":{
+        \\"format":"sushi-qwen4-loop-folded-trunk-v1","codec":"spec1-w15","quantizer":"ldlq",
+        \\"rate_n":"64","core_start":"1","core_end":"2","coda_layers":"0","calib_rows":"0",
+        \\"adapter_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"base_trunk_sha256":"1111111111111111111111111111111111111111111111111111111111111111",
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_qkv.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_z.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_a.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_b.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.linear_attn.out_proj.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.mlp.gate.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.gate_proj.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.up_proj.rep":"bf16",
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.down_proj.rep":"bf16"},
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_qkv.weight":{"dtype":"BF16","shape":[48,16],"data_offsets":[0,1536]},
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_z.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[1536,2048]},
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_a.weight":{"dtype":"BF16","shape":[1,16],"data_offsets":[2048,2080]},
+        \\"pass.1.language_model.model.layers.1.linear_attn.in_proj_b.weight":{"dtype":"BF16","shape":[1,16],"data_offsets":[2080,2112]},
+        \\"pass.1.language_model.model.layers.1.linear_attn.out_proj.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[2112,2624]},
+        \\"pass.1.language_model.model.layers.1.mlp.gate.weight":{"dtype":"BF16","shape":[2,16],"data_offsets":[2624,2688]},
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.gate_proj.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[2688,3200]},
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.up_proj.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[3200,3712]},
+        \\"pass.1.language_model.model.layers.1.mlp.shared_expert.down_proj.weight":{"dtype":"BF16","shape":[16,16],"data_offsets":[3712,4224]}}
+    ;
+    const payload_len: usize = 4224;
+    const folded_file = try a.alloc(u8, 8 + folded_hdr.len + payload_len);
+    defer a.free(folded_file);
+    std.mem.writeInt(u64, folded_file[0..8], folded_hdr.len, .little);
+    @memcpy(folded_file[8 .. 8 + folded_hdr.len], folded_hdr);
+    @memset(folded_file[8 + folded_hdr.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ qloop.folded_filename, .data = folded_file });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const mt = try qloop.parseMeta(a, manifest);
+
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mtype| {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = mtype,
+            .expert_layout = .bf16_fused,
+            .quant_bits = 0,
+            .trunk_quant = null,
+            .expert_streaming = false,
+            .num_hidden_layers = 4,
+            .hidden_size = 16,
+            .hc_count = 1,
+            .full_attention_interval = 4,
+            .num_attention_heads = 1,
+            .num_key_value_heads = 1,
+            .head_dim = 16,
+            .attn_output_gate = false,
+            .linear_num_key_heads = 1,
+            .linear_key_head_dim = 16,
+            .linear_num_value_heads = 1,
+            .linear_value_head_dim = 16,
+            .num_experts = 2,
+            .shared_expert_intermediate_size = 16,
+            .loop = .{ .spec = .{ .enabled = true } },
+        };
+        const unprobed_bill = (try qload.residentLoadBytes(io, a, model_dir, &cfg, false, false)) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(u64, 16_384 + payload_len + (16 << 20)), unprobed_bill);
+
+        qflags.probeLoop(io, &cfg, model_dir, true);
+        try t.expect(cfg.loop.probed and cfg.loop.planned_active);
+        try t.expectEqual(@as(u32, 64), cfg.loop.folded_rate_n);
+        try t.expectEqual(@as(u64, payload_len + (16 << 20)), cfg.loop.resident_bytes);
+        try t.expect(cfg.loop.digest != mt.runtimeDigest(cfg.loop.spec));
+    }
+}
+
+test "qwen4_bill: V3-28, V3-29, V3-35 config bounds reject invalid hc_count, PLE conv state overflow, and out-of-vocab EOS across qwen4_exp and qwen4_moe" {
+    const t = std.testing;
+    const qcfg = @import("qwen4_config.zig");
+    const qfix = @import("qwen4_fixtures.zig");
+
+    // V3-28: hc_count == 0, > maxInt(c_int), or hc_count * hidden_size > maxInt(c_int).
+    const moe_base = "\"model_type\":\"qwen4_moe\",\"hidden_size\":2048,\"num_hidden_layers\":8,\"full_attention_interval\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":64,\"num_experts_per_tok\":8," ++
+        "\"moe_intermediate_size\":512,\"vocab_size\":151936,\"ple_layer_ids\":[]";
+    const exp_base = "\"model_type\":\"qwen4_exp\",\"hidden_size\":2560,\"num_hidden_layers\":8,\"full_attention_interval\":4," ++
+        "\"num_attention_heads\":24,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":64,\"num_experts_per_tok\":8," ++
+        "\"moe_intermediate_size\":512,\"vocab_size\":151936,\"ple_layer_ids\":[2]";
+
+    inline for (.{ exp_base, moe_base }) |base| {
+        try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ base ++ ",\"hc_count\":0}"));
+        try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ base ++ ",\"hc_count\":3000000000}"));
+        try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ base ++ ",\"hc_count\":2000000}"));
+    }
+
+    // V3-29: PLE conv kernel == 0, 70000 (ple_state_len * ple_width > maxInt(c_int)), and verify-window boundary (69905).
+    defer model_parse.setConfigOverrides(null);
+    model_parse.setConfigOverrides("{\"text_config\":{\"ple_conv_kernel_size\":0}}");
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides("{\"text_config\":{\"ple_conv_kernel_size\":70000}}");
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides("{\"text_config\":{\"ple_conv_kernel_size\":69905}}");
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides(null);
+    const moe_with_ple = "\"model_type\":\"qwen4_moe\",\"hidden_size\":2560,\"num_hidden_layers\":8,\"full_attention_interval\":4," ++
+        "\"num_attention_heads\":24,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":64,\"num_experts_per_tok\":8," ++
+        "\"moe_intermediate_size\":512,\"vocab_size\":151936,\"ple_layer_ids\":[2],\"ngram_size\":3,\"heads_per_ngram\":8";
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ moe_with_ple ++ ",\"ple_conv_kernel_size\":0}"));
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ moe_with_ple ++ ",\"ple_conv_kernel_size\":70000}"));
+    const moe_no_ple = "\"model_type\":\"qwen4_moe\",\"hidden_size\":2560,\"num_hidden_layers\":8,\"full_attention_interval\":4," ++
+        "\"num_attention_heads\":24,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":64,\"num_experts_per_tok\":8," ++
+        "\"moe_intermediate_size\":512,\"vocab_size\":151936,\"ple_layer_ids\":[],\"ngram_size\":3";
+    try expectError(error.InvalidQwen4Geometry, model_parse.parseConfigFromJson(t.allocator, "{" ++ moe_no_ple ++ ",\"ple_conv_kernel_size\":1000000000}"));
+
+    // V3-35: out-of-vocab eos_token_id rejected on nested text_config, root/flat config, and direct validateQwen4Config.
+    model_parse.setConfigOverrides("{\"text_config\":{\"vocab_size\":151936,\"eos_token_id\":999999}}");
+    try expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides("{\"text_config\":{\"vocab_size\":151936,\"eos_token_id\":151936}}");
+    try expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides("{\"text_config\":{\"vocab_size\":151936,\"eos_token_id\":[1,151936]}}");
+    try expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+
+    model_parse.setConfigOverrides("{\"eos_token_id\":999999,\"text_config\":{\"vocab_size\":151936,\"eos_token_id\":1}}");
+    try expectError(error.InvalidConfigField, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+    model_parse.setConfigOverrides("{\"eos_token_id\":[1,151936],\"text_config\":{\"vocab_size\":151936,\"eos_token_id\":1}}");
+    try expectError(error.InvalidConfigField, model_parse.parseConfigFromJson(t.allocator, qfix.shipped));
+
+    model_parse.setConfigOverrides(null);
+    const moe_oob = "\"model_type\":\"qwen4_moe\",\"hidden_size\":2048,\"num_hidden_layers\":4,\"full_attention_interval\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"num_experts\":64,\"num_experts_per_tok\":8," ++
+        "\"moe_intermediate_size\":512,\"ple_layer_ids\":[],\"vocab_size\":151936,\"eos_token_id\":999999";
+    try expectError(error.InvalidConfigField, model_parse.parseConfigFromJson(t.allocator, "{" ++ moe_oob ++ "}"));
+
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, qfix.shipped);
+    cfg.eos_token_ids[0] = cfg.vocab_size;
+    cfg.num_eos_tokens = 1;
+    try expectError(error.InvalidQwen4ConfigField, qcfg.validateQwen4Config(&cfg));
+    cfg.eos_token_ids[0] = 1;
+    cfg.ngram_eos = cfg.vocab_size;
+    try expectError(error.InvalidQwen4ConfigField, qcfg.validateQwen4Config(&cfg));
 }

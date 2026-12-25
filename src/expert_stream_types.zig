@@ -15,6 +15,47 @@ const prefetch_plan = @import("prefetch_plan.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const io_types = @import("expert_io_types.zig");
 pub const quant = @import("expert_quant.zig");
+
+/// Per-group overflow counts for a dry ranged split bank (`Ragged.initSplit`): gives every spillable rate group
+/// (`kept[g] > slots[g]`) its exact upper-bound spill `kept[g] -| slots[g]` so `sum(slots[g] + overflow[g]) ==
+/// sum(max(slots[g], kept[g])) <= PREFILL_MAX_EXPERTS` for models up to `PREFILL_MAX_EXPERTS` experts (e.g. 384-expert
+/// DeepSeek-V4.1), matching live `Engine.prepareSplit` pool-for-pool without starving trailing rate groups.
+/// If a model ever exceeds `max_experts`, reserves 1 spill slot per spillable group first before distributing the rest.
+pub fn drySplitOverflow(
+    kept: []const u32,
+    slots: []const u32,
+    max_experts: u32,
+    out: *[quant.rate_group_limit]u32,
+) []const u32 {
+    const count = kept.len;
+    std.debug.assert(count == slots.len and count <= quant.rate_group_limit);
+    out.* = @splat(0);
+    var cache_total: u32 = 0;
+    var want: [quant.rate_group_limit]u32 = @splat(0);
+    var want_total: u64 = 0;
+    for (0..count) |g| {
+        cache_total +|= slots[g];
+        want[g] = kept[g] -| slots[g];
+        want_total += want[g];
+    }
+    var room: u32 = max_experts -| cache_total;
+    if (want_total <= room) {
+        @memcpy(out[0..count], want[0..count]);
+        return out[0..count];
+    }
+    for (0..count) |g| {
+        if (want[g] > 0 and room > 0) {
+            out[g] = 1;
+            room -= 1;
+        }
+    }
+    for (0..count) |g| {
+        const extra = @min(want[g] -| out[g], room);
+        out[g] += extra;
+        room -= extra;
+    }
+    return out[0..count];
+}
 const plan_types = @import("expert_plan_types.zig");
 const call_mod = @import("expert_io_tp_call.zig");
 const split = @import("unit_split.zig");
@@ -955,6 +996,18 @@ pub const EngineClient = struct {
         f(@ptrCast(self), hook);
     }
 
+    pub fn attachTestFillPool(self: *EngineClient) !void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) bool, .{ .name = "sushi_expert_io_tp_test_attach_fill_pool" });
+        if (!f(@ptrCast(self))) return error.OutOfMemory;
+    }
+
+    pub fn destroyTestFillPool(self: *EngineClient) void {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const f = @extern(*const fn (*anyopaque) callconv(.c) void, .{ .name = "sushi_expert_io_tp_test_destroy_fill_pool" });
+        f(@ptrCast(self));
+    }
+
     pub fn acquireAliasLease(self: *EngineClient) !void {
         return call_mod.call("es_acquireAliasLease", .{@as(*anyopaque, @ptrCast(self))});
     }
@@ -1304,6 +1357,10 @@ pub const EngineClient = struct {
         return call_mod.call("es_startAsyncWarmCache", .{@as(*anyopaque, @ptrCast(self))});
     }
 
+    pub fn startPrefetch(self: *EngineClient, credit: PrefetchCredit) !void {
+        return call_mod.call("es_startPrefetch", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
     pub fn startPrefetchWithProbe(self: *EngineClient, tag: []const u8, pct: u8, auto: bool, lead_rows: u8, check_targets_zero: bool) ?ProbeReadingClient {
         var out: ProbeReadingClient = undefined;
         if (!call_mod.call("es_startPrefetchWithProbe", .{ @as(*anyopaque, @ptrCast(self)), tag, pct, auto, lead_rows, check_targets_zero, @as(*anyopaque, @ptrCast(&out)) })) return null;
@@ -1352,6 +1409,12 @@ pub const EngineClient = struct {
 
     pub fn setPrefetchCredit(self: *EngineClient, credit: PrefetchCredit) bool {
         return call_mod.call("es_setPrefetchCredit", .{ @as(*anyopaque, @ptrCast(self)), credit });
+    }
+
+    pub fn prefetchCredit(self: *const EngineClient) ?PrefetchCredit {
+        var out: PrefetchCredit = undefined;
+        if (!call_mod.call("es_prefetchCredit", .{ @as(*const anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(&out)) })) return null;
+        return out;
     }
 };
 

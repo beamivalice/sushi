@@ -8,7 +8,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index).
 
 ## Core rules
 
-- **Self-contained single HTML response**: assembled at build time with inline CSS, JS, logo, and DOMPurify 3.4.16 — zero framework, bundler, web font, or CDN. Page stays under 1 MiB (`tests/test_webui.sh`).
+- **Self-contained single HTML response**: assembled at build time with inline CSS, JS, logo, and DOMPurify 3.4.16 — zero framework, bundler, web font, or CDN. Page stays under 5 MiB (`tests/test_webui.sh`).
 - **Five views in one shell**: **Dashboard** (`/`, `/dashboard`), **Chat** (`/chat`), **Models** (`/models` Installed | `/downloads` Available), **Settings** (`/settings`), and **Board** (`/board`).
 - **CSS custom properties**: every color, duration, and easing lives in `:root` in `src/webui/styles.css`. Light and dark derive from the same tokens via `light-dark()`; `data-theme` (`system`, `day`, `night`, stored in `localStorage` `sushi-theme`) sets `color-scheme` only. Never rename existing tokens (charts and scripts depend on them); only add new ones.
 - **Contrast**: text meets WCAG AA (4.5:1) on its surface in both themes; focus rings, status pairs (`--info`, `--ok`, `--warn`, `--err` on their `-soft` washes), and chart series meet 3:1 (4.5:1 for status text pairs, checked by `tests/test_webui_theme.cjs`).

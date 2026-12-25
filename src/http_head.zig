@@ -232,7 +232,9 @@ pub const ParsedHead = struct {
     authorization: ?[]const u8 = null,
     authorization_multi: bool = false,
     x_api_key: ?[]const u8 = null,
+    x_api_key_multi: bool = false,
     x_goog_api_key: ?[]const u8 = null,
+    x_goog_api_key_multi: bool = false,
     x_ablation_key: ?[]const u8 = null,
     x_ablation_key_multi: bool = false,
     x_session_key: ?[]const u8 = null,
@@ -305,10 +307,10 @@ pub fn parse(head: []const u8) Error!ParsedHead {
                 if (out.authorization == null) out.authorization = field.value else out.authorization_multi = true;
             },
             .x_api_key => {
-                if (out.x_api_key == null) out.x_api_key = field.value;
+                if (out.x_api_key == null) out.x_api_key = field.value else out.x_api_key_multi = true;
             },
             .x_goog_api_key => {
-                if (out.x_goog_api_key == null) out.x_goog_api_key = field.value;
+                if (out.x_goog_api_key == null) out.x_goog_api_key = field.value else out.x_goog_api_key_multi = true;
             },
             .x_ablation_key => {
                 if (out.x_ablation_key == null) out.x_ablation_key = field.value else out.x_ablation_key_multi = true;

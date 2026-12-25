@@ -367,12 +367,14 @@
       const badCwd = cwd !== "" && (cwd.startsWith("/") || cwd.split("/").includes(".."));
       cwdRow.setError(badCwd ? "Must be a relative path inside the workspace root." : "");
 
-      const maxTurns = Number(fMaxTurns.value.trim());
-      const badTurns = !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 256;
+      const maxTurnsRaw = fMaxTurns.value.trim();
+      const maxTurns = maxTurnsRaw === "" ? NaN : Number(maxTurnsRaw);
+      const badTurns = Boolean(fMaxTurns.validity?.badInput) || !Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 256;
       turnsRow.setError(badTurns ? "Enter a whole number from 1 to 256." : "");
 
-      const compactAt = Number(fCompactAt.value.trim());
-      const badCompact = !Number.isInteger(compactAt) || (compactAt !== 0 && (compactAt < 50 || compactAt > 98));
+      const compactRaw = fCompactAt.value.trim();
+      const compactAt = compactRaw === "" ? NaN : Number(compactRaw);
+      const badCompact = Boolean(fCompactAt.validity?.badInput) || !Number.isInteger(compactAt) || (compactAt !== 0 && (compactAt < 50 || compactAt > 98));
       compactRow.setError(badCompact ? "Enter 0 (off) or 50–98." : "");
 
       if (badName || !prompt || badCwd || badTurns || badCompact) return;

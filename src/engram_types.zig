@@ -102,6 +102,11 @@ pub const Hash = struct {
         return st.bitReinterpret(Hash, try localEngram().Hash.init(e, pad));
     }
 
+    pub fn initWithPrimes(e: Geometry, pad: u32, explicit_primes: ?*const [max_modules][MAX_COLS]u64) anyerror!Hash {
+        if (comptime split.call_engram_extern) return engram_call.hashInitWithPrimes(e, pad, explicit_primes);
+        return st.bitReinterpret(Hash, try localEngram().Hash.initWithPrimes(e, pad, explicit_primes));
+    }
+
     pub fn cols(self: *const Hash) u32 {
         return (self.max_ngram - 1) * self.heads;
     }

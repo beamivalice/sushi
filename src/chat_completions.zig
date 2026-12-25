@@ -52,6 +52,57 @@ fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: [
     return chat_mod.continuationRequested(messages);
 }
 
+pub const MAX_PREDICTION_BYTES: usize = 256 * 1024;
+
+/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 scalar value.
+fn utf8Floor(s: []const u8, max_bytes: usize) usize {
+    if (s.len <= max_bytes) return s.len;
+    var n = max_bytes;
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
+
+/// Extracts the plain text from OpenAI `prediction: {"type": "content", "content": string | [{type: "text", text}]}`.
+/// Bounds output to `MAX_PREDICTION_BYTES` on a valid UTF-8 boundary before allocation.
+/// Returns `null` when absent, non-content, or empty. Never fails on unknown shapes so requests remain compatible.
+pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.Value) !?[]u8 {
+    const val = val_opt orelse return null;
+    if (val != .object) return null;
+    const ty = val.object.get("type") orelse return null;
+    if (ty != .string or !std.mem.eql(u8, ty.string, "content")) return null;
+    const content = val.object.get("content") orelse return null;
+    switch (content) {
+        .string => |s| {
+            const n = utf8Floor(s, MAX_PREDICTION_BYTES);
+            if (n == 0) return null;
+            return try allocator.dupe(u8, s[0..n]);
+        },
+        .array => |arr| {
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            for (arr.items) |item| {
+                if (out.items.len >= MAX_PREDICTION_BYTES) break;
+                if (item != .object) continue;
+                const it_ty = item.object.get("type") orelse continue;
+                if (it_ty != .string or !std.mem.eql(u8, it_ty.string, "text")) continue;
+                const txt = item.object.get("text") orelse continue;
+                if (txt != .string or txt.string.len == 0) continue;
+                const rem = MAX_PREDICTION_BYTES - out.items.len;
+                const n = utf8Floor(txt.string, rem);
+                if (n == 0) break;
+                try out.appendSlice(allocator, txt.string[0..n]);
+                if (n < txt.string.len) break;
+            }
+            if (out.items.len == 0) {
+                out.deinit(allocator);
+                return null;
+            }
+            return try out.toOwnedSlice(allocator);
+        },
+        else => return null,
+    }
+}
+
 pub fn handleChatCompletions(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -156,6 +207,25 @@ pub fn handleChatCompletions(
     var stop_sequences = std.ArrayList([]const u8).empty;
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
+
+    // OpenAI Predicted Outputs (`prediction: {type: "content", content: "..." | [{type: "text", text: "..."}]}`).
+    // Pure lossless lookup hint: tokenized without special tokens and passed to BurstEdit/lookup index only.
+    const prediction_text = try parsePredictionContent(allocator, root.get("prediction"));
+    defer if (prediction_text) |pt| allocator.free(pt);
+    var prediction_ids: []u32 = &.{};
+    defer if (prediction_ids.len > 0) allocator.free(prediction_ids);
+    if (prediction_text) |pt| {
+        if (pt.len > 0) {
+            if (tok.encodeRequest(allocator, pt)) |enc| {
+                if (enc.len > 65536) {
+                    prediction_ids = allocator.dupe(u32, enc[0..65536]) catch &.{};
+                    allocator.free(enc);
+                } else {
+                    prediction_ids = enc;
+                }
+            } else |_| {}
+        }
+    }
 
     // Always report the pack that actually serves this request (never echo an alias or raw path).
     const model_name_raw = request_policy.servedModelId(lm, config);
@@ -263,10 +333,10 @@ pub fn handleChatCompletions(
     // `return_progress`: prompt processing progress chunks on the stream.
     const return_progress = req.returnProgress();
 
-    // Thinking opt-ins: the OpenAI-standard `reasoning_effort` string (top-level,
-    // or nested in `chat_template_kwargs`) and the vendor `enable_thinking` bool
-    // (top-level, or nested in `chat_template_kwargs`).
-    // Either switch turns thinking on; effort "none" alone never does.
+    // Thinking opt-ins: `reasoning_effort` (top-level, `reasoning.effort`, or
+    // `chat_template_kwargs.reasoning_effort`) and enable switches (`enable_thinking`,
+    // `thinking`, `reasoning.enabled`, or `chat_template_kwargs.enable_thinking`).
+    // Either switch turns thinking on; effort "none"/"off" alone never does.
     // A request naming NEITHER takes the arch default (off for every arch but
     // the ones whose vendor documents thinking-on).
     const effort_snap = effort_mod.snapshot();
@@ -415,6 +485,7 @@ pub fn handleChatCompletions(
         .thought = armed.thoughtPtr(),
         .request_id = req_id,
         .return_progress = return_progress,
+        .prediction_ids = prediction_ids,
     };
     if (is_stream) {
         handleStreamingGeneration(allocator, stream, job, include_usage) catch |err| {
@@ -1995,5 +2066,63 @@ test "issue #698: handleChatCompletions honors chat_template_kwargs.reasoning_ef
         try std.testing.expect(driver.captured_prompt != null);
         try std.testing.expect(std.mem.indexOf(u8, driver.captured_prompt.?, tc.want_header) != null);
         try std.testing.expectEqual(tc.want_notice, std.mem.indexOf(u8, raw, "X-Sushi-Effort-Notice:") != null);
+    }
+}
+
+test "chat_completions: parsePredictionContent supports OpenAI string, text-parts array, and ignores empty/unknown" {
+    const a = std.testing.allocator;
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":\"fn main() {}\"}", .{});
+        defer p.deinit();
+        const got = (try parsePredictionContent(a, p.value)).?;
+        defer a.free(got);
+        try std.testing.expectEqualStrings("fn main() {}", got);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"line1\\n\"},{\"type\":\"image\",\"text\":\"skip\"},{\"type\":\"text\",\"text\":\"line2\"}]}", .{});
+        defer p.deinit();
+        const got = (try parsePredictionContent(a, p.value)).?;
+        defer a.free(got);
+        try std.testing.expectEqualStrings("line1\nline2", got);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"other\",\"content\":\"abc\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
+    }
+    {
+        const p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"content\",\"content\":\"\"}", .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
+    }
+    try std.testing.expect((try parsePredictionContent(a, null)) == null);
+
+    // Cap at MAX_PREDICTION_BYTES on a valid UTF-8 boundary (no mid-codepoint split).
+    {
+        const raw = try a.alloc(u8, MAX_PREDICTION_BYTES + 128);
+        defer a.free(raw);
+        @memset(raw, 'a');
+        // Place a 3-byte UTF-8 sequence ("€" = E2 82 AC) straddling MAX_PREDICTION_BYTES.
+        raw[MAX_PREDICTION_BYTES - 1] = 0xE2;
+        raw[MAX_PREDICTION_BYTES] = 0x82;
+        raw[MAX_PREDICTION_BYTES + 1] = 0xAC;
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(a);
+        try obj.put(a, "type", .{ .string = "content" });
+        try obj.put(a, "content", .{ .string = raw });
+        const got = (try parsePredictionContent(a, .{ .object = obj })).?;
+        defer a.free(got);
+        try std.testing.expectEqual(@as(usize, MAX_PREDICTION_BYTES - 1), got.len);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(got));
+    }
+    // Malformed shapes (non-object, non-string/array content, missing text) return null with zero leaks.
+    for ([_][]const u8{
+        "123",
+        "{\"type\":\"content\",\"content\":42}",
+        "{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":99}]}",
+    }) |bad| {
+        const p = try std.json.parseFromSlice(std.json.Value, a, bad, .{});
+        defer p.deinit();
+        try std.testing.expect((try parsePredictionContent(a, p.value)) == null);
     }
 }

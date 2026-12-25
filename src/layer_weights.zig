@@ -894,8 +894,12 @@ pub const TrellisLayerIndex = struct {
             const after_layers = after_prefix[layers_mid.len..];
             const dot = std.mem.indexOfScalar(u8, after_layers, '.') orelse continue;
             const num_str = after_layers[0..dot];
-            // Match exact canonical `{d}` formatting (no leading sign, no leading zeros unless "0").
-            if (num_str.len == 0 or num_str[0] < '0' or num_str[0] > '9' or (num_str.len > 1 and num_str[0] == '0')) continue;
+            // Match exact canonical `{d}` formatting (ASCII digits only, no leading zeros unless "0").
+            if (num_str.len == 0 or (num_str.len > 1 and num_str[0] == '0')) continue;
+            const all_digits = for (num_str) |ch| {
+                if (ch < '0' or ch > '9') break false;
+            } else true;
+            if (!all_digits) continue;
             const rest = after_layers[dot..];
             if (!std.mem.startsWith(u8, rest, switch_mid)) continue;
             const layer = std.fmt.parseInt(u32, num_str, 10) catch continue;
@@ -928,8 +932,8 @@ fn addTrellisSwitchEntry(
 ) !void {
     const arr = value_ptr.*;
     const shape = mlx.getShape(arr);
-    if (shape.len > 4) return error.TrellisGeometry;
-    var dims: [4]u64 = undefined;
+    if (shape.len > 5) return error.TrellisGeometry;
+    var dims: [5]u64 = undefined;
     for (shape, 0..) |d, i| {
         if (d <= 0) return error.TrellisGeometry;
         dims[i] = @intCast(d);
@@ -995,6 +999,7 @@ pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: 
             experts = @intCast(sh[0]);
         }
         try plan.finish(experts, config.num_experts_per_tok, config.expert_streaming, config.num_experts);
+        if (plan.tile_order) |ord| if (ord != config.expert_tile_order) return error.TrellisGeometry;
         if (config.moe_n_group > 1 and (plan.grouped.? or experts != config.num_experts)) return error.TrellisRouterGroupsUnsupported;
         var ragged: ?sushi_trellis.Ragged = null;
         if (plan.grouped.?) {
@@ -2291,6 +2296,41 @@ test "L7 differential parity: TrellisLayerIndex + loadSwitchMlpBankIndexed match
         loadSwitchMlpBank(&w_ref, &buf, "model", 1, true, &cfg, s),
         loadSwitchMlpBankIndexed(&w_idx, &buf, "model", 1, true, &cfg, s, &trellis_idx),
     );
+}
+
+test "TrellisLayerIndex.build ignores underscored and noncanonical layer numbers" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var w = Weights.init(alloc);
+    defer w.deinit();
+
+    const put = struct {
+        fn add(weights: *Weights, name: []const u8, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, &[_]c_int{ 1, 16 }, 2, .float16, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.add;
+
+    try put(&w, "model.layers.12.mlp.switch_mlp.gate_proj.suh", s);
+    try put(&w, "model.layers.1_2.mlp.switch_mlp.gate_proj.suh", s);
+    try put(&w, "model.layers.12_.mlp.switch_mlp.gate_proj.suh", s);
+    try put(&w, "model.layers.012.mlp.switch_mlp.gate_proj.suh", s);
+    try put(&w, "model.layers.+12.mlp.switch_mlp.gate_proj.suh", s);
+
+    var idx = try TrellisLayerIndex.build(alloc, &w, "model");
+    defer idx.deinit();
+
+    const entries = idx.layerEntries(12);
+    try t.expectEqual(@as(usize, 1), entries.len);
+    try t.expectEqualStrings("model.layers.12.mlp.switch_mlp.gate_proj.suh", entries[0].key);
 }
 
 test "Cooler indexed switch bank drops each copied group and pins the fourth layer" {

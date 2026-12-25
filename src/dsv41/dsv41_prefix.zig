@@ -261,8 +261,9 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
 }
 
 /// Makes the request's state `cp` over the first `cp.pos` of `ids`; the checkpoint's arrays are shared.
-/// Accepts checkpoints written with either `dspark` on or off, remapping trunk window rings across
-/// `window` <-> `window + ring_slack` and ignoring/zeroing optional DSpark stage rings.
+/// Accepts checkpoints written with either `dspark` on or off and any valid verify slack (`0` or
+/// `ring_slack..=max_verify_slack`), remapping trunk window rings across `window + src_slack` <->
+/// `window + dst_slack` and ignoring/zeroing optional DSpark stage rings.
 pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []const u32) !void {
     if (cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
     const total_slots = cp.layers.len / 2;
@@ -280,7 +281,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         if (cp.layers.len >= 2 and store.present(cp.layers[0].conv_state)) {
             const w0 = store.dim(cp.layers[0].conv_state, 0);
             if (w0 == m.cfg.window) break :blk false;
-            if (w0 != m.cfg.window + cfg_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+            if (!cfg_mod.isValidWindowCap(w0, m.cfg.window)) return error.Dsv41CheckpointMismatch;
         }
         if (expected_extra) |exp_e| {
             if (total_slots == cur_base + exp_e) break :blk cur_has_ds;
@@ -292,7 +293,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const no_ds_base = store.slotCountFor(&m.cfg, false);
         if (total_slots > no_ds_base) {
             if (m.cfg.n_mtp == 0) break :blk false;
-            // With `w0 == window + ring_slack`, `extra_rings[0]` carries `ring_slack` rows while DSpark `ds[0]` is always `cfg.window` rows.
+            // With `w0 > window` (verify slack in `ring_slack..=max_verify_slack`), `extra_rings[0]` carries verify slack rows while DSpark `ds[0]` is always `cfg.window` rows.
             const first = cp.layers[2 * no_ds_base].conv_state;
             break :blk total_slots >= no_ds_base + m.cfg.n_mtp and store.present(first) and store.dim(first, 0) == m.cfg.window;
         }
@@ -316,10 +317,10 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const e0 = slots[saved_base][0];
         if (!store.present(e0)) return error.Dsv41CheckpointMismatch;
         const ew = store.dim(e0, 0);
-        if (ew != base_extra_win and ew != base_extra_win + cfg_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        if (!cfg_mod.isValidWindowCap(ew, base_extra_win)) return error.Dsv41CheckpointMismatch;
         break :blk ew;
     } else base_extra_win;
-    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) cfg_mod.ring_slack else 0);
+    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) @as(usize, cfg_mod.verifySlack()) else 0);
     for (slots[saved_base..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -987,7 +988,7 @@ const Into = struct {
                 const ls = &st.layers[layer_idx];
                 const src_rows: usize = @intCast(t.shape[0]);
                 if (src_rows != ls.win.cap) {
-                    if (src_rows != c.window and src_rows != c.window + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                    if (!cfg_mod.isValidWindowCap(src_rows, c.window)) return self.fail(error.Dsv41CheckpointMismatch);
                     if (self.remap_src_cap != 0 and self.remap_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
                     self.remap_src_cap = src_rows;
                     const buf = self.allocRingStage(&self.remap_wins[layer_idx], src_rows, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
@@ -1015,7 +1016,7 @@ const Into = struct {
             const src_rows: usize = @intCast(t.shape[0]);
             if (src_rows != ls.win.cap) {
                 const base_ew = self.m.extraRingWindow();
-                if (src_rows != base_ew and src_rows != base_ew + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                if (!cfg_mod.isValidWindowCap(src_rows, base_ew)) return self.fail(error.Dsv41CheckpointMismatch);
                 if (self.remap_extra_src_cap != 0 and self.remap_extra_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
                 self.remap_extra_src_cap = src_rows;
                 if (self.remap_extra == null) {
@@ -2403,4 +2404,131 @@ test "dsv41 prefix: --no-mtp + lookup_spec omits st.ds from slotCount and diskLa
     const dspark_fixed = dc.stateFixedBytesWith(true, true);
     try t.expectEqual(plain_fixed + @as(u64, dc.layers) * cfg_mod.ring_slack * dc.head_dim * cfg_mod.act_bytes, lookup_fixed);
     try t.expectEqual(lookup_fixed + @as(u64, dc.n_mtp) * dc.window * dc.head_dim * cfg_mod.act_bytes, dspark_fixed);
+}
+
+test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->16, and 16->64" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved_ov = seam.*;
+    defer seam.* = saved_ov;
+
+    var c: cfg_mod.Config = .{
+        .layers = 2,
+        .window = 4,
+        .head_dim = 4,
+        .index_head_dim = 4,
+        .kv_sources = 0b01,
+        .index_sources = 0b01,
+    };
+    c.ratios[0] = 4;
+    c.ratios[1] = 1;
+
+    const pos: usize = 6; // live window rows are logical positions [2, 6)
+    const ids = [_]u32{ 10, 11, 12, 13, 14, 15 };
+
+    const seedModel = struct {
+        fn run(cfg: *const cfg_mod.Config, stream: mlx.mlx_stream, slack: u32) !dsv41_model.Model {
+            const cap: usize = cfg.window + slack;
+            const layers = try testing.allocator.alloc(store.LState, 2);
+            errdefer testing.allocator.free(layers);
+            layers[0] = .{
+                .win = try store.Ring.init(cap, cfg.head_dim, .float32, stream),
+                .comp = .{ .width = cfg.head_dim, .dtype = .float32, .pack = null },
+                .idx_k = .{ .width = cfg.index_head_dim, .dtype = .float32, .pack = null },
+            };
+            layers[1] = .{ .win = try store.Ring.init(cap, cfg.head_dim, .float32, stream) };
+            var mdl: dsv41_model.Model = .{
+                .gpa = testing.allocator,
+                .s = stream,
+                .cfg = cfg.*,
+                .act = .float32,
+                .qat_on = false,
+                .lookup_spec = true,
+                .embed = undefined,
+                .head = undefined,
+                .norm = store.none,
+                .layers = &.{},
+                .rope_plain = undefined,
+                .rope_yarn = undefined,
+                .dec_state = .{ .gpa = testing.allocator, .layers = layers, .n = pos },
+            };
+            try store.reserveStateWith(&mdl.dec_state.?, cfg, .float32, false, true, 8, stream);
+            // Populate each layer's live window slots `p % cap` for p in [pos - window .. pos).
+            for (mdl.dec_state.?.layers, 0..) |*ls, li| {
+                const raw = try mlx.engine.hostWritable(ls.win.buf.array);
+                const floats: []f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+                @memset(floats, 0);
+                for (pos - cfg.window..pos) |p| {
+                    const slot = p % ls.win.cap;
+                    for (0..cfg.head_dim) |d| {
+                        floats[slot * cfg.head_dim + d] = @floatFromInt(li * 1000 + p * 10 + d + 1);
+                    }
+                }
+            }
+            {
+                var sc = store.Scope.plain(testing.allocator, stream);
+                defer sc.deinit();
+                const vals = [_]f32{ 1.5, 2.5, 3.5, 4.5 };
+                const row_a = blk: {
+                    const host = mlx.engine.enter(stream);
+                    defer host.end();
+                    break :blk try mlx.newData(&vals, &[_]c_int{ 1, 4 }, .float32);
+                };
+                defer _ = mlx.mlx_array_free(row_a);
+                try mdl.dec_state.?.layers[0].comp.?.append(&sc, row_a);
+                try mdl.dec_state.?.layers[0].idx_k.?.append(&sc, row_a);
+            }
+            return mdl;
+        }
+    }.run;
+
+    const verifyLiveRows = struct {
+        fn check(mdl: *dsv41_model.Model, expect_slack: u32) !void {
+            const st = mdl.dec_state.?;
+            try testing.expectEqual(pos, st.n);
+            const expect_cap: usize = mdl.cfg.window + expect_slack;
+            for (st.layers, 0..) |*ls, li| {
+                try testing.expectEqual(expect_cap, ls.win.cap);
+                const raw = try mlx.engine.hostWritable(ls.win.buf.array);
+                const floats: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, raw));
+                for (pos - mdl.cfg.window..pos) |p| {
+                    const slot = p % expect_cap;
+                    for (0..mdl.cfg.head_dim) |d| {
+                        const want: f32 = @floatFromInt(li * 1000 + p * 10 + d + 1);
+                        try testing.expectEqual(want, floats[slot * mdl.cfg.head_dim + d]);
+                    }
+                }
+            }
+        }
+    }.check;
+
+    const cases = [_]struct { src_slack: u32, dst_slack: u32 }{
+        .{ .src_slack = 64, .dst_slack = 64 },
+        .{ .src_slack = 64, .dst_slack = 16 },
+        .{ .src_slack = 16, .dst_slack = 64 },
+    };
+    for (cases) |tc| {
+        seam.* = .{ .enabled = tc.src_slack > cfg_mod.ring_slack, .max_rows = tc.src_slack, .exact_t0 = true };
+        var src_m = try seedModel(&c, s, tc.src_slack);
+        defer if (src_m.dec_state) |*ds| ds.deinit();
+        defer if (src_m.placeholder) |ph| {
+            _ = mlx.mlx_array_free(ph);
+        };
+        var cp = try capture(testing.allocator, &src_m, pos);
+        defer cp.deinit(testing.allocator);
+
+        seam.* = .{ .enabled = tc.dst_slack > cfg_mod.ring_slack, .max_rows = tc.dst_slack, .exact_t0 = true };
+        var dst_m = try seedModel(&c, s, tc.dst_slack);
+        defer if (dst_m.dec_state) |*ds| ds.deinit();
+        defer if (dst_m.placeholder) |ph| {
+            _ = mlx.mlx_array_free(ph);
+        };
+        dst_m.dec_state.?.reset();
+        try restore(&dst_m, &cp, &ids);
+        try verifyLiveRows(&dst_m, tc.dst_slack);
+    }
 }

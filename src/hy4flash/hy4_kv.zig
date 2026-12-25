@@ -993,34 +993,62 @@ pub fn restoreDest(env: KvEnv, req_: ReqMut, l: usize, field: usize, row: usize,
 /// rows written into point array `i` of layer `l`, which must be all the point holds at the state's width.
 pub fn restoreEnd(env: KvEnv, req_: ReqMut, pos: usize, ids: []const u32, rows: []const [point_arrays]usize) !void {
     const n = env.config.layers;
-    if (ids.len < pos or rows.len != n) return error.Hy4PointMismatch;
+    if (n > max_layers or ids.len < pos or rows.len != n) return error.Hy4PointMismatch;
     const g: usize = env.config.indexer.group;
     const scaled = req_.kv.*.scheme != .off;
+    const w = env.config.window;
+
+    // Pass 1: pure read-only validation of every layer, buffer, and bound before any mutation.
     for (req_.state[0..n], rows, 0..) |*st, got, l| {
         if (env.layers[l].indexer != null) {
+            if (g == 0) return error.Hy4PointMismatch;
             const want = [point_arrays]usize{ pos, pos, if (scaled) pos else 0, pos / g, pos % g };
             if (!std.mem.eql(usize, &want, &got)) return error.Hy4PointMismatch;
             if (st.rows == null or pos > st.rows.?.cap) return error.Hy4PointMismatch;
-            st.rows.?.used = pos;
-            if (pos / g > 0) {
-                if (st.pooled == null or pos / g > st.pooled.?.cap) return error.Hy4PointMismatch;
-                st.pooled.?.used = pos / g;
-            } else if (st.pooled) |*p| p.used = 0;
-            const next_open: ?Arr = if (pos % g > 0)
-                try headRows(st.open_buf orelse return error.Hy4PointMismatch, pos % g, env.s)
-            else
-                null;
-            if (st.open) |o| api.free(o);
-            st.open = next_open;
+            if (pos / g > 0 and (st.pooled == null or pos / g > st.pooled.?.cap)) return error.Hy4PointMismatch;
+            if (pos % g > 0) {
+                const ob = st.open_buf orelse return error.Hy4PointMismatch;
+                if (ob.ctx == null) return error.Hy4PointMismatch;
+                const osh = api.getShape(ob);
+                if (osh.len != 2 or osh[0] < 0 or pos % g > @as(usize, @intCast(osh[0]))) return error.Hy4PointMismatch;
+            }
             continue;
         }
-        const w = env.config.window;
         const want = [point_arrays]usize{ w, w, if (scaled) w else 0, 0, 0 };
         if (!std.mem.eql(usize, &want, &got)) return error.Hy4PointMismatch;
+        if (st.c == null or st.c.?.ctx == null or st.k_pe == null or st.k_pe.?.ctx == null) return error.Hy4PointMismatch;
+        if (scaled and (st.c_scales == null or st.c_scales.?.ctx == null)) return error.Hy4PointMismatch;
+        if (pos > std.math.maxInt(@TypeOf(st.ring))) return error.Hy4PointMismatch;
+    }
+
+    // Pass 2: fallible allocations (history capacity and open-group views) with rollback on error.
+    const hist_gpa = req_.gpa orelse env.gpa;
+    try req_.history.ensureUnusedCapacity(hist_gpa, pos);
+    var next_open: [max_layers]?Arr = @splat(null);
+    errdefer for (next_open[0..n]) |o| if (o) |a| api.free(a);
+    for (req_.state[0..n], 0..) |*st, l| {
+        if (env.layers[l].indexer != null and pos % g > 0) {
+            next_open[l] = try headRows(st.open_buf.?, pos % g, env.s);
+        }
+    }
+
+    // Pass 3: infallible commit.
+    for (req_.state[0..n], 0..) |*st, l| {
+        if (env.layers[l].indexer != null) {
+            st.rows.?.used = pos;
+            if (pos / g > 0) {
+                st.pooled.?.used = pos / g;
+            } else if (st.pooled) |*p| {
+                p.used = 0;
+            }
+            if (st.open) |o| api.free(o);
+            st.open = next_open[l];
+            continue;
+        }
         st.ring = @intCast(pos);
     }
     req_.pos.* = pos;
-    try appendHistory(env, req_, ids[0..pos]);
+    for (ids[0..pos]) |id| req_.history.appendAssumeCapacity(env.historyId(id));
 }
 
 pub fn mark(env: KvEnv, req_: ReqMut) !Mark {

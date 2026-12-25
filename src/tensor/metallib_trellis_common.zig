@@ -1555,7 +1555,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
 
         // COUNTED_NORM FC conversions (present on _rms): avoid stack-spilling `tx[PP][4]` (up to 1 KiB/thread)
         // by reading L1-hot `fin` in two register-only passes while keeping exact fma/rsqrt/mul order.
-        s = try replaceOptAlloc(a, s, "constexpr uint NB = uint(ODIM) / 128u;\n    constexpr uint PAIRS = uint(ROWS) * NB;\n    constexpr uint PP = (PAIRS + SGS - 1u) / SGS;\n    static_assert(NB <= 32u, \"a row's block sums are one simdgroup's lanes\");\n    threadgroup float t_sums[uint(ROWS) * 32u];\n    threadgroup float t_inv[ROWS];", "const uint NB = uint(ODIM) / 128u;\n    const uint PAIRS = uint(ROWS) * NB;\n    const uint PP = (PAIRS + SGS - 1u) / SGS;\n    threadgroup float t_sums[uint(ROW_CAP) * 32u];\n    threadgroup float t_inv[ROW_CAP];");
+        s = try replaceOptAlloc(a, s, "constexpr uint NB = uint(ODIM) / 128u;\n    constexpr uint PAIRS = uint(ROWS) * NB;\n    constexpr uint PP = (PAIRS + SGS - 1u) / SGS;\n    static_assert(NB <= 32u, \"a row's block sums are one simdgroup's lanes\");\n    threadgroup float *const t_sums = tgm;\n    threadgroup float *const t_inv = tgm + uint(ROWS) * 32u;", "const uint NB = uint(ODIM) / 128u;\n    const uint PAIRS = uint(ROWS) * NB;\n    const uint PP = (PAIRS + SGS - 1u) / SGS;\n    threadgroup float *const t_sums = tgm;\n    threadgroup float *const t_inv = tgm + uint(ROWS) * 32u;");
         s = try replaceOptAlloc(a, s,
             \\    for (uint i = lid; i < uint(ROWS) * 32u; i += SGS * 32u) t_sums[i] = 0.0f;
             \\    float tx[PP][4];

@@ -51,7 +51,7 @@ const block_drafter_names: []const u8 = blk: {
 };
 
 /// Verifier rows a round can carry: the largest block draft plus the always-committed token, plus a zero bucket.
-pub const rows_cap = 18;
+pub const rows_cap = 65;
 
 /// One request's speculative figures.
 pub const Totals = struct {

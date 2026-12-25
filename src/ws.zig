@@ -378,7 +378,16 @@ pub const version = "13";
 /// Perform the server-side handshake. Writes the 101 response, or the 426 refusal of a version it does not speak
 /// (RFC 6455 §4.2.1, §4.4), which names the one it does.
 pub fn handshake(conn: Transport, headers: []const u8) !void {
-    const key = http_head.value(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
+    // RFC 6455 §4.1 / §4.2.1: `Sec-WebSocket-Key` is a single header whose value is the
+    // standard base64 encoding of a 16-byte nonce (24 base64 characters).
+    var keys = http_head.fields(headers, "Sec-WebSocket-Key");
+    const key = keys.next() orelse return error.WsHandshake;
+    if (keys.next() != null) return error.WsHandshake;
+    if (key.len != 24) return error.WsHandshake;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(key) catch return error.WsHandshake;
+    if (dec_len != 16) return error.WsHandshake;
+    var nonce: [16]u8 = undefined;
+    std.base64.standard.Decoder.decode(&nonce, key) catch return error.WsHandshake;
     // `Sec-WebSocket-Version` is a single field, not a list (RFC 6455 §4.1, RFC 9110 §5.3): a second one — even the
     // same version twice — is no request this server speaks, so it is refused like any other version.
     var versions = http_head.fields(headers, "Sec-WebSocket-Version");
@@ -432,6 +441,30 @@ test "handshake answers 101 for version 13, and 426 naming 13 for any other" {
         try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
         try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
     }
+}
+
+test "repro: handshake rejects malformed, wrong-length, and duplicate Sec-WebSocket-Key" {
+    const a = testing.allocator;
+    const base = "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n";
+    for ([_][]const u8{
+        base ++ "\r\n",
+        base ++ "Sec-WebSocket-Key: not-base64\r\n\r\n",
+        base ++ "Sec-WebSocket-Key: YWJj\r\n\r\n",
+        base ++ "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAAA\r\n\r\n", // 24 chars -> 18 decoded bytes, not 16
+        base ++ "Sec-WebSocket-Key: !!!!!!!!!!!!!!!!!!!!!!==\r\n\r\n",
+        base ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        base ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n",
+    }) |wire| {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        try expectError(error.WsHandshake, handshake(Transport.from(MockConn, &mock), wire));
+        try testing.expectEqual(@as(usize, 0), mock.write_buf.items.len);
+    }
+    // Valid RFC 6455 16-byte nonce succeeds with 101.
+    var mock = MockConn.init(a, "");
+    defer mock.deinit();
+    try handshake(Transport.from(MockConn, &mock), base ++ "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 101 Switching Protocols\r\n"));
 }
 
 test "handshake refuses duplicate Sec-WebSocket-Version fields with 426" {

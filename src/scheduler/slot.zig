@@ -542,6 +542,8 @@ pub const SubmitParams = struct {
     prompt_ids: []const u32,
     /// Full original prompt for lookup/prefill; defaults to `prompt_ids` when null.
     full_prompt: ?[]const u32 = null,
+    /// Optional tokenized OpenAI `prediction` content for lossless BurstEdit lookup drafting.
+    prediction_ids: []const u32 = &.{},
     cached_tokens: u32 = 0,
     has_tools: bool = false,
     /// Final resolved thinking mode after request overrides and model defaults.
@@ -678,6 +680,7 @@ pub const Slot = struct {
 
     // ── Submission config (owned slices freed in `deinit`) ──
     full_prompt: []u32,
+    prediction_ids: []u32 = &.{},
     sampling: SamplingParams,
     eos_token_ids: []u32,
     max_tokens: u32,
@@ -794,6 +797,8 @@ pub const Slot = struct {
         const full_prompt_src = params.full_prompt orelse params.prompt_ids;
         const full_prompt_owned = try allocator.dupe(u32, full_prompt_src);
         errdefer allocator.free(full_prompt_owned);
+        const prediction_owned: []u32 = if (params.prediction_ids.len > 0) try allocator.dupe(u32, params.prediction_ids) else &.{};
+        errdefer if (prediction_owned.len > 0) allocator.free(prediction_owned);
         const media_chain_owned = try allocator.dupe(prefix_policy.MediaSpan, params.media_chain);
         errdefer allocator.free(media_chain_owned);
         const media_start = firstMediaPlaceholder(
@@ -830,6 +835,7 @@ pub const Slot = struct {
             .ctx = undefined, // bound below once slot is in stable heap storage
             .legacy_gen = null,
             .full_prompt = full_prompt_owned,
+            .prediction_ids = prediction_owned,
             .sampling = params.sampling,
             .eos_token_ids = eos_owned,
             .max_tokens = params.max_tokens,
@@ -904,6 +910,7 @@ pub const Slot = struct {
         if (self.deferred_media) |d| d.deinit();
         if (self.mrope.pos) |mp| self.allocator.free(mp);
         self.allocator.free(self.full_prompt);
+        if (self.prediction_ids.len > 0) self.allocator.free(self.prediction_ids);
         self.allocator.free(self.media_chain);
         self.allocator.free(self.eos_token_ids);
         if (self.error_code) |code| {
@@ -2393,4 +2400,134 @@ test "slot: installRespelledPrompt replaces prompt and media coordinates without
     try testing.expectEqual(@as(?usize, 6), slot.media_start);
     try testing.expectEqual(@as(u32, 8), slot.max_tokens);
     try testing.expectEqual(@as(u64, 14), slot.prefill_progress.total.load(.acquire));
+}
+
+test "repro: generate commitForcedTokens checks stop on pending==null spec/batched exit" {
+    const a = testing.allocator;
+    const eos = [_]u32{2};
+    const forced = [_]u32{ 99, 100 };
+
+    // 1. Pending EOS with pending == null (spec/batched exit): must stop without forwarding or emitting.
+    {
+        var gen: Generator = undefined;
+        gen.pending = null;
+        gen.next_token_id = 2;
+        gen.eos_token_ids = &eos;
+        gen.step = 5;
+        gen.max_tokens = 100;
+        gen.completion_tokens = 5;
+        gen.consecutive_pad = 0;
+        gen.done = false;
+        gen.finish_reason = "stop";
+        gen.finish_details = null;
+        gen.stop_token = null;
+        gen.timeout_ns = 0;
+        gen.generated_ids = .empty;
+        gen.stall = .{};
+        defer gen.generated_ids.deinit(a);
+
+        const res = try gen.commitForcedTokens(a, &forced);
+        defer a.free(res.emitted);
+        try testing.expect(res.stopped);
+        try testing.expectEqual(@as(usize, 0), res.emitted.len);
+        try testing.expect(gen.done);
+        try testing.expectEqualStrings("stop", gen.finish_reason);
+        try testing.expectEqual(@as(?u32, 2), gen.stop_token);
+        try testing.expectEqual(@as(u32, 5), gen.step);
+        try testing.expectEqual(@as(usize, 0), gen.generated_ids.items.len);
+    }
+
+    // 2. step == max_tokens with pending == null: must stop with finish_reason="length".
+    {
+        var gen: Generator = undefined;
+        gen.pending = null;
+        gen.next_token_id = 42;
+        gen.eos_token_ids = &eos;
+        gen.step = 10;
+        gen.max_tokens = 10;
+        gen.completion_tokens = 10;
+        gen.consecutive_pad = 0;
+        gen.done = false;
+        gen.finish_reason = "stop";
+        gen.finish_details = null;
+        gen.stop_token = null;
+        gen.timeout_ns = 0;
+        gen.generated_ids = .empty;
+        gen.stall = .{};
+        defer gen.generated_ids.deinit(a);
+
+        const res = try gen.commitForcedTokens(a, &forced);
+        defer a.free(res.emitted);
+        try testing.expect(res.stopped);
+        try testing.expectEqual(@as(usize, 0), res.emitted.len);
+        try testing.expect(gen.done);
+        try testing.expectEqualStrings("length", gen.finish_reason);
+        try testing.expectEqual(@as(?u32, null), gen.stop_token);
+        try testing.expectEqual(@as(u32, 10), gen.step);
+        try testing.expectEqual(@as(usize, 0), gen.generated_ids.items.len);
+    }
+
+    // 3. 3rd consecutive pad (token 0) with pending == null: must stop without emitting pad or forced tokens.
+    {
+        var gen: Generator = undefined;
+        gen.pending = null;
+        gen.next_token_id = 0;
+        gen.eos_token_ids = &eos;
+        gen.step = 5;
+        gen.max_tokens = 100;
+        gen.completion_tokens = 5;
+        gen.consecutive_pad = 2;
+        gen.done = false;
+        gen.finish_reason = "stop";
+        gen.finish_details = null;
+        gen.stop_token = null;
+        gen.timeout_ns = 0;
+        gen.generated_ids = .empty;
+        gen.stall = .{};
+        defer gen.generated_ids.deinit(a);
+
+        const res = try gen.commitForcedTokens(a, &forced);
+        defer a.free(res.emitted);
+        try testing.expect(res.stopped);
+        try testing.expectEqual(@as(usize, 0), res.emitted.len);
+        try testing.expect(gen.done);
+        try testing.expectEqualStrings("stop", gen.finish_reason);
+        try testing.expectEqual(@as(?u32, 0), gen.stop_token);
+        try testing.expectEqual(@as(u32, 5), gen.step);
+        try testing.expectEqual(@as(usize, 0), gen.generated_ids.items.len);
+    }
+}
+
+test "repro: spec logprobs and tiny residual host-tier parity (V1-29, V1-33, V1-34)" {
+    const a = testing.allocator;
+    const spec_commit = @import("../spec/commit.zig");
+
+    // V1-29: chosen_id past defined_vocab must return -1e9, never positive logprob.
+    const padded = [_]f32{ 1.0, 3.0, 2.0, 100.0 };
+    const oob = try generate_mod.computeTokenLogprobFromSlice(a, &padded, 3, 2, 3);
+    defer oob.deinit(a);
+    try testing.expectEqual(@as(f64, -1e9), oob.logprob);
+
+    // V1-34: large tied logits preserve -log(2) in both chosen logprob and top entries.
+    const tied = [_]f32{ 1e20, 1e20 };
+    const lp = try generate_mod.computeTokenLogprobFromSlice(a, &tied, 0, 2, 2);
+    defer lp.deinit(a);
+    try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), lp.logprob, 1e-12);
+    try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), lp.top[0].logprob, 1e-12);
+    try testing.expectApproxEqAbs(@log(@as(f64, 0.5)), lp.top[1].logprob, 1e-12);
+
+    // V1-33: tiny positive residual <= 1e-12 samples positive-residual token 2 across dense & sparse paths.
+    const p_dense_l = [_]f32{ 0.0, -200.0, -27.8, -200.0 };
+    const q_dense_l = [_]f32{ 0.0, -27.8, -200.0, -200.0 };
+    const v_dense = p_dense_l ++ p_dense_l;
+    const rv_dense = try spec_commit.rejectionSampleVerdict(a, &v_dense, &q_dense_l, &.{1}, p_dense_l.len, .{ .temperature = 1.0, .top_k = 0, .top_p = 1.0, .min_p = 0.0 }, null, 42, 0);
+    try testing.expectEqual(@as(u32, 0), rv_dense.accepted);
+    try testing.expectEqual(@as(u32, 2), rv_dense.pending);
+
+    const p_sparse_l = [_]f32{ 0.0, -200.0, -27.8, -200.0, -300.0 };
+    const q_sparse_l = [_]f32{ 0.0, -27.8, -200.0, -200.0, -300.0 };
+    const v_sparse = p_sparse_l ++ p_sparse_l;
+    const rv_sparse = try spec_commit.rejectionSampleVerdict(a, &v_sparse, &q_sparse_l, &.{1}, p_sparse_l.len, .{ .temperature = 1.0, .top_k = 4, .top_p = 1.0, .min_p = 0.0 }, null, 42, 0);
+    try testing.expectEqual(@as(u32, 0), rv_sparse.accepted);
+    try testing.expectEqual(@as(u32, 2), rv_sparse.pending);
 }

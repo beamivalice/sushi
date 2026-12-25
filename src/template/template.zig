@@ -1583,3 +1583,35 @@ test "C2, C3, C8 parity: unique filter, str.startswith/endswith bounds, and stri
         );
     }
 }
+
+test "repro: macro call duplicate caller fails with error.Render" {
+    const a = testing.allocator;
+    const cases = [_][]const u8{
+        "{% macro m() %}{{ caller() }}{% endmacro %}{% call m(caller='x') %}body{% endcall %}",
+        "{% macro m() %}{{ caller() }}{% endmacro %}{% call m(**{'caller':'x'}) %}body{% endcall %}",
+        "{% macro m() %}{{ kwargs }}{% endmacro %}{% call m(caller='x') %}body{% endcall %}",
+        "{% macro m() %}{{ kwargs }}{% endmacro %}{% call m(**{'caller':'x'}) %}body{% endcall %}",
+    };
+    for (cases) |tpl_src| {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        var diag = Diagnostic{};
+        var t = try Template.compile(a, tpl_src, &diag);
+        defer t.deinit();
+        const json = JsonContext{ .messages = "[]", .extra = "{}" };
+        try expectError(error.TemplateRuntime, t.renderSpans(arena_state.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag));
+    }
+}
+
+test "repro: a1-unicode-attribute-index resolves Unicode decimal digits in attrPathOr" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var diag = Diagnostic{};
+    const tpl_src = "{{ ['猫犬']|map(attribute='0')|join }}|{{ ['猫犬']|map(attribute='０')|join }}|{{ ['猫犬']|map(attribute='１')|join }}";
+    var t = try Template.compile(a, tpl_src, &diag);
+    defer t.deinit();
+    const json = JsonContext{ .messages = "[]", .extra = "{}" };
+    const out = try t.renderSpans(arena_state.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
+    try testing.expectEqualStrings("猫|猫|犬", out.bytes);
+}

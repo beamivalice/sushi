@@ -124,7 +124,6 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
-
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
 pub const cooler_contract = @import("dsv41_contract.zig");
 
@@ -181,6 +180,10 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
     const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
     const logits_dt_raw = if (ov) |o| o.logits_dtype else if (std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE")) |p| std.mem.sliceTo(p, 0) else null;
     const composed_raw = if (ov) |o| o.composed else if (std.c.getenv("SUSHI_DSV41_COMPOSED")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_on_raw = if (ov) |o| o.burst_edit else if (std.c.getenv("SUSHI_DSV41_BURST_EDIT")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_rows_raw = if (ov) |o| o.burst_max_rows else if (std.c.getenv("SUSHI_DSV41_BURST_MAX_ROWS")) |p| std.mem.sliceTo(p, 0) else null;
+    const burst_cfg = config_file.parseBurstEditConfig(burst_on_raw, burst_rows_raw, null);
+    const burst_slack: u64 = if (burst_cfg.enabled) burst_cfg.max_rows else 0;
     const p_raw = if (ov) |o| o.prof else if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
     const v_raw = if (ov) |o| o.vprof else if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| std.mem.sliceTo(p, 0) else null;
     const p_on = if (p_raw) |raw| (raw.len > 0 and raw[0] != '0') else false;
@@ -226,6 +229,8 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
         ced_stride,
         logits_dt_code,
         composed_on,
+        burst_slack,
+        @intFromBool(config_file.verifyMaskTau() > 0.0),
     };
     for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
 }
@@ -260,7 +265,6 @@ pub const kld = struct {
 };
 
 /// The arch's microbenches, which `sushi-ubench` lists; nothing else reads them.
-
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     _ = io;
     return serving.initDsv41(allocator, config, weights, s);
@@ -376,6 +380,7 @@ pub fn archWarmMarker(
     }
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
+    if (config_file.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
     d.addInt("lent routes", @intFromBool(if (stq) |st| @import("dsv41_forward_call.zig").stqStreamHasBorrow(st) else false));
     const dsv41_kernels = @import("dsv41_forward_call.zig");
     if (m.fused) d.add("hc expand", @tagName(dsv41_kernels.hcExpandMode()));
@@ -389,6 +394,7 @@ pub fn archWarmMarker(
         d.addInt("tp rank", tp.shared().rank);
         d.addInt("tp world_size", tp.shared().size);
     }
+    if (config_file.burstEditConfig().enabled and m.hasVerifySlack()) d.addInt("burst edit slack", config_file.verifySlack());
     if (m.loop) |lp| {
         d.addInt("loop active", 1);
         d.addInt("loop core start", lp.meta.core_start);
@@ -539,7 +545,7 @@ pub const warm_logits_dtypes: []const mlx.mlx_dtype = &.{.float32};
 /// Dry-discovers served Metal pipelines for `cooler_warm` across narrow, wide, beside, and deep-context shapes.
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
     const m = dsv41_state.modelOf(xfm) orelse return false;
-    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside);
+    return dsv41_plan.makeWarmPipelines(m, xfm.allocator, chunk, beside, xfm.expert_stream);
 }
 
 /// Tensor-parallel follower loop (`arch/serve.zig` `followLoop`), dispatching incoming TP commands on rank > 0.
@@ -658,6 +664,18 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
     {
+        const prev_tau = config_file.verifyMaskTauForTestPtr().*;
+        defer config_file.verifyMaskTauForTestPtr().* = prev_tau;
+        config_file.verifyMaskTauForTestPtr().* = 0.0;
+        const mk_vm_off = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        config_file.verifyMaskTauForTestPtr().* = 0.12;
+        const mk_vm_on1 = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        config_file.verifyMaskTauForTestPtr().* = 0.25;
+        const mk_vm_on2 = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &mk_vm_off, &mk_vm_on1));
+        try std.testing.expectEqualSlices(u8, &mk_vm_on1, &mk_vm_on2);
+    }
+    {
         const dsv41_kernels = @import("dsv41_forward_call.zig");
         const attn_override = dsv41_kernels.attnSmatOverridePtr();
         const idx_override = dsv41_kernels.indexSmatOverridePtr();
@@ -746,6 +764,12 @@ pub fn reconfigLoopParams(
     const dsv41_model = @import("dsv41_forward_call.zig");
     const m = dsv41_state.modelOf(xfm) orelse return false;
     const lp = m.loop orelse return false;
+    if (cd_omega_opt) |o| {
+        if (!std.math.isFinite(o) or o < 0 or o > loop_spec.max_cd_omega) return false;
+    }
+    if (exit_cos_opt) |ec| {
+        if (!std.math.isFinite(ec) or ec < 0 or ec > loop_spec.default_exit_cos) return false;
+    }
     const spec: loop_spec.LoopSpec = .{
         .enabled = true,
         .depth = depth_opt,
@@ -787,6 +811,7 @@ pub fn reconfigLoopParams(
         }
 
         const prev_depth = lp.depth;
+        const prev_digest = lp.digest;
         const prev_omega = lp.cd_omega;
         const prev_ref = lp.cd_ref;
         const prev_exit = lp.early_exit_cos;
@@ -797,6 +822,7 @@ pub fn reconfigLoopParams(
         if (xfm.expert_stream) |engine| {
             engine.setVisitSchedule(visit_sched) catch {
                 lp.depth = prev_depth;
+                lp.digest = prev_digest;
                 lp.cd_omega = prev_omega;
                 lp.cd_ref = prev_ref;
                 lp.early_exit_cos = prev_exit;
@@ -811,6 +837,7 @@ pub fn reconfigLoopParams(
     xfm.config.loop.cd_omega = lp.cd_omega;
     xfm.config.loop.cd_ref = lp.cd_ref;
     xfm.config.loop.exit_cos = if (lp.earlyExitActive()) lp.early_exit_cos else loop_spec.default_exit_cos;
+    xfm.config.loop.digest = lp.digest;
     if (config_file.ofMut(&xfm.config)) |c| c.setLoopStats(m.cfg.loopExtraLayers(), m.cfg.loopResidentBytes());
     config.loop = xfm.config.loop;
     if (config_file.ofMut(config)) |c| if (config_file.ofPtr(&xfm.config)) |xc| c.setLoopStats(xc.loopExtraLayers(), xc.loopResidentBytes());
@@ -1083,6 +1110,7 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     const allocator = if (oom) t.failing_allocator else t.allocator;
     try t.expect(!reconfigLoopParams(allocator, &xfm, &config, depth, if (depth > 1) 0.5 else null, .first, if (depth > 1) 0.9 else null));
     try t.expectEqual(2, lp.depth);
+    try t.expectEqual(@as(u64, 1), lp.digest);
     try t.expectEqual(0.25, lp.cd_omega);
     try t.expectEqual(.prev, lp.cd_ref);
     try t.expectEqual(0, lp.early_exit_cos);
@@ -1091,6 +1119,101 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     try t.expectEqualDeep(before, xfm.config.loop);
     try t.expectEqualDeep(before, config.loop);
     try t.expectEqual(if (oom) @as(usize, 7) else 0, xfm.moe_seq_offset);
+}
+
+test "dsv41 arch: reconfigLoopParams refreshes lp.digest and config.loop.digest across depth changes and rejects non-finite scalars" {
+    const t = std.testing;
+    const dsv41_model = @import("dsv41_forward_call.zig");
+    const dsv41_loop = @import("dsv41_loop.zig");
+    var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
+    xfm.cache = try @import("../kv_cache.zig").KVCache.init(t.allocator, 0);
+    defer xfm.cache.deinit();
+    var layers: [3]@import("dsv41_types.zig").Layer = undefined;
+    for (&layers) |*ly| {
+        ly.lora = null;
+        ly.folded_active = false;
+    }
+    const mt: dsv41_loop.Meta = .{
+        .core_start = 1,
+        .core_end = 2,
+        .passes = 3,
+        .entry_rank = 1,
+        .dim = 128,
+        .hc = 4,
+        .lora_scale = 1,
+        .round = .trainer,
+        .control = false,
+        .entry_sha256 = @splat(0x3c),
+        .has_core = true,
+        .has_coda = true,
+    };
+    const core_sha: [32]u8 = @splat(0xaa);
+    const coda_sha: [32]u8 = @splat(0xbb);
+    const base_digest = dsv41_loop.digestMeta(mt, core_sha, coda_sha);
+    const d2_live = dsv41_loop.digestFromBaseWithFoldedAll(base_digest, 2, null, null);
+    const d3_live = dsv41_loop.digestFromBaseWithFoldedAll(base_digest, 3, null, null);
+    try t.expect(d2_live != d3_live);
+
+    var lp: dsv41_model.Loop = .{
+        .meta = mt,
+        .depth = 2,
+        .cd_omega = 0.25,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .base_digest = base_digest,
+        .digest = d2_live,
+        .resident_bytes = 128,
+    };
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try config_file.parseText(config_file.release_config),
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &layers,
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+        .loop = &lp,
+    };
+    m.cfg.layers = layers.len;
+    m.cfg.setLoopStats(1, 128);
+    dsv41_state.of(&xfm).model = &m;
+    xfm.config.loop = .{ .active = true, .depth = 2, .cd_omega = lp.cd_omega, .digest = d2_live };
+    var config = xfm.config;
+
+    // Non-finite scalars are refused without mutating state.
+    try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 3, std.math.nan(f64), null, null));
+    try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 3, std.math.inf(f64), null, null));
+    try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 3, null, null, std.math.nan(f64)));
+    try t.expect(!reconfigLoopParams(t.allocator, &xfm, &config, 3, null, null, std.math.inf(f64)));
+    try t.expectEqual(@as(usize, 2), lp.depth);
+    try t.expectEqual(d2_live, lp.digest);
+    try t.expectEqual(d2_live, xfm.config.loop.digest);
+    try t.expectEqual(d2_live, config.loop.digest);
+
+    // Depth 2 -> 3 updates lp.digest, xfm.config.loop.digest, and config.loop.digest (live LoRA).
+    try t.expect(reconfigLoopParams(t.allocator, &xfm, &config, 3, 0.15, .prev, 0.98));
+    try t.expectEqual(@as(usize, 3), lp.depth);
+    try t.expectEqual(d3_live, lp.digest);
+    try t.expectEqual(d3_live, xfm.config.loop.digest);
+    try t.expectEqual(d3_live, config.loop.digest);
+
+    // Folded trunk + folded DSpark active: depth 3 -> 2 matches digestFromBaseWithFoldedAll(2, folded, dspark).
+    lp.folded_active = true;
+    lp.folded_digest = 0x1122_3344_5566_7789;
+    lp.folded_dspark_active = true;
+    lp.folded_dspark_digest = 0x9988_7766_5544_3321;
+    const d2_folded = dsv41_loop.digestFromBaseWithFoldedAll(base_digest, 2, lp.folded_digest, lp.folded_dspark_digest);
+    try t.expect(d2_folded != d2_live);
+    try t.expect(reconfigLoopParams(t.allocator, &xfm, &config, 2, 0.2, .first, null));
+    try t.expectEqual(@as(usize, 2), lp.depth);
+    try t.expectEqual(d2_folded, lp.digest);
+    try t.expectEqual(d2_folded, xfm.config.loop.digest);
+    try t.expectEqual(d2_folded, config.loop.digest);
 }
 
 test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalidate the warm marker" {
@@ -1386,5 +1509,8 @@ pub fn exportUpperHooks() void {
 }
 
 comptime {
-    if (!@import("build_options").host_tier and @import("../shared_cell.zig").isUnitOwner(.dsv41)) exportUpperHooks();
+    if (!@import("build_options").host_tier) {
+        std.debug.assert(@import("dsv41_types.zig").offload_max_kv_sources == bill.max_kv_sources);
+        if (@import("../shared_cell.zig").isUnitOwner(.dsv41)) exportUpperHooks();
+    }
 }

@@ -11,6 +11,7 @@ const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
+const mrope = @import("../mrope.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_vision = @import("hy4_forward_call.zig").vision;
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
@@ -78,11 +79,12 @@ pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
     const v = (hy4_config.ofPtr(config) orelse return 0).vision orelse return 0;
     if (patches == 0) return 0;
     const m: u64 = v.merge;
+    if (m == 0) return std.math.maxInt(u64);
     const held = hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, @max(patches / m, m), m) catch |e| {
         log.err("hy_v4_flash: the vision encode's bill: {t}\n", .{e});
         return std.math.maxInt(u64);
     };
-    return held + @import("../billing/policy.zig").BILL_MARGIN_BYTES;
+    return held +| @import("../billing/policy.zig").BILL_MARGIN_BYTES;
 }
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) u64 {
@@ -104,7 +106,39 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
 }
 
 pub fn imageRows(merge: u32, grid_h: u32, grid_w: u32) usize {
-    return @as(usize, grid_h / merge) * (grid_w / merge + 1);
+    const m: usize = @max(merge, 1);
+    return (@as(usize, grid_h) / m) * (@as(usize, grid_w) / m + 1);
+}
+
+pub fn mropePositions(allocator: std.mem.Allocator, prompt_ids: []const u32, images: []const chat.ImageData, _: []const chat.VideoData, config: *const model.ModelConfig) !arch_media.Mrope {
+    if (images.len == 0) return .{};
+    const merge = config.qv_merge;
+    if (merge == 0 or config.vision_start_token_id == config.image_token_id) return error.MalformedVisionSequence;
+    const grids = try allocator.alloc(mrope.ImageGrid, images.len);
+    defer allocator.free(grids);
+    var cursor: usize = 0;
+    for (images, grids) |im, *grid| {
+        if (im.grid_h == 0 or im.grid_w == 0 or im.grid_h % merge != 0 or im.grid_w % merge != 0) return error.MalformedVisionSequence;
+        // The shared indexer assumes each grid fits its expanded placeholder run.
+        const start = cursor + (std.mem.indexOfScalar(u32, prompt_ids[cursor..], config.image_token_id) orelse return error.MalformedVisionSequence);
+        if (start == 0 or prompt_ids[start - 1] != config.vision_start_token_id) return error.MalformedVisionSequence;
+        const rows = imageRows(merge, im.grid_h, im.grid_w);
+        if (rows > prompt_ids.len - start) return error.MalformedVisionSequence;
+        cursor = start + rows;
+        for (prompt_ids[start..cursor]) |id| if (id != config.image_token_id) return error.MalformedVisionSequence;
+
+        // A learned newline occupies one extra column AFTER spatial merge.
+        grid.* = .{ .t = 1, .h = im.grid_h / merge, .w = im.grid_w / merge + 1 };
+    }
+    if (std.mem.indexOfScalar(u32, prompt_ids[cursor..], config.image_token_id) != null) return error.MalformedVisionSequence;
+    // Video grids are not populated here; pass an unreachable sentinel so a literal
+    // `[vision_start, video_token_id]` (or default `video_token_id == 0`) never fails with MissingVideoGrid.
+    var ri = try mrope.getRopeIndex(allocator, prompt_ids, grids, &.{}, config.image_token_id, std.math.maxInt(u32), config.vision_start_token_id, 1);
+    defer ri.deinit();
+    const total = prompt_ids.len;
+    const flat = try allocator.alloc(i32, 3 * total);
+    for (ri.pos, 0..) |axis, i| @memcpy(flat[i * total ..][0..total], axis);
+    return .{ .pos = flat, .total = total, .delta = ri.delta };
 }
 
 pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?arch_media.ImagePlan {
@@ -144,4 +178,45 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
     };
     log.info("  Decoded {d}x{d} image → hy4 grid {d}x{d} ({d} tokens)\n", .{ src_w, src_h, plan.grid_h, plan.grid_w, imageRows(vp.merge, plan.grid_h, plan.grid_w) });
     return .{ .pixels = bytes, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w };
+}
+
+test "Hy4 M-RoPE: merged newline column and tall second image advance text by each block's span" {
+    const a = std.testing.allocator;
+    const config = model.ModelConfig{ .qv_merge = 2, .vision_start_token_id = 7, .image_token_id = 9 };
+    const images = [_]chat.ImageData{
+        .{ .pixels = "", .width = 64, .height = 64, .grid_h = 4, .grid_w = 4 },
+        .{ .pixels = "", .width = 32, .height = 96, .grid_h = 6, .grid_w = 2 },
+    };
+    const ids = [_]u32{ 1, 7, 9, 9, 9, 9, 9, 9, 8, 7, 9, 9, 9, 9, 9, 9, 8, 2 };
+    const positions = try mropePositions(a, &ids, &images, &.{}, &config);
+    const pos = positions.pos orelse return error.MissingPositions;
+    defer a.free(pos);
+    try std.testing.expectEqual(ids.len, positions.total);
+    try std.testing.expectEqual(@as(i32, -6), positions.delta);
+    try std.testing.expectEqualSlices(i32, &.{
+        0, 1, 2, 2, 2, 2, 2, 2, 5, 6, 7, 7, 7, 7, 7, 7, 10, 11,
+        0, 1, 2, 2, 2, 3, 3, 3, 5, 6, 7, 7, 8, 8, 9, 9, 10, 11,
+        0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 8, 7, 8, 7, 8, 10, 11,
+    }, pos);
+}
+
+test "Hy4 M-RoPE: text alone needs no table and a truncated image cannot overrun the prompt" {
+    const a = std.testing.allocator;
+    const config = model.ModelConfig{ .qv_merge = 2, .vision_start_token_id = 7, .image_token_id = 9 };
+    const text = try mropePositions(a, &.{ 1, 2 }, &.{}, &.{}, &config);
+    try std.testing.expect(text.pos == null);
+    const image = chat.ImageData{ .pixels = "", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2 };
+    try @import("../test_expect.zig").expectError(error.MalformedVisionSequence, mropePositions(a, &.{ 7, 9 }, &.{image}, &.{}, &config));
+    // A literal `[vision_start, 0]` in surrounding text must not trip video_token_id (default 0).
+    const ids_with_zero = [_]u32{ 7, 0, 7, 9, 9, 8 };
+    const with_zero = try mropePositions(a, &ids_with_zero, &.{image}, &.{}, &config);
+    const zpos = with_zero.pos orelse return error.MissingPositions;
+    defer a.free(zpos);
+    try std.testing.expectEqual(ids_with_zero.len, with_zero.total);
+    try std.testing.expectEqual(@as(i32, 0), with_zero.delta);
+    try std.testing.expectEqualSlices(i32, &.{
+        0, 1, 2, 3, 3, 5,
+        0, 1, 2, 3, 3, 5,
+        0, 1, 2, 3, 4, 5,
+    }, zpos);
 }

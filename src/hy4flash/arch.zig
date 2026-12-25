@@ -20,7 +20,7 @@ pub fn kvBytesPerToken(config: *const Config) ?u64 {
 /// The SSD namespace of Hy4.1's stored points (`sym_i8_gs16` / BF16, zero `c_biases` plane).
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     _ = config;
-    return "hy41-state-v1";
+    return "hy41-state-v2";
 }
 
 pub const Model = *Trunk;
@@ -220,8 +220,8 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     return d.hex();
 }
 
-fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @import("../kv_quant.zig").KVQuantConfig, rates: []const u64) [16]u8 {
-    return archWarmMarkerFor(scope, config, null, joined, kv, rates, null);
+fn archWarmMarker(scope: [16]u8, config: *const Config, joined: usize, kv: @import("../kv_quant.zig").KVQuantConfig, trunk_rates: ?[16]u8) [16]u8 {
+    return archWarmMarkerFor(scope, config, null, joined, kv, trunk_rates, null);
 }
 
 fn archWarmMarkerFor(
@@ -230,7 +230,7 @@ fn archWarmMarkerFor(
     engine: ?*const @import("../expert_stream_types.zig").Engine,
     joined: usize,
     kv: @import("../kv_quant.zig").KVQuantConfig,
-    rates: []const u64,
+    trunk_rates: ?[16]u8,
     drafter_banks: ?[16]u8,
 ) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
@@ -240,18 +240,8 @@ fn archWarmMarkerFor(
     d.addInt("dfly21", @intFromBool(dfly_on));
     d.addInt("drafts", if (dfly_on) config_file.ofPtr(config).?.dfly.draft else 0);
     if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
-    for (rates) |r| d.addInt("trunk bank", r);
+    if (trunk_rates) |h| d.add("trunk banks", &h);
     return d.hex();
-}
-
-fn trunkRates(m: *const @import("hy4_model.zig").Model, out: *[2 * config_file.max_layers]u64) []const u64 {
-    var n: usize = 0;
-    for (m.layers[0..m.config.layers]) |*layer| for ([_]@import("hy4_forward_call.zig").stq.Lin{ layer.attn.gate, layer.attn.o }) |lin| {
-        const sh: []const c_int = if (lin.stq) |bank| api.getShape(bank.w) else &.{};
-        out[n] = if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0;
-        n += 1;
-    };
-    return out[0..n];
 }
 
 pub fn warmup(xfm: Model) !void {
@@ -259,12 +249,11 @@ pub fn warmup(xfm: Model) !void {
     const hy4_plan = @import("hy4_plan.zig");
     const joined = hy4_plan.joinedRows(&xfm.config);
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    var rates_buf: [2 * config_file.max_layers]u64 = undefined;
     const st = hy4_state.of(xfm);
-    const rates = if (st.model) |m| trunkRates(m, &rates_buf) else &.{};
+    const trunk_rates: ?[16]u8 = if (st.model) |m| hy4_plan.trunkRatesHash(m) else null;
     const dfly_banks: ?[16]u8 = if (st.drafter) |*d| hy4_plan.drafterBanksHash(d) else null;
     const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
-        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, rates, dfly_banks)
+        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, trunk_rates, dfly_banks)
     else
         null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
@@ -434,6 +423,25 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
+    const c = hy4_state.ctxOfConst(ctx);
+    if (c.request) |r| {
+        try r.ensureMropeTable();
+    } else if (c.unbound_mrope) |positions| {
+        // Standalone warmup has no slot to end the borrow.
+        const m = hy4_state.ofConst(xfm).model orelse return error.Hy4ModelMissing;
+        const r = m.req();
+        const saved_ctx = r.mrope_ctx;
+        const saved_table = r.mrope_table;
+        r.mrope_ctx = positions;
+        r.mrope_table = null;
+        defer {
+            r.clearMrope();
+            r.mrope_ctx = saved_ctx;
+            r.mrope_table = saved_table;
+        }
+        try r.ensureMropeTable();
+        return planHost().forward(xfm, ctx, ids);
+    }
     return planHost().forward(xfm, ctx, ids);
 }
 
@@ -597,9 +605,47 @@ fn testReleaseModelConfig(json: []const u8) !Config {
     return mc;
 }
 
-fn testDummyModel(c: config_file.Config) @import("hy4_model.zig").Model {
+fn testDummyLayer(dense: bool) @import("hy4_forward_types.zig").Layer {
     const hy4_types = @import("hy4_forward_types.zig");
     const empty_lin: hy4_types.Lin = .{ .w = api.none, .stq = null };
+    const empty_mix: hy4_types.Mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none };
+    return .{
+        .attn = .{
+            .q_a = empty_lin,
+            .q_a_norm = api.none,
+            .q_b = empty_lin,
+            .kv_a = empty_lin,
+            .kv_a_norm = api.none,
+            .kv_b = api.none,
+            .gate = empty_lin,
+            .o = empty_lin,
+            .post_norm = api.none,
+            .sinks = api.none,
+        },
+        .geometry = std.mem.zeroes(hy4_types.AttnGeometry),
+        .indexer = null,
+        .mix_attn = empty_mix,
+        .mix_ffn = empty_mix,
+        .input_norm = api.none,
+        .post_norm = api.none,
+        .ffn = if (dense)
+            .{ .dense = .{ .sw = .{ .gate = empty_lin, .up = empty_lin, .down = empty_lin }, .post_norm = api.none } }
+        else
+            .{ .moe = .{
+                .router = .{ .weight = api.none, .bias = api.none },
+                .gate_up = api.none,
+                .down = api.none,
+                .lat_down = empty_lin,
+                .lat_up = empty_lin,
+                .shared = .{ .gate = empty_lin, .up = empty_lin, .down = empty_lin },
+                .combine = api.none,
+            } },
+        .engram = null,
+    };
+}
+
+fn testDummyModel(c: config_file.Config) @import("hy4_model.zig").Model {
+    const hy4_types = @import("hy4_forward_types.zig");
     const empty_mix: hy4_types.Mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none };
     var m: @import("hy4_model.zig").Model = .{
         .gpa = std.testing.allocator,
@@ -610,9 +656,8 @@ fn testDummyModel(c: config_file.Config) @import("hy4_model.zig").Model {
         .final_norm = api.none,
         .head_mix = empty_mix,
     };
-    for (m.layers[0..c.layers]) |*L| {
-        L.attn.gate = empty_lin;
-        L.attn.o = empty_lin;
+    for (m.layers[0..c.layers], 0..) |*L, li| {
+        L.* = testDummyLayer(li < c.dense_layers);
     }
     return m;
 }
@@ -667,11 +712,11 @@ test "arch: memory_bill.disableDrafter preserves dfly.layers for --no-mtp skip a
 
     // Warm marker and pipeline scope must ignore `dfly.*` when drafter is disabled.
     const scope0 = coolerPipelineScope(&mc);
-    const m0 = archWarmMarker(scope0, &mc, 16, kv_quant.KVQuantConfig.symI8(), &.{});
+    const m0 = archWarmMarker(scope0, &mc, 16, kv_quant.KVQuantConfig.symI8(), null);
     config_file.ofMut(&mc).?.dfly.draft = 3;
     config_file.ofMut(&mc).?.dfly.logit_correction_rank = 64;
     const scope1 = coolerPipelineScope(&mc);
-    const m1 = archWarmMarker(scope1, &mc, 16, kv_quant.KVQuantConfig.symI8(), &.{});
+    const m1 = archWarmMarker(scope1, &mc, 16, kv_quant.KVQuantConfig.symI8(), null);
     try testing.expectEqualSlices(u8, &scope0, &scope1);
     try testing.expectEqualSlices(u8, &m0, &m1);
 }
@@ -837,8 +882,8 @@ test "arch: hy4_plan.envelopeKeyFor and warm marker differentiate BF16 fused vs 
 
     const mc = try testReleaseModelConfig(config_file.release_config);
     const scope = coolerPipelineScope(&mc);
-    const wm_bf16 = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), &.{}, hy4_plan.drafterBanksHash(&d_bf16));
-    const wm_stq = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), &.{}, hy4_plan.drafterBanksHash(&d_stq));
+    const wm_bf16 = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), null, hy4_plan.drafterBanksHash(&d_bf16));
+    const wm_stq = archWarmMarkerFor(scope, &mc, null, 16, kv_quant.KVQuantConfig.symI8(), null, hy4_plan.drafterBanksHash(&d_stq));
     try testing.expect(!std.mem.eql(u8, &wm_bf16, &wm_stq));
 }
 
@@ -1007,4 +1052,225 @@ test "arch: reconfigSeats enforces 1..max_concurrent_slots, joined plan bounds, 
     try testing.expect(!reconfigSeats(&xfm, 2));
     try testing.expectEqual(@as(usize, 4), m.seats.len);
     m.seats[0].req.pos = 0;
+}
+
+test "arch: V3-04 trunkRatesHash, envelopeKeyFor, and archWarmMarkerFor cover all trunk banks, lm_head_stq, and embed" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    const mc = try testReleaseModelConfig(config_file.release_config);
+    const scope = coolerPipelineScope(&mc);
+    const mk: manifest.Key = .{ .build = @splat('a'), .scope = @splat('b') };
+    const kv = kv_quant.KVQuantConfig.symI8();
+
+    const m = try testing.allocator.create(hy4_model.Model);
+    defer testing.allocator.destroy(m);
+    m.* = testDummyModel(c);
+
+    const base_h = hy4_plan.trunkRatesHash(m);
+    const base_env = hy4_plan.envelopeKeyFor(mk, m, 4096, null, kv, false, 0, 0, 0, 16, false);
+    const base_wm = archWarmMarkerFor(scope, &mc, null, 16, kv, base_h, null);
+    const dummy_bank = std.mem.zeroes(hy4_types.Bank);
+
+    const checkDiff = struct {
+        fn run(
+            model_ptr: *const hy4_model.Model,
+            mk_in: manifest.Key,
+            scope_in: [16]u8,
+            mc_in: *const Config,
+            kv_in: kv_quant.KVQuantConfig,
+            bh: [16]u8,
+            benv: [32]u8,
+            bwm: [16]u8,
+        ) !void {
+            const h = hy4_plan.trunkRatesHash(model_ptr);
+            const ek = hy4_plan.envelopeKeyFor(mk_in, model_ptr, 4096, null, kv_in, false, 0, 0, 0, 16, false);
+            const wm = archWarmMarkerFor(scope_in, mc_in, null, 16, kv_in, h, null);
+            try testing.expect(!std.mem.eql(u8, &bh, &h));
+            try testing.expect(!std.mem.eql(u8, &benv, &ek));
+            try testing.expect(!std.mem.eql(u8, &bwm, &wm));
+        }
+    }.run;
+
+    // Top-level lm_head_stq, embed_gpu, and embed_gather (including rate change).
+    m.lm_head_stq = dummy_bank;
+    try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+    m.lm_head_stq = null;
+
+    m.embed_gpu = .{ .bank = dummy_bank };
+    try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+    m.embed_gpu = null;
+
+    m.embed_gather = .{
+        .words = &.{},
+        .suh = &.{},
+        .svh = &.{},
+        .dim = 0,
+        .vocab = 0,
+        .n = 3,
+        .dec = dummy_bank.dec,
+    };
+    try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+    const h_eg3 = hy4_plan.trunkRatesHash(m);
+    const env_eg3 = hy4_plan.envelopeKeyFor(mk, m, 4096, null, kv, false, 0, 0, 0, 16, false);
+    const wm_eg3 = archWarmMarkerFor(scope, &mc, null, 16, kv, h_eg3, null);
+    m.embed_gather.?.n = 4;
+    try checkDiff(m, mk, scope, &mc, kv, h_eg3, env_eg3, wm_eg3);
+    m.embed_gather = null;
+
+    // All 5 attention linear banks on layer 0.
+    inline for (.{ "q_a", "q_b", "kv_a", "gate", "o" }) |field| {
+        @field(m.layers[0].attn, field).stq = dummy_bank;
+        try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+        @field(m.layers[0].attn, field).stq = null;
+    }
+
+    // All 3 dense FFN linear banks on layer 0 (`dense_layers == 1`).
+    inline for (.{ "gate", "up", "down" }) |field| {
+        @field(m.layers[0].ffn.dense.sw, field).stq = dummy_bank;
+        try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+        @field(m.layers[0].ffn.dense.sw, field).stq = null;
+    }
+
+    // All 5 MoE trunk linear banks on layer 1 (`lat_down`, `lat_up`, `shared.{gate,up,down}`).
+    inline for (.{ "lat_down", "lat_up" }) |field| {
+        @field(m.layers[1].ffn.moe, field).stq = dummy_bank;
+        try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+        @field(m.layers[1].ffn.moe, field).stq = null;
+    }
+    inline for (.{ "gate", "up", "down" }) |field| {
+        @field(m.layers[1].ffn.moe.shared, field).stq = dummy_bank;
+        try checkDiff(m, mk, scope, &mc, kv, base_h, base_env, base_wm);
+        @field(m.layers[1].ffn.moe.shared, field).stq = null;
+    }
+}
+
+test "arch: V3-05 hy4_kv.restoreEnd is atomic on layer mismatch or OOM and checks sliding buffers" {
+    const testing = std.testing;
+    const hy4_kv = @import("hy4_kv.zig");
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const row_store = @import("../row_store.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+
+    var c = try config_file.parseText(config_file.release_config);
+    c.layers = 2;
+    c.window = 8;
+    c.indexer.group = 4;
+
+    const layers = try testing.allocator.create([config_file.max_layers]hy4_types.Layer);
+    defer testing.allocator.destroy(layers);
+    layers[0] = testDummyLayer(true);
+    layers[0].indexer = null; // sliding
+    layers[1] = testDummyLayer(false);
+    layers[1].indexer = std.mem.zeroes(hy4_types.Indexer); // sparse
+
+    const env: hy4_kv.KvEnv = .{
+        .gpa = testing.allocator,
+        .config = c,
+        .s = .{ .ctx = null },
+        .layers = layers,
+        .head_mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none },
+        .keep_hidden = false,
+        .token_map = &.{},
+    };
+    const sentinel: api.Arr = .{ .ctx = @ptrFromInt(0x10) };
+
+    const req = try testing.allocator.create(hy4_model.Request);
+    defer testing.allocator.destroy(req);
+    req.* = .{ .gpa = testing.allocator, .kv = kv_quant.KVQuantConfig.symI8() };
+    defer req.history.deinit(testing.allocator);
+    req.state[0].c = sentinel;
+    req.state[0].k_pe = sentinel;
+    req.state[0].c_scales = sentinel;
+    req.state[0].ring = 0;
+
+    var sparse_rows = row_store.Store.init(&.{}, hy4_kv.rows_grow_div);
+    sparse_rows.cap = 16;
+    sparse_rows.used = 0;
+    var sparse_pooled = row_store.Store.init(&.{}, hy4_kv.rows_grow_div);
+    sparse_pooled.cap = 8;
+    sparse_pooled.used = 0;
+    req.state[1].rows = sparse_rows;
+    req.state[1].pooled = sparse_pooled;
+
+    const ids = [_]u32{ 1, 2, 3, 4 };
+
+    // 1. Mismatch on layer 1 must NOT mutate layer 0 (`ring` stays 0, `pos` stays 0).
+    const bad_layer1 = [_][hy4_kv.point_arrays]usize{
+        .{ 8, 8, 8, 0, 0 },
+        .{ 99, 4, 4, 1, 0 },
+    };
+    try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &bad_layer1));
+    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), req.history.items.len);
+
+    // 2. Null sliding buffer (`c`, `k_pe`, or `c_scales` when scaled) must be rejected without mutating anything.
+    const good_rows = [_][hy4_kv.point_arrays]usize{
+        .{ 8, 8, 8, 0, 0 },
+        .{ 4, 4, 4, 1, 0 },
+    };
+    req.state[0].c = null;
+    try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
+    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    try testing.expectEqual(@as(usize, 0), req.state[1].rows.?.used);
+    req.state[0].c = sentinel;
+
+    req.state[0].k_pe = null;
+    try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
+    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    req.state[0].k_pe = sentinel;
+
+    req.state[0].c_scales = null;
+    try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
+    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    req.state[0].c_scales = sentinel;
+
+    // 3. OOM during history reservation must NOT mutate any layer or `pos`.
+    var fail_state = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    req.gpa = fail_state.allocator();
+    try expectError(error.OutOfMemory, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
+    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    try testing.expectEqual(@as(usize, 0), req.state[1].rows.?.used);
+    try testing.expectEqual(@as(usize, 0), req.state[1].pooled.?.used);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), req.history.items.len);
+
+    // 4. Valid call commits all layers, `pos`, and `history`.
+    req.gpa = testing.allocator;
+    try hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows);
+    try testing.expectEqual(@as(c_int, 4), req.state[0].ring);
+    try testing.expectEqual(@as(usize, 4), req.state[1].rows.?.used);
+    try testing.expectEqual(@as(usize, 1), req.state[1].pooled.?.used);
+    try testing.expectEqual(@as(usize, 4), req.pos);
+    try testing.expectEqualSlices(u32, &ids, req.history.items);
+}
+
+test "arch: V3-15/V3-31 vision encodeHeldBytes and media imageRows/scratchBytes guard overflow and merge==0" {
+    const testing = std.testing;
+    const hy4_vision = @import("hy4_forward_call.zig").vision;
+    const expectError = @import("../test_expect.zig").expectError;
+
+    const mc = try testReleaseModelConfig(config_file.release_config);
+    const v = config_file.ofPtr(&mc).?.vision.?;
+
+    // V3-15: oversized patch grids (pool class >= 352) and overflows return error.Overflow / maxInt(u64) without panic.
+    try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 16_777_220 / v.merge, v.merge));
+    try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, std.math.maxInt(u32), std.math.maxInt(u32)));
+    try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, 0, 32, 32));
+    try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, 16_777_220));
+    try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, std.math.maxInt(u32)));
+    try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, std.math.maxInt(u64)));
+
+    // V3-31: media.imageRows guards merge == 0 without divide-by-zero or u32 overflow.
+    try testing.expectEqual(@as(usize, 8 * (12 + 1)), media.imageRows(0, 8, 12));
+    try testing.expectEqual(@as(usize, 4 * (6 + 1)), media.imageRows(2, 8, 12));
+    const max_u32: usize = std.math.maxInt(u32);
+    try testing.expectEqual(max_u32 * (max_u32 + 1), media.imageRows(0, std.math.maxInt(u32), std.math.maxInt(u32)));
 }

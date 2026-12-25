@@ -437,6 +437,16 @@ pub const NativeWorker = struct {
     /// `mailbox_mu -> tel.mu` (returning `.skipped` without mutating state, queues,
     /// or logs when the worker's live state does not match `filter`).
     pub fn deliverBoardMessageWithSeqFiltered(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode, filter: StateFilter) !DeliverOutcome {
+        return self.deliverBoardMessageWithSeqFilteredInternal(seq, clear_gen, message, mode, filter, filter != .any);
+    }
+
+    /// Like `deliverBoardMessageWithSeq`, atomically delivering to `.running`, `.idle`, or `.@"error"`
+    /// workers while skipping `.paused` workers (used for combined `@only-actives @only-idlers`).
+    pub fn deliverBoardMessageWithSeqNotPaused(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
+        return self.deliverBoardMessageWithSeqFilteredInternal(seq, clear_gen, message, mode, .any, true);
+    }
+
+    fn deliverBoardMessageWithSeqFilteredInternal(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode, filter: StateFilter, skip_paused: bool) !DeliverOutcome {
         var msg_owned: ?[]u8 = try self.allocator.dupe(u8, message);
         defer if (msg_owned) |m| self.allocator.free(m);
 
@@ -463,7 +473,7 @@ pub const NativeWorker = struct {
                     .queued
                 else
                     .steered,
-                .paused => if (filter == .only_running)
+                .paused => if (skip_paused)
                     .skipped
                 else
                     .queued,

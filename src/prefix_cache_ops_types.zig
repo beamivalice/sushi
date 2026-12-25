@@ -12,6 +12,7 @@ pub const ns_name_len = disk_placement.ns_name_len;
 pub const Namespace = struct {
     id: u64,
     bytes: u64 = 0,
+    logical_bytes: u64 = 0,
     kvp_bytes: u64 = 0,
     /// Complete entries (a directory holding `meta.json`).
     entries: u32 = 0,

@@ -3635,6 +3635,60 @@ test "dsv41 cross-unit seam: Tap, TapSink, fixSpec, Experts.Hook, and Stream.dei
     try std.testing.expect(st.pinned == null);
 }
 
+test "dsv41 tpConfigDigest distinguishes SUSHI_DSV41_BURST_EDIT and SUSHI_DSV41_BURST_MAX_ROWS" {
+    const t = std.testing;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
+
+    const ov = model_mod.ModelConfig.tpDigestEnvForTestPtr();
+    const saved = ov.*;
+    defer ov.* = saved;
+
+    ov.* = .{ .burst_edit = "0", .burst_max_rows = "64" };
+    const d_off = cfg.tpConfigDigest();
+
+    ov.* = .{ .burst_edit = "1", .burst_max_rows = "64" };
+    const d_64 = cfg.tpConfigDigest();
+    try t.expect(!std.mem.eql(u8, &d_off, &d_64));
+
+    ov.* = .{ .burst_edit = "1", .burst_max_rows = "32" };
+    const d_32 = cfg.tpConfigDigest();
+    try t.expect(!std.mem.eql(u8, &d_64, &d_32));
+    try t.expect(!std.mem.eql(u8, &d_off, &d_32));
+}
+
+test "dsv41 bill: BurstEdit MAX_ROWS=16 never under-bills below verify_rows=17" {
+    const t = std.testing;
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .max_concurrent = 1,
+    };
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+
+    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
+    const saved = seam.*;
+    defer seam.* = saved;
+
+    seam.* = .{ .enabled = false, .max_rows = 16, .exact_t0 = true };
+    const req_off = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_off = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+
+    seam.* = .{ .enabled = true, .max_rows = 16, .exact_t0 = true };
+    const req_16 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_16 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+
+    try t.expect(req_16 >= req_off);
+    try t.expect(abl_16 >= abl_off);
+
+    seam.* = .{ .enabled = true, .max_rows = 64, .exact_t0 = true };
+    const req_64 = dsv41_bill.requestBill(&cfg, 4096, 1024, 0, 2048, .{}).?;
+    const abl_64 = dsv41_bill.ablationWorkspace(&cfg, 4096, 1024);
+    try t.expect(req_64 >= req_16);
+    try t.expect(abl_64 >= abl_16);
+}
+
 test "dsv41 wide bytes: Class.s routed INT8 gate follows rows and tile order in fusedChain and combinedChain" {
     const t = std.testing;
     const sushi_trellis = @import("sushi_trellis");
@@ -3727,4 +3781,67 @@ test "dsv41 wide bytes: adoptLayout carries the pack tile order into the interna
     m.expert_tile_order = .pack;
     arch_config.adoptLayout(&m);
     try t.expectEqual(@import("sushi_trellis").format.TileOrder.pack, dsv41_config.ofPtr(&m).?.expert_tile_order);
+}
+
+test "dsv41 bill: Class.s pack-order requestBill and chunkCap stay monotonic across 2047->2048 and avoid mid-prefill borrow refusal" {
+    const t = std.testing;
+    const sushi_trellis = @import("sushi_trellis");
+    const device = sushi_trellis.device;
+    const m5_max = device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false);
+    const scope = device.withProfile(m5_max);
+    defer scope.end();
+    const was_pf = sushi_trellis.kernels.int8PrefillForcePtr().*;
+    defer sushi_trellis.kernels.int8PrefillForcePtr().* = was_pf;
+    const was_moe = sushi_trellis.kernels.int8MoeForcePtr().*;
+    defer sushi_trellis.kernels.int8MoeForcePtr().* = was_moe;
+    sushi_trellis.kernels.int8PrefillForcePtr().* = true;
+    sushi_trellis.kernels.int8MoeForcePtr().* = null;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = true,
+        .expert_layout = .trellis_k4,
+        .expert_tile_order = .pack,
+    };
+    var own = try dsv41_config.releaseStqForTest();
+    own.expert_tile_order = .pack;
+    own.spill_pools = true;
+    cfg.setOwnConfig(own);
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.pinned_context = 1_000_000;
+    cfg.expert_borrow_bytes = 0;
+
+    const c = dsv41_config.ofPtr(&cfg).?;
+    // Per-forward cap dips at 2047 (F16) -> 2048 (INT8), while requestBill and chunkCap remain monotonic
+    // so seq=2048 (loop_end=2047) and seq=4096 (2048 + 2047) never under-bill their trailing F16 chunk.
+    try t.expect(c.forwardCap(2047, 4096) > c.forwardCap(2048, 4096));
+    try t.expect(c.chunkCap(2048, 4096) >= c.forwardCap(2047, 4096));
+    const bill_2047 = bills_ledger.prefillNeededAtChunk(&cfg, 2047, 16, 16, 2048, .{});
+    const bill_2048 = bills_ledger.prefillNeededAtChunk(&cfg, 2048, 16, 16, 2048, .{});
+    try t.expect(bill_2048 >= bill_2047);
+    const tr_2047 = bills_policy.prefillTransientReserve(&cfg, 16, 2047);
+    const tr_2048 = bills_policy.prefillTransientReserve(&cfg, 16, 2048);
+    try t.expect(tr_2048 >= tr_2047);
+
+    // Direct `dsv41_config.parseText` carries `expert_quant.tile_order` without requiring `adoptLayout`.
+    const pm_json = std.mem.replaceOwned(
+        u8,
+        t.allocator,
+        dsv41_config.stq_tiny_config,
+        "\"codebook_digest\": \"c089b4eb\"}",
+        "\"codebook_digest\": \"c089b4eb\", \"tile_order\": \"pair_major\"}",
+    ) catch unreachable;
+    defer t.allocator.free(pm_json);
+    try t.expectEqual(@import("sushi_trellis").format.TileOrder.pack, (try dsv41_config.parseText(dsv41_config.stq_tiny_config)).expert_tile_order);
+    try t.expectEqual(@import("sushi_trellis").format.TileOrder.pair_major, (try dsv41_config.parseText(pm_json)).expert_tile_order);
+
+    // Admission at the exact bill boundary for seq=2048 (loop_end=2047) and seq=4096 (chunks 2048+2047) must not refuse mid-prefill.
+    const free = cfg.expertPoolBytes();
+    for ([_]u64{ 2048, 2500, 4096 }) |seq| {
+        const need = bills_ledger.prefillNeededAtChunk(&cfg, seq, 16, 16, 2048, .{});
+        const avail = borrowAvailBoundary(&cfg, free, need, 256 << 20, 16 << 30);
+        try t.expect(borrowRefusal(&cfg, seq, avail, 0, 16, 0) == null);
+    }
 }

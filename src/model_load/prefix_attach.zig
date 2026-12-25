@@ -242,7 +242,12 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.prefix_cache.?.disk = tier;
             // Published at attach: a model owns its namespace while it loads, before the publisher reads it ready.
             const d = &entry.prefix_cache.?.disk.?;
-            entry.disk_stats.publish(.{ .budget = d.max_bytes, .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root) });
+            entry.disk_stats.publish(.{
+                .budget = d.max_bytes,
+                .used = d.diskBytes(),
+                .entries = @intCast(d.entryCount()),
+                .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root),
+            });
         }
         entry.prefix_cache.?.arrays_on = prefix_arch.arraysOn(config);
         if (entry.prefix_cache.?.disk) |*d| {

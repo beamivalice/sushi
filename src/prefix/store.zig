@@ -13,6 +13,7 @@
 //! reset on open.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const xxh3 = @import("../xxh3.zig");
 const write_stats = @import("../disk_write_stats.zig");
@@ -533,6 +534,26 @@ pub fn shouldWarnFailure(count: u64) bool {
     if (count == 0) return false;
     if (count <= 1024) return (count & (count - 1)) == 0;
     return count % 1024 == 0;
+}
+
+/// Test counters: `.pack` descriptors configured `F_NOCACHE=1` / `F_RDAHEAD=0` through this module.
+pub const TestCounters = struct {
+    nocache_set: std.atomic.Value(u32) = .init(0),
+    readahead_off: std.atomic.Value(u32) = .init(0),
+};
+pub var test_counters: TestCounters = .{};
+
+/// `F_NOCACHE=1`, `F_RDAHEAD=0` on Darwin; mandatory on every `.pack` descriptor this module opens
+/// so multi-GB prefix pack I/O never bloats macOS UBC file-backed RAM.
+fn configurePackFd(fd: std.c.fd_t) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
+        _ = std.c.fcntl(fd, std.c.F.RDAHEAD, @as(c_int, 0));
+    }
+    if (comptime build_options.test_seams) {
+        _ = test_counters.nocache_set.fetchAdd(1, .monotonic);
+        _ = test_counters.readahead_off.fetchAdd(1, .monotonic);
+    }
 }
 
 fn createFileNoFollow(dir: Dir, sub_path: []const u8, truncate: bool) !File {
@@ -1976,11 +1997,13 @@ pub const Store = struct {
                 else
                     pdir.openFile(self.localIo(), leaf, .{ .mode = if (self.opts.read_only) .read_only else .read_write, .follow_symlinks = false });
             };
-            return got catch |e| {
+            const f = got catch |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
                 retried = true;
                 continue;
             };
+            configurePackFd(f.handle);
+            return f;
         }
     }
 
@@ -2680,6 +2703,7 @@ pub const Store = struct {
                 else => return err,
             };
             defer f.close(self.localIo());
+            configurePackFd(f.handle);
             const size = try f.length(self.localIo());
             const refd = self.seen_end.get(id) orelse 0;
             if (!ro and size > refd) {
@@ -2688,6 +2712,13 @@ pub const Store = struct {
             }
             p.on_disk = true;
             p.size = if (ro) size else @min(size, refd);
+            if (ro) {
+                var st: std.c.Stat = undefined;
+                if (std.c.fstat(f.handle, &st) == 0 and st.blocks >= 0) {
+                    const alloc_bytes = @as(u64, @intCast(st.blocks)) * 512;
+                    p.holes = p.size -| @min(p.size, alloc_bytes);
+                }
+            }
         }
         if (ro) return;
         for (stray.items) |id| {

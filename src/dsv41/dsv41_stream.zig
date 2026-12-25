@@ -165,46 +165,8 @@ pub fn scratch(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator
     return list.items;
 }
 
-/// Per-group overflow counts for a dry ranged split bank (`Ragged.initSplit`): gives every spillable rate group
-/// (`kept[g] > slots[g]`) its exact upper-bound spill `kept[g] -| slots[g]` so `sum(slots[g] + overflow[g]) ==
-/// sum(max(slots[g], kept[g])) <= PREFILL_MAX_EXPERTS` for models up to `PREFILL_MAX_EXPERTS` experts (e.g. 384-expert
-/// DeepSeek-V4.1), matching live `Engine.prepareSplit` pool-for-pool without starving trailing rate groups.
-/// If a model ever exceeds `max_experts`, reserves 1 spill slot per spillable group first before distributing the rest.
-pub fn drySplitOverflow(
-    kept: []const u32,
-    slots: []const u32,
-    max_experts: u32,
-    out: *[stream.quant.rate_group_limit]u32,
-) []const u32 {
-    const count = kept.len;
-    std.debug.assert(count == slots.len and count <= stream.quant.rate_group_limit);
-    out.* = @splat(0);
-    var cache_total: u32 = 0;
-    var want: [stream.quant.rate_group_limit]u32 = @splat(0);
-    var want_total: u64 = 0;
-    for (0..count) |g| {
-        cache_total +|= slots[g];
-        want[g] = kept[g] -| slots[g];
-        want_total += want[g];
-    }
-    var room: u32 = max_experts -| cache_total;
-    if (want_total <= room) {
-        @memcpy(out[0..count], want[0..count]);
-        return out[0..count];
-    }
-    for (0..count) |g| {
-        if (want[g] > 0 and room > 0) {
-            out[g] = 1;
-            room -= 1;
-        }
-    }
-    for (0..count) |g| {
-        const extra = @min(want[g] -| out[g], room);
-        out[g] += extra;
-        room -= extra;
-    }
-    return out[0..count];
-}
+/// Per-group overflow counts for a dry ranged split bank (`Ragged.initSplit`): shared pure helper in `expert_stream_types.zig`.
+pub const drySplitOverflow = stream.drySplitOverflow;
 
 /// The routed experts of an STQ pack (`expert_quant`) over the shared expert cache, built with `layout = .trellis_k4`:
 /// each layer's rate groups are slot pools, and the picks run on the grouped trellis chain with the clamped SwiGLU.

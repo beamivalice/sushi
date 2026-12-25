@@ -155,7 +155,18 @@ pub const Attn = struct {
     sinks: Arr,
 };
 
+/// Borrowed for the projection only. Physical KV offsets never include this delta.
+pub const Rotary = struct {
+    table: ?Arr = null,
+    delta: i32 = 0,
+
+    pub fn total(self: Rotary) i32 {
+        return if (self.table) |a| api.getShape(a)[1] else 0;
+    }
+};
+
 pub const AttnGeometry = struct {
+    rotary: Rotary = .{},
     heads: c_int,
     nope: c_int,
     rope: c_int,
@@ -219,7 +230,7 @@ pub const Indexer = struct {
     key_norm: Arr,
 };
 
-pub const IndexerGeometry = struct { heads: c_int, dim: c_int, rope: c_int, ratio: c_int, group_topk: c_int, theta: f32, eps: f32 };
+pub const IndexerGeometry = struct { rotary: Rotary = .{}, heads: c_int, dim: c_int, rope: c_int, ratio: c_int, group_topk: c_int, theta: f32, eps: f32 };
 pub const Recall = struct { groups: Arr, logits: Arr };
 pub const Recalled = struct { rows: Arr, keep: Arr };
 

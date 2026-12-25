@@ -1679,3 +1679,74 @@ test "splithunt_slice2: S2-4 disk_placement_client, prefix_cache_client, and dec
     try testing.expectEqualStrings("NoValidProtocolToken", err_name.format(error.NoValidProtocolToken));
     try testing.expectEqualStrings("OutOfMemory", err_name.format(error.OutOfMemory));
 }
+
+test "billing ledger: decide waits on pending media release and Reservation.give releases state and media atomically" {
+    const ledger_mod = @import("billing/ledger.zig");
+
+    // 1. Media-only running bytes (state == 0, media > 0) must return .wait when freeing running bytes makes room.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(1000);
+        try l.reserve(.weights, 600, null);
+        try l.reserve(.media, 300, null);
+
+        const snap = l.snapshot();
+        try testing.expectEqual(@as(u64, 0), snap.of(.state));
+        try testing.expectEqual(@as(u64, 300), snap.of(.media));
+        try testing.expectEqual(ledger_mod.Verdict.admit, ledger_mod.decide(snap, 100));
+        try testing.expectEqual(ledger_mod.Verdict.wait, ledger_mod.decide(snap, 400));
+        try testing.expectEqual(ledger_mod.Verdict.refuse, ledger_mod.decide(snap, 401));
+    }
+
+    // 2. releaseMany clamps underflows, drops live_seen, and updates total atomically.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(2000);
+        try l.reserveMany(&.{ .{ .state, 400 }, .{ .media, 250 } }, null);
+        l.setLiveSeen(350);
+        l.releaseMany(&.{ .{ .state, 500 }, .{ .media, 250 } });
+        const snap = l.snapshot();
+        try testing.expectEqual(@as(u64, 0), snap.of(.state));
+        try testing.expectEqual(@as(u64, 0), snap.of(.media));
+        try testing.expectEqual(@as(u64, 0), snap.committed);
+        try testing.expectEqual(@as(u64, 0), l.liveSeen());
+        try testing.expectEqual(@as(u64, 1), l.releaseUnderflows());
+    }
+
+    // 3. Concurrent Reservation.take/give vs snapshot() never exposes a torn state/media pair or false .refuse.
+    {
+        var l: ledger_mod.Ledger = .{};
+        l.setBudget(1000);
+        try l.reserve(.weights, 500, null);
+        const r: ledger_mod.Reservation = .{ .reach = 200, .media = 250 };
+
+        var done = std.atomic.Value(bool).init(false);
+        var torn = std.atomic.Value(u64).init(0);
+        var false_refuse = std.atomic.Value(u64).init(0);
+
+        const reader = try std.Thread.spawn(.{}, struct {
+            fn run(lp: *const ledger_mod.Ledger, stop: *const std.atomic.Value(bool), torn_cnt: *std.atomic.Value(u64), refuse_cnt: *std.atomic.Value(u64)) void {
+                while (!stop.load(.acquire)) {
+                    const s = lp.snapshot();
+                    const has_state = s.of(.state) != 0;
+                    const has_media = s.of(.media) != 0;
+                    if (has_state != has_media) _ = torn_cnt.fetchAdd(1, .monotonic);
+                    const v = ledger_mod.decide(s, 450);
+                    if (v == .refuse) _ = refuse_cnt.fetchAdd(1, .monotonic);
+                }
+            }
+        }.run, .{ &l, &done, &torn, &false_refuse });
+
+        var why: ledger_mod.Refusal = undefined;
+        for (0..20_000) |_| {
+            try r.take(&l, &why);
+            r.give(&l);
+        }
+        done.store(true, .release);
+        reader.join();
+
+        try testing.expectEqual(@as(u64, 0), torn.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), false_refuse.load(.monotonic));
+        try testing.expectEqual(@as(u64, 500), l.committed());
+    }
+}

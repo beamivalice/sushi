@@ -26,13 +26,17 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_LOOP_LIVE",
     "SUSHI_LOOKUP_SPEC",
     "SUSHI_LOOKUP_WIDTH",
+    "SUSHI_DSV41_M5U_MARKOV_CAP",
+    "SUSHI_DSV41_M5U_MARKOV_TGS",
+    "SUSHI_DSV41_M5U_WO_PAIR",
 };
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
 /// drafter state, and kernel-selecting env vars; the build part is `cooler_pipelines.buildKey`. Pure over `config` so
 /// `model_load.beginPipelinesAsync` can overlap Metal pipeline preloading with trunk weight I/O.
 pub fn scopeKey(config: *const ModelConfig) [16]u8 {
-    const c = @import("dsv41_config.zig").ofPtr(config) orelse return @splat('0');
+    const dsv41_config = @import("dsv41_config.zig");
+    const c = dsv41_config.ofPtr(config) orelse return @splat('0');
     const eff_dspark_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
         config.loop.folded_dspark_block_size
     else
@@ -109,6 +113,8 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         }) |f| d.addInt(f[0], f[1]);
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    if (dsv41_config.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
+    if (dsv41_config.burstEditConfig().enabled) d.addInt("burst edit slack", dsv41_config.verifySlack());
     if (c.lookupSpecOn(config.drafterOn())) {
         d.addInt("lookup spec", 1);
         d.addInt("lookup width", @import("../lookup_spec.zig").params().width_cap);
@@ -461,4 +467,20 @@ test "dsv41 setSeats: resizes idle seats in place and refuses when held or parke
     try expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
     try testing.expectEqual(@as(usize, 2), m.seats.len);
     m.seats[1].req.state = null;
+}
+
+test "dsv41 pipelines: scopeKey keys verifyMaskTau as boolean" {
+    const dsv41_config = @import("dsv41_config.zig");
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    const cfg: ModelConfig = (ModelConfig{ .model_type = "deepseek_v41" }).withOwnConfig(own);
+    const prev_tau = dsv41_config.verifyMaskTauForTestPtr().*;
+    defer dsv41_config.verifyMaskTauForTestPtr().* = prev_tau;
+    dsv41_config.verifyMaskTauForTestPtr().* = 0.0;
+    const k_off = scopeKey(&cfg);
+    dsv41_config.verifyMaskTauForTestPtr().* = 0.12;
+    const k_on1 = scopeKey(&cfg);
+    dsv41_config.verifyMaskTauForTestPtr().* = 0.25;
+    const k_on2 = scopeKey(&cfg);
+    try testing.expect(!std.mem.eql(u8, &k_off, &k_on1));
+    try testing.expectEqualSlices(u8, &k_on1, &k_on2);
 }

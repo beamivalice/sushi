@@ -192,6 +192,7 @@ pub const Sigs = struct {
     pub const ps_list = fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]PrefixStoreDirEntry;
     pub const ps_freeEntries = fn (std.mem.Allocator, []PrefixStoreDirEntry) void;
     pub const ps_physicalBytes = fn (*anyopaque) u64;
+    pub const ps_bytesBeyondEmpty = fn (*anyopaque) u64;
     pub const ps_stat = fn (*anyopaque, []const u8) ?PrefixStoreStat;
 
     // ── kv_offload ──

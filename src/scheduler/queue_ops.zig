@@ -1253,6 +1253,9 @@ fn slotStateBytesWithReqBytes(s: *const Slot, req_bytes: u64) u64 {
     if (s.ssm_entries) |ents| for (ents) |*e| {
         bytes += trunk.ssmEntryBytes(e);
     };
+    if (s.legacy_gen) |*gen| for (gen.ssm_checkpoints.items) |*cp| {
+        bytes += trunk.ssmCheckpointBytes(cp);
+    };
     return bytes + s.ring_cps.bytes() + sched.modelStateBytes(s);
 }
 

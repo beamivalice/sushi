@@ -4128,6 +4128,197 @@ test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller ab
     try testing.expect(m.dec_state.?.verify == null);
 }
 
+test "dsv41 DSpark: commitMainJoined writes STQ stage rings slot-for-slot like solo commitMain across wrap (DSV41_STQ_TINY)" {
+    const H = struct {
+        fn expectStageRingBits(sc: *Scope, a: *const State, b: *const State, lo: usize, hi: usize) !void {
+            try testing.expectEqual(a.ds.len, b.ds.len);
+            for (a.ds, b.ds) |*ra, *rb| {
+                try testing.expectEqual(ra.cap, rb.cap);
+                const xa = try ra.read(sc, lo, hi);
+                const xb = try rb.read(sc, lo, hi);
+                try testing.expectEqualSlices(u8, try hostBytes(sc, xa), try hostBytes(sc, xb));
+            }
+        }
+    };
+    try mlx.requireGpu();
+    const dir = try stqFixtureDir();
+    const s = mlx.gpuStream();
+    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = true }, s);
+    defer m.deinit();
+    const c = &m.cfg;
+    const ds = m.dspark orelse return error.TestUnexpectedResult;
+    try testing.expect(ds.main_proj.stq != null);
+    try testing.expect(c.n_mtp > 0 and c.dspark.n_targets > 0 and c.window > 0);
+    for (0..c.n_mtp) |si| try testing.expect(m.layers[c.layers + si].wkv.stq != null);
+
+    const armed = m.arm(.rows);
+    defer armed.end();
+    var sc = m.scope();
+    defer sc.deinit();
+
+    var st0 = try dsv41_model.newState(m);
+    defer st0.deinit();
+    var st1 = try dsv41_model.newState(m);
+    defer st1.deinit();
+    var ref0 = try dsv41_model.newState(m);
+    defer ref0.deinit();
+    var ref1 = try dsv41_model.newState(m);
+    defer ref1.deinit();
+
+    const nt: usize = @intCast(c.dspark.n_targets);
+    const hidden: usize = @intCast(c.dim);
+    const win: usize = @intCast(c.window);
+    const stagger: usize = @min(@as(usize, 3), win);
+    const steps = win + 3;
+    const vals = try testing.allocator.alloc(f32, (steps + stagger) * 2 * nt * hidden);
+    defer testing.allocator.free(vals);
+    var prng = std.Random.DefaultPrng.init(0x5d1_5709);
+    const rnd = prng.random();
+    for (vals) |*v| v.* = (rnd.float(f32) * 2 - 1) * 0.5;
+    const one_id = [_]u32{0};
+
+    // Stagger pass 1 ahead so the two joined passes wrap on different ring slots.
+    for (0..stagger) |k| {
+        const pre = try sc.astype(try sc.floats(vals[(steps * 2 + k) * nt * hidden ..][0 .. nt * hidden], &.{ 1, ci(nt * hidden) }), m.act);
+        try dsv41_model.commitMain(&sc, m, &st1, pre, k, .wait);
+        try dsv41_model.commitMain(&sc, m, &ref1, pre, k, .wait);
+        st1.n = k + 1;
+        ref1.n = k + 1;
+    }
+
+    var sh = try Shared.init(testing.allocator, 1);
+    defer sh.deinit(testing.allocator);
+
+    for (0..steps) |p| {
+        const p1 = p + stagger;
+        var targets0: [cfg_mod.max_targets]A = @splat(none);
+        var targets1: [cfg_mod.max_targets]A = @splat(none);
+        for (0..nt) |t| {
+            const base0 = (p * 2 * nt + t) * hidden;
+            const base1 = (p * 2 * nt + nt + t) * hidden;
+            targets0[t] = try sc.astype(try sc.floats(vals[base0..][0..hidden], &.{ 1, ci(hidden) }), m.act);
+            targets1[t] = try sc.astype(try sc.floats(vals[base1..][0..hidden], &.{ 1, ci(hidden) }), m.act);
+        }
+        var passes = [2]dsv41_model.Pass{
+            .{ .st = &st0, .ids = &one_id, .p0 = p, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = sh, .targets = targets0, .targets_fixed = false },
+            .{ .st = &st1, .ids = &one_id, .p0 = p1, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = sh, .targets = targets1, .targets_fixed = false },
+        };
+        if (p == 0) {
+            var one = [1]dsv41_model.Pass{passes[0]};
+            try testing.expect(!try dsv41_forward.commitMainJoined(&sc, m, &one));
+            try testing.expectEqual(@as(usize, 0), st0.n);
+        }
+        try testing.expect(try dsv41_forward.commitMainJoined(&sc, m, &passes));
+        try testing.expectEqual(p + 1, st0.n);
+        try testing.expectEqual(p1 + 1, st1.n);
+
+        const row0 = try sc.astype(try sc.floats(vals[(p * 2) * nt * hidden ..][0 .. nt * hidden], &.{ 1, ci(nt * hidden) }), m.act);
+        const row1 = try sc.astype(try sc.floats(vals[(p * 2 + 1) * nt * hidden ..][0 .. nt * hidden], &.{ 1, ci(nt * hidden) }), m.act);
+        try dsv41_model.commitMain(&sc, m, &ref0, row0, p, .wait);
+        try dsv41_model.commitMain(&sc, m, &ref1, row1, p1, .wait);
+
+        const lo0 = if (p + 1 > win) p + 1 - win else 0;
+        const lo1 = if (p1 + 1 > win) p1 + 1 - win else 0;
+        try H.expectStageRingBits(&sc, &st0, &ref0, lo0, p + 1);
+        try H.expectStageRingBits(&sc, &st1, &ref1, lo1, p1 + 1);
+    }
+
+    try H.expectStageRingBits(&sc, &st0, &ref0, 0, win);
+    try H.expectStageRingBits(&sc, &st1, &ref1, 0, win);
+
+    // The wrapped slot holds the newest token with that residue, not the stale first token.
+    const wrap_pos = ((steps - 1) / win) * win;
+    var wrap_ref = try dsv41_model.newState(m);
+    defer wrap_ref.deinit();
+    const wrap_row = try sc.astype(try sc.floats(vals[(wrap_pos * 2) * nt * hidden ..][0 .. nt * hidden], &.{ 1, ci(nt * hidden) }), m.act);
+    try dsv41_model.commitMain(&sc, m, &wrap_ref, wrap_row, wrap_pos, .wait);
+    try H.expectStageRingBits(&sc, &st0, &wrap_ref, 0, 1);
+}
+
+test "dsv41 DSpark: finishVerifyJoined marks a wrapped STQ stage ring ds_dirty so abortVerifyReq resets instead of restoring stale rows (DSV41_STQ_TINY)" {
+    const H = struct {
+        fn setVerifyMh(m: *Model, req: *Request, rows: usize, vals: []const f32, which: usize) !void {
+            const c = &m.cfg;
+            const cols: usize = @as(usize, @intCast(c.dspark.n_targets)) * @as(usize, @intCast(c.dim));
+            const base = which * rows * cols;
+            var sc = m.scope();
+            defer sc.deinit();
+            const arr = try sc.astype(try sc.floats(vals[base .. base + rows * cols], &.{ ci(rows), ci(cols) }), m.act);
+            const v = &req.state.?.verify.?;
+            if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
+            v.mh = sc.out(arr);
+        }
+    };
+    try mlx.requireGpu();
+    const dir = try stqFixtureDir();
+    const s = mlx.gpuStream();
+    const m = try tinyModel(dir, .{ .act = .bfloat16, .qat = true, .experts = false, .dspark = true }, s);
+    defer m.deinit();
+    m.serves_rows = true;
+    defer m.serves_rows = false;
+    const c = &m.cfg;
+    const ds = m.dspark orelse return error.TestUnexpectedResult;
+    try testing.expect(ds.main_proj.stq != null);
+    try testing.expect(c.n_mtp > 0 and c.dspark.n_targets > 0 and c.window >= 4);
+    for (0..c.n_mtp) |si| try testing.expect(m.layers[c.layers + si].wkv.stq != null);
+
+    const nt: usize = @intCast(c.dspark.n_targets);
+    const hidden: usize = @intCast(c.dim);
+    const win: usize = @intCast(c.window);
+    const rows = 3;
+    const accepteds = [_]usize{ 1, 0 }; // keep 2 and 1 rows
+    const mh_vals = try testing.allocator.alloc(f32, 2 * rows * nt * hidden);
+    defer testing.allocator.free(mh_vals);
+    var prng = std.Random.DefaultPrng.init(0x5d1_5b7);
+    for (mh_vals) |*v| v.* = (prng.random().float(f32) * 2 - 1) * 0.5;
+
+    const head_dim: usize = @intCast(c.head_dim);
+    try testing.expect(head_dim > 1);
+    const cases = [_]struct { n0: usize, wrapped: bool }{
+        .{ .n0 = win, .wrapped = true },
+        .{ .n0 = 2, .wrapped = false },
+    };
+    for (cases) |case| {
+        const n0 = case.n0;
+        var req0: Request = .{ .model = m, .state = try dsv41_model.newState(m) };
+        defer req0.deinit();
+        var req1: Request = .{ .model = m, .state = try dsv41_model.newState(m) };
+        defer req1.deinit();
+        req0.state.?.n = n0;
+        req1.state.?.n = n0;
+        try beginVerifyReq(m, &req0, rows);
+        try beginVerifyReq(m, &req1, rows);
+        try H.setVerifyMh(m, &req0, rows, mh_vals, 0);
+        try H.setVerifyMh(m, &req1, rows, mh_vals, 1);
+        // Narrow backing buffer + mismatched ring.width bypasses the ring.width == head_dim
+        // in-place dispatch guard so Ring.write fails with TensorShape after ds_dirty is set.
+        const ds0 = &req1.state.?.ds[0];
+        const cap = ds0.cap;
+        const dt = ds0.dt;
+        ds0.deinit();
+        ds0.* = try store_mod.Ring.init(cap, head_dim - 1, dt, s);
+        ds0.width = head_dim + 1;
+        const res = finishVerifyJoined(m, &.{ &req0, &req1 }, &accepteds);
+        try testing.expect(std.meta.isError(res));
+        var err_buf: [512]u8 = undefined;
+        try testing.expect(mlx.takeError(&err_buf) != null);
+        try testing.expect(req0.state.?.verify != null and req1.state.?.verify != null);
+        try testing.expectEqual(case.wrapped, req0.state.?.verify.?.ds_dirty);
+        try testing.expectEqual(case.wrapped, req1.state.?.verify.?.ds_dirty);
+        abortVerifyReq(m, &req0);
+        abortVerifyReq(m, &req1);
+        if (case.wrapped) {
+            try testing.expect(req0.state == null);
+            try testing.expect(req1.state == null);
+        } else {
+            try testing.expect(req0.state != null and req1.state != null);
+            try testing.expectEqual(n0, req0.state.?.n);
+            try testing.expectEqual(n0, req1.state.?.n);
+            try testing.expect(req0.state.?.verify == null and req1.state.?.verify == null);
+        }
+    }
+}
+
 test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and faulted async pipe wait" {
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);

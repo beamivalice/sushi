@@ -16,6 +16,7 @@ const pack = sushi_trellis.pack;
 pub const expert_trellis = sushi_trellis.format;
 pub const StoreShape = expert_geometry.StoreShape;
 pub const TpMoeSlice = expert_geometry.TpMoeSlice;
+pub const TpExpertRange = expert_geometry.TpExpertRange;
 pub const Geometry = expert_geometry.Geometry;
 pub const SourceSpan = pack.SourceSpan;
 pub const QuantGeom = kv_quant_config.QuantGeom;
@@ -326,6 +327,10 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     return call_mod.call("estore_mxfp4RaggedResidentBytes", .{ catalog, entry });
 }
 
+pub fn mxfp4RaggedResidentBytesRange(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry, range: ?TpExpertRange) u64 {
+    return call_mod.call("estore_mxfp4RaggedResidentBytesRange", .{ catalog, entry, range });
+}
+
 pub fn mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
     var out: Mxfp4W12Bill = undefined;
     try call_mod.call("estore_mxfp4W12BillFromCatalog", .{ allocator, catalog, geometry, layout, @as(*anyopaque, @ptrCast(&out)) });
@@ -335,6 +340,12 @@ pub fn mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const Che
 pub fn pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32) !Pair1Layer {
     var out: Pair1Layer = .{};
     try call_mod.call("estore_pair1Layer", .{ catalog, meta, experts, @as(*anyopaque, @ptrCast(&out)) });
+    return out;
+}
+
+pub fn pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, range: ?TpExpertRange) !Pair1Layer {
+    var out: Pair1Layer = .{};
+    try call_mod.call("estore_pair1LayerRange", .{ catalog, meta, experts, range, @as(*anyopaque, @ptrCast(&out)) });
     return out;
 }
 

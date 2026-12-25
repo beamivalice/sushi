@@ -48,7 +48,7 @@ Update with `brew upgrade sushi`.
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
 * Supports speculative decoding: MTP for Qwen and Mistral 5, DSpark for DeepSeek, and DFly2.1 for Hy4.1-Flash.
-* `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
+* `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions, completions and Responses while the prefill runs.
 * 8-bit KV cache is on by default.
 
 ## Memory

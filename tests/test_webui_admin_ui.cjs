@@ -1526,6 +1526,42 @@ async function main() {
       assert.match(await page.textContent('.detail'), /3\.50 GiB \.kvp/, 'the Prompt Cache meter caption shows the .kvp footprint');
       assert.match(await page.textContent('.domain-cache-box'), /entries · 3\.50 GiB \.kvp · last used/, 'the .kvp size sits between entries and last used');
     });
+    await scenario('Issue #1365: Prompt cache card measures physical bytes against cap and shows deduplicated logical size as a muted sub-line', { path: '/settings', setup: (s) => {
+      s.state.server.prefix_cache_disk_gb.file = 400;
+      s.state.server.prefix_cache_disk_gb.effective_bytes = 400 * GiB;
+      s.state.cache.total_bytes = 184 * GiB;
+      s.state.cache.total_logical_bytes = 437 * GiB;
+      s.state.cache.namespaces = [
+        {
+          id: 'aaaaaaaa11111111',
+          bytes: 184 * GiB,
+          logical_bytes: 437 * GiB,
+          kvp_bytes: 0,
+          entries: 24,
+          newest_mtime: Date.now() / 1000 - 120,
+          model: 'Qwen-A',
+          stale: false,
+          held_by_other_process: false,
+          tier: { used_bytes: 184 * GiB, cap_bytes: 400 * GiB, entries: 24, written_bytes: 500 * GiB },
+        },
+      ];
+    } }, async ({ page }) => {
+      await page.waitForSelector('#cacheRows tr');
+      assert.equal(await page.textContent('#cacheUsage'), '184 GiB of 400 GiB assigned');
+      assert.notEqual(await page.getAttribute('#cacheMeter', 'data-tone'), 'err', 'physical 184 GiB / 400 GiB cap must not render red/overfull');
+      assert.equal(await page.getAttribute('#cacheMeter', 'data-tone'), 'ok');
+      assert.equal(await page.getAttribute('#cacheMeter', 'aria-valuenow'), '46');
+      assert.equal(await page.textContent('#clearAll'), 'Clear all caches (184 GiB)…');
+      const sizeCell = await page.textContent('#cacheRows tr:first-child td:nth-child(2)');
+      assert.match(sizeCell, /184 GiB/, 'Size cell leads with physical bytes');
+      assert.match(sizeCell, /437 GiB logical/, 'Size cell shows deduplicated logical size as a muted sub-line');
+      assert.equal(await page.textContent('#cacheRows tr:first-child td:nth-child(2) .muted'), '437 GiB logical');
+      // Models page meter & Clear button also reflect physical 184 GiB / 400 GiB.
+      await page.click('#navModels');
+      await page.waitForSelector('.detail >> text=Clear this model', { timeout: 3000 });
+      assert.match(await page.textContent('.domain-cache-box'), /SSD cache used: 184 GiB \/ 400 GiB/);
+      assert.match(await page.textContent('.domain-cache-box button'), /Clear this model's cache \(184 GiB\)/);
+    });
     await scenario('About shows the version as soon as /props answers', { path: '/settings', setup: (s) => {
       s.state.hooks['/props'] = async () => { await new Promise((resolve) => { s.releaseProps = resolve; }); return null; };
     } }, async ({ page, server }) => {
@@ -1848,6 +1884,26 @@ async function main() {
       assert.equal(await page.inputValue('#wiredMb'), '44000', 'the default is the RAM in GB less 4');
       assert.equal(await page.textContent('#wiredCmd'), 'sudo sysctl iogpu.wired_limit_mb=44000 vm.global_user_wire_limit=46137344000 vm.user_wire_limit=46137344000');
       assert.equal(await page.isVisible('#wiredSave'), false, 'nothing to save yet');
+      // #wiredMb must not be crushed inside .row-in; the default note lives in .hint directly below .row-in.
+      const wiredLayout = await page.evaluate(() => {
+        const input = document.getElementById('wiredMb');
+        const row = document.querySelector('#wiredCard .set[data-key="wired_limit_mb"]');
+        const rowIn = row?.querySelector('.row-in');
+        const hint = row?.querySelector('.hint');
+        const inRect = input?.getBoundingClientRect();
+        const hintRect = hint?.getBoundingClientRect();
+        return {
+          inWidth: inRect ? inRect.width : 0,
+          inBottom: inRect ? inRect.bottom : 0,
+          hintTop: hintRect ? hintRect.top : 0,
+          hintText: hint?.textContent || '',
+          hintInRowIn: !!(rowIn && hint && rowIn.contains(hint)),
+        };
+      });
+      assert.ok(wiredLayout.inWidth >= 100, `#wiredMb must not be crushed (got width ${wiredLayout.inWidth}px)`);
+      assert.equal(wiredLayout.hintInRowIn, false, 'default note must sit outside .row-in');
+      assert.ok(wiredLayout.hintTop >= wiredLayout.inBottom - 1, 'default note .hint must sit below #wiredMb');
+      assert.equal(wiredLayout.hintText, 'Default 44000 (Mac memory 48 GB less 4)');
       await page.fill('#wiredMb', '125000');
       assert.equal(await page.textContent('#wiredCmd'), 'sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000');
       await page.evaluate(() => { window.__copied = null; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (t) => { window.__copied = t; } } }); });

@@ -3,8 +3,8 @@
 //! Owns the arch-agnostic orchestration of:
 //! - per-seat live-record tables (`Lives`), lookup metadata projection (`liveRecord`), and seat routing (`liveOf`/`liveFor`)
 //! - pure restore-point / cursor / media-boundary invariants (`sharedPrefixLen`, `restoreLimit`, `bestPointAtOrBelow`,
-//!   `pointBelow`, `evictionIndex`, `dropPointsPast`, `dropPointsAtOrPast`, `trimPointsForAppend`, `trimOldestToCap`,
-//!   `hasUnflushedAbove`, `commitPendingTurn`)
+//!   `pointBelow`, `evictionIndex`, `dropPointsPast`, `dropPointsAtOrPast`, `trimPointsForAppend`, `trimPointsToCap`,
+//!   `trimOldestToCap`, `hasUnflushedAbove`, `commitPendingTurn`)
 //! - seat lifecycle (`seatViews`, `seatRequest`, `releaseSeats`, `flushSeats`, `flushAll`, `seatsBytes`)
 //! - live-record persistence and rollback (`writeThroughChain`, `flushLive`, `releaseLive`, `handover`, `rollbackLive`)
 //! - RAM entry and direct-into-state SSD restores, whole and stepped (`restoreEntry`, `reserveRequest`,
@@ -450,6 +450,23 @@ pub fn trimPointsForAppend(
     comptime releaseFn: fn (@TypeOf(ctx), *P) void,
 ) void {
     while (list.items.len > 0 and list.items.len >= cap) {
+        var p = list.orderedRemove(evictionIndex(list.items, open, base, media_start));
+        releaseFn(ctx, &p);
+    }
+}
+
+/// Evicts points until `list.items.len <= cap`, preserving an open rollback anchor and sole pre-media anchor.
+pub fn trimPointsToCap(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    cap: usize,
+    open: bool,
+    base: usize,
+    media_start: ?u32,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
+    while (list.items.len > cap) {
         var p = list.orderedRemove(evictionIndex(list.items, open, base, media_start));
         releaseFn(ctx, &p);
     }
@@ -1471,7 +1488,6 @@ pub fn PointPrefix(comptime Spec: type) type {
                     return m.dropLive();
                 };
                 r.live_points.clearRetainingCapacity();
-                arch_seats.trimOldestToCap(LivePoint, &self.points, record_point_cap, m, releasePoint);
                 self.tokens.clearRetainingCapacity();
                 self.tokens.appendSlice(gpa, tokens) catch return self.clear(m);
                 self.tokens_hash = hashTokens(self.tokens.items);
@@ -1484,6 +1500,7 @@ pub fn PointPrefix(comptime Spec: type) type {
                 self.media_start = stamped.start;
                 self.version = r.version;
                 self.epoch = r.epoch;
+                arch_seats.trimPointsToCap(LivePoint, &self.points, record_point_cap, false, 0, self.media_start, m, releasePoint);
             }
 
             pub fn pointBelow(self: *const Live, end: usize) ?usize {
@@ -3895,4 +3912,155 @@ test "Seat/Lent/swapTake/swapPark/ScopedOptBool preserve logits pins, borrow res
     try t.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
     g.end();
     try t.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
+}
+
+test "PointPrefix.Live.publishWithChain preserves sole pre-media anchor across post-image checkpoint saturation" {
+    const a = testing.allocator;
+    const MockPoint = struct {
+        pos: usize,
+        disk_id: ?u64 = null,
+    };
+    const MockReq = struct {
+        epoch: u64 = 1,
+        version: u64 = 1,
+        pos: usize = 0,
+        kv: kv_quant.KVQuantConfig = .dense,
+        live_points: std.ArrayList(MockPoint) = .empty,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.live_points.deinit(alloc);
+        }
+    };
+    const MockModel = struct {
+        gpa: std.mem.Allocator,
+        request: MockReq = .{},
+        released_positions: std.ArrayList(usize) = .empty,
+
+        fn req(self: *@This()) *MockReq {
+            return &self.request;
+        }
+        fn releasePoint(self: *@This(), p: *MockPoint) void {
+            self.released_positions.append(self.gpa, p.pos) catch unreachable;
+        }
+        fn dropLive(self: *@This()) void {
+            self.request.live_points.clearRetainingCapacity();
+        }
+        fn deinit(self: *@This()) void {
+            self.request.deinit(self.gpa);
+            self.released_positions.deinit(self.gpa);
+        }
+    };
+    const MockKvDisk = struct {
+        pub const RestoredRows = struct { id: u64, rows: u32 };
+        pub const DiskTier = struct {};
+    };
+    const MockSpec = struct {
+        pub const deps = struct {
+            pub const mlx = struct {
+                pub const mlx_array = u8;
+            };
+            pub const trunk = struct {};
+            pub const pc = prefix_policy;
+            pub const kv_disk_cache = MockKvDisk;
+            pub const ssm_cache = struct {};
+            pub const live_points = struct {};
+            pub const prefix_arch = struct {};
+            pub const pool_class = struct {};
+            pub const restore_dump = struct {};
+            pub const prefix_vfs_tensors = struct {};
+            pub const model = struct {};
+            pub const kv_quant = @import("../kv_quant_config.zig");
+        };
+        pub const Model = MockModel;
+        pub const Request = MockReq;
+        pub const LivePoint = MockPoint;
+        pub const point_arrays: usize = 1;
+        pub const max_state_arrays: usize = 1;
+        pub const max_layers: usize = 1;
+        pub const per_layer: usize = 1;
+        pub const snap_slots = [1][2]?usize{.{ 0, null }};
+        pub const arch_field = "test_arch";
+        pub const log_tag = "[test-point-prefix]";
+        pub const record_point_cap: u32 = default_live_point_cap;
+        pub const ram_tier_max_bytes: u64 = 0;
+    };
+    const PP = PointPrefix(MockSpec);
+
+    const media_key: u64 = 0xDEAD_BEEF_CAFE_1234;
+    const media_start: u32 = 600;
+    const chain = [_]prefix_policy.MediaSpan{.{ .start = media_start, .len = 64, .key = media_key }};
+    const media = prefix_policy.MediaStamp.of(media_key, media_start);
+
+    var tokens: [2000]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(i + 1);
+
+    // Case 1: Multi-turn post-media saturation (1 pre-media anchor at 500 + 9 post-media turns).
+    {
+        var m: MockModel = .{ .gpa = a };
+        defer m.deinit();
+        var live: PP.Live = .{};
+        defer live.deinit(a);
+
+        // Turn 1 (text-only): leaves pre-media checkpoint at pos=500.
+        try m.request.live_points.append(a, .{ .pos = 500 });
+        m.request.pos = 550;
+        live.publishWithChain(&m, tokens[0..550], false, .{}, &.{});
+        try testing.expectEqual(@as(?u32, null), live.media_start);
+        try testing.expectEqual(@as(usize, 1), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+
+        // Turns 2..10 (image at 600 + 9 post-media checkpoints at 700..1500):
+        // live_point_cap is 8, so 2 points must be evicted — both must be oldest post-media (700, 800),
+        // keeping the sole pre-media anchor at 500 intact.
+        for (0..9) |k| {
+            const pos = 700 + k * 100;
+            try m.request.live_points.append(a, .{ .pos = pos });
+            m.request.pos = pos + 50;
+            m.request.version += 1;
+            live.publishWithChain(&m, tokens[0 .. pos + 50], false, media, &chain);
+        }
+
+        try testing.expectEqual(@as(?u32, media_start), live.media_start);
+        try testing.expectEqual(@as(usize, default_live_point_cap), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 900), live.points.items[1].pos);
+        try testing.expectEqual(@as(usize, 1500), live.points.items[default_live_point_cap - 1].pos);
+        try testing.expectEqualSlices(usize, &.{ 700, 800 }, m.released_positions.items);
+
+        // Follow-up clamped at media_start (different image) must hit the pre-media anchor at 500, not cold prefill.
+        const hit = live.servesIdx(&m.request, .dense, tokens[0..1000], false, media_start) orelse return error.TestExpectedLiveMatch;
+        try testing.expectEqual(@as(usize, 500), hit.pos);
+        try testing.expectEqual(@as(?usize, 0), hit.point_idx);
+    }
+
+    // Case 2: Single-turn transition from media_start == null to media_start == 600 with 8 post-media checkpoints
+    // in one publishWithChain call (verifies self.media_start is updated BEFORE trimming).
+    {
+        var m: MockModel = .{ .gpa = a };
+        defer m.deinit();
+        var live: PP.Live = .{};
+        defer live.deinit(a);
+
+        try m.request.live_points.append(a, .{ .pos = 300 });
+        try m.request.live_points.append(a, .{ .pos = 500 });
+        m.request.pos = 550;
+        live.publishWithChain(&m, tokens[0..550], false, .{}, &.{});
+        try testing.expectEqual(@as(?u32, null), live.media_start);
+
+        for (0..8) |k| {
+            try m.request.live_points.append(a, .{ .pos = 700 + k * 100 });
+        }
+        m.request.pos = 1500;
+        m.request.version += 1;
+        live.publishWithChain(&m, tokens[0..1500], false, media, &chain);
+
+        // 10 total points trimmed to 8: older pre-media 300 evicted first, then oldest post-media 700;
+        // sole remaining pre-media anchor 500 survives.
+        try testing.expectEqual(@as(?u32, media_start), live.media_start);
+        try testing.expectEqual(@as(usize, default_live_point_cap), live.points.items.len);
+        try testing.expectEqual(@as(usize, 500), live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 800), live.points.items[1].pos);
+        try testing.expectEqual(@as(usize, 1400), live.points.items[default_live_point_cap - 1].pos);
+        try testing.expectEqualSlices(usize, &.{ 300, 700 }, m.released_positions.items);
+    }
 }
