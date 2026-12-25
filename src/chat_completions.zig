@@ -333,10 +333,10 @@ pub fn handleChatCompletions(
     // `return_progress`: prompt processing progress chunks on the stream.
     const return_progress = req.returnProgress();
 
-    // Thinking opt-ins: the OpenAI-standard `reasoning_effort` string (top-level,
-    // or nested in `chat_template_kwargs`) and the vendor `enable_thinking` bool
-    // (top-level, or nested in `chat_template_kwargs`).
-    // Either switch turns thinking on; effort "none" alone never does.
+    // Thinking opt-ins: `reasoning_effort` (top-level, `reasoning.effort`, or
+    // `chat_template_kwargs.reasoning_effort`) and enable switches (`enable_thinking`,
+    // `thinking`, `reasoning.enabled`, or `chat_template_kwargs.enable_thinking`).
+    // Either switch turns thinking on; effort "none"/"off" alone never does.
     // A request naming NEITHER takes the arch default (off for every arch but
     // the ones whose vendor documents thinking-on).
     const effort_snap = effort_mod.snapshot();

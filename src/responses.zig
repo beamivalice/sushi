@@ -36,16 +36,20 @@ pub const ReasoningConfig = struct {
     effort: ?[]const u8 = null,
 };
 
-/// Map `reasoning.effort` → (enable_thinking, reasoning_budget).
-/// "none" is an explicit off, matching the chat and Anthropic surfaces;
+/// Map `reasoning` (`{effort?, enabled?}`) → (enable_thinking, reasoning_budget).
+/// `enabled: false` or `effort: "none"|"off"` is an explicit off, matching the chat and Anthropic surfaces;
 /// `null` / non-object → thinking disabled, budget unchanged.
 pub fn parseReasoning(reasoning_val: ?std.json.Value) ReasoningConfig {
     const v = reasoning_val orelse return .{ .enable = false, .budget = -1 };
     if (v != .object) return .{ .enable = false, .budget = -1 };
+    if (v.object.get("enabled")) |en| switch (en) {
+        .bool => |b| if (!b) return .{ .enable = false, .budget = -1 },
+        else => {},
+    };
     const effort_val = v.object.get("effort") orelse return .{ .enable = true, .budget = -1 };
     if (effort_val != .string) return .{ .enable = true, .budget = -1 };
     const word = effort_val.string;
-    if (std.mem.eql(u8, word, "none")) return .{ .enable = false, .budget = -1, .effort = word };
+    if (std.mem.eql(u8, word, "none") or std.mem.eql(u8, word, "off")) return .{ .enable = false, .budget = -1, .effort = word };
     return .{ .enable = true, .budget = effortBudget(word), .effort = word };
 }
 
@@ -924,6 +928,30 @@ test "parseReasoning: effort none is an explicit thinking-off" {
     const cfg = parseReasoning(v.value);
     try testing.expectEqual(false, cfg.enable);
     try testing.expectEqualStrings("none", cfg.effort.?);
+}
+
+test "issue #1502: parseReasoning honors enabled bool and effort off" {
+    const cases = [_]struct { body: []const u8, enable: bool, budget: i32, effort: ?[]const u8 }{
+        .{ .body = "{\"enabled\":false}", .enable = false, .budget = -1, .effort = null },
+        .{ .body = "{\"enabled\":true}", .enable = true, .budget = -1, .effort = null },
+        .{ .body = "{\"enabled\":false,\"effort\":\"high\"}", .enable = false, .budget = -1, .effort = null },
+        .{ .body = "{\"enabled\":true,\"effort\":\"low\"}", .enable = true, .budget = 2048, .effort = "low" },
+        .{ .body = "{\"enabled\":true,\"effort\":\"none\"}", .enable = false, .budget = -1, .effort = "none" },
+        .{ .body = "{\"effort\":\"off\"}", .enable = false, .budget = -1, .effort = "off" },
+        .{ .body = "{\"enabled\":null}", .enable = true, .budget = -1, .effort = null },
+    };
+    for (cases) |c| {
+        const v = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
+        defer v.deinit();
+        const cfg = parseReasoning(v.value);
+        try testing.expectEqual(c.enable, cfg.enable);
+        try testing.expectEqual(c.budget, cfg.budget);
+        if (c.effort) |w| {
+            try testing.expectEqualStrings(w, cfg.effort.?);
+        } else {
+            try testing.expectEqual(@as(?[]const u8, null), cfg.effort);
+        }
+    }
 }
 
 test "parseTextFormat extracts schema from flat shape" {

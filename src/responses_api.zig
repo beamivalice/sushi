@@ -475,7 +475,7 @@ fn resolveResponsesReasoning(
     const tok = lm.tokenizer.?;
     const config = lm.config.?;
     const root = req.root;
-    // Budget precedence as on chat: reasoning_budget_tokens > the effort word's cap.
+    // Budget precedence as on chat: reasoning_budget_tokens > thinking.budget_tokens > the effort word's cap.
     var reasoning_cfg = responses_mod.parseReasoning(root.get("reasoning"));
     const effort_named = reasoning_cfg.effort != null;
     if (request_policy.nonWordEffort(root, .responses)) |v| {
@@ -1376,7 +1376,11 @@ fn renderResponsesReasoningEcho(allocator: std.mem.Allocator, root: std.json.Obj
     var effort_str: []const u8 = "null";
     var summary_str: []const u8 = "null";
     if (root.get("reasoning")) |rv| if (rv == .object) {
-        if (rv.object.get("effort")) |ev| if (ev == .string) {
+        const disabled = if (rv.object.get("enabled")) |en| switch (en) {
+            .bool => |b| !b,
+            else => false,
+        } else false;
+        if (!disabled) if (rv.object.get("effort")) |ev| if (ev == .string) {
             const s = ev.string;
             const valid = std.mem.eql(u8, s, "none") or
                 std.mem.eql(u8, s, "minimal") or
@@ -5476,6 +5480,16 @@ test "R3A-08: renderResponsesReasoningEcho preserves none and xhigh effort words
         const eff = out.value.object.get("effort") orelse return error.MissingEffort;
         try testing.expect(eff == .string);
         try testing.expectEqualStrings(word, eff.string);
+    }
+    // `enabled: false` suppresses echoing a stale `effort` word.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"reasoning\":{\"enabled\":false,\"effort\":\"high\"}}", .{});
+        defer parsed.deinit();
+        const echoed = try renderResponsesReasoningEcho(a, parsed.value.object);
+        defer a.free(echoed);
+        var out = try std.json.parseFromSlice(std.json.Value, a, echoed, .{});
+        defer out.deinit();
+        try testing.expect(out.value.object.get("effort").? == .null);
     }
 }
 
