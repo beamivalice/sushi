@@ -481,6 +481,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ssd_prefetch", .kind = .choice, .choices = &ssd_prefetch_choices, .min = 0, .max = 100, .allow_int = true, .normalize = normalizeSsdPrefetchChoice, .reaches_load = true, .cli_flag = "--ssd-prefetch" },
     .{ .name = "preserve_thinking", .kind = .bool, .reaches_load = false, .cli_flag = "--preserve-thinking" },
     .{ .name = "vision", .kind = .bool, .reaches_load = true, .cli_flag = "--vision", .cli_neg_flag = "--no-vision" },
+    .{ .name = "vision_dynamic", .kind = .bool, .reaches_load = true, .cli_flag = "--vision-dynamic", .cli_neg_flag = "--no-vision-dynamic" },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32), .reaches_load = false, .cli_flag = "--max-tokens" },
     .{ .name = "temperature", .kind = .number, .min = 0, .max = 2, .reaches_load = false, .cli_flag = "--temp" },
     .{ .name = "top_p", .kind = .number, .min = 0, .max = 1, .min_exclusive = true, .reaches_load = false, .cli_flag = "--top-p" },
@@ -709,6 +710,8 @@ pub const BillFlagState = struct {
     mtp_head_kv_quant: bool = false,
     vision_on: bool = false,
     vision_off: bool = false,
+    vision_dynamic_on: bool = false,
+    vision_dynamic_off: bool = false,
     vision_bf16: bool = false,
     mtp_on: bool = false,
     mtp_off: bool = false,
@@ -724,6 +727,32 @@ pub const BillFlagState = struct {
     kv_offload_dir: ?[]const u8 = null,
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
+
+    pub const Conflict = struct {
+        flag: []const u8,
+        detail: []const u8,
+    };
+
+    /// Validates mutually exclusive vision / dynamic-vision flag combinations.
+    pub fn visionConflict(self: BillFlagState) ?Conflict {
+        if (self.vision_on and self.vision_off) {
+            return .{ .flag = "--vision / --no-vision", .detail = "pass one of --vision or --no-vision" };
+        }
+        if (self.vision_dynamic_on and self.vision_dynamic_off) {
+            return .{ .flag = "--vision-dynamic / --no-vision-dynamic", .detail = "pass one of --vision-dynamic or --no-vision-dynamic" };
+        }
+        if (self.vision_off and self.vision_dynamic_on) {
+            return .{ .flag = "--no-vision / --vision-dynamic", .detail = "--no-vision and --vision-dynamic conflict; pass one" };
+        }
+        return null;
+    }
+
+    /// Resolves `--vision-dynamic` / `--no-vision-dynamic` after checking conflicts with `--no-vision`.
+    pub fn visionDynamicFlag(self: BillFlagState) error{FlagConflict}!?bool {
+        if (self.vision_dynamic_on and self.vision_dynamic_off) return error.FlagConflict;
+        if (self.vision_off and self.vision_dynamic_on) return error.FlagConflict;
+        return if (self.vision_dynamic_on) true else if (self.vision_dynamic_off) false else null;
+    }
 };
 
 pub const BillFlagError = struct {
@@ -769,6 +798,14 @@ fn setVisionOn(s: *BillFlagState, _: []const u8) bool {
 }
 fn setVisionOff(s: *BillFlagState, _: []const u8) bool {
     s.vision_off = true;
+    return true;
+}
+fn setVisionDynamicOn(s: *BillFlagState, _: []const u8) bool {
+    s.vision_dynamic_on = true;
+    return true;
+}
+fn setVisionDynamicOff(s: *BillFlagState, _: []const u8) bool {
+    s.vision_dynamic_off = true;
     return true;
 }
 fn setVisionBf16(s: *BillFlagState, _: []const u8) bool {
@@ -962,6 +999,14 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .apply = setVisionOn,
     },
     .{ .name = "--no-vision", .takes_value = false, .apply = setVisionOff },
+    .{
+        .name = "--vision-dynamic",
+        .takes_value = false,
+        .help_synopsis = "--vision-dynamic / --no-vision-dynamic",
+        .help_desc = "Attach vision tower on demand from disk (0 B at rest) or keep resident",
+        .apply = setVisionDynamicOn,
+    },
+    .{ .name = "--no-vision-dynamic", .takes_value = false, .apply = setVisionDynamicOff },
     .{
         .name = "--vision-bf16",
         .takes_value = false,

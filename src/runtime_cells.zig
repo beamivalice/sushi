@@ -119,6 +119,7 @@ pub const model_settings_model_key_names = [_][]const u8{
     "ssd_prefetch",
     "preserve_thinking",
     "vision",
+    "vision_dynamic",
     "max_tokens",
     "temperature",
     "top_p",
@@ -157,6 +158,7 @@ pub const ModelSettingsLaunchLocks = struct {
     kv_offload_dir: LaunchLock = .{},
     fast_model: LaunchLock = .{},
     mcp_root: LaunchLock = .{},
+    vision_dynamic: LaunchLock = .{},
 
     pub fn model(self: *const ModelSettingsLaunchLocks, name: []const u8) ?*const LaunchLock {
         for (model_settings_model_key_names, 0..) |k, i| if (std.mem.eql(u8, k, name)) return &self.models[i];
@@ -178,6 +180,8 @@ pub const ModelSettingsState = struct {
     preserve_thinking_flag: ?bool = null,
     /// `--vision` (true) / `--no-vision` (false); null = neither given.
     vision_flag: ?bool = null,
+    /// `--vision-dynamic` (true) / `--no-vision-dynamic` (false); null = neither given.
+    vision_dynamic_flag: ?bool = null,
     write_mu: std.Io.Mutex = .init,
     launch_locks: ModelSettingsLaunchLocks = .{},
 };

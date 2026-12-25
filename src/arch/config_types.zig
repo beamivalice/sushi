@@ -56,6 +56,8 @@ pub const Facts = struct {
     no_mtp_head: bool = false,
     mtp_unserved: bool = false,
     vision_on_streamed: bool = false,
+    /// Default to dynamic on-demand vision tower loading when vision is enabled (opt-in across all arches).
+    vision_dynamic_default: bool = false,
     latent_kv: bool = false,
     kda_state: bool = false,
     sliding_ring: bool = false,

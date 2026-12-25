@@ -5,6 +5,8 @@ const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 const sr = @import("settings_resolve.zig");
 const settings_schema = @import("settings_schema.zig");
+const flag_value = @import("flag_value.zig");
+const runtime_cells = @import("runtime_cells.zig");
 const model_settings = @import("model_settings.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
@@ -555,4 +557,176 @@ test "repro: kv_offload_dir and models_dir reject embedded NUL, control bytes, a
     const srv_bad = model_settings.server(&bad_file);
     try testing.expectEqual(@as(?[]const u8, null), srv_bad.kv_offload_dir);
     try testing.expectEqual(@as(?[]const u8, null), srv_bad.models_dir);
+}
+
+test "vision_dynamic: LaunchFlag specs, BillFlagState parsing and conflict checks, LaunchLocks, ModelOverrides JSON round-trip, and ModelConfig.visionEnabled" {
+    // 1. LaunchFlag specs for --vision-dynamic / --no-vision-dynamic.
+    const vd_flag = flag_value.parseLaunchFlag("--vision-dynamic") orelse return error.TestUnexpectedResult;
+    const vd_spec = flag_value.launchFlagSpec(vd_flag);
+    try testing.expectEqual(flag_value.LaunchFlag.vision_dynamic, vd_flag);
+    try testing.expectEqualStrings("--vision-dynamic", vd_spec.name);
+    try testing.expect(!vd_spec.takes_value);
+    try testing.expect(vd_spec.in_help);
+    try testing.expect(!flag_value.isLaunchValueFlag("--vision-dynamic"));
+
+    const nvd_flag = flag_value.parseLaunchFlag("--no-vision-dynamic") orelse return error.TestUnexpectedResult;
+    const nvd_spec = flag_value.launchFlagSpec(nvd_flag);
+    try testing.expectEqual(flag_value.LaunchFlag.no_vision_dynamic, nvd_flag);
+    try testing.expectEqualStrings("--no-vision-dynamic", nvd_spec.name);
+    try testing.expect(!nvd_spec.takes_value);
+    try testing.expect(nvd_spec.in_help);
+    try testing.expect(!flag_value.isLaunchValueFlag("--no-vision-dynamic"));
+
+    // 2. settings_schema.model_keys & runtime_cells key-table parity (29 keys) + LaunchLocks.
+    try testing.expectEqual(@as(usize, 29), runtime_cells.model_settings_model_key_names.len);
+    const key_spec = settings_schema.findKey(&settings_schema.model_keys, "vision_dynamic") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(.bool, key_spec.kind);
+    try testing.expect(key_spec.reaches_load);
+    try testing.expect(!key_spec.reaches_ssd_tier);
+    try testing.expectEqualStrings("--vision-dynamic", key_spec.cli_flag.?);
+    try testing.expectEqualStrings("--no-vision-dynamic", key_spec.cli_neg_flag.?);
+    try testing.expect(settings_schema.reachesLoad("vision_dynamic"));
+
+    var locks: runtime_cells.ModelSettingsLaunchLocks = .{};
+    try testing.expect(!locks.vision_dynamic.set);
+    try testing.expect(!locks.model("vision_dynamic").?.set);
+    locks.vision_dynamic.pin("on", .{});
+    locks.modelMut("vision_dynamic").pin("on", .{});
+    try testing.expect(locks.vision_dynamic.set);
+    try testing.expectEqualStrings("on", locks.vision_dynamic.text());
+    try testing.expectEqualStrings("on", locks.model("vision_dynamic").?.text());
+
+    // 3. BillFlagState parsing and conflict checks (--vision-dynamic / --no-vision-dynamic / --no-vision).
+    {
+        var st: settings_schema.BillFlagState = .{};
+        const argv = [_][]const u8{"--vision-dynamic"};
+        var i: usize = 0;
+        try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+        try testing.expect(st.vision_dynamic_on and !st.vision_dynamic_off);
+        try testing.expect(st.visionConflict() == null);
+        try testing.expectEqual(@as(?bool, true), try st.visionDynamicFlag());
+    }
+    {
+        var st: settings_schema.BillFlagState = .{};
+        const argv = [_][]const u8{"--no-vision-dynamic"};
+        var i: usize = 0;
+        try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+        try testing.expect(!st.vision_dynamic_on and st.vision_dynamic_off);
+        try testing.expect(st.visionConflict() == null);
+        try testing.expectEqual(@as(?bool, false), try st.visionDynamicFlag());
+    }
+    {
+        var st: settings_schema.BillFlagState = .{};
+        const argv = [_][]const u8{ "--vision-dynamic", "--no-vision-dynamic" };
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+        }
+        const c = st.visionConflict() orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, c.flag, "--vision-dynamic") != null);
+        try expectError(error.FlagConflict, st.visionDynamicFlag());
+    }
+    {
+        var st: settings_schema.BillFlagState = .{};
+        const argv = [_][]const u8{ "--no-vision", "--vision-dynamic" };
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+        }
+        const c = st.visionConflict() orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, c.flag, "--no-vision") != null);
+        try expectError(error.FlagConflict, st.visionDynamicFlag());
+    }
+    {
+        var st: settings_schema.BillFlagState = .{};
+        const argv = [_][]const u8{ "--vision", "--vision-dynamic" };
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            try testing.expect(settings_schema.parseMemoryBillFlag(&st, &argv, &i).? == .consumed);
+        }
+        try testing.expect(st.visionConflict() == null);
+        try testing.expectEqual(@as(?bool, true), try st.visionDynamicFlag());
+    }
+
+    // 4. ModelOverrides (model_settings.Override) JSON round-trip, validation, and Fit gating.
+    {
+        try model_settings.validate(key_spec, .{ .bool = true });
+        try model_settings.validate(key_spec, .{ .bool = false });
+        try expectError(error.InvalidSetting, model_settings.validate(key_spec, .{ .string = "true" }));
+        try expectError(error.InvalidSetting, model_settings.validate(key_spec, .{ .integer = 1 }));
+
+        const vis_fit: model_settings.Fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = true };
+        const txt_fit: model_settings.Fit = .{ .arch = "mistral5", .streams_experts = false, .has_vision = false };
+        try testing.expect(model_settings.applies("vision_dynamic", vis_fit));
+        try testing.expect(!model_settings.applies("vision_dynamic", txt_fit));
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buf: [512]u8 = undefined;
+        const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+        var path_buf: [600]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir});
+
+        try model_settings.writeEdits(testing.allocator, testing.io, path, "/m/vlm", &.{
+            .{ .key = "vision", .value = .{ .bool = true } },
+            .{ .key = "vision_dynamic", .value = .{ .bool = true } },
+        });
+        {
+            var s = model_settings.load(testing.allocator, testing.io, path);
+            defer s.deinit();
+            const o = s.lookup("/m/vlm");
+            try testing.expect(!o.isEmpty());
+            try testing.expectEqual(@as(?bool, true), o.vision);
+            try testing.expectEqual(@as(?bool, true), o.vision_dynamic);
+        }
+        try model_settings.writeEdits(testing.allocator, testing.io, path, "/m/vlm", &.{
+            .{ .key = "vision_dynamic", .value = .{ .bool = false } },
+        });
+        {
+            var s = model_settings.load(testing.allocator, testing.io, path);
+            defer s.deinit();
+            try testing.expectEqual(@as(?bool, false), s.lookup("/m/vlm").vision_dynamic);
+        }
+        try model_settings.writeEdits(testing.allocator, testing.io, path, "/m/vlm", &.{
+            .{ .key = "vision", .value = null },
+            .{ .key = "vision_dynamic", .value = null },
+        });
+        {
+            var s = model_settings.load(testing.allocator, testing.io, path);
+            defer s.deinit();
+            try testing.expect(s.lookup("/m/vlm").isEmpty());
+        }
+    }
+
+    // 5. ModelConfig.visionEnabled(), vision_dynamic, vision_attach_bytes, snapshot(), and Facts default.
+    {
+        const off: model_mod.ModelConfig = .{};
+        try testing.expect(!off.keeps_tower);
+        try testing.expect(!off.vision_dynamic);
+        try testing.expectEqual(@as(u64, 0), off.vision_attach_bytes);
+        try testing.expectEqual(@as(?bool, null), off.overrides.vision_dynamic);
+        try testing.expect(!off.visionEnabled());
+
+        const resident: model_mod.ModelConfig = .{ .has_vision = true, .keeps_tower = true, .vision_dynamic = false, .vision_attach_bytes = 0 };
+        try testing.expect(resident.visionEnabled());
+
+        const dynamic: model_mod.ModelConfig = .{
+            .has_vision = true,
+            .keeps_tower = false,
+            .vision_dynamic = true,
+            .vision_attach_bytes = 512 << 20,
+            .overrides = .{ .vision_dynamic = true },
+        };
+        try testing.expect(!dynamic.keeps_tower);
+        try testing.expect(dynamic.vision_dynamic);
+        try testing.expect(dynamic.visionEnabled());
+        const snap = dynamic.snapshot();
+        try testing.expect(snap.vision_dynamic);
+        try testing.expectEqual(@as(u64, 512 << 20), snap.vision_attach_bytes);
+        try testing.expectEqual(@as(?bool, true), snap.overrides.vision_dynamic);
+        try testing.expect(snap.visionEnabled());
+
+        const default_facts: arch_config.Facts = .{};
+        try testing.expect(!default_facts.vision_dynamic_default);
+    }
 }

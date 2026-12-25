@@ -102,6 +102,9 @@ pub const LaunchArgs = struct {
     timeout: u32 = 300, // seconds, 0 = no timeout
     no_vision: bool = false,
     vision: bool = false,
+    vision_dynamic: bool = false,
+    no_vision_dynamic: bool = false,
+    vision_dynamic_flag: ?bool = null,
     // `--mtp` / `--no-mtp`, the last one given. `--mtp` also forces the head on where requests do not default to
     // it: an SSD-streamed pack and inherited MoE arches (server.defaultEnableMtp).
     mtp_flag: ?bool = null,
@@ -360,6 +363,14 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_vision => out.no_vision = true,
                 .vision => out.vision = true,
+                .vision_dynamic => {
+                    out.vision_dynamic = true;
+                    out.vision_dynamic_flag = true;
+                },
+                .no_vision_dynamic => {
+                    out.no_vision_dynamic = true;
+                    out.vision_dynamic_flag = false;
+                },
                 .vision_bf16 => @import("vision_common_types.zig").shared().vision_bf16 = true,
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
@@ -751,6 +762,15 @@ pub fn tryValidateAndFinalize(
     model_settings_mod.shared().vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision and --no-vision conflict; pass one", .{}) };
     };
+    const vd_on = parsed.vision_dynamic or (parsed.vision_dynamic_flag == true);
+    const vd_off = parsed.no_vision_dynamic or (parsed.vision_dynamic_flag == false);
+    parsed.vision_dynamic_flag = model_settings_mod.onOffFlagFrom(vd_on, vd_off) catch {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision-dynamic and --no-vision-dynamic conflict; pass one", .{}) };
+    };
+    if (parsed.no_vision and vd_on) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--no-vision and --vision-dynamic conflict; pass one", .{}) };
+    }
+    model_settings_mod.shared().vision_dynamic_flag = parsed.vision_dynamic_flag;
     if (settings_resolve.shared().launch.prefill_chunk_min) |lo| if (settings_resolve.shared().launch.prefill_chunk_max) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--prefill-chunk-min {d} is above --prefill-chunk-max {d}", .{ lo, hi }) };
     };
@@ -822,6 +842,7 @@ pub fn tryValidateAndFinalize(
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
         .mtp = parsed.mtp_flag,
         .vision = if (parsed.vision) true else if (parsed.no_vision) false else null,
+        .vision_dynamic = parsed.vision_dynamic_flag,
         .models_dir = parsed.models_root,
         .no_update_check = parsed.no_update_check,
         .skip_mem_preflight = parsed.skip_mem_preflight,
@@ -891,6 +912,7 @@ pub fn pinLaunchFlags(given: struct {
     kv_quant: ?[]const u8,
     mtp: ?bool,
     vision: ?bool,
+    vision_dynamic: ?bool = null,
     models_dir: ?[]const u8,
     no_update_check: bool,
     skip_mem_preflight: bool = false,
@@ -949,6 +971,11 @@ pub fn pinLaunchFlags(given: struct {
     if (given.top_p_flag) |p| locks.modelMut("top_p").pin("{d}", .{if (p == 0) @as(f32, 0.0) else p});
     if (given.top_k_flag) |k| locks.modelMut("top_k").pin("{d}", .{k});
     if (given.vision) |v| locks.modelMut("vision").pin("{s}", .{if (v) "on" else "off"});
+    if (given.vision_dynamic) |vd| {
+        const label = if (vd) "on" else "off";
+        locks.modelMut("vision_dynamic").pin("{s}", .{label});
+        locks.vision_dynamic.pin("{s}", .{label});
+    }
     if (model_parse.configOverridesSetRope()) locks.modelMut("yarn_factor").pin("--config-overrides", .{});
     if (runtime_state.shared().prefix_cache_disk_flag) |disk| {
         var size_buf: [32]u8 = undefined;
@@ -1960,5 +1987,80 @@ test "launch flags: --alias parses valid IDs, rejects bad/missing/equals values,
         const v = tryValidateAndFinalize(a, io, &p, .{ .in_process = true, .has_run_model_dir = false, .use_default_models_root = false });
         try std.testing.expect(v == .refused);
         try std.testing.expectEqual(ParseDiagnostic.Kind.conflict, v.refused.kind);
+    }
+}
+
+test "launch flags: --vision-dynamic and --no-vision-dynamic parse, reject conflicts, store runtime flag, and pin launch locks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const saved_locks = model_settings_mod.shared().launch_locks;
+    const saved_vision = model_settings_mod.shared().vision_flag;
+    const saved_vision_dyn = model_settings_mod.shared().vision_dynamic_flag;
+    defer {
+        model_settings_mod.shared().launch_locks = saved_locks;
+        model_settings_mod.shared().vision_flag = saved_vision;
+        model_settings_mod.shared().vision_dynamic_flag = saved_vision_dyn;
+    }
+    const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+
+    // 1. Neither flag leaves flag and locks unset.
+    {
+        model_settings_mod.shared().launch_locks = .{};
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve" }, 1).ok;
+        try std.testing.expectEqual(@as(?bool, null), p.vision_dynamic_flag);
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+        try std.testing.expectEqual(@as(?bool, null), model_settings_mod.shared().vision_dynamic_flag);
+        try std.testing.expect(!model_settings_mod.shared().launch_locks.vision_dynamic.set);
+        try std.testing.expect(!model_settings_mod.shared().launch_locks.model("vision_dynamic").?.set);
+    }
+
+    // 2. --vision-dynamic sets flag true and pins both launch lock slots to "on".
+    {
+        model_settings_mod.shared().launch_locks = .{};
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--vision-dynamic" }, 1).ok;
+        try std.testing.expectEqual(@as(?bool, true), p.vision_dynamic_flag);
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+        try std.testing.expectEqual(@as(?bool, true), model_settings_mod.shared().vision_dynamic_flag);
+        try std.testing.expectEqual(@as(?bool, null), model_settings_mod.shared().vision_flag);
+        try std.testing.expectEqualStrings("on", model_settings_mod.shared().launch_locks.vision_dynamic.text());
+        try std.testing.expectEqualStrings("on", model_settings_mod.shared().launch_locks.model("vision_dynamic").?.text());
+    }
+
+    // 3. --no-vision-dynamic sets flag false and pins both launch lock slots to "off".
+    {
+        model_settings_mod.shared().launch_locks = .{};
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--no-vision-dynamic" }, 1).ok;
+        try std.testing.expectEqual(@as(?bool, false), p.vision_dynamic_flag);
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+        try std.testing.expectEqual(@as(?bool, false), model_settings_mod.shared().vision_dynamic_flag);
+        try std.testing.expectEqualStrings("off", model_settings_mod.shared().launch_locks.vision_dynamic.text());
+        try std.testing.expectEqualStrings("off", model_settings_mod.shared().launch_locks.model("vision_dynamic").?.text());
+    }
+
+    // 4. --vision + --vision-dynamic and --no-vision + --no-vision-dynamic are allowed.
+    for ([_][]const []const u8{
+        &.{ "sushi", "--model", "/m", "--serve", "--vision", "--vision-dynamic" },
+        &.{ "sushi", "--model", "/m", "--serve", "--no-vision", "--no-vision-dynamic" },
+    }) |argv| {
+        model_settings_mod.shared().launch_locks = .{};
+        var p = tryParseLaunchArgs(a, io, argv, 1).ok;
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+    }
+
+    // 5. Conflicts: --vision-dynamic + --no-vision-dynamic (both orders) and --no-vision + --vision-dynamic (both orders).
+    for ([_]struct { argv: []const []const u8, needle: []const u8 }{
+        .{ .argv = &.{ "sushi", "--vision-dynamic", "--no-vision-dynamic" }, .needle = "--vision-dynamic and --no-vision-dynamic conflict" },
+        .{ .argv = &.{ "sushi", "--no-vision-dynamic", "--vision-dynamic" }, .needle = "--vision-dynamic and --no-vision-dynamic conflict" },
+        .{ .argv = &.{ "sushi", "--no-vision", "--vision-dynamic" }, .needle = "--no-vision and --vision-dynamic conflict" },
+        .{ .argv = &.{ "sushi", "--vision-dynamic", "--no-vision" }, .needle = "--no-vision and --vision-dynamic conflict" },
+    }) |c| {
+        var p = tryParseLaunchArgs(a, io, c.argv, 1).ok;
+        switch (tryValidateAndFinalize(a, io, &p, base_ctx)) {
+            .refused => |d| {
+                try std.testing.expectEqual(ParseDiagnostic.Kind.conflict, d.kind);
+                try std.testing.expect(std.mem.indexOf(u8, d.message(), c.needle) != null);
+            },
+            else => return error.TestUnexpectedResult,
+        }
     }
 }
