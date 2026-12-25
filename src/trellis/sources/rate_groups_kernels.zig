@@ -2494,7 +2494,7 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\      auto cT1 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
     \\      thread uint *ap = (thread uint *)&left;
     \\      thread uint *bp = (thread uint *)&right;
-    \\      #pragma clang loop unroll(full)
+    \\      #pragma clang loop unroll(disable)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
     \\        const uint k_off = kb * 128u + sub * 32u;
     \\        ap[0] = *(const device uint *)(x0 + k_off);

@@ -266,47 +266,6 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
     \\const uint g = uint(fm) * 4u + uint(fn >> 1);
     \\constexpr uint MB = (uint(WIN) + 7u) / 8u;
-    \\#define SMAT_RUN(MB_R) do { \
-    \\  const uint fn_off = uint(fn) * uint(IDIM); \
-    \\  const uint r0_last = min(((MB_R) - 1u) * 8u + uint(fn), nlive - 1u) * uint(IDIM); \
-    \\  const uint r1_last = min(((MB_R) - 1u) * 8u + uint(fn) + 1u, nlive - 1u) * uint(IDIM); \
-    \\  simdgroup_matrix<float, 8, 8> acc[2][(MB_R)]; \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
-    \\  } \
-    \\  for (uint tk = 0u; tk < IT; tk++) { \
-    \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
-    \\    simdgroup_matrix<half, 8, 8> a[2][2]; \
-    \\    { \
-    \\      half2 p[4]; \
-    \\      smat_group<N>(words, g, p); \
-    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
-    \\        a[j >> 1u][j & 1u].thread_elements()[0] = p[j].x; \
-    \\        a[j >> 1u][j & 1u].thread_elements()[1] = p[j].y; \
-    \\      } \
-    \\    } \
-    \\    const device half *xb = xrun + tk * TILE; \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      const uint r0 = (mb + 1u < (MB_R)) ? (fn_off + (mb * 8u) * uint(IDIM)) : r0_last; \
-    \\      const uint r1 = (mb + 1u < (MB_R)) ? (r0 + uint(IDIM)) : r1_last; \
-    \\      simdgroup_matrix<half, 8, 8> b0, b1; \
-    \\      b0.thread_elements()[0] = xb[r0]; \
-    \\      b0.thread_elements()[1] = xb[r1]; \
-    \\      b1.thread_elements()[0] = xb[r0 + 8u]; \
-    \\      b1.thread_elements()[1] = xb[r1 + 8u]; \
-    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][0], b0, acc[nb][mb]); \
-    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][1], b1, acc[nb][mb]); \
-    \\    } \
-    \\  } \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
-    \\    const size_t oc = (size_t)(col0 + nb * 8u + uint(fm)); \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      const uint m = mb * 8u + uint(fn); \
-    \\      if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[0])); \
-    \\      if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[1])); \
-    \\    } \
-    \\  } \
-    \\} while (0)
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
@@ -317,19 +276,59 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const uint nlive = run_end - row;
     \\const device half *xrun = x + (size_t)run0 * (size_t)(IDIM) + uint(fm);
     \\const device uint *tiles = (const device uint *)(trellis + (size_t)eid * (size_t)IT * (size_t)OT * (size_t)N) + (col0 / TILE) * PACKED_W;
-    \\if constexpr (MB <= 2u) {
-    \\  if (nlive <= 8u) { SMAT_RUN(1u); } else { SMAT_RUN(2u); }
-    \\} else {
-    \\  switch ((nlive - 1u) >> 3u) {
-    \\    case 0u: SMAT_RUN(1u); break;
-    \\    case 1u: SMAT_RUN(2u); break;
-    \\    case 2u: SMAT_RUN(3u); break;
-    \\    default: SMAT_RUN(4u); break;
+    \\const uint fn_off = uint(fn) * uint(IDIM);
+    \\const uint max_r = (nlive - 1u) * uint(IDIM);
+    \\simdgroup_matrix<float, 8, 8> acc[2][MB];
+    \\SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) {
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\}
+    \\for (uint tk = 0u; tk < IT; tk++) {
+    \\  const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;
+    \\  simdgroup_matrix<half, 8, 8> a[2][2];
+    \\  {
+    \\    half2 p[4];
+    \\    smat_group<N>(words, g, p);
+    \\    SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\      a[j >> 1u][j & 1u].thread_elements()[0] = p[j].x;
+    \\      a[j >> 1u][j & 1u].thread_elements()[1] = p[j].y;
+    \\    }
+    \\  }
+    \\  const device half *xb = xrun + tk * TILE;
+    \\  SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB < 2u ? MB : 2u); mb++) {
+    \\      const uint r0 = min(fn_off + mb * 8u * uint(IDIM), max_r);
+    \\      const uint r1 = min(fn_off + (mb * 8u + 1u) * uint(IDIM), max_r);
+    \\      simdgroup_matrix<half, 8, 8> b;
+    \\      b.thread_elements()[0] = xb[r0 + kb * 8u];
+    \\      b.thread_elements()[1] = xb[r1 + kb * 8u];
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][kb], b, acc[nb][mb]);
+    \\    }
+    \\  }
+    \\  if constexpr (MB > 2u) {
+    \\    if (nlive > 16u) {
+    \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) {
+    \\        SMAT_UNROLL for (uint mb = 2u; mb < MB; mb++) {
+    \\          const uint r0 = min(fn_off + mb * 8u * uint(IDIM), max_r);
+    \\          const uint r1 = min(fn_off + (mb * 8u + 1u) * uint(IDIM), max_r);
+    \\          simdgroup_matrix<half, 8, 8> b;
+    \\          b.thread_elements()[0] = xb[r0 + kb * 8u];
+    \\          b.thread_elements()[1] = xb[r1 + kb * 8u];
+    \\          SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) simdgroup_multiply_accumulate(acc[nb][mb], a[nb][kb], b, acc[nb][mb]);
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) {
+    \\  const size_t oc = (size_t)(col0 + nb * 8u + uint(fm));
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) {
+    \\    const uint m = mb * 8u + uint(fn);
+    \\    if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[0]));
+    \\    if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(trellis_out(acc[nb][mb].thread_elements()[1]));
     \\  }
     \\}
     \\row = run_end;
     \\}
-    \\#undef SMAT_RUN
 ;
 
 pub const GEMM_NAX_INCLUDES: [:0]const u8 =

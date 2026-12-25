@@ -1401,8 +1401,8 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         // `heldRow` copies the arch out of the entry's config, which a retire or reload frees: it runs under the lock,
         // and the lock is scoped here so an allocation failure cannot leave it held.
         var row = blk: {
-            sch.registry.mutex.lockUncancelable(sch.io);
-            defer sch.registry.mutex.unlock(sch.io);
+            sch.registry.mutex.lockUncancelable(sch.localIo());
+            defer sch.registry.mutex.unlock(sch.localIo());
             if (!sch.registry.listsLocked(entry) or entry.deleting) break :blk null;
             model_loaded = entry.state == .ready;
             const row = try heldRow(arena, entry);
@@ -1444,17 +1444,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
             if (p.hasBoard()) try jw.fieldStr("board", boardMessage(&model_settings.shared().launch_locks, p));
             if (p.namesEffort()) try jw.fieldStr("effort", effortMessage(effort_mod.shared().think_effort_flag, p.effort));
             if (p.model_edits.len > 0) {
-                const model_msg = if (!loaded)
-                    "saved; applies at the model's next load"
-                else if (model_apply.applied_count >= p.model_edits.len)
-                    (if (model_apply.disk_resized and p.model_edits.len == 1) "applied to the running tier" else "applied to the running model")
-                else if (model_apply.disk_resized and model_apply.applied_count == 1)
-                    "saved; the SSD cache resized now, other settings apply after a reload"
-                else if (model_apply.applied_count > 0)
-                    "saved; live settings applied now, other settings apply after a reload"
-                else
-                    "saved; the loaded model uses it after a reload";
-                try jw.fieldStr("model", model_msg);
+                try jw.fieldStr("model", modelApplyMessage(loaded, model_apply, p.model_edits.len));
             }
             try jw.endObject();
             try jw.fieldBool("model_loaded", loaded);
@@ -1469,6 +1459,19 @@ pub const LiveModelApply = struct {
     disk_resized: bool = false,
 };
 
+fn modelApplyMessage(loaded: bool, model_apply: LiveModelApply, edit_count: usize) []const u8 {
+    return if (!loaded)
+        "saved; applies at the model's next load"
+    else if (model_apply.applied_count >= edit_count)
+        (if (model_apply.disk_resized and edit_count == 1) "applied to the running tier" else "applied to the running model")
+    else if (model_apply.disk_resized and model_apply.applied_count == 1)
+        "saved; the SSD cache resized now, other settings apply after a reload"
+    else if (model_apply.applied_count > 0)
+        "saved; live settings applied now, other settings apply after a reload"
+    else
+        "saved; the loaded model uses it after a reload";
+}
+
 /// What a save reaches beyond its own file: the scheduler's SSD tiers and model rescan, and the registry's stored load
 /// failures. `Live` is the running server's; a test stands in its own.
 const Live = struct {
@@ -1481,9 +1484,10 @@ const Live = struct {
 
     fn write(self: *Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
         if (self.model) |entry| {
-            self.sch.registry.mutex.lockUncancelable(self.sch.io);
+            const io = self.sch.localIo();
+            self.sch.registry.mutex.lockUncancelable(io);
             const live = self.sch.registry.listsLocked(entry) and !entry.deleting;
-            self.sch.registry.mutex.unlock(self.sch.io);
+            self.sch.registry.mutex.unlock(io);
             if (!live) return error.ModelDeleting;
         }
         return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
@@ -1501,17 +1505,7 @@ const Live = struct {
         return applyCacheBudget(self.sch, value);
     }
 
-    fn modelCacheBudget(self: *Live, value: ?std.json.Value) void {
-        if (self.model) |entry| {
-            const resized = applyModelCacheBudget(self.sch, entry, value);
-            if (resized) {
-                self.model_apply.disk_resized = true;
-                self.model_apply.applied_count += 1;
-            }
-        }
-    }
-
-    fn applyModelEdits(self: *Live, edits: []const Edit) void {
+    pub fn applyModelEdits(self: *Live, edits: []const Edit) void {
         const entry = self.model orelse return;
         self.model_apply = applyModelEditsLive(self.sch, entry, edits);
     }
@@ -1685,6 +1679,7 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         for (plan.board_edits) |e| applyBoardEdit(io, e);
     }
     if (plan.model_edits.len > 0) {
+        comptime std.debug.assert(@hasDecl(Live, "applyModelEdits"));
         if (comptime @hasDecl(@TypeOf(host.*), "applyModelEdits")) {
             host.applyModelEdits(plan.model_edits);
         } else for (plan.model_edits) |e| {
@@ -7285,4 +7280,169 @@ test "settings api: ssd_prefetch live hot-swap matrix preserves probed max_bps, 
     try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = null }}, &empty_locks).applied);
     try testing.expect(eng.prefetcher == null);
     try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, null), cfg.overrides.ssd_prefetch);
+}
+
+test "settings api: Live save hot-swaps ssd_prefetch auto -> 50 -> 0 via postAdmin and updates loaded_with" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const meta_mod = @import("arch/meta.zig");
+    const tag = meta_mod.ofModelType("hy_v4_flash") orelse meta_mod.ofModelType("deepseek_v41") orelse return;
+    const model_type: []const u8 = if (meta_mod.ofModelType("hy_v4_flash") != null) "hy_v4_flash" else "deepseek_v41";
+    const expert_stream = @import("expert_stream_types.zig");
+    const backend = @import("module_root").expert_io_tp_backend;
+    const prefetch_mod = backend.es_prefetch_mod;
+    const io_mod = backend.expert_io;
+    const Credit = expert_stream.PrefetchCredit;
+
+    comptime std.debug.assert(@hasDecl(Live, "applyModelEdits"));
+
+    const saved_locks = model_settings.shared().launch_locks;
+    defer model_settings.shared().launch_locks = saved_locks;
+    model_settings.shared().launch_locks = .{};
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = try savedFile(&tmp, &pbuf, "{\"\\/tmp\\/hy4\": {\"ssd_prefetch\": \"auto\"}}");
+
+    var sch = scheduler.Scheduler.initForTest(io, a);
+    sch.registry = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer {
+        sch.registry.deinit();
+        sch.admin.deinit(a);
+    }
+
+    const entry = try sch.registry.registerStub("hy4", "/tmp/hy4", 1);
+    var eng: expert_stream.Engine = .{
+        .allocator = a,
+        .geometry = .{ .layers = 4, .experts = 8, .hidden = 64, .intermediate = 64 },
+        .plan = .{ .resident = false, .slots_per_layer = 4, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0 },
+        .store = .{ .header = .{}, .meta = &.{}, .rate_groups = null },
+        .layers = &.{},
+        .s = .{ .ctx = null },
+        .forward_clock = undefined,
+    };
+    defer eng.stopPrefetcher();
+
+    const pool = try io_mod.FillPool.create(a, .{ .workers = 1, .bounce_cap = 64 * 1024, .coalesce_max = prefetch_mod.COALESCE_MAX });
+    defer pool.destroy();
+    eng.io_pool = pool;
+    try eng.startPrefetch(Credit.initAuto(65, 11.5e9, 4));
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = model_type,
+        .expert_layout = .trellis_k4,
+        .expert_streaming = true,
+        .overrides = .{ .ssd_prefetch = .auto },
+    };
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.arch = tag;
+    xfm.config = cfg;
+    xfm.expert_stream = &eng;
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.handle = arch_handle.handleOf(&xfm);
+    defer {
+        entry.handle = null;
+        entry.config = null;
+    }
+
+    const AdminWorker = struct {
+        fn noopLoad(_: *anyopaque, _: *scheduler.LoadRequest) bool {
+            return false;
+        }
+        fn noopUnload(_: *anyopaque, _: *scheduler.UnloadRequest) void {}
+        fn noopClear(_: *anyopaque, _: *@import("prefix_cache_ops_types.zig").ClearRequest) void {}
+
+        fn run(s: *scheduler.Scheduler) void {
+            const wio = s.localIo();
+            while (true) {
+                var cmd: ?scheduler.AdminCmd = null;
+                {
+                    s.queue_mu.lockUncancelable(wio);
+                    defer s.queue_mu.unlock(wio);
+                    while (s.admin.len() == 0 and !s.shutdown.load(.acquire)) {
+                        s.queue_cond.waitUncancelable(wio, &s.queue_mu);
+                    }
+                    if (s.admin.len() > 0) {
+                        cmd = s.admin.popSettledLocked(true);
+                    } else if (s.shutdown.load(.acquire)) {
+                        return;
+                    }
+                }
+                if (cmd) |c| {
+                    _ = scheduler.AdminQueue.runCommand(c, .{
+                        .ctx = s,
+                        .run_load = noopLoad,
+                        .run_unload = noopUnload,
+                        .run_clear = noopClear,
+                    });
+                }
+            }
+        }
+    };
+
+    const worker = try std.Thread.spawn(.{}, AdminWorker.run, .{&sch});
+    defer {
+        sch.queue_mu.lockUncancelable(io);
+        sch.shutdown.store(true, .release);
+        sch.queue_cond.broadcast(io);
+        sch.queue_mu.unlock(io);
+        worker.join();
+    }
+
+    const fit = arch_flags.settingsFit(&cfg);
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. POST {"model": "hy4", "set": {"ssd_prefetch": "auto"}}
+    {
+        const plan = switch (parseRequest(arena, "{\"model\":\"hy4\",\"set\":{\"ssd_prefetch\":\"auto\"}}")) {
+            .ok => |p| p,
+            .rejected => return error.TestUnexpectedResult,
+        };
+        var live: Live = .{ .sch = &sch, .io = io, .path = settings_path, .model = entry };
+        const saved = try save(&live, arena, io, settings_path, plan, entry.path, fit);
+        try testing.expect(saved == .saved);
+        try testing.expectEqual(@as(usize, 1), live.model_apply.applied_count);
+        try testing.expectEqualStrings("applied to the running model", modelApplyMessage(true, live.model_apply, plan.model_edits.len));
+        try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .auto), loadedWith(entry.config.?).ssd_prefetch);
+        try testing.expect(eng.prefetcher != null);
+        try testing.expect(eng.prefetcher.?.credit.auto);
+        try testing.expectEqual(@as(f64, 11.5e9), eng.prefetcher.?.credit.max_bps);
+    }
+
+    // 2. POST {"model": "hy4", "set": {"ssd_prefetch": 50}}
+    {
+        const plan = switch (parseRequest(arena, "{\"model\":\"hy4\",\"set\":{\"ssd_prefetch\":50}}")) {
+            .ok => |p| p,
+            .rejected => return error.TestUnexpectedResult,
+        };
+        var live: Live = .{ .sch = &sch, .io = io, .path = settings_path, .model = entry };
+        const saved = try save(&live, arena, io, settings_path, plan, entry.path, fit);
+        try testing.expect(saved == .saved);
+        try testing.expectEqual(@as(usize, 1), live.model_apply.applied_count);
+        try testing.expectEqualStrings("applied to the running model", modelApplyMessage(true, live.model_apply, plan.model_edits.len));
+        try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .{ .pct = 50 }), loadedWith(entry.config.?).ssd_prefetch);
+        try testing.expect(eng.prefetcher != null);
+        try testing.expect(!eng.prefetcher.?.credit.auto);
+        try testing.expectEqual(@as(f64, 50), eng.prefetcher.?.credit.pct);
+        try testing.expectEqual(@as(f64, 11.5e9), eng.prefetcher.?.credit.max_bps);
+    }
+
+    // 3. POST {"model": "hy4", "set": {"ssd_prefetch": 0}}
+    {
+        const plan = switch (parseRequest(arena, "{\"model\":\"hy4\",\"set\":{\"ssd_prefetch\":0}}")) {
+            .ok => |p| p,
+            .rejected => return error.TestUnexpectedResult,
+        };
+        var live: Live = .{ .sch = &sch, .io = io, .path = settings_path, .model = entry };
+        const saved = try save(&live, arena, io, settings_path, plan, entry.path, fit);
+        try testing.expect(saved == .saved);
+        try testing.expectEqual(@as(usize, 1), live.model_apply.applied_count);
+        try testing.expectEqualStrings("applied to the running model", modelApplyMessage(true, live.model_apply, plan.model_edits.len));
+        try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .{ .pct = 0 }), loadedWith(entry.config.?).ssd_prefetch);
+        try testing.expect(eng.prefetcher == null);
+    }
 }
