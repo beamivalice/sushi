@@ -165,6 +165,7 @@ pub const SlotRequest = struct {
     /// (`typed.deinit()` / `typed.reset()`) so CPU-only host test binaries that do not link
     /// `*_forward.o` can exercise `init_request` without unresolved `sushi_<arch>_forward_*` externs.
     pub fn createHost(comptime tag: Tag, allocator: std.mem.Allocator, value: anytype) !SlotRequest {
+        comptime if (!@import("builtin").is_test) @compileError("SlotRequest.createHost is host-test-only");
         const T = @TypeOf(value);
         const p = try allocator.create(T);
         p.* = value;

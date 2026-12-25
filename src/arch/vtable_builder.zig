@@ -271,10 +271,32 @@ fn hasDecl(comptime T: type, comptime name: []const u8) bool {
 }
 
 pub fn buildStateHost(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable {
+    comptime if (!@import("builtin").is_test) @compileError("vtable_builder.buildStateHost is host-test-only");
     const C = if (@hasDecl(Mod, "Ctx")) Mod.Ctx else void;
     const keeps_req = C != void and @hasField(C, "request");
 
     return .{
+        .mrope_of = if (hasDecl(C, "mrope")) &struct {
+            fn call(box: *const handles.CtxBox) ?mrope.PositionContext {
+                const c = box.get(C) orelse return null;
+                return c.mrope();
+            }
+        }.call else null,
+        .set_layer_capture = if (hasDecl(C, "setLayerCapture")) &struct {
+            fn call(box: *handles.CtxBox, input: ?mlx.mlx_array, skip_ple: bool) void {
+                box.ensure(tag, C).setLayerCapture(input, skip_ple);
+            }
+        }.call else null,
+        .set_mrope = if (hasDecl(C, "setMrope")) &struct {
+            fn call(box: *handles.CtxBox, pos: ?[]const i32, total: usize, delta: i32) void {
+                box.ensure(tag, C).setMrope(pos, total, delta);
+            }
+        }.call else null,
+        .set_verify_rows = if (hasDecl(C, "setVerifyRows")) &struct {
+            fn call(box: *handles.CtxBox, on: bool) void {
+                box.ensure(tag, C).setVerifyRows(on);
+            }
+        }.call else null,
         .verify_rows_max = if (hasDecl(C, "verifyRowsMax")) &struct {
             fn call(cfg: *const ModelConfig) ?usize {
                 return C.verifyRowsMax(cfg);
