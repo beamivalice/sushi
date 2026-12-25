@@ -5,10 +5,13 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const mw = @import("../model_weights.zig");
 const st = @import("../safetensors.zig");
+const expert_io = @import("../expert_io_types.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const encode_media = @import("../tensor/plan/encode_media.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
+const store = @import("mistral5_store.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -136,6 +139,7 @@ fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []
             if (!shards.contains(path.string)) {
                 const file = try dir.openFile(io, path.string, .{});
                 errdefer file.close(io);
+                expert_io.applyReadHints(file.handle, .{ .nocache = true, .readahead_off = false });
                 try shards.put(aa, path.string, .{ .file = file, .header = try st.readHeaderFile(io, aa, file) });
             }
             const shard = shards.getPtr(path.string).?;
@@ -144,10 +148,13 @@ fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []
             const dtype: st.WireDtype = if (is_scale) .f16 else if (quantized) .i8 else .bf16;
             const bytes = if (quantized) spec.bytes() / 2 else spec.bytes();
             if (e.wire_dtype != dtype or !std.mem.eql(c_int, e.shape, spec.dims()) or e.nbytes != bytes) return error.InvalidVisionWeight;
+            const data_off = std.math.add(u64, shard.header.data_start, e.offset) catch return error.TruncatedVisionWeight;
+            const data_end = std.math.add(u64, data_off, bytes) catch return error.TruncatedVisionWeight;
+            if (shard.header.file_size > 0 and data_end > shard.header.file_size) return error.TruncatedVisionWeight;
             reads.appendAssumeCapacity(.{
                 .spec = spec,
                 .file = shard.file,
-                .offset = shard.header.data_start + e.offset,
+                .offset = data_off,
                 .slot = try arena.reserve(bytes),
                 .bytes = bytes,
                 .dtype = dtype.toTensor(),
@@ -157,11 +164,15 @@ fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []
             is_scale = true;
         }
     }
-    try arena.allocateRegions();
-    for (reads.items) |r| {
-        const dst = arena.sliceBytes(r.slot, r.bytes);
-        if (try r.file.readPositionalAll(io, dst, r.offset) != dst.len) return error.TruncatedVisionWeight;
+    try arena.allocateRegionsUnpinned();
+    const ops = try aa.alloc(store.ReadOp, reads.items.len);
+    for (reads.items, ops) |r, *op| {
+        op.* = .{ .fd = r.file.handle, .offset = r.offset, .dst = arena.sliceBytes(r.slot, r.bytes) };
     }
+    if (ops.len > 0) store.readBatch(a, ops) catch |err| switch (err) {
+        error.FillReadFailed => return error.TruncatedVisionWeight,
+        else => return err,
+    };
     try arena.commitToEngine();
     var weights = mw.Weights.init(a);
     errdefer weights.deinit();
@@ -328,6 +339,14 @@ pub const Tower = struct {
     scales: [count]Arr = @splat(api.none),
 
     pub fn init(a: Allocator, v: VisionConfig, weights: *const mw.Weights) !Tower {
+        return initImpl(a, v, weights, false);
+    }
+
+    pub fn initDynamic(a: Allocator, v: VisionConfig, weights: *const mw.Weights) !Tower {
+        return initImpl(a, v, weights, true);
+    }
+
+    fn initImpl(a: Allocator, v: VisionConfig, weights: *const mw.Weights, dynamic_runtime: bool) !Tower {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
         var self = Tower{ .a = a, .v = v, .weights = @splat(api.none) };
@@ -343,7 +362,7 @@ pub const Tower = struct {
             } else if (api.dtype(x) != .bfloat16) return error.InvalidVisionWeight;
             dst.* = try api.retain(x);
         }
-        try self.warmEngine();
+        try self.warmEngineWith(dynamic_runtime);
         return self;
     }
     pub fn deinit(self: *Tower) void {
@@ -409,6 +428,10 @@ pub const Tower = struct {
     /// ops, and >4096-key looped softmax) before `core.seal()` so the first image request compiles none.
     /// A settled manifest holding this tower's marker skips the warm.
     pub fn warmEngine(self: *const Tower) !void {
+        return self.warmEngineWith(false);
+    }
+
+    fn warmEngineWith(self: *const Tower, dynamic_runtime: bool) !void {
         if (!api.engine.isEnabled()) return;
         var key_buf: [64]u8 = undefined;
         const key = try warmMarkerKey(self.v, self.codecTag(), &key_buf);
@@ -426,7 +449,9 @@ pub const Tower = struct {
             const zeros = try self.a.alloc(f32, n * features);
             defer self.a.free(zeros);
             @memset(zeros, 0);
-            api.engine.room(&.{ zeros.len * @sizeOf(f32), @intCast(scratchBytes(n, self.v.dim)) });
+            if (!api.core_mod.dryOn()) {
+                api.engine.room(&.{ zeros.len * @sizeOf(f32), @intCast(scratchBytes(n, self.v.dim)) });
+            }
             const patches = blk: {
                 const scope = api.enter(es);
                 defer scope.end();
@@ -440,6 +465,84 @@ pub const Tower = struct {
         try self.warmContext(context_keys);
         api.engine.trim();
         log.info("[vision] mistral5 engine tower warmed: {d} pipelines, {d} ms\n", .{
+            api.engine.pipelinesMade().count - made_before,
+            clock.read() / std.time.ns_per_ms,
+        });
+        if (dynamic_runtime) {
+            cooler_pipelines.markWarmedVisionKey(key);
+        } else {
+            cooler_pipelines.recordVisionWarmMarker(key);
+        }
+    }
+
+    /// Zero-SSD-I/O, zero-GPU-RAM dry phantom warm for load-time dynamic vision (`init_dry_tower_for_plan`):
+    /// skips immediately on a warm manifest or already-warmed process key, and on cold boot compiles all
+    /// Pixtral PSOs under `core.beginRecording(.{ .dry = ... })` + `DryMakesGuard` before `core.seal(true)`.
+    pub fn warmEngineDry(a: Allocator, v: VisionConfig, use_fast8: bool) !void {
+        if (!api.engine.isEnabled()) return;
+        const codec: []const u8 = if (use_fast8) "fast8" else "bf16";
+        var key_buf: [64]u8 = undefined;
+        const key = try warmMarkerKey(v, codec, &key_buf);
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
+        warms += 1;
+        const making = @import("../arch/handle.zig").making(true).?;
+        defer making.end();
+        const dry_makes = plan_api.DryMakesGuard.begin();
+        defer dry_makes.end();
+        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        const made_before = api.engine.pipelinesMade().count;
+        const es = api.stream();
+
+        {
+            var rec = plan_api.Recorder.begin(a);
+            defer rec.deinit();
+            var driver: plan_api.Driver = .{ .gpa = a };
+            defer driver.deinit();
+            try api.core_mod.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer api.core_mod.endRecording() catch {};
+
+            var tmp = std.heap.ArenaAllocator.init(a);
+            defer tmp.deinit();
+            const specs = try manifest(tmp.allocator(), v);
+
+            var self = Tower{ .a = a, .v = v, .weights = @splat(api.none) };
+            defer self.deinit();
+            {
+                const scope = api.enter(es);
+                defer scope.end();
+                for (specs[0..15], 0..) |*spec, idx| {
+                    const quant = use_fast8 and spec.isLinear();
+                    self.weights[idx] = try api.zeros(spec.dims(), if (quant) .int8 else .bfloat16);
+                    if (quant) {
+                        const ss = try spec.scaleSpec(tmp.allocator());
+                        self.scales[idx] = try api.zeros(ss.dims(), .float16);
+                    }
+                }
+                for (15..count) |idx| {
+                    const src_idx = 6 + (idx - 6) % 9;
+                    self.weights[idx] = try api.retain(self.weights[src_idx]);
+                    if (self.scales[src_idx].ctx != null) self.scales[idx] = try api.retain(self.scales[src_idx]);
+                }
+            }
+            for (warm_grids, 0..) |hw, gi| {
+                const h = hw[0];
+                const w = hw[1];
+                const n: c_int = @intCast(@as(u32, h) * w);
+                const patches = blk: {
+                    const scope = api.enter(es);
+                    defer scope.end();
+                    break :blk try api.zeros(&.{ n, features }, .float32);
+                };
+                defer api.free(patches);
+                const out = try self.encodeBlocks(patches, h, w, 1);
+                defer api.free(out);
+                if (gi == 0) try self.warmMediaPaths(es, out);
+            }
+            try self.warmContext(context_keys);
+        }
+
+        log.info("[vision] mistral5 engine tower dry-warmed ({s}): {d} pipelines, {d} ms\n", .{
+            codec,
             api.engine.pipelinesMade().count - made_before,
             clock.read() / std.time.ns_per_ms,
         });
@@ -479,11 +582,13 @@ pub const Tower = struct {
         const rows: c_int = 4;
         const k: c_int = @intCast(keys);
         const es = api.stream();
-        api.engine.room(&.{
-            @as(usize, heads) * @as(usize, @intCast(rows)) * keys * @sizeOf(f32) * 2,
-            @as(usize, heads) * keys * hd * @sizeOf(f32),
-            @as(usize, heads) * @as(usize, @intCast(rows)) * hd * @sizeOf(f32),
-        });
+        if (!api.core_mod.dryOn()) {
+            api.engine.room(&.{
+                @as(usize, heads) * @as(usize, @intCast(rows)) * keys * @sizeOf(f32) * 2,
+                @as(usize, heads) * keys * hd * @sizeOf(f32),
+                @as(usize, heads) * @as(usize, @intCast(rows)) * hd * @sizeOf(f32),
+            });
+        }
         const scope = api.enter(es);
         defer scope.end();
         const exact = api.engine.exactF32();

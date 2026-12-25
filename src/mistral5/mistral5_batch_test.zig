@@ -549,3 +549,137 @@ test "mistral5 captureCheckpoint and bindRows enforce live headroom cap over sta
     try expectError(error.PoolOverBudget, prefix_arch.bindRows(&xfm, &ctx, 4096));
     try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
 }
+
+test "mistral5 dynamic vision: hasVisionWeights, visionAttachBytes (FAST8 vs BF16), TP2 rank>0 skip, and MediaVTable hooks" {
+    const t = std.testing;
+    const a = t.allocator;
+    const arch_mod = @import("arch.zig");
+    const media_mod = @import("mistral5_media.zig");
+    const load_mod = @import("mistral5_load.zig");
+    const cfg_mod = @import("mistral5_config.zig");
+    const fixtures = @import("mistral5_fixtures.zig");
+    const arch_media = @import("../arch/media.zig");
+    const vtable = @import("../arch/vtable.zig");
+    const vtable_builder = @import("../arch/vtable_builder.zig");
+    const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
+    const ModelConfig = @import("../model.zig").ModelConfig;
+    const budget = @import("../billing/budget.zig");
+
+    // 1. MediaVTable dynamic hooks: host table registers zero-I/O hooks, full table registers all 4 dynamic hooks.
+    const host_vt = vtable.get(.mistral5);
+    try t.expect(host_vt.config.facts.tp_vision_rank0_only);
+    try t.expect(host_vt.media.has_vision_weights != null);
+    try t.expect(host_vt.media.vision_attach_bytes != null);
+    const full_vt = comptime vtable_builder.build(.mistral5, arch_mod, &.{});
+    try t.expect(full_vt.media.has_vision_weights != null);
+    try t.expect(full_vt.media.vision_attach_bytes != null);
+    try t.expect(full_vt.media.attach_tower != null);
+    try t.expect(full_vt.media.init_dry_tower_for_plan != null);
+    try t.expect(full_vt.media.tower_make_media != null);
+    try t.expect(full_vt.media.tower_encode_into != null);
+    try t.expect(full_vt.media.tower_writes_media != null);
+
+    // 2. Parse Nano-95B and Flash-422B configs and verify hasVisionWeights + visionAttachBytes (FAST8 vs BF16).
+    for (
+        [_][]const u8{ fixtures.config, fixtures.flash_config },
+        [_]u64{ 1_697_013_760, 1_724_968_960 },
+        [_]u64{ 3_339_231_232, 3_394_281_472 },
+    ) |json, raw_fast8, raw_bf16| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        var mc: ModelConfig = .{};
+        try arch_mod.parseConfig(&mc, parsed.value.object, parsed.value.object);
+        try t.expect(mc.has_vision);
+        try t.expect(media_mod.claims(&mc));
+
+        // Text-only checkpoint (vision weights missing): degrades cleanly.
+        var empty_cat = CheckpointCatalog{ .arena = .init(a), .dir_path = "", .has_index = true };
+        defer empty_cat.deinit();
+        try empty_cat.weight_map.put(empty_cat.arena.allocator(), "tok_embeddings.weight", "s.safetensors");
+        try t.expect(!arch_media.hasVisionWeights(&empty_cat, &mc));
+        try t.expectEqual(@as(?u64, null), arch_media.visionAttachBytes(&empty_cat, &mc, false));
+        try t.expectEqual(@as(?u64, null), arch_media.visionAttachBytes(&empty_cat, &mc, true));
+
+        // Checkpoint with BF16 vision weights: ~3.34 GB (Nano) / ~3.39 GB (Flash).
+        var bf16_cat = CheckpointCatalog{ .arena = .init(a), .dir_path = "", .has_index = true };
+        defer bf16_cat.deinit();
+        try bf16_cat.weight_map.put(bf16_cat.arena.allocator(), "vision_encoder.patch_conv.weight", "v.safetensors");
+        try t.expect(arch_media.hasVisionWeights(&bf16_cat, &mc));
+        const bf16_bytes = arch_media.visionAttachBytes(&bf16_cat, &mc, false) orelse return error.TestUnexpectedResult;
+        try t.expect(bf16_bytes >= raw_bf16 and bf16_bytes < raw_bf16 + (1 << 20));
+        // vision_bf16 flag does not change pre-packed on-disk BF16 footprint.
+        try t.expectEqual(bf16_bytes, arch_media.visionAttachBytes(&bf16_cat, &mc, true).?);
+
+        // Checkpoint with FAST8 vision weights (detected via scales or pack.vision_codec): ~1.70 GB / ~1.72 GB.
+        var fast8_cat = CheckpointCatalog{ .arena = .init(a), .dir_path = "", .has_index = true };
+        defer fast8_cat.deinit();
+        try fast8_cat.weight_map.put(fast8_cat.arena.allocator(), "vision_encoder.patch_conv.weight", "v.safetensors");
+        try fast8_cat.weight_map.put(fast8_cat.arena.allocator(), "vision_encoder.transformer.layers.0.attention.wq.scales", "v.safetensors");
+        try t.expect(arch_media.hasVisionWeights(&fast8_cat, &mc));
+        const fast8_bytes = arch_media.visionAttachBytes(&fast8_cat, &mc, false) orelse return error.TestUnexpectedResult;
+        try t.expect(fast8_bytes >= raw_fast8 and fast8_bytes < raw_fast8 + (1 << 20));
+        try t.expect(fast8_bytes * 2 > bf16_bytes - (100 << 20) and fast8_bytes < bf16_bytes);
+
+        // Also detect FAST8 from pack.vision_codec when only patch_conv is in weight_map.
+        var mc_fast8 = mc;
+        cfg_mod.Config.ofMut(&mc_fast8).?.pack = .{ .vision_codec = .fast8 };
+        try t.expectEqual(fast8_bytes, arch_media.visionAttachBytes(&bf16_cat, &mc_fast8, false).?);
+
+        // 3. TP2 (tp_vision_rank0_only = true): rank 0 gets full attach bytes, rank > 0 skips dynamic vision cleanly.
+        var tp_r0 = mc_fast8;
+        tp_r0.tp = .{ .rank = 0, .size = 2 };
+        try t.expectEqual(fast8_bytes, arch_media.visionAttachBytes(&fast8_cat, &tp_r0, false).?);
+
+        var tp_r1 = mc_fast8;
+        tp_r1.tp = .{ .rank = 1, .size = 2 };
+        tp_r1.vision_dynamic = true;
+        tp_r1.vision_attach_bytes = 0;
+        try t.expectEqual(@as(?u64, 0), arch_media.visionAttachBytes(&fast8_cat, &tp_r1, false));
+        // Streaming vision resolution on TP2 rank 1 yields vision.on = false, dynamic = false, attach_bytes = 0.
+        const r1_vis = try budget.resolveStreamedVision(
+            64 << 30,
+            &tp_r1,
+            .{ .trunk = 8 << 30, .mtp = 0, .vision = 0 },
+            8 << 20,
+            true,
+        );
+        try t.expect(!r1_vis.cost.on);
+        try t.expect(!r1_vis.cost.dynamic);
+        try t.expectEqual(@as(u64, 0), r1_vis.cost.attach_bytes);
+        // Full-resident adoptLoaded propagates cleared dynamic vision state from rank 1 trunk config.
+        var dst_r1 = tp_r1;
+        dst_r1.keeps_tower = false;
+        dst_r1.vision_dynamic = true;
+        dst_r1.vision_attach_bytes = fast8_bytes;
+        var loaded_r1 = tp_r1;
+        loaded_r1.keeps_tower = false;
+        loaded_r1.vision_dynamic = false;
+        loaded_r1.vision_attach_bytes = 0;
+        arch_mod.adoptLoaded(&dst_r1, &loaded_r1);
+        try t.expect(!dst_r1.keeps_tower);
+        try t.expect(!dst_r1.vision_dynamic);
+        try t.expectEqual(@as(u64, 0), dst_r1.vision_attach_bytes);
+
+        // Direct attach / visionWeights on TP2 rank > 0 rejects cleanly with MissingVisionWeights.
+        try expectError(error.MissingVisionWeights, load_mod.visionWeights(t.io, a, "/nonexistent", &tp_r1));
+        try expectError(error.MissingVisionWeights, media_mod.attachTower(t.io, a, "/nonexistent", tp_r1));
+        try expectError(error.MissingVisionWeights, media_mod.initDryTowerForPlan(a, tp_r1));
+    }
+
+    // 4. Missing vision weights in disk index map to MissingVisionWeights (zero GPU needed).
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = "consolidated.safetensors.index.json",
+            .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"t.safetensors\"}}",
+        });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, fixtures.config, .{});
+        defer parsed.deinit();
+        var mc: ModelConfig = .{};
+        try arch_mod.parseConfig(&mc, parsed.value.object, parsed.value.object);
+        try expectError(error.MissingVisionWeights, load_mod.visionWeights(t.io, a, dir_path, &mc));
+    }
+}
