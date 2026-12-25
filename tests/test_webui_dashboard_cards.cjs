@@ -798,10 +798,81 @@ function collectElements(root, pred, out = []) {
   assert.equal(document.getElementById('dashWritesPill').dataset.tone, 'ok');
   assert.equal(specCard.dataset.inactive, 'true');
   assert.equal(document.getElementById('dashCardPillSpec').textContent, 'Inactive');
+  assert.match(document.getElementById('dashSpecRows').textContent, /No DSpark \/ DFly2\.1 round yet/);
   assert.equal(expCard.dataset.inactive, 'true');
   assert.equal(document.getElementById('dashCardPillExperts').textContent, 'Resident (100% RAM)');
   assert.equal(document.getElementById('dashExpertsStats').hidden, true);
   assert.match(document.getElementById('dashExperts').textContent, /streams its experts/);
+
+  // --- Test 3D: DFly2.1 speculative drafting (solo + mixed DSpark/DFly2.1 histogram merge) ---
+  {
+    const specCanvas = document.getElementById('dashCSpec');
+    specCanvas.offsetWidth = 400;
+    specCanvas.clientWidth = 400;
+    specCanvas.clientHeight = 200;
+    specCanvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200 });
+    const dflyOnly = structuredClone(activePayload);
+    dflyOnly.speculative = {
+      mtp: zeroSpec,
+      dspark: zeroSpec,
+      dfly2: { requests: 3, rounds: 10, drafted: 70, accepted: 35, plain_rounds: 2, rows: { 1: 2, 4: 3, 8: 5 } },
+    };
+    dflyOnly.requests = [
+      { request_id: 2, model: 'org/Hy4.1-Flash', t_ms: Date.now() - 1000, prompt_tokens: 500, cached_tokens: 0, prefill_seconds: 0.2, generated_tokens: 100, decode_seconds: 2, outcome: 'ok', spec: { mode: 'dfly2', rounds: 10, drafted: 70, accepted: 35 } },
+    ];
+    dash.update(dflyOnly, true);
+    assert.equal(specCard.dataset.inactive, 'false', 'dfly2 activates speculative card');
+    assert.equal(document.getElementById('dashCardPillSpec').textContent, '50% avg · 3.5 tok/rd');
+    assert.equal(document.getElementById('dashCardPillSpec').dataset.tone, 'ok');
+    const modeBars = collectElements(document.getElementById('dashSpecModes'), (n) => n.classList?.contains('hb'))
+      .map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]);
+    assert.deepEqual(modeBars, [
+      ['DFly2.1', '50%, 3.5 per round'],
+      ['DFly2.1 rounds without a draft', '20%'],
+    ]);
+    const rowBars = collectElements(document.getElementById('dashSpecRows'), (n) => n.classList?.contains('hb'))
+      .map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]);
+    assert.deepEqual(rowBars, [
+      ['1 token (no draft)', '2'],
+      ['4 tokens', '3'],
+      ['8 tokens', '5'],
+    ]);
+    assert.equal(document.getElementById('dashSpecRowsPill').textContent, 'avg 5.40 tok/rd · 10 rounds');
+    assert.equal(document.getElementById('dashSpecRowsPill').dataset.tone, 'info');
+
+    // Mixed session where both dspark and dfly2 have rows histograms: must merge/sum instead of shadowing.
+    const mixed = structuredClone(dflyOnly);
+    mixed.speculative = {
+      mtp: zeroSpec,
+      dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } },
+      dfly2: { requests: 3, rounds: 12, drafted: 84, accepted: 42, plain_rounds: 3, rows: { 1: 2, 3: 4, 8: 6 } },
+    };
+    dash.update(mixed, true);
+    const mixedModes = collectElements(document.getElementById('dashSpecModes'), (n) => n.classList?.contains('hb'))
+      .map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]);
+    assert.deepEqual(mixedModes, [
+      ['DSpark', '60%, 3.0 per round'],
+      ['DFly2.1', '50%, 3.5 per round'],
+      ['DSpark rounds without a draft', '25%'],
+      ['DFly2.1 rounds without a draft', '25%'],
+    ]);
+    const mixedRows = collectElements(document.getElementById('dashSpecRows'), (n) => n.classList?.contains('hb'))
+      .map((r) => [r.querySelector('span').textContent, r.querySelector('b').textContent]);
+    assert.deepEqual(mixedRows, [
+      ['1 token (no draft)', '7'],
+      ['3 tokens', '14'],
+      ['5 tokens', '5'],
+      ['8 tokens', '6'],
+    ]);
+    // Weighted average: (1*7 + 3*14 + 5*5 + 8*6) / 32 = 122 / 32 = 3.8125 -> 3.81
+    assert.equal(document.getElementById('dashSpecRowsPill').textContent, 'avg 3.81 tok/rd · 32 rounds');
+
+    // Per-request keyboard focus on acceptChart resolves mode "dfly2" -> "DFly2.1".
+    specCanvas.dispatchEvent({ type: 'keydown', key: 'ArrowRight', preventDefault() {} });
+    dash.update(mixed, true);
+    assert.ok(document.getElementById('dashTip').textContent.includes('DFly2.1'), 'acceptChart tooltip labels dfly2 as DFly2.1');
+    specCanvas.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+  }
 
   // Zero visible "decode" word anywhere in #dashPanel text
   assert.equal(/\bdecode\b/i.test(document.getElementById('dashPanel').textContent), false, 'no visible "decode" word in Dashboard text');

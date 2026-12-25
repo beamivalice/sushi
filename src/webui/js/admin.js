@@ -1,6 +1,6 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", mistral5: "Mistral 5" };
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", mistral5: "Mistral 5", hy_v4_flash: "Hy4.1 Flash" };
 // A word the family has no level for (Qwen high/max, Qwen4 medium/max) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
@@ -11,6 +11,7 @@ function effortTemplateText(family, sends) {
   if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
   if (family === "qwen4_moe") return `Reasoning effort is set to ${sends}.`;
   if (family === "mistral5") return `[MODEL_SETTINGS]{"reasoning_effort":"${sends}"}[/MODEL_SETTINGS]`;
+  if (family === "hy_v4_flash") return `<｜reasoning_mode:opensource｜>reasoning_effort:${sends}`;
   if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
   if (sends === "xhigh") return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
   return `reasoning_effort = ${sends} (the template adds no instruction line)`;
@@ -398,7 +399,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Caps weights + expert cache independently of KV cache and prefill chunks (--weight-budget-gb). Must be ≤ Memory budget when both are set.", "weight & expert cache budget"],
     ssd_budget_gb: ["SSD weight budget (GiB, legacy alias)", "Legacy whole-GiB alias for Weight budget (GiB). Cannot be combined with weight_budget_gb; migrate to Weight budget (GiB) for decimal precision.", "--ssd-budget-gb",
       "Legacy alias for Weight budget (GiB) (--weight-budget-gb). Composes with Memory budget (GiB), but cannot be set alongside weight_budget_gb.", "weight & expert cache budget (legacy alias)"],
-    engram_cache_rows: ["Engram rows per table", "Auto uses 4M rows on >=256 GiB DeepSeek (2.2 GB), 1M below (0.57 GB). Qwen follows available RAM.", "--engram-cache-rows",
+    engram_cache_rows: ["Engram rows per table", "Auto uses 4M rows on >=256 GiB DeepSeek (2.2 GB), 1M below (0.57 GB). Qwen follows available RAM. Hy4.1 Flash uses 1M rows on >=48 GiB, off below.", "--engram-cache-rows",
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
     engram_resident_scales: ["Keep Engram scales in RAM", "Auto keeps scales in RAM on >=256 GiB DeepSeek and reads from SSD below 256 GiB. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
       "On adds a separate scale buffer and removes inline scales from cached rows. Reload to apply.", "Engram e8m0 scales"],
@@ -416,8 +417,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
     top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
       "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
-      "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max, Auto) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); Auto walks the target mean from live decode hit rates, and switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Hy4.1 Flash). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates; Hy4.1 Flash uses fixed presets. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max, Auto) automatically calibrates per layer from router confidence on DeepSeek, Qwen, and Mistral 5 (Auto walks the target mean from live decode hit rates, and switching levels reuses the cached ratios instantaneously); Hy4.1 Flash uses fixed Low/Medium/High/Max presets without Auto. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
@@ -907,7 +908,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   }
   window.addEventListener("popstate", onNav);
   window.addEventListener("hashchange", onNav);
-  window.addEventListener("beforeunload", (e) => { if ([...A.per.keys()].some(isDirty)) e.preventDefault(); });
+  window.addEventListener("beforeunload", (e) => { if ([...A.per.keys()].some((id) => isDirty(id))) e.preventDefault(); });
   // Leaving the Models tab by the top bar, or for its Available list, asks first when the open model has unsaved edits.
   document.addEventListener("click", async (e) => {
     const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #navBoard, #modelsTabAvailable, #serverDot");
@@ -1110,18 +1111,19 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     }
     if (spec.type === "choice" && SEGMENTED_KEYS.includes(key)) {
       const names = spec.choices.map((c) => [c, choiceLabel(key, c)]);
-      let cur = "", saved = "";
+      let cur = "", saved = "", locked = false, lockFlag;
       const active = (v) => (v === "" || v === "0" ? "off" : v);
-      const paint = (v = cur) => {
+      const paint = (v = locked && lockFlag !== undefined ? lockFlag : cur) => {
         const shown = active(v);
-        btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === shown)));
+        btns.forEach((b, i) => b.setAttribute("aria-pressed", String(!b.hidden && names[i][0] === shown)));
       };
       const btns = names.map(([v, t]) => h("button", { type: "button", text: t, onclick: () => { cur = v === "off" && saved === "" ? "" : v; paint(); onChange(); } }));
       paint();
       const grp = h("div", { class: "seg", role: "group", "aria-label": label }, ...btns);
       return { node: grp, get: () => cur, set: (v) => { cur = v; paint(); }, saved: (v) => { saved = v; }, focused: () => false,
         def: () => {},
-        lock: (on, flag) => { grp.classList.toggle("locked", on); btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? flag : cur); } };
+        lock: (on, flag) => { locked = on; lockFlag = flag; grp.classList.toggle("locked", on); btns.forEach((b) => { b.disabled = on; }); paint(); },
+        allow: (list) => { btns.forEach((b, i) => setHidden(b, !!(list && !list.includes(names[i][0])))); paint(); } };
     }
     const choice = spec.type === "choice", step = STEP_KEYS[key], uiSpec = adminUiSpec(spec);
     const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
