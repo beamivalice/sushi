@@ -153,16 +153,23 @@ pub const Tower = struct {
         defer api.free(rows);
         return api.reshape(rows, &.{ 1, -1, @intCast(self.dim) });
     }
-    pub fn encodeInto(self: *Tower, _: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, h: u32, w: u32) !void {
+    pub fn encodeInto(self: *Tower, xfm: *@import("../trunk.zig").Trunk, media: *api.Arr, row0: usize, pixels: []const u8, h: u32, w: u32) !void {
         const n = try types.visionRowsOf(h, w);
         if (pixels.len != n * 4 * types.vision_features * 4) return error.InvalidVisionPatches;
-        const scope = api.enter(api.stream());
+        const s = api.stream();
+        const scope = api.enter(s);
         defer scope.end();
+        const armed = api.streamIsGpu(s) and !api.core_mod.dryOn() and !xfm.cooler_budget.wide;
+        defer if (armed) api.engine.liftWide(&xfm.cooler_budget, std.math.maxInt(u64)) catch {};
+        if (armed) {
+            const room = @import("../billing/policy.zig").headroomNow(&xfm.config, 0).bound();
+            try api.engine.budgetWide(&xfm.cooler_budget, room);
+        }
         const patches = try api.newData(pixels.ptr, &.{ @intCast(h * w), types.vision_features }, .float32);
         defer api.free(patches);
         const rows = try self.forward(patches, h, w);
         defer api.free(rows);
-        try buffers.writeRows(media, row0, rows, self.dim, api.stream());
+        try buffers.writeRows(media, row0, rows, self.dim, s);
     }
 };
 

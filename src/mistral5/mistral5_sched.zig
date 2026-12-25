@@ -187,9 +187,16 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         g.req.reset();
         ctx.cache.step = 0;
     };
+    var will_reserve = false;
     for (groups, ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
         try fwd_call.modelEnsureOffload(m, g.req);
+        const need = @max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens));
+        if (need > g.req.cache.capacity or g.req.cache.offload_kv != (g.req.offload_rt != null)) will_reserve = true;
+    }
+    const cap = try @import("mistral5_prefix.zig").ScopedLiveCap.enter(xfm, fwd_call.modelStream(m), total > types.verify_max or will_reserve);
+    defer cap.end();
+    for (groups, ctxs) |g, ctx| {
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
     const emb = try fwd_call.modelEmbed(m, ids[0..total]);

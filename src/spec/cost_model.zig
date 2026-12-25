@@ -210,7 +210,7 @@ pub const SoloCost = struct {
         return sorted[(len - 1) / 2];
     }
 
-    fn bounded(old: f32, sample: f32) f32 {
+    pub fn bounded(old: f32, sample: f32) f32 {
         return ema * old + (1 - ema) * std.math.clamp(sample, old * 0.7, old * 1.5);
     }
 

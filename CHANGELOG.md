@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **Long prompts on Mistral 5 near the memory limit (`#1409`, `@ViRb3`)**: a long prefill no longer fails with `MetalCommand` when the pack leaves little GPU memory free, and a failed GPU pass now logs Metal's own reason.
+
 ## v2.0.0-preview1 — Zero-MLX Cooler Engine, `sushi-int8` KV Cache, Non-NAX / HSA-Spec & DeepSeek-V4.1 Prefill Speedups (2026-12-24)
 
 ### Highlights

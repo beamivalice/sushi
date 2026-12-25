@@ -477,14 +477,28 @@ pub const AliasTransaction = struct {
                     }
                 }
                 const saved: []u16 = if (ready_count == 0) &.{} else try self.allocator.alloc(u16, ready_count);
-                var at: usize = 0;
-                for (gl.caches[0..gl.caches_made], 0..) |*cache, g| {
-                    for (cache.slot_to_expert, cache.ready) |expert, ready| {
-                        if (ready and expert != std.math.maxInt(u16)) {
-                            saved[at] = @intCast(gl.groups.base[g] + expert);
-                            at += 1;
+                errdefer if (saved.len != 0) self.allocator.free(saved);
+                if (ready_count != 0) {
+                    const SavedEntry = struct { expert: u16, seg: u8, age: u64 };
+                    const ranked = try self.allocator.alloc(SavedEntry, ready_count);
+                    defer self.allocator.free(ranked);
+                    var at: usize = 0;
+                    for (gl.caches[0..gl.caches_made], 0..) |*cache, g| {
+                        for (cache.slot_to_expert, cache.ready, cache.segments, cache.ages) |expert, ready, seg, age| {
+                            if (ready and expert != std.math.maxInt(u16)) {
+                                ranked[at] = .{ .expert = @intCast(gl.groups.base[g] + expert), .seg = seg, .age = age };
+                                at += 1;
+                            }
                         }
                     }
+                    // Preserve SLRU/recency order (oldest probationary first, hottest protected last) across alias lease/release.
+                    std.mem.sort(SavedEntry, ranked[0..at], {}, struct {
+                        fn less(_: void, a: SavedEntry, b: SavedEntry) bool {
+                            if (a.seg != b.seg) return a.seg < b.seg;
+                            return a.age < b.age;
+                        }
+                    }.less);
+                    for (ranked[0..at], saved) |entry, *dst| dst.* = entry.expert;
                 }
                 self.entries.appendAssumeCapacity(.{ .layer_index = @intCast(li), .saved = saved });
             }
@@ -524,7 +538,11 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u16, want.slot_to_expert, cache.slot_to_expert);
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
+    try t.expectEqualSlices(u64, want.prefetch_seq, cache.prefetch_seq);
+    try t.expectEqualSlices(u8, want.segments, cache.segments);
     try t.expectEqual(want.tick, cache.tick);
+    try t.expectEqual(want.next_prefetch_seq, cache.next_prefetch_seq);
+    try t.expectEqual(want.protected_count, cache.protected_count);
 }
 
 test "expert stream: a staged route's range whose record cannot be kept is not left marked" {
@@ -829,4 +847,110 @@ test "FillTxn: two-stage decode overlap keeps cache slabs unmarked while union f
     for (&union_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     for (&cache_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     try t.expectEqual(base_marks, fill_marks.liveCount());
+}
+
+test "FillTxn: SLRU pre-barrier rollback restores ages, segments, protected_count, and tick after promotion+demotion" {
+    const t = std.testing;
+    var cache = try GroupCache.initWithPolicy(t.allocator, 4, 8, .slru);
+    defer cache.deinit();
+    try t.expectEqual(@as(u16, 3), cache.protected_cap);
+
+    // Populate slots 0..3 (all probationary initially) and promote 0, 1, 2 to fill the protected segment.
+    var init_res = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer init_res.deinit(t.allocator);
+    markResolvedReady(&cache, &init_res);
+    var promote = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
+    defer promote.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 3), cache.protected_count);
+
+    var before = try CacheSnapshot.take(t.allocator, &cache);
+    defer before.deinit(t.allocator);
+
+    var age_log: std.ArrayList(AgedSlot) = .empty;
+    defer age_log.deinit(t.allocator);
+    try age_log.ensureTotalCapacity(t.allocator, 16);
+
+    // 1. Single promotion+demotion (expert 3 promotes, oldest protected expert 0 demotes): zero heap allocs via age_log.
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    {
+        var txn = FillTxn.init(failing.allocator(), &age_log);
+        defer txn.deinit();
+        try txn.captureUndo(&cache, &.{3}, null);
+        try t.expect(txn.caches[0].undo == .touched);
+        var res = try cache.resolve(t.allocator, &.{3});
+        res.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[3])]);
+        try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[0])]);
+        try t.expectEqual(@as(u16, 3), cache.protected_count);
+        // Drop without markIoStarted or commit -> restores exact ages, segments, protected_count, and tick.
+    }
+    try expectCacheIs(&before, &cache);
+
+    // 2. Oldest protected (0) ALSO hit in the same batch as probationary (3): 0 is touched first, so 1 demotes instead!
+    age_log.clearRetainingCapacity();
+    {
+        var txn = FillTxn.init(failing.allocator(), &age_log);
+        defer txn.deinit();
+        try txn.captureUndo(&cache, &.{ 0, 3 }, null);
+        try t.expect(txn.caches[0].undo == .touched);
+        var res = try cache.resolve(t.allocator, &.{ 0, 3 });
+        res.deinit(t.allocator);
+        try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[0])]);
+        try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[3])]);
+        try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[1])]);
+        try t.expectEqual(@as(u16, 3), cache.protected_count);
+    }
+    try expectCacheIs(&before, &cache);
+
+    // 3. Post-barrier rollback after a miss evicts a protected slot keeps protected_count exact.
+    {
+        var txn = FillTxn.init(t.allocator, &age_log);
+        defer txn.deinit();
+        try txn.captureUndo(&cache, &.{ 0, 1, 2, 4 }, null);
+        var res = try cache.resolve(t.allocator, &.{ 0, 1, 2, 4 });
+        res.deinit(t.allocator);
+        txn.markIoStarted();
+    }
+    var actual_prot: u16 = 0;
+    for (cache.segments) |seg| {
+        if (seg == 1) actual_prot += 1;
+    }
+    try t.expectEqual(actual_prot, cache.protected_count);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[4]);
+}
+
+test "AliasTransaction.Lease.stageLayers preserves SLRU segment and recency order (oldest probationary to hottest protected)" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{ .count = 1 };
+    groups.experts[0] = 16;
+    groups.base[0] = 0;
+    groups.n[0] = .{ 32, 32, 32 };
+    const probe: GroupedLayer = .{ .groups = groups, .hidden = 128, .inter = 128 };
+    var gl = try GroupedLayer.initWithPolicy(t.allocator, groups, 128, 128, 4 * probe.expertBytes(0), false, false, .slru);
+    defer gl.deinitCaches();
+
+    // Seed {0, 1, 2, 3} into probationary, then promote {0, 2} to protected (2 newest protected),
+    // and touch 1? No, leave {1, 3} probationary (1 older, 3 newer).
+    var r0 = try gl.caches[0].resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer r0.deinit(t.allocator);
+    markResolvedReady(&gl.caches[0], &r0);
+    var r1 = try gl.caches[0].resolve(t.allocator, &.{ 0, 2 });
+    defer r1.deinit(t.allocator);
+
+    var layers = [_]LayerState{.{
+        .cache = GroupCache.empty(t.allocator),
+        .grouped = &gl,
+        .active = true,
+        .aliased = true,
+    }};
+    const noopWait = struct {
+        fn wait(_: *anyopaque, _: u16) void {}
+    }.wait;
+    var dummy: u8 = 0;
+    var lease_txn = AliasTransaction.Lease.init(t.allocator, &layers, @ptrCast(&dummy), noopWait);
+    defer lease_txn.deinit();
+    try lease_txn.stageLayers();
+    try t.expectEqual(@as(usize, 1), lease_txn.entries.items.len);
+    // Expected order: oldest probationary (1), newer probationary (3), oldest protected (0), hottest protected (2).
+    try t.expectEqualSlices(u16, &.{ 1, 3, 0, 2 }, lease_txn.entries.items[0].saved);
 }

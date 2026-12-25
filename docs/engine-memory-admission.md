@@ -41,7 +41,7 @@ Supporting modules:
 - **User-wire sysctls** (`vm.global_user_wire_limit`, `vm.user_wire_limit`): independent of `iogpu.wired_limit_mb`; the lower cap binds silently and slows prefill. Once per process after weights/slabs map, `refusal.warnUserWireLimit` logs a `[mem] warning:` with `machine.wireLimitsCommand` (`sudo sysctl iogpu.wired_limit_mb=<M> vm.global_user_wire_limit=<B> vm.user_wire_limit=<B>`) whenever `ownedBytesTotal() + 1 GiB` exceeds the lower user-wire cap. Suggested limits cap at `total_ram - 12 GB` (`total_ram - 4 GiB` on `<= 36 GiB` Macs).
 - **Startup GPU init & buffer-pool cap** (`gpu_mem.initGpuMemory`, `applyPoolFreeCap`):
   - Measures the idle GPU floor and caches Metal's working-set limit once at startup.
-  - Process-wide engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`poolFreeCapBytes`).
+  - Process-wide engine free-pool cap is clamped to `clamp(total_ram / 16, 2 GiB, 8 GiB)` (`poolFreeCapBytes`). Admission does not bill these free bytes, so a wide forward needs its own pool cap (static arena, or [Mistral 5's forward cap](mistral5-arch.md)).
 
 ## Load-time preflight and streaming budgets
 
@@ -94,7 +94,7 @@ Supporting modules:
 
 - `pinAutoContext` freezes auto-context once at load (`auto_ctx_safety_pct = 93%`, rounded down to `1024`-token boundaries, `MIN_USEFUL_AUTO_CONTEXT = 1024`; explicit `--ctx-size` outranks `model-settings.json` `ctx_size` and auto-context).
 - On per-request chunking archs (`perRequestPrefillChunkEnabled`, off whenever `static_prefill_chunk != 0`), admission picks the widest rung whose full bill fits (`requestPrefillPick`) and `adaptivePrefillWidth` steps down across chunk boundaries against `prefillHeadroomNow` (widening only after `PREFILL_WIDEN_PROBES = 2` supporting probes and `adaptivePrefillWidenStillFits`).
-- `mistral5` (Cooler-only, off-ledger) uses `mistral5_bill.prefillChunkCap` inside `resolvePrefillChunk` / `warmChunkAdmitted`.
+- `mistral5` (Cooler-only, off-ledger) uses `mistral5_bill.prefillChunkCap` inside `resolvePrefillChunk` / `warmChunkAdmitted` for its load-time width, then the per-request rules above (`row_caps`, `chunk_growth_bytes`, `room_after`), all read under `policy.liveCeiling` (along with load-time off-ledger sizers `computeMemoryContext`, `sizerPrefillChunkNow`, `pinPrefillChunk`, `ramFirstContextForLoad`, and `prefixCacheMemForLoad`). `Ceiling.unheld()` subtracts only `gpu_floor + 512 MiB` when no `iogpu.wired_limit_mb` is declared, ignoring `--wired-margin-gib`.
 
 ### Prefix cache & SSD writer budgets
 

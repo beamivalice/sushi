@@ -87,6 +87,7 @@ pub const eplan_readWarmUsage = Impl.eplan_readWarmUsage;
 pub const eplan_substituteMisses = Impl.eplan_substituteMisses;
 
 pub const es_gcInit = Impl.es_gcInit;
+pub const es_gcInitWithPolicy = Impl.es_gcInitWithPolicy;
 pub const es_gcDeinit = Impl.es_gcDeinit;
 pub const es_gcReset = Impl.es_gcReset;
 pub const es_gcResolveInto = Impl.es_gcResolveInto;

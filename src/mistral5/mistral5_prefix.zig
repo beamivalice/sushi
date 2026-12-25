@@ -38,14 +38,65 @@ pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid
     const next_grid = ((pos + offset) / grid + 1) * grid - offset;
     return @min(pos + step, next_grid);
 }
+
+/// Scopes `engine.budgetWide` to a single live GPU allocation or wide forward at the live headroom
+/// and always lifts it on exit (`defer`), so `bindRows`, `captureCheckpoint`, and `forwardPrefillRows`
+/// neither stack new allocations on top of an earlier wide chunk's in-flight `pool_free` nor leak a stale cap.
+pub const ScopedLiveCap = struct {
+    slot: *api.engine.BudgetSlot,
+    armed: bool = false,
+
+    pub fn enter(xfm: *trunk.Trunk, s: api.Stream, arm: bool) !ScopedLiveCap {
+        const live = api.streamIsGpu(s) and !api.core_mod.dryOn();
+        var self: ScopedLiveCap = .{ .slot = &xfm.cooler_budget, .armed = arm and live and !xfm.cooler_budget.wide };
+        errdefer self.end();
+        if (self.armed) {
+            const room = @import("../billing/policy.zig").headroomNow(&xfm.config, 0).bound();
+            try api.engine.budgetWide(self.slot, room);
+        } else if (!arm and live and self.slot.wide) {
+            api.engine.liftWide(self.slot, std.math.maxInt(u64)) catch {};
+        }
+        return self;
+    }
+
+    pub fn end(self: ScopedLiveCap) void {
+        if (!self.armed) return;
+        api.engine.liftWide(self.slot, std.math.maxInt(u64)) catch {};
+    }
+};
+
+/// Reserves the request's rows before its first chunk is priced: the live headroom then holds them.
+pub fn bindRows(xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, end: usize) !void {
+    if (end == 0) return;
+    const m = try fwd_call.of(xfm);
+    const r = fwd_call.modelRequest(m, ctx);
+    const s = fwd_call.modelStream(m);
+    const scope = api.enter(s);
+    defer scope.end();
+    if (ctx.cache.step == 0) r.reset();
+    if (r.cache.pos != ctx.cache.step or r.verify != null) return error.Mistral5CachePositionMismatch;
+    try fwd_call.modelEnsureOffload(m, r);
+    const target = @min(r.limit, end);
+    const will_reserve = target > r.cache.capacity or r.cache.offload_kv != (r.offload_rt != null);
+    const cap = try ScopedLiveCap.enter(xfm, s, will_reserve);
+    defer cap.end();
+    try r.reserve(target);
+}
+
+/// Reports the request's reserved attention-row capacity in `into[0]` so `chunkGrowthBytes`
+/// sees rows `bindRows` already reserved.
+pub fn rowCaps(_: *trunk.Trunk, ctx: *const trunk.ForwardCtx, into: *@FieldType(trunk.Room, "rows")) !void {
+    const r = native.requestOf(ctx) orelse return;
+    into[0] = @intCast(@min(r.cache.capacity, std.math.maxInt(u32)));
+}
+
 // A detached point includes all historical rows. A prefill keeps one plus the incoming replacement.
 pub fn checkpointMax(_: u32) u32 {
     return 1;
 }
 
-/// Points one RAM entry keeps: the newest with the rows, the older ones lean (`leanPoints`). Eight is where
-/// thinning starts to spare the newest two, so the turn before a side request keeps its point.
-pub const entry_checkpoint_cap: u32 = 8;
+/// Points one RAM entry keeps: the newest with the rows, the older ones lean (`leanPoints`).
+pub const entry_checkpoint_cap: u32 = @import("mistral5_bill.zig").entry_checkpoint_cap;
 
 pub fn entryCheckpointMax(global: u32) u32 {
     return @import("../arch/prefix_controller.zig").checkpointMaxCap(entry_checkpoint_cap, global);
@@ -99,22 +150,7 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
     try d.setGrownSpec(span, divs, row_bytes);
 }
 
-pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
-    const policy = @import("../billing/policy.zig");
-    if (seq == 0 or policy.launchCheckpointStride(config) == 0) return 0;
-    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return 0;
-    const head = config.stream_mtp_head and c.mtp != null;
-    const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
-    const ram_only = !policy.diskTierOn(config) and (config.prefix_cache.isRamActive() or policy.ramTierOn(config));
-    const per_cp = if (config.kv_offload_active and !ram_only)
-        native.Spec.fromConfig(c).offloadedBytesFor(seq, head)
-    else
-        native.bytesForConfig(c, seq, head);
-    // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
-    const lean_cap = entryCheckpointMax(@import("../runtime_state.zig").shared().ssm_checkpoint_max);
-    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (native.Spec.fromConfig(c).fixedBytes() +| last) else 0;
-    return 2 *| (per_cp +| last) +| lean;
-}
+pub const checkpointReserve = @import("mistral5_bill.zig").checkpointReserve;
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
     return true;
@@ -192,8 +228,13 @@ pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ss
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
     const m = try fwd_call.of(xfm);
     const r = fwd_call.modelRequest(m, ctx);
+    const s = fwd_call.modelStream(m);
+    const scope = api.enter(s);
+    defer scope.end();
+    const cap = try ScopedLiveCap.enter(xfm, s, true);
+    defer cap.end();
     const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
-    const cp = try captureRequestWithKv(a, r, pos, fwd_call.modelStream(m), !omit_offloaded_kv);
+    const cp = try captureRequestWithKv(a, r, pos, s, !omit_offloaded_kv);
     fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
     return cp;
 }

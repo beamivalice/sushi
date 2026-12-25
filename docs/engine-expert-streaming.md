@@ -1,6 +1,6 @@
 # Engine: expert streaming (`--memory-budget-gb` & `--weight-budget-gb`)
 
-Serving MoE checkpoints whose routed experts exceed available memory by streaming experts from SSD: composable total-RAM and weight-cap budget solver, per-layer/rate-group LRU slabs, zero-copy SSD→Metal I/O, speculative route queuing, prefetch, cache bias, and imatrix/hidden capture.
+Serving MoE checkpoints whose routed experts exceed available memory by streaming experts from SSD: composable total-RAM and weight-cap budget solver, per-layer/rate-group 2-segment SLRU slabs, zero-copy SSD→Metal I/O, speculative route queuing, prefetch, cache bias, and imatrix/hidden capture.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](engine-trellis-experts.md), [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 
@@ -11,7 +11,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](e
 | `src/expert_plan.zig` | Host-tier cache plan (`CachePlan`, `BudgetLedger`), byte/bill math (`expertBytes`, `trellisExpertBytes`, `mxfp4ExpertBytes`, `servedShape`, `makesGroupedUnion`), `CacheProfile`, `rankedWarm`/`unrankedGroupedWarm`, `substituteMisses`/`biasPenalty` |
 | `src/billing/budget.zig` | Host-tier streaming budget parsers (`parseMemoryBudgetGbTenths`, `parseWeightBudgetGbTenths`, `parseSsdBudgetGb`), dual resolution (`resolveBudgetDual`, `resolveBudgetCheckedDual`), `RamTier` defaults (`ramDefaultBudget`, `ramDefaultAtLoadForPlan`), total-RAM solver (`SolveConstraints`, `evaluateWeightsBudgetWith`, `solveMemoryBudgetForPackWith`, `resolveStreamedColdLoadGateWith`, `resolveStreamedVision`, `resolveExpertCache`) |
 | `src/expert_stream.zig` | Top-level `Engine` orchestrator, `Prepared`, `FillWaitHook`, public route/prefill/borrow/warm APIs |
-| `src/expert_stream/cache.zig`, `src/expert_stream/metrics.zig` | Host-tier per-layer LRU (`GroupCache`, `RouteScratch`, `CacheUndo`, `specMatches`, `clampCacheToReady`) and timing/route telemetry (`Breakdown`, `BREAKDOWN_EVERY`) |
+| `src/expert_stream/cache.zig`, `src/expert_stream/metrics.zig` | Host-tier per-layer 2-segment SLRU/LRU (`GroupCache`, `RouteScratch`, `CacheUndo`, `specMatches`, `clampCacheToReady`) and timing/route telemetry (`Breakdown`, `BREAKDOWN_EVERY`) |
 | `src/expert_stream/store.zig`, `src/expert_stream/slabs.zig`, `src/expert_stream/txn.zig` | Shard byte-span store (`profiledAllotForVisits`), zero-copy Metal slabs (`SlabOperand`, `GroupedLayer`, `KeptScales`, `LayerState`), RAII fill/staged/alias transactions (`FillTxn`, `Staged`, `AliasTransaction`) |
 | `src/expert_stream/prepare.zig`, `src/expert_stream/spec.zig`, `src/expert_stream/borrow.zig`, `src/expert_stream/bulk.zig` | Host/dry/staged/split preparation; speculative cache maps, cache-bias penalties, drop masks; layer pool borrowing; bulk resident/warm loads |
 | `src/expert_stream/prefetch.zig`, `src/expert_stream/prefetch_ctl.zig`, `src/expert_stream/decode_overlap.zig` | Background SSD `Prefetcher` + `PrefillTask` (`FILL_WORKERS = 4`, `SERVE_FILL_WORKERS = 8`, `COALESCE_MAX = 16 MiB`); credit/visit control & read-rate probe; non-speculative HIT/MISS async overlap (`DecodeOverlap`) |
@@ -69,7 +69,7 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 
 ## Cache policy, warming, borrowing, and drops
 
-- **LRU (`GroupCache`)**: per-layer LRU touching all route hits before admitting misses; surplus misses spill to union workspace. `Engine.route_scratch` reuses host scratch across synchronous routes (debug-guarded by `in_route`).
+- **2-segment SLRU (`GroupCache`)**: per-layer/rate-group 2-segment SLRU (default; override `SUSHI_EXPERT_CACHE_POLICY=lru|slru`), splitting partial caches (`capacity >= 4`) into 75% protected / 25% probationary (`defaultProtectedCap`). Demand and prefetch admissions enter probationary (prefetches at LRU tail); a subsequent demand hit promotes ready probationary slots to protected (demoting the oldest protected slot to probationary MRU). Eviction drains probationary before protected, touching all route hits before admitting misses; surplus misses spill to union workspace. Tiny (`capacity < 4`) and full-residency pools degrade to pure LRU. `Engine.route_scratch` reuses host scratch across synchronous routes (debug-guarded by `in_route`).
 - **Profiled per-layer split**: `expert_cache_profile.json` lets `profiledAllotForVisits` redistribute uniform cache bytes across rate-grouped layers by hits/byte at unchanged total bill.
 - **`--drop-expert n` (`src/expert_drop.zig`, `src/expert_usage.zig`)**: ranks by `expert_usage.json` (granularity 8, always preserving each rate group's most-used expert), masks dropped experts with `-inf` in router logits (`Engine.dropMask` / DeepSeek bias), and excludes them from ledger/pools/warm (`ExpertDropped` if routed). `Engine.dropMask` caches one row per logits dtype (`float32`/`bfloat16`/`float16`, pre-built by `fixSpecMaps`) so wide prefill and decode never reallocate or escape D97 arenas.
 - **Load-time warm**: fills `floor(0.8 * slots_per_layer)` lowest kept ids per MoE layer (`unrankedGroupedWarm` caps each rate group to `gl.slots[g]`), or 100% of slots ranked by `expert_usage.json` (`rankedWarm`, most-used last so they stay MRU).
@@ -82,7 +82,7 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 - Each rate group owns a `GroupCache` and contiguous region inside the layer's 9 slabs (`GroupedLayer.sizePools` spends `slots_per_layer × mean_expert_bytes`, pinning small groups to `>= 1` slot). `Ragged.initPools` rebuilds the resident `Ragged` bank over global slot ids for bit-identical `moeRagged` execution.
 - **Wide split & staged fills**: prefill routes (`prepareHostWide`) keep hits/admits in cache pools and spill only declined misses to union via `Ragged.initSplit` (zero host copies). `prepareHostStaged`/`fillStaged` reads stage 0 scales then group-by-group trellises, allowing `EarlyPlanes.start` to overlap group `g` gate/up GEMMs with group `g+1` SSD reads.
 - **Kept host scales (`KeptScales`)**: DeepSeek STQ on Cooler caches each expert's small scale vectors in RAM on first miss (billed whole in ledger) so future misses read only trellises.
-- **Failure atomicity**: before any slab byte is written, `CacheUndo` rolls back hit-only age logs (`touched`) or copied pools (`full`); once a write begins, failures empty only written slots (`invalidateUnready`).
+- **Failure atomicity**: before any slab byte is written, `CacheUndo` rolls back hit-only age/segment logs (`touched`) or copied pools (`full`); once a write begins, failures empty only written slots (`invalidateUnready`).
 
 <a id="decode-schedule"></a>
 ## Decode schedule, overlap, and prefetch

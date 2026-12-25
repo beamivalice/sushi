@@ -83,6 +83,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/flags.md](docs/flags.md) | launch flags: defaults, audience, 2.0 cuts, owner calls |
 | [docs/envvar.md](docs/envvar.md) | env vars by kind: read site, cost, flag twins, removed list |
 | [docs/engine-arch-seam.md](docs/engine-arch-seam.md) | registry, `arch.zig` traits, `-Darchs`, adding and dropping an arch, the drop test |
+| [docs/engine-arch-perf-checklist.md](docs/engine-arch-perf-checklist.md) | NAX & non-NAX bringup/perf checklist (decode, concurrency, prefill, spec, build/test, anti-patterns) |
 | [docs/qwen4-arch.md](docs/qwen4-arch.md) | Qwen trunk, hyper-connections, n-gram PLE, oracle, packs |
 | [docs/qwen4-perf.md](docs/qwen4-perf.md) | Qwen tok/s: decode/MTP ladders, GDN/QSA/HC kernel A/Bs |
 | [docs/qwen4-kld.md](docs/qwen4-kld.md) | Qwen KLD of every served pack |
@@ -100,7 +101,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/bill_redesign.md](docs/bill_redesign.md) | static Cooler bill: recorded plans, D97 arena, ledger, residency |
 | [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill status note (points to bill_redesign) |
 | [docs/stage3prompt.md](docs/stage3prompt.md) | static arena stage 3 status note (points to bill_redesign) |
-| [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer LRU, slab I/O, imatrix capture |
+| [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer SLRU, slab I/O, imatrix capture |
 | [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |

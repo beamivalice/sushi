@@ -1,4 +1,4 @@
-//! Pure MLX-free host-tier LRU cache, routing scratch, cache undo snapshots,
+//! Pure MLX-free host-tier LRU / 2-segment SLRU cache, routing scratch, cache undo snapshots,
 //! speculative cache-map helpers, and ready-slot clamping for expert streaming.
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports only `std`.
@@ -113,6 +113,43 @@ pub const RouteScratch = struct {
     }
 };
 
+pub const EvictionPolicy = enum(u8) {
+    lru,
+    slru,
+};
+
+pub const EnvPolicy = struct {
+    policy: EvictionPolicy,
+    explicit: bool,
+    unknown: ?[]const u8 = null,
+};
+
+/// Parses `SUSHI_EXPERT_CACHE_POLICY` (`""` or `"slru"` -> `.slru`, `"lru"` -> `.lru`; `null` if unknown).
+pub fn parseEvictionPolicy(raw: []const u8) ?EvictionPolicy {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "slru")) return .slru;
+    if (std.ascii.eqlIgnoreCase(s, "lru")) return .lru;
+    return null;
+}
+
+/// Reads `SUSHI_EXPERT_CACHE_POLICY` (`lru` or `slru`; default `slru`).
+pub fn policyFromEnv() EnvPolicy {
+    const raw = std.c.getenv("SUSHI_EXPERT_CACHE_POLICY") orelse return .{ .policy = .slru, .explicit = false };
+    const s = std.mem.span(raw);
+    if (parseEvictionPolicy(s)) |p| return .{ .policy = p, .explicit = true };
+    return .{ .policy = .slru, .explicit = true, .unknown = s };
+}
+
+/// Computes the protected-segment slot cap for `GroupCache`:
+/// 75% protected / 25% probationary when `policy == .slru`, `capacity >= 4`, and `capacity < expert_count`,
+/// always leaving at least 1 probationary slot (`1 <= protected_cap <= capacity - 1`).
+/// Returns `0` (cleanly degrading to pure LRU) for `.lru`, tiny pools (`capacity < 4`), or full residency.
+pub fn defaultProtectedCap(policy: EvictionPolicy, capacity: u16, expert_count: u16) u16 {
+    if (policy != .slru or capacity < 4 or capacity >= expert_count) return 0;
+    const raw: u32 = (@as(u32, capacity) * 3) / 4;
+    return @intCast(@min(@max(@as(u32, 1), raw), @as(u32, capacity - 1)));
+}
+
 pub const GroupCache = struct {
     allocator: std.mem.Allocator,
     expert_to_slot: []i32,
@@ -120,9 +157,13 @@ pub const GroupCache = struct {
     ages: []u64,
     ready: []bool,
     prefetch_seq: []u64,
+    segments: []u8,
     swap_starved: []u8,
     tick: u64 = 0,
     next_prefetch_seq: u64 = 0,
+    protected_cap: u16 = 0,
+    protected_count: u16 = 0,
+    policy: EvictionPolicy = .slru,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -132,11 +173,16 @@ pub const GroupCache = struct {
             .ages = &.{},
             .ready = &.{},
             .prefetch_seq = &.{},
+            .segments = &.{},
             .swap_starved = &.{},
         };
     }
 
     pub fn init(allocator: std.mem.Allocator, capacity: u16, expert_count: u16) !GroupCache {
+        return initWithPolicy(allocator, capacity, expert_count, .slru);
+    }
+
+    pub fn initWithPolicy(allocator: std.mem.Allocator, capacity: u16, expert_count: u16, policy: EvictionPolicy) !GroupCache {
         if (capacity == 0 or capacity > expert_count) return error.InvalidCacheCapacity;
         const expert_to_slot = try allocator.alloc(i32, expert_count);
         errdefer allocator.free(expert_to_slot);
@@ -148,6 +194,8 @@ pub const GroupCache = struct {
         errdefer allocator.free(ready);
         const prefetch_seq = try allocator.alloc(u64, capacity);
         errdefer allocator.free(prefetch_seq);
+        const segments = try allocator.alloc(u8, capacity);
+        errdefer allocator.free(segments);
         const swap_starved = try allocator.alloc(u8, expert_count);
         @memset(swap_starved, 0);
         @memset(expert_to_slot, -1);
@@ -155,6 +203,7 @@ pub const GroupCache = struct {
         @memset(ages, 0);
         @memset(ready, false);
         @memset(prefetch_seq, 0);
+        @memset(segments, 0);
         return .{
             .allocator = allocator,
             .expert_to_slot = expert_to_slot,
@@ -162,7 +211,11 @@ pub const GroupCache = struct {
             .ages = ages,
             .ready = ready,
             .prefetch_seq = prefetch_seq,
+            .segments = segments,
             .swap_starved = swap_starved,
+            .protected_cap = defaultProtectedCap(policy, capacity, expert_count),
+            .protected_count = 0,
+            .policy = policy,
         };
     }
 
@@ -172,6 +225,7 @@ pub const GroupCache = struct {
         self.allocator.free(self.ages);
         self.allocator.free(self.ready);
         self.allocator.free(self.prefetch_seq);
+        self.allocator.free(self.segments);
         self.allocator.free(self.swap_starved);
         self.* = undefined;
     }
@@ -179,11 +233,13 @@ pub const GroupCache = struct {
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
         self.next_prefetch_seq = 0;
+        self.protected_count = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
         @memset(self.ready, false);
         @memset(self.prefetch_seq, 0);
+        @memset(self.segments, 0);
         @memset(self.swap_starved, 0);
     }
 
@@ -218,6 +274,11 @@ pub const GroupCache = struct {
     pub fn evict(self: *GroupCache, slot: u16) void {
         const old = self.slot_to_expert[slot];
         if (old != std.math.maxInt(u16)) self.expert_to_slot[old] = -1;
+        if (self.segments[slot] != 0) {
+            std.debug.assert(self.protected_count > 0);
+            self.segments[slot] = 0;
+            self.protected_count -= 1;
+        }
         self.slot_to_expert[slot] = std.math.maxInt(u16);
         self.ready[slot] = false;
         self.ages[slot] = 0;
@@ -237,16 +298,51 @@ pub const GroupCache = struct {
     }
 
     /// True while `slot` holds a freshly prefetched entry not yet promoted by a demand hit.
-    /// `touchHit` only mutates `ages[slot]` (advancing it past 1), so `CacheUndo.touched` restores
-    /// unconsumed-prefetch protection automatically with zero extra undo state.
+    /// `touchHit` leaves `prefetch_seq` untouched (advancing `ages[slot]` past 1 and, under SLRU,
+    /// promoting `segments[slot]` to 1), so `CacheUndo.touched` restores unconsumed-prefetch
+    /// protection automatically with zero extra undo state.
     inline fn isUnconsumedPrefetch(self: *const GroupCache, slot: usize) bool {
-        return self.prefetch_seq[slot] != 0 and self.ages[slot] == 1;
+        return self.segments[slot] == 0 and self.prefetch_seq[slot] != 0 and self.ages[slot] == 1;
     }
 
-    /// Hot-path hit update: pure LRU recency bump.
-    /// Mutates only `ages[slot]` and `tick` so `CacheUndo.touched` remains zero-allocation and exact.
+    fn findOldestProtected(self: *const GroupCache, exclude: u16) ?u16 {
+        var best: ?u16 = null;
+        var best_age: u64 = std.math.maxInt(u64);
+        for (self.segments, self.ages, 0..) |seg, age, i| {
+            if (seg != 1 or i == exclude) continue;
+            if (best == null or age < best_age) {
+                best = @intCast(i);
+                best_age = age;
+            }
+        }
+        return best;
+    }
+
+    /// Hot-path demand hit update.
+    /// - Pure LRU (`.lru` or `protected_cap == 0`): bumps `ages[slot] = nextTick()`.
+    /// - 2-segment SLRU: if `slot` is `ready` and probationary (`segments[slot] == 0`), promotes it
+    ///   to protected (`segments[slot] = 1`) at protected MRU. If `protected_count > protected_cap`,
+    ///   demotes the oldest protected slot (excluding `slot`) back to probationary MRU (Karedla SLRU).
+    ///   Never promotes an unready slot.
     pub fn touchHit(self: *GroupCache, slot: u16) void {
+        if (self.protected_cap == 0 or !self.ready[slot]) {
+            self.ages[slot] = self.nextTick();
+            return;
+        }
+        if (self.segments[slot] == 1) {
+            self.ages[slot] = self.nextTick();
+            return;
+        }
+        self.segments[slot] = 1;
+        self.protected_count += 1;
         self.ages[slot] = self.nextTick();
+        if (self.protected_count > self.protected_cap) {
+            if (self.findOldestProtected(slot)) |demote_slot| {
+                self.segments[demote_slot] = 0;
+                self.protected_count -= 1;
+                self.ages[demote_slot] = self.nextTick();
+            }
+        }
     }
 
     inline fn findEmptySlot(slot_to_expert: []const u16) ?u16 {
@@ -271,8 +367,34 @@ pub const GroupCache = struct {
     }
 
     /// Picks the oldest unpinned slot (optionally skipping `!ready` slots for speculative prefetch).
+    /// Under SLRU (`protected_cap > 0`), prefers the oldest probationary (`segments[i] == 0`) slot
+    /// and falls back to the oldest protected (`segments[i] == 1`) slot only when no eligible
+    /// probationary slot exists.
     fn pickLruVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?u16 {
         const n = self.slot_to_expert.len;
+        if (self.protected_cap > 0) {
+            var best_prob: ?u16 = null;
+            var best_prob_age: u64 = std.math.maxInt(u64);
+            var best_prot: ?u16 = null;
+            var best_prot_age: u64 = std.math.maxInt(u64);
+            for (0..n) |i| {
+                if (self.isPinned(i, pinned_last)) continue;
+                if (skip_unready and !self.ready[i]) continue;
+                const a = self.ages[i];
+                if (self.segments[i] == 0) {
+                    if (best_prob == null or a < best_prob_age) {
+                        best_prob = @intCast(i);
+                        best_prob_age = a;
+                    }
+                } else {
+                    if (best_prot == null or a < best_prot_age) {
+                        best_prot = @intCast(i);
+                        best_prot_age = a;
+                    }
+                }
+            }
+            return best_prob orelse best_prot;
+        }
         var best: ?u16 = null;
         var best_age: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
@@ -288,14 +410,17 @@ pub const GroupCache = struct {
     }
 
     /// Picks a victim for speculative prefetch: skips pinned and `!ready` slots, prefers the oldest
-    /// non-prefetch (or already-consumed) resident so back-to-back unpinned prefetch jobs do not
-    /// needlessly evict freshly prefetched entries before consumption when older victims exist, and
-    /// falls back to the oldest unconsumed prefetch (FIFO by `prefetch_seq`) only when all eligible
-    /// slots are unconsumed prefetches.
+    /// probationary non-prefetch (or already-consumed) resident so back-to-back unpinned prefetch jobs
+    /// do not needlessly evict freshly prefetched entries before consumption when older probationary
+    /// victims exist, next recycles the oldest unconsumed probationary prefetch (FIFO by `prefetch_seq`)
+    /// so speculative mispredictions never flush the SLRU protected segment, and falls back to the oldest
+    /// unpinned ready protected slot only when no probationary slot is eligible.
     fn pickPrefetchVictim(self: *const GroupCache, pinned_last: []const usize) ?u16 {
         const n = self.slot_to_expert.len;
-        var best_normal: ?u16 = null;
-        var best_normal_age: u64 = std.math.maxInt(u64);
+        var best_prob: ?u16 = null;
+        var best_prob_age: u64 = std.math.maxInt(u64);
+        var best_prot: ?u16 = null;
+        var best_prot_age: u64 = std.math.maxInt(u64);
         var best_pf: ?u16 = null;
         var best_pf_seq: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
@@ -307,20 +432,39 @@ pub const GroupCache = struct {
                     best_pf = @intCast(i);
                     best_pf_seq = seq;
                 }
+            } else if (self.protected_cap > 0 and self.segments[i] != 0) {
+                const a = self.ages[i];
+                if (best_prot == null or a < best_prot_age) {
+                    best_prot = @intCast(i);
+                    best_prot_age = a;
+                }
             } else {
                 const a = self.ages[i];
-                if (best_normal == null or a < best_normal_age) {
-                    best_normal = @intCast(i);
-                    best_normal_age = a;
+                if (best_prob == null or a < best_prob_age) {
+                    best_prob = @intCast(i);
+                    best_prob_age = a;
                 }
             }
         }
-        return best_normal orelse best_pf;
+        return best_prob orelse best_pf orelse best_prot;
     }
 
     fn victim(self: *const GroupCache, pinned_last: []const usize) u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| return empty_slot;
-        return self.pickLruVictim(pinned_last, false) orelse victimSlot(self.slot_to_expert, self.ages);
+        if (self.pickLruVictim(pinned_last, false)) |slot| return slot;
+        if (self.protected_cap > 0) {
+            var best_prob: ?u16 = null;
+            var best_prob_age: u64 = std.math.maxInt(u64);
+            for (self.segments, self.ages, 0..) |seg, age, i| {
+                if (seg != 0) continue;
+                if (best_prob == null or age < best_prob_age) {
+                    best_prob = @intCast(i);
+                    best_prob_age = age;
+                }
+            }
+            if (best_prob) |slot| return slot;
+        }
+        return victimSlot(self.slot_to_expert, self.ages);
     }
 
     fn victimSlot(slot_to_expert: []const u16, ages: []const u64) u16 {
@@ -373,12 +517,17 @@ pub const GroupCache = struct {
     fn installSlot(self: *GroupCache, slot: u16, expert: u16, lru_tail: bool) u16 {
         const old = self.slot_to_expert[slot];
         if (old != std.math.maxInt(u16)) self.expert_to_slot[old] = -1;
+        if (self.segments[slot] != 0) {
+            std.debug.assert(self.protected_count > 0);
+            self.segments[slot] = 0;
+            self.protected_count -= 1;
+        }
         self.slot_to_expert[slot] = expert;
         self.expert_to_slot[expert] = slot;
         self.ready[slot] = false;
         if (lru_tail) {
-            // Speculative prefetches enter at the LRU tail so unused mispredictions are evicted first
-            // by demand misses, while `prefetch_seq` protects them against back-to-back unpinned
+            // Speculative prefetches enter probationary at the LRU tail so unused mispredictions are evicted
+            // first by demand misses, while `prefetch_seq` protects them against back-to-back unpinned
             // prefetch cannibalization when older non-prefetch victims exist.
             self.ages[slot] = 1;
             if (self.tick == 0) self.tick = 1;
@@ -654,8 +803,10 @@ pub const CacheSnapshot = struct {
     ages: []u64,
     ready: []bool,
     prefetch_seq: []u64,
+    segments: []u8,
     tick: u64,
     next_prefetch_seq: u64,
+    protected_count: u16,
 
     pub fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
         const expert_to_slot = try allocator.dupe(i32, cache.expert_to_slot);
@@ -667,14 +818,18 @@ pub const CacheSnapshot = struct {
         const ready = try allocator.dupe(bool, cache.ready);
         errdefer allocator.free(ready);
         const prefetch_seq = try allocator.dupe(u64, cache.prefetch_seq);
+        errdefer allocator.free(prefetch_seq);
+        const segments = try allocator.dupe(u8, cache.segments);
         return .{
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
             .ready = ready,
             .prefetch_seq = prefetch_seq,
+            .segments = segments,
             .tick = cache.tick,
             .next_prefetch_seq = cache.next_prefetch_seq,
+            .protected_count = cache.protected_count,
         };
     }
 
@@ -684,8 +839,10 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.ages, self.ages);
         @memcpy(cache.ready, self.ready);
         @memcpy(cache.prefetch_seq, self.prefetch_seq);
+        @memcpy(cache.segments, self.segments);
         cache.tick = self.tick;
         cache.next_prefetch_seq = self.next_prefetch_seq;
+        cache.protected_count = self.protected_count;
     }
 
     pub fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
@@ -694,27 +851,70 @@ pub const CacheSnapshot = struct {
         allocator.free(self.ages);
         allocator.free(self.ready);
         allocator.free(self.prefetch_seq);
+        allocator.free(self.segments);
         self.* = undefined;
     }
 };
 
-pub const AgedSlot = struct { slot: u16, age: u64 };
+pub const AgedSlot = struct { slot: u16, seg: u8 = 0, age: u64 };
 
-/// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages and
-/// the tick, which a log of those ages undoes; a miss can move any slot and takes a full copy.
+/// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages,
+/// segments, `protected_count`, and the tick (plus at most `demote_cap` oldest protected slots demoted by SLRU
+/// promotions), which a log of those entries undoes with zero heap allocations on the hot path; a miss can move
+/// any slot and takes a full copy.
 pub const CacheUndo = union(enum) {
-    touched: struct { tick: u64, first: usize, end: usize },
+    touched: struct { tick: u64, protected_count: u16, first: usize, end: usize },
     full: CacheSnapshot,
 
     /// The log is the caller's, kept across routes; `experts` are the group-local ids about to be resolved.
     pub fn begin(allocator: std.mem.Allocator, aged: *std.ArrayList(AgedSlot), cache: *const GroupCache, experts: []const u16) !CacheUndo {
         if (allReady(cache, experts) and experts.len <= cache.ages.len) {
-            const first = aged.items.len;
-            for (experts) |expert| {
-                const slot: u16 = @intCast(cache.expert_to_slot[expert]);
-                try aged.append(allocator, .{ .slot = slot, .age = cache.ages[slot] });
+            var prob_hits: usize = 0;
+            if (cache.protected_cap > 0) {
+                for (experts, 0..) |expert, i| {
+                    const slot: u16 = @intCast(cache.expert_to_slot[expert]);
+                    if (cache.segments[slot] == 0 and std.mem.indexOfScalar(u16, experts[0..i], expert) == null) {
+                        prob_hits += 1;
+                    }
+                }
             }
-            return .{ .touched = .{ .tick = cache.tick, .first = first, .end = aged.items.len } };
+            const will_have = @as(usize, cache.protected_count) + prob_hits;
+            const demote_cap = will_have -| @as(usize, cache.protected_cap);
+            const max_ticks = experts.len +| demote_cap;
+            if (demote_cap == 0 or (demote_cap <= 16 and cache.tick <= std.math.maxInt(u64) -| max_ticks -| 16)) {
+                var dem_slot: [16]u16 = undefined;
+                var dem_age: [16]u64 = undefined;
+                var dem_len: usize = 0;
+                if (demote_cap > 0) {
+                    // Record up to `demote_cap` oldest protected slots NOT in `experts` (those in `experts` are
+                    // already logged below), guaranteeing every slot that could be demoted is restored bit-for-bit.
+                    for (cache.segments, cache.ages, 0..) |seg, age, idx| {
+                        if (seg != 1) continue;
+                        const s: u16 = @intCast(idx);
+                        const e = cache.slot_to_expert[s];
+                        if (e != std.math.maxInt(u16) and std.mem.indexOfScalar(u16, experts, e) != null) continue;
+                        if (dem_len == demote_cap and age >= dem_age[dem_len - 1]) continue;
+                        var pos = if (dem_len < demote_cap) dem_len else dem_len - 1;
+                        while (pos > 0 and age < dem_age[pos - 1]) : (pos -= 1) {
+                            dem_slot[pos] = dem_slot[pos - 1];
+                            dem_age[pos] = dem_age[pos - 1];
+                        }
+                        dem_slot[pos] = s;
+                        dem_age[pos] = age;
+                        if (dem_len < demote_cap) dem_len += 1;
+                    }
+                }
+                try aged.ensureUnusedCapacity(allocator, experts.len + dem_len);
+                const first = aged.items.len;
+                for (experts) |expert| {
+                    const slot: u16 = @intCast(cache.expert_to_slot[expert]);
+                    aged.appendAssumeCapacity(.{ .slot = slot, .seg = cache.segments[slot], .age = cache.ages[slot] });
+                }
+                for (dem_slot[0..dem_len], dem_age[0..dem_len]) |s, age| {
+                    aged.appendAssumeCapacity(.{ .slot = s, .seg = 1, .age = age });
+                }
+                return .{ .touched = .{ .tick = cache.tick, .protected_count = cache.protected_count, .first = first, .end = aged.items.len } };
+            }
         }
         return .{ .full = try CacheSnapshot.take(allocator, cache) };
     }
@@ -731,7 +931,11 @@ pub const CacheUndo = union(enum) {
     pub fn restore(self: *const CacheUndo, aged: []const AgedSlot, cache: *GroupCache) void {
         switch (self.*) {
             .touched => |t| {
-                for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
+                for (aged[t.first..t.end]) |entry| {
+                    cache.ages[entry.slot] = entry.age;
+                    cache.segments[entry.slot] = entry.seg;
+                }
+                cache.protected_count = t.protected_count;
                 cache.tick = t.tick;
             },
             .full => |*snapshot| snapshot.restore(cache),
@@ -808,7 +1012,11 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u16, want.slot_to_expert, cache.slot_to_expert);
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
+    try t.expectEqualSlices(u64, want.prefetch_seq, cache.prefetch_seq);
+    try t.expectEqualSlices(u8, want.segments, cache.segments);
     try t.expectEqual(want.tick, cache.tick);
+    try t.expectEqual(want.next_prefetch_seq, cache.next_prefetch_seq);
+    try t.expectEqual(want.protected_count, cache.protected_count);
 }
 
 test "expert stream group exact LRU matches replay counts" {
@@ -2018,6 +2226,21 @@ test "GroupCache: prefill workspace chunks admit hot prompt experts and LRU-tail
     scratch.end();
 }
 
+fn assertSlruInvariants(cache: *const GroupCache) !void {
+    const t = std.testing;
+    var prot: usize = 0;
+    for (cache.segments, 0..) |seg, s| {
+        try t.expect(seg <= 1);
+        if (seg == 1) {
+            try t.expect(cache.slot_to_expert[s] != std.math.maxInt(u16));
+            try t.expect(cache.ready[s]);
+            prot += 1;
+        }
+    }
+    try t.expectEqual(prot, @as(usize, cache.protected_count));
+    try t.expect(cache.protected_count <= cache.protected_cap);
+}
+
 fn assertBindingInvariants(cache: *const GroupCache, bindings: []const Binding) !void {
     const t = std.testing;
     const n = cache.slot_to_expert.len;
@@ -2032,6 +2255,7 @@ fn assertBindingInvariants(cache: *const GroupCache, bindings: []const Binding) 
             try t.expectEqual(@as(u16, @intCast(e)), cache.slot_to_expert[@intCast(raw)]);
         }
     }
+    try assertSlruInvariants(cache);
     // 2. Every bound slot in this step is unique, maps back to its binding's expert, and hits stay ready.
     var seen_slots: [64]bool = @splat(false);
     try t.expect(n <= seen_slots.len);
@@ -2107,40 +2331,42 @@ test "C4 regression: GroupCache never evicts or aliases current-step hits or adm
         try t.expectEqual(@as(i32, -1), pf_cache.expert_to_slot[1]);
     }
 
-    // 2. Randomized invariant fuzz across capacities 1..8, !workspace, workspace, and resolvePrefetch.
+    // 2. Randomized invariant fuzz across capacities 1..16, .lru and .slru, !workspace, workspace, and resolvePrefetch.
     var prng = std.Random.DefaultPrng.init(0xC4_F022);
     const rng = prng.random();
-    for ([_]u16{ 1, 2, 3, 4, 6, 8 }) |cap| {
-        const E: u16 = cap * 3 + 2;
-        var cache = try GroupCache.init(t.allocator, cap, E);
-        defer cache.deinit();
-        var scratch: RouteScratch = .{};
-        defer scratch.deinit(t.allocator);
-        var occ: [32]u16 = undefined;
+    for ([_]EvictionPolicy{ .lru, .slru }) |policy| {
+        for ([_]u16{ 1, 2, 3, 4, 6, 8, 12, 16 }) |cap| {
+            const E: u16 = cap * 3 + 2;
+            var cache = try GroupCache.initWithPolicy(t.allocator, cap, E, policy);
+            defer cache.deinit();
+            var scratch: RouteScratch = .{};
+            defer scratch.deinit(t.allocator);
+            var occ: [32]u16 = undefined;
 
-        for (0..120) |step| {
-            const kind = step % 3;
-            const len: usize = switch (kind) {
-                0 => 1 + rng.uintLessThan(usize, cap), // !workspace (distinct <= cap)
-                1 => cap + 1 + rng.uintLessThan(usize, @min(@as(usize, 12), @as(usize, E))), // workspace
-                else => 1 + rng.uintLessThan(usize, cap + 1), // resolvePrefetch
-            };
-            for (occ[0..len]) |*e| e.* = rng.uintLessThan(u16, E);
+            for (0..120) |step| {
+                const kind = step % 3;
+                const len: usize = switch (kind) {
+                    0 => 1 + rng.uintLessThan(usize, cap), // !workspace (distinct <= cap)
+                    1 => cap + 1 + rng.uintLessThan(usize, @min(@as(usize, 12), @as(usize, E))), // workspace
+                    else => 1 + rng.uintLessThan(usize, cap + 1), // resolvePrefetch
+                };
+                for (occ[0..len]) |*e| e.* = rng.uintLessThan(u16, E);
 
-            if (kind == 2) {
-                var pfr = try cache.resolvePrefetch(t.allocator, occ[0..len]);
-                defer pfr.deinit(t.allocator);
-                try assertBindingInvariants(&cache, pfr.bindings);
-                for (pfr.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-            } else {
-                try scratch.begin(t.allocator, len, E);
-                const r = try cache.resolveInto(&scratch, occ[0..len], true);
-                try assertBindingInvariants(&cache, r.bindings);
-                if (!r.workspace) {
-                    try t.expectEqual(@as(usize, 0), r.declined);
+                if (kind == 2) {
+                    var pfr = try cache.resolvePrefetch(t.allocator, occ[0..len]);
+                    defer pfr.deinit(t.allocator);
+                    try assertBindingInvariants(&cache, pfr.bindings);
+                    for (pfr.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+                } else {
+                    try scratch.begin(t.allocator, len, E);
+                    const r = try cache.resolveInto(&scratch, occ[0..len], true);
+                    try assertBindingInvariants(&cache, r.bindings);
+                    if (!r.workspace) {
+                        try t.expectEqual(@as(usize, 0), r.declined);
+                    }
+                    for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+                    scratch.end();
                 }
-                for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-                scratch.end();
             }
         }
     }
@@ -2306,4 +2532,421 @@ test "GroupCache back-to-back unpinned prefetch protects freshly prefetched entr
     try t.expect(!cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
     undo.restore(aged.items, &cache);
     try t.expect(cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
+}
+
+test "SLRU: defaultProtectedCap, promotion, demotion to probationary MRU, eviction/reset/invalidateUnready invariants" {
+    const t = std.testing;
+
+    // Capacity policy checks: <4 and full-residency degrade cleanly to 0; >=4 keeps at least 1 probationary slot.
+    try t.expectEqual(@as(u16, 0), defaultProtectedCap(.lru, 32, 128));
+    try t.expectEqual(@as(u16, 0), defaultProtectedCap(.slru, 1, 8));
+    try t.expectEqual(@as(u16, 0), defaultProtectedCap(.slru, 3, 8));
+    try t.expectEqual(@as(u16, 3), defaultProtectedCap(.slru, 4, 8));
+    try t.expectEqual(@as(u16, 12), defaultProtectedCap(.slru, 16, 64));
+    try t.expectEqual(@as(u16, 24), defaultProtectedCap(.slru, 32, 128));
+    try t.expectEqual(@as(u16, 0), defaultProtectedCap(.slru, 16, 16));
+
+    // cap=4, E=16 -> protected_cap=3, prob=1.
+    var cache = try GroupCache.init(t.allocator, 4, 16);
+    defer cache.deinit();
+    try t.expectEqual(EvictionPolicy.slru, cache.policy);
+    try t.expectEqual(@as(u16, 3), cache.protected_cap);
+
+    // First admission enters probationary (segment 0); unready touchHit MUST NOT promote.
+    var r0 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer r0.deinit(t.allocator);
+    cache.touchHit(@intCast(cache.expert_to_slot[0]));
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[0])]);
+    try t.expectEqual(@as(u16, 0), cache.protected_count);
+    markResolvedReady(&cache, &r0);
+    try assertSlruInvariants(&cache);
+
+    // Second demand hit promotes 0, 1, 2 into protected (filling protected_cap = 3).
+    var r1 = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 3), cache.protected_count);
+    for ([_]u16{ 0, 1, 2 }) |e| try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[e])]);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[3])]);
+
+    // Promoting 3 demotes oldest protected (0) back to probationary MRU (age > 3's promoted age).
+    const slot0 = cache.expert_to_slot[0];
+    const age0_before = cache.ages[@intCast(slot0)];
+    var r2 = try cache.resolve(t.allocator, &.{3});
+    defer r2.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 3), cache.protected_count);
+    try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[3])]);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(slot0)]);
+    try t.expect(cache.ages[@intCast(slot0)] > age0_before);
+    try t.expect(cache.ages[@intCast(slot0)] > cache.ages[@intCast(cache.expert_to_slot[3])]);
+
+    // Demand miss 4 evicts demoted probationary 0, keeping protected 1, 2, 3 intact.
+    var r3 = try cache.resolve(t.allocator, &.{4});
+    defer r3.deinit(t.allocator);
+    markResolvedReady(&cache, &r3);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[0]);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[4])]);
+    for ([_]u16{ 1, 2, 3 }) |e| try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[e])]);
+    try assertSlruInvariants(&cache);
+
+    // Explicit evict on a protected slot decrements protected_count cleanly.
+    cache.evict(@intCast(cache.expert_to_slot[1]));
+    try t.expectEqual(@as(u16, 2), cache.protected_count);
+    try assertSlruInvariants(&cache);
+
+    // invalidateUnready drops only unready slots and leaves protected_count intact.
+    cache.ready[@intCast(cache.expert_to_slot[4])] = false;
+    cache.invalidateUnready();
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[4]);
+    try t.expectEqual(@as(u16, 2), cache.protected_count);
+    try assertSlruInvariants(&cache);
+
+    // reset zeroes segments and protected_count.
+    cache.reset();
+    try t.expectEqual(@as(u16, 0), cache.protected_count);
+    for (cache.segments) |seg| try t.expectEqual(@as(u8, 0), seg);
+
+    // Full-capacity cache never sets protected_cap.
+    var full = try GroupCache.init(t.allocator, 6, 6);
+    defer full.deinit();
+    try t.expectEqual(@as(u16, 0), full.protected_cap);
+    var rf = try full.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5 });
+    defer rf.deinit(t.allocator);
+    markResolvedReady(&full, &rf);
+    var rf2 = try full.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer rf2.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 0), full.protected_count);
+}
+
+test "SLRU: scan-resistance retains hot decode set across repeated one-off prefill scans that flush pure LRU" {
+    const t = std.testing;
+    const cap: u16 = 16;
+    const E: u16 = 256;
+
+    const runScenario = struct {
+        fn run(allocator: std.mem.Allocator, policy: EvictionPolicy) !struct { hits: usize, prot: u16 } {
+            var cache = try GroupCache.initWithPolicy(allocator, cap, E, policy);
+            defer cache.deinit();
+            var scratch: RouteScratch = .{};
+            defer scratch.deinit(allocator);
+
+            // Fill cache with 16 experts and hit 0..11 a second time (promoting them to protected in SLRU).
+            var warm: [16]u16 = undefined;
+            for (&warm, 0..) |*e, i| e.* = @intCast(i);
+            try scratch.begin(allocator, warm.len, E);
+            const rw = try cache.resolveInto(&scratch, &warm, false);
+            for (rw.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+            scratch.end();
+
+            try scratch.begin(allocator, 12, E);
+            const rp = try cache.resolveInto(&scratch, warm[0..12], false);
+            for (rp.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+            scratch.end();
+
+            // One-off prefill scan: 64 cold experts arriving 4 unique experts per chunk, each duplicated 3x
+            // within the chunk (intra-chunk dedup must NOT promote one-off experts into protected).
+            var next_cold: u16 = 16;
+            for (0..16) |_| {
+                var chunk: [12]u16 = undefined;
+                for (0..4) |k| {
+                    const id = next_cold + @as(u16, @intCast(k));
+                    chunk[k * 3 + 0] = id;
+                    chunk[k * 3 + 1] = id;
+                    chunk[k * 3 + 2] = id;
+                }
+                next_cold += 4;
+                try scratch.begin(allocator, chunk.len, E);
+                const rc = try cache.resolveInto(&scratch, &chunk, false);
+                for (rc.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+                scratch.end();
+                try assertSlruInvariants(&cache);
+            }
+
+            // Probe the 12 hot decode experts after the scan.
+            try scratch.begin(allocator, 12, E);
+            const check = try cache.resolveInto(&scratch, warm[0..12], false);
+            const hits = check.hits;
+            scratch.end();
+            return .{ .hits = hits, .prot = cache.protected_count };
+        }
+    }.run;
+
+    const lru_res = try runScenario(t.allocator, .lru);
+    const slru_res = try runScenario(t.allocator, .slru);
+    try t.expectEqual(@as(usize, 0), lru_res.hits);
+    try t.expectEqual(@as(usize, 12), slru_res.hits);
+    try t.expectEqual(@as(u16, 12), slru_res.prot);
+}
+
+test "SLRU: lru_tail speculative prefetch misprediction evicts before warm probationary and protected slots" {
+    const t = std.testing;
+    var cache = try GroupCache.initWithPolicy(t.allocator, 8, 32, .slru);
+    defer cache.deinit();
+    try t.expectEqual(@as(u16, 6), cache.protected_cap);
+
+    // Seed 8 experts, promote 0..5 to protected, leave 6..7 warm in probationary.
+    var r0 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    defer r0.deinit(t.allocator);
+    markResolvedReady(&cache, &r0);
+    var r1 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5 });
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 6), cache.protected_count);
+
+    // Prefetch 8 evicts oldest probationary (6), keeping all 6 protected experts intact, at segment 0 / age 1.
+    var pf = try cache.resolvePrefetch(t.allocator, &.{8});
+    defer pf.deinit(t.allocator);
+    const pf_slot = pf.bindings[0].slot.?;
+    try t.expectEqual(@as(u8, 0), cache.segments[pf_slot]);
+    try t.expectEqual(@as(u64, 1), cache.ages[pf_slot]);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[6]);
+    for (0..6) |e| try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[e])]);
+    cache.markReady(pf_slot);
+
+    // Demand miss 9 evicts unconsumed prefetch 8 (age 1) before warm probationary 7 or protected 0..5.
+    var dm = try cache.resolve(t.allocator, &.{9});
+    defer dm.deinit(t.allocator);
+    try t.expectEqual(pf_slot, dm.bindings[0].slot.?);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[8]);
+    try t.expect(cache.expert_to_slot[7] >= 0);
+    for (0..6) |e| try t.expect(cache.expert_to_slot[e] >= 0);
+    try assertSlruInvariants(&cache);
+}
+
+test "SLRU: Zipfian decode + periodic prefill-scan replay outperforms pure LRU" {
+    const t = std.testing;
+    const E: u16 = 128;
+    const cap: u16 = 32; // protected_cap = 24, prob = 8
+
+    // Precompute deterministic Zipf(s=1.2) CDF over 0..E-1.
+    var cdf: [E]f64 = undefined;
+    var sum: f64 = 0;
+    for (0..E) |i| {
+        sum += 1.0 / std.math.pow(f64, @as(f64, @floatFromInt(i + 1)), 1.2);
+        cdf[i] = sum;
+    }
+    for (&cdf) |*c| c.* /= sum;
+
+    const ReplayStats = struct { hits: usize, misses: usize, evictions: usize };
+    const replay = struct {
+        fn run(allocator: std.mem.Allocator, policy: EvictionPolicy, dist: *const [E]f64) !ReplayStats {
+            var cache = try GroupCache.initWithPolicy(allocator, cap, E, policy);
+            defer cache.deinit();
+            var scratch: RouteScratch = .{};
+            defer scratch.deinit(allocator);
+            var prng = std.Random.DefaultPrng.init(0x51A0_2EED);
+            const rng = prng.random();
+
+            var hits: usize = 0;
+            var misses: usize = 0;
+            var evictions: usize = 0;
+            var scan_cursor: u16 = 48;
+
+            for (0..400) |step| {
+                // Zipfian decode step (6 picks).
+                var picks: [6]u16 = undefined;
+                for (&picks) |*p| {
+                    const u = rng.float(f64);
+                    var lo: usize = 0;
+                    var hi: usize = E - 1;
+                    while (lo < hi) {
+                        const mid = (lo + hi) / 2;
+                        if (dist[mid] < u) lo = mid + 1 else hi = mid;
+                    }
+                    p.* = @intCast(lo);
+                }
+                try scratch.begin(allocator, picks.len, E);
+                const r = try cache.resolveInto(&scratch, &picks, false);
+                hits += r.hits;
+                misses += r.misses;
+                evictions += r.evictions;
+                for (r.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+                scratch.end();
+
+                // Every 25 decode steps, run a 16-expert one-off scan in two 8-expert chunks (2x intra-chunk dup).
+                if ((step + 1) % 25 == 0) {
+                    for (0..2) |_| {
+                        var chunk: [16]u16 = undefined;
+                        for (0..8) |k| {
+                            const id: u16 = 48 + ((scan_cursor - 48 + @as(u16, @intCast(k))) % (E - 48));
+                            chunk[k * 2] = id;
+                            chunk[k * 2 + 1] = id;
+                        }
+                        scan_cursor = 48 + ((scan_cursor - 48 + 8) % (E - 48));
+                        try scratch.begin(allocator, chunk.len, E);
+                        const rc = try cache.resolveInto(&scratch, &chunk, false);
+                        for (rc.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
+                        scratch.end();
+                    }
+                }
+                try assertSlruInvariants(&cache);
+            }
+            return .{ .hits = hits, .misses = misses, .evictions = evictions };
+        }
+    }.run;
+
+    const lru_s = try replay(t.allocator, .lru, &cdf);
+    const slru_s = try replay(t.allocator, .slru, &cdf);
+    try t.expect(slru_s.hits > lru_s.hits);
+    try t.expect(slru_s.evictions < lru_s.evictions);
+}
+
+test "SLRU: CacheUndo.touched restores exact promotion+demotion state with zero heap allocs including {oldest_protected, prob}" {
+    const t = std.testing;
+    var cache = try GroupCache.initWithPolicy(t.allocator, 4, 8, .slru);
+    defer cache.deinit();
+    var warm = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3 });
+    defer warm.deinit(t.allocator);
+    markResolvedReady(&cache, &warm);
+    var promote = try cache.resolve(t.allocator, &.{ 0, 1, 2 });
+    defer promote.deinit(t.allocator);
+    var before = try CacheSnapshot.take(t.allocator, &cache);
+    defer before.deinit(t.allocator);
+
+    var aged: std.ArrayList(AgedSlot) = .empty;
+    defer aged.deinit(t.allocator);
+    try aged.ensureTotalCapacity(t.allocator, 16);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+
+    const undo = try CacheUndo.begin(failing.allocator(), &aged, &cache, &.{ 0, 3 });
+    try t.expect(undo == .touched);
+    var r = try cache.resolve(t.allocator, &.{ 0, 3 });
+    r.deinit(t.allocator);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[1])]);
+    undo.restore(aged.items, &cache);
+    try expectCacheIs(&before, &cache);
+    // Restoring twice is strictly idempotent.
+    undo.restore(aged.items, &cache);
+    try expectCacheIs(&before, &cache);
+}
+
+test "SLRU: speculative prefetch mispredictions recycle probationary FIFO without flushing protected, and fall back to protected when probationary is pinned" {
+    const t = std.testing;
+    // cap=8, E=32 -> protected_cap=6, probationary=2.
+    var cache = try GroupCache.initWithPolicy(t.allocator, 8, 32, .slru);
+    defer cache.deinit();
+    try t.expectEqual(@as(u16, 6), cache.protected_cap);
+
+    var r0 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    defer r0.deinit(t.allocator);
+    markResolvedReady(&cache, &r0);
+    var r1 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5 });
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 6), cache.protected_count);
+
+    // 1. Two unconsumed prefetches fill the 2 probationary slots (evicting warm probationary 6 and 7).
+    for ([_]u16{ 10, 11 }) |e| {
+        var pf = try cache.resolvePrefetch(t.allocator, &.{e});
+        defer pf.deinit(t.allocator);
+        try t.expectEqual(@as(usize, 0), pf.declined);
+        cache.markReady(pf.bindings[0].slot.?);
+    }
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[6]);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[7]);
+    for (0..6) |e| try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[e])]);
+
+    // 2. Repeated unconsumed prefetches MUST recycle oldest unconsumed prefetch FIFO (10, then 11, then 12...)
+    //    and NEVER evict any of the 6 hot protected experts (0..5)!
+    for ([_]struct { add: u16, evicted: u16 }{
+        .{ .add = 12, .evicted = 10 },
+        .{ .add = 13, .evicted = 11 },
+        .{ .add = 14, .evicted = 12 },
+        .{ .add = 15, .evicted = 13 },
+    }) |step| {
+        var pf = try cache.resolvePrefetch(t.allocator, &.{step.add});
+        defer pf.deinit(t.allocator);
+        try t.expectEqual(@as(usize, 0), pf.declined);
+        cache.markReady(pf.bindings[0].slot.?);
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[step.evicted]);
+        try t.expect(cache.expert_to_slot[step.add] >= 0);
+        try t.expectEqual(@as(u16, 6), cache.protected_count);
+        for (0..6) |e| try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[e])]);
+        try assertSlruInvariants(&cache);
+    }
+
+    // 3. When BOTH probationary slots (14, 15) are pinned, prefetch falls back cleanly to oldest unpinned protected (0).
+    var pf_fallback = try cache.resolvePrefetchPinned(t.allocator, &.{16}, &.{ 14, 15 });
+    defer pf_fallback.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), pf_fallback.declined);
+    cache.markReady(pf_fallback.bindings[0].slot.?);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[0]);
+    try t.expect(cache.expert_to_slot[14] >= 0 and cache.expert_to_slot[15] >= 0);
+    try t.expect(cache.expert_to_slot[16] >= 0);
+    try t.expectEqual(@as(u16, 5), cache.protected_count);
+    try assertSlruInvariants(&cache);
+
+    // 4. Demand miss when all probationary slots (14, 15, 16) are pinned evicts oldest unpinned protected (1) cleanly.
+    var dm_fallback = try cache.resolve(t.allocator, &.{ 14, 15, 16, 17 });
+    defer dm_fallback.deinit(t.allocator);
+    markResolvedReady(&cache, &dm_fallback);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[1]);
+    try t.expect(cache.expert_to_slot[17] >= 0);
+    try assertSlruInvariants(&cache);
+}
+
+test "SLRU: CacheUndo.touched multi-demotion with duplicates, shifted protected touches, and demote_cap > 16 fallback" {
+    const t = std.testing;
+    // cap=8, E=16 -> protected_cap=6, prob=2.
+    var cache = try GroupCache.initWithPolicy(t.allocator, 8, 16, .slru);
+    defer cache.deinit();
+    var r0 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    defer r0.deinit(t.allocator);
+    markResolvedReady(&cache, &r0);
+    var r1 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5 });
+    defer r1.deinit(t.allocator);
+    try t.expectEqual(@as(u16, 6), cache.protected_count);
+
+    var before = try CacheSnapshot.take(t.allocator, &cache);
+    defer before.deinit(t.allocator);
+    var aged: std.ArrayList(AgedSlot) = .empty;
+    defer aged.deinit(t.allocator);
+    try aged.ensureTotalCapacity(t.allocator, 32);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+
+    // Duplicates + oldest protected {0, 1} touched alongside BOTH probationary {6, 7}:
+    // 0 & 1 bump ages first, so 2 & 3 demote instead; zero heap allocs via `.touched` restores bit-for-bit.
+    const batch = [_]u16{ 0, 6, 1, 7, 0, 6 };
+    const undo = try CacheUndo.begin(failing.allocator(), &aged, &cache, &batch);
+    try t.expect(undo == .touched);
+    var res = try cache.resolve(t.allocator, &batch);
+    res.deinit(t.allocator);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[2])]);
+    try t.expectEqual(@as(u8, 0), cache.segments[@intCast(cache.expert_to_slot[3])]);
+    try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[6])]);
+    try t.expectEqual(@as(u8, 1), cache.segments[@intCast(cache.expert_to_slot[7])]);
+    try assertSlruInvariants(&cache);
+    undo.restore(aged.items, &cache);
+    try expectCacheIs(&before, &cache);
+
+    // demote_cap > 16 falls back cleanly to `.full` snapshot and restores exact state.
+    var big = try GroupCache.initWithPolicy(t.allocator, 80, 128, .slru);
+    defer big.deinit();
+    try t.expectEqual(@as(u16, 60), big.protected_cap);
+    var all80: [80]u16 = undefined;
+    for (&all80, 0..) |*e, i| e.* = @intCast(i);
+    var b0 = try big.resolve(t.allocator, &all80);
+    defer b0.deinit(t.allocator);
+    markResolvedReady(&big, &b0);
+    var b1 = try big.resolve(t.allocator, all80[0..60]);
+    defer b1.deinit(t.allocator);
+    var big_before = try CacheSnapshot.take(t.allocator, &big);
+    defer big_before.deinit(t.allocator);
+
+    var big_undo = try CacheUndo.begin(t.allocator, &aged, &big, all80[60..80]); // 20 prob hits -> demote_cap = 20 > 16
+    defer big_undo.deinit(t.allocator);
+    try t.expect(big_undo == .full);
+    var b2 = try big.resolve(t.allocator, all80[60..80]);
+    b2.deinit(t.allocator);
+    try assertSlruInvariants(&big);
+    big_undo.restore(aged.items, &big);
+    try expectCacheIs(&big_before, &big);
+}
+
+test "SLRU: parseEvictionPolicy handles empty, case-insensitive lru/slru, whitespace, and unknown values" {
+    const t = std.testing;
+    try t.expectEqual(@as(?EvictionPolicy, .slru), parseEvictionPolicy(""));
+    try t.expectEqual(@as(?EvictionPolicy, .slru), parseEvictionPolicy("  "));
+    try t.expectEqual(@as(?EvictionPolicy, .slru), parseEvictionPolicy("slru"));
+    try t.expectEqual(@as(?EvictionPolicy, .slru), parseEvictionPolicy(" SLRU\n"));
+    try t.expectEqual(@as(?EvictionPolicy, .lru), parseEvictionPolicy("lru"));
+    try t.expectEqual(@as(?EvictionPolicy, .lru), parseEvictionPolicy("\tLRU "));
+    try t.expectEqual(@as(?EvictionPolicy, null), parseEvictionPolicy("fifo"));
 }

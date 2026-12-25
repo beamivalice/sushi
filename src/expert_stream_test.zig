@@ -997,7 +997,11 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqualSlices(u16, want.slot_to_expert, cache.slot_to_expert);
     try t.expectEqualSlices(u64, want.ages, cache.ages);
     try t.expectEqualSlices(bool, want.ready, cache.ready);
+    try t.expectEqualSlices(u64, want.prefetch_seq, cache.prefetch_seq);
+    try t.expectEqualSlices(u8, want.segments, cache.segments);
     try t.expectEqual(want.tick, cache.tick);
+    try t.expectEqual(want.next_prefetch_seq, cache.next_prefetch_seq);
+    try t.expectEqual(want.protected_count, cache.protected_count);
 }
 
 fn writeGroupedTrellisFixture(dir: std.Io.Dir) !void {

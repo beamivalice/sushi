@@ -265,9 +265,14 @@ pub const GroupedLayer = struct {
     tile_major: bool = false,
     /// The source stores trellis tiles already in the pools' tile-major order: a fill reads them as they are.
     source_tile_major: bool = false,
+    policy: cache_mod.EvictionPolicy = .slru,
 
     pub fn init(allocator: std.mem.Allocator, groups: quant.LayerGroups, hidden: u32, inter: u32, allot_bytes: u64, tile_major: bool, source_tile_major: bool) !GroupedLayer {
-        var self: GroupedLayer = .{ .groups = groups, .hidden = hidden, .inter = inter, .tile_major = tile_major, .source_tile_major = source_tile_major };
+        return initWithPolicy(allocator, groups, hidden, inter, allot_bytes, tile_major, source_tile_major, .slru);
+    }
+
+    pub fn initWithPolicy(allocator: std.mem.Allocator, groups: quant.LayerGroups, hidden: u32, inter: u32, allot_bytes: u64, tile_major: bool, source_tile_major: bool, policy: cache_mod.EvictionPolicy) !GroupedLayer {
+        var self: GroupedLayer = .{ .groups = groups, .hidden = hidden, .inter = inter, .tile_major = tile_major, .source_tile_major = source_tile_major, .policy = policy };
         errdefer self.deinitCaches();
         try self.sizePools(allot_bytes);
         var union_at: [3]u64 = @splat(0);
@@ -287,7 +292,7 @@ pub const GroupedLayer = struct {
                 union_at[pi] += @as(u64, groups.keptOf(g)) * self.trellisBytes(g, pi);
             }
         }
-        try self.initCaches(allocator);
+        try self.initCachesWithPolicy(allocator, policy);
         return self;
     }
 
@@ -447,9 +452,14 @@ pub const GroupedLayer = struct {
     }
 
     pub fn initCaches(self: *GroupedLayer, allocator: std.mem.Allocator) !void {
+        return self.initCachesWithPolicy(allocator, self.policy);
+    }
+
+    pub fn initCachesWithPolicy(self: *GroupedLayer, allocator: std.mem.Allocator, policy: cache_mod.EvictionPolicy) !void {
+        self.policy = policy;
         errdefer self.deinitCaches();
         for (0..self.groups.count) |g| {
-            self.caches[g] = try GroupCache.init(allocator, @intCast(self.slots[g]), self.groups.experts[g]);
+            self.caches[g] = try GroupCache.initWithPolicy(allocator, @intCast(self.slots[g]), self.groups.experts[g], policy);
             self.caches_made += 1;
         }
     }
@@ -1201,4 +1211,40 @@ test "refreshSpec rebuilds non-fixed spec_pen when bias changes with unchanged c
 
     layer.freeSpecMaps();
     try t.expectEqual(@as(f32, -1), layer.spec_bias);
+}
+
+test "GroupedLayer preserves eviction policy across deinitCaches and initCaches (borrow/restore rebuildPool)" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{ .count = 2 };
+    groups.experts[0..2].* = .{ 16, 32 };
+    groups.base[0..2].* = .{ 0, 16 };
+    groups.n[0] = .{ 48, 48, 48 };
+    groups.n[1] = .{ 32, 32, 32 };
+    const probe: GroupedLayer = .{ .groups = groups, .hidden = 128, .inter = 128 };
+    const half_bill = 8 * probe.expertBytes(0) + 16 * probe.expertBytes(1);
+
+    var lru_layer = try GroupedLayer.initWithPolicy(t.allocator, groups, 128, 128, half_bill, false, false, .lru);
+    defer lru_layer.deinitCaches();
+    try t.expectEqual(cache_mod.EvictionPolicy.lru, lru_layer.policy);
+    for (lru_layer.caches[0..lru_layer.caches_made]) |c| {
+        try t.expectEqual(cache_mod.EvictionPolicy.lru, c.policy);
+        try t.expectEqual(@as(u16, 0), c.protected_cap);
+    }
+    // Simulate borrowLayer -> dropPool -> restoreLayer -> rebuildPool (`gl.initCaches`).
+    lru_layer.deinitCaches();
+    try lru_layer.initCaches(t.allocator);
+    for (lru_layer.caches[0..lru_layer.caches_made]) |c| {
+        try t.expectEqual(cache_mod.EvictionPolicy.lru, c.policy);
+        try t.expectEqual(@as(u16, 0), c.protected_cap);
+    }
+
+    var slru_layer = try GroupedLayer.initWithPolicy(t.allocator, groups, 128, 128, half_bill, false, false, .slru);
+    defer slru_layer.deinitCaches();
+    try t.expectEqual(cache_mod.EvictionPolicy.slru, slru_layer.policy);
+    slru_layer.deinitCaches();
+    try slru_layer.initCaches(t.allocator);
+    for (slru_layer.caches[0..slru_layer.caches_made]) |c| {
+        try t.expectEqual(cache_mod.EvictionPolicy.slru, c.policy);
+        try t.expect(c.protected_cap > 0);
+    }
 }

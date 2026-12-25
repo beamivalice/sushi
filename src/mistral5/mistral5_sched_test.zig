@@ -336,6 +336,7 @@ test "mistral5 sched: armDecodeEndPoint, takeDecodeEndPoint, and commitGroupedVe
     xfm.arch = .mistral5;
     xfm.config = .{ .model_type = "mistral5" };
     xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
     @import("mistral5_state.zig").of(&xfm).model = @ptrCast(&m);
 
     var cfg: Config = .{ .model_type = "mistral5" };

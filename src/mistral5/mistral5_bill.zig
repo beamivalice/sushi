@@ -380,16 +380,67 @@ pub fn ledgerTerms(config: *const ModelConfig, kv_bits: u64, chunk: u64) ?Terms 
     return t;
 }
 
+/// Points one RAM entry keeps: the newest with the rows, the older ones lean (`leanPoints`). Eight is where
+/// thinning starts to spare the newest two, so the turn before a side request keeps its point.
+pub const entry_checkpoint_cap: u32 = 8;
+
+/// Restore-point RAM held during a Mistral 5 prefill (two active checkpoints plus lean fixed states when RAM-only).
+pub fn checkpointReserve(config: *const ModelConfig, seq: u64, _: u64) u64 {
+    const policy = @import("../billing/policy.zig");
+    if (seq == 0 or policy.launchCheckpointStride(config) == 0) return 0;
+    const c = Config.ofPtr(config) orelse return 0;
+    const head = config.stream_mtp_head and c.mtp != null;
+    const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
+    const ram_only = !policy.diskTierOn(config) and (config.prefix_cache.isRamActive() or policy.ramTierOn(config));
+    const fixed = gdpStateBytes(c);
+    const per_tok = if (config.kv_offload_active and !ram_only)
+        indexBytesPerToken(c, head)
+    else
+        stateBytesPerToken(c, 8) +| if (head) drafterBytesPerToken(c) else 0;
+    const per_cp = fixed +| per_tok *| seq;
+    // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
+    const lean_cap = @import("../arch/prefix_controller.zig").checkpointMaxCap(entry_checkpoint_cap, @import("../runtime_state.zig").shared().ssm_checkpoint_max);
+    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (fixed +| last) else 0;
+    return 2 *| (per_cp +| last) +| lean;
+}
+
+fn chunkOffloadActive(config: *const ModelConfig, c: *const Config, mtp_on: bool) bool {
+    return config.kv_offload_active and pageGeometryFor(c, mtp_on).offloaded_layers > 0;
+}
+
+/// Bytes allocated when growing Mistral 5's request cache past `room.rows[0]` to hold `kv_len + width`.
+/// Zero once `bindRows` (or an earlier chunk) has already reserved enough rows.
+pub fn chunkGrowthBytes(config: *const ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: @import("../trunk_types.zig").Room) ?u64 {
+    const c = Config.ofPtr(config) orelse return null;
+    const end = kv_len +| width;
+    if (end <= room.rows[0]) return 0;
+    const mtp_on = config.stream_mtp_head and c.mtp != null;
+    const per_tok = if (chunkOffloadActive(config, c, mtp_on))
+        indexBytesPerToken(c, mtp_on)
+    else
+        stateBytesPerToken(c, kv_bits) +| if (mtp_on) drafterBytesPerToken(c) else 0;
+    return gdpStateBytes(c) +| per_tok *| end;
+}
+
+/// Room seen by the next chunk once a chunk of `width` rows from `kv_len` has grown `room.rows[0]`.
+pub fn roomAfter(config: *const ModelConfig, width: u64, kv_len: u64, room: @import("../trunk_types.zig").Room) ?@import("../trunk_types.zig").Room {
+    if (Config.ofPtr(config) == null) return null;
+    const end = kv_len +| width;
+    var after = room;
+    if (end > after.rows[0]) after.rows[0] = @intCast(@min(end, std.math.maxInt(u32)));
+    return after;
+}
+
 pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: @import("../billing/policy.zig").WarmPrefix) ?u64 {
     const c = Config.ofPtr(config) orelse return null;
     const mtp = config.stream_mtp_head or warm.mtp_on;
-    const t = if (config.kv_offload_active and pageGeometryFor(c, mtp).offloaded_layers > 0)
+    const t = if (chunkOffloadActive(config, c, mtp))
         ledgerTermsOffloaded(c, kv_bits, 1, 0, mtp)
     else
         ledgerTermsForWithMtp(c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
     const fwd = @min(chunk, seq -| warm.matched_tokens);
-    return t.at(total) +| prefillScratchBytesFor(c, scratchRows(c, fwd, mtp), isMultiWave(config, c));
+    return t.at(total) +| checkpointReserve(config, seq, chunk) +| prefillScratchBytesFor(c, scratchRows(c, fwd, mtp), isMultiWave(config, c));
 }
 
 pub fn loadWarmup(config: *const ModelConfig, _: bool) ?u64 {
@@ -493,7 +544,7 @@ test "mistral5 joined decode bills each request for its own maximum width" {
         for ([_]u32{ 1, 4, 8, 16 }) |n| {
             config.max_concurrent = @intCast(n);
             try std.testing.expectEqualDeep(one, ledgerTerms(&config, 8, 1).?);
-            try std.testing.expectEqual(one.at(20), requestBill(&config, 19, 1, 8, 1, .{}).?);
+            try std.testing.expectEqual(one.at(20) + checkpointReserve(&config, 19, 1), requestBill(&config, 19, 1, 8, 1, .{}).?);
         }
     }
 }
@@ -711,6 +762,87 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     // Warm admission (no /4 share cap) admits up to 4096 rows inside 2229 MiB headroom.
     try t.expect(prefillScratchBytes(&raw_nano, 4096) <= warm_headroom);
     try t.expect(prefillScratchBytes(&pair1_nano, 4096) <= warm_headroom);
+}
+
+test "mistral5 a chunk that no longer fits the live headroom steps down to one that does" {
+    const t = std.testing;
+    const policy = @import("../billing/policy.zig");
+    const plan = @import("../billing/ledger_plan.zig");
+    var c = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .pair1 };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = true };
+    Config.set(&mc, c);
+    try t.expect(plan.adaptivePrefillChunkEnabled(&mc));
+    const pos = 163_840;
+    const full = policy.adaptiveChunkCost(&mc, 8, 8192, pos, .{}, null);
+    for ([_]struct { headroom: u64, want: u32 }{
+        .{ .headroom = full, .want = 8192 },
+        .{ .headroom = full - 1, .want = 4096 },
+    }) |r| {
+        var st: @import("../mtp_plan.zig").AdaptiveWidthState = .{ .width_min = 8192, .width_max = 8192 };
+        const w = plan.adaptivePrefillWidth(&mc, 8, pos, r.headroom, 8192, 8192, &st);
+        try t.expectEqual(r.want, w);
+        try t.expect(policy.adaptiveChunkCost(&mc, 8, w, pos, .{}, null) <= r.headroom);
+    }
+}
+
+test "mistral5 chunkGrowthBytes and roomAfter honor pre-reserved rows and kv offload without kv_bits doubling" {
+    const t = std.testing;
+    const policy = @import("../billing/policy.zig");
+    var c = try Config.parseParamsJson(t.allocator, fixtures.flash_config);
+    defer c.deinit(t.allocator);
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = true };
+    Config.set(&mc, c);
+
+    // Pre-reserved rows pay zero growth, even at kv_bits = 16.
+    var reserved: @import("../trunk_types.zig").Room = .{};
+    reserved.rows[0] = 32_768;
+    try t.expectEqual(@as(u64, 0), policy.chunkGrowthBytes(&mc, 16, 8192, 16_384, reserved));
+
+    // Unreserved growth uses Mistral 5's own per-token bytes (ignoring kv_bits = 16).
+    const res_8 = policy.chunkGrowthBytes(&mc, 8, 8192, 4096, .{});
+    const res_16 = policy.chunkGrowthBytes(&mc, 16, 8192, 4096, .{});
+    try t.expectEqual(gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 12_288, res_8);
+    try t.expectEqual(res_8, res_16);
+
+    // roomAfter records the grown row capacity so a following chunk within it pays zero.
+    const after = policy.roomAfter(&mc, 8192, 4096, .{});
+    try t.expectEqual(@as(u32, 12_288), after.rows[0]);
+    try t.expectEqual(@as(u64, 0), policy.chunkGrowthBytes(&mc, 16, 4096, 8192, after));
+
+    // Under kv_offload, unreserved growth bills index-only bytes plus fixed GDP state.
+    mc.kv_offload_active = true;
+    const off_growth = policy.chunkGrowthBytes(&mc, 16, 8192, 65_536, .{});
+    const res_long = gdpStateBytes(&c) + (stateBytesPerToken(&c, 8) + drafterBytesPerToken(&c)) * 73_728;
+    try t.expectEqual(gdpStateBytes(&c) + indexBytesPerToken(&c, true) * 73_728, off_growth);
+    try t.expect(off_growth < res_long / 3);
+}
+
+test "mistral5 requestBill includes checkpointReserve when prefix cache is active" {
+    const t = std.testing;
+    const rt = @import("../runtime_state.zig");
+    const was_stride = rt.shared().ssm_checkpoint_stride;
+    defer rt.shared().ssm_checkpoint_stride = was_stride;
+    rt.shared().ssm_checkpoint_stride = 4096;
+
+    var c = try Config.parseParamsJson(t.allocator, fixtures.config);
+    defer c.deinit(t.allocator);
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .stream_mtp_head = false };
+    Config.set(&mc, c);
+
+    // Disable both prefix-cache tiers to compare zero vs active checkpointReserve.
+    mc.prefix_cache.stamped = true;
+    mc.prefix_cache.plan.ram = .{ .enabled = false };
+    mc.prefix_cache.plan.disk = .{ .mode = .off, .bytes = 0 };
+    try t.expectEqual(@as(u64, 0), checkpointReserve(&mc, 8192, 4096));
+    const without_cache = requestBill(&mc, 8192, 64, 8, 4096, .{}).?;
+    mc.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 1 << 30 };
+    mc.prefix_cache.setResolvedRamBytes(1 << 30);
+    const cp = checkpointReserve(&mc, 8192, 4096);
+    try t.expect(cp > 0);
+    const with_cache = requestBill(&mc, 8192, 64, 8, 4096, .{}).?;
+    try t.expectEqual(without_cache + cp, with_cache);
 }
 
 test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {

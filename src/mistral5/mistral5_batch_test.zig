@@ -413,3 +413,139 @@ test "mistral5 shortlist coarseGeometry admits v*d >= 2^32 and specs use 64-bit 
     }
     try std.testing.expect(saw_build and saw_rerank and saw_g1 and saw_bf16 and saw_rerank_batch);
 }
+
+test "mistral5 bindRows reserves upfront, rejects mid-request mismatches, and reports rowCaps" {
+    if (comptime @import("build_options").host_tier) return error.SkipZigTest;
+    const api = @import("../tensor/api.zig");
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const a = std.testing.allocator;
+    const m5_state = @import("mistral5_state.zig");
+    const prefix_arch = @import("../arch/prefix.zig");
+    var m: model.Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    var r: m5_state.Request = .{ .limit = 64, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
+    defer api.engine.forgetSlot(&xfm.cooler_budget);
+    m5_state.of(&xfm).model = @ptrCast(&m);
+    var cache = try @import("../trunk.zig").KVCache.init(a, 0);
+    defer cache.deinit();
+    var moe_offset: usize = 0;
+    var ctx: @import("../trunk.zig").ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &moe_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    m5_state.ctxOf(&ctx).request = &r;
+    for ([_][2]usize{ .{ 0, 0 }, .{ 48, 48 }, .{ 100, 64 } }) |c| {
+        try prefix_arch.bindRows(&xfm, &ctx, c[0]);
+        try std.testing.expectEqual(c[1], r.cache.capacity);
+        try std.testing.expect(!xfm.cooler_budget.wide);
+        try std.testing.expect(xfm.cooler_budget.cap == null);
+        var room: @import("../trunk.zig").Room = .{};
+        try prefix_arch.rowCaps(&xfm, &ctx, &room.rows);
+        try std.testing.expectEqual(@as(u32, @intCast(c[1])), room.rows[0]);
+    }
+    // Mid-request position drift must fail instead of silently growing the cache.
+    cache.step = 12;
+    try expectError(error.Mistral5CachePositionMismatch, prefix_arch.bindRows(&xfm, &ctx, 48));
+    // Open verify at a matching position must also fail.
+    cache.step = 4;
+    r.cache.pos = 4;
+    try r.beginVerify(&.{1});
+    defer r.dropVerify();
+    try expectError(error.Mistral5CachePositionMismatch, prefix_arch.bindRows(&xfm, &ctx, 48));
+}
+
+test "mistral5 captureCheckpoint and bindRows enforce live headroom cap over stale pool_free and unwind" {
+    if (comptime @import("build_options").host_tier) return error.SkipZigTest;
+    const api = @import("../tensor/api.zig");
+    try api.requireGpu();
+    const was_enabled = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const bills_machine = @import("../billing/machine.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const gpu_mem = @import("../gpu_mem.zig");
+    const MiB: u64 = 1 << 20;
+    const wired_was = bills_machine.wiredLimitMbOverride().*;
+    const act_was = gpu_mem.shared().active_bytes_override;
+    const free_was = gpu_mem.shared().engine_free_override;
+    defer {
+        bills_machine.wiredLimitMbOverride().* = wired_was;
+        gpu_mem.shared().active_bytes_override = act_was;
+        gpu_mem.shared().engine_free_override = free_was;
+        api.engine.budget(std.math.maxInt(u64)) catch {};
+    }
+    bills_machine.wiredLimitMbOverride().* = 10 * 1024;
+    gpu_mem.shared().engine_free_override = 0;
+
+    const a = std.testing.allocator;
+    const m5_state = @import("mistral5_state.zig");
+    const prefix_arch = @import("../arch/prefix.zig");
+    var m: model.Model = undefined;
+    m.s = api.stream();
+    m.kv_offload = null;
+    m.sidecar_slots = @splat(.{});
+    var r: m5_state.Request = .{ .limit = 8192, .spec = .{ .gdp_count = 0, .dsa_count = 1 } };
+    defer r.deinit();
+    var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5" };
+    xfm.arch_state = .{};
+    xfm.cooler_budget = .{};
+    defer api.engine.forgetSlot(&xfm.cooler_budget);
+    m5_state.of(&xfm).model = @ptrCast(&m);
+    var cache = try @import("../trunk.zig").KVCache.init(a, 0);
+    defer cache.deinit();
+    var moe_offset: usize = 0;
+    var ctx: @import("../trunk.zig").ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &moe_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    m5_state.ctxOf(&ctx).request = &r;
+
+    gpu_mem.shared().active_bytes_override = 0;
+    const base_room = bills_policy.headroomNow(&xfm.config, 0).bound();
+    try std.testing.expect(base_room >= 8 * MiB);
+
+    // Seed 4 MiB of stale free pool buffers (simulating a wide prefill chunk that just returned).
+    {
+        const scratch = try api.zeros(&.{1 << 20}, .float32);
+        try api.evalAll(&.{scratch});
+        api.free(scratch);
+    }
+    try std.testing.expect(api.engine.poolFree() >= 4 * MiB);
+
+    // With 2 MiB of live headroom, bindRows (~708 KiB) must evict stale pool_free rather than stack on top.
+    gpu_mem.shared().active_bytes_override = base_room - 2 * MiB;
+    try std.testing.expectEqual(@as(u64, 2 * MiB), bills_policy.headroomNow(&xfm.config, 0).bound());
+    try prefix_arch.bindRows(&xfm, &ctx, 1024);
+    try std.testing.expect(api.engine.poolFree() < 4 * MiB);
+    try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
+
+    // Seed 4 MiB of stale pool_free again and verify captureCheckpoint (~708 KiB) stays inside the 2 MiB cap.
+    r.cache.pos = 1024;
+    cache.step = 1024;
+    {
+        const scratch = try api.zeros(&.{1 << 20}, .float32);
+        try api.evalAll(&.{scratch});
+        api.free(scratch);
+    }
+    try std.testing.expect(api.engine.poolFree() >= 4 * MiB);
+    var cp = (try prefix.captureCheckpoint(a, &xfm, &ctx, 1024, false)).?;
+    defer cp.deinit(a);
+    try std.testing.expect(api.engine.poolFree() < 4 * MiB);
+    try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
+
+    // Under a 64 KiB headroom, both captureCheckpoint and growing bindRows refuse with PoolOverBudget and unwind.
+    gpu_mem.shared().active_bytes_override = base_room - 64 * 1024;
+    try std.testing.expectEqual(@as(u64, 64 * 1024), bills_policy.headroomNow(&xfm.config, 0).bound());
+    try expectError(error.PoolOverBudget, prefix.captureCheckpoint(a, &xfm, &ctx, 1024, false));
+    try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
+    try expectError(error.PoolOverBudget, prefix_arch.bindRows(&xfm, &ctx, 4096));
+    try std.testing.expect(!xfm.cooler_budget.wide and xfm.cooler_budget.cap == null);
+}

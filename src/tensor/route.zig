@@ -953,6 +953,7 @@ pub fn liftWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
         try core.budget(bytes);
         slot.cap = null;
         slot.wide = false;
+        if (budget_slot == slot) budget_slot = null;
         return core.budget(std.math.maxInt(u64));
     }
     slot.cap = null;

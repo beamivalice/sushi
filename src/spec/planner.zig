@@ -196,6 +196,12 @@ pub const SoloPolicy = struct {
     const ladder_start_rung: u8 = 1;
     const ladder_down_streak: u8 = 2;
 
+    comptime {
+        std.debug.assert(draft_ladder.len == ladder_up_thresh.len);
+        std.debug.assert(draft_ladder.len == ladder_down_thresh.len);
+        std.debug.assert(draft_ladder[ladder_start_rung] == spec_types.default_block);
+    }
+
     pub const gate_cfg: cost_model.EpisodeConfig = .{
         .margin = 0.12,
         .episode_reprice = true,
@@ -217,6 +223,10 @@ pub const SoloPolicy = struct {
     low_stages: u2 = 0,
     draft_rung: u8 = ladder_start_rung,
     rung_low_streak: u8 = 0,
+    /// EMA of `draft_ms` at `<= default_block` rungs on wide-block policies (`max_d > default_block`).
+    /// Snapshotted on the first wide-rung observation so `B=8..15` draft timings (tracked in `cost.draft_ms`
+    /// for `costs()`) cannot inflate `allowShortDraftClamp()` and falsely clamp `5 -> 2` after stepping down.
+    base_draft_ms: ?f32 = null,
     gate: cost_model.EpisodeGate = cost_model.EpisodeGate.init(gate_cfg),
     calib: Calibration = identityCalibration(),
     calib_tail: Calibration = tailCalibration(),
@@ -251,16 +261,31 @@ pub const SoloPolicy = struct {
         return @intCast(draft_ladder.len - 1);
     }
 
+    inline fn ladderFloorRung(self: *const SoloPolicy) u8 {
+        return if (self.allowShortDraftClamp()) 0 else ladder_start_rung;
+    }
+
+    fn syncDraftRungFloor(self: *SoloPolicy) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        const top = ladderTopRung(max_d);
+        const floor_rung = self.ladderFloorRung();
+        if (self.draft_rung > top) self.draft_rung = top;
+        if (self.draft_rung < floor_rung) self.draft_rung = floor_rung;
+        if (self.draft_rung <= floor_rung) self.rung_low_streak = 0;
+    }
+
     fn updateDraftLadder(self: *SoloPolicy, accepted: u32, allow_demote: bool) void {
         const max_d: u32 = self.range.max_rows -| 1;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
-        if (self.draft_rung > top) self.draft_rung = top;
+        const floor_rung = self.ladderFloorRung();
+        self.syncDraftRungFloor();
         const r = self.draft_rung;
         if (r < top and accepted >= ladder_up_thresh[r]) {
             self.draft_rung = r + 1;
             self.rung_low_streak = 0;
-        } else if (r > 0 and accepted < ladder_down_thresh[r]) {
+        } else if (r > floor_rung and accepted < ladder_down_thresh[r]) {
             if (!allow_demote) return;
             self.rung_low_streak +|= 1;
             if (self.rung_low_streak >= ladder_down_streak) {
@@ -284,17 +309,26 @@ pub const SoloPolicy = struct {
         return self.cost.streamed;
     }
 
+    /// True when clamping drafts below `default_block` (5 -> 2) saves real cost:
+    /// streamed loads or spiky drafters (`draft_ms >= 0.20 * plain_ms`).
+    inline fn allowShortDraftClamp(self: *const SoloPolicy) bool {
+        if (self.isStreamedCost()) return true;
+        const d = self.base_draft_ms orelse self.cost.draft_ms;
+        if (!std.math.isFinite(d) or !std.math.isFinite(self.cost.plain_ms)) return false;
+        return self.cost.plain_ms > 0 and d > 0 and d >= 0.20 * self.cost.plain_ms;
+    }
+
     pub fn draftLimit(self: *const SoloPolicy) ?u32 {
         if (self.range.min_rows != 1) return null;
         const max_d: u32 = self.range.max_rows -| 1;
         if (max_d > spec_types.default_block) {
             const top = ladderTopRung(max_d);
-            const r = @min(self.draft_rung, top);
+            const r = @min(@max(self.draft_rung, self.ladderFloorRung()), top);
             return if (r >= top) null else draft_ladder[r];
         }
         // Only skip short_drafts clamping on fast resident/TP drafters (`prior < 5 ms`) where
         // extra verify rows and draft stages are cheap; streamed loads pay real draft + SSD-miss row cost.
-        return if (self.low_stages == 3 and (self.isStreamedCost() or self.cost.draft_ms >= 0.20 * self.cost.plain_ms)) short_drafts else null;
+        return if (self.low_stages == 3 and self.allowShortDraftClamp()) short_drafts else null;
     }
 
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
@@ -347,7 +381,10 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
-        self.observeGroupedRound(conf, verified, accepted);
+        const max_d: u32 = self.range.max_rows -| 1;
+        const wide_block = max_d > spec_types.default_block and self.range.min_rows == 1;
+        const pre_rung = if (wide_block) @min(@max(self.draft_rung, self.ladderFloorRung()), ladderTopRung(max_d)) else 0;
+        const old_draft_ms = self.cost.draft_ms;
         if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured) {
             // Before the first serial probe (or an un-clamped serial plain sample), update draft_ms
             // only so neither multi-row rounds nor dismissed 1-row blocks fit step_ms or leak plain_measured.
@@ -355,6 +392,18 @@ pub const SoloPolicy = struct {
         } else {
             self.cost.observeRound(verified, verify_ms, draft_ms);
         }
+        if (wide_block) {
+            if (pre_rung > ladder_start_rung) {
+                if (self.base_draft_ms == null and std.math.isFinite(old_draft_ms) and old_draft_ms > 0) {
+                    self.base_draft_ms = old_draft_ms;
+                }
+            } else if (self.base_draft_ms) |base| {
+                if (std.math.isFinite(draft_ms) and draft_ms > 0) {
+                    self.base_draft_ms = cost_model.SoloCost.bounded(base, draft_ms);
+                }
+            }
+        }
+        self.observeGroupedRound(conf, verified, accepted);
         const round_ms: f32 = draft_ms + verify_ms;
         // Defer streamed fast-backoff until the first serial probe or an un-clamped serial plain sample.
         const backoff_ref: ?f32 = if (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured)
@@ -392,6 +441,7 @@ pub const SoloPolicy = struct {
         self.cost.observePlain(ms);
         self.gate.observePlain(ms);
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
+        self.syncDraftRungFloor();
     }
 
     pub fn observePipelinedPlain(self: *SoloPolicy, ms: f32) void {
@@ -399,6 +449,7 @@ pub const SoloPolicy = struct {
         self.cost.observePipelinedPlain(ms);
         self.gate.observePlain(ms);
         if (was_probe and self.gate.mode != .probe) self.syncPlainFromProbe();
+        self.syncDraftRungFloor();
     }
 
     /// A stale baseline biases marginal verify cost in the opposite direction.
@@ -1511,6 +1562,157 @@ test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders
     try t.expectEqual(@as(?u32, null), p.draftLimit());
     p.low_stages = 3;
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftLimit());
+
+    // Wide block (B=8): fast resident drafters hold floor at default_block (5) instead of
+    // demoting to short_drafts (2) after 2 misses, while still climbing to full 8 on saturation.
+    const conf8 = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+    var res8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 18.0, .step_ms = 1.2, .draft_ms = 2.0 });
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit());
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // stays at 5, never drops to 2
+    res8.observeRound(&conf8, 6, 5, 2.0, 23.0);
+    try t.expectEqual(@as(?u32, null), res8.draftLimit()); // climbs to full 8
+    res8.observeRound(&conf8, 9, 0, 2.2, 22.0);
+    res8.observeRound(&conf8, 9, 0, 2.2, 22.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // steps down 8 -> 5
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    res8.observeRound(&conf8, 6, 0, 2.0, 19.0);
+    try t.expectEqual(@as(?u32, 5), res8.draftLimit()); // holds floor at 5
+
+    // Spiky resident wide block (draft_ms >= 0.20 * plain_ms) still clamps 5 -> 2 after 2 misses.
+    var spiky8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 10.0, .step_ms = 1.2, .draft_ms = 2.5 });
+    spiky8.observeRound(&conf8, 6, 0, 2.5, 11.0);
+    spiky8.observeRound(&conf8, 6, 0, 2.5, 11.0);
+    try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), spiky8.draftLimit());
+
+    // Streamed wide block still clamps 5 -> 2 after 2 misses.
+    var str8 = SoloPolicy.init(.{}, 8);
+    str8.observeRound(&conf8, 6, 0, 2.0, 30.0);
+    str8.observeRound(&conf8, 6, 0, 2.0, 30.0);
+    try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), str8.draftLimit());
+}
+
+test "SoloPolicy allowShortDraftClamp edge cases: zero/non-finite costs, transient spike recovery, wide-rung isolation, and block sizes B=5..16" {
+    const t = std.testing;
+    const conf16: [16]f32 = @splat(1.0);
+
+    // 1. Zero, negative, and non-finite costs on resident loads must NOT falsely trigger short_drafts clamping (0 >= 0 bug).
+    inline for (.{ spec_types.default_block, 8 }) |blk| {
+        const bad_pairs = [_][2]f32{
+            .{ 0.0, 0.0 },
+            .{ 0.0, 2.0 },
+            .{ -10.0, 1.0 },
+            .{ 10.0, -1.0 },
+            .{ std.math.nan(f32), 2.0 },
+            .{ 10.0, std.math.nan(f32) },
+            .{ 10.0, std.math.inf(f32) },
+            .{ std.math.inf(f32), std.math.inf(f32) },
+        };
+        for (bad_pairs) |pair| {
+            var q = SoloPolicy.initWithPriors(.{}, blk, .{ .plain_ms = pair[0], .step_ms = 1.0, .draft_ms = pair[1] });
+            q.low_stages = 3;
+            q.draft_rung = 0;
+            if (blk <= spec_types.default_block) {
+                try t.expectEqual(@as(?u32, null), q.draftLimit());
+            } else {
+                try t.expectEqual(@as(?u32, 5), q.draftLimit());
+            }
+        }
+    }
+
+    // 2. Transient cold spike demotes 5 -> 2, then settling via observeRound OR observePlain immediately
+    //    recovers draft_rung 0 -> 1 and clears rung_low_streak (no 1-round snap-back to 2 if spiky again).
+    {
+        var rec = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 10.0, .step_ms = 1.2, .draft_ms = 2.05 });
+        rec.observeRound(conf16[0..8], 6, 0, 2.05, 11.0);
+        rec.observeRound(conf16[0..8], 6, 0, 2.05, 11.0);
+        try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), rec.draftLimit());
+        try t.expectEqual(@as(u8, 0), rec.draft_rung);
+
+        // Settling draft_ms below 0.20 * plain_ms on the very next round lifts draft_rung immediately (even on accepted == 0).
+        rec.observeRound(conf16[0..8], 3, 0, 1.0, 11.0); // 0.85 * 2.05 + 0.15 * (2.05 * 0.7) = 1.95775 < 2.0
+        try t.expect(rec.cost.draft_ms < 0.20 * rec.cost.plain_ms);
+        try t.expectEqual(@as(u8, 1), rec.draft_rung);
+        try t.expectEqual(@as(?u32, 5), rec.draftLimit());
+    }
+    {
+        var rec_plain = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 10.0, .step_ms = 1.2, .draft_ms = 2.05 });
+        rec_plain.observeRound(conf16[0..8], 6, 0, 2.05, 11.0);
+        rec_plain.observeRound(conf16[0..8], 6, 0, 2.05, 11.0);
+        try t.expectEqual(@as(u8, 0), rec_plain.draft_rung);
+
+        // Plain tick raises plain_ms so draft_ms < 0.20 * plain_ms: syncDraftRungFloor immediately lifts draft_rung 0 -> 1.
+        rec_plain.observePlain(15.0); // 0.85 * 10 + 0.15 * 15 = 10.75 -> 0.20 * 10.75 = 2.15 > 2.05
+        try t.expectEqual(@as(u8, 1), rec_plain.draft_rung);
+        try t.expectEqual(@as(?u32, 5), rec_plain.draftLimit());
+
+        // If draft_ms later ticks back over 0.20 * plain_ms, a healthy accepted == 1 plateau at B=5 stays at 5,
+        // and a single accepted == 0 miss does NOT snap straight back to 2 (still requires 2 consecutive misses).
+        rec_plain.cost.draft_ms = 2.5;
+        rec_plain.observeRound(conf16[0..8], 6, 1, 2.5, 12.0);
+        try t.expectEqual(@as(?u32, 5), rec_plain.draftLimit());
+        try t.expectEqual(@as(u8, 1), rec_plain.draft_rung);
+        rec_plain.observeRound(conf16[0..8], 6, 0, 2.5, 12.0);
+        try t.expectEqual(@as(?u32, 5), rec_plain.draftLimit()); // 1st miss holds at 5
+        rec_plain.observeRound(conf16[0..8], 6, 0, 2.5, 12.0);
+        try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), rec_plain.draftLimit()); // 2nd miss clamps to 2
+    }
+    {
+        // Current round's fast draft_ms prevents stale 1-round-lag demotion on miss #2.
+        var lag = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 10.0, .step_ms = 1.2, .draft_ms = 2.05 });
+        lag.observeRound(conf16[0..8], 6, 0, 2.05, 11.0); // miss 1 while spiky -> rung_low_streak = 1
+        try t.expectEqual(@as(u8, 1), lag.rung_low_streak);
+        lag.observeRound(conf16[0..8], 6, 0, 1.0, 11.0); // miss 2 brings draft_ms < 2.0 -> must NOT demote to 0
+        try t.expectEqual(@as(u8, 1), lag.draft_rung);
+        try t.expectEqual(@as(u8, 0), lag.rung_low_streak);
+        try t.expectEqual(@as(?u32, 5), lag.draftLimit());
+    }
+
+    // 3. Wide-rung (B=8 / B=15) draft_ms >= 0.20 * plain_ms must NOT inflate allowShortDraftClamp()
+    //    and falsely clamp 5 -> 2 after stepping down from a wide burst, while genuine B=5 spikiness still clamps.
+    {
+        var wb = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 18.0, .step_ms = 1.2, .draft_ms = 2.2 });
+        wb.observeRound(conf16[0..5], 6, 5, 2.2, 24.0); // climb 5 -> 8
+        try t.expectEqual(@as(?u32, null), wb.draftLimit());
+        for (0..16) |_| wb.observeRound(conf16[0..8], 9, 7, 4.5, 28.0); // B=8 draft_ms = 4.5 >= 0.20 * 18 = 3.6
+        try t.expect(wb.cost.draft_ms >= 0.20 * wb.cost.plain_ms); // cost.draft_ms tracks B=8 for costs()
+        // Step down 8 -> 5 on 2 misses at B=8.
+        wb.observeRound(conf16[0..8], 9, 0, 4.5, 28.0);
+        wb.observeRound(conf16[0..8], 9, 0, 4.5, 28.0);
+        try t.expectEqual(@as(?u32, 5), wb.draftLimit());
+        // 2 consecutive misses at B=5 (actual B=5 draft_ms = 2.2 < 3.6) must HOLD at 5, never drop to 2!
+        wb.observeRound(conf16[0..5], 6, 0, 2.2, 24.0);
+        wb.observeRound(conf16[0..5], 6, 0, 2.2, 24.0);
+        try t.expectEqual(@as(?u32, 5), wb.draftLimit());
+        try t.expectEqual(@as(u8, 1), wb.draft_rung);
+
+        // If B=5 itself genuinely becomes spiky (>= 0.20 * plain_ms), base_draft_ms adapts and allows 5 -> 2.
+        for (0..20) |_| wb.observeRound(conf16[0..5], 6, 0, 4.5, 24.0);
+        try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), wb.draftLimit());
+    }
+
+    // 4. Bounds and ladder safety across B = 5, 6, 7, 8, 12, 15, 16 on resident loads.
+    inline for (.{ 5, 6, 7, 8, 12, 15, 16 }) |b| {
+        var pol = SoloPolicy.initWithPriors(.{}, b, .{ .plain_ms = 18.0, .step_ms = 1.2, .draft_ms = 2.0 });
+        if (b <= spec_types.default_block) {
+            try t.expectEqual(@as(?u32, null), pol.draftLimit());
+            for (0..4) |_| pol.observeRound(conf16[0..b], b + 1, 0, 2.0, 20.0);
+            try t.expectEqual(@as(?u32, null), pol.draftLimit());
+        } else {
+            try t.expectEqual(@as(?u32, 5), pol.draftLimit());
+            // Misses never demote below 5 on fast resident loads.
+            for (0..4) |_| pol.observeRound(conf16[0..5], 6, 0, 2.0, 20.0);
+            try t.expectEqual(@as(?u32, 5), pol.draftLimit());
+            // Repeated full accepts climb cleanly to top rung (`null`) without out-of-bounds.
+            for (0..6) |_| pol.observeRound(conf16[0..b], b + 1, b, 2.0, 25.0);
+            try t.expectEqual(@as(?u32, null), pol.draftLimit());
+            // Repeated misses step cleanly back down to floor 5 and stop there.
+            for (0..12) |_| pol.observeRound(conf16[0..5], 6, 0, 2.0, 20.0);
+            try t.expectEqual(@as(?u32, 5), pol.draftLimit());
+        }
+    }
 }
 
 test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owed on retry, and recovers" {
