@@ -195,6 +195,7 @@ pub const SoloPolicy = struct {
     const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
     const ladder_start_rung: u8 = 1;
     const ladder_down_streak: u8 = 2;
+    const group_burst_up_streak: u8 = 2;
 
     comptime {
         std.debug.assert(draft_ladder.len == ladder_up_thresh.len);
@@ -234,6 +235,14 @@ pub const SoloPolicy = struct {
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
     group_accept_prior: f32 = group_prior_init,
+    /// Grouped wide-block (`max_d > default_block`) burst ladder state: keeps grouped slots at
+    /// `default_block` (5) by default so single-slot flukes or plain-pruned slots never tax all
+    /// concurrent slots in batched drafting (`max(widths)` Markov steps + extra stage/LM-head rows).
+    /// Widens past `default_block` only after `group_burst_up_streak` consecutive full-rung saturations
+    /// and immediately steps back down on any round that does not use the widened tail or gets plain-pruned.
+    group_draft_rung: u8 = ladder_start_rung,
+    group_burst_streak: u8 = 0,
+    group_low_streak: u8 = 0,
     range: Range = .{ .max_rows = spec_types.default_block + 1 },
 
     const group_prior_init: f32 = 0.75;
@@ -329,6 +338,92 @@ pub const SoloPolicy = struct {
         // Only skip short_drafts clamping on fast resident/TP drafters (`prior < 5 ms`) where
         // extra verify rows and draft stages are cheap; streamed loads pay real draft + SSD-miss row cost.
         return if (self.low_stages == 3 and self.allowShortDraftClamp()) short_drafts else null;
+    }
+
+    /// Grouped draft-width cap for this slot under the live grouped `allow_short_clamp` decision.
+    /// Strictly identical to `draftLimit()` when `max_d <= default_block` (zero behavior change on `B <= 5` packs)
+    /// or when `--mtp-min-depth` / pinned depth is set (`min_rows != 1`). For wide-block (`B > 5`) packs,
+    /// floors resident loads at `default_block` (5) and widens past 5 only via `group_draft_rung`.
+    pub fn groupDraftLimit(self: *const SoloPolicy, allow_short_clamp: bool) ?u32 {
+        if (self.range.min_rows != 1) return null;
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block) return self.draftLimit();
+        const top = ladderTopRung(max_d);
+        const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
+        const r = @min(@max(self.group_draft_rung, floor_rung), top);
+        return if (r >= top) null else draft_ladder[r];
+    }
+
+    /// Updates the grouped wide-block burst ladder after a verified stage-drafter slot round.
+    /// No-op when `max_d <= default_block` or `min_rows != 1`.
+    pub fn observeGroupDraftOutcome(self: *SoloPolicy, accepted: u32, pld_extended_full: bool, allow_short_clamp: bool) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        const top = ladderTopRung(max_d);
+        const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
+        if (self.group_draft_rung > top) self.group_draft_rung = top;
+        if (self.group_draft_rung < floor_rung) self.group_draft_rung = floor_rung;
+        if (self.group_draft_rung <= floor_rung) self.group_low_streak = 0;
+        const r = self.group_draft_rung;
+        if (r < ladder_start_rung) {
+            self.group_burst_streak = 0;
+            if (accepted >= ladder_up_thresh[r]) {
+                self.group_draft_rung = r + 1;
+                self.group_low_streak = 0;
+            }
+            return;
+        }
+        if (r == ladder_start_rung) {
+            if (r < top and accepted >= ladder_up_thresh[r]) {
+                self.group_low_streak = 0;
+                self.group_burst_streak +|= 1;
+                if (self.group_burst_streak >= group_burst_up_streak) {
+                    self.group_draft_rung = r + 1;
+                    self.group_burst_streak = 0;
+                }
+            } else {
+                self.group_burst_streak = 0;
+                if (r > floor_rung and accepted < ladder_down_thresh[r]) {
+                    if (pld_extended_full) return;
+                    self.group_low_streak +|= 1;
+                    if (self.group_low_streak >= ladder_down_streak) {
+                        self.group_draft_rung = r - 1;
+                        self.group_low_streak = 0;
+                    }
+                } else {
+                    self.group_low_streak = 0;
+                }
+            }
+            return;
+        }
+        // Widened grouped rung (`r > ladder_start_rung`): keep widening only while actually accepting
+        // tokens past the lower rung (`accepted > draft_ladder[r - 1]`), else drop back one rung
+        // immediately so non-bursting slots stop taxing all sibling slots in `draftBatch`.
+        self.group_low_streak = 0;
+        const prev_rung_w = draft_ladder[r - 1];
+        if (r < top and accepted >= ladder_up_thresh[r]) {
+            self.group_burst_streak +|= 1;
+            if (self.group_burst_streak >= group_burst_up_streak) {
+                self.group_draft_rung = r + 1;
+                self.group_burst_streak = 0;
+            }
+        } else if (accepted > prev_rung_w) {
+            self.group_burst_streak = 0;
+        } else if (!pld_extended_full) {
+            self.group_draft_rung = r - 1;
+            self.group_burst_streak = 0;
+        }
+    }
+
+    /// Immediately resets any widened grouped rung (`> default_block`) back to `default_block` (5)
+    /// when a drafted slot is pruned to a 1-row plain step by confidence allocation.
+    pub fn observeGroupPlainPrune(self: *SoloPolicy) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
+        if (self.group_draft_rung > ladder_start_rung) {
+            self.group_draft_rung = ladder_start_rung;
+        }
+        self.group_burst_streak = 0;
     }
 
     pub fn draftCap(self: *const SoloPolicy, diag: spec_types.Diag, forced: ?usize, block_drafts: u32, rem_tokens: ?u32) ?u32 {
@@ -1761,4 +1856,112 @@ test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owe
     try t.expectEqual(.rounds, g.mode);
     try t.expect(!g.trial and !g.strike);
     try t.expectEqual(g.cfg.retrial_tokens, g.retrial);
+}
+
+test "SoloPolicy grouped wide-block burst ladder holds B=5 unchanged, floors resident B=8 at 5, widens on sustained bursts, and drops immediately on miss or plain prune" {
+    const t = std.testing;
+
+    // 1. Stock B=5: groupDraftLimit is strictly identical to draftLimit() (100% no-op).
+    {
+        var b5 = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(false));
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(true));
+        b5.observeGroupDraftOutcome(5, false, false);
+        b5.observeGroupDraftOutcome(5, false, false);
+        b5.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, null), b5.groupDraftLimit(false));
+        b5.low_stages = 3;
+        try t.expectEqual(b5.draftLimit(), b5.groupDraftLimit(false));
+    }
+
+    // 2. Resident B=8 with stale solo priors (3.0 / 14.5 >= 0.20): grouped ladder uses live
+    //    grouped allow_short_clamp=false -> never demotes 5 -> 2 on misses, needs 2 consecutive
+    //    5-accept rounds to widen 5 -> 8, stays at 8 while accepted >= 6, and drops back to 5
+    //    immediately on accepted <= 5 or plain pruning.
+    {
+        var g8 = SoloPolicy.initWithPriors(.{}, 8, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+
+        // Repeated zero-accept rounds never demote below 5 on fast resident grouped loads.
+        for (0..5) |_| g8.observeGroupDraftOutcome(0, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 1), g8.group_draft_rung);
+
+        // Single 5-accept fluke stays at 5; next non-saturating round clears burst streak.
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(4, false, false);
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+
+        // Two consecutive 5-accept rounds widen 5 -> 8 (top rung -> null).
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 2), g8.group_draft_rung);
+
+        // Accepting >= 6 drafts sustains rung 2 (width 8).
+        g8.observeGroupDraftOutcome(6, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(8, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Copy-extended full prefix does not spuriously demote.
+        g8.observeGroupDraftOutcome(5, true, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Single round with accepted <= 5 immediately steps back 8 -> 5 with cleared streak (no ping-pong).
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        g8.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, null), g8.groupDraftLimit(false));
+
+        // Plain pruning immediately resets widened rung 8 -> 5 and clears burst streak.
+        g8.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, 5), g8.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 1), g8.group_draft_rung);
+        try t.expectEqual(@as(u8, 0), g8.group_burst_streak);
+    }
+
+    // 3. Streamed/spiky B=8 (allow_short_clamp=true) retains 5 -> 2 clamp after 2 zero-accept rounds
+    //    and recovers to 5 on accepted >= 2, then respects floor=5 once allow_short_clamp turns false.
+    {
+        var s8 = SoloPolicy.init(.{}, 8);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+        s8.observeGroupDraftOutcome(0, false, true);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+        s8.observeGroupDraftOutcome(0, false, true);
+        try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), s8.groupDraftLimit(true));
+        // If cost transitions to resident/non-spiky, floor immediately lifts back to 5.
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(false));
+        s8.observeGroupDraftOutcome(2, false, true);
+        try t.expectEqual(@as(?u32, 5), s8.groupDraftLimit(true));
+    }
+
+    // 4. Explicit --mtp-min-depth / pinned depth bypasses grouped ladder cap (returns null).
+    {
+        var pinned = SoloPolicy.init(.{ .min = 8, .max = 8 }, 8);
+        try t.expectEqual(@as(?u32, null), pinned.groupDraftLimit(false));
+        var floored = SoloPolicy.init(.{ .min = 2, .max = 8 }, 8);
+        try t.expectEqual(@as(?u32, null), floored.groupDraftLimit(false));
+    }
+
+    // 5. GroupCost.allowShortDraftClamp tracks stream_mode and draft_ms >= 0.20 * plainAt(n).
+    {
+        const policy: cost_model.CostPolicy = .{
+            .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        };
+        var res = cost_model.GroupCost.forLoad(policy, true);
+        try t.expect(!res.allowShortDraftClamp(5));
+        try t.expect(!res.allowShortDraftClamp(8));
+        res.plain_ms[5] = 32.0;
+        res.draft_ms = 6.4; // exact 20%
+        try t.expect(res.allowShortDraftClamp(5));
+        res.draft_ms = 6.3;
+        try t.expect(!res.allowShortDraftClamp(5));
+        const str = cost_model.GroupCost.forLoad(policy, false);
+        try t.expect(str.allowShortDraftClamp(5));
+    }
 }

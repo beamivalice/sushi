@@ -449,6 +449,17 @@ pub const GroupCost = struct {
         return (@as(f64, @floatFromInt(n)) / @max(base, 1e-3)) * marg;
     }
 
+    /// True when clamping grouped wide-block drafts below `default_block` (5 -> 2) saves real cost:
+    /// streamed loads or spiky grouped drafters (`draft_ms >= 0.20 * plainAt(n)`). Mirrors
+    /// `SoloPolicy.allowShortDraftClamp()` against the live grouped cost model instead of stale solo priors.
+    pub fn allowShortDraftClamp(self: *const GroupCost, n: usize) bool {
+        if (self.stream_mode) return true;
+        if (n == 0 or n > max_rows) return false;
+        const plain = self.plainAt(n);
+        if (!std.math.isFinite(self.draft_ms) or !std.math.isFinite(plain)) return false;
+        return plain > 0.0 and self.draft_ms > 0.0 and self.draft_ms >= 0.20 * plain;
+    }
+
     pub fn pushWindowOrderStat(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64, lower_quartile: bool) f64 {
         buf[idx.*] = sample;
         idx.* = @intCast((@as(usize, idx.*) + 1) % outlier_window);
