@@ -1385,6 +1385,15 @@ pub const WeightArena = struct {
         }
     }
 
+    /// Planned mode phase 2 (unpinned): `mmap` slabs without `mlock(2)` or deferred pinning,
+    /// for transient on-demand weights (e.g. dynamic vision tower) that unmap immediately on detach.
+    pub fn allocateRegionsUnpinned(self: *WeightArena) !void {
+        for (self.slabs.items) |*s| {
+            if (s.region != null or s.core_slab != null) continue;
+            s.region = try ownedRegionUnpinned(s.planned_len);
+        }
+    }
+
     /// Returns the writable slice for `slot` (`nbytes` long) to fill via `IoPool` or `@memcpy`.
     pub fn sliceBytes(self: *const WeightArena, slot: Slot, nbytes: usize) []u8 {
         const s = &self.slabs.items[slot.slab_idx];
@@ -1490,6 +1499,17 @@ pub fn ownInPlace(arr: mlx.mlx_array) !void {
 /// Moves a batch of Cooler pool-backed weights into tightly-sized `WeightArena` slab(s) with a single
 /// `core.sync()` upfront (deduplicating handles that share an underlying `core.Store`).
 pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_array) !void {
+    return ownInPlaceBatchMode(allocator, arrays, true);
+}
+
+/// Like `ownInPlaceBatch`, backing slabs and dedicated large regions with unpinned anonymous
+/// mappings (`allocateRegionsUnpinned` / `ownedRegionUnpinned`, zero `mlock(2)` calls) for
+/// transient on-demand weights such as dynamic vision tower requantization.
+pub fn ownInPlaceBatchUnpinned(allocator: std.mem.Allocator, arrays: []const mlx.mlx_array) !void {
+    return ownInPlaceBatchMode(allocator, arrays, false);
+}
+
+fn ownInPlaceBatchMode(allocator: std.mem.Allocator, arrays: []const mlx.mlx_array, pinned: bool) !void {
     const Item = struct {
         arr: mlx.mlx_array,
         store_len: usize,
@@ -1526,7 +1546,7 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
             it.slot = try arena.reserve(it.store_len);
         }
     }
-    try arena.allocateRegions();
+    if (pinned) try arena.allocateRegions() else try arena.allocateRegionsUnpinned();
     try arena.commitToEngine();
 
     for (items.items) |it| {
@@ -1536,7 +1556,7 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
                 return error.EngineWeightWrap;
             };
         } else {
-            const region = try ownedRegion(it.store_len);
+            const region = if (pinned) try ownedRegion(it.store_len) else try ownedRegionUnpinned(it.store_len);
             trackRegion(region) catch |err| {
                 destroyRegion(region);
                 return err;
@@ -1847,4 +1867,112 @@ test "grouped switch sources bypass WeightArena even for small scales" {
     try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
+}
+
+test "WeightArena.allocateRegionsUnpinned skips mlock, tracks spans/owned_bytes, and restores baseline on release" {
+    const t = std.testing;
+    const saved_mode = wired_pin.getMode();
+    defer wired_pin.setMode(saved_mode);
+
+    const Hook = struct {
+        var lock_calls: std.atomic.Value(usize) = .init(0);
+        var unlock_calls: std.atomic.Value(usize) = .init(0);
+        fn lock(_: [*]const u8, _: usize) i32 {
+            _ = lock_calls.fetchAdd(1, .acq_rel);
+            return 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {
+            _ = unlock_calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    Hook.lock_calls.store(0, .release);
+    Hook.unlock_calls.store(0, .release);
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+    wired_pin.setMode(.on);
+
+    const regions0 = ownedRegionCount();
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+
+    // 1. Reserve multiple slots, allocate unpinned, verify writable slices + idempotency, and deinit cleanly.
+    {
+        var arena = WeightArena.init(t.allocator);
+        defer arena.deinit();
+        const s0 = try arena.reserve(100);
+        const s1 = try arena.reserve(4096);
+        const s2 = try arena.reserve(777);
+        try t.expectEqual(@as(usize, 1), arena.slabs.items.len);
+        try arena.allocateRegionsUnpinned();
+        const reg0 = arena.slabs.items[0].region.?;
+        try arena.allocateRegionsUnpinned(); // idempotent no-op for already-allocated slabs
+        try t.expectEqual(reg0, arena.slabs.items[0].region.?);
+
+        try t.expectEqual(wired_pin.PinState.none, reg0.pin_state);
+        try t.expect(!reg0.wants_pin);
+        try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
+
+        @memset(arena.sliceBytes(s0, 100), 0x11);
+        @memset(arena.sliceBytes(s1, 4096), 0x22);
+        @memset(arena.sliceBytes(s2, 777), 0x33);
+        try t.expectEqual(@as(u8, 0x11), arena.sliceBytes(s0, 100)[99]);
+        try t.expectEqual(@as(u8, 0x22), arena.sliceBytes(s1, 4096)[4095]);
+        try t.expectEqual(@as(u8, 0x33), arena.sliceBytes(s2, 777)[776]);
+    }
+    try t.expectEqual(regions0, ownedRegionCount());
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), Hook.unlock_calls.load(.acquire));
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    // 2. Track the unpinned slab in spans (matching `commitToEngine` region registration): verifies
+    //    `ownedRegionCount`, `owned_bytes`, `ownsPointer`, immunity to `scheduleAsyncPin`/`joinAndPinPending`/
+    //    `retryUnpinned`, and exact baseline restoration via `unmapRegion` with zero `mlock`/`munlock` calls.
+    {
+        var arena = WeightArena.init(t.allocator);
+        defer arena.deinit();
+        const s0 = try arena.reserve(1024);
+        const s1 = try arena.reserve(8192);
+        try arena.allocateRegionsUnpinned();
+        const expected_len: usize = @intCast(expert_io.pageRoundUp(WeightArena.alignSize(1024) + WeightArena.alignSize(8192)));
+
+        const reg = arena.slabs.items[0].region.?;
+        try t.expectEqual(expected_len, reg.len);
+        try trackRegion(reg);
+        // Transfer cleanup ownership from `arena.deinit` to `unmapRegion` (as `commitToEngine` does).
+        arena.slabs.items[0].region = null;
+        defer unmapRegion(reg);
+
+        try t.expectEqual(regions0 + 1, ownedRegionCount());
+        try t.expectEqual(owned0 + expected_len, model.shared().owned_bytes.load(.monotonic));
+        try t.expect(ownsPointer(reg.ptr + s0.offset));
+        try t.expect(ownsPointer(reg.ptr + s1.offset));
+
+        // Under `--wired on`, async pin / join / retry must NEVER touch unpinned slabs.
+        scheduleAsyncPin();
+        joinAndPinPending();
+        retryUnpinned();
+        try t.expectEqual(wired_pin.PinState.none, reg.pin_state);
+        try t.expect(!reg.wants_pin);
+        try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
+        try t.expectEqual(pin0, wired_pin.pinnedBytes());
+        try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    }
+    try t.expectEqual(regions0, ownedRegionCount());
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), Hook.unlock_calls.load(.acquire));
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+
+    // 3. `ownedRegionUnpinned` overflow guard and `ownInPlaceBatchUnpinned` host no-op paths.
+    try @import("test_expect.zig").expectError(error.OutOfMemory, ownedRegionUnpinned(std.math.maxInt(usize)));
+    try ownInPlaceBatchUnpinned(t.allocator, &.{});
+    try ownInPlaceBatchUnpinned(t.allocator, &.{.{ .ctx = null }});
+    try t.expectEqual(regions0, ownedRegionCount());
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
+    try t.expectEqual(@as(usize, 0), Hook.unlock_calls.load(.acquire));
 }
