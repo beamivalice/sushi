@@ -204,7 +204,7 @@ pub const MOE_GEMM_I8_BN64_PACK_SOURCE: [:0]const u8 =
     \\      thread uint *bp = (thread uint *)&right;
     \\      const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + kb * 128u + uint(origin.x);
     \\      const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + kb * 128u + uint(origin.x);
-    \\      #pragma clang loop unroll(disable)
+    \\      #pragma clang loop unroll(full)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
     \\        const uint k_off = sub * 32u;
     \\        ap[0] = *(const device uint *)(x0 + k_off);
@@ -348,7 +348,7 @@ pub const MOE_GEMM_I8_BN64_TM_SOURCE: [:0]const u8 =
     \\      thread uint *bp = (thread uint *)&right;
     \\      const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + kb * 128u + uint(origin.x);
     \\      const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + kb * 128u + uint(origin.x);
-    \\      #pragma clang loop unroll(disable)
+    \\      #pragma clang loop unroll(full)
     \\      for (uint sub = 0u; sub < 4u; sub++) {
     \\        const uint k_off = sub * 32u;
     \\        ap[0] = *(const device uint *)(x0 + k_off);
