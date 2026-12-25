@@ -3076,6 +3076,9 @@ pub const DrySession = struct {
                             try dsv41_forward.extendState(mdl, sess.ids_buf[0..pr.rows], dsv41_weights.SPAN, vr, &.{});
                             try dsv41_moe.pipeDrain(mdl.pipeCtx());
                         } else if (pr.verify) {
+                            const prev_mask = mdl.verify_mask_exact_rows;
+                            defer mdl.verify_mask_exact_rows = prev_mask;
+                            mdl.verify_mask_exact_rows = pr.verify_mask_exact_rows;
                             const lg = try dsv41_forward.verify(mdl, sess.ids_buf[0..pr.rows]);
                             _ = mlx.mlx_array_free(lg);
                         } else {
