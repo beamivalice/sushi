@@ -2932,7 +2932,7 @@ test "hy4_forward: ownAll frees remaining handles without double-free on GraphTo
     defer scope.end();
 
     for ([_]usize{ 0, 1, 2 }) |free_slots| {
-        const dr_before = api.core_mod.double_releases;
+        const dr_before = api.core_mod.doubleReleases();
         var arrs: [3]Arr = undefined;
         {
             var o: Ops = .{ .s = es };
@@ -2942,12 +2942,12 @@ test "hy4_forward: ownAll frees remaining handles without double-free on GraphTo
             for (&arrs, 0..) |*a, idx| a.* = try api.newFloat(@floatFromInt(idx + 1));
 
             try expectError(error.GraphTooLarge, ownAll(&o, &arrs));
-            try testing.expectEqual(dr_before, api.core_mod.double_releases);
+            try testing.expectEqual(dr_before, api.core_mod.doubleReleases());
             try testing.expectEqual(o.values.len, o.count);
             for (arrs[0..free_slots]) |a| try testing.expect(api.core_mod.of(a).live);
             for (arrs[free_slots..]) |a| try testing.expect(!api.core_mod.of(a).live);
         }
-        try testing.expectEqual(dr_before, api.core_mod.double_releases);
+        try testing.expectEqual(dr_before, api.core_mod.doubleReleases());
         for (arrs) |a| try testing.expect(!api.core_mod.of(a).live);
     }
 }

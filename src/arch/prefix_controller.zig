@@ -1913,12 +1913,17 @@ pub fn PointPrefix(comptime Spec: type) type {
                 const l = li / per_layer;
                 const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return .fail(self.fail(e));
                 self.rows[l][i] += @intCast(t.shape[0]);
-                if (out) |slice| {
-                    out_ptr.* = slice.ptr;
-                    out_len.* = slice.len;
+                if (@typeInfo(@TypeOf(out)) == .optional) {
+                    if (out) |slice| {
+                        out_ptr.* = slice.ptr;
+                        out_len.* = slice.len;
+                    } else {
+                        out_ptr.* = null;
+                        out_len.* = 0;
+                    }
                 } else {
-                    out_ptr.* = null;
-                    out_len.* = 0;
+                    out_ptr.* = out.ptr;
+                    out_len.* = out.len;
                 }
                 return .success();
             }

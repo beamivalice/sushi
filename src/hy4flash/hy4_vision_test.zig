@@ -704,7 +704,7 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
         .attn_rows = 4,
     };
 
-    const dr0 = api.core_mod.double_releases;
+    const dr0 = api.core_mod.doubleReleases();
     var stage_slots = [_]api.Arr{ api.empty(), api.empty() };
     var st: hy4_vision.Stages = .{ .blocks = &stage_slots };
     defer st.deinit();
@@ -731,7 +731,7 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
     for (embed_vals) |x| try testing.expect(std.math.isFinite(x));
     for (blk0_vals) |x| try testing.expect(std.math.isFinite(x));
     for (blk1_vals) |x| try testing.expect(std.math.isFinite(x));
-    try testing.expectEqual(dr0, api.core_mod.double_releases);
+    try testing.expectEqual(dr0, api.core_mod.doubleReleases());
 
     // 2. Reuse the populated Stages across a second towerForward without calling st.deinit() first.
     {
@@ -756,7 +756,7 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
     try testing.expect(st.embed == null);
     try testing.expect(st.blocks[0].ctx == null);
     try testing.expect(st.blocks[1].ctx == null);
-    try testing.expectEqual(dr0, api.core_mod.double_releases);
+    try testing.expectEqual(dr0, api.core_mod.doubleReleases());
 
     // 3. Mid-block error cleanup: block 0 populates st.embed & st.blocks[0], block 1 fails on missing FAST8 scales.
     tower.blocks[1].q = .{ .w = bad_i8, .sc = api.none };
@@ -772,7 +772,7 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
     try testing.expect(st.blocks[0].ctx == null);
     try testing.expect(st.blocks[1].ctx == null);
     st.deinit();
-    try testing.expectEqual(dr0, api.core_mod.double_releases);
+    try testing.expectEqual(dr0, api.core_mod.doubleReleases());
 
     // 4. Merger error cleanup after ALL blocks populated st: towerMerger fails on bad FAST8 merge weight.
     tower.blocks[1].q = .{ .w = w8x8 };
@@ -789,5 +789,5 @@ test "hy4 vision: towerForward VisionStages owns independent refs across o.deini
     try testing.expect(st.blocks[0].ctx == null);
     try testing.expect(st.blocks[1].ctx == null);
     st.deinit();
-    try testing.expectEqual(dr0, api.core_mod.double_releases);
+    try testing.expectEqual(dr0, api.core_mod.doubleReleases());
 }
