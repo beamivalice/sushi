@@ -247,43 +247,28 @@ pub const Ledger = struct {
     /// a torn release (e.g. `.state` cleared while `.media` is still non-zero). Any item larger than its line holds
     /// is clamped and counted in `release_underflows`.
     pub fn releaseMany(l: *Ledger, items: []const struct { Line, u64 }) void {
-        const Underflow = struct { line: Line, asked: u64, held: u64, actual: u64 };
-        var underflows: [lines]Underflow = undefined;
-        var underflow_len: usize = 0;
-        {
-            const odd = l.writeLock();
-            defer l.writeUnlock(odd);
-            var vals: [lines]u64 = undefined;
-            for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
-            var tot = l.mut.total.load(.monotonic);
-            var dropped_state: u64 = 0;
-            for (items) |it| {
-                const idx = @backingInt(it[0]);
-                const prev_line = vals[idx];
-                const actual = @min(prev_line, it[1]);
-                if (actual != it[1]) {
-                    _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
-                    if (underflow_len < underflows.len) {
-                        underflows[underflow_len] = .{ .line = it[0], .asked = it[1], .held = prev_line, .actual = actual };
-                        underflow_len += 1;
-                    }
-                }
-                vals[idx] = prev_line - actual;
-                tot -|= actual;
-                if (it[0] == .state) dropped_state +|= actual;
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.mut.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.mut.total.load(.monotonic);
+        var dropped_state: u64 = 0;
+        for (items) |it| {
+            const idx = @backingInt(it[0]);
+            const prev_line = vals[idx];
+            const actual = @min(prev_line, it[1]);
+            if (actual != it[1]) {
+                _ = l.mut.release_underflows.fetchAdd(1, .monotonic);
             }
-            for (vals, &l.mut.by_line) |v, *line| {
-                if (line.load(.monotonic) != v) line.store(v, .seq_cst);
-            }
-            l.storeTotal(tot);
-            if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
+            vals[idx] = prev_line - actual;
+            tot -|= actual;
+            if (it[0] == .state) dropped_state +|= actual;
         }
-        // Never do stderr I/O under the seqlock's spinlock: readers and other writers spin on it.
-        for (underflows[0..underflow_len]) |u| {
-            std.log.warn("ledger: release of {d} on line {s} exceeds its {d} held; giving back {d}", .{
-                u.asked, @tagName(u.line), u.held, u.actual,
-            });
+        for (vals, &l.mut.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
+        l.storeTotal(tot);
+        if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
     }
 
     /// How many `release` calls asked for more than their line held.

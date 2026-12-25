@@ -2706,6 +2706,18 @@ test "repro: truncated attribute <tool_call name=...> preserves attr_name and do
     try testing.expectEqual(@as(usize, 1), res2.len);
     try testing.expectEqualStrings("write_file", res2[0].name);
     try testing.expectEqualStrings("{}", res2[0].arguments);
+
+    // Bare attribute opener without a started JSON object key (empty body, lone `{`, or prose) must not fabricate a call.
+    for ([_][]const u8{
+        "Let me check.\n<tool name=\"get_weather\">",
+        "Let me check.\n<tool name=\"get_weather\">{",
+        "The <tool name=\"get_weather\"> attribute is described below.",
+    }) |non_call| {
+        var open_n: ?[]u8 = null;
+        defer if (open_n) |o| a.free(o);
+        const res_n = try tag_dispatch.parseToolCallsOpen(.text, a, non_call, null, &open_n, .{});
+        try testing.expect(res_n == null);
+    }
 }
 
 test "repro: a1-truncated-escaped-name unescapes JSON tool names in tagged and bare truncated calls" {

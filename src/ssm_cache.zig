@@ -1334,6 +1334,7 @@ pub const SSMCheckpoint = struct {
         if (self.isReleased()) return;
         self.released_bytes = ssmCheckpointBytes(self);
         self.released = true;
+        self.lean = false;
         for (self.layers) |*l| {
             ssmSnapshotDeinit(l);
             l.initialized = false;

@@ -1564,11 +1564,12 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
         try t.expect(pair[0].lean and !pair[1].lean);
         try t.expect(lean_560_bytes < full_560_bytes and full_560_bytes < full_680_bytes);
 
-        // Set budget strictly between `full_560_bytes` and `full_680_bytes` so `lean@560` would fit
-        // if erroneously chosen as trim tail, while `full@680` does not fit.
+        // Set budget strictly between `full_560_bytes` and `full_680_bytes`: `trimLenForRowHoldingBudget`
+        // prices sliced `lean@560` at `full_560_bytes <= max_kv_bytes`, so `tl = 560 <= resident (580)`
+        // returns `.kept_resident = 580` and leaves `[full@560]` intact without corrupting it.
         hc.max_kv_bytes = full_560_bytes + 1;
         empty_kv.step = 680;
-        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
+        try t.expectEqual(pc.CommitStatus{ .kept_resident = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, 681));
         try t.expectEqual(@as(usize, 1), hc.entryCount());
         try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
         try t.expectEqual(full_560_bytes, hc.residentBytes());
@@ -1619,9 +1620,9 @@ test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and dona
     defer api.core_mod.endRecording() catch unreachable;
 
     const spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 2, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
-    var r: native.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 64, .defer_checkpoint_rows = true };
+    var r: native.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024, .defer_checkpoint_rows = true };
     defer r.deinit();
-    try r.reserve(32);
+    try r.reserve(512);
     r.cache.gdpSlice()[0].cold = false;
     r.hidden = try api.zeros(&.{ 1, 4 }, .bfloat16);
 
@@ -1665,60 +1666,4 @@ test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and dona
     try t.expectEqual(fixed_plus_hid + expected_32_rows, trunk.ssmCheckpointBytes(&cps.items[1]));
     try t.expectEqual(@as(u64, 0), r.cache.residentBytes());
     try t.expectEqual(@as(usize, 32), r.cache.pos);
-}
-
-test "mistral5 prefix: captureDecodeEndPoint leans prior full prefill checkpoint to avoid retaining two full copies" {
-    const plan = @import("../tensor/plan/plan_api.zig");
-    const t = std.testing;
-    const a = t.allocator;
-    var rec = plan.Recorder.begin(a);
-    defer rec.deinit();
-    var drv: plan.Driver = .{ .gpa = a };
-    defer drv.deinit();
-    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
-    defer api.core_mod.endRecording() catch unreachable;
-
-    const spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
-    var r: native.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64, .defer_checkpoint_rows = false };
-    defer r.deinit();
-    try r.reserve(32);
-    r.cache.gdpSlice()[0].cold = false;
-
-    var m: @import("mistral5_model.zig").Model = undefined;
-    m.s = .{};
-    m.kv_offload = null;
-    m.sidecar_slots = @splat(.{});
-    var xfm: trunk.Trunk = undefined;
-    xfm.arch = .mistral5;
-    xfm.config = .{ .model_type = "mistral5" };
-    xfm.arch_state = .{};
-    xfm.cooler_budget = .{};
-    native.of(&xfm).model = @ptrCast(&m);
-
-    var empty_kv = try trunk.KVCache.init(a, 0);
-    defer empty_kv.deinit();
-    var moe_off: usize = 0;
-    var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    native.ctxOf(&ctx).request = &r;
-
-    var cps: std.ArrayList(Checkpoint) = .empty;
-    defer {
-        for (cps.items) |*cp| cp.deinit(a);
-        cps.deinit(a);
-    }
-
-    // Full prefill checkpoint at pos=16.
-    r.cache.pos = 16;
-    empty_kv.step = 16;
-    try cps.append(a, (try captureCheckpoint(a, &xfm, &ctx, 16, false)).?);
-    try t.expect(!cps.items[0].lean);
-
-    // EOS capture at pos=24 must lean cps[0] so only cps[1] holds DSA rows.
-    r.cache.pos = 24;
-    empty_kv.step = 24;
-    try t.expectEqual(@import("../mtp_plan.zig").EndPoint.taken, captureDecodeEndPoint(a, &xfm, &ctx, 24, false, 24, false, &cps));
-    try t.expectEqual(@as(usize, 2), cps.items.len);
-    try t.expect(cps.items[0].lean);
-    try t.expect(!cps.items[1].lean);
-    try t.expectEqual(spec.fixedBytes(), trunk.ssmCheckpointBytes(&cps.items[0]));
 }

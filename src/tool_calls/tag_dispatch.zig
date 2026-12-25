@@ -83,6 +83,14 @@ fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedTool
     };
 }
 
+/// Whether `s` begins a JSON object with a quoted key (`{` + optional whitespace + `"`),
+/// matching `tool_reading.genericToolTagReadsAsCall` so empty `<tool name="X">`, `<tool name="X">{`,
+/// and prose mentions never fabricate a synthetic `{}` call.
+fn startsJsonObjectKey(s: []const u8) bool {
+    return std.mem.startsWith(u8, s, "{") and
+        std.mem.startsWith(u8, std.mem.trimStart(u8, s[1..], " \t\n\r"), "\"");
+}
+
 fn bareJsonEncloses(text: []const u8, target_pos: usize) bool {
     var prefix = std.mem.trimStart(u8, text[0..target_pos], " \t\n\r");
     if (std.mem.startsWith(u8, prefix, "```")) {
@@ -434,7 +442,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             // large edit): nothing balances, but a top-level `"name"` key is still the tool.
             // NAME + `{}`, never a fragment.
             if (attr_name) |an| {
-                if (an.len > 0) {
+                if (an.len > 0 and startsJsonObjectKey(truncated_json_tail)) {
                     fallback = true;
                     const name_owned = try allocator.dupe(u8, an);
                     errdefer allocator.free(name_owned);

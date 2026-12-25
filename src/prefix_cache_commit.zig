@@ -1984,7 +1984,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         const rt = ringTrimLen(self.max_kv_bytes, limit, row_bytes, tokens.len, ring_bytes, new_rings orelse &.{}) orelse break :blk null;
                         if (rt.cp) |k| ring_cp = &new_rings.?[k];
                         break :blk rt.len;
-                    } else evict.trimLenForBudget(self, self.max_kv_bytes, limit, row_bytes, eff_cps);
+                    } else if (row_bytes == 0 and eff_cps != null and prefix_cache_evict.checkpointRowBytes(eff_cps) > 0)
+                        prefix_cache_evict.trimLenForRowHoldingBudget(self.max_kv_bytes, limit, eff_cps.?, self.cp_thin != .min_span)
+                    else
+                        evict.trimLenForBudget(self, self.max_kv_bytes, limit, row_bytes, eff_cps);
                     if (!inputs_logged) {
                         inputs_logged = true;
                         logTrimInputs(tokens.len, row_bytes, self.max_kv_bytes, eff_cps, tl_opt, self.cp_thin != .min_span);

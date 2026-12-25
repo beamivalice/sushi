@@ -859,3 +859,142 @@ test "V4-01 hardening: dropLentRows cleans partial conv_state, attachRowsFromReq
         try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].ssm_state)[0]);
     }
 }
+
+test "X2/X4 regressions: truncateCheckpointsCap skips released lean, release clears lean, trimLenForRowHoldingBudget trims lean@prompt_end, reserve guards empty capacity" {
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const state = @import("mistral5_state.zig");
+    const prefix = @import("mistral5_prefix.zig");
+    const evict = @import("../prefix_cache_evict.zig");
+    const ssm_cache = @import("../ssm_cache.zig");
+    const trunk = @import("../trunk.zig");
+    const pc = @import("../prefix_cache_client.zig");
+    const mlx = @import("../tensor.zig");
+    const a = testing.allocator;
+
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    const st = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(st);
+
+    const makeLeanCp = struct {
+        fn run(al: std.mem.Allocator, pos: usize) !ssm_cache.SSMCheckpoint {
+            const layers = try al.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+            @memset(layers, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+            layers[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+            return .{ .pos = pos, .layers = layers, .lean = true };
+        }
+    }.run;
+
+    const makeFullCp = struct {
+        fn run(al: std.mem.Allocator, pos: usize) !ssm_cache.SSMCheckpoint {
+            const layers = try al.alloc(ssm_cache.SSMCacheEntrySnapshot, 3);
+            @memset(layers, .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false });
+            layers[0] = .{ .conv_state = try api.zeros(&.{ 3, 16 }, .float32), .ssm_state = try api.zeros(&.{ 1, 8, 8 }, .float32), .initialized = true };
+            layers[1] = .{ .conv_state = try api.zeros(&.{ @intCast(pos), 576 }, .uint8), .ssm_state = try api.zeros(&.{ @intCast(pos), 132 }, .uint8), .initialized = true };
+            layers[2] = .{ .conv_state = try api.zeros(&.{ @intCast(pos - 1), 1024 }, .uint8), .ssm_state = try api.zeros(&.{ @intCast(pos - 1), 132 }, .uint8), .initialized = true };
+            return .{ .pos = pos, .layers = layers, .lean = false };
+        }
+    }.run;
+
+    // 1. X2 P1: truncateCheckpointsCap with `[cp0(released=true, lean=true), cp1(full)]` succeeds without QsaHistorySliceFailed.
+    {
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 2);
+        cps[0] = .{ .pos = 512, .layers = &.{}, .released = true, .released_bytes = 448, .lean = true };
+        cps[1] = try makeFullCp(a, 1024);
+
+        const kept = try evict.truncateCheckpointsCap(a, cps, 0, 512, st);
+        defer {
+            for (kept) |*cp| cp.deinit(a);
+            a.free(kept);
+        }
+        try testing.expectEqual(@as(usize, 1), kept.len);
+        try testing.expect(kept[0].isReleased());
+        try testing.expectEqual(@as(usize, 512), kept[0].pos);
+    }
+
+    // 2. X2 P1 (mixed kept) + P3 nit: release() clears `lean = false`, and truncateCheckpointsCap skips
+    //    a trailing released kept checkpoint to materialize rows onto the highest non-released lean checkpoint.
+    {
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 3);
+        cps[0] = try makeLeanCp(a, 512);
+        cps[1] = try makeLeanCp(a, 768);
+        cps[1].release();
+        try testing.expect(!cps[1].lean);
+        try testing.expect(cps[1].isReleased());
+        cps[2] = try makeFullCp(a, 1024);
+
+        const kept = try evict.truncateCheckpointsCap(a, cps, 0, 768, st);
+        defer {
+            for (kept) |*cp| cp.deinit(a);
+            a.free(kept);
+        }
+        try testing.expectEqual(@as(usize, 2), kept.len);
+        try testing.expect(!kept[0].lean);
+        try testing.expectEqual(@as(c_int, 512), mlx.mlx_array_shape(kept[0].layers[1].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 511), mlx.mlx_array_shape(kept[0].layers[2].conv_state)[0]);
+        try testing.expect(kept[1].isReleased());
+    }
+
+    // 3. X4 P1: trimLenForRowHoldingBudget selects `lean@prompt_end` on oversized Mistral-5 RAM commit,
+    //    and HotPrefixCache.commitWithMediaState trims `[lean@549, full@620]` cleanly to 549.
+    {
+        const fixed_bytes: u64 = 3 * 16 * 4 + 1 * 8 * 8 * 4;
+        const sliced_549_bytes: u64 = fixed_bytes + 549 * (576 + 132) + 548 * (1024 + 132);
+        const full_620_bytes: u64 = fixed_bytes + 620 * (576 + 132) + 619 * (1024 + 132);
+        try testing.expect(sliced_549_bytes + 64 < full_620_bytes);
+
+        const probe = try a.alloc(ssm_cache.SSMCheckpoint, 2);
+        defer {
+            for (probe) |*cp| cp.deinit(a);
+            a.free(probe);
+        }
+        probe[0] = try makeLeanCp(a, 549);
+        probe[1] = try makeFullCp(a, 620);
+        try testing.expectEqual(@as(?usize, 549), evict.trimLenForRowHoldingBudget(sliced_549_bytes + 64, 620, probe, true));
+        try testing.expectEqual(@as(?usize, null), evict.trimLenForRowHoldingBudget(sliced_549_bytes - 1, 620, probe, true));
+
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, sliced_549_bytes + 64);
+        defer hc.deinit();
+        hc.arrays_on = st;
+        hc.cp_thin = .min_span_recency;
+        hc.lean_points = &prefix.leanPoints;
+
+        var empty_kv = try trunk.KVCache.init(a, 0);
+        defer empty_kv.deinit();
+        empty_kv.step = 620;
+        var tokens: [620]u32 = undefined;
+        for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 2);
+        cps[0] = try makeLeanCp(a, 549);
+        cps[1] = try makeFullCp(a, 620);
+        try testing.expectEqual(
+            pc.CommitStatus{ .ok = 549 },
+            try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, 550),
+        );
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        const kept_cps = hc.entries.items[0].ssm_checkpoints.?;
+        try testing.expectEqual(@as(usize, 1), kept_cps.len);
+        try testing.expectEqual(@as(usize, 549), kept_cps[0].pos);
+        try testing.expect(!kept_cps[0].lean);
+        try testing.expectEqual(@as(c_int, 549), mlx.mlx_array_shape(kept_cps[0].layers[1].conv_state)[0]);
+        try testing.expectEqual(@as(c_int, 548), mlx.mlx_array_shape(kept_cps[0].layers[2].conv_state)[0]);
+    }
+
+    // 4. X4 P3: Request.reserve rejects pos != 0 with capacity == 0 (e.g., after releaseBuffersKeepPos).
+    {
+        const spec: state.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+        var r: state.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = false, .limit = 64 };
+        defer r.deinit();
+        try r.reserve(16);
+        r.cache.pos = 16;
+        r.cache.releaseBuffersKeepPos();
+        try @import("../test_expect.zig").expectError(error.Mistral5CachePositionMismatch, r.reserve(32));
+    }
+}

@@ -3,7 +3,6 @@
 //! weight loads. Reads headers only; links no MLX.
 const std = @import("std");
 const log = @import("log.zig");
-const hf_pull = @import("hf_pull.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -88,6 +87,16 @@ pub fn verify(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, r
     return verifyCatalog(&cat, rev);
 }
 
+fn isSafeRelativePath(rel: []const u8) bool {
+    if (rel.len == 0 or rel[0] == '/') return false;
+    if (std.mem.indexOfAny(u8, rel, "\\\x00") != null) return false;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return false;
+    }
+    return true;
+}
+
 /// The index's shards (MTP included) when it names any on disk, else every `.safetensors` one folder deep.
 pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, out: *std.ArrayList([]u8)) !void {
     if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(16 * 1024 * 1024))) |raw| {
@@ -99,7 +108,7 @@ pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, out
                 var seen: std.StringHashMapUnmanaged(void) = .empty;
                 defer seen.deinit(allocator);
                 for (wm.object.values()) |v| {
-                    if (v != .string or !hf_pull.safeRelative(v.string)) continue;
+                    if (v != .string or !isSafeRelativePath(v.string)) continue;
                     const gop = try seen.getOrPut(allocator, v.string);
                     if (gop.found_existing) continue;
                     const st = dir.statFile(io, v.string, .{}) catch continue;

@@ -102,6 +102,7 @@ pub const Request = struct {
         if (self.verify) |*v| {
             if (need != v.mark_pos + v.n) return error.Mistral5VerifyOpen;
         }
+        if (self.cache.pos != 0 and self.cache.capacity == 0) return error.Mistral5CachePositionMismatch;
         var next = try Cache.initWithOffload(self.spec, need, self.mtp_enabled, want_offload);
         errdefer next.deinit();
         if (self.cache.pos != 0) {

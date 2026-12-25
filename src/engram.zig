@@ -540,6 +540,12 @@ pub const Hash = struct {
     /// `pad` is the compressed id of the config's pad token. Refuses a config whose prime buckets do
     /// not add up to its declared table rows.
     pub fn init(e: Geometry, pad: u32) !Hash {
+        return initWithPrimes(e, pad, null);
+    }
+
+    /// Like `init`, but when `explicit_primes` is non-null uses `explicit_primes.?[l][0..cols()]`
+    /// verbatim instead of generating sequential primes starting from `e.vocab_size`.
+    pub fn initWithPrimes(e: Geometry, pad: u32, explicit_primes: ?*const [max_modules][MAX_COLS]u64) !Hash {
         var h: Hash = .{ .n_layers = e.n, .max_ngram = e.max_ngram, .heads = e.heads, .pad = pad };
         if (e.n > max_modules or e.max_ngram < 2 or e.max_ngram > max_ngram or e.heads == 0 or e.heads > max_heads or e.compressed_vocab == 0 or e.vocab_size == 0) return error.EngramGeometry;
         const bound = (@as(u64, std.math.maxInt(i64)) / e.compressed_vocab) / 2;
@@ -552,8 +558,8 @@ pub const Hash = struct {
             for (0..h.max_ngram) |k| h.mult[l][k] = rng.below(bound) * 2 + 1;
             var off: u64 = 0;
             for (0..h.cols()) |c| {
-                const head_p: u64 = if (e.has_explicit_primes) blk: {
-                    const ep = e.primes[l][c];
+                const head_p: u64 = if (explicit_primes) |ep_table| blk: {
+                    const ep = ep_table[l][c];
                     if (ep < 2) return error.EngramGeometry;
                     break :blk ep;
                 } else blk: {
@@ -5806,14 +5812,14 @@ test "engram: engram_types.Table.rowBytes/tableBytes match engram.Table and Hash
         .heads = 2,
         .vocab_size = 1000,
         .compressed_vocab = 1000,
-        .has_explicit_primes = true,
     };
-    custom.primes[0][0] = 10312021;
-    custom.primes[0][1] = 10312007;
-    custom.primes[0][2] = 10312039;
-    custom.primes[0][3] = 16;
+    var explicit_primes: [max_modules][MAX_COLS]u64 = @splat(@splat(0));
+    explicit_primes[0][0] = 10312021;
+    explicit_primes[0][1] = 10312007;
+    explicit_primes[0][2] = 10312039;
+    explicit_primes[0][3] = 16;
     custom.rows[0] = 10312021 + 10312007 + 10312039 + 16;
-    const h = try Hash.init(custom, 0);
+    const h = try Hash.initWithPrimes(custom, 0, &explicit_primes);
     try testing.expectEqual(@as(u64, 10312021), h.primes[0][0]);
     try testing.expectEqual(@as(u64, 10312007), h.primes[0][1]);
     try testing.expectEqual(@as(u64, 10312039), h.primes[0][2]);
@@ -5835,29 +5841,29 @@ test "engram: engram_types.Table.rowBytes/tableBytes match engram.Table and Hash
         try testing.expectEqual(@as(u32, @intCast(r3 % 10312039 + h.offsets[0][2])), out_custom[i * 4 + 2]);
         try testing.expectEqual(@as(u32, @intCast(r3 % 16 + h.offsets[0][3])), out_custom[i * 4 + 3]);
     }
-    var swapped = custom;
-    swapped.primes[0][0] = 10312007;
-    swapped.primes[0][1] = 10312021;
-    const h_swapped = try Hash.init(swapped, 0);
+    var swapped_primes = explicit_primes;
+    swapped_primes[0][0] = 10312007;
+    swapped_primes[0][1] = 10312021;
+    const h_swapped = try Hash.initWithPrimes(custom, 0, &swapped_primes);
     var out_swapped: [ids.len * 4]u32 = undefined;
     h_swapped.rows(&.{}, &ids, &out_swapped);
     try testing.expect(!std.mem.eql(u32, &out_custom, &out_swapped));
 
     // Invalid explicit prime (< 2) and row-sum mismatch are refused cleanly.
-    var bad_prime = custom;
-    bad_prime.primes[0][0] = 1;
-    try expectError(error.EngramGeometry, Hash.init(bad_prime, 0));
+    var bad_primes = explicit_primes;
+    bad_primes[0][0] = 1;
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(custom, 0, &bad_primes));
     var bad_rows = custom;
     bad_rows.rows[0] += 1;
-    try expectError(error.EngramTableRows, Hash.init(bad_rows, 0));
+    try expectError(error.EngramTableRows, Hash.initWithPrimes(bad_rows, 0, &explicit_primes));
 
     // Derived seed overflow (`seed + 10007 * hash_ids[l]`) returns EngramGeometry instead of panicking.
     var seed_ov = custom;
     seed_ov.seed = std.math.maxInt(u32);
-    try expectError(error.EngramGeometry, Hash.init(seed_ov, 0));
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(seed_ov, 0, &explicit_primes));
     var hash_id_ov = custom;
     hash_id_ov.hash_ids[0] = std.math.maxInt(u32);
-    try expectError(error.EngramGeometry, Hash.init(hash_id_ov, 0));
+    try expectError(error.EngramGeometry, Hash.initWithPrimes(hash_id_ov, 0, &explicit_primes));
 }
 
 fn writeSymI8RowFixture(io: std.Io, dir: std.Io.Dir, name: []const u8, rows: usize, head_dim: usize) !void {

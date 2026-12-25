@@ -88,10 +88,7 @@ pub const Engram = struct {
     }
 
     pub fn toGeometry(self: Engram, compressed_vocab: u32) engram_store.Geometry {
-        comptime {
-            std.debug.assert(max_engram <= engram_store.max_modules);
-            std.debug.assert(max_engram_primes <= engram_store.MAX_COLS);
-        }
+        comptime std.debug.assert(max_engram <= engram_store.max_modules);
         var geo: engram_store.Geometry = .{
             .n = self.n,
             .seed = self.seed,
@@ -101,16 +98,26 @@ pub const Engram = struct {
             .head_dim = self.head_dim,
             .pad_id = self.pad_id,
             .compressed_vocab = compressed_vocab,
-            .has_explicit_primes = true,
         };
-        const n_primes = @min(self.primeCount(), max_engram_primes);
         for (0..self.n) |i| {
             geo.layers[i] = self.layers[i];
             geo.hash_ids[i] = self.hash_ids[i];
             geo.rows[i] = self.rows[i];
-            for (0..n_primes) |c| geo.primes[i][c] = self.primes[i][c];
         }
         return geo;
+    }
+
+    pub fn explicitPrimes(self: Engram) [engram_store.max_modules][engram_store.MAX_COLS]u64 {
+        comptime {
+            std.debug.assert(max_engram <= engram_store.max_modules);
+            std.debug.assert(max_engram_primes <= engram_store.MAX_COLS);
+        }
+        var out: [engram_store.max_modules][engram_store.MAX_COLS]u64 = @splat(@splat(0));
+        const n_primes = @min(self.primeCount(), max_engram_primes);
+        for (0..self.n) |i| {
+            for (0..n_primes) |c| out[i][c] = self.primes[i][c];
+        }
+        return out;
     }
 };
 

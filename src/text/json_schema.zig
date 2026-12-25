@@ -146,6 +146,8 @@ pub fn parseExplained(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*D
     var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value, .detail = detail };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#", 0);
+    try resolveDeferredEnums(&ctx);
+    if (ctx.deferred_enums.items.len > 0) try pruneNeverNodes(ctx.arena, ctx.nodes.items);
     if (schema.root.kind == .never) return ctx.invalid("the schema is false: no value conforms", .{});
     computeMinDepths(ctx.nodes.items);
     if (@as(usize, 1) + schema.root.min_depth > max_schema_depth) {
@@ -156,11 +158,21 @@ pub fn parseExplained(gpa: std.mem.Allocator, value: std.json.Value, detail: ?*D
     return schema;
 }
 
+const DeferredEnum = struct {
+    node: *Node,
+    items: []std.json.Value,
+    siblings: EnumSiblings,
+};
+
 const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
     nodes: std.ArrayListUnmanaged(*Node) = .empty,
+    resolving_refs: std.ArrayListUnmanaged(*const Node) = .empty,
+    deferred_enums: std.ArrayListUnmanaged(DeferredEnum) = .empty,
+    track_unsettled: bool = false,
+    hit_unsettled: bool = false,
     budget: SchemaVisitBudget = .{},
     pattern_count: usize = 0,
     regex_states_used: usize = 0,
@@ -174,10 +186,25 @@ const Ctx = struct {
         return node;
     }
 
+    fn failBudget(self: *Ctx) ParseError {
+        self.budget.visited = self.budget.limit;
+        return self.invalid("schema exceeds maximum node visit budget ({d})", .{self.budget.limit});
+    }
+
     fn consumeVisit(self: *Ctx) ParseError!void {
         if (!self.budget.consume()) {
-            return self.invalid("schema exceeds maximum node visit budget ({d})", .{self.budget.limit});
+            return self.failBudget();
         }
+    }
+
+    fn isUnsettled(self: *const Ctx, node: *const Node) bool {
+        for (self.resolving_refs.items) |r| {
+            if (r == node) return true;
+        }
+        for (self.deferred_enums.items) |de| {
+            if (de.node == node) return true;
+        }
+        return false;
     }
 
     fn refuse(self: *Ctx, err: ParseError, comptime fmt: []const u8, args: anytype) ParseError {
@@ -358,7 +385,13 @@ fn parseRef(ctx: *Ctx, ref: []const u8, depth: usize) ParseError!*const Node {
     const slot = try ctx.allocNode(.{ .kind = .any });
     try ctx.refs.put(ctx.arena, ref, slot);
     if (!std.mem.eql(u8, cur_ref, ref)) try ctx.refs.put(ctx.arena, cur_ref, slot);
-    slot.* = (try parseNode(ctx, target, depth)).*;
+    try ctx.resolving_refs.append(ctx.arena, slot);
+    defer _ = ctx.resolving_refs.pop();
+    const parsed = try parseNode(ctx, target, depth);
+    slot.* = parsed.*;
+    for (ctx.deferred_enums.items) |*de| {
+        if (de.node == parsed) de.node = slot;
+    }
     return slot;
 }
 
@@ -413,10 +446,13 @@ fn parseNode(ctx: *Ctx, value: std.json.Value, depth: usize) ParseError!*const N
         if (obj.get("enum")) |ev| {
             if (ev != .array) return ctx.invalid("'enum' must be an array", .{});
             if (ev.array.items.len == 0) return ctx.invalid("'enum' lists no value", .{});
-            const c_canon = try canonicalJson(ctx, v);
+            if (ev.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
+                return ctx.failBudget();
+            }
+            const c_canon = try canonicalEnumJson(ctx, v);
             var in_enum = false;
             for (ev.array.items) |item| {
-                const i_canon = try canonicalJson(ctx, item);
+                const i_canon = try canonicalEnumJson(ctx, item);
                 if (std.mem.eql(u8, c_canon, i_canon)) {
                     in_enum = true;
                     break;
@@ -481,7 +517,7 @@ fn parseAnyOf(ctx: *Ctx, key: []const u8, v: std.json.Value, depth: usize) Parse
     const arena = ctx.arena;
     if (v != .array or v.array.items.len == 0) return ctx.invalid("'{s}' must be a non-empty array", .{key});
     if (v.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
-        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        return ctx.failBudget();
     }
     var options = try arena.alloc(*const Node, v.array.items.len);
     var n: usize = 0;
@@ -577,7 +613,7 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
     if (obj.get("required")) |r| {
         if (r != .array) return ctx.invalid("'required' must be an array of strings", .{});
         if (r.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
-            return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+            return ctx.failBudget();
         }
         for (r.array.items) |item| {
             try ctx.consumeVisit();
@@ -590,7 +626,7 @@ fn parseObject(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) ParseError!Node
         break :blk pv.object;
     } else .empty;
     if (declared.count() > ctx.budget.limit -| ctx.budget.visited) {
-        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        return ctx.failBudget();
     }
 
     var props: std.ArrayListUnmanaged(Property) = .empty;
@@ -754,7 +790,37 @@ fn nodeMatchesNumber(node: *const Node, f: f64, is_int: bool) bool {
     return true;
 }
 
+fn containsSortedBytes(sorted: []const []const u8, needle: []const u8) bool {
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, sorted[mid], needle)) {
+            .eq => return true,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return false;
+}
+
+fn findSortedProperty(sorted: []const Property, name: []const u8) ?*const Node {
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, sorted[mid].name, name)) {
+            .eq => return sorted[mid].schema,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return null;
+}
+
 fn nodeMatchesValue(ctx: *Ctx, node: *const Node, v: std.json.Value, depth: usize) ParseError!bool {
+    try ctx.consumeVisit();
+    if (ctx.track_unsettled and ctx.isUnsettled(node)) ctx.hit_unsettled = true;
     if (depth > max_schema_depth) return false;
     return switch (node.kind) {
         .any => true,
@@ -804,21 +870,17 @@ fn nodeMatchesValue(ctx: *Ctx, node: *const Node, v: std.json.Value, depth: usiz
         },
         .object => switch (v) {
             .object => |obj| blk: {
-                for (node.obj_properties) |prop| {
-                    if (prop.required and !obj.contains(prop.name)) break :blk false;
+                if (node.obj_required > 0) {
+                    for (node.obj_properties) |prop| {
+                        if (prop.required and !obj.contains(prop.name)) break :blk false;
+                    }
                 }
                 var it = obj.iterator();
                 while (it.next()) |entry| {
+                    try ctx.consumeVisit();
                     const key = entry.key_ptr.*;
                     const val = entry.value_ptr.*;
-                    var declared: ?*const Node = null;
-                    for (node.obj_properties) |prop| {
-                        if (std.mem.eql(u8, prop.name, key)) {
-                            declared = prop.schema;
-                            break;
-                        }
-                    }
-                    if (declared) |ps| {
+                    if (findSortedProperty(node.obj_properties, key)) |ps| {
                         if (!try nodeMatchesValue(ctx, ps, val, depth + 1)) break :blk false;
                     } else {
                         if (!node.obj_additional) break :blk false;
@@ -832,21 +894,14 @@ fn nodeMatchesValue(ctx: *Ctx, node: *const Node, v: std.json.Value, depth: usiz
             else => false,
         },
         .enum_ => switch (v) {
-            .string => |s| blk: {
-                for (node.enum_strings) |es| {
-                    if (std.mem.eql(u8, es, s)) break :blk true;
-                }
-                break :blk false;
-            },
+            .string => |s| containsSortedBytes(node.enum_strings, s),
             else => blk: {
                 const canon = canonicalJson(ctx, v) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
+                    error.InvalidSchema => if (ctx.budget.exhausted() or (ctx.detail != null and ctx.detail.?.len > 0)) error.InvalidSchema else false,
                     else => false,
                 };
-                for (node.enum_literals) |el| {
-                    if (std.mem.eql(u8, el, canon)) break :blk true;
-                }
-                break :blk false;
+                break :blk containsSortedBytes(node.enum_literals, canon);
             },
         },
         .any_of => blk: {
@@ -876,7 +931,7 @@ fn parseEnumObjectSibling(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) Pars
     if (obj.get("required")) |r| {
         if (r != .array) return ctx.invalid("'required' must be an array of strings", .{});
         if (r.array.items.len > ctx.budget.limit -| ctx.budget.visited) {
-            return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+            return ctx.failBudget();
         }
         for (r.array.items) |item| {
             try ctx.consumeVisit();
@@ -889,7 +944,7 @@ fn parseEnumObjectSibling(ctx: *Ctx, obj: std.json.ObjectMap, depth: usize) Pars
         break :blk pv.object;
     } else .empty;
     if (declared.count() > ctx.budget.limit -| ctx.budget.visited) {
-        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        return ctx.failBudget();
     }
 
     var props: std.ArrayListUnmanaged(Property) = .empty;
@@ -1006,23 +1061,29 @@ fn makeEnum(ctx: *Ctx, obj: std.json.ObjectMap, items: []const std.json.Value, d
     const arena = ctx.arena;
     if (items.len == 0) return ctx.invalid("'enum' lists no value", .{});
     if (items.len > ctx.budget.limit -| ctx.budget.visited) {
-        return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+        return ctx.failBudget();
     }
     const siblings = try parseEnumSiblings(ctx, obj, depth);
+    const prev_track = ctx.track_unsettled;
+    const prev_hit = ctx.hit_unsettled;
+    ctx.track_unsettled = true;
+    ctx.hit_unsettled = false;
+    defer {
+        ctx.track_unsettled = prev_track;
+        ctx.hit_unsettled = prev_hit;
+    }
+
     var strings_list: std.ArrayListUnmanaged([]const u8) = .empty;
     var literals_list: std.ArrayListUnmanaged([]const u8) = .empty;
     for (items) |v| {
+        try ctx.consumeVisit();
         if (!try siblings.matches(ctx, v)) continue;
         if (v == .string) {
-            try ctx.consumeVisit();
             const duped = try arena.dupe(u8, v.string);
             errdefer arena.free(duped);
             try strings_list.append(arena, duped);
         } else {
-            const lit = canonicalJson(ctx, v) catch |err| return switch (err) {
-                error.InvalidSchema => if (ctx.detail != null and ctx.detail.?.len > 0) error.InvalidSchema else ctx.invalid("an 'enum' value nests deeper than {d}", .{max_schema_depth}),
-                else => err,
-            };
+            const lit = try canonicalEnumJson(ctx, v);
             errdefer arena.free(lit);
             try literals_list.append(arena, lit);
         }
@@ -1032,7 +1093,156 @@ fn makeEnum(ctx: *Ctx, obj: std.json.ObjectMap, items: []const std.json.Value, d
     }
     std.mem.sortUnstable([]const u8, strings_list.items, {}, lessThanBytes);
     std.mem.sortUnstable([]const u8, literals_list.items, {}, lessThanBytes);
-    return ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings_list.items, .enum_literals = literals_list.items });
+    const node = try ctx.allocNode(.{ .kind = .enum_, .enum_strings = strings_list.items, .enum_literals = literals_list.items });
+    if (ctx.hit_unsettled) {
+        const saved_items = try arena.dupe(std.json.Value, items);
+        try ctx.deferred_enums.append(arena, .{
+            .node = node,
+            .items = saved_items,
+            .siblings = siblings,
+        });
+    }
+    return node;
+}
+
+/// Re-filter `enum`/`const` nodes whose sibling check touched an in-progress cyclic `$ref` slot
+/// (which stood in as `.any` during parsing), iterating to a bounded fixed point now that every
+/// `$ref` slot holds its final `Node`.
+fn resolveDeferredEnums(ctx: *Ctx) ParseError!void {
+    if (ctx.deferred_enums.items.len == 0) return;
+    const arena = ctx.arena;
+    const prev_track = ctx.track_unsettled;
+    ctx.track_unsettled = false;
+    defer ctx.track_unsettled = prev_track;
+
+    while (true) {
+        var changed = false;
+        for (ctx.deferred_enums.items) |*de| {
+            if (de.node.kind == .never) continue;
+            try ctx.consumeVisit();
+            const prev_total = de.node.enum_strings.len + de.node.enum_literals.len;
+            var kept: usize = 0;
+            for (de.items) |v| {
+                try ctx.consumeVisit();
+                if (!try de.siblings.matches(ctx, v)) continue;
+                de.items[kept] = v;
+                kept += 1;
+            }
+            de.items = de.items[0..kept];
+            if (kept == 0) {
+                de.node.* = .{ .kind = .never };
+                if (prev_total != 0) changed = true;
+            } else if (kept < prev_total) {
+                var strings_list: std.ArrayListUnmanaged([]const u8) = .empty;
+                var literals_list: std.ArrayListUnmanaged([]const u8) = .empty;
+                for (de.items) |v| {
+                    if (v == .string) {
+                        const duped = try arena.dupe(u8, v.string);
+                        try strings_list.append(arena, duped);
+                    } else {
+                        const lit = try canonicalEnumJson(ctx, v);
+                        try literals_list.append(arena, lit);
+                    }
+                }
+                std.mem.sortUnstable([]const u8, strings_list.items, {}, lessThanBytes);
+                std.mem.sortUnstable([]const u8, literals_list.items, {}, lessThanBytes);
+                de.node.* = .{
+                    .kind = .enum_,
+                    .enum_strings = strings_list.items,
+                    .enum_literals = literals_list.items,
+                };
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+}
+
+/// Restore container `.never` invariants after deferred cyclic-`$ref` enums settle (before `computeMinDepths`).
+fn pruneNeverNodes(arena: std.mem.Allocator, nodes: []*Node) ParseError!void {
+    var iter: usize = 0;
+    while (iter <= nodes.len) : (iter += 1) {
+        var changed = false;
+        for (nodes) |n| {
+            switch (n.kind) {
+                .any_of => {
+                    var live: usize = 0;
+                    for (n.any_of_options) |opt| {
+                        if (opt.kind != .never) live += 1;
+                    }
+                    if (live == 0) {
+                        n.* = .{ .kind = .never };
+                        changed = true;
+                    } else if (live < n.any_of_options.len) {
+                        const kept = try arena.alloc(*const Node, live);
+                        var k: usize = 0;
+                        for (n.any_of_options) |opt| {
+                            if (opt.kind != .never) {
+                                kept[k] = opt;
+                                k += 1;
+                            }
+                        }
+                        n.any_of_options = kept;
+                        changed = true;
+                    }
+                },
+                .array => {
+                    if (n.arr_items) |it| {
+                        if (it.kind == .never) {
+                            if ((n.arr_min_items orelse 0) > 0) {
+                                n.* = .{ .kind = .never };
+                            } else {
+                                n.arr_items = null;
+                                n.arr_max_items = 0;
+                            }
+                            changed = true;
+                        }
+                    }
+                },
+                .object => {
+                    var must_fail = false;
+                    var open: u32 = 0;
+                    for (n.obj_properties) |p| {
+                        if (p.schema.kind == .never) {
+                            if (p.required) must_fail = true;
+                        } else {
+                            open += 1;
+                        }
+                    }
+                    if (must_fail) {
+                        n.* = .{ .kind = .never };
+                        changed = true;
+                        continue;
+                    }
+                    if (n.obj_open != open) {
+                        n.obj_open = open;
+                        changed = true;
+                    }
+                    if (n.obj_additional) {
+                        if (n.obj_additional_schema) |s| {
+                            if (s.kind == .never) {
+                                n.obj_additional = false;
+                                n.obj_additional_schema = null;
+                                changed = true;
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        if (!changed) break;
+    }
+}
+
+fn canonicalEnumJson(ctx: *Ctx, value: std.json.Value) ParseError![]const u8 {
+    return canonicalJson(ctx, value) catch |err| return switch (err) {
+        error.InvalidSchema => if (ctx.budget.exhausted() or (ctx.detail != null and ctx.detail.?.len > 0))
+            error.InvalidSchema
+        else
+            ctx.invalid("an 'enum' value nests deeper than {d}", .{max_schema_depth}),
+        else => err,
+    };
 }
 
 /// Render a `std.json.Value` to canonical JSON text (no extraneous whitespace).
@@ -1061,7 +1271,7 @@ fn writeCanonical(ctx: *Ctx, buf: *std.ArrayListUnmanaged(u8), value: std.json.V
         .string => |s| try writeJsonString(arena, buf, s),
         .array => |arr| {
             if (arr.items.len > ctx.budget.limit -| ctx.budget.visited) {
-                return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+                return ctx.failBudget();
             }
             try buf.append(arena, '[');
             for (arr.items, 0..) |item, i| {
@@ -1072,7 +1282,7 @@ fn writeCanonical(ctx: *Ctx, buf: *std.ArrayListUnmanaged(u8), value: std.json.V
         },
         .object => |o| {
             if (o.count() > ctx.budget.limit -| ctx.budget.visited) {
-                return ctx.invalid("schema exceeds maximum node visit budget ({d})", .{ctx.budget.limit});
+                return ctx.failBudget();
             }
             try buf.append(arena, '{');
             // Sorted keys for deterministic output

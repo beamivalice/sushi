@@ -300,7 +300,7 @@ test "hy4.1 config: strict validation covers dense_layers, kv_lora, indexer, rop
     try expectError(error.UnsupportedHy4Config, parseEdited("\"image_newline_token_id\": 120121", "\"image_newline_token_id\": 120832"));
 }
 
-test "hy4.1 engram: declared per-head prime order propagates to runtime Hash.init and rejects seed overflow" {
+test "hy4.1 engram: declared per-head prime order propagates to runtime Hash.initWithPrimes and rejects seed overflow" {
     const engram_types = @import("../engram_types.zig");
     // Swap the first two primes in module "2" while preserving the exact row sum.
     const c = try parseEdited(
@@ -311,16 +311,16 @@ test "hy4.1 engram: declared per-head prime order propagates to runtime Hash.ini
     try testing.expectEqual(@as(u64, 10312007), c.engram.primes[0][1]);
 
     var geo = c.engram.toGeometry(120818);
-    try testing.expect(geo.has_explicit_primes);
-    try testing.expectEqual(@as(u64, 10312021), geo.primes[0][0]);
-    try testing.expectEqual(@as(u64, 10312007), geo.primes[0][1]);
+    const explicit_primes = c.engram.explicitPrimes();
+    try testing.expectEqual(@as(u64, 10312021), explicit_primes[0][0]);
+    try testing.expectEqual(@as(u64, 10312007), explicit_primes[0][1]);
 
-    const h = try engram_types.Hash.init(geo, 120002);
+    const h = try engram_types.Hash.initWithPrimes(geo, 120002, &explicit_primes);
     try testing.expectEqual(@as(u64, 10312021), h.primes[0][0]);
     try testing.expectEqual(@as(u64, 10312007), h.primes[0][1]);
     try testing.expectEqual(@as(u64, 10312021), h.offsets[0][1]);
 
-    // V3-20: Hash.init also refuses derived seed overflow directly.
+    // V3-20: Hash.initWithPrimes also refuses derived seed overflow directly.
     geo.seed = std.math.maxInt(u32);
-    try expectError(error.EngramGeometry, engram_types.Hash.init(geo, 120002));
+    try expectError(error.EngramGeometry, engram_types.Hash.initWithPrimes(geo, 120002, &explicit_primes));
 }

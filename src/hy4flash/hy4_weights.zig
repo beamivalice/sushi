@@ -243,8 +243,9 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
         }
     }
     const geo = e.toGeometry(c_max + 1);
+    const explicit_primes = e.explicitPrimes();
     const pad_comp = if (e.pad_id < ctx.token_map.*.len) ctx.token_map.*[e.pad_id] else e.pad_id;
-    ctx.hash.* = try engram_mod.Hash.init(geo, pad_comp);
+    ctx.hash.* = try engram_mod.Hash.initWithPrimes(geo, pad_comp, &explicit_primes);
     ctx.engram_store.* = try ctx.gpa.alloc(EngramW, e.n);
     for (ctx.engram_store.*) |*store| {
         store.disk = null;

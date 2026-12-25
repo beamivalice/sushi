@@ -2955,3 +2955,78 @@ test "repro: a1-long-local-ref resolves $defs $ref segments longer than 256 byte
     try testing.expect(try conforms(a, schema_esc, "false"));
     try testing.expect(!try conforms(a, schema_esc, "null"));
 }
+
+test "repro: cyclic $ref in enum siblings respects visit budget and re-filters resolved refs" {
+    const a = testing.allocator;
+
+    // 1. Self-referential 2-branch anyOf $ref + enum must fail fast on visit budget (never hang).
+    {
+        const bad_anyof =
+            \\{"$defs":{"a":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/a"}]}},"type":"array","items":{"$ref":"#/$defs/a"},"enum":[[1]]}
+        ;
+        const v = try std.json.parseFromSlice(std.json.Value, a, bad_anyof, .{});
+        defer v.deinit();
+        var detail: schema_mod.Detail = .{};
+        const got = schema_mod.parseExplained(a, v.value, &detail);
+        if (got) |ok| {
+            var owned = ok;
+            owned.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidSchema, err);
+            try testing.expect(std.mem.indexOf(u8, detail.text(), "budget") != null);
+        }
+    }
+
+    // 2. Self-referential array enum where no member conforms collapses to `.never` and fails schema.
+    {
+        const self_arr = "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"enum\":[[123]]}";
+        if (parseSchema(a, self_arr)) |ok| {
+            var owned = ok;
+            owned.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidSchema, err);
+        }
+    }
+
+    // 3. Self-referential array enum with a valid base case keeps conforming values and rejects invalid ones.
+    {
+        const self_arr_ok = "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"enum\":[[],[123],[[]]]}";
+        try testing.expect(try conforms(a, self_arr_ok, "[]"));
+        try testing.expect(try conforms(a, self_arr_ok, "[[]]"));
+        try testing.expect(!try conforms(a, self_arr_ok, "[123]"));
+    }
+
+    // 4. Mutually-recursive object property enum rejects values violating the resolved root ref.
+    {
+        const mutual_obj =
+            \\{"type":"object","properties":{"x":{"type":"object","properties":{"back":{"$ref":"#"}},"enum":[{"back":42}]}}}
+        ;
+        try testing.expect(try conforms(a, mutual_obj, "{}"));
+        try testing.expect(!try conforms(a, mutual_obj, "{\"x\":{\"back\":42}}"));
+    }
+
+    // 5. const+enum intersection enforces visit budget upfront and sets detail on deep nesting.
+    {
+        var deep: std.ArrayListUnmanaged(u8) = .empty;
+        defer deep.deinit(a);
+        try deep.appendSlice(a, "{\"const\":");
+        for (0..schema_mod.max_schema_depth + 4) |_| try deep.append(a, '[');
+        try deep.append(a, '1');
+        for (0..schema_mod.max_schema_depth + 4) |_| try deep.append(a, ']');
+        try deep.appendSlice(a, ",\"enum\":[1]}");
+        const v = try std.json.parseFromSlice(std.json.Value, a, deep.items, .{});
+        defer v.deinit();
+        var detail: schema_mod.Detail = .{};
+        const got = schema_mod.parseExplained(a, v.value, &detail);
+        if (got) |ok| {
+            var owned = ok;
+            owned.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            try testing.expectEqual(error.InvalidSchema, err);
+            try testing.expect(detail.text().len > 0);
+        }
+    }
+}

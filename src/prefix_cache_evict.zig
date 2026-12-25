@@ -162,6 +162,39 @@ fn pickRowHoldingVictimTrimIdx(allow: u64, limit: usize, list: []const SSMCheckp
     return null;
 }
 
+/// Budget trim selector for `points_hold_state` entries (e.g. Mistral-5) whose growing 2-D `uint8`
+/// attention rows live on the newest row-holding checkpoint rather than `KVCacheSnapshot`: prices
+/// lean checkpoints at their post-slice byte size (`slicedRowHolderBytes`) so oversized commits can
+/// trim back to an earlier lean restore point (such as prompt-end) and materialize its rows via
+/// `truncateCheckpointsCap -> sliceRowHolderOntoLean`.
+pub fn trimLenForRowHoldingBudget(budget: u64, limit: usize, list: []const SSMCheckpoint, shed_allowed: bool) ?usize {
+    var holder_idx: ?usize = null;
+    var hi = list.len;
+    while (hi > 0) {
+        hi -= 1;
+        if (!list[hi].isReleased() and !list[hi].lean and list[hi].layers.len > 0 and checkpointRowBytes(list[hi .. hi + 1]) > 0) {
+            holder_idx = hi;
+            break;
+        }
+    }
+    const h_idx = holder_idx orelse return null;
+    const holder = &list[h_idx];
+    var k = list.len;
+    while (k > 0) {
+        k -= 1;
+        const cp = &list[k];
+        if (cp.isReleased() or cp.pos > limit or cp.pos < MIN_CANCELLED_COMMIT_TOKENS or cp.pos > holder.pos) continue;
+        var total = if (cp.lean) slicedRowHolderBytes(holder, cp) else ssmCheckpointBytes(cp);
+        if (!shed_allowed) {
+            for (list[0..k]) |*prev| {
+                if (!prev.isReleased()) total +|= ssmCheckpointBytes(prev);
+            }
+        }
+        if (total <= budget) return cp.pos;
+    }
+    return null;
+}
+
 fn sliceRowHolderOntoLean(dst: *SSMCheckpoint, holder: *const SSMCheckpoint, stream: mlx.mlx_stream) !void {
     if (!dst.lean) return;
     if (dst.pos == 0 or dst.pos > holder.pos or dst.layers.len != holder.layers.len) return error.InvalidShape;
@@ -490,17 +523,28 @@ pub fn truncateCheckpointsCap(allocator: std.mem.Allocator, cps: []SSMCheckpoint
     const shrunk = allocator.dupe(SSMCheckpoint, cps[0..kept]) catch return error.CheckpointListCopyFailed;
     errdefer allocator.free(shrunk);
     if (kept > 0 and kept < cps.len) {
-        if (checkpointHasQsaPooled(&cps[cps.len - 1])) {
-            sliceQsaHistoryOntoCheckpoint(&shrunk[kept - 1], &cps[cps.len - 1], shrunk[kept - 1].pos, s) catch
-                return error.QsaHistorySliceFailed;
-        } else if (shrunk[kept - 1].lean) {
-            var hi = cps.len;
-            while (hi > kept) {
-                hi -= 1;
-                if (!cps[hi].isReleased() and !cps[hi].lean and cps[hi].layers.len > 0 and checkpointRowBytes(cps[hi .. hi + 1]) > 0) {
-                    sliceRowHolderOntoLean(&shrunk[kept - 1], &cps[hi], s) catch
-                        return error.QsaHistorySliceFailed;
-                    break;
+        var target_idx: ?usize = null;
+        var ti = kept;
+        while (ti > 0) {
+            ti -= 1;
+            if (!shrunk[ti].isReleased()) {
+                target_idx = ti;
+                break;
+            }
+        }
+        if (target_idx) |idx| {
+            if (checkpointHasQsaPooled(&cps[cps.len - 1])) {
+                sliceQsaHistoryOntoCheckpoint(&shrunk[idx], &cps[cps.len - 1], shrunk[idx].pos, s) catch
+                    return error.QsaHistorySliceFailed;
+            } else if (shrunk[idx].lean) {
+                var hi = cps.len;
+                while (hi > kept) {
+                    hi -= 1;
+                    if (!cps[hi].isReleased() and !cps[hi].lean and cps[hi].layers.len > 0 and checkpointRowBytes(cps[hi .. hi + 1]) > 0) {
+                        sliceRowHolderOntoLean(&shrunk[idx], &cps[hi], s) catch
+                            return error.QsaHistorySliceFailed;
+                        break;
+                    }
                 }
             }
         }
@@ -1201,6 +1245,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.media_start = null;
                 e.vision_key = 0;
             }
+            if (e.disk_restored) |dr| {
+                if (dr.rows > tl) e.disk_restored = null;
+            }
             e.kv_bytes = new_bytes;
             self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + new_bytes;
             log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{
@@ -1276,6 +1323,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (e.media_start != null) {
                 e.media_start = null;
                 e.vision_key = 0;
+            }
+            if (e.disk_restored) |dr| {
+                if (dr.rows > tl) e.disk_restored = null;
             }
             e.kv_bytes = ssm;
             self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + ssm;

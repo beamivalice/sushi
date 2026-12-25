@@ -1005,6 +1005,8 @@ pub fn writeThrough(
                         break :blk false;
                     }) {
                         lent_cp = &cps[i];
+                    } else {
+                        return true;
                     }
                 }
                 break;
