@@ -402,6 +402,10 @@ pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usiz
     return base_step;
 }
 
+pub fn macroPrefillCaptures(xfm: *const Trunk) bool {
+    return vtable.get(xfm.arch).runtime.macro_prefill_captures;
+}
+
 /// Forwards a host token-ID slice for macro-prefill architectures that split the span into sub-batches internally.
 pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !?mlx.mlx_array {
     if (vtable.get(xfm.arch).runtime.forward_macro_prefill_ids) |f| return try f(xfm.toOpaque(), ctx, ids).unwrap();

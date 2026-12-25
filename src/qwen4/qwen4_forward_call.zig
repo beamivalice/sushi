@@ -60,6 +60,8 @@ pub const Sigs = struct {
     pub const forwardQwen4With = fn (*Trunk, *ForwardCtx, mlx.mlx_array) anyerror!mlx.mlx_array;
     pub const forwardQwen4DecodeRows = fn (*Trunk, []const u32, []const *ForwardCtx, ?*?[]mlx.mlx_array) anyerror![]mlx.mlx_array;
     pub const forwardQwen4PrefillRows = fn (*Trunk, []const mlx.mlx_array, []const *ForwardCtx, []const *model_handle.PrefilledRow) anyerror!void;
+    pub const macroPrefillChunkMax = fn (*const Trunk, *const ForwardCtx, usize) usize;
+    pub const forwardMacroPrefill = fn (*Trunk, *ForwardCtx, []const i32) anyerror!void;
     pub const forwardQwen4VerifyRows = fn (*Trunk, []const mlx.mlx_array, []const *ForwardCtx, []mlx.mlx_array, []mlx.mlx_array, []mlx.mlx_array) anyerror!void;
     pub const forwardMoeBatchedDecode = fn (*Trunk, []const u32, []const *ForwardCtx, []const u32, ?*?[]mlx.mlx_array) anyerror![]mlx.mlx_array;
     pub const qwen4VerifyRowsEligible = fn (*Trunk, []const mlx.mlx_array, []const *ForwardCtx) bool;
@@ -143,6 +145,12 @@ pub fn forwardQwen4DecodeRows(self: *Trunk, next_tokens: []const u32, ctxs: []co
 }
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, rows: []const *model_handle.PrefilledRow) anyerror!void {
     return call("forwardQwen4PrefillRows", .{ self, token_rows, ctxs, rows });
+}
+pub fn macroPrefillChunkMax(self: *const Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
+    return call("macroPrefillChunkMax", .{ self, ctx, base_step });
+}
+pub fn forwardMacroPrefill(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) anyerror!void {
+    return call("forwardMacroPrefill", .{ self, ctx, ids });
 }
 pub fn forwardQwen4VerifyRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array, out_last: []mlx.mlx_array, out_all: []mlx.mlx_array) anyerror!void {
     return call("forwardQwen4VerifyRows", .{ self, token_rows, ctxs, out_logits, out_last, out_all });

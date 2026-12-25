@@ -233,6 +233,26 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
     }
     return self.moeRoutingUncompiled(router_logits, k);
 }
+
+/// The exact softmax route of a wide streamed chunk, its weights in `x`'s dtype. Caller frees both arrays.
+pub fn moeWideRoute(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !MoeRouting {
+    const logits = try moeRouterLogits(self, x, mw);
+    defer _ = mlx.mlx_array_free(logits);
+    var routed = try computeMoeRouting(self, logits, null, routingScoreDtype(false, mlx.mlx_array_dtype(logits)));
+    errdefer {
+        _ = mlx.mlx_array_free(routed.inds);
+        _ = mlx.mlx_array_free(routed.norm_scores);
+    }
+    if (mlx.mlx_array_dtype(routed.norm_scores) != mlx.mlx_array_dtype(x)) {
+        var cast = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cast);
+        try mlx.check(mlx.mlx_astype(&cast, routed.norm_scores, mlx.mlx_array_dtype(x), self.s));
+        _ = mlx.mlx_array_free(routed.norm_scores);
+        routed.norm_scores = cast;
+    }
+    return routed;
+}
+
 // ── Sparse MoE MLP ──
 
 pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: u64, mw: *const MoeMlpWeights) !?mlx.mlx_array {
