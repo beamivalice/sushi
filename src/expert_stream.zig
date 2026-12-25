@@ -1294,6 +1294,27 @@ pub const Engine = struct {
         return true;
     }
 
+    /// Thread-safe snapshot of the running prefetcher's credit, or `null` when stopped.
+    pub fn prefetchCredit(self: *const Engine) ?PrefetchCredit {
+        const pf = self.prefetcher orelse return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pf.mu.lockUncancelable(io);
+        defer pf.mu.unlock(io);
+        return pf.credit;
+    }
+
+    pub fn attachTestFillPool(self: *Engine) !void {
+        std.debug.assert(self.io_pool == null);
+        self.io_pool = try io_mod.FillPool.create(self.allocator, .{ .workers = 1, .bounce_cap = 64 * 1024, .coalesce_max = prefetch_mod.COALESCE_MAX });
+    }
+
+    pub fn destroyTestFillPool(self: *Engine) void {
+        if (self.io_pool) |pool| {
+            pool.destroy();
+            self.io_pool = null;
+        }
+    }
+
     pub fn poolBytes(self: *const Engine, li: u16) u64 {
         return borrow_ops.poolBytes(self, li);
     }
