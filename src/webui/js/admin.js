@@ -459,6 +459,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
     if (spec.name === "engram_cache_rows" || spec.name === "engram_resident_scales") return "Auto";
+    if (spec.name === "ssd_prefetch" && m.defaults?.ssd_prefetch == null) return "Default (0)";
     if (spec.name === "yarn_factor") return "Model default";
     if (spec.name === "loop") return "Default (Off)";
     if (spec.name === "loop_depth") {
@@ -1097,6 +1098,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const opts = names.map(([v, text]) => h("option", { value: v, text }));
       const node = h("select", { "aria-label": label, onchange: () => onChange() }, ...opts);
       const extra = h("option", { value: "\0" });
+      let lockedFlag;
       return {
         node,
         get: () => node.value,
@@ -1109,7 +1111,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         },
         lock: (on, flag) => {
           node.disabled = on;
-          if (!on) { extra.remove(); return; }
+          if (!on) { lockedFlag = undefined; extra.remove(); return; }
+          lockedFlag = flag;
           if (flag === undefined) return;
           setText(extra, flagShown(spec, flag));
           if (extra.parentNode !== node) node.append(extra);
@@ -1118,15 +1121,23 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         costs: (limits, mode) => {
           const lim = limits?.[key], meta = limits?.engram_resident_scales;
           const auto = (v) => limits.engram_cache_rows?.auto_scales?.[v] ?? meta?.auto_on;
+          const labelFor = (v, title) => {
+            const resident = mode ? !isOff(mode) : auto(v);
+            const bill = (!resident && lim?.disk_bytes) || lim?.bytes;
+            return adminRamLabel(title, bill?.[v || "auto"]);
+          };
           opts.forEach((opt, i) => {
             const [v, title] = names[i];
             const excluded = !!(v && lim?.choices && !lim.choices.includes(v));
             setHidden(opt, excluded);
             opt.disabled = excluded;
-            const resident = mode ? !isOff(mode) : auto(v);
-            const bill = (!resident && lim?.disk_bytes) || lim?.bytes;
-            setText(opt, adminRamLabel(title, bill?.[v || "auto"]));
+            setText(opt, excluded ? `${title} (not for this model)` : labelFor(v, title));
           });
+          if (lockedFlag !== undefined && extra.parentNode === node) {
+            const fk = lockedFlag === "auto" ? "" : adminFileText(lockedFlag, key);
+            const hit = names.find(([v]) => v === fk);
+            setText(extra, hit ? labelFor(hit[0], hit[1]) : flagShown(spec, lockedFlag));
+          }
         },
       };
     }
@@ -1383,6 +1394,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
     if (key === "ssd_prefetch" && !locked && !why && !P.errors[key] && text.trim() === "auto") hint = "Adaptive (starts at 65%)";
+    if (key === "engram_cache_rows" && !locked && !why && text && lim?.choices && !lim.choices.includes(text)) hint = `${choiceLabel(key, text)} is not available for this model; pick a supported size.`;
     if (key === "expert_cache_bias" && !locked && text !== "" && S.spec.choices && !S.spec.choices.includes(text)) hint = `Custom value (${text}); pick a preset to replace.`;
     if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
     if (key === "loop_exit_cos" && !locked && !why && !P.errors[key] && text !== "") {
@@ -2315,7 +2327,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
           delete per(F.id).errors[key];
           delete per(F.id).badInput[key];
           delete per(F.id).refused[key];
-          F.sets.get(key)?.control?.node?.removeAttribute?.("aria-invalid");
+          controlInput(F.sets.get(key)?.control)?.removeAttribute?.("aria-invalid");
           toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
         } catch (e) { failToast("Remove", e); }
       });

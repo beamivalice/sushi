@@ -1277,13 +1277,21 @@ pub const Engine = struct {
         }
     }
 
-    pub fn setPrefetchCredit(self: *Engine, credit: PrefetchCredit) void {
-        if (self.prefetcher) |pf| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            pf.mu.lockUncancelable(io);
-            pf.credit = credit;
-            pf.mu.unlock(io);
+    /// Replaces the running prefetcher's credit. When `credit.max_bps <= 0`, reuses the existing
+    /// finite positive `max_bps` probed at load time (returns `false` when no prefetcher or valid
+    /// `max_bps` exists).
+    pub fn setPrefetchCredit(self: *Engine, credit: PrefetchCredit) bool {
+        const pf = self.prefetcher orelse return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pf.mu.lockUncancelable(io);
+        defer pf.mu.unlock(io);
+        var next = credit;
+        if (!(next.max_bps > 0)) {
+            if (!(pf.credit.max_bps > 0 and std.math.isFinite(pf.credit.max_bps))) return false;
+            next.max_bps = pf.credit.max_bps;
         }
+        pf.credit = next;
+        return true;
     }
 
     pub fn poolBytes(self: *const Engine, li: u16) u64 {

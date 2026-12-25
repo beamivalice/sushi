@@ -2274,15 +2274,21 @@ pub fn applyModelEditsOnEntryWithResolver(
                         const lead: u8 = if (entry.handle) |h| arch_handle.prefetchLeadRows(h) else 0;
                         if (lead == 0) continue;
                         eng.prefetchQuiesce();
-                        const probe_rate = eng.probeReadRate() catch continue;
-                        if (probe_rate.max_bps <= 0) continue;
                         const Credit = @import("expert_stream_types.zig").PrefetchCredit;
                         const targets = eng.prefetchTargets(lead);
-                        const new_credit = if (new_auto)
-                            Credit.initAuto(new_pct, probe_rate.max_bps, targets)
+                        const template = if (new_auto)
+                            Credit.initAuto(new_pct, 0, targets)
                         else
-                            Credit.init(new_pct, probe_rate.max_bps, targets);
-                        eng.setPrefetchCredit(new_credit);
+                            Credit.init(new_pct, 0, targets);
+                        if (!eng.setPrefetchCredit(template)) {
+                            const probe_rate = eng.probeReadRate() catch continue;
+                            if (probe_rate.max_bps <= 0) continue;
+                            const probed = if (new_auto)
+                                Credit.initAuto(new_pct, probe_rate.max_bps, targets)
+                            else
+                                Credit.init(new_pct, probe_rate.max_bps, targets);
+                            if (!eng.setPrefetchCredit(probed)) continue;
+                        }
                     } else {
                         // Turning `0 -> >0` (or `0 -> auto`) requires arch-side router bias init and Cooler plan lead-row matching.
                         continue;
@@ -7077,17 +7083,22 @@ test "settings api: ssd_prefetch accepts auto and 0..100, rejects floats/out-of-
     const zero_plan = parseRequest(ar, "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":0}}").ok;
     try testing.expectEqual(@as(i64, 0), zero_plan.model_edits[0].value.?.integer);
 
-    // Invalid POSTs: float 6.5, negative -1, >100, numeric string "40".
+    // Invalid POSTs: float 6.5, negative -1, >100, numeric string "40", wrong case "AUTO", empty string, bool.
     for ([_][]const u8{
         "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":6.5}}",
         "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":-1}}",
         "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":101}}",
         "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":\"40\"}}",
+        "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":\"AUTO\"}}",
+        "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":\"\"}}",
+        "{\"model\":\"pack\",\"set\":{\"ssd_prefetch\":true}}",
     }) |bad_body| {
         const rej = parseRequest(ar, bad_body).rejected;
         try testing.expectEqual(@as(u16, 400), rej.status);
         try testing.expectEqualStrings("invalid_setting", rej.err_type);
     }
+    var exp_buf: [160]u8 = undefined;
+    try testing.expectEqualStrings("auto, or a whole number from 0 to 100", model_settings.expectedText(&exp_buf, model_settings.findKey(&model_settings.model_keys, "ssd_prefetch").?));
 
     // GET /v1/settings renders spec with choices=["auto"], allow_int=true, min=0, max=100,
     // and emits file="auto", loaded_with="auto", defaults=0 cleanly.
@@ -7172,4 +7183,106 @@ test "settings api: engram_cache_rows limits expose 256K and 512K with exact byt
     try testing.expectEqual(@as(i64, @intCast(geo.bytes(256 << 10, true))), bytes.get("256K").?.integer);
     try testing.expectEqual(@as(i64, @intCast(geo.bytes(512 << 10, true))), bytes.get("512K").?.integer);
     try testing.expectEqual(@as(i64, @intCast(geo.bytes(1 << 20, true))), bytes.get("1M").?.integer);
+}
+
+test "settings api: ssd_prefetch live hot-swap matrix preserves probed max_bps, stops prefetcher on 0/null, and guards locks/busy" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const dsv_tag = @import("arch/meta.zig").ofModelType("deepseek_v41") orelse return;
+    const expert_stream = @import("expert_stream_types.zig");
+    const backend = @import("module_root").expert_io_tp_backend;
+    const prefetch_mod = backend.es_prefetch_mod;
+    const io_mod = backend.expert_io;
+    const Credit = expert_stream.PrefetchCredit;
+
+    var reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("dsv", "/tmp/dsv", 1);
+
+    var eng: expert_stream.Engine = .{
+        .allocator = a,
+        .geometry = .{ .layers = 4, .experts = 8, .hidden = 64, .intermediate = 64 },
+        .plan = .{ .resident = false, .slots_per_layer = 4, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0 },
+        .store = .{ .header = .{}, .meta = &.{}, .rate_groups = null },
+        .layers = &.{},
+        .s = .{ .ctx = null },
+        .forward_clock = undefined,
+    };
+    defer eng.stopPrefetcher();
+
+    const pool = try io_mod.FillPool.create(a, .{ .workers = 1, .bounce_cap = 64 * 1024, .coalesce_max = prefetch_mod.COALESCE_MAX });
+    defer pool.destroy();
+    eng.io_pool = pool;
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .expert_layout = .trellis_k4,
+    };
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.arch = dsv_tag;
+    xfm.config = cfg;
+    xfm.expert_stream = &eng;
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.handle = arch_handle.handleOf(&xfm);
+    defer {
+        entry.handle = null;
+        entry.config = null;
+    }
+
+    const empty_locks: model_settings.LaunchLocks = .{};
+
+    // 1. Loaded with 0 (prefetcher == null): 0 -> auto and 0 -> 40 require reload; 0 -> 0 and 0 -> null apply live.
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 40 } }}, &empty_locks).applied);
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 0 } }}, &empty_locks).applied);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .{ .pct = 0 }), cfg.overrides.ssd_prefetch);
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = null }}, &empty_locks).applied);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, null), cfg.overrides.ssd_prefetch);
+
+    // 2. Start a real prefetcher at 40% of 4 GB/s: 40 -> auto hot-swaps credit live without re-probing.
+    try eng.startPrefetch(Credit.init(40, 4e9, 4));
+    cfg.overrides.ssd_prefetch = .{ .pct = 40 };
+    xfm.config.overrides.ssd_prefetch = .{ .pct = 40 };
+
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .auto), cfg.overrides.ssd_prefetch);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .auto), xfm.config.overrides.ssd_prefetch);
+    try testing.expect(eng.prefetcher != null);
+    try testing.expect(eng.prefetcher.?.credit.auto);
+    try testing.expectEqual(@as(f64, @floatFromInt(@import("prefetch_plan.zig").auto_start_pct)), eng.prefetcher.?.credit.pct);
+    try testing.expectEqual(@as(f64, 4e9), eng.prefetcher.?.credit.max_bps);
+    try testing.expectEqual(@as(u32, 9), eng.prefetcher.?.credit.cooldown);
+
+    // 3. auto -> 55 hot-swaps back to fixed credit while keeping probed max_bps.
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 55 } }}, &empty_locks).applied);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .{ .pct = 55 }), cfg.overrides.ssd_prefetch);
+    try testing.expect(!eng.prefetcher.?.credit.auto);
+    try testing.expectEqual(@as(f64, 55), eng.prefetcher.?.credit.pct);
+    try testing.expectEqual(@as(f64, 4e9), eng.prefetcher.?.credit.max_bps);
+
+    // 4. Launch lock, CLI flag (`cfg.ssd_prefetch != null`), and busy entry (`refcount > 0`) all block live mutation.
+    var locked: model_settings.LaunchLocks = .{};
+    locked.modelMut("ssd_prefetch").pin("auto", .{});
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 0 } }}, &locked).applied);
+    cfg.ssd_prefetch = .auto;
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 0 } }}, &empty_locks).applied);
+    cfg.ssd_prefetch = null;
+    entry.refcount.store(1, .release);
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 0 } }}, &empty_locks).applied);
+    entry.refcount.store(0, .release);
+    try testing.expect(eng.prefetcher != null);
+
+    // 5. 55 -> 0 stops the prefetcher live; subsequent 0 -> auto requires reload.
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .integer = 0 } }}, &empty_locks).applied);
+    try testing.expect(eng.prefetcher == null);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, .{ .pct = 0 }), cfg.overrides.ssd_prefetch);
+    try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+
+    // 6. auto -> null (clear override back to default 0) also stops the prefetcher live.
+    try eng.startPrefetch(Credit.initAuto(65, 4e9, 4));
+    cfg.overrides.ssd_prefetch = .auto;
+    try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "ssd_prefetch", .value = null }}, &empty_locks).applied);
+    try testing.expect(eng.prefetcher == null);
+    try testing.expectEqual(@as(?model_settings.SsdPrefetchMode, null), cfg.overrides.ssd_prefetch);
 }

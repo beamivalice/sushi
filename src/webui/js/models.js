@@ -620,8 +620,10 @@
       const loadedRaw = m.loaded_with?.ssd_prefetch ?? m.defaults?.ssd_prefetch ?? 0;
       const loadedActive = loadedRaw === "auto" || Number(loadedRaw) > 0;
       const effNext = t === "" ? String(m.defaults?.ssd_prefetch ?? 0) : t;
-      const nextOff = effNext === "0";
-      const nextActive = effNext === "auto" || (/^\d+$/.test(effNext) && Number(effNext) > 0 && Number(effNext) <= 100);
+      const isInt = /^[+-]?\d+$/.test(effNext);
+      const n = isInt ? Number(effNext) : NaN;
+      const nextOff = isInt && n === 0;
+      const nextActive = effNext === "auto" || (isInt && n > 0 && n <= 100);
       if (nextOff || (loadedActive && nextActive)) return "now";
     }
     return "next-load";

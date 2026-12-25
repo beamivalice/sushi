@@ -460,7 +460,9 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             std.fmt.bufPrint(buf, "{s}", .{if (std.mem.eql(u8, spec.name, "workspace_root")) "an absolute path or ~/... directory without '..'" else "an absolute path"})
         else blk: {
             var w = std.Io.Writer.fixed(buf);
-            w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
+            if (spec.choices.len > 1 or (!spec.allow_int and !spec.allow_number)) {
+                w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
+            }
             for (spec.choices, 0..) |c, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c }) catch break :blk error.NoSpaceLeft;
             if (spec.allow_int) w.print(", or a whole number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
             if (spec.allow_number) w.print(", or a number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
@@ -1955,6 +1957,9 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "ssd_prefetch", .v = .{ .integer = -1 } },
         .{ .k = "ssd_prefetch", .v = .{ .float = 6.5 } },
         .{ .k = "ssd_prefetch", .v = .{ .string = "40" } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "AUTO" } },
+        .{ .k = "ssd_prefetch", .v = .{ .string = "" } },
+        .{ .k = "ssd_prefetch", .v = .{ .bool = true } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "med" } },
         .{ .k = "expert_cache_bias", .v = .{ .string = "0.2" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 2.5 } },

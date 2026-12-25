@@ -1719,6 +1719,51 @@ async function main() {
       await page.waitForSelector('.toast');
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'high' } });
     });
+    await scenario('ssd_prefetch supports Auto toggle button, typed percent, inline float validation, and launch-flag lock', {
+      path: '/models#Deep-C',
+      open: { mode: 'advanced' },
+      setup: (s) => {
+        s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'];
+      },
+    }, async ({ page, server }) => {
+      const pf = row('ssd_prefetch');
+      await page.waitForSelector(`${pf} .row-in input`);
+      const input = page.locator(`${pf} .row-in input`);
+      const autoBtn = page.locator(`${pf} .row-in button:text-is("Auto")`);
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'false');
+      await autoBtn.click();
+      assert.equal(await input.inputValue(), 'auto');
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'true');
+      assert.match(await page.textContent(`${pf} .hint`), /Adaptive \(starts at 65%\)/);
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page);
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { ssd_prefetch: 'auto' } });
+      await input.fill('6.5');
+      assert.equal(await autoBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(await input.getAttribute('aria-invalid'), 'true');
+      assert.match(await page.textContent(`${pf} .bad`), /Enter auto or a whole number from 0 to 100/);
+      await input.fill('40');
+      assert.equal(await input.getAttribute('aria-invalid'), 'false');
+      await page.click('.savebar button:text-is("Save")');
+      await settle(page);
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').at(-1).body, { model: 'Deep-C', set: { ssd_prefetch: 40 } });
+    });
+    await scenario('--ssd-prefetch auto launch lock disables both input and Auto button', {
+      path: '/models#Deep-C',
+      open: { mode: 'advanced' },
+      setup: (s) => {
+        s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'];
+        s.state.models[2].settings = allKeys({ ssd_prefetch: keyState({ flag: 'auto', source: 'flag', locked: true }) });
+      },
+    }, async ({ page }) => {
+      const pf = row('ssd_prefetch');
+      await page.waitForSelector(`${pf} .row-in input`);
+      assert.equal(await page.isDisabled(`${pf} .row-in input`), true);
+      assert.equal(await page.isDisabled(`${pf} .row-in button:text-is("Auto")`), true);
+      assert.equal(await page.locator(`${pf} .row-in input`).inputValue(), 'auto');
+      assert.equal(await page.getAttribute(`${pf} .row-in button:text-is("Auto")`, 'aria-pressed'), 'true');
+      assert.match(await page.textContent(pf), /--ssd-prefetch auto/);
+    });
     await scenario('a refused model setting names a label, not a key, and raises no toast', { serverOpts: { limits: true }, path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
       await page.waitForSelector(`${row('max_concurrent')} input`);
       await page.fill(`${row('max_concurrent')} input`, '2');
