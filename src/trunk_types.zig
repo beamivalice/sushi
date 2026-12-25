@@ -4,6 +4,7 @@
 //!
 //! Breaks `arch/vtable.zig -> trunk.zig -> expert_stream.zig` while keeping concrete
 //! `kv_cache` / `ssm_cache` / `ForwardCtx` value layouts directly available to callers.
+const std = @import("std");
 const mlx = @import("tensor.zig");
 const kv_cache = @import("kv_cache.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
@@ -110,6 +111,28 @@ pub const ForwardCtx = struct {
     lazy_ids: bool = false,
     enable_thinking: ?bool = null,
     prefilled: ?*PrefilledRow = null,
+    /// What a macro prefill keeps per sub-batch (`RuntimeTraits.macro_prefill_captures`); null keeps nothing.
+    macro_capture: ?*MacroCapture = null,
+};
+
+/// Per sub-batch output of one macro prefill, in order.
+pub const MacroCapture = struct {
+    allocator: std.mem.Allocator,
+    /// Pre-mixer hidden of every sub-batch, for a draft head's prompt history.
+    want_hidden: bool,
+    hidden: std.ArrayList(mlx.mlx_array) = .empty,
+    /// Restore points at each interior sub-batch end on this absolute grid; 0 takes none.
+    point_grid: usize,
+    /// Absolute position of the group's first row.
+    base: usize,
+    points: std.ArrayList(ssm_cache.SSMCheckpoint) = .empty,
+
+    pub fn deinit(self: *MacroCapture) void {
+        for (self.hidden.items) |a| _ = mlx.mlx_array_free(a);
+        self.hidden.deinit(self.allocator);
+        for (self.points.items) |*p| p.deinit(self.allocator);
+        self.points.deinit(self.allocator);
+    }
 };
 
 /// One prompt's spans inside a packed prefill group, after the joint forwards ran.

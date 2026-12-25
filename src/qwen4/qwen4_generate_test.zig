@@ -5,6 +5,7 @@ const mlx = @import("../tensor.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_forward_call = @import("qwen4_forward_call.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const model_mod = @import("../model.zig");
@@ -2180,4 +2181,85 @@ test "thoughtPointTake activates the owning slot MTP state before marking head c
     try testing.expectEqual(@as(usize, 1), st_a.qsa_marks.slice().len);
     try testing.expectEqual(@as(c_int, 5), st_a.qsa_marks.slice()[0].pos);
     try testing.expectEqual(@as(usize, 0), st_b.qsa_marks.slice().len);
+}
+
+test "qwen4 macro: a grouped prefill leaves the hidden, state and restore points its chunks one by one do (QWEN4_TEST_MODEL)" {
+    const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
+    try mlx.requireGpu();
+    const contract = @import("../cooler_contract_test.zig");
+    const support = @import("qwen4_test_support.zig");
+    const was_enabled = mlx.engine.setEnabled(true);
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const a = testing.allocator;
+    var ld: contract.Load = undefined;
+    try ld.prepare(@import("qwen4_contract.zig"), dir, true);
+    ld.config.stream_mtp_head = true;
+    {
+        errdefer ld.config.deinit(a);
+        var budget: u64 = 1 << 30;
+        const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
+            break @import("../model_load/streaming.zig").planExpertStreamingWith(testing.io, a, &ld.config, dir, budget, false, 0) catch continue;
+        } else return error.TestUnexpectedResult;
+        @import("../billing/budget.zig").applyStreamingPlan(&ld.config, plan, budget);
+        // Fewer experts than a group routes, so every layer reads its union from the SSD.
+        ld.config.expert_cache_bytes = 20 * ld.config.expertLayerCount() * plan.cache.expert_bytes;
+        ld.config.expert_resident = false;
+        if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
+    }
+    try ld.loadLight(dir);
+    defer ld.close();
+    const xfm = ld.xfm;
+    const turn = @import("../arch/handle.zig").turnFor(ld.h, &ld.config);
+    defer turn.end();
+    try testing.expect(!xfm.expert_stream.?.plan.resident);
+
+    const width: usize = @intCast(qwen4_state.ofConst(xfm).plans.?.region_rows);
+    const n = 2 * width + width / 2 + 3;
+    const ids = try a.alloc(i32, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % 50000);
+
+    const solo = try support.Qwen4TestSlot.init(a, ld.config.num_hidden_layers);
+    defer solo.deinit(a);
+    const grouped = try support.Qwen4TestSlot.init(a, ld.config.num_hidden_layers);
+    defer grouped.deinit(a);
+    try testing.expectEqual(4 * width, qwen4_forward_call.macroPrefillChunkMax(xfm, &grouped.ctx, width));
+
+    grouped.bindPass(n);
+    var cap: trunk.MacroCapture = .{ .allocator = a, .want_hidden = true, .point_grid = width, .base = 0 };
+    defer cap.deinit();
+    grouped.ctx.macro_capture = &cap;
+    try qwen4_forward_call.forwardMacroPrefill(xfm, &grouped.ctx, ids);
+    try testing.expectEqual(@as(usize, 3), cap.hidden.items.len);
+    try testing.expectEqual(@as(usize, 2), cap.points.items.len);
+
+    solo.bindPass(n);
+    solo.ctx.skip_lm_head = true;
+    for (cap.hidden.items, 0..) |hid, k| {
+        const at = k * width;
+        const end = @min(at + width, n);
+        const arr = try generate.idsArray(xfm, @ptrCast(ids[at..].ptr), &[_]c_int{ 1, @intCast(end - at) });
+        defer _ = mlx.mlx_array_free(arr);
+        var last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(last);
+        var all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(all);
+        _ = mlx.mlx_array_free(try xfm.forwardWithCaptureAll(&solo.ctx, arr, &last, &all));
+        try support.expectRowsByteEqual(a, xfm.s, all, hid, "hidden");
+        if (k == cap.points.items.len) break;
+        var want = try trunk.captureSsmCheckpoint(a, solo.entries, end, xfm.s);
+        defer want.deinit(a);
+        const got = &cap.points.items[k];
+        try testing.expectEqual(end, got.pos);
+        for (want.layers, got.layers) |*w, *g| {
+            try testing.expectEqual(w.initialized, g.initialized);
+            try testing.expectEqual(w.qsa_rows, g.qsa_rows);
+            try testing.expectEqualSlices(u32, &w.ple_prev, &g.ple_prev);
+            inline for (.{ "conv_state", "ssm_state", "aux_state", "qsa_pooled" }) |f| {
+                try testing.expectEqual(@field(w, f).ctx == null, @field(g, f).ctx == null);
+                if (@field(w, f).ctx != null) try support.expectRowsByteEqual(a, xfm.s, @field(w, f), @field(g, f), f);
+            }
+        }
+    }
+    try support.expectSlotStateEqual(a, xfm.s, solo, grouped, 0);
 }
