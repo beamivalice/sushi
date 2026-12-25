@@ -959,14 +959,14 @@ pub fn restoreDest(env: KvEnv, req_: ReqMut, l: usize, field: usize, row: usize,
     const st = &req_.state[l];
     const sparse = env.layers[l].indexer != null;
     const block: ?Arr = if (sparse) switch (field) {
-        0, 1, 2 => blk: {
+        0, 1, 2 => if (st.rows != null) blk: {
             const keys = sparseKeys(req_.kv.*, st);
             break :blk switch (field) {
                 0 => keys.c,
                 1 => keys.k_pe,
                 else => keys.c_scales,
             };
-        },
+        } else null,
         3 => if (st.pooled) |p| p.buf(0) else null,
         4 => st.open_buf,
         else => null,
@@ -1006,7 +1006,12 @@ pub fn restoreEnd(env: KvEnv, req_: ReqMut, pos: usize, ids: []const u32, rows: 
                 if (st.pooled == null or pos / g > st.pooled.?.cap) return error.Hy4PointMismatch;
                 st.pooled.?.used = pos / g;
             } else if (st.pooled) |*p| p.used = 0;
-            if (pos % g > 0) st.open = try headRows(st.open_buf orelse return error.Hy4PointMismatch, pos % g, env.s);
+            const next_open: ?Arr = if (pos % g > 0)
+                try headRows(st.open_buf orelse return error.Hy4PointMismatch, pos % g, env.s)
+            else
+                null;
+            if (st.open) |o| api.free(o);
+            st.open = next_open;
             continue;
         }
         const w = env.config.window;

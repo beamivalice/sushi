@@ -64,15 +64,8 @@ fn hcKernels(o: *Ops) bool {
     return api.streamIsGpu(o.s);
 }
 
-fn isFloat(a: Arr) bool {
-    return switch (api.dtype(a)) {
-        .float32, .bfloat16, .float16 => true,
-        else => false,
-    };
-}
-
 fn hcTiledApplies(hc: c_int, norm_w: Arr) bool {
-    return (hc == 2 or hc == 4 or hc == 8) and isFloat(norm_w);
+    return (hc == 2 or hc == 4 or hc == 8) and hy4_hc.f32OrBf16(norm_w);
 }
 
 fn hcWeightsF32(o: *Ops, w: Mix) !hck.HcWeights {
@@ -197,7 +190,7 @@ pub fn expandMixNorm(o: *Ops, h: Arr, post: Arr, y: Arr, w: Mix, n: c_int, magni
             const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
             return ownExpanded(o, try hy4_hc.mixExpandNorm(o.s, try o.contiguous(hf), try o.contiguous(y), try o.contiguous(try o.cast(post, .float32)), hw, k, norm_w));
         }
-        if (hcTiledApplies(api.getShape(hf)[1], norm_w) and isFloat(y)) {
+        if (hcTiledApplies(api.getShape(hf)[1], norm_w) and hy4_hc.f32OrBf16(y)) {
             const k = try o.own(try hy4_hc.identityEps(norm_eps, eps, magnitude));
             const r = try hy4_hc.mixExpandIdentity(o.s, hf, y, try o.cast(post, .float32), try hcWeightsF32(o, w), k, hck.shared().hc_mix_tile);
             try ownAll(o, &.{ r.m, r.z });
@@ -237,7 +230,7 @@ pub fn head(o: *Ops, h: Arr, w: Mix, n: c_int, eps: f32, norm_eps: f32) !Arr {
 /// A sublayer's output `y` [T, D] written back into the streams: `h'_c = post_c · y + h_c`, in f32 (llama.cpp keeps
 /// the streams f32; transformers computes this sum in f32 too).
 pub fn expand(o: *Ops, h: Arr, post: Arr, y: Arr) !Arr {
-    if (hcKernels(o) and isFloat(y)) return o.own(try hy4_hc.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
+    if (hcKernels(o) and hy4_hc.f32OrBf16(y)) return o.own(try hy4_hc.expandIdentity(o.s, try o.cast(h, .float32), y, try o.cast(post, .float32)));
     const shape = api.getShape(post);
     const yd = api.getShape(y);
     const weighted = try o.binary(.mul, try o.reshape(post, &.{ shape[0], shape[1], 1 }), try o.reshape(try o.cast(y, .float32), &.{ yd[0], 1, yd[1] }));

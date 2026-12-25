@@ -816,3 +816,151 @@ test "hy4 forward: attendJoinedGated on normal latent=512 bf16 fast path and f32
         }
     }
 }
+
+test "hy4 hc: mixNorm, expandMixNorm, headNorm, and expand fall back cleanly on float16 norm_w and y" {
+    try api.requireGpu();
+    const fwd = @import("hy4_forward.zig");
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    const hc: c_int = 4;
+    const d: c_int = 128;
+    const h = try randArr(&o, &.{ 1, hc, d }, .float32, 1601, 1.0);
+    const post = try randArr(&o, &.{ 1, hc }, .float32, 1602, 1.0);
+    const y_f16 = try randArr(&o, &.{ 1, d }, .float16, 1603, 1.0);
+    const norm_w_f16 = try randArr(&o, &.{d}, .float16, 1604, 0.3);
+    const w_mix: fwd.Mix = .{
+        .fn_ = try randArr(&o, &.{ 2 * hc, hc * d }, .float32, 1605, 0.05),
+        .base = try randArr(&o, &.{2 * hc}, .float32, 1606, 0.1),
+        .scale = try randArr(&o, &.{2}, .float32, 1607, 1.0),
+    };
+    const head_mix: fwd.Mix = .{
+        .fn_ = try randArr(&o, &.{ hc, hc * d }, .float32, 1608, 0.05),
+        .base = try randArr(&o, &.{hc}, .float32, 1609, 0.1),
+        .scale = try randArr(&o, &.{1}, .float32, 1610, 1.0),
+    };
+    const m1 = try fwd.mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-5, norm_w_f16);
+    const e1 = try fwd.expandMixNorm(&o, h, post, y_f16, w_mix, hc, 2.0, 1e-6, 1e-5, norm_w_f16);
+    const h1 = try fwd.headNorm(&o, h, head_mix, hc, 1e-6, 1e-5, norm_w_f16);
+    const x1 = try fwd.expand(&o, h, post, y_f16);
+    try api.evalAll(&.{ m1.x, e1.mixed.x, h1, x1 });
+}
+
+test "hy4 kv: restoreDest rejects null sparse rows without panicking" {
+    const hy4_kv = @import("hy4_kv.zig");
+    const hy4_config = @import("hy4_config.zig");
+    const hy4_weights = @import("hy4_forward_types.zig");
+    const kv_quant = @import("../kv_quant.zig");
+
+    const none_lin = hy4_weights.Lin.dense(api.none);
+    const none_mix: hy4_weights.Mix = .{ .fn_ = api.none, .base = api.none, .scale = api.none };
+    var cfg: hy4_config.Config = .{};
+    cfg.layers = 1;
+    var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+    layers[0] = .{
+        .attn = .{
+            .q_a = none_lin,
+            .q_a_norm = api.none,
+            .q_b = none_lin,
+            .kv_a = none_lin,
+            .kv_a_norm = api.none,
+            .kv_b = api.none,
+            .gate = none_lin,
+            .o = none_lin,
+            .post_norm = api.none,
+            .sinks = api.none,
+        },
+        .geometry = .{ .heads = 1, .nope = 1, .rope = 1, .v = 1, .latent = 1, .theta = 1e4, .eps = 1e-5 },
+        .indexer = .{
+            .query = api.none,
+            .head_weight = api.none,
+            .token_key = api.none,
+            .token_key_norm = api.none,
+            .key_value = api.none,
+            .key_gate = api.none,
+            .ape = api.none,
+            .key_norm = api.none,
+        },
+        .mix_attn = none_mix,
+        .mix_ffn = none_mix,
+        .input_norm = api.none,
+        .post_norm = api.none,
+        .ffn = .{ .dense = .{ .sw = .{ .gate = none_lin, .up = none_lin, .down = none_lin }, .post_norm = api.none } },
+        .engram = null,
+    };
+    const env: hy4_kv.KvEnv = .{
+        .gpa = testing.allocator,
+        .config = cfg,
+        .s = api.nonGpuStream(),
+        .layers = &layers,
+        .head_mix = none_mix,
+        .keep_hidden = false,
+        .token_map = &.{},
+    };
+    var state: [hy4_config.max_layers]hy4_kv.LayerState = @splat(.{});
+    var history: std.ArrayList(u32) = .empty;
+    var pos: usize = 0;
+    var kv = kv_quant.KVQuantConfig.symI8();
+    var last_hidden: ?api.Arr = null;
+    var hidden_fixed: ?api.Arr = null;
+    var last_picks: [hy4_config.max_layers]?hy4_kv.Picks = @splat(null);
+    var picks_fixed: [hy4_config.max_layers][2]?api.Arr = @splat(.{ null, null });
+    var rows_streams: ?api.Arr = null;
+    var key_journal: [hy4_config.max_layers]?api.Arr = @splat(null);
+    var picks_rows: [hy4_config.max_layers][2]?api.Arr = @splat(.{ null, null });
+    var picks_cut: [hy4_config.max_layers]u8 = @splat(0);
+    var picks_held: [hy4_config.max_layers]u8 = @splat(0);
+    var journal_pos: usize = 0;
+    var journal_rows: usize = 0;
+    var live_points: std.ArrayList(hy4_kv.Point) = .empty;
+    var reach: usize = 0;
+    var version: u64 = 0;
+    var epoch: u64 = 0;
+    var mark_fixed: [hy4_config.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(null));
+    var mark_hidden: ?api.Arr = null;
+    var marked: bool = false;
+    var point_fixed: [hy4_kv.point_slots][hy4_config.max_layers][hy4_kv.point_arrays]?api.Arr = @splat(@splat(@splat(null)));
+    var point_hidden: [hy4_kv.point_slots]?api.Arr = @splat(null);
+    var point_take: [hy4_kv.point_slots]u32 = @splat(0);
+    var point_takes: u32 = 0;
+    const req: hy4_kv.ReqMut = .{
+        .gpa = testing.allocator,
+        .state = &state,
+        .history = &history,
+        .pos = &pos,
+        .kv = &kv,
+        .last_hidden = &last_hidden,
+        .hidden_fixed = &hidden_fixed,
+        .last_picks = &last_picks,
+        .picks_fixed = &picks_fixed,
+        .rows_streams = &rows_streams,
+        .key_journal = &key_journal,
+        .picks_rows = &picks_rows,
+        .picks_cut = &picks_cut,
+        .picks_held = &picks_held,
+        .journal_pos = &journal_pos,
+        .journal_rows = &journal_rows,
+        .live_points = &live_points,
+        .reach = &reach,
+        .version = &version,
+        .epoch = &epoch,
+        .mark_fixed = &mark_fixed,
+        .mark_hidden = &mark_hidden,
+        .marked = &marked,
+        .point_fixed = &point_fixed,
+        .point_hidden = &point_hidden,
+        .point_take = &point_take,
+        .point_takes = &point_takes,
+    };
+    const test_expect = @import("../test_expect.zig");
+    for ([_]usize{ 0, 1, 2 }) |field| {
+        try test_expect.expectError(error.Hy4PointMismatch, hy4_kv.restoreDest(env, req, 0, field, 0, .uint8, &.{ 1, 512 }));
+    }
+}

@@ -664,6 +664,7 @@ HY4FLASH_FORWARD_FILES = {
     "src/hy4flash/hy4_front.zig",
     "src/hy4flash/hy4_attn.zig",
     "src/hy4flash/hy4_absorb.zig",
+    "src/hy4flash/hy4_absorb_nax_msl.zig",
     "src/hy4flash/hy4_index.zig",
     "src/hy4flash/hy4_rope.zig",
     "src/hy4flash/hy4_hc.zig",

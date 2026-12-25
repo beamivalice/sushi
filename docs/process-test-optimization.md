@@ -4,7 +4,7 @@ Architecture, profiling snapshot, and pre-PR checklist for keeping Sushi's build
 
 ## Historical M5 Ultra Snapshot (`2026-12-03`, commit `99af57e93`)
 
-Dated baseline on a quiet **Apple M5 Ultra (256 GB)** at commit `99af57e93` (`73` run steps at that commit; current `zig-out/test-plan.json` has `78` run steps), `ReleaseFast -Dfixture-cut=true`, `taskpolicy -a`, `0B/0B` stdout/stderr:
+Dated baseline on a quiet **Apple M5 Ultra (256 GB)** at commit `99af57e93` (`73` run steps at that commit; current `zig-out/test-plan.json` has `75` run steps), `ReleaseFast -Dfixture-cut=true`, `taskpolicy -a`, `0B/0B` stdout/stderr:
 
 | Run | Profile | Compile state | Wall time | Result |
 |---|---|---|---:|---|
@@ -20,7 +20,7 @@ Representative top poles in that snapshot (wall times include slot-pool wait; `M
 
 ### 1. Test Profiles (`-Dtest-profile`) & Resource-Lane `flock` Throttle
 
-Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **78** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-trellis-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
+Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **75** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-trellis-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
 
 - **`.cpu`** — pure host/UI steps (`test-host-*`, `test-trellis-policy-host`, `test-sushibar`): unthrottled, zero Metal locks.
 - **`.gpu`** — steady GPU compute domains (`qwen`, `deepseek`, `mistral5`, `hy4`, `generate`, `load`, `server`, `prefix-cache`, `encoder`, `trellis-trunk`, `cooler-prefill-bill`, `test-kv-offload-gpu`): acquire one GPU slot.

@@ -45,7 +45,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--expert-codebook-table <name>` | auto | `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
 | `--trunk-codebook spec1` | `spec1` | With `--trunk stq`, trunk and `lm_head` codec (only `spec1` accepted) |
 | `--trunk-codebook-table <name>` | `spec1-w15` | With `--trunk stq`, trunk table (only `spec1-w15` accepted) |
-| `--trunk-k 4\|5\|6` | `4` | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` stays K6. Always requires `--trunk stq` |
+| `--trunk-k 4\|5\|6` | `4` (`6` on Hy4.1) | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` stays K6. Always requires `--trunk stq` |
 | `--drafter-k 4\|5\|6` | arch default | DeepSeek-V4.1 (DSpark trunk, inherits trunk) or Hy4.1-Flash (DFly2.1, default `4`; `logit_correction.out_proj` stays `K6`) |
 | `--drafter-experts-k <K>` | `2` | DeepSeek-V4.1 only (`DrafterExpertsKDsv41Only`): DSpark routed experts on PAIR1 grid `1.5..4` in `0.125` steps |
 | `--window <12..16>` | `16` | SPEC1 trellis search window |
@@ -74,7 +74,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--single-buffer` | off | DeepSeek-V4.1 only: disable inter-layer double-buffered trunk prep and async shard writes (lower RAM; same bytes) |
 | `--vision-codec fast8\|bf16` | `fast8` | Hy4.1-Flash only: quantize ViT transformer linears to FAST8 (`sm64_fwht128_v1`, `530 MB` vs `933 MB` BF16) or keep BF16 |
 | `--engram-codec sym_i8\|bf16` | `sym_i8` | Hy4.1-Flash only: transcode Engram tables to `sym_i8_row` (`98 B/row`, `60.24 GiB` vs `118.02 GiB` BF16) or clone BF16 |
-| `--layer-range <lo>..<hi>` | all | Hy4.1-Flash only: encode inclusive layer slice (or `SUSHI_ENCODER_HY4_LAYERS=L,...`; omits DFly/globals/index/config for distributed runs) |
+| `--layer-range <lo>-<hi>` / `<lo>..<hi>` | all | Hy4.1-Flash only: inclusive layer slice `0..41` (or `SUSHI_ENCODER_HY4_LAYERS=L,...`; omits DFly/globals/index/config for distributed runs) |
 | `--identity-hessian` | off | Hy4.1-Flash only: round against `H = I` without `--capture` |
 | `--resume` | off | Continue an interrupted conversion in `--out` |
 

@@ -2,7 +2,7 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — Agent & Project Guide
 
-A native Zig inference server for Apple Silicon (version `1.11.1` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
+A native Zig inference server for Apple Silicon (version `2.0.0-preview2` in `build.zig.zon`; Zig 0.17.1; macOS 26.2+, M1+),
 OpenAI/Anthropic/Gemini HTTP, no serve-time Python; a detached fork of `ddalcu/mlx-serve`, and its guest engine
 (`libsushi_engine.dylib`). **Sushi Cooler** (`src/tensor/`, precompiled `sushi.metallib`) is the sole Metal engine
 (zero MLX).
@@ -14,7 +14,7 @@ Four architectures are registered in `src/arch/registry.zig` (`guest` = mlx-serv
 | `qwen4` | `qwen4_exp`, `qwen4_moe` | Cooler | MTP | shipped, guest |
 | `dsv41` | `deepseek_v41` | Cooler | DSpark | shipped, guest |
 | `mistral5` | `mistral5`, `mistral_large5` | Cooler | MTP | shipped (NemoChonk, 1.11.0+), guest |
-| `hy4flash` | `hy_v4_flash` | Cooler | DFly2.1 | port (`feat/hy41-flash`), guest |
+| `hy4flash` | `hy_v4_flash` | Cooler | DFly2.1 | shipped (Hy4.1-Flash), guest |
 
 - **sushi** is public code: every change ships with its license, NOTICE and docs story.
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,

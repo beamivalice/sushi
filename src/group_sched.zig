@@ -558,7 +558,7 @@ pub fn fillTemplateSlotBoundsMode(
 // A completed draft is paid on both the plain and verify paths. Keep observations pristine.
 fn allocationCost(cost: *const group_policy.GroupCost, n: usize) group_policy.GroupCost {
     var priced = cost.*;
-    if (std.math.isFinite(cost.sunk_draft_ms) and cost.sunk_draft_ms > 0)
+    if (n > 0 and n < priced.plain_ms.len and std.math.isFinite(cost.sunk_draft_ms) and cost.sunk_draft_ms > 0)
         priced.plain_ms[n] = cost.plainAt(n) + cost.sunk_draft_ms;
     return priced;
 }
@@ -607,6 +607,7 @@ pub fn allocateFreeWidths(
     curve: ?VerifyCurve,
 ) void {
     census.* = .{};
+    if (n == 0 or n > max_rows) return;
     var priced = allocationCost(cost, n);
     if (curve) |c| {
         priced.row_ms = VerifyCurve.narrowSlope(priced.row_ms);
@@ -614,7 +615,7 @@ pub fn allocateFreeWidths(
         // regimes. Keep that same bound across sixteen rows for large groups.
         if (n >= 5 and n <= 8 and priced.wide_slope_samples == 0)
             priced.wide_row_ms = VerifyCurve.narrowSlope(priced.wide_row_ms);
-        if (cost.plain_ms[n] <= 0) {
+        if (!(cost.plain_ms[n] > 0)) {
             const paid = cost.sunk_draft_ms;
             priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
         }
@@ -633,16 +634,23 @@ pub fn allocateFreeWidths(
             tokens += survival[i];
         }
     }
+    @memcpy(rows[0..n], trial[0..n]);
     var best_rate: f64 = -1;
-    var best_total: usize = 0;
+    var best_total: usize = total;
     while (true) {
         // The learned wide slope includes all rows since plain. Floor the
         // whole prediction so the cliff is never charged twice.
-        const rate = if (curve) |c|
-            tokens / @max(priced.expectedMs(n, total), base + c.extraMs(n, total) + c.spillMs(total))
-        else
-            group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
-        if (rate > best_rate) {
+        const rate = if (curve) |c| blk: {
+            const est_ms = priced.expectedMs(n, total);
+            const curve_ms = base + c.extraMs(n, total) + c.spillMs(total);
+            const denom = @max(
+                if (std.math.isFinite(est_ms)) est_ms else 0,
+                if (std.math.isFinite(curve_ms)) curve_ms else 0,
+                @as(f64, 1e-3),
+            );
+            break :blk tokens / denom;
+        } else group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
+        if (std.math.isFinite(rate) and rate > best_rate) {
             best_rate = rate;
             best_total = total;
             @memcpy(rows[0..n], trial[0..n]);
@@ -719,6 +727,7 @@ fn pickTemplate(
     probe: bool,
     allow_plain: bool,
 ) TemplatePick {
+    if (n == 0 or n > max_rows) return .{};
     var probe_extra: usize = 0;
     for (target[0..n]) |w| probe_extra += w -| 1;
     const min_dense_extra = @min(probe_extra, group_policy.GroupCost.minDenseExtraRows(n));
@@ -3277,4 +3286,35 @@ test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sig
     );
     try testing.expectEqual(@as(f32, 0.0), prob_slices[0][0]);
     for (prob_slices[0]) |p| try testing.expect(std.math.isFinite(p) and p >= 0.0 and p <= 1.0);
+}
+
+test "group_sched: allocateFreeWidths and allocationCost guard n bounds and non-finite curve terms" {
+    var cost: group_policy.GroupCost = .{ .row_ms = 1.0, .wide_row_ms = 1.0, .sunk_draft_ms = 3.0 };
+    _ = allocationCost(&cost, 0);
+    _ = allocationCost(&cost, max_rows + 1);
+
+    var census: group_policy.AllocCensus = .{};
+    var empty_rows: [0]usize = .{};
+    allocateFreeWidths(&cost, 0, 16, &.{}, &.{}, &.{}, &empty_rows, &census, null);
+    var big_rows: [1]usize = .{99};
+    allocateFreeWidths(&cost, max_rows + 1, 64, &.{}, &.{}, &.{}, &big_rows, &census, null);
+    try testing.expectEqual(@as(usize, 99), big_rows[0]);
+
+    // NaN plain_ms and degenerate/NaN VerifyCurve must never divide by <=0 or leave rows uninitialized.
+    cost.plain_ms[2] = std.math.nan(f64);
+    const bad_curve: VerifyCurve = .{
+        .plain_ms = -5.0,
+        .at16_ms = std.math.nan(f64),
+        .step_ms = std.math.nan(f64),
+        .at24_ms = -10.0,
+        .at32_ms = -20.0,
+    };
+    const probs = [_][]const f32{ &.{ 0.8, 0.7 }, &.{ 0.8, 0.7 } };
+    var rows: [2]usize = undefined;
+    allocateFreeWidths(&cost, 2, 16, &.{ 1, 1 }, &.{ 3, 3 }, &probs, &rows, &census, bad_curve);
+    for (rows) |w| try testing.expect(w >= 1 and w <= 3);
+
+    const empty_tpls: [0][max_rows]u16 = .{};
+    try testing.expect(pickTemplate(0, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
+    try testing.expect(pickTemplate(max_rows + 1, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
 }

@@ -148,6 +148,7 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\  }
         \\  d += a*float(rp[0]) + b*float(rp[1]);
         \\  const float score = simd_sum(d) * 0.0625f;
+        \\  if (!metal::isfinite(score)) continue;
         \\  const float next = metal::max(mx, score);
         \\  const float factor = metal::precise::exp(-metal::abs(mx-score));
         \\  const float old = score > mx ? factor : 1.0f, weight = score > mx ? 1.0f : factor;
@@ -168,18 +169,20 @@ pub fn source(comptime ring: bool, comptime kv8: bool) [:0]const u8 {
         \\if (sg == 3) own = acc[3]; else partial[(sg == 7 ? 3 : sg)*128+96+lane] = acc[3];
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\if (sg < 4) {
-        \\  const float sink = float(sinks[h]);
+        \\  const float sink_raw = float(sinks[h]);
+        \\  const bool sink_fin = metal::isfinite(sink_raw);
+        \\  const float sink = sink_fin ? sink_raw : -INFINITY;
         \\  float top = sink;
         \\  for (int i=0; i<8; ++i) top = metal::max(top, maxima[i]);
-        \\  float denom = metal::precise::exp(sink-top);
+        \\  float denom = sink_fin ? metal::precise::exp(sink-top) : 0.0f;
         \\  F num(0.0f);
         \\  const int col = lane*4+sg;
         \\  for (int i=0; i<8; ++i) {
-        \\    const float w = metal::precise::exp(maxima[i]-top);
+        \\    const float w = (sums[i] > 0.0f) ? metal::precise::exp(maxima[i]-top) : 0.0f;
         \\    denom += w*sums[i];
         \\    num += w*(i == sg ? own : partial[(i == 7 ? sg : i)*128+sg*32+lane]);
         \\  }
-        \\  ((device F*)out)[(h*meta_total+row)*128+col] = num/denom;
+        \\  ((device F*)out)[(h*meta_total+row)*128+col] = (denom > 0.0f) ? (num/denom) : F(0.0f);
         \\}
     ;
 }

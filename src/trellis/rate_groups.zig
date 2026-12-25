@@ -3119,7 +3119,7 @@ const GateUp = struct { gate: GroupPlanes, up: GroupPlanes };
 // Both scans pack live windows first. Each active expert costs one slot for its
 // first window and WIN more for each additional window, even under maximal skew.
 fn packedWindowBound(n: c_int, experts: u32, win: c_int) c_int {
-    if (experts == 0) return 1; // Empty pools still need a nonzero grid.
+    if (n <= 0 or experts == 0 or win <= 0) return 1; // Empty pools still need a nonzero grid.
     const active = @min(n, @as(c_int, @intCast(experts)));
     return active + @divTrunc(n - active, win);
 }
@@ -3879,6 +3879,8 @@ test "exl3 rate groups: sparse routed windows use slot density only off NAX" {
 test "exl3 rate groups: packed window bound covers skew and short groups" {
     const t = std.testing;
     try t.expectEqual(1, packedWindowBound(8, 0, 16));
+    try t.expectEqual(1, packedWindowBound(0, 8, 16));
+    try t.expectEqual(1, packedWindowBound(8, 8, 0));
     try t.expectEqual(32, packedWindowBound(32, 512, 16));
     try t.expectEqual(626, packedWindowBound(2336, 512, 16));
     try t.expectEqual(2, packedWindowBound(17, 1, 16));

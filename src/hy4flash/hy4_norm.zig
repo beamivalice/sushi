@@ -376,3 +376,27 @@ test "hy4 norm: the combine norm with the streams' write-back in its launch give
         try testing.expectEqualSlices(u8, try rawBytes(want), try rawBytes(got));
     };
 }
+
+test "hy4 norm: odd-offset strided slices avoid misaligned vector loads and match contiguous RMS norm" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
+    // Odd element offsets yield byte offsets 2 (bf16) and 4 (f32) while row stride 132 keeps x_off % 4 == 0.
+    const x_f32_buf = try randomArr(&o, &.{ 3, 132 }, .float32, 901, 2);
+    const y_f32_buf = try randomArr(&o, &.{ 3, 132 }, .float32, 902, 2);
+    const x_bf_buf = try randomArr(&o, &.{ 3, 132 }, .bfloat16, 903, 2);
+    const w_f32_buf = try randomArr(&o, &.{132}, .float32, 904, 0.3);
+    const w_bf_buf = try randomArr(&o, &.{132}, .bfloat16, 905, 0.3);
+    try checkNormBatch(&o, &.{
+        .{ .x = try o.slice(x_f32_buf, 1, 1, 129), .y = null, .w = try o.slice(w_f32_buf, 0, 1, 129), .eps = 1e-5, .out_dt = .float32 },
+        .{ .x = try o.slice(x_f32_buf, 1, 1, 129), .y = try o.slice(y_f32_buf, 1, 1, 129), .w = try o.slice(w_bf_buf, 0, 1, 129), .eps = 1e-5, .out_dt = .bfloat16 },
+        .{ .x = try o.slice(x_bf_buf, 1, 1, 129), .y = null, .w = try o.slice(w_bf_buf, 0, 1, 129), .eps = 1e-5, .out_dt = .float32 },
+    });
+}

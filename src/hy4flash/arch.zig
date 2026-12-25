@@ -489,7 +489,12 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
 pub const kernel_traits: traits.KernelTraits = .{};
 
 pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    if (n == 0 or n > config_file.max_concurrent_slots) return false;
     const m = hy4_state.ofConst(xfm).model orelse return true;
+    if (m.plans orelse m.recorded) |p| {
+        const cap: u32 = if (p.joined == 0) 1 else @intCast(@min(p.joined, config_file.max_concurrent_slots));
+        if (n > cap) return false;
+    }
     m.setSeats(n) catch return false;
     return true;
 }
@@ -936,4 +941,70 @@ test "arch: hy4_model.Model.snapshotKvQuant scans all layers for sym_i8_gs16 sca
     // 5. Empty slice returns fallback.
     try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), hy4_model.Model.snapshotKvQuant(&.{}, .engine_default));
     try testing.expectEqual(kv_quant.KVQuantConfig.dense, hy4_model.Model.snapshotKvQuant(&.{}, .dense));
+}
+
+test "arch: reconfigSeats enforces 1..max_concurrent_slots, joined plan bounds, and seats-in-use guard" {
+    const testing = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    var m = testDummyModel(c);
+    defer {
+        for (m.seats) |*seat| seat.req.deinit();
+        if (m.seats.len > 0) testing.allocator.free(m.seats);
+    }
+
+    var xfm: Trunk = .{
+        .allocator = testing.allocator,
+        .config = .{ .model_type = "hy_v4_flash" },
+        .cache = undefined,
+        .s = .{ .ctx = null },
+    };
+    hy4_state.of(&xfm).model = &m;
+    defer hy4_state.of(&xfm).model = null;
+
+    // Zero and past max_concurrent_slots are always rejected.
+    try testing.expect(!reconfigSeats(&xfm, 0));
+    try testing.expect(!reconfigSeats(&xfm, config_file.max_concurrent_slots + 1));
+
+    // Unplanned model allows 1..max_concurrent_slots.
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    try testing.expect(reconfigSeats(&xfm, config_file.max_concurrent_slots));
+    try testing.expectEqual(config_file.max_concurrent_slots, m.seats.len);
+
+    // Solo plan (joined == 0) permits only 1 seat and rejects >= 2.
+    var plan: hy4_plan.Plans = .{ .gpa = testing.allocator, .reach = 4096, .joined = 0, .kv = kv_quant.KVQuantConfig.symI8() };
+    m.plans = &plan;
+    try testing.expect(reconfigSeats(&xfm, 1));
+    try testing.expectEqual(@as(usize, 1), m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, 2));
+    try testing.expectEqual(@as(usize, 1), m.seats.len);
+
+    // Joined plan capped at 8 rows allows up to 8 and rejects 9.
+    plan.joined = 8;
+    try testing.expect(reconfigSeats(&xfm, 8));
+    try testing.expectEqual(@as(usize, 8), m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, 9));
+    try testing.expectEqual(@as(usize, 8), m.seats.len);
+
+    // Joined plan > max_concurrent_slots (e.g. 32 on NAX) clamps seat cap to max_concurrent_slots (16).
+    plan.joined = 32;
+    try testing.expect(reconfigSeats(&xfm, config_file.max_concurrent_slots));
+    try testing.expectEqual(config_file.max_concurrent_slots, m.seats.len);
+    try testing.expect(!reconfigSeats(&xfm, config_file.max_concurrent_slots + 1));
+
+    // Also enforced when only `recorded` is populated (pre-planBuild).
+    m.plans = null;
+    m.recorded = &plan;
+    plan.joined = 4;
+    try testing.expect(!reconfigSeats(&xfm, 5));
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+
+    // Parked conversation on any seat refuses refit without dropping existing seats.
+    m.seats[0].req.pos = 1;
+    try testing.expect(!reconfigSeats(&xfm, 2));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
+    m.seats[0].req.pos = 0;
 }

@@ -533,6 +533,7 @@ pub const attn = struct {
         \\        for (int g = 0; g < GROUPS; ++g) a += spp[g * SP_STEP];
         \\      }
         \\      v = a * scale2;
+        \\      if (!metal::isfinite(v)) v = -INFINITY;
         \\    }
         \\    float tmax = v;
         \\    #pragma clang loop unroll(full)
@@ -1887,6 +1888,7 @@ pub const norm = struct {
         \\#define HY4_RD4(p_bf, p_f32, off, dt) ((dt) == SUSHI_DT_BF16 ? float4(*(const device metal::vec<bfloat16_t, 4>*)((p_bf) + (off))) : *(const device float4*)((p_f32) + (off)))
         \\#define HY4_WR(p_bf, p_f32, idx, dt, val) do { if ((dt) == SUSHI_DT_BF16) { (p_bf)[idx] = static_cast<bfloat16_t>(val); } else { (p_f32)[idx] = (val); } } while (0)
         \\#define HY4_WR4(p_bf, p_f32, off, dt, val) do { if ((dt) == SUSHI_DT_BF16) { *(device metal::vec<bfloat16_t, 4>*)((p_bf) + (off)) = metal::vec<bfloat16_t, 4>(val); } else { *(device float4*)((p_f32) + (off)) = (val); } } while (0)
+        \\#define HY4_ALIGNED4(p_bf, p_f32, dt) ((dt) == SUSHI_DT_BF16 ? ((reinterpret_cast<size_t>(p_bf) & 7u) == 0u) : ((reinterpret_cast<size_t>(p_f32) & 15u) == 0u))
         \\#endif
         \\constexpr int N_READS = 4;
         \\constexpr int SIMD_SIZE = 32;
@@ -1912,9 +1914,9 @@ pub const norm = struct {
         \\const device float* yr_f32 = reinterpret_cast<const device float*>(y) + y_off;
         \\const device bfloat16_t* zr_bf = reinterpret_cast<const device bfloat16_t*>(z) + z_off;
         \\const device float* zr_f32 = reinterpret_cast<const device float*>(z) + z_off;
-        \\const bool x_vec = full4 && x_strides[1] == 1 && ((x_off & 3u) == 0u);
-        \\const bool y_vec = full4 && y_strides[1] == 1 && ((y_off & 3u) == 0u);
-        \\const bool z_vec = full4 && z_strides[1] == 1 && ((z_off & 3u) == 0u);
+        \\const bool x_vec = full4 && x_strides[1] == 1 && HY4_ALIGNED4(xr_bf, xr_f32, T_DT);
+        \\const bool y_vec = full4 && y_strides[1] == 1 && HY4_ALIGNED4(yr_bf, yr_f32, TY_DT);
+        \\const bool z_vec = full4 && z_strides[1] == 1 && HY4_ALIGNED4(zr_bf, zr_f32, TZ_DT);
         \\if (x_vec) {
         \\  vx = HY4_RD4(xr_bf, xr_f32, c0, T_DT);
         \\} else {
@@ -1953,9 +1955,9 @@ pub const norm = struct {
         \\const device T* xr = x + x_off;
         \\const device TY* yr = y + y_off;
         \\const device TZ* zr = z + z_off;
-        \\const bool x_vec = full4 && x_strides[1] == 1 && ((x_off & 3u) == 0u);
-        \\const bool y_vec = full4 && y_strides[1] == 1 && ((y_off & 3u) == 0u);
-        \\const bool z_vec = full4 && z_strides[1] == 1 && ((z_off & 3u) == 0u);
+        \\const bool x_vec = full4 && x_strides[1] == 1 && ((reinterpret_cast<size_t>(xr) & (alignof(metal::vec<T, 4>) - 1)) == 0u);
+        \\const bool y_vec = full4 && y_strides[1] == 1 && ((reinterpret_cast<size_t>(yr) & (alignof(metal::vec<TY, 4>) - 1)) == 0u);
+        \\const bool z_vec = full4 && z_strides[1] == 1 && ((reinterpret_cast<size_t>(zr) & (alignof(metal::vec<TZ, 4>) - 1)) == 0u);
         \\if (x_vec) {
         \\  vx = float4(*(const device metal::vec<T, 4>*)(xr + c0));
         \\} else {
@@ -2027,7 +2029,7 @@ pub const norm = struct {
         \\const size_t post_off = HC > 0 ? (size_t)gid * (size_t)HC : 0;
         \\const device bfloat16_t* post_bf = reinterpret_cast<const device bfloat16_t*>(post) + post_off;
         \\const device float* post_f32 = reinterpret_cast<const device float*>(post) + post_off;
-        \\if (full4 && ((axis_size & 3u) == 0u)) {
+        \\if (full4 && ((axis_size & 3u) == 0u) && HY4_ALIGNED4(w_bf, w_f32, TW_DT) && HY4_ALIGNED4(o_bf, o_f32, OT_DT) && ((HC == 0) || HY4_ALIGNED4(hs_bf, hs_f32, THP_DT))) {
         \\  const float4 w4 = HY4_RD4(w_bf, w_f32, c0, TW_DT);
         \\  float4 v4 = w4 * (vx * inv_mean);
         \\  if (HC == -1) {
@@ -2084,6 +2086,7 @@ pub const norm = struct {
         \\#undef HY4_RD4
         \\#undef HY4_WR
         \\#undef HY4_WR4
+        \\#undef HY4_ALIGNED4
         \\#else
         \\device OT* o = out + (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
         \\const float tx[4] = { vx.x, vx.y, vx.z, vx.w };

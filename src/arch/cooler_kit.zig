@@ -1099,14 +1099,15 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 // displace another slot's drafts while its estimated survival stays above 40%.
 fn residentDraftWidth(target_rows: usize, priors: []const f32, limits: []const usize) usize {
     if (priors.len == 0) return 0;
-    const share = target_rows / priors.len;
+    const share = if (target_rows == 0) 0 else @max(@as(usize, 1), target_rows / priors.len);
     var width: usize = 0;
     for (priors, limits) |prior, limit| {
+        const p: f32 = if (std.math.isFinite(prior)) std.math.clamp(prior, 0, 1) else 0;
         width = @max(width, @min(share, limit));
         if (limit <= width) continue;
         var survival: f32 = 1;
         for (1..limit + 1) |d| {
-            survival *= prior;
+            survival *= p;
             if (survival < 0.4) break;
             width = @max(width, d);
         }
@@ -1525,7 +1526,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 var nd: usize = 0;
                 var draft_w: usize = 0;
                 for (draft_slot_idx[0..candidates], 0..) |i, k| {
-                    if (floor == null or priors[k] < floor.?) {
+                    if (floor == null or !(priors[k] >= floor.?)) {
                         scope.predraft_gated[i] = true;
                         continue;
                     }
@@ -1851,6 +1852,15 @@ test "cooler resident draft width leaves room for strong slots and respects shor
     try std.testing.expectEqual(@as(usize, 4), residentDraftWidth(32, &priors, &limits));
     @memset(&limits, 2);
     try std.testing.expectEqual(@as(usize, 2), residentDraftWidth(32, &priors, &limits));
+    // Non-finite priors must not bypass the 0.4 survival cutoff, and dense batches (> target_rows)
+    // with low priors must retain a nonzero share rather than passing draft_w=0 to draftBatch.
+    const nan_priors = [_]f32{ std.math.nan(f32), 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1 };
+    const high_limits: [8]usize = @splat(7);
+    try std.testing.expectEqual(@as(usize, 4), residentDraftWidth(32, &nan_priors, &high_limits));
+    const dense_priors: [9]f32 = @splat(0.1);
+    const dense_limits: [9]usize = @splat(4);
+    try std.testing.expectEqual(@as(usize, 1), residentDraftWidth(8, &dense_priors, &dense_limits));
+    try std.testing.expectEqual(@as(usize, 0), residentDraftWidth(0, &dense_priors, &dense_limits));
 }
 
 test "cooler resident verify prices spare five to eight slots the first spill" {

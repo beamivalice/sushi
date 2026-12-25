@@ -728,6 +728,7 @@ fn writeUnitShard(
     }
 
     var k_buf: [16]u8 = undefined;
+    const shard_bytes = builder.size();
     try builder.flush(io, out, file, &.{
         .{ "format", "stq" },
         .{ "codebook", "spec1" },
@@ -738,7 +739,7 @@ fn writeUnitShard(
         .{ "hessian", opts.codes.hessian() },
         .{ "encoder", opts.version },
     });
-    summary.bytes_written += builder.size();
+    summary.bytes_written += shard_bytes;
 }
 
 /// Converts a `tencent/Hy4.1-flash` checkpoint into a pair-major STQ pack with FAST8 ViT
@@ -1144,4 +1145,50 @@ test "hy4_bento: widest rate tracks packed MoE classes rather than unused higher
     }
     widest_partial = widestMoeRate(widest_partial, opts_partial.rate);
     try t.expectEqual(@as(u32, 48), widest_partial.n);
+}
+
+test "hy4_bento: writeUnitShard records written payload bytes before flush clears builder and resumes cleanly" {
+    if (comptime !has_hy4) return;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a minimal source directory containing one stored globals tensor (`model.norm.weight`).
+    try tmp.dir.createDir(io, "src", .default_dir);
+    try tmp.dir.createDir(io, "out", .default_dir);
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const norm_payload: [64]u8 = @splat(0x80); // 32 BF16 values
+    try sb.add("model.norm.weight", "BF16", &.{32}, &norm_payload);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+    var entries = std.StringHashMap(census.Entry).init(a);
+    defer entries.deinit();
+    try entries.put("model.norm.weight", .{ .role = .final_norm, .layer = null });
+
+    const pool = try pool_mod.Pool.init(a, 1);
+    defer pool.deinit();
+
+    var opts: Options = .{ .model_dir = "src", .out_dir = "out", .codes = .identity_hessian };
+    var summary: Summary = .{};
+    try writeUnitShard(a, io, out_dir, pool, &src, &entries, .globals, globals_file, null, &opts, "rev-test", &summary);
+    try t.expectEqual(@as(usize, 1), summary.stored);
+    try t.expectEqual(@as(u64, norm_payload.len), summary.bytes_written);
+    try t.expectEqual(@as(usize, 0), summary.units_resumed);
+
+    // Resuming with matching revision reuses the shard without rewriting bytes.
+    opts.resuming = true;
+    var resumed: Summary = .{};
+    try writeUnitShard(a, io, out_dir, pool, &src, &entries, .globals, globals_file, null, &opts, "rev-test", &resumed);
+    try t.expectEqual(@as(usize, 1), resumed.units_resumed);
+    try t.expectEqual(@as(u64, 0), resumed.bytes_written);
 }
