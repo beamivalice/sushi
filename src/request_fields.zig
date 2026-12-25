@@ -131,7 +131,7 @@ pub const rows = [_]Row{
     .{ .key = "enable_drafter", .kind = .flag, .on = &all },
     .{ .key = "enable_batch_mtp", .kind = .flag, .on = &all },
     .{ .key = "stream", .kind = .flag, .on = &all },
-    .{ .key = "return_progress", .kind = .flag, .on = &chat_completions },
+    .{ .key = "return_progress", .kind = .flag, .on = &not_messages },
     .{ .key = "stream_options", .kind = .{ .shaped = streamOptionsFault }, .on = &chat_completions, .carried = &.{.responses} },
     .{ .key = "enable_thinking", .kind = .flag, .on = &chat_responses },
     .{ .key = "reasoning_budget_tokens", .kind = .{ .whole = .{ .min = -1, .max = std.math.maxInt(i32) } }, .on = &chat_responses },
@@ -951,9 +951,10 @@ test "a field a surface does not read is refused by name, never dropped" {
         .{ .surface = .completions, .body = "{\"enable_thinking\":false}", .field = "enable_thinking" },
         .{ .surface = .completions, .body = "{\"response_format\":{\"type\":\"text\"}}", .field = "response_format" },
         .{ .surface = .completions, .body = "{\"reasoning_effort\":\"low\"}", .field = "reasoning_effort" },
-        // `return_progress` reads on the two OpenAI completion surfaces only.
+        // All three OpenAI generation surfaces accept the progress flag.
         .{ .surface = .messages, .body = "{\"return_progress\":true}", .field = "return_progress" },
-        .{ .surface = .responses, .body = "{\"return_progress\":true}", .field = "return_progress" },
+        .{ .surface = .responses, .body = "{\"return_progress\":true}", .field = null },
+        .{ .surface = .responses, .body = "{\"return_progress\":\"yes\"}", .field = "return_progress" },
         .{ .surface = .chat, .body = "{\"return_progress\":\"yes\"}", .field = "return_progress" },
         .{ .surface = .chat, .body = "{\"return_progress\":true}", .field = null },
         .{ .surface = .chat, .body = "{\"return_progress\":false}", .field = null },
@@ -1201,13 +1202,15 @@ test "the readers give the values the check accepted" {
     try testing.expect(req.includeUsage());
     try testing.expectEqual(@as(?i32, -1), req.reasoningBudget());
 
-    // `return_progress` reads as the bool the client sent, on both completion surfaces.
+    // `return_progress` reads as the bool the client sent.
     var progress = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"return_progress\":true}", .{});
     defer progress.deinit();
     const chat_progress = check(.chat, &buf, progress.value.object).ok;
     try testing.expect(chat_progress.returnProgress());
     const cmpl_progress = check(.completions, &buf, progress.value.object).ok;
     try testing.expect(cmpl_progress.returnProgress());
+    const resp_progress = check(.responses, &buf, progress.value.object).ok;
+    try testing.expect(resp_progress.returnProgress());
     var off = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{}", .{});
     defer off.deinit();
     try testing.expect(!check(.chat, &buf, off.value.object).ok.returnProgress());

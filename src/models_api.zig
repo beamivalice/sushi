@@ -387,6 +387,7 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     if (c.has_audio) try append_cap(allocator, &caps, &n_caps, "audio");
     if (c.has_reasoning) try append_cap(allocator, &caps, &n_caps, "reasoning");
     if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "json_schema");
+    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "responses_prompt_progress");
     try caps.append(allocator, ']');
     return caps;
 }
@@ -714,6 +715,7 @@ fn renderModelSnapshot(
                     try add(allocator, &b, &n, "tool_use");
                     try add(allocator, &b, &n, "streaming");
                     try add(allocator, &b, &n, "json_schema");
+                    try add(allocator, &b, &n, "responses_prompt_progress");
                 }
                 if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
                 try b.append(allocator, ']');
