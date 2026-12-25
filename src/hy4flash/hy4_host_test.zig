@@ -337,3 +337,255 @@ test "hy4.1 flags: cacheGeometry exposes 256K..8M bounds while Auto stays 1M on 
     try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c.engram, 256 << 10), geo.bytes(256 << 10, true));
     try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c.engram, 512 << 10), geo.bytes(512 << 10, true));
 }
+
+fn appendSafetensorsEntry(
+    a: std.mem.Allocator,
+    hdr: *std.ArrayList(u8),
+    offset: *u64,
+    first: *bool,
+    name: []const u8,
+    dtype: []const u8,
+    item_bytes: u64,
+    shape: []const u64,
+) !void {
+    var elems: u64 = 1;
+    for (shape) |d| elems *= d;
+    const nbytes = elems * item_bytes;
+    const lo = offset.*;
+    const hi = lo + nbytes;
+    offset.* = hi;
+    if (!first.*) try hdr.append(a, ',');
+    first.* = false;
+    try hdr.appendSlice(a, "\"");
+    try hdr.appendSlice(a, name);
+    try hdr.appendSlice(a, "\":{\"dtype\":\"");
+    try hdr.appendSlice(a, dtype);
+    try hdr.appendSlice(a, "\",\"shape\":[");
+    var num_buf: [32]u8 = undefined;
+    for (shape, 0..) |d, i| {
+        if (i > 0) try hdr.append(a, ',');
+        try hdr.appendSlice(a, try std.fmt.bufPrint(&num_buf, "{d}", .{d}));
+    }
+    try hdr.appendSlice(a, "],\"data_offsets\":[");
+    try hdr.appendSlice(a, try std.fmt.bufPrint(&num_buf, "{d},{d}", .{ lo, hi }));
+    try hdr.appendSlice(a, "]}");
+}
+
+fn writeSyntheticHy4VisionCatalog(
+    a: std.mem.Allocator,
+    io: std.Io,
+    tmp: *std.testing.TmpDir,
+    v: hy4_config.Vision,
+    mode: enum { missing, bf16, fast8 },
+) !@import("../checkpoint_catalog.zig").CheckpointCatalog {
+    const catalog_mod = @import("../checkpoint_catalog.zig");
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: u64 = 0;
+    var first = true;
+    // Always include a non-vision trunk tensor so the shard is valid and we verify trunk bytes are excluded.
+    try appendSafetensorsEntry(a, &hdr, &off, &first, "model.norm.weight", "BF16", 2, &.{3072});
+    if (mode != .missing) {
+        const d: u64 = v.hidden;
+        const inter: u64 = v.inter;
+        const p: u64 = v.patch;
+        const dm: u64 = d * v.merge * v.merge;
+        const out_h: u64 = v.out_hidden;
+        const pos_rows: u64 = @import("hy4_ledger.zig").default_vision_pos_rows;
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.embeddings.patch_embedding.weight", "BF16", 2, &.{ d, 3, p, p });
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.embeddings.patch_embedding.bias", "BF16", 2, &.{d});
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.embeddings.position_embedding.weight", "BF16", 2, &.{ pos_rows, d });
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.norm.weight", "BF16", 2, &.{d});
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.proj.0.weight", "BF16", 2, &.{ dm, dm });
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.proj.0.bias", "BF16", 2, &.{dm});
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.proj.2.weight", "BF16", 2, &.{ out_h, dm });
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.proj.2.bias", "BF16", 2, &.{out_h});
+        try appendSafetensorsEntry(a, &hdr, &off, &first, "vit.perceive.image_newline", "BF16", 2, &.{out_h});
+
+        const Proj = struct { stem: []const u8, out_dim: u64, in_dim: u64 };
+        const projs = [_]Proj{
+            .{ .stem = "self_attn.q_proj", .out_dim = d, .in_dim = d },
+            .{ .stem = "self_attn.k_proj", .out_dim = d, .in_dim = d },
+            .{ .stem = "self_attn.v_proj", .out_dim = d, .in_dim = d },
+            .{ .stem = "self_attn.o_proj", .out_dim = d, .in_dim = d },
+            .{ .stem = "mlp.dense_h_to_4h", .out_dim = inter, .in_dim = d },
+            .{ .stem = "mlp.dense_4h_to_h", .out_dim = d, .in_dim = inter },
+        };
+        var nbuf: [160]u8 = undefined;
+        for (0..v.layers) |li| {
+            for ([_][]const u8{
+                "input_layernorm.weight",
+                "input_layernorm.bias",
+                "post_attention_layernorm.weight",
+                "post_attention_layernorm.bias",
+            }) |ln| {
+                const k = try std.fmt.bufPrint(&nbuf, "vit.layers.{d}.{s}", .{ li, ln });
+                try appendSafetensorsEntry(a, &hdr, &off, &first, k, "BF16", 2, &.{d});
+            }
+            for (projs) |pr| {
+                const wk = try std.fmt.bufPrint(&nbuf, "vit.layers.{d}.{s}.weight", .{ li, pr.stem });
+                if (mode == .fast8) {
+                    const k_pad = ((pr.in_dim + 127) / 128) * 128;
+                    try appendSafetensorsEntry(a, &hdr, &off, &first, wk, "I8", 1, &.{ pr.out_dim, k_pad });
+                    const sk = try std.fmt.bufPrint(&nbuf, "vit.layers.{d}.{s}.scales", .{ li, pr.stem });
+                    try appendSafetensorsEntry(a, &hdr, &off, &first, sk, "F16", 2, &.{ k_pad / 128, pr.out_dim });
+                } else {
+                    try appendSafetensorsEntry(a, &hdr, &off, &first, wk, "BF16", 2, &.{ pr.out_dim, pr.in_dim });
+                }
+                const bk = try std.fmt.bufPrint(&nbuf, "vit.layers.{d}.{s}.bias", .{ li, pr.stem });
+                try appendSafetensorsEntry(a, &hdr, &off, &first, bk, "BF16", 2, &.{pr.out_dim});
+            }
+        }
+    }
+    try hdr.append(a, '}');
+
+    const raw = try a.alloc(u8, 8 + hdr.items.len);
+    defer a.free(raw);
+    std.mem.writeInt(u64, raw[0..8], hdr.items.len, .little);
+    @memcpy(raw[8..], hdr.items);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    return catalog_mod.CheckpointCatalog.openWithOptions(a, io, dir_path, .{ .strict_file_bounds = false });
+}
+
+test "hy4.1 dynamic vision: has_vision_weights and vision_attach_bytes across BF16, FAST8, and missing catalogs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const arch_media = @import("../arch/media.zig");
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const hy4_media = @import("hy4_media.zig");
+
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const v = c.vision.?;
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true };
+    hy4_config.set(&cfg, c);
+
+    // 1. Missing vision weights: has_vision_weights == false, vision_attach_bytes == null.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cat = try writeSyntheticHy4VisionCatalog(a, io, &tmp, v, .missing);
+        defer cat.deinit();
+        try testing.expect(!hy4_media.hasVisionWeights(&cat, &cfg));
+        try testing.expect(!arch_media.hasVisionWeights(&cat, &cfg));
+        try testing.expectEqual(@as(?u64, null), hy4_media.visionAttachBytes(&cat, &cfg, false));
+        try testing.expectEqual(@as(?u64, null), arch_media.visionAttachBytes(&cat, &cfg, true));
+    }
+
+    // 2. BF16 vision weights: exact 933,258,720 B (~933 MB) matching visionResidentBytesDefault(.bf16).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cat = try writeSyntheticHy4VisionCatalog(a, io, &tmp, v, .bf16);
+        defer cat.deinit();
+        const want_bf16 = hy4_ledger.visionResidentBytesDefault(v, .bf16);
+        try testing.expectEqual(@as(u64, 933_258_720), want_bf16);
+        try testing.expect(hy4_media.hasVisionWeights(&cat, &cfg));
+        try testing.expect(arch_media.hasVisionWeights(&cat, &cfg));
+        try testing.expectEqual(@as(?u64, want_bf16), hy4_media.visionAttachBytes(&cat, &cfg, false));
+        try testing.expectEqual(@as(?u64, want_bf16), arch_media.visionAttachBytes(&cat, &cfg, true));
+    }
+
+    // 3. FAST8 vision weights: exact 530,127,552 B (~530 MB) matching visionResidentBytesDefault(.fast8).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cat = try writeSyntheticHy4VisionCatalog(a, io, &tmp, v, .fast8);
+        defer cat.deinit();
+        const want_fast8 = hy4_ledger.visionResidentBytesDefault(v, .fast8);
+        try testing.expectEqual(@as(u64, 530_127_552), want_fast8);
+        try testing.expect(hy4_media.hasVisionWeights(&cat, &cfg));
+        try testing.expect(arch_media.hasVisionWeights(&cat, &cfg));
+        try testing.expectEqual(@as(?u64, want_fast8), hy4_media.visionAttachBytes(&cat, &cfg, false));
+        try testing.expectEqual(@as(?u64, want_fast8), arch_media.visionAttachBytes(&cat, &cfg, true));
+
+        // Text-only config (vision == null) reports false / null even when the pack holds vit.* tensors.
+        var text_c = c;
+        text_c.vision = null;
+        var text_cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = false };
+        hy4_config.set(&text_cfg, text_c);
+        try testing.expect(!hy4_media.hasVisionWeights(&cat, &text_cfg));
+        try testing.expectEqual(@as(?u64, null), hy4_media.visionAttachBytes(&cat, &text_cfg, false));
+    }
+}
+
+test "hy4.1 dynamic vision: Hy4TowerUnbilled guard permits detached/dry dynamic vision while enforcing resident billing" {
+    const hy4_arch = @import("arch.zig");
+
+    // Off (neither resident nor dynamic): requires zero resident or loaded tower weights.
+    try hy4_arch.checkTowerBilling(false, false, false, false);
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(false, false, true, false));
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(false, false, false, true));
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(false, false, true, true));
+
+    // Resident (`keeps_tower = true, vision_dynamic = false`): requires resident weights or loaded tower.
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(true, false, false, false));
+    try hy4_arch.checkTowerBilling(true, false, true, false);
+    try hy4_arch.checkTowerBilling(true, false, false, true);
+    try hy4_arch.checkTowerBilling(true, false, true, true);
+
+    // Dynamic (`keeps_tower = false, vision_dynamic = true`): permits detached (false/false) and dry phantom
+    // tower (false/true), while rejecting unbilled resident tower weights in trunk `loader_weights`.
+    try hy4_arch.checkTowerBilling(false, true, false, false);
+    try hy4_arch.checkTowerBilling(false, true, false, true);
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(false, true, true, false));
+    try expectError(error.Hy4TowerUnbilled, hy4_arch.checkTowerBilling(false, true, true, true));
+}
+
+test "hy4.1 dynamic vision: visionEncodeArenaFloor and M-RoPE billing/positions honor visionEnabled()" {
+    const a = testing.allocator;
+    const chat = @import("../chat_types.zig");
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const hy4_media = @import("hy4_media.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    var off_cfg: model.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .has_vision = true,
+        .keeps_tower = false,
+        .vision_dynamic = false,
+        .qv_merge = c.vision.?.merge,
+        .vision_start_token_id = c.image_start_id,
+        .image_token_id = c.image_id,
+    };
+    hy4_config.set(&off_cfg, c);
+
+    var res_cfg = off_cfg;
+    res_cfg.keeps_tower = true;
+
+    var dyn_cfg = off_cfg;
+    dyn_cfg.vision_dynamic = true;
+    dyn_cfg.vision_attach_bytes = 530_127_552;
+
+    // 1. visionEncodeArenaFloor & chunkTransientFloor: 0 when off, identical > 0 for resident and dynamic.
+    const floor_off = hy4_ledger.visionEncodeArenaFloor(&off_cfg);
+    const floor_res = hy4_ledger.visionEncodeArenaFloor(&res_cfg);
+    const floor_dyn = hy4_ledger.visionEncodeArenaFloor(&dyn_cfg);
+    try testing.expectEqual(@as(u64, 0), floor_off);
+    try testing.expect(floor_res > 0);
+    try testing.expectEqual(floor_res, floor_dyn);
+    try testing.expectEqual(@as(?u64, floor_dyn), hy4_ledger.chunkTransientFloor(&dyn_cfg));
+
+    // 2. ledgerTerms M-RoPE (`thw`) billing: dynamic matches resident and exceeds vision-off.
+    const terms_off = hy4_ledger.ledgerTerms(&off_cfg, 8, 4096).?;
+    const terms_res = hy4_ledger.ledgerTerms(&res_cfg, 8, 4096).?;
+    const terms_dyn = hy4_ledger.ledgerTerms(&dyn_cfg, 8, 4096).?;
+    try testing.expect(terms_dyn.per_token > terms_off.per_token);
+    try testing.expect(terms_dyn.fixed > terms_off.fixed);
+    try testing.expectEqual(terms_res.per_token, terms_dyn.per_token);
+    try testing.expectEqual(terms_res.fixed, terms_dyn.fixed);
+
+    // 3. Interleaved M-RoPE positions compute identically under `vision_dynamic = true, keeps_tower = false`.
+    const image = chat.ImageData{ .pixels = "", .width = 32, .height = 32, .grid_h = 2, .grid_w = 2 };
+    const ids = [_]u32{ 1, c.image_start_id, c.image_id, c.image_id, c.image_end_id, 2 };
+    const mrope_res = try hy4_media.mropePositions(a, &ids, &.{image}, &.{}, &res_cfg);
+    defer if (mrope_res.pos) |p| a.free(p);
+    const mrope_dyn = try hy4_media.mropePositions(a, &ids, &.{image}, &.{}, &dyn_cfg);
+    defer if (mrope_dyn.pos) |p| a.free(p);
+    try testing.expectEqual(mrope_res.total, mrope_dyn.total);
+    try testing.expectEqual(mrope_res.delta, mrope_dyn.delta);
+    try testing.expectEqualSlices(i32, mrope_res.pos.?, mrope_dyn.pos.?);
+}

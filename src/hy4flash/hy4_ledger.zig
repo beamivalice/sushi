@@ -160,7 +160,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const drafts = @import("arch.zig").drafterOn(config) and bills_policy.mtpHeadDefaultOn(config);
     // One axis-major int32 position table for the full image prompt. Include
     // pool rounding in the rate and its minimum allocation in the fixed part.
-    const thw = c.vision != null and config.keeps_tower;
+    const thw = c.vision != null and config.visionEnabled();
     const rate = heldRate(stateBytesPerToken(c, kv_bits)) +| if (thw) heldRate(3 * @sizeOf(i32)) else 0;
     const sparse: u64 = c.sparseCount();
     const floor_rows: u64 = 65 * @as(u64, c.indexer.group);
@@ -280,7 +280,7 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
 }
 
 pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
-    if (!config.keeps_tower) return 0;
+    if (!config.visionEnabled()) return 0;
     const c = hy4_config.ofPtr(config) orelse return 0;
     const v = c.vision orelse return 0;
     const max_px = vision_common.effectivePixelBounds(hy4_config.vision_min_pixels, hy4_config.vision_max_pixels).max;

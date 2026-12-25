@@ -360,6 +360,12 @@ pub const fns = struct {
     pub fn visionTowerWarmEngine(self: *const types.VisionTower) anyerror!void {
         return hy4_vision.towerWarmEngine(self);
     }
+    pub fn visionTowerWarmEngineDynamic(self: *const types.VisionTower) anyerror!void {
+        return hy4_vision.towerWarmEngineDynamic(self);
+    }
+    pub fn visionTowerWarmEngineDry(self: *const types.VisionTower) anyerror!void {
+        return hy4_vision.towerWarmEngineDry(self);
+    }
 
     // ── hy4_weights ──
     pub fn weightsGetByName(w: *const model_weights.Weights, name: []const u8) anyerror!Arr {

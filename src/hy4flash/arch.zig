@@ -325,6 +325,19 @@ noinline fn visionCodecOfWeights(layers: u32, weights: ?*const trunk.Weights) u8
     return 2;
 }
 
+/// Enforces vision tower weight billing invariants:
+/// - Resident / off mode (`!vision_dynamic`): loaded or resident tower weights must match `keeps_tower`.
+/// - Dynamic mode (`vision_dynamic && !keeps_tower`): trunk `loader_weights` must NOT hold unbilled
+///   resident vision weights, while `has_loaded_tower` may be false (detached) or true (dry phantom tower).
+pub fn checkTowerBilling(keeps_tower: bool, vision_dynamic: bool, has_resident_weight: bool, has_loaded_tower: bool) error{Hy4TowerUnbilled}!void {
+    if (vision_dynamic and !keeps_tower) {
+        if (has_resident_weight) return error.Hy4TowerUnbilled;
+        return;
+    }
+    const has_tower_weight = has_loaded_tower or has_resident_weight;
+    if (has_tower_weight != keeps_tower) return error.Hy4TowerUnbilled;
+}
+
 pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
     const st = hy4_state.ofConst(xfm);
     const m = st.model orelse return error.Hy4ModelMissing;
@@ -338,17 +351,28 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         (if (lt.as(.hy4flash, media.Tower)) |t| &t.tower else null)
     else
         null;
-    const has_tower_weight = tower_ptr != null or (v != null and if (st.loader_weights) |w| w.get("vit.embeddings.patch_embedding.weight") != null else false);
-    if (has_tower_weight != xfm.config.keeps_tower) return error.Hy4TowerUnbilled;
-    const max_patches: u64 = if (has_tower_weight) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
+    const has_resident_weight = v != null and if (st.loader_weights) |w| w.get(load.canonical_vision_weight) != null else false;
+    try checkTowerBilling(xfm.config.keeps_tower, xfm.config.vision_dynamic, has_resident_weight, tower_ptr != null);
+
+    var fallback_dry: ?media.Tower = null;
+    defer if (fallback_dry) |*dt| dt.deinit();
+    const effective_tower_ptr: ?*const @import("hy4_forward_call.zig").vision.Tower = if (tower_ptr) |tp|
+        tp
+    else if (xfm.config.vision_dynamic and v != null) blk: {
+        fallback_dry = try media.initDryTowerForPlan(xfm.allocator, xfm.config);
+        break :blk &fallback_dry.?.tower;
+    } else null;
+
+    const has_encode = effective_tower_ptr != null or has_resident_weight;
+    const max_patches: u64 = if (has_encode) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
     const reach = bills_ledger.planReach(&xfm.config);
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = hy4_plan.joinedRows(&xfm.config);
     const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
-    const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_forward_call.zig").vision.attn_query_rows else 0;
-    const vision_codec: u8 = if (!has_tower_weight)
+    const vision_attn_rows: u64 = if (effective_tower_ptr) |tp| tp.attn_rows else if (has_encode) @import("hy4_forward_call.zig").vision.attn_query_rows else 0;
+    const vision_codec: u8 = if (!has_encode)
         0
-    else if (tower_ptr) |tp|
+    else if (effective_tower_ptr) |tp|
         visionCodecOfBlocks(tp.blocks)
     else if (v) |vc|
         visionCodecOfWeights(vc.layers, st.loader_weights)
@@ -357,7 +381,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        hy4_plan.envelopeKeyFor(mk, m, reach, dfly, kv, has_tower_weight, max_patches, vision_attn_rows, vision_codec, joined, masks.suppress != null)
+        hy4_plan.envelopeKeyFor(mk, m, reach, dfly, kv, has_encode, max_patches, vision_attn_rows, vision_codec, joined, masks.suppress != null)
     else
         null;
     if (cooler_pipelines.loadCachedPlanEnvelope(xfm.allocator, hy4_plan.envelope_arch, env_key)) |loaded_in| {
@@ -371,7 +395,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     var temp_tower: ?@import("hy4_forward_call.zig").vision.Tower = null;
     defer if (temp_tower) |*t| t.deinit();
-    const encode_tower: ?*const @import("hy4_forward_call.zig").vision.Tower = if (tower_ptr) |tp| tp else if (has_tower_weight) blk: {
+    const encode_tower: ?*const @import("hy4_forward_call.zig").vision.Tower = if (effective_tower_ptr) |tp| tp else if (has_resident_weight) blk: {
         temp_tower = try @import("hy4_forward_call.zig").vision.Tower.init(xfm.allocator, v.?, st.loader_weights.?);
         break :blk &temp_tower.?;
     } else null;

@@ -3,6 +3,7 @@
 //! static-bill wide encoding (`hy4_encode_plan.zig`), and automatic host-RAM `vision_emb_cache`
 //! reuse via `vision_queue.zig`.
 const std = @import("std");
+const catalog_mod = @import("../checkpoint_catalog.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const api = @import("../tensor/api.zig");
@@ -13,6 +14,7 @@ const vision_common = @import("../vision_common.zig");
 const arch_media = @import("../arch/media.zig");
 const mrope = @import("../mrope.zig");
 const hy4_config = @import("hy4_config.zig");
+const hy4_load = @import("hy4_load.zig");
 const hy4_vision = @import("hy4_forward_call.zig").vision;
 const hy4_encode_plan = @import("hy4_encode_plan.zig");
 
@@ -24,9 +26,14 @@ const max_pixels: u32 = hy4_config.vision_max_pixels;
 pub const Tower = struct {
     tower: hy4_vision.Tower,
     out_hidden: u32,
+    owned_weights: ?model_weights.Weights = null,
 
     pub fn deinit(self: *Tower) void {
         self.tower.deinit();
+        if (self.owned_weights) |*w| {
+            w.deinit();
+            self.owned_weights = null;
+        }
     }
 
     pub fn ownStream(_: *const Tower) ?api.Stream {
@@ -65,14 +72,51 @@ pub fn preproc(config: *const model.ModelConfig) chat.VisionPreproc {
     return .{ .mode = .hy4flash, .patch = v.patch, .tps = 1, .merge = v.merge, .min_pixels = min_pixels, .max_pixels = max_pixels };
 }
 
+pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig) bool {
+    return hy4_load.hasVisionWeights(catalog, config);
+}
+
+pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig, vision_bf16: bool) ?u64 {
+    return hy4_load.visionAttachBytes(catalog, config, vision_bf16);
+}
+
 pub fn initTower(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     const v = (hy4_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
-    if (weights.get("vit.embeddings.patch_embedding.weight") == null) return error.MissingVisionWeights;
+    if (weights.get(hy4_load.canonical_vision_weight) == null) return error.MissingVisionWeights;
     var tower = try hy4_vision.Tower.init(allocator, v, weights);
     errdefer tower.deinit();
     try tower.warmEngine();
     log.info("Vision encoder: Hy4.1-flash ViT (depth={d}, hidden={d}, heads={d}, merge={d}, out_hidden={d})\n", .{ v.layers, v.hidden, v.heads, v.merge, v.out_hidden });
     return .{ .tower = tower, .out_hidden = v.out_hidden };
+}
+
+/// On-demand dynamic tower attach: loads ONLY `vit.*` vision shards into unpinned `WeightArena` slabs
+/// (zero `mlock(2)`), initializes `Hy4Vision`, and owns the backing `Weights` inside `Tower` so
+/// `deinit_tower` releases both tower and slabs inside `hy4flash`.
+pub fn attachTower(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
+    const v = (hy4_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
+    var owned = try hy4_load.loadVisionWeightsUnpinned(io, allocator, model_dir, &config);
+    errdefer owned.deinit();
+    var tower = try hy4_vision.Tower.init(allocator, v, &owned);
+    errdefer tower.deinit();
+    try tower.warmEngineDynamic();
+    log.info("Vision encoder: Hy4.1-flash ViT attached dynamically (depth={d}, hidden={d}, heads={d}, merge={d}, out_hidden={d}, codec={s})\n", .{
+        v.layers, v.hidden, v.heads, v.merge, v.out_hidden, tower.codecTag(),
+    });
+    return .{ .tower = tower, .out_hidden = v.out_hidden, .owned_weights = owned };
+}
+
+/// Zero-SSD-I/O dry phantom tower for load-time `planRecord` (`p.encode`) and cold PSO warmup when
+/// dynamic vision stays detached at load, respecting the open catalog's FAST8 vs BF16 codec.
+pub fn initDryTowerForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !Tower {
+    const v = (hy4_config.ofPtr(&config) orelse return error.MissingVisionWeights).vision orelse return error.MissingVisionWeights;
+    const cat = hy4_load.activeCatalogFor(&config);
+    var owned = try hy4_load.initDryVisionWeights(allocator, &config, cat);
+    errdefer owned.deinit();
+    var tower = try hy4_vision.Tower.init(allocator, v, &owned);
+    errdefer tower.deinit();
+    try tower.warmEngineDry();
+    return .{ .tower = tower, .out_hidden = v.out_hidden, .owned_weights = owned };
 }
 
 pub fn scratchBytes(config: *const model.ModelConfig, patches: u64) u64 {
