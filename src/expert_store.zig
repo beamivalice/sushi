@@ -21,6 +21,7 @@ pub fn rateGroupMetaBytes(key: []const u8, experts: u64) u64 {
 
 pub const StoreShape = expert_geometry.StoreShape;
 pub const TpMoeSlice = expert_geometry.TpMoeSlice;
+pub const TpExpertRange = expert_geometry.TpExpertRange;
 pub const Geometry = expert_geometry.Geometry;
 
 pub const SourceSpan = pack.SourceSpan;
@@ -1045,12 +1046,16 @@ pub const Mxfp4W12Bill = struct {
 /// One shard per ragged bank. Charge it once at expert_h, replacing the
 /// on-disk offsets, modes and optional LUTs with the resident vectors.
 pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry) u64 {
+    return mxfp4RaggedResidentBytesRange(catalog, entry, null);
+}
+
+pub fn mxfp4RaggedResidentBytesRange(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry, range: ?TpExpertRange) u64 {
     if (!std.mem.endsWith(u8, entry.name, ".experts.expert_h")) return 0;
     const prefix = entry.name[0 .. entry.name.len - "expert_h".len];
-    const experts = entry.nbytes / 4;
+    const experts: u64 = if (range) |r| @as(u64, r.hi - r.lo) else entry.nbytes / 4;
     // Per projection: weight, scale, row and escape offsets (one sentinel),
     // one mode byte and four LUT bytes per expert.
-    var bytes = entry.nbytes +| 2 *| (21 *| experts +| 4);
+    var bytes = (experts *| 4) +| 2 *| (21 *| experts +| 4);
     const Streams = struct {
         raw: u64 = 0,
         bases: u64 = 0,
@@ -1061,6 +1066,12 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     for (catalog.shardTensors(entry.shard_idx)) |*part| {
         const key = part.name;
         if (!std.mem.startsWith(u8, key, prefix) or catalog.get(key) != part) continue;
+        if (range) |r| {
+            const rest = key[prefix.len..];
+            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+            const id = std.fmt.parseInt(u16, rest[0..dot], 10) catch continue;
+            if (id < r.lo or id >= r.hi) continue;
+        }
         const one = std.mem.indexOf(u8, key, ".w1.") != null;
         const stream = &streams[@intFromBool(!one)];
         if (std.mem.endsWith(u8, key, ".weight")) {
@@ -1094,30 +1105,44 @@ pub const Pair1Layer = struct {
 };
 
 pub fn pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32) !Pair1Layer {
+    return pair1LayerRange(catalog, meta, experts, null);
+}
+
+pub fn pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, range: ?TpExpertRange) !Pair1Layer {
     const slots = @import("pair1_slots.zig");
     if (meta.ndim != 2 or meta.wire_dtype != .u32 or meta.shape[0] == 0 or meta.shape[0] > experts or
         (meta.shape[1] != 3 and meta.shape[1] != 4)) return error.InvalidExpertGeometry;
     const prefix = meta.name[0 .. meta.name.len - "pair1_meta".len];
     var result: Pair1Layer = .{};
-    result.sizes[0] = meta.nbytes;
     var count: u64 = 0;
+    var kept_groups: u64 = 0;
     for (0..meta.shape[0]) |g| {
         var group: u64 = 0;
+        var take_n: u64 = 0;
         for (slots.columns, 0..) |suffix, col| {
             var buf: [192]u8 = undefined;
             const key = try std.fmt.bufPrint(&buf, "{s}g{d}.{s}", .{ prefix, g, suffix });
             const part = catalog.get(key) orelse return error.MissingWeight;
-            if (col == 0) group = part.shape[0];
+            if (col == 0) {
+                group = part.shape[0];
+                const ov_lo: u64 = if (range) |r| @max(count, @as(u64, r.lo)) else count;
+                const ov_hi: u64 = if (range) |r| @min(count + group, @as(u64, r.hi)) else count + group;
+                take_n = ov_hi -| ov_lo;
+                if (take_n > 0) kept_groups += 1;
+            }
             if (group == 0 or group > experts or part.shape[0] != group or part.nbytes % group != 0)
                 return error.InvalidExpertGeometry;
             const bytes = part.nbytes / group;
             if (bytes == 0 or bytes % 256 != 0 or bytes > 2048 * 7168 / 2) return error.InvalidExpertGeometry;
-            result.layout.include(col, bytes);
-            result.sizes[col + 1] = try std.math.add(u64, result.sizes[col + 1], part.nbytes);
+            if (take_n > 0) {
+                result.layout.include(col, bytes);
+                result.sizes[col + 1] = try std.math.add(u64, result.sizes[col + 1], bytes * take_n);
+            }
         }
         count += group;
     }
     if (count != experts) return error.InvalidExpertGeometry;
+    result.sizes[0] = if (range != null) kept_groups * @as(u64, meta.shape[1]) * 4 else meta.nbytes;
     return result;
 }
 
@@ -1127,6 +1152,7 @@ fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, ge
     var widest: u64 = 0;
     var actual: usize = 0;
     var expected: usize = 0;
+    const total_experts: u32 = if (geometry.tp_expert_range) |r| r.total else geometry.experts;
     const Bank = struct {
         id: u16,
         sizes: [7]u64,
@@ -1145,7 +1171,7 @@ fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, ge
         if (!std.mem.endsWith(u8, meta.name, suffix)) continue;
         if (layers == banks.len or meta.name.len <= "layers.".len + suffix.len) return error.UnknownWeight;
         const id = std.fmt.parseInt(u16, meta.name["layers.".len .. meta.name.len - suffix.len], 10) catch return error.UnknownWeight;
-        const bank = try pair1Layer(catalog, meta, geometry.experts);
+        const bank = try pair1LayerRange(catalog, meta, total_experts, geometry.tp_expert_range);
         expected += 1 + slots.columns.len * meta.shape[0];
         try slabs.add(bank.layout);
         widest = @max(widest, bank.layout.offset(1, 6));
@@ -1182,7 +1208,7 @@ pub fn mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const Che
     for (catalog.tensors) |*entry| {
         if (catalog.get(entry.name) != entry) continue;
         if (isRoutedExpertKey(.mxfp4_w12_ragged, entry.name)) {
-            ragged_all +|= mxfp4RaggedResidentBytes(catalog, entry);
+            ragged_all +|= mxfp4RaggedResidentBytesRange(catalog, entry, geometry.tp_expert_range);
         }
     }
     return .{

@@ -635,6 +635,7 @@ MISTRAL5_FORWARD_FILES = {
     "src/mistral5/mistral5_model.zig",
     "src/mistral5/mistral5_load.zig",
     "src/mistral5/mistral5_calib_capture.zig",
+    "src/mistral5/mistral5_tp.zig",
     "src/mistral5_forward_unit.zig",
 }
 

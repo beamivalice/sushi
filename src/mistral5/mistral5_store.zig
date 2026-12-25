@@ -5,7 +5,65 @@ const expert_io = @import("../expert_io_types.zig");
 const api = @import("../tensor/api.zig");
 const mw = @import("../model_weights.zig");
 const schema = @import("mistral5_weights.zig");
+const tp_m5 = @import("mistral5_tp.zig");
 const Config = @import("mistral5_config.zig").Config;
+
+pub const SliceSpec = union(enum) {
+    none,
+    /// Axis-0 contiguous slice [lo..hi) (or axis-1 of [1, N] fast6 scales).
+    rows: struct { lo: usize, hi: usize },
+    /// Axis-1 (column) slice [lo..hi) of a 2D [N, full_cols] matrix.
+    cols: struct { lo: usize, hi: usize },
+    /// K-axis slice of a FAST6-G1 [N, wordsForK(full_k)] weight matrix over groups [g_lo..g_hi).
+    cols_fast6_g1: struct { full_k: usize, g_lo: usize, g_hi: usize },
+};
+
+pub fn slicedShape(full_shape: []const c_int, slice: SliceSpec, out_buf: *[8]c_int) ![]const c_int {
+    if (slice == .none) return full_shape;
+    if (full_shape.len == 0 or full_shape.len > 8) return error.InvalidWeightShape;
+    @memcpy(out_buf[0..full_shape.len], full_shape);
+    switch (slice) {
+        .none => {},
+        .rows => |r| {
+            if (r.lo >= r.hi) return error.InvalidWeightShape;
+            // FAST6-G1 scales have shape [1, N]; row-slicing the projection slices N along axis 1.
+            const axis: usize = if (full_shape.len == 2 and full_shape[0] == 1) 1 else 0;
+            if (r.hi > @as(usize, @intCast(full_shape[axis]))) return error.InvalidWeightShape;
+            out_buf[axis] = @intCast(r.hi - r.lo);
+        },
+        .cols => |c| {
+            if (full_shape.len != 2 or c.lo >= c.hi or c.hi > @as(usize, @intCast(full_shape[1])))
+                return error.InvalidWeightShape;
+            out_buf[1] = @intCast(c.hi - c.lo);
+        },
+        .cols_fast6_g1 => |g| {
+            if (full_shape.len != 2 or g.full_k == 0 or g.full_k % 128 != 0 or g.g_lo >= g.g_hi or g.g_hi > g.full_k / 128)
+                return error.InvalidWeightShape;
+            const local_k: c_int = @intCast((g.g_hi - g.g_lo) * 128);
+            out_buf[1] = schema.fast6Words(local_k);
+        },
+    }
+    return out_buf[0..full_shape.len];
+}
+
+fn slicePieceRows(part: Piece, full_shape: []const c_int, lo: usize, hi: usize) !Piece {
+    const elem = part.entry.wire_dtype.itemSize();
+    const is_1_by_n = full_shape.len == 2 and full_shape[0] == 1;
+    const total_rows: usize = @intCast(if (is_1_by_n) full_shape[1] else full_shape[0]);
+    if (lo >= hi or hi > total_rows) return error.InvalidWeightShape;
+    var row_stride_elems: usize = 1;
+    if (!is_1_by_n) {
+        for (full_shape[1..]) |d| row_stride_elems = std.math.mul(usize, row_stride_elems, @intCast(d)) catch return error.InvalidWeightShape;
+    }
+    const row_bytes = std.math.mul(usize, row_stride_elems, elem) catch return error.InvalidWeightShape;
+    const byte_off = std.math.mul(usize, lo, row_bytes) catch return error.InvalidWeightShape;
+    const byte_len = std.math.mul(usize, hi - lo, row_bytes) catch return error.InvalidWeightShape;
+    if (byte_off + byte_len > part.entry.nbytes) return error.InvalidWeightShape;
+    var out = part;
+    out.offset += byte_off;
+    out.entry.nbytes = byte_len;
+    return out;
+}
 const mxfp8 = @import("sushi_mxfp8");
 const Allocator = std.mem.Allocator;
 pub const ReadOp = expert_io.ReadOp;
@@ -106,7 +164,7 @@ pub const Source = struct {
         self.* = undefined;
     }
 
-    fn piece(self: *const Source, name: []const u8, shape: []const c_int, kind: schema.Kind) !Piece {
+    pub fn piece(self: *const Source, name: []const u8, shape: []const c_int, kind: schema.Kind) !Piece {
         const part = self.entries.get(name) orelse {
             if (!@import("build_options").test_seams) @import("../log.zig").err("[mistral5] MissingWeight in Source.piece: {s}\n", .{name});
             return error.MissingWeight;
@@ -158,10 +216,15 @@ pub const Source = struct {
 
     pub fn stack(self: *Source, prefix: []const u8, suffix: []const u8, shape: *const [3]c_int) ![]const Piece {
         if (shape[0] <= 0) return error.InvalidWeightShape;
-        const parts = try self.arena.allocator().alloc(Piece, @intCast(shape[0]));
+        return self.stackRange(prefix, suffix, shape, 0, @intCast(shape[0]));
+    }
+
+    pub fn stackRange(self: *Source, prefix: []const u8, suffix: []const u8, shape: *const [3]c_int, lo: usize, hi: usize) ![]const Piece {
+        if (shape[0] <= 0 or lo >= hi or hi > @as(usize, @intCast(shape[0]))) return error.InvalidWeightShape;
+        const parts = try self.arena.allocator().alloc(Piece, hi - lo);
         var buf: [192]u8 = undefined;
-        for (parts, 0..) |*part, id| {
-            const key = try std.fmt.bufPrint(&buf, "{s}experts.{d}.{s}", .{ prefix, id, suffix });
+        for (parts, 0..) |*part, i| {
+            const key = try std.fmt.bufPrint(&buf, "{s}experts.{d}.{s}", .{ prefix, lo + i, suffix });
             part.* = try self.piece(key, shape[1..], .experts);
         }
         return parts;
@@ -187,7 +250,9 @@ pub fn readBatch(allocator: Allocator, ops: []const ReadOp) !void {
 const Output = struct {
     name: []const u8,
     shape: []const c_int,
+    full_shape: []const c_int = &.{},
     kind: schema.Kind,
+    slice: SliceSpec = .none,
     parts: []const Piece = &.{},
     initial: []const u8 = &.{},
     size: usize,
@@ -210,15 +275,38 @@ pub const Plan = struct {
     }
 
     pub fn fusedFast6G1(self: *Plan, p: []const u8, out_name: []const u8, names: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
+        return self.fusedFast6G1Sliced(p, out_name, names, rows, null, k);
+    }
+
+    pub fn fusedFast6G1Sliced(
+        self: *Plan,
+        p: []const u8,
+        out_name: []const u8,
+        names: []const []const u8,
+        full_rows: []const c_int,
+        row_ranges: ?[]const [2]usize,
+        k: c_int,
+    ) !schema.DenseLin {
         const a = self.src.arena.allocator();
-        if (names.len != rows.len or k <= 0 or @rem(k, 128) != 0) return error.InvalidGeometry;
-        const total = try schema.projectionRows(rows);
+        if (names.len != full_rows.len or k <= 0 or @rem(k, 128) != 0) return error.InvalidGeometry;
+        if (row_ranges) |rr| if (rr.len != names.len) return error.InvalidGeometry;
+        var local_rows_buf: [8]c_int = undefined;
+        if (names.len > local_rows_buf.len) return error.InvalidGeometry;
+        for (full_rows, 0..) |fn_r, idx| {
+            local_rows_buf[idx] = if (row_ranges) |rr| @intCast(rr[idx][1] - rr[idx][0]) else fn_r;
+        }
+        const total = try schema.projectionRows(local_rows_buf[0..names.len]);
         const words = schema.fast6Words(k);
         inline for (.{ ".weight", ".scales" }, .{ schema.Kind.i32, schema.Kind.f32 }) |suffix, kind| {
             const parts = try a.alloc(Piece, names.len);
-            for (names, rows, parts) |name, n, *part| {
+            for (names, full_rows, parts, 0..) |name, n, *part, idx| {
                 const key = try std.mem.concat(a, u8, &.{ p, name, suffix });
-                part.* = try self.src.piece(key, if (kind == .i32) &.{ n, words } else &.{ 1, n }, kind);
+                const fshape: [2]c_int = if (kind == .i32) .{ n, words } else .{ 1, n };
+                var piece = try self.src.piece(key, &fshape, kind);
+                if (row_ranges) |rr| {
+                    piece = try slicePieceRows(piece, &fshape, rr[idx][0], rr[idx][1]);
+                }
+                part.* = piece;
             }
             const shape = try a.dupe(c_int, if (kind == .i32) &.{ total, words } else &.{ 1, total });
             try self.outputs.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, out_name, suffix }), .shape = shape, .parts = parts, .kind = kind, .size = try checkedBytes(shape, 4) });
@@ -228,11 +316,23 @@ pub const Plan = struct {
     }
 
     pub fn conv(self: *Plan, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
+        return self.convSliced(p, rows, null, k);
+    }
+
+    pub fn convSliced(self: *Plan, p: []const u8, full_rows: [3]c_int, row_ranges: ?[3][2]usize, k: c_int) !api.Arr {
         const a = self.src.arena.allocator();
         const parts = try a.alloc(Piece, 3);
-        for (schema.convNames, rows, parts) |name, n, *part|
-            part.* = try self.src.piece(try std.mem.concat(a, u8, &.{ p, name }), &.{ n, k }, .bf16);
-        const shape = try a.dupe(c_int, &.{ try schema.convRows(rows), k });
+        var local_rows: [3]c_int = full_rows;
+        for (schema.convNames, full_rows, parts, 0..) |name, n, *part, idx| {
+            const fshape = [2]c_int{ n, k };
+            var piece = try self.src.piece(try std.mem.concat(a, u8, &.{ p, name }), &fshape, .bf16);
+            if (row_ranges) |rr| {
+                piece = try slicePieceRows(piece, &fshape, rr[idx][0], rr[idx][1]);
+                local_rows[idx] = @intCast(rr[idx][1] - rr[idx][0]);
+            }
+            part.* = piece;
+        }
+        const shape = try a.dupe(c_int, &.{ try schema.convRows(local_rows), k });
         try self.outputs.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "attention.conv" }), .shape = shape, .kind = .bf16, .parts = parts, .size = try checkedBytes(shape, 2) });
         self.consumed += 3;
         return api.none;
@@ -257,23 +357,55 @@ pub const Plan = struct {
     }
 
     pub fn bank(self: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig) !@import("mistral5_lossless_kernels.zig").RaggedBank {
-        try planBank(self, p, m);
+        try planBankRange(self, p, m, 0, m.num_experts);
+        return undefined;
+    }
+
+    pub fn bankRange(self: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig, e_lo: usize, e_hi: usize) !@import("mistral5_lossless_kernels.zig").RaggedBank {
+        try planBankRange(self, p, m, e_lo, e_hi);
         return undefined;
     }
 
     pub fn get(self: *Plan, prefix: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+        return self.getSliced(prefix, suffix, shape, kind, .none);
+    }
+
+    pub fn getSliced(self: *Plan, prefix: []const u8, suffix: []const u8, full_shape: []const c_int, kind: schema.Kind, slice: SliceSpec) !api.Arr {
         const a = self.src.arena.allocator();
         const name = try std.mem.concat(a, u8, &.{ prefix, suffix });
+        var out_shape_buf: [8]c_int = undefined;
+        const out_shape = try slicedShape(full_shape, slice, &out_shape_buf);
+        var consumed_delta: usize = 0;
         const parts = if (kind == .experts) blk: {
-            if (shape.len != 3 or !std.mem.startsWith(u8, suffix, "experts.")) return error.InvalidWeightShape;
-            break :blk try self.src.stack(prefix, suffix["experts.".len..], shape[0..3]);
+            if (full_shape.len != 3 or !std.mem.startsWith(u8, suffix, "experts.")) return error.InvalidWeightShape;
+            const total_e: usize = @intCast(full_shape[0]);
+            consumed_delta = total_e;
+            switch (slice) {
+                .none => break :blk try self.src.stack(prefix, suffix["experts.".len..], full_shape[0..3]),
+                .rows => |r| break :blk try self.src.stackRange(prefix, suffix["experts.".len..], full_shape[0..3], r.lo, r.hi),
+                else => return error.InvalidWeightShape,
+            }
         } else blk: {
             const single = try a.alloc(Piece, 1);
-            single[0] = try self.src.piece(name, shape, kind);
+            var piece = try self.src.piece(name, full_shape, kind);
+            if (slice == .rows) {
+                piece = try slicePieceRows(piece, full_shape, slice.rows.lo, slice.rows.hi);
+            }
+            single[0] = piece;
+            consumed_delta = 1;
             break :blk single;
         };
-        const size = try outputBytes(shape, kind);
-        const out = Output{ .name = name, .shape = try a.dupe(c_int, shape), .kind = kind, .parts = parts, .size = size };
+        const stored_slice: SliceSpec = if (slice == .rows) .none else slice;
+        const size = try outputBytes(out_shape, kind);
+        const out = Output{
+            .name = name,
+            .shape = try a.dupe(c_int, out_shape),
+            .full_shape = if (stored_slice != .none) try a.dupe(c_int, full_shape) else &.{},
+            .kind = kind,
+            .slice = stored_slice,
+            .parts = parts,
+            .size = size,
+        };
         if (kind == .fp8) {
             // linear() schedules a scale immediately before its matching projection.
             const prev = self.outputs.getLastOrNull() orelse return error.MissingScale;
@@ -284,7 +416,7 @@ pub const Plan = struct {
                 return error.MissingScale;
         }
         try self.outputs.append(a, out);
-        self.consumed += parts.len;
+        self.consumed += consumed_delta;
         return api.none;
     }
 
@@ -293,10 +425,15 @@ pub const Plan = struct {
     }
 
     pub fn initWithOptions(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool) !Plan {
+        return initWithShard(src, config, load_vision, skip_trunk_experts, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+    }
+
+    pub fn initWithShard(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool, shard: tp_m5.ShardInfo) !Plan {
         var self = Plan{ .src = src, .skip_trunk_experts = skip_trunk_experts };
         const a = src.arena.allocator();
-        _ = try schema.describe(a, config, &self, src.has_vision);
-        if (load_vision and config.vision != null) {
+        const eff_vision = load_vision and !shard.isFollower();
+        _ = try schema.describeWithShard(a, config, &self, src.has_vision and !shard.isFollower(), shard);
+        if (eff_vision and config.vision != null) {
             try schema.describeVision(config, &self);
         } else {
             var keys = src.entries.keyIterator();
@@ -316,7 +453,7 @@ pub const Plan = struct {
                 if (isTrunkExpertKey(key.*)) self.consumed += 1;
             }
         }
-        if (config.mtp == null) {
+        if (config.mtp == null or shard.isFollower()) {
             var keys = src.entries.keyIterator();
             while (keys.next()) |key| {
                 if (std.mem.startsWith(u8, key.*, "mtp_")) self.consumed += 1;
@@ -335,6 +472,7 @@ pub const Plan = struct {
     fn convert(self: *const Plan, arena: *const mw.WeightArena, allocator: Allocator) !void {
         var needs_convert = false;
         for (self.outputs.items) |out| {
+            if (out.slice != .none) continue;
             if (out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) {
                 needs_convert = true;
                 break;
@@ -344,9 +482,64 @@ pub const Plan = struct {
         const scratch = try allocator.alloc(u32, 1 << 18);
         defer allocator.free(scratch);
         for (self.outputs.items, 0..) |out, i| {
+            if (out.slice != .none) continue;
             if (out.kind == .scale) try readScales(out.parts[0], out.bytes(arena), scratch);
             if (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)
                 try readBf16(out.parts[0], out.bytes(arena), self.outputs.items[i - 1].bytes(arena), std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(scratch)));
+        }
+    }
+
+    fn fillSliced(self: *const Plan, arena: *const mw.WeightArena, allocator: Allocator) !void {
+        for (self.outputs.items, 0..) |out, i| {
+            if (out.slice == .none) continue;
+            const part = out.parts[0];
+            const dst = out.bytes(arena);
+            const tmp = try allocator.alignedAlloc(u8, .@"4", part.entry.nbytes);
+            defer allocator.free(tmp);
+            try readExact(part.fd, tmp, part.offset);
+            switch (out.slice) {
+                .none, .rows => unreachable,
+                .cols_fast6_g1 => |g| {
+                    const n_rows: usize = @intCast(out.full_shape[0]);
+                    try tp_m5.sliceColFast6G1(
+                        std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(dst))),
+                        std.mem.bytesAsSlice(u32, tmp),
+                        n_rows,
+                        g.full_k,
+                        g.g_lo,
+                        g.g_hi,
+                    );
+                },
+                .cols => |c| {
+                    const n_rows: usize = @intCast(out.full_shape[0]);
+                    const full_cols: usize = @intCast(out.full_shape[1]);
+                    const local_cols = c.hi - c.lo;
+                    if (out.kind == .scale) {
+                        if (part.entry.wire_dtype == .f32) {
+                            const f32_src = std.mem.bytesAsSlice(f32, tmp);
+                            for (0..n_rows) |r| {
+                                for (0..local_cols) |j| {
+                                    dst[r * local_cols + j] = try mxfp8.exponent(f32_src[r * full_cols + c.lo + j]);
+                                }
+                            }
+                        } else {
+                            try tp_m5.sliceColContig(dst, tmp, 1, n_rows, full_cols, c.lo, c.hi);
+                            for (dst) |e| if (e == 0 or e == 255) return error.InvalidScale;
+                        }
+                    } else if (out.kind == .fp8 and part.entry.wire_dtype == .bf16) {
+                        const bf_src = std.mem.bytesAsSlice(u16, tmp);
+                        const scales = self.outputs.items[i - 1].bytes(arena);
+                        const row_scales = local_cols / 32;
+                        for (0..n_rows) |r| {
+                            const row_bf = bf_src[r * full_cols + c.lo ..][0..local_cols];
+                            const row_sc = scales[r * row_scales ..][0..row_scales];
+                            try mxfp8.quantize(row_bf, row_sc, dst[r * local_cols ..][0..local_cols]);
+                        }
+                    } else {
+                        try tp_m5.sliceColContig(dst, tmp, part.entry.wire_dtype.itemSize(), n_rows, full_cols, c.lo, c.hi);
+                    }
+                },
+            }
         }
     }
 
@@ -355,16 +548,17 @@ pub const Plan = struct {
         try arena.allocateRegions();
         for (self.src.files.items) |file| expert_io.applyReadHints(file.handle, .{ .readahead_off = false });
         try self.convert(arena, allocator);
+        try self.fillSliced(arena, allocator);
         var total_ops: usize = 0;
         for (self.outputs.items) |out| {
-            if (out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
+            if (out.slice != .none or out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
             total_ops += out.parts.len;
         }
         const ops = try allocator.alloc(ReadOp, total_ops);
         defer allocator.free(ops);
         var count: usize = 0;
         for (self.outputs.items) |out| {
-            if (out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
+            if (out.slice != .none or out.kind == .scale or (out.kind == .fp8 and out.parts[0].entry.wire_dtype == .bf16)) continue;
             const dst = out.bytes(arena);
             if (out.parts.len == 0) {
                 if (out.initial.len != 0) @memcpy(dst, out.initial) else @memset(dst, 0);
@@ -377,7 +571,7 @@ pub const Plan = struct {
         }
         if (count > 0) try readBatch(allocator, ops[0..count]);
         for (self.outputs.items) |out| {
-            if (out.kind == .widen and out.parts[0].entry.wire_dtype == .bf16) widen(out.bytes(arena));
+            if (out.slice == .none and out.kind == .widen and out.parts[0].entry.wire_dtype == .bf16) widen(out.bytes(arena));
         }
         for (self.checks.items) |check| try check.validate(self.outputs.items, arena);
     }
@@ -548,34 +742,34 @@ const Projection = struct {
         return .{ .modes = try a.alloc(u8, e), .lut = lut, .w_off = try a.alloc(u32, e), .s_off = try a.alloc(u32, e), .row_off = try a.alloc(u32, e), .esc_off = try a.alloc(u32, e + 1) };
     }
 
-    fn expert(self: *Projection, b: *BankPlan, id: usize, which: usize, n: usize, k: usize) !void {
+    fn expert(self: *Projection, b: *BankPlan, local_id: usize, disk_id: usize, which: usize, n: usize, k: usize) !void {
         var buf: [192]u8 = undefined;
-        const key = try std.fmt.bufPrint(&buf, "{s}{d}.w{d}.weight", .{ b.prefix, id, which });
+        const key = try std.fmt.bufPrint(&buf, "{s}{d}.w{d}.weight", .{ b.prefix, disk_id, which });
         const weight = try b.take(key, .u8, &.{ @intCast(n), @intCast(k / 2) });
-        self.w_off[id] = @intCast(@divExact(self.weights.bytes, 16));
+        self.w_off[local_id] = @intCast(@divExact(self.weights.bytes, 16));
         const empty = n == 0 or k == 0;
         const neutral = if (empty) @max(n, k) else 0;
         try self.weights.append(b.a, weight, neutral * 16);
         const s = try std.mem.concat(b.a, u8, &.{ key, "_scale" });
         const mode = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".mode" }), .u8, &.{1});
-        try readExact(mode.fd, self.modes[id..][0..1], mode.offset);
+        try readExact(mode.fd, self.modes[local_id..][0..1], mode.offset);
         const cols = k / 32;
         const shape = [2]c_int{ @intCast(n), @intCast(cols) };
-        self.row_off[id] = @intCast(self.bases.bytes);
-        self.esc_off[id] = @intCast(self.values.bytes);
-        if (self.modes[id] == 0) {
-            self.s_off[id] = @intCast(self.raw.bytes);
+        self.row_off[local_id] = @intCast(self.bases.bytes);
+        self.esc_off[local_id] = @intCast(self.values.bytes);
+        if (self.modes[local_id] == 0) {
+            self.s_off[local_id] = @intCast(self.raw.bytes);
             try self.raw.append(b.a, try b.take(s, .u8, &shape), neutral);
             return;
         }
-        if (empty or self.modes[id] > 2) return error.InvalidScale;
-        const frame = self.modes[id] == 2;
-        self.s_off[id] = @intCast(self.codes.bytes);
+        if (empty or self.modes[local_id] > 2) return error.InvalidScale;
+        const frame = self.modes[local_id] == 2;
+        self.s_off[local_id] = @intCast(self.codes.bytes);
         if (frame) {
             try self.bases.append(b.a, try b.take(try std.mem.concat(b.a, u8, &.{ s, ".row_base" }), .u8, &.{shape[0]}), 0);
         } else {
             const lut = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".lut" }), .u8, &.{4});
-            try readExact(lut.fd, self.lut[id * 4 ..][0..4], lut.offset);
+            try readExact(lut.fd, self.lut[local_id * 4 ..][0..4], lut.offset);
         }
         const codes = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".codes" }), .u8, if (frame) &.{ shape[0], @intCast((cols + 3) / 4) } else &.{@intCast((n * cols + 3) / 4)});
         const idx_key = try std.mem.concat(b.a, u8, &.{ s, ".esc_idx" });
@@ -617,11 +811,42 @@ const Projection = struct {
     }
 };
 
-fn planBank(plan: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig) !void {
+fn skipExpertProj(b: *BankPlan, disk_id: usize, which: usize, n: usize, k: usize) !void {
+    var buf: [192]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, "{s}{d}.w{d}.weight", .{ b.prefix, disk_id, which });
+    _ = try b.take(key, .u8, &.{ @intCast(n), @intCast(k / 2) });
+    const s = try std.mem.concat(b.a, u8, &.{ key, "_scale" });
+    _ = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".mode" }), .u8, &.{1});
+    const cols = k / 32;
+    const shape = [2]c_int{ @intCast(n), @intCast(cols) };
+    if (b.plan.src.entries.contains(s)) {
+        _ = try b.take(s, .u8, &shape);
+        return;
+    }
+    const row_key = try std.mem.concat(b.a, u8, &.{ s, ".row_base" });
+    const lut_key = try std.mem.concat(b.a, u8, &.{ s, ".lut" });
+    const frame = b.plan.src.entries.contains(row_key);
+    if (frame) {
+        _ = try b.take(row_key, .u8, &.{shape[0]});
+    } else if (b.plan.src.entries.contains(lut_key)) {
+        _ = try b.take(lut_key, .u8, &.{4});
+    } else return error.MissingWeight;
+    _ = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".codes" }), .u8, if (frame) &.{ shape[0], @intCast((cols + 3) / 4) } else &.{@intCast((n * cols + 3) / 4)});
+    const idx_key = try std.mem.concat(b.a, u8, &.{ s, ".esc_idx" });
+    const idx = b.plan.src.entries.get(idx_key) orelse return error.MissingWeight;
+    const count = idx.entry.nbytes / 4;
+    if (count > n * cols) return error.InvalidScale;
+    const esc_shape = [1]c_int{@intCast(count)};
+    _ = try b.take(idx_key, .u32, &esc_shape);
+    _ = try b.take(try std.mem.concat(b.a, u8, &.{ s, ".esc_val" }), .u8, &esc_shape);
+}
+
+fn planBankRange(plan: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeConfig, e_lo: usize, e_hi: usize) !void {
     const a = plan.src.arena.allocator();
     const e: usize = m.num_experts;
     const l: usize = m.latent_dim;
-    if (e == 0 or e > 512 or l == 0 or l > 2048 or l % 32 != 0 or m.top_k > 16) return error.InvalidGeometry;
+    if (e == 0 or e > 512 or e_lo >= e_hi or e_hi > e or l == 0 or l > 2048 or l % 32 != 0 or m.top_k > 16) return error.InvalidGeometry;
+    const local_e = e_hi - e_lo;
     const prefix = try std.mem.concat(a, u8, &.{ p, "experts." });
     const h_key = try std.mem.concat(a, u8, &.{ prefix, "expert_h" });
     const h_part = try plan.src.piece(h_key, &.{@intCast(e)}, .u32);
@@ -632,18 +857,25 @@ fn planBank(plan: *Plan, p: []const u8, m: @import("mistral5_config.zig").MoeCon
     const off = try b.take(try std.mem.concat(a, u8, &.{ prefix, "offsets" }), .u64, &.{@intCast(e + 1)});
     const offsets = try a.alloc(u64, e + 1);
     try readExact(off.fd, std.mem.sliceAsBytes(offsets), off.offset);
-    var one = try Projection.init(a, e);
-    var two = try Projection.init(a, e);
+    var one = try Projection.init(a, local_e);
+    var two = try Projection.init(a, local_e);
+    const local_heights = try a.alloc(u32, local_e);
     b.cursor = 0;
-    for (heights, 0..) |*h, id| {
-        if (h.* > 7168 or h.* > m.expert_hidden_dim or h.* % 32 != 0) return error.InvalidWeightShape;
+    for (heights, 0..) |h, id| {
+        if (h > 7168 or h > m.expert_hidden_dim or h % 32 != 0) return error.InvalidWeightShape;
         if (b.cursor != offsets[id]) return error.InvalidExpertOffset;
-        try one.expert(&b, id, 1, h.*, l);
-        try two.expert(&b, id, 2, l, h.*);
-        h.* = @max(32, h.*);
+        if (id >= e_lo and id < e_hi) {
+            const local_id = id - e_lo;
+            try one.expert(&b, local_id, id, 1, h, l);
+            try two.expert(&b, local_id, id, 2, l, h);
+            local_heights[local_id] = @max(32, h);
+        } else {
+            try skipExpertProj(&b, id, 1, h, l);
+            try skipExpertProj(&b, id, 2, l, h);
+        }
     }
     if (b.cursor != offsets[e] or b.cursor != h_part.entry.offset) return error.InvalidExpertOffset;
-    try b.vector("expert_h", heights);
+    try b.vector("expert_h", local_heights);
     try one.finish(&b, "1", l);
     try two.finish(&b, "2", l);
 }

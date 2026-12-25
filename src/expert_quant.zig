@@ -5,6 +5,7 @@ pub const expert_trellis = store.expert_trellis;
 pub const rateGroupMetaBytes = store.rateGroupMetaBytes;
 pub const StoreShape = store.StoreShape;
 pub const TpMoeSlice = store.TpMoeSlice;
+pub const TpExpertRange = store.TpExpertRange;
 pub const Geometry = store.Geometry;
 pub const SourceSpan = store.SourceSpan;
 pub const QuantGeom = store.QuantGeom;

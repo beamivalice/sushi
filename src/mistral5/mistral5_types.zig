@@ -17,6 +17,8 @@ const Arr = api.Arr;
 pub const ModelOpaque = opaque {};
 pub const TowerOpaque = opaque {};
 pub const OffloadRuntimeOpaque = opaque {};
+pub const RequestOpaque = opaque {};
+pub const CheckpointOpaque = opaque {};
 
 // ── Shared constants ──
 pub const mtp_checkpoint_depth: usize = 3;
@@ -315,6 +317,137 @@ pub fn copyRows(dst: Arr, src: Arr, n: usize) !void {
 // ── Offload sidecar/restore binding metadata ──
 pub const SidecarBinding = struct { cache_key: usize = 0, captured_pos: usize = 0, slot_gen: u32 = 0 };
 
+pub const ShardInfo = struct {
+    rank: u32 = 0,
+    size: u32 = 1,
+    full_n_heads: u32 = 16,
+    local_n_heads: u32 = 16,
+    q_head_lo: u32 = 0,
+    q_head_hi: u32 = 16,
+    full_gdp_heads: u32 = 24,
+    local_gdp_heads: u32 = 24,
+    gdp_head_lo: u32 = 0,
+    gdp_head_hi: u32 = 24,
+    full_hidden_dim: u32 = 12288,
+    local_hidden_dim: u32 = 12288,
+    hidden_lo: u32 = 0,
+    hidden_hi: u32 = 12288,
+    full_shared_hidden: u32 = 4096,
+    local_shared_hidden: u32 = 4096,
+    shared_lo: u32 = 0,
+    shared_hi: u32 = 4096,
+    full_num_experts: u32 = 512,
+    local_num_experts: u32 = 512,
+    expert_lo: u32 = 0,
+    expert_hi: u32 = 512,
+    full_top_k: u32 = 10,
+
+    pub fn isActive(self: ShardInfo) bool {
+        return self.size > 1;
+    }
+
+    pub fn isFollower(self: ShardInfo) bool {
+        return self.size > 1 and self.rank > 0;
+    }
+
+    pub fn fromConfig(c: *const cfg_mod.Config, rank: u32, size: u32) !ShardInfo {
+        if (size == 0 or rank >= size) return error.SushiTpGeometry;
+        const full_shared = std.math.mul(u32, c.moe.num_shared_experts, c.moe.expert_hidden_dim) catch return error.SushiTpGeometry;
+        if (size == 1) {
+            return .{
+                .rank = 0,
+                .size = 1,
+                .full_n_heads = c.n_heads,
+                .local_n_heads = c.n_heads,
+                .q_head_lo = 0,
+                .q_head_hi = c.n_heads,
+                .full_gdp_heads = c.gdp.n_v_heads,
+                .local_gdp_heads = c.gdp.n_v_heads,
+                .gdp_head_lo = 0,
+                .gdp_head_hi = c.gdp.n_v_heads,
+                .full_hidden_dim = c.hidden_dim,
+                .local_hidden_dim = c.hidden_dim,
+                .hidden_lo = 0,
+                .hidden_hi = c.hidden_dim,
+                .full_shared_hidden = full_shared,
+                .local_shared_hidden = full_shared,
+                .shared_lo = 0,
+                .shared_hi = full_shared,
+                .full_num_experts = c.moe.num_experts,
+                .local_num_experts = c.moe.num_experts,
+                .expert_lo = 0,
+                .expert_hi = c.moe.num_experts,
+                .full_top_k = c.moe.top_k,
+            };
+        }
+        if (c.n_heads == 0 or c.n_heads % size != 0 or
+            c.gdp.n_v_heads == 0 or c.gdp.n_qk_heads != c.gdp.n_v_heads or c.gdp.n_v_heads % size != 0 or
+            (c.gdp.n_v_heads * c.gdp.v_head_dim) % (128 * size) != 0 or
+            c.hidden_dim == 0 or c.hidden_dim % (128 * size) != 0 or
+            c.moe.expert_hidden_dim == 0 or c.moe.expert_hidden_dim % (128 * size) != 0 or
+            full_shared % (128 * size) != 0 or
+            c.moe.num_experts == 0 or c.moe.num_experts % size != 0 or
+            c.moe.num_experts / size < c.moe.top_k)
+            return error.SushiTpGeometry;
+
+        const local_q = c.n_heads / size;
+        const local_gdp = c.gdp.n_v_heads / size;
+        const local_hidden = c.hidden_dim / size;
+        const local_shared = full_shared / size;
+        const local_exp = c.moe.num_experts / size;
+        return .{
+            .rank = rank,
+            .size = size,
+            .full_n_heads = c.n_heads,
+            .local_n_heads = local_q,
+            .q_head_lo = rank * local_q,
+            .q_head_hi = (rank + 1) * local_q,
+            .full_gdp_heads = c.gdp.n_v_heads,
+            .local_gdp_heads = local_gdp,
+            .gdp_head_lo = rank * local_gdp,
+            .gdp_head_hi = (rank + 1) * local_gdp,
+            .full_hidden_dim = c.hidden_dim,
+            .local_hidden_dim = local_hidden,
+            .hidden_lo = rank * local_hidden,
+            .hidden_hi = (rank + 1) * local_hidden,
+            .full_shared_hidden = full_shared,
+            .local_shared_hidden = local_shared,
+            .shared_lo = rank * local_shared,
+            .shared_hi = (rank + 1) * local_shared,
+            .full_num_experts = c.moe.num_experts,
+            .local_num_experts = local_exp,
+            .expert_lo = rank * local_exp,
+            .expert_hi = (rank + 1) * local_exp,
+            .full_top_k = c.moe.top_k,
+        };
+    }
+
+    pub fn fromModelConfig(mc: *const ModelConfig) !ShardInfo {
+        const c = cfg_mod.Config.ofPtr(mc) orelse return error.Mistral5ConfigMissing;
+        const pl = try mc.tpSlicePlan();
+        if (pl) |p| return fromConfig(c, p.rank, p.size);
+        return fromConfig(c, 0, 1);
+    }
+
+    /// Returns a per-rank local copy of `c` for trunk runtime & cache geometry.
+    /// Keeps `moe.num_experts`, `moe.expert_hidden_dim`, and `moe.top_k` at their full values because
+    /// the router scores all experts before filtering `[expert_lo..expert_hi)` to each rank's local slice.
+    pub fn localConfig(self: ShardInfo, c: cfg_mod.Config) cfg_mod.Config {
+        var out = c;
+        out.n_heads = self.local_n_heads;
+        out.gdp.n_qk_heads = self.local_gdp_heads;
+        out.gdp.n_v_heads = self.local_gdp_heads;
+        out.hidden_dim = self.local_hidden_dim;
+        if (self.isFollower()) out.mtp = null;
+        return out;
+    }
+};
+
+pub const SnapTakeResult = struct {
+    snap_id: u64,
+    peer_gdp: ?Arr = null,
+};
+
 // ── Core hooks exported by `mistral5_forward.o` for `mistral5_state.zig` (`State` & `Request`) ──
 pub const CoreHookSigs = struct {
     pub const modelDeinit = fn (*ModelOpaque) void;
@@ -325,6 +458,7 @@ pub const CoreHookSigs = struct {
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
     pub const offloadTruncateSlot = fn (*OffloadRuntimeOpaque, u8, usize, usize) anyerror!void;
+    pub const tpLeadDropReq = fn (u64) void;
 };
 
 pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@field(CoreHookSigs, name))) @typeInfo(@field(CoreHookSigs, name)).@"fn".return_type.? {
@@ -334,6 +468,9 @@ pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@fiel
 /// Upper hooks exported by `mistral5.o` (`arch.zig`) and invoked by `mistral5_forward.o`.
 pub const UpperHookSigs = struct {
     pub const unpinKvp = fn (?*anyopaque, u64) void;
+    pub const prefixLeanCheckpoint = fn (*CheckpointOpaque) bool;
+    pub const prefixCaptureRequestWithKv = fn (Allocator, *RequestOpaque, usize, api.Stream, bool, *CheckpointOpaque) anyerror!void;
+    pub const prefixInstall = fn (*RequestOpaque, *const CheckpointOpaque, *const CheckpointOpaque) anyerror!void;
 };
 
 pub inline fn callUpper(comptime name: []const u8, args: std.meta.ArgsTuple(@field(UpperHookSigs, name))) @typeInfo(@field(UpperHookSigs, name)).@"fn".return_type.? {

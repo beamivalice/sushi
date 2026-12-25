@@ -5,7 +5,7 @@ pub const columns = [_][]const u8{ "w1.trellis_pm", "w1.suh", "w1.svh", "w2.trel
 const page = 16384;
 
 pub fn allocation(payload: u64, slots: u64, experts: u64) u64 {
-    return std.mem.alignForward(u64, payload + metaBytes(slots) + experts * 4, page);
+    return std.mem.alignForward(u64, payload + metaBytes(slots) + (experts + 1) * 4, page);
 }
 
 pub const Layer = struct {

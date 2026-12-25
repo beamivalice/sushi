@@ -38,6 +38,8 @@ pub const Ops = struct {
         return value;
     }
 
+    pub const keep = own;
+
     pub fn cast(self: *Ops, x: Arr, dtype: mlx.mlx_dtype) !Arr {
         if (mlx.mlx_array_dtype(x) == dtype) return x;
         const out = try self.slot();
@@ -135,9 +137,9 @@ pub const Ops = struct {
         return out.*;
     }
 
-    pub fn reduce(self: *Ops, x: Arr, axis: c_int, mean: bool, keep: bool) !Arr {
+    pub fn reduce(self: *Ops, x: Arr, axis: c_int, mean: bool, keep_dims: bool) !Arr {
         const out = try self.slot();
-        if (mean) try mlx.check(mlx.mlx_mean_axis(out, x, axis, keep, self.s)) else try mlx.check(mlx.mlx_sum_axis(out, x, axis, keep, self.s));
+        if (mean) try mlx.check(mlx.mlx_mean_axis(out, x, axis, keep_dims, self.s)) else try mlx.check(mlx.mlx_sum_axis(out, x, axis, keep_dims, self.s));
         return out.*;
     }
 

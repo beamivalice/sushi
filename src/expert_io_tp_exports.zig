@@ -383,6 +383,10 @@ pub const Impl = struct {
         return expert_store.mxfp4RaggedResidentBytes(catalog, entry);
     }
 
+    pub fn estore_mxfp4RaggedResidentBytesRange(catalog: *const CheckpointCatalog, entry: *const catalog_mod.TensorEntry, range: ?expert_geometry.TpExpertRange) u64 {
+        return expert_store.mxfp4RaggedResidentBytesRange(catalog, entry, range);
+    }
+
     pub fn estore_mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: expert_geometry.Geometry, layout: expert_geometry.Layout, out_bill: *anyopaque) anyerror!void {
         const dst: *expert_store.Mxfp4W12Bill = @ptrCast(@alignCast(out_bill));
         dst.* = try expert_store.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
@@ -391,6 +395,11 @@ pub const Impl = struct {
     pub fn estore_pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, out_bank: *anyopaque) anyerror!void {
         const dst: *expert_store.Pair1Layer = @ptrCast(@alignCast(out_bank));
         dst.* = try expert_store.pair1Layer(catalog, meta, experts);
+    }
+
+    pub fn estore_pair1LayerRange(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32, range: ?expert_geometry.TpExpertRange, out_bank: *anyopaque) anyerror!void {
+        const dst: *expert_store.Pair1Layer = @ptrCast(@alignCast(out_bank));
+        dst.* = try expert_store.pair1LayerRange(catalog, meta, experts, range);
     }
 
     pub fn estore_writeTinyMxfp4IndividualCheckpoint(allocator: std.mem.Allocator, dir: std.Io.Dir, experts: u16, hidden: u32, inter: u32) anyerror![]u8 {

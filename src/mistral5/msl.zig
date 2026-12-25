@@ -76,7 +76,6 @@ pub const mlp = struct {
         \\}
     ;
 
-
     pub const activation_source =
         \\const uint i = thread_position_in_grid.x;
         \\const float sc = as_type<float>(CLAMP);
@@ -297,7 +296,6 @@ pub const mlp = struct {
         \\    const float4 wa = select(clamp(pa, float4(-max_bf16), float4(max_bf16)), pa, isnan(pa));
         \\    const float4 wb = select(clamp(pb, float4(-max_bf16), float4(max_bf16)), pb, isnan(pb));
     ++ "\n" ++ rows_epilogue;
-
 };
 
 pub const lossless = struct {
@@ -395,15 +393,18 @@ pub const lossless = struct {
     const group_source =
         \\threadgroup uint keys[512],prefix[16];
         \\uint t=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup;
-        \\uint count=ids_ndim==1?uint(ids_shape[0]):uint(ids_shape[0])*uint(ids_shape[1]),e=t<count?ids[t]:0;
-        \\keys[t]=e;
+        \\uint count=ids_ndim==1?uint(ids_shape[0]):uint(ids_shape[0])*uint(ids_shape[1]);
+        \\uint max_e=uint(EXPERTS);
+        \\uint e=t<count?ids[t]:max_e;
+        \\bool active=t<count && e<max_e;
+        \\keys[t]=active?e:max_e;
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\// Every fourth occurrence leads a group. Compact leaders in slot order.
         \\uint rank=0;
-        \\if(t<count){
+        \\if(active){
         \\    for(uint i=0;i<t;i++) rank+=uint(keys[i]==e);
         \\}
-        \\uint lead=uint(t<count && (rank&3)==0);
+        \\uint lead=uint(active && (rank&3)==0);
         \\uint g=simd_prefix_exclusive_sum(lead);
         \\uint total=simd_sum(lead);
         \\if(thread_index_in_simdgroup==0) prefix[sg]=total;
@@ -426,6 +427,7 @@ pub const lossless = struct {
     pub const decode_source =
         \\uint slot=threadgroup_position_in_grid.y;
         \\uint e=simd_broadcast_first(ids[slot]),ns=1;
+        \\if(e>=uint(expert_h_shape[0])) return;
         \\uint4 slots=uint4(slot);
         \\constexpr uint width=1;
     ++ "\n" ++ projection_body;
@@ -735,7 +737,6 @@ pub const lossless = struct {
         \\}
     ;
 
-
     pub const bank_inputs = [_]custom.InputSlot{
         input("expert_h", .uint32), input("w", .uint8),        input("offs16", .uint32),  input("bases", .uint32),
         input("raw", .uint8),       input("codes", .uint8),    input("modes", .uint8),    input("lut", .uint8),
@@ -785,10 +786,11 @@ pub const lossless = struct {
         mxfp4_nax.mixSpec("m5_mxfp4_ragged_mix"),
         .{
             .name = "m5_mxfp4_group_small",
+            .disambig = "range",
             .source = group_source,
             .inputs = &.{input("ids", .uint32)},
             .outputs = &.{output("groups", .uint32)},
-            .params = &.{.{ .name = "COUNT", .kind = .ignored }},
+            .params = &.{ .{ .name = "COUNT", .kind = .ignored }, .{ .name = "EXPERTS", .kind = .fc_int } },
         },
         .{
             .name = "m5_mxfp4_ragged_decode_grouped",
@@ -799,7 +801,6 @@ pub const lossless = struct {
             .params = decode_params,
         },
     };
-
 };
 
 pub const shortlist = struct {
@@ -1744,7 +1745,6 @@ pub const wide_res = struct {
         }, .outputs = &mlp.producer_out, .params = &.{ mlp.producer_type, .{ .name = "ROTATE0", .kind = .fc_bool }, .{ .name = "ROTATE1", .kind = .fc_bool }, .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool }, .{ .name = "ROT_EXTRA", .kind = .fc_int, .default_int = 0, .ints = &.{ 0, 1, 2, 3 } } } },
         write_read_spec,
     };
-
 };
 
 pub const gdp = struct {
@@ -3921,7 +3921,7 @@ pub const moe = struct {
         \\template<uint NKEYS,bool VEC128,bool COHERENT>
         \\inline __attribute__((always_inline)) void m5_route_row_impl(const device float* row_l,const device float* bias,
         \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
-        \\    float routed_scale,bool bias_on_logits,uint lane){
+        \\    float routed_scale,bool bias_on_logits,uint e_lo,uint e_hi,uint lane){
         \\    float keys[NKEYS];
         \\    if(VEC128) {
         \\        // Coalesced float4 loads (1x..4x 16B per lane) + hardware fast::exp for 128/256/512 experts.
@@ -3970,18 +3970,25 @@ pub const moe = struct {
         \\    float sum=0.f;
         \\    for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
         \\    if(lane<topk) {
-        \\        ids_out[lane]=selected;
-        \\        weights_out[lane]=sum>0.f ? (score/sum*routed_scale) : 0.f;
+        \\        float w=sum>0.f ? (score/sum*routed_scale) : 0.f;
+        \\        if(e_hi>0u) {
+        \\            bool mine=(selected>=e_lo && selected<e_hi);
+        \\            ids_out[lane]=mine ? (selected-e_lo) : (e_hi-e_lo);
+        \\            weights_out[lane]=mine ? w : 0.f;
+        \\        } else {
+        \\            ids_out[lane]=selected;
+        \\            weights_out[lane]=w;
+        \\        }
         \\    }
         \\}
         \\template<bool COHERENT=false>
         \\inline __attribute__((always_inline)) void m5_route_row(const device float* row_l,const device float* bias,
         \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
-        \\    float routed_scale,bool bias_on_logits,uint lane){
-        \\    if(n==512u) m5_route_row_impl<16u,true,COHERENT>(row_l,bias,ids_out,weights_out,512u,topk,routed_scale,bias_on_logits,lane);
-        \\    else if(n==256u) m5_route_row_impl<8u,true,COHERENT>(row_l,bias,ids_out,weights_out,256u,topk,routed_scale,bias_on_logits,lane);
-        \\    else if(n==128u) m5_route_row_impl<4u,true,COHERENT>(row_l,bias,ids_out,weights_out,128u,topk,routed_scale,bias_on_logits,lane);
-        \\    else m5_route_row_impl<16u,false,COHERENT>(row_l,bias,ids_out,weights_out,n,topk,routed_scale,bias_on_logits,lane);
+        \\    float routed_scale,bool bias_on_logits,uint e_lo,uint e_hi,uint lane){
+        \\    if(n==512u) m5_route_row_impl<16u,true,COHERENT>(row_l,bias,ids_out,weights_out,512u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
+        \\    else if(n==256u) m5_route_row_impl<8u,true,COHERENT>(row_l,bias,ids_out,weights_out,256u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
+        \\    else if(n==128u) m5_route_row_impl<4u,true,COHERENT>(row_l,bias,ids_out,weights_out,128u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
+        \\    else m5_route_row_impl<16u,false,COHERENT>(row_l,bias,ids_out,weights_out,n,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
         \\}
     ;
 
@@ -4137,7 +4144,7 @@ pub const moe = struct {
         \\uint lane=thread_index_in_simdgroup, t=threadgroup_position_in_grid.y;
         \\uint n=uint(NUM_EXPERTS), topk=uint(TOPK);
         \\m5_route_row(logits+size_t(t)*n,bias,ids+size_t(t)*topk,weights+size_t(t)*topk,
-        \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
+        \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
     ;
 
     // Bit-exact fused gate_logits + router for T*E <= (counter_page_words - counter_words).
@@ -4242,19 +4249,21 @@ pub const moe = struct {
         \\if(!is_last_s || sg>=n) return;
         \\metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
         \\m5_route_row<true>(scratch+size_t(t+sg)*E,bias,ids+size_t(t+sg)*topk,weights+size_t(t+sg)*topk,
-        \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
+        \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
         \\if(second) {
         \\    m5_route_row<true>(scratch+size_t(t+sg+4u)*E,bias,ids+size_t(t+sg+4u)*topk,weights+size_t(t+sg+4u)*topk,
-        \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
+        \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
         \\}
     ;
 
     pub const expert_source =
         \\uint lane=thread_index_in_simdgroup,col=2*threadgroup_position_in_grid.x;
         \\uint slot=threadgroup_position_in_grid.y;
+        \\uint e=ids[slot];
+        \\if(e>=uint(w_shape[0])) return;
         \\uint K=x_shape[1],N=w_shape[1],blocks=K/32;
         \\bool fuse=UP;
-        \\size_t base=size_t(ids[slot])*N;
+        \\size_t base=size_t(e)*N;
         \\size_t bank=base*(K/2);
         \\size_t a=size_t(fuse?slot/uint(TOPK):slot)*K;
         \\size_t dst=size_t(slot)*N;
@@ -4337,9 +4346,11 @@ pub const moe = struct {
 
     pub const expert_mv_source = qmv_prologue ++
         \\uint slot[1]={threadgroup_position_in_grid.y};
+        \\uint e=ids[slot[0]];
+        \\if(e>=uint(w_shape[0])) return;
         \\uint x0=threadgroup_position_in_grid.x,sg=simdgroup_index_in_threadgroup;
-        \\if(UP) m5q_rows<1,UP_ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*UP_GROUPS+sg)*UP_ROWS,K,N,lane,uint(TOPK),true,limit);
-        \\else m5q_rows<1,ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*GROUPS+sg)*ROWS,K,N,lane,uint(TOPK),false,limit);
+        \\if(UP) m5q_rows<1,UP_ROWS>(x,w,scales,out,slot,e,(x0*UP_GROUPS+sg)*UP_ROWS,K,N,lane,uint(TOPK),true,limit);
+        \\else m5q_rows<1,ROWS>(x,w,scales,out,slot,e,(x0*GROUPS+sg)*ROWS,K,N,lane,uint(TOPK),false,limit);
     ;
 
     pub const expert_mm_source = qmv_win_prologue ++
@@ -4436,7 +4447,10 @@ pub const moe = struct {
         \\        if(TOPK==0) sum=src[t*d+c];
         \\        else {
         \\            #pragma clang loop unroll_count(10)
-        \\            for(uint k=0;k<uint(TOPK);k++) sum=fma(weights[t*topk+k],src[(t*topk+k)*d+c],sum);
+        \\            for(uint k=0;k<uint(TOPK);k++) {
+        \\                float w=weights[t*topk+k];
+        \\                if(w!=0.0f) sum=fma(w,src[(t*topk+k)*d+c],sum);
+        \\            }
         \\        }
         \\    }
         \\    v[i]=bfloat4(sum);
@@ -4467,11 +4481,13 @@ pub const moe = struct {
     };
 
     pub const specs: []const custom.KernelSpec = &.{
-        .{ .name = "sushi_m5_router", .header = router_header, .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
+        .{ .name = "sushi_m5_router", .disambig = "range", .header = router_header, .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
             .{ .name = "NUM_EXPERTS", .kind = .fc_int },
             .{ .name = "TOPK", .kind = .fc_int },
             .{ .name = "ROUTED_SCALE", .kind = .fc_int },
             .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
+            .{ .name = "E_LO", .kind = .fc_int, .default_int = 0 },
+            .{ .name = "E_HI", .kind = .fc_int, .default_int = 0 },
         } },
         .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
         .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
@@ -4484,13 +4500,15 @@ pub const moe = struct {
         .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
         .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
         .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-        .{ .name = "sushi_m5_gate_logits_router", .header = gate_header ++ "\n" ++ router_header, .source = gate_router_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32), output("ctr", .uint32) }, .params = &.{
+        .{ .name = "sushi_m5_gate_logits_router", .disambig = "range", .header = gate_header ++ "\n" ++ router_header, .source = gate_router_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32), output("ctr", .uint32) }, .params = &.{
             .{ .name = "NUM_EXPERTS", .kind = .fc_int },
             .{ .name = "TOPK", .kind = .fc_int },
             .{ .name = "ROUTED_SCALE", .kind = .fc_int },
             .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
             .{ .name = "CTR", .kind = .fc_int },
             .{ .name = "EXPERTS_PER_TG", .kind = .fc_int },
+            .{ .name = "E_LO", .kind = .fc_int, .default_int = 0 },
+            .{ .name = "E_HI", .kind = .fc_int, .default_int = 0 },
         } },
     };
 };
@@ -4514,8 +4532,10 @@ pub const mxfp4_nax = struct {
         \\uint capacity=min(count,(count+63)/64+uint(EXPERTS)-1);
         \\atomic_store_explicit(cursor+e,0u,memory_order_relaxed);
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\for(uint i=e;i<count;i+=512)
-        \\    atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
+        \\for(uint i=e;i<count;i+=512){
+        \\    uint id=ids[i];
+        \\    if(id<uint(EXPERTS)) atomic_fetch_add_explicit(cursor+id,1u,memory_order_relaxed);
+        \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\uint n=atomic_load_explicit(cursor+e,memory_order_relaxed);
         \\uint2 size=uint2(n,(n+63)/64);
@@ -4532,10 +4552,13 @@ pub const mxfp4_nax = struct {
         \\}
         \\if(e==511) totals[16]=base+size;
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if(e+totals[16].y<capacity) windows[3*(e+totals[16].y)+2]=0;
+        \\for(uint w=totals[16].y+e;w<capacity;w+=512) windows[3*w+2]=0;
         \\for(uint i=e;i<count;i+=512){
-        \\    uint pos=atomic_fetch_add_explicit(cursor+min(ids[i],uint(EXPERTS)-1),1u,memory_order_relaxed);
-        \\    slots[pos]=i;
+        \\    uint id=ids[i];
+        \\    if(id<uint(EXPERTS)){
+        \\        uint pos=atomic_fetch_add_explicit(cursor+id,1u,memory_order_relaxed);
+        \\        slots[pos]=i;
+        \\    }
         \\}
     ;
 
@@ -4661,7 +4684,10 @@ pub const mxfp4_nax = struct {
     pub const mix_source =
         \\uint i=thread_position_in_grid.x, n=pairs_shape[1], t=i/n;
         \\float sum=0;
-        \\for(uint k=0;k<uint(TOPK);k++) sum=fma(weights[t*uint(TOPK)+k],pairs[size_t(t*uint(TOPK)+k)*n+i%n],sum);
+        \\for(uint k=0;k<uint(TOPK);k++){
+        \\    float w=weights[t*uint(TOPK)+k];
+        \\    if(w!=0.0f) sum=fma(w,pairs[size_t(t*uint(TOPK)+k)*n+i%n],sum);
+        \\}
         \\out[i]=sum;
     ;
 
@@ -4709,6 +4735,4 @@ pub const mxfp4_nax = struct {
         },
         mixSpec("m5_mxfp4_mix"),
     };
-
 };
-

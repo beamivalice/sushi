@@ -676,6 +676,7 @@ pub const Known = error{
     Mistral5ColdLayer,
     Mistral5ConfigMissing,
     Mistral5ContextExceeded,
+    Mistral5InvalidTpPayload,
     Mistral5KvWidthUnsupported,
     Mistral5MissingHistory,
     Mistral5ModelMissing,
