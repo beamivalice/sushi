@@ -1479,10 +1479,13 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     const es = api.stream();
     const scope = api.enter(es);
     defer scope.end();
-    var o: Ops = .{ .s = es };
-    defer o.deinit();
+    const tg_was = hck.shared().hc_tg;
+    defer hck.shared().hc_tg = tg_was;
     const t: c_int = 64;
     const d: c_int = 3072;
+    try probeForms(es, d);
+    var o: Ops = .{ .s = es };
+    defer o.deinit();
     const h = try o.contiguous(try randomArr(&o, &.{ t, 4, d }, .float32, 301, 1));
     const y_raw = try o.contiguous(try randomArr(&o, &.{ t, d }, .bfloat16, 302, 0.8));
     const pin = try o.contiguous(try randomArr(&o, &.{ t, 4 }, .float32, 303, 1));
