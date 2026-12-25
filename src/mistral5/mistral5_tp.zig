@@ -792,13 +792,13 @@ fn followDiskRestore(
     const all_peer_gdp = try gpa.alloc(u8, (world_size - 1) * w.gdp_bytes_per_rank);
     defer gpa.free(all_peer_gdp);
     try tp.bcastBytes(all_peer_gdp);
-    const my_off = (@as(usize, m.shard.rank) - 1) * w.gdp_bytes_per_rank;
-    try unpackLocalGdp(r, all_peer_gdp[my_off..][0..w.gdp_bytes_per_rank]);
     for (0..dsa_n) |i| {
         try tp.bcastBytes(kv_slices[i]);
         try tp.bcastBytes(idx_slices[i]);
     }
     collective_done.* = true;
+    const my_off = (@as(usize, m.shard.rank) - 1) * w.gdp_bytes_per_rank;
+    try unpackLocalGdp(r, all_peer_gdp[my_off..][0..w.gdp_bytes_per_rank]);
     r.cache.pos = w.pos;
     if (api.streamIsGpu(m.s)) try api.asyncEval(&.{});
 }
@@ -1030,12 +1030,13 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                 defer scope.end();
                 switch (sub) {
                     .snap_take => {
-                        var want_peer_gdp = true;
+                        var want_peer_gdp = false;
                         var collective_entered = false;
                         followSnapTake(gpa, m, &req_map, &follower_snaps, payload, &want_peer_gdp, &collective_entered) catch |err| {
                             if (want_peer_gdp and !collective_entered) {
+                                var abort_b = [1]u8{0};
+                                _ = tp.allGatherBytes(gpa, &abort_b, 0) catch {};
                                 tp.markLostWith(err, "mistral5_snap_take_pre_allgather");
-                                tp.cancelLink();
                             }
                             return err;
                         };
@@ -1058,7 +1059,6 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                         followDiskRestore(gpa, m, &req_map, payload, &collective_done) catch |err| {
                             if (!collective_done) {
                                 tp.markLostWith(err, "mistral5_disk_restore_follower");
-                                tp.cancelLink();
                             }
                             return err;
                         };

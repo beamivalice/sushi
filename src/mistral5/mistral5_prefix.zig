@@ -375,7 +375,7 @@ pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ss
 }
 
 fn diskTierActive(config: *const @import("../model.zig").ModelConfig) bool {
-    return !config.prefix_cache.diskDeclined() and @import("../billing/policy.zig").diskAskFor(config).enabled();
+    return @import("../billing/policy.zig").diskAskFor(config).enabled();
 }
 
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
