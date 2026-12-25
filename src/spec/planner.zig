@@ -407,11 +407,11 @@ pub const SoloPolicy = struct {
                 self.group_draft_rung = r + 1;
                 self.group_burst_streak = 0;
             }
-        } else if (accepted > prev_rung_w) {
-            self.group_burst_streak = 0;
-        } else if (!pld_extended_full) {
+            return;
+        }
+        self.group_burst_streak = 0;
+        if (accepted <= prev_rung_w and !pld_extended_full) {
             self.group_draft_rung = r - 1;
-            self.group_burst_streak = 0;
         }
     }
 
@@ -1117,6 +1117,7 @@ pub const PendingTickObs = union(enum) {
         total_tokens: u32,
         any_forced: bool,
         lookup_only: bool = false,
+        wide_draft: bool = false,
         epoch_moved: bool,
     },
 };
@@ -1483,13 +1484,30 @@ pub const GroupSchedState = struct {
         lookup_only: bool,
         epoch_moved: bool,
     ) void {
+        self.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, fill_ms, total_tokens, any_forced, lookup_only, false, epoch_moved);
+    }
+
+    pub fn observeVerifyWithLookupFillWide(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        wide_draft: bool,
+        epoch_moved: bool,
+    ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
         self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         const prev_row_ms = self.cost.row_ms;
         const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
-        self.cost.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms);
+        self.cost.observeVerifyWithFillWide(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms, wide_draft and !lookup_only);
         if (!lookup_only) self.predraft_skip_streak = 0;
         if (!was_probe) {
             self.plain_gain_streak = 0;
@@ -1623,7 +1641,7 @@ pub const GroupSchedState = struct {
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerifyWithLookupFill(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
+                self.observeVerifyWithLookupFillWide(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.wide_draft, v.epoch_moved);
             },
         }
     }
@@ -1947,13 +1965,17 @@ test "SoloPolicy grouped wide-block burst ladder holds B=5 unchanged, floors res
         try t.expectEqual(@as(?u32, null), floored.groupDraftLimit(false));
     }
 
-    // 5. GroupCost.allowShortDraftClamp tracks stream_mode and draft_ms >= 0.20 * plainAt(n).
+    // 5. GroupCost.allowShortDraftClamp tracks stream_mode, draft_ms >= 0.20 * plainAt(n),
+    //    guards zero/negative/non-finite/out-of-range inputs, and isolates wide-rung (> 5) bursts
+    //    via base_draft_ms so wide drafts cannot falsely clamp sibling slots 5 -> 2.
     {
         const policy: cost_model.CostPolicy = .{
             .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
             .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
         };
         var res = cost_model.GroupCost.forLoad(policy, true);
+        try t.expect(!res.allowShortDraftClamp(0));
+        try t.expect(!res.allowShortDraftClamp(max_rows + 1));
         try t.expect(!res.allowShortDraftClamp(5));
         try t.expect(!res.allowShortDraftClamp(8));
         res.plain_ms[5] = 32.0;
@@ -1961,7 +1983,98 @@ test "SoloPolicy grouped wide-block burst ladder holds B=5 unchanged, floors res
         try t.expect(res.allowShortDraftClamp(5));
         res.draft_ms = 6.3;
         try t.expect(!res.allowShortDraftClamp(5));
+
+        // Zero, negative, and non-finite costs never falsely trigger clamping (no 0 >= 0 or NaN bypass).
+        const bad_cases = [_][2]f64{
+            .{ 0.0, 0.0 },
+            .{ 0.0, 4.5 },
+            .{ -20.0, 4.5 },
+            .{ 24.0, 0.0 },
+            .{ 24.0, -1.0 },
+            .{ std.math.nan(f64), 4.5 },
+            .{ 24.0, std.math.nan(f64) },
+            .{ 24.0, std.math.inf(f64) },
+            .{ std.math.inf(f64), std.math.inf(f64) },
+        };
+        for (bad_cases) |pair| {
+            var bad = cost_model.GroupCost.forLoad(.{
+                .resident = .{ .base_ms = pair[0], .row_ms = 0.0, .draft_ms = pair[1] },
+                .streamed = policy.streamed,
+            }, true);
+            bad.plain_ms[4] = pair[0];
+            try t.expect(!bad.allowShortDraftClamp(4));
+        }
+
+        // Wide-rung (B=8) burst draft_ms >= 0.20 * plainAt(4) must NOT trip allowShortDraftClamp(4)
+        // for sibling slots, while genuine B=5 spikiness still adapts base_draft_ms and enables clamping.
+        var gs: GroupSchedState = .{};
+        gs.ensure(.{
+            .resident = .{ .base_ms = 16.0, .row_ms = 2.0, .draft_ms = 3.8 },
+            .streamed = policy.streamed,
+        }, true);
+        gs.cost.plain_ms[4] = 24.0; // 20% threshold = 4.8 ms
+        try t.expect(!gs.cost.allowShortDraftClamp(4));
+        for (0..12) |_| {
+            gs.pending_tick_obs = .{ .verify = .{
+                .n = 4,
+                .total_rows = 24,
+                .draft_ms = 6.5,
+                .verify_only_ms = 36.0,
+                .finish_overhead_ms = 1.0,
+                .pre_ns = 44_000_000,
+                .total_tokens = 18,
+                .any_forced = false,
+                .wide_draft = true,
+                .epoch_moved = false,
+            } };
+            gs.completePendingTick(44_000_000);
+        }
+        try t.expect(gs.cost.draft_ms >= 0.20 * gs.cost.plainAt(4));
+        try t.expect(!gs.cost.allowShortDraftClamp(4));
+        for (0..16) |_| {
+            gs.observeVerifyWithLookupFillWide(4, 20, 5.5, 34.0, 1.0, null, 12, false, false, false, false);
+        }
+        try t.expect(gs.cost.allowShortDraftClamp(4));
+
         const str = cost_model.GroupCost.forLoad(policy, false);
         try t.expect(str.allowShortDraftClamp(5));
+    }
+
+    // 6. Multi-rung wide blocks (B=6, 7, 12, 15, 16): clean bounds safety and no burst-streak leak
+    //    when a copy-extended full prefix breaks consecutive saturation at an intermediate rung.
+    {
+        var g12 = SoloPolicy.initWithPriors(.{}, 12, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        g12.observeGroupDraftOutcome(5, false, false);
+        g12.observeGroupDraftOutcome(5, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false)); // rung 2 (8), top is rung 3 (12)
+        g12.observeGroupDraftOutcome(7, false, false); // burst_streak = 1 toward rung 3
+        try t.expectEqual(@as(u8, 1), g12.group_burst_streak);
+        // Copy-extended capped prefix (accepted=5 <= prev_rung_w=5) must hold rung 2 AND clear burst_streak.
+        g12.observeGroupDraftOutcome(5, true, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        try t.expectEqual(@as(u8, 0), g12.group_burst_streak);
+        // Single 7-accept after the break must NOT promote to rung 3; a 2nd consecutive 7-accept promotes.
+        g12.observeGroupDraftOutcome(7, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        g12.observeGroupDraftOutcome(7, false, false);
+        try t.expectEqual(@as(?u32, null), g12.groupDraftLimit(false)); // top rung 3 -> null (12)
+        try t.expectEqual(@as(u8, 3), g12.group_draft_rung);
+        // Accepted == 9 (> 8) sustains rung 3; accepted == 8 (<= 8) drops to rung 2 (8).
+        g12.observeGroupDraftOutcome(9, false, false);
+        try t.expectEqual(@as(?u32, null), g12.groupDraftLimit(false));
+        g12.observeGroupDraftOutcome(8, false, false);
+        try t.expectEqual(@as(?u32, 8), g12.groupDraftLimit(false));
+        // Plain prune drops straight from any widened rung to 5.
+        g12.observeGroupPlainPrune();
+        try t.expectEqual(@as(?u32, 5), g12.groupDraftLimit(false));
+
+        inline for (.{ 6, 7, 8, 12, 15, 16 }) |b| {
+            var pol = SoloPolicy.initWithPriors(.{}, b, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+            try t.expectEqual(@as(?u32, 5), pol.groupDraftLimit(false));
+            for (0..8) |_| pol.observeGroupDraftOutcome(b, false, false);
+            try t.expectEqual(@as(?u32, null), pol.groupDraftLimit(false));
+            pol.observeGroupPlainPrune();
+            try t.expectEqual(@as(?u32, 5), pol.groupDraftLimit(false));
+        }
     }
 }

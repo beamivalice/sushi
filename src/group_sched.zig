@@ -407,14 +407,11 @@ pub fn slotMaxDraftsForGroup(
     n: usize,
     cost: *const group_policy.GroupCost,
 ) usize {
-    return slotMaxDraftsWithLimit(
-        gen,
-        block_drafts,
-        verify_rows_max,
-        cap,
-        n,
-        gen.drafter_policy.groupDraftLimit(cost.allowShortDraftClamp(n)),
-    );
+    const policy_limit: ?u32 = if (block_drafts <= group_policy.default_block)
+        gen.drafter_policy.draftLimit()
+    else
+        gen.drafter_policy.groupDraftLimit(cost.allowShortDraftClamp(n));
+    return slotMaxDraftsWithLimit(gen, block_drafts, verify_rows_max, cap, n, policy_limit);
 }
 
 fn slotMaxDraftsWithLimit(
@@ -2076,11 +2073,22 @@ pub fn Runtime(comptime Traits: type) type {
                 // `finish_ms` and advance `EpisodeGate` clocks via `observeLookup` (without distorting DSpark's
                 // `EpisodeGate.ms`/`tokens`/`window` or `cost.draft_ms`).
                 const lookup_only = all_copy or copy_only_gate;
+                var wide_draft = false;
+                if (!lookup_only) {
+                    for (0..n) |i| {
+                        const d = draft_scope.slot_draft_idx[i] orelse continue;
+                        const slot_is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false;
+                        if (!slot_is_copy and draft_scope.confFor(d).len > group_policy.default_block) {
+                            wide_draft = true;
+                            break;
+                        }
+                    }
+                }
                 if (comptime Traits.deferred_tick_obs) {
                     // Any kept plain slot emits its row in `decode_tick` after this tick: defer the observation
                     // through `pending_tick_obs` so the whole-tick wall time includes that emit.
                     if (verifyTickObsImmediate(kept)) {
-                        gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                        gs.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, wide_draft, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
                             .n = n,
@@ -2093,11 +2101,12 @@ pub fn Runtime(comptime Traits: type) type {
                             .total_tokens = total_tokens,
                             .any_forced = any_forced,
                             .lookup_only = lookup_only,
+                            .wide_draft = wide_draft,
                             .epoch_moved = post_epoch_moved,
                         } };
                     }
                 } else {
-                    gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                    gs.observeVerifyWithLookupFillWide(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, wide_draft, post_epoch_moved);
                 }
             }
             batch.* = batch.*[0..kept];
@@ -2512,6 +2521,20 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
         try testing.expectEqual(@as(usize, 4), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
         g8.drafter_policy = @import("drafter_rows.zig").Policy.init(.{ .min = 2, .max = 8 }, 8);
         try testing.expectEqual(@as(usize, 8), slotMaxDraftsForGroup(&g8, 8, 9, 64, 8, &cost_res));
+        // B=7 wide-block pack starts at 5, widens to 7 on 2x 5-accept, sustains on 6, drops on 5.
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.initWithPriors(.{}, 7, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 7), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(6, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 7), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        g8.drafter_policy.observeGroupDraftOutcome(5, false, cost_res.allowShortDraftClamp(8));
+        try testing.expectEqual(@as(usize, 5), slotMaxDraftsForGroup(&g8, 7, 8, 64, 8, &cost_res));
+        // block_drafts <= 5 strictly matches slotMaxDrafts even when drafter_policy carries a wider range.
+        g8.drafter_policy = @import("drafter_rows.zig").Policy.initWithPriors(.{}, 8, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+        g8.drafter_policy.draft_rung = 0;
+        try testing.expectEqual(slotMaxDrafts(&g8, 5, 6, 16, 2), slotMaxDraftsForGroup(&g8, 5, 6, 16, 2, &cost_res));
     }
 
     // finalizeTemplateWidths snaps narrow widths onto the best template and falls back when none fits.
