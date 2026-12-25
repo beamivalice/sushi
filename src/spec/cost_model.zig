@@ -350,6 +350,11 @@ pub const GroupCost = struct {
     row_ms: f64 = CostPolicy.default.resident.row_ms,
     prior_row_ms: f64 = CostPolicy.default.resident.row_ms,
     draft_ms: f64 = CostPolicy.default.resident.draft_ms,
+    /// EMA of `draft_ms` on `<= default_block` grouped rounds once a wide-block (`> default_block`)
+    /// draft is observed. Snapshotted before wide rounds so `B=8..15` draft timings (tracked in
+    /// `draft_ms` for profitability/pre-draft pricing) cannot inflate `allowShortDraftClamp(n)` and
+    /// falsely clamp sibling slots `5 -> 2`.
+    base_draft_ms: ?f64 = null,
     /// Active row-count kernel cliff threshold resolved from the selected load class (`0` disables piecewise modeling).
     cliff_rows: usize = CostPolicy.default.resident.cliff_rows,
     /// Effective per-plain-tick downward drift resolved from the active load class.
@@ -447,6 +452,19 @@ pub const GroupCost = struct {
         const marg = self.marginalRowMs(n);
         if (!std.math.isFinite(base) or base <= 0.0 or !std.math.isFinite(marg) or marg <= 0.0) return 0.0;
         return (@as(f64, @floatFromInt(n)) / @max(base, 1e-3)) * marg;
+    }
+
+    /// True when clamping grouped wide-block drafts below `default_block` (5 -> 2) saves real cost:
+    /// streamed loads or spiky grouped drafters (`draft_ms >= 0.20 * plainAt(n)`). Mirrors
+    /// `SoloPolicy.allowShortDraftClamp()` against the live grouped cost model instead of stale solo priors,
+    /// isolating `base_draft_ms` from wide-rung (`> default_block`) burst timings.
+    pub fn allowShortDraftClamp(self: *const GroupCost, n: usize) bool {
+        if (self.stream_mode) return true;
+        if (n == 0 or n > max_rows) return false;
+        const plain = self.plainAt(n);
+        const d = self.base_draft_ms orelse self.draft_ms;
+        if (!std.math.isFinite(d) or !std.math.isFinite(plain)) return false;
+        return plain > 0.0 and d > 0.0 and d >= 0.20 * plain;
     }
 
     pub fn pushWindowOrderStat(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64, lower_quartile: bool) f64 {
@@ -596,8 +614,31 @@ pub const GroupCost = struct {
         draft_ms: f64,
         fill_ms: ?f64,
     ) void {
+        self.observeVerifyWithFillWide(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms, false);
+    }
+
+    pub fn observeVerifyWithFillWide(
+        self: *GroupCost,
+        n: usize,
+        total_rows: usize,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        draft_ms: f64,
+        fill_ms: ?f64,
+        wide_draft: bool,
+    ) void {
         if (n == 0 or n > max_rows) return;
-        if (std.math.isFinite(draft_ms) and draft_ms > 0) self.draft_ms = 0.8 * self.draft_ms + 0.2 * draft_ms;
+        if (std.math.isFinite(draft_ms) and draft_ms > 0) {
+            const old_draft_ms = self.draft_ms;
+            self.draft_ms = 0.8 * self.draft_ms + 0.2 * draft_ms;
+            if (wide_draft) {
+                if (self.base_draft_ms == null and std.math.isFinite(old_draft_ms) and old_draft_ms > 0) {
+                    self.base_draft_ms = old_draft_ms;
+                }
+            } else if (self.base_draft_ms) |base| {
+                self.base_draft_ms = 0.8 * base + 0.2 * draft_ms;
+            }
+        }
         if (std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0) {
             self.finish_ms = if (self.finish_ms > 0) 0.8 * self.finish_ms + 0.2 * finish_overhead_ms else finish_overhead_ms;
         }
