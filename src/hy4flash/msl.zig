@@ -311,7 +311,7 @@ pub const attn = struct {
         \\  return short2(fn, fm);
         \\}
         \\inline float2 hy4_bf16_u1_f2(uint w) {
-        \\  return float2(as_type<float>((w & 0xffffu) << 16u), as_type<float>(w & 0xffff0000u));
+        \\  return float2(as_type<metal::vec<bfloat16_t, 2>>(w));
         \\}
         \\inline void hy4_simd_mma(thread float2 &d, float2 a, float2 b) {
         \\  metal::simdgroup_float8x8 D, A, B, C;
@@ -345,7 +345,8 @@ pub const attn = struct {
         \\const int group = int(sg) / PARTS;
         \\constexpr int HEAD_STEP = paired ? 0 : 8, SLICE_STEP = paired ? 1 : 0;
         \\const int head_base = paired ? (int(sg) & 1) * 8 : 0;
-        \\const bool work = int(sg) < NSG;
+        \\constexpr bool all_work = (NSG * 32 >= HB * 16);
+        \\const bool work = all_work || (int(sg) < NSG);
         \\const int d0 = group * PARTS * 32;
         \\const short2 rc = hy4_simd_coord(lane);
         \\const int fn = int(rc.x), fm = int(rc.y);
@@ -412,7 +413,8 @@ pub const attn = struct {
         \\const int total = S;
         \\const device uint* r_row = rows + size_t(l) * size_t(S);
         \\const device bool* k_row = keep + size_t(l) * size_t(S);
-        \\#define SSRC(t) ((t) < S && k_row[(t)] && N > 0 && r_row[(t)] < uint(N) ? int(r_row[(t)]) : -1)
+        \\const uint uN = N > 0 ? uint(N) : 0u;
+        \\#define SSRC(t) ((t) < S && k_row[(t)] && r_row[(t)] < uN ? int(r_row[(t)]) : -1)
         \\#define STSRC(jj) rsrc[bb][(jj)]
         \\#define SPRELUDE if (tid < KT) rsrc[0][tid] = SSRC(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\// SG 8 is free during softmax on the paired path.
@@ -421,6 +423,7 @@ pub const attn = struct {
     ;
 
     const simd_body: [:0]const u8 =
+        \\const device bfloat16_t* kc_d = kc + size_t(d0 + fn);
         \\int bb = 0;
         \\SPRELUDE
         \\for (int t0 = 0; t0 < total; t0 += KT, bb ^= 1) {
@@ -428,9 +431,8 @@ pub const attn = struct {
         \\  if (work) {
         \\    const int src0 = STSRC(fm);
         \\    const int src1 = STSRC(8 + fm);
-        \\    const device bfloat16_t* krow0 = kc + size_t(src0 >= 0 ? src0 : 0) * size_t(L) + size_t(d0 + fn);
-        \\    const device bfloat16_t* krow1 = kc + size_t(src1 >= 0 ? src1 : 0) * size_t(L) + size_t(d0 + fn);
         \\    if (src0 >= 0) {
+        \\      const device bfloat16_t* krow0 = kc_d + size_t(src0) * size_t(L);
         \\      #pragma clang loop unroll(full)
         \\      for (int d = 0; d < PARTS * DT; ++d) kf[0][d] = *(const device uint*)(krow0 + d * 8);
         \\    } else {
@@ -438,15 +440,20 @@ pub const attn = struct {
         \\      for (int d = 0; d < PARTS * DT; ++d) kf[0][d] = 0u;
         \\    }
         \\    if (src1 >= 0) {
+        \\      const device bfloat16_t* krow1 = kc_d + size_t(src1) * size_t(L);
         \\      #pragma clang loop unroll(full)
         \\      for (int d = 0; d < PARTS * DT; ++d) kf[1][d] = *(const device uint*)(krow1 + d * 8);
         \\    } else {
         \\      #pragma clang loop unroll(full)
         \\      for (int d = 0; d < PARTS * DT; ++d) kf[1][d] = 0u;
         \\    }
-        \\    float2 s[KC][RT];
+        \\    constexpr int SR = paired ? 1 : RT;
+        \\    float2 s[KC][SR];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int sr = 0; sr < SR; ++sr) { s[0][sr] = float2(0.0f); s[1][sr] = float2(0.0f); }
         \\    #pragma clang loop unroll(full)
         \\    for (int r = 0; r < RT; ++r) {
+        \\      const int sr = paired ? 0 : r;
         \\      const int part = r * SLICE_STEP;
         \\      const int rd = (group * PARTS + part) * 8;
         \\      const int rcol = rd + fn;
@@ -455,15 +462,14 @@ pub const attn = struct {
         \\        rw0 = (src0 >= 0) ? *(const device uint*)(kp + size_t(src0) * size_t(R) + size_t(rcol)) : 0u;
         \\        rw1 = (src1 >= 0) ? *(const device uint*)(kp + size_t(src1) * size_t(R) + size_t(rcol)) : 0u;
         \\      }
-        \\      s[0][r] = s[1][r] = float2(0.0f);
         \\      #pragma clang loop unroll(full)
         \\      for (int d = 0; d < DT; ++d) {
-        \\        hy4_simd_mma(s[0][r], hy4_bf16_u1_f2(kf[0][part * DT + d]), qf[r][d]);
-        \\        hy4_simd_mma(s[1][r], hy4_bf16_u1_f2(kf[1][part * DT + d]), qf[r][d]);
+        \\        hy4_simd_mma(s[0][sr], hy4_bf16_u1_f2(kf[0][part * DT + d]), qf[r][d]);
+        \\        hy4_simd_mma(s[1][sr], hy4_bf16_u1_f2(kf[1][part * DT + d]), qf[r][d]);
         \\      }
         \\      if (has_rope && rd < R) {
-        \\        hy4_simd_mma(s[0][r], hy4_bf16_u1_f2(rw0), qr[r]);
-        \\        hy4_simd_mma(s[1][r], hy4_bf16_u1_f2(rw1), qr[r]);
+        \\        hy4_simd_mma(s[0][sr], hy4_bf16_u1_f2(rw0), qr[r]);
+        \\        hy4_simd_mma(s[1][sr], hy4_bf16_u1_f2(rw1), qr[r]);
         \\      }
         \\    }
         \\    if (!paired && has_rope && NSG * 8 < R) {
@@ -487,20 +493,20 @@ pub const attn = struct {
         \\        const float2 rkv0 = hy4_bf16_u1_f2(xw0);
         \\        const float2 rkv1 = hy4_bf16_u1_f2(xw1);
         \\        hy4_simd_mma(s[0][0], rkv0, qx[0]);
-        \\        hy4_simd_mma(s[0][1], rkv0, qx[1]);
+        \\        hy4_simd_mma(s[0][SR > 1 ? 1 : 0], rkv0, qx[1]);
         \\        hy4_simd_mma(s[1][0], rkv1, qx[0]);
-        \\        hy4_simd_mma(s[1][1], rkv1, qx[1]);
+        \\        hy4_simd_mma(s[1][SR > 1 ? 1 : 0], rkv1, qx[1]);
         \\      }
         \\    }
         \\    #pragma clang loop unroll(full)
         \\    for (int c = 0; c < KC; ++c) {
         \\      #pragma clang loop unroll(full)
-        \\      for (int r = 0; r < RT / PARTS; ++r) {
+        \\      for (int r = 0; r < SR; ++r) {
         \\        const int h = head_base + r * 8 + fn;
         \\        // XOR within each head pair so the four even heads hit distinct banks.
         \\        const int j = (c * 8 + fm) ^ ((h & 6) * 4);
         \\        const int base = (group * HB + h) * KT;
-        \\        const float2 v = paired ? s[c][0] + s[c][1] : s[c][r];
+        \\        const float2 v = s[c][r];
         \\        sp[base + j] = v.x;
         \\        sp[base + (j ^ KT)] = v.y;
         \\      }
@@ -532,35 +538,56 @@ pub const attn = struct {
         \\    #pragma clang loop unroll(full)
         \\    for (int off = 8; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
         \\    const float mn = metal::max(m, tmax);
-        \\    const float corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
         \\    const float p = (v > -INFINITY) ? metal::exp2(v - mn) : 0.0f;
         \\    pf[score_idx] = p;
         \\    float psum = p;
         \\    #pragma clang loop unroll(full)
         \\    for (int off = 8; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
-        \\    lsum = lsum * corr + psum;
+        \\    if (sub == 0) {
+        \\      const float corr = (m > -INFINITY) ? ((mn > m) ? metal::exp2(m - mn) : 1.0f) : 0.0f;
+        \\      lsum = lsum * corr + psum;
+        \\      cr[hh] = corr;
+        \\    }
         \\    m = mn;
-        \\    if (sub == 0) cr[hh] = corr;
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  if (work) {
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < RT; ++r) {
-        \\      const float c_r = cr[head_base + r * HEAD_STEP + fm];
+        \\    if (paired) {
+        \\      const float c_r = cr[head_base + fm];
         \\      #pragma clang loop unroll(full)
-        \\      for (int d = 0; d < DT; ++d) o[r][d] *= c_r;
-        \\    }
-        \\    #pragma clang loop unroll(full)
-        \\    for (int c = 0; c < KC; ++c) {
+        \\      for (int r = 0; r < RT; ++r)
+        \\        #pragma clang loop unroll(full)
+        \\        for (int d = 0; d < DT; ++d) o[r][d] *= c_r;
+        \\      const int h = head_base + fm;
+        \\      const int h_base = (h * KT + fn) ^ ((h & 6) * 4);
+        \\      const float2 a0 = *(const threadgroup float2*)(pf + h_base);
+        \\      const float2 a1 = *(const threadgroup float2*)(pf + (h_base ^ 8));
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r)
+        \\        #pragma clang loop unroll(full)
+        \\        for (int d = 0; d < DT; ++d) hy4_simd_mma(o[r][d], a0, hy4_bf16_u1_f2(kf[0][r * DT + d]));
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r)
+        \\        #pragma clang loop unroll(full)
+        \\        for (int d = 0; d < DT; ++d) hy4_simd_mma(o[r][d], a1, hy4_bf16_u1_f2(kf[1][r * DT + d]));
+        \\    } else {
         \\      #pragma clang loop unroll(full)
         \\      for (int r = 0; r < RT; ++r) {
-        \\        const int h = head_base + r * HEAD_STEP + fm;
-        \\        const int pi = (h * KT + c * 8 + fn) ^ ((h & 6) * 4);
-        \\        const float2 a = *(const threadgroup float2*)(pf + pi);
+        \\        const float c_r = cr[r * 8 + fm];
         \\        #pragma clang loop unroll(full)
-        \\        for (int d = 0; d < DT; ++d) {
-        \\          const float2 kv = hy4_bf16_u1_f2(kf[c][r * SLICE_STEP * DT + d]);
-        \\          hy4_simd_mma(o[r][d], a, kv);
+        \\        for (int d = 0; d < DT; ++d) o[r][d] *= c_r;
+        \\      }
+        \\      #pragma clang loop unroll(full)
+        \\      for (int c = 0; c < KC; ++c) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (int r = 0; r < RT; ++r) {
+        \\          const int h = r * 8 + fm;
+        \\          const int pi = (h * KT + c * 8 + fn) ^ ((h & 6) * 4);
+        \\          const float2 a = *(const threadgroup float2*)(pf + pi);
+        \\          #pragma clang loop unroll(full)
+        \\          for (int d = 0; d < DT; ++d) {
+        \\            hy4_simd_mma(o[r][d], a, hy4_bf16_u1_f2(kf[c][d]));
+        \\          }
         \\        }
         \\      }
         \\    }
@@ -1857,7 +1884,9 @@ pub const norm = struct {
     pub const source: [:0]const u8 =
         \\#ifdef SUSHI_METALLIB
         \\#define HY4_RD(p_bf, p_f32, idx, dt) ((dt) == SUSHI_DT_BF16 ? float((p_bf)[idx]) : (p_f32)[idx])
+        \\#define HY4_RD4(p_bf, p_f32, off, dt) ((dt) == SUSHI_DT_BF16 ? float4(*(const device metal::vec<bfloat16_t, 4>*)((p_bf) + (off))) : *(const device float4*)((p_f32) + (off)))
         \\#define HY4_WR(p_bf, p_f32, idx, dt, val) do { if ((dt) == SUSHI_DT_BF16) { (p_bf)[idx] = static_cast<bfloat16_t>(val); } else { (p_f32)[idx] = (val); } } while (0)
+        \\#define HY4_WR4(p_bf, p_f32, off, dt, val) do { if ((dt) == SUSHI_DT_BF16) { *(device metal::vec<bfloat16_t, 4>*)((p_bf) + (off)) = metal::vec<bfloat16_t, 4>(val); } else { *(device float4*)((p_f32) + (off)) = (val); } } while (0)
         \\#endif
         \\constexpr int N_READS = 4;
         \\constexpr int SIMD_SIZE = 32;
@@ -1866,13 +1895,13 @@ pub const norm = struct {
         \\uint simd_lane_id = thread_index_in_simdgroup;
         \\uint simd_group_id = simdgroup_index_in_threadgroup;
         \\const uint axis_size = uint(D);
+        \\const uint c0 = lid * N_READS;
+        \\const bool full4 = (c0 + 4u <= axis_size);
         \\threadgroup float query_sums[SIMD_SIZE];
         \\threadgroup float local_sums[SIMD_SIZE];
-        \\float acc = 0;
-        \\float thread_x[N_READS];
+        \\float4 vx = float4(0.0f);
         \\// HC = -1 computes Engram's second RMS from z, weighted by hs, before multiplying.
-        \\float query_x[N_READS];
-        \\float query_acc = 0;
+        \\float4 vq = float4(0.0f);
         \\#ifdef SUSHI_METALLIB
         \\const size_t x_off = (size_t)gid * (size_t)x_strides[0];
         \\const size_t y_off = YROW ? 0 : (size_t)gid * (size_t)y_strides[0];
@@ -1883,87 +1912,187 @@ pub const norm = struct {
         \\const device float* yr_f32 = reinterpret_cast<const device float*>(y) + y_off;
         \\const device bfloat16_t* zr_bf = reinterpret_cast<const device bfloat16_t*>(z) + z_off;
         \\const device float* zr_f32 = reinterpret_cast<const device float*>(z) + z_off;
-        \\#else
-        \\const device T* xr = x + (size_t)gid * (size_t)x_strides[0];
-        \\const device TY* yr = y + (YROW ? 0 : (size_t)gid * (size_t)y_strides[0]);
-        \\const device TZ* zr = z + (size_t)gid * (size_t)z_strides[0];
-        \\#endif
-        \\for (int i = 0; i < N_READS; i++) {
-        \\  uint c = lid * N_READS + i;
-        \\  float v = 0;
-        \\  if (c < axis_size) {
-        \\#ifdef SUSHI_METALLIB
-        \\    v = HY4_RD(xr_bf, xr_f32, (size_t)c * (size_t)x_strides[1], T_DT);
-        \\    if (ADD) v = v + HY4_RD(yr_bf, yr_f32, (size_t)c * (size_t)y_strides[1], TY_DT);
-        \\#else
-        \\    v = static_cast<float>(xr[(size_t)c * (size_t)x_strides[1]]);
-        \\    if (ADD) v = v + static_cast<float>(yr[(size_t)c * (size_t)y_strides[1]]);
-        \\#endif
-        \\  }
-        \\  thread_x[i] = v;
-        \\  acc += thread_x[i] * thread_x[i];
-        \\  if (HC == -1) {
-        \\    float q = 0;
-        \\    if (c < axis_size) {
-        \\#ifdef SUSHI_METALLIB
-        \\      q = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT);
-        \\#else
-        \\      q = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]);
-        \\#endif
-        \\    }
-        \\    query_x[i] = q;
-        \\    query_acc += q * q;
+        \\const bool x_vec = full4 && x_strides[1] == 1 && ((x_off & 3u) == 0u);
+        \\const bool y_vec = full4 && y_strides[1] == 1 && ((y_off & 3u) == 0u);
+        \\const bool z_vec = full4 && z_strides[1] == 1 && ((z_off & 3u) == 0u);
+        \\if (x_vec) {
+        \\  vx = HY4_RD4(xr_bf, xr_f32, c0, T_DT);
+        \\} else {
+        \\  const size_t xs1 = (size_t)x_strides[1];
+        \\  if (c0 + 0u < axis_size) vx.x = HY4_RD(xr_bf, xr_f32, (size_t)(c0 + 0u) * xs1, T_DT);
+        \\  if (c0 + 1u < axis_size) vx.y = HY4_RD(xr_bf, xr_f32, (size_t)(c0 + 1u) * xs1, T_DT);
+        \\  if (c0 + 2u < axis_size) vx.z = HY4_RD(xr_bf, xr_f32, (size_t)(c0 + 2u) * xs1, T_DT);
+        \\  if (c0 + 3u < axis_size) vx.w = HY4_RD(xr_bf, xr_f32, (size_t)(c0 + 3u) * xs1, T_DT);
+        \\}
+        \\if (ADD) {
+        \\  if (y_vec) {
+        \\    vx = vx + HY4_RD4(yr_bf, yr_f32, c0, TY_DT);
+        \\  } else {
+        \\    const size_t ys1 = (size_t)y_strides[1];
+        \\    if (c0 + 0u < axis_size) vx.x = vx.x + HY4_RD(yr_bf, yr_f32, (size_t)(c0 + 0u) * ys1, TY_DT);
+        \\    if (c0 + 1u < axis_size) vx.y = vx.y + HY4_RD(yr_bf, yr_f32, (size_t)(c0 + 1u) * ys1, TY_DT);
+        \\    if (c0 + 2u < axis_size) vx.z = vx.z + HY4_RD(yr_bf, yr_f32, (size_t)(c0 + 2u) * ys1, TY_DT);
+        \\    if (c0 + 3u < axis_size) vx.w = vx.w + HY4_RD(yr_bf, yr_f32, (size_t)(c0 + 3u) * ys1, TY_DT);
         \\  }
         \\}
-        \\acc = simd_sum(acc);
-        \\if (HC == -1) query_acc = simd_sum(query_acc);
-        \\if (simd_lane_id == 0) {
-        \\  local_sums[simd_group_id] = acc;
-        \\  if (HC == -1) query_sums[simd_group_id] = query_acc;
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\// Each SIMD repeats the same zero-padded second fold, avoiding two barriers.
-        \\const bool active_sum = simd_lane_id < (axis_size + 127u) / 128u;
-        \\acc = simd_sum(active_sum ? local_sums[simd_lane_id] : 0.0f);
-        \\const float inv_mean = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
-        \\float query_inv = 0;
         \\if (HC == -1) {
-        \\  query_acc = simd_sum(active_sum ? query_sums[simd_lane_id] : 0.0f);
-        \\  query_inv = metal::precise::rsqrt(query_acc / axis_size + as_type<float>(EPS));
+        \\  if (z_vec) {
+        \\    vq = HY4_RD4(zr_bf, zr_f32, c0, TZ_DT);
+        \\  } else {
+        \\    const size_t zs1 = (size_t)z_strides[1];
+        \\    if (c0 + 0u < axis_size) vq.x = HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 0u) * zs1, TZ_DT);
+        \\    if (c0 + 1u < axis_size) vq.y = HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 1u) * zs1, TZ_DT);
+        \\    if (c0 + 2u < axis_size) vq.z = HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 2u) * zs1, TZ_DT);
+        \\    if (c0 + 3u < axis_size) vq.w = HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 3u) * zs1, TZ_DT);
+        \\  }
         \\}
+        \\#else
+        \\const size_t x_off = (size_t)gid * (size_t)x_strides[0];
+        \\const size_t y_off = YROW ? 0 : (size_t)gid * (size_t)y_strides[0];
+        \\const size_t z_off = (size_t)gid * (size_t)z_strides[0];
+        \\const device T* xr = x + x_off;
+        \\const device TY* yr = y + y_off;
+        \\const device TZ* zr = z + z_off;
+        \\const bool x_vec = full4 && x_strides[1] == 1 && ((x_off & 3u) == 0u);
+        \\const bool y_vec = full4 && y_strides[1] == 1 && ((y_off & 3u) == 0u);
+        \\const bool z_vec = full4 && z_strides[1] == 1 && ((z_off & 3u) == 0u);
+        \\if (x_vec) {
+        \\  vx = float4(*(const device metal::vec<T, 4>*)(xr + c0));
+        \\} else {
+        \\  const size_t xs1 = (size_t)x_strides[1];
+        \\  if (c0 + 0u < axis_size) vx.x = static_cast<float>(xr[(size_t)(c0 + 0u) * xs1]);
+        \\  if (c0 + 1u < axis_size) vx.y = static_cast<float>(xr[(size_t)(c0 + 1u) * xs1]);
+        \\  if (c0 + 2u < axis_size) vx.z = static_cast<float>(xr[(size_t)(c0 + 2u) * xs1]);
+        \\  if (c0 + 3u < axis_size) vx.w = static_cast<float>(xr[(size_t)(c0 + 3u) * xs1]);
+        \\}
+        \\if (ADD) {
+        \\  if (y_vec) {
+        \\    vx = vx + float4(*(const device metal::vec<TY, 4>*)(yr + c0));
+        \\  } else {
+        \\    const size_t ys1 = (size_t)y_strides[1];
+        \\    if (c0 + 0u < axis_size) vx.x = vx.x + static_cast<float>(yr[(size_t)(c0 + 0u) * ys1]);
+        \\    if (c0 + 1u < axis_size) vx.y = vx.y + static_cast<float>(yr[(size_t)(c0 + 1u) * ys1]);
+        \\    if (c0 + 2u < axis_size) vx.z = vx.z + static_cast<float>(yr[(size_t)(c0 + 2u) * ys1]);
+        \\    if (c0 + 3u < axis_size) vx.w = vx.w + static_cast<float>(yr[(size_t)(c0 + 3u) * ys1]);
+        \\  }
+        \\}
+        \\if (HC == -1) {
+        \\  if (z_vec) {
+        \\    vq = float4(*(const device metal::vec<TZ, 4>*)(zr + c0));
+        \\  } else {
+        \\    const size_t zs1 = (size_t)z_strides[1];
+        \\    if (c0 + 0u < axis_size) vq.x = static_cast<float>(zr[(size_t)(c0 + 0u) * zs1]);
+        \\    if (c0 + 1u < axis_size) vq.y = static_cast<float>(zr[(size_t)(c0 + 1u) * zs1]);
+        \\    if (c0 + 2u < axis_size) vq.z = static_cast<float>(zr[(size_t)(c0 + 2u) * zs1]);
+        \\    if (c0 + 3u < axis_size) vq.w = static_cast<float>(zr[(size_t)(c0 + 3u) * zs1]);
+        \\  }
+        \\}
+        \\#endif
+        \\float acc = 0.0f;
+        \\acc += vx.x * vx.x;
+        \\acc += vx.y * vx.y;
+        \\acc += vx.z * vx.z;
+        \\acc += vx.w * vx.w;
+        \\acc = simd_sum(acc);
+        \\float query_acc = 0.0f;
+        \\if (HC == -1) {
+        \\  query_acc += vq.x * vq.x;
+        \\  query_acc += vq.y * vq.y;
+        \\  query_acc += vq.z * vq.z;
+        \\  query_acc += vq.w * vq.w;
+        \\  query_acc = simd_sum(query_acc);
+        \\}
+        \\if (axis_size > 128u) {
+        \\  if (simd_lane_id == 0) {
+        \\    local_sums[simd_group_id] = acc;
+        \\    if (HC == -1) query_sums[simd_group_id] = query_acc;
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  // Each SIMD repeats the same zero-padded second fold, avoiding two barriers.
+        \\  const bool active_sum = simd_lane_id < (axis_size + 127u) / 128u;
+        \\  acc = simd_sum(active_sum ? local_sums[simd_lane_id] : 0.0f);
+        \\  if (HC == -1) query_acc = simd_sum(active_sum ? query_sums[simd_lane_id] : 0.0f);
+        \\}
+        \\const float inv_mean = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
+        \\const float query_inv = (HC == -1) ? metal::precise::rsqrt(query_acc / axis_size + as_type<float>(EPS)) : 0.0f;
         \\#ifdef SUSHI_METALLIB
         \\const size_t o_off = (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
         \\device bfloat16_t* o_bf = reinterpret_cast<device bfloat16_t*>(out) + o_off;
         \\device float* o_f32 = reinterpret_cast<device float*>(out) + o_off;
         \\const device bfloat16_t* w_bf = reinterpret_cast<const device bfloat16_t*>(w);
         \\const device float* w_f32 = reinterpret_cast<const device float*>(w);
-        \\const device bfloat16_t* hs_bf = reinterpret_cast<const device bfloat16_t*>(hs) + (size_t)gid * HC * (size_t)D;
-        \\const device float* hs_f32 = reinterpret_cast<const device float*>(hs) + (size_t)gid * HC * (size_t)D;
-        \\const device bfloat16_t* post_bf = reinterpret_cast<const device bfloat16_t*>(post) + (size_t)gid * HC;
-        \\const device float* post_f32 = reinterpret_cast<const device float*>(post) + (size_t)gid * HC;
+        \\const size_t hs_off = HC > 0 ? (size_t)gid * (size_t)HC * (size_t)D : 0;
+        \\const device bfloat16_t* hs_bf = reinterpret_cast<const device bfloat16_t*>(hs) + hs_off;
+        \\const device float* hs_f32 = reinterpret_cast<const device float*>(hs) + hs_off;
+        \\const size_t post_off = HC > 0 ? (size_t)gid * (size_t)HC : 0;
+        \\const device bfloat16_t* post_bf = reinterpret_cast<const device bfloat16_t*>(post) + post_off;
+        \\const device float* post_f32 = reinterpret_cast<const device float*>(post) + post_off;
+        \\if (full4 && ((axis_size & 3u) == 0u)) {
+        \\  const float4 w4 = HY4_RD4(w_bf, w_f32, c0, TW_DT);
+        \\  float4 v4 = w4 * (vx * inv_mean);
+        \\  if (HC == -1) {
+        \\    v4 = v4 * (HY4_RD4(hs_bf, hs_f32, c0, THP_DT) * (vq * query_inv));
+        \\  } else if (MUL) {
+        \\    float4 vz;
+        \\    if (z_vec) {
+        \\      vz = HY4_RD4(zr_bf, zr_f32, c0, TZ_DT);
+        \\    } else {
+        \\      const size_t zs1 = (size_t)z_strides[1];
+        \\      vz = float4(
+        \\        HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 0u) * zs1, TZ_DT),
+        \\        HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 1u) * zs1, TZ_DT),
+        \\        HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 2u) * zs1, TZ_DT),
+        \\        HY4_RD(zr_bf, zr_f32, (size_t)(c0 + 3u) * zs1, TZ_DT));
+        \\    }
+        \\    v4 = vz * v4;
+        \\  }
+        \\  if (HC > 0) {
+        \\    // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
+        \\    for (int k = 0; k < HC; ++k) {
+        \\      const float4 py = HY4_RD(post_bf, post_f32, k, THP_DT) * v4;
+        \\      const size_t at = (size_t)k * (size_t)D + c0;
+        \\      HY4_WR4(o_bf, o_f32, at, OT_DT, py + HY4_RD4(hs_bf, hs_f32, at, THP_DT));
+        \\    }
+        \\  } else {
+        \\    HY4_WR4(o_bf, o_f32, c0, OT_DT, v4);
+        \\  }
+        \\} else {
+        \\  #define HY4_SCALAR_LANE(idx, xv, qv) do { \
+        \\    uint c = c0 + uint(idx); \
+        \\    if (c < axis_size) { \
+        \\      float v = HY4_RD(w_bf, w_f32, c, TW_DT) * static_cast<float>((xv) * inv_mean); \
+        \\      if (HC == -1) v = v * (HY4_RD(hs_bf, hs_f32, c, THP_DT) * ((qv) * query_inv)); \
+        \\      else if (MUL) v = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT) * v; \
+        \\      if (HC > 0) { \
+        \\        for (int k = 0; k < HC; ++k) { \
+        \\          float py = HY4_RD(post_bf, post_f32, k, THP_DT) * v; \
+        \\          size_t at = (size_t)k * (size_t)D + c; \
+        \\          HY4_WR(o_bf, o_f32, at, OT_DT, py + HY4_RD(hs_bf, hs_f32, at, THP_DT)); \
+        \\        } \
+        \\      } else { \
+        \\        HY4_WR(o_bf, o_f32, c, OT_DT, v); \
+        \\      } \
+        \\    } \
+        \\  } while (0)
+        \\  HY4_SCALAR_LANE(0, vx.x, vq.x);
+        \\  HY4_SCALAR_LANE(1, vx.y, vq.y);
+        \\  HY4_SCALAR_LANE(2, vx.z, vq.z);
+        \\  HY4_SCALAR_LANE(3, vx.w, vq.w);
+        \\  #undef HY4_SCALAR_LANE
+        \\}
+        \\#undef HY4_RD
+        \\#undef HY4_RD4
+        \\#undef HY4_WR
+        \\#undef HY4_WR4
         \\#else
         \\device OT* o = out + (size_t)gid * (size_t)(HC > 0 ? HC : 1) * (size_t)D;
-        \\#endif
+        \\const float tx[4] = { vx.x, vx.y, vx.z, vx.w };
+        \\const float tq[4] = { vq.x, vq.y, vq.z, vq.w };
         \\for (int i = 0; i < N_READS; i++) {
-        \\  uint c = lid * N_READS + i;
+        \\  uint c = c0 + uint(i);
         \\  if (c < axis_size) {
-        \\#ifdef SUSHI_METALLIB
-        \\    float v = HY4_RD(w_bf, w_f32, c, TW_DT) * static_cast<float>(thread_x[i] * inv_mean);
-        \\    if (HC == -1) v = v * (HY4_RD(hs_bf, hs_f32, c, THP_DT) * (query_x[i] * query_inv));
-        \\    else if (MUL) v = HY4_RD(zr_bf, zr_f32, (size_t)c * (size_t)z_strides[1], TZ_DT) * v;
-        \\    if (HC > 0) {
-        \\      // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
-        \\      for (int k = 0; k < HC; ++k) {
-        \\        float py = HY4_RD(post_bf, post_f32, k, THP_DT) * v;
-        \\        size_t at = (size_t)k * (size_t)D + c;
-        \\        HY4_WR(o_bf, o_f32, at, OT_DT, py + HY4_RD(hs_bf, hs_f32, at, THP_DT));
-        \\      }
-        \\    } else {
-        \\      HY4_WR(o_bf, o_f32, c, OT_DT, v);
-        \\    }
-        \\#else
-        \\    float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * inv_mean);
-        \\    if (HC == -1) v = v * (static_cast<float>(hs[c]) * (query_x[i] * query_inv));
+        \\    float v = static_cast<float>(w[c]) * static_cast<float>(tx[i] * inv_mean);
+        \\    if (HC == -1) v = v * (static_cast<float>(hs[c]) * (tq[i] * query_inv));
         \\    else if (MUL) v = static_cast<float>(zr[(size_t)c * (size_t)z_strides[1]]) * v;
         \\    if (HC > 0) {
         \\      // The streams' write-back `post_k · y + h_k` (`hc_ident_expand`), one rounding a step.
@@ -1975,9 +2104,9 @@ pub const norm = struct {
         \\    } else {
         \\      o[c] = static_cast<OT>(v);
         \\    }
-        \\#endif
         \\  }
         \\}
+        \\#endif
     ;
 
     pub const expand_inner_source: [:0]const u8 =

@@ -57,13 +57,14 @@ fn capDownDevicePreparedNsg(targs: []const custom.RuntimeTarg) bool {
 }
 
 fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool, comptime lowreg: bool, comptime nsg: bool) ![]u8 {
+    _ = lowreg;
     const down = (kind == .down or kind == .down_prepared);
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
     const rates: []const i32 = &common.served_scalar_rates;
 
     const base_str: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
-            2 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 2) else if (lowreg) try src_fused.pairPreparedGroupedLowRegSourceAlloc(a, 2) else try src_fused.pairPreparedGroupedSourceAlloc(a, 2),
+            2 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 2) else try src_fused.pairPreparedGroupedSourceAlloc(a, 2),
             4 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 4) else try src_fused.pairPreparedGroupedSourceAlloc(a, 4),
             else => unreachable,
         },
@@ -190,6 +191,11 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         );
     }
 
+    const unified_g2 = (group == 2) and (kind == .pair_prepared or kind == .down_prepared);
+    if (unified_g2) {
+        body = try rg_kernels.stripG2PerArmEpilogue(a, body, !down);
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     if (split_proj) {
@@ -206,9 +212,14 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         for (rates, 0..) |r, ri| {
             try out.print(a, "case {d}u: if (((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, common.fc_rate_mask_u, ri, r });
             try out.appendSlice(a, body);
-            try out.appendSlice(a, "\n} break;\n");
+            try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
-        try out.appendSlice(a, "default: break;\n}\n");
+        if (unified_g2) {
+            try out.appendSlice(a, "default: return;\n}\n");
+            try out.appendSlice(a, rg_kernels.g2UnifiedEpilogue(true, nsg));
+        } else {
+            try out.appendSlice(a, "default: break;\n}\n");
+        }
         if (group == 0) try out.appendSlice(a, base[z + 1 ..]);
         return out.toOwnedSlice(a);
     }
@@ -220,9 +231,14 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         for (rates, 0..) |r, ri| {
             try out.print(a, "case {d}u: if ((as_type<uint>(FC_I{d}) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, ri, r });
             try out.appendSlice(a, body);
-            try out.appendSlice(a, "\n} break;\n");
+            try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
-        try out.appendSlice(a, "default: break;\n}\n");
+        if (unified_g2) {
+            try out.appendSlice(a, "default: return;\n}\n");
+            try out.appendSlice(a, rg_kernels.g2UnifiedEpilogue(false, nsg));
+        } else {
+            try out.appendSlice(a, "default: break;\n}\n");
+        }
     } else {
         // Single MSL projection loop with one 30-case rate switch instead of Zig-unrolling 2x copies.
         // The combined FC_I46|FC_I47 guard lets Metal PSO specialization DCE every inactive rate first,

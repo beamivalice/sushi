@@ -2305,7 +2305,7 @@ test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and m
     defer tm.deinit();
     for ([_]usize{ 1, 2, 4, 8 }) |rows| {
         try f.redraw(alloc, rows, 20, null, 0x5eed + rows);
-        try t.expectEqual(rows >= 2, rg.preparedOnRows(&tm, @intCast(rows)));
+        try t.expectEqual(true, rg.preparedOnRows(&tm, @intCast(rows)));
 
         rg.preparedForcePtr().* = false;
         const want = try rg.moeDecodeClamped(s, f.x, &tm, f.slots, f.scores, f.topk(), .float32, null, null, 10);
@@ -3281,7 +3281,7 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     try t.expect(rg.preparedOnRows(&deepseek_tp2, 1));
     try t.expect(rg.groupedOn(&deepseek_tp2));
     try t.expect(!rg.preparedOn(&sq1536));
-    try t.expect(!rg.preparedOnRows(&sq1536, 1));
+    try t.expect(rg.preparedOnRows(&sq1536, 1));
     try t.expect(rg.preparedOnRows(&sq1536, 2));
     try t.expect(rg.groupedOn(&sq1536));
 }

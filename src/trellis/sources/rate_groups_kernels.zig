@@ -394,6 +394,105 @@ const DOWN_G0_PARTIAL_NSG_SHRUNK = "alignas(16) threadgroup float part_s[4u * 16
 const DOWN_HALF4_TRAILING_BARRIER = " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);";
 const DOWN_HALF4_NO_BARRIER = " = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));\n}";
 
+/// Strips per-arm `m == 1` / `m == 2` reduce blocks (and on `pair_prepared`, the dead trailing
+/// `if (proj == 0u) barrier` and pre-loop `y` select) from a `g2` (`g24SourceAlloc`) rate-case body
+/// so a single unified post-switch epilogue can run once after the rate switch.
+pub fn stripG2PerArmEpilogue(a: std.mem.Allocator, body: []const u8, is_pair: bool) ![]u8 {
+    var cur = try a.dupe(u8, body);
+    errdefer a.free(cur);
+
+    const heads = [_][]const u8{
+        "threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < 4u * uint(OTPT)) {",
+        "threadgroup_barrier(mem_flags::mem_threadgroup);\nif (sg == 0u && lane < (4u * 2u) * uint(OTPT)) {",
+    };
+    for (heads) |head| {
+        const start = std.mem.indexOf(u8, cur, head) orelse return error.RateGroupSourceAnchor;
+        const brace0 = start + head.len - 1;
+        var depth: usize = 0;
+        var end: usize = brace0;
+        while (end < cur.len) : (end += 1) {
+            if (cur[end] == '{') {
+                depth += 1;
+            } else if (cur[end] == '}') {
+                depth -= 1;
+                if (depth == 0) {
+                    end += 1;
+                    if (end < cur.len and cur[end] == '\n') end += 1;
+                    break;
+                }
+            }
+        }
+        if (depth != 0) return error.RateGroupSourceAnchor;
+        const next = try std.mem.concat(a, u8, &.{ cur[0..start], cur[end..] });
+        a.free(cur);
+        cur = next;
+    }
+
+    const r = if (is_pair) try replaceMatched(a, cur, .{
+        .{ "  device float *y = (proj == 0u) ? yg : yu;\n", "" },
+        .{ "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n", "" },
+        .{ "if (tk + 2u * SGS < tk1) { wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE; }", "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;" },
+        .{ "if (tk + 2u * SGS < tk1) { wp += 2u * SGS * kstep_w; \n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < 2u; j++) px[j] += 2u * SGS * TILE;\n }", "wp += 2u * SGS * kstep_w; px[0] += 2u * SGS * TILE; px[1] += 2u * SGS * TILE;" },
+    }) else try replaceMatched(a, cur, .{
+        .{ "if (tk + 2u * SGS < IT) { wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE; }", "wp += 2u * SGS * kstep_w; pp += 2u * SGS * TILE;" },
+        .{ "if (tk + 2u * SGS < IT) { wp += 2u * SGS * kstep_w; \n#pragma clang loop unroll(full)\nfor (uint j = 0u; j < 2u; j++) px[j] += 2u * SGS * TILE;\n }", "wp += 2u * SGS * kstep_w; px[0] += 2u * SGS * TILE; px[1] += 2u * SGS * TILE;" },
+    });
+    a.free(cur);
+    return r.text;
+}
+
+/// Unified bank-conflict-free post-switch epilogue for `group == 2` mixed-rate `pair_prepared` / `down_prepared`.
+/// Runs once after `switch (meta[...])` with `default: return;`, handling both `m == 1` and `m == 2`
+/// in 100% bit-exact left-to-right `float4` SG-sum order.
+pub fn g2UnifiedEpilogue(comptime is_pair: bool, comptime nsg: bool) []const u8 {
+    const sg_sum = if (!nsg)
+        \\  float4 sum = float4(0.0f);
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint g = 0u; g < 4u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\
+    else
+        \\  float4 sum = float4(0.0f);
+        \\  if (SGS == 4u || SGS == 6u || SGS == 8u || SGS == 16u) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint g = 0u; g < 4u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\    if (SGS >= 6u) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint g = 4u; g < 6u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\    }
+        \\    if (SGS >= 8u) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint g = 6u; g < 8u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\    }
+        \\    if (SGS == 16u) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint g = 8u; g < 16u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\    }
+        \\  } else {
+        \\    for (uint g = 0u; g < SGS; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);
+        \\  }
+        \\
+    ;
+    const store = if (is_pair)
+        \\  device float *y = (proj == 0u) ? yg : yu;
+        \\  *(device float4 *)(y + (size_t)(mj * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+        \\
+    else
+        \\  *(device half4 *)(y + (size_t)mj * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+        \\
+    ;
+    return
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if (sg == 0u && lane < 4u * m * uint(OTPT)) {
+        \\  const uint to = lane >> 2u;
+        \\  const uint j = (uint(OTPT) == 1u) ? to : (uint(OTPT) == 2u ? (to >> 1u) : (to / uint(OTPT)));
+        \\  const uint o = (uint(OTPT) == 1u) ? 0u : (uint(OTPT) == 2u ? (to & 1u) : (to % uint(OTPT)));
+        \\  const uint q = lane & 3u;
+        \\  const uint mj = (j == 0u) ? members[0] : members[1];
+        \\  const threadgroup float *p = partial + to * 16u + q * 4u;
+        \\
+    ++ sg_sum ++ store ++ "}\n";
+}
+
 /// Vectorizes `sgSumFloat4` threadgroup partial loads to aligned `float4` and drops the redundant
 /// trailing barrier after `half4` stores on `down_prepared` (`g0`/`g2`/`g4`) JIT sources.
 fn rewriteDownPreparedPartials(a: std.mem.Allocator, text: []const u8) ![:0]u8 {
@@ -434,15 +533,17 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     if (rules.mixed_kind == .pair_prepared) {
         const sel = try rewriteG2Select(a, patched, true);
         defer a.free(sel);
-        const partial_old = "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];";
-        if (std.mem.indexOf(u8, sel, partial_old) != null) {
-            const shrunk = try replaceOnce(a, sel, partial_old, "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;");
-            defer a.free(shrunk);
-            const result = try a.dupeSentinel(u8, shrunk, 0);
-            a.free(patched);
-            return result;
-        }
-        const result = try a.dupeSentinel(u8, sel, 0);
+        const split_z = std.mem.indexOf(u8, sel, "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;") != null;
+        const clean = if (split_z) try replaceMatched(a, sel, .{
+            .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
+            .{ OLD_SG_SUM_SCALAR, NEW_SG_SUM_VEC4 },
+            .{ "if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n", "" },
+        }) else try replaceMatched(a, sel, .{
+            .{ "alignas(16) threadgroup float partial[SGS_CAP * 16u * OTPT_CAP * uint(GROUP)];", "alignas(16) threadgroup float part_s[4u * PLANE], part_l[SGS_CAP * PLANE];\nthreadgroup float *partial = SGS <= 4u ? part_s : part_l;" },
+            .{ OLD_SG_SUM_SCALAR, NEW_SG_SUM_VEC4 },
+        });
+        defer a.free(clean.text);
+        const result = try a.dupeSentinel(u8, clean.text, 0);
         a.free(patched);
         return result;
     }
@@ -2807,4 +2908,25 @@ test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "const bool fin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);") != null);
+}
+
+test "stripG2PerArmEpilogue and g2UnifiedEpilogue hoist g2 pair/down epilogues cleanly" {
+    const a = std.testing.allocator;
+    const p_raw = try src_fused.pairPreparedGroupedSourceAlloc(a, 2);
+    defer a.free(p_raw);
+    const p_stripped = try stripG2PerArmEpilogue(a, p_raw, true);
+    defer a.free(p_stripped);
+    try std.testing.expect(std.mem.indexOf(u8, p_stripped, "threadgroup_barrier(mem_flags::mem_threadgroup);") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p_stripped, "device float *y = (proj == 0u) ? yg : yu;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, p_stripped, "if (tk + 2u * SGS < tk1)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, g2UnifiedEpilogue(true, false), "for (uint g = 0u; g < 4u; g++) sum += *(const threadgroup float4 *)(p + g * PLANE);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g2UnifiedEpilogue(true, true), "if (SGS == 16u)") != null);
+
+    const d_raw = try src_fused.downGroupedSourceAlloc(a, 2);
+    defer a.free(d_raw);
+    const d_stripped = try stripG2PerArmEpilogue(a, d_raw, false);
+    defer a.free(d_stripped);
+    try std.testing.expect(std.mem.indexOf(u8, d_stripped, "threadgroup_barrier(mem_flags::mem_threadgroup);") == null);
+    try std.testing.expect(std.mem.indexOf(u8, d_stripped, "if (tk + 2u * SGS < IT)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, g2UnifiedEpilogue(false, true), "*(device half4 *)") != null);
 }
