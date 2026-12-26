@@ -973,6 +973,46 @@ fn downloadOneFile(
     allow_not_found: bool,
     detail: ?*FailDetail,
 ) !DownloadedFile {
+    var auth = HfAuth.initProcess(allocator, io) catch |err| {
+        if (detail) |d| d.set("HF auth: {s}", .{@errorName(err)});
+        return error.DownloadFailed;
+    };
+    defer auth.deinit(allocator, io);
+
+    var first_status: ?u16 = null;
+    if (downloadOneAttempt(allocator, io, job, staged_dir, url, dest_path, capture_commit, allow_not_found, auth, &first_status, detail)) |dl| {
+        return dl;
+    } else |err| {
+        if (err == error.Cancelled or auth.arg == null or first_status != 401) return err;
+        // Expired/invalid HF token returned HTTP 401: retry anonymously once for public loop repos.
+        var retry_status: ?u16 = null;
+        if (detail) |d| d.len = 0;
+        if (downloadOneAttempt(allocator, io, job, staged_dir, url, dest_path, capture_commit, allow_not_found, .{}, &retry_status, detail)) |dl| {
+            return dl;
+        } else |retry_err| {
+            if (retry_err == error.Cancelled) return error.Cancelled;
+            if (retry_status == 401 or retry_status == 403 or retry_status == 404) {
+                if (detail) |d| d.set("HTTP 401: Hugging Face token rejected or expired; run `hf auth login` or check HF_TOKEN", .{});
+                return error.DownloadFailed;
+            }
+            return retry_err;
+        }
+    }
+}
+
+fn downloadOneAttempt(
+    allocator: Allocator,
+    io: std.Io,
+    job: *Job,
+    staged_dir: []const u8,
+    url: []const u8,
+    dest_path: []const u8,
+    capture_commit: bool,
+    allow_not_found: bool,
+    auth: HfAuth,
+    status_out: *?u16,
+    detail: ?*FailDetail,
+) !DownloadedFile {
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
     errdefer std.Io.Dir.cwd().deleteFile(io, part_path) catch {};
@@ -1014,12 +1054,6 @@ fn downloadOneFile(
         hdr_tmp.file.close(io);
         hdr_path = hdr_tmp.path;
     }
-
-    var auth = HfAuth.initProcess(allocator, io) catch |err| {
-        if (detail) |d| d.set("HF auth: {s}", .{@errorName(err)});
-        return error.DownloadFailed;
-    };
-    defer auth.deinit(allocator, io);
 
     // Omit `-f`: on HTTP/2 404, `-f` aborts the stream mid-flight with CURLE_RECV_ERROR (56) and
     // forces reliance on `-D` header flushing. `--retry 3` still retries 408/429/5xx without `-f`.
@@ -1093,6 +1127,7 @@ fn downloadOneFile(
 
     const http_status = parseCurlStatus(status_raw) orelse
         parseLastHttpStatus(readHdrs(allocator, io, hdr_path, &hdrs_owned));
+    status_out.* = http_status;
 
     switch (term) {
         .exited => |code| {

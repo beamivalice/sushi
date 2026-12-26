@@ -333,10 +333,31 @@ const HfEnv = pack_update_types.HfEnv;
 const resolveHfToken = pack_update_types.resolveHfToken;
 
 var hf_header_seq = std.atomic.Value(u32).init(0);
+var hf_token_warned = std.atomic.Value(bool).init(false);
+
+pub const hf_token_rejected_warning =
+    "warning: Hugging Face token rejected (HTTP 401); retrying anonymously — run `hf auth login` or unset HF_TOKEN";
+pub const hf_token_rejected_error =
+    "error: HTTP 401: your Hugging Face token was rejected or expired; run `hf auth login` or check HF_TOKEN";
+
+fn warnHfTokenRejectedOnce(reporter: ?Reporter) void {
+    if (hf_token_warned.swap(true, .acq_rel)) return;
+    if (reporter) |r| {
+        if (r.impl != stderr_reporter.impl) {
+            r.say("{s}", .{hf_token_rejected_warning});
+            return;
+        }
+    }
+    log.warn("{s}\n", .{hf_token_rejected_warning});
+}
 
 /// The Authorization header for one curl call, kept in a 0600 file passed as `-H @file`: a token in argv shows in `ps`.
 const HfAuth = struct {
     arg: ?[]u8 = null,
+
+    fn hasToken(self: HfAuth) bool {
+        return self.arg != null;
+    }
 
     fn initProcess(allocator: std.mem.Allocator, io: std.Io) !HfAuth {
         const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
@@ -390,7 +411,30 @@ pub fn statusKind(code: u16) enum { ok, not_found, failed } {
     return .failed;
 }
 
-const Fetched = struct { status: u16, body: []u8 };
+pub const HfStatus = enum { ok, not_found, token_rejected, failed };
+
+/// Classifies a Hugging Face HTTP lookup after an optional anonymous retry of an authenticated HTTP 401:
+/// - Authenticated 401 -> anonymous 2xx: `.ok` (public repo reached after bypassing rejected token).
+/// - Authenticated 401 -> anonymous 401/403/404: `.token_rejected` (private/gated or missing with bad token).
+/// - Authenticated 401 -> anonymous failure/5xx/429: `.failed`.
+/// - No auth or non-401: standard `statusKind`.
+pub fn classifyHfStatus(had_auth: bool, auth_status: u16, anon_status: ?u16) HfStatus {
+    if (had_auth and auth_status == 401) {
+        const retry_code = anon_status orelse return .failed;
+        return switch (statusKind(retry_code)) {
+            .ok => .ok,
+            .not_found => .token_rejected,
+            .failed => .failed,
+        };
+    }
+    return switch (statusKind(auth_status)) {
+        .ok => .ok,
+        .not_found => .not_found,
+        .failed => .failed,
+    };
+}
+
+const Fetched = struct { status: u16, body: []u8, kind: HfStatus, anon_fallback: bool = false };
 
 var curl_out_seq = std.atomic.Value(u32).init(0);
 
@@ -424,10 +468,7 @@ fn curlCapture(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u
     return std.Io.Dir.cwd().readFileAlloc(io, out, allocator, .limited(64 * 1024 * 1024)) catch return error.FetchFailed;
 }
 
-/// GET an HTTPS document via curl and return its status and body. No `-f`: the status is ours to read.
-/// `quick` bounds the wait to a few seconds and skips the retries; a pull's calls also hand curl's pid to the
-/// reporter and abort on a stalled peer.
-fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, reporter: Reporter) !Fetched {
+fn curlGetOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, auth: HfAuth, reporter: Reporter) !struct { status: u16, body: []u8 } {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "curl", "-sL" });
@@ -437,8 +478,6 @@ fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: boo
         try argv.appendSlice(allocator, &curl_doc_bounds);
         try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
     }
-    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
-    defer auth.deinit(allocator, io);
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
     const stdout = try curlCapture(allocator, io, argv.items, reporter);
@@ -448,10 +487,41 @@ fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: boo
     return .{ .status = code, .body = try allocator.dupe(u8, stdout[0..cut]) };
 }
 
-const FetchedPage = struct { status: u16, body: []u8, next_link: ?[]u8 };
+/// GET an HTTPS document via curl and return its status, body, and auth-aware classification.
+/// When an authenticated request receives HTTP 401, retries anonymously once so public repos still work
+/// with an expired/invalid token, while private/missing repos surface `.token_rejected`.
+fn curlGetWithAuth(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, use_auth: bool, reporter: Reporter) !Fetched {
+    var auth = if (use_auth) HfAuth.initProcess(allocator, io) catch return error.FetchFailed else HfAuth{};
+    defer auth.deinit(allocator, io);
+    const first = try curlGetOnce(allocator, io, url, quick, auth, reporter);
+    if (auth.hasToken() and first.status == 401) {
+        errdefer allocator.free(first.body);
+        const retry = curlGetOnce(allocator, io, url, quick, .{}, reporter) catch |err| switch (err) {
+            error.PullCancelled => return error.PullCancelled,
+            else => {
+                allocator.free(first.body);
+                return error.FetchFailed;
+            },
+        };
+        const kind = classifyHfStatus(true, first.status, retry.status);
+        if (kind == .ok) {
+            allocator.free(first.body);
+            warnHfTokenRejectedOnce(reporter);
+            return .{ .status = retry.status, .body = retry.body, .kind = .ok, .anon_fallback = true };
+        }
+        allocator.free(retry.body);
+        return .{ .status = if (kind == .token_rejected) first.status else retry.status, .body = first.body, .kind = kind };
+    }
+    return .{ .status = first.status, .body = first.body, .kind = classifyHfStatus(auth.hasToken(), first.status, null) };
+}
 
-/// GET an HTTPS document via curl, also capturing response headers to extract `Link: rel="next"` pagination.
-fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) !FetchedPage {
+fn curlGet(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, reporter: Reporter) !Fetched {
+    return curlGetWithAuth(allocator, io, url, quick, true, reporter);
+}
+
+const FetchedPage = struct { status: u16, body: []u8, next_link: ?[]u8, kind: HfStatus, anon_fallback: bool = false };
+
+fn curlGetPageOnce(allocator: std.mem.Allocator, io: std.Io, url: []const u8, auth: HfAuth, reporter: Reporter) !struct { status: u16, body: []u8, next_link: ?[]u8 } {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-curl-hdr-{d}-{d}", .{ tmp_dir, std.c.getpid(), curl_out_seq.fetchAdd(1, .monotonic) });
     defer allocator.free(hdr_path);
@@ -464,8 +534,6 @@ fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, report
     try argv.appendSlice(allocator, &.{ "curl", "-sL", "-D", hdr_path });
     try argv.appendSlice(allocator, &curl_doc_bounds);
     try argv.appendSlice(allocator, &.{ "--retry", "3", "--retry-delay", "2" });
-    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
-    defer auth.deinit(allocator, io);
     try auth.appendArgs(&argv, allocator);
     try argv.appendSlice(allocator, &.{ "-w", "\n%{http_code}", url });
     const stdout = try curlCapture(allocator, io, argv.items, reporter);
@@ -480,11 +548,44 @@ fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, report
     return .{ .status = code, .body = body, .next_link = next_link };
 }
 
+/// GET an HTTPS document via curl, also capturing response headers to extract `Link: rel="next"` pagination.
+/// Retries anonymously once on authenticated HTTP 401 (matching `curlGetWithAuth`).
+fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, use_auth: bool, reporter: Reporter) !FetchedPage {
+    var auth = if (use_auth) HfAuth.initProcess(allocator, io) catch return error.FetchFailed else HfAuth{};
+    defer auth.deinit(allocator, io);
+    const first = try curlGetPageOnce(allocator, io, url, auth, reporter);
+    if (auth.hasToken() and first.status == 401) {
+        errdefer {
+            allocator.free(first.body);
+            if (first.next_link) |nl| allocator.free(nl);
+        }
+        const retry = curlGetPageOnce(allocator, io, url, .{}, reporter) catch |err| switch (err) {
+            error.PullCancelled => return error.PullCancelled,
+            else => {
+                allocator.free(first.body);
+                if (first.next_link) |nl| allocator.free(nl);
+                return error.FetchFailed;
+            },
+        };
+        const kind = classifyHfStatus(true, first.status, retry.status);
+        if (kind == .ok) {
+            allocator.free(first.body);
+            if (first.next_link) |nl| allocator.free(nl);
+            warnHfTokenRejectedOnce(reporter);
+            return .{ .status = retry.status, .body = retry.body, .next_link = retry.next_link, .kind = .ok, .anon_fallback = true };
+        }
+        allocator.free(retry.body);
+        if (retry.next_link) |nl| allocator.free(nl);
+        return .{ .status = if (kind == .token_rejected) first.status else retry.status, .body = first.body, .next_link = first.next_link, .kind = kind };
+    }
+    return .{ .status = first.status, .body = first.body, .next_link = first.next_link, .kind = classifyHfStatus(auth.hasToken(), first.status, null) };
+}
+
 const max_tree_pages: usize = 1000;
 
 /// Fetches every page of `/api/models/<repo>/tree/main?recursive=true`, following `Link: rel="next"`
 /// until exhausted before returning the combined file list.
-fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, reporter: Reporter) ![]hf_pull.RepoFile {
+fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, anon_fallback: *bool, reporter: Reporter) ![]hf_pull.RepoFile {
     var all_files = std.ArrayList(hf_pull.RepoFile).empty;
     errdefer {
         for (all_files.items) |f| {
@@ -510,12 +611,14 @@ fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, re
         current_url = null;
         pages += 1;
 
-        const page = try curlGetPage(allocator, io, url, reporter);
+        const page = try curlGetPage(allocator, io, url, !anon_fallback.*, reporter);
         defer allocator.free(page.body);
         defer if (page.next_link) |nl| allocator.free(nl);
-        switch (statusKind(page.status)) {
+        if (page.anon_fallback) anon_fallback.* = true;
+        switch (page.kind) {
             .ok => {},
             .not_found => return error.NotFound,
+            .token_rejected => return error.TokenRejected,
             .failed => return error.FetchFailed,
         }
         const page_files = try parseTreeJson(allocator, page.body);
@@ -535,14 +638,15 @@ fn fetchTreeFiles(allocator: std.mem.Allocator, io: std.Io, base: []const u8, re
     return all_files.toOwnedSlice(allocator);
 }
 
-/// GET a small HTTPS document (the tree listing) via curl; returns its body.
+/// GET a small HTTPS document via curl; returns its body.
 /// Quiet on failure: callers report (the REPL health poll EXPECTS failures while the server boots).
-fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, reporter: Reporter) ![]u8 {
-    const got = try curlGet(allocator, io, url, false, reporter);
+fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8, use_auth: bool, reporter: Reporter) ![]u8 {
+    const got = try curlGetWithAuth(allocator, io, url, false, use_auth, reporter);
     errdefer allocator.free(got.body);
-    return switch (statusKind(got.status)) {
+    return switch (got.kind) {
         .ok => got.body,
         .not_found => error.NotFound,
+        .token_rejected => error.TokenRejected,
         .failed => error.FetchFailed,
     };
 }
@@ -582,6 +686,8 @@ const ParallelCtx = struct {
     range_fallback: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
+    auth_disabled: std.atomic.Value(bool) = .init(false),
+    token_rejected: std.atomic.Value(bool) = .init(false),
     show_progress: bool,
     is_tty: bool,
     start_ms: i64,
@@ -668,43 +774,43 @@ const ParallelCtx = struct {
         }
     }
 
-    fn fetchChunkOnce(self: *ParallelCtx, range: pull_chunks.ChunkRange) pull_chunks.RangeOutcome {
+    fn fetchChunkAttempt(self: *ParallelCtx, range: pull_chunks.ChunkRange, send_auth: bool) struct { outcome: pull_chunks.RangeOutcome, status: ?u16 } {
         const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
         var hdr_buf: [std.fs.max_path_bytes]u8 = undefined;
         const hdr_path = std.fmt.bufPrint(&hdr_buf, "{s}/sushi-rng-{d}-{d}.hdr", .{
             tmp_dir,
             std.c.getpid(),
             curl_out_seq.fetchAdd(1, .monotonic),
-        }) catch return .retryable;
-        var hdr_file = std.Io.Dir.cwd().createFile(self.io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .retryable;
+        }) catch return .{ .outcome = .retryable, .status = null };
+        var hdr_file = std.Io.Dir.cwd().createFile(self.io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .{ .outcome = .retryable, .status = null };
         hdr_file.close(self.io);
         defer std.Io.Dir.cwd().deleteFile(self.io, hdr_path) catch {};
 
         var range_buf: [64]u8 = undefined;
-        const range_str = std.fmt.bufPrint(&range_buf, "{d}-{d}", .{ range.start, range.end_inclusive }) catch return .fatal;
+        const range_str = std.fmt.bufPrint(&range_buf, "{d}-{d}", .{ range.start, range.end_inclusive }) catch return .{ .outcome = .fatal, .status = null };
 
         var argv = std.ArrayList([]const u8).empty;
         defer argv.deinit(self.allocator);
         // No `--retry` on piped range curls: retries are owned here so a partial retry never duplicates stdout bytes.
-        argv.appendSlice(self.allocator, &.{ "curl", "-fL", "-sS" }) catch return .retryable;
-        argv.appendSlice(self.allocator, &curl_stall_bounds) catch return .retryable;
-        self.auth.appendArgs(&argv, self.allocator) catch return .retryable;
-        argv.appendSlice(self.allocator, &.{ "-r", range_str, "-D", hdr_path, self.url }) catch return .retryable;
+        argv.appendSlice(self.allocator, &.{ "curl", "-fL", "-sS" }) catch return .{ .outcome = .retryable, .status = null };
+        argv.appendSlice(self.allocator, &curl_stall_bounds) catch return .{ .outcome = .retryable, .status = null };
+        if (send_auth) self.auth.appendArgs(&argv, self.allocator) catch return .{ .outcome = .retryable, .status = null };
+        argv.appendSlice(self.allocator, &.{ "-r", range_str, "-D", hdr_path, self.url }) catch return .{ .outcome = .retryable, .status = null };
 
         var child = std.process.spawn(self.io, .{
             .argv = argv.items,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-        }) catch return .retryable;
+        }) catch return .{ .outcome = .retryable, .status = null };
 
         const pid = child.id orelse {
             child.kill(self.io);
-            return .retryable;
+            return .{ .outcome = .retryable, .status = null };
         };
         const out_f = child.stdout orelse {
             child.kill(self.io);
-            return .retryable;
+            return .{ .outcome = .retryable, .status = null };
         };
         child.stdout = null;
 
@@ -712,7 +818,7 @@ const ParallelCtx = struct {
             out_f.close(self.io);
             child.kill(self.io);
             self.cancelled.store(true, .release);
-            return .fatal;
+            return .{ .outcome = .fatal, .status = null };
         }
 
         var chunk_written: u64 = 0;
@@ -797,11 +903,11 @@ const ParallelCtx = struct {
         };
         if (self.cancelled.load(.acquire) or self.range_fallback.load(.acquire)) {
             if (chunk_written > 0) _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
-            return .fatal;
+            return .{ .outcome = .fatal, .status = null };
         }
         if (io_error) {
             if (chunk_written > 0) _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
-            return .fatal;
+            return .{ .outcome = .fatal, .status = null };
         }
 
         const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(self.io, hdr_path, self.allocator, .limited(256 * 1024)) catch null;
@@ -811,7 +917,25 @@ const ParallelCtx = struct {
         if (outcome != .partial_ok and chunk_written > 0) {
             _ = self.live_bytes.fetchSub(chunk_written, .monotonic);
         }
-        return outcome;
+        return .{ .outcome = outcome, .status = http_status };
+    }
+
+    fn fetchChunkOnce(self: *ParallelCtx, range: pull_chunks.ChunkRange) pull_chunks.RangeOutcome {
+        const use_auth = self.auth.hasToken() and !self.auth_disabled.load(.acquire);
+        const first = self.fetchChunkAttempt(range, use_auth);
+        if (use_auth and first.status == 401 and !self.shouldAbort()) {
+            const retry = self.fetchChunkAttempt(range, false);
+            if (retry.outcome == .partial_ok or retry.outcome == .fallback_single) {
+                self.auth_disabled.store(true, .release);
+                warnHfTokenRejectedOnce(self.reporter);
+                return retry.outcome;
+            }
+            if (retry.outcome == .fatal and (retry.status == 401 or retry.status == 403 or retry.status == 404)) {
+                self.token_rejected.store(true, .release);
+            }
+            return retry.outcome;
+        }
+        return first.outcome;
     }
 
     fn worker(self: *ParallelCtx) void {
@@ -870,6 +994,7 @@ fn curlDownloadParallel(
     expect: hf_pull.RepoFile,
     connections: u8,
     initial_plan: pull_chunks.Plan,
+    anon_fallback: *bool,
     reporter: Reporter,
 ) !ParallelStatus {
     const cwd = std.Io.Dir.cwd();
@@ -950,7 +1075,7 @@ fn curlDownloadParallel(
     var file_closed = false;
     defer if (!file_closed) partial_file.close(io);
 
-    var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
+    var auth = if (!anon_fallback.*) HfAuth.initProcess(allocator, io) catch return error.DownloadFailed else HfAuth{};
     defer auth.deinit(allocator, io);
 
     const remaining = state.remainingCount();
@@ -993,8 +1118,12 @@ fn curlDownloadParallel(
         _ = std.c.write(std.posix.STDERR_FILENO, nl.ptr, nl.len);
     }
 
+    if (ctx.auth_disabled.load(.acquire)) anon_fallback.* = true;
     if (ctx.cancelled.load(.acquire) or (reporter.stop != null and reporter.stop.?.load(.monotonic))) {
         return error.PullCancelled;
+    }
+    if (ctx.token_rejected.load(.acquire)) {
+        return error.TokenRejected;
     }
     if (ctx.range_fallback.load(.acquire)) {
         partial_file.close(io);
@@ -1074,12 +1203,68 @@ fn reconcileParallelPartialForSingle(allocator: std.mem.Allocator, io: std.Io, p
     pull_chunks.removeState(io, partial);
 }
 
+const SingleDownloadResult = enum { ok, unauthorized_401, not_found_4xx, failed, cancelled };
+
+fn curlDownloadSingleOnce(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    partial: []const u8,
+    show_progress: bool,
+    auth: HfAuth,
+    reporter: Reporter,
+) !SingleDownloadResult {
+    const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+    const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-dl-hdr-{d}-{d}.hdr", .{
+        tmp_dir,
+        std.c.getpid(),
+        curl_out_seq.fetchAdd(1, .monotonic),
+    });
+    defer allocator.free(hdr_path);
+    var hdr_file = std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .failed;
+    hdr_file.close(io);
+    defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
+
+    var argv = std.ArrayList([]const u8).empty;
+    defer argv.deinit(allocator);
+    try curlBaseArgs(&argv, allocator, auth);
+    try argv.appendSlice(allocator, &.{ "-D", hdr_path, "--create-dirs", "-C", "-", "-o", partial });
+    if (show_progress) {
+        try argv.append(allocator, "--progress-bar");
+    } else {
+        try argv.append(allocator, "-sS");
+    }
+    try argv.append(allocator, url);
+
+    var child = std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = if (show_progress) .inherit else .ignore,
+    }) catch return .failed;
+    const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
+        error.PullCancelled => return .cancelled,
+        else => return .failed,
+    };
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (ok) return .ok;
+    const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(256 * 1024)) catch null;
+    defer if (hdr_bytes) |b| allocator.free(b);
+    const http_status: ?u16 = if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null;
+    if (http_status == 401) return .unauthorized_401;
+    if (http_status == 403 or http_status == 404) return .not_found_4xx;
+    return .failed;
+}
+
 /// Download one file to `<dest_dir>/<file>` via parallel ranged curls (for large files when `connections > 1`)
 /// or single-stream curl (`-C -` resume onto a .partial, atomic rename on success). `show_progress` renders
 /// progress to stderr; the server-side pull passes false.
 /// With `expect`, the partial's content id must match before it is renamed into place, else it is deleted
 /// and the error is `DownloadCorrupt`.
-fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, show_progress: bool, expect: ?hf_pull.RepoFile, reporter: Reporter, connections: u8) !void {
+fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, show_progress: bool, expect: ?hf_pull.RepoFile, anon_fallback: *bool, reporter: Reporter, connections: u8) !void {
     const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{dest_path});
     defer allocator.free(partial);
 
@@ -1100,7 +1285,7 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
 
     var use_single = true;
     if (maybe_plan) |plan| {
-        switch (try curlDownloadParallel(allocator, io, url, partial, show_progress, expect.?, effective_conns, plan, reporter)) {
+        switch (try curlDownloadParallel(allocator, io, url, partial, show_progress, expect.?, effective_conns, plan, anon_fallback, reporter)) {
             .done => use_single = false,
             .fallback_single => use_single = true,
         }
@@ -1108,32 +1293,26 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
 
     if (use_single) {
         reconcileParallelPartialForSingle(allocator, io, partial, expect, reporter);
-        var argv = std.ArrayList([]const u8).empty;
-        defer argv.deinit(allocator);
-        var auth = HfAuth.initProcess(allocator, io) catch return error.DownloadFailed;
+        var auth = if (!anon_fallback.*) HfAuth.initProcess(allocator, io) catch return error.DownloadFailed else HfAuth{};
         defer auth.deinit(allocator, io);
-        try curlBaseArgs(&argv, allocator, auth);
-        try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
-        if (show_progress) {
-            try argv.append(allocator, "--progress-bar");
-        } else {
-            try argv.append(allocator, "-sS");
-        }
-        try argv.append(allocator, url);
-
-        var child = std.process.spawn(io, .{
-            .argv = argv.items,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = if (show_progress) .inherit else .ignore,
-        }) catch return error.DownloadFailed;
-        const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
-            error.PullCancelled => return error.PullCancelled,
-            else => return error.DownloadFailed,
-        };
-        switch (term) {
-            .exited => |code| if (code != 0) return error.DownloadFailed,
-            else => return error.DownloadFailed,
+        const first = try curlDownloadSingleOnce(allocator, io, url, partial, show_progress, auth, reporter);
+        switch (first) {
+            .ok => {},
+            .cancelled => return error.PullCancelled,
+            .unauthorized_401 => {
+                if (!auth.hasToken()) return error.DownloadFailed;
+                const retry = try curlDownloadSingleOnce(allocator, io, url, partial, show_progress, .{}, reporter);
+                switch (retry) {
+                    .ok => {
+                        anon_fallback.* = true;
+                        warnHfTokenRejectedOnce(reporter);
+                    },
+                    .cancelled => return error.PullCancelled,
+                    .unauthorized_401, .not_found_4xx => return error.TokenRejected,
+                    .failed => return error.DownloadFailed,
+                }
+            },
+            .not_found_4xx, .failed => return error.DownloadFailed,
         }
     }
 
@@ -1174,10 +1353,13 @@ fn setPullMarker(io: std.Io, dest_dir: []const u8, repo: ?[]const u8) !void {
 pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, dest_dir: []const u8, reporter: Reporter, show_progress: bool, connections: u8) !void {
     reporter.say("pulling manifest for {s}", .{resolved.repo});
     const base = hf_pull.endpoint();
-    const files = fetchTreeFiles(allocator, io, base, resolved.repo, reporter) catch |err| {
+    var anon_fallback = false;
+    const files = fetchTreeFiles(allocator, io, base, resolved.repo, &anon_fallback, reporter) catch |err| {
         if (err == error.PullCancelled) return error.PullCancelled;
         if (err == error.InvalidTree) {
             reporter.say("error: unexpected listing for {s}", .{resolved.repo});
+        } else if (err == error.TokenRejected) {
+            reporter.say("{s}", .{hf_token_rejected_error});
         } else if (err == error.NotFound) {
             reporter.say("error: {s} was not found on Hugging Face: it may not be published yet (or it is private or gated: set HF_TOKEN or run `hf auth login`)", .{resolved.repo});
         } else {
@@ -1252,9 +1434,11 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         reporter.say("[{d}/{d}] pulling {s} ({d} MB)", .{ idx, wanted, f.path, f.size / (1024 * 1024) });
         const url = try hf_pull.hfUrl(allocator, base, "/{s}/resolve/main/{s}", .{ resolved.repo, f.path });
         defer allocator.free(url);
-        curlDownload(allocator, io, url, dest_path, show_progress, f.*, reporter, connections) catch |err| {
+        curlDownload(allocator, io, url, dest_path, show_progress, f.*, &anon_fallback, reporter, connections) catch |err| {
             if (err == error.PullCancelled) return err;
-            if (err == error.DownloadCorrupt) {
+            if (err == error.TokenRejected) {
+                reporter.say("{s}", .{hf_token_rejected_error});
+            } else if (err == error.DownloadCorrupt) {
                 reporter.say("error: {s} does not match its Hugging Face checksum (partial deleted — rerun to download it again)", .{f.path});
             } else {
                 reporter.say("error: download failed for {s} (partial kept — rerun to resume)", .{f.path});
@@ -1268,7 +1452,7 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         const gone = hf_pull.removeDropped(io, dest_dir, m, files);
         if (gone > 0) reporter.say("removed {d} files the repo no longer has", .{gone});
     }
-    const commit = repoCommit(allocator, io, base, resolved.repo, reporter) catch return error.PullCancelled;
+    const commit = repoCommit(allocator, io, base, resolved.repo, !anon_fallback, reporter) catch return error.PullCancelled;
     defer if (commit) |c| allocator.free(c);
     hf_pull.writeManifest(allocator, io, dest_dir, .{ .repo = resolved.repo, .commit = commit orelse "", .files = wanted_files.items }) catch {
         reporter.say("error: cannot write {s}/{s}", .{ dest_dir, hf_pull.manifest_name });
@@ -1302,10 +1486,10 @@ fn sealVerified(io: std.Io, dest: std.Io.Dir, reporter: Reporter, f: *hf_pull.Re
 
 /// The commit the repo's main branch is at, or null when the API does not say. A stopped pull ends here as cancelled;
 /// a lookup that failed says so, so a bound that fires is never a silent end.
-fn repoCommit(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, reporter: Reporter) error{PullCancelled}!?[]u8 {
+fn repoCommit(allocator: std.mem.Allocator, io: std.Io, base: []const u8, repo: []const u8, use_auth: bool, reporter: Reporter) error{PullCancelled}!?[]u8 {
     const url = hf_pull.hfUrl(allocator, base, "/api/models/{s}", .{repo}) catch return null;
     defer allocator.free(url);
-    const got = curlFetch(allocator, io, url, reporter) catch |err| switch (err) {
+    const got = curlFetch(allocator, io, url, use_auth, reporter) catch |err| switch (err) {
         error.PullCancelled => return error.PullCancelled,
         else => {
             reporter.say("warning: could not read the revision of {s} (the pull's files are complete)", .{repo});
@@ -1443,11 +1627,18 @@ pub fn parseRepoSize(allocator: std.mem.Allocator, json: []const u8) !u64 {
     return total;
 }
 
-/// What asking Hugging Face about one repo returned: its size, "no such repo" (an HTTP error: a pack
-/// that is not published yet), or nothing at all (no network, a timeout).
-pub const FetchOutcome = union(enum) { size: u64, not_found, offline };
+/// What asking Hugging Face about one repo returned: its size, "no such repo" (a pack not yet published),
+/// rejected/expired token on a non-public repo, or nothing at all (no network, a timeout).
+pub const FetchOutcome = union(enum) { size: u64, not_found, token_rejected, offline };
 
-pub const CatalogRow = struct { alias: Alias, size: ?u64, downloaded: bool, published: bool = true, update: ?pack_update_types.Available = null };
+pub const CatalogRow = struct {
+    alias: Alias,
+    size: ?u64,
+    downloaded: bool,
+    published: bool = true,
+    token_rejected: bool = false,
+    update: ?pack_update_types.Available = null,
+};
 
 pub const SizeFetch = *const fn (ctx: *anyopaque, repo: []const u8) FetchOutcome;
 
@@ -1474,13 +1665,19 @@ pub fn writeCatalog(w: *std.Io.Writer, ram_gb: u64, rows: []const CatalogRow) !v
         var size_buf: [32]u8 = undefined;
         const size = if (row.size) |bytes| formatSize(&size_buf, bytes) else "?";
         const recommended = if (recommendedAlias(row.alias.name, ram_gb)) |r| std.mem.eql(u8, r.tag, row.alias.tag) else false;
+        const status_note: []const u8 = if (row.token_rejected)
+            "  (HTTP 401: token rejected)"
+        else if (!row.published)
+            "  (not yet published)"
+        else
+            "";
         try w.print("{s: <30} {s: >9}  {s: <10}  {s}{s}{s}\n", .{
             name,
             size,
             if (row.downloaded) "yes" else "no",
             verdictFor(row.alias, ram_gb).label(),
             if (recommended) "  <- recommended" else "",
-            if (row.published) "" else "  (not yet published)",
+            status_note,
         });
         if (row.update) |u| {
             try w.writeAll("  ");
@@ -1492,14 +1689,16 @@ pub fn writeCatalog(w: *std.Io.Writer, ram_gb: u64, rows: []const CatalogRow) !v
 pub const offline_note = "note: could not reach huggingface.co; showing the local models only, with no sizes or recommendations\n";
 
 fn fetchSizeViaCurl(ctx: *anyopaque, repo: []const u8) FetchOutcome {
-    const env: *const ListEnv = @ptrCast(@alignCast(ctx));
+    const env: *ListEnv = @ptrCast(@alignCast(ctx));
     const url = hf_pull.hfUrl(env.allocator, hf_pull.endpoint(), "/api/models/{s}?blobs=true", .{repo}) catch return .offline;
     defer env.allocator.free(url);
-    const got = curlGet(env.allocator, env.io, url, true, stderr_reporter) catch return .offline;
+    const got = curlGetWithAuth(env.allocator, env.io, url, true, !env.anon_only, env.reporter) catch return .offline;
     defer env.allocator.free(got.body);
-    return switch (statusKind(got.status)) {
+    if (got.anon_fallback) env.anon_only = true;
+    return switch (got.kind) {
         .ok => .{ .size = parseRepoSize(env.allocator, got.body) catch return .offline },
         .not_found => .not_found,
+        .token_rejected => .token_rejected,
         .failed => .offline,
     };
 }
@@ -1516,7 +1715,7 @@ fn packChecksOn(allocator: std.mem.Allocator, io: std.Io) bool {
     return packChecksFor(&file);
 }
 
-const ListEnv = struct { allocator: std.mem.Allocator, io: std.Io };
+const ListEnv = struct { allocator: std.mem.Allocator, io: std.Io, anon_only: bool = false, reporter: Reporter = stderr_reporter };
 
 /// One repo's document for the server's Downloads catalog: its size for the page and its files for the space
 /// pre-check, which bills the listed bytes a folder already holds instead of the folder's own bytes.
@@ -1530,14 +1729,15 @@ pub fn fetchRepoListing(allocator: std.mem.Allocator, io: std.Io, repo: []const 
 }
 
 fn fetchListingViaCurl(ctx: *anyopaque, repo: []const u8) ListingOutcome {
-    const env: *const ListEnv = @ptrCast(@alignCast(ctx));
+    const env: *ListEnv = @ptrCast(@alignCast(ctx));
     const url = hf_pull.hfUrl(env.allocator, hf_pull.endpoint(), "/api/models/{s}?blobs=true", .{repo}) catch return .offline;
     defer env.allocator.free(url);
-    const got = curlGet(env.allocator, env.io, url, true, stderr_reporter) catch return .offline;
+    const got = curlGetWithAuth(env.allocator, env.io, url, true, !env.anon_only, stderr_reporter) catch return .offline;
     defer env.allocator.free(got.body);
-    switch (statusKind(got.status)) {
+    if (got.anon_fallback) env.anon_only = true;
+    switch (got.kind) {
         .ok => {},
-        .not_found => return .not_found,
+        .not_found, .token_rejected => return .not_found,
         .failed => return .offline,
     }
     const files = parseRepoFiles(env.allocator, got.body) catch return .offline;
@@ -1578,16 +1778,18 @@ pub fn fetchOrgPacks(allocator: std.mem.Allocator, io: std.Io) ?[][]u8 {
     defer allocator.free(url);
     const got = curlGet(allocator, io, url, true, stderr_reporter) catch return null;
     defer allocator.free(got.body);
-    if (statusKind(got.status) != .ok) return null;
+    if (got.kind != .ok) return null;
     return download_progress.parseOrgPacks(allocator, got.body, HF_ORG) catch null;
 }
 
 /// A catalog row from what the API said about the repo: a pack it does not return is listed as not yet
-/// published, without a size.
+/// published (or HTTP 401 token rejected if an expired token failed even anonymously), without a size.
 pub fn catalogRow(a: Alias, outcome: FetchOutcome, downloaded: bool) CatalogRow {
     return switch (outcome) {
         .size => |bytes| .{ .alias = a, .size = bytes, .downloaded = downloaded },
-        .not_found, .offline => .{ .alias = a, .size = null, .downloaded = downloaded, .published = outcome != .not_found },
+        .not_found => .{ .alias = a, .size = null, .downloaded = downloaded, .published = false },
+        .token_rejected => .{ .alias = a, .size = null, .downloaded = downloaded, .published = false, .token_rejected = true },
+        .offline => .{ .alias = a, .size = null, .downloaded = downloaded, .published = true },
     };
 }
 
@@ -3147,6 +3349,15 @@ pub const test_hooks = if (build_options.test_seams) struct {
     }
     pub fn hfAuthAppendArgs(self: self_mod.HfAuth, list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !void {
         return self.appendArgs(list, allocator);
+    }
+    pub fn resetHfTokenWarned() void {
+        self_mod.hf_token_warned.store(false, .release);
+    }
+    pub fn fetchSizeForTest(allocator: std.mem.Allocator, io: std.Io, repo: []const u8, anon_only: *bool, reporter: self_mod.Reporter) self_mod.FetchOutcome {
+        var env: self_mod.ListEnv = .{ .allocator = allocator, .io = io, .anon_only = anon_only.*, .reporter = reporter };
+        const res = self_mod.fetchSizeViaCurl(&env, repo);
+        anon_only.* = env.anon_only;
+        return res;
     }
 } else struct {};
 
