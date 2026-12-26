@@ -194,6 +194,11 @@ const shared =
     \\                        reverts to the fixed windowed controller,
     \\                        cap 3). A --mtp-min-depth above that default
     \\                        lifts it. Each machine finds its own range.
+    \\  --mtp-lookup-max-depth <n>
+    \\                      Most tokens a prompt-lookup copy round drafts,
+    \\                      1..8 (default: follows --mtp-max-depth). Lets a
+    \\                      copied passage verify wider than the neural MTP
+    \\                      depth while the MTP head stays shallow.
     \\  --max-mtp-ctx <n>   Keep MTP speculative decoding OFF past <n>
     \\                        context tokens (default: 0 = no ceiling).
     \\                        A verify row is BYTES, so on a long-context

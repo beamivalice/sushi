@@ -52,6 +52,8 @@ pub const MtpDepthBounds = struct {
     min: u32 = 1,
     /// 0 = no flag: the planner's own cap (cost profile, per-silicon row) applies.
     max: u32 = 0,
+    /// `--mtp-lookup-max-depth`: prompt-lookup copy-round cap, independent of the MTP head's `max` (`0` = follow `max`).
+    lookup_max: u32 = 0,
 
     /// The one depth every round drafts when both flags name it.
     pub fn pinned(self: MtpDepthBounds) ?u32 {

@@ -338,15 +338,20 @@ fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: Mtp
     const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     if (remaining == 0) return null;
-    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.shared().active);
+    const bounds = depth_bounds.shared().active;
+    const base_draft_cap = mtp_policy.mtpLookupDraftCap(&self.xfm.config);
+    const base_cap = depth_bounds.lookupCap(base_draft_cap, bounds);
     const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
     if (lookup_cap == 0) return null;
     const got = idx.matchBest(t1, lookup_cap);
     const kv = self.mtpKvLen();
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
     const price_width = if (group_max_width != null) plan.m_lo else mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
-    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.shared().active, lookup_cap)) return null;
+    const gate_k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
+    if (gate_k == 0) return null;
+    const weak_cap = if (bounds.max != 0) @min(base_draft_cap, bounds.max) else lookup_cap;
+    const k = @min(gate_k, mtp_lookup.capForMatch(lookup_cap, weak_cap, got.?.suffix));
+    if (k == 0 or k < depth_bounds.floorFor(bounds, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
     };
@@ -557,6 +562,8 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
         if (chain.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
         chain.h_chain = step_out.hidden_next;
         step_out.hidden_next = .{ .ctx = null };
+        if (!chain.sampled and chain.q_probs == null and chain.conf_arrs == null and self.xfm.config.ple_layer_idx >= 0)
+            try mlx.engine.submit();
     }
 }
 
@@ -1589,6 +1596,10 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     // chain runs, then sync ONCE (`flushDeferredPle`, below) before Phase
     // 4 evaluates anything. Other arches defer nothing.
     self.ctx.lazy_ids = true;
+    const ahead_m = st.chain.m;
+    if (ahead_m > 0 and !st.chain.lookup and !st.chain.sampled and st.chain.q_probs == null and st.chain.conf_arrs == null and mlx.engine.isOurs(st.chain.draft_arrs[0]))
+        self.ctx.gather_ahead = .{ .t1 = st.chain.t1, .drafts = st.chain.draft_arrs[0..ahead_m] };
+    defer self.ctx.gather_ahead = null;
     arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, true);
     defer arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, false);
     const v_rows: u16 = @intCast(@min(st.verify_len, std.math.maxInt(u16)));

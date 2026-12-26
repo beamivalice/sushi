@@ -173,6 +173,12 @@ Sushi Cooler eliminates graph-construction and dynamic-encoding CPU overhead on 
   ~7.5/8 drafts per lookup round vs ~5.5 for MTP alone.
 - **Line-boundary rule**: prevents diff `-`/`+` line prefixes from triggering wasted lookup rounds (cutting diff
   regression from -11.5% sampled to noise). Novel code and prose are unchanged (0–1 lookup rounds).
+- **Copy-round cap independent of MTP depth (`--mtp-lookup-max-depth <n>`)**: with a shallow MTP head
+  (`--mtp-max-depth 2` on M4), prompt-lookup drafts were capped at 2 too although they skip the neural head.
+  `--mtp-lookup-max-depth 7` lets only strong copy matches (`suffix >= STRONG_SUFFIX`) draft up to 7 tokens (8
+  verify rows, inside `exactRowsMax = 8` on SIMD); weaker matches stay at the `--mtp-max-depth` cap so normal
+  prompts are unchanged. M4 10-core, 16 GB, greedy continuation-copy prompt (1145 + 256 tokens): decode
+  70.1 -> 99.2 tok/s (+41.5%) with identical output hash; MTP head rounds stayed depth 2 (avg 1.31 accepted).
 
 <a id="mtp-depth-policy"></a>
 ### MTP depth policy (lesson)
