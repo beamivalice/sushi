@@ -1453,7 +1453,6 @@ const M4Slot = struct {
             }) catch {};
         }
         self.serial_bound_this_dispatch = 0;
-        self.serial_meta_valid = 0;
         self.serial_meta_pending = 0;
     }
 
@@ -3573,16 +3572,11 @@ pub const Recorder = struct {
             if (r.bind_meta.addManyAsSlice(a, n)) |out| {
                 for (r.binds.items[binds[0]..binds[1]], out) |b, *m| {
                     const bbit = @as(u32, 1) << @intCast(b.index);
-                    if ((r.buf_bound_this_dispatch & bbit) != 0) {
-                        m.* = if ((r.buf_meta_valid & bbit) != 0) r.buf_meta[b.index] else .{};
-                        m.active = true;
-                    } else {
-                        m.* = .{ .active = false };
-                    }
+                    m.* = if ((r.buf_meta_valid & bbit) != 0) r.buf_meta[b.index] else .{};
+                    m.active = (r.buf_bound_this_dispatch & bbit) != 0;
                 }
             } else |_| {}
             r.buf_bound_this_dispatch = 0;
-            r.buf_meta_valid = 0;
             r.buf_meta_pending = 0;
         }
         const bytes = snapshot(Bytes, &r.byte_recs, &r.bytes_at, r.bytes_set);
@@ -6285,17 +6279,22 @@ test "metal: Recorder sticky BindMeta survives repeat dispatches and clears on b
     rec.appendCmd(.{ .x = 1 }, .{ .x = 1 }, true, Recorder.no_indirect);
 
     try t.expectEqual(@as(usize, 4), rec.bind_meta.items.len);
-    // Dispatch 0 binds: slot 0 (.r, 4096), slot 1 (.w, 2048).
+    // Dispatch 0 binds: slot 0 (.r, 4096, active), slot 1 (.w, 2048, active).
     try t.expect(rec.bind_meta.items[0].valid);
+    try t.expect(rec.bind_meta.items[0].active);
     try t.expectEqual(BindRw.r, rec.bind_meta.items[0].rw);
     try t.expectEqual(@as(u64, 4096), rec.bind_meta.items[0].bytes);
     try t.expect(rec.bind_meta.items[1].valid);
+    try t.expect(rec.bind_meta.items[1].active);
     try t.expectEqual(BindRw.w, rec.bind_meta.items[1].rw);
-    // Dispatch 1 binds: sticky slot 0 STILL (.r, 4096), raw-overwritten slot 1 invalid.
+    // Dispatch 1 binds: sticky slot 0 STILL valid (.r, 4096) but inactive (not re-bound this dispatch);
+    // raw-overwritten slot 1 active with valid cleared.
     try t.expect(rec.bind_meta.items[2].valid);
+    try t.expect(!rec.bind_meta.items[2].active);
     try t.expectEqual(BindRw.r, rec.bind_meta.items[2].rw);
     try t.expectEqual(@as(u64, 4096), rec.bind_meta.items[2].bytes);
     try t.expect(!rec.bind_meta.items[3].valid);
+    try t.expect(rec.bind_meta.items[3].active);
     try t.expectEqual(@as(u32, 0), rec.buf_meta_valid & (@as(u32, 1) << 2));
 
     rec.clear();

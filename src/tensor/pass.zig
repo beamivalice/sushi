@@ -1169,7 +1169,7 @@ pub const Scheduler = struct {
         }
         if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
             @branchHint(.unlikely);
-            const inplace = !added_in;
+            const inplace = !added_in or self.next_out.contains(t.store);
             p.noteBindMeta(index, t.reach(), if (inplace) .rw else .w, inplace);
         }
         self.bindBuffer(p, t, index, arena_tail_range);
