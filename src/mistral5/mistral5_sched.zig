@@ -1039,14 +1039,14 @@ pub fn writeThrough(
         defer scope.end();
         prefix.dropLentRows(cp);
     };
-    hc.commit_media_chain = slot.media_chain;
     const flush_bound: u64 = if (hc.ram_enabled) 1 else std.math.maxInt(u64);
-    hc.writeThroughHybrid(
+    hc.writeThroughHybridWithChain(
         slot.cache.entries,
         slot.cache.config,
         tokens,
         slot.has_tools,
         media,
+        slot.media_chain,
         slot.restored_disk,
         cps,
         &.{},
@@ -1085,13 +1085,11 @@ pub fn commitOwn(
 
     const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
     const xfm = slot.model.trunk orelse {
-        _ = hc.takeCommitMeta();
         for (cps) |*cp| cp.deinit(alloc);
         alloc.free(cps);
         return true;
     };
     const m = fwd_call.of(xfm) catch {
-        _ = hc.takeCommitMeta();
         for (cps) |*cp| cp.deinit(alloc);
         alloc.free(cps);
         return true;
@@ -1102,7 +1100,6 @@ pub fn commitOwn(
     prefix.attachRowsForCommit(alloc, xfm, r, last, to_ssd) catch |err| {
         mlx.dropLatchedErrorUnless(had_err);
         @import("../log.zig").warn("[mistral5-prefix] checkpoint row handoff failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
-        _ = hc.takeCommitMeta();
         for (cps) |*cp| cp.deinit(alloc);
         alloc.free(cps);
         return true;

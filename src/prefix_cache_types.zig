@@ -289,6 +289,137 @@ pub fn entryHead(tokens: []const u32) EntryHead {
     return head;
 }
 
+/// SSD-tier synchronization state of a RAM `Entry`.
+/// Replaces the 4 flat fields (`spill_durable`, `disk_dirty`, `disk_restored`, `disk_written_id`)
+/// so pending/dirty entries can never be marked `spill_durable`, and clearing/detaching SSD
+/// resets all disk-sync state atomically to `.none`.
+pub const DiskSync = union(enum) {
+    /// No SSD link or pending write (clean RAM-only, or SSD detached/cleared).
+    none,
+    /// Clean RAM entry backed by an SSD donor (not yet re-persisted as its own entry).
+    restored: kv_disk_types.RestoredRows,
+    /// Unflushed RAM changes awaiting lazy/idle/eviction/shutdown spill to SSD.
+    /// `restored` preserves the SSD donor for chunk linking; `staged_id` records an
+    /// in-flight async background writer entry id until durability is confirmed.
+    pending: PendingWrite,
+    /// Snapshot persisted to the SSD tier (`disk_id` from `DiskTier`).
+    /// `spill_durable` is set only after `spillOneIdleEntry` verifies whole-entry durability.
+    persisted: Persisted,
+
+    pub const PendingWrite = struct {
+        restored: ?kv_disk_types.RestoredRows = null,
+        staged_id: ?u64 = null,
+    };
+
+    pub const Persisted = struct {
+        disk_id: u64,
+        restored: ?kv_disk_types.RestoredRows = null,
+        spill_durable: bool = false,
+    };
+
+    pub inline fn forCommit(dirty: bool, restored_rows: ?kv_disk_types.RestoredRows) DiskSync {
+        if (dirty) return .{ .pending = .{ .restored = restored_rows } };
+        if (restored_rows) |dr| return .{ .restored = dr };
+        return .none;
+    }
+
+    pub inline fn isDirty(self: DiskSync) bool {
+        return self == .pending;
+    }
+
+    pub inline fn isSpillDurable(self: DiskSync) bool {
+        return switch (self) {
+            .persisted => |p| p.spill_durable,
+            else => false,
+        };
+    }
+
+    pub inline fn restoredRows(self: DiskSync) ?kv_disk_types.RestoredRows {
+        return switch (self) {
+            .none => null,
+            .restored => |dr| dr,
+            .pending => |p| p.restored,
+            .persisted => |p| p.restored,
+        };
+    }
+
+    pub inline fn writtenId(self: DiskSync) ?u64 {
+        return switch (self) {
+            .none, .restored => null,
+            .pending => |p| p.staged_id,
+            .persisted => |p| p.disk_id,
+        };
+    }
+
+    pub inline fn markPending(self: *DiskSync) void {
+        switch (self.*) {
+            .none => self.* = .{ .pending = .{} },
+            .restored => |dr| self.* = .{ .pending = .{ .restored = dr } },
+            .pending => {},
+            .persisted => |p| self.* = .{ .pending = .{ .restored = p.restored, .staged_id = p.disk_id } },
+        }
+    }
+
+    pub inline fn noteStaged(self: *DiskSync, disk_id: u64) void {
+        switch (self.*) {
+            .pending => |*p| p.staged_id = disk_id,
+            .none => self.* = .{ .persisted = .{ .disk_id = disk_id } },
+            .restored => |dr| self.* = .{ .persisted = .{ .disk_id = disk_id, .restored = dr } },
+            .persisted => |*p| p.disk_id = disk_id,
+        }
+    }
+
+    pub inline fn notePersisted(self: *DiskSync, disk_id: u64) void {
+        self.* = .{ .persisted = .{
+            .disk_id = disk_id,
+            .restored = self.restoredRows(),
+            .spill_durable = false,
+        } };
+    }
+
+    pub inline fn markSpillDurable(self: *DiskSync, disk_id: u64) void {
+        self.* = .{ .persisted = .{
+            .disk_id = disk_id,
+            .restored = self.restoredRows(),
+            .spill_durable = true,
+        } };
+    }
+
+    pub inline fn clearSpillDurable(self: *DiskSync) void {
+        switch (self.*) {
+            .persisted => |*p| p.spill_durable = false,
+            else => {},
+        }
+    }
+
+    pub inline fn markClean(self: *DiskSync, opt_disk_id: ?u64) void {
+        const id = opt_disk_id orelse self.writtenId();
+        const donor = self.restoredRows();
+        if (id) |sid| {
+            self.* = .{ .persisted = .{ .disk_id = sid, .restored = donor, .spill_durable = false } };
+        } else if (donor) |dr| {
+            self.* = .{ .restored = dr };
+        } else {
+            self.* = .none;
+        }
+    }
+
+    pub inline fn dropRestoredPast(self: *DiskSync, len: usize) void {
+        switch (self.*) {
+            .none => {},
+            .restored => |dr| if (dr.rows > len) {
+                self.* = .none;
+            },
+            .pending => |*p| if (p.restored) |dr| if (dr.rows > len) {
+                p.restored = null;
+            },
+            .persisted => |*p| if (p.restored) |dr| if (dr.rows > len) {
+                p.restored = null;
+            },
+        }
+    }
+};
+
 pub const Entry = struct {
     pub inline fn toOpaque(self: *Entry) *EntryOpaque {
         return @ptrCast(self);
@@ -318,13 +449,8 @@ pub const Entry = struct {
     /// share returns to probationary instead of monopolizing it.
     protected: bool = false,
     quant_config: kv_quant.KVQuantConfig,
-    spill_durable: bool = false,
-    /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).
-    disk_dirty: bool = false,
-    /// The SSD entry and rows this entry's turn restored from, preserved for donor chunk linking on lazy spill.
-    disk_restored: ?kv_disk_types.RestoredRows = null,
-    /// SSD entry id created or updated when this RAM entry's current snapshot wrote to `DiskTier`.
-    disk_written_id: ?u64 = null,
+    /// SSD-tier synchronization state (replaces flat `spill_durable`, `disk_dirty`, `disk_restored`, `disk_written_id`).
+    disk_sync: DiskSync = .none,
     end_note: []const u8 = "",
     kv_bytes: u64,
     ssm_checkpoints: ?[]SSMCheckpoint = null,
@@ -334,6 +460,22 @@ pub const Entry = struct {
     mtp_bytes: u64 = 0,
     ring_cps: ?[]KVCacheSnapshot = null,
     checkout: ?Checkout = null,
+
+    pub inline fn isDiskDirty(self: *const Entry) bool {
+        return self.disk_sync.isDirty();
+    }
+
+    pub inline fn isSpillDurable(self: *const Entry) bool {
+        return self.disk_sync.isSpillDurable();
+    }
+
+    pub inline fn diskRestored(self: *const Entry) ?kv_disk_types.RestoredRows {
+        return self.disk_sync.restoredRows();
+    }
+
+    pub inline fn diskWrittenId(self: *const Entry) ?u64 {
+        return self.disk_sync.writtenId();
+    }
 
     /// Re-read `head` from `tokens`: call after every write of `tokens`.
     pub fn stampHead(self: *Entry) void {
@@ -440,7 +582,7 @@ pub const EvictionReport = struct {
     admitted: bool = false,
 };
 
-/// Per-commit transient metadata consumed atomically by `takeCommitMeta` at every commit/write-through entry point.
+/// Per-commit metadata passed explicitly to commit and write-through entry points.
 pub const CommitMeta = struct {
     end_note: []const u8 = "",
     restored: ?kv_disk_types.RestoredRows = null,

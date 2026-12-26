@@ -2221,7 +2221,7 @@ test "SSD-first: a chunk write that fails AFTER the pass invalidates the entry â
     defer hc.disk.?.writer.?.setPaused(false);
     hc.disk.?.writer.?.injectFailure("c000003", .write);
     hc.spillIdleEntries(s);
-    try testing.expect(!(try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect(!(try testEntryFor(&hc, &tok_a)).isSpillDurable());
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     const dead_id = hc.disk.?.entries.items[0].id;
 
@@ -2241,7 +2241,7 @@ test "SSD-first: a chunk write that fails AFTER the pass invalidates the entry â
     hc.disk.?.writer.?.setPaused(true);
     defer hc.disk.?.writer.?.setPaused(false);
     hc.spillIdleEntries(s);
-    try testing.expect(!(try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect(!(try testEntryFor(&hc, &tok_a)).isSpillDurable());
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     try testing.expect(hc.disk.?.entries.items[0].id != dead_id);
 
@@ -2250,7 +2250,7 @@ test "SSD-first: a chunk write that fails AFTER the pass invalidates the entry â
     hc.disk.?.writer.?.setPaused(false);
     hc.disk.?.drainWriter();
     hc.spillIdleEntries(s);
-    try testing.expect((try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect((try testEntryFor(&hc, &tok_a)).isSpillDurable());
 
     hc.ssd_idle_mem = 0;
     hc.spillIdleEntries(s);
@@ -2298,7 +2298,7 @@ test "SSD-first: a write failure inside the SAME pass still keeps the entry resi
     hc.spillIdleEntries(s);
     hc.disk.?.drainWriter();
     try testing.expect(hc.disk.?.writeErrors() > 0);
-    try testing.expect(!(try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect(!(try testEntryFor(&hc, &tok_a)).isSpillDurable());
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
     try testing.expect(!hc.disk.?.holdsFullPrefix(cache.entries, cache.step, &tok_a, false, cache.config));
 }
@@ -2339,12 +2339,12 @@ test "SSD-first: the durability check STATS the chunks â€” a truncated file is n
     _ = try hc.commit(&cache, &tok_b, false);
 
     hc.spillIdleEntries(s);
-    try testing.expect(!(try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect(!(try testEntryFor(&hc, &tok_a)).isSpillDurable());
     hc.disk.?.writer.?.setPaused(false);
     hc.disk.?.drainWriter();
     hc.spillIdleEntries(s);
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
-    try testing.expect((try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect((try testEntryFor(&hc, &tok_a)).isSpillDurable());
 
     // One chunk loses its bytes behind the tier's back; every in-memory bar still passes.
     const id = hc.disk.?.entries.items[0].id;
@@ -2353,7 +2353,7 @@ test "SSD-first: the durability check STATS the chunks â€” a truncated file is n
     try kv_disk_fs.testWriteAt(io, buf[0..root_len], rel, "short");
 
     hc.spillIdleEntries(s);
-    try testing.expect(!(try testEntryFor(&hc, &tok_a)).spill_durable);
+    try testing.expect(!(try testEntryFor(&hc, &tok_a)).isSpillDurable());
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
 }
 
@@ -2643,12 +2643,10 @@ test "SSD: an image turn's record links the chunks its prefix was restored from,
     try testing.expectEqual(hc.disk.?.entries.items[0].id, src.id);
     try testing.expectEqual(@as(u32, 800), src.rows);
 
-    hc.commit_restored = src;
-    _ = try hc.commitWithMediaState(&cache, tokens[0..1100], false, chainKey(&chain), 0, first_at, null,  null, 1100);
+    _ = try hc.commitWithMediaStateMeta(&cache, tokens[0..1100], false, chainKey(&chain), 0, first_at, null, null, 1100, .{ .restored = src });
     hc.flushPendingDisk(s);
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
     try testing.expectEqual(@as(u32, 800 / 128), hc.disk.?.entries.items[1].inherited_chunks);
-    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
 }
 
 test "SSD: a record holding the request's first image restores up to the new one" {
@@ -2889,8 +2887,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     defer pcFreeHybrid(&src1);
     const cps1 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src1, 32, s);
-    hc.commit_media_chain = chain[0..1];
-    _ = try hc.commitWithMediaState(&c1, tokens[0..36], false, k1, 0, img1_at, cps1,  null, 36);
+    _ = try hc.commitWithMediaStateMeta(&c1, tokens[0..36], false, k1, 0, img1_at, cps1, null, 36, .{ .media_chain = chain[0..1] });
 
     // Turn 2: appends image 2 at 40, checkpoint at 60 -> must inherit checkpoint at 32 from turn 1.
     var c2 = try KVCache.init(testing.allocator, 3);
@@ -2900,8 +2897,7 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     defer pcFreeHybrid(&src2);
     const cps2 = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps2[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src2, 60, s);
-    hc.commit_media_chain = &chain;
-    _ = try hc.commitWithMediaState(&c2, &tokens, false, k2, 0, img1_at, cps2,  null, 64);
+    _ = try hc.commitWithMediaStateMeta(&c2, &tokens, false, k2, 0, img1_at, cps2, null, 64, .{ .media_chain = &chain });
 
     try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
     const kept = hc.entries.items[1].ssm_checkpoints orelse return error.TestExpectedCheckpoints;
@@ -2910,13 +2906,12 @@ test "HotPrefixCache: commit_media_chain inherits RAM checkpoints past image 1 w
     try testing.expectEqual(@as(usize, 60), kept[1].pos);
 }
 
-test "HotPrefixCache: a write-through that returns before writing leaves no media chain for the next consumer" {
+test "HotPrefixCache: a write-through that returns before writing leaves no side-channel state for the next consumer" {
     var hc = HotPrefixCache.init(testing.allocator, 4);
     defer hc.deinit();
     const chain = [_]MediaSpan{.{ .start = 8, .key = 0x1111_AAAA }};
-    hc.commit_media_chain = &chain;
-    hc.writeThroughHybrid(&.{}, kv_quant.KVQuantConfig.dense, &.{}, false, .{}, null, &.{}, &.{}, std.math.maxInt(u64), mlx.gpuStream());
-    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+    hc.writeThroughHybridWithChain(&.{}, kv_quant.KVQuantConfig.dense, &.{}, false, .{}, &chain, null, &.{}, &.{}, std.math.maxInt(u64), mlx.gpuStream());
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
 }
 
 test "prefix_cache_commit: mergeDiskCheckpoints and mergeRingCps handle duplicate positions without underflow or leaks" {
@@ -3020,8 +3015,7 @@ test "prefix_cache_commit: concurrent slot commit never hijacks another slot's c
     var c2 = try KVCache.init(testing.allocator, 1);
     defer c2.deinit();
     try testFillCache(&c2, s, 1, 40);
-    hc.commit_slot = 0xBBBB;
-    _ = try hc.commit(&c2, &p2, false);
+    _ = try hc.commitWithMeta(&c2, &p2, false, .{ .slot_id = 0xBBBB });
 
     try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
     try testing.expect(hc.entries.items[0].checkout != null);
@@ -3359,7 +3353,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
         cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src768, 768, cpu);
         _ = try hc.commitWithSsm(&c, &toks_a, false, cps,  null);
         try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
-        try testing.expect(hc.entries.items[0].disk_dirty);
+        try testing.expect(hc.entries.items[0].isDiskDirty());
 
         // Trim victim down to 512 (freeing the 768 checkpoint in RAM); lazy pre-trim spill must save BOTH
         // 512 and 768 to SSD before truncateCheckpointsCap frees cps[1] and the old slice.
@@ -3368,7 +3362,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
         const decline = hc.trimVictim(0, "test-trim", need);
         try testing.expect(decline == null);
         try testing.expectEqual(@as(usize, 512), hc.entries.items[0].tokens.len);
-        try testing.expect(!hc.entries.items[0].disk_dirty);
+        try testing.expect(!hc.entries.items[0].isDiskDirty());
         try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         try testing.expectEqual(@as(u32, 900), hc.disk.?.entries.items[0].kv_len);
@@ -3413,22 +3407,21 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
             var c = try KVCache.init(testing.allocator, 2);
             defer c.deinit();
             try testFillCache(&c, cpu, 2, 600);
-            hc.commit_restored = .{ .id = disk_id, .rows = 600 };
-            _ = try hc.commit(&c, toks_a[0..600], false);
+            _ = try hc.commitWithMeta(&c, toks_a[0..600], false, .{ .restored = .{ .id = disk_id, .rows = 600 } });
         }
         try testing.expectEqual(@as(usize, 1), hc.entryCount());
-        try testing.expect(!hc.entries.items[0].disk_dirty);
+        try testing.expect(!hc.entries.items[0].isDiskDirty());
         try testing.expect(!hc.hasDirtyEntries());
 
-        // Extending past `restored.rows` marks `disk_dirty = true` and preserves `disk_restored`.
+        // Extending past `restored.rows` marks `disk_sync` pending and preserves `diskRestored()`.
         {
             var c = try KVCache.init(testing.allocator, 2);
             defer c.deinit();
             try testFillCache(&c, cpu, 2, 800);
             _ = try hc.commit(&c, toks_a[0..800], false);
         }
-        try testing.expect(hc.entries.items[0].disk_dirty);
-        try testing.expectEqual(@as(?u64, disk_id), if (hc.entries.items[0].disk_restored) |r| r.id else null);
+        try testing.expect(hc.entries.items[0].isDiskDirty());
+        try testing.expectEqual(@as(?u64, disk_id), if (hc.entries.items[0].diskRestored()) |r| r.id else null);
 
         // `flushDirtyEntries(cpu, "evict")` flushes the extended conv A and drains writer.
         hc.flushDirtyEntries(cpu, "evict");
@@ -3665,7 +3658,7 @@ test "HotPrefixCache: consecutive oversized commits under store_declined do not 
     _ = try hc.commitWithSsm(&c_b, &toks_b1200, false, cps_b,  null);
     try testing.expect(hc.pending_disk != null);
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
-    try testing.expect(hc.entries.items[0].disk_dirty);
+    try testing.expect(hc.entries.items[0].isDiskDirty());
 
     hc.disk.?.store_declined = false;
     hc.flushDirtyEntries(cpu, "shutdown");
@@ -3699,7 +3692,7 @@ test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entri
     _ = try hc.commitWithState(&c, &toks, false, 0xCAFE, null,  null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     // Even if marked dirty externally, eviction must use diskTextLen (0) and free immediately without deferring.
-    hc.entries.items[0].disk_dirty = true;
+    hc.entries.items[0].disk_sync.markPending();
 
     const freed = hc.evictOldestForTokensDeferringSpill(256, &.{});
     try testing.expectEqual(@as(u64, 512), freed);
@@ -3735,7 +3728,7 @@ test "HotPrefixCache: flushPendingRecord clears stale last_store_id before faili
     _ = try hc.commit(&c_a, &toks_a, false);
     hc.flushDirtyEntries(cpu, "shutdown");
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
-    const prev_disk_id = hc.entries.items[0].disk_written_id.?;
+    const prev_disk_id = hc.entries.items[0].diskWrittenId().?;
     try testing.expectEqual(@as(?u64, prev_disk_id), hc.disk.?.last_store_id);
 
     // Oversized B sits in pending_disk (only checkpoint at 1024 > budget); disk refuses stores so flushPendingRecord fails (.skipped).
@@ -3878,11 +3871,11 @@ test "R2P-02: flushDirtyEntries clears disk_dirty on superseded points_hold_stat
     const cps_ram = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps_ram[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
     _ = try hc.commitWithSsm(&src_kv, &toks, false, cps_ram,  null);
-    try testing.expect(hc.entries.items[0].disk_dirty);
+    try testing.expect(hc.entries.items[0].isDiskDirty());
 
     // Idle flush hits superseded `.persisted` (`last_store_id == null`) and must still resolve the disk ID and clear `disk_dirty`.
     hc.flushDirtyEntries(s, "idle");
-    try testing.expect(!hc.entries.items[0].disk_dirty);
+    try testing.expect(!hc.entries.items[0].isDiskDirty());
 }
 
 test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior oversized pending_disk" {
@@ -4322,8 +4315,7 @@ test "HotPrefixCache: commit with commit_slot=null must not hijack another slot'
     var cache = try KVCache.init(testing.allocator, 3);
     defer cache.deinit();
     try testFillCache(&cache, cpu, 3, longer.len);
-    hc.commit_slot = null;
-    _ = try hc.commit(&cache, &longer, false);
+    _ = try hc.commitWithMeta(&cache, &longer, false, .{ .slot_id = null });
 
     var slot1_checkout_intact = false;
     for (hc.entries.items) |*e| {

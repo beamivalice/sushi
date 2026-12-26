@@ -1538,8 +1538,7 @@ pub fn PointPrefix(comptime Spec: type) type {
             }
         };
 
-        pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) void {
-            const chain = hc.takeCommitMeta().media_chain;
+        pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan) void {
             const r = m.req();
             const newest: usize = if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].pos else 0;
             if (r.pos <= tokens.len and r.pos > newest) m.keepLivePoint() catch |err| {
@@ -1744,12 +1743,11 @@ pub fn PointPrefix(comptime Spec: type) type {
             return cp;
         }
 
-        pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
-            Ctrl.writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, stage, s);
+        pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, media_chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
+            Ctrl.writeThroughChain(hc, m, cache, prompt, has_tools, media, media_chain, restored, cps, stage, s);
         }
 
-        pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows) void {
-            const chain = hc.takeCommitMeta().media_chain;
+        pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows) void {
             if (hc.disk == null or !hc.ssd_first or tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
             const r = m.liveReqConst() catch |e| {
                 log.err(prefix_log_tag ++ " no restore point behind the reply: {s}\n", .{@errorName(e)});

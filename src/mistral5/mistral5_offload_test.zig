@@ -1630,8 +1630,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
 
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaStateMeta(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len, .{ .end_note = mtp_plan.EndPoint.taken.label() }));
         const e = &hc.entries.items[0];
         try t.expectEqualStrings("taken", e.end_note);
         try t.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
@@ -1668,8 +1667,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
 
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaStateMeta(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len, .{ .end_note = mtp_plan.EndPoint.taken.label() }));
         hc.flushDirtyEntries(s, "test");
         hc.clearRamEntries("force SSD decode-end restore");
 
@@ -1691,8 +1689,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
 
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .disk_only = decode_end_pos }, try hc.commitWithMediaStateMeta(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len, .{ .end_note = mtp_plan.EndPoint.taken.label() }));
         hc.flushPendingDisk(s);
         if (hc.disk.?.writer) |w| w.drain();
 
@@ -1740,8 +1737,7 @@ test "mistral5 prefix: decode-end point restores with lost 0 in RAM-only, RAM+SS
 
         const cps = try buildTurnCheckpoints(a, &xfm, &ctx, &src, s);
         empty_kv.step = decode_end_pos;
-        hc.commit_end_note = mtp_plan.EndPoint.taken.label();
-        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaState(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len));
+        try t.expectEqual(pc.CommitStatus{ .ok = decode_end_pos }, try hc.commitWithMediaStateMeta(&empty_kv, tokens[0..decode_end_pos], false, 0, 0, null, cps, null, prompt_len, .{ .end_note = mtp_plan.EndPoint.taken.label() }));
         // Must stay lazy in RAM (no spurious eager pending_disk capture) with both points retained.
         try t.expect(hc.pending_disk == null);
         try t.expectEqual(@as(usize, 1), hc.entryCount());

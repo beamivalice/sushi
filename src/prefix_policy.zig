@@ -1904,7 +1904,8 @@ pub fn keepNewestCheckpointEntry(released: bool, pos: usize, text_len: usize, li
 pub fn selectDirtyFlushOrder(comptime E: type, entries: []const E, out: []usize) usize {
     var n: usize = 0;
     for (entries, 0..) |*e, i| {
-        if (!e.disk_dirty or e.checkout != null) continue;
+        const is_dirty = if (comptime @hasDecl(E, "isDiskDirty")) e.isDiskDirty() else e.disk_dirty;
+        if (!is_dirty or e.checkout != null) continue;
         if (n >= out.len) break;
         out[n] = i;
         n += 1;

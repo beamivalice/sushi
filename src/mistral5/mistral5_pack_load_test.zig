@@ -610,8 +610,7 @@ test "V4-01 & N2-4-1: prefix_cache_evict checkpointRowBytes, points_hold_state t
         try testing.expectEqual(@as(u64, 0), e.vision_key);
 
         cache.step = tok2.len;
-        hc.commit_slot = 42;
-        const st2 = try hc.commitWithMediaState(&cache, &tok2, false, 0, 0, null, null, null, tok2.len);
+        const st2 = try hc.commitWithMediaStateMeta(&cache, &tok2, false, 0, 0, null, null, null, tok2.len, .{ .slot_id = 42 });
         hc.releaseCheckout(42, "finished");
         try testing.expectEqual(pc.CommitStatus{ .ok = 608 }, st2);
         try testing.expectEqual(@as(usize, 1), hc.entryCount());

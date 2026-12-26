@@ -61,6 +61,8 @@ pub const diskTextLen = prefix_cache_types.diskTextLen;
 pub const MediaStamp = prefix_cache_types.MediaStamp;
 pub const truncatedMediaKey = prefix_cache_types.truncatedMediaKey;
 pub const Entry = prefix_cache_types.Entry;
+pub const DiskSync = prefix_cache_types.DiskSync;
+pub const CommitMeta = prefix_cache_types.CommitMeta;
 pub const Checkout = prefix_cache_types.Checkout;
 pub const Recurrent = prefix_cache_types.Recurrent;
 pub const RamMatch = prefix_cache_types.RamMatch;
@@ -201,14 +203,6 @@ pub const HotPrefixCache = struct {
     /// The arch's row sharing between an entry's checkpoints (`prefix_vtable.LeanPoints`), run on every
     /// list a commit gives an entry; null where each checkpoint holds its own rows.
     lean_points: ?prefix_vtable.LeanPoints = null,
-    /// The next commit's `Entry.end_note`, set by the committer right before it; `takeCommitMeta` consumes it.
-    commit_end_note: []const u8 = "",
-    /// The next commit's SSD restore source (`LookupResult.disk_restore`); `takeCommitMeta` consumes it.
-    commit_restored: ?kv_disk_cache.RestoredRows = null,
-    /// The next commit's media chain (`MediaSpan`), borrowed from the request's slot; `takeCommitMeta` consumes it.
-    commit_media_chain: []const MediaSpan = &.{},
-    /// Identity of the slot performing this commit, so `commitImpl` never hijacks another slot's checked-out entry.
-    commit_slot: ?usize = null,
     /// Running total of `kv_bytes` across all live entries. Updated on
     /// commit/evict/invalidate.
     current_kv_bytes: u64,
@@ -288,12 +282,11 @@ pub const HotPrefixCache = struct {
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
     pub const CommitMeta = prefix_cache_types.CommitMeta;
+    pub const DiskSync = prefix_cache_types.DiskSync;
 
     pub fn init(allocator: std.mem.Allocator, max_entries: u32) HotPrefixCache {
         return initWithMem(allocator, max_entries, 0);
     }
-
-    pub const takeCommitMeta = commit_ops.takeCommitMeta;
 
     pub fn initWithMem(allocator: std.mem.Allocator, max_entries: u32, max_kv_bytes: u64) HotPrefixCache {
         return .{
@@ -376,7 +369,7 @@ pub const HotPrefixCache = struct {
         if (self.disk == null) return false;
         if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.len > 0) return true;
         for (self.entries.items) |*e| {
-            if (e.disk_dirty and e.checkout == null) return true;
+            if (e.isDiskDirty() and e.checkout == null) return true;
         }
         return false;
     }
@@ -470,9 +463,7 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, &e);
         }
         for (self.entries.items) |*e| {
-            e.disk_dirty = false;
-            e.disk_restored = null;
-            e.disk_written_id = null;
+            e.disk_sync = .none;
         }
         return d;
     }
@@ -561,9 +552,7 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, &e);
         }
         for (self.entries.items) |*e| {
-            e.disk_dirty = false;
-            e.disk_restored = null;
-            e.disk_written_id = null;
+            e.disk_sync = .none;
         }
         self.last_restored_disk_id = null;
         self.last_restored_held = false;
@@ -684,10 +673,13 @@ pub const HotPrefixCache = struct {
 
     // ── Commit, SSD Flush & Checkpoint Donors (prefix_cache_commit.zig) ──
     pub const commit = commit_ops.commit;
+    pub const commitWithMeta = commit_ops.commitWithMeta;
     pub const commitWithSsm = commit_ops.commitWithSsm;
     pub const commitWithState = commit_ops.commitWithState;
     pub const commitWithMediaState = commit_ops.commitWithMediaState;
+    pub const commitWithMediaStateMeta = commit_ops.commitWithMediaStateMeta;
     pub const commitWithRing = commit_ops.commitWithRing;
+    pub const commitWithRingMeta = commit_ops.commitWithRingMeta;
     pub const commitImpl = commit_ops.commitImpl;
     pub const spillDeclinedToDisk = commit_ops.spillDeclinedToDisk;
     pub const capturePendingDisk = commit_ops.capturePendingDisk;
@@ -699,6 +691,7 @@ pub const HotPrefixCache = struct {
     pub const keptFrom = commit_ops.keptFrom;
     pub const unpersistableReason = prefix_cache_commit.unpersistableReason;
     pub const writeThroughHybrid = commit_ops.writeThroughHybrid;
+    pub const writeThroughHybridWithChain = commit_ops.writeThroughHybridWithChain;
     pub const flushPendingRecord = commit_ops.flushPendingRecord;
     pub const releaseRingCpsToDisk = commit_ops.releaseRingCpsToDisk;
     pub const flushPendingDisk = commit_ops.flushPendingDisk;
@@ -874,7 +867,7 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
         .quant_config = .dense,
         .kv_bytes = 512,
         .last_used = 1,
-        .disk_dirty = true,
+        .disk_sync = .{ .pending = .{} },
         .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 512;
@@ -901,9 +894,7 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
         .quant_config = .dense,
         .kv_bytes = 256,
         .last_used = 2,
-        .disk_dirty = true,
-        .disk_restored = .{ .id = 7, .rows = 2 },
-        .disk_written_id = 7,
+        .disk_sync = .{ .pending = .{ .restored = .{ .id = 7, .rows = 2 }, .staged_id = 7 } },
         .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 256;
@@ -915,7 +906,7 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
         .quant_config = .dense,
         .kv_bytes = 128,
         .last_used = 3,
-        .disk_dirty = true,
+        .disk_sync = .{ .pending = .{} },
         .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.disk_dirty = true;
@@ -935,10 +926,80 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
     try testing.expectEqual(@as(?u64, null), hc.last_restored_disk_id);
     try testing.expect(!hc.last_restored_held);
     try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.len);
-    try testing.expect(!hc.entries.items[0].disk_dirty);
-    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.entries.items[0].disk_restored);
-    try testing.expectEqual(@as(?u64, null), hc.entries.items[0].disk_written_id);
+    try testing.expectEqual(prefix_cache_types.DiskSync.none, hc.entries.items[0].disk_sync);
+    try testing.expect(!hc.entries.items[0].isDiskDirty());
+    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.entries.items[0].diskRestored());
+    try testing.expectEqual(@as(?u64, null), hc.entries.items[0].diskWrittenId());
     try testing.expect(!hc.hasDirtyEntries());
+
+    // Comptime guard: side-channel commit_* fields and takeCommitMeta must never return.
+    comptime {
+        std.debug.assert(!@hasField(HotPrefixCache, "commit_end_note"));
+        std.debug.assert(!@hasField(HotPrefixCache, "commit_restored"));
+        std.debug.assert(!@hasField(HotPrefixCache, "commit_media_chain"));
+        std.debug.assert(!@hasField(HotPrefixCache, "commit_slot"));
+        std.debug.assert(!@hasDecl(HotPrefixCache, "takeCommitMeta"));
+        std.debug.assert(!@hasField(Entry, "disk_dirty"));
+        std.debug.assert(!@hasField(Entry, "disk_restored"));
+        std.debug.assert(!@hasField(Entry, "disk_written_id"));
+        std.debug.assert(!@hasField(Entry, "spill_durable"));
+    }
+}
+
+test "prefix_cache: DiskSync state transitions enforce invariants across pending, persisted, restored, and none" {
+    const t = std.testing;
+    const donor: kv_disk_cache.RestoredRows = .{ .id = 11, .rows = 512 };
+
+    // 1. Clean RAM-only commit -> .none
+    var s = DiskSync.forCommit(false, null);
+    try t.expectEqual(DiskSync.none, s);
+    try t.expect(!s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, null), s.restoredRows());
+    try t.expectEqual(@as(?u64, null), s.writtenId());
+
+    // 2. Clean SSD-restored commit -> .restored; trimming below donor clears it to .none
+    s = DiskSync.forCommit(false, donor);
+    try t.expect(!s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
+    s.dropRestoredPast(512);
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
+    s.dropRestoredPast(256);
+    try t.expectEqual(DiskSync.none, s);
+
+    // 3. Dirty commit with donor -> .pending; noteStaged keeps it pending until markClean
+    s = DiskSync.forCommit(true, donor);
+    try t.expect(s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    s.noteStaged(99);
+    try t.expect(s.isDirty());
+    try t.expectEqual(@as(?u64, 99), s.writtenId());
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
+
+    // Superseded idle confirm (opt_disk_id == null) preserves staged_id and transitions to .persisted
+    s.markClean(null);
+    try t.expect(!s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?u64, 99), s.writtenId());
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
+
+    // 4. markSpillDurable & clearSpillDurable toggle durability only in .persisted
+    s.markSpillDurable(105);
+    try t.expect(!s.isDirty());
+    try t.expect(s.isSpillDurable());
+    try t.expectEqual(@as(?u64, 105), s.writtenId());
+    s.clearSpillDurable();
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?u64, 105), s.writtenId());
+
+    // 5. markPending from .persisted clears spill_durable and retains donor + staged_id
+    s.markSpillDurable(105);
+    s.markPending();
+    try t.expect(s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?u64, 105), s.writtenId());
+    try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
 }
 
 test "HotPrefixCache: clearRamEntries and invalidateAll preserve checked-out entries" {

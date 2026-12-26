@@ -716,7 +716,7 @@ pub fn persistEntryToDisk(
         .ring = ring_commit,
         .vision_key = media.key,
         .media_start = media.start,
-        .restored = e.disk_restored,
+        .restored = e.diskRestored(),
     }, s, .{ .whole = whole }) catch |err| {
         log.warn("  [disk-cache] lazy persist failed: {s}\n", .{@errorName(err)});
         return .failed;
@@ -731,7 +731,7 @@ pub fn persistEntryToDisk(
 fn entryNeedsLazySpill(lazy_active: bool, e: *const Entry) bool {
     return prefix_policy.shouldSpillDirtyOnEvict(
         lazy_active,
-        e.disk_dirty,
+        e.isDiskDirty(),
         e.checkout != null,
         types.diskTextLen(e.tokens.len, e.vision_key, e.media_start),
         kv_disk_cache.MIN_PERSIST_TOKENS,
@@ -1193,8 +1193,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (self.qsa_history_required) d.qsa_history_required = true;
                     switch (persistEntryToDisk(d, e, stream, true)) {
                         .persisted => {
-                            e.disk_dirty = false;
-                            if (d.last_store_id) |sid| e.disk_written_id = sid;
+                            e.disk_sync.markClean(d.last_store_id);
                             self.lazy_eviction_spills += 1;
                         },
                         .skipped, .failed => {},
@@ -1245,9 +1244,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.media_start = null;
                 e.vision_key = 0;
             }
-            if (e.disk_restored) |dr| {
-                if (dr.rows > tl) e.disk_restored = null;
-            }
+            e.disk_sync.dropRestoredPast(tl);
             e.kv_bytes = new_bytes;
             self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + new_bytes;
             log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{
@@ -1280,8 +1277,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (self.qsa_history_required) d.qsa_history_required = true;
                     switch (persistEntryToDisk(d, e, stream, true)) {
                         .persisted => {
-                            e.disk_dirty = false;
-                            if (d.last_store_id) |sid| e.disk_written_id = sid;
+                            e.disk_sync.markClean(d.last_store_id);
                             self.lazy_eviction_spills += 1;
                         },
                         .skipped, .failed => {},
@@ -1324,9 +1320,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.media_start = null;
                 e.vision_key = 0;
             }
-            if (e.disk_restored) |dr| {
-                if (dr.rows > tl) e.disk_restored = null;
-            }
+            e.disk_sync.dropRestoredPast(tl);
             e.kv_bytes = ssm;
             self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + ssm;
             log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{

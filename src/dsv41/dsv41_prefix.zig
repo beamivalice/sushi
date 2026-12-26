@@ -1261,7 +1261,10 @@ pub fn restoreKvOffloadSidecar(
 /// (`live_points.Stage.tip` of `stage`). Below the tier's floor nothing is written: the points stay for the commit
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
-    const meta = self.takeCommitMeta();
+    writeThroughDsv41WithMeta(self, m, cache, prompt, has_tools, media, .{}, cps, stage);
+}
+
+pub fn writeThroughDsv41WithMeta(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, meta: pc.CommitMeta, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     if (cps.len == 0) return;
     if (m.bound) |r| if (r.ablation != null) {
         if (liveFor(self, m)) |live| keepLive(self, live, m, cps, media.start);
@@ -1287,7 +1290,10 @@ fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCh
 /// The request's state at `tokens.len`, which must be where the model stands, as one restore point straight to the
 /// SSD tier: shared rows, staged and released before the next forward appends.
 pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) !void {
-    const meta = self.takeCommitMeta();
+    return writeDecodePointDsv41WithMeta(self, cache, m, tokens, has_tools, media, .{});
+}
+
+pub fn writeDecodePointDsv41WithMeta(self: *pc.HotPrefixCache, cache: *transformer.KVCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, meta: pc.CommitMeta) !void {
     if (m.bound) |r| if (r.ablation != null) return;
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
@@ -1319,7 +1325,10 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
 /// The request over `m`'s state finished with `tokens`: the points it kept are what the next prompt may roll back to.
 /// True when the record holds points that are not on SSD.
 pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, quant: kv_quant.KVQuantConfig) !bool {
-    const chain = self.takeCommitMeta().media_chain;
+    return publishLiveDsv41WithChain(self, m, tokens, has_tools, media, &.{}, quant);
+}
+
+pub fn publishLiveDsv41WithChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, quant: kv_quant.KVQuantConfig) !bool {
     const live = liveFor(self, m) orelse return false;
     try live.publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
     live.quant = quant;
@@ -1951,16 +1960,15 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     var hc = pc.HotPrefixCache.init(a, 2);
     defer hc.deinit();
     const chain = [_]pc.MediaSpan{.{ .start = 8, .key = 0xABCD }};
-    hc.commit_restored = .{ .id = 7, .rows = 128 };
-    hc.commit_media_chain = &chain;
     var dummy_model: model.Model = undefined;
     dummy_model.s = mlx.gpuStream();
     dummy_model.bound = null;
     var dummy_cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
-    // Even an empty checkpoint batch consumes the one-shot commit metadata.
-    writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, .chunk);
-    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
-    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+    // Explicit CommitMeta: an empty checkpoint batch returns cleanly without storing any state on `hc`.
+    writeThroughDsv41WithMeta(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, .{
+        .restored = .{ .id = 7, .rows = 128 },
+        .media_chain = &chain,
+    }, &.{}, .chunk);
 }
 
 test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly distinct across (digest, depth, omega, ref)" {

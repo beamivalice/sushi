@@ -2540,7 +2540,7 @@ test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GP
         view.deinit();
         _ = try hc.commit(&kv, &entry_toks, false);
     }
-    try testing.expect(hc.entries.items[0].disk_dirty);
+    try testing.expect(hc.entries.items[0].isDiskDirty());
     const resident_active = gpu_mem.activeBytes();
     try testing.expect(resident_active > baseline_active + 4 * mb);
 
@@ -2628,7 +2628,7 @@ test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
         try @import("prefix_cache_helpers_test.zig").testFillCache(&kv, cpu, 1, 512);
         _ = try hc.commit(&kv, &entry_toks, false);
     }
-    try testing.expect(hc.entries.items[0].disk_dirty);
+    try testing.expect(hc.entries.items[0].isDiskDirty());
     if (comptime split.call_model_load_billing_extern)
         @import("billing/engine_call.zig").staticBillSyncParked(&model)
     else

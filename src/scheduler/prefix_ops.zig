@@ -414,15 +414,15 @@ fn prefillWriteThroughImpl(
     }
     if (d.kvp_required) return;
     chunks.* += 1;
-    hc.commit_media_chain = slot.media_chain;
     // RAM-backed mode banks one chunk as crash salvage. SSD-only mode must keep pace with
     // prefill or the first completed turn can leave most of its prefix unavailable after restart.
-    hc.writeThroughHybrid(
+    hc.writeThroughHybridWithChain(
         slot.cache.entries,
         slot.cache.config,
         slot.full_prompt[0..abs_kv_pos],
         slot.has_tools,
         media,
+        slot.media_chain,
         slot.restored_disk.*,
         cps,
         slot.ssm_entries orelse &.{},
@@ -539,12 +539,23 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, len);
     const media_start: ?usize = if (media.start) |v| @as(usize, v) else null;
     slot.clearCancelledPrefill();
-    defer _ = hc.takeCommitMeta();
     if (hooks.commit_own(hc, slot.raw, null, slot.full_prompt[0..len], cps, len)) return;
-    hc.commit_restored = slot.restored_disk.*;
-    hc.commit_media_chain = slot.media_chain;
-    hc.commit_slot = @intFromPtr(slot.raw);
-    const st = hc.commitWithMediaState(slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, len) catch |err| {
+    const st = hc.commitWithMediaStateMeta(
+        slot.cache,
+        slot.full_prompt[0..len],
+        slot.has_tools,
+        media.key,
+        slot.cache_key,
+        media_start,
+        cps,
+        null,
+        len,
+        .{
+            .restored = slot.restored_disk.*,
+            .media_chain = slot.media_chain,
+            .slot_id = @intFromPtr(slot.raw),
+        },
+    ) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -576,7 +587,6 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     if (slot.error_code.* != null) return;
     if (mlx.errorPending()) return;
     defer mlx.settleHandled("[hot-cache] the commit");
-    defer _ = hc.takeCommitMeta();
     const gen_ptr = if (slot.decode_state.*) |*g| g else {
         commitCancelledPrefillSlot(slot, hc, host.hooks);
         host.hooks.publish_hot_cache_residency(host.raw);
@@ -600,8 +610,9 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     @memcpy(total_tokens[slot.full_prompt.len..], gen_ptr.generated_ids.items);
     host.hooks.publish_live(host.raw, slot.raw, hc, total_tokens);
 
+    var end_note: []const u8 = "";
     if (host.hooks.take_decode_end_point(slot.raw, hc, gen_ptr) orelse takeDecodeEndPoint(slot, gen_ptr)) |end| {
-        hc.commit_end_note = end.label();
+        end_note = end.label();
         if (end == .taken) {
             log.info("[prefix] decode-end restore point at {d}\n", .{total_len});
         } else {
@@ -655,10 +666,24 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     if (ssm_cps_opt) |cps| host.hooks.handoff_history(slot.raw, cps);
     const ring_cps = slot.ring_cps.*;
     slot.ring_cps.* = .{};
-    hc.commit_restored = slot.restored_disk.*;
-    hc.commit_media_chain = slot.media_chain;
-    hc.commit_slot = @intFromPtr(slot.raw);
-    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
+    const finish_st = hc.commitWithRingMeta(
+        slot.cache,
+        total_tokens,
+        slot.has_tools,
+        slot.vision_key,
+        slot.cache_key,
+        slot.media_start,
+        ssm_cps_opt,
+        mtp_commit,
+        slot.full_prompt.len,
+        ring_cps,
+        .{
+            .end_note = end_note,
+            .restored = slot.restored_disk.*,
+            .media_chain = slot.media_chain,
+            .slot_id = @intFromPtr(slot.raw),
+        },
+    ) catch |err| {
         log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
