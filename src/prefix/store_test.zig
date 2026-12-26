@@ -1349,3 +1349,68 @@ test "prefix/store: read-only bytesBeyondEmpty reflects F_PUNCHHOLE-reclaimed pa
         try testing.expectEqual(rw_after, ro_after);
     }
 }
+
+test "prefix/store: Rec union(Tag) wireSize matches encodeRec/decodeRec and rejects truncated payloads" {
+    const sample_refs = [_]sut.Ref{
+        .{
+            .ext = .{ .addr = .{ .xxh = 0x1122334455667788, .wy = 0x99aabbccddeeff00 }, .len = 4096, .tensor = 3, .group = 7 },
+            .pack = 2,
+            .off = 8192,
+            .kind = .kv,
+        },
+        .{
+            .ext = .{ .addr = .{ .xxh = 0x0102030405060708, .wy = 0xf0e0d0c0b0a09080 }, .len = 128, .tensor = sut.UNTAGGED, .group = sut.UNTAGGED },
+            .pack = 5,
+            .off = 12288,
+            .kind = .meta,
+        },
+    };
+    const cases = [_]sut.Rec{
+        .{ .create_ns = "e1" },
+        .{ .put = .{ .ns = "e1", .key = "c000000.safetensors", .blob_id = 42, .mtime = 1_700_000_000, .kind = .kv, .keep = 1, .refs = &sample_refs } },
+        .{ .share = .{ .from_ns = "e1", .from_key = "a", .to_ns = "e2", .to_key = "b" } },
+        .{ .delete = .{ .ns = "e1", .key = "k" } },
+        .{ .delete_ns = "e2" },
+        .{ .touch = .{ .ns = "e1", .key = "k", .mtime = 1_700_000_001 } },
+        .{ .state = .{ .next_id = 99, .last_mtime = 1_700_000_002, .last_seq = 7 } },
+    };
+
+    var seen_tags: [std.enums.values(sut.Tag).len]bool = @splat(false);
+    var arena_state = std.heap.ArenaAllocator.init(ta);
+    defer arena_state.deinit();
+
+    for (cases, 1..) |rec, idx| {
+        const tag: sut.Tag = rec;
+        seen_tags[@backingInt(tag) - 1] = true;
+
+        var enc: sut.Enc = .{ .a = ta };
+        defer enc.list.deinit(ta);
+        try sut.encodeRec(&enc, idx, rec);
+
+        const payload = enc.list.items[sut.FRAME_HEAD..];
+        const min_wire: usize = switch (tag) {
+            inline else => |t| sut.wireSize(t),
+        };
+        try testing.expectEqual(sut.payloadWireSize(rec), payload.len);
+        try testing.expect(payload.len >= min_wire);
+
+        _ = arena_state.reset(.retain_capacity);
+        const decoded = try sut.decodeRec(arena_state.allocator(), payload);
+        try testing.expectEqual(@as(u64, idx), decoded.seq);
+        try testing.expectEqual(tag, @as(sut.Tag, decoded.rec));
+        try testing.expectEqual(payload.len, sut.payloadWireSize(decoded.rec));
+
+        // Any truncation below the fixed wireSize(tag) must be rejected as VfsCorrupt.
+        if (min_wire > 0) {
+            try expectError(error.VfsCorrupt, sut.decodeRec(arena_state.allocator(), payload[0 .. min_wire - 1]));
+        }
+        // Trailing garbage byte must also be rejected as VfsCorrupt.
+        const padded = try ta.alloc(u8, payload.len + 1);
+        defer ta.free(padded);
+        @memcpy(padded[0..payload.len], payload);
+        padded[payload.len] = 0;
+        try expectError(error.VfsCorrupt, sut.decodeRec(arena_state.allocator(), padded));
+    }
+
+    for (seen_tags) |seen| try testing.expect(seen);
+}

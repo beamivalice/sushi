@@ -1266,3 +1266,56 @@ test "VisionEncoder dynamic lease refcounting shares one attach and detaches cle
     enc_res.setStaticLedger(&l);
     try std.testing.expectEqual(@as(u64, 64 << 20), enc_res.emb_cache.max_bytes);
 }
+
+test "kv_disk_client.isCompatibleFieldType and kv_cache_io_call typed opaque handles" {
+    const kv_disk_client = @import("kv_disk_client.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+
+    comptime kv_disk_client.verifyCompatibilityPredicates();
+
+    const handles = [_]type{
+        kv_call.PrefixStoreHandle,
+        kv_call.KvoRingHandle,
+        kv_call.KvoPoolHandle,
+        kv_call.KvoStoreHandle,
+        kv_call.KvoBaseHandle,
+        kv_call.KvoDeltaHandle,
+        kv_call.KvoMgrHandle,
+        kv_call.DiskWriterHandle,
+        kv_call.DiskFsHandle,
+        kv_call.PointJobHandle,
+        kv_call.DiskTierHandle,
+        kv_call.HotPrefixCacheHandle,
+    };
+    comptime {
+        for (handles, 0..) |h, i| {
+            std.debug.assert(@typeInfo(h) == .@"opaque");
+            for (handles[i + 1 ..]) |other| {
+                std.debug.assert(h != other);
+            }
+        }
+        // Verify no kv_cache_io_call.Sigs receiver parameter or return type uses raw anyopaque
+        // (only hc_evictLruToAdmitProtecting's caller callback closure `ctx` at param 2 is allowed).
+        const isRawAnyopaquePtr = struct {
+            fn check(comptime T: type) bool {
+                return switch (@typeInfo(T)) {
+                    .optional => |o| check(o.child),
+                    .error_union => |eu| check(eu.payload),
+                    .pointer => |p| p.child == anyopaque,
+                    else => false,
+                };
+            }
+        }.check;
+        for (@typeInfo(kv_call.Sigs).@"struct".decl_names) |decl_name| {
+            const FnT = @field(kv_call.Sigs, decl_name);
+            const fi = @typeInfo(FnT).@"fn";
+            if (fi.return_type) |rt| std.debug.assert(!isRawAnyopaquePtr(rt));
+            for (fi.param_types, 0..) |pt_opt, idx| {
+                const pt = pt_opt orelse continue;
+                const allowed_cb_ctx = std.mem.eql(u8, decl_name, "hc_evictLruToAdmitProtecting") and idx == 2;
+                if (!allowed_cb_ctx) std.debug.assert(!isRawAnyopaquePtr(pt));
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 12), handles.len);
+}
