@@ -28,6 +28,7 @@ pub const sigmoidF32 = planner.sigmoidF32;
 pub const survivalDraftCount = planner.survivalDraftCount;
 pub const classifyGroupPlain = planner.classifyGroupPlain;
 pub const expectedTemplateRate = planner.expectedTemplateRate;
+pub const expectedTemplateRateProbs = planner.expectedTemplateRateProbs;
 pub const pickPlannedTemplate = planner.pickPlannedTemplate;
 pub const sortPermByDesired = planner.sortPermByDesired;
 pub const TemplateList = planner.TemplateList;
@@ -554,7 +555,20 @@ test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, a
     sortPermByDesired(4, &desired, &probs, &perm);
     try t.expectEqualSlices(usize, &.{ 1, 3, 0, 2 }, &perm);
 
-    const best = pickPlannedTemplate(4, buf[0..list.count], null, &perm, &.{ 1, 1, 1, 1 }, &.{ 6, 6, 6, 6 }, &probs, 30.0, 4.0, true).?;
+    const p_hi_up = [_]UnitProb{
+        UnitProb.clamp(0.95),
+        UnitProb.clamp(0.92),
+        UnitProb.clamp(0.90),
+        UnitProb.clamp(0.85),
+        UnitProb.clamp(0.80),
+    };
+    const p_lo_up = [_]UnitProb{
+        UnitProb.clamp(0.10),
+        UnitProb.clamp(0.10),
+        UnitProb.clamp(0.10),
+    };
+    const unit_probs = [_][]const UnitProb{ &p_lo_up, &p_hi_up, &p_lo_up, &p_hi_up };
+    const best = pickPlannedTemplate(4, buf[0..list.count], null, &perm, &.{ 1, 1, 1, 1 }, &.{ 6, 6, 6, 6 }, &unit_probs, 30.0, 4.0, true).?;
     try t.expectEqualSlices(u16, &.{ 5, 5, 1, 1 }, buf[best][0..4]);
 
     var slot_buf: [max_rows]usize = undefined;

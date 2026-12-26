@@ -1,6 +1,7 @@
 //! Sushi Cooler Metal library (`sushi.metallib` and `sushi-ubench.metallib`) compilation and stitching.
 const std = @import("std");
 const deps = @import("deps_check.zig");
+const units_manifest = @import("units.zig");
 
 /// Compile Sushi Cooler's Metal library (`sushi.metallib`) from our lean MLX stock
 /// instantiation files under `src/tensor/metallib/`, the vendored MIT MSL kernel
@@ -21,6 +22,14 @@ pub const SushiMetallibs = struct {
 };
 
 pub const LiteArch = enum { all, shared, dsv41, qwen4 };
+
+comptime {
+    for (@typeInfo(LiteArch).@"enum".field_names) |name| {
+        if (std.mem.eql(u8, name, "all") or std.mem.eql(u8, name, "shared")) continue;
+        const spec = units_manifest.findArch(name) orelse @compileError("build/metallib.zig: LiteArch." ++ name ++ " not registered in build/units.zig");
+        if (!spec.lite_metallib) @compileError("build/metallib.zig: LiteArch." ++ name ++ " missing .lite_metallib = true in build/units.zig");
+    }
+}
 
 const custom_metal_flags = [_][]const u8{
     "xcrun",
@@ -178,10 +187,10 @@ pub fn addSushiMetallib(
             for (built_archs) |a| included = included or std.mem.eql(u8, a, folder);
             if (!included) continue;
         }
-        const mpath = b.fmt("src/{s}/metallib.zig", .{folder});
+        const mpath = units_manifest.archMetallibPath(b, folder);
         deps.buildRootHandle(b).access(b.graph.io, mpath, .{}) catch continue;
         gen_units.append(b.allocator, .{
-            .name = b.fmt("arch_{s}_simd", .{folder}),
+            .name = units_manifest.archSimdUnit(b, folder),
             .bucket = .light,
         }) catch @panic("OOM");
     }
@@ -373,7 +382,7 @@ pub fn addLiteMetallib(
         units.append(b.allocator, "shared_nax") catch @panic("OOM");
     }
     const arch_list: []const []const u8 = switch (lite_arch) {
-        .all => &.{ "dsv41", "qwen4" },
+        .all => units_manifest.lite_metallib_archs,
         .shared => &.{},
         .dsv41 => &.{"dsv41"},
         .qwen4 => &.{"qwen4"},
@@ -384,10 +393,10 @@ pub fn addLiteMetallib(
             for (built_archs) |a| included = included or std.mem.eql(u8, a, arch_name);
             if (!included) continue;
         }
-        const mpath = b.fmt("src/{s}/metallib.zig", .{arch_name});
+        const mpath = units_manifest.archMetallibPath(b, arch_name);
         deps.buildRootHandle(b).access(b.graph.io, mpath, .{}) catch continue;
-        units.append(b.allocator, b.fmt("arch_{s}_simd", .{arch_name})) catch @panic("OOM");
-        units.append(b.allocator, b.fmt("arch_{s}_nax", .{arch_name})) catch @panic("OOM");
+        units.append(b.allocator, units_manifest.archSimdUnit(b, arch_name)) catch @panic("OOM");
+        units.append(b.allocator, units_manifest.archNaxUnit(b, arch_name)) catch @panic("OOM");
     }
 
     const gen_run = b.addRunArtifact(gen_exe);
