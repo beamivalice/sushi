@@ -850,8 +850,6 @@ pub const State = struct {
     loop: ?*qwen4_loop_rt.LoopRuntime = null,
     /// SSD KV-offload runtime (`qwen4_offload.Runtime`); null when `--kv-offload` is off.
     kv_offload: ?*qwen4_offload.Runtime = null,
-    /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).
-    active_lora: ?*const qwen4_common.LayerLoraGpu = null,
     ones_hidden: ?mlx.mlx_array = null,
     /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
     /// transition tests can compare bytes. The persistent group is an exact change.

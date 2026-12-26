@@ -789,8 +789,12 @@ pub fn gdnNormGatePreQuant(
 /// Shared `PreQuantPlan` covering every input linear of a GDN layer (`qkv`, `z`, and `ab` or `a`+`b`),
 /// or `.none` when any projection requires a BF16 input.
 pub fn gdnInputPreQuantPlan(self: *const Trunk, la: *const LinearAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+    return gdnInputPreQuantPlanWithLora(self, la, batch, seq_len, dt, null);
+}
+
+pub fn gdnInputPreQuantPlanWithLora(self: *const Trunk, la: *const LinearAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype, lora: ?*const qwen4_common.LayerLoraGpu) PreQuantPlan {
     if (trunk_mod.shared().linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
-    if (qwen4_state.ofConst(self).active_lora) |l| if (l.hasGdnIn()) return .none;
+    if (lora) |l| if (l.hasGdnIn()) return .none;
     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
     const hidden: c_int = @intCast(self.config.hidden_size);
     const lctx = self.linearCtx();
@@ -812,6 +816,20 @@ pub fn gatedDeltaNetPreQuant(
     batch: c_int,
     seq_len: c_int,
     is_prefill: bool,
+) !mlx.mlx_array {
+    return gatedDeltaNetPreQuantWithLora(self, qa, la, ssm, layer_idx, batch, seq_len, is_prefill, null);
+}
+
+pub fn gatedDeltaNetPreQuantWithLora(
+    self: *Trunk,
+    qa: *?PreQuantActivation,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
     const qa_val = qa.* orelse return error.PreQuantApplyFailed;
     const x_shape = [_]c_int{ batch, seq_len, @intCast(self.config.hidden_size) };
@@ -846,10 +864,10 @@ pub fn gatedDeltaNetPreQuant(
     qa_val.deinit();
     qa.* = null;
     gdn_input_prequant_calls +%= 1;
-    // Ownership of `projected` slices transfers into `gatedDeltaNetProjected`.
+    // Ownership of `projected` slices transfers into `gatedDeltaNetProjectedWithLora`.
     const vals = projected;
     projected = .{};
-    return gatedDeltaNetProjected(self, .{}, la, ssm, layer_idx, batch, seq_len, is_prefill, vals, false);
+    return gatedDeltaNetProjectedWithLora(self, .{}, la, ssm, layer_idx, batch, seq_len, is_prefill, vals, false, lora);
 }
 
 /// `arr[:, :, start..stop]` as a lazy view.
@@ -3287,6 +3305,7 @@ fn projectGdnInputs(
     la: *const LinearAttnWeights,
     dims: GdnStageDims,
     projected: ?GdnVerifyInputs,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !GdnProjected {
     var out: GdnProjected = .{};
     errdefer out.deinit();
@@ -3346,8 +3365,8 @@ fn projectGdnInputs(
         }
     }
     // Apply stacked GDN input LoRAs (`qkv + z + a + b` via ONE `loraDown` on `x`) when unprojected.
-    if (projected == null) if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.hasGdnIn()) {
-        if (out.ab_packed and (lora.gdn_a.present() or lora.gdn_b.present())) {
+    if (projected == null) if (lora) |l| if (l.hasGdnIn()) {
+        if (out.ab_packed and (l.gdn_a.present() or l.gdn_b.present())) {
             const sh = mlx.getShape(out.a);
             const hv: c_int = dims.num_v_heads;
             var a_only = mlx.mlx_array_new();
@@ -3362,21 +3381,21 @@ fn projectGdnInputs(
             out.b = b_only;
             out.ab_packed = false;
         }
-        const mid = try qwen4_common.computeStackedMid(self.s, x, lora.gdn_in_a_t);
+        const mid = try qwen4_common.computeStackedMid(self.s, x, l.gdn_in_a_t);
         defer _ = mlx.mlx_array_free(mid);
-        try qwen4_common.applyStackedMidUpInto(self.s, &out.qkv, mid, lora.gdn_qkv);
-        try qwen4_common.applyStackedMidUpInto(self.s, &out.z, mid, lora.gdn_z);
-        try qwen4_common.applyStackedMidUpInto(self.s, &out.a, mid, lora.gdn_a);
-        try qwen4_common.applyStackedMidUpInto(self.s, &out.b, mid, lora.gdn_b);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.qkv, mid, l.gdn_qkv);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.z, mid, l.gdn_z);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.a, mid, l.gdn_a);
+        try qwen4_common.applyStackedMidUpInto(self.s, &out.b, mid, l.gdn_b);
     };
     return out;
 }
 
-fn applyGdnOutProj(self: *Trunk, flat: mlx.mlx_array, la: *const LinearAttnWeights) !mlx.mlx_array {
+fn applyGdnOutProj(self: *Trunk, flat: mlx.mlx_array, la: *const LinearAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !mlx.mlx_array {
     var y = try self.qmatmul(flat, &la.out);
     errdefer _ = mlx.mlx_array_free(y);
-    if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.gdn_out.present()) {
-        try qwen4_common.applyStandaloneLoraInto(self.s, &y, flat, lora.gdn_out);
+    if (lora) |l| if (l.gdn_out.present()) {
+        try qwen4_common.applyStandaloneLoraInto(self.s, &y, flat, l.gdn_out);
     };
     return y;
 }
@@ -3391,6 +3410,7 @@ fn tryGdnDecodeRecur(
     proj: *const GdnProjected,
     inv_scale_sq: mlx.mlx_array,
     inv_sqrt_sc: mlx.mlx_array,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !?mlx.mlx_array {
     const cfg = &self.config;
     const capture = self.spec_capture_ssm and dims.seq_len >= 2;
@@ -3451,7 +3471,7 @@ fn tryGdnDecodeRecur(
                 gdn_verify_fold_engaged = true;
                 log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la, lora);
         }
     }
     if (!batched_decode and dims.seq_len == 1 and !capture and gdnDecodeFusedEnabled()) {
@@ -3468,7 +3488,7 @@ fn tryGdnDecodeRecur(
                 gdn_decode_recur_engaged = true;
                 log.info("[gdn] decode fold engaged: Hk={d} Hv={d}\n", .{ dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la, lora);
         }
     }
     if (capture and dims.seq_len >= 2 and gdnDecodeFusedEnabled()) {
@@ -3506,7 +3526,7 @@ fn tryGdnDecodeRecur(
                 gdn_verify_nocap_fold_engaged = true;
                 log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ dims.seq_len, dims.num_k_heads, dims.num_v_heads });
             }
-            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la);
+            return if (dims.skip_output) try standinRef(f.gated) else try applyGdnOutProj(self, f.gated, la, lora);
         }
     }
     const step_dsts = gdn_decode.DirectDsts{
@@ -3541,14 +3561,14 @@ fn tryGdnDecodeRecur(
             gdn_decode_recur_engaged = true;
             log.info("[gdn] decode recur engaged: S=1 Hk={d} Hv={d} B={d}\n", .{ dims.num_k_heads, dims.num_v_heads, dims.batch });
         }
-        return if (dims.skip_output) try standinRef(flat) else try applyGdnOutProj(self, flat, la);
+        return if (dims.skip_output) try standinRef(flat) else try applyGdnOutProj(self, flat, la, lora);
     }
     const once = if (dims.seq_len == 1) &gdn_decode_recur_engaged else &gdn_verify_recur_engaged;
     if (!once.*) {
         once.* = true;
         log.info("[gdn] {s} recur engaged: S={d} Hk={d} Hv={d}\n", .{ if (dims.seq_len == 1) "decode" else "verify", dims.seq_len, dims.num_k_heads, dims.num_v_heads });
     }
-    return if (dims.skip_output) try standinRef(flat) else try applyGdnOutProj(self, flat, la);
+    return if (dims.skip_output) try standinRef(flat) else try applyGdnOutProj(self, flat, la, lora);
 }
 
 /// Stage 3: Conv1d + Q/K RMS norm + gate/beta prework (fused kernel or composed chain).
@@ -4011,9 +4031,10 @@ fn finishGdnOutput(
     y_bthd: *mlx.mlx_array,
     z_proj: *mlx.mlx_array,
     fused_prework: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
     const cfg = &self.config;
-    const has_out_lora = if (qwen4_state.ofConst(self).active_lora) |l| l.gdn_out.present() else false;
+    const has_out_lora = if (lora) |l| l.gdn_out.present() else false;
     // Fused epilogue -> int8: rms_norm(y) * gate(z) -> (xq, xs) straight into `la.out`,
     // eliminating the `[B, S, Hv*128]` BF16 buffer and freeing `y_bthd`/`z_proj` before `la.out`.
     if (!has_out_lora and !dims.skip_output and trunk_mod.shared().linear_tap == null and dims.dv == 128 and dims.batch > 0 and dims.seq_len > 0 and
@@ -4053,7 +4074,7 @@ fn finishGdnOutput(
                 _ = mlx.mlx_array_free(z_proj.*);
                 z_proj.* = .{};
             }
-            return if (dims.skip_output) standinRef(flat) else applyGdnOutProj(self, flat, la);
+            return if (dims.skip_output) standinRef(flat) else applyGdnOutProj(self, flat, la, lora);
         }
     }
 
@@ -4080,7 +4101,7 @@ fn finishGdnOutput(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (dims.skip_output) standinRef(out_flat) else applyGdnOutProj(self, out_flat, la);
+    return if (dims.skip_output) standinRef(out_flat) else applyGdnOutProj(self, out_flat, la, lora);
 }
 
 /// Takes ownership of supplied projection slices; recurrent state remains per request.
@@ -4095,6 +4116,22 @@ pub fn gatedDeltaNetProjected(
     is_prefill: bool,
     projected: ?GdnVerifyInputs,
     skip_output: bool,
+) !mlx.mlx_array {
+    return gatedDeltaNetProjectedWithLora(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, projected, skip_output, null);
+}
+
+pub fn gatedDeltaNetProjectedWithLora(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    projected: ?GdnVerifyInputs,
+    skip_output: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
     const cfg = &self.config;
     const num_k_heads: c_int = @intCast(cfg.linear_num_key_heads);
@@ -4118,7 +4155,7 @@ pub fn gatedDeltaNetProjected(
         .skip_output = skip_output,
     };
 
-    var proj = try projectGdnInputs(self, x, la, dims, projected);
+    var proj = try projectGdnInputs(self, x, la, dims, projected, lora);
     defer proj.deinit();
 
     try prepareSharedConstants(self);
@@ -4150,7 +4187,7 @@ pub fn gatedDeltaNetProjected(
         }
     }
 
-    if (try tryGdnDecodeRecur(self, la, ssm, dims, &proj, inv_scale_sq, inv_sqrt_sc)) |fast_out| {
+    if (try tryGdnDecodeRecur(self, la, ssm, dims, &proj, inv_scale_sq, inv_sqrt_sc, lora)) |fast_out| {
         return fast_out;
     }
 
@@ -4162,7 +4199,7 @@ pub fn gatedDeltaNetProjected(
         _ = mlx.mlx_array_free(y_bthd);
     };
 
-    return finishGdnOutput(self, la, dims, &y_bthd, &proj.z, pre.fused_prework);
+    return finishGdnOutput(self, la, dims, &y_bthd, &proj.z, pre.fused_prework, lora);
 }
 
 var gdn_decode_fold_slots_engaged: bool = false;
@@ -4354,7 +4391,21 @@ pub fn gatedDeltaNet(
     seq_len: c_int,
     is_prefill: bool,
 ) !mlx.mlx_array {
-    return gatedDeltaNetProjected(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false);
+    return gatedDeltaNetProjectedWithLora(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false, null);
+}
+
+pub fn gatedDeltaNetWithLora(
+    self: *Trunk,
+    x: mlx.mlx_array,
+    la: *const LinearAttnWeights,
+    ssm: *SSMCacheEntry,
+    layer_idx: usize,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
+) !mlx.mlx_array {
+    return gatedDeltaNetProjectedWithLora(self, x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, false, lora);
 }
 
 fn verifyGdnRowsJoined(
@@ -4365,6 +4416,7 @@ fn verifyGdnRowsJoined(
     generations: []const u64,
     layer: usize,
     w: *const LinearAttnWeights,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !?[]mlx.mlx_array {
     const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
     const max_rows = qwen4_common.joinedMaxRows(self.s);
@@ -4413,10 +4465,10 @@ fn verifyGdnRowsJoined(
         else
             try qwen4_common.projectRows(self.s, decode, .gdn, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
     }
-    if (qwen4_state.ofConst(self).active_lora) |lora| {
-        if (lora.hasGdnIn()) {
+    if (lora) |l| {
+        if (l.hasGdnIn()) {
             const hv: c_int = @intCast(self.config.linear_num_value_heads);
-            if (w.ab != .absent and mlx.getShape(projections.a)[2] == 2 * hv and (lora.gdn_a.present() or lora.gdn_b.present())) {
+            if (w.ab != .absent and mlx.getShape(projections.a)[2] == 2 * hv and (l.gdn_a.present() or l.gdn_b.present())) {
                 const ash = mlx.getShape(projections.a);
                 var a_only = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(a_only);
@@ -4429,12 +4481,12 @@ fn verifyGdnRowsJoined(
                 projections.a = a_only;
                 projections.b = b_only;
             }
-            const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.gdn_in_a_t);
+            const mid = try qwen4_common.computeStackedMid(self.s, joined, l.gdn_in_a_t);
             defer _ = mlx.mlx_array_free(mid);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.qkv, mid, lora.gdn_qkv);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.z, mid, lora.gdn_z);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.a, mid, lora.gdn_a);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.b, mid, lora.gdn_b);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.qkv, mid, l.gdn_qkv);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.z, mid, l.gdn_z);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.a, mid, l.gdn_a);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.b, mid, l.gdn_b);
         }
     }
     var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
@@ -4452,7 +4504,7 @@ fn verifyGdnRowsJoined(
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| if (l.gdn_out.present()) l.gdn_out else null else null;
+    const out_lora: ?qwen4_common.LoraGpuPair = if (lora) |l| if (l.gdn_out.present()) l.gdn_out else null else null;
     if (projected != null) if (out_lora) |pair| {
         try qwen4_common.applyStandaloneLoraInto(self.s, &projected.?, joined_flat, pair);
     };
@@ -4493,12 +4545,12 @@ fn verifyGdnRowsJoined(
     return result;
 }
 
-pub fn gdnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
-    return verifyGdnRowsJoined(self, true, inputs, entries, generations, layer, la);
+pub fn gdnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !?[]mlx.mlx_array {
+    return verifyGdnRowsJoined(self, true, inputs, entries, generations, layer, la, lora);
 }
 
-pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights) !?[]mlx.mlx_array {
-    return verifyGdnRowsJoined(self, false, inputs, entries, generations, layer, la);
+pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, generations: []const u64, layer: usize, la: *const LinearAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !?[]mlx.mlx_array {
+    return verifyGdnRowsJoined(self, false, inputs, entries, generations, layer, la, lora);
 }
 
 /// Prepends cached conv state, applies depthwise conv1d, updates cache.
@@ -5658,7 +5710,6 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-
     const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
     const plans = [_]PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
     var prng = std.Random.DefaultPrng.init(0x6D41_8E01);
@@ -6121,9 +6172,9 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
         const b = try attn256RandBf16(rnd, &.{ 1, 1, hv }, s);
         defer _ = mlx.mlx_array_free(b);
         const proj = GdnProjected{ .qkv = qkv, .z = z, .a = a, .b = b };
-        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_dir);
-        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_ref);
         try testing.expect(try test_support.qsaArraysAllEqual(y_ref, y_dir, s));
     }
@@ -6148,14 +6199,14 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
         defer _ = mlx.mlx_array_free(b);
         const proj = GdnProjected{ .qkv = qkv, .z = z, .a = a, .b = b };
 
-        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_dir);
         try testing.expectEqual(prev_conv_turn ^ 1, ssm_dir.conv_turn);
         try testing.expectEqual(prev_ssm_turn ^ 1, ssm_dir.ssm_turn);
         try testing.expectEqual(mlx.engine.storeKey(ssm_dir.conv_fixed[prev_conv_turn].?), mlx.engine.storeKey(ssm_dir.conv_state));
         try testing.expectEqual(mlx.engine.storeKey(ssm_dir.ssm_fixed[prev_ssm_turn].?), mlx.engine.storeKey(ssm_dir.ssm_state));
 
-        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_ref);
         try testing.expect(try test_support.qsaArraysAllEqual(y_ref, y_dir, s));
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6186,9 +6237,9 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
         defer _ = mlx.mlx_array_free(b);
         const proj = GdnProjected{ .qkv = qkv, .z = z, .a = a, .b = b };
 
-        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_dir = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_dir);
-        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_ref = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &proj, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_ref);
         try testing.expect(try test_support.qsaArraysAllEqual(y_ref, y_dir, s));
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.ssm_state, ssm_dir.ssm_state, s));
@@ -6221,12 +6272,12 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
         const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = a_v, .b = b_v };
         xfm.spec_capture_ssm = true;
         defer xfm.spec_capture_ssm = false;
-        const y_warm = (try tryGdnDecodeRecur(&xfm, &la, &warm_ssm, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_warm = (try tryGdnDecodeRecur(&xfm, &la, &warm_ssm, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         _ = mlx.mlx_array_free(y_warm);
 
         try mlx.check(mlx.mlx_synchronize(s));
         core.resetKernelProfile();
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
         try mlx.check(mlx.mlx_synchronize(s));
         try testing.expectEqual(@as(u64, 0), countCopyInto());
@@ -6251,7 +6302,7 @@ test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and 
             try mlx.check(mlx.mlx_slice(&a1, a_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, hv }, 3, &.{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&b1, b_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, hv }, 3, &.{ 1, 1, 1 }, 3, s));
             const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = a1, .b = b1 };
-            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
             _ = mlx.mlx_array_free(yr);
         }
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6603,7 +6654,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         try mlx.check(mlx.mlx_array_set(&warm.conv_state, init_conv));
         try mlx.check(mlx.mlx_array_set(&warm.ssm_state, init_ssm));
         const pw = GdnProjected{ .qkv = qw, .z = zw, .a = abw, .b = abw, .ab_packed = true };
-        const yw = (try tryGdnDecodeRecur(&xfm, &la, &warm, dims_v, &pw, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const yw = (try tryGdnDecodeRecur(&xfm, &la, &warm, dims_v, &pw, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         _ = mlx.mlx_array_free(yw);
     }
 
@@ -6632,7 +6683,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         try mlx.check(mlx.mlx_synchronize(s));
         core.resetKernelProfile();
         xfm.spec_capture_ssm = true;
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
         try mlx.check(mlx.mlx_synchronize(s));
         try testing.expectEqual(@as(u64, 0), countCopyInto());
@@ -6661,7 +6712,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
             const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
-            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
             _ = mlx.mlx_array_free(yr);
         }
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6685,7 +6736,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
 
         xfm.spec_capture_ssm = true;
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
 
         // (b) Both ssm_fixed slots held (pre_state + snap_ssm): must fail fast with FixedBlocksHeld without
@@ -6750,7 +6801,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
             const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
-            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
             _ = mlx.mlx_array_free(yr);
         }
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6770,7 +6821,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
 
         xfm.spec_capture_ssm = true;
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
 
         var snap_spare_conv = mlx.mlx_array_new();
@@ -6801,7 +6852,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
             const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
-            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
             _ = mlx.mlx_array_free(yr);
         }
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6819,7 +6870,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
 
         xfm.spec_capture_ssm = true;
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
 
         const dr0 = core.doubleReleases();
@@ -6859,7 +6910,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
             try mlx.check(mlx.mlx_slice(&z1, z_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, value_dim }, 3, &.{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&ab1, ab_v, &.{ 0, t_c, 0 }, 3, &.{ 1, t_c + 1, 2 * hv }, 3, &.{ 1, 1, 1 }, 3, s));
             const p1 = GdnProjected{ .qkv = q1, .z = z1, .a = ab1, .b = ab1, .ab_packed = true };
-            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+            const yr = (try tryGdnDecodeRecur(&xfm, &la, &ssm_ref, dims1, &p1, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
             _ = mlx.mlx_array_free(yr);
         }
         try testing.expect(try test_support.qsaArraysAllEqual(ssm_ref.conv_state, ssm_dir.conv_state, s));
@@ -6882,7 +6933,7 @@ test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parit
         const proj_v = GdnProjected{ .qkv = qkv_v, .z = z_v, .a = ab_v, .b = ab_v, .ab_packed = true };
 
         xfm.spec_capture_ssm = true;
-        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale)) orelse return error.TestUnexpectedResult;
+        const y_v = (try tryGdnDecodeRecur(&xfm, &la, &ssm_dir, dims_v, &proj_v, q_scale, k_scale, null)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(y_v);
         try testing.expect(try test_support.qsaArraysAllEqual(sent_ab, ext_view, s));
         ssm_cache.ssmFreeSpecCapture(&ssm_dir);
