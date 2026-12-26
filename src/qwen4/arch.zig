@@ -834,7 +834,7 @@ pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_
 /// with per-layer router-gap auto calibration at every named preset (`low|medium|high|max`).
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;
-    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true, .cache_bias_auto = true };
+    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true };
 }
 
 pub const memory_bill = struct {
@@ -1682,7 +1682,5 @@ test "qwen4 arch ExpertBiasSpec binds comptime expert_bias_token, unified scale,
     try t.expectEqual(expert_bias_contract.RouterScoreKind.pre_softmax_logit, ExpertBiasSpec.routerScoreKind(&exp_cfg).?);
     try t.expectEqual(expert_bias_contract.RouterScoreKind.pre_softmax_logit, ExpertBiasSpec.routerScoreKind(&moe_cfg).?);
     try t.expect(expertStream(&exp_cfg).cache_bias);
-    try t.expect(expertStream(&exp_cfg).cache_bias_auto);
     try t.expect(expertStream(&moe_cfg).cache_bias);
-    try t.expect(expertStream(&moe_cfg).cache_bias_auto);
 }

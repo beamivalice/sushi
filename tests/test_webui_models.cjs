@@ -676,6 +676,16 @@ async function main() {
     await flushMicrotasks();
     assert.deepEqual(hDs.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1).body, { model: 'DeepSeek-V4.1', set: { expert_cache_bias: 'verylow' } });
     assert.ok(hDs.document.body.textContent.includes('Bias: Very low'), 'summary renders Very low label');
+    // Verify canonical casing for all 7 presets plus pass-through of custom raw numeric strings.
+    for (const [val, want] of [['off', 'Off'], ['verylow', 'Very low'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['max', 'Max'], ['auto', 'Auto'], ['0.55', '0.55']]) {
+      const hCase = bootModelsHarness({
+        models: [dsBiasModel],
+        settingsModels: [{ ...dsBiasModel, path: '/models/ds', keys: ['expert_cache_bias'], settings: allSettings({ expert_cache_bias: keyState({ file: val, source: 'file' }) }) }],
+      });
+      hCase.win.sushiAdmin.show('models');
+      await flushMicrotasks();
+      assert.ok(hCase.document.body.textContent.includes(`Bias: ${want}`), `summary renders Bias: ${want} for ${val}`);
+    }
   }
 
   // 3. Full Headless DOM Contract: Hero Meters, 6 Domains, Customized Filter, Smart Savebar, Deprecated Migration

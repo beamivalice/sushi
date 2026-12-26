@@ -118,7 +118,7 @@ pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
     if (OwnConfig.ofPtr(config)) |c| if (c.hybridProbe()) return .{ .resident_only = true };
-    return .{ .cache_bias = true, .cache_bias_auto = true };
+    return .{ .cache_bias = true };
 }
 
 pub const memory_bill = struct {
@@ -399,7 +399,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     errdefer fwd_call.modelDeinit(m);
     const st = expertStream(&cfg);
     const tp_on = @import("../tp_types.zig").on();
-    const want_adaptive = st.cache_bias_auto and cfg.expertCacheBiasAdaptive();
+    const want_adaptive = st.cache_bias and cfg.expertCacheBiasAdaptive();
     if (want_adaptive and tp_on and fwd_call.modelHasStream(m)) {
         @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{cfg.effectiveExpertCacheBias()});
     }
@@ -407,7 +407,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
         m,
         cfg.effectiveExpertCacheBias(),
         if (st.cache_bias) cfg.expertCacheBiasSetting().presetName() else null,
-        st.cache_bias_auto and cfg.expertCacheBiasAuto(),
+        st.cache_bias and cfg.expertCacheBiasAuto(),
         want_adaptive and !tp_on,
         true,
     )) return error.OutOfMemory;

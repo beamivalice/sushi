@@ -2152,7 +2152,7 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
         var eng = es_mod.Engine{
             .allocator = t.allocator,
             .geometry = .{ .layers = 2, .experts = 4, .hidden = 8, .intermediate = 8, .first_moe_layer = 0 },
-            .plan = .{ .slots_per_layer = 2, .resident = false, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0 },
+            .plan = .{ .slots_per_layer = 2, .resident = false, .cache_bytes = 0, .expert_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0 },
             .store = undefined,
             .layers = &.{},
             .s = .{},

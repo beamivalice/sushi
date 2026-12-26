@@ -2567,7 +2567,7 @@ test "ModelConfig.expertCacheBias: unified delta scale, typed BiasLayoutKey -cbi
         var env_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const env_dir = env_dir_buf[0..try env_tmp.dir.realPath(t.io, &env_dir_buf)];
         var env_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const env_path = try std.fmt.bufPrintZ(&env_path_buf, "{s}/bias_prof.txt", .{env_dir});
+        const env_path = try std.fmt.bufPrintSentinel(&env_path_buf, "{s}/bias_prof.txt", .{env_dir}, 0);
         const c_env = struct {
             extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
             extern "c" fn unsetenv(name: [*:0]const u8) c_int;

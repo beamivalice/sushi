@@ -804,7 +804,7 @@ pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_
 
 pub fn expertStream(config: *const Config) arch_config.ExpertStreamTraits {
     const stq = config.expert_layout == .trellis_k4;
-    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq, .cache_bias_auto = stq };
+    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
 }
 
 pub const memory_bill = struct {
