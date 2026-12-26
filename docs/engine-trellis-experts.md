@@ -143,6 +143,10 @@ Key policy constants and rules:
   retains FP16. `moe_i8_bn128.zig` (`BM=16, BN=128`, 4 SGs, 0 B TG) runs sparse verify (`n <= 4*E` pack / `<= 2*E`
   pair-major on uniform; `<= 16*E` on ragged via `moeI8ScheduleFor`). Unavailable NAX or
   `SUSHI_TRELLIS_ROUTED_NAX_OFF=1` keeps verify on SIMD decode.
+- **PAIR1 sparse INT8:** In the pair-major `BM=16, BN=128` kernel, Metal unrolls the four 32-wide matrix products
+  in each 128-weight block. The first product initializes the accumulator and the next three add to it before
+  rescaling. Pack-order weights and scalar codebooks keep the original loop. On Class.d the sparse FP16 path
+  still takes precedence where eligible. Set `SUSHI_TRELLIS_M16_F16=0` to benchmark the INT8 path.
 - **Class.s routed INT8 prefill gate (`policy.routedInt8PrefillOn`):** pair-major (`tile_major`) banks keep lossless
   F16/bf16 sorted GEMM at every width; pack-order (`tile_major=false`) banks engage routed INT8 only at
   `nslots >= 32 * E` (32 tokens/expert; DSv4.1 `E=384, k=6`: rows >= 2048), otherwise the existing prepared F16/bf16

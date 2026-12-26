@@ -417,6 +417,31 @@ pub const BN64_RESIDENT_TM_SOURCE: [:0]const u8 = src_f16.residentGemm(MOE_GEMM_
 pub const BN64_RESIDENT_4SG_SOURCE: [:0]const u8 = src_f16.residentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true);
 
 // ── BM=16, BN=128 (4 SGs) ─────────────────────────────────────────────────────────────────────────────────────
+// The four 32-wide products form one 128-weight scale block. Keep their
+// arithmetic and operand order identical in the two scheduling variants.
+const bn128_substeps =
+    \\      for (uint sub = 0u; sub < 4u; sub++) {
+    \\        const uint2 t00 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\        const uint2 t01 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
+    \\        const uint2 t10 = nax_wfrag_i8_k<N>(wp + k_step, lane, inv_sw_h);
+    \\        const uint2 t11 = nax_wfrag_i8_k<N>(wp + k_step + PACKED_W, lane, inv_sw_h);
+    \\        wp += 2u * k_step;
+    \\        bp[0] = t00.x; bp[1] = t00.y; bp[2] = t01.x; bp[3] = t01.y;
+    \\        bp[4] = t10.x; bp[5] = t10.y; bp[6] = t11.x; bp[7] = t11.y;
+    \\        const device int8_t *xk = xb + sub * 32u + uint(origin.x);
+    \\        const uint r0o = min(uint(origin.y), rem) * uint(IDIM);
+    \\        const uint r1o = min(uint(origin.y) + 8u, rem) * uint(IDIM);
+    \\        ap[0] = *(const device uint *)(xk + r0o);
+    \\        ap[1] = *(const device uint *)(xk + r1o);
+    \\        ap[2] = *(const device uint *)(xk + r0o + 16u);
+    \\        ap[3] = *(const device uint *)(xk + r1o + 16u);
+    \\        if (sub == 0u) op_mul.run(left, right, cT);
+    \\        else op_acc.run(left, right, cT);
+    \\      }
+    \\
+;
+const bn128_rolled = "      #pragma clang loop unroll(disable)\n" ++ bn128_substeps;
+
 pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\const bool grid_yx = WIN >= 65536;
     \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
@@ -462,25 +487,8 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\      thread uint *ap = (thread uint *)&left;
     \\      thread uint *bp = (thread uint *)&right;
     \\      const device int8_t *xb = x_run + (size_t)kb * 128u;
-    \\      #pragma clang loop unroll(disable)
-    \\      for (uint sub = 0u; sub < 4u; sub++) {
-    \\        const uint2 t00 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
-    \\        const uint2 t01 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
-    \\        const uint2 t10 = nax_wfrag_i8_k<N>(wp + k_step, lane, inv_sw_h);
-    \\        const uint2 t11 = nax_wfrag_i8_k<N>(wp + k_step + PACKED_W, lane, inv_sw_h);
-    \\        wp += 2u * k_step;
-    \\        bp[0] = t00.x; bp[1] = t00.y; bp[2] = t01.x; bp[3] = t01.y;
-    \\        bp[4] = t10.x; bp[5] = t10.y; bp[6] = t11.x; bp[7] = t11.y;
-    \\        const device int8_t *xk = xb + sub * 32u + uint(origin.x);
-    \\        const uint r0o = min(uint(origin.y), rem) * uint(IDIM);
-    \\        const uint r1o = min(uint(origin.y) + 8u, rem) * uint(IDIM);
-    \\        ap[0] = *(const device uint *)(xk + r0o);
-    \\        ap[1] = *(const device uint *)(xk + r1o);
-    \\        ap[2] = *(const device uint *)(xk + r0o + 16u);
-    \\        ap[3] = *(const device uint *)(xk + r1o + 16u);
-    \\        if (sub == 0u) op_mul.run(left, right, cT);
-    \\        else op_acc.run(left, right, cT);
-    \\      }
+    \\
+++ bn128_rolled ++
     \\      // Finish one row before branching on the next scale so only two float4s cross each merge.
     \\      const float s0 = xs[(size_t)(base_r + min(uint(origin.y), rem)) * (size_t)KB + kb];
     \\      if (__builtin_expect(s0 < 0.0f, 0)) {
@@ -528,10 +536,18 @@ pub const MOE_GEMM_I8_BN128_PACK_SOURCE: [:0]const u8 =
     \\}
 ;
 
-pub const MOE_GEMM_I8_BN128_TM_SOURCE = src_f16.metalReplaceFound(
+const bn128_tm = src_f16.metalReplaceFound(
     src_f16.metalReplaceFound(MOE_GEMM_I8_BN128_PACK_SOURCE, "(size_t)(output_base / TILE) * PACKED_W", "(size_t)(output_base / 32u) * (size_t)IT * 2u * PACKED_W"),
     "(size_t)OT * PACKED_W",
     "2u * PACKED_W",
+);
+// TRELLIS_LANE_FIRST selects PAIR1 at pipeline creation. Keep the
+// existing loop for scalar codebooks and pack-order weights.
+pub const MOE_GEMM_I8_BN128_TM_SOURCE = src_f16.metalReplaceFound(
+    bn128_tm,
+    bn128_rolled,
+    "      if (TRELLIS_LANE_FIRST == 1u) {\n      #pragma clang loop unroll_count(4)\n" ++ bn128_substeps ++
+        "      } else {\n" ++ bn128_rolled ++ "      }\n",
 );
 pub const BN128_RESIDENT_PACK_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BN128_PACK_SOURCE, false);
 pub const BN128_RESIDENT_TM_SOURCE = src_f16.residentGemm(MOE_GEMM_I8_BN128_TM_SOURCE, true);
