@@ -421,7 +421,7 @@ fn warmMoeAndGdpPipelines(
                         const key: RaggedWarmKey = .{
                             .experts = @intCast(api.size(bank.expert_h)),
                             .l = @intCast(c.moe.latent_dim),
-                            .max_h = bank.max_h,
+                            .max_h = bank.hiddenPitch(),
                             .topk = @intCast(c.moe.top_k),
                             .clamp_bits = @bitCast(c.clamp_scale),
                         };
@@ -462,7 +462,7 @@ fn warmMoeAndGdpPipelines(
                 const key: RaggedWarmKey = .{
                     .experts = @intCast(api.size(bank.expert_h)),
                     .l = @intCast(c.moe.latent_dim),
-                    .max_h = bank.max_h,
+                    .max_h = bank.hiddenPitch(),
                     .topk = @intCast(c.moe.top_k),
                     .clamp_bits = @bitCast(c.clamp_scale),
                 };
