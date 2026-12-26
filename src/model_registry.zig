@@ -660,27 +660,34 @@ pub const ModelStatus = struct {
     }
 };
 
-/// Every load error whose identity survives the inference-thread / registry boundary so the HTTP
-/// layer answers with a named 503 (`generation_stream.preservedLoadRefusal`) instead of collapsing
-/// into the generic 500 `LoadFailed`. Adding an error here automatically wires
-/// `ModelRegistry.loadErrorFromName` and requires an exhaustive arm in `preservedLoadRefusal`.
-pub const PreservedLoadError = error{
+/// Transient load failures decided by a setting or live memory/disk headroom: the entry returns to
+/// `.unloaded` (never cached as `.error_state`) so the next load re-reads `model-settings.json` and
+/// retries against current headroom.
+pub const TransientLoadRefusal = error{
     InsufficientMemory,
     ConflictingBudgetSettings,
     WeightBudgetExceedsMemoryBudget,
     ContextSizeAboveWindow,
     ContextSizeAboveKvTokens,
-    LaunchFlagUnsupported,
     PrefillChunkSettingRefused,
     GlmKvQuantUnsupported,
-    ArchitectureUnsupported,
-    CoolerRequired,
-    ModelFormatUnsupported,
     ExpertCacheDoesNotFit,
-    ExpertStreamingRequired,
     SsdBudgetBelowResident,
     SsdBudgetBelowVision,
     SsdBudgetExceedsWiredLimit,
+    KvOffloadSlabTooSmall,
+    KvOffloadDirInvalid,
+    KvOffloadDiskInsufficient,
+};
+
+/// Permanent pack, architecture, format, or launch-flag load failures: stored on the entry in
+/// `.error_state` until explicitly retried or settings change.
+pub const PermanentPackError = error{
+    LaunchFlagUnsupported,
+    ArchitectureUnsupported,
+    CoolerRequired,
+    ModelFormatUnsupported,
+    ExpertStreamingRequired,
     ExpertStreamingMtpUnsupported,
     MtpHeadMissing,
     ExpertStreamingUnsupportedLayout,
@@ -714,10 +721,14 @@ pub const PreservedLoadError = error{
     TrellisCodebookTableLegacyConfig,
     TrellisCodebookTableUndecodable,
     PackRevisionMixed,
-    KvOffloadSlabTooSmall,
-    KvOffloadDirInvalid,
-    KvOffloadDiskInsufficient,
 };
+
+/// Every load error whose identity survives the inference-thread / registry boundary so the HTTP
+/// layer answers with a named 503 (`generation_stream.preservedLoadRefusal`) instead of collapsing
+/// into the generic 500 `LoadFailed`. Adding an error to `TransientLoadRefusal` or `PermanentPackError`
+/// automatically wires `ModelRegistry.loadErrorFromName`, `LoadAttempt.isRefusalName`, and requires an
+/// exhaustive arm in `preservedLoadRefusal`.
+pub const PreservedLoadError = TransientLoadRefusal || PermanentPackError;
 
 pub const LoadErrorAlias = struct {
     name: []const u8,
@@ -734,6 +745,14 @@ pub const preserved_load_error_aliases = [_]LoadErrorAlias{
     .{ .name = "WarmChunkDoesNotFit", .err = error.InsufficientMemory },
 };
 
+/// True iff `err` belongs to `TransientLoadRefusal`.
+pub fn isTransientLoadRefusal(err: PreservedLoadError) bool {
+    inline for (comptime @typeInfo(TransientLoadRefusal).error_set.error_names.?) |name| {
+        if (err == @field(TransientLoadRefusal, name)) return true;
+    }
+    return false;
+}
+
 /// Narrows an arbitrary error to `PreservedLoadError`, or null when it is not preserved.
 pub fn asPreservedLoadError(err: anyerror) ?PreservedLoadError {
     inline for (comptime @typeInfo(PreservedLoadError).error_set.error_names.?) |name| {
@@ -742,9 +761,29 @@ pub fn asPreservedLoadError(err: anyerror) ?PreservedLoadError {
     return null;
 }
 
-/// Load failures a setting or the memory limit decides: the entry goes back to `.unloaded`, so the next load re-reads
-/// model-settings.json. Every other failure is the pack's and is stored.
-pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "WeightBudgetExceedsMemoryBudget", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit", "KvOffloadDiskInsufficient", "KvOffloadDirInvalid", "KvOffloadSlabTooSmall" };
+/// Load failures a setting or the memory limit decides: comptime-derived from `TransientLoadRefusal`
+/// and every alias in `preserved_load_error_aliases` resolving to it. The entry goes back to `.unloaded`,
+/// so the next load re-reads `model-settings.json`. Every other failure is the pack's and is stored.
+pub const refusals = blk: {
+    const transient_names = @typeInfo(TransientLoadRefusal).error_set.error_names.?;
+    var alias_count: usize = 0;
+    for (preserved_load_error_aliases) |alias| {
+        if (isTransientLoadRefusal(alias.err)) alias_count += 1;
+    }
+    var names: [transient_names.len + alias_count][]const u8 = undefined;
+    var i: usize = 0;
+    for (transient_names) |ename| {
+        names[i] = ename;
+        i += 1;
+    }
+    for (preserved_load_error_aliases) |alias| {
+        if (isTransientLoadRefusal(alias.err)) {
+            names[i] = alias.name;
+            i += 1;
+        }
+    }
+    break :blk names;
+};
 
 /// The name of the stored failure a request was refused with, copied while the registry held it: by the time the answer
 /// is written an explicit retry may have claimed the entry.
@@ -818,7 +857,14 @@ pub const LoadAttempt = struct {
     }
 
     pub fn isRefusalName(name: []const u8) bool {
-        for (refusals) |n| if (std.mem.eql(u8, n, name)) return true;
+        inline for (comptime @typeInfo(TransientLoadRefusal).error_set.error_names.?) |ename| {
+            if (std.mem.eql(u8, ename, name)) return true;
+        }
+        inline for (preserved_load_error_aliases) |alias| {
+            if (comptime isTransientLoadRefusal(alias.err)) {
+                if (std.mem.eql(u8, alias.name, name)) return true;
+            }
+        }
         return false;
     }
 
@@ -3375,6 +3421,23 @@ pub const ModelRegistry = struct {
 comptime {
     @setEvalBranchQuota(50_000);
     err_name.assertKnown(PreservedLoadError);
+    const transient_names = @typeInfo(TransientLoadRefusal).error_set.error_names.?;
+    const permanent_names = @typeInfo(PermanentPackError).error_set.error_names.?;
+    for (transient_names) |tname| {
+        for (permanent_names) |pname| {
+            if (std.mem.eql(u8, tname, pname)) {
+                @compileError("PreservedLoadError '" ++ tname ++ "' must not appear in both TransientLoadRefusal and PermanentPackError");
+            }
+        }
+        if (!LoadAttempt.isRefusalName(tname)) {
+            @compileError("TransientLoadRefusal '" ++ tname ++ "' must satisfy LoadAttempt.isRefusalName");
+        }
+    }
+    for (permanent_names) |pname| {
+        if (LoadAttempt.isRefusalName(pname)) {
+            @compileError("PermanentPackError '" ++ pname ++ "' must not satisfy LoadAttempt.isRefusalName");
+        }
+    }
     for (@typeInfo(PreservedLoadError).error_set.error_names.?) |ename| {
         const want = @field(PreservedLoadError, ename);
         if (ModelRegistry.loadErrorFromName(ename) != want) {
@@ -3391,10 +3454,41 @@ comptime {
         if (ModelRegistry.loadErrorFromName(alias.name) != alias.err) {
             @compileError("preserved_load_error_aliases entry '" ++ alias.name ++ "' did not resolve");
         }
+        if (LoadAttempt.isRefusalName(alias.name) != isTransientLoadRefusal(alias.err)) {
+            @compileError("preserved_load_error_aliases entry '" ++ alias.name ++ "' refusal classification drifted");
+        }
     }
     for (refusals) |name| {
         if (ModelRegistry.loadErrorFromName(name) == error.LoadFailed) {
             @compileError("refusals entry '" ++ name ++ "' is not preserved by loadErrorFromName");
+        }
+        if (!LoadAttempt.isRefusalName(name)) {
+            @compileError("refusals entry '" ++ name ++ "' failed LoadAttempt.isRefusalName");
+        }
+    }
+    for ([_][]const u8{
+        "InsufficientMemory",
+        "OutOfMemory",
+        "ConflictingBudgetSettings",
+        "WeightBudgetExceedsMemoryBudget",
+        "SsdBudgetExceedsWiredLimit",
+        "SsdBudgetBelowResident",
+        "SsdBudgetBelowVision",
+        "ExpertCacheDoesNotFit",
+        "ContextSizeAboveWindow",
+        "ContextSizeAboveKvTokens",
+        "GlmKvQuantUnsupported",
+        "ContextDoesNotFit",
+        "ModelBillPastBudget",
+        "PrefillChunkDoesNotFit",
+        "PrefillChunkSettingRefused",
+        "WarmChunkDoesNotFit",
+        "KvOffloadDiskInsufficient",
+        "KvOffloadDirInvalid",
+        "KvOffloadSlabTooSmall",
+    }) |legacy_refusal| {
+        if (!LoadAttempt.isRefusalName(legacy_refusal)) {
+            @compileError("legacy refusal '" ++ legacy_refusal ++ "' must remain a refusal");
         }
     }
     if (ModelRegistry.loadErrorFromName("FileNotFound") != error.LoadFailed) {
