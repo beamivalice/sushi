@@ -1294,6 +1294,28 @@ test "kv_disk_client.isCompatibleFieldType and kv_cache_io_call typed opaque han
                 std.debug.assert(h != other);
             }
         }
+        // Verify no kv_cache_io_call.Sigs receiver parameter or return type uses raw anyopaque
+        // (only hc_evictLruToAdmitProtecting's caller callback closure `ctx` at param 2 is allowed).
+        const isRawAnyopaquePtr = struct {
+            fn check(comptime T: type) bool {
+                return switch (@typeInfo(T)) {
+                    .optional => |o| check(o.child),
+                    .error_union => |eu| check(eu.payload),
+                    .pointer => |p| p.child == anyopaque,
+                    else => false,
+                };
+            }
+        }.check;
+        for (@typeInfo(kv_call.Sigs).@"struct".decl_names) |decl_name| {
+            const FnT = @field(kv_call.Sigs, decl_name);
+            const fi = @typeInfo(FnT).@"fn";
+            if (fi.return_type) |rt| std.debug.assert(!isRawAnyopaquePtr(rt));
+            for (fi.param_types, 0..) |pt_opt, idx| {
+                const pt = pt_opt orelse continue;
+                const allowed_cb_ctx = std.mem.eql(u8, decl_name, "hc_evictLruToAdmitProtecting") and idx == 2;
+                if (!allowed_cb_ctx) std.debug.assert(!isRawAnyopaquePtr(pt));
+            }
+        }
     }
     try std.testing.expectEqual(@as(usize, 12), handles.len);
 }

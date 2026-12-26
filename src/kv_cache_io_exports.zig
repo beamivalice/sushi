@@ -39,6 +39,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 comptime {
     kv_disk_client.verifyCompatibilityPredicates();
+    std.debug.assert(@import("prefix_store_client.zig").state_record_bytes == prefix_store.state_record_bytes);
     kv_disk_client.assertIdenticalLayout(kv_disk_client.FsClient, kv_disk_fs.Fs);
     kv_disk_client.assertIdenticalLayout(kv_disk_client.DiskTierClient, kv_disk_cache.DiskTier);
     kv_disk_client.assertIdenticalLayout(prefix_cache_client.HotPrefixCacheClient, prefix_cache.HotPrefixCache);

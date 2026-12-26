@@ -56,13 +56,12 @@ pub fn payloadRouted(constraint: ?*const Constraint) bool {
 /// caller keeps the existing length-stop behavior — no reserve is created.
 pub const forcedBoundaryCanContinue = abi.forcedBoundaryCanContinue;
 
-/// RAII bundle for grammar-constrained sampling. Owns the parsed schema,
-/// grammar state machine, and per-step mask buffer, plus non-self-referential
-/// protocol routing metadata. Construct via `var sc: SchemaConstraint =
-/// undefined; try sc.initFromValue(...);` (pinned while `grammar.schema`
-/// borrows `&self.schema`) and derive a `Constraint` on demand via `sc.view()`.
+/// RAII bundle for grammar-constrained sampling. Owns the heap-pinned parsed
+/// schema, grammar state machine, and per-step mask buffer, plus protocol
+/// routing metadata. Contains zero self-referential pointers (safe to move by
+/// value before deriving a borrowed `Constraint` via `sc.view()`).
 pub const SchemaConstraint = struct {
-    schema: json_schema.Schema,
+    schema: *json_schema.Schema,
     grammar: json_grammar.Grammar,
     mask_buf: []bool,
     token_bytes: *const token_mask.TokenBytes,
@@ -95,10 +94,13 @@ pub const SchemaConstraint = struct {
         logits_vocab_size: usize,
     ) !void {
         self.allocator = allocator;
-        self.schema = try json_schema.parse(allocator, schema_value);
-        errdefer self.schema.deinit();
+        const schema_ptr = try allocator.create(json_schema.Schema);
+        errdefer allocator.destroy(schema_ptr);
+        schema_ptr.* = try json_schema.parse(allocator, schema_value);
+        errdefer schema_ptr.deinit();
+        self.schema = schema_ptr;
 
-        self.grammar = try json_grammar.Grammar.init(allocator, &self.schema);
+        self.grammar = try json_grammar.Grammar.init(allocator, self.schema);
         errdefer self.grammar.deinit();
 
         const mask_len = @max(token_bytes.bytes.len, logits_vocab_size);
@@ -119,6 +121,7 @@ pub const SchemaConstraint = struct {
         self.allocator.free(self.mask_buf);
         self.grammar.deinit();
         self.schema.deinit();
+        self.allocator.destroy(self.schema);
     }
 
     /// Route this request through a resolved reasoning protocol. Must be
@@ -127,10 +130,11 @@ pub const SchemaConstraint = struct {
     pub fn deferWithProtocol(self: *SchemaConstraint, proto: *const rp_mod.Protocol) void {
         self.proto = proto;
         self.pstate = proto.startState();
-        if (self.pstate.phase == .json_body) self.pending_span = .{ .token_index = 0, .byte_offset = 0 };
+        self.pending_span = if (self.pstate.phase == .json_body) .{ .token_index = 0, .byte_offset = 0 } else null;
     }
 
-    /// Borrows a `Constraint` view pointing into this pinned `SchemaConstraint`.
+    /// Borrows a `Constraint` view pointing into `self` (the caller keeps `self`
+    /// pinned while the returned `Constraint` is in use).
     pub fn view(self: *SchemaConstraint) Constraint {
         return .{
             .grammar = &self.grammar,
@@ -428,4 +432,38 @@ test "SchemaConstraint: initFromValueWithVocab pre-zeros padding tail and buildM
     try testing.expectEqual(@as(u32, 1), res.allowed);
     try testing.expect(sc.mask_buf[0]); // "{"
     for (sc.mask_buf[bytes.len..]) |b| try testing.expect(!b);
+}
+
+test "SchemaConstraint: value move preserves grammar.schema and view() without dangling pointers" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}", .{});
+    defer parsed.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    const bytes = try arena.allocator().dupe(?[]const u8, &.{ "{", "}", "\"ok\"", ":", "true", null });
+    var tb = try token_mask.TokenBytes.init(arena, bytes, 5);
+    defer tb.deinit();
+
+    var sc_orig: SchemaConstraint = undefined;
+    try sc_orig.initFromValue(a, parsed.value, &tb);
+    var sc = sc_orig;
+    sc_orig = undefined; // poison original stack slot to catch any self-referential pointer
+    defer sc.deinit();
+
+    try testing.expectEqual(@as(*const json_schema.Schema, sc.schema), sc.grammar.schema);
+
+    const json_proto = rp_mod.Protocol.jsonOnly();
+    sc.deferWithProtocol(&json_proto);
+    try testing.expect(sc.pending_span != null);
+    // Re-configuring with a non-json_body protocol clears pending_span instead of leaving stale state.
+    var think_proto = rp_mod.Protocol{};
+    try testing.expect(think_proto.setCloser(rp_mod.BARE_THINK_CLOSER));
+    sc.deferWithProtocol(&think_proto);
+    try testing.expect(sc.pending_span == null);
+
+    const c = sc.view();
+    try testing.expectEqual(&sc.grammar, c.grammar);
+    const res = token_mask.buildMask(c.grammar, c.token_bytes, c.mask_buf);
+    try testing.expectEqual(@as(u32, 1), res.allowed);
+    try testing.expect(sc.mask_buf[0]);
 }

@@ -693,21 +693,47 @@ pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
 }
 
 pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
+    @setEvalBranchQuota(10_000);
+    if (@typeInfo(A) != .@"struct" or @typeInfo(B) != .@"struct") {
+        @compileError("kv_cache_io ABI non-struct type: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
     if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
         @compileError("kv_cache_io ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
     }
     const ai = @typeInfo(A).@"struct";
     const bi = @typeInfo(B).@"struct";
+    if (ai.layout != bi.layout or ai.is_tuple != bi.is_tuple) {
+        @compileError("kv_cache_io ABI struct layout/tuple mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+    if (ai.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or ai.backing_integer != bi.backing_integer)) {
+        @compileError("kv_cache_io ABI packed layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
     if (ai.field_names.len != bi.field_names.len) {
         @compileError("kv_cache_io ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
     }
     const root_seen = [_][2]type{.{ A, B }};
-    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
+    inline for (ai.field_names, ai.field_types, ai.field_attrs, bi.field_names, bi.field_types, bi.field_attrs) |a_name, a_type, a_attr, b_name, b_type, b_attr| {
         if (!std.mem.eql(u8, a_name, b_name)) {
             @compileError("kv_cache_io ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
         }
-        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
-            @compileError("kv_cache_io ABI field offset mismatch for " ++ a_name);
+        if (a_attr.@"comptime" != b_attr.@"comptime") {
+            @compileError("kv_cache_io ABI comptime field mismatch for " ++ a_name);
+        }
+        if (!a_attr.@"comptime") {
+            const a_align = a_attr.@"align" orelse @alignOf(a_type);
+            const b_align = b_attr.@"align" orelse @alignOf(b_type);
+            if (a_align != b_align) {
+                @compileError("kv_cache_io ABI field alignment mismatch for " ++ a_name);
+            }
+            if (ai.layout == .@"packed") {
+                if (@bitSizeOf(a_type) != @bitSizeOf(b_type) or @bitOffsetOf(A, a_name) != @bitOffsetOf(B, b_name)) {
+                    @compileError("kv_cache_io ABI packed field layout mismatch for " ++ a_name);
+                }
+            } else {
+                if (@sizeOf(a_type) != @sizeOf(b_type) or @alignOf(a_type) != @alignOf(b_type) or @offsetOf(A, a_name) != @offsetOf(B, b_name)) {
+                    @compileError("kv_cache_io ABI field offset mismatch for " ++ a_name);
+                }
+            }
         }
         if (a_type != b_type) {
             if (!isCompatibleFieldTypeSeen(a_type, b_type, &root_seen)) {
@@ -773,21 +799,21 @@ fn isCompatibleFieldTypeSeen(comptime A: type, comptime B: type, comptime seen: 
     const ta = @typeInfo(A);
     const tb = @typeInfo(B);
     if (@backingInt(ta) != @backingInt(tb)) return false;
-    if (ta == .@"fn") {
-        const af = ta.@"fn";
-        const bf = tb.@"fn";
-        if (!std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) return false;
-        inline for (af.param_types, bf.param_types) |pa, pb| {
-            if ((pa == null) != (pb == null)) return false;
-            if (pa != null and !isCompatibleFieldTypeSeen(pa.?, pb.?, seen)) return false;
-        }
-        if ((af.return_type == null) != (bf.return_type == null)) return false;
-        return af.return_type == null or isCompatibleFieldTypeSeen(af.return_type.?, bf.return_type.?, seen);
-    }
-    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
     return switch (ta) {
+        .@"fn" => |af| blk: {
+            const bf = tb.@"fn";
+            if (af.is_generic != bf.is_generic or !std.meta.eql(af.attrs, bf.attrs) or af.param_types.len != bf.param_types.len) break :blk false;
+            inline for (af.param_types, af.param_attrs, bf.param_types, bf.param_attrs) |pa, paa, pb, pba| {
+                if (!std.meta.eql(paa, pba)) break :blk false;
+                if ((pa == null) != (pb == null)) break :blk false;
+                if (pa != null and !isCompatibleFieldTypeSeen(pa.?, pb.?, seen)) break :blk false;
+            }
+            if ((af.return_type == null) != (bf.return_type == null)) break :blk false;
+            break :blk af.return_type == null or isCompatibleFieldTypeSeen(af.return_type.?, bf.return_type.?, seen);
+        },
         .@"struct" => hasIdenticalLayoutSeen(A, B, seen),
         .array => |aa| blk: {
+            if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) break :blk false;
             const ba = tb.array;
             if (aa.len != ba.len) break :blk false;
             if (!isCompatibleFieldTypeSeen(aa.child, ba.child, seen)) break :blk false;
@@ -795,8 +821,12 @@ fn isCompatibleFieldTypeSeen(comptime A: type, comptime B: type, comptime seen: 
             if (aa.sentinel_ptr != null and aa.child != ba.child) break :blk false;
             break :blk sentinelsMatch(aa.child, aa.sentinel_ptr, ba.sentinel_ptr);
         },
-        .optional => |oa| isCompatibleFieldTypeSeen(oa.child, tb.optional.child, seen),
+        .optional => |oa| blk: {
+            if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) break :blk false;
+            break :blk isCompatibleFieldTypeSeen(oa.child, tb.optional.child, seen);
+        },
         .pointer => |ap| blk: {
+            if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) break :blk false;
             const bp = tb.pointer;
             if (ap.size != bp.size or !std.meta.eql(ap.attrs, bp.attrs)) break :blk false;
             if ((ap.sentinel_ptr == null) != (bp.sentinel_ptr == null)) break :blk false;
@@ -819,16 +849,37 @@ fn isCompatibleFieldTypeSeen(comptime A: type, comptime B: type, comptime seen: 
 }
 
 pub fn verifyCompatibilityPredicates() void {
+    @setEvalBranchQuota(10_000);
     const OpaqueA = opaque {};
+    const OpaqueB = opaque {};
     const GoodA = struct { x: u32, y: u64 };
     const GoodB = struct { x: u32, y: u64 };
     const BadB = struct { x: u64, y: u32 };
-    const ExternA = extern struct { x: u32, y: u64 };
+    const AutoSameOrder = struct { x: u64, y: u32 };
+    const ExternSameOrder = extern struct { x: u64, y: u32 };
+    const TupleA = struct { u32, u32 };
+    const NamedTuple = struct { @"0": u32, @"1": u32 };
+    const PackedU16 = packed struct(u16) { a: u8, b: u8 };
+    const PackedI16 = packed struct(i16) { a: u8, b: u8 };
     const Align4 = struct { a: u32 align(4), b: u32 };
     const Align8 = struct { a: u32 align(8), b: u32 };
+    const SameSizeAlign4 = struct { x: u64, a: u32 align(4), b: u32 };
+    const SameSizeAlign8 = struct { x: u64, a: u32 align(8), b: u32 };
     const RecA = struct { next: ?*@This(), val: u32 };
     const RecB = struct { next: ?*@This(), val: u32 };
     const RecBad = struct { next: ?*@This(), val: u64 };
+    const MutA = struct {
+        const A1 = struct { b: ?*A2, tag: u32 };
+        const A2 = struct { a: ?*A1, tag: u64 };
+    };
+    const MutB = struct {
+        const B1 = struct { b: ?*B2, tag: u32 };
+        const B2 = struct { a: ?*B1, tag: u64 };
+    };
+    const MutBad = struct {
+        const B1 = struct { b: ?*B2, tag: u32 };
+        const B2 = struct { a: ?*B1, tag: u32 };
+    };
 
     std.debug.assert(!isCompatibleFieldType(*u32, *u64));
     std.debug.assert(!isCompatibleFieldType([]const u8, []u8));
@@ -837,14 +888,27 @@ pub fn verifyCompatibilityPredicates() void {
     std.debug.assert(!isCompatibleFieldType([4:0]u8, [4:1]u8));
     std.debug.assert(!isCompatibleFieldType(*GoodA, *BadB));
     std.debug.assert(!isCompatibleFieldType([]const GoodA, []const BadB));
-    std.debug.assert(!isCompatibleFieldType(GoodA, ExternA));
+    std.debug.assert(!isCompatibleFieldType(AutoSameOrder, ExternSameOrder));
+    std.debug.assert(!isCompatibleFieldType(TupleA, NamedTuple));
+    std.debug.assert(!isCompatibleFieldType(PackedU16, PackedI16));
     std.debug.assert(!isCompatibleFieldType(Align4, Align8));
+    std.debug.assert(!isCompatibleFieldType(SameSizeAlign4, SameSizeAlign8));
     std.debug.assert(!isCompatibleFieldType(RecA, RecBad));
+    std.debug.assert(!isCompatibleFieldType(MutA.A1, MutBad.B1));
+    std.debug.assert(!isCompatibleFieldType(OpaqueA, OpaqueB));
+    std.debug.assert(!isCompatibleFieldType(*const OpaqueA, *GoodB));
+    std.debug.assert(!isCompatibleFieldType(*const OpaqueA, *OpaqueB));
+    std.debug.assert(!isCompatibleFieldType(*align(8) OpaqueA, *OpaqueB));
+    std.debug.assert(!isCompatibleFieldType(*const fn (*GoodA) callconv(.c) void, *const fn (*GoodB) void));
+    std.debug.assert(!isCompatibleFieldType(*const fn (noalias *GoodA) callconv(.c) void, *const fn (*GoodB) callconv(.c) void));
 
     std.debug.assert(isCompatibleFieldType(*GoodA, *GoodB));
     std.debug.assert(isCompatibleFieldType([]const GoodA, []const GoodB));
     std.debug.assert(isCompatibleFieldType(*OpaqueA, *GoodB));
     std.debug.assert(isCompatibleFieldType(*GoodA, *OpaqueA));
-    std.debug.assert(!isCompatibleFieldType(*const OpaqueA, *GoodB));
+    std.debug.assert(isCompatibleFieldType(*OpaqueA, *OpaqueB));
+    std.debug.assert(isCompatibleFieldType(*anyopaque, *OpaqueA));
+    std.debug.assert(isCompatibleFieldType(*const fn (*GoodA) callconv(.c) void, *const fn (*GoodB) callconv(.c) void));
     std.debug.assert(isCompatibleFieldType(RecA, RecB));
+    std.debug.assert(isCompatibleFieldType(MutA.A1, MutB.B1));
 }
