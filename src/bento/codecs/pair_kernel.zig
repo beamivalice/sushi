@@ -221,6 +221,10 @@ const Ctx = struct {
         try self.w("pair_dec_pm(({s}) * 0x{x}u, {d}u, 0x{x}u, 0x{x}u)", .{ cw, self.p.mult, self.p.rot, self.p.mask0, self.p.mask1 });
     }
 
+    fn costStride(self: Ctx) u32 {
+        return if (self.shape.inScratch()) self.row_stride else self.shape.cost_rows;
+    }
+
     fn pinAt(self: Ctx, j: []const u8) !void {
         if (self.shape.pins_device) try self.w("((device uint*)temp_costs)[grp * {d}u + {s}]", .{ self.plan.tiles, j }) else try self.w("sh_pin[{s}]", .{j});
     }
@@ -289,7 +293,7 @@ const Ctx = struct {
                 \\                    if (err < best) best = err;
                 \\                }}
                 \\                costs[{d}u + e + pi * {d}u] = half(best);
-            , .{ j * self.shape.cost_rows * self.shape.sm, if (self.shape.inScratch()) self.shape.sm else @as(u32, 0) });
+            , .{ j * self.costStride() * self.shape.sm, if (self.shape.inScratch()) self.shape.sm else @as(u32, 0) });
             if (write_row) {
                 if (self.use_base_ptrs) {
                     try self.w(
@@ -341,9 +345,9 @@ const Ctx = struct {
             while (gb * gi < gsz) : (gb += 1) {
                 try self.w("                ", .{});
                 if (self.fp16) {
-                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]; ", .{ j, gb, j * self.shape.cost_rows, sm, s_bits, gb * gi, kc });
+                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]; ", .{ j, gb, j * self.costStride(), sm, s_bits, gb * gi, kc });
                 } else {
-                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]); ", .{ j, gb, j * self.shape.cost_rows, sm, s_bits, gb * gi, kc });
+                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]); ", .{ j, gb, j * self.costStride(), sm, s_bits, gb * gi, kc });
                 }
                 try self.w("\n", .{});
                 if (table) {
@@ -456,7 +460,7 @@ const Ctx = struct {
                 var v: u32 = 0;
                 while (v < gsz / 4) : (v += 1) {
                     const b = j * gsz + v * 4;
-                    try self.w("(({s} half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.shape.cost_rows, sm / 4, v, b, b + 1, b + 2, b + 3 });
+                    try self.w("(({s} half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.costStride(), sm / 4, v, b, b + 1, b + 2, b + 3 });
                 }
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
@@ -474,7 +478,7 @@ const Ctx = struct {
                 var v: u32 = 0;
                 while (v < gsz / 2) : (v += 1) {
                     const b = j * gsz + v * 2;
-                    try self.w("(({s} half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.shape.cost_rows, sm / 2, v, b, b + 1 });
+                    try self.w("(({s} half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.costStride(), sm / 2, v, b, b + 1 });
                 }
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
@@ -489,7 +493,7 @@ const Ctx = struct {
                     try self.w("\n", .{});
                 }
             } else {
-                for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * self.shape.cost_rows, sm, g, j * gsz + g });
+                for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * self.costStride(), sm, g, j * gsz + g });
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
                     for (0..gsz) |g| {
@@ -868,10 +872,14 @@ pub fn fpWavaSource(allocator: std.mem.Allocator, n: u32, plan: Plan, warm_steps
 }
 
 pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_steps: u32, request_fp16: bool) ![:0]u8 {
+    return fpWavaSourceDecode(allocator, n, policy, warm_steps, request_fp16, .{ .codebook = .pair1, .window = policy.window });
+}
+
+pub fn fpWavaSourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_steps: u32, request_fp16: bool, dec: format.Decode) ![:0]u8 {
     const plan = policy.effectiveForN(n);
-    if (warm_steps == 0 or warm_steps > 127 or !isValidPlan(n, plan)) return error.RateUnsupported;
+    if (warm_steps == 0 or warm_steps > 127 or !isValidDensePlan(n, plan, dec)) return error.RateUnsupported;
     const fp16 = request_fp16 and plan.window == .w16;
-    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const p = dec.pairForRate(.{ .n = n }) orelse return error.RateUnsupported;
     const shape = shapeOf(n, plan);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -904,7 +912,7 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
             }
         }
     };
-    const bar_meta: []const u8 = if (shape.pins_device)
+    const bar_meta: []const u8 = if (shape.pins_device or shape.inScratch())
         "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
     else
         "threadgroup_barrier(mem_flags::mem_threadgroup);";
@@ -914,20 +922,28 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
         \\    const uint tid = thread_position_in_threadgroup.x;
         \\    const device float2* in_base = (const device float2*)(tiles + ulong(grp) * {d}u * 256ul);
         \\    device half* row_base = (device half*)temp_edges + ulong(grp) * {d}u * {d}u * {d}u;
+        \\
+    , .{ m, m, fp_wava_rows, sm });
+    const scratch = shape.inScratch();
+    const fence = if (scratch) "mem_flags::mem_device" else "mem_flags::mem_threadgroup";
+    const addr = shape.costSpace();
+    if (scratch) {
+        try c.w("    device half* costs = row_base;\n    threadgroup uint trace[{d}u];\n", .{m * 192});
+    } else try c.w(
         \\    threadgroup ulong costs_qwords[{d}u];
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
         \\
-    , .{ m, m, fp_wava_rows, sm, m * sm / 2 });
+    , .{m * sm * shape.cost_rows / 4});
     if (!shape.pins_device) try c.w("    threadgroup uint sh_meta[{d}];\n", .{m});
     try c.w(
         \\    const float INF = 65504.0f;
         \\    const uint roll = {d}u;
-        \\    uint curr = 0u;
+        \\    uint curr = {s};
         \\    {{
         \\        const uint pi = roll;
         \\        
-    , .{roll});
-    for (0..m) |j| try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+    , .{ roll, if (scratch) "roll" else "0u" });
+    for (0..m) |j| try c.w("const float2 t_{d} = pair_target(in_base[{d}u + pi]); ", .{ j, j * pair_search.pairs });
     try c.w("\n        switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
@@ -937,21 +953,21 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
     try c.w(
         \\        }}
         \\    }}
-        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    threadgroup_barrier({s});
         \\    for (uint step = 1u; step < {d}u; step++) {{
         \\        if (step == {d}u) {{
         \\            if ((tid >> 5u) < {d}u) {{
         \\                const uint j = tid >> 5u;
         \\                const uint lane = tid & 31u;
         \\                float lmin = INF;
-        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                const {s} half4* c4 = (const {s} half4*)costs + (j * {d}u + curr) * {d}u;
         \\                for (uint e4 = lane; e4 < {d}u; e4 += 32u) {{
         \\                    const half4 hv = c4[e4];
         \\                    lmin = fmin(lmin, fmin(fmin(float(hv.x), float(hv.y)), fmin(float(hv.z), float(hv.w))));
         \\                }}
         \\                const float sv = simd_min(lmin);
         \\                if (lane == 0u)
-    , .{ warm_steps + pair_search.pairs, warm_steps, m, sm / 4, s0_len4 });
+    , .{ fence, warm_steps + pair_search.pairs, warm_steps, m, addr, addr, c.costStride(), sm / 4, s0_len4 });
     try c.w(" ", .{});
     try metaAt.emit(c, "j");
     try c.w(
@@ -964,7 +980,7 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
     try metaAt.emit(c, "j");
     try c.w(
         \\);
-        \\                threadgroup half4* c4 = (threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                {s} half4* c4 = ({s} half4*)costs + (j * {d}u + curr) * {d}u;
         \\                device half4* rinit = (device half4*)(row_base + ulong(j) * {d}ul * {d}u + 128ul * {d}u);
         \\                for (uint e4 = tid; e4 < {d}u; e4 += {d}u) {{
         \\                    const float4 fv = float4(c4[e4]);
@@ -973,27 +989,27 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
         \\                    rinit[e4] = rv;
         \\                }}
         \\            }}
-        \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\            threadgroup_barrier({s});
         \\        }}
         \\        const uint pi = (step + roll) & 127u;
         \\        const uint prev_buf = curr;
-        \\        curr = 1u - curr;
+        \\        curr = {s};
         \\        const bool keep = step >= {d}u && pi != 127u;
         \\        
-    , .{ sm / 4, fp_wava_rows, sm, sm, s0_len4, threads, warm_steps });
+    , .{ addr, addr, c.costStride(), sm / 4, fp_wava_rows, sm, sm, s0_len4, threads, fence, if (scratch) "pi" else if (shape.cost_rows == 1) "0u" else "1u - curr", warm_steps });
     for (0..m) |j| {
-        try c.w("const float2 t_{d} = in_base[{d}u + pi]; ", .{ j, j * pair_search.pairs });
+        try c.w("const float2 t_{d} = pair_target(in_base[{d}u + pi]); ", .{ j, j * pair_search.pairs });
         if (fp16) try c.w("const half2 th_{d} = half2(t_{d}); ", .{ j, j });
     }
     try c.w("\n        switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
-        try c.stepBodyEx(vv[0], vv[1], true, n > 30);
+        try c.stepBodyEx(vv[0], vv[1], !scratch, n > 30);
         try c.w(" }} break;\n", .{});
     }
     try c.w(
         \\        }}
-        \\        if (step == {d}u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\        if (step == {d}u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier({s}); }}
         \\    }}
         \\    if ((tid >> 5u) < {d}u) {{
         \\        const uint j = tid >> 5u;
@@ -1002,7 +1018,7 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
         \\        const device half* row = (const device half*)temp_edges + ulong(tile) * {d}u * {d}u;
         \\        const device float2* in_t = (const device float2*)(tiles + ulong(tile) * 256ul);
         \\        float lbest = INF; uint lidx = 0xFFFFFFFFu;
-        \\        const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\        const {s} half4* c4 = (const {s} half4*)costs + (j * {d}u + curr) * {d}u;
         \\        for (uint e4 = lane; e4 < {d}u; e4 += 32u) {{
         \\            const half4 hv = c4[e4];
         \\            const uint eb = e4 << 2u;
@@ -1015,8 +1031,15 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
         \\        const uint si0 = simd_min(lbest == sv0 ? lidx : 0xFFFFFFFFu);
         \\        uint cur_start = (si0 == 0xFFFFFFFFu) ? 0u : si0;
         \\        simdgroup_barrier(mem_flags::mem_threadgroup);
-        \\        // Disjoint per-tile scratch inside tile j's own 2*sm half slice (4*sm bytes >= 1024 >= 512+256 bytes).
-        \\        threadgroup uint* sh_cw = (threadgroup uint*)(costs + j * 2u * {d}u);
+        \\
+    , .{ warm_steps + pair_search.pairs - 1, fence, m, m, fp_wava_rows, sm, addr, addr, c.costStride(), sm / 4, s0_len4 });
+    // Once the minimum has been read, each SIMD group owns its tile's traceback storage.
+    if (scratch) {
+        try c.w("        threadgroup uint* sh_cw = trace + j * 192u;\n", .{});
+    } else {
+        try c.w("        threadgroup uint* sh_cw = (threadgroup uint*)(costs + j * {d}u);\n", .{sm * shape.cost_rows});
+    }
+    try c.w(
         \\        threadgroup ushort* sh_saved = (threadgroup ushort*)(sh_cw + 128u);
         \\        uint o0 = 0u;
         \\        bool closed = false;
@@ -1031,13 +1054,13 @@ pub fn fpWavaSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, warm_s
         \\                        break;
         \\                    }}
         \\                    const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = {d}u - kn;
-        \\                    const float2 t = in_t[pi];
+        \\                    const float2 t = pair_target(in_t[pi]);
         \\                    const ulong prow = (pi == 0 ? 128ul : ulong(pi - 1)) * {d}u;
         \\                    float lb = INF; uint la = 0xFFFFFFFFu;
         \\                    for (uint a = lane; a < (1u << kn); a += 32u) {{
         \\                        const uint cw = (a << s_bits) | edge;
         \\                        const float2 v =
-    , .{ warm_steps + pair_search.pairs - 1, m, m, fp_wava_rows, sm, sm / 4, s0_len4, sm, plan.window.bits(), sm });
+    , .{ plan.window.bits(), sm });
     try c.dec("cw");
     try c.w(
         \\;
@@ -1104,10 +1127,14 @@ pub fn fallbackPinnedSource(allocator: std.mem.Allocator, n: u32, plan: Plan) ![
 }
 
 pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, request_fp16: bool) ![:0]u8 {
+    return fallbackPinnedSourceDecode(allocator, n, policy, request_fp16, .{ .codebook = .pair1, .window = policy.window });
+}
+
+pub fn fallbackPinnedSourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, request_fp16: bool, dec: format.Decode) ![:0]u8 {
     const plan = policy.effectiveForN(n);
-    if (!isValidPlan(n, plan)) return error.RateUnsupported;
+    if (!isValidDensePlan(n, plan, dec)) return error.RateUnsupported;
     const fp16 = request_fp16 and plan.window == .w16;
-    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
+    const p = dec.pairForRate(.{ .n = n }) orelse return error.RateUnsupported;
     const fb_plan = Plan{ .window = plan.window, .tiles = 1, .threads = plan.threads, .table_rows = plan.table_rows };
     const fb_shape = shapeOf(n, fb_plan);
     var out = std.ArrayList(u8).empty;
@@ -1146,7 +1173,7 @@ pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
         \\    threadgroup uint* sh_cw = (threadgroup uint*)costs_qwords;
         \\
-    , .{ fp_wava_rows, sm, sm / 2 });
+    , .{ fp_wava_rows, sm, sm * fb_shape.cost_rows / 4 });
     if (!fb_shape.pins_device) try c.w("    threadgroup uint sh_min[1];\n", .{});
     try c.w(
         \\    const bool pinned = true;
@@ -1155,7 +1182,7 @@ pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan
         \\    uint curr = 0u;
         \\    {{
         \\        const uint pi = 0u;
-        \\        const float2 raw0 = in0[0];
+        \\        const float2 raw0 = pair_target(in0[0]);
         \\        const float2 t_0 = select(clamp(raw0, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw0));
         \\        switch (VAR[0]) {{
         \\
@@ -1194,13 +1221,13 @@ pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan
         \\            threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        }}
         \\        const uint prev_buf = curr;
-        \\        curr = 1u - curr;
-        \\        const float2 raw_t = in0[pi];
+        \\        curr = {s};
+        \\        const float2 raw_t = pair_target(in0[pi]);
         \\        const float2 t_0 = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
         \\        {s}
         \\        switch (VAR[pi & 7u]) {{
         \\
-    , .{ sm / 4, s0_len4, min_at, bar_min, min_at, sm / 4, sm, s0_len4, fb_plan.threads, if (fp16) "const half2 th_0 = half2(t_0);" else "" });
+    , .{ sm / 4, s0_len4, min_at, bar_min, min_at, sm / 4, sm, s0_len4, fb_plan.threads, if (fb_shape.cost_rows == 1) "0u" else "1u - curr", if (fp16) "const half2 th_0 = half2(t_0);" else "" });
     for (vs[0..v.count], 0..) |vv, vi| {
         try c.w("        case {d}: {{", .{vi});
         try c.stepBodyEx(vv[0], vv[1], true, n > 30);
@@ -1215,7 +1242,7 @@ pub fn fallbackPinnedSourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan
         \\        uint edge = pin0;
         \\        for (int pi = 127; pi >= 0; pi--) {{
         \\            const uint kn = uint(KST[(pi + 1) & 7]), kc = uint(KST[pi & 7]), s_bits = {d}u - kn;
-        \\            const float2 raw_t = in0[pi];
+        \\            const float2 raw_t = pair_target(in0[pi]);
         \\            const float2 t = select(clamp(raw_t, float2(-56.0f), float2(56.0f)), float2(0.0f), isnan(raw_t));
         \\            const ulong prow = ulong((pi + 127) & 127) * {d}u;
         \\            float lb = INF; uint la = 0xFFFFFFFFu;
@@ -2171,7 +2198,20 @@ pub fn beamTailLen(n: u32) u32 {
 }
 
 pub fn warpBeamEligible(n: u32, beam: u32) bool {
-    return (beam == 16 or beam == 32 or beam == 64 or beam == 128) and format.pair1Pair(.{ .n = n }) != null;
+    return warpBeamEligibleFor(n, beam, .{ .codebook = .pair1, .window = .w16 });
+}
+
+pub fn warpBeamEligibleFor(n: u32, beam: u32, dec: format.Decode) bool {
+    if (beam != 16 and beam != 32 and beam != 64 and beam != 128) return false;
+    const rate = format.Rate{ .n = n };
+    const window = dec.window.effectiveForRate(rate);
+    return (window == .w16 or window == .w18) and dec.pairForRate(rate) != null and (window == .w18 or !dec.needsDensePair(rate));
+}
+
+// At K3 and up the narrow beams spend enough time scoring candidates to
+// benefit from the dense W18 table. Legacy rows share no cache slot with v2.
+pub fn warpBeamUsesTable(rate: format.Rate, beam: u32, dec: format.Decode) bool {
+    return rate.n >= 48 and beam <= 32 and dec.window.effectiveForRate(rate) == .w18 and dec.needsDensePair(rate);
 }
 
 pub fn warpBeamTiles(beam: u32) u32 {
@@ -2184,19 +2224,25 @@ pub fn warpBeamTiles(beam: u32) u32 {
     };
 }
 
-/// Bitonic register-ALU PAIR1 beam kernel supporting B=16, 32, 64, 128 across all PAIR1 rates n=24..64:
+/// Bitonic register-ALU PAIR1 beam kernel supporting B=16, 32, 64, 128 for PAIR1 W16 and W18:
 /// - B=16: 2 tiles/simdgroup (8 tiles/TG), pure warp shuffles, zero TG RAM, zero barriers.
 /// - B=32: 1 tile/simdgroup (4 tiles/TG), pure warp shuffles, zero TG RAM, zero barriers.
 /// - B=64: 2 simdgroups/tile (2 tiles/TG), 1.5 KiB TG RAM for cross-warp bitonic stages only.
 /// - B=128: 4 simdgroups/tile (1 tile/TG), 1.5 KiB TG RAM for cross-warp bitonic stages only.
 /// Uses float32 re-centered costs, bitonic state deduplication (prevents clone collapse),
-/// pure register-ALU PAIR1 decode (zero 256 KiB dq_tab L2 thrash), 24-step Phase 0 wrap warmup,
+/// a 24-step wrap warmup,
 /// and exact joint tail-biting closure into pin.
 pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
-    if (!warpBeamEligible(n, beam)) return error.RateUnsupported;
-    const p = format.Codebook.pair1.pair(.{ .n = n }) orelse return error.RateUnsupported;
+    return warpBeamSourceDecode(allocator, n, beam, .{ .codebook = .pair1, .window = .w16 });
+}
+
+pub fn warpBeamSourceDecode(allocator: std.mem.Allocator, n: u32, beam: u32, dec: format.Decode) ![:0]u8 {
+    if (!warpBeamEligibleFor(n, beam, dec)) return error.RateUnsupported;
+    const window = dec.window.effectiveForRate(.{ .n = n });
+    const wide = window == .w18;
+    const p = dec.pairForRate(.{ .n = n }) orelse return error.RateUnsupported;
     const ks = pair_search.ksteps(.{ .n = n });
-    const sb_pin: u32 = 16 - @as(u32, ks[0]);
+    const sb_pin: u32 = window.bits() - @as(u32, ks[0]);
     var tail_steps: u32 = 0;
     var total_tail_bits: u32 = 0;
     while (total_tail_bits < sb_pin) {
@@ -2217,16 +2263,22 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         else => unreachable,
     };
     const top4: u32 = 1;
+    const lookup = warpBeamUsesTable(.{ .n = n }, beam, dec);
     const dev_bar: []const u8 = if (beam <= 32) "simdgroup_barrier(mem_flags::mem_device);" else "threadgroup_barrier(mem_flags::mem_device);";
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     try out.print(allocator,
+        \\    constexpr uint W = {d}u;
+        \\    typedef {s} BeamWord;
+        \\    typedef {s} Score;
+        \\    typedef {s} Score2;
         \\    constexpr uint B = {d}u;
         \\    constexpr uint B_MASK = {d}u;
         \\    constexpr uint B_SHIFT = {d}u;
         \\    constexpr uint TILES_TG = {d}u;
         \\    constexpr uint USE_TOP4 = {d}u;
+        \\    constexpr bool LOOKUP = {s};
         \\    constexpr uint PAIR_MULT = 0x{x}u;
         \\    constexpr uint PAIR_ROT = {d}u;
         \\    constexpr uint PAIR_M0 = 0x{x}u;
@@ -2243,7 +2295,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    const uint tile_base_tid = tid & ~B_MASK;
         \\    const uint tile = threadgroup_position_in_grid.x * TILES_TG + (tid >> B_SHIFT);
         \\    const device float2* in_t = (const device float2*)(tiles + tile * 256u);
-        \\    device ushort* hist_cw = (device ushort*)temp_edges + ulong(tile) * (128u * B);
+        \\    device BeamWord* hist_cw = (device BeamWord*)temp_edges + ulong(tile) * (128u * B);
         \\    device uchar* hist_par = (device uchar*)temp_costs + ulong(tile) * (128u * B);
         \\    (void)dq_tab;
         \\    threadgroup float tg_c[(B > 32u) ? 128u : 1u];
@@ -2403,7 +2455,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    {{
         \\        const uint pi0 = 116u;
         \\        const uint kc0 = uint(KST[pi0 & 7u]);
-        \\        const uint s_init = 1u << (16u - kc0);
+        \\        const uint s_init = 1u << (W - kc0);
         \\        float cur_c = 0.0f;
         \\        ushort cur_s = ushort((lane * s_init) >> B_SHIFT);
         \\        for (uint st = 0u; st < 24u; st++) {{
@@ -2411,19 +2463,19 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            const uint kc = uint(KST[pi & 7u]);
         \\            const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\            const uint F = 1u << kc;
-        \\            const uint smask = (1u << (16u - kn)) - 1u;
-        \\            const float2 raw_t = in_t[pi];
-        \\            const half2 neg_th = -half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
-        \\            half d0 = half(65504.0f), d1 = half(65504.0f), d2 = half(65504.0f), d3 = half(65504.0f);
+        \\            const uint smask = (1u << (W - kn)) - 1u;
+        \\            const float2 raw_t = pair_target(in_t[pi]);
+        \\            const Score2 neg_th = -Score2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
+        \\            Score d0 = Score(65504.0f), d1 = Score(65504.0f), d2 = Score(65504.0f), d3 = Score(65504.0f);
         \\            uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
         \\            if (cur_c < INF_F) {{
         \\                const uint base_cw = uint(cur_s) << kc;
-        \\                const uint base_meta = (lane << 16u) | base_cw;
+        \\                const uint base_meta = (lane << W) | base_cw;
         \\                uint p = base_cw * PAIR_MULT;
         \\                for (uint f = 0u; f < F; f++) {{
         \\                    const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
-        \\                    const half2 d = half2(pair_score(h.xz + h.yw)) + neg_th;
-        \\                    const half d2v = min(fma(d.y, d.y, d.x * d.x), half(65472.0f));
+        \\                    const Score2 d = Score2(LOOKUP ? float2(as_type<half2>(dq_tab[base_cw | f])) : pair_score(h.xz + h.yw)) + neg_th;
+        \\                    const Score d2v = min(fma(d.y, d.y, d.x * d.x), Score(65472.0f));
         \\                    if (USE_TOP4 != 0u) {{
         \\                        if (d2v < d3) {{
         \\                            if (d2v < d1) {{
@@ -2442,20 +2494,20 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                    p += PAIR_MULT;
         \\                }}
         \\            }}
-        \\            float c0 = (cur_c < INF_F && d0 < half(65504.0f)) ? (cur_c + float(d0)) : INF_F;
-        \\            float c1 = (cur_c < INF_F && d1 < half(65504.0f)) ? (cur_c + float(d1)) : INF_F;
+        \\            float c0 = (cur_c < INF_F && d0 < Score(65504.0f)) ? (cur_c + float(d0)) : INF_F;
+        \\            float c1 = (cur_c < INF_F && d1 < Score(65504.0f)) ? (cur_c + float(d1)) : INF_F;
         \\            TOPB_MERGE(c0, m0, c1, m1);
         \\            if (USE_TOP4 != 0u) {{
-        \\                float c2 = (cur_c < INF_F && d2 < half(65504.0f)) ? (cur_c + float(d2)) : INF_F;
-        \\                float c3 = (cur_c < INF_F && d3 < half(65504.0f)) ? (cur_c + float(d3)) : INF_F;
+        \\                float c2 = (cur_c < INF_F && d2 < Score(65504.0f)) ? (cur_c + float(d2)) : INF_F;
+        \\                float c3 = (cur_c < INF_F && d3 < Score(65504.0f)) ? (cur_c + float(d3)) : INF_F;
         \\                TOPB_MERGE(c2, m2, c3, m3);
         \\                TOPB_MERGE_BITONIC(c0, m0, c2, m2);
         \\            }}
         \\            DEDUP_B(c0, m0, smask);
         \\            const float mc = GROUP_MIN_F(c0);
         \\            if (c0 < INF_F) c0 -= mc;
-        \\            hist_cw[st * B + lane] = ushort(m0 & 0xFFFFu);
-        \\            hist_par[st * B + lane] = uchar(m0 >> 16u);
+        \\            hist_cw[st * B + lane] = BeamWord(m0 & ((1u << W) - 1u));
+        \\            hist_par[st * B + lane] = uchar(m0 >> W);
         \\            cur_c = c0;
         \\            cur_s = ushort(m0 & smask);
         \\        }}
@@ -2483,8 +2535,8 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kc0 = uint(KST[0]);
         \\        const uint kn0 = uint(KST[1]);
         \\        const uint F0 = 1u << kc0;
-        \\        const uint smask0 = (1u << (16u - kn0)) - 1u;
-        \\        const float2 raw_t0 = in_t[0];
+        \\        const uint smask0 = (1u << (W - kn0)) - 1u;
+        \\        const float2 raw_t0 = pair_target(in_t[0]);
         \\        const float2 neg_t0 = -select(clamp(raw_t0, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t0) || isinf(raw_t0));
         \\        float best_e = INF_F;
         \\        uint best_cw = pin << kc0;
@@ -2499,7 +2551,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        }}
         \\        const float mc0 = GROUP_MIN_F(best_e);
         \\        if (best_e < INF_F) best_e -= mc0;
-        \\        hist_cw[lane] = ushort(best_cw);
+        \\        hist_cw[lane] = BeamWord(best_cw);
         \\        hist_par[lane] = 0u;
         \\        cur_c = best_e;
         \\        cur_s = ushort(best_cw & smask0);
@@ -2508,19 +2560,19 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        const uint kc = uint(KST[pi & 7u]);
         \\        const uint kn = uint(KST[(pi + 1u) & 7u]);
         \\        const uint F = 1u << kc;
-        \\        const uint smask = (1u << (16u - kn)) - 1u;
-        \\        const float2 raw_t = in_t[pi];
-        \\        const half2 neg_th = -half2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
-        \\        half d0 = half(65504.0f), d1 = half(65504.0f), d2 = half(65504.0f), d3 = half(65504.0f);
+        \\        const uint smask = (1u << (W - kn)) - 1u;
+        \\        const float2 raw_t = pair_target(in_t[pi]);
+        \\        const Score2 neg_th = -Score2(select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t)));
+        \\        Score d0 = Score(65504.0f), d1 = Score(65504.0f), d2 = Score(65504.0f), d3 = Score(65504.0f);
         \\        uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
         \\        if (cur_c < INF_F) {{
         \\            const uint base_cw = uint(cur_s) << kc;
-        \\            const uint base_meta = (lane << 16u) | base_cw;
+        \\            const uint base_meta = (lane << W) | base_cw;
         \\            uint p = base_cw * PAIR_MULT;
         \\            for (uint f = 0u; f < F; f++) {{
         \\                const half4 h = as_type<half4>(uint2(p & PAIR_M0, rotate(p, PAIR_ROT) & PAIR_M1));
-        \\                const half2 d = half2(pair_score(h.xz + h.yw)) + neg_th;
-        \\                const half d2v = min(fma(d.y, d.y, d.x * d.x), half(65472.0f));
+        \\                const Score2 d = Score2(LOOKUP ? float2(as_type<half2>(dq_tab[base_cw | f])) : pair_score(h.xz + h.yw)) + neg_th;
+        \\                const Score d2v = min(fma(d.y, d.y, d.x * d.x), Score(65472.0f));
         \\                if (USE_TOP4 != 0u) {{
         \\                    if (d2v < d3) {{
         \\                        if (d2v < d1) {{
@@ -2539,20 +2591,20 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                p += PAIR_MULT;
         \\            }}
         \\        }}
-        \\        float c0 = (cur_c < INF_F && d0 < half(65504.0f)) ? (cur_c + float(d0)) : INF_F;
-        \\        float c1 = (cur_c < INF_F && d1 < half(65504.0f)) ? (cur_c + float(d1)) : INF_F;
+        \\        float c0 = (cur_c < INF_F && d0 < Score(65504.0f)) ? (cur_c + float(d0)) : INF_F;
+        \\        float c1 = (cur_c < INF_F && d1 < Score(65504.0f)) ? (cur_c + float(d1)) : INF_F;
         \\        TOPB_MERGE(c0, m0, c1, m1);
         \\        if (USE_TOP4 != 0u) {{
-        \\            float c2 = (cur_c < INF_F && d2 < half(65504.0f)) ? (cur_c + float(d2)) : INF_F;
-        \\            float c3 = (cur_c < INF_F && d3 < half(65504.0f)) ? (cur_c + float(d3)) : INF_F;
+        \\            float c2 = (cur_c < INF_F && d2 < Score(65504.0f)) ? (cur_c + float(d2)) : INF_F;
+        \\            float c3 = (cur_c < INF_F && d3 < Score(65504.0f)) ? (cur_c + float(d3)) : INF_F;
         \\            TOPB_MERGE(c2, m2, c3, m3);
         \\            TOPB_MERGE_BITONIC(c0, m0, c2, m2);
         \\        }}
         \\        DEDUP_B(c0, m0, smask);
         \\        const float mc = GROUP_MIN_F(c0);
         \\        if (c0 < INF_F) c0 -= mc;
-        \\        hist_cw[pi * B + lane] = ushort(m0 & 0xFFFFu);
-        \\        hist_par[pi * B + lane] = uchar(m0 >> 16u);
+        \\        hist_cw[pi * B + lane] = BeamWord(m0 & ((1u << W) - 1u));
+        \\        hist_par[pi * B + lane] = uchar(m0 >> W);
         \\        cur_c = c0;
         \\        cur_s = ushort(m0 & smask);
         \\    }}
@@ -2563,9 +2615,9 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    {{
         \\        const uint kc_f = uint(KST[FREE_END & 7u]);
         \\        const uint kn_f = uint(KST[(FREE_END + 1u) & 7u]);
-        \\        const uint smask_f = (1u << (16u - kn_f)) - 1u;
+        \\        const uint smask_f = (1u << (W - kn_f)) - 1u;
         \\        const uint hi_fixed = (FIXED_FIRST > 0u) ? (pin >> (SB_PIN - FIXED_FIRST)) : 0u;
-        \\        const float2 raw_tf = in_t[FREE_END];
+        \\        const float2 raw_tf = pair_target(in_t[FREE_END]);
         \\        const float2 t_f = select(clamp(raw_tf, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_tf) || isinf(raw_tf));
         \\        if (cur_c < INF_F) {{
         \\            for (uint a = 0u; a < N_FREE; a++) {{
@@ -2583,11 +2635,11 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\                    const uint f_fix = (pin >> rem_shift) & ((1u << kc) - 1u);
         \\                    cw = (st_t << kc) | f_fix;
         \\                    v = PAIR_DEC_F(cw * PAIR_MULT);
-        \\                    const float2 raw_tfi = in_t[pi];
+        \\                    const float2 raw_tfi = pair_target(in_t[pi]);
         \\                    const float2 tf = select(clamp(raw_tfi, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_tfi) || isinf(raw_tfi));
         \\                    const float2 df = v - tf;
         \\                    tot = fma(df.y, df.y, fma(df.x, df.x, tot));
-        \\                    st_t = cw & ((1u << (16u - kn)) - 1u);
+        \\                    st_t = cw & ((1u << (W - kn)) - 1u);
         \\                }}
         \\                if (tot < best_tot) {{ best_tot = tot; best_a = a; }}
         \\            }}
@@ -2614,7 +2666,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\        uint cw = (win_s << kc_f) | ((win_a << FIXED_FIRST) | hi_fixed);
         \\        indices[tile * 128u + FREE_END] = ushort(cw);
         \\        ((device float2*)q_tiles)[tile * 128u + FREE_END] = PAIR_DEC_F(cw * PAIR_MULT);
-        \\        uint st_t = cw & ((1u << (16u - kn_f)) - 1u);
+        \\        uint st_t = cw & ((1u << (W - kn_f)) - 1u);
         \\        uint rem_shift = SB_PIN - FIXED_FIRST;
         \\        for (uint pi = FREE_END + 1u; pi < 128u; pi++) {{
         \\            const uint kc = uint(KST[pi & 7u]);
@@ -2624,7 +2676,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\            cw = (st_t << kc) | f_fix;
         \\            indices[tile * 128u + pi] = ushort(cw);
         \\            ((device float2*)q_tiles)[tile * 128u + pi] = PAIR_DEC_F(cw * PAIR_MULT);
-        \\            st_t = cw & ((1u << (16u - kn)) - 1u);
+        \\            st_t = cw & ((1u << (W - kn)) - 1u);
         \\        }}
         \\    }}
         \\    #undef GROUP_BCAST
@@ -2637,7 +2689,7 @@ pub fn warpBeamSource(allocator: std.mem.Allocator, n: u32, beam: u32) ![:0]u8 {
         \\    #undef BITONIC_SORT_F
         \\    #undef PAIR_DEC_F
         \\
-    , .{ beam, beam - 1, lane_shift, tiles_per_tg, top4, p.mult, p.rot, p.mask0, p.mask1, free_end, sb_pin, fixed_first, n_free, dev_bar, dev_bar, dev_bar });
+    , .{ window.bits(), if (wide) "uint" else "ushort", if (wide) "float" else "half", if (wide) "float2" else "half2", beam, beam - 1, lane_shift, tiles_per_tg, top4, if (lookup) "true" else "false", p.mult, p.rot, p.mask0, p.mask1, free_end, sb_pin, fixed_first, n_free, dev_bar, dev_bar, dev_bar });
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 

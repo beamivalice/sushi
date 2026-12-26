@@ -227,7 +227,8 @@ pub const Decode = struct {
         return self.codebook.tabledHashMask() or self.isPair1W18V3();
     }
 
-    /// Beam, WAVA and fast scale use the original rows. Keep those paths where the constants match.
+    /// These rows need table-specific constants and bounded targets. Only the W18
+    /// beam and WAVA shortcuts support them. Fast scale still uses the original rows.
     pub fn needsDensePair(self: Decode, rate: Rate) bool {
         return self.isPair1W18V3() or (self.isPair1V2() and !std.meta.eql(self.pairForRate(rate), pair1Pair(rate)));
     }
