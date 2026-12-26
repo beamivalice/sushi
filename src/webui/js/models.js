@@ -880,7 +880,8 @@
       } else {
         parts.push("Resident in RAM · optional SSD streaming");
       }
-      const biasLabel = bias === "verylow" ? "Very low" : bias;
+      const BIAS_LABELS = { off: "Off", verylow: "Very low", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" };
+      const biasLabel = BIAS_LABELS[bias] ?? bias;
       if (ctx.specMap.has("expert_cache_bias")) parts.push(`Bias: ${biasLabel}`);
       return parts.join(" · ");
     }

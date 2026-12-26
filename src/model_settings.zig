@@ -873,8 +873,7 @@ pub const Fit = struct {
     has_engram_scales: bool = false,
     /// The arch's router favours the experts its cache holds (`ExpertStreamTraits.cache_bias`).
     cache_bias: bool = false,
-    /// The arch auto-calibrates the bias profile per layer (`ExpertStreamTraits.cache_bias_auto`);
-    /// gates the `adaptive` preset, which would otherwise pin a fixed scalar under a live label.
+    /// Mirrors `cache_bias` (`ExpertStreamTraits.cache_bias`) for API compatibility; every `cache_bias` arch supports `auto`.
     cache_bias_auto: bool = false,
     /// The `kv_quant` spellings the cache stores, when it stores fewer than all of them; empty = every width.
     kv_choices: []const []const u8 = &.{},

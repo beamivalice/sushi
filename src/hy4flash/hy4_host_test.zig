@@ -935,10 +935,8 @@ test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E
     try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), hy4_arch.ExpertBiasSpec.routerScoreKind(&bf16_cfg));
     const stq_traits = hy4_arch.expertStream(&stq_cfg);
     try testing.expect(stq_traits.cache_bias);
-    try testing.expect(stq_traits.cache_bias_auto);
     const bf16_traits = hy4_arch.expertStream(&bf16_cfg);
     try testing.expect(!bf16_traits.cache_bias);
-    try testing.expect(!bf16_traits.cache_bias_auto);
 
     // 2. hy4_route biasWidthValid accepts [E] and [2*E] and rejects invalid widths.
     try testing.expect(hy4_types.biasWidthValid(512, 512));

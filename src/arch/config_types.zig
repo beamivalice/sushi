@@ -134,7 +134,6 @@ pub const ExpertStreamTraits = struct {
     tile_major: bool = false,
     stq_experts: bool = false,
     cache_bias: bool = false,
-    cache_bias_auto: bool = false,
     resident_only: bool = false,
 };
 

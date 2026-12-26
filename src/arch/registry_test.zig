@@ -296,7 +296,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
                     const cfg = model.ModelConfig{ .model_type = mt, .expert_layout = layout };
                     const es = vt.config.expert_stream(&cfg);
                     try testing.expect(!es.cache_bias);
-                    try testing.expect(!es.cache_bias_auto);
                     try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) != null);
                 }
             }
@@ -310,7 +309,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
         try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&stq).?);
         try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&mxfp4));
         try testing.expect(vt.config.expert_stream(&stq).cache_bias);
-        try testing.expect(vt.config.expert_stream(&stq).cache_bias_auto);
         try testing.expect(arch_flags.archFlagRefusal(&stq, .{}) == null);
         try testing.expect(!vt.config.expert_stream(&mxfp4).cache_bias);
         try testing.expect(arch_flags.archFlagRefusal(&mxfp4, .{}) != null);
@@ -321,7 +319,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
             const cfg = model.ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4 };
             try testing.expectEqual(eb_contract.RouterScoreKind.pre_softmax_logit, vt.config.router_score_kind.?(&cfg).?);
             try testing.expect(vt.config.expert_stream(&cfg).cache_bias);
-            try testing.expect(vt.config.expert_stream(&cfg).cache_bias_auto);
             try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) == null);
         }
     }
@@ -338,7 +335,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
         defer if (M5Config.ofMut(&nano)) |mc| mc.deinit(testing.allocator);
         try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&nano).?);
         try testing.expect(vt.config.expert_stream(&nano).cache_bias);
-        try testing.expect(vt.config.expert_stream(&nano).cache_bias_auto);
         try testing.expect(arch_flags.archFlagRefusal(&nano, .{}) == null);
 
         const flash_own = try M5Config.parseParamsJson(testing.allocator, m5_fx.flash_config);
@@ -347,7 +343,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
         defer if (M5Config.ofMut(&flash)) |mc| mc.deinit(testing.allocator);
         try testing.expectEqual(eb_contract.RouterScoreKind.signed_logit_with_bias, vt.config.router_score_kind.?(&flash).?);
         try testing.expect(vt.config.expert_stream(&flash).cache_bias);
-        try testing.expect(vt.config.expert_stream(&flash).cache_bias_auto);
         try testing.expect(arch_flags.archFlagRefusal(&flash, .{}) == null);
 
         var probe_own = try M5Config.parseParamsJson(testing.allocator, m5_fx.config);
@@ -366,7 +361,6 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
         try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&stq).?);
         try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&bf16));
         try testing.expect(vt.config.expert_stream(&stq).cache_bias);
-        try testing.expect(vt.config.expert_stream(&stq).cache_bias_auto);
         try testing.expect(arch_flags.archFlagRefusal(&stq, .{}) == null);
         try testing.expect(!vt.config.expert_stream(&bf16).cache_bias);
         try testing.expect(arch_flags.archFlagRefusal(&bf16, .{}) != null);

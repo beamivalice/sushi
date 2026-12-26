@@ -668,7 +668,7 @@ pub const expert_bias_token = @import("../expert_bias/contract.zig").bindModel(E
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const stq = config.expert_layout == .trellis_k4;
-    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .cache_bias_auto = stq, .tile_major = stq, .stq_experts = if (config_file.ofPtr(config)) |c| c.expert_dec != null else false };
+    return .{ .drop_expert = true, .prefetch = true, .cache_bias = stq, .tile_major = stq, .stq_experts = if (config_file.ofPtr(config)) |c| c.expert_dec != null else false };
 }
 
 pub const memory_bill = struct {
