@@ -319,12 +319,23 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const device uint *tiles = (const device uint *)(trellis + (size_t)eid * (size_t)IT * (size_t)OT * (size_t)N) + (col0 / TILE) * PACKED_W;
     \\if constexpr (MB <= 2u) {
     \\  if (nlive <= 8u) { SMAT_RUN(1u); } else { SMAT_RUN(2u); }
-    \\} else {
+    \\} else if constexpr (MB <= 4u) {
     \\  switch ((nlive - 1u) >> 3u) {
     \\    case 0u: SMAT_RUN(1u); break;
     \\    case 1u: SMAT_RUN(2u); break;
     \\    case 2u: SMAT_RUN(3u); break;
     \\    default: SMAT_RUN(4u); break;
+    \\  }
+    \\} else {
+    \\  switch ((nlive - 1u) >> 3u) {
+    \\    case 0u: SMAT_RUN(1u); break;
+    \\    case 1u: SMAT_RUN(2u); break;
+    \\    case 2u: SMAT_RUN(3u); break;
+    \\    case 3u: SMAT_RUN(4u); break;
+    \\    case 4u: SMAT_RUN(5u); break;
+    \\    case 5u: SMAT_RUN(6u); break;
+    \\    case 6u: SMAT_RUN(7u); break;
+    \\    default: SMAT_RUN(8u); break;
     \\  }
     \\}
     \\row = run_end;

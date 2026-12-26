@@ -693,10 +693,11 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
         try mlx.check(mlx.mlx_astype(&out, y, .float32, s));
         return out;
     }
-    const inputs = try gemmInputs(groups, rows, kernels.gemmWindowRows());
-    const slots = inputs.slots;
     const in_dim: c_int = mlx.getShape(x)[1];
     const out_dim: c_int = (if (p.columns) |tiles| tiles.ot else tsh[2]) * 16;
+    const win = kernels.prefillGemmWindowRows(out_dim);
+    const inputs = try gemmInputs(groups, rows, win);
+    const slots = inputs.slots;
     const rate = try kernels.packedRate(tsh[3]);
     const use_i8 = (force_arm orelse .gemm) == .gemm and @rem(in_dim, 128) == 0 and kernels.int8NaxServes(dec, rate, out_dim);
     const out_dt = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
@@ -720,12 +721,12 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
                 break :blk try trunk_gemm.innerDenseColumns(s, prepared, p.trellis, tiles.ot_lo, tiles.ot);
             }
             if (kernels.gemmNaxOn())
-                break :blk try kernels.residentGemmSortedFor(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null, dec);
+                break :blk try kernels.residentGemmSortedFor(s, prepared, null, p.trellis, slots, win, inputs.tab, .pack, tiles, null, dec);
             if (tiles.ot_lo == 0 and tiles.ot == tsh[2])
-                break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
+                break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, win, true, inputs.tab, dec);
             const sub = try sliceTrellisView(s, p.trellis, tiles, .pack);
             defer _ = mlx.mlx_array_free(sub);
-            break :blk try kernels.innerGemmSortedTableFor(s, prepared, sub, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
+            break :blk try kernels.innerGemmSortedTableFor(s, prepared, sub, slots, win, true, inputs.tab, dec);
         }
         if ((force_arm orelse .gemm) == .gemm) {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
@@ -737,7 +738,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
                 else
                     try trunk_gemm.innerDenseGrouped(s, prepared, p.trellis, @intCast(groups));
             }
-            break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
+            break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, win, true, inputs.tab, dec);
         }
         break :blk try kernels.indexedGemvCoopF16For(s, prepared, p.trellis, slots, dec);
     };
