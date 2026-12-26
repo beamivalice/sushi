@@ -33,12 +33,12 @@ const WarmBiasGuard = struct {
 
     fn begin(experts: ?*expert_stream.Engine) WarmBiasGuard {
         const prev = if (experts) |e| e.warming else false;
-        if (experts) |e| e.setWarming(true);
+        if (experts) |e| e.setBiasWarmup(true);
         return .{ .experts = experts, .prev = prev };
     }
 
     fn end(self: WarmBiasGuard) void {
-        if (self.experts) |e| e.setWarming(self.prev);
+        if (self.experts) |e| e.setBiasWarmup(self.prev);
     }
 };
 

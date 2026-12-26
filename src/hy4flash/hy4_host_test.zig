@@ -984,10 +984,36 @@ test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E
         }
     }
 
-    // 4. packDeltaGapRow feeds exact criticalDeltaGap(..., .positive_score_with_bias) into bias_auto.Calibrator
-    //    and sanitizes zero/negative/non-finite inputs cleanly to 0.0 (no NaN/Inf leak).
+    // 4. BiasController.recordSamples (invoked by Engine.biasAutoSampleDelta) with `.positive_score_with_bias`
+    //    records exact criticalDeltaGap directly from Hy4 sigmoid scores + outlier bias + -INFINITY dropped expert.
+    const eb_ctrl = @import("../expert_bias/controller.zig");
     const delta_gap = eb_math.criticalDeltaGap(&scores, &base_bias, b0, .positive_score_with_bias).?;
     try testing.expect(delta_gap > 0.0 and delta_gap <= eb_math.max_critical_delta);
+    var ctrl = eb_ctrl.BiasController.init(testing.allocator, .{
+        .layers = 2,
+        .experts = n_exp,
+        .score_kind = .positive_score_with_bias,
+        .target_delta = eb_preset.CacheBiasScale.unified.medium,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .load_env_profile = false,
+        .use_disk_cache = false,
+    });
+    defer ctrl.deinit();
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 1), ctrl.calibrator.?.counts[1]);
+    try testing.expectApproxEqAbs(delta_gap, ctrl.calibrator.?.samples[1 * eb_auto.samples_per_layer], 1e-6);
+
+    // Warmup suppression (`setWarmup` / `Engine.setBiasWarmup`) blocks synthetic gap samples cleanly.
+    ctrl.setWarmup(true);
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 1), ctrl.calibrator.?.counts[1]);
+    ctrl.setWarmup(false);
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 2), ctrl.calibrator.?.counts[1]);
+
+    // Legacy packDeltaGapRow helper still sanitizes zero/negative/non-finite inputs cleanly to 0.0.
     var gap_row: [n_exp]f32 = undefined;
     hy4_types.packDeltaGapRow(delta_gap, &gap_row);
     var cal = try eb_auto.Calibrator.init(testing.allocator, 2, n_exp);

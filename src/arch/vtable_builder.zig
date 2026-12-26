@@ -18,6 +18,7 @@ const arch_handle = @import("handle.zig");
 const ablation = @import("../ablation.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const chat = @import("../chat_types.zig");
+const expert_bias_contract = @import("../expert_bias/contract.zig");
 const generate_types = @import("../generate_types.zig");
 const hidden_capture = @import("../hidden_capture.zig");
 const kld_abi = @import("../kld_abi.zig");
@@ -205,9 +206,26 @@ fn validateTpContract(comptime Mod: type) void {
         @compileError(@typeName(Mod) ++ " declares TP contract without `pub fn tpConfigDigest`");
 }
 
+fn validateExpertBiasContract(comptime Mod: type) void {
+    const declares_bias = @hasDecl(Mod, "cache_bias_scale") or
+        @hasDecl(Mod, "ExpertBiasSpec") or
+        @hasDecl(Mod, "expert_bias_token");
+    if (!declares_bias) return;
+    if (!@hasDecl(Mod, "ExpertBiasSpec"))
+        @compileError(@typeName(Mod) ++ " declares expert-cache-bias without `pub const ExpertBiasSpec`");
+    if (!@hasDecl(Mod, "expert_bias_token"))
+        @compileError(@typeName(Mod) ++ " declares expert-cache-bias without `pub const expert_bias_token = expert_bias.contract.bindModel(ExpertBiasSpec)`");
+    if (!@hasDecl(Mod, "cache_bias_scale"))
+        @compileError(@typeName(Mod) ++ " declares expert-cache-bias without `pub const cache_bias_scale`");
+    expert_bias_contract.verifyBound(Mod.ExpertBiasSpec, Mod.expert_bias_token);
+    if (!std.meta.eql(Mod.cache_bias_scale, Mod.expert_bias_token.preset_scale))
+        @compileError(@typeName(Mod) ++ ": `cache_bias_scale` must match `ExpertBiasSpec.descriptor.preset_scale`");
+}
+
 fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable {
     _ = host_only;
     comptime validateTpContract(Mod);
+    comptime validateExpertBiasContract(Mod);
     return .{
         .facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else .{},
         .aliases = if (@hasDecl(Mod, "packs") and @hasDecl(Mod.packs, "aliases")) &Mod.packs.aliases else &.{},
@@ -217,6 +235,8 @@ fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable
         .has_draft_rerank = @hasDecl(Mod, "State") and @hasDecl(Mod.State, "buildDraftRerank"),
         .has_cooler_gap = @hasDecl(Mod, "coolerGap"),
         .cache_bias_scale = if (@hasDecl(Mod, "cache_bias_scale")) Mod.cache_bias_scale else null,
+        .expert_bias_token = if (@hasDecl(Mod, "expert_bias_token")) Mod.expert_bias_token else null,
+        .router_score_kind = if (@hasDecl(Mod, "ExpertBiasSpec")) &Mod.ExpertBiasSpec.routerScoreKind else null,
         .serve_defaults = if (@hasDecl(Mod, "serveDefaults")) Mod.serveDefaults(model.ServeDefaults) else .{},
         .release_config = if (@hasDecl(Mod, "release_config")) Mod.release_config else null,
         .cooler_gap = if (@hasDecl(Mod, "coolerGap")) &Mod.coolerGap else null,
