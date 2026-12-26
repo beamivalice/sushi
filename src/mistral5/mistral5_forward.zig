@@ -600,38 +600,58 @@ fn twoMicrobatchSplit(total_rows: usize) usize {
     return ((total_rows / 2) + 16) & ~@as(usize, 31);
 }
 
-fn maxPair1Hidden(blocks: []const W.BlockW, c: *const cfg.Config) u32 {
-    var max_h: u32 = 0;
+const MoeHidden = struct {
+    pair1_h: u32 = 0,
+    ragged_h: u32 = 0,
+};
+
+fn maxMoeHidden(blocks: []const W.BlockW, c: *const cfg.Config) MoeHidden {
+    var out: MoeHidden = .{};
     var has_streamed = false;
     for (blocks) |b| {
         if (b.ffn != .moe) continue;
         switch (b.ffn.moe.bank) {
             .pair1 => |bank| {
                 const eff_h = @max(bank.max_h, bank.canonical_h);
-                if (eff_h > 0) max_h = @max(max_h, @as(u32, @intCast(eff_h)));
+                if (eff_h > 0) out.pair1_h = @max(out.pair1_h, @as(u32, @intCast(eff_h)));
+            },
+            .ragged => |bank| {
+                const eff_h = bank.hiddenPitch();
+                if (eff_h > 0) out.ragged_h = @max(out.ragged_h, @as(u32, @intCast(eff_h)));
+            },
+            .dense => {
+                out.ragged_h = @max(out.ragged_h, c.moe.expert_hidden_dim);
             },
             .streamed => has_streamed = true,
-            else => {},
         }
     }
-    if (max_h == 0 and has_streamed) {
+    if (out.pair1_h == 0 and out.ragged_h == 0 and has_streamed) {
         if (c.pack) |p| {
-            if (p.expert_format == .pair1) max_h = c.moe.expert_hidden_dim;
+            if (p.expert_format == .pair1) {
+                out.pair1_h = c.moe.expert_hidden_dim;
+            } else {
+                out.ragged_h = c.moe.expert_hidden_dim;
+            }
+        } else {
+            out.ragged_h = c.moe.expert_hidden_dim;
         }
     }
-    return max_h;
+    return out;
 }
 
 /// Reusable per-layer free-pool cap during wide prefill so `trimFreeAbove` evicts genuine dead
-/// one-shot size-class sprawl without discarding active layer scratch (`in_proj`, `gdp_z`, `p1`/`ragged`,
-/// including PAIR1's FP32 `up` + INT8 `mid` buffers) that the next block immediately re-allocates via
-/// blocking `MTLDevice.newBufferWithLength:`.
-/// Strictly preserves explicit `SUSHI_OFFLEDGER_POOL_KEEP_MB=0` and respects live `pool_limit`.
+/// one-shot size-class sprawl without discarding active layer scratch (`in_proj`, `gdp_z`,
+/// PAIR1 FP32 `up` + INT8 `mid`, ragged/dense MXFP4 INT8 `hidden` + FP32 `scales`/`pairs`,
+/// and DSA indexer `scores`) that the next block immediately re-allocates via blocking
+/// `MTLDevice.newBufferWithLength:`.
+/// Strictly preserves explicit `SUSHI_OFFLEDGER_POOL_KEEP_MB=0`, never clamps an explicit
+/// `SUSHI_OFFLEDGER_POOL_KEEP_MB` down below itself, and respects live `pool_limit`.
 fn layerPoolKeepBytes(
     base_keep: u64,
     total_rows: usize,
+    cache_pos: usize,
     c: *const cfg.Config,
-    max_pair1_h: u32,
+    moe_h: MoeHidden,
     two_mb: bool,
     pool_limit: ?u64,
 ) u64 {
@@ -639,15 +659,26 @@ fn layerPoolKeepBytes(
     const mb_rows: u64 = @intCast(if (two_mb) (total_rows + 1) / 2 else total_rows);
     const gdp_heads: u64 = c.gdp.n_v_heads;
     const gdp_row_bytes: u64 = gdp_heads * (772 * 2 + 704 * 4);
-    const pair1_row_bytes: u64 = @as(u64, c.moe.top_k) * @as(u64, max_pair1_h) * 5;
+    const pair1_row_bytes: u64 = @as(u64, c.moe.top_k) * @as(u64, moe_h.pair1_h) * 5;
+    const ragged_row_bytes: u64 = @as(u64, c.moe.top_k) * (@as(u64, moe_h.ragged_h) +| @as(u64, moe_h.ragged_h) / 8);
     const moe_row_bytes: u64 = @as(u64, c.dim) * 8 +
         @as(u64, c.hidden_dim) * 4 +
         @as(u64, c.moe.top_k) * @as(u64, c.moe.latent_dim) * 12 +
-        pair1_row_bytes;
-    const est_single = mb_rows *| (gdp_row_bytes +| moe_row_bytes);
+        pair1_row_bytes +
+        ragged_row_bytes;
+    const dsa_score_bytes: u64 = if (c.num_dsa_blocks > 0)
+        @min(mb_rows *| (@as(u64, cache_pos) +| mb_rows) *| 4, 256 << 20)
+    else
+        0;
+    const est_single = mb_rows *| (gdp_row_bytes +| moe_row_bytes) +| dsa_score_bytes;
     const est = if (two_mb) est_single *| 2 else est_single;
-    const max_keep: u64 = if (max_pair1_h > 0) (4096 << 20) else (2048 << 20);
-    var keep = @min(@max(base_keep, est), max_keep);
+    const max_keep: u64 = if (two_mb)
+        (6144 << 20)
+    else if (moe_h.pair1_h > 0 or moe_h.ragged_h > 0)
+        (4096 << 20)
+    else
+        (2048 << 20);
+    var keep = @max(base_keep, @min(est, max_keep));
     if (pool_limit) |limit| {
         keep = @min(keep, @max(base_keep, limit / 3));
     }
@@ -671,8 +702,9 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
         layerPoolKeepBytes(
             api.engine.offledgerPoolKeepBytes(),
             total_rows,
+            r.cache.pos,
             &m.config,
-            maxPair1Hidden(m.weights.blocks, &m.config),
+            maxMoeHidden(m.weights.blocks, &m.config),
             true,
             core.poolLimit(),
         )
@@ -777,17 +809,23 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
         errdefer if (mix_ar_b) |*f| f.deinit();
 
         if (spec.ffn == .none) {
-            // Defer both mixer collectives into `pend_ffn_{a,b}` so `mix_ar_b` stays in flight
-            // across the next layer's microbatch A mixer instead of landing early, returning
-            // `mix_b`'s source buffer to the pool while RDMA still reads it, and tripping a
-            // ~2.4 ms `fence_wait` on layer L+1 microbatch A.
+            // `mix_ar_a` already overlapped 100% with Step 2 (`mix_b`): land it immediately so
+            // `mix_a`'s buffer releases cleanly without an extra `pend_ffn_a` fence on layer L+1.
+            // Defer ONLY `mix_ar_b` into `pend_ffn_b` so `mix_b` stays in flight across layer L+1
+            // microbatch A instead of returning to the pool while RDMA still reads it.
             std.debug.assert(pend_ffn_a == null and pend_ffn_b == null);
-            pend_ffn_a = .{ .flight = mix_ar_a.?, .ffn_conn = weights.attention_connection };
-            mix_ar_a = null;
+            {
+                var ofa: Ops = .{ .s = m.s };
+                defer ofa.deinit();
+                const y_attn_a = try mix_ar_a.?.land(&ofa);
+                mix_ar_a = null;
+                try writeStreams(streams_a, &pending_a, weights.attention_connection, y_attn_a, null, m.config.wide_res.max_forget);
+            }
             pend_ffn_b = .{ .flight = mix_ar_b.?, .ffn_conn = weights.attention_connection };
             mix_ar_b = null;
         } else {
-            // 3. Microbatch A: run pre-mixer routed MoE before landing `mix_ar_a`, then FFN_A -> launch `pend_ffn_a`.
+            // 3. Microbatch A: `mix_ar_a` already overlapped with Step 2 (`mix_b`), so land it
+            //    first to free `mix_a` before `routedPartial`'s peak allocation, then launch `pend_ffn_a`.
             {
                 var ofa: Ops = .{ .s = m.s };
                 defer ofa.deinit();
@@ -812,10 +850,10 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
                         pend_ffn_a = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
                     },
                     .moe => {
-                        const rp = try ba.routedPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null, false);
                         const y_attn_a = try mix_ar_a.?.land(&ofa);
                         mix_ar_a = null;
                         try ba.write(weights.attention_connection, y_attn_a, null);
+                        const rp = try ba.routedPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null, false);
                         const sp = try ba.sharedPartial();
                         const packed_ar = try ofa.concat(&.{ sp, rp.latent_bf16 }, 1);
                         const mw = try Ops.share(rp.weights);
@@ -928,8 +966,9 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         layerPoolKeepBytes(
             api.engine.offledgerPoolKeepBytes(),
             total_rows,
+            r.cache.pos,
             &m.config,
-            maxPair1Hidden(m.weights.blocks, &m.config),
+            maxMoeHidden(m.weights.blocks, &m.config),
             false,
             core.poolLimit(),
         )
@@ -1647,36 +1686,48 @@ test "mistral5 twoMicrobatchSplit balances rows to nearest 32 and keeps both hal
     }
 }
 
-test "mistral5 layerPoolKeepBytes preserves zero opt-out, scales with PAIR1 working set, and respects pool_limit" {
+test "mistral5 layerPoolKeepBytes preserves zero opt-out, scales with PAIR1/MXFP4/DSA working set, and honors explicit overrides" {
     var c = std.mem.zeroes(cfg.Config);
     c.dim = 5632;
     c.hidden_dim = 12288;
+    c.num_dsa_blocks = 12;
     c.gdp = .{ .n_v_heads = 20 };
     c.moe = .{ .top_k = 10, .latent_dim = 1536, .expert_hidden_dim = 7168 };
 
+    const none_h: MoeHidden = .{};
+    const p1_h: MoeHidden = .{ .pair1_h = 7168 };
+    const rag_h: MoeHidden = .{ .ragged_h = 7168 };
     const base: u64 = 384 << 20;
-    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, 0, true, null));
-    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, 7168, true, 16 << 30));
+
+    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, 0, &c, rag_h, true, null));
+    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, 16384, &c, p1_h, true, 16 << 30));
     // Narrow 64-row prefill stays at base floor (384 MiB).
-    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, &c, 0, false, null));
-    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, &c, 7168, false, null));
-    // MXFP4 (max_pair1_h = 0) wide 4.6k prefill raises keep cap above 1 GiB, capped at 2 GiB.
-    const wide_mxfp4 = layerPoolKeepBytes(base, 4598, &c, 0, true, 180 << 30);
-    try std.testing.expect(wide_mxfp4 >= (1024 << 20));
-    try std.testing.expect(wide_mxfp4 <= (2048 << 20));
-    // PAIR1 STQ (max_pair1_h = 7168) includes FP32 up + INT8 mid scratch above 2 GiB (up to 4 GiB)
-    // so `trimFreeAbove` never evicts the ~660 MiB PAIR1 `up` buffer between MoE layers.
-    const wide_pair1 = layerPoolKeepBytes(base, 4598, &c, 7168, true, 180 << 30);
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, 0, &c, none_h, false, null));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, 0, &c, rag_h, false, null));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, 0, &c, p1_h, false, null));
+    // Warm 16k + 2k suffix on ragged MXFP4 includes ragged hidden + DSA indexer scores (> 1 GiB).
+    const warm_rag = layerPoolKeepBytes(base, 2268, 16384, &c, rag_h, true, 180 << 30);
+    const cold_rag_2k = layerPoolKeepBytes(base, 2268, 0, &c, rag_h, true, 180 << 30);
+    try std.testing.expect(warm_rag > cold_rag_2k);
+    try std.testing.expect(warm_rag >= (1024 << 20));
+    // Wide 8k two-microbatch chunk on ragged MXFP4 exceeds old 2 GiB cap (up to 6 GiB) so reusable
+    // hidden/pairs/DSA/GDP buffers stay warm across all 52 layers.
+    const wide_rag_8k = layerPoolKeepBytes(base, 8192, 8192, &c, rag_h, true, 180 << 30);
+    try std.testing.expect(wide_rag_8k > (3072 << 20));
+    try std.testing.expect(wide_rag_8k <= (6144 << 20));
+    // PAIR1 STQ (pair1_h = 7168) scales above 2 GiB on 4.6k and stays capped at 6 GiB on two_mb 16k.
+    const wide_pair1 = layerPoolKeepBytes(base, 4598, 0, &c, p1_h, true, 180 << 30);
     try std.testing.expect(wide_pair1 > (2048 << 20));
-    try std.testing.expect(wide_pair1 <= (4096 << 20));
-    // Very wide prefill stays safely capped at 4 GiB on PAIR1.
-    try std.testing.expectEqual(@as(u64, 4096 << 20), layerPoolKeepBytes(base, 16384, &c, 7168, true, 180 << 30));
+    try std.testing.expectEqual(@as(u64, 6144 << 20), layerPoolKeepBytes(base, 16384, 0, &c, p1_h, true, 180 << 30));
+    // Explicit SUSHI_OFFLEDGER_POOL_KEEP_MB > max_keep is NEVER clamped down below base_keep.
+    const explicit_4g: u64 = 4096 << 20;
+    try std.testing.expectEqual(explicit_4g, layerPoolKeepBytes(explicit_4g, 2048, 0, &c, none_h, false, 180 << 30));
     // Tight headroom clamps safely to pool_limit / 3 (with base_keep floor) for both MXFP4 and PAIR1.
-    try std.testing.expectEqual(@as(u64, 512 << 20), layerPoolKeepBytes(base, 4598, &c, 7168, true, 1536 << 20));
-    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 4598, &c, 7168, true, 900 << 20));
+    try std.testing.expectEqual(@as(u64, 512 << 20), layerPoolKeepBytes(base, 4598, 0, &c, rag_h, true, 1536 << 20));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 4598, 0, &c, p1_h, true, 900 << 20));
 }
 
-test "mistral5 maxPair1Hidden extracts resident max_h and streamed PAIR1 fallback" {
+test "mistral5 maxMoeHidden extracts resident PAIR1, canonical ragged MXFP4, dense, and streamed fallback" {
     var c = std.mem.zeroes(cfg.Config);
     c.moe = .{ .expert_hidden_dim = 7168 };
 
@@ -1685,19 +1736,21 @@ test "mistral5 maxPair1Hidden extracts resident max_h and streamed PAIR1 fallbac
     var b_p1_a: W.BlockW = undefined;
     b_p1_a.ffn = .{ .moe = undefined };
     b_p1_a.ffn.moe.bank = .{ .pair1 = .{ .experts = 256, .width = 1536, .max_h = 6912, .canonical_h = 7168 } };
-    var b_p1_b: W.BlockW = undefined;
-    b_p1_b.ffn = .{ .moe = undefined };
-    b_p1_b.ffn.moe.bank = .{ .pair1 = .{ .experts = 256, .width = 1536, .max_h = 4096, .canonical_h = 4096 } };
+    var b_rag: W.BlockW = undefined;
+    b_rag.ffn = .{ .moe = undefined };
+    b_rag.ffn.moe.bank = .{ .ragged = std.mem.zeroes(@import("mistral5_lossless_kernels.zig").RaggedBank) };
+    b_rag.ffn.moe.bank.ragged.max_h = 5376;
+    b_rag.ffn.moe.bank.ragged.canonical_h = 7168;
     var b_streamed: W.BlockW = undefined;
     b_streamed.ffn = .{ .moe = undefined };
     b_streamed.ffn.moe.bank = .{ .streamed = 0 };
 
-    try std.testing.expectEqual(@as(u32, 0), maxPair1Hidden(&.{b_none}, &c));
-    try std.testing.expectEqual(@as(u32, 4096), maxPair1Hidden(&.{ b_none, b_p1_b }, &c));
-    try std.testing.expectEqual(@as(u32, 7168), maxPair1Hidden(&.{ b_none, b_p1_a, b_p1_b }, &c));
-    try std.testing.expectEqual(@as(u32, 0), maxPair1Hidden(&.{b_streamed}, &c));
+    try std.testing.expectEqual(MoeHidden{}, maxMoeHidden(&.{b_none}, &c));
+    try std.testing.expectEqual(MoeHidden{ .pair1_h = 7168 }, maxMoeHidden(&.{ b_none, b_p1_a }, &c));
+    try std.testing.expectEqual(MoeHidden{ .ragged_h = 7168 }, maxMoeHidden(&.{ b_none, b_rag }, &c));
+    try std.testing.expectEqual(MoeHidden{ .ragged_h = 7168 }, maxMoeHidden(&.{b_streamed}, &c));
     c.pack = .{ .expert_format = .pair1 };
-    try std.testing.expectEqual(@as(u32, 7168), maxPair1Hidden(&.{b_streamed}, &c));
+    try std.testing.expectEqual(MoeHidden{ .pair1_h = 7168 }, maxMoeHidden(&.{b_streamed}, &c));
 }
 
 test "mistral5 split FFN AllReduce env parser and row threshold" {
