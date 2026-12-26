@@ -400,6 +400,20 @@ pub const EngramCtx = struct {
 };
 
 // ── hy4_moe types ──
+/// True when router `bias` carries `[E]` plain biases or `[2*E]` packed `[eff_bias, mult]`.
+pub fn biasWidthValid(bias_len: usize, experts: usize) bool {
+    return experts > 0 and (bias_len == experts or bias_len == 2 * experts);
+}
+
+/// Encodes a single dimensionless critical flip-gap `delta_gap >= 0` into a synthetic `[experts]`
+/// row whose `top1 - top2 == delta_gap` for `Engine.biasAutoSample` (1-line switch to
+/// `Engine.biasAutoSampleDelta` once Wave B2a lands).
+pub fn packDeltaGapRow(delta_gap: f32, out_row: []f32) void {
+    std.debug.assert(out_row.len >= 2);
+    out_row[0] = if (std.math.isFinite(delta_gap) and delta_gap > 0.0) delta_gap else 0.0;
+    @memset(out_row[1..], 0.0);
+}
+
 pub const Pinned = struct { layer: u16, prepared: expert_stream.Prepared };
 
 pub const StreamScratch = struct {
@@ -411,6 +425,9 @@ pub const StreamScratch = struct {
     row_ids: std.ArrayList(u32) = .empty,
     mask_v: std.ArrayList(f32) = .empty,
     penalty: std.ArrayList(f32) = .empty,
+    packed_bias: std.ArrayList(f32) = .empty,
+    cached_map: std.ArrayList(i32) = .empty,
+    gap_scores: std.ArrayList(f32) = .empty,
     in_use: bool = false,
 
     pub fn ensure(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
@@ -429,6 +446,9 @@ pub const StreamScratch = struct {
         self.row_ids.deinit(gpa);
         self.mask_v.deinit(gpa);
         self.penalty.deinit(gpa);
+        self.packed_bias.deinit(gpa);
+        self.cached_map.deinit(gpa);
+        self.gap_scores.deinit(gpa);
         self.* = .{};
     }
 };
@@ -450,6 +470,7 @@ pub const MoeCtx = struct {
     stream_scratch: *StreamScratch,
     last_moe_acc: *?Arr,
     router_bias_host: *const [max_layers]?[]f32,
+    router_bias_b0: *const [max_layers]f32,
     prefetch_lead_rows: u8,
     prefetch_n: u8,
     prefetch_m: u8,

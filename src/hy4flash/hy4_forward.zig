@@ -648,6 +648,15 @@ pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) 
         if (try router_pf_nax.matmulRowMajor(o.s, x, w.weight, 64)) |nax| try o.own(nax) else try linearF32(o, x, w.weight)
     else
         try linearF32(o, x, w.weight);
+    return routeMappedFromLogits(o, logits, w, k, scale, map);
+}
+
+/// Routes precomputed `[T, E]` f32 `logits` using `w.bias` (`[E]` plain or `[2*E]` packed `[eff_bias, mult]`).
+pub fn routeFromLogits(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
+    return (try routeMappedFromLogits(o, logits, w, k, scale, null)).routed;
+}
+
+pub fn routeMappedFromLogits(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) !MappedRoute {
     if (hy4_route.applies(o.s, logits, w.bias, k)) {
         const p = try hy4_route.pick(o.s, logits, w.bias, k, scale, map);
         if (p.slots) |sl| try ownAll(o, &.{ p.picks, p.weights, sl }) else try ownAll(o, &.{ p.picks, p.weights });
@@ -667,7 +676,13 @@ pub fn cacheBiased(o: *Ops, w: Router, pen: ?Arr) !Router {
 
 fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
     const scores = try o.unary(.sigmoid, logits);
-    const choice = try o.binary(.add, scores, try o.cast(w.bias, .float32));
+    const e_dim = api.getShape(logits)[1];
+    const bias_f32 = try o.cast(w.bias, .float32);
+    const choice = if (api.size(w.bias) == @as(usize, @intCast(e_dim)) * 2) blk: {
+        const eff_bias = try o.slice(bias_f32, 0, 0, e_dim);
+        const mult = try o.slice(bias_f32, 0, e_dim, e_dim * 2);
+        break :blk try o.binary(.add, try o.binary(.mul, scores, mult), eff_bias);
+    } else try o.binary(.add, scores, bias_f32);
     const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
     const picks = try o.slice(order, 1, 0, k);
     const picked = try o.own(try api.takeAlongAxis(scores, picks, -1));

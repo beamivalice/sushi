@@ -8,6 +8,7 @@ const tp = @import("../tp_types.zig");
 const log = @import("../log.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const kv_quant = @import("../kv_quant.zig");
+const expert_stream = @import("../expert_stream_types.zig");
 const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_index = @import("hy4_forward_call.zig").index;
 const hy4_row = @import("hy4_forward_call.zig").row;
@@ -24,6 +25,22 @@ const stq_embed = trellis.stq_embed;
 
 const Model = hy4_model.Model;
 const Request = hy4_model.Request;
+
+/// Scoped warmup suppression for `expert_stream` (`bias_auto` / `bias_adaptive`), preserving nested callers.
+const WarmBiasGuard = struct {
+    experts: ?*expert_stream.Engine,
+    prev: bool,
+
+    fn begin(experts: ?*expert_stream.Engine) WarmBiasGuard {
+        const prev = if (experts) |e| e.warming else false;
+        if (experts) |e| e.setWarming(true);
+        return .{ .experts = experts, .prev = prev };
+    }
+
+    fn end(self: WarmBiasGuard) void {
+        if (self.experts) |e| e.setWarming(self.prev);
+    }
+};
 
 pub fn canDryWarm(self: *const Model) bool {
     return plan_api.dryWarmEligibleNow(api.isStream(self.s), self.plans != null or self.recorded != null, tp.on());
@@ -48,6 +65,8 @@ fn seedWarmReq(self: *Model, req_: *Request, need_handover: bool) !void {
         if (need_handover) try self.dryHandover();
         return;
     }
+    const bias_guard = WarmBiasGuard.begin(self.experts);
+    defer bias_guard.end();
     if (self.experts) |e| e.beginForward();
     defer if (self.experts) |e| e.finishForward(1);
     const logits = try self.forward(&.{0});
@@ -62,6 +81,8 @@ const GroupsDraftCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, rows: usi
 /// Runs all Hy4.1-Flash warmup stages (`warmKernels`, `warmJoined`, and when present DFly2.1 `warmDrafter` +
 /// `warmJoinedGroups`) under `sym_i8_gs16` or BF16 KV.
 pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+    const bias_guard = WarmBiasGuard.begin(self.experts);
+    defer bias_guard.end();
     if (canDryWarm(self)) {
         if (self.plans) |p| try p.host.releaseAliasLease();
         const dry_guard = plan_api.DryMakesGuard.begin();
@@ -144,6 +165,8 @@ noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig
                 defer self.warm_grouped = false;
                 const scope = try GemmScope.begin();
                 defer scope.end();
+                const bias_guard = WarmBiasGuard.begin(if (!dry) self.experts else null);
+                defer bias_guard.end();
                 if (!dry) if (self.experts) |e| e.beginForward();
                 defer if (!dry) if (self.experts) |e| e.finishForward(w);
                 const out = try hy4_joined.extendRows(self, segs[0..w]);
@@ -164,6 +187,8 @@ noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: 
     const lent = self.lend(&req_);
     defer lent.end();
     {
+        const bias_guard = WarmBiasGuard.begin(self.experts);
+        defer bias_guard.end();
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
         const logits = try self.forward(&.{0});
@@ -181,6 +206,8 @@ noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: 
     var zeros: [fwd.verify_rows_max]u32 = @splat(0);
     const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, @as(usize, @intCast(fwd.verify_rows_max)) + 1);
     for (start_w..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |w| {
+        const bias_guard = WarmBiasGuard.begin(self.experts);
+        defer bias_guard.end();
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(w);
         const logits = try self.forwardReadout(zeros[0..w], .all);
@@ -223,6 +250,8 @@ noinline fn warmDrafterVerifyBody(self: *Model, kv: kv_quant.KVQuantConfig) !voi
     defer lent.end();
     var zeros: [fwd.verify_rows_max]u32 = @splat(0);
     for (start_w..verify_max + 1) |w| {
+        const bias_guard = WarmBiasGuard.begin(if (!dry) self.experts else null);
+        defer bias_guard.end();
         if (!dry) if (self.experts) |e| e.beginForward();
         defer if (!dry) if (self.experts) |e| e.finishForward(w);
         const logits = try self.forwardReadout(zeros[0..w], .all);
@@ -275,6 +304,8 @@ noinline fn warmExtendGroups(self: *Model, groups: []const hy4_joined.Group, tot
         defer self.warm_grouped = false;
         const scope = try GemmScope.begin();
         defer scope.end();
+        const bias_guard = WarmBiasGuard.begin(if (!dry) self.experts else null);
+        defer bias_guard.end();
         if (!dry) if (self.experts) |e| e.beginForward();
         defer if (!dry) if (self.experts) |e| e.finishForward(total_rows);
         const out = try hy4_joined.extendGroups(self, groups);

@@ -807,13 +807,28 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return false;
 }
 
-/// Calibrated softmax-logit router penalties for `--expert-cache-bias low|medium|high|max`.
-pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
-    .low = 0.20,
-    .medium = 0.50,
-    .high = 1.00,
-    .max = 2.00,
+const expert_bias_preset = @import("../expert_bias/preset.zig");
+const expert_bias_contract = @import("../expert_bias/contract.zig");
+
+/// Unified dimensionless log-weight tolerance scale (`delta in [0, 2.0]`) for `--expert-cache-bias`.
+pub const cache_bias_scale: expert_bias_preset.CacheBiasScale = expert_bias_preset.CacheBiasScale.unified;
+
+pub const ExpertBiasSpec = struct {
+    pub const descriptor: expert_bias_contract.BiasSpecDescriptor = .{
+        .arch = "qwen4",
+        .supports_auto = true,
+        .has_gap_sampler = true,
+        .has_warmup_guard = true,
+        .has_prefix_isolation = true,
+        .preset_scale = cache_bias_scale,
+    };
+
+    pub fn routerScoreKind(_: *const Config) ?expert_bias_contract.RouterScoreKind {
+        return .pre_softmax_logit;
+    }
 };
+
+pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_contract.bindModel(ExpertBiasSpec);
 
 /// A quantized pack drops experts by its usage list; every streamed layout's router can favour the cached experts
 /// with per-layer router-gap auto calibration at every named preset (`low|medium|high|max`).
@@ -1652,4 +1667,22 @@ test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compres
         .owned_bf16 = &owned,
     });
     try std.testing.expect(state.model != null);
+}
+
+test "qwen4 arch ExpertBiasSpec binds comptime expert_bias_token, unified scale, and pre_softmax_logit kind" {
+    const t = std.testing;
+    comptime expert_bias_contract.verifyBound(ExpertBiasSpec, expert_bias_token);
+    try t.expect(expert_bias_token.isValid());
+    try t.expectEqualStrings("qwen4", expert_bias_token.arch);
+    try t.expectEqual(expert_bias_preset.CacheBiasScale.unified, cache_bias_scale);
+    try t.expectEqual(expert_bias_preset.CacheBiasScale.unified, expert_bias_token.preset_scale);
+
+    const exp_cfg: Config = .{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4 };
+    const moe_cfg: Config = .{ .model_type = "qwen4_moe", .expert_layout = .bf16_fused };
+    try t.expectEqual(expert_bias_contract.RouterScoreKind.pre_softmax_logit, ExpertBiasSpec.routerScoreKind(&exp_cfg).?);
+    try t.expectEqual(expert_bias_contract.RouterScoreKind.pre_softmax_logit, ExpertBiasSpec.routerScoreKind(&moe_cfg).?);
+    try t.expect(expertStream(&exp_cfg).cache_bias);
+    try t.expect(expertStream(&exp_cfg).cache_bias_auto);
+    try t.expect(expertStream(&moe_cfg).cache_bias);
+    try t.expect(expertStream(&moe_cfg).cache_bias_auto);
 }

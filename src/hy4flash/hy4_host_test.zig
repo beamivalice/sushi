@@ -913,3 +913,90 @@ test "hy4 kernel_contracts: Chain.steelValuesFits agrees 1:1 with sushi_hy4_stee
     };
     try testing.expect(!catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &solo_w16_targs, &res));
 }
+
+test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E] math, and gap calibration" {
+    const hy4_arch = @import("arch.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const eb_preset = @import("../expert_bias/preset.zig");
+    const eb_contract = @import("../expert_bias/contract.zig");
+    const eb_math = @import("../expert_bias/math.zig");
+    const eb_auto = @import("../expert_bias/bias_auto.zig");
+
+    // 1. Sealed ExpertBiasSpec + expert_bias_token + CacheBiasScale.unified + expertStream auto parity.
+    comptime eb_contract.verifyBound(hy4_arch.ExpertBiasSpec, hy4_arch.expert_bias_token);
+    try testing.expect(hy4_arch.expert_bias_token.isValid());
+    try testing.expectEqualStrings("hy4flash", hy4_arch.expert_bias_token.arch);
+    try testing.expectEqual(eb_preset.CacheBiasScale.unified, hy4_arch.cache_bias_scale);
+    try testing.expectEqual(eb_preset.CacheBiasScale.unified, hy4_arch.expert_bias_token.preset_scale);
+
+    const stq_cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
+    const bf16_cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+    try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, hy4_arch.ExpertBiasSpec.routerScoreKind(&stq_cfg).?);
+    try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), hy4_arch.ExpertBiasSpec.routerScoreKind(&bf16_cfg));
+    const stq_traits = hy4_arch.expertStream(&stq_cfg);
+    try testing.expect(stq_traits.cache_bias);
+    try testing.expect(stq_traits.cache_bias_auto);
+    const bf16_traits = hy4_arch.expertStream(&bf16_cfg);
+    try testing.expect(!bf16_traits.cache_bias);
+    try testing.expect(!bf16_traits.cache_bias_auto);
+
+    // 2. hy4_route biasWidthValid accepts [E] and [2*E] and rejects invalid widths.
+    try testing.expect(hy4_types.biasWidthValid(512, 512));
+    try testing.expect(hy4_types.biasWidthValid(1024, 512));
+    try testing.expect(!hy4_types.biasWidthValid(0, 0));
+    try testing.expect(!hy4_types.biasWidthValid(0, 512));
+    try testing.expect(!hy4_types.biasWidthValid(511, 512));
+    try testing.expect(!hy4_types.biasWidthValid(513, 512));
+    try testing.expect(!hy4_types.biasWidthValid(1536, 512));
+
+    // 3. Hy4 bias distribution with -0.4567 negative outlier (L30) + -INFINITY dropped expert:
+    //    q05 anchor ignores outlier & -INFINITY, and packed [2*E] fma(s, mult, eff_bias) matches applyScoreBias.
+    const n_exp = 21;
+    var base_bias: [n_exp]f32 = undefined;
+    var scores: [n_exp]f32 = undefined;
+    var cached_map: [n_exp]i32 = undefined;
+    for (0..n_exp) |e| {
+        base_bias[e] = 0.01 + 0.002 * @as(f32, @floatFromInt(e));
+        scores[e] = 0.15 + 0.03 * @as(f32, @floatFromInt(e));
+        cached_map[e] = if (e % 3 == 0) @intCast(e) else -1;
+    }
+    base_bias[0] = -0.4567;
+    base_bias[n_exp - 1] = -std.math.inf(f32);
+    var scratch: [n_exp]f32 = undefined;
+    const b0 = eb_math.biasAnchorQ05(&base_bias, &scratch);
+    try testing.expectApproxEqAbs(@as(f32, 0.012), b0, 1e-6);
+
+    var packed_buf: [2 * n_exp]f32 = undefined;
+    const delta = eb_preset.CacheBiasScale.unified.resolve(.medium);
+    eb_math.fillPackedBias(&cached_map, &base_bias, b0, delta, &packed_buf);
+    try testing.expect(std.math.isNegativeInf(packed_buf[n_exp - 1]));
+    try testing.expectEqual(@as(f32, 1.0), packed_buf[2 * n_exp - 1]);
+    for (0..n_exp) |e| {
+        const eff_b = packed_buf[e];
+        const mult = packed_buf[n_exp + e];
+        const got = @mulAdd(f32, scores[e], mult, eff_b);
+        const want = eb_math.applyScoreBias(scores[e], base_bias[e], b0, cached_map[e] >= 0, delta, .positive_score_with_bias);
+        if (std.math.isFinite(base_bias[e])) {
+            try testing.expectApproxEqAbs(want, got, 1e-6);
+        } else {
+            try testing.expect(std.math.isNegativeInf(got));
+            try testing.expect(std.math.isNegativeInf(want));
+        }
+    }
+
+    // 4. packDeltaGapRow feeds exact criticalDeltaGap(..., .positive_score_with_bias) into bias_auto.Calibrator
+    //    and sanitizes zero/negative/non-finite inputs cleanly to 0.0 (no NaN/Inf leak).
+    const delta_gap = eb_math.criticalDeltaGap(&scores, &base_bias, b0, .positive_score_with_bias).?;
+    try testing.expect(delta_gap > 0.0 and delta_gap <= eb_math.max_critical_delta);
+    var gap_row: [n_exp]f32 = undefined;
+    hy4_types.packDeltaGapRow(delta_gap, &gap_row);
+    var cal = try eb_auto.Calibrator.init(testing.allocator, 2, n_exp);
+    defer cal.deinit();
+    cal.addGaps(1, &gap_row, n_exp);
+    try testing.expectEqual(@as(u16, 1), cal.counts[1]);
+    try testing.expectApproxEqAbs(delta_gap, cal.samples[1 * eb_auto.samples_per_layer], 1e-6);
+    for ([_]f32{ 0.0, -0.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |edge| {
+        hy4_types.packDeltaGapRow(edge, &gap_row);
+        for (gap_row) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    }
+}

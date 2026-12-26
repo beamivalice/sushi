@@ -5322,12 +5322,15 @@ pub const route = struct {
         \\#endif
         \\threadgroup float total[1];
         \\ulong key = ~0ul;
+        \\const bool has_mult = (bias_shape[0] == 2 * E);
         \\if (i < uint(E)) {
         \\  float x = logits[size_t(row) * E + i];
         \\  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
         \\  float s = (x < 0) ? y : 1 - y;
         \\  sc[i] = s;
-        \\  float a = -(s + static_cast<float>(bias[i]));
+        \\  float b = static_cast<float>(bias[i]);
+        \\  float biased = has_mult ? metal::fma(s, static_cast<float>(bias[E + i]), b) : (s + b);
+        \\  float a = -biased;
         \\  uint hi = sushi_float_key_nan_high(a);
         \\  key = (ulong(hi) << 32) | ulong(i);
         \\}
