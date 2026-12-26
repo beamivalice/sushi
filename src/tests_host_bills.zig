@@ -63,6 +63,7 @@ test {
     _ = @import("arch/kv_offload.zig");
     _ = @import("arch/traits.zig");
     _ = @import("expert_drop.zig");
+    _ = @import("expert_io_types.zig");
     _ = @import("expert_plan.zig");
     _ = @import("expert_stream/cache.zig");
     _ = @import("expert_stream/bias_auto.zig");

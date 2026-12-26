@@ -84,12 +84,63 @@ pub const FillStats = struct {
     bytes_read: u64 = 0,
     bytes_issued: u64 = 0,
     bytes_bounced: u64 = 0,
+    /// Tile bytes `layout.tileMajor` moved on the CPU while landing them.
     bytes_reshuffled: u64 = 0,
     reads_direct: u64 = 0,
     reads_issued: u64 = 0,
     pread_ns: u64 = 0,
     max_worker_bytes: u64 = 0,
     min_worker_bytes: u64 = 0,
+
+    /// Combines two `FillStats` snapshots (e.g., serving pool + prefetch pool).
+    /// Iterates every field at comptime so newly added `u64` counters are summed automatically
+    /// and any non-`u64` field fails compilation until explicitly handled.
+    pub fn add(self: FillStats, other: FillStats) FillStats {
+        var out: FillStats = .{};
+        const sinfo = @typeInfo(FillStats).@"struct";
+        inline for (sinfo.field_names, sinfo.field_types) |name, FType| {
+            comptime {
+                if (FType != u64) @compileError("FillStats.add: unhandled field type for " ++ name);
+            }
+            if (comptime std.mem.eql(u8, name, "max_worker_bytes")) {
+                out.max_worker_bytes = @max(self.max_worker_bytes, other.max_worker_bytes);
+            } else if (comptime std.mem.eql(u8, name, "min_worker_bytes")) {
+                const self_active = self.max_worker_bytes > 0 or self.min_worker_bytes > 0;
+                const other_active = other.max_worker_bytes > 0 or other.min_worker_bytes > 0;
+                out.min_worker_bytes = if (self_active and other_active)
+                    @min(self.min_worker_bytes, other.min_worker_bytes)
+                else if (self_active)
+                    self.min_worker_bytes
+                else
+                    other.min_worker_bytes;
+            } else {
+                @field(out, name) = @field(self, name) + @field(other, name);
+            }
+        }
+        return out;
+    }
+
+    pub fn addInPlace(self: *FillStats, other: FillStats) void {
+        self.* = self.add(other);
+    }
+
+    /// Saturating counter delta (`self -| prev`) across every additive counter field;
+    /// worker extrema are preserved from `self`.
+    pub fn sub(self: FillStats, prev: FillStats) FillStats {
+        var out: FillStats = .{};
+        const sinfo = @typeInfo(FillStats).@"struct";
+        inline for (sinfo.field_names, sinfo.field_types) |name, FType| {
+            comptime {
+                if (FType != u64) @compileError("FillStats.sub: unhandled field type for " ++ name);
+            }
+            if (comptime std.mem.eql(u8, name, "max_worker_bytes") or std.mem.eql(u8, name, "min_worker_bytes")) {
+                @field(out, name) = @field(self, name);
+            } else {
+                @field(out, name) = @field(self, name) -| @field(prev, name);
+            }
+        }
+        return out;
+    }
 };
 
 pub const SlabState = enum {
@@ -265,3 +316,53 @@ pub const IoPoolClient = struct {
         return call_mod.call("eio_ioPoolReadOne", .{ @as(*anyopaque, @ptrCast(self)), fd, dst, offset });
     }
 };
+
+test "fillStats: FillStats.add exhaustively sums every counter field and merges worker extrema" {
+    const t = std.testing;
+    const sinfo = @typeInfo(FillStats).@"struct";
+    var a: FillStats = .{};
+    var b: FillStats = .{};
+    inline for (sinfo.field_names, 0..) |name, idx| {
+        @field(a, name) = 100 * (idx + 1) + 7;
+        @field(b, name) = 1000 * (idx + 1) + 13;
+    }
+    a.max_worker_bytes = 4096;
+    a.min_worker_bytes = 1024;
+    b.max_worker_bytes = 8192;
+    b.min_worker_bytes = 512;
+
+    const sum = a.add(b);
+    var in_place = a;
+    in_place.addInPlace(b);
+    try t.expectEqual(sum, in_place);
+
+    inline for (sinfo.field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "max_worker_bytes")) {
+            try t.expectEqual(@as(u64, 8192), @field(sum, name));
+        } else if (comptime std.mem.eql(u8, name, "min_worker_bytes")) {
+            try t.expectEqual(@as(u64, 512), @field(sum, name));
+        } else {
+            try t.expectEqual(@field(a, name) + @field(b, name), @field(sum, name));
+        }
+    }
+
+    // Adding an empty pool must preserve active min_worker_bytes instead of crushing it to 0.
+    const empty: FillStats = .{};
+    try t.expectEqual(a, a.add(empty));
+    try t.expectEqual(b, empty.add(b));
+
+    // Saturating delta restores `b`'s counter contributions while preserving `sum`'s extrema.
+    const delta = sum.sub(a);
+    inline for (sinfo.field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "max_worker_bytes") or std.mem.eql(u8, name, "min_worker_bytes")) {
+            try t.expectEqual(@field(sum, name), @field(delta, name));
+        } else {
+            try t.expectEqual(@field(b, name), @field(delta, name));
+        }
+    }
+    // Underflow saturates at zero.
+    const under = a.sub(sum);
+    try t.expectEqual(@as(u64, 0), under.bytes_read);
+    try t.expectEqual(@as(u64, 0), under.reads_issued);
+    try t.expectEqual(@as(u64, 0), under.pread_ns);
+}

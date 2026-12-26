@@ -867,13 +867,12 @@ pub const Engine = struct {
     pub fn fillStats(self: *const Engine) io_mod.FillStats {
         var out: io_mod.FillStats = if (self.io_pool) |p| p.stats() else .{};
         if (self.prefetcher) |pf| {
-            const more = pf.pool.stats();
-            out.bytes_read += more.bytes_read;
-            out.bytes_bounced += more.bytes_bounced;
-            out.bytes_reshuffled += more.bytes_reshuffled;
+            out.addInPlace(pf.pool.stats());
         }
-        out.bytes_read += self.bulk_bytes_read;
-        out.bytes_issued += self.bulk_bytes_read;
+        out.addInPlace(.{
+            .bytes_read = self.bulk_bytes_read,
+            .bytes_issued = self.bulk_bytes_read,
+        });
         return out;
     }
 

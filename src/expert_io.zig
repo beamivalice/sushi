@@ -282,18 +282,7 @@ pub const FillPlan = struct {
     }
 };
 
-pub const FillStats = struct {
-    bytes_read: u64 = 0,
-    bytes_issued: u64 = 0,
-    bytes_bounced: u64 = 0,
-    /// Tile bytes `layout.tileMajor` moved on the CPU while landing them.
-    bytes_reshuffled: u64 = 0,
-    reads_direct: u64 = 0,
-    reads_issued: u64 = 0,
-    pread_ns: u64 = 0,
-    max_worker_bytes: u64 = 0,
-    min_worker_bytes: u64 = 0,
-};
+pub const FillStats = @import("expert_io_types.zig").FillStats;
 
 pub const FillPriority = enum {
     /// Foreground serving fill: announces P0 to `ssd_io_governor` so background prefetch and P2 flushes yield.
@@ -1202,8 +1191,6 @@ pub const ImportedOperand = struct {
     data_ptr: ?*const anyopaque,
     host_ptr: *const anyopaque,
 };
-
-
 
 fn payloadRelease(raw: ?*anyopaque) callconv(.c) void {
     const payload: *ImportPayload = @ptrCast(@alignCast(raw orelse return));
