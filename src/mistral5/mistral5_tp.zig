@@ -1864,6 +1864,7 @@ test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-tr
     const grp_dec = try readFrame(ForwardGroupEntry, &grp_buf);
     try t.expectEqual(rid, joinU64(grp_dec.rid_lo, grp_dec.rid_hi));
     try t.expectEqual(@as(u32, 5), grp_dec.ids_len);
+    try expectError(error.Mistral5InvalidTpPayload, readFrame(ForwardGroupEntry, grp_buf[0 .. forward_group_entry_words - 1]));
 
     var pf_buf: [forward_prefill_group_entry_words]u32 = undefined;
     writeFrame(ForwardPrefillGroupEntry, &pf_buf, .{
@@ -1879,6 +1880,7 @@ test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-tr
     try t.expectEqual(@as(u32, 8192), pf_dec.goal);
     try t.expectEqual(@as(u32, 1), pf_dec.do_reset);
     try t.expectEqual(@as(u32, 128), pf_dec.rows);
+    try expectError(error.Mistral5InvalidTpPayload, readFrame(ForwardPrefillGroupEntry, pf_buf[0 .. forward_prefill_group_entry_words - 1]));
 }
 
 test "mistral5 TP SnapTracker refcounts shared, leaned, released, and freed checkpoints without leaks" {

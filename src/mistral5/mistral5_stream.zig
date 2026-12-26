@@ -553,10 +553,8 @@ pub fn collectHitsFirst(
     seen: []bool,
     out_unique: []u16,
 ) !usize {
-    var local_buf: [512]LocalExpertId = undefined;
-    const n = try collectLocalHitsFirst(ids, @intCast(num_experts), cached_mask, seen, local_buf[0..out_unique.len], false);
-    for (local_buf[0..n], out_unique[0..n]) |e, *dst| dst.* = e.asU16();
-    return n;
+    const n_exp = std.math.cast(u16, num_experts) orelse return error.ExpertOutOfRange;
+    return collectHitsFirstTyped(u16, ids, n_exp, cached_mask, seen, out_unique, false);
 }
 
 fn collectLocalHitsFirst(
@@ -565,6 +563,18 @@ fn collectLocalHitsFirst(
     cached_mask: []const bool,
     seen: []bool,
     out_unique: []LocalExpertId,
+    allow_sentinel: bool,
+) !usize {
+    return collectHitsFirstTyped(LocalExpertId, ids, num_experts, cached_mask, seen, out_unique, allow_sentinel);
+}
+
+fn collectHitsFirstTyped(
+    comptime OutT: type,
+    ids: []const u32,
+    num_experts: u16,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []OutT,
     allow_sentinel: bool,
 ) !usize {
     const n_exp: usize = num_experts;
@@ -578,7 +588,7 @@ fn collectLocalHitsFirst(
         if (seen[e]) continue;
         seen[e] = true;
         if (cached_mask[e]) {
-            out_unique[hits_n] = local;
+            out_unique[hits_n] = if (OutT == LocalExpertId) local else local.asU16();
             hits_n += 1;
         } else {
             misses_n += 1;
@@ -593,7 +603,7 @@ fn collectLocalHitsFirst(
         if (!seen[e]) continue;
         seen[e] = false;
         if (!cached_mask[e]) {
-            out_unique[pos] = local;
+            out_unique[pos] = if (OutT == LocalExpertId) local else local.asU16();
             pos += 1;
         }
     }
@@ -3357,4 +3367,11 @@ test "mistral5_stream: branded GlobalExpertId, LocalExpertId, and CacheSlotId en
     const active = CacheSlotId.fromCacheMapping(19);
     try t.expectEqual(@as(u32, 19), active.raw());
     try t.expectEqual(@as(u32, 19), active.toGpuU32(64));
+
+    // Public collectHitsFirst accepts oversized caller scratch slices (> 512) without panicking.
+    var cached = [_]bool{ false, true, false, true };
+    var seen = [_]bool{ false, false, false, false };
+    var big_out: [600]u16 = undefined;
+    const n_uniq = try collectHitsFirst(&.{ 2, 3, 0, 1, 2 }, 4, &cached, &seen, &big_out);
+    try t.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, big_out[0..n_uniq]);
 }
