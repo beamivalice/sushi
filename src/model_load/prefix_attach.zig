@@ -1129,9 +1129,9 @@ test "rearmDiskTier: media identity distinguishes foreign vision disk entries fr
     // Re-arming must mark text-only `toks_a` dirty (not covered by the foreign vision disk entry),
     // while keeping same-vision `toks_a` and text-only `toks_b` clean.
     try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, cfg_s, "test"));
-    try testing.expect(hc.entries.items[0].disk_dirty);
-    try testing.expect(!hc.entries.items[1].disk_dirty);
-    try testing.expect(!hc.entries.items[2].disk_dirty);
+    try testing.expect(hc.entries.items[0].isDiskDirty());
+    try testing.expect(!hc.entries.items[1].isDiskDirty());
+    try testing.expect(!hc.entries.items[2].isDiskDirty());
     try testing.expectEqual(@as(u64, 1), hc.lazy_deferred_commits);
 }
 

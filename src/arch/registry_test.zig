@@ -157,13 +157,13 @@ test "built arches expose their ubench modules through the registry" {
 }
 
 const known_sched_hooks = [_][]const u8{
-    "facts",              "batches",              "rowCap",                          "row_cap_override",          "max_concurrent_slots", "modelBatches",     "padsBatch",                "batchArm",
-    "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
-    "mtpGroupable",       "initRequest",          "checkKvQuant",                    "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
-    "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
-    "writeThrough",       "thoughtGrid",          "armThoughtPoint",                 "armDecodeEndPoint",       "takeDecodeEndPoint",   "afterSpecBlock",   "endRequest",               "resetForRetry",    "flushResident",            "logCheckpointsKept",
-    "prepare_commit_label", "cancelled_entry_label", "rows_company_min",             "joined_rows_min",           "parkState",            "parkedBesideLive", "restorePause",             "restoreResume",
-    "allowsHostedNarrow", "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens",          "forwardPrefillRows",
+    "facts",         "batches",            "rowCap",               "row_cap_override",                "max_concurrent_slots",  "modelBatches",     "padsBatch",                "batchArm",
+    "readyToBatch",  "coolerRows",         "sampleJoinedRows",     "observeBatchedTick",              "batchedForward",        "rowsForward",      "plannerObservesPlainRows", "tickClass",
+    "mtpGroupable",  "initRequest",        "checkKvQuant",         "coldLoadBill",                    "modelStateBytes",       "parkedStateBytes", "releaseParked",            "commitsAtCull",
+    "prepareCommit", "publishLive",        "commitOwn",            "cancelledNeedsCheckpoints",       "handoffHistory",        "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
+    "writeThrough",  "thoughtGrid",        "armThoughtPoint",      "armDecodeEndPoint",               "takeDecodeEndPoint",    "afterSpecBlock",   "endRequest",               "resetForRetry",
+    "flushResident", "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label",           "rows_company_min",      "joined_rows_min",  "parkState",                "parkedBesideLive",
+    "restorePause",  "restoreResume",      "allowsHostedNarrow",   "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens",  "forwardPrefillRows",
 };
 
 const internal_sched_exports = [_][]const u8{
@@ -171,11 +171,13 @@ const internal_sched_exports = [_][]const u8{
     "groupBudget",
     "allocateDraftWidthsWithFloor",
     "groupCostPolicy",
+    "groupCostPolicyFor",
     "PackedLayout",
     "slotCopyEligible",
     "plainGreedyBatchEligible",
     "verifyGreedyBatchEligible",
     "costPolicyFor",
+    "costPolicyForTp",
     "GroupTraits",
 };
 
