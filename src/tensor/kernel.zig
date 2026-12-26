@@ -384,6 +384,7 @@ pub var grant_cap_name: []const u8 = "";
 pub const TestPtrs = struct {
     grant_cap: *usize,
     grant_cap_name: *[]const u8,
+    refused_threads: *usize,
 };
 
 pub fn testPtrs() TestPtrs {
@@ -393,7 +394,7 @@ pub fn testPtrs() TestPtrs {
         const Fn = @TypeOf(testPtrs);
         return uc.callTyped("sushi_cooler_test_kernel_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
     }
-    return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name };
+    return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name, .refused_threads = &refused_threads };
 }
 
 /// The threadgroup limit of the pipeline a launch refused for.
@@ -669,14 +670,30 @@ fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max
     }
 }
 
+fn grantedThreads(name: []const u8, pipeline: metal.Pipeline) usize {
+    return if (comptime build_options.test_seams)
+        (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
+    else
+        pipeline.max_threads;
+}
+
+/// Maximum threads per threadgroup granted to `def`'s pipeline for `(inputs, cfg)`.
+pub fn maxThreads(def: *Def, inputs: []const *Tensor, cfg: *Config) LaunchError!usize {
+    if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len) return error.TensorShape;
+    if (inputs.len > max_inputs or cfg.n_out > max_outputs) return error.TensorShape;
+    if (core.dryNoPipeline()) return grantedThreads(def.name, core.dry_pipeline);
+    const made = pipelineOf(def, inputs, cfg) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => |other| @as(LaunchError, @errorCast(other)),
+    };
+    return grantedThreads(def.name, made);
+}
+
 fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int) LaunchError!void {
     if (group[0] <= 0 or group[1] <= 0 or group[2] <= 0) return error.TensorShape;
     const t01 = std.math.mul(usize, @intCast(group[0]), @intCast(group[1])) catch return error.ThreadGroupTooLarge;
     const threads = std.math.mul(usize, t01, @intCast(group[2])) catch return error.ThreadGroupTooLarge;
-    const granted = if (comptime build_options.test_seams)
-        (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
-    else
-        pipeline.max_threads;
+    const granted = grantedThreads(name, pipeline);
     if (threads > granted) {
         refused_limit = granted;
         refused_threads = threads;
@@ -816,4 +833,3 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
 
     try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group);
 }
-

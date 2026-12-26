@@ -58,6 +58,7 @@ pub const fns = struct {
     pub const api_launchInPlace = api.launchInPlace;
     pub const api_launchInto = api.launchInto;
     pub const api_maxAxis = api.maxAxis;
+    pub const api_maxThreads = api.maxThreads;
     pub const api_putAlongAxis = api.putAlongAxis;
     pub const api_quantizedMatmul = api.quantizedMatmul;
     pub const api_reshape = api.reshape;
