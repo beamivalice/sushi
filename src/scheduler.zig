@@ -1185,6 +1185,9 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
 pub const flushDeferredPoolReturn = queue_ops.flushDeferredPoolReturn;
 pub const evictAllDecodingForTpLoss = queue_ops.evictAllDecodingForTpLoss;
 pub const handleStaticTpLossWith = inference_loop_ops.handleStaticTpLossWith;
+pub fn syncParkedModel(model: *LoadedModel) void {
+    PrefixBridge.syncParked(model);
+}
 const evictFailedSsmGroupSlots = queue_ops.evictFailedSsmGroupSlots;
 const evictFailedSsmGroupSlotsWith = queue_ops.evictFailedSsmGroupSlotsWith;
 

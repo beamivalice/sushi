@@ -295,13 +295,13 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                 defer sch.parked = false;
                 const poll_tp = shouldPollStaticTpIdle();
                 const tp_poll_ns: u64 = if (poll_tp) tp.LEADER_IDLE_HEALTH_POLL_NS else std.math.maxInt(u64);
-                if (effectiveGpuWarmParkNs(if (warm_since) |sw| sw.read() else null, warm_ns)) |park_ns| {
-                    const warm_rem: u64 = if (warm_since) |sw| blk: {
-                        const el = sw.read();
-                        const next_due = last_warm_tick_ns +| park_ns;
-                        break :blk if (el >= next_due) 0 else next_due - el;
-                    } else park_ns;
-                    const wait_ns = @min(@max(warm_rem, 1), tp_poll_ns);
+                const warm_el = if (warm_since) |sw| sw.read() else null;
+                if (effectiveGpuWarmParkNs(warm_el, warm_ns)) |park_ns| {
+                    const tick_ns = effectiveGpuWarmParkNs(0, warm_ns) orelse park_ns;
+                    const wait_ns = if (warm_el) |el|
+                        gpuWarmNextWaitNs(el, last_warm_tick_ns, tick_ns, warm_ns, tp_poll_ns)
+                    else
+                        @min(park_ns, tp_poll_ns);
                     const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
                         .raw = .fromNanoseconds(@intCast(wait_ns)),
                         .clock = .awake,
@@ -316,7 +316,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                         }
                         if (!scheduler_mod.hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
                             const el = if (warm_since) |sw| sw.read() else 0;
-                            if (el >= last_warm_tick_ns +| park_ns and gpuWarmTickDue(false, if (warm_since) |sw| sw.read() else null, warm_ns)) {
+                            if (el >= last_warm_tick_ns +| tick_ns and gpuWarmTickDue(false, if (warm_since) |sw| sw.read() else null, warm_ns)) {
                                 if (warm_ticks == 0) log.debug("[gpu-warm] keeping the GPU awake for {d} s\n", .{warm_secs});
                                 warm_ticks += 1;
                                 last_warm_tick_ns = el;
@@ -436,6 +436,14 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     scheduler_mod.flushImatrixCaptures(sch);
 }
 
+/// Computes the next park duration inside the GPU warm window using the fixed warm tick stride
+/// `tick_ns` (never shrinking near `warm_ns`), preventing Zeno rapid-fire warm ticks in the final 500 ms.
+pub fn gpuWarmNextWaitNs(idle_ns: u64, last_tick_ns: u64, tick_ns: u64, warm_ns: u64, tp_poll_ns: u64) u64 {
+    const next_due = @min(last_tick_ns +| tick_ns, warm_ns);
+    const warm_rem = if (idle_ns >= next_due) 0 else next_due - idle_ns;
+    return @min(@max(warm_rem, 1), tp_poll_ns);
+}
+
 /// True when an idle static-TP leader should poll RDMA QP and side-channel health while parked.
 fn shouldPollStaticTpIdle() bool {
     return !runtime_state.shared().adaptive_tp and tp.shouldPollIdleHealth();
@@ -465,13 +473,19 @@ fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
     sch.registry.mutex.unlock(sch.io);
     const prev_timeout_ns = tp.setCollectiveTimeoutNs(post_reconnect_reset_timeout_ns, true);
     defer _ = tp.setCollectiveTimeoutNs(prev_timeout_ns, false);
+    var cleared_ram = false;
+    defer if (cleared_ram) scheduler_mod.publishHotCacheResidency(sch);
     for (ready_models[0..n_models]) |lm| {
-        if (lm.prefix_cache) |*hc| hc.clearRamEntries("tp_reconnect");
-        if (lm.handle) |h| {
-            const turn = arch_handle.turnFor(h, lm.config);
-            defer turn.end();
-            try arch_handle.resetCache(h);
+        const turn = arch_handle.turnFor(lm.handle, lm.config);
+        defer turn.end();
+        if (lm.prefix_cache) |*hc| {
+            if (hc.entries.items.len > 0) {
+                hc.clearRamEntries("tp_reconnect");
+                scheduler_mod.syncParkedModel(lm);
+                cleared_ram = true;
+            }
         }
+        if (lm.handle) |h| try arch_handle.resetCache(h);
     }
 }
 
@@ -506,6 +520,18 @@ pub fn handleStaticTpLossWith(
         scheduler_mod.endPrefillPass(sch, slot);
     }
     scheduler_mod.evictAllDecodingForTpLoss(sch);
+    // Drain any already-queued cleanup/abandoned slots while `tp.isLost()` is still true so no
+    // pre-reconnect prefix-cache checkout or `tp_led` request survives into `clearRamEntries` or resume.
+    sch.drainCleanupQueue();
+    const abandoned_before_reconnect: ?*Slot = blk: {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        const a = sch.abandoned;
+        sch.abandoned = null;
+        break :blk a;
+    };
+    scheduler_mod.destroyAbandoned(abandoned_before_reconnect);
+    if (abandoned_before_reconnect != null) scheduler_mod.flushDeferredPoolReturn(sch);
     if (mlx.engine.recoverTickState()) |recovered| {
         log.warn("[engine] recovered {s} after TP link loss\n", .{recovered});
     }

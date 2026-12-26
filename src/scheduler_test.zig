@@ -6965,3 +6965,25 @@ test "static TP leader handleStaticTpLossWith reconnects, resets state, or falls
     try testing.expectEqual(@as(u32, 0), State.post_reset_calls);
     try testing.expectEqual(@as(u32, 0), State.fatal_calls.load(.acquire));
 }
+
+test "gpuWarmNextWaitNs preserves fixed 500ms warm cadence near warm_ns without Zeno rapid-fire" {
+    const ms = std.time.ns_per_ms;
+    const warm_ns: u64 = 30_000 * ms;
+    const tick_ns: u64 = 500 * ms;
+    const tp_poll_ns: u64 = 150 * ms;
+    const inf: u64 = std.math.maxInt(u64);
+
+    // Mid-window on TP leader: capped by 150 ms idle poll, then aligns to the 500 ms warm tick.
+    try testing.expectEqual(150 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(0, 0, tick_ns, warm_ns, tp_poll_ns));
+    try testing.expectEqual(150 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(150 * ms, 0, tick_ns, warm_ns, tp_poll_ns));
+    try testing.expectEqual(50 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(450 * ms, 0, tick_ns, warm_ns, tp_poll_ns));
+
+    // Final 500 ms of warm window: never shrinks tick stride toward 1 ns (Zeno rapid-fire).
+    try testing.expectEqual(150 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_650 * ms, 29_500 * ms, tick_ns, warm_ns, tp_poll_ns));
+    try testing.expectEqual(150 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_800 * ms, 29_500 * ms, tick_ns, warm_ns, tp_poll_ns));
+    try testing.expectEqual(50 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_950 * ms, 29_500 * ms, tick_ns, warm_ns, tp_poll_ns));
+
+    // Non-TP server: sleeps the exact remaining 500 ms to warm_ns in one wait.
+    try testing.expectEqual(500 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_500 * ms, 29_500 * ms, tick_ns, warm_ns, inf));
+    try testing.expectEqual(200 * ms, scheduler.inference_loop_mod.gpuWarmNextWaitNs(29_800 * ms, 29_500 * ms, tick_ns, warm_ns, inf));
+}

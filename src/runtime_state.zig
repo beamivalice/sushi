@@ -249,13 +249,18 @@ fn wiredMarginBytesWithDefault(default_bytes: u64) u64 {
     return setting_source.resolve(u64, st.wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
 }
 
-pub fn resolvedTpReconnectMs() u32 {
-    if (shared().tp_reconnect_ms_flag) |ms| return ms;
-    if (std.c.getenv("SUSHI_TP_RECONNECT_MS")) |raw| {
-        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+pub fn parseTpReconnectMs(flag: ?u32, env_raw: ?[]const u8) u32 {
+    if (flag) |ms| return ms;
+    if (env_raw) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
         if (std.fmt.parseInt(u32, s, 10)) |ms| return ms else |_| {}
     }
     return DEFAULT_TP_RECONNECT_MS;
+}
+
+pub fn resolvedTpReconnectMs() u32 {
+    const env_raw: ?[]const u8 = if (std.c.getenv("SUSHI_TP_RECONNECT_MS")) |raw| std.mem.span(raw) else null;
+    return parseTpReconnectMs(shared().tp_reconnect_ms_flag, env_raw);
 }
 
 pub fn wiredMarginBytes() u64 {

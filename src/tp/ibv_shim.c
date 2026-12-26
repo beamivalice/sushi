@@ -317,10 +317,12 @@ int ibv_shim_qp_in_error(ibv_shim_qp* qp) {
     struct ibv_qp_init_attr init_attr;
     memset(&attr, 0, sizeof(attr));
     memset(&init_attr, 0, sizeof(init_attr));
+    errno = 0;
     int rc = g_ibv.query_qp(qp, &attr, IBV_QP_STATE, &init_attr);
-    if (rc != 0 && errno == EINTR) {
+    if (rc != 0 && (rc == EINTR || errno == EINTR)) {
         memset(&attr, 0, sizeof(attr));
         memset(&init_attr, 0, sizeof(init_attr));
+        errno = 0;
         rc = g_ibv.query_qp(qp, &attr, IBV_QP_STATE, &init_attr);
     }
     if (rc != 0) {

@@ -2077,11 +2077,18 @@ test "--tp-reconnect-ms parses 0 and positive ms, rejects invalid values, and ou
     const prev_flag = runtime_state.shared().tp_reconnect_ms_flag;
     defer runtime_state.shared().tp_reconnect_ms_flag = prev_flag;
 
-    // Default (when flag and env unset) is 5000 ms.
+    // Default (when flag and env unset) is 5000 ms; env parses 0 / positive ms and flag outranks env.
     runtime_state.shared().tp_reconnect_ms_flag = null;
     if (std.c.getenv("SUSHI_TP_RECONNECT_MS") == null) {
         try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.resolvedTpReconnectMs());
     }
+    try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.parseTpReconnectMs(null, null));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(null, "0"));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(null, " 0 \n"));
+    try std.testing.expectEqual(@as(u32, 1234), runtime_state.parseTpReconnectMs(null, "1234"));
+    try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.parseTpReconnectMs(null, "bogus"));
+    try std.testing.expectEqual(@as(u32, 7500), runtime_state.parseTpReconnectMs(7500, "0"));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(0, "9000"));
 
     // Valid values: 0 (immediate fail-fast) and positive ms.
     {
