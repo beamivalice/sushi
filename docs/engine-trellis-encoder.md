@@ -59,7 +59,7 @@ steps per tile) with a 16-bit (or 18-bit) window state:
 
 The host stores the winning branch in a `u16` because K5 has 1,024 choices. The predecessor is `cw >> kc` even
 when consecutive steps add more bits than the window holds. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
-Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
+Metal search with f32 scoring by default. For these rows, the CPU and GPU bound search targets to ±11 and
 map NaN to zero. With decoded weights below four in magnitude, the worst path costs at most
 `256 × (11 + 4)² = 57,600` before rounding. This keeps a spike from saturating every f16 path.
 Reported reconstruction error still uses the original input.
@@ -83,6 +83,26 @@ At K2, a single tile has 16,384 states. Even one row takes 32 KiB. Using the exi
 buffer lets four tiles share a lookup. A device memory barrier makes the previous step visible before
 the next step reads it. For a single row in threadgroup memory, a barrier protects the reads before
 any lane overwrites a cost. The tile stride and padding follow the same plan through packing.
+
+### Optional W18 shortcuts
+
+For `pair1-w18-v3` at K2 through K5 and mixed-window `pair1-v2` at K3 through K5, Bento keeps
+the two-pass result unless you enable a shortcut. Both shortcuts can change the packed weights.
+The decoder and file format stay the same. Legacy rows keep their existing settings.
+
+* Set `SUSHI_ENCODER_PAIR1_WAVA=24` for a 24-pair warm-up. The wrap-around Viterbi algorithm
+  scores all candidates in FP32, stores FP16 path costs and retries tiles that fail to close
+  with a pinned pass. It uses the same lookup table and batch thresholds as two-pass search.
+  A separate row preserves the initial costs for traceback. The warm-up accepts 8 to 64 pair steps.
+  With `1`, Bento chooses 20, 16, 12 or 8 steps as `n` reaches 32, 36, 48 or 72. With `0` or
+  a nondefault pin length, Bento skips WAVA.
+* Set `SUSHI_ENCODER_PAIR1_BEAM` to 16, 32, 64 or 128 to keep a limited set of paths. Beam
+  takes precedence over WAVA. `SUSHI_ENCODER_PAIR1_BEAM_COLD` overrides the width through K2.5.
+  At K3 and above, widths 16 and 32 share the dense lookup table. W18 keeps all 18 bits of each
+  codeword in a 32-bit traceback entry. Narrow beams can raise error
+  substantially. At high rates a wide beam can take longer than two passes.
+
+Both paths use the selected codebook and scoring mode. `SUSHI_ENCODER_PAIR1_FP16` only affects W16.
 
 ### W16 search
 
