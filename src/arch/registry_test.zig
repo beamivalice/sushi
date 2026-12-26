@@ -290,11 +290,16 @@ test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale
             try testing.expectEqual(eb_preset.CacheBiasScale.unified, vt.config.expert_bias_token.?.preset_scale);
         } else {
             try testing.expect(!has_tok);
-            const cfg = model.ModelConfig{ .model_type = M.model_types[0] };
-            const es = vt.config.expert_stream(&cfg);
-            try testing.expect(!es.cache_bias);
-            try testing.expect(!es.cache_bias_auto);
-            try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) != null);
+            const Layout = @TypeOf((model.ModelConfig{}).expert_layout);
+            for (M.model_types) |mt| {
+                for (std.meta.tags(Layout)) |layout| {
+                    const cfg = model.ModelConfig{ .model_type = mt, .expert_layout = layout };
+                    const es = vt.config.expert_stream(&cfg);
+                    try testing.expect(!es.cache_bias);
+                    try testing.expect(!es.cache_bias_auto);
+                    try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) != null);
+                }
+            }
         }
     }
 

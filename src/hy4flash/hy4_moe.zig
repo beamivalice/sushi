@@ -386,7 +386,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         if (!dry and !engine.canPrefetch(@intCast(target))) break :blk null;
         break :blk target;
     };
-    if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.layerBias(l) > 0.0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
+    if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.layerDelta(l) > 0.0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
     const biased_router = try packedBiasRouter(ctx, o, engine, l, m.router, rows_in, joined_max, dry);
     const sample_gaps = !dry and at == null and rows_in > 0 and rows_in <= joined_max and !engine.warming and ctx.router_bias_host[l] != null and engine.biasAutoActive(l);
     var gap_logits: ?Arr = null;
