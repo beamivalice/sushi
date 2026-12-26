@@ -26,11 +26,124 @@ pub fn sigmoidF32(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
 
+/// Raw drafter confidence logit (unbounded `f32`, prior to sigmoid).
+/// Distinct from `UnitProb` so logits cannot be passed directly into probability-domain
+/// calibration or survival math (prevents double-sigmoid / logit-as-probability bugs).
+pub const ConfLogit = struct {
+    raw: f32,
+
+    pub inline fn fromRaw(z: f32) ConfLogit {
+        return .{ .raw = z };
+    }
+
+    pub inline fn isFinite(self: ConfLogit) bool {
+        return std.math.isFinite(self.raw);
+    }
+
+    pub inline fn toProb(self: ConfLogit) UnitProb {
+        return UnitProb.fromLogit(self);
+    }
+
+    pub inline fn toProbFinite(self: ConfLogit) ?UnitProb {
+        return UnitProb.fromLogitFinite(self);
+    }
+};
+
+/// Probability clamped into `[0, 1]` (non-finite inputs map to `0.0`).
+/// Distinct from `ConfLogit` so probability-domain code never accepts raw logits.
+pub const UnitProb = struct {
+    raw: f32,
+
+    pub const zero: UnitProb = .{ .raw = 0.0 };
+    pub const one: UnitProb = .{ .raw = 1.0 };
+
+    pub inline fn clamp(p: f32) UnitProb {
+        return .{ .raw = unitProbF32(p) };
+    }
+
+    /// Returns `null` for non-finite inputs (`NaN` / `±Inf`) so online calibration can skip
+    /// corrupt samples rather than recording them as `0.0`-confidence misses in bin 0.
+    pub inline fn fromFinite(p: f32) ?UnitProb {
+        if (!std.math.isFinite(p)) return null;
+        return .{ .raw = std.math.clamp(p, 0.0, 1.0) };
+    }
+
+    pub inline fn fromLogit(z: ConfLogit) UnitProb {
+        return clamp(sigmoidF32(z.raw));
+    }
+
+    /// Converts a raw confidence logit to `UnitProb`, returning `null` for non-finite logits
+    /// (`NaN` / `±Inf`) so `Calibration.observeLogit` skips corrupt logits instead of binning them.
+    pub inline fn fromLogitFinite(z: ConfLogit) ?UnitProb {
+        if (!std.math.isFinite(z.raw)) return null;
+        return clamp(sigmoidF32(z.raw));
+    }
+
+    pub inline fn asF64(self: UnitProb) f64 {
+        return unitProb(@floatCast(self.raw));
+    }
+};
+
+/// Number of drafted tokens (`d`, excluding the root `t1` token).
+/// Distinct from `VerifyRows` (`r = d + 1`) to eliminate draft-vs-verify off-by-one bugs.
+pub const DraftCount = struct {
+    n: u32,
+
+    pub const zero: DraftCount = .{ .n = 0 };
+
+    pub inline fn fromUsize(x: usize) DraftCount {
+        return .{ .n = @intCast(@min(x, std.math.maxInt(u32))) };
+    }
+
+    pub inline fn asUsize(self: DraftCount) usize {
+        return self.n;
+    }
+
+    pub inline fn verifyRows(self: DraftCount) VerifyRows {
+        return .{ .n = self.n +| 1 };
+    }
+
+    pub inline fn min(self: DraftCount, other: DraftCount) DraftCount {
+        return .{ .n = @min(self.n, other.n) };
+    }
+};
+
+/// Number of verification rows (`r = d + 1`, including the root `t1` token; `1` = plain step).
+/// Distinct from `DraftCount` (`d = r -| 1`).
+pub const VerifyRows = struct {
+    n: u32,
+
+    pub const plain: VerifyRows = .{ .n = 1 };
+
+    pub inline fn fromUsize(x: usize) VerifyRows {
+        return .{ .n = @intCast(@min(x, std.math.maxInt(u32))) };
+    }
+
+    pub inline fn asUsize(self: VerifyRows) usize {
+        return self.n;
+    }
+
+    pub inline fn drafts(self: VerifyRows) DraftCount {
+        return .{ .n = self.n -| 1 };
+    }
+
+    pub inline fn clamp(self: VerifyRows, lo: VerifyRows, hi: VerifyRows) VerifyRows {
+        return .{ .n = std.math.clamp(self.n, lo.n, hi.n) };
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(ConfLogit) == @sizeOf(f32));
+    std.debug.assert(@sizeOf(UnitProb) == @sizeOf(f32));
+    std.debug.assert(@sizeOf(DraftCount) == @sizeOf(u32));
+    std.debug.assert(@sizeOf(VerifyRows) == @sizeOf(u32));
+}
+
 // ── Single-slot verify width picker & confidence calibration ──
 
 pub const Choice = struct {
     /// Rows to verify, t1 included (1 = no draft is worth its row).
-    rows: u32,
+    rows: VerifyRows,
     /// Expected tokens the round emits.
     tokens: f32,
 };
@@ -39,16 +152,62 @@ pub const Choice = struct {
 /// exact, and a verify's cost is certain where its tokens are not.
 const ROW_TIE: f32 = 0.02;
 
+fn SurvivalSliceElem(comptime SliceT: type) type {
+    const ti = @typeInfo(SliceT);
+    if (ti == .pointer) {
+        if (ti.pointer.size == .slice) return ti.pointer.child;
+        if (ti.pointer.size == .one) {
+            const cti = @typeInfo(ti.pointer.child);
+            if (cti == .array) return cti.array.child;
+        }
+    }
+    @compileError("survivalDraftCount expects a slice of UnitProb (or legacy f32)");
+}
+
+fn SurvivalReturn(comptime SliceT: type, comptime TauT: type) type {
+    const Elem = SurvivalSliceElem(SliceT);
+    if (Elem == ConfLogit or TauT == ConfLogit) {
+        @compileError("survivalDraftCount expects UnitProb, not ConfLogit; convert via UnitProb.fromLogit");
+    }
+    if (Elem == UnitProb and TauT == UnitProb) return DraftCount;
+    if (Elem == f32 and (TauT == f32 or TauT == comptime_float)) return usize;
+    @compileError("survivalDraftCount expects ([]const UnitProb, UnitProb) or legacy ([]const f32, f32)");
+}
+
+/// Strict branded cumulative survival cutoff over `UnitProb` probabilities.
+pub fn survivalDraftCountProbs(p: []const UnitProb, tau: UnitProb) DraftCount {
+    if (!std.math.isFinite(tau.raw) or tau.raw <= 0.0) return DraftCount.fromUsize(p.len);
+    if (tau.raw > 1.0) return DraftCount.zero;
+    var alive: f32 = 1.0;
+    var kept: u32 = 0;
+    for (p) |pk| {
+        alive *= UnitProb.clamp(pk.raw).raw;
+        if (alive < tau.raw) break;
+        kept += 1;
+    }
+    return .{ .n = kept };
+}
+
 /// Cumulative survival cutoff: returns the number of leading drafts (`0..p.len`) whose
 /// cumulative acceptance probability `prod_{j=0..k} clamp(p[j], 0, 1)` stays `>= tau`.
 /// Returns `p.len` when `tau <= 0` or non-finite.
-pub fn survivalDraftCount(p: []const f32, tau: f32) usize {
-    if (!std.math.isFinite(tau) or tau <= 0.0) return p.len;
+/// Accepts `([]const UnitProb, UnitProb) -> DraftCount` (rejecting `ConfLogit` at compile time);
+/// legacy `([]const f32, f32) -> usize` callers stay source-compatible until Wave T4.
+pub fn survivalDraftCount(p: anytype, tau: anytype) SurvivalReturn(@TypeOf(p), @TypeOf(tau)) {
+    const Elem = SurvivalSliceElem(@TypeOf(p));
+    if (Elem == UnitProb) {
+        const slice: []const UnitProb = p;
+        return survivalDraftCountProbs(slice, tau);
+    }
+    const slice: []const f32 = p;
+    const tau_f32: f32 = tau;
+    if (!std.math.isFinite(tau_f32) or tau_f32 <= 0.0) return slice.len;
+    if (tau_f32 > 1.0) return 0;
     var alive: f32 = 1.0;
     var kept: usize = 0;
-    for (p) |pk| {
-        alive *= unitProbF32(pk);
-        if (alive < tau) break;
+    for (slice) |pk| {
+        alive *= UnitProb.clamp(pk).raw;
+        if (alive < tau_f32) break;
         kept += 1;
     }
     return kept;
@@ -56,25 +215,26 @@ pub fn survivalDraftCount(p: []const f32, tau: f32) usize {
 
 /// The row count with the best expected tokens per unit cost. `p[k]` is the probability that draft k is
 /// accepted given drafts 0..k-1 were.
-pub fn chooseRows(p: []const f32, costs: *const Costs) Choice {
+pub fn chooseRows(p: []const UnitProb, costs: *const Costs) Choice {
     const n: usize = @min(p.len, MAX_DRAFTS);
     var tokens: [MAX_ROWS + 1]f32 = undefined;
     tokens[1] = 1;
     var alive: f32 = 1;
     for (p[0..n], 0..) |pk, k| {
-        alive *= if (pk >= 0) @min(pk, 1) else 0;
+        alive *= UnitProb.clamp(pk.raw).raw;
         tokens[k + 2] = tokens[k + 1] + alive;
     }
-    return bestRows(&tokens, n, costs);
+    return bestRows(&tokens, DraftCount.fromUsize(n), costs);
 }
 
-fn bestRows(tokens: *const [MAX_ROWS + 1]f32, n: usize, costs: *const Costs) Choice {
+fn bestRows(tokens: *const [MAX_ROWS + 1]f32, n: DraftCount, costs: *const Costs) Choice {
+    const max_r: usize = n.verifyRows().asUsize();
     var best: f32 = 0;
-    for (1..n + 2) |r| best = @max(best, tokens[r] / costs[r]);
-    for (1..n + 2) |r| {
-        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = @intCast(r), .tokens = tokens[r] };
+    for (1..max_r + 1) |r| best = @max(best, tokens[r] / costs[r]);
+    for (1..max_r + 1) |r| {
+        if (tokens[r] / costs[r] >= best * (1 - ROW_TIE)) return .{ .rows = VerifyRows.fromUsize(r), .tokens = tokens[r] };
     }
-    return .{ .rows = 1, .tokens = 1 };
+    return .{ .rows = VerifyRows.plain, .tokens = 1 };
 }
 
 /// Probability that a draft is accepted given its predecessors were, by the drafter's confidence in it:
@@ -90,42 +250,81 @@ pub const Calibration = struct {
     hit: [BINS]f32 = @splat(0),
     seen: [BINS]f32 = @splat(0),
 
-    fn axis(conf: f32) f32 {
-        if (!std.math.isFinite(conf)) return 0;
-        return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
+    fn ProbReturn(comptime T: type) type {
+        return switch (T) {
+            UnitProb => UnitProb,
+            f32, comptime_float => f32,
+            ConfLogit => @compileError("Calibration.probability expects UnitProb, not ConfLogit; call probabilityFromLogit or UnitProb.fromLogit"),
+            else => @compileError("Calibration.probability expects UnitProb (or legacy f32 probability)"),
+        };
     }
 
-    pub fn bin(conf: f32) usize {
-        return @min(BINS - 1, @as(usize, @intFromFloat(axis(conf) * PER_UNIT)));
+    fn axis(p: UnitProb) f32 {
+        const c = UnitProb.fromFinite(p.raw) orelse return 0;
+        return -std.math.log10(@max(1 - c.raw, 1e-3));
     }
 
-    pub fn prior(conf: f32) f32 {
-        return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(conf))));
+    pub fn bin(p: UnitProb) usize {
+        return @min(BINS - 1, @as(usize, @intFromFloat(axis(p) * PER_UNIT)));
     }
 
-    pub fn probability(self: *const Calibration, conf: f32) f32 {
-        if (!std.math.isFinite(conf)) return 0;
-        const c = std.math.clamp(conf, 0, 1);
+    pub fn prior(p: UnitProb) f32 {
+        return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(p))));
+    }
+
+    /// Strict branded calibration lookup in probability domain `[0, 1]`.
+    pub fn probabilityProb(self: *const Calibration, p: UnitProb) UnitProb {
+        const c = UnitProb.fromFinite(p.raw) orelse return UnitProb.zero;
         const b = bin(c);
-        if (self.identity_prior) return std.math.clamp(c + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT), 0, 1);
-        return (self.hit[b] + PRIOR_WEIGHT * prior(c)) / (self.seen[b] + PRIOR_WEIGHT);
+        if (self.identity_prior) return UnitProb.clamp(c.raw + self.hit[b] / (self.seen[b] + PRIOR_WEIGHT));
+        return UnitProb.clamp((self.hit[b] + PRIOR_WEIGHT * prior(c)) / (self.seen[b] + PRIOR_WEIGHT));
     }
 
-    pub fn observe(self: *Calibration, conf: f32, accepted: bool) void {
-        if (!std.math.isFinite(conf)) return;
-        const c = std.math.clamp(conf, 0, 1);
+    /// Converts a raw confidence logit `z` into a calibrated `UnitProb` (maps `NaN` to `UnitProb.zero`
+    /// without consulting bin 0, while mapping `±Inf` via `sigmoidF32`).
+    pub fn probabilityFromLogit(self: *const Calibration, z: ConfLogit) UnitProb {
+        const p = UnitProb.fromFinite(sigmoidF32(z.raw)) orelse return UnitProb.zero;
+        return self.probabilityProb(p);
+    }
+
+    /// Calibrates a `UnitProb` (returning `UnitProb`). Rejects `ConfLogit` at compile time.
+    /// Legacy `f32` probability callers outside `spec/planner.zig` stay source-compatible until Wave T4.
+    pub fn probability(self: *const Calibration, conf: anytype) ProbReturn(@TypeOf(conf)) {
+        const T = @TypeOf(conf);
+        if (T == UnitProb) return self.probabilityProb(conf);
+        const p = UnitProb.fromFinite(@as(f32, conf)) orelse return 0;
+        return self.probabilityProb(p).raw;
+    }
+
+    pub fn observe(self: *Calibration, p: UnitProb, accepted: bool) void {
+        const c = UnitProb.fromFinite(p.raw) orelse return;
         const b = bin(c);
         const outcome: f32 = if (accepted) 1 else 0;
-        const sample = if (self.identity_prior) outcome - c else outcome;
+        const sample = if (self.identity_prior) outcome - c.raw else outcome;
         self.hit[b] = self.hit[b] * KEEP + sample;
         self.seen[b] = self.seen[b] * KEEP + 1;
+    }
+
+    /// Observes a raw confidence logit `z`, skipping non-finite logits (`NaN` / `±Inf`).
+    pub fn observeLogit(self: *Calibration, z: ConfLogit, accepted: bool) void {
+        const p = UnitProb.fromLogitFinite(z) orelse return;
+        self.observe(p, accepted);
+    }
+
+    pub fn observeRoundProbs(self: *Calibration, probs: []const UnitProb, drafts: DraftCount, accepted: u32) void {
+        const m: usize = @min(@min(drafts.asUsize(), probs.len), MAX_DRAFTS);
+        for (0..m) |k| {
+            if (k > accepted) break;
+            self.observe(probs[k], k < accepted);
+        }
     }
 
     pub fn observeRound(self: *Calibration, conf: []const f32, drafts: u32, accepted: u32) void {
         const m: usize = @min(@min(drafts, conf.len), MAX_DRAFTS);
         for (0..m) |k| {
             if (k > accepted) break;
-            self.observe(conf[k], k < accepted);
+            const p = UnitProb.fromFinite(conf[k]) orelse continue;
+            self.observe(p, k < accepted);
         }
     }
 
@@ -133,7 +332,10 @@ pub const Calibration = struct {
         var on_path: [16]bool = @splat(false);
         for (accepted) |row| on_path[row] = true;
         for (1..@min(count, @min(conf.len, 16))) |row| {
-            if (on_path[@intCast(parents[row])]) self.observe(conf[row], on_path[row]);
+            if (on_path[@intCast(parents[row])]) {
+                const p = UnitProb.fromFinite(conf[row]) orelse continue;
+                self.observe(p, on_path[row]);
+            }
         }
     }
 };
@@ -156,22 +358,24 @@ pub fn chooseTreeRows(calib: *const Calibration, parents: []const i32, conf: []c
     var path: [MAX_DRAFTS]f32 = undefined;
     tokens[1] = 1;
     for (0..n) |k| {
-        const own = calib.probability(conf[k]);
-        path[k] = (if (own >= 0) @min(own, 1) else 0) * (if (parents[k] < 0) 1 else path[@intCast(parents[k])]);
+        const own = if (UnitProb.fromFinite(conf[k])) |p| calib.probability(p) else UnitProb.zero;
+        path[k] = own.raw * (if (parents[k] < 0) 1 else path[@intCast(parents[k])]);
         tokens[k + 2] = tokens[k + 1] + path[k];
     }
-    return bestRows(&tokens, n, costs);
+    return bestRows(&tokens, DraftCount.fromUsize(n), costs);
 }
 
 pub fn pickTreeRows(calib: *const Calibration, parents: []const i32, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
-    return std.math.clamp(chooseTreeRows(calib, parents, conf, costs).rows, min, max);
+    return chooseTreeRows(calib, parents, conf, costs).rows.clamp(.{ .n = min }, .{ .n = max }).n;
 }
 
 pub fn pickRowsFor(calib: *const Calibration, conf: []const f32, min: u32, max: u32, costs: *const Costs) u32 {
-    var p: [MAX_DRAFTS]f32 = undefined;
+    var p: [MAX_DRAFTS]UnitProb = undefined;
     const n = @min(conf.len, p.len);
-    for (conf[0..n], p[0..n]) |c, *out| out.* = calib.probability(c);
-    return std.math.clamp(chooseRows(p[0..n], costs).rows, min, max);
+    for (conf[0..n], p[0..n]) |c, *out| {
+        out.* = if (UnitProb.fromFinite(c)) |up| calib.probability(up) else UnitProb.zero;
+    }
+    return chooseRows(p[0..n], costs).rows.clamp(.{ .n = min }, .{ .n = max }).n;
 }
 
 pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32) u32 {
@@ -189,13 +393,33 @@ pub const Range = struct {
     clamped: bool = false,
 
     pub fn of(b: spec_types.Bounds, block_drafts: u32) Range {
-        const cap = if (b.max == 0) block_drafts else @min(b.max, block_drafts);
+        const cap: DraftCount = .{ .n = if (b.max == 0) block_drafts else @min(b.max, block_drafts) };
         if (b.pinned()) |d| {
-            const rows = @min(d, block_drafts) + 1;
-            return .{ .min_rows = rows, .max_rows = rows, .clamped = d > block_drafts };
+            const rows = (DraftCount{ .n = @min(d, block_drafts) }).verifyRows();
+            return .{ .min_rows = rows.n, .max_rows = rows.n, .clamped = d > block_drafts };
         }
-        const floor: u32 = if (b.min <= 1) 0 else @min(b.min, cap);
-        return .{ .min_rows = floor + 1, .max_rows = cap + 1, .clamped = (b.max > block_drafts) or (b.min > block_drafts) };
+        const floor: DraftCount = .{ .n = if (b.min <= 1) 0 else @min(b.min, cap.n) };
+        return .{
+            .min_rows = floor.verifyRows().n,
+            .max_rows = cap.verifyRows().n,
+            .clamped = (b.max > block_drafts) or (b.min > block_drafts),
+        };
+    }
+
+    pub inline fn minRows(self: Range) VerifyRows {
+        return .{ .n = self.min_rows };
+    }
+
+    pub inline fn maxRows(self: Range) VerifyRows {
+        return .{ .n = self.max_rows };
+    }
+
+    pub inline fn minDrafts(self: Range) DraftCount {
+        return self.minRows().drafts();
+    }
+
+    pub inline fn maxDrafts(self: Range) DraftCount {
+        return self.maxRows().drafts();
     }
 
     pub fn floored(self: Range) bool {
@@ -290,7 +514,7 @@ pub const SoloPolicy = struct {
     }
 
     fn syncDraftRungFloor(self: *SoloPolicy) void {
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
         const floor_rung = self.ladderFloorRung();
@@ -300,7 +524,7 @@ pub const SoloPolicy = struct {
     }
 
     fn updateDraftLadder(self: *SoloPolicy, accepted: u32, allow_demote: bool) void {
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
         const floor_rung = self.ladderFloorRung();
@@ -344,7 +568,7 @@ pub const SoloPolicy = struct {
 
     pub fn draftLimit(self: *const SoloPolicy) ?u32 {
         if (self.range.min_rows != 1) return null;
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d > spec_types.default_block) {
             const top = ladderTopRung(max_d);
             const r = @min(@max(self.draft_rung, self.ladderFloorRung()), top);
@@ -361,7 +585,7 @@ pub const SoloPolicy = struct {
     /// floors resident loads at `default_block` (5) and widens past 5 only via `group_draft_rung`.
     pub fn groupDraftLimit(self: *const SoloPolicy, allow_short_clamp: bool) ?u32 {
         if (self.range.min_rows != 1) return null;
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d <= spec_types.default_block) return self.draftLimit();
         const top = ladderTopRung(max_d);
         const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
@@ -372,7 +596,7 @@ pub const SoloPolicy = struct {
     /// Updates the grouped wide-block burst ladder after a verified stage-drafter slot round.
     /// No-op when `max_d <= default_block` or `min_rows != 1`.
     pub fn observeGroupDraftOutcome(self: *SoloPolicy, accepted: u32, pld_extended_full: bool, allow_short_clamp: bool) void {
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         const top = ladderTopRung(max_d);
         const floor_rung: u8 = if (allow_short_clamp) 0 else ladder_start_rung;
@@ -433,7 +657,7 @@ pub const SoloPolicy = struct {
     /// Immediately resets any widened grouped rung (`> default_block`) back to `default_block` (5)
     /// when a drafted slot is pruned to a 1-row plain step by confidence allocation.
     pub fn observeGroupPlainPrune(self: *SoloPolicy) void {
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         if (max_d <= spec_types.default_block or self.range.min_rows != 1) return;
         if (self.group_draft_rung > ladder_start_rung) {
             self.group_draft_rung = ladder_start_rung;
@@ -446,14 +670,25 @@ pub const SoloPolicy = struct {
             .rows, .sweep => null,
             .off, .log => {
                 var lim: ?u32 = if (forced == null) self.draftLimit() else null;
-                var cap_d: u32 = self.range.max_rows -| 1;
-                if (rem_tokens) |rem| cap_d = @min(cap_d, rem -| 1);
-                if (cap_d < block_drafts) {
-                    lim = if (lim) |l| @min(l, cap_d) else cap_d;
+                var cap_d = self.range.maxDrafts();
+                if (rem_tokens) |rem| cap_d = cap_d.min((VerifyRows{ .n = rem }).drafts());
+                if (cap_d.n < block_drafts) {
+                    lim = if (lim) |l| @min(l, cap_d.n) else cap_d.n;
                 }
                 return lim;
             },
         };
+    }
+
+    /// Calibrated per-draft `UnitProb` acceptance probabilities from branded raw confidence logits.
+    pub fn calibratedUnitProbs(self: *const SoloPolicy, conf: []const ConfLogit, out: []UnitProb) usize {
+        const n = @min(conf.len, out.len);
+        const split_tail = !self.isStreamedCost();
+        for (conf[0..n], out[0..n], 0..) |z, *o, k| {
+            const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
+            o.* = cal.probabilityFromLogit(z);
+        }
+        return n;
     }
 
     /// Calibrated per-draft acceptance probabilities from raw confidence logits `conf`.
@@ -462,7 +697,7 @@ pub const SoloPolicy = struct {
         const split_tail = !self.isStreamedCost();
         for (conf[0..n], out[0..n], 0..) |c, *o, k| {
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
-            o.* = cal.probability(sigmoidF32(c));
+            o.* = cal.probabilityFromLogit(ConfLogit.fromRaw(c)).raw;
         }
         return n;
     }
@@ -475,33 +710,43 @@ pub const SoloPolicy = struct {
     /// tail drafts whose cumulative calibrated survival `prod_{j=0..k} p[j] < surv_cutoff` are truncated
     /// before cost-model selection (still respecting `range.min_rows..range.max_rows`).
     pub fn rowsWithCutoff(self: *const SoloPolicy, conf: []const f32, surv_cutoff: f32) u32 {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n = self.calibratedProbs(conf, &p);
-        const max_d: usize = @min(n, self.range.max_rows - 1);
-        const min_d: usize = @min(max_d, self.range.min_rows -| 1);
-        const m: usize = @max(min_d, survivalDraftCount(p[0..max_d], surv_cutoff));
+        var logits: [MAX_DRAFTS]ConfLogit = undefined;
+        var p: [MAX_DRAFTS]UnitProb = undefined;
+        const n_raw: usize = @min(conf.len, MAX_DRAFTS);
+        for (conf[0..n_raw], logits[0..n_raw]) |c, *z| z.* = ConfLogit.fromRaw(c);
+        const n = self.calibratedUnitProbs(logits[0..n_raw], &p);
+        const max_d: usize = @min(n, self.range.maxDrafts().asUsize());
+        const min_d: usize = @min(max_d, self.range.minDrafts().asUsize());
+        const survived: DraftCount = if (!std.math.isFinite(surv_cutoff) or surv_cutoff <= 0.0)
+            DraftCount.fromUsize(max_d)
+        else if (surv_cutoff > 1.0)
+            DraftCount.zero
+        else
+            survivalDraftCount(p[0..max_d], UnitProb.clamp(surv_cutoff));
+        const m: usize = @max(min_d, survived.asUsize());
         const costs = self.cost.costs();
         var chosen = chooseRows(p[0..m], &costs).rows;
         // Once a block is already drafted, avoid dismissing it to 1 row when verifying `d1`
         // strictly beats 1-row throughput (only lost to ROW_TIE) or before the first streamed
         // serial probe has measured `plain_ms` (where the 28 ms default over-penalizes step/plain).
-        if (chosen == 1 and m > 0) {
+        if (chosen.n == 1 and m > 0) {
             const r1 = 1.0 / costs[1];
-            const r2 = (1.0 + p[0]) / costs[2];
-            if (r2 > r1 or (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and p[0] >= 0.25)) {
-                chosen = 2;
+            const r2 = (1.0 + p[0].raw) / costs[2];
+            if (r2 > r1 or (self.isStreamedCost() and self.gate.serial_ms == null and !self.cost.plain_measured and p[0].raw >= 0.25)) {
+                chosen = (DraftCount{ .n = 1 }).verifyRows();
             }
         }
-        return std.math.clamp(chosen, self.range.min_rows, self.range.max_rows);
+        return chosen.clamp(self.range.minRows(), self.range.maxRows()).n;
     }
 
-    fn observeCalib(self: *SoloPolicy, p: []const f32, drafts: u32, accepted: u32) void {
-        const m: usize = @min(@min(drafts, p.len), MAX_DRAFTS);
+    fn observeCalib(self: *SoloPolicy, logits: []const ConfLogit, drafts: DraftCount, accepted: u32) void {
+        const m: usize = @min(@min(drafts.asUsize(), logits.len), MAX_DRAFTS);
         const split_tail = !self.isStreamedCost();
         for (0..m) |k| {
             if (k > accepted) break;
+            const prob = UnitProb.fromFinite(sigmoidF32(logits[k].raw)) orelse continue;
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
-            cal.observe(p[k], k < accepted);
+            cal.observe(prob, k < accepted);
         }
     }
 
@@ -513,7 +758,7 @@ pub const SoloPolicy = struct {
     /// were unmasked and eligible for acceptance: calibration observes `exact_rows` so masked tail drafts
     /// are never recorded as false rejections, while the latency model observes the true `verified` width.
     pub fn observeRoundBounded(self: *SoloPolicy, conf: []const f32, verified: u32, exact_rows: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
-        const max_d: u32 = self.range.max_rows -| 1;
+        const max_d = self.range.maxDrafts().n;
         const wide_block = max_d > spec_types.default_block and self.range.min_rows == 1;
         const pre_rung = if (wide_block) @min(@max(self.draft_rung, self.ladderFloorRung()), ladderTopRung(max_d)) else 0;
         const old_draft_ms = self.cost.draft_ms;
@@ -547,14 +792,16 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
-        var p: [MAX_DRAFTS]f32 = undefined;
-        const n: usize = @min(conf.len, p.len);
-        for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoidF32(c);
+        var logits: [MAX_DRAFTS]ConfLogit = undefined;
+        const n: usize = @min(conf.len, logits.len);
+        for (conf[0..n], logits[0..n]) |c, *z| z.* = ConfLogit.fromRaw(c);
+        const verified_rows: VerifyRows = .{ .n = verified };
+        const verified_drafts = verified_rows.drafts();
         self.low_stages = if (accepted == 0) self.low_stages +| 1 else 0;
-        const pld_extended_full = n > 0 and verified > 1 + n and accepted >= n;
+        const pld_extended_full = n > 0 and verified_drafts.asUsize() > n and accepted >= n;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted, !pld_extended_full);
-        if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
+        if (verified_drafts.n > 0) self.observeCalib(logits[0..n], verified_drafts, accepted);
     }
 
     pub fn observeGroupPrior(self: *SoloPolicy, hits: f32, trials: f32) void {
@@ -649,13 +896,13 @@ pub fn expectedTemplateRate(
     var total_rows: usize = 0;
     var exp_tok: f64 = 0;
     for (0..n) |k| {
-        const w: usize = tpl[k];
-        total_rows += w;
+        const w = VerifyRows.fromUsize(tpl[k]);
+        total_rows += w.asUsize();
         exp_tok += 1.0;
         const orig = perm[k];
         var surv: f64 = 1.0;
-        for (0..w -| 1) |j| {
-            const pj: f64 = if (j < probs[orig].len) unitProb(@floatCast(probs[orig][j])) else 0.0;
+        for (0..w.drafts().asUsize()) |j| {
+            const pj: f64 = if (j < probs[orig].len) UnitProb.clamp(probs[orig][j]).asF64() else 0.0;
             surv *= pj;
             exp_tok += surv;
         }
@@ -911,7 +1158,7 @@ pub fn allocateGroupWidthsCurve(
         total_rows += lo;
         exp_tok += 1.0;
         for (0..lo - 1) |j| {
-            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            const pj: f64 = if (j < probs[i].len) UnitProb.clamp(probs[i][j]).asF64() else 0.0;
             surv[i] *= pj;
             exp_tok += surv[i];
         }
@@ -933,10 +1180,10 @@ pub fn allocateGroupWidthsCurve(
             var best_i: ?usize = null;
             var best_q: f64 = 0;
             for (0..n) |i| {
-                const next_j = out_rows[i] - 1;
+                const next_j = VerifyRows.fromUsize(out_rows[i]).drafts().asUsize();
                 const slot_lim = @min(max_rows_slot[i], slot_cap);
                 if (out_rows[i] >= slot_lim or next_j >= probs[i].len) continue;
-                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const pj: f64 = UnitProb.clamp(probs[i][next_j]).asF64();
                 const q = surv[i] * pj;
                 if (q > best_q) {
                     best_q = q;
@@ -960,9 +1207,9 @@ pub fn allocateGroupWidthsCurve(
             var best_i: ?usize = null;
             var best_q: f64 = 0;
             for (0..n) |i| {
-                const next_j = sim_rows[i] - 1;
+                const next_j = VerifyRows.fromUsize(sim_rows[i]).drafts().asUsize();
                 if (sim_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
-                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const pj: f64 = UnitProb.clamp(probs[i][next_j]).asF64();
                 const q = surv[i] * pj;
                 if (q > best_q) {
                     best_q = q;
@@ -1006,12 +1253,12 @@ pub fn expectedAllocationRateWithDraft(
     var total_rows: usize = 0;
     var exp_tok: f64 = 0.0;
     for (0..n) |i| {
-        const w = rows[i];
-        total_rows += w;
+        const w = VerifyRows.fromUsize(rows[i]);
+        total_rows += w.asUsize();
         exp_tok += 1.0;
         var surv: f64 = 1.0;
-        for (0..w -| 1) |j| {
-            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+        for (0..w.drafts().asUsize()) |j| {
+            const pj: f64 = if (j < probs[i].len) UnitProb.clamp(probs[i][j]).asF64() else 0.0;
             surv *= pj;
             exp_tok += surv;
         }
@@ -1438,9 +1685,9 @@ pub const GroupSchedState = struct {
         var has_candidate = false;
         for (0..n) |i| {
             if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
-            const next_j = final_rows[i] - 1;
+            const next_j = VerifyRows.fromUsize(final_rows[i]).drafts().asUsize();
             if (next_j >= prob_slices[i].len) continue;
-            if (unitProbF32(prob_slices[i][next_j]) >= plain_gain_probe_min_prob) {
+            if (UnitProb.clamp(prob_slices[i][next_j]).raw >= plain_gain_probe_min_prob) {
                 has_candidate = true;
                 break;
             }
@@ -1456,8 +1703,8 @@ pub const GroupSchedState = struct {
         const target_extra = @min(avail, @max(@as(usize, 2), (n * 3 + 3) / 4));
         var surv: [max_rows]f64 = @splat(1.0);
         for (0..n) |i| {
-            for (0..final_rows[i] -| 1) |j| {
-                const pj: f64 = if (j < prob_slices[i].len) unitProb(@floatCast(prob_slices[i][j])) else 0.0;
+            for (0..VerifyRows.fromUsize(final_rows[i]).drafts().asUsize()) |j| {
+                const pj: f64 = if (j < prob_slices[i].len) UnitProb.clamp(prob_slices[i][j]).asF64() else 0.0;
                 surv[i] *= pj;
             }
         }
@@ -1468,9 +1715,9 @@ pub const GroupSchedState = struct {
             for (0..n) |k| {
                 const i = ((self.draft_rr % n) + k) % n;
                 if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
-                const next_j = final_rows[i] - 1;
+                const next_j = VerifyRows.fromUsize(final_rows[i]).drafts().asUsize();
                 if (next_j >= prob_slices[i].len) continue;
-                const q = surv[i] * unitProb(@floatCast(prob_slices[i][next_j]));
+                const q = surv[i] * UnitProb.clamp(prob_slices[i][next_j]).asF64();
                 if (q > best_q) {
                     best_q = q;
                     best_i = i;
@@ -1971,7 +2218,7 @@ test "planner: observeRoundBounded never records masked tail drafts as false rej
     const t = std.testing;
     var p = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
     const conf = [_]f32{ 2.0, 2.0, -1.0, -1.0, -1.0 };
-    const bin_tail = Calibration.bin(sigmoidF32(conf[2]));
+    const bin_tail = Calibration.bin(UnitProb.fromLogit(ConfLogit.fromRaw(conf[2])));
     const hit_before = p.calib_tail.hit[bin_tail];
     const seen_before = p.calib_tail.seen[bin_tail];
 
@@ -2214,4 +2461,70 @@ test "GroupSchedState: scratch slot survives ensure and frees cleanly on idempot
     try t.expect(gs.scratch.ptr == null);
     // Double deinit is safe and idempotent.
     gs.deinit();
+}
+
+test "planner: branded ConfLogit/UnitProb and DraftCount/VerifyRows enforce domain boundaries with zero layout overhead" {
+    const t = std.testing;
+
+    // 1. Zero-cost single-scalar layout.
+    try t.expectEqual(@sizeOf(f32), @sizeOf(ConfLogit));
+    try t.expectEqual(@sizeOf(f32), @sizeOf(UnitProb));
+    try t.expectEqual(@sizeOf(u32), @sizeOf(DraftCount));
+    try t.expectEqual(@sizeOf(u32), @sizeOf(VerifyRows));
+
+    // 2. UnitProb.clamp / fromFinite / fromLogit handle finite, out-of-range, NaN, and ±Inf safely.
+    try t.expectEqual(@as(f32, 0.0), UnitProb.clamp(-0.5).raw);
+    try t.expectEqual(@as(f32, 1.0), UnitProb.clamp(1.5).raw);
+    try t.expectEqual(@as(f32, 0.0), UnitProb.clamp(std.math.nan(f32)).raw);
+    try t.expectEqual(@as(f32, 0.0), UnitProb.clamp(std.math.inf(f32)).raw);
+    try t.expectEqual(@as(?UnitProb, null), UnitProb.fromFinite(std.math.nan(f32)));
+    try t.expectEqual(@as(?UnitProb, null), UnitProb.fromFinite(std.math.inf(f32)));
+    try t.expectEqual(@as(?UnitProb, null), UnitProb.fromFinite(-std.math.inf(f32)));
+    try t.expectApproxEqAbs(@as(f32, 0.5), UnitProb.fromLogit(ConfLogit.fromRaw(0.0)).raw, 1e-6);
+    try t.expectEqual(@as(f32, 0.0), UnitProb.fromLogit(ConfLogit.fromRaw(std.math.nan(f32))).raw);
+    try t.expectEqual(@as(?UnitProb, null), ConfLogit.fromRaw(std.math.nan(f32)).toProbFinite());
+    try t.expectEqual(@as(?UnitProb, null), ConfLogit.fromRaw(std.math.inf(f32)).toProbFinite());
+
+    // 3. DraftCount <-> VerifyRows conversions (including saturating VerifyRows{0}.drafts()).
+    const d5 = DraftCount{ .n = 5 };
+    const r6 = d5.verifyRows();
+    try t.expectEqual(VerifyRows{ .n = 6 }, r6);
+    try t.expectEqual(d5, r6.drafts());
+    try t.expectEqual(DraftCount.zero, VerifyRows.plain.drafts());
+    try t.expectEqual(DraftCount.zero, (VerifyRows{ .n = 0 }).drafts());
+    try t.expectEqual(VerifyRows{ .n = std.math.maxInt(u32) }, DraftCount.fromUsize(std.math.maxInt(usize)).verifyRows());
+    try t.expectEqual(DraftCount{ .n = std.math.maxInt(u32) - 1 }, VerifyRows.fromUsize(std.math.maxInt(usize)).drafts());
+
+    // 4. Calibration branded APIs: probability(UnitProb), probabilityFromLogit(ConfLogit), observe(UnitProb), observeLogit(ConfLogit).
+    var cal = identityCalibration();
+    const z_hi = ConfLogit.fromRaw(6.9);
+    const p_hi = z_hi.toProb();
+    try t.expectApproxEqAbs(cal.probability(p_hi).raw, cal.probabilityFromLogit(z_hi).raw, 1e-6);
+    // NaN logit must return UnitProb.zero without consulting bin 0 even after bin 0 records hits.
+    cal.observe(UnitProb.zero, true);
+    try t.expectEqual(UnitProb.zero, cal.probabilityFromLogit(ConfLogit.fromRaw(std.math.nan(f32))));
+    // observeLogit skips NaN/±Inf cleanly without mutating seen/hit.
+    const seen_before = cal.seen;
+    const hit_before = cal.hit;
+    cal.observeLogit(ConfLogit.fromRaw(std.math.nan(f32)), true);
+    cal.observeLogit(ConfLogit.fromRaw(std.math.inf(f32)), true);
+    cal.observeLogit(ConfLogit.fromRaw(-std.math.inf(f32)), false);
+    try t.expectEqualSlices(f32, &seen_before, &cal.seen);
+    try t.expectEqualSlices(f32, &hit_before, &cal.hit);
+
+    // 5. Branded survivalDraftCount([]const UnitProb, UnitProb) -> DraftCount and chooseRows([]const UnitProb) -> Choice{VerifyRows}.
+    const up = [_]UnitProb{
+        UnitProb.clamp(0.80),
+        UnitProb.clamp(0.50),
+        UnitProb.clamp(0.40),
+        UnitProb.clamp(0.20),
+    };
+    try t.expectEqual(DraftCount{ .n = 3 }, survivalDraftCount(&up, UnitProb.clamp(0.16)));
+    try t.expectEqual(DraftCount{ .n = 2 }, survivalDraftCount(&up, UnitProb.clamp(0.20)));
+    try t.expectEqual(DraftCount{ .n = 4 }, survivalDraftCount(&up, UnitProb.zero));
+
+    const costs = cost_model.ladder();
+    const choice = chooseRows(&up, &costs);
+    try t.expect(choice.rows.n >= 1 and choice.rows.n <= up.len + 1);
+    try t.expectEqual(choice.rows.drafts().verifyRows(), choice.rows);
 }

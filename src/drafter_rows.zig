@@ -24,9 +24,11 @@ pub const Cost = cost_model.SoloCost;
 pub const Range = planner.Range;
 pub const CostPriors = cost_model.SoloCostPriors;
 pub const Policy = planner.SoloPolicy;
+pub const ConfLogit = planner.ConfLogit;
+pub const UnitProb = planner.UnitProb;
+pub const DraftCount = planner.DraftCount;
+pub const VerifyRows = planner.VerifyRows;
 pub const survivalDraftCount = planner.survivalDraftCount;
-
-const sigmoid = planner.sigmoidF32;
 
 const testing = std.testing;
 
@@ -76,9 +78,10 @@ test "drafter rows: a cold step moves the cost by a bounded share, and an unmeas
 
 test "drafter rows: the confidence is a probability until the rounds say otherwise" {
     var p = Policy{};
-    try testing.expectApproxEqAbs(@as(f32, 0.88), p.calib.probability(0.88), 0.04);
-    for (0..60) |_| p.calib.observe(0.88, false);
-    try testing.expect(p.calib.probability(0.88) < 0.3);
+    const p88 = UnitProb.clamp(0.88);
+    try testing.expectApproxEqAbs(@as(f32, 0.88), p.calib.probability(p88).raw, 0.04);
+    for (0..60) |_| p.calib.observe(p88, false);
+    try testing.expect(p.calib.probability(p88).raw < 0.3);
 }
 
 test "drafter rows: drafts that keep losing back the next ones off, doubling to a cap, and a paying block clears it" {
@@ -503,7 +506,7 @@ test "drafter rows: serial plain growth keeps verifyBase equal to plain_ms so do
     var p = Policy{};
     const hi = logit(0.85);
     const doubtful = [_]f32{ -5, -5, -5, -5, -5 };
-    for (0..80) |_| p.calib.observe(sigmoid(-5), false);
+    for (0..80) |_| p.calib.observe(UnitProb.fromLogit(ConfLogit.fromRaw(-5)), false);
     for (0..20) |_| {
         p.observePlain(20);
         p.observeRound(&doubtful, 1, 0, 6, 20);
@@ -522,7 +525,7 @@ test "drafter rows: pipelined plain growth keeps verifyBase at least plain_ms so
     var p = Policy{};
     const hi = logit(0.85);
     const doubtful = [_]f32{ -5, -5, -5, -5, -5 };
-    for (0..80) |_| p.calib.observe(sigmoid(-5), false);
+    for (0..80) |_| p.calib.observe(UnitProb.fromLogit(ConfLogit.fromRaw(-5)), false);
     for (0..40) |_| {
         p.observePipelinedPlain(15.4);
         p.observeRound(&doubtful, 1, 0, 3.6, 17.9);
@@ -746,8 +749,9 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
             p.observeRound(&block, 6, 0, 3.0, 24.0 + 5 * 2.5);
         }
     }
-    try testing.expectApproxEqAbs(@as(f32, 0.55), p.calib.probability(0.55), 0.06);
-    try testing.expect(p.calib_tail.probability(0.55) > 0.80);
+    const p55 = UnitProb.clamp(0.55);
+    try testing.expectApproxEqAbs(@as(f32, 0.55), p.calib.probability(p55).raw, 0.06);
+    try testing.expect(p.calib_tail.probability(p55).raw > 0.80);
     try testing.expect(p.rows(&block) > before_rows);
 
     // Stopping-time isolation on resident priors: accepted == 0 updates only k=0 (calib); accepted == 1 updates k=0 and k=1 only.
@@ -765,16 +769,16 @@ test "drafter rows: split calib (k=0) and calib_tail (k>=1) learn tail under-con
 
     // Unbiased tail prior on a fresh resident Policy starts at raw confidence and adapts downward when tail drafts miss.
     var over = Policy.initWithPriors(.{}, 5, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
-    try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(0.55), 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.55), over.calib_tail.probability(p55).raw, 1e-4);
     for (0..20) |_| over.observeRound(&.{ c0, c1, c1 }, 4, 1, 3.0, 31.5);
-    try testing.expect(over.calib_tail.probability(0.55) < 0.40);
+    try testing.expect(over.calib_tail.probability(p55).raw < 0.40);
 
     // Streamed priors (default prior_step = 9 ms) keep unified calibration so low k=0 acceptance cools tail widths.
     var streamed = Policy{};
     const s_tail_before = streamed.calib_tail.seen;
     for (0..20) |_| streamed.observeRound(&.{ c1, c1, c1 }, 4, 0, 3.2, 35.0);
     try testing.expectEqual(s_tail_before, streamed.calib_tail.seen);
-    try testing.expect(streamed.calib.probability(0.55) < 0.40);
+    try testing.expect(streamed.calib.probability(p55).raw < 0.40);
 }
 
 test "drafter rows: draftLimit skips short_drafts clamping on fast resident drafters and clamps streamed loads" {
