@@ -33,25 +33,25 @@ pub const qwen4_attn_cells = .{
 
 pub const fns = struct {
     // qwen4_attn
-    pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+    pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype, lora: ?*const attn_call.LayerLoraGpu) PreQuantPlan {
         shared_cell.keepAll(qwen4_attn_cells);
-        return qwen4_attn.attnInputPreQuantPlan(self, fa, batch, seq_len, dt);
+        return qwen4_attn.attnInputPreQuantPlanWithLora(self, fa, batch, seq_len, dt, lora);
     }
-    pub fn qwen4AttnPreQuant(self: *Trunk, ctx: *ForwardCtx, qa: *?PreQuantActivation, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) anyerror!mlx.mlx_array {
-        return qwen4_attn.qwen4AttnPreQuant(self, ctx, qa, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill);
+    pub fn qwen4AttnPreQuant(self: *Trunk, ctx: *ForwardCtx, qa: *?PreQuantActivation, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, lora: ?*const attn_call.LayerLoraGpu) anyerror!mlx.mlx_array {
+        return qwen4_attn.qwen4AttnPreQuantWithLora(self, ctx, qa, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, lora);
     }
-    pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) anyerror!mlx.mlx_array {
+    pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, lora: ?*const attn_call.LayerLoraGpu) anyerror!mlx.mlx_array {
         shared_cell.keepAll(qwen4_attn_cells);
-        return qwen4_attn.qwen4AttnWith(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill);
+        return qwen4_attn.qwen4AttnWithLora(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, lora);
     }
     pub fn qwen4AttnProjectedSubBatched(self: *Trunk, ctxs: []const *ForwardCtx, inputs: []const mlx.mlx_array, fa: *const FullAttnWeights, entries: []const *SSMCacheEntry, generations: []const u64, widths: []const c_int, layer: u32, projections: *const attn_call.AttnVerifyInputs, is_prefill_override: ?bool, out_flat: []mlx.mlx_array) anyerror!void {
         return qwen4_attn.qwen4AttnProjectedSubBatched(self, ctxs, inputs, fa, entries, generations, widths, layer, projections, is_prefill_override, out_flat);
     }
-    pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) anyerror!?[]mlx.mlx_array {
-        return qwen4_attn.attnDecodeRows(self, inputs, entries, ctxs, generations, layer, fa);
+    pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights, lora: ?*const attn_call.LayerLoraGpu) anyerror!?[]mlx.mlx_array {
+        return qwen4_attn.attnDecodeRows(self, inputs, entries, ctxs, generations, layer, fa, lora);
     }
-    pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) anyerror!?[]mlx.mlx_array {
-        return qwen4_attn.attnVerifyRows(self, inputs, entries, ctxs, generations, layer, fa);
+    pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights, lora: ?*const attn_call.LayerLoraGpu) anyerror!?[]mlx.mlx_array {
+        return qwen4_attn.attnVerifyRows(self, inputs, entries, ctxs, generations, layer, fa, lora);
     }
     pub fn needsOffloadAt(cfg: *const ModelConfig, entry: *const SSMCacheEntry, layer: u32, pos0: usize, seq_len: usize) bool {
         return qwen4_attn.needsOffloadAt(cfg, entry, layer, pos0, seq_len);

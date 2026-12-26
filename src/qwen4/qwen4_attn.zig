@@ -121,8 +121,12 @@ pub var attn_input_prequant_calls: u64 = 0;
 /// Shared `PreQuantPlan` covering every input consumer of a full-attention layer (`q`, `k`, `v`,
 /// and `idx_qk` when QSA is active), or `.none` when any consumer requires a BF16 input.
 pub fn attnInputPreQuantPlan(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype) PreQuantPlan {
+    return attnInputPreQuantPlanWithLora(self, fa, batch, seq_len, dt, null);
+}
+
+pub fn attnInputPreQuantPlanWithLora(self: *const Trunk, fa: *const FullAttnWeights, batch: c_int, seq_len: c_int, dt: mlx.mlx_dtype, lora: ?*const qwen4_common.LayerLoraGpu) PreQuantPlan {
     if (trunk_mod.shared().linear_tap != null or batch <= 0 or seq_len <= 0) return .none;
-    if (qwen4_state.ofConst(self).active_lora) |l| if (l.hasAttnIn()) return .none;
+    if (lora) |l| if (l.hasAttnIn()) return .none;
     const rows: usize = @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len));
     const hidden: c_int = @intCast(self.config.hidden_size);
     const lctx = self.linearCtx();
@@ -148,6 +152,23 @@ pub fn qwen4AttnPreQuant(
     batch: c_int,
     seq_len: c_int,
     is_prefill: bool,
+) !mlx.mlx_array {
+    return qwen4AttnPreQuantWithLora(self, ctx, qa, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null);
+}
+
+pub fn qwen4AttnPreQuantWithLora(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    qa: *?PreQuantActivation,
+    fa: *const FullAttnWeights,
+    entry: *SSMCacheEntry,
+    layer: u32,
+    cache_len: c_int,
+    pos_base: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    is_prefill: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
     defer {
         if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
@@ -204,7 +225,7 @@ pub fn qwen4AttnPreQuant(
     proj = .{};
     const owned_idx = idx_qk_proj;
     idx_qk_proj = null;
-    const out = try gatedFullAttnImpl(self, ctx, .{}, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, &owned_proj, true, owned_idx, false, prof);
+    const out = try gatedFullAttnImpl(self, ctx, .{}, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, &owned_proj, true, owned_idx, false, prof, lora);
     if (prof) Qwen4AttnProf.lap(out, .tail);
     return out;
 }
@@ -212,10 +233,18 @@ pub fn qwen4AttnPreQuant(
 /// Full-attention layer with the QSA mask threaded through
 /// `qwen4AttnProjected` (q-gate, QK norm, partial RoPE, KV cache all shared).
 pub fn qwen4AttnWith(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool) !mlx.mlx_array {
-    return qwen4AttnProjected(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null, false);
+    return qwen4AttnProjectedWithLora(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null, false, null);
+}
+
+pub fn qwen4AttnWithLora(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, lora: ?*const qwen4_common.LayerLoraGpu) !mlx.mlx_array {
+    return qwen4AttnProjectedWithLora(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, null, false, lora);
 }
 
 pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, projected: ?*const AttnVerifyInputs, skip_output: bool) !mlx.mlx_array {
+    return qwen4AttnProjectedWithLora(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, skip_output, null);
+}
+
+pub fn qwen4AttnProjectedWithLora(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: *const FullAttnWeights, entry: *SSMCacheEntry, layer: u32, cache_len: c_int, pos_base: c_int, batch: c_int, seq_len: c_int, is_prefill: bool, projected: ?*const AttnVerifyInputs, skip_output: bool, lora: ?*const qwen4_common.LayerLoraGpu) !mlx.mlx_array {
     // Registered above the fallible builders: `qsaMask` can throw with `qwen4_state.ctxOf(ctx).qsa_blocks` already written.
     defer {
         if (qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) _ = mlx.mlx_array_free(qwen4_state.ctxOf(ctx).qsa_mask);
@@ -234,7 +263,7 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     const prof = Qwen4AttnProf.begin(x, seq_len);
     defer Qwen4AttnProf.setActive(false);
     errdefer Qwen4AttnProf.reset();
-    const out = try gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, prof);
+    const out = try gatedFullAttnImpl(self, ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len, is_prefill, projected, false, null, skip_output, prof, lora);
     if (prof) Qwen4AttnProf.lap(out, .tail);
     return out;
 }
@@ -256,6 +285,7 @@ fn gatedFullAttnImpl(
     pre_idx_qk: ?mlx.mlx_array,
     skip_output: bool,
     attn_prof: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
     var idx_qk_proj: ?mlx.mlx_array = pre_idx_qk;
     defer if (idx_qk_proj) |a| {
@@ -568,17 +598,17 @@ fn gatedFullAttnImpl(
         v_proj = try self.qmatmul(x, &fa.v);
     }
     // Apply stacked QSA input LoRAs (`q + k + v` via ONE `loraDown` on `x`) when unprojected.
-    if (projected == null) if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.hasAttnIn()) {
+    if (projected == null) if (lora) |l| if (l.hasAttnIn()) {
         if (stacked) |*sv| {
             // Transfer sole ownership out of `stacked` so `loraUpAddInto` can write in-place.
             sv.* = .{};
             owns_qkv = true;
         }
-        const mid = try qwen4_common.computeStackedMid(self.s, x, lora.attn_in_a_t);
+        const mid = try qwen4_common.computeStackedMid(self.s, x, l.attn_in_a_t);
         defer _ = mlx.mlx_array_free(mid);
-        try qwen4_common.applyStackedMidUpInto(self.s, &q_proj.?, mid, lora.attn_q);
-        try qwen4_common.applyStackedMidUpInto(self.s, &k_proj.?, mid, lora.attn_k);
-        try qwen4_common.applyStackedMidUpInto(self.s, &v_proj.?, mid, lora.attn_v);
+        try qwen4_common.applyStackedMidUpInto(self.s, &q_proj.?, mid, l.attn_q);
+        try qwen4_common.applyStackedMidUpInto(self.s, &k_proj.?, mid, l.attn_k);
+        try qwen4_common.applyStackedMidUpInto(self.s, &v_proj.?, mid, l.attn_v);
     };
     if (share_idx_qk) {
         qwen4_state.ctxOf(ctx).qsa_mask = try qwen4_qsa.qsaMaskWithQk(self, ctx, idx_qk_proj.?, fa, entry, layer, cache_len, pos_base, batch, seq_len);
@@ -881,7 +911,7 @@ fn gatedFullAttnImpl(
             k_rope = null;
             _ = mlx.mlx_array_free(v_t.?);
             v_t = null;
-            return gatedAttnTailWithGatePack(self, &attn_out_off, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
+            return gatedAttnTailWithGatePack(self, &attn_out_off, &gate, &q_gate_r, fa, flat_shape, skip_output, true, lora);
         }
         if (offload_layer_active and batch_binds_valid) {
             const rt = offload_rt.?;
@@ -1009,7 +1039,7 @@ fn gatedFullAttnImpl(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out_b, q_rope, stacked_k, stacked_v, attn_scale, "array", stacked_mask, .{ .ctx = null }, false, self.s));
             }
         }
-        return gatedAttnTailWithGatePack(self, &attn_out_b, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
+        return gatedAttnTailWithGatePack(self, &attn_out_b, &gate, &q_gate_r, fa, flat_shape, skip_output, true, lora);
     }
 
     // Deferred Direct LUT projection can produce its selection after early scheduling.
@@ -1046,7 +1076,7 @@ fn gatedFullAttnImpl(
             v_t = null;
             if (Qwen4AttnProf.isActive()) Qwen4AttnProf.lap(attn_out_off, .qsa);
             if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out_off);
-            return gatedAttnTailWithGatePack(self, &attn_out_off, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
+            return gatedAttnTailWithGatePack(self, &attn_out_off, &gate, &q_gate_r, fa, flat_shape, skip_output, true, lora);
         } else {
             if (offload_prep_single) |*prep| {
                 try qwen4OffloadAppendPrepared(self.s, rt, bind.req_slot, bind.layer_ord, prep, k_rope.?, v_t.?, pos0);
@@ -1200,7 +1230,7 @@ fn gatedFullAttnImpl(
     if (Qwen4AttnProf.isActive()) Qwen4AttnProf.lap(attn_out, .qsa);
 
     if (layer == 3) if (qwen4_common.shared().qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_pre_tail, attn_out);
-    return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true);
+    return gatedAttnTailWithGatePack(self, &attn_out, &gate, &q_gate_r, fa, flat_shape, skip_output, true, lora);
 }
 
 fn denseStackedAttn(self: *Trunk, ctx: *ForwardCtx, slots: []const *ForwardCtx, q: mlx.mlx_array, layer: u32, width: c_int, scale: f32) !?mlx.mlx_array {
@@ -1241,7 +1271,7 @@ pub fn gatedAttnTail(
     var a_ref = attn_out;
     var g_ref = gate;
     var qg_none: ?mlx.mlx_array = null;
-    return gatedAttnTailWithGatePack(self, &a_ref, &g_ref, &qg_none, fa, flat_shape, skip_output, false);
+    return gatedAttnTailWithGatePack(self, &a_ref, &g_ref, &qg_none, fa, flat_shape, skip_output, false, null);
 }
 
 fn gatedAttnTailWithGatePack(
@@ -1253,8 +1283,9 @@ fn gatedAttnTailWithGatePack(
     flat_shape: [3]c_int,
     skip_output: bool,
     comptime consume_inputs: bool,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !mlx.mlx_array {
-    const has_o_lora = if (qwen4_state.ofConst(self).active_lora) |l| l.attn_o.present() else false;
+    const has_o_lora = if (lora) |l| l.attn_o.present() else false;
     // Fused transpose (+ optional sigmoid output gate) -> int8 -> fa.o: eliminates the
     // `[B, S, H*D]` BF16 activation buffer, strided copy, and standalone `quantizeRows`,
     // freeing `attn_out`/`gate`/`q_gate_r` before `fa.o` allocates its output.
@@ -1301,7 +1332,7 @@ fn gatedAttnTailWithGatePack(
             defer _ = mlx.mlx_array_free(gated);
             try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
             if (skip_output) return standinRef(gated);
-            return applyAttnOutProj(self, gated, fa);
+            return applyAttnOutProj(self, gated, fa, lora);
         }
         var gate_sig = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gate_sig);
@@ -1313,21 +1344,21 @@ fn gatedAttnTailWithGatePack(
         defer _ = mlx.mlx_array_free(gated);
         try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
         if (skip_output) return standinRef(gated);
-        return applyAttnOutProj(self, gated, fa);
+        return applyAttnOutProj(self, gated, fa, lora);
     }
 
     var attn_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_flat);
     try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
     if (skip_output) return standinRef(attn_flat);
-    return applyAttnOutProj(self, attn_flat, fa);
+    return applyAttnOutProj(self, attn_flat, fa, lora);
 }
 
-fn applyAttnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights) !mlx.mlx_array {
+fn applyAttnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !mlx.mlx_array {
     var y = try self.qmatmul(x, &fa.o);
     errdefer _ = mlx.mlx_array_free(y);
-    if (qwen4_state.ofConst(self).active_lora) |lora| if (lora.attn_o.present()) {
-        try qwen4_common.applyStandaloneLoraInto(self.s, &y, x, lora.attn_o);
+    if (lora) |l| if (l.attn_o.present()) {
+        try qwen4_common.applyStandaloneLoraInto(self.s, &y, x, l.attn_o);
     };
     return y;
 }
@@ -1640,7 +1671,7 @@ pub fn qwen4AttnProjectedBatch(
             defer _ = mlx.mlx_array_free(gate);
             try mlx.check(mlx.mlx_slice(&gate, pack, &.{ 0, 0, 0, hd }, 4, &.{ count, seq_len, h_count, hd * 2 }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
             var no_pack: ?mlx.mlx_array = null;
-            const flat = try gatedAttnTailWithGatePack(self, &batched_out, &gate, &no_pack, fa, .{ count, seq_len, flat_shape[2] }, true, false);
+            const flat = try gatedAttnTailWithGatePack(self, &batched_out, &gate, &no_pack, fa, .{ count, seq_len, flat_shape[2] }, true, false, null);
             defer _ = mlx.mlx_array_free(flat);
             for (start..end) |i| {
                 const j: c_int = @intCast(i - start);
@@ -1656,7 +1687,7 @@ pub fn qwen4AttnProjectedBatch(
                 var attn_i = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(attn_i);
                 try mlx.check(mlx.mlx_slice(&attn_i, batched_out, &.{ j, 0, 0, 0 }, 4, &.{ j + 1, h_count, seq_len, hd }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
-                out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+                out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true, null);
                 built += 1;
             }
         }
@@ -1723,7 +1754,7 @@ pub fn qwen4AttnProjectedBatch(
             try kv_view.dense(self.s);
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
         }
-        out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_out, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+        out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_out, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true, null);
         built = i + 1;
     }
     return true;
@@ -1865,6 +1896,7 @@ pub fn verifyAttnRowsJoined(
     generations: []const u64,
     layer: usize,
     w: *const FullAttnWeights,
+    lora: ?*const qwen4_common.LayerLoraGpu,
 ) !?[]mlx.mlx_array {
     const max_rows = qwen4_common.joinedMaxRows(self.s);
     if (inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows))) return null;
@@ -1900,13 +1932,13 @@ pub fn verifyAttnRowsJoined(
         else
             try projectRows(self.s, decode, .attention, joined, &@field(w, name), widths[0..inputs.len]) orelse return null;
     }
-    if (qwen4_state.ofConst(self).active_lora) |lora| {
-        if (lora.hasAttnIn()) {
-            const mid = try qwen4_common.computeStackedMid(self.s, joined, lora.attn_in_a_t);
+    if (lora) |l| {
+        if (l.hasAttnIn()) {
+            const mid = try qwen4_common.computeStackedMid(self.s, joined, l.attn_in_a_t);
             defer _ = mlx.mlx_array_free(mid);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.q, mid, lora.attn_q);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.k, mid, lora.attn_k);
-            try qwen4_common.applyStackedMidUpInto(self.s, &projections.v, mid, lora.attn_v);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.q, mid, l.attn_q);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.k, mid, l.attn_k);
+            try qwen4_common.applyStackedMidUpInto(self.s, &projections.v, mid, l.attn_v);
         }
     }
     var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
@@ -1924,7 +1956,7 @@ pub fn verifyAttnRowsJoined(
     defer if (projected) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const out_lora: ?qwen4_common.LoraGpuPair = if (qwen4_state.ofConst(self).active_lora) |l| if (l.attn_o.present()) l.attn_o else null else null;
+    const out_lora: ?qwen4_common.LoraGpuPair = if (lora) |l| if (l.attn_o.present()) l.attn_o else null else null;
     if (projected != null) if (out_lora) |pair| {
         try qwen4_common.applyStandaloneLoraInto(self.s, &projected.?, joined_flat, pair);
     };
@@ -1965,12 +1997,12 @@ pub fn verifyAttnRowsJoined(
     return result;
 }
 
-pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) !?[]mlx.mlx_array {
-    return verifyAttnRowsJoined(self, true, inputs, entries, ctxs, generations, layer, fa);
+pub fn attnDecodeRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !?[]mlx.mlx_array {
+    return verifyAttnRowsJoined(self, true, inputs, entries, ctxs, generations, layer, fa, lora);
 }
 
-pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights) !?[]mlx.mlx_array {
-    return verifyAttnRowsJoined(self, false, inputs, entries, ctxs, generations, layer, fa);
+pub fn attnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []const *SSMCacheEntry, ctxs: []const *ForwardCtx, generations: []const u64, layer: usize, fa: *const FullAttnWeights, lora: ?*const qwen4_common.LayerLoraGpu) !?[]mlx.mlx_array {
+    return verifyAttnRowsJoined(self, false, inputs, entries, ctxs, generations, layer, fa, lora);
 }
 
 // ── SSD KV-Offload Single-Slot & Batched Helpers ─────────────────────────────────────────────────
@@ -2584,7 +2616,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
                 defer _ = mlx.mlx_array_free(gate);
                 try mlx.check(mlx.mlx_slice(&gate, pack, &.{ 0, 0, 0, hd }, 4, &.{ count, seq_len, h_count, hd * 2 }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
                 var no_pack: ?mlx.mlx_array = null;
-                const flat = try gatedAttnTailWithGatePack(self, &batched_out, &gate, &no_pack, fa, .{ count, seq_len, flat_shape[2] }, true, false);
+                const flat = try gatedAttnTailWithGatePack(self, &batched_out, &gate, &no_pack, fa, .{ count, seq_len, flat_shape[2] }, true, false, null);
                 defer _ = mlx.mlx_array_free(flat);
                 for (0..n) |i| {
                     const j: c_int = @intCast(i);
@@ -2600,7 +2632,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
                     var attn_i = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(attn_i);
                     try mlx.check(mlx.mlx_slice(&attn_i, batched_out, &.{ j, 0, 0, 0 }, 4, &.{ j + 1, h_count, seq_len, hd }, 4, &.{ 1, 1, 1, 1 }, 4, self.s));
-                    out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+                    out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true, null);
                     built += 1;
                 }
             }
@@ -2648,7 +2680,7 @@ fn qwen4AttnProjectedBatchOffloadSparse(
         var attn_i = try qwen4OffloadDispatchSlabAttn(self, ctx, rt, bind.layer_ord, q_ropes[i], p_arr, t_arr, null, kLs[i], seq_len, attn_scale);
         defer _ = mlx.mlx_array_free(attn_i);
         rt.commitAppend(bind.req_slot, bind.layer_ord, pos0s[i], @intCast(seq_len), slot_seq);
-        out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true);
+        out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_i, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true, null);
         built += 1;
     }
     return true;
