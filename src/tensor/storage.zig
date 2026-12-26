@@ -1045,7 +1045,9 @@ pub const MappedStorage = struct {
                 .sched_done_seq = done_seq,
                 .last_use_seq = store.seq,
             });
-            old.gen = nextSlabGen();
+            // Preserve `old.gen = store.gen` so `hooks.dropStore(old)` verifies `old`'s
+            // trailing redzone against the exact generation that stamped it.
+            if (old.gen == 0) old.gen = nextSlabGen();
             timeline.recordMemLife(.{
                 .op = "alloc",
                 .id = @intFromPtr(old),
@@ -1113,7 +1115,9 @@ pub const MappedStorage = struct {
                 .sched_done_seq = done_seq,
                 .last_use_seq = store.seq,
             });
-            old.gen = nextSlabGen();
+            // Preserve `old.gen = store.gen` so `hooks.dropStore(old)` verifies `old`'s
+            // trailing redzone against the exact generation that stamped it.
+            if (old.gen == 0) old.gen = nextSlabGen();
             timeline.recordMemLife(.{
                 .op = "alloc",
                 .id = @intFromPtr(old),

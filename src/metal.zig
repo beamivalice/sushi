@@ -1243,6 +1243,7 @@ const M4Slot = struct {
     serial_bind_meta: [max_buffer_slots]Recorder.BindMeta = @splat(.{}),
     serial_buf_len: [max_buffer_slots]u64 = @splat(0),
     serial_buf_mask: u32 = 0,
+    serial_bound_this_dispatch: u32 = 0,
     serial_meta_valid: u32 = 0,
     serial_meta_pending: u32 = 0,
     serial_dispatch_idx: u32 = 0,
@@ -1436,7 +1437,10 @@ const M4Slot = struct {
     fn recordSerialBinds(self: *M4Slot) void {
         const disp_idx = self.serial_dispatch_idx;
         self.serial_dispatch_idx += 1;
-        var mask = self.serial_buf_mask;
+        // Emit only slots explicitly bound for THIS dispatch (not stale slots carried over in
+        // `serial_buf_mask` from prior dispatches). On serial passes every dispatch is separated by
+        // an encoder barrier, so each dispatch occupies its own level (`disp_idx`).
+        var mask = self.serial_bound_this_dispatch;
         while (mask != 0) {
             const idx: usize = @ctz(mask);
             mask &= mask - 1;
@@ -1447,7 +1451,7 @@ const M4Slot = struct {
             const meta = self.serial_bind_meta[idx];
             const bytes: u64 = if (has_meta) meta.bytes else self.serial_buf_len[idx];
             self.bind_recs.append(std.heap.c_allocator, .{
-                .level = 0,
+                .level = disp_idx,
                 .dispatch = disp_idx,
                 .slot = @intCast(idx),
                 .pipe = self.cur_pipe,
@@ -1457,6 +1461,8 @@ const M4Slot = struct {
                 .inplace = if (has_meta) meta.inplace else false,
             }) catch {};
         }
+        self.serial_bound_this_dispatch = 0;
+        self.serial_meta_pending = 0;
     }
 
     fn flushBindTelemetry(self: *M4Slot, ev_val: u64) void {
@@ -1802,6 +1808,7 @@ const M4State = struct {
         slot.dispatches.clearRetainingCapacity();
         slot.bind_recs.clearRetainingCapacity();
         slot.serial_buf_mask = 0;
+        slot.serial_bound_this_dispatch = 0;
         slot.serial_meta_valid = 0;
         slot.serial_meta_pending = 0;
         slot.serial_dispatch_idx = 0;
@@ -3419,6 +3426,9 @@ pub const Recorder = struct {
         rw: BindRw = .rw,
         inplace: bool = false,
         valid: bool = false,
+        /// True iff this slot was explicitly bound for the dispatch that snapshotted it
+        /// (false for stale slots carried over in `Recorder.buf_set` from earlier dispatches).
+        active: bool = false,
     };
     const Bind = struct { index: u8, set: u8 = no_set, raw: id, gpu_addr: u64 = 0, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
@@ -3439,6 +3449,7 @@ pub const Recorder = struct {
     pipe_pso_id: u32 = 0,
     buf: [slots]Bind = undefined,
     buf_meta: [slots]BindMeta = @splat(.{}),
+    buf_bound_this_dispatch: u32 = 0,
     buf_meta_valid: u32 = 0,
     buf_meta_pending: u32 = 0,
     bytes_at: [slots]Bytes = undefined,
@@ -3472,6 +3483,10 @@ pub const Recorder = struct {
         r.buf[index] = .{ .index = @intCast(index), .set = b.set, .raw = b.raw, .gpu_addr = b.gpu_addr, .offset = offset };
         r.buf_set |= bbit;
         r.bytes_set &= ~bbit;
+        if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+            @branchHint(.unlikely);
+            r.buf_bound_this_dispatch |= bbit;
+        }
         if (r.buf_meta_valid != 0) {
             @branchHint(.unlikely);
             if ((r.buf_meta_pending & bbit) != 0) {
@@ -3493,8 +3508,9 @@ pub const Recorder = struct {
         r.bytes_at[index] = .{ .index = @intCast(index), .at = at, .len = @intCast(data.len) };
         r.bytes_set |= bbit;
         r.buf_set &= ~bbit;
-        if (r.buf_meta_valid != 0) {
+        if (r.buf_bound_this_dispatch != 0 or r.buf_meta_valid != 0) {
             @branchHint(.unlikely);
+            r.buf_bound_this_dispatch &= ~bbit;
             r.buf_meta_valid &= ~bbit;
             r.buf_meta_pending &= ~bbit;
             r.buf_meta[index] = .{};
@@ -3547,7 +3563,8 @@ pub const Recorder = struct {
     pub fn noteBindMeta(r: *Recorder, index: usize, nbytes: u64, rw: BindRw, inplace: bool) void {
         if (index >= slots) return;
         const bbit = @as(u32, 1) << @intCast(index);
-        r.buf_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true };
+        r.buf_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true, .active = true };
+        r.buf_bound_this_dispatch |= bbit;
         r.buf_meta_valid |= bbit;
         r.buf_meta_pending |= bbit;
     }
@@ -3565,8 +3582,11 @@ pub const Recorder = struct {
                 for (r.binds.items[binds[0]..binds[1]], out) |b, *m| {
                     const bbit = @as(u32, 1) << @intCast(b.index);
                     m.* = if ((r.buf_meta_valid & bbit) != 0) r.buf_meta[b.index] else .{};
+                    m.active = (r.buf_bound_this_dispatch & bbit) != 0;
                 }
             } else |_| {}
+            r.buf_bound_this_dispatch = 0;
+            r.buf_meta_pending = 0;
         }
         const bytes = snapshot(Bytes, &r.byte_recs, &r.bytes_at, r.bytes_set);
         r.cmds.append(a, .{
@@ -3643,6 +3663,7 @@ pub const Recorder = struct {
         r.pipe = null;
         r.pipe_pso_id = 0;
         r.buf_set = 0;
+        r.buf_bound_this_dispatch = 0;
         r.buf_meta_valid = 0;
         r.buf_meta_pending = 0;
         r.bytes_set = 0;
@@ -3770,22 +3791,24 @@ pub const Recorder = struct {
                 if (emit_binds and addr != 0) {
                     @branchHint(.unlikely);
                     const meta: BindMeta = if (bind_pos < r.bind_meta.items.len) r.bind_meta.items[bind_pos] else .{};
-                    const bytes: u64 = if (meta.valid)
-                        meta.bytes
-                    else if (b.raw) |raw|
-                        send(usize, raw, "length", .{}) -| b.offset
-                    else
-                        0;
-                    slot.bind_recs.append(std.heap.c_allocator, .{
-                        .level = c.level,
-                        .dispatch = disp_idx,
-                        .slot = b.index,
-                        .pipe = c.pipe,
-                        .gpu_addr = addr,
-                        .bytes = bytes,
-                        .rw = if (meta.valid) meta.rw else .rw,
-                        .inplace = if (meta.valid) meta.inplace else false,
-                    }) catch {};
+                    if (meta.active) {
+                        const bytes: u64 = if (meta.valid)
+                            meta.bytes
+                        else if (b.raw) |raw|
+                            send(usize, raw, "length", .{}) -| b.offset
+                        else
+                            0;
+                        slot.bind_recs.append(std.heap.c_allocator, .{
+                            .level = c.level,
+                            .dispatch = disp_idx,
+                            .slot = b.index,
+                            .pipe = c.pipe,
+                            .gpu_addr = addr,
+                            .bytes = bytes,
+                            .rw = if (meta.valid) meta.rw else .rw,
+                            .inplace = if (meta.valid) meta.inplace else false,
+                        }) catch {};
+                    }
                 }
             }
             if (emit_binds) {
@@ -3866,7 +3889,8 @@ pub const Pass = struct {
         }
         if (p.m4) |slot| {
             const bbit = @as(u32, 1) << @intCast(index);
-            slot.serial_bind_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true };
+            slot.serial_bind_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true, .active = true };
+            slot.serial_bound_this_dispatch |= bbit;
             slot.serial_meta_valid |= bbit;
             slot.serial_meta_pending |= bbit;
         }
@@ -3889,6 +3913,7 @@ pub const Pass = struct {
                 const bbit = @as(u32, 1) << @intCast(index);
                 slot.serial_buf_len[index] = if (b.raw) |raw| send(usize, raw, "length", .{}) -| offset else 0;
                 slot.serial_buf_mask |= bbit;
+                slot.serial_bound_this_dispatch |= bbit;
                 if ((slot.serial_meta_pending & bbit) != 0) {
                     slot.serial_meta_pending &= ~bbit;
                 } else {
@@ -3915,10 +3940,11 @@ pub const Pass = struct {
             const addr = slot.stageBytes(std.mem.asBytes(&v));
             sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
             slot.cur_addr[index] = addr;
-            if (slot.serial_buf_mask != 0 or slot.serial_meta_valid != 0) {
+            if (slot.serial_buf_mask != 0 or slot.serial_bound_this_dispatch != 0 or slot.serial_meta_valid != 0) {
                 @branchHint(.unlikely);
                 const bbit = @as(u32, 1) << @intCast(index);
                 slot.serial_buf_mask &= ~bbit;
+                slot.serial_bound_this_dispatch &= ~bbit;
                 slot.serial_meta_valid &= ~bbit;
                 slot.serial_meta_pending &= ~bbit;
                 slot.serial_bind_meta[index] = .{};
@@ -3938,10 +3964,11 @@ pub const Pass = struct {
             const addr = slot.stageBytes(data);
             sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
             slot.cur_addr[index] = addr;
-            if (slot.serial_buf_mask != 0 or slot.serial_meta_valid != 0) {
+            if (slot.serial_buf_mask != 0 or slot.serial_bound_this_dispatch != 0 or slot.serial_meta_valid != 0) {
                 @branchHint(.unlikely);
                 const bbit = @as(u32, 1) << @intCast(index);
                 slot.serial_buf_mask &= ~bbit;
+                slot.serial_bound_this_dispatch &= ~bbit;
                 slot.serial_meta_valid &= ~bbit;
                 slot.serial_meta_pending &= ~bbit;
                 slot.serial_bind_meta[index] = .{};
@@ -4502,6 +4529,99 @@ pub const Committed = struct {
         box.signalReady();
     }
 };
+
+/// Zero-GPU host self-test verifying `Recorder` stale-slot suppression and `M4Slot.recordSerialBinds`
+/// per-dispatch level assignment (`level = disp_idx`) + exact sub-allocation offset/length propagation.
+pub fn runBindTelemetrySelfTest() u32 {
+    if (comptime !build_options.test_seams) return 0;
+    // 1. Concurrent `Recorder`: Dispatch 0 binds slots 0 and 4; Dispatch 1 (same level 2) binds only slots 0 and 1.
+    // Slot 4 MUST be marked `active == false` on Dispatch 1 so stale slots never emit phantom write aliases!
+    var rec: Recorder = .{};
+    defer {
+        rec.cmds.deinit(std.heap.c_allocator);
+        rec.binds.deinit(std.heap.c_allocator);
+        rec.bind_meta.deinit(std.heap.c_allocator);
+        rec.byte_recs.deinit(std.heap.c_allocator);
+        rec.indirects.deinit(std.heap.c_allocator);
+        rec.arena.deinit(std.heap.c_allocator);
+        rec.order.deinit(std.heap.c_allocator);
+        rec.counts.deinit(std.heap.c_allocator);
+    }
+    rec.next_level = 2;
+    const b0: Buffer = .{ .raw = null, .gpu_addr = 0x1000_0000 };
+    const b1: Buffer = .{ .raw = null, .gpu_addr = 0x2000_0000 };
+    rec.noteBindMeta(0, 0x200, .r, false);
+    rec.trySetBoundBuffer(b0, 0x100, 0) catch return 1;
+    rec.noteBindMeta(4, 0x100, .w, false);
+    rec.trySetBoundBuffer(b1, 0x400, 4) catch return 2;
+    rec.appendCmd(.{ .x = 1 }, .{ .x = 1 }, true, Recorder.no_indirect);
+
+    rec.noteBindMeta(0, 0x200, .r, false);
+    rec.trySetBoundBuffer(b0, 0x300, 0) catch return 3;
+    rec.noteBindMeta(1, 0x100, .w, false);
+    rec.trySetBoundBuffer(b1, 0x600, 1) catch return 4;
+    rec.appendCmd(.{ .x = 1 }, .{ .x = 1 }, true, Recorder.no_indirect);
+
+    if (rec.cmds.items.len != 2) return 5;
+    const c1 = rec.cmds.items[1];
+    var saw_s0 = false;
+    var saw_s1 = false;
+    for (rec.binds.items[c1.binds[0]..c1.binds[1]], c1.binds[0]..) |b, pos| {
+        const m = rec.bind_meta.items[pos];
+        if (b.index == 4) {
+            if (m.active) return 6; // stale slot 4 MUST NOT be active on dispatch 1!
+        } else if (b.index == 0) {
+            if (!m.active or !m.valid or m.bytes != 0x200 or m.rw != .r or b.offset != 0x300) return 7;
+            saw_s0 = true;
+        } else if (b.index == 1) {
+            if (!m.active or !m.valid or m.bytes != 0x100 or m.rw != .w or b.offset != 0x600) return 8;
+            saw_s1 = true;
+        }
+    }
+    if (!saw_s0 or !saw_s1) return 9;
+
+    // 2. Serial `M4Slot.recordSerialBinds`: sequential dispatches must get distinct levels (`0`, `1`)
+    // and never carry stale slots from dispatch 0 into dispatch 1.
+    var dummy_state: M4State = undefined;
+    var dummy_param: [16]u8 = @splat(0);
+    var slot: M4Slot = .{
+        .allocator = null,
+        .cmd = null,
+        .arg_table = null,
+        .param_buf = null,
+        .param_ptr = &dummy_param,
+        .param_addr = 0,
+        .param_cap = 16,
+        .serial = true,
+        .state = &dummy_state,
+    };
+    defer slot.bind_recs.deinit(std.heap.c_allocator);
+
+    slot.cur_addr[0] = 0x5000_0100;
+    slot.serial_bind_meta[0] = .{ .bytes = 256, .rw = .w, .inplace = false, .valid = true, .active = true };
+    slot.serial_bound_this_dispatch |= (@as(u32, 1) << 0);
+    slot.serial_meta_valid |= (@as(u32, 1) << 0);
+    slot.cur_addr[3] = 0x6000_0000;
+    slot.serial_bind_meta[3] = .{ .bytes = 128, .rw = .w, .inplace = false, .valid = true, .active = true };
+    slot.serial_bound_this_dispatch |= (@as(u32, 1) << 3);
+    slot.serial_meta_valid |= (@as(u32, 1) << 3);
+    slot.recordSerialBinds();
+
+    slot.cur_addr[0] = 0x5000_0100;
+    slot.serial_bind_meta[0] = .{ .bytes = 256, .rw = .r, .inplace = false, .valid = true, .active = true };
+    slot.serial_bound_this_dispatch |= (@as(u32, 1) << 0);
+    slot.serial_meta_valid |= (@as(u32, 1) << 0);
+    slot.recordSerialBinds();
+
+    if (slot.bind_recs.items.len != 3) return 10;
+    const r0 = slot.bind_recs.items[0];
+    const r1 = slot.bind_recs.items[1];
+    const r2 = slot.bind_recs.items[2];
+    if (r0.level != 0 or r0.dispatch != 0 or r0.slot != 0 or r0.gpu_addr != 0x5000_0100 or r0.bytes != 256 or r0.rw != .w) return 11;
+    if (r1.level != 0 or r1.dispatch != 0 or r1.slot != 3 or r1.gpu_addr != 0x6000_0000 or r1.bytes != 128 or r1.rw != .w) return 12;
+    if (r2.level != 1 or r2.dispatch != 1 or r2.slot != 0 or r2.gpu_addr != 0x5000_0100 or r2.bytes != 256 or r2.rw != .r) return 13;
+    return 0;
+}
 
 const test_scale_fn = "sushi_ops_bin_same_v_f32";
 
@@ -6168,17 +6288,22 @@ test "metal: Recorder sticky BindMeta survives repeat dispatches and clears on b
     rec.appendCmd(.{ .x = 1 }, .{ .x = 1 }, true, Recorder.no_indirect);
 
     try t.expectEqual(@as(usize, 4), rec.bind_meta.items.len);
-    // Dispatch 0 binds: slot 0 (.r, 4096), slot 1 (.w, 2048).
+    // Dispatch 0 binds: slot 0 (.r, 4096, active), slot 1 (.w, 2048, active).
     try t.expect(rec.bind_meta.items[0].valid);
+    try t.expect(rec.bind_meta.items[0].active);
     try t.expectEqual(BindRw.r, rec.bind_meta.items[0].rw);
     try t.expectEqual(@as(u64, 4096), rec.bind_meta.items[0].bytes);
     try t.expect(rec.bind_meta.items[1].valid);
+    try t.expect(rec.bind_meta.items[1].active);
     try t.expectEqual(BindRw.w, rec.bind_meta.items[1].rw);
-    // Dispatch 1 binds: sticky slot 0 STILL (.r, 4096), raw-overwritten slot 1 invalid.
+    // Dispatch 1 binds: sticky slot 0 STILL valid (.r, 4096) but inactive (not re-bound this dispatch);
+    // raw-overwritten slot 1 active with valid cleared.
     try t.expect(rec.bind_meta.items[2].valid);
+    try t.expect(!rec.bind_meta.items[2].active);
     try t.expectEqual(BindRw.r, rec.bind_meta.items[2].rw);
     try t.expectEqual(@as(u64, 4096), rec.bind_meta.items[2].bytes);
     try t.expect(!rec.bind_meta.items[3].valid);
+    try t.expect(rec.bind_meta.items[3].active);
     try t.expectEqual(@as(u32, 0), rec.buf_meta_valid & (@as(u32, 1) << 2));
 
     rec.clear();
