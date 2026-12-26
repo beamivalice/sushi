@@ -9,6 +9,9 @@ const A = api.Arr;
 /// 256 slots * 12 bytes = 3 KiB per gated step.
 pub const max_gate_slots: u32 = 256;
 pub const step_state_words: usize = 4;
+/// Threshold between `sigmoid(0.0) = 0.5` (all stopped) and `sigmoid(1.0) = 0.731` (any alive)
+/// used when `encodeBatchContinueGate` drives `sushi_mtp_indirect_gate_step` for multi-slot batches.
+pub const batch_continue_thr: f32 = 0.6;
 
 var step_kernel: ?api.Kernel = null;
 var chain_kernel: ?api.Kernel = null;
@@ -78,19 +81,82 @@ pub const ChainBuffers = struct {
 };
 
 pub fn warmStep() !void {
-    const state = try api.zeros(&.{4}, .uint32);
+    const state = try api.zeros(&.{step_state_words}, .uint32);
     defer api.free(state);
+    const state2 = try api.zeros(&.{step_state_words}, .uint32);
+    defer api.free(state2);
     const token = try api.zeros(&.{1}, .uint32);
     defer api.free(token);
     const conf = try api.zeros(&.{1}, .float32);
     defer api.free(conf);
-    const ids = try api.zeros(&.{1}, .uint32);
+    const ids = try api.zeros(&.{2}, .uint32);
     defer api.free(ids);
-    const cs = try api.zeros(&.{1}, .float32);
+    const cs = try api.zeros(&.{2}, .float32);
     defer api.free(cs);
-    const cond = try api.zeros(&.{1}, .uint32);
+    const full = try api.zeros(&.{3}, .uint32);
+    defer api.free(full);
+    const cond = try api.zeros(&.{3}, .uint32);
     defer api.free(cond);
-    try encodeStepGate(token, conf, token, cond, state, ids, cs, 0, 1, 1, 0, 0, 0);
+    try encodeStepGate(token, conf, full, cond, state, ids, cs, 0, 1, 1, 0, 0, 0);
+    // Warm multi-slot continuation helpers (`concat{2,3,4,8,16}_w4`, `red_max_u32`, `cast_u32_f32`) before `seal(true)`.
+    try encodeBatchContinueGate(&.{ state, state2 }, full, cond, token, ids, cs, 0, 2, 3);
+    try api.evalAll(&.{cond});
+}
+
+/// Pure host reference matching `encodeBatchContinueGate`'s `sigmoid(float(max_i(alive[i]))) >= batch_continue_thr` rule.
+pub fn batchContinueDecision(alives: []const u32) bool {
+    var m: u32 = 0;
+    for (alives) |a| m = @max(m, a);
+    const p: f32 = 1.0 / (1.0 + @exp(-@as(f32, @floatFromInt(m))));
+    return p >= batch_continue_thr;
+}
+
+/// Combines per-slot `state_bufs[i][0]` (`0u` stopped, `1u` alive) across `2..16` slots on the GPU
+/// and writes `cond_buf[k * n_words .. (k + 1) * n_words]` from `full_buf` iff at least one slot
+/// remains alive (`max_i(state_bufs[i][0]) >= 1`). Reuses stock `concat` + `maxAxis` + `astype` +
+/// `sushi_mtp_indirect_gate_step` (zero new MSL files).
+pub fn encodeBatchContinueGate(
+    state_bufs: []const A,
+    full_buf: A,
+    cond_buf: A,
+    zero_tok: A,
+    scratch_tok: A,
+    scratch_conf: A,
+    k: u32,
+    max_steps: u32,
+    n_words: u32,
+) !void {
+    if (state_bufs.len < 2 or state_bufs.len > 16 or k + 1 >= max_steps or n_words == 0) return error.TensorShape;
+    var slices: [16]A = @splat(api.none);
+    defer for (slices[0..state_bufs.len]) |s| api.free(s);
+    for (state_bufs, 0..) |sb, i| {
+        if (api.size(sb) < step_state_words) return error.TensorShape;
+        slices[i] = try api.slice(sb, &.{0}, &.{1}, &.{1});
+    }
+    const joined = try api.concat(slices[0..state_bufs.len], 0);
+    defer api.free(joined);
+    const any_u32 = try api.maxAxis(joined, 0, true);
+    defer api.free(any_u32);
+    const any_f32 = try api.astype(any_u32, .float32);
+    defer api.free(any_f32);
+    const gate_state_init = [step_state_words]u32{ 1, 0, @bitCast(@as(f32, 1.0)), 0 };
+    const gate_state = try api.newData(&gate_state_init, &.{step_state_words}, .uint32);
+    defer api.free(gate_state);
+    try encodeStepGate(
+        zero_tok,
+        any_f32,
+        full_buf,
+        cond_buf,
+        gate_state,
+        scratch_tok,
+        scratch_conf,
+        k,
+        max_steps,
+        0,
+        n_words,
+        batch_continue_thr,
+        0.0,
+    );
 }
 
 /// Write into the sole parent. launchInPlace would detach a shared slice on write.
@@ -270,4 +336,71 @@ test "MTP indirect dispatch gate suppresses rejected writer when rep_stage repea
     try api.writeSharedWords(full, 0, &grid);
     try t.expectEqual(@as(u32, 0), result.bad);
     try t.expectEqual(@as(u32, 99), (try api.data(u32, sentinel))[0]);
+}
+
+test "MTP batch continue decision threshold separates all-stopped from any-alive" {
+    const t = std.testing;
+    try t.expect(!batchContinueDecision(&.{ 0, 0 }));
+    try t.expect(!batchContinueDecision(&.{ 0, 0, 0, 0, 0, 0, 0, 0 }));
+    try t.expect(batchContinueDecision(&.{ 0, 1 }));
+    try t.expect(batchContinueDecision(&.{ 1, 0 }));
+    try t.expect(batchContinueDecision(&.{ 0, 0, 1, 0 }));
+    try t.expect(batchContinueDecision(&.{ 1, 1, 1, 1 }));
+    try t.expect(batchContinueDecision(&.{ 0, 2 }));
+}
+
+test "MTP batch continue gate copies grids when any slot is alive and zeroes when all stop" {
+    try api.requireGpu();
+    const old = api.engine.setEnabled(true);
+    defer @import("test_support.zig").restoreEngine(old);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const t = std.testing;
+
+    try warmStep();
+
+    const grids = [_]u32{ 4, 2, 1, 7, 3, 1 };
+    const full = try api.newData(&grids, &.{6}, .uint32);
+    defer api.free(full);
+    const cond = try api.newData(&[_]u32{ 9, 9, 9, 9, 9, 9 }, &.{6}, .uint32);
+    defer api.free(cond);
+    const zero_tok = try api.zeros(&.{1}, .uint32);
+    defer api.free(zero_tok);
+    const scratch_tok = try api.zeros(&.{3}, .uint32);
+    defer api.free(scratch_tok);
+    const scratch_conf = try api.zeros(&.{3}, .float32);
+    defer api.free(scratch_conf);
+
+    const s0 = try api.newData(&[4]u32{ 0, 1, @bitCast(@as(f32, 0.1)), 0 }, &.{4}, .uint32);
+    defer api.free(s0);
+    const s1 = try api.newData(&[4]u32{ 1, 1, @bitCast(@as(f32, 0.9)), 0 }, &.{4}, .uint32);
+    defer api.free(s1);
+    const s2 = try api.newData(&[4]u32{ 0, 1, @bitCast(@as(f32, 0.1)), 0 }, &.{4}, .uint32);
+    defer api.free(s2);
+    const s3 = try api.newData(&[4]u32{ 0, 1, @bitCast(@as(f32, 0.1)), 0 }, &.{4}, .uint32);
+    defer api.free(s3);
+
+    // Step k=0: slot 1 alive -> copies grids[0..3], leaves cond[3..6] untouched.
+    try encodeBatchContinueGate(&.{ s0, s1, s2, s3 }, full, cond, zero_tok, scratch_tok, scratch_conf, 0, 3, 3);
+    try t.expectEqualSlices(u32, &.{ 4, 2, 1, 9, 9, 9 }, try api.data(u32, cond));
+
+    // Step k=1: all stopped -> zeroes cond[3..6], preserves cond[0..3].
+    try encodeBatchContinueGate(&.{ s0, s2, s3 }, full, cond, zero_tok, scratch_tok, scratch_conf, 1, 3, 3);
+    try t.expectEqualSlices(u32, &.{ 4, 2, 1, 0, 0, 0 }, try api.data(u32, cond));
+
+    // Verify state buffers remain sole after slicing and can still be updated in-place by encodeStepGate.
+    const tok_in = try api.newData(&@as(u32, 5), &.{1}, .uint32);
+    defer api.free(tok_in);
+    const conf_in = try api.newData(&@as(f32, -5.0), &.{1}, .float32);
+    defer api.free(conf_in);
+    const ids_out = try api.zeros(&.{3}, .uint32);
+    defer api.free(ids_out);
+    const confs_out = try api.zeros(&.{3}, .float32);
+    defer api.free(confs_out);
+    const dummy_cond = try api.zeros(&.{1}, .uint32);
+    defer api.free(dummy_cond);
+    try encodeStepGate(tok_in, conf_in, zero_tok, dummy_cond, s1, ids_out, confs_out, 1, 3, 16, 0, 0.2, 0.28);
+    try t.expectEqual(@as(u32, 0), (try api.data(u32, s1))[0]);
+    try t.expectEqual(@as(u32, 2), (try api.data(u32, s1))[1]);
+    try t.expectEqual(@as(u32, 5), (try api.data(u32, ids_out))[1]);
 }
