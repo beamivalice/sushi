@@ -65,7 +65,7 @@ pub var refused_why: ?[]const u8 = null;
 
 /// `e` for a call the port refuses, with the restriction it enforces: a string that outlives the call.
 pub fn refusing(why: []const u8, e: Error) Error {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_refusing", @TypeOf(refusing), .{ why, e });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_refusing", @TypeOf(refusing), .{why, e});
     refused_why = why;
     return e;
 }
@@ -403,7 +403,7 @@ pub const OffloadRegistration = struct {
     next: ?*OffloadRegistration,
 
     pub fn register(self: *OffloadRegistration, hook: ExternalEventAbort) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_OffloadRegistration_register", @TypeOf(register), .{ self, hook });
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_OffloadRegistration_register", @TypeOf(register), .{self, hook});
         _ = std.c.pthread_mutex_lock(&mu);
         defer _ = std.c.pthread_mutex_unlock(&mu);
         self.* = .{ .hook = hook, .next = head };
@@ -632,7 +632,7 @@ fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
 /// Wraps `[offset .. offset + nbytes]` inside `slab` as a Cooler `Tensor` (`Origin.mapped`,
 /// `.owned = true`, zero copy, zero `fill_marks` registration, and resident in `.arena` set).
 pub fn wrapExternalSlabTensor(slab: *ExternalSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapExternalSlabTensor", @TypeOf(wrapExternalSlabTensor), .{ slab, offset, dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapExternalSlabTensor", @TypeOf(wrapExternalSlabTensor), .{slab, offset, dtype, shape});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab.mapped_slab, offset, dtype, shape);
     t.store.origin.mapped.owned = true;
@@ -1159,8 +1159,8 @@ inline fn noteTensorNew(t: *const Tensor, pc: usize) void {
 
 fn dropStore(store: *Store) void {
     if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
         if (store.refs == 0 or store.guard_freed) {
-            @branchHint(.unlikely);
             timeline.recordGuardFault(
                 "double_free",
                 "store",
@@ -1192,6 +1192,7 @@ fn dropStore(store: *Store) void {
                 if (s.mapped.retired.append(gpa, store)) |_| {
                     mapped_counters.addRetired(store.len);
                     if (timeline.memTraceEnabled()) {
+                        @branchHint(.unlikely);
                         const id: u64 = if (m.slab) |sl| @intFromPtr(sl) else @intFromPtr(store);
                         const gen: u32 = if (m.slab) |sl| sl.gen else store.gen;
                         timeline.recordMemLife(.{
@@ -1224,7 +1225,7 @@ fn dropStore(store: *Store) void {
 
 /// A row-contiguous tensor over a pool buffer whose bytes are whatever the buffer last held.
 pub fn fresh(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fresh", @TypeOf(fresh), .{ dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fresh", @TypeOf(fresh), .{dtype, shape});
     const t = try freshFor(dtype, shape, false);
     t.store.known_zero = false;
     return t;
@@ -1233,7 +1234,7 @@ pub fn fresh(dtype: Dtype, shape: []const c_int) Error!*Tensor {
 /// `fresh` for a launch's output (`kernel.launchWith`), as against its scratch: the tensor `into` named when one is
 /// armed, else a new ask.
 pub fn freshOut(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshOut", @TypeOf(freshOut), .{ dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshOut", @TypeOf(freshOut), .{dtype, shape});
     const dst = into_next orelse {
         const t = try freshFor(dtype, shape, false);
         t.store.known_zero = false;
@@ -1273,7 +1274,7 @@ pub fn intoArmed() ?*const Store {
 pub const Into = struct {
     /// `result` must be the named tensor's bytes, its output asked through `freshOut`.
     pub fn taken(self: Into, result: *const Tensor) Error!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_Into_taken", @TypeOf(taken), .{ self, result });
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_Into_taken", @TypeOf(taken), .{self, result});
         if (into_next != null) return refusing("an `into` that no op's output took", error.TensorUnsupported);
         if (into_taken != result.store) return refusing("an op's result that is not the tensor `into` named", error.TensorUnsupported);
     }
@@ -1388,7 +1389,7 @@ pub fn arenaActive() bool {
 /// never aliasing persistent state owners, host rings, filling slabs, `.held`/`.mapped`, or
 /// sub-ranges of un-planned `.pool` buffers).
 pub fn canCoalesceStore(store: *const Store, full_span: bool) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_canCoalesceStore", @TypeOf(canCoalesceStore), .{ store, full_span });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_canCoalesceStore", @TypeOf(canCoalesceStore), .{store, full_span});
     if (store.escaped or store.fillable) return false;
     return switch (plan.current().mode) {
         .narrow, .wide => store.origin == .arena and !store.origin.arena.host and
@@ -1458,7 +1459,7 @@ pub fn recordingReadbacks() struct { all: u32, results: u32 } {
 
 /// A readback that steers no shape (`plan.hostResult`): `t`'s bytes, and in a dry recording made-up ones under its fill.
 pub fn hostResult(t: *const Tensor, below: ?u32) Error![]u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_hostResult", @TypeOf(hostResult), .{ t, below });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_hostResult", @TypeOf(hostResult), .{t, below});
     if (!dryOn() or t.store.wrote_gen != recording.gen) {
         if (recordingOn() and t.store.wrote_gen == recording.gen) recording.results += 1;
         return readBytes(t);
@@ -1497,7 +1498,7 @@ pub const How = union(enum) {
 
 /// From here to `endRecording` every ask, death and dispatch is `recorder`'s.
 pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginRecording", @TypeOf(beginRecording), .{ how, recorder });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_beginRecording", @TypeOf(beginRecording), .{how, recorder});
     if (arena_mgr.isSuspended()) return refusing("a recording while an execution is suspended", error.TensorUnsupported);
     if (plan.current().mode != .off) return refusing("a recording inside an execution", error.TensorUnsupported);
     if (into_next != null) return refusing("a recording begun with an `into` armed", error.TensorUnsupported);
@@ -1872,7 +1873,7 @@ fn abortRegion() void {
 
 /// `fresh` over a buffer no pass has yet to run over: the host may write it at once.
 pub fn freshHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshHost", @TypeOf(freshHost), .{ dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshHost", @TypeOf(freshHost), .{dtype, shape});
     const t = try freshFor(dtype, shape, true);
     t.store.known_zero = false;
     return t;
@@ -1880,7 +1881,7 @@ pub fn freshHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
 
 /// MLX's `array(value, dtype)` for a float dtype: the value through float, rounded to the dtype on the host.
 pub fn scalar(value: f64, dtype: Dtype) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_scalar", @TypeOf(scalar), .{ value, dtype });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_scalar", @TypeOf(scalar), .{value, dtype});
     const f: f32 = @floatCast(value);
     return switch (dtype) {
         .float32 => fromHost(std.mem.asBytes(&f), dtype, &.{}),
@@ -1905,7 +1906,7 @@ pub fn counterPage() Error!*Tensor {
 
 /// A tensor holding a copy of `bytes`.
 pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fromHost", @TypeOf(fromHost), .{ bytes, dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_fromHost", @TypeOf(fromHost), .{bytes, dtype, shape});
     const t = try freshFor(dtype, shape, true);
     errdefer release(t);
     t.store.known_zero = false;
@@ -1922,7 +1923,7 @@ const TailBorrowHooks = struct {
 
 /// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once.
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMapped", @TypeOf(wrapMapped), .{ ptr, dtype, shape, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMapped", @TypeOf(wrapMapped), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
     noteTensorNew(t, @returnAddress());
@@ -1931,7 +1932,7 @@ pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*any
 
 /// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
 pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ ptr, dtype, shape, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
     noteTensorNew(t, @returnAddress());
@@ -1940,7 +1941,7 @@ pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload
 
 /// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ ptr, dtype, shape, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
     noteTensorNew(t, @returnAddress());
@@ -1949,7 +1950,7 @@ pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payloa
 
 /// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ ptr, dtype, shape, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
     noteTensorNew(t, @returnAddress());
@@ -1958,7 +1959,7 @@ pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int,
 
 /// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.
 pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapOwned", @TypeOf(wrapOwned), .{ ptr, dtype, shape, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapOwned", @TypeOf(wrapOwned), .{ptr, dtype, shape, payload, release_fn});
     const t = try wrapMapped(ptr, dtype, shape, payload, release_fn);
     t.store.origin.mapped.owned = true;
     return t;
@@ -1966,7 +1967,7 @@ pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyo
 
 /// Wraps a page-aligned mapping (`ptr[0..len]`) ONCE as a shared `MappedSlab` holding one `metal.Buffer`.
 pub fn createMappedSlab(ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!*MappedSlab {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_createMappedSlab", @TypeOf(createMappedSlab), .{ ptr, len, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_createMappedSlab", @TypeOf(createMappedSlab), .{ptr, len, payload, release_fn});
     const s = try st();
     return storage.MappedStorage.createMappedSlab(&mapped_counters, &s.stats, ptr, len, payload, release_fn);
 }
@@ -1979,7 +1980,7 @@ pub fn releaseMappedSlab(slab: *MappedSlab) void {
 
 /// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`.
 pub fn wrapMappedSlice(slab: *MappedSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedSlice", @TypeOf(wrapMappedSlice), .{ slab, offset, dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedSlice", @TypeOf(wrapMappedSlice), .{slab, offset, dtype, shape});
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab, offset, dtype, shape);
     noteTensorNew(t, @returnAddress());
@@ -2010,21 +2011,21 @@ const MoveHooks = struct {
 
 /// Moves the pool buffer under `t` into the mapping at `ptr` (`len` bytes, at least the store's).
 pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMapped", @TypeOf(moveToMapped), .{ t, ptr, len, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMapped", @TypeOf(moveToMapped), .{t, ptr, len, payload, release_fn});
     const s = try st();
     return storage.MappedStorage.moveToMappedInner(t, &mapped_counters, &s.stats, refusal(), ptr, len, payload, release_fn, false, MoveHooks{ .s = s });
 }
 
 /// Like `moveToMapped`, assuming the caller already called `core.sync()` after all GPU ops producing `t`.
 pub fn moveToMappedSynced(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMappedSynced", @TypeOf(moveToMappedSynced), .{ t, ptr, len, payload, release_fn });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMappedSynced", @TypeOf(moveToMappedSynced), .{t, ptr, len, payload, release_fn});
     const s = try st();
     return storage.MappedStorage.moveToMappedInner(t, &mapped_counters, &s.stats, refusal(), ptr, len, payload, release_fn, true, MoveHooks{ .s = s });
 }
 
 /// Like `moveToMapped`, moving `t`'s pool store into `[offset .. offset + store.len]` of `slab`.
 pub fn moveToMappedSlice(t: *Tensor, slab: *MappedSlab, offset: usize, already_synced: bool) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMappedSlice", @TypeOf(moveToMappedSlice), .{ t, slab, offset, already_synced });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_moveToMappedSlice", @TypeOf(moveToMappedSlice), .{t, slab, offset, already_synced});
     const s = try st();
     return storage.MappedStorage.moveToMappedSlice(t, refusal(), slab, offset, already_synced, MoveHooks{ .s = s });
 }
@@ -2116,7 +2117,7 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_adopt", @TypeOf(adopt), .{ t, from });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_adopt", @TypeOf(adopt), .{t, from});
     if (timeline.memArrayTraceEnabled()) {
         @branchHint(.unlikely);
         timeline.recordMemLife(.{
@@ -2147,7 +2148,7 @@ pub fn sole(store: *const Store) Error!bool {
 
 /// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
 pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_soleWith", @TypeOf(soleWith), .{ store, extra_refs });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_soleWith", @TypeOf(soleWith), .{store, extra_refs});
     return storage.soleWith(store, extra_refs);
 }
 
@@ -2158,7 +2159,7 @@ pub fn countUpdate(in_place: bool) void {
 }
 
 pub fn newPending(update: *Tensor, start: []const c_int, stop: []const c_int) Error!*Pending {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_newPending", @TypeOf(newPending), .{ update, start, stop });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_newPending", @TypeOf(newPending), .{update, start, stop});
     return storage.newPending(update, start, stop);
 }
 
@@ -2200,7 +2201,7 @@ pub fn pass() Error!metal.Pass {
 
 /// Binds the bytes of `t`, which the dispatch being encoded reads, at `index` of the open pass.
 pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bind", @TypeOf(bind), .{ p, t, index });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bind", @TypeOf(bind), .{p, t, index});
     const s = &state.?;
     const flags = s.sched.pass_flags;
     if (flags.dry_on) return;
@@ -2210,7 +2211,7 @@ pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
 
 /// `bind` for bytes the dispatch being encoded writes.
 pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bindOut", @TypeOf(bindOut), .{ p, t, index });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bindOut", @TypeOf(bindOut), .{p, t, index});
     const s = &state.?;
     const flags = s.sched.pass_flags;
     if (flags.dry_on) {
@@ -2226,7 +2227,7 @@ pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
 
 /// `bindOut` for a write that misses every element the dispatches before it write to `t`.
 pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bindOutDisjoint", @TypeOf(bindOutDisjoint), .{ p, t, index });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_bindOutDisjoint", @TypeOf(bindOutDisjoint), .{p, t, index});
     const s = &state.?;
     const flags = s.sched.pass_flags;
     if (flags.dry_on) {
@@ -2248,7 +2249,7 @@ inline fn beforeDispatch() void {
 
 /// Records the dispatch whose buffers were just bound, at its level in the pass.
 pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatch", @TypeOf(dispatch), .{ p, grid, group });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatch", @TypeOf(dispatch), .{p, grid, group});
     const s = &state.?;
     const flags = s.sched.pass_flags;
     if (flags.dry_on) {
@@ -2382,7 +2383,7 @@ pub fn dispatchGroupsIndirect(p: metal.Pass, args: *const Tensor, offset: usize,
 
 /// `dispatch` with `grid` in threadgroups.
 pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatchGroups", @TypeOf(dispatchGroups), .{ p, grid, group });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_dispatchGroups", @TypeOf(dispatchGroups), .{p, grid, group});
     const s = &state.?;
     const flags = s.sched.pass_flags;
     if (flags.dry_on) {
@@ -2411,7 +2412,7 @@ pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
 
 /// The pipeline `pipeline`, named `name`, was made since `t0`.
 pub fn madePipeline(name: []const u8, t0: u64, pipeline: metal.Pipeline) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_madePipeline", @TypeOf(madePipeline), .{ name, t0, pipeline });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_madePipeline", @TypeOf(madePipeline), .{name, t0, pipeline});
     const ns = nowNs() - t0;
     profiler.nameOf(name, pipeline);
     pipelines += 1;
@@ -2491,7 +2492,7 @@ pub const late_names = struct {
 
 /// `pipeline`, which a manifest made ahead, is first used as `name`.
 pub fn preloadedPipeline(name: []const u8, pipeline: metal.Pipeline) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_preloadedPipeline", @TypeOf(preloadedPipeline), .{ name, pipeline });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_preloadedPipeline", @TypeOf(preloadedPipeline), .{name, pipeline});
     profiler.nameOf(name, pipeline);
     pipelines_preloaded += 1;
 }
@@ -2512,7 +2513,7 @@ pub fn submit() Error!void {
 
 /// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent.
 pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_submitForRdma", @TypeOf(submitForRdma), .{ src, dst, rdma_seq });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_submitForRdma", @TypeOf(submitForRdma), .{src, dst, rdma_seq});
     const s = try st();
     return s.sched.submitForRdma(src, dst, rdma_seq, execEnv(s), kernelProfOn());
 }
@@ -2520,7 +2521,7 @@ pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void
 /// Returns the coherent RDMA staging pointer `submitForRdma` will copy `src` into for `rdma_seq`,
 /// or `null` when staging is unavailable, `src` exceeds `stage_slot_bytes`, or `src` is unaligned.
 pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_rdmaStagePtr", @TypeOf(rdmaStagePtr), .{ src, rdma_seq });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_rdmaStagePtr", @TypeOf(rdmaStagePtr), .{src, rdma_seq});
     const rs = rdma_sync orelse return null;
     const sl = rs.stageSlice(src, rdma_seq) orelse return null;
     return sl.ptr;
@@ -2528,7 +2529,7 @@ pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
 
 /// Records RDMA read/write watermarks for a collective whose source was synchronized via `hostRead`.
 pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_recordHostSyncedRdma", @TypeOf(recordHostSyncedRdma), .{ src, dst, rdma_seq });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_recordHostSyncedRdma", @TypeOf(recordHostSyncedRdma), .{src, dst, rdma_seq});
     const s = &(state orelse return);
     s.sched.recordHostSyncedRdma(src, dst, rdma_seq);
 }
@@ -2536,7 +2537,7 @@ pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) voi
 /// Commits the open pass (opening one if needed) with a GPU->CPU `MTLSharedEvent` signal.
 /// Strict no-op during `plan.Mode.dry` recordings (`dryOn()`).
 pub fn encodeExternalSignal(ev: metal.SharedEvent, val: u64) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_encodeExternalSignal", @TypeOf(encodeExternalSignal), .{ ev, val });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_encodeExternalSignal", @TypeOf(encodeExternalSignal), .{ev, val});
     if (dryOn()) return;
     const s = try st();
     return s.sched.encodeExternalSignal(ev, val, execEnv(s), kernelProfOn());
@@ -2545,7 +2546,7 @@ pub fn encodeExternalSignal(ev: metal.SharedEvent, val: u64) Error!void {
 /// Dual-path GPU wait for `ev >= val` preserving Encoder 1 GPU overlap with CPU offload I/O
 /// (Metal 4 Split-CB vs Metal 3 Two-Encoder Same-CB). Strict no-op during `dryOn()`.
 pub fn flushEncoderAndWaitEvent(ev: metal.SharedEvent, val: u64) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_flushEncoderAndWaitEvent", @TypeOf(flushEncoderAndWaitEvent), .{ ev, val });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_flushEncoderAndWaitEvent", @TypeOf(flushEncoderAndWaitEvent), .{ev, val});
     if (dryOn()) return;
     const s = try st();
     return s.sched.flushEncoderAndWaitEvent(ev, val, execEnv(s), kernelProfOn());
@@ -2553,7 +2554,7 @@ pub fn flushEncoderAndWaitEvent(ev: metal.SharedEvent, val: u64) Error!void {
 
 /// Convenience alias for `flushEncoderAndWaitEvent` (strict no-op during `dryOn()`).
 pub fn waitExternalEvent(ev: metal.SharedEvent, val: u64) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_waitExternalEvent", @TypeOf(waitExternalEvent), .{ ev, val });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_waitExternalEvent", @TypeOf(waitExternalEvent), .{ev, val});
     return flushEncoderAndWaitEvent(ev, val);
 }
 
@@ -2608,7 +2609,7 @@ pub fn settled(t: *const Tensor) bool {
 
 /// `fresh` for a tensor the host fills: its buffer is one no submitted pass still binds.
 pub fn freshForHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshForHost", @TypeOf(freshForHost), .{ dtype, shape });
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_freshForHost", @TypeOf(freshForHost), .{dtype, shape});
     return freshFor(dtype, shape, true);
 }
 

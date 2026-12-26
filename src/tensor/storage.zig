@@ -617,69 +617,74 @@ pub fn registerGuardSlab(slab: *MappedSlab, pc: usize) void {
     const guard_on = timeline.memGuardEnabled();
     const trace_on = timeline.memTraceEnabled();
     if (guard_on or trace_on) {
+        @branchHint(.unlikely);
         slab.gen = nextSlabGen();
-    }
-    if (guard_on) {
-        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-        guard_live_slabs.put(gpa, @intFromPtr(slab), slab.gen) catch {};
-    }
-    if (trace_on) {
-        timeline.recordMemLife(.{
-            .op = "alloc",
-            .id = @intFromPtr(slab),
-            .gen = slab.gen,
-            .ptr = @intFromPtr(slab.ptr),
-            .bytes = slab.len,
-            .tag = "mapped_slab",
-            .pc = pc,
-        });
+        if (guard_on) {
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            guard_live_slabs.put(gpa, @intFromPtr(slab), slab.gen) catch {};
+        }
+        if (trace_on) {
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(slab),
+                .gen = slab.gen,
+                .ptr = @intFromPtr(slab.ptr),
+                .bytes = slab.len,
+                .tag = "mapped_slab",
+                .pc = pc,
+            });
+        }
     }
 }
 
 /// Checks `SUSHI_MEM_GUARD=1` invariants before decrementing `slab.refs`.
 /// Returns `false` if a double-free was caught (caller must abort release without dereferencing `slab`).
 pub fn checkGuardSlabRelease(slab: *MappedSlab, sched_done: ?u64, pc: usize) bool {
-    if (!timeline.memGuardEnabled()) return true;
-    const key = @intFromPtr(slab);
-    const live_gen: ?u32 = blk: {
-        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-        break :blk guard_live_slabs.get(key);
-    };
-    if (live_gen == null) {
-        timeline.recordGuardFault("double_free", "mapped_slab", key, 0, 0, 0, pc, sched_done orelse 0, 0);
-        return false;
-    }
-    const cur_refs = slab.refs.load(.acquire);
-    if (cur_refs == 0) {
-        timeline.recordGuardFault("double_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, sched_done orelse 0, slab.last_seq);
-        return false;
-    }
-    if (cur_refs == 1) {
-        if (sched_done) |done| {
-            if (slab.last_seq > done) {
-                timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, done, slab.last_seq);
-            }
+    if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
+        const key = @intFromPtr(slab);
+        const live_gen: ?u32 = blk: {
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            break :blk guard_live_slabs.get(key);
+        };
+        if (live_gen == null) {
+            timeline.recordGuardFault("double_free", "mapped_slab", key, 0, 0, 0, pc, sched_done orelse 0, 0);
+            return false;
         }
-        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-        _ = guard_live_slabs.remove(key);
+        const cur_refs = slab.refs.load(.acquire);
+        if (cur_refs == 0) {
+            timeline.recordGuardFault("double_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, sched_done orelse 0, slab.last_seq);
+            return false;
+        }
+        if (cur_refs == 1) {
+            if (sched_done) |done| {
+                if (slab.last_seq > done) {
+                    timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, done, slab.last_seq);
+                }
+            }
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            _ = guard_live_slabs.remove(key);
+        }
     }
     return true;
 }
 
 pub fn checkGuardSlabLive(slab: *const MappedSlab, pc: usize) bool {
-    if (!timeline.memGuardEnabled()) return true;
-    const key = @intFromPtr(slab);
-    const live_gen: ?u32 = blk: {
-        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-        break :blk guard_live_slabs.get(key);
-    };
-    if (live_gen == null or live_gen.? != slab.gen) {
-        timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq);
-        return false;
+    if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
+        const key = @intFromPtr(slab);
+        const live_gen: ?u32 = blk: {
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            break :blk guard_live_slabs.get(key);
+        };
+        if (live_gen == null or live_gen.? != slab.gen) {
+            timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq);
+            return false;
+        }
     }
     return true;
 }
@@ -744,6 +749,7 @@ pub const MappedStorage = struct {
             counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         }
         if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
             store.gen = nextSlabGen();
             timeline.recordMemLife(.{
                 .op = "alloc",
@@ -802,6 +808,7 @@ pub const MappedStorage = struct {
         if (!checkGuardSlabRelease(slab, sched_done, pc)) return null;
         if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
         if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
             timeline.recordMemLife(.{
                 .op = "unmap",
                 .id = @intFromPtr(slab),
@@ -901,8 +908,10 @@ pub const MappedStorage = struct {
         hooks.untrackPeak(store);
         const old_pool_bytes = pool_class.classBytes(old.origin.pool);
         const trace_on = timeline.memTraceEnabled();
-        const new_mapped_gen: u32 = if (trace_on) nextSlabGen() else 0;
+        var new_mapped_gen: u32 = 0;
         if (trace_on) {
+            @branchHint(.unlikely);
+            new_mapped_gen = nextSlabGen();
             const pc = @returnAddress();
             const done_seq = hooks.done();
             timeline.recordMemLife(.{
@@ -969,6 +978,7 @@ pub const MappedStorage = struct {
         old.guard_freed = false;
         hooks.untrackPeak(store);
         if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
             const pc = @returnAddress();
             const done_seq = hooks.done();
             const old_pool_bytes = pool_class.classBytes(old.origin.pool);
@@ -1034,6 +1044,7 @@ pub const MappedStorage = struct {
                     out.unmap = .{ .release = m.release, .payload = m.payload };
                 } else {
                     if (timeline.memGuardEnabled()) {
+                        @branchHint(.unlikely);
                         if (sched_done) |done| {
                             if (store.seq > done) {
                                 timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), store.len, @returnAddress(), done, store.seq);
@@ -1041,6 +1052,7 @@ pub const MappedStorage = struct {
                         }
                     }
                     if (timeline.memTraceEnabled()) {
+                        @branchHint(.unlikely);
                         timeline.recordMemLife(.{
                             .op = "unmap",
                             .id = @intFromPtr(store),

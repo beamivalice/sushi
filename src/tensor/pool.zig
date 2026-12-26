@@ -285,20 +285,22 @@ pub const Pool = struct {
     /// Returns `true` when safe, `false` when a premature reuse (`for_host` while GPU still uses `store`,
     /// or re-binding inside the same open pass) was detected and logged as a `guard_fault`.
     pub fn checkPoolReuseGuard(store: *const Store, for_host: bool, sched: *const Scheduler, pc: usize) bool {
-        if (!timeline.memGuardEnabled()) return true;
-        if ((for_host and store.seq > sched.done) or (store.seq == sched.seq and sched.pass != null)) {
-            timeline.recordGuardFault(
-                "gpu_async_uaf",
-                "pool",
-                @intFromPtr(store),
-                store.gen,
-                @intFromPtr(store.ptr),
-                store.len,
-                pc,
-                sched.done,
-                store.seq,
-            );
-            return false;
+        if (timeline.memGuardEnabled()) {
+            @branchHint(.unlikely);
+            if ((for_host and store.seq > sched.done) or (store.seq == sched.seq and sched.pass != null)) {
+                timeline.recordGuardFault(
+                    "gpu_async_uaf",
+                    "pool",
+                    @intFromPtr(store),
+                    store.gen,
+                    @intFromPtr(store.ptr),
+                    store.len,
+                    pc,
+                    sched.done,
+                    store.seq,
+                );
+                return false;
+            }
         }
         return true;
     }
@@ -385,6 +387,7 @@ pub const Pool = struct {
             env.stats.pool_allocs += 1;
             env.stats.pool_asked += len;
             if (timeline.memTraceEnabled()) {
+                @branchHint(.unlikely);
                 timeline.recordMemLife(.{
                     .op = "reuse",
                     .id = @intFromPtr(store),
@@ -416,6 +419,7 @@ pub const Pool = struct {
         env.stats.pool_allocs += 1;
         env.stats.pool_asked += len;
         if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
             timeline.recordMemLife(.{
                 .op = "alloc",
                 .id = @intFromPtr(store),
@@ -535,9 +539,11 @@ pub const Pool = struct {
                 _ = list.swapRemove(at);
                 _ = sched.writers.remove(store);
                 if (timeline.memGuardEnabled() and store.seq > sched.done) {
+                    @branchHint(.unlikely);
                     timeline.recordGuardFault("gpu_async_uaf", "pool", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), classBytes(class), @returnAddress(), sched.done, store.seq);
                 }
                 if (timeline.memTraceEnabled()) {
+                    @branchHint(.unlikely);
                     timeline.recordMemLife(.{
                         .op = "free",
                         .id = @intFromPtr(store),
@@ -584,6 +590,7 @@ pub const Pool = struct {
         if (self.free[class].append(gpa, store)) |_| {
             env.stats.pool_free += classBytes(class);
             if (timeline.memTraceEnabled()) {
+                @branchHint(.unlikely);
                 timeline.recordMemLife(.{
                     .op = "retire",
                     .id = @intFromPtr(store),
@@ -616,6 +623,7 @@ pub const Pool = struct {
             }
             _ = sched.writers.remove(store);
             if (timeline.memTraceEnabled()) {
+                @branchHint(.unlikely);
                 timeline.recordMemLife(.{
                     .op = "free",
                     .id = @intFromPtr(store),

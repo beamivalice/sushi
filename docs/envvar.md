@@ -145,9 +145,12 @@ Off by default (except capture head-row flags and correctness kill switches note
 
 | var | where | default → effect | read |
 |---|---|---|---|
-| `SUSHI_TIMELINE_TRACE` | `src/timeline_trace.zig` | `<path>` opens a binary timeline trace file (truncating, mode `0600`) for host/GPU span capture | once |
+| `SUSHI_TIMELINE_TRACE` | `src/timeline_trace.zig` | `<path>` opens a JSONL timeline trace file (truncating, mode `0600`) for host/GPU spans and enriched serving-phase `mem.snapshot` records | once |
 | `SUSHI_TIMELINE_DISPATCH` | `src/timeline_trace.zig` | Enables per-dispatch Metal 4 GPU kernel tracing + live FC metadata (`relaxed` = coarse granularity, other truthy = fine) | once |
 | `SUSHI_TIMELINE_CPU_SAMPLE_US` | `src/timeline_trace.zig` | `<us>` enables periodic CPU sampling at that microsecond interval (`0`/unset = off) | once |
+| `SUSHI_TIMELINE_MEM` | `src/timeline_trace.zig` | `1` emits `mem.modules` ASLR header and slab/pool/weight/vision `mem.life` events (`all` also enables per-array `array_new`/`array_free`; requires `SUSHI_TIMELINE_TRACE`) | once |
+| `SUSHI_TIMELINE_MEM_ARRAYS` | `src/timeline_trace.zig` | `1` enables per-array `array_new`/`array_free` `mem.life` events alongside `SUSHI_TIMELINE_MEM=1` (requires `SUSHI_TIMELINE_TRACE`) | once |
+| `SUSHI_MEM_GUARD` | `src/timeline_trace.zig`, `src/tensor/core.zig`, `src/tensor/pool.zig`, `src/tensor/storage.zig` | `1` enables runtime double-free and GPU async UAF guards on Cooler stores/slabs/pools (logs `[mem-guard]` and records `guard_fault` when `SUSHI_TIMELINE_TRACE` is set) | once |
 | `SUSHI_METAL4_TIMING` | `src/metal.zig` (`metal4TimingEnabled`) | `1`/`on`/`true`/`yes` forces per-commit `MTL4CommitOptions` feedback timing even when `SUSHI_ENGINE_KERNEL_PROF` is off | once |
 | `SUSHI_ENGINE_KERNEL_PROF` | `src/tensor/pass.zig` | `1` submits each engine op in its own command buffer (no wait between) and logs `[engine-prof]` GPU timings (top 40 by default; `all` prints every row) | once |
 | `SUSHI_ENGINE_KERNEL_DOUBLE` | `src/tensor/pass.zig` (`doubleSwitch`) | `<substring>` encodes every matching engine pipeline dispatch twice behind a barrier so meter deltas isolate that kernel's cost (`0`/`off`/empty = off; bare numbers fail startup) | boot |
