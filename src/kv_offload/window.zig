@@ -324,7 +324,7 @@ const testing = std.testing;
 const test_wait = @import("../test_wait.zig");
 
 fn pinPage(p: *pool_mod.Pool, layer: u8, page: u32) !SlabId {
-    const a = try p.acquire(.{ .req_slot = 0, .layer = layer, .req_gen = 1, .page_id = page });
+    const a = try p.acquire(.fromRaw(0, layer, 1, page));
     if (!a.hit) p.fillDone(a.slab);
     return a.slab;
 }
@@ -371,7 +371,7 @@ test "window ring: 32 windows fit, the 33rd blocks until ev_gpu_step passes the 
 }
 
 fn pinPageNoPin(p: *pool_mod.Pool, page: u32) !SlabId {
-    const id = p.lookupPin(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = page }) orelse return error.NotResident;
+    const id = p.lookupPin(.fromRaw(0, 0, 1, page)) orelse return error.NotResident;
     p.unpinSlab(id);
     return id;
 }
@@ -498,7 +498,7 @@ test "window ring: external phys backing and per-window capacity limits" {
     try expectError(error.TooManyPhys, r.addPhys(s, 10));
     try testing.expectEqual(@as(u32, 8), backing[1]);
     try r.addPin(s, try pinPage(&p, 0, 0));
-    try expectError(error.TooManyPins, r.addPin(s, 0));
+    try expectError(error.TooManyPins, r.addPin(s, SlabId.fromInt(0)));
     try r.commit(s, 1, 1);
     r.observeGpuStep(1);
     try expectError(error.TooManyPhys, Ring.init(testing.allocator, &p, .{ .pins_per_window = 1, .phys_per_window = 4, .phys_backing = backing[0..10] }));

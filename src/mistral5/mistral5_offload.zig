@@ -522,7 +522,7 @@ pub const Runtime = struct {
             if (ls.tails.find(pg)) |idx| {
                 slab_opt = ls.tails.frames[idx].slab;
             } else if (self.direct_lut_enabled and pg < self.max_pages and Engine.lutPtr(self, req_slot, layer_ord, pg).* >= 0) {
-                slab_opt = @intCast(Engine.lutPtr(self, req_slot, layer_ord, pg).*);
+                slab_opt = SlabId.fromInt(@intCast(Engine.lutPtr(self, req_slot, layer_ord, pg).*));
             } else if (pg < ls.max_sealed_page) {
                 var tmp = try self.gpa.alloc(u8, self.geometry.page_bytes);
                 defer self.gpa.free(tmp);
@@ -556,7 +556,7 @@ pub const Runtime = struct {
                         Engine.ageDirectTails(ls, pg, @min(@as(usize, self.keep_unsealed_tails), max_tail_frames - 1));
                     }
                     try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
-                    Engine.lutPtr(self, req_slot, layer_ord, pg).* = @intCast(slab);
+                    Engine.lutPtr(self, req_slot, layer_ord, pg).* = @intCast(slab.raw());
                     ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, pg + 1);
                 } else if (pg + self.keep_unsealed_tails > end_page) {
                     if (@as(usize, ls.tails.len) >= max_tail_frames) {
@@ -973,7 +973,7 @@ pub const Runtime = struct {
             }
             const lut_all: [*]i32 = @ptrCast(@alignCast(self.win_lut_ext.ptr));
             const dst = lut_all + @as(usize, job.win_idx) * dense_lut_entries;
-            for (0..np) |p| dst[p] = @intCast(self.upage_phys[p]);
+            for (0..np) |p| dst[p] = @intCast(self.upage_phys[p].raw());
             if (np < dense_lut_entries) @memset(dst[np..dense_lut_entries], -1);
             return fres;
         }
@@ -1032,7 +1032,7 @@ pub const Runtime = struct {
                 }
                 const row_id: u32 = if (is_dense_row) @intCast(c) else @intCast(topk_src[row_off + c]);
                 const sub_row: u32 = row_id % rps;
-                phys_dst[row_off + c] = SlabLayout.packPhysRow(self.upage_phys[u], sub_row);
+                phys_dst[row_off + c] = SlabLayout.packPhysRow(self.upage_phys[u].raw(), sub_row);
             }
             if (count < topk) @memset(phys_dst[row_off + count .. row_off + topk], -1);
         }

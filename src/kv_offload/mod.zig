@@ -29,6 +29,9 @@ const test_wait = @import("../test_wait.zig");
 const timeline = @import("../timeline_trace.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
+pub const ReqSlot = types.ReqSlot;
+pub const LayerOrd = types.LayerOrd;
+pub const PageId = types.PageId;
 pub const PageGeometry = types.PageGeometry;
 pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
@@ -66,11 +69,29 @@ pub const Error = types.ManagerError;
 pub const FetchResult = types.FetchResult;
 pub const Hydrated = types.Hydrated;
 
-const SlotState = struct {
-    active: bool = false,
-    closing: bool = false,
-    gen: u32 = 0,
-    delta: ?*store.Delta = null,
+pub const ActiveSlot = struct {
+    gen: u32,
+    delta: *store.Delta,
+};
+
+pub const SlotState = union(enum) {
+    idle,
+    active: ActiveSlot,
+    closing: ActiveSlot,
+
+    pub inline fn activeSlot(self: SlotState) ?ActiveSlot {
+        return switch (self) {
+            .active => |a| a,
+            .idle, .closing => null,
+        };
+    }
+
+    pub inline fn anySlot(self: SlotState) ?ActiveSlot {
+        return switch (self) {
+            .active, .closing => |a| a,
+            .idle => null,
+        };
+    }
 };
 
 const flush_batch = 32;
@@ -147,7 +168,7 @@ pub const Manager = struct {
         errdefer engine.destroy();
         const slots = try gpa.alloc(SlotState, opts.max_slots);
         errdefer gpa.free(slots);
-        @memset(slots, .{});
+        @memset(slots, .idle);
         const layer_trunc_epoch = try gpa.alloc(u64, @as(usize, opts.max_slots) * opts.geometry.offloaded_layers);
         errdefer gpa.free(layer_trunc_epoch);
         @memset(layer_trunc_epoch, 0);
@@ -204,8 +225,11 @@ pub const Manager = struct {
         self.engine.destroy();
         self.ring.deinit();
         for (self.slots) |*s| {
-            if (s.delta) |d| d.abandon();
-            s.* = .{};
+            switch (s.*) {
+                .idle => {},
+                .active, .closing => |a| a.delta.abandon(),
+            }
+            s.* = .idle;
         }
         self.pool.deinit();
         self.st.close();
@@ -233,14 +257,12 @@ pub const Manager = struct {
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
         const s = &self.slots[req_slot];
-        if (s.active) return error.SlotBusy;
+        if (s.* != .idle) return error.SlotBusy;
         var b: ?*store.Base = null;
         if (base) |bb| b = try self.st.openBase(bb.entry_id);
         errdefer if (b) |x| x.close();
-        s.delta = try self.st.createDelta(req_slot, req_gen, b, if (base) |bb| bb.prefix_pages else 0);
-        s.gen = req_gen;
-        s.active = true;
-        s.closing = false;
+        const delta = try self.st.createDelta(req_slot, req_gen, b, if (base) |bb| bb.prefix_pages else 0);
+        s.* = .{ .active = .{ .gen = req_gen, .delta = delta } };
     }
 
     /// Attaches an externally opened sealed `store.Base` (e.g. from `DiskTier`'s `<root>/kvp/` sidecar)
@@ -258,16 +280,13 @@ pub const Manager = struct {
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        if (!self.slots[req_slot].active or self.slots[req_slot].closing or self.slots[req_slot].delta == null) {
-            return error.SlotInactive;
-        }
+        if (self.slots[req_slot].activeSlot() == null) return error.SlotInactive;
         while (self.flush_inflight != 0 or self.read_inflight != 0) self.flush_cv.wait(io_, &self.mu) catch {};
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing) return error.SlotInactive;
-        const d = s.delta orelse return error.SlotInactive;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
+        const d = act.delta;
         const epoch_base = self.truncEpochIdx(req_slot, 0);
         for (0..self.layers) |l| self.layer_trunc_epoch[epoch_base + l] +%= 1;
-        _ = self.pool.invalidateFromPage(req_slot, s.gen, 0);
+        _ = self.pool.invalidateFromPage(req_slot, act.gen, 0);
         _ = d.truncate(0);
         if (d.base) |old| old.close();
         d.base = base;
@@ -283,20 +302,21 @@ pub const Manager = struct {
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
         const s = &self.slots[req_slot];
-        if (!s.active) return error.SlotInactive;
-        s.closing = true;
+        const act = switch (s.*) {
+            .active => |a| a,
+            .idle, .closing => return error.SlotInactive,
+        };
+        s.* = .{ .closing = act };
         while (self.flush_inflight != 0 or self.read_inflight != 0) self.flush_cv.wait(io_, &self.mu) catch {};
-        const d = s.delta.?;
-        const gen = s.gen;
+        const d = act.delta;
+        const gen = act.gen;
         var result: u64 = 0;
         var failure: ?Error = null;
         if (commit_entry) |id| {
             if (self.commitLocked(req_slot, gen, d, id)) |bytes| result = bytes else |e| failure = e;
         }
         _ = self.pool.invalidateRequest(req_slot, gen);
-        s.delta = null;
-        s.active = false;
-        s.closing = false;
+        s.* = .idle;
         if (commit_entry != null and failure == null) d.destroy() else d.abandon();
         if (failure) |e| return e;
         return result;
@@ -332,7 +352,7 @@ pub const Manager = struct {
             }
             for (0..n) |i| {
                 if (i < res.written) {
-                    if (self.pool.finishFlush(ids[i], true)) d.commit(keys[i].layer, keys[i].page_id, res.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
+                    if (self.pool.finishFlush(ids[i], true)) d.commit(keys[i].layer.raw(), keys[i].page_id.raw(), res.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
                 } else _ = self.pool.finishFlush(ids[i], false);
             }
             if (res.written < n) return error.IoFailed;
@@ -347,9 +367,8 @@ pub const Manager = struct {
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing) return error.SlotInactive;
-        return s.gen;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
+        return act.gen;
     }
 
     /// Registers a read on `req_slot`'s files (fetch, hydrate): fails once the slot is closing; the caller must call
@@ -359,10 +378,9 @@ pub const Manager = struct {
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing) return error.SlotInactive;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
         self.read_inflight += 1;
-        return s.gen;
+        return act.gen;
     }
 
     fn endRead(self: *Manager) void {
@@ -377,7 +395,7 @@ pub const Manager = struct {
     /// kicks the flusher and waits up to `alloc_wait_ms` for one.
     pub fn allocTail(self: *Manager, req_slot: u8, layer: u8, page_id: u32) Error!SlabId {
         const gen = try self.slotGen(req_slot);
-        const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page_id };
+        const key: PageKey = .fromRaw(req_slot, layer, gen, page_id);
         var waited_ns: u64 = 0;
         const limit_ns = @as(u64, self.opts.alloc_wait_ms) * std.time.ns_per_ms;
         while (true) {
@@ -404,7 +422,7 @@ pub const Manager = struct {
 
     pub fn retagTail(self: *Manager, slab: SlabId, new_page_id: u32) void {
         var k = self.pool.keyOf(slab);
-        k.page_id = new_page_id;
+        k.page_id = .fromInt(new_page_id);
         self.pool.retagTail(slab, k);
     }
 
@@ -450,7 +468,7 @@ pub const Manager = struct {
 
     const BgPlanItem = struct {
         page: u32,
-        fd: c_int,
+        fd: std.posix.fd_t,
         offset: u64,
         crc: u32,
     };
@@ -500,8 +518,8 @@ pub const Manager = struct {
                 // Rollback must either cancel this plan or see its pinned slabs during invalidation.
                 const io_ = io();
                 m.mu.lockUncancelable(io_);
-                const slot = &m.slots[self.req_slot];
-                if (!slot.active or slot.closing or slot.gen != self.gen or
+                const act_opt = m.slots[self.req_slot].activeSlot();
+                if (act_opt == null or act_opt.?.gen != self.gen or
                     m.layer_trunc_epoch[m.truncEpochIdx(self.req_slot, self.layer)] != self.trunc_epoch)
                 {
                     m.mu.unlock(io_);
@@ -511,7 +529,7 @@ pub const Manager = struct {
                 while (i < items.len and run_n < run_reqs.len) {
                     const item = items[i];
                     i += 1;
-                    const key: PageKey = .{ .req_slot = self.req_slot, .layer = self.layer, .req_gen = self.gen, .page_id = item.page };
+                    const key: PageKey = .fromRaw(self.req_slot, self.layer, self.gen, item.page);
                     const a = m.pool.acquirePrefetch(key) catch |e| {
                         if (e == error.PoolExhausted) {
                             self.stop.store(true, .release);
@@ -596,6 +614,7 @@ pub const Manager = struct {
 
         const io_ = io();
         var plan_buf: [64]BgPlanItem = undefined;
+        var cand_pages: [64]u32 = undefined;
         var run_buf: [64]BgRunSpan = undefined;
         const max_bg_run: usize = 4;
         const slab_bytes: u64 = self.pool.page_bytes;
@@ -613,25 +632,26 @@ pub const Manager = struct {
                     total.hits += 1;
                     continue;
                 }
-                plan_buf[n_plan] = .{ .page = page, .fd = -1, .offset = 0, .crc = 0 };
+                cand_pages[n_plan] = page;
                 n_plan += 1;
             }
             if (n_plan == 0) continue;
             // Locate all candidate misses in one short `self.mu` hold.
             var n_located: usize = 0;
             self.mu.lockUncancelable(io_);
-            const s = &self.slots[req_slot];
-            if (!s.active or s.closing or s.gen != gen) {
+            const act = self.slots[req_slot].activeSlot() orelse {
+                self.mu.unlock(io_);
+                return error.SlotInactive;
+            };
+            if (act.gen != gen) {
                 self.mu.unlock(io_);
                 return error.SlotInactive;
             }
             const trunc_epoch = self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)];
-            if (s.delta) |d| {
-                for (plan_buf[0..n_plan]) |item| {
-                    if (d.locate(layer, item.page)) |l| {
-                        plan_buf[n_located] = .{ .page = item.page, .fd = l.fd, .offset = l.offset, .crc = l.crc };
-                        n_located += 1;
-                    }
+            for (cand_pages[0..n_plan]) |page| {
+                if (act.delta.locate(layer, page)) |l| {
+                    plan_buf[n_located] = .{ .page = page, .fd = l.fd, .offset = l.offset, .crc = l.crc };
+                    n_located += 1;
                 }
             }
             self.mu.unlock(io_);
@@ -741,7 +761,7 @@ pub const Manager = struct {
         if (committed_count >= pages.len and self.pool.tryAcquireBatchResident(req_slot, gen, layer, pages, phys_out, promote)) {
             if (win) |w| {
                 @memcpy(w.pins[w.n_pins..][0..pages.len], phys_out[0..pages.len]);
-                @memcpy(w.phys[w.n_phys..][0..pages.len], phys_out[0..pages.len]);
+                for (phys_out[0..pages.len], 0..) |sid, idx| w.phys[w.n_phys + idx] = sid.raw();
                 w.n_pins += @intCast(pages.len);
                 w.n_phys += @intCast(pages.len);
             }
@@ -787,7 +807,7 @@ pub const Manager = struct {
         if (n_miss > 0) {
             // Single `self.mu` hold to resolve all missed pages' disk locations.
             self.mu.lockUncancelable(io_);
-            const delta_opt = self.slots[req_slot].delta;
+            const delta_opt = if (self.slots[req_slot].anySlot()) |a| a.delta else null;
             var missing_disk = false;
             for (self.miss_indices[0..n_miss], 0..) |mi, k| {
                 const slab = phys_out[mi];
@@ -806,7 +826,7 @@ pub const Manager = struct {
                 return error.PageNotOnDisk;
             }
 
-            switch (self.engine.preadBatchLayer(self.reqs[0..n_miss], .p0, @intCast(layer), self.st.devLabel())) {
+            switch (self.engine.preadBatchLayer(self.reqs[0..n_miss], .p0, .fromInt(layer), self.st.devLabel())) {
                 .ok => {},
                 .busy => {
                     self.rollback(phys_out[0..acquired], n_miss);
@@ -836,7 +856,7 @@ pub const Manager = struct {
         }
         if (win) |w| {
             @memcpy(w.pins[w.n_pins..][0..acquired], phys_out[0..acquired]);
-            @memcpy(w.phys[w.n_phys..][0..acquired], phys_out[0..acquired]);
+            for (phys_out[0..acquired], 0..) |sid, idx| w.phys[w.n_phys + idx] = sid.raw();
             w.n_pins += @intCast(acquired);
             w.n_phys += @intCast(acquired);
         }
@@ -866,12 +886,11 @@ pub const Manager = struct {
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing) return error.SlotInactive;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
         const base = self.truncEpochIdx(req_slot, 0);
         for (0..self.layers) |l| self.layer_trunc_epoch[base + l] +%= 1;
-        const dropped = self.pool.invalidateFromPage(req_slot, s.gen, keep_pages);
-        const cleared = s.delta.?.truncate(keep_pages);
+        const dropped = self.pool.invalidateFromPage(req_slot, act.gen, keep_pages);
+        const cleared = act.delta.truncate(keep_pages);
         if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
         return dropped;
     }
@@ -885,11 +904,10 @@ pub const Manager = struct {
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing) return error.SlotInactive;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
         self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)] +%= 1;
-        const dropped = self.pool.invalidateFromPageLayer(req_slot, s.gen, layer, keep_pages);
-        const cleared = s.delta.?.truncateLayer(layer, keep_pages);
+        const dropped = self.pool.invalidateFromPageLayer(req_slot, act.gen, layer, keep_pages);
+        const cleared = act.delta.truncateLayer(layer, keep_pages);
         if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
         return dropped;
     }
@@ -918,9 +936,9 @@ pub const Manager = struct {
         {
             self.mu.lockUncancelable(io_);
             defer self.mu.unlock(io_);
-            const s = &self.slots[req_slot];
-            if (!s.active or s.closing or s.gen != gen or s.delta == null) return error.SlotInactive;
-            d = s.delta.?;
+            const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
+            if (act.gen != gen) return error.SlotInactive;
+            d = act.delta;
             p = @max(first_page, d.layerBaseLimit(layer));
             self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)] +%= 1;
             _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
@@ -959,14 +977,14 @@ pub const Manager = struct {
     pub fn hydrateBoundary(self: *Manager, req_slot: u8, layer: u8, page_id: u32, dst: []u8) Error!Hydrated {
         const gen = try self.beginRead(req_slot);
         defer self.endRead();
-        if (self.pool.lookupPin(.{ .req_slot = req_slot, .layer = layer, .req_gen = gen, .page_id = page_id })) |slab| {
+        if (self.pool.lookupPin(.fromRaw(req_slot, layer, gen, page_id))) |slab| {
             @memcpy(dst, self.pool.slabBytes(slab));
             self.pool.unpinSlab(slab);
             return .pool;
         }
         const io_ = io();
         self.mu.lockUncancelable(io_);
-        const loc = if (self.slots[req_slot].delta) |d| (d.locate(layer, page_id) orelse d.locateBoundary(layer, page_id)) else null;
+        const loc = if (self.slots[req_slot].anySlot()) |a| (a.delta.locate(layer, page_id) orelse a.delta.locateBoundary(layer, page_id)) else null;
         self.mu.unlock(io_);
         const l = loc orelse return .absent;
         try store.readLoc(&self.st, l, dst);
@@ -980,12 +998,10 @@ pub const Manager = struct {
         defer self.flush_mu.unlock(io_);
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[req_slot];
-        if (!s.active or s.closing or s.gen != req_gen) return error.SlotInactive;
+        const act = self.slots[req_slot].activeSlot() orelse return error.SlotInactive;
+        if (act.gen != req_gen) return error.SlotInactive;
         self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer_ord)] +%= 1;
-        if (s.delta) |d| {
-            try d.lowerBaseLimit(layer_ord, pg);
-        }
+        try act.delta.lowerBaseLimit(layer_ord, pg);
         _ = self.pool.invalidatePage(req_slot, req_gen, layer_ord, pg);
         self.retagTail(slab, pg);
     }
@@ -1052,22 +1068,23 @@ pub const Manager = struct {
     const RunResult = struct { progressed: bool = false, yielded: bool = false };
 
     fn dirtyKeyLess(a: PageKey, b: PageKey) bool {
-        if (a.req_slot != b.req_slot) return a.req_slot < b.req_slot;
-        if (a.layer != b.layer) return a.layer < b.layer;
-        return a.page_id < b.page_id;
+        if (a.req_slot != b.req_slot) return a.req_slot.raw() < b.req_slot.raw();
+        if (a.layer != b.layer) return a.layer.raw() < b.layer.raw();
+        return a.page_id.raw() < b.page_id.raw();
     }
 
     fn flushRun(self: *Manager, ids: []const SlabId, keys: []const PageKey) RunResult {
         const io_ = io();
-        const slot_idx = keys[0].req_slot;
+        const slot_idx = keys[0].req_slot.raw();
         const gen = keys[0].req_gen;
         var delta: ?*store.Delta = null;
         {
             self.mu.lockUncancelable(io_);
             defer self.mu.unlock(io_);
             if (slot_idx < self.slots.len) {
-                const s = &self.slots[slot_idx];
-                if (s.active and !s.closing and s.gen == gen) delta = s.delta;
+                if (self.slots[slot_idx].activeSlot()) |act| {
+                    if (act.gen == gen) delta = act.delta;
+                }
             }
         }
         const d = delta orelse {
@@ -1097,13 +1114,12 @@ pub const Manager = struct {
         }
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
-        const s = &self.slots[slot_idx];
         // A commit that began meanwhile waits for `flush_inflight`, so the delta is still alive: index this page.
-        const still = s.active and s.gen == gen and s.delta == d;
+        const still = if (self.slots[slot_idx].anySlot()) |a| (a.gen == gen and a.delta == d) else false;
         for (ids, 0..) |id, k| {
             if (k < res.written) {
                 if (self.pool.finishFlush(id, true) and still) {
-                    d.commit(keys[k].layer, keys[k].page_id, res.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+                    d.commit(keys[k].layer.raw(), keys[k].page_id.raw(), res.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
                 }
             } else _ = self.pool.finishFlush(id, false);
         }
@@ -1193,7 +1209,14 @@ pub const Manager = struct {
         return self.engine.preadBatch(reqs, prio);
     }
     pub inline fn setSlotClosingForTest(self: *Manager, slot: u8, v: bool) void {
-        self.slots[slot].closing = v;
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        self.slots[slot] = switch (self.slots[slot]) {
+            .idle => .idle,
+            .active => |a| if (v) .{ .closing = a } else .{ .active = a },
+            .closing => |a| if (v) .{ .closing = a } else .{ .active = a },
+        };
     }
 };
 
@@ -1700,7 +1723,7 @@ test "manager: duplicate page ids roll back every pin on a failed read and pin o
     const m = try startWithPages(&tmp, &rb, &gov, 60, null);
     defer m.destroy();
     // Pages 0 and 1 were evicted by the later ones.
-    try testing.expect(m.pool.lookupPin(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = 0 }) == null);
+    try testing.expect(m.pool.lookupPin(.fromRaw(0, 0, 1, 0)) == null);
     var phys: [3]SlabId = undefined;
     m.engine.test_hook = .{ .pread = failAllHook };
     try expectError(error.ReadFailed, m.fetch(0, 0, &.{ 0, 0, 1 }, &phys, null));
@@ -1758,7 +1781,7 @@ test "manager: a fetch that times out waiting for another fill releases its pins
     const m = try startWithPages(&tmp, &rb, &gov, 10, shortFillWait);
     defer m.destroy();
     // Someone else claimed page 500 and is still reading it (never finishes).
-    const raw = try m.pool.acquire(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = 500 });
+    const raw = try m.pool.acquire(.fromRaw(0, 0, 1, 500));
     var phys: [2]SlabId = undefined;
     try expectError(error.FillTimeout, m.fetch(0, 0, &.{ 3, 500 }, &phys, null));
     try testing.expectEqual(@as(u16, 1), m.pool.pinCount(raw.slab)); // only the claimant's pin remains
@@ -1901,7 +1924,7 @@ test "manager: P1 prefetch never blocks concurrent P0 fetch on fetch_mu or io_en
     const m = try startWithPages(&tmp, &rb, &gov, 60, null);
     defer m.destroy();
     // Locate page 0's file offset so the hook stalls ONLY P1's read of page 0.
-    const loc0 = m.slots[0].delta.?.locate(0, 0).?;
+    const loc0 = m.slots[0].active.delta.locate(0, 0).?;
     var gate: BgGate = .{ .target_offset = loc0.offset };
     m.engine.test_hook = .{ .ctx = &gate, .pread = BgGate.hook };
     defer m.engine.test_hook = null;
@@ -2023,7 +2046,7 @@ test "manager: fetchSpeculative quarantines draft-only pages and flushStep sorts
     try testing.expectEqual(io_engine.FlushStatus.more, m.flushStep(true));
     try testing.expectEqual(@as(u32, 0), m.pool.dirtyCount());
     // Verify each layer's pages 0..7 landed at strictly ascending contiguous file offsets!
-    const d = m.slots[0].delta.?;
+    const d = m.slots[0].active.delta;
     for ([_]u32{ 0, 1 }) |layer| {
         const off0 = d.locate(layer, 0).?.offset;
         for (1..8) |pg| {
@@ -2296,7 +2319,7 @@ test "kv_offload: replaceSealedPageWithTail validates slot/layer/gen, preserves 
     m.setSlotClosingForTest(0, true);
     try expectError(error.SlotInactive, m.replaceSealedPageWithTail(0, 2, 0, 0, repl));
     m.setSlotClosingForTest(0, false);
-    try testing.expectEqual(@as(u32, 2), m.slots[0].delta.?.layerBaseLimit(0));
+    try testing.expectEqual(@as(u32, 2), m.slots[0].active.delta.layerBaseLimit(0));
 
     // Valid replacement on page 0 must bump layer_trunc_epoch, replace page 0, and preserve dirty pages 2 and 3.
     const ep_before = m.layer_trunc_epoch[m.truncEpochIdx(0, 0)];
@@ -2455,4 +2478,34 @@ test "kv_offload: attachExternalBase invalidates stale resident pages and valida
     defer m.unpin(&phys);
     try testing.expectEqual(@as(u8, 1), m.pool.slabBytes(phys[0])[0]);
     try m.pool.verify();
+}
+
+test "manager: SlotState union prevents illegal idle/closing states and rejects reads while closing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(root, &gov, 48));
+    defer m.destroy();
+
+    try testing.expectEqual(SlotState.idle, m.slots[0]);
+    m.setSlotClosingForTest(0, true);
+    try testing.expectEqual(SlotState.idle, m.slots[0]);
+    try expectError(error.SlotInactive, m.endRequest(0, null));
+
+    try m.beginRequest(0, 1, null);
+    try testing.expect(m.slots[0] == .active);
+    try testing.expectEqual(@as(u32, 1), m.slots[0].active.gen);
+    try expectError(error.SlotBusy, m.beginRequest(0, 2, null));
+
+    m.setSlotClosingForTest(0, true);
+    try testing.expect(m.slots[0] == .closing);
+    try expectError(error.SlotInactive, m.allocTail(0, 0, 0));
+    try expectError(error.SlotInactive, m.endRequest(0, null));
+
+    m.setSlotClosingForTest(0, false);
+    try testing.expect(m.slots[0] == .active);
+    try testing.expectEqual(@as(u64, 0), try m.endRequest(0, null));
+    try testing.expectEqual(SlotState.idle, m.slots[0]);
 }

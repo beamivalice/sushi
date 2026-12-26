@@ -315,11 +315,11 @@ pub const IoEngine = struct {
     /// Reads every request, `min(reqs.len, w_max)` parts wide, offset-sorted per part (`reqs` is sorted in place).
     /// `.busy` (background only): the governor had no background slot, or a P0 read is in flight; nothing was read.
     pub fn preadBatch(self: *IoEngine, reqs: []ReadReq, prio: Prio) BatchResult {
-        return self.preadBatchLayer(reqs, prio, -1, "");
+        return self.preadBatchLayer(reqs, prio, null, "");
     }
 
     /// Like `preadBatch`, attributing the `ssd.kv_p0_pread` timeline span to `layer` and `dev` when tracing is enabled.
-    pub fn preadBatchLayer(self: *IoEngine, reqs: []ReadReq, prio: Prio, layer: i32, dev: []const u8) BatchResult {
+    pub fn preadBatchLayer(self: *IoEngine, reqs: []ReadReq, prio: Prio, layer: ?types.LayerOrd, dev: []const u8) BatchResult {
         if (reqs.len == 0) return .ok;
         switch (prio) {
             .p0 => self.gov.enterP0(),
@@ -340,10 +340,11 @@ pub const IoEngine = struct {
             const tl_end = timeline.nowNs();
             const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
             const dev_label = if (dev.len > 0) dev else "default";
+            const layer_i32: i32 = if (layer) |l| @intCast(l.raw()) else -1;
             timeline.recordKvP0Pread(
                 tl_t0,
                 dur,
-                layer,
+                layer_i32,
                 ctx.trace_bytes.load(.monotonic),
                 reqs.len,
                 ctx.trace_iovecs.load(.monotonic),

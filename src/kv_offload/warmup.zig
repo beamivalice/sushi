@@ -48,7 +48,7 @@ pub const Warmer = struct {
         var p: u32 = plan.first_page;
         const end = plan.first_page + plan.pages_per_layer;
         while (p < end) : (p += 1) {
-            switch (self.touch(.{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = p })) {
+            switch (self.touch(.fromRaw(req_slot, layer, req_gen, p))) {
                 .touched => n += 1,
                 .absent => {},
                 .capped => break,
@@ -91,27 +91,27 @@ test "warmup: touching caps at the budget, reads nothing, and promotes tail page
     try testing.expectEqual(@as(u32, 6), w.budget);
     // 40 resident pages of layer 0, oldest = page 0.
     for (0..40) |i| {
-        const a = try p.acquire(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = @intCast(i) });
+        const a = try p.acquire(.fromRaw(0, 0, 1, @intCast(i)));
         p.fillDone(a.slab);
         p.unpinSlab(a.slab);
     }
     // Warm pages 0..9: only the first 6 are promoted, then the cap holds.
     const plan: TailPlan = .{ .first_page = 0, .pages_per_layer = 10 };
     try testing.expectEqual(@as(u32, 6), w.warmLayer(0, 1, 0, plan));
-    try testing.expectEqual(Touch.capped, w.touch(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = 7 }));
+    try testing.expectEqual(Touch.capped, w.touch(.fromRaw(0, 0, 1, 7)));
     try testing.expectEqual(@as(u32, 0), w.remaining());
     // Missing pages are never fetched.
     var w2 = Warmer.init(&p, 1);
-    try testing.expectEqual(Touch.absent, w2.touch(.{ .req_slot = 9, .layer = 0, .req_gen = 1, .page_id = 0 }));
+    try testing.expectEqual(Touch.absent, w2.touch(.fromRaw(9, 0, 1, 0)));
     try testing.expectEqual(@as(u32, 0), w2.touched);
     // The promoted pages 0..5 survive the next six evictions; pages 6..11 go instead.
     for (0..6) |i| {
-        const a = try p.acquire(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = @intCast(100 + i) });
-        try testing.expectEqual(@as(u32, 6 + @as(u32, @intCast(i))), a.evicted.?.page_id);
+        const a = try p.acquire(.fromRaw(0, 0, 1, @intCast(100 + i)));
+        try testing.expectEqual(types.PageId.fromInt(6 + @as(u32, @intCast(i))), a.evicted.?.page_id);
         p.fillDone(a.slab);
         p.unpinSlab(a.slab);
     }
-    for (0..6) |i| p.unpinSlab(p.lookupPin(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = @intCast(i) }).?);
+    for (0..6) |i| p.unpinSlab(p.lookupPin(.fromRaw(0, 0, 1, @intCast(i))).?);
     // A peer finishing raises the cap.
     w.setActiveReqs(1);
     try testing.expectEqual(@as(u32, 6), w.budget);

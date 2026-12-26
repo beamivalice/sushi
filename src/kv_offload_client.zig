@@ -7,6 +7,9 @@ const governor_mod = @import("ssd_io_governor.zig");
 const split = @import("unit_split.zig");
 const kv_call = @import("kv_cache_io_call.zig");
 
+pub const ReqSlot = types.ReqSlot;
+pub const LayerOrd = types.LayerOrd;
+pub const PageId = types.PageId;
 pub const PageGeometry = types.PageGeometry;
 pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
@@ -200,7 +203,7 @@ pub const warmup = struct {
             var p: u32 = plan.first_page;
             const end = plan.first_page + plan.pages_per_layer;
             while (p < end) : (p += 1) {
-                switch (self.touch(.{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = p })) {
+                switch (self.touch(.fromRaw(req_slot, layer, req_gen, p))) {
                     .touched => n += 1,
                     .absent => {},
                     .capped => break,
@@ -235,7 +238,7 @@ pub const store = struct {
     pub const Base = if (split.call_kv_cache_io_extern) BaseClient else @import("module_root").kv_cache_io_backend.kv_offload_store.Base;
     pub const BaseClient = struct {
         gpa: std.mem.Allocator,
-        fd: c_int,
+        fd: ?std.posix.fd_t,
         entry_id: u64,
         page_bytes: u32,
         layers: u32,
@@ -268,7 +271,7 @@ pub const store = struct {
     pub const Delta = if (split.call_kv_cache_io_extern) DeltaClient else @import("module_root").kv_cache_io_backend.kv_offload_store.Delta;
     pub const DeltaClient = struct {
         store: *anyopaque,
-        fd: c_int,
+        fd: ?std.posix.fd_t,
         req_slot: u8,
         req_gen: u32,
         name: [96:0]u8 = undefined,
@@ -601,7 +604,7 @@ pub const ManagerClient = opaque {
     pub fn setSlotClosingForTest(self: *ManagerClient, slot: u8, v: bool) void {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kvo_mgrSetSlotClosing", .{ @as(*kv_call.KvoMgrHandle, @ptrCast(self)), slot, v });
         const impl: *localMod().Manager = @ptrCast(@alignCast(self));
-        impl.slots[slot].closing = v;
+        impl.setSlotClosingForTest(slot, v);
     }
 };
 
