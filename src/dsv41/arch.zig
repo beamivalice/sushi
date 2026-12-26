@@ -12,6 +12,7 @@ const bills_ledger = @import("../billing/ledger_plan.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
+const tp_kit = @import("../arch/tp_kit.zig");
 const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
@@ -169,6 +170,24 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
 pub const parseConfig = config_file.parseFamily;
 pub const samplingDefaults = config_file.samplingDefaults;
 
+pub fn tpShardSpec(self: *const Config, rank: u32, size: u32) !?tp.TpShardSpec {
+    const d = config_file.ofPtr(self) orelse return error.SushiTpUnsupportedArch;
+    const world = try tp.TpWorld.checkedFromSize(size);
+    if (!world.isDistributed()) return null;
+    const pl = try tp.SlicePlan.initWithVocab(rank, size, d.o_groups, d.moe_inter, d.vocab);
+    const ar = try pl.attnRange();
+    const attn_heads: tp.ShardRange = if (d.heads > 0) blk: {
+        if (d.heads % d.o_groups != 0) return error.SushiTpGeometry;
+        const per_group = d.heads / d.o_groups;
+        break :blk .{ .lo = ar.lo * per_group, .hi = ar.hi * per_group, .total = d.heads };
+    } else .{ .lo = ar.lo, .hi = ar.hi, .total = d.o_groups };
+    const vocab: tp.ShardRange = if (pl.headShardActive()) blk: {
+        const hr = try pl.headRange();
+        break :blk .{ .lo = hr.lo * 128, .hi = hr.hi * 128, .total = d.vocab };
+    } else tp.ShardRange.full(d.vocab);
+    return try tp.TpShardSpec.fromToken(tp_arch_token, rank, world, TpModelSpec.wireGeometry(self), attn_heads, vocab);
+}
+
 pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/slice_plan.zig").SlicePlan {
     const tp_slice = @import("../tp/slice_plan.zig");
     const d = config_file.ofPtr(self) orelse return error.SushiTpUnsupportedArch;
@@ -249,7 +268,7 @@ pub const TpModelSpec = struct {
     pub fn wireGeometry(config: *const Config) tp.contract.WireGeometry {
         const d = config_file.ofPtr(config) orelse return tp.contract.WireGeometry.bf16Row(5120);
         // DS4.1 BF16 hidden row: 5120 * 2 = 10,240 B (fits Bucket 0 = 16,384 B).
-        return tp.contract.WireGeometry.bf16Row(d.dim);
+        return tp.contract.WireGeometry.bf16Row(if (d.dim > 0) d.dim else 5120);
     }
 
     pub fn specProfile(config: *const Config, tp_world: tp.TpWorld) tp.TpSpecDescriptor {
@@ -330,22 +349,19 @@ pub fn coolerGap(_: *const Config) ?[]const u8 {
 }
 
 pub fn deinit(xfm: Model) void {
-    const st = dsv41_state.of(xfm);
-    if (tp.on() and tp.isLead()) {
-        tp.markShutdown();
-        tp.lead(.shutdown, .{}, &.{}) catch {};
-    }
-    tp.cancelForShutdown();
-    st.deinit(xfm.allocator);
+    tp_kit.deinitWithTp(xfm, deinitLocal);
+}
+
+fn deinitLocal(xfm: Model) void {
+    dsv41_state.of(xfm).deinit(xfm.allocator);
     arch_host.deinitHost(xfm);
-    tp.deinit();
 }
 
 pub fn resetCache(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        try tp.lead(.reset_cache, .{}, &.{});
-    }
+    return tp_kit.resetCacheWithTp(xfm, null, resetCacheLocal);
+}
+
+fn resetCacheLocal(xfm: Model) !void {
     const st = dsv41_state.of(xfm);
     if (st.model) |m| if (m.kv_offload) |rt| rt.resetAllSlots();
     st.reset();
@@ -462,10 +478,10 @@ pub fn archWarmMarker(
 }
 
 pub fn warmup(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    const was_suppressed = tp.leadSuppressed();
-    if (tp.on()) tp.setSuppressLead(true);
-    defer if (tp.on()) tp.setSuppressLead(was_suppressed);
+    return tp_kit.warmupWithTp(xfm, warmupLocal);
+}
+
+fn warmupLocal(xfm: Model) !void {
     const ds = dsv41_state.of(xfm);
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
@@ -697,6 +713,13 @@ test "dsv41 TpModelSpec wireGeometry validates 10240 B row against 16 KiB Bucket
     try t.expectEqual(@as(u32, 10240), wg.max_row_bytes);
     try wg.validateBucket0(16384);
     try t.expectEqual(@as(usize, 48), wg.rdmaZeroCreditMaxRows());
+    const sp = (try tpShardSpec(&cfg, 1, 2)).?;
+    try sp.validateWithToken(tp_arch_token);
+    try t.expectEqual(tp.TpWorld.tp2, sp.size);
+    try t.expectEqual(@as(u32, 1), sp.rank);
+    try t.expectEqual(tp.ShardRange{ .lo = 32, .hi = 64, .total = 64 }, sp.attn_heads);
+    try t.expect(sp.headShardActive());
+    try t.expect(sp.drafterActiveOnRank());
 }
 
 test "dsv41 TpModelSpec.specProfile covers all expert layouts and TpWorld sizes with Wave 1-6 parity" {

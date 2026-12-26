@@ -5,6 +5,7 @@ const trunk = @import("../trunk.zig");
 const host = @import("../arch/host.zig");
 const ac = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
+const tp_kit = @import("../arch/tp_kit.zig");
 const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const native = @import("mistral5_state.zig");
@@ -72,7 +73,6 @@ pub const config_facts: ac.Facts = .{
     .fills_slabs_in_place = true,
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
-    .tp_shards_experts_by_id = true,
     .tp_vision_rank0_only = true,
 };
 
@@ -137,20 +137,29 @@ pub fn drafterOn(config: *const Config) bool {
     return config.stream_mtp_head and c.mtp != null;
 }
 
-pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/slice_plan.zig").SlicePlan {
-    const tp_slice = @import("../tp/slice_plan.zig");
+pub fn tpShardSpec(self: *const Config, rank: u32, size: u32) !?tp.TpShardSpec {
     const c = OwnConfig.ofPtr(self) orelse return error.SushiTpUnsupportedArch;
-    if (c.n_heads % size != 0 or
-        c.gdp.n_v_heads % size != 0 or
-        c.gdp.n_qk_heads % size != 0 or
-        (c.gdp.n_v_heads * c.gdp.v_head_dim) % (128 * size) != 0 or
-        c.hidden_dim % (128 * size) != 0 or
-        c.moe.expert_hidden_dim % (128 * size) != 0 or
-        (c.moe.num_shared_experts * c.moe.expert_hidden_dim) % (128 * size) != 0 or
-        c.moe.num_experts % size != 0 or
-        c.moe.num_experts / size < c.moe.top_k)
-        return error.SushiTpGeometry;
-    return try tp_slice.SlicePlan.initFull(rank, size, c.n_heads, c.moe.expert_hidden_dim, 0, true);
+    const world = try tp.TpWorld.checkedFromSize(size);
+    if (!world.isDistributed()) return null;
+    const shard = try types.ShardInfo.fromConfig(c, rank, size);
+    const moe_sharding: tp.MoeSharding = .{
+        .expert_id = .{
+            .expert_alignment = 1,
+            .codec = types.codecOf(self),
+        },
+    };
+    const spec: tp.TpShardSpec = .{
+        .rank = rank,
+        .size = world,
+        .wire = TpModelSpec.wireGeometry(self),
+        .attn_heads = .{ .lo = shard.q_head_lo, .hi = shard.q_head_hi, .total = shard.full_n_heads },
+        .moe_sharding = moe_sharding,
+        .drafter_locality = TpModelSpec.drafter_locality,
+        .head_locality = TpModelSpec.head_locality,
+        .vocab = tp.ShardRange.full(c.vocab_size),
+    };
+    try spec.validateWithToken(tp_arch_token);
+    return spec;
 }
 
 /// Explicit allowlist of `OwnConfig` fields that are rank-local and intentionally excluded from the
@@ -362,7 +371,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
 pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
     const s = api.stream();
     var cfg = config;
-    if (cfg.tpSlicePlan() catch null) |pl| if (pl.rank > 0) {
+    if (cfg.tpShardSpec() catch null) |sp| if (sp.isFollower()) {
         cfg.keeps_tower = false;
         cfg.vision_dynamic = false;
         cfg.vision_attach_bytes = 0;
@@ -407,22 +416,19 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, ada
 }
 
 pub fn deinit(xfm: Model) void {
-    if (tp.on() and tp.isLead()) {
-        tp.markShutdown();
-        tp.lead(.shutdown, .{}, &.{}) catch {};
-    }
-    tp.cancelForShutdown();
+    tp_kit.deinitWithTp(xfm, deinitLocal);
+}
+
+fn deinitLocal(xfm: Model) void {
     native.of(xfm).deinit(xfm.allocator);
     host.deinitHost(xfm);
-    tp.deinit();
 }
 
 pub fn resetCache(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        try tp.lead(.reset_cache, .{}, &.{});
-        m5_tp.resetSnaps();
-    }
+    return tp_kit.resetCacheWithTp(xfm, m5_tp.resetSnaps, resetCacheLocal);
+}
+
+fn resetCacheLocal(xfm: Model) !void {
     const m = try fwd_call.of(xfm);
     const own = fwd_call.modelOwn(m);
     own.reset();
@@ -436,11 +442,10 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
 }
 
 pub fn warmup(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    const was_suppressed = tp.leadSuppressed();
-    const suppressed = tp.on();
-    if (suppressed) tp.setSuppressLead(true);
-    defer if (suppressed) tp.setSuppressLead(was_suppressed);
+    return tp_kit.warmupWithTp(xfm, warmupLocal);
+}
+
+fn warmupLocal(xfm: Model) !void {
     const m = try fwd_call.of(xfm);
     const prev_warm = fwd_call.modelStreamWarmState(m, true);
     defer _ = fwd_call.modelStreamWarmState(m, prev_warm);
@@ -463,13 +468,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = OwnConfig.ofPtr(config) orelse return @splat('0');
     const mtp_on = drafterOn(config);
-    const tp_plan = config.tpSlicePlan() catch null;
+    const tp_spec = config.tpShardSpec() catch null;
     const resolved_slots: u64 = if (types.isStreamingActive(config)) (if (config.expert_cache_slots > 0) config.expert_cache_slots else 2) else 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
-    if (tp_plan) |pl| {
-        d.addInt("tp rank", pl.rank);
-        d.addInt("tp world_size", pl.size);
+    if (tp_spec) |sp| {
+        d.addInt("tp rank", sp.rank);
+        d.addInt("tp world_size", sp.worldSize());
     }
     for ([_]struct { []const u8, u64 }{
         .{ "blocks", c.n_blocks },

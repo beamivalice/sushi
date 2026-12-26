@@ -481,7 +481,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
     params.config.adaptive_tp = @import("runtime_state.zig").shared().adaptive_tp;
-    _ = try params.config.tpSlicePlan();
+    _ = try params.config.tpShardSpec();
     _ = try tp.validateConfig(.{
         .rank = params.config.tp.rank,
         .world_size = params.config.tp.size,
@@ -582,7 +582,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (res_with != null and res_without != null) {
                 vision_attach_bytes = res_with.? -| res_without.?;
             }
-            const is_tp_follower = if (params.config.tpSlicePlan() catch null) |pl| pl.rank > 0 else false;
+            const is_tp_follower = if (params.config.tpShardSpec() catch null) |sp| sp.isFollower() else false;
             if (vision_attach_bytes == 0 and !is_tp_follower) {
                 log.warn("[vision] dynamic vision attach footprint unavailable without checkpoint catalog; falling back to resident tower\n", .{});
                 vision_dynamic = false;

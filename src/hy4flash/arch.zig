@@ -5,6 +5,7 @@ const trunk = @import("../trunk.zig");
 const arch_host = @import("../arch/host.zig");
 const arch_config = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
+const tp_kit = @import("../arch/tp_kit.zig");
 const config_file = @import("hy4_config.zig");
 const hy4_state = @import("hy4_state.zig");
 const tp_mod = @import("../tp_types.zig");
@@ -94,7 +95,7 @@ pub const serveDefaults = config_file.Config.serveDefaults;
 
 pub const TpModelSpec = hy4_tp.TpModelSpec;
 pub const tp_arch_token: tp_mod.contract.TpArchToken = tp_mod.contract.bindModel(TpModelSpec);
-pub const tpSlicePlan = hy4_tp.slicePlan;
+pub const tpShardSpec = hy4_tp.tpShardSpec;
 pub const tpConfigDigest = hy4_tp.tpConfigDigest;
 
 pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
@@ -186,18 +187,18 @@ fn planHost() type {
 }
 
 pub fn deinit(xfm: Model) void {
-    if (tp_mod.on() and tp_mod.isLead()) {
-        tp_mod.lead(.shutdown, .{}, &.{}) catch {};
-        tp_mod.deinit();
-    }
+    tp_kit.deinitWithTp(xfm, deinitLocal);
+}
+
+fn deinitLocal(xfm: Model) void {
     planHost().deinit(xfm);
 }
 
 pub fn resetCache(xfm: Model) !void {
-    if (tp_mod.isLost()) return error.TpLost;
-    if (tp_mod.on() and tp_mod.isLead() and !tp_mod.leadSuppressed()) {
-        try tp_mod.lead(.reset_cache, .{}, &.{});
-    }
+    return tp_kit.resetCacheWithTp(xfm, null, resetCacheLocal);
+}
+
+fn resetCacheLocal(xfm: Model) !void {
     return planHost().resetCache(xfm);
 }
 
@@ -261,11 +262,10 @@ fn archWarmMarkerFor(
 }
 
 pub fn warmup(xfm: Model) !void {
-    if (tp_mod.isLost()) return error.TpLost;
-    const was_suppressed = tp_mod.leadSuppressed();
-    const suppressed = tp_mod.on();
-    if (suppressed) tp_mod.setSuppressLead(true);
-    defer if (suppressed) tp_mod.setSuppressLead(was_suppressed);
+    return tp_kit.warmupWithTp(xfm, warmupLocal);
+}
+
+fn warmupLocal(xfm: Model) !void {
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const hy4_plan = @import("hy4_plan.zig");
     const joined = hy4_plan.joinedRows(&xfm.config);
@@ -273,7 +273,7 @@ pub fn warmup(xfm: Model) !void {
     const st = hy4_state.of(xfm);
     const trunk_rates: ?[16]u8 = if (st.model) |m| hy4_plan.trunkRatesHash(m) else null;
     const dfly_banks: ?[16]u8 = if (st.drafter) |*d| hy4_plan.drafterBanksHash(d) else null;
-    const marker: ?[16]u8 = if (!suppressed)
+    const marker: ?[16]u8 = if (!tp_mod.on())
         (if (cooler_pipelines.settledScope()) |scope|
             archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, trunk_rates, dfly_banks)
         else
@@ -1385,6 +1385,7 @@ test "arch: V3-15/V3-31 vision encodeHeldBytes and media imageRows/scratchBytes 
 
 test "hy4 arch TpModelSpec binds comptime tp_arch_token, specProfile, and validates Bucket 0" {
     const testing = std.testing;
+    try testing.expect(tp_arch_token.isValid());
     try testing.expectEqualStrings("hy4flash", tp_arch_token.arch_name);
     try testing.expectEqual(tp_mod.Locality.rank0_local, tp_arch_token.drafter_locality);
     try testing.expectEqual(tp_mod.Locality.rank0_local, tp_arch_token.head_locality);

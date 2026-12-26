@@ -247,14 +247,34 @@ pub const TpLifecyclePhase = enum(u8) {
     }
 };
 
+/// Private opaque seal type: non-`pub` inside `src/tp/contract.zig` with no default value and
+/// zero per-unit global storage (`@ptrFromInt` constant tag), so NO external module can safely
+/// construct a `TpArchToken` without calling `contract.bindModel(...)` across both `-Dunits=false`
+/// and `-Dunits=true` builds.
+const Seal = opaque {};
+const bound_seal: *const Seal = @ptrFromInt(0x5355_5348_495F_5450); // "SUSHI_TP"
+
 /// Sealed comptime witness proving an architecture explicitly declared its full TP contract.
 pub const TpArchToken = struct {
-    _sealed: void = {},
+    _seal: *const Seal,
     arch_name: []const u8,
     moe_sharding: MoeSharding,
     drafter_locality: Locality,
     head_locality: Locality,
     spec_capable: bool = true,
+
+    pub fn isValid(self: TpArchToken) bool {
+        return self._seal == bound_seal;
+    }
+
+    pub fn eql(self: TpArchToken, other: TpArchToken) bool {
+        return self._seal == other._seal and
+            std.mem.eql(u8, self.arch_name, other.arch_name) and
+            std.meta.eql(self.moe_sharding, other.moe_sharding) and
+            self.drafter_locality == other.drafter_locality and
+            self.head_locality == other.head_locality and
+            self.spec_capable == other.spec_capable;
+    }
 };
 
 /// Validates a model architecture's TP contract at `comptime` and returns a sealed `TpArchToken`.
@@ -317,13 +337,23 @@ pub fn bindModel(comptime Spec: type) TpArchToken {
 
         const name: []const u8 = if (@hasDecl(Spec, "arch_name")) Spec.arch_name else @typeName(Spec);
         return .{
-            ._sealed = {},
+            ._seal = bound_seal,
             .arch_name = name,
             .moe_sharding = Spec.moe_sharding,
             .drafter_locality = Spec.drafter_locality,
             .head_locality = Spec.head_locality,
             .spec_capable = spec_capable,
         };
+    }
+}
+
+/// Comptime check used by `ArchVTable` registration to prove `tok` was minted by `bindModel(Spec)`.
+pub fn verifyBound(comptime Spec: type, comptime tok: TpArchToken) void {
+    comptime {
+        const expected = bindModel(Spec);
+        if (!tok.isValid() or !tok.eql(expected)) {
+            @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): `tp_arch_token` must be minted via `tp.contract.bindModel(TpModelSpec)`");
+        }
     }
 }
 
@@ -429,6 +459,8 @@ test "contract: TpWorld, TpSessionEpoch, EpochedSnapId, and bindModel" {
         }
     };
     const tok = comptime bindModel(FakeSpec);
+    comptime verifyBound(FakeSpec, tok);
+    try testing.expect(tok.isValid());
     try testing.expectEqualStrings("fake", tok.arch_name);
     try testing.expectEqual(Locality.rank0_local, tok.drafter_locality);
     try testing.expectEqual(Locality.tp_sharded, tok.head_locality);

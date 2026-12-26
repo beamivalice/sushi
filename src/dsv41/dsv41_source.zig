@@ -14,6 +14,7 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const safetensors = @import("../safetensors.zig");
 const slice_plan = @import("../tp/slice_plan.zig");
+const dsv41_tp_rules = @import("dsv41_tp_rules.zig");
 
 pub const Parts = struct {
     /// Routed experts as stacked-at-load banks (a checkpoint small enough to hold them); streamed ones are not read here.
@@ -247,8 +248,8 @@ pub fn loadResidentSliced(io: std.Io, allocator: std.mem.Allocator, dir_path: []
 }
 
 fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?weights_where.TensorSlice {
-    const s = (try p.sliceFor(key)) orelse return null;
-    try slice_plan.validateGrain(key, shape, s.axis, s.grains);
+    const s = (try dsv41_tp_rules.sliceFor(p, key)) orelse return null;
+    try dsv41_tp_rules.validateGrain(key, shape, s.axis, s.grains);
     return .{ .axis = s.axis, .lo = s.lo, .hi = s.hi, .grains = s.grains };
 }
 
@@ -342,8 +343,8 @@ pub fn streamedSplitFromCatalogWithParts(
             if (mine == .vision and !want_vision_tower) continue;
             const si_idx: usize = @backingInt(mine);
             var stored: u64 = entry.nbytes;
-            if (tp_plan) |pl| if (try pl.sliceFor(key)) |sl| {
-                try slice_plan.validateGrain(key, entry.shapeSlice(), sl.axis, sl.grains);
+            if (tp_plan) |pl| if (try dsv41_tp_rules.sliceFor(pl, key)) |sl| {
+                try dsv41_tp_rules.validateGrain(key, entry.shapeSlice(), sl.axis, sl.grains);
                 stored = stored / sl.grains * (sl.hi - sl.lo);
             };
             const bytes = stored *| f32FromEntry(entry, pooled.items);

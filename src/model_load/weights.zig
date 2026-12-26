@@ -288,7 +288,7 @@ pub fn loadVisionEncoder(
 ) !?*VisionEncoder {
     if (!load_vision) return null;
     if (arch_config.fact(config, "tp_vision_rank0_only")) {
-        if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return null;
+        if (config.tpShardSpec() catch null) |sp| if (sp.isFollower()) return null;
     }
     const v = try allocator.create(VisionEncoder);
     const init_res = if (config.vision_dynamic)

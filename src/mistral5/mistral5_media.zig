@@ -145,7 +145,7 @@ pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *model_weight
 
 pub fn attachTower(io: std.Io, a: Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
     if (!claims(&config)) return error.MissingVisionWeights;
-    if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return error.MissingVisionWeights;
+    if (config.tpShardSpec() catch null) |sp| if (sp.isFollower()) return error.MissingVisionWeights;
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
     var owned = try fwd_call.load.visionWeights(io, a, model_dir, &config);
     errdefer owned.deinit();
@@ -157,7 +157,7 @@ pub fn attachTower(io: std.Io, a: Allocator, model_dir: []const u8, config: mode
 
 pub fn initDryTowerForPlan(a: Allocator, config: model.ModelConfig) !Tower {
     if (!claims(&config)) return error.MissingVisionWeights;
-    if (config.tpSlicePlan() catch null) |pl| if (pl.rank > 0) return error.MissingVisionWeights;
+    if (config.tpShardSpec() catch null) |sp| if (sp.isFollower()) return error.MissingVisionWeights;
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
     const active_cat: ?*const catalog_mod.CheckpointCatalog = blk: {
         if (config.expert_source_dir) |dir| {

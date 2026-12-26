@@ -43,10 +43,33 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         cfg.tp.rank = 0;
         cfg.setOwnConfig(Dsv41Cfg{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }); // moe_inter not % 128
         try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+        try expectError(error.SushiTpGeometry, cfg.tpShardSpec());
         cfg.setOwnConfig(Dsv41Cfg{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 });
         const pl = (try cfg.tpSlicePlan()) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(u32, 2), pl.size);
         try t.expectEqual(@as(u32, 0), pl.rank);
+        const sp = (try cfg.tpShardSpec()) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(tp.TpWorld.tp2, sp.size);
+        try t.expectEqual(@as(u32, 0), sp.rank);
+        try t.expectEqual(tp.Locality.tp_sharded, sp.head_locality);
+        try t.expect(sp.headShardActive());
+
+        // Verify DS4.1 `.inter_grain` expert geometry sharding via `applyTpExpertSharding`.
+        cfg.num_hidden_layers = 40;
+        cfg.num_experts = 384;
+        cfg.moe_intermediate_size = 1152;
+        const g0 = try cfg.checkedExpertGeometry();
+        try t.expectEqual(@as(u16, 384), g0.experts);
+        try t.expectEqual(@as(u32, 640), g0.intermediate);
+        try t.expectEqual(@as(?@import("expert_quant.zig").TpMoeSlice, .{ .lo = 0, .hi = 5, .grains = 9 }), g0.tp_moe_slice);
+        try t.expectEqual(@as(?@import("expert_quant.zig").TpExpertRange, null), g0.tp_expert_range);
+
+        cfg.tp.rank = 1;
+        const g1 = try cfg.checkedExpertGeometry();
+        try t.expectEqual(@as(u16, 384), g1.experts);
+        try t.expectEqual(@as(u32, 512), g1.intermediate);
+        try t.expectEqual(@as(?@import("expert_quant.zig").TpMoeSlice, .{ .lo = 5, .hi = 9, .grains = 9 }), g1.tp_moe_slice);
+        try t.expectEqual(@as(?@import("expert_quant.zig").TpExpertRange, null), g1.tp_expert_range);
     }
     // Different model geometry or collective-shaping env switches produce distinct startup handshake config digests.
     var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };

@@ -1285,6 +1285,15 @@ pub const ModelConfig = struct {
         return copy;
     }
 
+    pub fn tpShardSpec(self: *const ModelConfig) !?@import("tp/shard_spec.zig").TpShardSpec {
+        const tp_slice = @import("tp/slice_plan.zig");
+        const rs = try tp_slice.resolveRankSize(self.tp.rank, self.tp.size, self.tp.ibv_devices);
+        if (rs.size <= 1) return null;
+        const tag = arch_config.tagOf(self) orelse return error.SushiTpUnsupportedArch;
+        const f = @import("arch/vtable.zig").get(tag).config.tp_shard_spec orelse return error.SushiTpUnsupportedArch;
+        return try f(self, rs.rank, rs.size).unwrap();
+    }
+
     pub fn tpSlicePlan(self: *const ModelConfig) !?@import("tp/slice_plan.zig").SlicePlan {
         const tp_slice = @import("tp/slice_plan.zig");
         const rs = try tp_slice.resolveRankSize(self.tp.rank, self.tp.size, self.tp.ibv_devices);
@@ -1403,28 +1412,48 @@ pub const ModelConfig = struct {
         return full[0..16].*;
     }
 
+    fn applyTpExpertSharding(
+        self: *const ModelConfig,
+        experts: u16,
+        inter: *u32,
+        tp_moe: *?expert_quant.TpMoeSlice,
+        tp_exp: *?expert_quant.TpExpertRange,
+        strict: bool,
+    ) error{InvalidExpertGeometry}!u16 {
+        const sp = (self.tpShardSpec() catch null) orelse return experts;
+        switch (sp.moe_sharding) {
+            .expert_id => {
+                const r = sp.expertRange(experts) catch {
+                    if (strict) return error.InvalidExpertGeometry;
+                    return experts;
+                };
+                tp_exp.* = .{ .lo = @intCast(r.lo), .hi = @intCast(r.hi), .total = experts };
+                return @intCast(r.count());
+            },
+            .inter_grain => |ig| {
+                if (self.moe_intermediate_size > 0 and self.moe_intermediate_size % ig.grain_elements == 0) {
+                    const grains = self.moe_intermediate_size / ig.grain_elements;
+                    if (@import("tp/slice_plan.zig").grainRange(grains, sp.rank, sp.worldSize())) |mr| {
+                        inter.* = (mr.hi - mr.lo) * ig.grain_elements;
+                        tp_moe.* = .{ .lo = mr.lo, .hi = mr.hi, .grains = grains };
+                    } else |_| {}
+                }
+                return experts;
+            },
+            .dense_inter, .none => return experts,
+        }
+    }
+
     /// The routed-expert geometry every streamed store, cache and bill reads, returning
     /// `error.InvalidExpertGeometry` if any geometry count exceeds `u16`.
     pub fn checkedExpertGeometry(self: *const ModelConfig) error{InvalidExpertGeometry}!expert_quant.Geometry {
         const layers = std.math.cast(u16, self.num_hidden_layers) orelse return error.InvalidExpertGeometry;
         const experts = std.math.cast(u16, self.num_experts) orelse return error.InvalidExpertGeometry;
         const first_moe = std.math.cast(u16, self.first_k_dense_replace) orelse return error.InvalidExpertGeometry;
-        var experts_local = experts;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
         var tp_exp: ?expert_quant.TpExpertRange = null;
-        if (self.tpSlicePlan() catch null) |pl| {
-            if (self.fact("tp_shards_experts_by_id")) {
-                if (experts == 0 or experts % pl.size != 0) return error.InvalidExpertGeometry;
-                const per: u16 = @intCast(experts / pl.size);
-                const lo: u16 = @intCast(pl.rank * per);
-                experts_local = per;
-                tp_exp = .{ .lo = lo, .hi = lo + per, .total = experts };
-            } else if (pl.moeRange()) |mr| {
-                inter = (mr.hi - mr.lo) * 128;
-                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
-            } else |_| {}
-        }
+        const experts_local = try self.applyTpExpertSharding(experts, &inter, &tp_moe, &tp_exp, true);
         return .{
             .layers = layers,
             .experts = experts_local,
@@ -1449,23 +1478,10 @@ pub const ModelConfig = struct {
     pub fn expertGeometry(self: *const ModelConfig) expert_quant.Geometry {
         if (self.checkedExpertGeometry()) |g| return g else |_| {}
         const experts = std.math.cast(u16, self.num_experts) orelse std.math.maxInt(u16);
-        var experts_local = experts;
         var inter = self.moe_intermediate_size;
         var tp_moe: ?expert_quant.TpMoeSlice = null;
         var tp_exp: ?expert_quant.TpExpertRange = null;
-        if (self.tpSlicePlan() catch null) |pl| {
-            if (self.fact("tp_shards_experts_by_id")) {
-                if (experts > 0 and experts % pl.size == 0) {
-                    const per: u16 = @intCast(experts / pl.size);
-                    const lo: u16 = @intCast(pl.rank * per);
-                    experts_local = per;
-                    tp_exp = .{ .lo = lo, .hi = lo + per, .total = experts };
-                }
-            } else if (pl.moeRange()) |mr| {
-                inter = (mr.hi - mr.lo) * 128;
-                tp_moe = .{ .lo = mr.lo, .hi = mr.hi, .grains = pl.moe_grains };
-            } else |_| {}
-        }
+        const experts_local = self.applyTpExpertSharding(experts, &inter, &tp_moe, &tp_exp, false) catch unreachable;
         return .{
             .layers = std.math.cast(u16, self.num_hidden_layers) orelse std.math.maxInt(u16),
             .experts = experts_local,

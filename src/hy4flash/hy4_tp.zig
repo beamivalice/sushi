@@ -80,12 +80,26 @@ pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
     };
 }
 
-/// Validates and constructs Hy4.1-Flash's load-time `SlicePlan` (`tp_slice_plan` vtable hook).
-pub fn slicePlan(config: *const Config, rank: u32, size: u32) !?tp.SlicePlan {
+/// Validates and constructs Hy4.1-Flash's model-agnostic per-rank `TpShardSpec` (`tp_shard_spec` vtable hook).
+pub fn tpShardSpec(config: *const Config, rank: u32, size: u32) !?tp.TpShardSpec {
     const c = hy4_config.ofPtr(config) orelse return error.SushiTpUnsupportedArch;
-    _ = try shardForOwn(c, rank, size);
-    try TpModelSpec.wireGeometry(config).validateBucket0(bucket0_bytes);
-    return try tp.SlicePlan.initFull(rank, size, c.sparse_heads, c.moe_inter, 0, true);
+    const world = try tp.TpWorld.checkedFromSize(size);
+    if (!world.isDistributed()) return null;
+    const sh = try shardForOwn(c, rank, size);
+    const wire = TpModelSpec.wireGeometry(config);
+    try wire.validateBucket0(bucket0_bytes);
+    const spec: tp.TpShardSpec = .{
+        .rank = rank,
+        .size = world,
+        .wire = wire,
+        .attn_heads = .{ .lo = sh.sparse_heads_lo, .hi = sh.sparse_heads_hi, .total = c.sparse_heads },
+        .moe_sharding = .{ .inter_grain = .{ .grain_elements = 128, .codec = codecOf(config) } },
+        .drafter_locality = TpModelSpec.drafter_locality,
+        .head_locality = TpModelSpec.head_locality,
+        .vocab = tp.ShardRange.full(c.vocab),
+    };
+    try spec.validateWithToken(tp_arch_token);
+    return spec;
 }
 
 /// Typed `codec_slice` weight-slicing descriptor validated against 128-element grain bounds.
@@ -558,15 +572,30 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
         total_dense += s.localDenseInter();
         total_sparse += s.localSparseHeads();
         total_sliding += s.localSlidingHeads();
-        const pl = (try slicePlan(&mc, @intCast(r), 4)).?;
-        try t.expectEqual(@as(u32, 4), pl.size);
-        try t.expectEqual(@as(u32, @intCast(r)), pl.rank);
-        try t.expect(pl.replicate_drafter_rank0);
+        const sp = (try tpShardSpec(&mc, @intCast(r), 4)).?;
+        try sp.validateWithToken(tp_arch_token);
+        try t.expectEqual(tp.TpWorld.tp4, sp.size);
+        try t.expectEqual(@as(u32, @intCast(r)), sp.rank);
+        try t.expectEqual(r == 0, sp.drafterActiveOnRank());
+        try t.expect(!sp.headShardActive());
     }
     try t.expectEqual(@as(u32, 1536), total_moe);
     try t.expectEqual(@as(u32, 13824), total_dense);
     try t.expectEqual(@as(u32, 32), total_sparse);
     try t.expectEqual(@as(u32, 64), total_sliding);
+    try t.expectEqual(@as(?tp.TpShardSpec, null), try tpShardSpec(&mc, 0, 1));
+
+    var mc_tp = mc;
+    mc_tp.num_experts = c.experts;
+    mc_tp.moe_intermediate_size = c.moe_inter;
+    mc_tp.tp = .{ .rank = 1, .size = 2 };
+    const sp_tp = (try mc_tp.tpShardSpec()).?;
+    try sp_tp.validateWithToken(tp_arch_token);
+    try expectError(error.SushiTpUnsupportedArch, mc_tp.tpSlicePlan());
+    const geom = try mc_tp.checkedExpertGeometry();
+    try t.expectEqual(@as(u16, @intCast(c.experts)), geom.experts);
+    try t.expectEqual(@as(u32, 768), geom.intermediate);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, .{ .lo = 6, .hi = 12, .grains = 12 }), geom.tp_moe_slice);
 
     // codec_slice descriptors validate exact byte shapes and typed KGrainOffset for rank 1 MoE/dense down_proj.
     const bf16_moe = try describeWeightSlice(.bf16, .k_cols, c.dim, c.moe_inter, s1.moe_grain_lo, s1.moe_grain_hi);

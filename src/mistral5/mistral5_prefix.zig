@@ -1712,8 +1712,8 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
     const tp_size: u32 = if (tp.effSize() > 1)
         tp.effSize()
-    else if (config.tpSlicePlan() catch null) |pl|
-        pl.size
+    else if (config.tpShardSpec() catch null) |sp|
+        sp.worldSize()
     else
         1;
     const base = if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0)

@@ -109,6 +109,7 @@ test {
     _ = @import("cache_transfer_test.zig");
     _ = @import("tp/jaccl_test.zig");
     _ = @import("tp/contract.zig");
+    _ = @import("tp/shard_spec.zig");
     _ = @import("tp/snap_mirror.zig");
     _ = @import("tp/k_grain_offset.zig");
     _ = @import("tp/slice_plan.zig");
@@ -116,4 +117,5 @@ test {
     _ = @import("tp/flight.zig");
     _ = @import("tp/follower_gateway.zig");
     _ = @import("tp/rpc.zig");
+    _ = @import("arch/tp_kit.zig");
 }
