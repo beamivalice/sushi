@@ -1146,7 +1146,8 @@ pub const Scheduler = struct {
         if (added and kernel_prof_on) self.pass_kernels.read += t.reach();
         if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
             @branchHint(.unlikely);
-            p.noteBindMeta(index, t.reach(), .r, false);
+            const inplace = !added and self.next_out.contains(t.store);
+            p.noteBindMeta(index, t.reach(), .r, inplace);
         }
         self.bindBuffer(p, t, index, arena_tail_range);
     }

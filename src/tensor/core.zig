@@ -2933,6 +2933,23 @@ pub fn runMemGuardDeepSelfTest() u32 {
     if (pool_mod.Pool.verifyWafPoison(&pstore, class_bytes, 14, @returnAddress())) return 15;
     if (timeline.guardFaultCount() != 2) return 16;
 
+    // 3b. Small buffers (< 8 KiB) poison/verify cleanly across overlapping head/tail clamps without OOB.
+    {
+        var small6k: [6144]u8 = @splat(0);
+        var sstore: Store = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = &small6k, .len = 512, .seq = 14, .gen = 6, .origin = .{ .pool = 0 } };
+        pool_mod.Pool.poisonWaf(&sstore, small6k.len, 14);
+        if (!sstore.guard_poisoned) return 28;
+        if (std.mem.readInt(u32, small6k[0..4], .little) != pool_mod.Pool.guard_waf_poison_word) return 29;
+        if (std.mem.readInt(u32, small6k[4096..4100], .little) != pool_mod.Pool.guard_waf_poison_word) return 30;
+        if (std.mem.readInt(u32, small6k[6140..6144], .little) != pool_mod.Pool.guard_waf_poison_word) return 31;
+        if (!pool_mod.Pool.verifyWafPoison(&sstore, small6k.len, 14, @returnAddress())) return 32;
+
+        var tiny: [100]u8 = @splat(0);
+        var tstore: Store = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = &tiny, .len = 32, .seq = 14, .gen = 7, .origin = .{ .pool = 0 } };
+        pool_mod.Pool.poisonWaf(&tstore, tiny.len, 14);
+        if (!pool_mod.Pool.verifyWafPoison(&tstore, tiny.len, 14, @returnAddress())) return 33;
+    }
+
     // 4. Metal 4 buffer bind telemetry (`mem.bind`).
     timeline.recordMemBind(.{
         .cb_seq = 77,

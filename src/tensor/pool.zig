@@ -479,7 +479,7 @@ pub const Pool = struct {
                 const store = list.items[at];
                 const rseq = store.rdma.get().last();
                 if ((for_host or guard_deep or sched.timeout_done_cap != null) and store.seq > sched.done) continue;
-                if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
+                if ((for_host or guard_deep) and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
                 // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
                 if (store.seq == sched.seq and sched.pass != null) continue;
                 break :find at;
@@ -752,7 +752,7 @@ pub const Pool = struct {
             env.stats.pool_free += classBytes(class);
             if (timeline.memGuardDeepEnabled()) {
                 @branchHint(.unlikely);
-                if (store.seq <= sched.done) {
+                if (!storeStillBound(store, sched, env.rdma_cfg)) {
                     _ = verifyRedzone(store, classBytes(class), sched.done, @returnAddress());
                     poisonWaf(store, classBytes(class), sched.done);
                 }
