@@ -156,7 +156,7 @@ fn warmFast8Pipelines(s: api.Stream, vocab: usize, has_fast8_output: bool, has_f
             while (t <= max_t) : (t += 1) {
                 const x = try api.zeros(&.{ t, 128 }, .bfloat16);
                 defer api.free(x);
-                const y = try fast8.linear(s, x, tw, tsc);
+                const y = try fast8.linear(s, x, tw, tsc, .zero);
                 defer api.free(y);
                 try api.evalAll(&.{y});
             }
@@ -185,7 +185,7 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
         for ([_]c_int{ 1, 2, 3 }) |t| {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
-            const y_bf = try fast6.linear(s, x, dw, dsc);
+            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
             const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
             defer api.free(y_f32);
@@ -202,7 +202,7 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
         for ([_]c_int{ 4, 5, 6, 7, 8 }) |t| {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
-            const y_bf = try fast6.linear(s, x, dw, dsc);
+            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
             const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
             defer api.free(y_f32);
@@ -219,7 +219,7 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
         for ([_]c_int{ 1, 2 }) |t| {
             const x = try api.zeros(&.{ t, 768 }, .bfloat16);
             defer api.free(x);
-            const y_bf = try fast6.linear(s, x, dw, dsc);
+            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
             const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
             defer api.free(y_f32);
@@ -694,6 +694,89 @@ fn warmMoeAndGdpPipelines(
         try @import("../mtp_gate.zig").warmStep();
         try @import("mistral5_shortlist.zig").warmBatchPipelines(s, bound.output.mode, c.vocab_size, c.dim);
     }
+
+    // 7. Follower KGrainOffset rotation/quantization PSOs (prevents late PSO compiles after seal on rank > 0).
+    if (shard.isFollower()) {
+        const fast6 = @import("../fast6_dense.zig");
+        const fast8 = @import("../fast8_dense.zig");
+        const mlp = @import("mistral5_mlp.zig");
+        const OffsetEntry = struct {
+            k_offset: schema.KGrainOffset,
+            fast6_g1: bool = false,
+            fast8: bool = false,
+            relu2_d: c_int = 0,
+        };
+        var entries: [8]OffsetEntry = undefined;
+        var n_entries: usize = 0;
+        const record = struct {
+            fn add(list: *[8]OffsetEntry, count: *usize, lin: schema.DenseLin, is_relu2: bool) void {
+                if (lin.k_offset.isZero() or (lin.mode != .fast6_g1 and lin.mode != .fast8)) return;
+                const d_c: c_int = if (is_relu2 and lin.mode == .fast6_g1) blk: {
+                    const k_opt = fast6.inDimFor(lin.weight, lin.scales);
+                    break :blk if (k_opt) |kv| std.math.cast(c_int, kv) orelse 0 else 0;
+                } else 0;
+                for (list[0..count.*]) |*e| {
+                    if (e.k_offset == lin.k_offset and e.relu2_d == d_c) {
+                        if (lin.mode == .fast6_g1) e.fast6_g1 = true else e.fast8 = true;
+                        return;
+                    }
+                }
+                if (count.* < list.len) {
+                    list[count.*] = .{
+                        .k_offset = lin.k_offset,
+                        .fast6_g1 = lin.mode == .fast6_g1,
+                        .fast8 = lin.mode == .fast8,
+                        .relu2_d = d_c,
+                    };
+                    count.* += 1;
+                }
+            }
+        }.add;
+        for (bound.blocks) |b| {
+            switch (b.attention) {
+                .gdp => |g| record(&entries, &n_entries, g.wo, false),
+                .dsa => |d| record(&entries, &n_entries, d.wo, false),
+            }
+            switch (b.ffn) {
+                .dense => |d| record(&entries, &n_entries, d.w2, true),
+                .moe => |m| record(&entries, &n_entries, m.shared_experts.w2, true),
+                .none => {},
+            }
+        }
+        if (n_entries > 0) {
+            const x1 = try api.zeros(&.{ 1, 128 }, .bfloat16);
+            defer api.free(x1);
+            const x9 = try api.zeros(&.{ 9, 128 }, .bfloat16);
+            defer api.free(x9);
+            for (entries[0..n_entries]) |e| {
+                const r1 = try fast8.rotateA16Rows(s, x1, e.k_offset);
+                defer api.free(r1);
+                try api.evalAll(&.{r1});
+                if (has_g17 and e.fast6_g1) {
+                    const q = try fast6.quantizeRowsG1(s, x9, e.k_offset);
+                    defer q.deinit();
+                    try api.evalAll(&.{ q.xq, q.xs });
+                }
+                if (has_g17 and e.fast8) {
+                    const q = try fast8.quantizeRows(s, x9, false, e.k_offset);
+                    defer q.deinit();
+                    try api.evalAll(&.{ q.xq, q.xs });
+                }
+                if (e.relu2_d > 0) {
+                    const ar = try mlp.activateScaledRotated(x1, c.clamp_scale, true, e.k_offset);
+                    defer api.free(ar);
+                    try api.evalAll(&.{ar});
+                    if (has_g17 and e.relu2_d <= 16896 and @rem(e.relu2_d, 128) == 0) {
+                        const xd = try api.zeros(&.{ 9, e.relu2_d }, .bfloat16);
+                        defer api.free(xd);
+                        const aq = try mlp.activateScaledQuantized(xd, c.clamp_scale, e.k_offset);
+                        defer aq.deinit();
+                        try api.evalAll(&.{ aq.xq, aq.xs });
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn isLargeFast6G1(lin: schema.DenseLin) bool {
@@ -773,7 +856,7 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             try api.evalAll(&.{y_f32});
         }
         if (fast6_large_trunk) {
-            const y_bf = try fast6.linear(s, x, dw, dsc);
+            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
             try api.evalAll(&.{y_bf});
         }
@@ -809,7 +892,6 @@ pub const Model = struct {
     allocator: Allocator,
     config: config.Config,
     shard: tp_m5.ShardInfo = .{},
-    tp_sign_fix: fwd.TpSignFix = .{},
     storage: trunk.Weights,
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
@@ -875,27 +957,6 @@ pub const Model = struct {
 
     threadlocal var fail_warmup_for_test = false;
 
-    fn makeSignFixVec(a: Allocator, k_lo: usize, local_k: usize) !Arr {
-        if (k_lo == 0 or local_k == 0) return api.none;
-        const buf = try a.alloc(u16, local_k);
-        defer a.free(buf);
-        tp_m5.fillSignFixBf16(buf, k_lo);
-        return api.newData(buf.ptr, &.{ 1, @intCast(local_k) }, .bfloat16);
-    }
-
-    fn buildSignFix(s: api.Stream, a: Allocator, c_full: *const config.Config, shard: tp_m5.ShardInfo) !fwd.TpSignFix {
-        if (!shard.isFollower() or !api.streamIsGpu(s)) return .{};
-        const scope = api.enter(s);
-        defer scope.end();
-        var sf: fwd.TpSignFix = .{};
-        errdefer sf.deinit();
-        sf.gdp_wo = try makeSignFixVec(a, @as(usize, shard.gdp_head_lo) * c_full.gdp.v_head_dim, @as(usize, shard.local_gdp_heads) * c_full.gdp.v_head_dim);
-        sf.dsa_wo = try makeSignFixVec(a, @as(usize, shard.q_head_lo) * c_full.head_dim, @as(usize, shard.local_n_heads) * c_full.head_dim);
-        sf.dense_w2 = try makeSignFixVec(a, shard.hidden_lo, shard.local_hidden_dim);
-        sf.shared_w2 = try makeSignFixVec(a, shard.shared_lo, shard.local_shared_hidden);
-        return sf;
-    }
-
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         const shard = try tp_m5.ShardInfo.fromModelConfig(cfg);
         var c_full = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
@@ -926,8 +987,6 @@ pub const Model = struct {
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
         var bound = try schema.ModelWeights.initWithShard(a, &c_full, w, cfg.has_vision and !shard.isFollower(), streaming, shard);
         errdefer bound.deinit(a);
-        var tp_sign_fix = try buildSignFix(s, a, &c_full, shard);
-        errdefer tp_sign_fix.deinit();
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
@@ -1012,7 +1071,6 @@ pub const Model = struct {
             .allocator = a,
             .config = c,
             .shard = shard,
-            .tp_sign_fix = tp_sign_fix,
             .storage = storage,
             .weights = bound,
             .stream = expert_stream,
@@ -1037,7 +1095,6 @@ pub const Model = struct {
         self.own.deinit();
         if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
-        self.tp_sign_fix.deinit();
         self.weights.deinit(self.allocator);
         self.storage.deinit();
         self.allocator.destroy(self);
@@ -2334,7 +2391,7 @@ test "mistral5 warmNonNaxLatePipelines precompiles FAST6-G1 bm1_nr2 with zero la
     const before = api.engine.pipelinesMade().count;
     const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
     defer api.free(y_f32);
-    const y_bf = try fast6.linear(s, x, dw, dsc);
+    const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
     defer api.free(y_bf);
     try api.evalAll(&.{ y_f32, y_bf });
     try std.testing.expectEqual(before, api.engine.pipelinesMade().count);

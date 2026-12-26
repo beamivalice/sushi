@@ -79,6 +79,7 @@ pub const mlp = struct {
     pub const activation_source =
         \\const uint i = thread_position_in_grid.x;
         \\const float sc = as_type<float>(CLAMP);
+        \\const uint k_base = uint(K_OFFSET) << 7;
         \\if constexpr (sizeof(*out) == 1) {
         \\  uint row = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
         \\  uint threads = threads_per_threadgroup.x;
@@ -91,7 +92,7 @@ pub const mlp = struct {
         \\    float4 v = float4(*(const device bfloat4*)(x + row*D + col));
         \\    float4 c = sc * precise::tanh(v / sc);
         \\    bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
-        \\    rot[j] = rotate_f32(raw, col, thread_index_in_simdgroup);
+        \\    rot[j] = rotate_f32(raw, col + k_base, thread_index_in_simdgroup);
         \\  }
         \\  store_a8(rot, (device char*)out, row, threads_per_grid.x/threads, D, tid, threads, maxima);
         \\} else if (ROTATE) {
@@ -99,7 +100,7 @@ pub const mlp = struct {
         \\  float4 v = float4(reinterpret_cast<const device bfloat4*>(x)[off]);
         \\  float4 c = sc * precise::tanh(v / sc);
         \\  bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
-        \\  reinterpret_cast<device bfloat4*>(out)[off] = rotate_bf16(raw, i*4, thread_index_in_simdgroup);
+        \\  reinterpret_cast<device bfloat4*>(out)[off] = rotate_bf16(raw, i*4 + k_base, thread_index_in_simdgroup);
         \\} else if (D == 8) {
         \\  if ((((reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(out)) & 15u) == 0u)) {
         \\    const uint4 raw = reinterpret_cast<const device uint4*>(x)[i];
@@ -130,7 +131,7 @@ pub const mlp = struct {
             .source = activation_source,
             .inputs = &.{input("x", .bfloat16)},
             .outputs = &producer_out,
-            .params = &.{ producer_type, .{ .name = "D", .kind = .fc_int, .default_int = 0 }, .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) } },
+            .params = &.{ producer_type, .{ .name = "D", .kind = .fc_int, .default_int = 0 }, .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) }, .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 } },
         },
         .{
             .name = "sushi_m5_split_qkv",

@@ -230,7 +230,7 @@ fn tables(a: Allocator, o: *Ops, h: u32, w: u32) !Rope {
 }
 
 fn linear(o: *Ops, x: Arr, weight: Arr, sc: Arr) !Arr {
-    if (sc.ctx != null) return o.own(try fast8.linear(o.s, x, weight, sc));
+    if (sc.ctx != null) return o.own(try fast8.linear(o.s, x, weight, sc, .zero));
     return o.binary(.mm, x, try o.transpose(weight, &.{ 1, 0 }));
 }
 

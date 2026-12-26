@@ -38,6 +38,16 @@ pub const HAD128_HEADER: [:0]const u8 = "constant uint fast8_signs[] = {" ++ sig
     \\  return (z & 1ul) ? -1.0f : 1.0f;
     \\}
     \\
+    \\static inline float4 sm64_signs4_f32(float4 v, uint gcol) {
+    \\  if (gcol < 8192u) {
+    \\    const uint bits = fast8_signs[gcol >> 5] >> (gcol & 31u);
+    \\    return as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0u; i < 4u; ++i) v[i] *= sm64_sign_f32(gcol + i);
+    \\  return v;
+    \\}
+    \\
     \\static inline float4 fwht128_f32(float4 x, ushort l) {
     \\  const float a = x.x + x.y;
     \\  const float b = x.x - x.y;
@@ -57,6 +67,7 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const int K = x_shape[1];
     \\const int row = int(thread_position_in_grid.y);
     \\if (row >= x_shape[0]) return;
+    \\const uint k_base = uint(K_OFFSET) << 7;
     \\const ushort l = ushort(thread_index_in_simdgroup);
     \\if constexpr (sizeof(T) == 2) {
     \\  const int col = int(thread_position_in_grid.x) * 8;
@@ -73,14 +84,15 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\  }
     \\  float4 v0 = float4(r0);
     \\  float4 v1 = float4(r1);
-    \\  if (col < 8192) {
-    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\  const uint gcol = uint(col) + k_base;
+    \\  if (gcol < 8192u) {
+    \\    const uint bits = fast8_signs[gcol >> 5] >> (gcol & 31u);
     \\    v0 = as_type<float4>(as_type<uint4>(v0) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
     \\    v1 = as_type<float4>(as_type<uint4>(v1) ^ ((uint4(bits) << uint4(27, 26, 25, 24)) & 0x80000000u));
     \\  } else {
-    \\    for (int i = 0; i < 4; ++i) {
-    \\      v0[i] *= sm64_sign_f32(uint(col + i));
-    \\      v1[i] *= sm64_sign_f32(uint(col + 4 + i));
+    \\    for (uint i = 0u; i < 4u; ++i) {
+    \\      v0[i] *= sm64_sign_f32(gcol + i);
+    \\      v1[i] *= sm64_sign_f32(gcol + 4u + i);
     \\    }
     \\  }
     \\  // 16 lanes per 128-element FWHT block (8 elements/lane), matching fwht128_f32 butterfly order bit-for-bit.
@@ -117,13 +129,7 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\  if (col >= K) return;
     \\  const int64_t off = int64_t(row) * K + col;
     \\  const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\  float4 v = float4(raw);
-    \\  if (col < 8192) {
-    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
-    \\    v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
-    \\  } else {
-    \\    for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
-    \\  }
+    \\  float4 v = sm64_signs4_f32(float4(raw), uint(col) + k_base);
     \\  v = fwht128_f32(v, l);
     \\  *(device vec<T, 4>*)(y + off) = vec<T, 4>(
     \\      static_cast<T>(v.x),
@@ -154,13 +160,7 @@ pub const QUANT_A8_SOURCE: [:0]const u8 =
     \\}
     \\const int64_t in_off = (int64_t(b) * M + row) * K + col;
     \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + in_off);
-    \\float4 v = float4(raw);
-    \\if (col < 8192) {
-    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
-    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
-    \\} else {
-    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
-    \\}
+    \\const float4 v = sm64_signs4_f32(float4(raw), uint(col) + (uint(K_OFFSET) << 7));
     \\const float4 rot = fwht128_f32(v, l);
     \\const float4 ab = abs(rot);
     \\const float local_max = max(max(ab.x, ab.y), max(ab.z, ab.w));
@@ -196,6 +196,7 @@ pub const QUANT_A8_G1_SOURCE: [:0]const u8 =
     \\}
     \\
     \\threadgroup float sg_max_tg[8];
+    \\const uint k_base = uint(K_OFFSET) << 7;
     \\const device T* x_ptr = x + (int64_t(b) * M + row) * K;
     \\device int8_t* xq_ptr = xq + out_row * K;
     \\
@@ -208,11 +209,7 @@ pub const QUANT_A8_G1_SOURCE: [:0]const u8 =
     \\    if (g < G) {
     \\      const int col = g * 128 + int(l) * 4;
     \\      const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\      const float4 v = float4(
-    \\          float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\          float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\          float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\          float(xv[3]) * sm64_sign_f32(uint(col + 3)));
+    \\      const float4 v = sm64_signs4_f32(float4(xv), uint(col) + k_base);
     \\      const float4 rot = fwht128_f32(v, l);
     \\      rot_buf[i] = rot;
     \\      const float4 ab = abs(rot);
@@ -242,11 +239,7 @@ pub const QUANT_A8_G1_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 v = float4(
-    \\        float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\        float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\        float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\        float(xv[3]) * sm64_sign_f32(uint(col + 3)));
+    \\    const float4 v = sm64_signs4_f32(float4(xv), uint(col) + k_base);
     \\    const float4 rot = fwht128_f32(v, l);
     \\    const float4 ab = abs(rot);
     \\    local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
@@ -262,11 +255,7 @@ pub const QUANT_A8_G1_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 v = float4(
-    \\        float(xv[0]) * sm64_sign_f32(uint(col + 0)),
-    \\        float(xv[1]) * sm64_sign_f32(uint(col + 1)),
-    \\        float(xv[2]) * sm64_sign_f32(uint(col + 2)),
-    \\        float(xv[3]) * sm64_sign_f32(uint(col + 3)));
+    \\    const float4 v = sm64_signs4_f32(float4(xv), uint(col) + k_base);
     \\    const float4 rot = fwht128_f32(v, l);
     \\    const char4 q = (scale > 0.0f) ? char4(clamp(rint(rot * inv_s), -127.0f, 127.0f)) : char4(0);
     \\    *(device char4*)(xq_ptr + col) = q;
@@ -310,8 +299,9 @@ pub const SWIGLU_QUANT_A8_SOURCE: [:0]const u8 =
     \\  const float sig = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
     \\  const float silu_g = (metal::isinf(g) && g < 0.0f) ? -0.0f : (g * ((g < 0.0f) ? sig : (1.0f - sig)));
     \\  const float s = silu_g * u;
-    \\  v[j] = float(static_cast<T>(s)) * sm64_sign_f32(uint(col + j));
+    \\  v[j] = float(static_cast<T>(s));
     \\}
+    \\v = sm64_signs4_f32(v, uint(col) + (uint(K_OFFSET) << 7));
     \\const float4 rot = fwht128_f32(v, l);
     \\const float4 ab = abs(rot);
     \\const float local_max = max(max(ab.x, ab.y), max(ab.z, ab.w));
@@ -1921,6 +1911,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = .{ .param = "T" } }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 },
         },
     },
     .{
@@ -1934,6 +1925,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 },
         },
     },
     .{
@@ -1951,6 +1943,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 },
         },
     },
     .{
@@ -1968,6 +1961,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 },
         },
     },
     .{
@@ -2186,4 +2180,3 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
 };
 
 pub const metallib_specs: []const custom.KernelSpec = &metallib_specs_array;
-

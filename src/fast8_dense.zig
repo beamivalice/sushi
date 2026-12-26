@@ -21,6 +21,7 @@ const std = @import("std");
 const custom = @import("tensor/metallib_custom.zig");
 const mlx = @import("tensor.zig");
 const nax_gate = @import("nax_gate.zig");
+pub const KGrainOffset = @import("tp/k_grain_offset.zig").KGrainOffset;
 const test_support = @import("test_support.zig");
 const testing = std.testing;
 
@@ -267,7 +268,7 @@ fn prepareGroupedWeights(
 
 /// FP16/BF16/FP32 `sm64_fwht128_v1` rotation along `K` for small-M W8A16 GEMV
 /// (zero activation quantization error). Preserves exact shape and dtype of `x`.
-pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
+pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array, k_offset: KGrainOffset) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -279,6 +280,7 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
     const rows_usize = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows_usize == 0) return error.InvalidShape;
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return error.ShapeOverflow;
+    const k_off_i32 = try k_offset.fcIntForWidth(@intCast(k));
 
     const xc = try ensureContiguous(s, x);
     defer _ = mlx.mlx_array_free(xc);
@@ -296,6 +298,7 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, rows, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_OFFSET", k_off_i32));
 
     const mk = try makeKernel(&rotate_a16_kernel, "sushi_fast8_rotate_a16", &.{"x"}, &.{"y"}, ROTATE_A16_SOURCE, HAD128_HEADER);
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
@@ -313,7 +316,7 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
 /// Handles 2D `[M, K]` or 3D `[B, M, K]` (and arbitrary `[..., M, K]` flattened to `[1, total_rows, K]`),
 /// BF16/FP16/FP32 input. Pads `M` to a multiple of 64 (or 128 when `M >= 128`, plus 16 rows when `grouped_pad`)
 /// with zero-padded tail rows for NAX safety.
-pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, grouped_pad: bool) !QuantizedActivation {
+pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, grouped_pad: bool, k_offset: KGrainOffset) !QuantizedActivation {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -322,6 +325,7 @@ pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, grouped_pad: bool) !Qua
     if (xsh.len < 2) return error.InvalidShape;
     const k = xsh[xsh.len - 1];
     if (k <= 0 or @mod(k, 128) != 0) return error.InvalidShape;
+    const k_off_i32 = try k_offset.fcIntForWidth(@intCast(k));
 
     const batch: c_int = if (xsh.len == 3) xsh[0] else 1;
     const rows: c_int = if (xsh.len == 3)
@@ -372,6 +376,7 @@ pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, grouped_pad: bool) !Qua
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, rpad, batch));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_OFFSET", k_off_i32));
 
     const mk = try makeKernel(&quant_a8_kernel, "sushi_fast8_quant_a8", &.{"x"}, &.{ "xq", "xs" }, QUANT_A8_SOURCE, HAD128_HEADER);
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -390,7 +395,7 @@ pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, grouped_pad: bool) !Qua
 /// Shared helper for `G1` NAX kernels (e.g. `FAST-PAC`).
 /// Accepts `[M, K]`, `[B, M, K]`, or `[..., M, K]` in `bfloat16`/`float16`/`float32`, `K % 128 == 0`.
 /// Returns `xq: int8 [batch, rpad, K]` and `xs: float32 [batch, rpad]` with zero-padded tail rows.
-pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation {
+pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array, k_offset: KGrainOffset) !QuantizedActivation {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -399,6 +404,7 @@ pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation 
     if (xsh.len < 2) return error.InvalidShape;
     const k = xsh[xsh.len - 1];
     if (k <= 0 or @mod(k, 128) != 0) return error.InvalidShape;
+    const k_off_i32 = try k_offset.fcIntForWidth(@intCast(k));
 
     const batch: c_int = if (xsh.len == 3) xsh[0] else 1;
     const rows: c_int = if (xsh.len == 3)
@@ -431,6 +437,7 @@ pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, rpad, batch));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_OFFSET", k_off_i32));
 
     const mk = try makeKernel(&quant_a8_g1_kernel, "sushi_fast8_quant_a8_g1", &.{ "x", "M_size", "RPAD_size" }, &.{ "xq", "xs" }, QUANT_A8_G1_SOURCE, HAD128_HEADER);
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -453,6 +460,7 @@ pub fn quantizeSwigluRows(
     up: mlx.mlx_array,
     grouped_pad: bool,
     clamp_limit: ?f32,
+    k_offset: KGrainOffset,
 ) !?QuantizedActivation {
     if (gate.ctx == null or up.ctx == null) return null;
     const dt = mlx.mlx_array_dtype(gate);
@@ -465,6 +473,7 @@ pub fn quantizeSwigluRows(
     for (gsh, ush) |a, b| if (a != b) return null;
     const k = gsh[gsh.len - 1];
     if (k <= 0 or @mod(k, 128) != 0) return null;
+    const k_off_i32 = k_offset.fcIntForWidth(@intCast(k)) catch return null;
 
     const batch: c_int = if (gsh.len == 3) gsh[0] else 1;
     const rows: c_int = if (gsh.len == 3)
@@ -513,6 +522,7 @@ pub fn quantizeSwigluRows(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, rpad, batch));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_OFFSET", k_off_i32));
 
     const mk = try makeKernel(&swiglu_quant_a8_kernel, "sushi_fast8_swiglu_quant_a8", &.{ "gate", "up", "clamp_limit" }, &.{ "xq", "xs" }, SWIGLU_QUANT_A8_SOURCE, HAD128_HEADER);
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -550,7 +560,7 @@ fn greedyArgmaxForN(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     const rows_per_tg: c_int = 4 * nr;
     if (@mod(n, rows_per_tg) != 0) return error.InvalidShape;
     const tiles = @divExact(n, rows_per_tg);
-    const rotated = try rotateA16Rows(s, x);
+    const rotated = try rotateA16Rows(s, x, .zero);
     defer _ = mlx.mlx_array_free(rotated);
     const wc = try ensureContiguous(s, w);
     defer _ = mlx.mlx_array_free(wc);
@@ -615,7 +625,7 @@ pub fn greedyWidth(x: mlx.mlx_array) !c_int {
 
 /// Each row follows the single-token A16 accumulation order, including on NAX.
 pub fn greedyRows(s: mlx.mlx_stream, mk: mlx.mlx_fast_metal_kernel, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array, tiles: c_int) !mlx.mlx_array {
-    const rotated = try rotateA16Rows(s, x);
+    const rotated = try rotateA16Rows(s, x, .zero);
     defer _ = mlx.mlx_array_free(rotated);
     const rows = mlx.getShape(rotated)[0];
     const wc = try ensureContiguous(s, w);
@@ -978,12 +988,13 @@ pub fn linearOut(
     w: mlx.mlx_array,
     sc: mlx.mlx_array,
     out_dtype: mlx.mlx_dtype,
+    k_offset: KGrainOffset,
 ) !mlx.mlx_array {
-    return project(s, x, w, sc, out_dtype, null);
+    return project(s, x, w, sc, out_dtype, null, k_offset);
 }
 
 pub fn linearF32Out(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearOut(s, x, w, sc, .float32);
+    return linearOut(s, x, w, sc, .float32, .zero);
 }
 
 pub const Rope = struct {
@@ -1007,7 +1018,7 @@ pub fn matmulRope(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx
     defer _ = mlx.mlx_array_free(freqs);
     const pos = try ensureContiguous(s, rp.pos);
     defer _ = mlx.mlx_array_free(pos);
-    return project(s, x, w, sc, mlx.mlx_array_dtype(x), .{ .freqs = freqs, .pos = pos, .hd = rp.hd, .rd = rp.rd });
+    return project(s, x, w, sc, mlx.mlx_array_dtype(x), .{ .freqs = freqs, .pos = pos, .hd = rp.hd, .rd = rp.rd }, .zero);
 }
 
 fn project(
@@ -1017,6 +1028,7 @@ fn project(
     sc: mlx.mlx_array,
     out_dtype: mlx.mlx_dtype,
     rope: ?Rope,
+    k_offset: KGrainOffset,
 ) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
@@ -1050,7 +1062,7 @@ fn project(
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
     if (rows <= 4 or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = try rotateA16Rows(s, x2);
+        const x_rot = try rotateA16Rows(s, x2, k_offset);
         defer _ = mlx.mlx_array_free(x_rot);
         const y2 = if (rope == null and rows > 8 and wi.g == 128 and dt != .float32 and !nax_gate.verifyQmmNaxAvailable())
             try smatW8A16(s, x_rot, wc, scc, wi, rows, dt, out_dtype)
@@ -1059,7 +1071,7 @@ fn project(
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 
-    const qa = try quantizeRows(s, x2, false);
+    const qa = try quantizeRows(s, x2, false, k_offset);
     defer qa.deinit();
     const y2 = try dispatchPreQuantCore(s, qa, wc, scc, wi, out_dtype, rope);
     return try reshapeToLeading(s, y2, xsh, wi.n);
@@ -1067,9 +1079,9 @@ fn project(
 
 /// Dense FAST8 linear projection: accepts arbitrary leading dims `[..., M, K]`,
 /// returns `[..., M, N]` in `x`'s dtype.
-pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
+pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, k_offset: KGrainOffset) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
-    return linearOut(s, x, w, sc, mlx.mlx_array_dtype(x));
+    return linearOut(s, x, w, sc, mlx.mlx_array_dtype(x), k_offset);
 }
 
 /// Shared-input FAST8 projections returning explicit `out_dtype` (`x`'s dtype or `.float32`):
@@ -1115,7 +1127,7 @@ pub fn matmulSharedOut(
     };
 
     if (rows <= 4 or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = try rotateA16Rows(s, x2);
+        const x_rot = try rotateA16Rows(s, x2, .zero);
         defer _ = mlx.mlx_array_free(x_rot);
         for (ws, scs, 0..) |w, sc, i| {
             const wi = try validateWeight(w, sc, k);
@@ -1132,7 +1144,7 @@ pub fn matmulSharedOut(
         return;
     }
 
-    const qa = try quantizeRows(s, x2, false);
+    const qa = try quantizeRows(s, x2, false, .zero);
     defer qa.deinit();
     for (ws, scs, 0..) |w, sc, i| {
         const wi = try validateWeight(w, sc, k);
@@ -1168,7 +1180,7 @@ pub fn matmulGroupedOut(
     groups: u32,
     out_dtype: mlx.mlx_dtype,
 ) !mlx.mlx_array {
-    if (groups == 1) return linearOut(s, x, w, scales, out_dtype);
+    if (groups == 1) return linearOut(s, x, w, scales, out_dtype, .zero);
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt) or !isSupportedActDtype(out_dtype)) return error.UnsupportedDtype;
@@ -1192,12 +1204,12 @@ pub fn matmulGroupedOut(
     defer _ = mlx.mlx_array_free(xc);
 
     if (rows <= 4 or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = try rotateA16Rows(s, xc);
+        const x_rot = try rotateA16Rows(s, xc, .zero);
         defer _ = mlx.mlx_array_free(x_rot);
         return gemvW8A16(s, x_rot, prep.wc, prep.scc, wi, rows, dt, out_dtype, null);
     }
 
-    const qa = try quantizeRows(s, xc, false);
+    const qa = try quantizeRows(s, xc, false, .zero);
     defer qa.deinit();
     return dispatchPreQuantCore(s, qa, prep.wc, prep.scc, wi, out_dtype, null);
 }
@@ -1305,7 +1317,7 @@ pub fn scoreShortlist(
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ 1, k }, 2, s));
 
-    const x_rot = try rotateA16Rows(s, x2);
+    const x_rot = try rotateA16Rows(s, x2, .zero);
     defer _ = mlx.mlx_array_free(x_rot);
 
     const wc = try ensureContiguous(s, w);
@@ -1372,15 +1384,20 @@ fn cpuFwht128Inplace(buf: []f32) void {
     for (buf) |*v| v.* *= norm;
 }
 
-fn cpuRotateRow(src: []const f32, dst: []f32) void {
+fn cpuRotateRowOffset(src: []const f32, dst: []f32, k_offset: KGrainOffset) void {
     std.debug.assert(src.len == dst.len and src.len % 128 == 0);
+    const k_base: usize = @intCast(k_offset.elements());
     for (0..src.len) |k| {
-        dst[k] = src[k] * cpuSm64Sign(k);
+        dst[k] = src[k] * cpuSm64Sign(k_base + k);
     }
     var blk: usize = 0;
     while (blk < src.len) : (blk += 128) {
         cpuFwht128Inplace(dst[blk .. blk + 128]);
     }
+}
+
+fn cpuRotateRow(src: []const f32, dst: []f32) void {
+    cpuRotateRowOffset(src, dst, .zero);
 }
 
 fn cpuRint(x: f32) f32 {
@@ -1788,7 +1805,7 @@ test "fast8_dense: W8A16 GEMV parity M=1..4 across bf16/f16/f32 out and G=128/64
             }
 
             // Native output dtype parity.
-            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
             try testing.expectEqualSlices(c_int, &[_]c_int{ 1, @intCast(c.m), @intCast(c.n) }, mlx.getShape(y));
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
@@ -1800,7 +1817,7 @@ test "fast8_dense: W8A16 GEMV parity M=1..4 across bf16/f16/f32 out and G=128/64
 
             // Also verify zero-astype linearOut(..., .float32) matches unrounded FP32 ref tightly.
             if (dt != .float32) {
-                const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+                const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32, .zero);
                 defer _ = mlx.mlx_array_free(y_f32);
                 try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
                 const got_f32 = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
@@ -1843,7 +1860,7 @@ test "fast8_dense: production trunk shapes across M=1, 8, 64, 256 and bf16/f16/f
                 }
 
                 // 1) Native dtype output (`bf16` / `f16`).
-                const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+                const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
                 defer _ = mlx.mlx_array_free(y);
                 try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(m), @intCast(sh.n) }, mlx.getShape(y));
                 try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
@@ -1852,7 +1869,7 @@ test "fast8_dense: production trunk shapes across M=1, 8, 64, 256 and bf16/f16/f
                 try mlx.check(mlx.mlx_astype(&y_cast, y, .float32, s));
 
                 // 2) Exact `.float32` output via zero-astype `linearOut`.
-                const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+                const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32, .zero);
                 defer _ = mlx.mlx_array_free(y_f32);
                 try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
 
@@ -1907,7 +1924,7 @@ test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 24, 32, 64, 256 (b
             al.free(inp.f32_host);
         }
 
-        const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+        const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y_bf);
         const y_f32 = try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr);
         defer _ = mlx.mlx_array_free(y_f32);
@@ -2063,7 +2080,7 @@ test "fast8_dense: matmulShared exact parity on wq_a+wkv and shared w1+w3 across
         try matmulShared(s, inp.arr, &ws, &scs, &shared_outs);
 
         for (0..3) |i| {
-            const single = try linear(s, inp.arr, ws[i], scs[i]);
+            const single = try linear(s, inp.arr, ws[i], scs[i], .zero);
             defer _ = mlx.mlx_array_free(single);
             try testing.expectEqualSlices(c_int, mlx.getShape(single), mlx.getShape(shared_outs[i]));
             const g_sh = try test_support.evalToF32(al, shared_outs[i], m * ns[i], s);
@@ -2092,7 +2109,7 @@ test "fast8_dense: quantizeRowsG1 parity across K=512, 2304, 5120 (1-pass), 8192
                     al.free(inp.f32_host);
                 }
 
-                const qa = try quantizeRowsG1(s, inp.arr);
+                const qa = try quantizeRowsG1(s, inp.arr, .zero);
                 defer qa.deinit();
 
                 const pad_unit: usize = if (m >= 128) 128 else if (m > 64) 64 else 32;
@@ -2158,7 +2175,7 @@ test "fast8_dense: unaligned N and G=64 NAX verify/prefill + non-NAX fallback pa
                 al.free(inp.f32_host);
             }
 
-            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32, .zero);
             defer _ = mlx.mlx_array_free(y_f32);
             const got = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
             defer al.free(got);
@@ -2221,7 +2238,7 @@ test "fast8_dense: dequantizeChunk, scoreShortlist, and quantizeSwigluRows (clam
         _ = mlx.mlx_array_free(inp.arr);
         al.free(inp.f32_host);
     }
-    const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+    const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
     defer _ = mlx.mlx_array_free(full_y);
     const full_f32 = try test_support.evalToF32(al, full_y, n, s);
     defer al.free(full_f32);
@@ -2258,7 +2275,7 @@ test "fast8_dense: dequantizeChunk, scoreShortlist, and quantizeSwigluRows (clam
         _ = mlx.mlx_array_free(u_in.arr);
         al.free(u_in.f32_host);
     }
-    const qa_sw = (try quantizeSwigluRows(s, g_in.arr, u_in.arr, false, 10.0)).?;
+    const qa_sw = (try quantizeSwigluRows(s, g_in.arr, u_in.arr, false, 10.0, .zero)).?;
     defer qa_sw.deinit();
     const y_sw = try linearPreQuant(s, qa_sw, wt.w_arr, wt.sc_arr, .float32);
     defer _ = mlx.mlx_array_free(y_sw);
@@ -2318,7 +2335,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         try testing.expect(cpuRelL2(got_u, ref_u) < (if (is_smat_u) @as(f64, 5.0e-3) else 2.0e-4));
 
         // Aligned N=256 G=64 (exercises NAX verify at m=8 and NAX prefill at m=65).
-        const y_a = try linear(s, inp.arr, wt_a.w_arr, wt_a.sc_arr);
+        const y_a = try linear(s, inp.arr, wt_a.w_arr, wt_a.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y_a);
         try mlx.check(mlx.mlx_array_eval(y_a));
     }
@@ -2333,7 +2350,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
                 _ = mlx.mlx_array_free(inp.arr);
                 al.free(inp.f32_host);
             }
-            const y = try linearOut(s, inp.arr, wt_small.w_arr, wt_small.sc_arr, .float32);
+            const y = try linearOut(s, inp.arr, wt_small.w_arr, wt_small.sc_arr, .float32, .zero);
             defer _ = mlx.mlx_array_free(y);
             const got = try test_support.evalToF32(al, y, m * 32, s);
             defer al.free(got);
@@ -2348,7 +2365,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         const x = try makeSyntheticInput(al, s, &.{ 32, 128 }, .bfloat16, 0xDF09);
         defer al.free(x.f32_host);
         defer _ = mlx.mlx_array_free(x.arr);
-        const head = try linearOut(s, x.arr, wt_head.w_arr, wt_head.sc_arr, .float32);
+        const head = try linearOut(s, x.arr, wt_head.w_arr, wt_head.sc_arr, .float32, .zero);
         defer _ = mlx.mlx_array_free(head);
         const vals = try test_support.evalToF32(al, head, 32 * n, s);
         defer al.free(vals);
@@ -2373,11 +2390,11 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
                 _ = mlx.mlx_array_free(inp_sk.arr);
                 al.free(inp_sk.f32_host);
             }
-            const y_sk = try linearOut(s, inp_sk.arr, wt_sk.w_arr, wt_sk.sc_arr, .float32);
+            const y_sk = try linearOut(s, inp_sk.arr, wt_sk.w_arr, wt_sk.sc_arr, .float32, .zero);
             defer _ = mlx.mlx_array_free(y_sk);
             const got_sk = try test_support.evalToF32(al, y_sk, m * 512, s);
             defer al.free(got_sk);
-            const y_sk_bf = try linear(s, inp_sk.arr, wt_sk.w_arr, wt_sk.sc_arr);
+            const y_sk_bf = try linear(s, inp_sk.arr, wt_sk.w_arr, wt_sk.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y_sk_bf);
             const got_sk_bf = try test_support.evalToF32(al, y_sk_bf, m * 512, s);
             defer al.free(got_sk_bf);
@@ -2399,7 +2416,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
             _ = mlx.mlx_array_free(inp_w.arr);
             al.free(inp_w.f32_host);
         }
-        const y_w = try linearOut(s, inp_w.arr, wt_wide.w_arr, wt_wide.sc_arr, .float32);
+        const y_w = try linearOut(s, inp_w.arr, wt_wide.w_arr, wt_wide.sc_arr, .float32, .zero);
         defer _ = mlx.mlx_array_free(y_w);
         const got_w = try test_support.evalToF32(al, y_w, 2560, s);
         defer al.free(got_w);
@@ -2428,7 +2445,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
             _ = mlx.mlx_array_free(inp1.arr);
             al.free(inp1.f32_host);
         }
-        const qa1 = try quantizeRowsG1(s, inp1.arr);
+        const qa1 = try quantizeRowsG1(s, inp1.arr, .zero);
         defer qa1.deinit();
         try mlx.check(mlx.mlx_array_eval(qa1.xq));
         try mlx.check(mlx.mlx_array_eval(qa1.xs));
@@ -2464,7 +2481,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(ga);
         const ua = try mlx.newData(u_host.ptr, &[_]c_int{ 2, 128 }, .float32);
         defer _ = mlx.mlx_array_free(ua);
-        const qa = (try quantizeSwigluRows(s, ga, ua, false, 10.0)).?;
+        const qa = (try quantizeSwigluRows(s, ga, ua, false, 10.0, .zero)).?;
         defer qa.deinit();
         const xs_got = try test_support.evalToF32(al, qa.xs, @intCast(qa.rpad), s);
         defer al.free(xs_got);
@@ -2517,7 +2534,7 @@ test "fast8_dense: Cooler fused projection rotates only interleaved head tails" 
         const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), 1280 }, .bfloat16, 0xAB10 + m);
         defer al.free(inp.f32_host);
         defer _ = mlx.mlx_array_free(inp.arr);
-        const plain = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+        const plain = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(plain);
         const fused = try matmulRope(s, inp.arr, wt.w_arr, wt.sc_arr, .{ .freqs = freqs, .pos = pos, .hd = 512, .rd = 64 });
         defer _ = mlx.mlx_array_free(fused);
@@ -2685,14 +2702,14 @@ test "fast8_dense: non-NAX smat_w8a16 parity across aligned/unaligned M, N, K an
             defer al.free(ref_f32);
 
             // Native output dtype via smatW8A16.
-            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
             const got = try test_support.evalToF32(al, y, c.m * c.n, s);
             defer al.free(got);
 
             // Explicit float32 output via linearOut -> smatW8A16.
-            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
+            const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32, .zero);
             defer _ = mlx.mlx_array_free(y_f32);
             try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
             const got_f32 = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
@@ -2770,7 +2787,7 @@ test "fast8_dense: non-NAX R=1..8 multi-row GEMV (NR=1/2/4) and fused greedyArgm
             defer _ = mlx.mlx_array_free(y_f32);
             const got = try test_support.evalToF32(al, y_f32, m * c.n, s);
             defer al.free(got);
-            const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y_bf);
             const got_bf = try test_support.evalToF32(al, y_bf, m * c.n, s);
             defer al.free(got_bf);
@@ -2869,6 +2886,179 @@ test "fast8_dense: non-NAX R=1..8 multi-row GEMV (NR=1/2/4) and fused greedyArgm
             const p_m = try greedyArgmaxForN(s, x_sub, wt.w_arr, wt.sc_arr, suppress_arr, @intCast(n));
             defer _ = mlx.mlx_array_free(p_m);
             try testing.expectEqualSlices(u32, solo_masked[0..m], try mlx.hostResult(u32, p_m, n));
+        }
+    }
+}
+
+test "fast8_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {
+    var out: custom.Resolved = undefined;
+    for ([_]custom.Dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const t_arg = custom.RuntimeTarg{ .name = "T", .value = .{ .dtype = dt } };
+        // Omitted K_OFFSET defaults to 0.
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_rotate_a16", &.{.{ .name = "x", .dtype = dt }}, &.{dt}, &.{t_arg}, &out));
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8", &.{.{ .name = "x", .dtype = dt }}, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8_g1", &.{
+            .{ .name = "x", .dtype = dt },
+            .{ .name = "M_size", .dtype = .int32, .scalar = true },
+            .{ .name = "RPAD_size", .dtype = .int32, .scalar = true },
+        }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_swiglu_quant_a8", &.{
+            .{ .name = "gate", .dtype = dt },
+            .{ .name = "up", .dtype = dt },
+            .{ .name = "clamp_limit", .dtype = .float32, .scalar = true },
+        }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+
+        // Explicit K_OFFSET for 0, 768, 2048, 6144 elements (0, 6, 16, 48 grains).
+        for ([_]u32{ 0, 768, 2048, 6144 }) |k_lo| {
+            const k_off = try KGrainOffset.checkedFromElements(k_lo);
+            const k_arg = custom.RuntimeTarg{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } };
+            try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_rotate_a16", &.{.{ .name = "x", .dtype = dt }}, &.{dt}, &.{ t_arg, k_arg }, &out));
+            try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8", &.{.{ .name = "x", .dtype = dt }}, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+            try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8_g1", &.{
+                .{ .name = "x", .dtype = dt },
+                .{ .name = "M_size", .dtype = .int32, .scalar = true },
+                .{ .name = "RPAD_size", .dtype = .int32, .scalar = true },
+            }, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+            try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_swiglu_quant_a8", &.{
+                .{ .name = "gate", .dtype = dt },
+                .{ .name = "up", .dtype = dt },
+                .{ .name = "clamp_limit", .dtype = .float32, .scalar = true },
+            }, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+        }
+    }
+}
+
+test "fast8_dense: KGrainOffset native rotation, quantize, and linear parity across k_offset=0,768,2048,6144,8064" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+
+    const k_cases = [_]u32{ 0, 768, 2048, 6144, 8064 }; // 8064 crosses the 8192 fast8_signs LUT boundary!
+    const k: usize = 256;
+    const n: usize = 128;
+
+    const wt = try makeSyntheticFast8Weight(al, n, k, 128, 0x8F01);
+    defer wt.deinit(al);
+
+    for (k_cases, 0..) |k_lo, ki| {
+        const k_off = try KGrainOffset.checkedFromElements(k_lo);
+        const k_base: usize = @intCast(k_off.elements());
+
+        // Sign-fix vector matching legacy pre-multiply: sm64Sign(j) * sm64Sign(k_lo + j).
+        var sf_f32: [k]f32 = undefined;
+        for (&sf_f32, 0..) |*slot, j| {
+            slot.* = if (cpuSm64Sign(j) == cpuSm64Sign(k_base + j)) 1.0 else -1.0;
+        }
+        const sf_arr_f32 = try mlx.newData(&sf_f32, &.{ 1, @intCast(k) }, .float32);
+        defer _ = mlx.mlx_array_free(sf_arr_f32);
+
+        // 1. rotateA16Rows across bf16, f16, f32: exact parity vs legacy sign_fix+rotate(.zero) AND CPU FP32/FP64 oracle.
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+            const inp = try makeSyntheticInput(al, s, &.{ 3, @intCast(k) }, dt, 0x8F10 + ki * 13);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+            var sf_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sf_dt);
+            try mlx.check(mlx.mlx_astype(&sf_dt, sf_arr_f32, dt, s));
+            var x_fixed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_fixed);
+            try mlx.check(mlx.mlx_multiply(&x_fixed, inp.arr, sf_dt, s));
+
+            const got_rot = try rotateA16Rows(s, inp.arr, k_off);
+            defer _ = mlx.mlx_array_free(got_rot);
+            const old_rot = try rotateA16Rows(s, x_fixed, .zero);
+            defer _ = mlx.mlx_array_free(old_rot);
+
+            const got_f32 = try test_support.evalToF32(al, got_rot, 3 * k, s);
+            defer al.free(got_f32);
+            const old_f32 = try test_support.evalToF32(al, old_rot, 3 * k, s);
+            defer al.free(old_f32);
+            try testing.expectEqualSlices(f32, old_f32, got_f32);
+
+            var ref_row: [k]f32 = undefined;
+            for (0..3) |r| {
+                cpuRotateRowOffset(inp.f32_host[r * k ..][0..k], &ref_row, k_off);
+                for (&ref_row) |*v| v.* = roundToDtypeF32(v.*, dt);
+                try testing.expect(cpuRelL2(got_f32[r * k ..][0..k], &ref_row) < 1e-6);
+            }
+        }
+
+        // 2. quantizeRows + quantizeRowsG1 + linear across M=1, 4 (W8A16 GEMV) and M=8, 32 (W8A8 NAX/fallback).
+        for ([_]usize{ 1, 4, 8, 32 }) |m| {
+            const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), @intCast(k) }, .bfloat16, 0x8F40 + ki * 29 + m);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+            var sf_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sf_bf);
+            try mlx.check(mlx.mlx_astype(&sf_bf, sf_arr_f32, .bfloat16, s));
+            var x_fixed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_fixed);
+            try mlx.check(mlx.mlx_multiply(&x_fixed, inp.arr, sf_bf, s));
+
+            const y_native = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32, k_off);
+            defer _ = mlx.mlx_array_free(y_native);
+            const y_legacy = try linearOut(s, x_fixed, wt.w_arr, wt.sc_arr, .float32, .zero);
+            defer _ = mlx.mlx_array_free(y_legacy);
+
+            const got = try test_support.evalToF32(al, y_native, m * n, s);
+            defer al.free(got);
+            const leg = try test_support.evalToF32(al, y_legacy, m * n, s);
+            defer al.free(leg);
+            // Native K_OFFSET path matches legacy sign_fix + K_OFFSET=0 bit-for-bit!
+            try testing.expectEqualSlices(f32, leg, got);
+
+            // Also verify against FP64 SplitMix64(k_lo + j) + FWHT128 + dot oracle!
+            if (m <= 4) {
+                var rot: [k]f32 = undefined;
+                const ref = try al.alloc(f32, m * n);
+                defer al.free(ref);
+                for (0..m) |row| {
+                    cpuRotateRowOffset(inp.f32_host[row * k ..][0..k], &rot, k_off);
+                    for (&rot) |*v| v.* = roundToDtypeF32(v.*, .bfloat16);
+                    for (0..n) |col| {
+                        var acc: f64 = 0.0;
+                        var j: usize = 0;
+                        while (j < k) : (j += 128) {
+                            const grp = j / 128;
+                            const scale: f64 = @floatCast(wt.sc_host[grp * n + col]);
+                            var partial: f64 = 0.0;
+                            for (0..128) |i| partial += @as(f64, rot[j + i]) * @as(f64, @floatFromInt(wt.w_host[col * k + j + i]));
+                            acc += partial * scale;
+                        }
+                        ref[row * n + col] = @floatCast(acc);
+                    }
+                }
+                try testing.expect(cpuRelL2(got, ref) < 1e-6);
+            } else {
+                const qa_n = try quantizeRows(s, inp.arr, false, k_off);
+                defer qa_n.deinit();
+                const qa_l = try quantizeRows(s, x_fixed, false, .zero);
+                defer qa_l.deinit();
+                const q_n = try test_support.evalToF32(al, qa_n.xq, @intCast(qa_n.rpad * qa_n.k), s);
+                defer al.free(q_n);
+                const q_l = try test_support.evalToF32(al, qa_l.xq, @intCast(qa_l.rpad * qa_l.k), s);
+                defer al.free(q_l);
+                try testing.expectEqualSlices(f32, q_l, q_n);
+
+                const g1_n = try quantizeRowsG1(s, inp.arr, k_off);
+                defer g1_n.deinit();
+                const g1_l = try quantizeRowsG1(s, x_fixed, .zero);
+                defer g1_l.deinit();
+                const g1q_n = try test_support.evalToF32(al, g1_n.xq, @intCast(g1_n.rpad * g1_n.k), s);
+                defer al.free(g1q_n);
+                const g1q_l = try test_support.evalToF32(al, g1_l.xq, @intCast(g1_l.rpad * g1_l.k), s);
+                defer al.free(g1q_l);
+                try testing.expectEqualSlices(f32, g1q_l, g1q_n);
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
 const store_mod = @import("mistral5_store.zig");
 const tp_m5 = @import("mistral5_tp.zig");
+pub const KGrainOffset = @import("../tp/k_grain_offset.zig").KGrainOffset;
 const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
@@ -24,6 +25,7 @@ pub const DenseLin = struct {
     weight: Arr,
     mode: enum { bf16, mxfp8, fast8, fast6_g1 } = .bf16,
     scales: Arr = api.none,
+    k_offset: KGrainOffset = .zero,
 };
 pub const WideConnW = struct { read_logit: Arr, write_logit: Arr, retention_logit: Arr };
 pub const GdpW = struct {
@@ -419,45 +421,53 @@ fn linearSliced(
             tableCodec(meta.embedding_codec)
         else
             meta.trunk_codec;
-        if (codec) |mode| return switch (mode) {
-            .fast8 => blk: {
-                const w_sl: store_mod.SliceSpec = if (slice_n) |sn|
-                    .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
-                else if (slice_k) |sk|
-                    .{ .cols = .{ .lo = sk[0], .hi = sk[1] } }
-                else
-                    .none;
-                // FAST8 scales are group-major [K/128, N]: N-slice slices cols, K-slice slices rows!
-                const s_sl: store_mod.SliceSpec = if (slice_n) |sn|
-                    .{ .cols = .{ .lo = sn[0], .hi = sn[1] } }
-                else if (slice_k) |sk|
-                    .{ .rows = .{ .lo = sk[0] / 128, .hi = sk[1] / 128 } }
-                else
-                    .none;
-                break :blk .{
-                    .mode = .fast8,
-                    .weight = try getMaybeSliced(r, p, name ++ ".weight", &.{ n, k }, .i8, w_sl),
-                    .scales = try getMaybeSliced(r, p, name ++ ".scales", &.{ @divExact(k, 128), n }, .f16, s_sl),
-                };
-            },
-            .fast6_g1 => blk: {
-                const w_sl: store_mod.SliceSpec = if (slice_n) |sn|
-                    .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
-                else if (slice_k) |sk|
-                    .{ .cols_fast6_g1 = .{ .full_k = @intCast(k), .g_lo = sk[0] / 128, .g_hi = sk[1] / 128 } }
-                else
-                    .none;
-                const s_sl: store_mod.SliceSpec = if (slice_n) |sn|
-                    .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
-                else
-                    .none;
-                break :blk .{
-                    .mode = .fast6_g1,
-                    .weight = try getMaybeSliced(r, p, name ++ ".weight", &.{ n, fast6Words(k) }, .i32, w_sl),
-                    .scales = try getMaybeSliced(r, p, name ++ ".scales", &.{ 1, n }, .f32, s_sl),
-                };
-            },
-        };
+        if (codec) |mode| {
+            const k_offset: KGrainOffset = if (slice_k) |sk| blk: {
+                if (sk[0] >= sk[1] or sk[1] > @as(usize, @intCast(k)) or sk[1] % 128 != 0) return error.InvalidGeometry;
+                break :blk try KGrainOffset.checkedFromElements(std.math.cast(u32, sk[0]) orelse return error.InvalidGeometry);
+            } else .zero;
+            return switch (mode) {
+                .fast8 => blk: {
+                    const w_sl: store_mod.SliceSpec = if (slice_n) |sn|
+                        .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
+                    else if (slice_k) |sk|
+                        .{ .cols = .{ .lo = sk[0], .hi = sk[1] } }
+                    else
+                        .none;
+                    // FAST8 scales are group-major [K/128, N]: N-slice slices cols, K-slice slices rows!
+                    const s_sl: store_mod.SliceSpec = if (slice_n) |sn|
+                        .{ .cols = .{ .lo = sn[0], .hi = sn[1] } }
+                    else if (slice_k) |sk|
+                        .{ .rows = .{ .lo = sk[0] / 128, .hi = sk[1] / 128 } }
+                    else
+                        .none;
+                    break :blk .{
+                        .mode = .fast8,
+                        .weight = try getMaybeSliced(r, p, name ++ ".weight", &.{ n, k }, .i8, w_sl),
+                        .scales = try getMaybeSliced(r, p, name ++ ".scales", &.{ @divExact(k, 128), n }, .f16, s_sl),
+                        .k_offset = k_offset,
+                    };
+                },
+                .fast6_g1 => blk: {
+                    const w_sl: store_mod.SliceSpec = if (slice_n) |sn|
+                        .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
+                    else if (slice_k) |sk|
+                        .{ .cols_fast6_g1 = .{ .full_k = @intCast(k), .g_lo = sk[0] / 128, .g_hi = sk[1] / 128 } }
+                    else
+                        .none;
+                    const s_sl: store_mod.SliceSpec = if (slice_n) |sn|
+                        .{ .rows = .{ .lo = sn[0], .hi = sn[1] } }
+                    else
+                        .none;
+                    break :blk .{
+                        .mode = .fast6_g1,
+                        .weight = try getMaybeSliced(r, p, name ++ ".weight", &.{ n, fast6Words(k) }, .i32, w_sl),
+                        .scales = try getMaybeSliced(r, p, name ++ ".scales", &.{ 1, n }, .f32, s_sl),
+                        .k_offset = k_offset,
+                    };
+                },
+            };
+        }
     }
     if (scaled) {
         const s_sl: store_mod.SliceSpec = if (slice_n) |sn|
@@ -1025,6 +1035,90 @@ test "mistral5 PAIR1 rejects unsupported clamp and router width before loading" 
         const bad = try std.mem.replaceOwned(u8, a, json, from, to);
         defer a.free(bad);
         try expectError(error.InvalidMistral5Pack, @import("mistral5_config.zig").Config.parseParamsJson(a, bad));
+    }
+}
+
+test "mistral5 describeWithShard sets exact KGrainOffset on K-sliced FAST6-G1 and FAST8 projections" {
+    const a = std.testing.allocator;
+    const Stub = struct {
+        pub fn get(_: *@This(), _: []const u8, _: []const u8, _: []const c_int, _: Kind) !Arr {
+            return api.none;
+        }
+        pub fn bankRange(_: *@This(), _: []const u8, _: cfg.MoeConfig, _: usize, _: usize) !ragged.RaggedBank {
+            return std.mem.zeroes(ragged.RaggedBank);
+        }
+    };
+    const json = @import("mistral5_fixtures.zig").config;
+    var c = try cfg.Config.parseParamsJson(a, json);
+    defer c.deinit(a);
+
+    for ([_]cfg.DenseCodec{ .fast6_g1, .fast8 }) |codec| {
+        c.pack = .{
+            .trunk_codec = codec,
+            .output_codec = .bf16,
+            .embedding_codec = .bf16,
+            .expert_format = .mxfp4,
+        };
+        for ([_]u32{ 0, 1 }) |rank| {
+            const shard = try tp_m5.ShardInfo.fromConfig(&c, rank, 2);
+            var stub: Stub = .{};
+            var mw = try describeWithShard(a, &c, &stub, false, shard);
+            defer mw.deinit(a);
+
+            const exp_gdp = if (rank == 0) KGrainOffset.zero else KGrainOffset.fromElements(shard.gdp_head_lo * c.gdp.v_head_dim);
+            const exp_dsa = if (rank == 0) KGrainOffset.zero else KGrainOffset.fromElements(shard.q_head_lo * c.head_dim);
+            const exp_dense = if (rank == 0) KGrainOffset.zero else KGrainOffset.fromElements(shard.hidden_lo);
+            const exp_shared = if (rank == 0) KGrainOffset.zero else KGrainOffset.fromElements(shard.shared_lo);
+
+            if (rank == 1) {
+                try std.testing.expectEqual(@as(u32, 6), exp_gdp.grains()); // 768 / 128
+                try std.testing.expectEqual(@as(u32, 16), exp_dsa.grains()); // 2048 / 128
+                try std.testing.expectEqual(@as(u32, 48), exp_dense.grains()); // 6144 / 128
+                try std.testing.expectEqual(@as(u32, 16), exp_shared.grains()); // 2048 / 128
+            }
+
+            try std.testing.expectEqual(KGrainOffset.zero, mw.tok_embeddings.k_offset);
+            try std.testing.expectEqual(KGrainOffset.zero, mw.output.k_offset);
+            var saw_gdp = false;
+            var saw_dsa = false;
+            var saw_dense = false;
+            var saw_moe = false;
+            for (mw.blocks) |b| {
+                switch (b.attention) {
+                    .gdp => |g| {
+                        saw_gdp = true;
+                        try std.testing.expectEqual(exp_gdp, g.wo.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, g.wq.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, g.wk.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, g.wv.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, g.wo_gate.k_offset);
+                    },
+                    .dsa => |d| {
+                        saw_dsa = true;
+                        try std.testing.expectEqual(exp_dsa, d.wo.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, d.wq.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, d.wk.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, d.wv.k_offset);
+                    },
+                }
+                switch (b.ffn) {
+                    .dense => |d| {
+                        saw_dense = true;
+                        try std.testing.expectEqual(KGrainOffset.zero, d.w1.k_offset);
+                        try std.testing.expectEqual(exp_dense, d.w2.k_offset);
+                    },
+                    .moe => |m| {
+                        saw_moe = true;
+                        try std.testing.expectEqual(KGrainOffset.zero, m.shared_experts.w1.k_offset);
+                        try std.testing.expectEqual(exp_shared, m.shared_experts.w2.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, m.routed_expert_down_proj.k_offset);
+                        try std.testing.expectEqual(KGrainOffset.zero, m.routed_expert_up_proj.k_offset);
+                    },
+                    .none => {},
+                }
+            }
+            try std.testing.expect(saw_gdp and saw_dsa and saw_dense and saw_moe);
+        }
     }
 }
 

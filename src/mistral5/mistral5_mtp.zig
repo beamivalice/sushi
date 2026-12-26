@@ -254,10 +254,10 @@ fn projectQkv(o: *Ops, x: Arr, w: DsaW) ![3]Arr {
     if (o.values.len - o.count < 3) return error.GraphTooLarge;
     var qkv: [3]Arr = undefined;
     if (w.qkv_proj) |proj| {
-        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
+        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
         defer api.free(joined);
         qkv = try @import("mistral5_mlp.zig").splitQkv(joined);
-    } else if ((w.wq.mode == .fast6_g1 or w.wq.mode == .fast8) and w.wq.mode == w.wk.mode and w.wq.mode == w.wv.mode) {
+    } else if ((w.wq.mode == .fast6_g1 or w.wq.mode == .fast8) and w.wq.mode == w.wk.mode and w.wq.mode == w.wv.mode and w.wq.k_offset.isZero() and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
         const weights = [_]Arr{ w.wq.weight, w.wk.weight, w.wv.weight };
         const scales = [_]Arr{ w.wq.scales, w.wk.scales, w.wv.scales };
         if (w.wq.mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &qkv) else try fast8.linearShared(o.s, x, &weights, &scales, &qkv);

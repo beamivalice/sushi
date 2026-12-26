@@ -11,8 +11,10 @@ const err_name = @import("err_name.zig");
 const call_mod = @import("expert_io_tp_call.zig");
 
 pub const slice_plan = @import("tp/slice_plan.zig");
+pub const k_grain_offset = @import("tp/k_grain_offset.zig");
 pub const rpc = @import("tp/rpc_types.zig");
 
+pub const KGrainOffset = k_grain_offset.KGrainOffset;
 pub const SlicePlan = slice_plan.SlicePlan;
 pub const AxisSlice = slice_plan.AxisSlice;
 pub const Rule = slice_plan.Rule;
