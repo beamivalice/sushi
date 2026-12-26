@@ -425,12 +425,29 @@ pub const HotPrefixCache = struct {
 
     /// Drop all RAM-resident entries while leaving `self.disk` and its on-disk entries intact.
     /// Used when disabling RAM prefix caching live (`prefix_cache_mem_gb: 0`) after verifying no
-    /// dirty RAM entries remain (`!hasDirtyEntries()`). Entries currently checked out by a slot
-    /// are preserved so the active request's backing state is never freed mid-flight.
+    /// dirty RAM entries remain (`!hasDirtyEntries()`), and by `POST /v1/prefix-cache/clear`.
+    /// Entries currently checked out by a slot are preserved so the active request's backing state
+    /// is never freed mid-flight.
     pub fn clearRamEntries(self: *HotPrefixCache, reason: []const u8) void {
-        if (self.entries.items.len == 0) return;
-        log.info("  [hot-cache] clearing {d} RAM entries: {s}\n", .{ self.entries.items.len, reason });
-        self.dropUncheckedOutEntries();
+        if (self.entries.items.len > 0) {
+            log.info("  [hot-cache] clearing {d} RAM entries: {s}\n", .{ self.entries.items.len, reason });
+            self.dropUncheckedOutEntries();
+        }
+        var last_kept = false;
+        if (self.last_restored_entry_id != 0) {
+            for (self.entries.items) |*e| {
+                if (e.id == self.last_restored_entry_id) {
+                    last_kept = true;
+                    break;
+                }
+            }
+        }
+        if (!last_kept) {
+            self.last_restored_entry_id = 0;
+            self.last_restored_snapshot_gen = 0;
+            self.last_restored_shared = 0;
+            self.last_restored_live = false;
+        }
     }
 
     /// Detach the SSD tier for teardown outside locks, freeing any queued disk-only flush snapshot
@@ -861,10 +878,18 @@ test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees p
         .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 512;
+    hc.last_restored_entry_id = 1;
+    hc.last_restored_snapshot_gen = 4;
+    hc.last_restored_shared = 3;
+    hc.last_restored_live = true;
 
     hc.clearRamEntries("prefix_cache_mem_gb disabled");
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+    try testing.expectEqual(@as(u64, 0), hc.last_restored_entry_id);
+    try testing.expectEqual(@as(u64, 0), hc.last_restored_snapshot_gen);
+    try testing.expectEqual(@as(usize, 0), hc.last_restored_shared);
+    try testing.expect(!hc.last_restored_live);
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 
     // Re-populate one dirty RAM entry + deferred evict + dirty flags, then detachDisk.
@@ -942,11 +967,18 @@ test "HotPrefixCache: clearRamEntries and invalidateAll preserve checked-out ent
         .snapshot = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
     });
     hc.current_kv_bytes = 768;
+    hc.last_restored_entry_id = 1;
+    hc.last_restored_snapshot_gen = 9;
+    hc.last_restored_live = true;
 
     hc.clearRamEntries("disable ram");
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
     try testing.expectEqual(@as(u64, 512), hc.current_kv_bytes);
+    // Checked-out last-restored entry is kept, so its restore metadata remains intact.
+    try testing.expectEqual(@as(u64, 1), hc.last_restored_entry_id);
+    try testing.expectEqual(@as(u64, 9), hc.last_restored_snapshot_gen);
+    try testing.expect(hc.last_restored_live);
 
     const t_idle2 = try testing.allocator.dupe(u32, &.{ 6, 7 });
     try hc.entries.append(testing.allocator, .{

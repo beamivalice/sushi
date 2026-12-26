@@ -278,7 +278,13 @@ pub fn deleteUnusedKvpImpl(allocator: std.mem.Allocator, io: std.Io, base_abs: [
 pub const ClearOutcome = prefix_cache_ops_types.ClearOutcome;
 pub const ClearRequest = prefix_cache_ops_types.ClearRequest;
 
-/// Inference thread. A model with a request holding it is busy: the clear is refused rather than queued behind it.
+fn syncParked(entry: *@import("model_registry.zig").LoadedModel) void {
+    if (comptime split.call_model_load_billing_extern)
+        billing_call.staticBillSyncParked(entry)
+    else
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+}
+
 fn emitPrefixCompactSnapshot(entry: *@import("model_registry.zig").LoadedModel) void {
     if (!timeline.enabled()) return;
     var extra: timeline.MemSnapshotExtra = .{ .active_reqs = 0 };
@@ -308,6 +314,7 @@ fn emitPrefixCompactSnapshot(entry: *@import("model_registry.zig").LoadedModel) 
     timeline.recordMemSnapshotFull("prefix_compact", extra);
 }
 
+/// Inference thread. A model with a request holding it is busy: the clear is refused rather than queued behind it.
 pub fn runClear(io: std.Io, req: *ClearRequest) void {
     defer {
         req.done_mu.lockUncancelable(io);
@@ -319,23 +326,24 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     if (entry.state != .ready) return;
     const turn = @import("arch/handle.zig").turnFor(entry.handle, entry.config);
     defer turn.end();
-    const hc = if (entry.prefix_cache) |*h| h else return;
-    if (hc.disk == null) return;
-    const d = &hc.disk.?;
-    if (req.action == .set_cap) {
-        const entries = d.entryCount();
-        d.operator_cap = req.cap_bytes;
-        d.refreshDiskBudget();
-        if (req.disk_ask) |ask| if (entry.config) |c| {
-            c.prefix_cache.setDiskAsk(ask);
-        };
-        if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
-        emitPrefixCompactSnapshot(entry);
-        req.entries_removed = @intCast(entries -| d.entryCount());
-        req.outcome = .cleared;
-        return;
-    }
-    if (req.action == .clear_kvp) {
+
+    if (req.action == .set_cap or req.action == .clear_kvp) {
+        const hc = if (entry.prefix_cache) |*h| h else return;
+        if (hc.disk == null) return;
+        const d = &hc.disk.?;
+        if (req.action == .set_cap) {
+            const entries = d.entryCount();
+            d.operator_cap = req.cap_bytes;
+            d.refreshDiskBudget();
+            if (req.disk_ask) |ask| if (entry.config) |c| {
+                c.prefix_cache.setDiskAsk(ask);
+            };
+            syncParked(entry);
+            emitPrefixCompactSnapshot(entry);
+            req.entries_removed = @intCast(entries -| d.entryCount());
+            req.outcome = .cleared;
+            return;
+        }
         const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
         const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
         const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
@@ -349,30 +357,66 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         }
         req.entries_removed = @intCast(d.entryCount());
         hc.clearDisk();
-        if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+        syncParked(entry);
         emitPrefixCompactSnapshot(entry);
         const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
         req.freed_bytes = before.bytes -| after.bytes;
         req.outcome = .cleared;
         return;
     }
+
+    // `.clear`: proceed whenever RAM/SSD prefix cache or vision embedding cache is present.
+    const hc_opt: ?*@import("prefix_cache_client.zig").HotPrefixCache = if (entry.prefix_cache) |*h| h else null;
+    if (hc_opt == null and entry.vision_encoder == null) return;
+
+    // Atomic `.busy` gates BEFORE any RAM, VisionEmbCache, or disk mutation.
     if (entry.refcount.load(.acquire) > 0) {
         req.outcome = .busy;
         return;
     }
-    // A restore reading a page sidecar in place holds its entry: the clear waits for every such reader, however many.
-    if (d.kvpAnyPinned()) {
-        req.outcome = .busy;
-        return;
+    if (hc_opt) |hc| {
+        if (hc.disk) |*d| {
+            // A restore reading a page sidecar in place holds its entry: the clear waits for every such reader, however many.
+            if (d.kvpAnyPinned()) {
+                req.outcome = .busy;
+                return;
+            }
+        }
     }
-    const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
-    const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
-    const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
-    req.entries_removed = @intCast(d.entryCount());
-    hc.clearDisk();
-    if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+
+    var disk_freed: u64 = 0;
+    var ram_freed: u64 = 0;
+    var vision_freed: u64 = 0;
+    var entries_removed: u32 = 0;
+
+    if (hc_opt) |hc| {
+        if (hc.disk) |*d| {
+            const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+            const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+            const ns_id = namespaceOfRoot(d.root, d.private_root);
+            const before = scanNamespace(entry.allocator, io, base, ns_id);
+            entries_removed +|= @intCast(d.entryCount());
+            hc.clearDisk();
+            const after = scanNamespace(entry.allocator, io, base, ns_id);
+            disk_freed = before.bytes -| after.bytes;
+        }
+        const ram_before = hc.residentBytes();
+        const ram_entries_before = hc.entryCount();
+        hc.clearRamEntries("admin clear");
+        ram_freed = ram_before -| hc.residentBytes();
+        entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
+        entry.hot_gauge.publish(entry.allocator, io, hc);
+        if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
+    }
+    if (entry.vision_encoder) |ve| {
+        vision_freed = ve.emb_cache.clear();
+    }
+    syncParked(entry);
     emitPrefixCompactSnapshot(entry);
-    const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
-    req.freed_bytes = before.bytes -| after.bytes;
+
+    req.freed_bytes = disk_freed;
+    req.ram_freed_bytes = ram_freed;
+    req.vision_freed_bytes = vision_freed;
+    req.entries_removed = entries_removed;
     req.outcome = .cleared;
 }
