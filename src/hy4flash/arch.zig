@@ -1644,3 +1644,39 @@ test "hy4 arch TpModelSpec binds comptime tp_arch_token, specProfile, and valida
     try testing.expectEqual(tp_mod.CodecKind.stq_trellis, desc.codec);
     try testing.expectEqual(@as(usize, 80), desc.cost_policy.resident.rdma_zero_credit_max_rows);
 }
+
+test "hy4 arch: soloAttnRoute routes solo KV8 past window/thr to steelDirect AMX and keeps short context fused" {
+    const testing = std.testing;
+    const hy4_model = @import("hy4_model.zig");
+    const kv_quant = @import("../kv_quant_config.zig");
+    const kv8 = kv_quant.KVQuantConfig.symI8();
+    const bf16 = kv_quant.KVQuantConfig.dense;
+    const win_w: c_int = 512;
+    const thr_d: c_int = 2048;
+
+    // 1. Sliding layers past window (4k & 32k, t=1 plain and t=8 DFly2.1 verify): BOTH kv8 and bf16 take direct_sliding (AMX).
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(kv8, false, 1, 4096, 4097, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(kv8, false, 8, 4096, 4104, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(kv8, false, 8, 32768, 32776, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(kv8, false, 1, 512, 513, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(kv8, false, 2, 512, 514, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sliding, hy4_model.soloAttnRoute(bf16, false, 8, 4096, 4104, win_w, 0, true, true));
+
+    // 2. Sparse layers past thr=2048 (4k & 32k, t=1 and t=8): BOTH kv8 and bf16 take direct_sparse (AMX).
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sparse, hy4_model.soloAttnRoute(kv8, true, 1, 2048, 2049, win_w, thr_d, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sparse, hy4_model.soloAttnRoute(kv8, true, 8, 4096, 4104, win_w, thr_d, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sparse, hy4_model.soloAttnRoute(kv8, true, 8, 32768, 32776, win_w, thr_d, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.direct_sparse, hy4_model.soloAttnRoute(bf16, true, 8, 4096, 4104, win_w, thr_d, true, true));
+
+    // 3. Short context (< window on sliding, < thr on sparse): kv8 stays fused_short (singleLatent), bf16 falls back to reference causal.
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, false, 1, 511, 512, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, false, 8, 511, 519, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, true, 1, 2047, 2048, win_w, thr_d, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, true, 8, 2047, 2055, win_w, thr_d, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fallback, hy4_model.soloAttnRoute(bf16, false, 1, 511, 512, win_w, 0, true, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fallback, hy4_model.soloAttnRoute(bf16, true, 8, 2047, 2055, win_w, thr_d, true, true));
+
+    // 4. When direct_fits is false (e.g. non-GPU/unsupported shape), kv8 falls back to fused_short if fused_fits else fallback.
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, true, 1, 4096, 4097, win_w, thr_d, false, true));
+    try testing.expectEqual(hy4_model.SoloAttnRoute.fallback, hy4_model.soloAttnRoute(kv8, true, 1, 4096, 4097, win_w, thr_d, false, false));
+}

@@ -1251,7 +1251,8 @@ pub const Model = struct {
             solo.q_raw = p.q_raw;
             return fwd.attendDirectGated(o, solo, p.q, keys, mask, L.attn, L.geometry, null);
         }
-        const qs = try o.slice(p.q, 1, r0, r1);
+        const q_split = p.q_raw != null and api.getShape(p.q)[2] == L.geometry.rope;
+        const qs = try o.slice(p.q, if (q_split) 0 else 1, r0, r1);
         const sin: fwd.SpanIn = .{ .gate = try o.slice(in.gate, 0, r0, r1), .kv_b32 = in.kv_b32, .whole = in.whole, .o_left = in.o_left, .dst = if (in.dst) |d| .{ .block = d.block, .row = r0, .suh = d.suh } else null, .index = in.index, .rows_as = in.rows_as, .q_raw = if (p.q_raw) |r| try o.slice(r, 1, r0, r1) else null, .hold = in.hold };
         if (core_keys) |ck| if (rows > fwd.verify_rows_max) return self.attendSpanCore(o, l, x, p, sin, qs, pooled, ck, win.base, r0, r1, n, p0, tap);
         if (L.indexer) |iw| {
@@ -1286,8 +1287,15 @@ pub const Model = struct {
                     return fwd.attendDirectGated(o, sin, qs, dk, sel.keep, L.attn, L.geometry, tap);
                 }
             }
+            var qs_fb = qs;
+            var sin_fb = sin;
+            if (q_split) {
+                const prefix = try o.slice(sin.q_raw.?, 2, 0, L.geometry.nope);
+                qs_fb = try o.concat(&.{ prefix, try o.transpose(qs, &.{ 1, 0, 2 }) }, 2);
+                if (rows > 1) sin_fb.q_raw = null;
+            }
             const flat = try o.reshape(sel.rows, &.{rows * fwd.selectedWidth(sel.rows)});
-            return fwd.attendRowsGated(o, sin, qs, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
+            return fwd.attendRowsGated(o, sin_fb, qs_fb, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
         }
         const w: c_int = @intCast(self.config.window);
         if (direct_layer) {
@@ -1315,19 +1323,26 @@ pub const Model = struct {
                 return fwd.attendDirectGated(o, sin, qs, dk, null, L.attn, L.geometry, tap);
             }
         }
+        var qs_fb = qs;
+        var sin_fb = sin;
+        if (q_split) {
+            const prefix = try o.slice(sin.q_raw.?, 2, 0, L.geometry.nope);
+            qs_fb = try o.concat(&.{ prefix, try o.transpose(qs, &.{ 1, 0, 2 }) }, 2);
+            if (rows > 1) sin_fb.q_raw = null;
+        }
         if (win.unordered) {
             // A decode row reads every row the ring holds, in ring order: the keys carry their positions already.
             const k = @min(n, w);
             const keys_c = try hy4_kv.latentRange(kv, o, win, 0, k);
             const keys_pe = try o.slice(win.k_pe.?, 0, 0, k);
-            if (n > w) return fwd.attendGatedFull(o, sin, qs, keys_c, keys_pe, L.attn, L.geometry, k - 1, tap);
-            return fwd.attendGatedCausal(o, sin, qs, keys_c, keys_pe, L.attn, L.geometry, k - 1, 0, tap);
+            if (n > w) return fwd.attendGatedFull(o, sin_fb, qs_fb, keys_c, keys_pe, L.attn, L.geometry, k - 1, tap);
+            return fwd.attendGatedCausal(o, sin_fb, qs_fb, keys_c, keys_pe, L.attn, L.geometry, k - 1, 0, tap);
         }
         const s0: c_int = @max(0, at - w + 1);
         const c_win = try hy4_kv.latentRange(kv, o, win, s0 - win.base, last - win.base);
         const pe_win = try o.slice(win.k_pe.?, 0, s0 - win.base, last - win.base);
-        if (fwd.isVerifyBlock(rows)) return fwd.attendGatedRing(o, sin, qs, c_win, pe_win, L.attn, L.geometry, at - s0, w, at, tap);
-        return fwd.attendGatedCausal(o, sin, qs, c_win, pe_win, L.attn, L.geometry, at - s0, w, tap);
+        if (fwd.isVerifyBlock(rows)) return fwd.attendGatedRing(o, sin_fb, qs_fb, c_win, pe_win, L.attn, L.geometry, at - s0, w, at, tap);
+        return fwd.attendGatedCausal(o, sin_fb, qs_fb, c_win, pe_win, L.attn, L.geometry, at - s0, w, tap);
     }
 
     /// `attendSpan`'s rows in the matrix-unit core (`hy4_attn`) over `ck`, the chunk's keys at the dequantize's width
@@ -1858,28 +1873,28 @@ pub const Model = struct {
         }
         const g = L.geometry;
         const sinks = L.attn.sinks;
-        const fused = joined == null and at == null and soloCacheFits(kv) and t >= 1 and t <= fwd.verify_rows_max and t <= self.span_rows and
+        const win_w: c_int = @intCast(c.window);
+        const thr_d: c_int = if (L.indexer != null) blk_thr: {
+            const ig_d = self.indexerGeometry();
+            break :blk_thr ig_d.group_topk * ig_d.ratio;
+        } else 0;
+        const direct_n = if (L.indexer != null) thr_d else win_w;
+        const direct_fits = t <= self.span_rows and
+            fwd.directAttnFits(self.s, L.attn, L.geometry, direct_n, t, kv.scheme == .off, kv.bits, kv.group_size);
+        const fused_fits = joined == null and at == null and t >= 1 and t <= fwd.verify_rows_max and t <= self.span_rows and
             api.isStream(self.s) and fwd.absorbServes(self.s, L.attn.kv_b, g, t) and g.latent == 512 and g.rope == 64 and g.nope == 192 and
             (L.indexer != null or c.window == 512) and
             (api.dtype(sinks) == .float32 or api.dtype(sinks) == .bfloat16) and std.mem.eql(c_int, api.getShape(sinks), &.{g.heads});
+        const route = soloAttnRoute(kv, L.indexer != null, t, p0, n, win_w, thr_d, direct_fits, fused_fits);
+        const fused = route == .fused_short;
+        const direct_sliding = route == .direct_sliding;
+        const direct_layer = route != .fallback;
         // A shorter span or unsupported sink still needs full head-major queries after a split KV8 write.
-        if (!fused and joined == null and p.q_raw != null and api.getShape(p.q)[2] == g.rope) {
+        if (!direct_layer and joined == null and p.q_raw != null and api.getShape(p.q)[2] == g.rope) {
             const prefix = try attn_held.slice(p.q_raw.?, 2, 0, g.nope);
             p.q = try attn_held.concat(&.{ prefix, try attn_held.transpose(p.q, &.{ 1, 0, 2 }) }, 2);
             if (t > 1) p.q_raw = null;
         }
-        // Match layerKey: sliding reads the full ring, sparse reads selected rows directly from BF16 or KV8
-        // once every query in the span has crossed the selection threshold.
-        const win_w: c_int = @intCast(c.window);
-        const direct_sliding = !fused and L.indexer == null and t <= self.span_rows and (if (t == 1) n > win_w else p0 >= win_w) and
-            fwd.directAttnFits(self.s, L.attn, L.geometry, win_w, t, kv.scheme == .off, kv.bits, kv.group_size);
-        const direct_sparse = blk_ds: {
-            if (fused or L.indexer == null or t > self.span_rows) break :blk_ds false;
-            const ig_d = self.indexerGeometry();
-            const thr_d = ig_d.group_topk * ig_d.ratio;
-            break :blk_ds p0 >= thr_d and fwd.directAttnFits(self.s, L.attn, L.geometry, thr_d, t, kv.scheme == .off, kv.bits, kv.group_size);
-        };
-        const direct_layer = fused or direct_sliding or direct_sparse;
         // The window a sliding layer's spans read: a decode row writes its row into the ring and reads the ring as it
         // stands; a fused or direct verify block reads `st` + `fresh` in place without `windowKeys`; otherwise a
         // chunk reads the ring's last `window - 1` rows in position order before its own rows, and writes its last
@@ -2138,8 +2153,39 @@ pub const Model = struct {
     }
 };
 
-// BF16 keeps the reference score and probability reductions. Online attention
-// rounds the running numerator before normalization and can change routed experts.
+/// Solo attention dispatch selection:
+/// - Past `window` (sliding) or `thr` (sparse), both BF16 and KV8 use `steelDirect*` (`simdgroup_float8x8` AMX
+///   with 32x/64x cross-head KV reuse in TG SRAM and `fast::exp` `sinkSoftmax*Single`).
+/// - Below `window`/`thr` on KV8 (`soloCacheFits`), short-context solo stays on `singleLatent` (`hy4_joined_msl`)
+///   so short KV8 prefixes avoid f32 dequantize/gather and `NPART`-bucket PSO proliferation.
+pub const SoloAttnRoute = enum {
+    direct_sliding,
+    direct_sparse,
+    fused_short,
+    fallback,
+};
+
+pub fn soloAttnRoute(
+    kv: kv_quant.KVQuantConfig,
+    is_sparse: bool,
+    t: c_int,
+    p0: c_int,
+    n: c_int,
+    win_w: c_int,
+    thr_d: c_int,
+    direct_fits: bool,
+    fused_fits: bool,
+) SoloAttnRoute {
+    if (direct_fits) {
+        if (!is_sparse and (if (t == 1) n > win_w else p0 >= win_w)) return .direct_sliding;
+        if (is_sparse and p0 >= thr_d) return .direct_sparse;
+    }
+    if (fused_fits and soloCacheFits(kv)) return .fused_short;
+    return .fallback;
+}
+
+// BF16 keeps the reference score and probability reductions. Short-context KV8 online attention
+// stays below window/thr only; full-window sliding and sparse-pick solo KV8 use `steelDirect_kv8`.
 fn soloCacheFits(kv: kv_quant.KVQuantConfig) bool {
     return kv.scheme == .sym_i8 and kv.bits == 8 and kv.group_size == 16;
 }
