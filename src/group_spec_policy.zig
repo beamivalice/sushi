@@ -18,6 +18,10 @@ pub const RowAlpha = cost_model.RowAlpha;
 pub const CostPolicy = cost_model.CostPolicy;
 pub const GroupCost = cost_model.GroupCost;
 
+pub const ConfLogit = planner.ConfLogit;
+pub const UnitProb = planner.UnitProb;
+pub const DraftCount = planner.DraftCount;
+pub const VerifyRows = planner.VerifyRows;
 pub const unitProb = planner.unitProb;
 pub const unitProbF32 = planner.unitProbF32;
 pub const sigmoidF32 = planner.sigmoidF32;
@@ -722,11 +726,11 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
     //    acceptance: periodic dense probes promote target_extra = max(2, (8*3+3)/4) = 6 slots (total = 14 <= 16),
     //    both feeding gs.calib across all 6 probed slots AND satisfying guard_sparse_verify so row_ms can be
     //    re-measured when real row_ms is lower, until full 8-slot speculation resumes automatically.
-    const raw_p: f32 = 0.72;
+    const raw_p = UnitProb.clamp(0.72);
     var probes: usize = 0;
     var resumed = false;
     for (0..300) |_| {
-        const cal_p = gs.calib.probability(raw_p);
+        const cal_p = gs.calib.probability(raw_p).raw;
         const slot_p = [_]f32{ cal_p, cal_p, cal_p };
         const probs: [8][]const f32 = @splat(&slot_p);
         var out: [8]usize = undefined;
@@ -750,12 +754,12 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
             gs.cost.observeVerify(8, total, 38.0 + 6.0 * 3.8, 1.0, 4.4);
             try t.expectApproxEqAbs(@as(f64, 3.8), gs.cost.row_ms, 1e-9);
             // Accepted probes across all 6 promoted slots update shared calibration.
-            for (out) |w| if (w >= 2) gs.calib.observeRound(&.{raw_p}, 1, 1);
+            for (out) |w| if (w >= 2) gs.calib.observeRoundProbs(&.{raw_p}, .{ .n = 1 }, 1);
         }
     }
     try t.expect(probes >= 1);
     try t.expect(resumed);
-    try t.expect(gs.calib.probability(raw_p) > 0.80);
+    try t.expect(gs.calib.probability(raw_p).raw > 0.80);
 
     // 4. When only 1 slot is eligible during a plain_gain streak, maybeProbePlainGain promotes only that 1 slot
     //    (extra_rows = 1): guard_sparse_verify still protects cost.row_ms from 1/extra_rows noise, while gates[4]

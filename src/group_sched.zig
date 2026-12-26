@@ -33,6 +33,10 @@ const ForwardCtx = trunk_mod.ForwardCtx;
 const root_group_sched = @This();
 
 pub const max_rows: usize = group_policy.max_rows;
+pub const ConfLogit = group_policy.ConfLogit;
+pub const UnitProb = group_policy.UnitProb;
+pub const DraftCount = group_policy.DraftCount;
+pub const VerifyRows = group_policy.VerifyRows;
 
 /// Whether every slot in `batch` is unseeded and genuinely stochastic (non-greedy, non-degenerate
 /// `top_k`, `top_p`, and `min_p`). NaN-safe for `temperature`, `top_p`, and `min_p`: any NaN or
@@ -238,11 +242,11 @@ pub fn recordGroupSlotCensusWithSuppression(
     var extra_drafts: u64 = refused_drafts;
     var extra_exp_tok: f64 = refused_exp_tok;
     if (final_w_slot < desired_w) {
-        const start_j = final_w_slot -| 1;
-        const end_j = @min(desired_w -| 1, probs.len);
+        const start_j = VerifyRows.fromUsize(final_w_slot).drafts().asUsize();
+        const end_j = @min(VerifyRows.fromUsize(desired_w).drafts().asUsize(), probs.len);
         var surv: f64 = 1.0;
         for (0..end_j) |j| {
-            surv *= group_policy.unitProb(@floatCast(probs[j]));
+            surv *= UnitProb.clamp(probs[j]).asF64();
             if (j >= start_j and surv > 0.0) {
                 extra_drafts += 1;
                 extra_exp_tok += surv;
@@ -430,13 +434,13 @@ fn slotMaxDraftsWithLimit(
     n: usize,
     policy_limit: ?u32,
 ) usize {
-    const verify_drafts_max = verify_rows_max -| 1;
-    const rem = gen.max_tokens -| gen.completion_tokens;
-    var max_d: usize = @min(@min(block_drafts, verify_drafts_max), @min(cap -| n, rem -| 1));
+    const verify_drafts_max = VerifyRows.fromUsize(verify_rows_max).drafts().asUsize();
+    const rem_drafts = VerifyRows.fromUsize(gen.max_tokens -| gen.completion_tokens).drafts().asUsize();
+    var max_d: usize = @min(@min(block_drafts, verify_drafts_max), @min(cap -| n, rem_drafts));
     switch (gen.drafter_diag) {
-        .rows => |r| max_d = @min(max_d, r -| 1),
+        .rows => |r| max_d = @min(max_d, VerifyRows.fromUsize(r).drafts().asUsize()),
         .off, .log => {
-            max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
+            max_d = @min(max_d, gen.drafter_policy.range.maxDrafts().asUsize());
             if (policy_limit) |lim| max_d = @min(max_d, lim);
         },
         .sweep => {},
@@ -568,25 +572,25 @@ pub fn fillTemplateSlotBoundsMode(
         const ids = draft_ids[di];
         const conf = draft_confs[di];
         if (comptime uniform_test_widths) {
-            const w = @min(ids.len, @min(budget, slot_max_d[i] + 1));
+            const w = @min(ids.len, @min(budget, DraftCount.fromUsize(slot_max_d[i]).verifyRows().asUsize()));
             min_rows_slot[i] = w;
             max_rows_slot[i] = w;
             desired_rows[i] = w;
         } else {
-            const wanted = @min(ids.len, (cap -| n) + 1);
+            const wanted = @min(ids.len, DraftCount.fromUsize(cap -| n).verifyRows().asUsize());
             const cut = mtp_plan.rowsThroughAny(ids[0..@min(wanted, gen.max_tokens -| gen.completion_tokens)], gen.eos_token_ids);
             var max_w = switch (gen.drafter_diag) {
                 .rows => |r| @min(cut, @max(@as(usize, 1), r)),
                 .off, .log => @min(cut, @max(@as(usize, 1), gen.drafter_policy.range.max_rows)),
                 .sweep => cut,
             };
-            max_w = @min(max_w, slot_max_d[i] + 1);
+            max_w = @min(max_w, DraftCount.fromUsize(slot_max_d[i]).verifyRows().asUsize());
             if (use_narrow) max_w = @min(max_w, cap_w);
             max_rows_slot[i] = @max(@as(usize, 1), max_w);
             min_rows_slot[i] = minRowsForDiag(gen, max_rows_slot[i], budget);
-            const n_conf = @min(@min(max_rows_slot[i] -| 1, conf.len), max_rows);
+            const n_conf = @min(@min(VerifyRows.fromUsize(max_rows_slot[i]).drafts().asUsize(), conf.len), max_rows);
             for (0..n_conf) |j| {
-                prob_buf[i][j] = group_policy.unitProbF32(gs.calib.probability(group_policy.sigmoidF32(conf[j])));
+                prob_buf[i][j] = gs.calib.probabilityFromLogit(ConfLogit.fromRaw(conf[j])).raw;
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
@@ -667,8 +671,8 @@ pub fn allocateFreeWidths(
         const room = cap -| total -| (n - i - 1);
         trial[i] = @max(1, @min(mins[i], maxs[i], room));
         total += trial[i];
-        for (0..trial[i] - 1) |j| {
-            survival[i] *= if (j < probs[i].len) group_policy.unitProb(probs[i][j]) else 0;
+        for (0..VerifyRows.fromUsize(trial[i]).drafts().asUsize()) |j| {
+            survival[i] *= if (j < probs[i].len) UnitProb.clamp(probs[i][j]).asF64() else 0;
             tokens += survival[i];
         }
     }
@@ -697,9 +701,9 @@ pub fn allocateFreeWidths(
         var next: ?usize = null;
         var gain: f64 = 0;
         for (0..n) |i| {
-            const j = trial[i] - 1;
+            const j = VerifyRows.fromUsize(trial[i]).drafts().asUsize();
             if (trial[i] >= maxs[i] or j >= probs[i].len) continue;
-            const q = survival[i] * group_policy.unitProb(probs[i][j]);
+            const q = survival[i] * UnitProb.clamp(probs[i][j]).asF64();
             if (q > gain) {
                 next = i;
                 gain = q;
@@ -2336,7 +2340,7 @@ pub fn Runtime(comptime Traits: type) type {
                 const d = sc.draft_scope.slot_draft_idx[orig].?;
                 const ids = sc.verify_ids[vi];
                 const full_conf = sc.draft_scope.confFor(d);
-                const conf_slice = full_conf[0..@min(ids.len -| 1, full_conf.len)];
+                const conf_slice = full_conf[0..@min(VerifyRows.fromUsize(ids.len).drafts().asUsize(), full_conf.len)];
                 sc.committed_confs[vi] = conf_slice;
                 const is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false;
                 const slot_draft_ns: u64 = if (is_copy) 0 else draft_ns;
@@ -2397,9 +2401,10 @@ pub fn Runtime(comptime Traits: type) type {
                         else
                             false;
                         if (!slot_is_copy and sc.committed_confs[vi].len > 0) {
-                            const stage_verified = @min(sc.verify_ids[vi].len -| 1, sc.committed_confs[vi].len);
+                            const verified_drafts = VerifyRows.fromUsize(sc.verify_ids[vi].len).drafts().asUsize();
+                            const stage_verified = @min(verified_drafts, sc.committed_confs[vi].len);
                             const stage_accepted: u32 = @min(sc.verdicts[vi].accepted, @as(u32, @intCast(stage_verified)));
-                            const pld_extended_full = sc.verify_ids[vi].len > 1 + sc.committed_confs[vi].len and sc.verdicts[vi].accepted >= stage_verified;
+                            const pld_extended_full = verified_drafts > sc.committed_confs[vi].len and sc.verdicts[vi].accepted >= stage_verified;
                             gen.drafter_policy.observeGroupDraftOutcome(stage_accepted, pld_extended_full, gs.cost.allowShortDraftClamp(n));
                         }
                     }
@@ -3490,7 +3495,7 @@ test "group_sched: fillTemplateSlotBounds converts raw confidence logits via sig
     // or non-identity prior, while ±Inf and ±1000.0 stay finite in [0, 1].
     var gs_edge: group_policy.GroupSchedState = .{};
     gs_edge.calib = group_policy.identityCalibration();
-    gs_edge.calib.observe(0.0, true);
+    gs_edge.calib.observe(UnitProb.zero, true);
     const edge_logits = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1000.0, -1000.0, 0.0, 6.9 };
     const edge_confs = [_][]const f32{&edge_logits};
     fillTemplateSlotBoundsMode(
