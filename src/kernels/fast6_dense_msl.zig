@@ -779,6 +779,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\}
     \\
     \\threadgroup float sg_max_tg[8];
+    \\const uint k_base = uint(K_OFFSET) << 7;
     \\const device T* x_ptr = x + (int64_t(b) * M + row) * K;
     \\device int8_t* xq_ptr = xq + out_row * K;
     \\
@@ -789,7 +790,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), uint(col) + k_base, l);
     \\    rot_buf[count++] = rot;
     \\    const float4 ab = abs(rot);
     \\    local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
@@ -815,7 +816,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), uint(col) + k_base, l);
     \\    const float4 ab = abs(rot);
     \\    local_max = max(local_max, max(max(ab.x, ab.y), max(ab.z, ab.w)));
     \\  }
@@ -830,7 +831,7 @@ pub const G1_QUANT_A8_SOURCE: [:0]const u8 =
     \\  for (int g = int(sg); g < G; g += 8) {
     \\    const int col = g * 128 + int(l) * 4;
     \\    const vec<T, 4> xv = *(const device vec<T, 4>*)(x_ptr + col);
-    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), col, l);
+    \\    const float4 rot = ROTATED ? float4(xv) : fast6_g1_rotate(float4(xv), uint(col) + k_base, l);
     \\    const char4 q = (scale > 0.0f) ? char4(clamp(rint(rot * inv_s), -127.0f, 127.0f)) : char4(0);
     \\    *(device char4*)(xq_ptr + col) = q;
     \\  }
@@ -2355,7 +2356,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .source = if (custom.is_codegen) G1_QUANT_A8_SOURCE else "",
         .inputs = &.{ activation, m_size, .{ .name = "RPAD_size", .ty = .{ .fixed = .int32 }, .scalar = true } },
         .outputs = &.{ .{ .name = "xq", .ty = .{ .fixed = .int8 } }, .{ .name = "xs", .ty = .{ .fixed = .float32 } } },
-        .params = &.{ act, .{ .name = "ROTATED", .kind = .fc_int, .ints = &.{ 0, 1 }, .default_int = 0 } },
+        .params = &.{ act, .{ .name = "ROTATED", .kind = .fc_int, .ints = &.{ 0, 1 }, .default_int = 0 }, .{ .name = "K_OFFSET", .kind = .fc_int, .default_int = 0 } },
     },
     .{
         .name = "sushi_fast6_g1_sg8x8_w6a16",
@@ -2567,4 +2568,3 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .params = &.{ act, .{ .name = "IT", .kind = .ct_dtype, .dtypes = &.{ .int32, .uint32 } } },
     },
 };
-

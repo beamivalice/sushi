@@ -1,6 +1,6 @@
 //! 4-wire TB5 RDMA Tensor Parallel support for Mistral 5 (Nano-95B & Flash-422B).
 //! Owns load-time sharding geometry (`ShardInfo`), exact CPU slicers (`FAST6-G1`, `FAST8`, `BF16`, `MXFP8`),
-//! K-offset SplitMix64 sign-fix compensation for pre-rotated codecs, and Cooler leader/follower RPC dispatch.
+//! and Cooler leader/follower RPC dispatch.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const tp = @import("../tp_types.zig");
@@ -28,18 +28,6 @@ pub fn sm64Sign(k: usize) f32 {
     z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
     z ^= z >> 31;
     return if ((z & 1) != 0) -1.0 else 1.0;
-}
-
-/// Fills BF16 sign-fix multipliers `bf16(sm64Sign(j) * sm64Sign(k_lo + j))` for K-sliced
-/// `FAST6-G1` / `FAST8` weights on `rank > 0`. Exact `±1.0` (`0x3F80` / `0xBF80`) with zero
-/// precision loss: multiplying `x_local[:, j]` by this vector before `linear()` cancels
-/// `D_0` and restores the checkpoint's original `D_{k_lo}` sign diagonal prior to `FWHT128`.
-pub fn fillSignFixBf16(dst: []u16, k_lo: usize) void {
-    const pos_one: u16 = 0x3F80;
-    const neg_one: u16 = 0xBF80;
-    for (dst, 0..) |*slot, j| {
-        slot.* = if (sm64Sign(j) == sm64Sign(k_lo + j)) pos_one else neg_one;
-    }
 }
 
 /// Contiguous axis-0 slice `[row_lo .. row_hi)` of a row-major buffer with `row_stride_elems` elements per row.
@@ -1385,17 +1373,23 @@ test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard
     cfg.Config.ofMut(&mc).?.layers_buf[0].ffn = nano.layers_buf[0].ffn;
 }
 
-test "mistral5 TP sm64Sign + fillSignFixBf16 restores exact rotated dot product on rank > 0" {
+test "mistral5 TP KGrainOffset native sm64Sign seeding restores exact rotated dot product on rank > 0" {
     const t = std.testing;
     const alloc = t.allocator;
+    const KGrainOffset = tp.KGrainOffset;
     var prng = std.Random.DefaultPrng.init(0x5164_F1A7);
     const rng = prng.random();
 
-    for ([_]struct { full_k: usize, k_lo: usize, local_k: usize }{
-        .{ .full_k = 1536, .k_lo = 768, .local_k = 768 }, // Nano GDP wo
-        .{ .full_k = 4096, .k_lo = 2048, .local_k = 2048 }, // Nano DSA wo / shared w2
-        .{ .full_k = 12288, .k_lo = 6144, .local_k = 6144 }, // Nano Dense w2
+    for ([_]struct { full_k: usize, k_lo: u32, local_k: usize }{
+        .{ .full_k = 1536, .k_lo = 0, .local_k = 768 }, // Rank 0
+        .{ .full_k = 1536, .k_lo = 768, .local_k = 768 }, // Nano GDP wo (grain=6)
+        .{ .full_k = 4096, .k_lo = 2048, .local_k = 2048 }, // Nano DSA wo / shared w2 (grain=16)
+        .{ .full_k = 12288, .k_lo = 6144, .local_k = 6144 }, // Nano Dense w2 (grain=48)
     }) |case| {
+        const k_off = try KGrainOffset.checkedFromElements(case.k_lo);
+        const k_base: usize = @intCast(k_off.elements());
+        try t.expectEqual(@as(usize, case.k_lo), k_base);
+
         const x_full = try alloc.alloc(f32, case.full_k);
         defer alloc.free(x_full);
         const w_full = try alloc.alloc(f32, case.full_k);
@@ -1408,29 +1402,33 @@ test "mistral5 TP sm64Sign + fillSignFixBf16 restores exact rotated dot product 
         // True partial dot product over [k_lo .. k_lo + local_k).
         var expected: f64 = 0.0;
         for (0..case.local_k) |j| {
-            expected += @as(f64, x_full[case.k_lo + j]) * @as(f64, w_full[case.k_lo + j]);
+            expected += @as(f64, x_full[k_base + j]) * @as(f64, w_full[k_base + j]);
         }
 
-        // Pre-rotated weight stored in checkpoint: block-wise FWHT128(sm64Sign(k_lo + j) * w).
-        const sign_fix = try alloc.alloc(u16, case.local_k);
-        defer alloc.free(sign_fix);
-        fillSignFixBf16(sign_fix, case.k_lo);
-
+        // Pre-rotated weight stored in checkpoint: block-wise FWHT128(sm64Sign(k_base + j) * w).
+        // Runtime seeds sm64Sign(k_off.elements() + j) natively — verify exact match vs FP64 dot
+        // AND bit-exact identity against the legacy sign_fix(j) * sm64Sign(j) cancellation.
         var got: f64 = 0.0;
         var g: usize = 0;
         while (g < case.local_k) : (g += 128) {
             var w_blk: [128]f32 = undefined;
             var x_blk: [128]f32 = undefined;
+            var legacy_blk: [128]f32 = undefined;
             for (0..128) |i| {
                 const j = g + i;
-                w_blk[i] = sm64Sign(case.k_lo + j) * w_full[case.k_lo + j];
-                // Runtime multiplies x_local[j] by sign_fix[j], then fast6/fast8 multiplies by sm64Sign(j).
-                const x_fixed = x_full[case.k_lo + j] * bf16ToF32(sign_fix[j]);
-                x_blk[i] = sm64Sign(j) * x_fixed;
+                const s_global = sm64Sign(k_base + j);
+                w_blk[i] = s_global * w_full[k_base + j];
+                x_blk[i] = s_global * x_full[k_base + j];
+                const sign_fix: f32 = if (sm64Sign(j) == s_global) 1.0 else -1.0;
+                legacy_blk[i] = sm64Sign(j) * (x_full[k_base + j] * sign_fix);
             }
             cpuFwht128Inplace(&w_blk);
             cpuFwht128Inplace(&x_blk);
-            for (0..128) |i| got += @as(f64, x_blk[i]) * @as(f64, w_blk[i]);
+            cpuFwht128Inplace(&legacy_blk);
+            for (0..128) |i| {
+                try t.expectEqual(x_blk[i], legacy_blk[i]);
+                got += @as(f64, x_blk[i]) * @as(f64, w_blk[i]);
+            }
         }
         try t.expectApproxEqAbs(expected, got, 1e-4);
     }

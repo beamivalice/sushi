@@ -148,7 +148,7 @@ pub fn pickDraftDevice(m: *Model, h: A) !DevicePick {
             const g1 = o.mode == .fast6_g1;
             const promoted = if (g1) try api.astype(h, .float32) else api.none;
             defer api.free(promoted);
-            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h, .zero);
             defer api.free(x);
             const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
             defer api.free(rounded);
@@ -282,7 +282,7 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
             const g1 = o.mode == .fast6_g1;
             const promoted = if (g1) try api.astype(h, .float32) else api.none;
             defer api.free(promoted);
-            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h, .zero);
             defer api.free(x);
             const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
             defer api.free(rounded);
@@ -410,7 +410,7 @@ pub fn checkGpu() !void {
     h[0] = 0x3f80;
     const x = try api.newData(&h, &.{ 1, 128 }, .bfloat16);
     defer api.free(x);
-    const rotated = try @import("../fast8_dense.zig").rotateA16Rows(m.s, x);
+    const rotated = try @import("../fast8_dense.zig").rotateA16Rows(m.s, x, .zero);
     defer api.free(rotated);
     const data = try api.data(u16, rotated);
     const w = try std.testing.allocator.alloc(i8, 2048 * 128);
@@ -586,7 +586,7 @@ fn checkSpikedRecall() !void {
     defer m.storage.deinit();
     m.config.dim = d;
     m.config.vocab_size = v;
-    const rotated = try fast8.rotateA16Rows(m.s, inputs);
+    const rotated = try fast8.rotateA16Rows(m.s, inputs, .zero);
     defer api.free(rotated);
     const x = try api.data(u16, rotated);
     const w = try alloc.alloc(i8, v * d);

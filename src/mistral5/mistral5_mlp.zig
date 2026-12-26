@@ -63,6 +63,7 @@ fn stockLinear(x: A, w: A) !A {
 }
 
 pub const fast6 = @import("../fast6_dense.zig");
+pub const KGrainOffset = fast6.KGrainOffset;
 const msl = @import("msl.zig").mlp;
 pub const rotation_header = msl.rotation_header;
 pub const producer_out = msl.producer_out;
@@ -96,15 +97,18 @@ pub fn launchQuantized(k: api.Kernel, inputs: []const A, cfg: *api.KernelConfig,
     return .{ .xq = xq, .xs = try api.reshape(xs, &.{ 1, pad }), .batch = 1, .rows = n, .rpad = pad, .k = d };
 }
 
-pub fn activateScaledQuantized(x: A, clamp_scale: f32) !fast6.QuantizedActivation {
+pub fn activateScaledQuantized(x: A, clamp_scale: f32, k_offset: KGrainOffset) !fast6.QuantizedActivation {
     const dims = api.getShape(x);
     if (dims.len != 2 or api.dtype(x) != .bfloat16 or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
     const d = dims[1];
+    if (d <= 0) return error.TensorShape;
     const threads: c_int = if (d <= 4096) 256 else if (d <= 8192) 512 else 1024;
+    const k_off_i32 = k_offset.fcIntForWidth(@intCast(d)) catch return error.TensorShape;
     var cfg: api.KernelConfig = .{ .grid = .{ 1, 1, 1 }, .group = .{ threads, 1, 1 } };
     try cfg.addTemplate("ROTATE", .{ .boolean = true });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
     try cfg.addTemplate("D", .{ .int = d });
+    try cfg.addTemplate("K_OFFSET", .{ .int = k_off_i32 });
     return launchQuantized(try kernel(specs[0]), &.{x}, &cfg, dims[0], d);
 }
 
@@ -224,18 +228,21 @@ pub fn activate(x: A) !A {
 }
 
 pub fn activateScaled(x: A, clamp_scale: f32) !A {
-    return activateScaledRotated(x, clamp_scale, false);
+    return activateScaledRotated(x, clamp_scale, false, .zero);
 }
 
-pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool) !A {
+pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool, k_offset: KGrainOffset) !A {
     if (api.dtype(x) != .bfloat16 or api.size(x) == 0 or api.size(x) > std.math.maxInt(c_int) or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
+    if (!rotate and !k_offset.isZero()) return error.TensorShape;
     const n: c_int = @intCast(api.size(x));
     var cfg: api.KernelConfig = .{ .grid = .{ n, 1, 1 }, .group = .{ @min(n, 256), 1, 1 } };
+    var k_off_i32: i32 = 0;
     if (rotate) {
         const dims = api.getShape(x);
         if (dims.len < 2) return error.TensorShape;
         const d = dims[dims.len - 1];
         if (d <= 0 or @rem(d, 128) != 0) return error.TensorShape;
+        k_off_i32 = k_offset.fcIntForWidth(@intCast(d)) catch return error.TensorShape;
         const groups = @divExact(d, 4);
         cfg.grid = .{ groups, @divExact(n, d), 1 };
         cfg.group = .{ @min(groups, 256), 1, 1 };
@@ -248,6 +255,7 @@ pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool) !A {
     try cfg.addOutput(api.getShape(x), .bfloat16);
     try cfg.addTemplate("ROTATE", .{ .boolean = rotate });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+    try cfg.addTemplate("K_OFFSET", .{ .int = k_off_i32 });
     return api.launch1(try kernel(specs[0]), &.{x}, &cfg);
 }
 
@@ -385,7 +393,11 @@ test "mistral5 activateScaled D=8 matches scalar kernel on aligned and offset vi
 }
 
 pub fn expectRotation(plain: A, fused: A) !void {
-    const expected = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), plain);
+    try expectRotationOffset(plain, fused, .zero);
+}
+
+pub fn expectRotationOffset(plain: A, fused: A, k_offset: KGrainOffset) !void {
+    const expected = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), plain, k_offset);
     defer api.free(expected);
     try std.testing.expectEqualSlices(u16, try api.data(u16, expected), try api.data(u16, fused));
 }
@@ -407,19 +419,98 @@ test "mistral5 activate H128 matches standalone Fast8 on Nano and Flash" {
             defer api.free(x);
             const plain = try activateScaled(x, 7.5);
             defer api.free(plain);
-            const fused = try activateScaledRotated(x, 7.5, true);
+            const fused = try activateScaledRotated(x, 7.5, true, .zero);
             defer api.free(fused);
             try expectRotation(plain, fused);
         }
     }
 }
 
-test "Fast6 producer accepts packed A8 output with H128 width" {
+test "mistral5 activateScaledRotated and activateScaledQuantized KGrainOffset parity across 0, 768, 2048, 6144, 16768" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const alloc = std.testing.allocator;
+    const tp_m5 = @import("mistral5_tp.zig");
+    const cases = [_]struct { rows: usize, d: usize, k_lo: u32 }{
+        .{ .rows = 3, .d = 256, .k_lo = 0 },
+        .{ .rows = 4, .d = 768, .k_lo = 768 }, // Nano GDP wo grain=6
+        .{ .rows = 9, .d = 2048, .k_lo = 2048 }, // Nano DSA wo / shared w2 grain=16
+        .{ .rows = 9, .d = 1024, .k_lo = 6144 }, // Nano Dense w2 grain=48
+        .{ .rows = 9, .d = 256, .k_lo = 16768 }, // crosses extra_signs 16896 LUT boundary!
+    };
+    for (cases) |c| {
+        const k_off = try KGrainOffset.checkedFromElements(c.k_lo);
+        const data = try alloc.alloc(f32, c.rows * c.d);
+        defer alloc.free(data);
+        for (data, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 37 + c.k_lo) % 521)) - 260.0) / 31.0;
+        const f = try api.newData(data.ptr, &.{ @intCast(c.rows), @intCast(c.d) }, .float32);
+        defer api.free(f);
+        const x = try api.astype(f, .bfloat16);
+        defer api.free(x);
+
+        const plain = try activateScaled(x, 7.5);
+        defer api.free(plain);
+
+        // 1. Fused activateScaledRotated(k_off) matches standalone rotateA16Rows(plain, k_off) bit-for-bit.
+        const fused_rot = try activateScaledRotated(x, 7.5, true, k_off);
+        defer api.free(fused_rot);
+        try expectRotationOffset(plain, fused_rot, k_off);
+
+        // 2. Also matches old sign_fix(plain) -> rotateA16Rows(..., .zero) bit-for-bit!
+        const sf_buf = try alloc.alloc(u16, c.d);
+        defer alloc.free(sf_buf);
+        for (sf_buf, 0..) |*slot, j| {
+            slot.* = if (tp_m5.sm64Sign(j) == tp_m5.sm64Sign(@as(usize, c.k_lo) + j)) 0x3F80 else 0xBF80;
+        }
+        const sf = try api.newData(sf_buf.ptr, &.{ 1, @intCast(c.d) }, .bfloat16);
+        defer api.free(sf);
+        var o: @import("../tensor_ops.zig").Ops = .{ .s = api.stream() };
+        defer o.deinit();
+        const plain_fixed = try o.binary(.mul, plain, sf);
+        const old_rot = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), plain_fixed, .zero);
+        defer api.free(old_rot);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, old_rot), try api.data(u16, fused_rot));
+
+        // 3. For rows > 8, activateScaledQuantized(k_off) matches both quantizeRowsG1(plain, k_off)
+        //    and old quantizeRowsG1(sign_fix(plain), .zero) bit-for-bit!
+        if (c.rows > 8) {
+            const fused_q = try activateScaledQuantized(x, 7.5, k_off);
+            defer fused_q.deinit();
+            const ref_q = try fast6.quantizeRowsG1(api.stream(), plain, k_off);
+            defer ref_q.deinit();
+            const old_q = try fast6.quantizeRowsG1(api.stream(), plain_fixed, .zero);
+            defer old_q.deinit();
+            try std.testing.expectEqualSlices(i8, try api.data(i8, ref_q.xq), try api.data(i8, fused_q.xq));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, ref_q.xs), try api.data(f32, fused_q.xs));
+            try std.testing.expectEqualSlices(i8, try api.data(i8, old_q.xq), try api.data(i8, fused_q.xq));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, old_q.xs), try api.data(f32, fused_q.xs));
+        }
+    }
+}
+
+test "Fast6 producer accepts packed A8 output with H128 width and K_OFFSET" {
     var resolved: custom.Resolved = undefined;
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_m5_relu2", &.{.{ .name = "x", .dtype = .bfloat16 }}, &.{.int8}, &.{
         .{ .name = "ROTATE", .value = .{ .boolean = true } },
         .{ .name = "D", .value = .{ .int = 16896 } },
     }, &resolved));
+    for ([_]u32{ 0, 768, 2048, 6144, 16896 }) |k_lo| {
+        const k_off = try KGrainOffset.checkedFromElements(k_lo);
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_m5_relu2", &.{.{ .name = "x", .dtype = .bfloat16 }}, &.{.int8}, &.{
+            .{ .name = "ROTATE", .value = .{ .boolean = true } },
+            .{ .name = "D", .value = .{ .int = 6144 } },
+            .{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } },
+        }, &resolved));
+        try std.testing.expect(custom.resolveSpecs(specs, "sushi_m5_relu2", &.{.{ .name = "x", .dtype = .bfloat16 }}, &.{.bfloat16}, &.{
+            .{ .name = "ROTATE", .value = .{ .boolean = true } },
+            .{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } },
+        }, &resolved));
+    }
 }
 
 test "mistral5 rows kernels match the stock products and give a row the same bits alone" {

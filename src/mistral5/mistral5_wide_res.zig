@@ -327,7 +327,7 @@ test "mistral5 wide H128 matches standalone Fast8 on Nano and Flash" {
             try mlp.expectRotation(plain, fused);
             const dual = try read(f, first, second);
             defer api.free(dual);
-            const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual);
+            const rotated = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), dual, .zero);
             defer api.free(rotated);
             for ([_][2]bool{ .{ false, true }, .{ true, false }, .{ true, true } }) |rotate| {
                 const result = try readRotated(f, first, second, rotate[0], rotate[1]);
@@ -367,7 +367,7 @@ test "mistral5 Fast6 producers match H128 A8 including padding and zero rows" {
     defer api.free(up);
     const act = try mlp.activateScaled(up, 7.5);
     defer api.free(act);
-    try expectQuantized(act, try mlp.activateScaledQuantized(up, 7.5));
+    try expectQuantized(act, try mlp.activateScaledQuantized(up, 7.5, .zero));
 }
 
 test "mistral5 wide read D=8192 covers 3rd vector iteration dual and quantized" {
@@ -413,7 +413,7 @@ test "mistral5 wide read D=8192 covers 3rd vector iteration dual and quantized" 
 
 fn expectQuantized(plain: Arr, actual: mlp.fast6.QuantizedActivation) !void {
     defer actual.deinit();
-    const expected = try mlp.fast6.quantizeRowsG1(api.stream(), plain);
+    const expected = try mlp.fast6.quantizeRowsG1(api.stream(), plain, .zero);
     defer expected.deinit();
     for ([_]Arr{ expected.xq, expected.xs }, [_]Arr{ actual.xq, actual.xs }) |a, b| {
         try std.testing.expectEqual(api.dtype(a), api.dtype(b));

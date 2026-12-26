@@ -29,6 +29,7 @@ const test_support = @import("test_support.zig");
 const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
+pub const KGrainOffset = fast8_dense.KGrainOffset;
 pub const QuantizedActivation = fast8_dense.QuantizedActivation;
 pub const rotateA16Rows = fast8_dense.rotateA16Rows;
 pub const quantizeRows = fast8_dense.quantizeRows;
@@ -244,8 +245,8 @@ fn regSplits(batch: c_int, rows: c_int, k: c_int) c_int {
 
 /// Fused `H128` rotation + per-row `A_G1` INT8 quantization (`1` FP32 scale per row, 0 inner-K folds).
 /// Accepts `[M, K]` or `[B, M, K]` in `bfloat16`/`float16`/`float32`, `K % 128 == 0`.
-pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array) !QuantizedActivation {
-    return quantizeG1(s, x, false);
+pub fn quantizeRowsG1(s: mlx.mlx_stream, x: mlx.mlx_array, k_offset: KGrainOffset) !QuantizedActivation {
+    return quantizeG1(s, x, false, k_offset);
 }
 
 pub fn paddedRowsG1(rows: c_int) !c_int {
@@ -253,7 +254,7 @@ pub fn paddedRowsG1(rows: c_int) !c_int {
     return std.math.cast(c_int, @divTrunc(@as(i64, rows) + pad_unit - 1, pad_unit) * pad_unit) orelse return error.ShapeOverflow;
 }
 
-fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool) !QuantizedActivation {
+fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool, k_offset: KGrainOffset) !QuantizedActivation {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -264,6 +265,7 @@ fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool) !QuantizedActi
     const rows: c_int = if (xsh.len == 2) xsh[0] else xsh[1];
     const k: c_int = xsh[xsh.len - 1];
     if (batch <= 0 or rows <= 0 or k <= 0 or @mod(k, 128) != 0) return error.InvalidShape;
+    const k_off_i32 = try k_offset.fcIntForWidth(@intCast(k));
 
     const rpad = try paddedRowsG1(rows);
 
@@ -287,6 +289,7 @@ fn quantizeG1(s: mlx.mlx_stream, x: mlx.mlx_array, rotated: bool) !QuantizedActi
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROTATED", @intFromBool(rotated)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_OFFSET", k_off_i32));
     const mk = try makeKernel(&g1_quant_a8_kernel, "sushi_fast6_g1_quant_a8", &.{ "x", "M_size", "RPAD_size" }, &.{ "xq", "xs" }, G1_QUANT_A8_SOURCE, G1_QUANT_HEADER);
     var outs = [_]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
     try applyKernel(mk, cfg, &.{ x3, m_arr, rpad_arr }, &outs, s);
@@ -299,7 +302,7 @@ var greedy_pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn greedyMultiRows(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array, tiles: c_int) !mlx.mlx_array {
     if (@mod(mlx.getShape(w)[0], 8) != 0) return error.InvalidShape;
-    const rotated = try rotateA16Rows(s, x);
+    const rotated = try rotateA16Rows(s, x, .zero);
     defer _ = mlx.mlx_array_free(rotated);
     const rows = mlx.getShape(rotated)[0];
     const wc = try ensureContiguous(s, w);
@@ -878,22 +881,22 @@ fn reshapeToLeading(s: mlx.mlx_stream, y2d: mlx.mlx_array, xsh: []const c_int, n
 
 /// Dense FAST6 linear projection: accepts arbitrary leading dims `[..., M, K]`,
 /// returns `[..., M, N]` in `x`'s dtype.
-pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearImpl(s, x, w, sc, false, null);
+pub fn linear(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, k_offset: KGrainOffset) !mlx.mlx_array {
+    return linearImpl(s, x, w, sc, false, null, k_offset);
 }
 
 /// BF16 inputs keep their native rotated storage. Accumulate and store logits in FP32.
 pub fn linearF32Out(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearImpl(s, x, w, sc, false, .float32);
+    return linearImpl(s, x, w, sc, false, .float32, .zero);
 }
 
 /// FAST6-G1 projection of H128-rotated rows. For A8, quantization uses the
 /// supplied precision (the fused path keeps the rotation in f32).
 pub fn linearRotated(s: mlx.mlx_stream, x_rot: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array) !mlx.mlx_array {
-    return linearImpl(s, x_rot, w, sc, true, null);
+    return linearImpl(s, x_rot, w, sc, true, null, .zero);
 }
 
-fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rotated: bool, output: ?mlx.mlx_dtype) !mlx.mlx_array {
+fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, rotated: bool, output: ?mlx.mlx_dtype, k_offset: KGrainOffset) !mlx.mlx_array {
     if (x.ctx == null) return error.InvalidInput;
     const dt = mlx.mlx_array_dtype(x);
     if (!isSupportedActDtype(dt)) return error.UnsupportedDtype;
@@ -921,7 +924,7 @@ fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         defer _ = mlx.mlx_array_free(promoted);
         const promote = output != null and dt == .float16;
         if (promote) try mlx.check(mlx.mlx_astype(&promoted, x2, .float32, s));
-        const x_rot = if (rotated) x2 else try rotateA16Rows(s, if (promote) promoted else x2);
+        const x_rot = if (rotated) x2 else try rotateA16Rows(s, if (promote) promoted else x2, k_offset);
         defer if (!rotated) {
             _ = mlx.mlx_array_free(x_rot);
         };
@@ -935,7 +938,7 @@ fn linearImpl(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         return try reshapeToLeading(s, y2, xsh, wi.n);
     }
 
-    const qa = if (wi.is_g1) try quantizeG1(s, x2, rotated) else try quantizeRows(s, x2, false);
+    const qa = if (wi.is_g1) try quantizeG1(s, x2, rotated, k_offset) else try quantizeRows(s, x2, false, k_offset);
     defer qa.deinit();
     const y2 = try linearPreQuant(s, qa, w, sc, output orelse dt);
     return try reshapeToLeading(s, y2, xsh, wi.n);
@@ -987,7 +990,7 @@ pub fn linearShared(
 
     const small_m_limit: c_int = if (any_g1 and !any_v1) 8 else 4;
     if (rows <= small_m_limit or !nax_gate.verifyQmmNaxAvailable()) {
-        const x_rot = try rotateA16Rows(s, x2);
+        const x_rot = try rotateA16Rows(s, x2, .zero);
         defer _ = mlx.mlx_array_free(x_rot);
         for (ws, scs, 0..) |w, sc, i| {
             const wi = try validateWeight(w, sc, k);
@@ -1003,9 +1006,9 @@ pub fn linearShared(
         return;
     }
 
-    const qa_g1: ?QuantizedActivation = if (any_g1) try quantizeRowsG1(s, x2) else null;
+    const qa_g1: ?QuantizedActivation = if (any_g1) try quantizeRowsG1(s, x2, .zero) else null;
     defer if (qa_g1) |qa| qa.deinit();
-    const qa_v1: ?QuantizedActivation = if (any_v1) try quantizeRows(s, x2, false) else null;
+    const qa_v1: ?QuantizedActivation = if (any_v1) try quantizeRows(s, x2, false, .zero) else null;
     defer if (qa_v1) |qa| qa.deinit();
     for (ws, scs, 0..) |w, sc, i| {
         const wi = try validateWeight(w, sc, k);
@@ -1115,7 +1118,7 @@ pub fn scoreShortlist(
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ 1, k }, 2, s));
 
-    const x_rot = try rotateA16Rows(s, x2);
+    const x_rot = try rotateA16Rows(s, x2, .zero);
     defer _ = mlx.mlx_array_free(x_rot);
 
     const wc = try ensureContiguous(s, w);
@@ -1185,15 +1188,20 @@ fn cpuFwht128Inplace(buf: []f32) void {
     for (buf) |*v| v.* *= norm;
 }
 
-fn cpuRotateRow(src: []const f32, dst: []f32) void {
+fn cpuRotateRowOffset(src: []const f32, dst: []f32, k_offset: KGrainOffset) void {
     std.debug.assert(src.len == dst.len and src.len % 128 == 0);
+    const k_base: usize = @intCast(k_offset.elements());
     for (0..src.len) |k| {
-        dst[k] = src[k] * cpuSm64Sign(k);
+        dst[k] = src[k] * cpuSm64Sign(k_base + k);
     }
     var blk: usize = 0;
     while (blk < src.len) : (blk += 128) {
         cpuFwht128Inplace(dst[blk .. blk + 128]);
     }
+}
+
+fn cpuRotateRow(src: []const f32, dst: []f32) void {
+    cpuRotateRowOffset(src, dst, .zero);
 }
 
 fn cpuRint(x: f32) f32 {
@@ -1611,7 +1619,7 @@ test "fast6_dense: W6A16 GEMV parity M=1..4 across bf16/f16, aligned and unalign
                 al.free(inp.f32_host);
             }
 
-            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
 
             try testing.expectEqualSlices(c_int, &[_]c_int{ 1, @intCast(c.m), @intCast(c.n) }, mlx.getShape(y));
@@ -1661,14 +1669,14 @@ test "fast6_dense: W6A8 Metal 4 NAX verify & prefill parity M=8,32,128,256 acros
                 al.free(inp.f32_host);
             }
 
-            const qa = try quantizeRows(s, inp.arr, false);
+            const qa = try quantizeRows(s, inp.arr, false, .zero);
             defer qa.deinit();
             const y_f32 = try linearPreQuant(s, qa, wt.w_arr, wt.sc_arr, .float32);
             defer _ = mlx.mlx_array_free(y_f32);
             const got_f32 = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
             defer al.free(got_f32);
 
-            const y_dt = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            const y_dt = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y_dt);
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y_dt));
             const got_dt = try test_support.evalToF32(al, y_dt, c.m * c.n, s);
@@ -1730,7 +1738,7 @@ test "fast6_dense: linearShared matches individual linear across M=1, M=16, M=12
         try linearShared(s, inp.arr, &ws, &scs, &shared_outs);
 
         for (0..3) |i| {
-            const single = try linear(s, inp.arr, ws[i], scs[i]);
+            const single = try linear(s, inp.arr, ws[i], scs[i], .zero);
             defer _ = mlx.mlx_array_free(single);
             try testing.expectEqualSlices(c_int, mlx.getShape(single), mlx.getShape(shared_outs[i]));
             const g_sh = try test_support.evalToF32(al, shared_outs[i], m * ns[i], s);
@@ -1760,7 +1768,7 @@ test "fast6_dense: 3D batched quantizeRows + linearPreQuant parity" {
         al.free(inp.f32_host);
     }
 
-    const qa = try quantizeRows(s, inp.arr, false);
+    const qa = try quantizeRows(s, inp.arr, false, .zero);
     defer qa.deinit();
     try testing.expectEqual(@as(c_int, @intCast(b)), qa.batch);
     try testing.expectEqual(@as(c_int, @intCast(m)), qa.rows);
@@ -1798,7 +1806,7 @@ test "fast6_dense: non-NAX fallback parity for linear and linearPreQuant" {
     defer scope.end();
     try testing.expect(!nax_gate.verifyQmmNaxAvailable());
 
-    const y_w6a16 = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+    const y_w6a16 = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
     defer _ = mlx.mlx_array_free(y_w6a16);
     const got16 = try test_support.evalToF32(al, y_w6a16, m * n, s);
     defer al.free(got16);
@@ -1807,7 +1815,7 @@ test "fast6_dense: non-NAX fallback parity for linear and linearPreQuant" {
     for (ref16) |*v| v.* = roundToDtypeF32(v.*, .float16);
     try testing.expect(cpuRelL2(got16, ref16) < 2.0e-4);
 
-    const qa = try quantizeRows(s, inp.arr, false);
+    const qa = try quantizeRows(s, inp.arr, false, .zero);
     defer qa.deinit();
     const y_w6a8 = try linearPreQuant(s, qa, wt.w_arr, wt.sc_arr, .float32);
     defer _ = mlx.mlx_array_free(y_w6a8);
@@ -1835,7 +1843,7 @@ test "fast6_dense: lm_head-width N=248320 M=1 W6A16 GEMV parity" {
         al.free(inp.f32_host);
     }
 
-    const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+    const y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
     defer _ = mlx.mlx_array_free(y);
     try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1, @intCast(n) }, mlx.getShape(y));
 
@@ -1877,7 +1885,7 @@ test "fast6_dense: dequantizeChunk H128^-1 parity vs full linear" {
     defer _ = mlx.mlx_array_free(dense_y);
     try mlx.check(mlx.mlx_matmul(&dense_y, inp.arr, dqt, s));
 
-    const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+    const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
     defer _ = mlx.mlx_array_free(full_y);
 
     const got_dq = try test_support.evalToF32(al, dense_y, @intCast(r1 - r0), s);
@@ -1910,7 +1918,7 @@ test "fast6_dense: scoreShortlist exact parity vs linear across bf16/f16, u32/i3
             al.free(inp.f32_host);
         }
 
-        const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+        const full_y = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(full_y);
         const full_f32 = try test_support.evalToF32(al, full_y, n, s);
         defer al.free(full_f32);
@@ -2147,11 +2155,11 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
             }
 
             const y = if (m == 17 and si == 0 and nax_gate.verifyQmmNaxAvailable()) blk: {
-                const qa = try quantizeRowsG1(s, inp.arr);
+                const qa = try quantizeRowsG1(s, inp.arr, .zero);
                 defer qa.deinit();
                 try testing.expectEqual(32, qa.rpad);
                 break :blk try linearPreQuant(s, qa, wt.w_arr, wt.sc_arr, dt);
-            } else try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            } else try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
             try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(m), @intCast(sh.n) }, mlx.getShape(y));
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
@@ -2160,7 +2168,7 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
             defer al.free(got);
 
             if (m <= 8) {
-                const rotated = try rotateA16Rows(s, inp.arr);
+                const rotated = try rotateA16Rows(s, inp.arr, .zero);
                 defer _ = mlx.mlx_array_free(rotated);
                 const wi = try validateWeight(wt.w_arr, wt.sc_arr, @intCast(sh.k));
                 const separate = try gemvG1W6A16(s, rotated, wt.w_arr, wt.sc_arr, wi, @intCast(m), dt);
@@ -2252,9 +2260,9 @@ test "fast6_dense: FAST6-G1 linearShared, dequantizeChunk, scoreShortlist, and n
             for (shared_outs) |a| _ = mlx.mlx_array_free(a);
         }
 
-        const y0 = try linear(s, inp.arr, w0.w_arr, w0.sc_arr);
+        const y0 = try linear(s, inp.arr, w0.w_arr, w0.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y0);
-        const y1 = try linear(s, inp.arr, w1.w_arr, w1.sc_arr);
+        const y1 = try linear(s, inp.arr, w1.w_arr, w1.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y1);
 
         const g0 = try test_support.evalToF32(al, shared_outs[0], m * n0, s);
@@ -2280,7 +2288,7 @@ test "fast6_dense: FAST6-G1 linearShared, dequantizeChunk, scoreShortlist, and n
             _ = mlx.mlx_array_free(inp.arr);
             al.free(inp.f32_host);
         }
-        const full_y = try linear(s, inp.arr, w0.w_arr, w0.sc_arr);
+        const full_y = try linear(s, inp.arr, w0.w_arr, w0.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(full_y);
         const full_f32 = try test_support.evalToF32(al, full_y, n0, s);
         defer al.free(full_f32);
@@ -2305,7 +2313,7 @@ test "fast6_dense: FAST6-G1 linearShared, dequantizeChunk, scoreShortlist, and n
             _ = mlx.mlx_array_free(inp.arr);
             al.free(inp.f32_host);
         }
-        const full_y = try linear(s, inp.arr, w0.w_arr, w0.sc_arr);
+        const full_y = try linear(s, inp.arr, w0.w_arr, w0.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(full_y);
         const full_f32 = try test_support.evalToF32(al, full_y, n0, s);
         defer al.free(full_f32);
@@ -2331,7 +2339,7 @@ test "fast6_dense: FAST6-G1 linearShared, dequantizeChunk, scoreShortlist, and n
             _ = mlx.mlx_array_free(inp.arr);
             al.free(inp.f32_host);
         }
-        const qa = try quantizeRowsG1(s, inp.arr);
+        const qa = try quantizeRowsG1(s, inp.arr, .zero);
         defer qa.deinit();
         const y = try linearPreQuant(s, qa, w0.w_arr, w0.sc_arr, .float16);
         defer _ = mlx.mlx_array_free(y);
@@ -2393,9 +2401,9 @@ test "fast6_dense: linearRotated matches FAST6-G1 linear byte for byte" {
         const input = try makeSyntheticInput(al, s, &.{ rows, 128 }, dt, 75);
         defer al.free(input.f32_host);
         defer _ = mlx.mlx_array_free(input.arr);
-        const rot = try rotateA16Rows(s, input.arr);
+        const rot = try rotateA16Rows(s, input.arr, .zero);
         defer _ = mlx.mlx_array_free(rot);
-        const expected = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+        const expected = try linear(s, input.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(expected);
         const got = try linearRotated(s, rot, wt.w_arr, wt.sc_arr);
         defer _ = mlx.mlx_array_free(got);
@@ -2424,7 +2432,7 @@ test "fast6_dense: FAST6-G1 SG8x8 BF16 partial M and uneven K splits" {
     const input = try makeSyntheticInput(al, s, &.{ 7, k }, .bfloat16, 77);
     defer al.free(input.f32_host);
     defer _ = mlx.mlx_array_free(input.arr);
-    const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+    const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr, .zero);
     defer _ = mlx.mlx_array_free(y);
     const got = try test_support.evalToF32(al, y, 7 * n, s);
     defer al.free(got);
@@ -2452,7 +2460,7 @@ test "fast6_dense: FAST6-G1 split K partial row tile and uneven groups" {
         const input = try makeSyntheticInput(al, s, &.{ m, k }, .bfloat16, 79);
         defer al.free(input.f32_host);
         defer _ = mlx.mlx_array_free(input.arr);
-        const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr);
+        const y = try linear(s, input.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y);
         const got = try test_support.evalToF32(al, y, m * n, s);
         defer al.free(got);
@@ -2701,7 +2709,7 @@ test "fast6_dense: non-NAX sg8x8_f16 matches CPU ref for M=1..8 and tail N" {
             const y = if (c.dt == .bfloat16 and c.out_dt == .float32)
                 try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr)
             else
-                try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+                try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
             const got = try test_support.evalToF32(al, y, m * c.n, s);
             defer al.free(got);
@@ -2791,7 +2799,7 @@ test "fast6_dense: non-NAX BM_V=1 tg_book parity across bf16/f16/f32, bf16->f32,
         const y = if (c.dt == .bfloat16 and c.out_dt == .float32)
             try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr)
         else
-            try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
         defer _ = mlx.mlx_array_free(y);
         const got = try test_support.evalToF32(al, y, c.n, s);
         defer al.free(got);
@@ -2858,7 +2866,7 @@ test "fast6_dense: non-NAX BM_V=1 NR2 parity across bf16/f16/f32, bf16->f32, and
             const y = if (d.dt == .bfloat16 and d.out_dt == .float32)
                 try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr)
             else
-                try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+                try linear(s, inp.arr, wt.w_arr, wt.sc_arr, .zero);
             defer _ = mlx.mlx_array_free(y);
             try testing.expectEqual(d.out_dt, mlx.mlx_array_dtype(y));
             try testing.expectEqualSlices(c_int, &.{ 1, @intCast(sh.n) }, mlx.getShape(y));
@@ -2868,6 +2876,135 @@ test "fast6_dense: non-NAX BM_V=1 NR2 parity across bf16/f16/f32, bf16->f32, and
             defer al.free(ref);
             const tol: f32 = if (d.out_dt == .bfloat16) 8.0e-3 else 1.5e-3;
             try testing.expect(cpuRelL2(ref, got) < tol);
+        }
+    }
+}
+
+test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {
+    var resolved: custom.Resolved = undefined;
+    for ([_]custom.Dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const ins = [_]custom.RuntimeInput{
+            .{ .name = "x", .dtype = dt },
+            .{ .name = "M_size", .dtype = .int32, .scalar = true },
+            .{ .name = "RPAD_size", .dtype = .int32, .scalar = true },
+        };
+        const t_arg = custom.RuntimeTarg{ .name = "T", .value = .{ .dtype = dt } };
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_quant_a8", &ins, &.{ .int8, .float32 }, &.{t_arg}, &resolved));
+        for ([_]u32{ 0, 768, 2048, 6144 }) |k_lo| {
+            const k_off = try KGrainOffset.checkedFromElements(k_lo);
+            try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_quant_a8", &ins, &.{ .int8, .float32 }, &.{
+                t_arg,
+                .{ .name = "ROTATED", .value = .{ .int = 0 } },
+                .{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } },
+            }, &resolved));
+        }
+    }
+}
+
+test "fast6_dense: KGrainOffset native G1 quantize and linear parity across k_offset=0,768,2048,6144,8064" {
+    try @import("tensor/api.zig").requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const al = testing.allocator;
+
+    const k_cases = [_]u32{ 0, 768, 2048, 6144, 8064 };
+    const k: usize = 512;
+    const n: usize = 256;
+    const wt = try makeSyntheticFast6G1Weight(al, n, k, 0x6F01);
+    defer wt.deinit(al);
+
+    for (k_cases, 0..) |k_lo, ki| {
+        const k_off = try KGrainOffset.checkedFromElements(k_lo);
+        const k_base: usize = @intCast(k_off.elements());
+
+        var sf_f32: [k]f32 = undefined;
+        for (&sf_f32, 0..) |*slot, j| {
+            slot.* = if (cpuSm64Sign(j) == cpuSm64Sign(k_base + j)) 1.0 else -1.0;
+        }
+        const sf_arr_f32 = try mlx.newData(&sf_f32, &.{ 1, @intCast(k) }, .float32);
+        defer _ = mlx.mlx_array_free(sf_arr_f32);
+        var sf_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sf_bf);
+        try mlx.check(mlx.mlx_astype(&sf_bf, sf_arr_f32, .bfloat16, s));
+
+        // Cover M=1, 4, 8 (W6A16 GEMV/SG8x8 via rotateA16Rows) and M=16, 65 (A8 NAX via quantizeRowsG1 / non-NAX smat).
+        for ([_]usize{ 1, 4, 8, 16, 65 }) |m| {
+            const inp = try makeSyntheticInput(al, s, &.{ @intCast(m), @intCast(k) }, .bfloat16, 0x6F20 + ki * 31 + m);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+            var x_fixed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_fixed);
+            try mlx.check(mlx.mlx_multiply(&x_fixed, inp.arr, sf_bf, s));
+
+            // 1. quantizeRowsG1 bit-exact parity vs legacy sign_fix + quantizeRowsG1(.zero).
+            const qa_n = try quantizeRowsG1(s, inp.arr, k_off);
+            defer qa_n.deinit();
+            const qa_l = try quantizeRowsG1(s, x_fixed, .zero);
+            defer qa_l.deinit();
+            const q_n = try test_support.evalToF32(al, qa_n.xq, @intCast(qa_n.rpad * qa_n.k), s);
+            defer al.free(q_n);
+            const q_l = try test_support.evalToF32(al, qa_l.xq, @intCast(qa_l.rpad * qa_l.k), s);
+            defer al.free(q_l);
+            try testing.expectEqualSlices(f32, q_l, q_n);
+            const xs_n = try test_support.evalToF32(al, qa_n.xs, @intCast(qa_n.rpad), s);
+            defer al.free(xs_n);
+            const xs_l = try test_support.evalToF32(al, qa_l.xs, @intCast(qa_l.rpad), s);
+            defer al.free(xs_l);
+            try testing.expectEqualSlices(f32, xs_l, xs_n);
+
+            // 2. Full FAST6-G1 linear bit-exact parity vs legacy sign_fix + linear(.zero).
+            const y_n = try linear(s, inp.arr, wt.w_arr, wt.sc_arr, k_off);
+            defer _ = mlx.mlx_array_free(y_n);
+            const y_l = try linear(s, x_fixed, wt.w_arr, wt.sc_arr, .zero);
+            defer _ = mlx.mlx_array_free(y_l);
+            const got = try test_support.evalToF32(al, y_n, m * n, s);
+            defer al.free(got);
+            const leg = try test_support.evalToF32(al, y_l, m * n, s);
+            defer al.free(leg);
+            try testing.expectEqualSlices(f32, leg, got);
+
+            // 3. Also verify against FP64 unsharded SplitMix64(k_lo + j) + FWHT128 + dot reference.
+            const ref = try al.alloc(f32, m * n);
+            defer al.free(ref);
+            var rot: [k]f32 = undefined;
+            if (m > 8 and nax_gate.verifyQmmNaxAvailable()) {
+                var xq_cpu: [k]i8 = undefined;
+                for (0..m) |row| {
+                    cpuRotateRowOffset(inp.f32_host[row * k ..][0..k], &rot, k_off);
+                    var amax: f32 = 0.0;
+                    for (rot) |v| amax = @max(amax, @abs(v));
+                    const xs: f32 = if (amax > 0.0) @max(amax / 127.0, 1e-20) else 0.0;
+                    const inv_s: f32 = if (xs > 0.0) 1.0 / xs else 0.0;
+                    for (rot, 0..) |v, j| {
+                        xq_cpu[j] = if (xs > 0.0) @intFromFloat(std.math.clamp(cpuRint(v * inv_s), -127.0, 127.0)) else 0;
+                    }
+                    for (0..n) |n_idx| {
+                        var acc: i32 = 0;
+                        const w_row = wt.w_dec[n_idx * k ..][0..k];
+                        for (0..k) |j| acc += @as(i32, xq_cpu[j]) * @as(i32, w_row[j]);
+                        ref[row * n + n_idx] = roundToDtypeF32(@as(f32, @floatFromInt(acc)) * (xs * wt.ws_row[n_idx]), .bfloat16);
+                    }
+                }
+                try testing.expect(cpuRelL2(got, ref) < 1e-2);
+            } else {
+                for (0..m) |row| {
+                    cpuRotateRowOffset(inp.f32_host[row * k ..][0..k], &rot, k_off);
+                    for (&rot) |*v| v.* = roundToDtypeF32(v.*, .bfloat16);
+                    for (0..n) |n_idx| {
+                        var acc: f64 = 0.0;
+                        const w_row = wt.w_dec[n_idx * k ..][0..k];
+                        for (0..k) |j| acc += @as(f64, rot[j]) * @as(f64, @floatFromInt(w_row[j]));
+                        ref[row * n + n_idx] = roundToDtypeF32(@floatCast(acc * @as(f64, wt.ws_row[n_idx])), .bfloat16);
+                    }
+                }
+                try testing.expect(cpuRelL2(got, ref) < 8e-3);
+            }
         }
     }
 }
