@@ -4,6 +4,7 @@
 //! experts are `mxfp4` banks with separate gate and up, the shared expert and the trunk are `mxfp8`.
 const std = @import("std");
 const arch_msl = @import("msl.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 const build_options = @import("build_options");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
@@ -2351,22 +2352,25 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
     return attnFusedLaunch(sc, def, sink, q, keys, &.{comp}, wp, window, K, if (K > 0) dim(comp_rows, 0) else 0, picks, scale, out_dt, &.{}, epi);
 }
 
-/// Whether `dsv41_dequant_comp_fp4`'s 32-channel sweep supports `(d, group)` (`G` in `{8, 16}` or a multiple of `32`).
+/// Whether `dsv41_dequant_comp_fp4`'s 32-channel sweep supports `(d, group)` (`D` in `{256, 512}`, `G` in `{8, 16}` or a multiple of `32`).
 pub fn dequantCompFp4GroupFits(d: usize, group: usize) bool {
-    return d > 0 and d % 32 == 0 and (group == 8 or group == 16 or (group >= 32 and group % 32 == 0)) and d % group == 0;
+    return kernel_contracts.DequantCompFp4.groupFits(d, group);
 }
 
 /// Unpacks a packed FP4 compressed KV table (`codes [nc, d/2]`, `scales [nc, d/group]`) into a BF16/F16 table
 /// `[nc, d]` in one coalesced sweep, bit-exact with `dsv41_attn_nax_fp4_kt32`'s inline decode.
 pub fn dequantCompFp4(sc: *Scope, codes: A, scales: A, d: usize, group: usize, mode: qat_mod.Qat, dt: mlx.mlx_dtype) !A {
+    if (mode == .fp8_ue8m0) return error.TensorShape;
+    const pack_mode = qat_mod.packMode(mode);
+    if (!kernel_contracts.DequantCompFp4.fits(d, group, pack_mode)) return error.TensorShape;
     const nc = dim(codes, 0);
-    if (nc == 0 or dim(codes, 1) * 2 != d or !dequantCompFp4GroupFits(d, group)) return error.TensorShape;
+    if (nc == 0 or dim(codes, 1) * 2 != d) return error.TensorShape;
     const total = nc * (d / 32);
     var comp_bf: [1]A = undefined;
     try launch(sc, &dequant_comp_fp4_def, &.{ codes, scales }, &.{.{ .shape = &.{ ci(nc), ci(d) }, .dt = dt }}, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 }, &.{
         .{ .name = "D", .v = ci(d) },
         .{ .name = "G", .v = ci(group) },
-        .{ .name = "MODE", .v = qat_mod.packMode(mode) },
+        .{ .name = "MODE", .v = pack_mode },
     }, &.{.{ .name = "T", .dt = dt }}, &comp_bf);
     return comp_bf[0];
 }

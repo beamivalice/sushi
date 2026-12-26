@@ -182,7 +182,18 @@ fn normalizePixel(v: u8) f32 {
 
 /// One image's ViT patches: f32 bytes of `[grid_h * grid_w, 3 * patch * patch]` in `(c, py, px)` order,
 /// row-major over the grid. `h`/`w` are the canvas in pixels.
-pub const Pixels = struct { bytes: []u8, h: u32, w: u32, grid_h: u32, grid_w: u32 };
+pub const Pixels = struct {
+    bytes: []u8,
+    h: u32,
+    w: u32,
+    grid_h: u32,
+    grid_w: u32,
+
+    /// Unaligned f32 view over `bytes` (`bytes` stays `align(1)` `[]u8` for `chat.ImageData.pixels` free compatibility).
+    pub fn floats(self: Pixels) []align(1) const f32 {
+        return @as([*]align(1) const f32, @ptrCast(self.bytes.ptr))[0 .. self.bytes.len / @sizeOf(f32)];
+    }
+};
 
 /// `load_image` for `rgb` (HWC u8): plan, letterbox (or stretch), normalize, patchify. Caller owns `bytes`.
 pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, v: Processor) !Pixels {
@@ -1381,7 +1392,7 @@ test "dsv41 vision: patches hold the letterboxed image in (c, py, px) order and 
     defer a.free(px.bytes);
     try testing.expectEqual(@as(u32, 1), px.grid_h);
     try testing.expectEqual(@as(u32, 2), px.grid_w);
-    const f = @as([*]const f32, @ptrCast(@alignCast(px.bytes.ptr)))[0 .. px.bytes.len / 4];
+    const f = px.floats();
     try testing.expectEqual(@as(usize, 2 * 588), f.len);
     try testing.expectApproxEqAbs(@as(f32, 1.0), f[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 51.0 / 255.0 * 2.0 - 1.0), f[196], 1e-6);
@@ -1390,11 +1401,25 @@ test "dsv41 vision: patches hold the letterboxed image in (c, py, px) order and 
     // A 28x7 image lands in a 28x14 canvas centered (rows 4..10): the rows above and below are the fill.
     const small = try preprocess(a, rgb[0 .. 28 * 7 * 3], 7, 28, v);
     defer a.free(small.bytes);
-    const g = @as([*]const f32, @ptrCast(@alignCast(small.bytes.ptr)))[0 .. small.bytes.len / 4];
+    const g = small.floats();
     try testing.expectEqual(@as(u32, 2), small.grid_w);
     try testing.expectApproxEqAbs(normalizePixel(127), g[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 1.0), g[4 * 14], 1e-6);
     try testing.expectApproxEqAbs(normalizePixel(127), g[11 * 14], 1e-6);
+}
+
+test "dsv41 vision: Pixels.floats reads misaligned align(1) byte slices without alignment panic" {
+    const want = [_]f32{ -1.0, 0.25, 0.5, 1.0 };
+    var backing: [1 + want.len * @sizeOf(f32)]u8 align(4) = @splat(0xAA);
+    const misaligned = backing[1..];
+    try testing.expectEqual(@as(usize, 1), @intFromPtr(misaligned.ptr) % @alignOf(f32));
+    @memcpy(misaligned, std.mem.sliceAsBytes(&want));
+    const px = Pixels{ .bytes = misaligned, .h = 14, .w = 14, .grid_h = 1, .grid_w = 1 };
+    const got = px.floats();
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
 }
 
 test "dsv41 vision: vectorized preprocess matches scalar reference across interior and letterboxed patches" {
@@ -1421,7 +1446,7 @@ test "dsv41 vision: vectorized preprocess matches scalar reference across interi
 
         const px = try preprocess(a, rgb, tc.h, tc.w, proc);
         defer a.free(px.bytes);
-        const got = @as([*]const f32, @ptrCast(@alignCast(px.bytes.ptr)))[0 .. px.bytes.len / @sizeOf(f32)];
+        const got = px.floats();
 
         const resized: ?[]u8 = if (box.rw == tc.w and box.rh == tc.h)
             null
@@ -1518,7 +1543,7 @@ test "dsv41 vision: the processor's patches equal the reference's, bf16 for bf16
         try testing.expectEqual(@as(u32, @intCast(grid[1])), px.grid_w);
         try testing.expectEqual(@as(usize, @intCast(grid[2] * grid[3])), llmCells(px.grid_h, 3) * llmCells(px.grid_w, 3));
         const want_arr = try fixtureTensor(&fx, case, "patches");
-        const got = @as([*]const f32, @ptrCast(@alignCast(px.bytes.ptr)))[0 .. px.bytes.len / 4];
+        const got = px.floats();
         try testing.expectEqual(mlx.mlx_array_size(want_arr), got.len);
         const want = mlx.mlx_array_data_float32(want_arr).?[0..got.len];
         var worst: f32 = 0;
