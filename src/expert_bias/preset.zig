@@ -42,10 +42,9 @@ pub const AutoBounds = struct {
 };
 
 /// Preset-to-delta mapping for `--expert-cache-bias`.
-/// `verylow` retains a transitional default (`0.20`) during Wave B1 so existing arch files compile until Wave B2/B3
-/// replaces per-arch scales with `CacheBiasScale.unified`.
+/// Every field is non-defaulted; all MoE architectures share `CacheBiasScale.unified`.
 pub const CacheBiasScale = struct {
-    verylow: f32 = 0.20,
+    verylow: f32,
     low: f32,
     medium: f32,
     high: f32,

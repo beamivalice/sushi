@@ -23,6 +23,7 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const meta = @import("meta.zig");
 const arch_state_mod = @import("handle.zig");
 const arch_admission = @import("config.zig");
+const arch_vtable = @import("vtable.zig");
 const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -38,8 +39,22 @@ pub const ExpertStreamParts = struct {
 pub const ExpertEngineOpts = struct {
     defer_resident_load: bool = false,
     catalog: ?*const catalog_mod.CheckpointCatalog = null,
-    score_kind: expert_bias_math.RouterScoreKind = .pre_softmax_logit,
+    score_kind: ?expert_bias_math.RouterScoreKind = null,
 };
+
+/// Resolves the arch's `RouterScoreKind` from `ExpertEngineOpts` override or `ArchVTable.config.router_score_kind`.
+pub fn resolveRouterScoreKind(
+    config: *const ModelConfig,
+    override: ?expert_bias_math.RouterScoreKind,
+) expert_bias_math.RouterScoreKind {
+    if (override) |kind| return kind;
+    if (arch_admission.tagOf(config)) |tag| {
+        if (arch_vtable.get(tag).config.router_score_kind) |f| {
+            if (f(config)) |kind| return kind;
+        }
+    }
+    return .pre_softmax_logit;
+}
 
 /// Opaque typed lifecycle slot for a model's `KvOffload` manager (symmetrical with `expert_stream`
 /// on `ModelHost`, zero arch imports, MLX-free).
@@ -246,11 +261,11 @@ pub fn newExpertEngineWithOptions(
         .tile_major = stream_traits.tile_major,
         .cache_bias = config.effectiveExpertCacheBias(),
         .cache_bias_label = if (stream_traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
-        .cache_bias_auto = if (stream_traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
-        .cache_bias_adaptive = if (stream_traits.cache_bias_auto) config.expertCacheBiasAdaptive() else false,
+        .cache_bias_auto = if (stream_traits.cache_bias) config.expertCacheBiasAuto() else false,
+        .cache_bias_adaptive = if (stream_traits.cache_bias) config.expertCacheBiasAdaptive() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
-        .score_kind = engine_opts.score_kind,
+        .score_kind = resolveRouterScoreKind(config, engine_opts.score_kind),
         .bias_scale = arch_admission.cacheBiasScale(config) orelse expert_bias_preset.CacheBiasScale.unified,
     });
     return engine;
@@ -387,4 +402,23 @@ test "ModelHost: rejects unsupported model_type cleanly and deinit frees standal
     host.deinit();
     try std.testing.expect(destroyed);
     try std.testing.expect(host.kv_offload == null);
+}
+
+test "resolveRouterScoreKind resolves from vtable and honors explicit override" {
+    const t = std.testing;
+    const hy4_stq = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
+    if (arch_admission.tagOf(&hy4_stq) != null) {
+        try t.expectEqual(expert_bias_math.RouterScoreKind.positive_score_with_bias, resolveRouterScoreKind(&hy4_stq, null));
+        try t.expectEqual(expert_bias_math.RouterScoreKind.signed_logit_with_bias, resolveRouterScoreKind(&hy4_stq, .signed_logit_with_bias));
+        const hy4_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        try t.expectEqual(expert_bias_math.RouterScoreKind.pre_softmax_logit, resolveRouterScoreKind(&hy4_bf16, null));
+    }
+    const ds_stq = ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4 };
+    if (arch_admission.tagOf(&ds_stq) != null) {
+        try t.expectEqual(expert_bias_math.RouterScoreKind.positive_score_with_bias, resolveRouterScoreKind(&ds_stq, null));
+    }
+    const qw_stq = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4 };
+    if (arch_admission.tagOf(&qw_stq) != null) {
+        try t.expectEqual(expert_bias_math.RouterScoreKind.pre_softmax_logit, resolveRouterScoreKind(&qw_stq, null));
+    }
 }

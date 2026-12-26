@@ -260,3 +260,110 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41 and qwen4
         try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);
     }
 }
+
+test "every expert-cache-bias arch binds a sealed ExpertBiasToken, unified scale, mandatory auto, and RouterScoreKind" {
+    const testing = std.testing;
+    const model = @import("../model.zig");
+    const model_settings = @import("../model_settings.zig");
+    const arch_flags = @import("flags.zig");
+    const vtable = @import("vtable.zig");
+    const eb_contract = @import("../expert_bias/contract.zig");
+    const eb_preset = @import("../expert_bias/preset.zig");
+
+    const saved = model_settings.shared().expert_cache_bias_flag;
+    defer model_settings.shared().expert_cache_bias_flag = saved;
+    model_settings.shared().expert_cache_bias_flag = .{ .preset = .auto };
+
+    inline for (tags) |t| {
+        const M = Mod(t);
+        const vt = vtable.get(t);
+        const has_scale = vt.config.cache_bias_scale != null;
+        const has_tok = vt.config.expert_bias_token != null;
+        const has_kind = vt.config.router_score_kind != null;
+        try testing.expectEqual(has_scale, has_tok);
+        try testing.expectEqual(has_scale, has_kind);
+        if (comptime @hasDecl(M, "ExpertBiasSpec")) {
+            comptime eb_contract.verifyBound(M.ExpertBiasSpec, M.expert_bias_token);
+            try testing.expect(has_tok);
+            try testing.expect(vt.config.expert_bias_token.?.isValid());
+            try testing.expectEqual(eb_preset.CacheBiasScale.unified, vt.config.cache_bias_scale.?);
+            try testing.expectEqual(eb_preset.CacheBiasScale.unified, vt.config.expert_bias_token.?.preset_scale);
+        } else {
+            try testing.expect(!has_tok);
+            const cfg = model.ModelConfig{ .model_type = M.model_types[0] };
+            const es = vt.config.expert_stream(&cfg);
+            try testing.expect(!es.cache_bias);
+            try testing.expect(!es.cache_bias_auto);
+            try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) != null);
+        }
+    }
+
+    if (comptime @hasField(Tag, "dsv41")) {
+        const vt = vtable.get(.dsv41);
+        const stq = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4 };
+        const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&stq).?);
+        try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&mxfp4));
+        try testing.expect(vt.config.expert_stream(&stq).cache_bias);
+        try testing.expect(vt.config.expert_stream(&stq).cache_bias_auto);
+        try testing.expect(arch_flags.archFlagRefusal(&stq, .{}) == null);
+        try testing.expect(!vt.config.expert_stream(&mxfp4).cache_bias);
+        try testing.expect(arch_flags.archFlagRefusal(&mxfp4, .{}) != null);
+    }
+    if (comptime @hasField(Tag, "qwen4")) {
+        const vt = vtable.get(.qwen4);
+        for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |mt| {
+            const cfg = model.ModelConfig{ .model_type = mt, .expert_layout = .trellis_k4 };
+            try testing.expectEqual(eb_contract.RouterScoreKind.pre_softmax_logit, vt.config.router_score_kind.?(&cfg).?);
+            try testing.expect(vt.config.expert_stream(&cfg).cache_bias);
+            try testing.expect(vt.config.expert_stream(&cfg).cache_bias_auto);
+            try testing.expect(arch_flags.archFlagRefusal(&cfg, .{}) == null);
+        }
+    }
+    if (comptime @hasField(Tag, "mistral5")) {
+        const vt = vtable.get(.mistral5);
+        const M5Config = Mod(.mistral5).OwnConfig;
+        const m5_fx = registry.Fixtures("mistral5");
+        const bare = model.ModelConfig{ .model_type = "mistral5" };
+        try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&bare));
+
+        const nano_own = try M5Config.parseParamsJson(testing.allocator, m5_fx.config);
+        var nano = model.ModelConfig{ .model_type = "mistral5" };
+        M5Config.set(&nano, nano_own);
+        defer if (M5Config.ofMut(&nano)) |mc| mc.deinit(testing.allocator);
+        try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&nano).?);
+        try testing.expect(vt.config.expert_stream(&nano).cache_bias);
+        try testing.expect(vt.config.expert_stream(&nano).cache_bias_auto);
+        try testing.expect(arch_flags.archFlagRefusal(&nano, .{}) == null);
+
+        const flash_own = try M5Config.parseParamsJson(testing.allocator, m5_fx.flash_config);
+        var flash = model.ModelConfig{ .model_type = "mistral_large5" };
+        M5Config.set(&flash, flash_own);
+        defer if (M5Config.ofMut(&flash)) |mc| mc.deinit(testing.allocator);
+        try testing.expectEqual(eb_contract.RouterScoreKind.signed_logit_with_bias, vt.config.router_score_kind.?(&flash).?);
+        try testing.expect(vt.config.expert_stream(&flash).cache_bias);
+        try testing.expect(vt.config.expert_stream(&flash).cache_bias_auto);
+        try testing.expect(arch_flags.archFlagRefusal(&flash, .{}) == null);
+
+        var probe_own = try M5Config.parseParamsJson(testing.allocator, m5_fx.config);
+        probe_own.pack = .{ .hybrid_probe = true };
+        var probe = model.ModelConfig{ .model_type = "mistral5" };
+        M5Config.set(&probe, probe_own);
+        defer if (M5Config.ofMut(&probe)) |mc| mc.deinit(testing.allocator);
+        try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&probe));
+        try testing.expect(!vt.config.expert_stream(&probe).cache_bias);
+        try testing.expect(arch_flags.archFlagRefusal(&probe, .{}) != null);
+    }
+    if (comptime @hasField(Tag, "hy4flash")) {
+        const vt = vtable.get(.hy4flash);
+        const stq = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
+        const bf16 = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&stq).?);
+        try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&bf16));
+        try testing.expect(vt.config.expert_stream(&stq).cache_bias);
+        try testing.expect(vt.config.expert_stream(&stq).cache_bias_auto);
+        try testing.expect(arch_flags.archFlagRefusal(&stq, .{}) == null);
+        try testing.expect(!vt.config.expert_stream(&bf16).cache_bias);
+        try testing.expect(arch_flags.archFlagRefusal(&bf16, .{}) != null);
+    }
+}

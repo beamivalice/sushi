@@ -238,15 +238,12 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     if (config.engram_flags.rows != null and engramKind(config) == .none) return "--engram-cache-rows requires Engram tables";
     if (config.engram_flags.scales != null and engramKind(config) != .scaled) return "--engram-resident-scales requires Engram e8m0 scales";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
-    // `--expert-cache-bias auto` walks the auto profile's target mean; on an arch without per-layer auto
-    // calibration it would silently pin the medium scalar under a live label.
-    if (!traits.cache_bias_auto) {
+    // `--expert-cache-bias auto` is mandatory on every arch with `cache_bias = true` (enforced by
+    // `ExpertBiasSpec`); refuse only when the model has no cache-favoring pick at all.
+    if (!traits.cache_bias) {
         if (model_settings.shared().expert_cache_bias_flag) |f| {
             if (f == .preset and f.preset == .auto) {
-                return if (traits.cache_bias)
-                    "--expert-cache-bias auto has no effect on this model: it has no per-layer auto calibration; pick a fixed preset or drop the flag"
-                else
-                    "--expert-cache-bias auto has no effect on this model: it has no cache-favoring pick; drop the flag";
+                return "--expert-cache-bias auto has no effect on this model: it has no cache-favoring pick; drop the flag";
             }
         }
     }
@@ -300,7 +297,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .stq_experts = admission.expertStream(config).stq_experts,
         .prefetch = admission.expertStream(config).prefetch,
         .cache_bias = admission.expertStream(config).cache_bias,
-        .cache_bias_auto = admission.expertStream(config).cache_bias_auto,
+        .cache_bias_auto = admission.expertStream(config).cache_bias,
         .kv_choices = kvQuantChoices(config),
         .context_cap = config.contextCap(),
         .prefill_chunk_ceiling = @import("../settings_resolve.zig").chunkCeiling(config),
@@ -609,22 +606,53 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     }
 }
 
-test "--expert-cache-bias auto is refused without cache_bias_auto and tailored when cache_bias is also false" {
+test "--expert-cache-bias auto is refused only when cache_bias is false and vtable binds ExpertBiasToken" {
+    const eb_contract = @import("../expert_bias/contract.zig");
+    const eb_preset = @import("../expert_bias/preset.zig");
     const saved = model_settings.shared().expert_cache_bias_flag;
     defer model_settings.shared().expert_cache_bias_flag = saved;
     model_settings.shared().expert_cache_bias_flag = .{ .preset = .auto };
-    // `cache_bias = false`: omit "pick a fixed preset".
+
+    // Every registered arch with `cache_bias_scale` must bind a sealed `ExpertBiasToken`, unified scale, and `router_score_kind`.
+    for (std.meta.tags(meta.Tag)) |tag| {
+        const vt = vtable.get(tag);
+        const has_scale = vt.config.cache_bias_scale != null;
+        try testing.expectEqual(has_scale, vt.config.expert_bias_token != null);
+        try testing.expectEqual(has_scale, vt.config.router_score_kind != null);
+        if (vt.config.expert_bias_token) |tok| {
+            try testing.expect(tok.isValid());
+            try testing.expectEqual(eb_preset.CacheBiasScale.unified, vt.config.cache_bias_scale.?);
+            try testing.expectEqual(eb_preset.CacheBiasScale.unified, tok.preset_scale);
+        }
+    }
+
+    // `cache_bias = false`: refused with the "no cache-favoring pick" reason.
     if (built("deepseek_v41")) {
         const cfg = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
         const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
-        try testing.expect(std.mem.indexOf(u8, why, "no cache-favoring pick") != null);
-        try testing.expect(std.mem.indexOf(u8, why, "pick a fixed preset") == null);
+        try testing.expectEqualStrings("--expert-cache-bias auto has no effect on this model: it has no cache-favoring pick; drop the flag", why);
+        try testing.expect(!settingsFit(&cfg).cache_bias_auto);
     }
-    // `cache_bias_auto = true`: allowed.
-    for ([_][]const u8{ "deepseek_v41", "qwen4_exp" }) |arch| {
+    if (built("hy_v4_flash")) {
+        const cfg = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
+        try testing.expectEqualStrings("--expert-cache-bias auto has no effect on this model: it has no cache-favoring pick; drop the flag", why);
+        try testing.expect(!settingsFit(&cfg).cache_bias_auto);
+        const vt = vtable.get(arch_config.tagOf(&cfg).?);
+        try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), vt.config.router_score_kind.?(&cfg));
+    }
+    // `cache_bias = true`: `auto` is mandatory and never refused.
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe", "mistral5", "hy_v4_flash" }) |arch| {
         if (!built(arch)) continue;
         const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .trellis_k4 };
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        try testing.expect(settingsFit(&cfg).cache_bias);
+        try testing.expect(settingsFit(&cfg).cache_bias_auto);
+    }
+    if (built("hy_v4_flash")) {
+        const cfg = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
+        const vt = vtable.get(arch_config.tagOf(&cfg).?);
+        try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, vt.config.router_score_kind.?(&cfg).?);
     }
 }
 
