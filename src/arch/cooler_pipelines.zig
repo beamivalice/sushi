@@ -2445,7 +2445,7 @@ test "cooler_pipelines: KernelEnv EnumArray and getEnv resolve canonical-over-le
     }
 
     const entry = recipe_env.get(.trellis_gemm_win);
-    const saved_canon = if (std.c.getenv(entry.canonical)) |v| try t.allocator.dupeZ(u8, std.mem.span(v)) else null;
+    const saved_canon = if (std.c.getenv(entry.canonical)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer {
         if (saved_canon) |s| {
             _ = env.setenv(entry.canonical, s.ptr, 1);
@@ -2455,7 +2455,7 @@ test "cooler_pipelines: KernelEnv EnumArray and getEnv resolve canonical-over-le
         }
     }
     const leg = entry.legacy.?;
-    const saved_leg = if (std.c.getenv(leg)) |v| try t.allocator.dupeZ(u8, std.mem.span(v)) else null;
+    const saved_leg = if (std.c.getenv(leg)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
     defer {
         if (saved_leg) |s| {
             _ = env.setenv(leg, s.ptr, 1);
