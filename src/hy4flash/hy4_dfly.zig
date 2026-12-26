@@ -1298,7 +1298,7 @@ const PackedKeys = struct {
 
     const Prefix = struct {
         kv: @import("../kv_quant.zig").KVQuantConfig,
-        keys: hy4_kv.LayerState,
+        keys: hy4_kv.SlidingRing,
         pos: usize,
         picks: ?hy4_kv.Picks,
 
@@ -1323,7 +1323,8 @@ const PackedKeys = struct {
     fn prefix(m: *Model, target: usize, req: *const hy4_model.Request) !Prefix {
         if (m.layers[target].indexer == null) return error.Hy4DflyTargetNotSparse;
         const st = &req.state[target];
-        if (req.pos == 0 or st.rows == null) return error.Hy4DflyNoContext;
+        const sp = st.asSparseConst() orelse return error.Hy4DflyNoContext;
+        if (req.pos == 0 or sp.rows == null) return error.Hy4DflyNoContext;
         return .{ .kv = req.kv, .keys = hy4_kv.sparseKeys(req.kv, st), .pos = req.pos, .picks = req.last_picks[target] };
     }
 

@@ -68,11 +68,17 @@ fn specRounds(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampl
 pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(api.Arr) {
     var out: std.ArrayList(api.Arr) = .empty;
     errdefer contract_util.freeArrayList(a, &out);
-    for (r.state[0..m.config.layers]) |*st| {
-        try contract_util.appendOptionalFields(a, &out, st, .{ "c", "c_scales", "k_pe", "open_buf" });
-        for ([_]?@import("../row_store.zig").Store{ st.rows, st.pooled }) |maybe| if (maybe) |rows| {
-            try contract_util.appendRowStore(a, &out, rows, m.s);
-        };
-    }
+    for (r.state[0..m.config.layers]) |*st| switch (st.*) {
+        .empty => {},
+        .sliding => |*sl| {
+            try contract_util.appendOptionalFields(a, &out, sl, .{ "c", "c_scales", "k_pe" });
+        },
+        .sparse => |*sp| {
+            try contract_util.appendOptionalFields(a, &out, sp, .{"open_buf"});
+            for ([_]?@import("../row_store.zig").Store{ sp.rows, sp.pooled }) |maybe| if (maybe) |rows| {
+                try contract_util.appendRowStore(a, &out, rows, m.s);
+            };
+        },
+    };
     return out;
 }

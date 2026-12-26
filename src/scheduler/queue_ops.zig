@@ -1169,33 +1169,29 @@ fn mixLayerState(h: *u64, st: anytype) void {
     switch (@typeInfo(S)) {
         .@"union" => {
             switch (st.*) {
-                .sliding => |*sl| {
-                    mixU64(h, 1);
-                    inline for (.{ sl.k_bf16, sl.v_bf16, sl.k_q, sl.k_s, sl.k_b, sl.v_q, sl.v_s, sl.v_b }) |opt| {
-                        mixU64(h, optArrCtx(opt));
-                    }
-                },
-                .dsa => |*d| {
-                    mixU64(h, 2);
-                    mixStore(h, d.kv_bf16);
-                    mixStore(h, d.k_qstore);
-                    mixStore(h, d.v_qstore);
-                    mixU64(h, @intFromBool(d.summary_init));
-                    if (d.summary_init and d.summary.cap > 0) {
-                        mixU64(h, @intCast(d.summary.cap));
-                        mixU64(h, arrCtx(d.summary.bufs[0].array));
-                    }
-                    mixU64(h, optArrCtx(d.pending_k_buf));
-                    mixU64(h, optArrCtx(d.pending_z_buf));
+                inline else => |*payload, tag| {
+                    mixU64(h, @backingInt(tag) + 1);
+                    if (@TypeOf(payload.*) != void) mixLayerState(h, payload);
                 },
             }
         },
         .@"struct" => {
-            inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open_buf" }) |fname| {
+            inline for (.{
+                "k_bf16",        "v_bf16",        "k_q", "k_s",      "k_b",      "v_q",  "v_s",      "v_b",
+                "pending_k_buf", "pending_z_buf", "c",   "c_scales", "c_biases", "k_pe", "open_buf",
+            }) |fname| {
                 if (comptime @hasField(S, fname)) mixU64(h, optArrCtx(@field(st.*, fname)));
             }
-            if (comptime @hasField(S, "rows")) mixStore(h, st.rows);
-            if (comptime @hasField(S, "pooled")) mixStore(h, st.pooled);
+            inline for (.{ "kv_bf16", "k_qstore", "v_qstore", "rows", "pooled" }) |fname| {
+                if (comptime @hasField(S, fname)) mixStore(h, @field(st.*, fname));
+            }
+            if (comptime @hasField(S, "summary_init") and @hasField(S, "summary")) {
+                mixU64(h, @intFromBool(st.summary_init));
+                if (st.summary_init and st.summary.cap > 0) {
+                    mixU64(h, @intCast(st.summary.cap));
+                    mixU64(h, arrCtx(st.summary.bufs[0].array));
+                }
+            }
         },
         else => {},
     }
