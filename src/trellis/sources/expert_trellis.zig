@@ -195,7 +195,7 @@ const TENSOR_CORE_PERM: [TILE_VALUES]usize = blk: {
 pub fn decodeTile(words: []const u16, rate: Rate, policy: Decode, out: *[TILE_VALUES]u16) void {
     const dec = policy.effectiveForRate(rate);
     if (dec.window == .w18) {
-        const pair = pair1Pair(rate).?;
+        const pair = dec.pairForRate(rate).?;
         for (0..128) |j| {
             const end = rate.bitEnd(2 * j + 1);
             const last = (end - 1) / 32;
@@ -211,7 +211,7 @@ pub fn decodeTile(words: []const u16, rate: Rate, policy: Decode, out: *[TILE_VA
     var codewords: [TILE_VALUES]u16 = undefined;
     unpackTile(words, rate, &codewords);
     const mask_v: DecU16x8 = @splat(dec.window.scalarMask());
-    if (dec.codebook.pair(rate)) |p| {
+    if (dec.pairForRate(rate)) |p| {
         var j: usize = 0;
         while (j < TILE_VALUES / 2) : (j += 8) {
             const cws: DecU16x8 = .{
@@ -266,10 +266,8 @@ pub const Int8WeightScale = struct {
 };
 
 const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
-const n_pair1_rates: usize = (64 - 24) / 2 + 1;
 
 var max_abs_scalar_cache: [3][Window.count]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
-var max_abs_pair1_cache: [Window.count][n_pair1_rates]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
 var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rates]std.atomic.Value(u32) = @splat(@splat(@splat(std.atomic.Value(u32).init(0))));
 
 fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
@@ -280,10 +278,10 @@ fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
         .mul1 => &max_abs_scalar_cache[0][wi],
         .mcg => &max_abs_scalar_cache[1][wi],
         .alpha => &max_abs_scalar_cache[2][wi],
-        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
-        .spec1, .std1 => blk: {
-            const tid = dec.table orelse return null;
-            if (tid >= codebook_tables.tables.len) return null;
+        .pair1, .spec1, .std1 => blk: {
+            const tid = dec.table orelse if (dec.codebook == .pair1) codebook_tables.indexOf("pair1-w16-v1") else return null;
+            const table = codebook_tables.tableAt(tid, dec.codebook) orelse return null;
+            if (table.row(rate) == null or (dec.codebook == .pair1 and dec.pairForRate(rate) == null)) return null;
             break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
         },
     };
@@ -310,7 +308,7 @@ pub fn maxAbsWeight(policy: Decode, rate: Rate) ?f32 {
     const dec = policy.effectiveForRate(rate);
     const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
     if (dec.codebook == .pair1 and dec.window == .w18) {
-        const p = pair1Pair(rate) orelse return null;
+        const p = dec.pairForRate(rate) orelse return null;
         return @max(pair1MaskCeiling(p), 1e-6);
     }
     const cached = slot.load(.acquire);
@@ -318,7 +316,7 @@ pub fn maxAbsWeight(policy: Decode, rate: Rate) ?f32 {
     const limit: u32 = @as(u32, dec.window.mask()) + 1;
     var mx_v: DecF32x8 = @splat(0);
     const iota8: DecU16x8 = std.simd.iota(u16, 8);
-    if (dec.codebook.pair(rate)) |p| {
+    if (dec.pairForRate(rate)) |p| {
         var cw: u32 = 0;
         while (cw < limit) : (cw += 8) {
             const cws = @as(DecU32x8, @splat(cw)) + @as(DecU32x8, iota8);
@@ -382,7 +380,7 @@ pub fn int8WeightScale(policy: Decode, rate: Rate) ?Int8WeightScale {
             const dec = policy.effectiveForRate(rate);
             if (dec.window == .w16 or dec.window == .w18) {
                 if (cacheSlotForMaxAbs(dec, rate) == null) return null;
-                const p = pair1Pair(rate) orelse return null;
+                const p = dec.pairForRate(rate) orelse return null;
                 break :blk @max(pair1MaskCeiling(p), 1e-6);
             }
         }

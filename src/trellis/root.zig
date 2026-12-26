@@ -326,6 +326,22 @@ const SPEC1_TABLE = ",\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f
 const PAIR1_TABLE = ",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"";
 const STD1_TABLE = ",\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"";
 
+test "pair1-v2 reuses the middle rows and cannot be loaded as an inference pack" {
+    const t = std.testing;
+    const table = codebook_tables.lookup("pair1-v2") orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings("8ce0c41f", table.digest);
+    try t.expectEqualStrings(table.digest, &codebook_tables.digestOfTable(table));
+    try t.expectEqual(@as(usize, 33), table.rows.len);
+    for (0..33) |i| {
+        const rate: format.Rate = .{ .n = 16 + 2 * @as(u32, @intCast(i)) };
+        const row = table.row(rate).?;
+        if (rate.n > 24 and rate.n < 48) try t.expectEqual(codebook_tables.lookup("pair1-w16-v1").?.row(rate).?, row);
+    }
+    try expectError(error.TrellisCodebookTableUndecodable, specFromConfigJson(t.allocator,
+        \\{"expert_quant":{"format":"stq","k":2.5,"codebook":"pair1","window":16,"codebook_table":"pair1-v2","codebook_digest":"8ce0c41f"}}
+    ));
+}
+
 test "an STQ pack names its table, and every rate the table has a row for is its own" {
     const t = std.testing;
     const spec1 = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"spec1\",\"window\":15" ++ SPEC1_TABLE ++ "}}");

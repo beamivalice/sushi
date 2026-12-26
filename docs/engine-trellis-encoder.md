@@ -31,13 +31,12 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](e
 One 16×16 tile at a time. `codecs/encode.zig` is the CPU oracle (sharing tile packing and vectorized argmin with
 `codecs/pair_search.zig` via leaf `codecs/encode_common.zig`): two-pass tail-biting Viterbi (a free pass over `pin_pass`
 positions on each side of the wrap selects the closing register; a second pass pinned to it emits the path). It mirrors
-the Metal kernel's arithmetic (f32 squared error, f16 path costs, 1-byte backpointers) and matches the Metal search
+the Metal kernel's arithmetic (f32 squared error, f16 path costs) and matches the Metal search
 code-for-code at every admitted rate and window; every packed tile decodes to the exact values the search scored.
 
-- **Admitted search rates and windows:** even `n` in `24..128` (`K1.5..K8` in 0.125-bit steps); SPEC1 (`spec1-w15` /
-  `spec1-w16`) at windows `12..16`; PAIR1 (`pair1-w16-v1`) at `n = 24..64` (`K1.5..K4`) with window `16`, `18`
-  (`n = 44..64`), or `16+18` (`W16` for `n < 48`, `W18` for `n = 48..64`). Invalid rates, windows, codebooks, or
-  lengths fail with named errors (`encode.Error`).
+- SPEC1 (`spec1-w15` and `spec1-w16`) supports even `n = 24..128` at windows `12..16`. For PAIR1, standalone
+  [tensor quantization](usage-stq.md#pair1-tables) defaults to `pair1-v2` at even `n = 16..80`. The model pack
+  contract remains `pair1-w16-v1` at even `n = 24..64`.
 - **Threadgroup sizing:** `spec1_kernel.planFor` starts from `cap_in = 1024` threads/TG and clamps against the compiled
   Metal pipeline's `max_threads` (`MTLComputePipelineState.maxTotalThreadsPerThreadgroup` in `metal_ctx.zig`), dropping
   1024-thread single-cost plans to 256-thread plans on narrower GPUs while producing identical codes. When the carried
@@ -49,16 +48,26 @@ code-for-code at every admitted rate and window; every packed tile decodes to th
 
 PAIR1 decodes weights `2j` and `2j+1` from the window ending at weight `2j+1`, so the search steps once per pair (128
 steps per tile) with a 16-bit (or 18-bit) window state:
-- Each pair step takes `floor((j + 1) * n / 8) - floor(j * n / 8)` fresh bits (3 at K1.5, 8 at K4) and scores `2^W`
+- Each pair step takes `floor((j + 1) * n / 8) - floor(j * n / 8)` fresh bits (2 at K1, 10 at K5) and scores `2^W`
   `(state, candidate)` edges via `fma(d1, d1, fma(d0, d0, prev))` with f16 path costs (lowest candidate breaks ties).
 - `expandScalar` expands the 128 pair codewords into 256 scalar windows so the scalar packer and engine decoders stay
   unchanged.
-- **Proof:** host search matches reference fixtures byte-for-byte across all 21 rates at pins 64 and 32
+- For v1, host search matches reference fixtures byte-for-byte across all 21 rates at pins 64 and 32
   (`pair1_search_pin{64,32}.bin`, dumped by `tests/dump_pair1_search_fixtures.py`); `pair_kernel.zig` matches host
   bytes at every rate and pin; quantized tensors match the CPU quantizer; tiny PAIR1 packs decode through the engine to
   host decoder weights.
 
-The two-pass Metal kernel holds both cost rows in TG memory, stores per-step f16 costs to device scratch (re-scoring on
+The host stores the winning branch in a `u16` because K5 has 1,024 choices. The predecessor is `cw >> kc` even
+when consecutive steps add more bits than the window holds. The new rows at `n = 16..24` and `48..80` use the
+two-pass Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
+map NaN to zero. With decoded weights below four in magnitude, the worst path costs at most
+`256 × (11 + 4)² = 57,600` before rounding. This keeps a spike from saturating every f16 path.
+Reported reconstruction error still uses the original input.
+
+Below `n = 24`, a single row of 16,384 half costs fills 32 KiB of threadgroup memory. A barrier ensures every
+thread has read its predecessors before overwriting the row.
+
+At the other rates the two-pass Metal kernel holds both cost rows in TG memory, stores per-step f16 costs to device scratch (re-scoring on
 traceback instead of keeping backpointers), and either hashes each candidate or reads a 256 KiB `half2` decode table in
 device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridden via `sushi-ubench run enc.pair1` with
 `--opt plan=<tiles>,<threads>,<table_rows>`):

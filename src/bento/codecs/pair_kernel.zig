@@ -1,5 +1,5 @@
 //! PAIR1's Metal pair search: sashimi's v2 kernel (`sashimi/tinyquant/pair_search.py`, `_source_v2`), written per
-//! rate. A threadgroup searches `tiles` tiles at once; each step keeps half costs for both of a tile's rows in
+//! rate. A threadgroup searches `tiles` tiles at once; each step keeps one or two rows of half costs in
 //! threadgroup memory and every step's half costs in device scratch, so the traceback re-scores the traced state's
 //! candidates (lowest candidate at the strict minimum) instead of storing back-pointers. Its codewords are
 //! `pair_search.Search.run`'s, byte for byte.
@@ -42,6 +42,8 @@ pub const Shape = struct {
     ks: [8]u8,
     /// Cost slots per tile row: the most states any step has.
     sm: u32,
+    /// W16 below n24 fits one row. A barrier protects the reads before overwriting it.
+    cost_rows: u32,
     /// The pins live in device scratch when the threadgroup is full of costs.
     pins_device: bool,
 };
@@ -50,22 +52,28 @@ pub fn shapeOf(n: u32, policy: Plan) Shape {
     const plan = policy.effectiveForN(n);
     const ks = pair_search.ksteps(.{ .n = n });
     const sm = @as(u32, 1) << @intCast(plan.window.bits() - std.mem.min(u8, &ks));
-    const tg_need = @as(u64, plan.tiles) * 2 * sm * 2 + 4 * @as(u64, plan.tiles);
-    return .{ .ks = ks, .sm = sm, .pins_device = tg_need > tg_bytes };
+    const cost_rows: u32 = if (sm * @sizeOf(f16) == tg_bytes) 1 else 2;
+    const tg_need = @as(u64, plan.tiles) * (cost_rows * sm * @sizeOf(f16) + @sizeOf(u32));
+    return .{ .ks = ks, .sm = sm, .cost_rows = cost_rows, .pins_device = tg_need > tg_bytes };
 }
 
 /// Whether `plan` is admissible for PAIR1 rate `n`: valid rate, non-zero tiles, power-of-two threadgroup in
 /// `[32 * tiles, min(1024, 2^(window - max(ks)))]`, cost rows fit in 32 KiB threadgroup memory, and `table_rows <= 256`.
 pub fn isValidPlan(n: u32, policy: Plan) bool {
+    return isValidDensePlan(n, policy, .{ .codebook = .pair1, .window = policy.window });
+}
+
+pub fn isValidDensePlan(n: u32, policy: Plan, dec: format.Decode) bool {
     const plan = policy.effectiveForN(n);
-    if (format.pair1Pair(.{ .n = n }) == null) return false;
+    if (dec.pairForRate(.{ .n = n }) == null or dec.window.effectiveForRate(.{ .n = n }) != plan.window) return false;
     if (plan.window != .w16 and !(plan.window == .w18 and n >= 44 and plan.table_rows == 0)) return false;
     if (plan.tiles == 0 or plan.threads < 32 or plan.threads > 1024) return false;
     if (!std.math.isPowerOfTwo(plan.threads)) return false;
     if (@as(u64, plan.tiles) * 32 > plan.threads) return false;
     if (plan.table_rows > 256) return false;
     const shape = shapeOf(n, plan);
-    if (@as(u64, plan.tiles) * 2 * shape.sm * 2 > tg_bytes) return false;
+    const row_bytes = @as(u64, plan.tiles) * shape.sm * @sizeOf(f16);
+    if (row_bytes * shape.cost_rows > tg_bytes) return false;
     const max_threads = @as(u32, 1) << @intCast(plan.window.bits() - std.mem.max(u8, &shape.ks));
     return plan.threads <= max_threads;
 }
@@ -114,18 +122,33 @@ pub fn header(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
 }
 
 pub fn headerWindow(allocator: std.mem.Allocator, n: u32, window: format.Window) ![:0]u8 {
-    if (format.pair1Pair(.{ .n = n }) == null) return error.RateUnsupported;
+    return headerDecode(allocator, n, .{ .codebook = .pair1, .window = window });
+}
+
+pub fn headerDecode(allocator: std.mem.Allocator, n: u32, dec: format.Decode) ![:0]u8 {
+    if (dec.pairForRate(.{ .n = n }) == null) return error.RateUnsupported;
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     const ks = pair_search.ksteps(.{ .n = n });
     var vs: [8][2]u8 = undefined;
     const v = variants(ks, &vs);
+    if (dec.needsDensePair(.{ .n = n })) {
+        try out.print(allocator,
+            \\static inline float2 pair_target(float2 t) {{
+            \\    const float2 limit = float2({d});
+            \\    return select(clamp(t, -limit, limit), float2(0.0f), isnan(t));
+            \\}}
+            \\
+        , .{pair_search.dense_target_limit});
+    } else {
+        try out.appendSlice(allocator, "__attribute__((unused)) static inline float2 pair_target(float2 t) { return t; }\n");
+    }
     // Hash-only paths (sphere, warp beam, and table_rows < nb) must see exactly
     // the same half2 as the dense candidate table, matching nax_pack_i8_4's signed low byte.
     if (pair_search.i8_aware == .off) {
         try out.appendSlice(allocator, "__attribute__((unused)) static inline float2 pair_score(half2 h) { return float2(h) * 4096.0f; }\n");
     } else {
-        const sc = pair_search.Objective.initWindow(.{ .n = n }, window, pair_search.i8_aware).scale;
+        const sc = pair_search.Objective.initDecode(.{ .n = n }, dec, pair_search.i8_aware).scale;
         try out.print(allocator,
             \\__attribute__((unused)) static inline float2 pair_score(half2 h) {{
             \\    const half2 b = fma(h, half2(as_type<half>(ushort({d}))), half2(0.375h));
@@ -290,9 +313,9 @@ const Ctx = struct {
             while (gb * gi < gsz) : (gb += 1) {
                 try self.w("                ", .{});
                 if (self.fp16) {
-                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + ((a << {d}u) | ((ebase + {d}u) >> {d}u))]; ", .{ j, gb, j * 2, sm, s_bits - kc, gb * gi, kc });
+                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]; ", .{ j, gb, j * 2, sm, s_bits, gb * gi, kc });
                 } else {
-                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + ((a << {d}u) | ((ebase + {d}u) >> {d}u))]); ", .{ j, gb, j * 2, sm, s_bits - kc, gb * gi, kc });
+                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]); ", .{ j, gb, j * 2, sm, s_bits, gb * gi, kc });
                 }
                 try self.w("\n", .{});
                 if (table) {
@@ -397,6 +420,7 @@ const Ctx = struct {
             if (!table) try self.w("                p_base += 0x{x}u;\n", .{pa_step});
             try self.w("            }}\n", .{});
         }
+        if (self.shape.cost_rows == 1) try self.w("            threadgroup_barrier(mem_flags::mem_threadgroup);\n", .{});
         const sw: u32 = if (gsz % 4 == 0) 4 else if (gsz % 2 == 0) 2 else 1;
         for (0..m) |j| {
             try self.w("            ", .{});
@@ -464,11 +488,15 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
 }
 
 pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u32, fp16: bool) ![:0]u8 {
+    return sourceDecode(allocator, n, policy, pin_pass, fp16, .{ .codebook = .pair1, .window = policy.window });
+}
+
+pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u32, fp16: bool, dec: format.Decode) ![:0]u8 {
     const plan = policy.effectiveForN(n);
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    const p = format.pair1Pair(.{ .n = n }) orelse return error.RateUnsupported;
-    if (!isValidPlan(n, plan) or (fp16 and plan.window != .w16)) return error.RateUnsupported;
+    const p = dec.pairForRate(.{ .n = n }) orelse return error.RateUnsupported;
+    if (!isValidDensePlan(n, plan, dec) or (fp16 and plan.window != .w16)) return error.RateUnsupported;
     const shape = shapeOf(n, plan);
     const c = Ctx{ .out = &out, .a = allocator, .plan = plan, .shape = shape, .p = p, .pin_pass = pin_pass, .fp16 = fp16 };
     const m = plan.tiles;
@@ -488,7 +516,7 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u3
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
         \\    threadgroup uint* sh_cw = (threadgroup uint*)costs_qwords;
         \\
-    , .{m * sm / 2});
+    , .{m * sm * shape.cost_rows / 4});
     if (!shape.pins_device) try c.w("    threadgroup uint sh_pin[{d}];\n", .{m});
     try c.w("    bool pinned = false;\n    const float INF = 65504.0f;\n", .{});
     var nsteps_buf: [48]u8 = undefined;
@@ -508,7 +536,7 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u3
         fn emit(cc: Ctx) !void {
             try cc.w("            ", .{});
             for (0..cc.plan.tiles) |j| {
-                try cc.w("const float2 t_{d} = ((const device float2*)in{d})[pi]; ", .{ j, j });
+                try cc.w("const float2 t_{d} = pair_target(((const device float2*)in{d})[pi]); ", .{ j, j });
                 if (cc.fp16) try cc.w("const half2 th_{d} = half2(clamp(t_{d}, float2(-200.0f), float2(200.0f))); ", .{ j, j });
             }
             try cc.w("\n", .{});
@@ -528,10 +556,10 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u3
         \\        for (uint step = 1u; step < nsteps; step++) {{
         \\            const uint pi = (step + roll) & 127u;
         \\            const uint prev_buf = curr;
-        \\            curr = 1u - curr;
+        \\            curr = {s};
         \\            const bool keep = last || pi < {d}u || pi == 127u;
         \\
-    , .{pin_pass});
+    , .{ if (shape.cost_rows == 1) "0u" else "1u - curr", pin_pass });
     try targets.emit(c);
     try c.w("            switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
@@ -578,7 +606,7 @@ pub fn sourceEx(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass: u3
         \\            for (int st = int(nsteps) - 1; st >= 0; st--) {{
         \\                const uint pi = (uint(st) + roll) & 127u;
         \\                const uint kn = uint(KST[(pi + 1u) & 7u]), kc = uint(KST[pi & 7u]), s_bits = {d}u - kn;
-        \\                const float2 t = in_t[pi];
+        \\                const float2 t = pair_target(in_t[pi]);
         \\                const ulong prow = ulong((pi + 127u) & 127u) * {d}u;
         \\                float lb = INF; uint la = 0xFFFFFFFFu;
         \\                for (uint a = lane; a < (1u << kn); a += 32u) {{

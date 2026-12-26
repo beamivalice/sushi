@@ -78,8 +78,7 @@ pub const encode = struct {
     pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
         const dec = policy.effectiveForRate(rate);
         if (dec.codebook != .pair1 or (dec.window != .w16 and !(dec.window == .w18 and rate.n >= 44))) return false;
-        if (dec.table) |tid| if (codebook_tables.tableAt(tid, .pair1) == null) return false;
-        return format.pair1Pair(rate) != null;
+        return dec.pairForRate(rate) != null;
     }
 
     pub fn tableSearchableAny(t: *const codebook_tables.Table) bool {
@@ -443,6 +442,41 @@ pub const metal_ops = struct {
 // ── STQ Tensor types ─────────────────────────────────────────────────────────────────────────────────
 
 pub const stq_tensor = struct {
+    /// Parses a bit rate `K` in `1..8.0` (0.125 steps) into a `format.Rate` (`n = 16 * K`, even).
+    pub fn parseRateFloat(k: f64) ?format.Rate {
+        if (!std.math.isFinite(k) or k < 1.0 or k > 8.0) return null;
+        const n = k * 16.0;
+        const rounded = @round(n);
+        if (@abs(n - rounded) > 1e-6) return null;
+        const as_int: u32 = @intFromFloat(rounded);
+        if (as_int % 2 != 0 or as_int < format.Rate.min_n or as_int > format.Rate.max_n) return null;
+        return .{ .n = as_int };
+    }
+
+    pub fn parseRateText(text: []const u8) ?format.Rate {
+        const k = std.fmt.parseFloat(f64, text) catch return null;
+        return parseRateFloat(k);
+    }
+
+    /// Validates and fills defaults for a `(rate, codebook, table, window)` tuple (`pair1` or `spec1` only).
+    pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []const u8, window_opt: ?format.Window) !format.Decode {
+        if (cb != .pair1 and cb != .spec1) return error.CodebookUnsupported;
+        const default_table: []const u8 = if (cb == .pair1)
+            if (window_opt == .w16 and rate.n >= 48) "pair1-w16-v1" else "pair1-v2"
+        else if (window_opt == null or window_opt == .w16) "spec1-w16" else "spec1-w15";
+        const table = codebook_tables.lookup(if (table_name.len > 0) table_name else default_table) orelse return error.TrellisCodebookTableUnknown;
+        if (table.codebook != cb) return error.CodebookTableMismatch;
+        const win = window_opt orelse table.window;
+        if (!table.admits(win)) return if (cb == .pair1) error.Pair1WindowNot16 else error.WindowUnsupported;
+        if (cb == .spec1) {
+            if (!encode.runnableRate(rate)) return error.RateUnsupported;
+            if (win.bits() < 12) return error.WindowUnsupported;
+        }
+        const dec: format.Decode = .{ .codebook = cb, .window = win, .table = codebook_tables.index(table) };
+        if (!encode.searchable(dec, rate)) return if (cb == .pair1) error.Pair1RateUnsupported else error.RateUnsupported;
+        return dec;
+    }
+
     pub const Mode = enum { quantize, dequantize, verify };
     pub const OutDtype = enum { bf16, f16, f32 };
 
@@ -467,6 +501,8 @@ pub const stq_tensor = struct {
         stq_path: []const u8 = "",
         hessians_path: []const u8 = "",
         recipe_path: []const u8 = "",
+        implicit_pair_table: bool = false,
+        implicit_pair_window: bool = false,
         rate: format.Rate = .{ .n = 64 },
         dec: format.Decode = .{ .codebook = .spec1, .window = .w16, .table = null },
         tile_order: format.TileOrder = .pair_major,
@@ -479,6 +515,16 @@ pub const stq_tensor = struct {
         rules: []const Rule = &.{},
         out_dtype: OutDtype = .bf16,
         version: []const u8 = "sushi-encoder-1",
+
+        /// A rule can move a fixed-W16 request across the boundary between v2 and legacy rows.
+        pub fn ruleBase(self: *const Options, rule: Rule) format.Decode {
+            var base = self.dec;
+            if (self.implicit_pair_table) base.table = null;
+            if (self.implicit_pair_window) {
+                if (codebook_tables.lookup(rule.table_name)) |table| base.window = table.window;
+            }
+            return base;
+        }
     };
 
     pub const Summary = struct {

@@ -341,7 +341,7 @@ test "server_api_{infer,admin} / host_net_tls / host_cli_ops / mcp cross-unit AB
         fn releaseNoop(_: *server_api_types.LoadedModel) void {}
     };
     var dummy_conn: server_api_types.Conn = undefined;
-    dummy_conn.io = std.testing.io;
+    dummy_conn.init(.{ .socket = .{ .handle = -1, .address = .{ .ip4 = .loopback(0) } } }, std.testing.io);
     const known_tm = server_api_types.cAbiTurnModels(Stub.holdKnown, Stub.releaseNoop, null);
     try expectError(error.UnknownModelId, known_tm.acquire(std.testing.allocator, &dummy_conn, "m"));
 

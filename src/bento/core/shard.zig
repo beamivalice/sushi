@@ -42,7 +42,7 @@ pub const max_quant_json_len: usize = blk: {
 };
 
 fn validateDecode(dec: format.Decode) !void {
-    if (dec.codebook != .pair1 and dec.codebook != .spec1) return error.CodebookUnsupported;
+    if (dec.isPair1V2() or (dec.codebook != .pair1 and dec.codebook != .spec1)) return error.CodebookUnsupported;
     if (dec.table) |tid| {
         if (api.codebook_tables.tableAt(tid, dec.codebook) == null) return error.CodebookUnsupported;
     }
@@ -725,7 +725,8 @@ test "shard: writeLayer fails cleanly on undersized quant_buf, retired codebooks
         try expectError(error.FileNotFound, tmp.dir.access(io, "layer-0.safetensors", .{}));
     }
 
-    // 3. Out-of-bounds or mismatched table index must be refused without panicking or publishing.
+    // 3. Out-of-bounds, standalone-only or mismatched tables are refused before publishing.
+    try expectError(error.CodebookUnsupported, validateDecode(.{ .codebook = .pair1, .table = api.codebook_tables.indexOf("pair1-v2") }));
     try expectError(error.CodebookUnsupported, writeLayer(t.allocator, io, tmp.dir, trunk_prefix, 0, .{
         .gate = bank,
         .up = bank,
