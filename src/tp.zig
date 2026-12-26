@@ -21,6 +21,8 @@ pub const slice_plan = @import("tp/slice_plan.zig");
 pub const contract = @import("tp/contract.zig");
 pub const snap_mirror = @import("tp/snap_mirror.zig");
 pub const rpc = @import("tp/rpc.zig");
+pub const follower_gateway = @import("tp/follower_gateway.zig");
+pub const codec_slice = @import("tp/codec_slice.zig");
 
 pub const TpWorld = contract.TpWorld;
 pub const CodecKind = contract.CodecKind;
@@ -41,6 +43,10 @@ pub const GatheredBytes = jaccl.GatheredBytes;
 pub const Op = rpc.Op;
 pub const Book = rpc.Book;
 pub const Header = rpc.Header;
+pub const FollowerContract = rpc.FollowerContract;
+pub const FinishGroupEntry = rpc.FinishGroupEntry;
+pub const GroupVerifyGuard = rpc.GroupVerifyGuard;
+pub const TpRpcMsg = rpc.TpRpcMsg;
 
 comptime {
     std.debug.assert(slice_plan.max_peers == jaccl.MAX_PEERS);
@@ -1926,6 +1932,11 @@ pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Head
     out_body.clearRetainingCapacity();
     try out_body.appendSlice(allocator, call.body);
     return validateFollowHeader(call.h);
+}
+
+/// Mandatory single TP follower event loop entry point (owned by `expert_io_tp.o`).
+pub fn runFollower(allocator: std.mem.Allocator, fc: FollowerContract, stop_on_warm: bool) !void {
+    return follower_gateway.runFollower(allocator, fc, stop_on_warm);
 }
 
 test "tp: dryOn sum and allGather record host asks and split passes without hardware" {

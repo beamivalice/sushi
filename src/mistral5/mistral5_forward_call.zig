@@ -15,7 +15,6 @@ const sampler = @import("../sampler.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const kind = @import("../spec_kind.zig");
 const kld_abi = @import("../kld_abi.zig");
-const tp_contract = @import("../tp/contract.zig");
 const unit_call = @import("../unit_call.zig");
 
 const cfg_mod = @import("mistral5_config.zig");
@@ -29,7 +28,6 @@ const ForwardCtx = trunk.ForwardCtx;
 const CheckpointCatalog = checkpoint_catalog.CheckpointCatalog;
 
 pub const ModelOpaque = types.ModelOpaque;
-pub const TowerOpaque = types.TowerOpaque;
 pub const OffloadRuntimeOpaque = types.OffloadRuntimeOpaque;
 pub const Request = state.Request;
 pub const GroupSpec = state.GroupSpec;
@@ -77,16 +75,18 @@ pub const Sigs = struct {
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
     pub const offloadTruncateSlot = fn (*OffloadRuntimeOpaque, u8, usize, usize) anyerror!void;
-    pub const tpLeadDropReq = fn (u64) void;
 
     // Model lifecycle & accessors
     pub const modelInit = fn (std.mem.Allocator, *const ModelConfig, *trunk.Weights, api.Stream) anyerror!*ModelOpaque;
+    pub const modelAllocator = fn (*const ModelOpaque) std.mem.Allocator;
+    pub const modelShard = fn (*const ModelOpaque) types.ShardInfo;
     pub const modelConfigureStream = fn (*ModelOpaque, f32, ?[]const u8, bool, bool) bool;
     pub const modelStreamWarmState = fn (*ModelOpaque, bool) bool;
     pub const modelStream = fn (*const ModelOpaque) api.Stream;
     pub const modelConfig = fn (*const ModelOpaque) *const cfg_mod.Config;
     pub const modelStorage = fn (*ModelOpaque) *trunk.Weights;
     pub const modelOwn = fn (*ModelOpaque) *Request;
+    pub const modelOwnConst = fn (*const ModelOpaque) *const Request;
     pub const modelPlainKeepHiddenPtr = fn (*ModelOpaque) *bool;
     pub const modelRequest = fn (*ModelOpaque, *const ForwardCtx) *Request;
     pub const modelCanAccommodateOffload = fn (*const ModelOpaque, u32) bool;
@@ -116,6 +116,7 @@ pub const Sigs = struct {
     pub const modelJoinPlainGreedy = fn (*ModelOpaque, []const *Request, []const u32, bool, ?Arr) anyerror!Arr;
     pub const modelForwardGroups = fn (*ModelOpaque, []const GroupSpec) anyerror!Arr;
     pub const modelForwardGroupsGreedy = fn (*ModelOpaque, []const GroupSpec, ?Arr) anyerror!Arr;
+    pub const modelJoinHidden = fn (*ModelOpaque, []const GroupSpec, bool) anyerror!Arr;
     pub const forwardGroupsRaw = fn (*ModelOpaque, []const Group, Arr) anyerror!Arr;
     pub const warmHeadRows = fn () anyerror!void;
 
@@ -124,13 +125,6 @@ pub const Sigs = struct {
     pub const mtpDraft = fn (*ModelOpaque, *Request, u32, usize) anyerror!Draft;
     pub const mtpDraftSampled = fn (*ModelOpaque, *Request, u32, usize, sampler.SamplingParams, u64, u64) anyerror!Draft;
     pub const mtpDraftBatch = fn (*ModelOpaque, []const *Request, []const u32, []const usize, []Draft) anyerror!void;
-
-    // Vision tower
-    pub const visionTowerInit = fn (std.mem.Allocator, VisionConfig, *model_weights.Weights) anyerror!*TowerOpaque;
-    pub const visionTowerInitDynamic = fn (std.mem.Allocator, VisionConfig, *model_weights.Weights) anyerror!*TowerOpaque;
-    pub const visionTowerWarmDry = fn (std.mem.Allocator, VisionConfig, bool) anyerror!void;
-    pub const visionTowerDeinit = fn (*TowerOpaque) void;
-    pub const visionTowerEncode = fn (*TowerOpaque, Arr, u32, u32) anyerror!Arr;
 
     // Offload prefix sidecar
     pub const offloadReadRowsHost = fn (*OffloadRuntimeOpaque, u8, u8, usize, []u8) anyerror!void;
@@ -145,24 +139,6 @@ pub const Sigs = struct {
     pub const loadWeights = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool) anyerror!?model_weights.Weights;
     pub const loadVisionWeights = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig) anyerror!model_weights.Weights;
     pub const loadResidentLoadBytes = fn (std.Io, std.mem.Allocator, []const u8, *const ModelConfig, bool, bool) anyerror!?u64;
-    pub const loadFollowUntilWarmDone = fn (*Trunk) anyerror!void;
-
-    // ── TP leader/follower RPC (owned by `mistral5_tp.zig` inside `mistral5_forward.o`) ──
-    pub const tpFollowLoop = fn (*Trunk) anyerror!void;
-    pub const tpLeadVerifyPlain = fn (*const ModelOpaque, *Request, u32) anyerror!void;
-    pub const tpLeadVerify = fn (*const ModelOpaque, *Request, []const u32) anyerror!void;
-    pub const tpLeadFinishVerify = fn (*const ModelOpaque, *Request, usize) anyerror!void;
-    pub const tpLeadAbortVerify = fn (*const ModelOpaque, *Request) anyerror!void;
-    pub const tpLeadBeginGroupVerify = fn (*const ModelOpaque, *Request, []const u32) anyerror!void;
-    pub const tpLeadForwardPrefillGroups = fn (*const ModelOpaque, []const Group, []const usize, []const bool, []const u32) anyerror!void;
-    pub const tpOnSnapLean = fn (tp_contract.EpochedSnapId) void;
-    pub const tpReqIdOf = fn (*const ModelOpaque, *const Request) u64;
-    pub const tpLeadSnapTakeWithPeerGdp = fn (*const ModelOpaque, *Request, usize, bool, bool) anyerror!SnapTakeResult;
-    pub const tpSnapHooks = fn () *const trunk.SSMCheckpoint.TpSnapHooks;
-    pub const tpCanRestoreSnap = fn (tp_contract.EpochedSnapId, tp_contract.EpochedSnapId) bool;
-    pub const tpLeadSnapRestore = fn (*Request, tp_contract.EpochedSnapId, tp_contract.EpochedSnapId) anyerror!void;
-    pub const tpResetSnaps = fn () void;
-    pub const tpLeadDiskRestore = fn (*Request, usize, []u8) anyerror!void;
 
     // Calibration / KLD
     pub const calibRunLoaded = fn (std.mem.Allocator, std.Io, *ModelOpaque, std.Io.Dir, []const u8, []const u8, []const u8, []const []const u32, usize, usize, []const u8, bool, *kld_abi.Out) anyerror!void;
@@ -183,6 +159,12 @@ pub fn of(xfm: *const Trunk) !*ModelOpaque {
 }
 pub fn modelInit(a: std.mem.Allocator, cfg: *const ModelConfig, w: *trunk.Weights, s: api.Stream) anyerror!*ModelOpaque {
     return call("modelInit", .{ a, cfg, w, s });
+}
+pub fn modelAllocator(m: *const ModelOpaque) std.mem.Allocator {
+    return call("modelAllocator", .{m});
+}
+pub fn modelShard(m: *const ModelOpaque) types.ShardInfo {
+    return call("modelShard", .{m});
 }
 pub fn modelDeinit(m: *ModelOpaque) void {
     call("modelDeinit", .{m});
@@ -210,6 +192,9 @@ pub fn modelStorage(m: *ModelOpaque) *trunk.Weights {
 }
 pub fn modelOwn(m: *ModelOpaque) *Request {
     return call("modelOwn", .{m});
+}
+pub fn modelOwnConst(m: *const ModelOpaque) *const Request {
+    return call("modelOwnConst", .{m});
 }
 pub fn modelMtpEnabled(m: *const ModelOpaque) bool {
     return call("modelMtpEnabled", .{m});
@@ -295,28 +280,14 @@ pub fn modelForwardGroups(m: *ModelOpaque, groups: []const GroupSpec) anyerror!A
 pub fn modelForwardGroupsGreedy(m: *ModelOpaque, groups: []const GroupSpec, suppress: ?Arr) anyerror!Arr {
     return call("modelForwardGroupsGreedy", .{ m, groups, suppress });
 }
+pub fn modelJoinHidden(m: *ModelOpaque, groups: []const GroupSpec, keep_plain: bool) anyerror!Arr {
+    return call("modelJoinHidden", .{ m, groups, keep_plain });
+}
 pub fn forwardGroupsRaw(m: *ModelOpaque, groups: []const Group, emb: Arr) anyerror!Arr {
     return call("forwardGroupsRaw", .{ m, groups, emb });
 }
 pub fn warmHeadRows() anyerror!void {
     return call("warmHeadRows", .{});
-}
-
-// ── Vision tower ──
-pub fn visionTowerInit(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
-    return call("visionTowerInit", .{ a, v, w });
-}
-pub fn visionTowerInitDynamic(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
-    return call("visionTowerInitDynamic", .{ a, v, w });
-}
-pub fn visionTowerWarmDry(a: std.mem.Allocator, v: VisionConfig, use_fast8: bool) anyerror!void {
-    return call("visionTowerWarmDry", .{ a, v, use_fast8 });
-}
-pub fn visionTowerDeinit(t: *TowerOpaque) void {
-    call("visionTowerDeinit", .{t});
-}
-pub fn visionTowerEncode(t: *TowerOpaque, patches: Arr, h: u32, w: u32) anyerror!Arr {
-    return call("visionTowerEncode", .{ t, patches, h, w });
 }
 
 // ── Offload sidecar helpers ──
@@ -443,10 +414,6 @@ pub const load = struct {
         return call("loadResidentLoadBytes", .{ io, allocator, model_dir, config, load_vision, mtp_on });
     }
 
-    pub fn followUntilWarmDone(xfm: *Trunk) anyerror!void {
-        return call("loadFollowUntilWarmDone", .{xfm});
-    }
-
     pub fn catalogResidentSplit(
         allocator: std.mem.Allocator,
         catalog: *const CheckpointCatalog,
@@ -463,56 +430,6 @@ pub const load = struct {
         return callPolicy("loadStreamedSplit", .{ io, allocator, model_dir, config });
     }
 };
-
-// ── TP leader/follower helpers (called by `arch.zig`, `mistral5_drafter.zig`, `mistral5_sched.zig` in `mistral5.o`) ──
-pub fn tpFollowLoop(xfm: *Trunk) anyerror!void {
-    return call("tpFollowLoop", .{xfm});
-}
-pub fn tpLeadVerifyPlain(m: *const ModelOpaque, r: *Request, id: u32) anyerror!void {
-    return call("tpLeadVerifyPlain", .{ m, r, id });
-}
-pub fn tpLeadVerify(m: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
-    return call("tpLeadVerify", .{ m, r, ids });
-}
-pub fn tpLeadFinishVerify(m: *const ModelOpaque, r: *Request, accepted: usize) anyerror!void {
-    return call("tpLeadFinishVerify", .{ m, r, accepted });
-}
-pub fn tpLeadAbortVerify(m: *const ModelOpaque, r: *Request) anyerror!void {
-    return call("tpLeadAbortVerify", .{ m, r });
-}
-pub fn tpLeadBeginGroupVerify(m: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
-    return call("tpLeadBeginGroupVerify", .{ m, r, ids });
-}
-pub fn tpLeadForwardPrefillGroups(m: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
-    return call("tpLeadForwardPrefillGroups", .{ m, groups, goals, resets, ids });
-}
-pub fn tpOnSnapLean(snap: tp_contract.EpochedSnapId) void {
-    if (@import("build_options").host_tier) return;
-    return call("tpOnSnapLean", .{snap});
-}
-pub fn tpReqIdOf(m: *const ModelOpaque, r: *const Request) u64 {
-    return call("tpReqIdOf", .{ m, r });
-}
-pub fn tpLeadSnapTakeWithPeerGdp(m: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool, want_peer_gdp: bool) anyerror!SnapTakeResult {
-    return call("tpLeadSnapTakeWithPeerGdp", .{ m, r, pos, want_kv, want_peer_gdp });
-}
-pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
-    return call("tpSnapHooks", .{});
-}
-pub fn tpCanRestoreSnap(cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) bool {
-    if (@import("build_options").host_tier) return false;
-    return call("tpCanRestoreSnap", .{ cp_snap, rows_snap });
-}
-pub fn tpLeadSnapRestore(r: *Request, cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) anyerror!void {
-    return call("tpLeadSnapRestore", .{ r, cp_snap, rows_snap });
-}
-pub fn tpResetSnaps() void {
-    if (@import("build_options").host_tier) return;
-    call("tpResetSnaps", .{});
-}
-pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
-    return call("tpLeadDiskRestore", .{ r, pos, peer_gdp });
-}
 
 // ── Calib / KLD helpers (called by `mistral5_kld_capture.zig` in `mistral5.o`) ──
 pub fn calibRunLoaded(

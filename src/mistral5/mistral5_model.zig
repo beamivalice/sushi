@@ -11,7 +11,6 @@ const fwd = @import("mistral5_forward.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
 const tp = @import("../tp_types.zig");
-const tp_m5 = @import("mistral5_tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -265,7 +264,7 @@ fn warmMoeAndGdpPipelines(
     bound: *const schema.ModelWeights,
     has_g17: bool,
     has_kv_offload: bool,
-    shard: tp_m5.ShardInfo,
+    shard: types.ShardInfo,
 ) !void {
     const scope = api.enter(s);
     defer scope.end();
@@ -891,7 +890,7 @@ pub const GroupSpec = state.GroupSpec;
 pub const Model = struct {
     allocator: Allocator,
     config: config.Config,
-    shard: tp_m5.ShardInfo = .{},
+    shard: types.ShardInfo = .{},
     storage: trunk.Weights,
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
@@ -958,7 +957,7 @@ pub const Model = struct {
     threadlocal var fail_warmup_for_test = false;
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
-        const shard = try tp_m5.ShardInfo.fromModelConfig(cfg);
+        const shard = try types.ShardInfo.fromModelConfig(cfg);
         var c_full = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
         if (!cfg.stream_mtp_head or shard.isFollower()) c_full.mtp = null;
         const c = shard.localConfig(c_full);
@@ -1213,7 +1212,7 @@ pub const Model = struct {
             try self.ensureOffload(g.req);
             try g.req.reserve(g.req.cache.pos + g.ids.len);
         }
-        if (tp.canLeadLive()) try tp_m5.leadForwardGroups(self, groups);
+        if (tp.canLeadLive()) try types.callUpper("tpLeadForwardGroups", .{ @as(*const types.ModelOpaque, @ptrCast(self)), @as(*const anyopaque, @ptrCast(groups.ptr)), groups.len });
         const emb = try self.embed(ids[0..total]);
         defer api.free(emb);
         errdefer for (groups) |g| {
@@ -1553,7 +1552,7 @@ pub fn forwardTrunk(xfm: *trunk.Trunk, ctx: *trunk.ForwardCtx, ids: Arr) !Arr {
     }
     const tokens = try api.hostResult(u32, flat, m.config.vocab_size);
     try m.reserveForward(r, tokens.len);
-    if (tp.canLeadLive()) try tp_m5.leadForward(m, r, reset_needed, ctx.cache.end_tokens, tokens, vision);
+    if (tp.canLeadLive()) try types.callUpper("tpLeadForward", .{ @as(*const types.ModelOpaque, @ptrCast(m)), @as(*types.RequestOpaque, @ptrCast(r)), reset_needed, ctx.cache.end_tokens, tokens, vision });
     const out = try m.forwardChunk(r, tokens, vision, mode, primeRest(ctx), xfm.suppress_mask);
     ctx.cache.step = r.cache.pos;
     if (vision != null) {

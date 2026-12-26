@@ -8,6 +8,7 @@ const trunk = @import("../trunk.zig");
 const pc = @import("../prefix_cache_client.zig");
 const disk = @import("../kv_disk_client.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
+const m5_tp = @import("mistral5_tp.zig");
 const types = @import("mistral5_types.zig");
 const native = @import("mistral5_state.zig");
 const tp = @import("../tp_types.zig");
@@ -140,7 +141,7 @@ pub fn leanPoints(cps: []Checkpoint) void {
     for (cps[0..i -| 1]) |*cp| {
         if (!leanCheckpoint(cp)) continue;
         const snap = cpSnapId(cp);
-        if (snap.isValid()) fwd_call.tpOnSnapLean(snap);
+        if (snap.isValid()) m5_tp.onSnapLean(snap);
     }
 }
 
@@ -405,13 +406,13 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
     errdefer cp.deinit(a);
     fwd_call.modelBindSidecarSlot(m, @intFromPtr(ctx.cache), r.offload_slot, pos);
     if (tp.canLeadLive()) {
-        const rid = fwd_call.tpReqIdOf(m, r);
+        const rid = m5_tp.reqIdOf(m, r);
         if (rid == 0 or r.tp_led) {
             const want_peer_gdp = (to_ssd or diskTierActive(&xfm.config)) and r.spec.gdp_count >= 2 and r.offload_rt == null;
-            const taken = try fwd_call.tpLeadSnapTakeWithPeerGdp(m, r, pos, !omit_offloaded_kv, want_peer_gdp);
+            const taken = try m5_tp.leadSnapTakeWithPeerGdp(m, r, pos, !omit_offloaded_kv, want_peer_gdp);
             cp.tp_snap_id = taken.snap.id;
             cp.tp_snap_epoch = taken.snap.epoch.raw();
-            cp.tp_snap_hooks = fwd_call.tpSnapHooks();
+            cp.tp_snap_hooks = &m5_tp.snap_hooks;
             if (taken.peer_gdp) |pg| cp.layers[1].aux_state = pg;
         }
     }
@@ -532,7 +533,7 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     if (tp_live) {
         const cur_epoch = tp.sessionEpoch();
         if (!cp_snap.matches(cur_epoch) or !rows_snap.matches(cur_epoch)) return 0;
-        if (!fwd_call.tpCanRestoreSnap(cp_snap, rows_snap)) return 0;
+        if (!m5_tp.canRestoreSnap(cp_snap, rows_snap)) return 0;
     }
     if (r.offload_rt != null) {
         const gdp_n: usize = r.spec.gdp_count;
@@ -544,7 +545,7 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     try install(r, cp, rows);
     if (tp_live) {
         errdefer r.reset();
-        try fwd_call.tpLeadSnapRestore(r, cp_snap, rows_snap);
+        try m5_tp.leadSnapRestore(r, cp_snap, rows_snap);
     }
     return cp.pos;
 }
@@ -836,7 +837,7 @@ const DiskJob = struct {
             for (job.r.cache.gdpSlice()) |*g| g.cold = false;
             job.r.cache.pos = job.point.pointPos();
             if (job.into.peer_gdp) |pg| {
-                fwd_call.tpLeadDiskRestore(job.r, job.point.pointPos(), pg) catch |e| break :blk e;
+                m5_tp.leadDiskRestore(job.r, job.point.pointPos(), pg) catch |e| break :blk e;
             }
             job.target.step = job.point.pointPos();
             job.hc.last_restored_disk_id = job.entry_id;
@@ -956,7 +957,7 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
             target.step = old;
             return null;
         };
-        fwd_call.tpLeadDiskRestore(r, cp.pos, pg_bytes) catch {
+        m5_tp.leadDiskRestore(r, cp.pos, pg_bytes) catch {
             r.reset();
             target.step = old;
             return null;

@@ -11,7 +11,6 @@ const log = @import("../log.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const encode_media = @import("../tensor/plan/encode_media.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
-const store = @import("mistral5_store.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -165,14 +164,18 @@ fn loadSpecs(io: std.Io, a: Allocator, aa: Allocator, dir: std.Io.Dir, specs: []
         }
     }
     try arena.allocateRegionsUnpinned();
-    const ops = try aa.alloc(store.ReadOp, reads.items.len);
+    const ops = try aa.alloc(expert_io.ReadOp, reads.items.len);
     for (reads.items, ops) |r, *op| {
         op.* = .{ .fd = r.file.handle, .offset = r.offset, .dst = arena.sliceBytes(r.slot, r.bytes) };
     }
-    if (ops.len > 0) store.readBatch(a, ops) catch |err| switch (err) {
-        error.FillReadFailed => return error.TruncatedVisionWeight,
-        else => return err,
-    };
+    if (ops.len > 0) {
+        var pool = expert_io.IoPool.init(a, expert_io.IoPool.default_workers);
+        defer pool.deinit();
+        pool.readBatch(ops) catch |err| switch (err) {
+            error.FillReadFailed => return error.TruncatedVisionWeight,
+            else => return err,
+        };
+    }
     try arena.commitToEngine();
     var weights = mw.Weights.init(a);
     errdefer weights.deinit();

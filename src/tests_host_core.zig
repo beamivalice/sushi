@@ -112,5 +112,8 @@ test {
     _ = @import("tp/snap_mirror.zig");
     _ = @import("tp/k_grain_offset.zig");
     _ = @import("tp/slice_plan.zig");
+    _ = @import("tp/codec_slice.zig");
+    _ = @import("tp/flight.zig");
+    _ = @import("tp/follower_gateway.zig");
     _ = @import("tp/rpc.zig");
 }

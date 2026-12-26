@@ -6,6 +6,8 @@ const sampler = @import("../sampler.zig");
 const dr = @import("../drafter_round.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const types = @import("mistral5_types.zig");
+const state = @import("mistral5_state.zig");
+const m5_tp = @import("mistral5_tp.zig");
 const mtp = fwd_call.drafter;
 const tp = @import("../tp_types.zig");
 const Trunk = trunk.Trunk;
@@ -117,7 +119,7 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../tensor.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
-        if (tp.canLeadLive()) try fwd_call.tpLeadVerifyPlain(m, r, id);
+        if (tp.canLeadLive()) try m5_tp.leadVerifyPlain(m, r, id);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, 1))
             try fwd_call.modelVerifyPlainGreedy(m, r, id, xfm.suppress_mask)
         else
@@ -138,7 +140,7 @@ pub const Hooks = struct {
         defer _ = @import("../tensor.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
-        if (tp.canLeadLive()) try fwd_call.tpLeadVerify(m, r, ids);
+        if (tp.canLeadLive()) try m5_tp.leadVerify(m, r, ids);
         const logits = if (fwd_call.modelGreedyVerifyEligible(m, ctx, xfm.suppress_mask != null, ids.len))
             try fwd_call.modelForwardVerifyGreedy(m, r, ids, xfm.suppress_mask)
         else
@@ -152,7 +154,7 @@ pub const Hooks = struct {
         const r = fwd_call.modelRequest(m, ctx);
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
-        if (tp.canLeadLive()) fwd_call.tpLeadAbortVerify(m, r) catch {};
+        if (tp.canLeadLive()) m5_tp.leadAbortVerify(m, r) catch {};
         r.abortVerify();
         ctx.cache.step = r.cache.pos;
     }
@@ -165,7 +167,7 @@ pub const Hooks = struct {
         if (accepted >= v.n) return error.SpecDecodeUnsupported;
         const scope = api.enter(fwd_call.modelStream(m));
         defer scope.end();
-        if (tp.canLeadLive()) try fwd_call.tpLeadFinishVerify(m, r, accepted);
+        if (tp.canLeadLive()) try m5_tp.leadFinishVerify(m, r, accepted);
         try fwd_call.modelFinishVerify(m, r, accepted);
         ctx.cache.step = r.cache.pos;
     }
@@ -190,9 +192,101 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *Ctx, ids: []const u32) !void {
     if (r.cache.pos != ctx.cache.step) return error.Mistral5CachePositionMismatch;
     const scope = api.enter(fwd_call.modelStream(m));
     defer scope.end();
-    try r.beginVerify(ids);
-    errdefer r.abortVerify();
-    if (tp.canLeadLive()) try fwd_call.tpLeadBeginGroupVerify(m, r, ids);
+    const VerifyCtx = struct {
+        m: *types.ModelOpaque,
+        r: *state.Request,
+        ids: []const u32,
+        pub fn beginLocal(c: *@This(), _: usize) !void {
+            try c.r.beginVerify(c.ids);
+        }
+        pub fn dropLocal(c: *@This()) void {
+            c.r.abortVerify();
+        }
+        pub fn leadBeginGroup(c: *@This(), _: usize) !void {
+            if (tp.canLeadLive()) try m5_tp.leadBeginGroupVerify(c.m, c.r, c.ids);
+        }
+    };
+    var vctx = VerifyCtx{ .m = m, .r = r, .ids = ids };
+    var guard = try tp.GroupVerifyGuard.begin(tp.rpc.GroupVerifyHooks.from(VerifyCtx, &vctx), ids.len);
+    guard.disown();
+}
+
+/// Finishes all grouped verifying slots in ONE `.finish_group` RPC (replacing `N` serial `.end` RPCs)
+/// guarded by a linear `GroupVerifyGuard` that rolls back un-committed slots on error.
+pub fn finishGroupVerifyBatch(
+    xfm: *Trunk,
+    verify_ctxs: []const *Ctx,
+    verify_slot_idx: []const usize,
+    accepteds: []const usize,
+    opened_ctxs: []?*Ctx,
+) !void {
+    if (verify_ctxs.len == 0) return;
+    if (tp.isLost()) return error.TpLost;
+    if (verify_ctxs.len != accepteds.len or verify_ctxs.len != verify_slot_idx.len or verify_ctxs.len > types.max_batch)
+        return error.SpecDecodeUnsupported;
+    const m = try fwd_call.of(xfm);
+    var reqs: [types.max_batch]*state.Request = undefined;
+    var entries: [types.max_batch]tp.FinishGroupEntry = undefined;
+    for (verify_ctxs, accepteds, 0..) |ctx, acc, vi| {
+        const r = fwd_call.modelRequest(m, ctx);
+        const v = if (r.verify) |*p| p else return error.Mistral5VerifyNotOpen;
+        if (acc >= v.n) return error.SpecDecodeUnsupported;
+        reqs[vi] = r;
+        entries[vi] = tp.FinishGroupEntry.init(m5_tp.reqIdOf(m, r), acc) catch return error.SpecDecodeUnsupported;
+    }
+    const scope = api.enter(fwd_call.modelStream(m));
+    defer scope.end();
+
+    const BatchCtx = struct {
+        m: *types.ModelOpaque,
+        verify_ctxs: []const *Ctx,
+        reqs: []*state.Request,
+        verify_slot_idx: []const usize,
+        accepteds: []const usize,
+        opened_ctxs: []?*Ctx,
+        led_group: bool = false,
+
+        fn leadFinish(raw: *anyopaque, fg_entries: []const tp.FinishGroupEntry, flags: u32) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            if (tp.canLeadLive()) {
+                try m5_tp.leadFinishGroupEntries(c.m, c.reqs, fg_entries, flags);
+                c.led_group = true;
+            }
+        }
+        fn commitLocal(raw: *anyopaque) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            for (c.verify_ctxs, c.reqs, c.verify_slot_idx, c.accepteds) |ctx, r, sidx, acc| {
+                fwd_call.modelFinishVerify(c.m, r, acc) catch |err| {
+                    if (c.led_group and tp.on()) tp.markLostWith(err, "mistral5_finish_group_local");
+                    return err;
+                };
+                ctx.cache.step = r.cache.pos;
+                c.opened_ctxs[sidx] = null;
+            }
+        }
+        fn abortRemaining(raw: *anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            for (c.verify_ctxs, c.reqs, c.verify_slot_idx) |ctx, r, sidx| {
+                if (c.opened_ctxs[sidx] != null) {
+                    if (!c.led_group and tp.canLeadLive()) m5_tp.leadAbortVerify(c.m, r) catch {};
+                    r.abortVerify();
+                    ctx.cache.step = r.cache.pos;
+                    c.opened_ctxs[sidx] = null;
+                }
+            }
+        }
+    };
+    var bctx = BatchCtx{
+        .m = m,
+        .verify_ctxs = verify_ctxs,
+        .reqs = reqs[0..verify_ctxs.len],
+        .verify_slot_idx = verify_slot_idx,
+        .accepteds = accepteds,
+        .opened_ctxs = opened_ctxs,
+    };
+    var guard = tp.GroupVerifyGuard.armBatch(@ptrCast(&bctx), BatchCtx.abortRemaining);
+    defer guard.abortIfUnfinished();
+    try guard.finishGroup(entries[0..verify_ctxs.len], 0, @ptrCast(&bctx), BatchCtx.leadFinish, @ptrCast(&bctx), BatchCtx.commitLocal);
 }
 
 pub const finishGroupVerify = Hooks.finish;

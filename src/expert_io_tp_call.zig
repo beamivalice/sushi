@@ -53,6 +53,7 @@ pub const Sigs = struct {
     pub const tp_lead = fn (rpc_types.Op, rpc_types.Header, []const u32) anyerror!void;
     pub const tp_abortWarm = fn () void;
     pub const tp_follow = fn (std.mem.Allocator, *std.ArrayList(u32)) anyerror!rpc_types.Header;
+    pub const tp_runFollower = fn (std.mem.Allocator, *const rpc_types.FollowerContract, bool) anyerror!void;
 
     // ── Expert I/O (`expert_io.zig`) ───────────────────────────────────────
     pub const eio_applyReadHints = fn (std.c.fd_t, bool, bool) void;

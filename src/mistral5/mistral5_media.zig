@@ -3,6 +3,7 @@ const std = @import("std");
 const types = @import("mistral5_types.zig");
 const cfg_mod = @import("mistral5_config.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
+const vision = @import("mistral5_vision.zig");
 const api = @import("../tensor/api.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -136,7 +137,10 @@ pub fn expandImage(a: Allocator, out: *std.ArrayList(u32), items: anytype, _: *c
 pub fn initTower(a: Allocator, config: model.ModelConfig, weights: *model_weights.Weights) !Tower {
     if (!claims(&config)) return error.MissingVisionWeights;
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
-    return .{ .encoder = try fwd_call.visionTowerInit(a, v, weights), .dim = v.dim };
+    const enc = try a.create(vision.Tower);
+    errdefer a.destroy(enc);
+    enc.* = try vision.Tower.init(a, v, weights);
+    return .{ .encoder = enc, .dim = v.dim };
 }
 
 pub fn attachTower(io: std.Io, a: Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
@@ -145,7 +149,9 @@ pub fn attachTower(io: std.Io, a: Allocator, model_dir: []const u8, config: mode
     const v = try types.VisionConfig.init(config.hidden_size, config.rms_norm_eps);
     var owned = try fwd_call.load.visionWeights(io, a, model_dir, &config);
     errdefer owned.deinit();
-    const enc = try fwd_call.visionTowerInitDynamic(a, v, &owned);
+    const enc = try a.create(vision.Tower);
+    errdefer a.destroy(enc);
+    enc.* = try vision.Tower.initDynamic(a, v, &owned);
     return .{ .encoder = enc, .dim = v.dim, .owned_weights = owned };
 }
 
@@ -173,7 +179,7 @@ pub fn initDryTowerForPlan(a: Allocator, config: model.ModelConfig) !Tower {
         (if (c.pack) |pk| pk.vision_codec == .fast8 else false)
     else
         false;
-    try fwd_call.visionTowerWarmDry(a, v, is_fast8);
+    try vision.Tower.warmEngineDry(a, v, is_fast8);
     return .{ .encoder = null, .dim = v.dim, .owned_weights = null };
 }
 
@@ -186,12 +192,14 @@ pub fn mediaBill(config: *const model.ModelConfig, worst: u64, input_bytes: u64,
 }
 
 pub const Tower = struct {
-    encoder: ?*fwd_call.TowerOpaque,
+    encoder: ?*vision.Tower,
     dim: u32,
     owned_weights: ?model_weights.Weights = null,
     pub fn deinit(self: *Tower) void {
         if (self.encoder) |enc| {
-            fwd_call.visionTowerDeinit(enc);
+            const a = enc.a;
+            enc.deinit();
+            a.destroy(enc);
             self.encoder = null;
         }
         if (self.owned_weights) |*w| {
@@ -207,7 +215,7 @@ pub const Tower = struct {
     }
     pub fn forward(self: *Tower, patches: api.Arr, h: u32, w: u32) !api.Arr {
         const enc = self.encoder orelse return error.MissingVisionWeights;
-        const rows = try fwd_call.visionTowerEncode(enc, patches, h, w);
+        const rows = try enc.encode(patches, h, w);
         defer api.free(rows);
         return api.reshape(rows, &.{ 1, -1, @intCast(self.dim) });
     }

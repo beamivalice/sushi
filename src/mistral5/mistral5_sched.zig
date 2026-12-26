@@ -5,6 +5,7 @@ const group_policy = @import("../group_spec_policy.zig");
 const state = @import("mistral5_state.zig");
 const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
+const m5_tp = @import("mistral5_tp.zig");
 const mtp = fwd_call.drafter;
 const drafter = @import("mistral5_drafter.zig");
 const generate = @import("../generate.zig");
@@ -210,7 +211,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     for (groups, ctxs) |g, ctx| {
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
-    if (tp.canLeadLive()) try fwd_call.tpLeadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);
+    if (tp.canLeadLive()) try m5_tp.leadForwardPrefillGroups(m, groups, goals[0..n], resets[0..n], ids[0..total]);
     const emb = try fwd_call.modelEmbed(m, ids[0..total]);
     defer api.free(emb);
     const h = try fwd_call.forwardGroupsRaw(m, groups, emb);
@@ -919,10 +920,7 @@ pub const GroupTraits = struct {
         _: *const DraftScope,
         opened_ctxs: []?*ForwardCtx,
     ) !void {
-        for (0..verify_ctxs.len) |vi| {
-            try drafter.finishGroupVerify(xfm, verify_ctxs[vi], accepteds[vi]);
-            opened_ctxs[verify_slot_idx[vi]] = null;
-        }
+        try drafter.finishGroupVerifyBatch(xfm, verify_ctxs, verify_slot_idx, accepteds, opened_ctxs);
     }
 
     pub fn onPlainSlotAfterDraft(gen: *Generator, d: ?usize, probs: []const f32) void {

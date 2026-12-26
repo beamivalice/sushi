@@ -435,7 +435,7 @@ test "mistral5 activateScaledRotated and activateScaledQuantized KGrainOffset pa
     defer scope.end();
 
     const alloc = std.testing.allocator;
-    const tp_m5 = @import("mistral5_tp.zig");
+    const codec_slice = @import("../tp/codec_slice.zig");
     const cases = [_]struct { rows: usize, d: usize, k_lo: u32 }{
         .{ .rows = 3, .d = 256, .k_lo = 0 },
         .{ .rows = 4, .d = 768, .k_lo = 768 }, // Nano GDP wo grain=6
@@ -465,7 +465,7 @@ test "mistral5 activateScaledRotated and activateScaledQuantized KGrainOffset pa
         const sf_buf = try alloc.alloc(u16, c.d);
         defer alloc.free(sf_buf);
         for (sf_buf, 0..) |*slot, j| {
-            slot.* = if (tp_m5.sm64Sign(j) == tp_m5.sm64Sign(@as(usize, c.k_lo) + j)) 0x3F80 else 0xBF80;
+            slot.* = if (codec_slice.sm64Sign(j) == codec_slice.sm64Sign(@as(usize, c.k_lo) + j)) 0x3F80 else 0xBF80;
         }
         const sf = try api.newData(sf_buf.ptr, &.{ 1, @intCast(c.d) }, .bfloat16);
         defer api.free(sf);
