@@ -3,6 +3,8 @@
 //! compile unit can run `ClearRequest` without pulling the host HTTP stack.
 const std = @import("std");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 const disk_placement = @import("disk_placement_client.zig");
 const prefix_store = @import("prefix_store_client.zig");
 const prefix_cache_ops_types = @import("prefix_cache_ops_types.zig");
@@ -277,6 +279,35 @@ pub const ClearOutcome = prefix_cache_ops_types.ClearOutcome;
 pub const ClearRequest = prefix_cache_ops_types.ClearRequest;
 
 /// Inference thread. A model with a request holding it is busy: the clear is refused rather than queued behind it.
+fn emitPrefixCompactSnapshot(entry: *@import("model_registry.zig").LoadedModel) void {
+    if (!timeline.enabled()) return;
+    var extra: timeline.MemSnapshotExtra = .{ .active_reqs = 0 };
+    if (entry.config) |cfg| {
+        if (cfg.static_ledger) |l| {
+            const snap = l.snapshot();
+            extra.ledger_committed = snap.committed;
+            extra.ledger_budget = snap.budget;
+            extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+            extra.parked_bytes = snap.of(.parked);
+            extra.vision_attach = snap.of(.vision_attach);
+            timeline.recordMemSnapshotFull("prefix_compact", extra);
+            return;
+        }
+    }
+    extra.kv_bytes = kv_offload_types.slab_bytes.load(.monotonic);
+    if (entry.prefix_cache) |*hc| {
+        var hot_parked: u64 = 0;
+        for (hc.entries.items) |*e| {
+            if (e.checkout == null) hot_parked +|= e.kv_bytes;
+        }
+        extra.parked_bytes = hot_parked;
+    }
+    if (entry.vision_encoder) |v| {
+        if (v.isAttached()) extra.vision_attach = v.attachBytes();
+    }
+    timeline.recordMemSnapshotFull("prefix_compact", extra);
+}
+
 pub fn runClear(io: std.Io, req: *ClearRequest) void {
     defer {
         req.done_mu.lockUncancelable(io);
@@ -299,6 +330,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
             c.prefix_cache.setDiskAsk(ask);
         };
         if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+        emitPrefixCompactSnapshot(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;
         return;
@@ -318,6 +350,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         req.entries_removed = @intCast(d.entryCount());
         hc.clearDisk();
         if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+        emitPrefixCompactSnapshot(entry);
         const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
         req.freed_bytes = before.bytes -| after.bytes;
         req.outcome = .cleared;
@@ -338,6 +371,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     req.entries_removed = @intCast(d.entryCount());
     hc.clearDisk();
     if (comptime split.call_model_load_billing_extern) billing_call.staticBillSyncParked(entry) else @import("module_root").model_load_billing_backend.static_bill.syncParked(entry);
+    emitPrefixCompactSnapshot(entry);
     const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.freed_bytes = before.bytes -| after.bytes;
     req.outcome = .cleared;

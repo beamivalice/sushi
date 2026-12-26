@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const mlx = @import("tensor.zig");
 const log = @import("log.zig");
-const timeline = @import("timeline_trace.zig");
 const prefix_vfs = @import("prefix/store.zig");
 const vt = @import("prefix_vfs_tensors.zig");
 const safetensors = @import("safetensors.zig");
@@ -414,7 +413,6 @@ pub const Fs = struct {
     /// Folds the layer's journal into its snapshot, so the records of what was deleted stop holding the volume.
     pub fn compact(self: *const Fs) void {
         self.vfs.compact() catch |err| log.warn("  [prefix-vfs] compacting the journal failed: {s}\n", .{@errorName(err)});
-        if (timeline.enabled()) timeline.recordMemSnapshotFull("prefix_compact", .{});
     }
 };
 

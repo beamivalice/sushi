@@ -1141,7 +1141,7 @@ fn freeAlias(s: *State, store: *Store) void {
 }
 
 inline fn noteTensorNew(t: *const Tensor, pc: usize) void {
-    if (timeline.memTraceEnabled()) {
+    if (timeline.memArrayTraceEnabled()) {
         @branchHint(.unlikely);
         timeline.recordMemLife(.{
             .op = "array_new",
@@ -2060,7 +2060,7 @@ pub fn release(t: *Tensor) void {
         }
         return mlx.latchError("[engine] release: a tensor released twice");
     }
-    if (timeline.memTraceEnabled()) {
+    if (timeline.memArrayTraceEnabled()) {
         @branchHint(.unlikely);
         timeline.recordMemLife(.{
             .op = "array_free",
@@ -2117,7 +2117,7 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_adopt", @TypeOf(adopt), .{ t, from });
-    if (timeline.memTraceEnabled()) {
+    if (timeline.memArrayTraceEnabled()) {
         @branchHint(.unlikely);
         timeline.recordMemLife(.{
             .op = "array_free",

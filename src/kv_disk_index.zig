@@ -9,7 +9,6 @@ const builtin = @import("builtin");
 const cache_stats = @import("cache_stats.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
-const timeline = @import("timeline_trace.zig");
 const disk_placement = @import("disk_placement.zig");
 const disk_format = @import("disk_format.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
@@ -2259,7 +2258,6 @@ pub fn Ops(comptime DiskTier: type) type {
         }
 
         fn evictToBudgetMulti(self: *DiskTier) void {
-            var evicted_any = false;
             while (self.entries.items.len > 1) {
                 const held = budgetBytes(self);
                 if (held <= self.max_bytes) break;
@@ -2269,9 +2267,7 @@ pub fn Ops(comptime DiskTier: type) type {
                 cache_stats.shared().process.recordEviction(.ssd, e.bytes);
                 bequeathPoint(self, idx);
                 removeAt(self, idx);
-                evicted_any = true;
             }
-            if (evicted_any and timeline.enabled()) timeline.recordMemSnapshotFull("prefix_compact", .{});
         }
 
         pub fn gcToBudget(self: *DiskTier) void {

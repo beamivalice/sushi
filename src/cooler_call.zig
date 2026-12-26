@@ -524,6 +524,7 @@ pub const symbol_names = struct {
     pub const tl_enabled = {};
     pub const tl_flush = {};
     pub const tl_guardFaultCount = {};
+    pub const tl_memArrayTraceEnabled = {};
     pub const tl_memGuardEnabled = {};
     pub const tl_memTraceEnabled = {};
     pub const tl_nextBatchId = {};

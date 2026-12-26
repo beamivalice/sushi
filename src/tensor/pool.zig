@@ -394,7 +394,9 @@ pub const Pool = struct {
                     .tag = "pool",
                     .pc = @returnAddress(),
                     .sched_done_seq = sched.done,
-                    .last_use_seq = if (for_host or (store.seq == sched.seq and sched.pass != null)) store.seq else 0,
+                    .last_use_seq = store.seq,
+                    .for_host = for_host,
+                    .open_seq = if (sched.pass != null) sched.seq else 0,
                 });
             }
             if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);

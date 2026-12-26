@@ -11,6 +11,7 @@ const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const metal = @import("metal.zig");
 const timeline = @import("timeline_trace.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 const io_util = @import("io_util.zig");
 const mtp_mod = @import("mtp.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
@@ -1206,6 +1207,8 @@ pub const PrefillJob = struct {
                 extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
                 extra.parked_bytes = snap.of(.parked);
                 extra.vision_attach = snap.of(.vision_attach);
+            } else {
+                extra.kv_bytes = kv_offload_types.slab_bytes.load(.monotonic);
             }
             timeline.recordMemSnapshotFull("prefill_done", extra);
         };

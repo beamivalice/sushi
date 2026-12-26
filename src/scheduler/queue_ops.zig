@@ -19,6 +19,7 @@ const billing_call = @import("../billing/engine_call.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const timeline = @import("../timeline_trace.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
@@ -819,6 +820,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     // Company still decoding (or prefilling) re-allocates the pool on its next tick: only the last finisher returns it.
     // Carry deferred return flags on `sch` so if a later finisher does not itself set `returns_pool` (multi-model,
     // cancelled/errored, or abandoned), the deferred return still runs when live work drains to zero.
+    const first_model: ?*LoadedModel = if (slots.len > 0) slots[0].model else sch.current_model;
     const active_after = liveWorkCount(sch);
     deinitSlotsReturningPoolDeferred(slots, active_after > 0, &sch.deferred_mlx_pool_return, &sch.deferred_engine_pool_trim);
     for (models[0..n]) |c| arch_handle.rest(c);
@@ -827,6 +829,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     if (active_after == 0 and timeline.enabled()) {
         var extra_snap: timeline.MemSnapshotExtra = .{ .active_reqs = 0 };
         const cfg_opt: ?*const ModelConfig = if (n > 0) models[0] else if (sch.current_model) |m| m.config else null;
+        var has_ledger = false;
         if (cfg_opt) |cfg| {
             if (cfg.static_ledger) |l| {
                 const snap = l.snapshot();
@@ -835,6 +838,22 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
                 extra_snap.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
                 extra_snap.parked_bytes = snap.of(.parked);
                 extra_snap.vision_attach = snap.of(.vision_attach);
+                has_ledger = true;
+            }
+        }
+        if (!has_ledger) {
+            extra_snap.kv_bytes = sch.resident_live_kv_bytes.load(.monotonic) +| kv_offload_types.slab_bytes.load(.monotonic);
+            if (first_model) |m| {
+                var hot_parked: u64 = 0;
+                if (m.prefix_cache) |*hc| {
+                    for (hc.entries.items) |*e| {
+                        if (e.checkout == null) hot_parked +|= e.kv_bytes;
+                    }
+                }
+                extra_snap.parked_bytes = hot_parked +| sched.parkedStateBytes(m);
+                if (m.vision_encoder) |v| {
+                    if (v.isAttached()) extra_snap.vision_attach = v.attachBytes();
+                }
             }
         }
         timeline.recordMemSnapshotFull("idle", extra_snap);

@@ -897,8 +897,48 @@ pub const MappedStorage = struct {
         };
         old.* = store.*;
         old.refs = 1;
+        old.guard_freed = false;
         hooks.untrackPeak(store);
-        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
+        const old_pool_bytes = pool_class.classBytes(old.origin.pool);
+        const trace_on = timeline.memTraceEnabled();
+        const new_mapped_gen: u32 = if (trace_on) nextSlabGen() else 0;
+        if (trace_on) {
+            const pc = @returnAddress();
+            const done_seq = hooks.done();
+            timeline.recordMemLife(.{
+                .op = "free",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(store.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = store.seq,
+            });
+            old.gen = nextSlabGen();
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(old),
+                .gen = old.gen,
+                .ptr = @intFromPtr(old.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = 0,
+            });
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(store),
+                .gen = new_mapped_gen,
+                .ptr = @intFromPtr(ptr),
+                .bytes = len,
+                .tag = "mapped_slab",
+                .pc = pc,
+            });
+        }
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .gen = new_mapped_gen, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
         stats.mapped_bytes += len;
         counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         hooks.dropStore(old);
@@ -926,7 +966,36 @@ pub const MappedStorage = struct {
         const old = gpa.create(Store) catch return error.OutOfMemory;
         old.* = store.*;
         old.refs = 1;
+        old.guard_freed = false;
         hooks.untrackPeak(store);
+        if (timeline.memTraceEnabled()) {
+            const pc = @returnAddress();
+            const done_seq = hooks.done();
+            const old_pool_bytes = pool_class.classBytes(old.origin.pool);
+            timeline.recordMemLife(.{
+                .op = "free",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(store.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = store.seq,
+            });
+            old.gen = nextSlabGen();
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(old),
+                .gen = old.gen,
+                .ptr = @intFromPtr(old.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = 0,
+            });
+        }
         _ = slab.refs.fetchAdd(1, .monotonic);
         store.* = .{
             .buffer = slab.buffer,

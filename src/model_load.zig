@@ -40,6 +40,7 @@ const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
 const timeline = @import("timeline_trace.zig");
+const kv_offload_types = @import("kv_offload/types.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const disk_placement = @import("disk_placement_client.zig");
 const err_name = @import("err_name.zig");
@@ -1099,6 +1100,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
             extra.parked_bytes = snap.of(.parked);
             extra.vision_attach = snap.of(.vision_attach);
+        } else {
+            extra.kv_bytes = kv_offload_types.slab_bytes.load(.monotonic);
+            if (entry.vision_encoder) |v| {
+                if (v.isAttached()) extra.vision_attach = v.attachBytes();
+            }
         }
         timeline.recordMemSnapshotFull("model_ready", extra);
     }
