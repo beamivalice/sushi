@@ -216,9 +216,18 @@ const PreQuantMap = std.StringHashMap(common.AffineLinear);
 /// stays at or below `visionAttachBytes` (~639 MB including transient `merger.fc1`, never ~900+ MB).
 const DYNAMIC_REQUANT_CHUNK_BYTES: u64 = 32 << 20;
 
-/// An image encode on the engine that manages its own whole-encode pool bill (`encode_billed`), from before its first
-/// patch array to its last span: no forward installs or lifts a cap of its own inside it.
-pub var encode_billed = false;
+/// Pool-billing ownership for a `QwenVision` encode on Sushi Cooler:
+/// - `.self_billed`: `forwardWithBilling` installs and lifts its own `scratchOf` pool cap when not planned.
+/// - `.caller_billed`: caller already installed a whole-encode pool budget around the encode (so `forwardWithBilling`
+///   neither overwrites nor prematurely lifts the caller's cap).
+pub const BillingMode = enum {
+    self_billed,
+    caller_billed,
+
+    pub inline fn capsPool(self: BillingMode, own: bool, planned: bool) bool {
+        return own and self == .self_billed and !planned;
+    }
+};
 
 pub const QwenVision = struct {
     s: mlx.mlx_stream,
@@ -1699,14 +1708,18 @@ pub const QwenVision = struct {
     }
 
     pub fn forward(self: *QwenVision, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+        return self.forwardWithBilling(patches, grid_h, grid_w, .self_billed);
+    }
+
+    pub fn forwardWithBilling(self: *QwenVision, patches: mlx.mlx_array, grid_h: u32, grid_w: u32, billing: BillingMode) !mlx.mlx_array {
         // On the engine its ops take over the pass, and an MLX stream among them is refused by name.
         const run: ?mlx.engine.Makers = if (self.own) mlx.engine.makers(true) else null;
         defer if (run) |made| made.end();
         const n: c_int = @intCast(grid_h * grid_w);
-        // On the engine the encode runs inside its bill: an over-run is a named refusal, never a Metal OOM. An encode
-        // the vision queue billed (`encode_billed`) is under that bill already, or on the static arena when planned.
+        // On the engine the encode runs inside its bill: an over-run is a named refusal, never a Metal OOM. A caller
+        // that manages its own whole-encode pool bill passes `.caller_billed`, and planned encodes run on the static arena.
         const planned = @import("../tensor/plan/plan_api.zig").current().mode != .off;
-        const capped = self.own and !encode_billed and !planned;
+        const capped = billing.capsPool(self.own, planned);
         if (capped) try mlx.engine.budget(scratchOf(.{ .heads = self.heads, .head_dim = self.head_dim, .hidden = self.hidden, .intermediate = self.intermediate }, self.attn_rows, @intCast(n)));
         defer if (capped) mlx.engine.budget(std.math.maxInt(u64)) catch {};
         // The residual: replaced in place, and freed on any failure.
@@ -3201,11 +3214,7 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
             mlx.engine.resetPoolPeak(.process);
             // As a pool-billed encode runs: under its bill from before its first array.
             try mlx.engine.budget(bill);
-            encode_billed = true;
-            defer {
-                encode_billed = false;
-                mlx.engine.budget(std.math.maxInt(u64)) catch {};
-            }
+            defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
             const patches = blk: {
                 const scope = mlx.engine.enter(s);
                 defer scope.end();
@@ -3213,7 +3222,7 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
             };
             defer _ = mlx.mlx_array_free(patches);
             try mlx.check(mlx.mlx_array_eval(patches));
-            const out = try tower.forward(patches, grid[0], grid[1]);
+            const out = try tower.forwardWithBilling(patches, grid[0], grid[1], .caller_billed);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
             mlx.engine.close();
@@ -3460,5 +3469,19 @@ test "qwen vision: dynamic attach/encode/detach 3x loop (affine-8 & bf16) is zer
             try std.testing.expectEqual(pool0, core.poolTotal());
             try std.testing.expectEqual(late0, mlx.engine.latePipelines());
         }
+    }
+}
+
+test "qwen_vision: BillingMode controls pool self-capping without global state" {
+    try std.testing.expect(BillingMode.self_billed.capsPool(true, false));
+    try std.testing.expect(!BillingMode.self_billed.capsPool(true, true));
+    try std.testing.expect(!BillingMode.self_billed.capsPool(false, false));
+    try std.testing.expect(!BillingMode.caller_billed.capsPool(true, false));
+    try std.testing.expect(!BillingMode.caller_billed.capsPool(true, true));
+    try std.testing.expect(!BillingMode.caller_billed.capsPool(false, false));
+    comptime {
+        std.debug.assert(!@hasDecl(@This(), "encode_billed"));
+        const Args = std.meta.ArgsTuple(@TypeOf(QwenVision.forwardWithBilling));
+        std.debug.assert(@FieldType(Args, "4") == BillingMode);
     }
 }
