@@ -17,7 +17,9 @@ const err_name = @import("../err_name.zig");
 const storage = @import("storage.zig");
 
 const Error = storage.Error;
+const PassSeq = storage.PassSeq;
 const Range = storage.Range;
+const RdmaSeq = storage.RdmaSeq;
 const Refusal = storage.Refusal;
 const Stats = storage.Stats;
 const Store = storage.Store;
@@ -90,8 +92,8 @@ pub const RdmaSync = struct {
     discard_fn: ?*const fn (ctx: *anyopaque, up_to_seq: u64) void = null,
     ctx: *anyopaque,
 
-    pub fn wait(self: RdmaSync, seq: u64) Error!void {
-        return self.wait_fn(self.ctx, seq).unwrapExact(Error);
+    pub fn wait(self: RdmaSync, seq: RdmaSeq) Error!void {
+        return self.wait_fn(self.ctx, seq.raw()).unwrapExact(Error);
     }
 
     comptime {
@@ -128,7 +130,7 @@ pub const RdmaSync = struct {
         group: metal.Size,
     };
 
-    pub fn stageSlice(self: RdmaSync, src: *const Tensor, seq: u64) ?StageSlice {
+    pub fn stageSlice(self: RdmaSync, src: *const Tensor, seq: RdmaSeq) ?StageSlice {
         const ptr = self.stage_ptr orelse return null;
         if (self.stage_buf == null or self.stage_copy == null) return null;
         const slots = @min(@as(usize, self.stage_slots), max_stage_slots);
@@ -138,12 +140,12 @@ pub const RdmaSync = struct {
         if (!src.rowContiguous()) return null;
         if (((@intFromPtr(ptr) | self.stage_slot_bytes) & 3) != 0) return null;
         if (((src.store.at + src.offset) & 3) != 0) return null;
-        const slot: usize = @intCast(seq % slots);
+        const slot: usize = @intCast(seq.raw() % slots);
         const off = slot * self.stage_slot_bytes;
         return .{ .slot = slot, .offset = off, .ptr = ptr + off };
     }
 
-    pub fn stagePlan(self: RdmaSync, src: *const Tensor, seq: u64) ?StagePlan {
+    pub fn stagePlan(self: RdmaSync, src: *const Tensor, seq: RdmaSeq) ?StagePlan {
         const st = self.stageSlice(src, seq) orelse return null;
         const nb_usize = src.nbytes();
         const nb: u32 = @intCast(nb_usize);
@@ -194,12 +196,16 @@ pub const RdmaSync = struct {
         };
     }
 
-    pub fn epochBase(self: RdmaSync) u64 {
-        return if (self.fence_epoch_base) |ptr| ptr.load(.acquire) else 0;
+    pub fn epochBase(self: RdmaSync) RdmaSeq {
+        return if (self.fence_epoch_base) |ptr| RdmaSeq.from(ptr.load(.acquire)) else .none;
     }
 
     pub fn fenceToken(self: RdmaSync, seq: u64) u32 {
-        return @truncate(seq -| self.epochBase());
+        return @truncate(seq -| self.epochBase().raw());
+    }
+
+    pub fn fenceTokenSeq(self: RdmaSync, seq: RdmaSeq) u32 {
+        return self.fenceToken(seq.raw());
     }
 };
 
@@ -223,14 +229,14 @@ pub const ExternalEventAbort = struct {
 
 pub const RdmaState = struct {
     /// Zero-host-drain RDMA overlap watermarks.
-    gpu_waited_rdma: u64 = 0,
-    pass_start_gpu_waited_rdma: u64 = 0,
-    rdma_seq_submitted: u64 = 0,
-    pass_wait_rdma: u64 = 0,
+    gpu_waited_rdma: RdmaSeq = .none,
+    pass_start_gpu_waited_rdma: RdmaSeq = .none,
+    rdma_seq_submitted: RdmaSeq = .none,
+    pass_wait_rdma: RdmaSeq = .none,
     pass_rdma_ops: u32 = 0,
-    rdma_pending_src_seq: u64 = 0,
-    rdma_pending_src_rdma_seq: u64 = 0,
-    stage_slot_seq: [RdmaSync.max_stage_slots]u64 = @splat(0),
+    rdma_pending_src_seq: PassSeq = .none,
+    rdma_pending_src_rdma_seq: RdmaSeq = .none,
+    stage_slot_seq: [RdmaSync.max_stage_slots]RdmaSeq = @splat(.none),
 
     pub fn reset(self: *RdmaState) void {
         self.* = .{};
@@ -242,19 +248,23 @@ pub const RdmaState = struct {
         return @as(u64, rs.rdma_done_ptr.load(.acquire));
     }
 
+    pub fn doneCachedSeq(cfg: ?RdmaSync) RdmaSeq {
+        return RdmaSeq.from(doneCached(cfg));
+    }
+
     pub fn flushWait(self: *RdmaState, open_pass: *metal.Pass, cfg: ?RdmaSync) bool {
         var waited_rdma = false;
-        if (self.pass_wait_rdma > self.gpu_waited_rdma) {
+        if (self.pass_wait_rdma.gt(self.gpu_waited_rdma)) {
             if (cfg) |rs| {
                 // Sequences at or below `epochBase()` finished before the quiesced epoch rollover,
                 // so their writes are already visible on GPU without encoding a stale fence_wait.
-                if (self.pass_wait_rdma > rs.epochBase()) {
+                if (self.pass_wait_rdma.gt(rs.epochBase())) {
                     open_pass.ensureEncoder();
                     const saved_rec = open_pass.rec;
                     open_pass.rec = null;
                     open_pass.pipeline(rs.fence_wait);
                     open_pass.buffer(rs.rdma_done_buf, 0, 0);
-                    open_pass.constant(rs.fenceToken(self.pass_wait_rdma), 1);
+                    open_pass.constant(rs.fenceTokenSeq(self.pass_wait_rdma), 1);
                     open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
                     open_pass.memoryBarrier();
                     open_pass.rec = saved_rec;
@@ -263,9 +273,9 @@ pub const RdmaState = struct {
                 }
             }
             self.gpu_waited_rdma = self.pass_wait_rdma;
-            if (self.gpu_waited_rdma >= self.rdma_pending_src_rdma_seq) self.rdma_pending_src_rdma_seq = 0;
+            if (self.gpu_waited_rdma.ge(self.rdma_pending_src_rdma_seq)) self.rdma_pending_src_rdma_seq = .none;
         }
-        self.pass_wait_rdma = 0;
+        self.pass_wait_rdma = .none;
         return waited_rdma;
     }
 
@@ -274,11 +284,11 @@ pub const RdmaState = struct {
         cfg: ?RdmaSync,
         use_input_coherent: bool,
         rdma_src: ?*const Tensor,
-        rdma_sig: u64,
+        rdma_sig: RdmaSeq,
         need_barrier: bool,
     ) void {
         const rs = cfg orelse return;
-        if (rdma_sig == 0) return;
+        if (rdma_sig.isNone()) return;
         open_pass.ensureEncoder();
         if (need_barrier) open_pass.memoryBarrier();
         if (rdma_src) |src| {
@@ -289,7 +299,7 @@ pub const RdmaState = struct {
                         open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
                         open_pass.buffer(rs.stage_buf.?, stage.slice.offset, 1);
                         open_pass.buffer(rs.gpu_done_buf, 0, 2);
-                        open_pass.constant([2]u32{ stage.nvecs, rs.fenceToken(rdma_sig) }, 3);
+                        open_pass.constant([2]u32{ stage.nvecs, rs.fenceTokenSeq(rdma_sig) }, 3);
                         open_pass.dispatchGroups(stage.grid, stage.group);
                         return;
                     },
@@ -326,7 +336,7 @@ pub const RdmaState = struct {
         }
         open_pass.pipeline(rs.fence_update);
         open_pass.buffer(rs.gpu_done_buf, 0, 0);
-        open_pass.constant(rs.fenceToken(rdma_sig), 1);
+        open_pass.constant(rs.fenceTokenSeq(rdma_sig), 1);
         open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
     }
 };
@@ -367,7 +377,7 @@ pub const KernelStat = struct {
 pub const Flying = struct {
     cmd: metal.Committed,
     fence: metal.Fence,
-    seq: u64,
+    seq: PassSeq,
     phase: u8 = 0,
     pass_phase: timeline.PassPhase = .{},
     kernels: Kernels = .{},
@@ -388,10 +398,10 @@ pub fn nowNs() u64 {
 
 /// The mark of an arena store's last dispatches: the next tenant of its bytes goes above them.
 pub fn markOf(store: *const Store) u64 {
-    return (store.level_seq << 32) | store.level_hi;
+    return (store.level_seq.raw() << 32) | store.level_hi;
 }
 
-pub fn noteArenaLevel(store: *Store, seq: u64, lev: u32) void {
+pub fn noteArenaLevel(store: *Store, seq: PassSeq, lev: u32) void {
     if (store.level_seq == seq) {
         store.level_hi = @max(store.level_hi, lev);
     } else {
@@ -921,7 +931,7 @@ pub const PassFlags = packed struct(u8) {
 pub const Scheduler = struct {
     const RetiringFence = struct {
         fence: metal.Fence,
-        ready_after: u64,
+        ready_after: PassSeq,
     };
     const max_pooled_fences = 256;
     const max_retiring_fences = 512;
@@ -938,13 +948,13 @@ pub const Scheduler = struct {
     /// Submitted and not yet waited on, oldest first.
     flying: std.ArrayList(Flying) = .empty,
     /// The pass being encoded; a submit moves it on.
-    seq: u64 = 1,
+    seq: PassSeq = PassSeq.from(1),
     /// Every pass up to this one has run.
-    done: u64 = 0,
+    done: PassSeq = .none,
     /// Upper bound on `done` while a timed-out Metal 4 pass may still be executing on the GPU (`null` when clear).
     /// Prevents `drainRetired` and `Pool.evictFor` from freeing buffers bound by an in-flight timed-out pass until
     /// `!metal.hasInFlightTimeout()`.
-    timeout_done_cap: ?u64 = null,
+    timeout_done_cap: ?PassSeq = null,
     /// The stores the dispatch being encoded reads and writes, which give its level (`dispatchLevel`).
     next_in: InlineStoreSet = .empty,
     next_out: InlineStoreSet = .empty,
@@ -995,7 +1005,7 @@ pub const Scheduler = struct {
     /// True while the open pass carries an external `waitSharedEvent`.
     pass_has_ext_wait: bool = false,
     /// Highest pass sequence carrying an external shared-event signal or wait.
-    ext_event_seq: u64 = 0,
+    ext_event_seq: PassSeq = .none,
     /// Metal 3 Two-Encoder Same-CB intra-pass fence separating Encoder 1 from Encoder 2.
     pass_mid_fence: ?metal.Fence = null,
     /// When non-zero, `openPass` suppresses auto-kicks so multi-step gated dispatches stay in one CB.
@@ -1008,7 +1018,7 @@ pub const Scheduler = struct {
     /// True while any GPU pass with an external shared-event signal/wait is open or in flight,
     /// or while the external engine's `inflight_fn` reports active offload pins/waits.
     pub fn hasPendingExternalEvents(self: *const Scheduler, ext_abort_override: ?ExternalEventAbort) bool {
-        if (self.pass_has_ext_wait or self.ext_event_seq > self.done) return true;
+        if (self.pass_has_ext_wait or self.ext_event_seq.gt(self.done)) return true;
         const ea = ext_abort_override orelse self.ext_abort;
         if (ea) |h| {
             if (h.inflight_fn) |f| return f(h.ctx);
@@ -1051,7 +1061,7 @@ pub const Scheduler = struct {
     fn reclaimRetiringFences(self: *Scheduler) void {
         while (self.retiring_len > 0) {
             const entry = self.retiring_fences[self.retiring_head];
-            if (entry.ready_after > self.done) break;
+            if (entry.ready_after.gt(self.done)) break;
             self.retiring_head = (self.retiring_head + 1) % max_retiring_fences;
             self.retiring_len -= 1;
             self.returnFreeFence(entry.fence);
@@ -1064,8 +1074,8 @@ pub const Scheduler = struct {
             self.returnFreeFence(fence);
             return;
         }
-        const ready_after = if (self.pass_waited_fences) self.seq else self.seq - 1;
-        if (self.done >= ready_after) {
+        const ready_after = if (self.pass_waited_fences) self.seq else self.seq.prev();
+        if (self.done.ge(ready_after)) {
             self.returnFreeFence(fence);
             return;
         }
@@ -1082,11 +1092,11 @@ pub const Scheduler = struct {
     }
 
     fn clampRetiringOnDiscard(self: *Scheduler) void {
-        const prev_seq = self.seq -| 1;
+        const prev_seq = self.seq.prevSat();
         var i: usize = 0;
         while (i < self.retiring_len) : (i += 1) {
             const idx = (self.retiring_head + i) % max_retiring_fences;
-            if (self.retiring_fences[idx].ready_after >= self.seq) {
+            if (self.retiring_fences[idx].ready_after.ge(self.seq)) {
                 self.retiring_fences[idx].ready_after = prev_seq;
             }
         }
@@ -1111,7 +1121,7 @@ pub const Scheduler = struct {
     /// The engine's mark: the open pass and the highest level of its dispatches so far; with no pass open, the next pass
     /// at level 0, which orders nothing.
     pub fn markNow(self: *const Scheduler) u64 {
-        return (self.seq << 32) | (if (self.pass != null) self.pass_level_hi else 0);
+        return (self.seq.raw() << 32) | (if (self.pass != null) self.pass_level_hi else 0);
     }
 
     /// Whether every pass handed to the GPU has run.
@@ -1136,7 +1146,7 @@ pub const Scheduler = struct {
 
     /// Whether every pass that binds `t`'s bytes has run.
     pub fn settled(self: *const Scheduler, t: *const Tensor) bool {
-        return t.store.seq <= self.done;
+        return t.store.seq.le(self.done);
     }
 
     /// GPU busy and idle-between-passes time, in ns, since the last take: what the forwards between two calls took.
@@ -1215,7 +1225,7 @@ pub const Scheduler = struct {
                 try self.waitFor(self.flying.items[self.flying.items.len - 254].seq, env);
             }
             if (env.dev.unavailable()) {
-                if (self.flying.items.len != 0) try self.waitFor(self.seq - 1, env);
+                if (self.flying.items.len != 0) try self.waitFor(self.seq.prev(), env);
                 metal.recoverStalledQueue();
                 if (metal.healthFault()) |reason| {
                     metal.setError(reason);
@@ -1304,8 +1314,8 @@ pub const Scheduler = struct {
         if (self.rdma_active) {
             @branchHint(.unlikely);
             const written = t.store.rdma.get().write_seq;
-            if (written > self.rdma.gpu_waited_rdma) {
-                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
+            if (written.gt(self.rdma.gpu_waited_rdma)) {
+                self.rdma.pass_wait_rdma = self.rdma.pass_wait_rdma.max(written);
             }
         }
         t.store.seq = self.seq;
@@ -1381,12 +1391,12 @@ pub const Scheduler = struct {
         for (self.next_out.slice()) |store| store.wrote_gen = recording_gen;
     }
 
-    fn levOf(store: *const Store, seq: u64) struct { read: u32, write: u32, whole: u32 } {
+    fn levOf(store: *const Store, seq: PassSeq) struct { read: u32, write: u32, whole: u32 } {
         if (store.lev_seq != seq) return .{ .read = 0, .write = 0, .whole = 0 };
         return .{ .read = store.lev_read, .write = store.lev_write, .whole = store.lev_whole };
     }
 
-    fn levSet(store: *Store, seq: u64, lev: u32) void {
+    fn levSet(store: *Store, seq: PassSeq, lev: u32) void {
         if (store.lev_seq != seq) {
             store.lev_seq = seq;
             store.lev_read = 0;
@@ -1396,7 +1406,7 @@ pub const Scheduler = struct {
         store.lev_read = @max(store.lev_read, lev);
     }
 
-    fn levSetWrite(store: *Store, seq: u64, lev: u32, whole: bool) void {
+    fn levSetWrite(store: *Store, seq: PassSeq, lev: u32, whole: bool) void {
         if (store.lev_seq != seq) {
             store.lev_seq = seq;
             store.lev_read = 0;
@@ -1464,16 +1474,16 @@ pub const Scheduler = struct {
 
     fn resetDiscardedPassBinds(self: *Scheduler) void {
         for (self.pass_binds.items) |store| {
-            if (store.seq == self.seq) store.seq = self.seq -| 1;
-            if (store.bind_seq == self.seq) store.bind_seq = 0;
+            if (store.seq == self.seq) store.seq = self.seq.prevSat();
+            if (store.bind_seq == self.seq) store.bind_seq = .none;
             if (store.lev_seq == self.seq) {
-                store.lev_seq = 0;
+                store.lev_seq = .none;
                 store.lev_read = 0;
                 store.lev_write = 0;
                 store.lev_whole = 0;
             }
             if (store.level_seq == self.seq) {
-                store.level_seq = 0;
+                store.level_seq = .none;
                 store.level_hi = 0;
             }
         }
@@ -1503,22 +1513,22 @@ pub const Scheduler = struct {
             self.pass_mid_fence = null;
         }
         self.pass_has_ext_wait = false;
-        if (self.ext_event_seq >= self.seq) self.ext_event_seq = self.seq -| 1;
+        if (self.ext_event_seq.ge(self.seq)) self.ext_event_seq = self.seq.prevSat();
 
         const ea = ext_abort orelse self.ext_abort;
         // Poison the external CPU offload engine and advance `ev_cpu_ready` past all encoded waits
         // BEFORE draining already-flying passes so no flying CB waiting on `ev_cpu_ready` can hit
         // Metal's 5-10s watchdog hang.
-        if (ea) |h| h.abort_fn(h.ctx, self.seq);
+        if (ea) |h| h.abort_fn(h.ctx, self.seq.raw());
 
         var waited_flying = false;
         if (self.rdma.pass_rdma_ops > 0) {
             if (rdma_cfg) |rs| {
                 // Latch RDMA worker cancellation BEFORE advancing `gpu_done_ptr` so jobs belonging
                 // to this discarded pass never transmit stale bytes from producers that never ran.
-                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted);
-                if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
-                    const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted.raw());
+                if (self.rdma.rdma_seq_submitted.gt(rs.epochBase())) {
+                    const tok = rs.fenceTokenSeq(self.rdma.rdma_seq_submitted);
                     // Wait for already-flying passes oldest-first before signaling `gpu_done_ptr` so a
                     // flying `fence_update` cannot overwrite `gpu_done_ptr` backwards and the RDMA worker
                     // never reads a buffer still being written on GPU.
@@ -1543,8 +1553,8 @@ pub const Scheduler = struct {
         if (ea != null and !waited_flying) {
             for (self.flying.items) |f| f.cmd.waitDone();
         }
-        if (self.rdma.gpu_waited_rdma > self.rdma.pass_start_gpu_waited_rdma) {
-            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, self.rdma.gpu_waited_rdma);
+        if (self.rdma.gpu_waited_rdma.gt(self.rdma.pass_start_gpu_waited_rdma)) {
+            self.rdma.pass_wait_rdma = self.rdma.pass_wait_rdma.max(self.rdma.gpu_waited_rdma);
         }
         self.rdma.gpu_waited_rdma = self.rdma.pass_start_gpu_waited_rdma;
         self.pass_waited_fences = false;
@@ -1567,7 +1577,7 @@ pub const Scheduler = struct {
     /// Ends the open pass's encoding rules and hands it to the GPU: it waits for the passes that wrote what it binds
     /// and marks what it writes.
     pub fn commitPass(self: *Scheduler, open: metal.Pass, env: ExecEnv) Error!void {
-        return self.commitPassWithSignal(open, env, null, 0, null);
+        return self.commitPassWithSignal(open, env, null, .none, null);
     }
 
     /// Encodes `waitForFence:` (Metal 3) / `barrierAfterQueueStages:` (Metal 4) on the open pass for the previous
@@ -1599,7 +1609,7 @@ pub const Scheduler = struct {
         }
         for (self.pass_binds.items) |store| {
             const writer = self.writers.get(store) orelse continue;
-            if (writer.seq <= self.done) continue;
+            if (writer.seq.le(self.done)) continue;
             var seen = false;
             for (self.pass_waited[0..self.pass_waited_n]) |w| seen = seen or w.raw == writer.fence.raw;
             if (seen) continue;
@@ -1613,7 +1623,7 @@ pub const Scheduler = struct {
         }
     }
 
-    fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
+    fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: RdmaSeq) Error!metal.Pass {
         if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         var open_pass = open;
         self.encodePassWaitFences(&open_pass);
@@ -1624,14 +1634,14 @@ pub const Scheduler = struct {
         const saved_rec = open_pass.rec;
         open_pass.rec = null;
         RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
-        if (env.rdma_cfg != null and rdma_sig != 0) noteTestEvent(.encode_signal);
+        if (env.rdma_cfg != null and rdma_sig.isSome()) noteTestEvent(.encode_signal);
         open_pass.memoryBarrier();
         open_pass.rec = saved_rec;
         self.rdma.pass_rdma_ops += 1;
         return open_pass;
     }
 
-    pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64, ext_sig: ?metal.EventPoint) Error!void {
+    pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: RdmaSeq, ext_sig: ?metal.EventPoint) Error!void {
         if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         const was_committing = self.committing_open;
         defer self.committing_open = was_committing;
@@ -1663,7 +1673,7 @@ pub const Scheduler = struct {
         noteTestEvent(.replay);
         open_pass.rec = null;
         RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
-        if (env.rdma_cfg != null and rdma_sig != 0) noteTestEvent(.encode_signal);
+        if (env.rdma_cfg != null and rdma_sig.isSome()) noteTestEvent(.encode_signal);
         self.clearHazards();
         const t0 = nowNs();
         const flying: Flying = .{ .cmd = undefined, .fence = fence, .seq = self.seq };
@@ -1681,12 +1691,12 @@ pub const Scheduler = struct {
             open_pass.commitWithTiming(want_timing);
         self.flying.appendAssumeCapacity(.{ .cmd = committed, .fence = fence, .seq = self.seq, .phase = env.phase, .pass_phase = env.pass_phase, .kernels = kernels });
         if (ext_sig != null or self.pass_has_ext_wait) {
-            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            self.ext_event_seq = self.ext_event_seq.max(self.seq);
         }
         self.pass_has_ext_wait = false;
         env.stats.commit_ns += nowNs() - t0;
         env.stats.longest_pass = @max(env.stats.longest_pass, self.pass_dispatches);
-        self.seq += 1;
+        self.seq = self.seq.next();
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
         self.pass_freed = 0;
@@ -1703,7 +1713,7 @@ pub const Scheduler = struct {
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
         self.pass = null;
-        try self.commitPassWithSignal(open, env, null, 0, .{ .ev = ev, .val = val });
+        try self.commitPassWithSignal(open, env, null, .none, .{ .ev = ev, .val = val });
         env.stats.handovers += 1;
     }
 
@@ -1719,17 +1729,17 @@ pub const Scheduler = struct {
                 const has_work = self.pass_dispatches > 0 or
                     self.rec.cmds.items.len > 0 or
                     open.encoder != null or
-                    self.rdma.pass_wait_rdma > self.rdma.gpu_waited_rdma;
+                    self.rdma.pass_wait_rdma.gt(self.rdma.gpu_waited_rdma);
                 if (has_work) {
                     self.pass = null;
-                    try self.commitPassWithSignal(open, env, null, 0, null);
+                    try self.commitPassWithSignal(open, env, null, .none, null);
                     env.stats.handovers += 1;
                 }
             }
             const next = if (self.pass) |o| o else try self.openPass(env, kernel_prof_on);
             next.waitSharedEvent(ev, val);
             self.pass_has_ext_wait = true;
-            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            self.ext_event_seq = self.ext_event_seq.max(self.seq);
             return;
         }
 
@@ -1738,7 +1748,7 @@ pub const Scheduler = struct {
             const fresh = try self.openPass(env, kernel_prof_on);
             fresh.waitSharedEvent(ev, val);
             self.pass_has_ext_wait = true;
-            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            self.ext_event_seq = self.ext_event_seq.max(self.seq);
             return;
         }
 
@@ -1746,11 +1756,11 @@ pub const Scheduler = struct {
         const has_work = self.pass_dispatches > 0 or
             self.rec.cmds.items.len > 0 or
             open_pass.encoder != null or
-            self.rdma.pass_wait_rdma > self.rdma.gpu_waited_rdma;
+            self.rdma.pass_wait_rdma.gt(self.rdma.gpu_waited_rdma);
         if (!has_work and open_pass.encoder == null) {
             open_pass.waitSharedEvent(ev, val);
             self.pass_has_ext_wait = true;
-            self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+            self.ext_event_seq = self.ext_event_seq.max(self.seq);
             return;
         }
 
@@ -1775,7 +1785,7 @@ pub const Scheduler = struct {
         self.pass_waited_fences = false;
         self.pass_waited_n = 0;
         self.pass_has_ext_wait = true;
-        self.ext_event_seq = @max(self.ext_event_seq, self.seq);
+        self.ext_event_seq = self.ext_event_seq.max(self.seq);
         self.pass = open_pass;
     }
 
@@ -1789,7 +1799,7 @@ pub const Scheduler = struct {
 
     /// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent,
     /// and records RDMA read/write watermarks so subsequent GPU passes and host reads synchronize without draining the host thread.
-    pub fn submitForRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64, env: ExecEnv, kernel_prof_on: bool) Error!void {
+    pub fn submitForRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: RdmaSeq, env: ExecEnv, kernel_prof_on: bool) Error!void {
         if (env.rdma_cfg == null) return self.submit(env);
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
@@ -1802,8 +1812,8 @@ pub const Scheduler = struct {
             if (src.store.bind_seq != self.seq) self.pass_binds.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
             // A chained collective's `src` may still be written by an earlier RDMA job: the staging read waits for it.
             const src_written = src.store.rdma.get().write_seq;
-            if (src_written > self.rdma.gpu_waited_rdma) {
-                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, src_written);
+            if (src_written.gt(self.rdma.gpu_waited_rdma)) {
+                self.rdma.pass_wait_rdma = self.rdma.pass_wait_rdma.max(src_written);
             }
             src.store.seq = self.seq;
             if (src.store.bind_seq != self.seq) {
@@ -1818,8 +1828,8 @@ pub const Scheduler = struct {
             // Ensure the RDMA worker finished reading the prior job that used this staging slot
             // before `stage_copy` overwrites it on GPU.
             const prev_slot_seq = self.rdma.stage_slot_seq[st.slot];
-            if (prev_slot_seq > self.rdma.gpu_waited_rdma) {
-                self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, prev_slot_seq);
+            if (prev_slot_seq.gt(self.rdma.gpu_waited_rdma)) {
+                self.rdma.pass_wait_rdma = self.rdma.pass_wait_rdma.max(prev_slot_seq);
             }
         }
         const dispatch_bound = if (env.narrow_mode) env.pass_bounds.dispatches else wide_max_dispatches;
@@ -1835,25 +1845,25 @@ pub const Scheduler = struct {
         }
         const src_marks = src.store.rdma.update();
         const dst_marks = dst.store.rdma.update();
-        src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
-        dst_marks.write_seq = @max(dst_marks.write_seq, rdma_seq);
-        self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
-        self.rdma.rdma_pending_src_seq = @max(self.rdma.rdma_pending_src_seq, src_gpu_seq);
-        self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
+        src_marks.read_seq = src_marks.read_seq.max(rdma_seq);
+        dst_marks.write_seq = dst_marks.write_seq.max(rdma_seq);
+        self.rdma.rdma_seq_submitted = self.rdma.rdma_seq_submitted.max(rdma_seq);
+        self.rdma.rdma_pending_src_seq = self.rdma.rdma_pending_src_seq.max(src_gpu_seq);
+        self.rdma.rdma_pending_src_rdma_seq = self.rdma.rdma_pending_src_rdma_seq.max(rdma_seq);
         env.stats.handovers += 1;
     }
 
     /// Records RDMA read/write watermarks for a collective whose source was already synchronized on
     /// the host (`hostRead`, e.g. wide prefill tensors larger than `stage_slot_bytes`) so GPU
     /// consumers of `dst` and scratch reuse of `src` still synchronize via `fence_wait`.
-    pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+    pub fn recordHostSyncedRdma(self: *Scheduler, src: *const Tensor, dst: *Tensor, rdma_seq: RdmaSeq) void {
         self.rdma_active = true;
         const src_marks = src.store.rdma.update();
         const dst_marks = dst.store.rdma.update();
-        src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
-        dst_marks.write_seq = @max(dst_marks.write_seq, rdma_seq);
-        self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
-        self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
+        src_marks.read_seq = src_marks.read_seq.max(rdma_seq);
+        dst_marks.write_seq = dst_marks.write_seq.max(rdma_seq);
+        self.rdma.rdma_seq_submitted = self.rdma.rdma_seq_submitted.max(rdma_seq);
+        self.rdma.rdma_pending_src_rdma_seq = self.rdma.rdma_pending_src_rdma_seq.max(rdma_seq);
     }
 
     /// Reads the times of the finished command buffers in order, stopping at one Metal has not timed yet unless more
@@ -1922,8 +1932,8 @@ pub const Scheduler = struct {
     }
 
     const DoneAdvance = struct {
-        done: u64,
-        timeout_cap: ?u64,
+        done: PassSeq,
+        timeout_cap: ?PassSeq,
         has_uncompleted_timeout: bool,
     };
 
@@ -1933,27 +1943,27 @@ pub const Scheduler = struct {
     ///   nor `Pool.evictFor` can free/unmap buffers still bound by the in-flight GPU pass.
     /// - Once `!metal.hasInFlightTimeout()`, the caller clears `timeout_cap` before invoking this helper.
     fn computeDoneAdvance(
-        cur_done: u64,
-        cur_timeout_cap: ?u64,
-        seq: u64,
-        done_to: u64,
+        cur_done: PassSeq,
+        cur_timeout_cap: ?PassSeq,
+        seq: PassSeq,
+        done_to: PassSeq,
         failed: bool,
-        first_uncompleted_timeout_seq: ?u64,
+        first_uncompleted_timeout_seq: ?PassSeq,
     ) DoneAdvance {
         const has_uncompleted_timeout = failed and first_uncompleted_timeout_seq != null;
-        const raw_done: u64 = if (!failed)
+        const raw_done: PassSeq = if (!failed)
             done_to
         else if (first_uncompleted_timeout_seq) |tseq|
-            @max(cur_done, tseq -| 1)
+            cur_done.max(tseq.prevSat())
         else
-            @max(cur_done, seq - 1);
-        const next_cap: ?u64 = if (has_uncompleted_timeout)
-            (if (cur_timeout_cap) |cap| @min(cap, raw_done) else raw_done)
+            cur_done.max(seq.prev());
+        const next_cap: ?PassSeq = if (has_uncompleted_timeout)
+            (if (cur_timeout_cap) |cap| cap.min(raw_done) else raw_done)
         else
             cur_timeout_cap;
-        const capped_done = if (next_cap) |cap| @min(raw_done, cap) else raw_done;
+        const capped_done = if (next_cap) |cap| raw_done.min(cap) else raw_done;
         return .{
-            .done = @max(cur_done, capped_done),
+            .done = cur_done.max(capped_done),
             .timeout_cap = next_cap,
             .has_uncompleted_timeout = has_uncompleted_timeout,
         };
@@ -1964,14 +1974,14 @@ pub const Scheduler = struct {
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
-            done_seq: u64,
+            done_seq: PassSeq,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
             }
             pub fn releaseTailBorrow(r: @This(), owner: *storage.ArenaHandle) void {
                 (r.release_tail_borrow_fn orelse unreachable)(owner);
             }
-            pub fn schedDone(r: @This()) u64 {
+            pub fn schedDone(r: @This()) PassSeq {
                 return r.done_seq;
             }
         };
@@ -1982,10 +1992,10 @@ pub const Scheduler = struct {
             var batch_len: usize = 0;
             var released_any = false;
             var detached_any = false;
-            const rdma_done = RdmaState.doneCached(env.rdma_cfg);
+            const rdma_done = RdmaState.doneCachedSeq(env.rdma_cfg);
             for (env.retired.items) |store| {
                 const pending = store.rdma.get().last();
-                if (batch_len == batch.len or store.seq > self.done or (pending > 0 and pending > rdma_done)) {
+                if (batch_len == batch.len or store.seq.gt(self.done) or (pending.isSome() and pending.gt(rdma_done))) {
                     env.retired.items[kept] = store;
                     kept += 1;
                     continue;
@@ -2012,7 +2022,7 @@ pub const Scheduler = struct {
 
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
         try self.waitFor(self.seq, env);
-        if (self.rdma.rdma_seq_submitted > 0) if (env.rdma_cfg) |rs| try rs.wait(self.rdma.rdma_seq_submitted);
+        if (self.rdma.rdma_seq_submitted.isSome()) if (env.rdma_cfg) |rs| try rs.wait(self.rdma.rdma_seq_submitted);
         self.drainRetired(env);
     }
 
@@ -2033,32 +2043,32 @@ pub const Scheduler = struct {
     /// them. Later passes keep running. Even if committing the open pass fails (e.g. OOM or `ReadsFillingSlab`, which
     /// discards the open pass), every already-committed pass up to `upto` is still waited on so callers releasing a
     /// buffer on an OOM fallback never free memory still bound by live GPU passes.
-    pub fn waitFor(self: *Scheduler, upto_in: u64, env: ExecEnv) Error!void {
+    pub fn waitFor(self: *Scheduler, upto_in: PassSeq, env: ExecEnv) Error!void {
         return self.waitUpto(upto_in, env, false);
     }
 
     /// `waitFor` of the pass that last wrote a tensor mid-forward (`waitWritten`): the host waits on the oldest passes
     /// but the forward is still queuing layers behind it, so the burst's steady state is kept rather than reset.
-    pub fn waitForKeepWarm(self: *Scheduler, upto_in: u64, env: ExecEnv) Error!void {
+    pub fn waitForKeepWarm(self: *Scheduler, upto_in: PassSeq, env: ExecEnv) Error!void {
         return self.waitUpto(upto_in, env, true);
     }
 
-    fn waitUpto(self: *Scheduler, upto_in: u64, env: ExecEnv, keep_warm: bool) Error!void {
-        std.debug.assert(!self.committing_open or upto_in < self.seq);
+    fn waitUpto(self: *Scheduler, upto_in: PassSeq, env: ExecEnv, keep_warm: bool) Error!void {
+        std.debug.assert(!self.committing_open or upto_in.lt(self.seq));
         var commit_err: ?Error = null;
         if (self.pass) |open| {
-            if (upto_in >= self.seq) {
+            if (upto_in.ge(self.seq)) {
                 self.pass = null;
                 self.commitPass(open, env) catch |e| {
                     commit_err = e;
                 };
             }
         }
-        const upto = @min(upto_in, self.seq - 1);
+        const upto = upto_in.min(self.seq.prev());
         if (self.timeout_done_cap != null and !metal.hasInFlightTimeout()) {
             self.timeout_done_cap = null;
         }
-        if (upto <= self.done) {
+        if (upto.le(self.done)) {
             if (!keep_warm and self.idle()) self.resetKickAfter();
             self.drainRetired(env);
             if (!self.committing_open) metal.commitResident();
@@ -2069,13 +2079,13 @@ pub const Scheduler = struct {
         // A mid-forward `waitWritten` that leaves later passes open or in flight keeps the burst's steady state instead
         // of shattering the layers after it into 4-dispatch micro-command buffers. Any wait that drains the queue to
         // idle (including end-of-forward `waitWritten(logits)` or `waitFor`) starts the next burst cold.
-        const has_work_behind = self.pass != null or upto + 1 < self.seq;
+        const has_work_behind = self.pass != null or upto.next().lt(self.seq);
         self.afterWait(keep_warm, has_work_behind);
         var failed: ?Error = null;
         const t0 = nowNs();
         // Oldest first: the passes behind one that failed may never run, and it is found before they are waited for.
         for (self.flying.items) |f| {
-            if (f.seq > upto) break;
+            if (f.seq.gt(upto)) break;
             f.cmd.waitDone();
             if (f.cmd.failed()) {
                 failed = error.MetalCommand;
@@ -2087,7 +2097,7 @@ pub const Scheduler = struct {
         // (RDMA cancel, flying drain, counter zeroing, cold kick reset) without re-polling `failed()`.
         var done_to = upto;
         if (failed == null) for (self.flying.items) |f| {
-            if (f.seq <= upto) continue;
+            if (f.seq.le(upto)) continue;
             if (!f.cmd.ended()) break;
             done_to = f.seq;
             if (f.cmd.failed()) {
@@ -2099,20 +2109,20 @@ pub const Scheduler = struct {
         // its buffers until it ends.
         if (failed != null) {
             if (env.ext_abort orelse self.ext_abort) |ea| {
-                ea.abort_fn(ea.ctx, self.seq);
+                ea.abort_fn(ea.ctx, self.seq.raw());
             }
             if (env.rdma_cfg) |rs| {
                 // Latch RDMA cancellation BEFORE publishing completion fences so any queued job
                 // from an uncommitted open pass (e.g. under CB stride > 1) never transmits bytes.
-                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted);
-                if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
-                    const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted.raw());
+                if (self.rdma.rdma_seq_submitted.gt(rs.epochBase())) {
+                    const tok = rs.fenceTokenSeq(self.rdma.rdma_seq_submitted);
                     rs.gpu_done_ptr.store(tok, .release);
                     rs.rdma_done_ptr.store(tok, .release);
                 }
             }
             for (self.flying.items) |f| f.cmd.waitDone();
-            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
+            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted.isSome()) {
                 rs.wait(self.rdma.rdma_seq_submitted) catch {};
             };
         }
@@ -2123,7 +2133,7 @@ pub const Scheduler = struct {
             if (env.counters) |c| @memset(c.store.ptr[0 .. storage.counter_words * 4], 0);
         }
         env.stats.wait_ns += nowNs() - t0;
-        var first_uncompleted_timeout_seq: ?u64 = null;
+        var first_uncompleted_timeout_seq: ?PassSeq = null;
         if (failed != null) {
             for (self.flying.items) |f| {
                 if (f.cmd.timedOut() and !f.cmd.gpuCompleted()) {
@@ -2144,11 +2154,11 @@ pub const Scheduler = struct {
         self.timeout_done_cap = adv.timeout_cap;
         // Reclaim previously retired fences before retiring this batch so peak retiring_len stays <= 254.
         self.reclaimRetiringFences();
-        const release_to = if (failed == null) done_to else self.seq - 1;
-        const still_flying = (failed == null and self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > release_to) or adv.has_uncompleted_timeout;
+        const release_to = if (failed == null) done_to else self.seq.prev();
+        const still_flying = (failed == null and self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq.gt(release_to)) or adv.has_uncompleted_timeout;
         var kept: usize = 0;
         for (self.flying.items) |f| {
-            if (failed == null and f.seq > release_to) {
+            if (failed == null and f.seq.gt(release_to)) {
                 self.flying.items[kept] = f;
                 kept += 1;
                 continue;
@@ -2196,7 +2206,7 @@ pub const Scheduler = struct {
 
     pub fn waitRdmaForStore(self: *Scheduler, store: *const Store, env: ExecEnv) Error!void {
         const rseq = store.rdma.get().last();
-        if (rseq == 0) return;
+        if (rseq.isNone()) return;
         const rs = env.rdma_cfg orelse return;
         // When rdma_cb_stride > 1, flushPassForRdma may hold an uncommitted GPU->RDMA fence update in self.pass.
         // Hand it over before blocking on the RDMA worker so wait_fn can observe completion.
@@ -2216,11 +2226,11 @@ pub const Scheduler = struct {
             return refusal.refusing("a host read of a store a dry recording made or wrote: reset the state it ran on", error.DryStore);
         if (t.store.escaped) return refusal.refusing("a host read of an arena store its execution left alive", error.PlanEscape);
         if (!t.rowContiguous()) return error.NotRowContiguous;
-        if (t.store.seq > self.done) {
+        if (t.store.seq.gt(self.done)) {
             if (self.pass != null and self.pass_writes.contains(t.store)) {
                 try self.waitFor(self.seq, env);
             } else if (self.writers.get(t.store)) |w| {
-                if (w.seq > self.done) try self.waitFor(w.seq, env);
+                if (w.seq.gt(self.done)) try self.waitFor(w.seq, env);
             }
         }
         try self.waitRdmaForStore(t.store, env);
@@ -2230,11 +2240,11 @@ pub const Scheduler = struct {
     /// Waits only until the submitted pass that last wrote `t` finishes on the GPU, leaving later submitted passes
     /// in flight and skipping `evalPoint`.
     pub fn waitWritten(self: *Scheduler, t: *const Tensor, env: ExecEnv) Error!void {
-        if (t.store.seq > self.done) {
+        if (t.store.seq.gt(self.done)) {
             if (self.pass != null and self.pass_writes.contains(t.store)) {
                 try self.waitFor(self.seq, env);
             } else if (self.writers.get(t.store)) |w| {
-                if (w.seq > self.done) try self.waitForKeepWarm(w.seq, env);
+                if (w.seq.gt(self.done)) try self.waitForKeepWarm(w.seq, env);
             }
         }
         try self.waitRdmaForStore(t.store, env);
@@ -2252,7 +2262,7 @@ pub const Scheduler = struct {
         if (t.store.origin == .arena and !t.store.origin.arena.host)
             return refusal.refusing("a host write into an arena execution's scratch", error.TensorUnsupported);
         if (t.store.escaped) return refusal.refusing("a host write into an arena store its execution left alive", error.PlanEscape);
-        if (t.store.seq > self.done) try self.waitFor(t.store.seq, env);
+        if (t.store.seq.gt(self.done)) try self.waitFor(t.store.seq, env);
         t.store.known_zero = false;
         try self.waitRdmaForStore(t.store, env);
         return (t.store.ptr + t.offset)[0..t.nbytes()];
@@ -2318,7 +2328,7 @@ test "pass Scheduler: earlyKickCondition preserves cold ramp while stopping burs
 }
 
 /// Next pass number a dispatch of the level probe opens: the probe never dispatches, so it walks `seq` alone.
-var probe_seq: u64 = 1;
+var probe_seq: PassSeq = PassSeq.from(1);
 
 test "pass Scheduler: dispatchLevel counts a store bound and written once, and skips the cross-product scan" {
     const t = std.testing;
@@ -2328,7 +2338,7 @@ test "pass Scheduler: dispatchLevel counts a store bound and written once, and s
     const in: []const *Store = &.{ &stores[0], &stores[1] };
     const out: []const *Store = &.{ &stores[1], &stores[2] };
 
-    probe_seq += 1;
+    probe_seq = probe_seq.next();
     sched.seq = probe_seq;
     sched.pass_level_hi = 0;
     const lev = Scheduler.dispatchLevelOf(&sched, in, out);
@@ -2364,7 +2374,7 @@ test "pass Scheduler: dispatchLevel marks the sets past one 64-bit word, with no
     for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
     var in: [65]*Store = undefined;
     for (&in, 0..) |*p, i| p.* = &stores[i];
-    probe_seq += 1;
+    probe_seq = probe_seq.next();
     sched.seq = probe_seq;
     sched.pass_level_hi = 0;
     const lev = Scheduler.dispatchLevelOf(&sched, &in, &in);
@@ -2377,7 +2387,7 @@ test "pass Scheduler: dispatchLevel marks the sets past one 64-bit word, with no
 
     // 64 bound and 64 written, overlapping in the middle: the store bound only keeps its read, the one written only
     // is not whole, and the overlap is found by the stack sets, not by a scan per store.
-    probe_seq += 1;
+    probe_seq = probe_seq.next();
     sched.seq = probe_seq;
     var stores2: [65]Store = undefined;
     for (&stores2) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
@@ -2404,7 +2414,7 @@ test "pass Scheduler: dispatchLevel puts a dispatch above the write of a store i
     var sched: Scheduler = .{};
     var stores: [3]Store = undefined;
     for (&stores) |*s| s.* = .{ .buffer = .{ .raw = null }, .at = 0, .ptr = undefined, .len = 1, .origin = .held };
-    probe_seq += 1;
+    probe_seq = probe_seq.next();
     sched.seq = probe_seq;
     // A dispatch wrote `stores[0]` at level 5: the next one that binds and writes it goes above.
     stores[0].lev_seq = sched.seq;
@@ -2755,7 +2765,7 @@ test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardO
     const saved_bind_seq = stores[0].bind_seq;
     stores[0] = makeTestStore(0, .held);
     stores[0].bind_seq = saved_bind_seq;
-    try t.expectEqual(@as(u64, 0), stores[0].seq);
+    try t.expectEqual(PassSeq.none, stores[0].seq);
     try t.expectEqual(sched.seq, stores[0].bind_seq);
 
     // Re-binding recycled stores[0] in the same pass updates seq without appending a duplicate to pass_binds.
@@ -2767,9 +2777,9 @@ test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardO
     // discardOpenPass rollback resets bind_seq=0, seq=seq-|1, and levels so re-binding on the same sched.seq re-adds cleanly.
     sched.resetDiscardedPassBinds();
     try t.expectEqual(@as(usize, 0), sched.pass_binds.items.len);
-    try t.expectEqual(@as(u64, 0), stores[0].seq);
-    try t.expectEqual(@as(u64, 0), stores[0].bind_seq);
-    try t.expectEqual(@as(u64, 0), stores[0].lev_seq);
+    try t.expectEqual(PassSeq.none, stores[0].seq);
+    try t.expectEqual(PassSeq.none, stores[0].bind_seq);
+    try t.expectEqual(PassSeq.none, stores[0].lev_seq);
     sched.bind(p, &tensors[0], 0, false, false, null);
     try t.expectEqual(@as(usize, 1), sched.pass_binds.items.len);
     try t.expectEqual(sched.seq, stores[0].bind_seq);
@@ -2890,7 +2900,7 @@ test "pass Scheduler pools Metal 3 fences safely across overlapping passes and e
 
     // Metal 3: waiting on pass 1 while passes 2..4 still fly must hold pass 1's fence in retiring_fences
     // (or move it to free_fences once all 4 complete) — never prematurely releasing while newer CBs may wait on it.
-    try sched.waitFor(1, env);
+    try sched.waitFor(PassSeq.from(1), env);
     try t.expect(sched.free_fences_n + sched.retiring_len >= 1);
     try sched.syncState(env);
     try t.expectEqual(@as(usize, 0), sched.retiring_len);
@@ -3075,9 +3085,9 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     sched.flying.items[1].cmd.m4.?.timed_out = true;
     sched.kick_after = 64;
     sched.burst = true;
-    sched.rdma.rdma_seq_submitted = 5;
+    sched.rdma.rdma_seq_submitted = RdmaSeq.from(5);
 
-    try t.expectError(error.MetalCommand, sched.waitForKeepWarm(1, env));
+    try t.expectError(error.MetalCommand, sched.waitForKeepWarm(PassSeq.from(1), env));
     try t.expect(sched.pass == null);
     // Full recovery MUST have run: RDMA cancel + wait, all 3 flying drained, counters zeroed, cold kick reset,
     // and zero timed-out/failed passes appended to `untimed`.
@@ -3086,7 +3096,7 @@ test "pass Scheduler.waitUpto runs full recovery when a piggybacked ended pass f
     try t.expectEqual(@as(u32, 5), gpu_done_word.load(.acquire));
     try t.expectEqual(@as(u32, 5), rdma_done_word.load(.acquire));
     try t.expectEqual(@as(usize, 0), sched.flying.items.len);
-    try t.expectEqual(@as(u64, 3), sched.done);
+    try t.expectEqual(PassSeq.from(3), sched.done);
     try t.expectEqual(kick_first, sched.kick_after);
     try t.expect(!sched.burst);
     try t.expectEqual(@as(usize, 0), sched.untimed.items.len);
@@ -3136,14 +3146,14 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     dst_t.store = &dst_store;
 
     // Aligned non-multiple-of-4 size fits and maps to seq % 4.
-    const sl1 = rs.stageSlice(&src_t, 5).?;
+    const sl1 = rs.stageSlice(&src_t, RdmaSeq.from(5)).?;
     try t.expectEqual(@as(usize, 1), sl1.slot);
     try t.expectEqual(@as(usize, 64), sl1.offset);
     try t.expectEqual(@intFromPtr(&stage_mem) + 64, @intFromPtr(sl1.ptr));
 
     // Unaligned source byte offset is rejected (falls back to host-synced path).
     src_t.offset = 2;
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, RdmaSeq.from(5)));
     src_t.offset = 0;
 
     // Non-contiguous tensors are rejected: the staging kernel copies one flat byte run.
@@ -3151,7 +3161,7 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     strided_t.shape[0] = 16;
     strided_t.strides[0] = 2;
     strided_t.refreshRowContiguous();
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&strided_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&strided_t, RdmaSeq.from(5)));
     var rows_t = src_t;
     rows_t.ndim = 2;
     rows_t.shape[0] = 4;
@@ -3159,34 +3169,34 @@ test "RdmaSync.stageSlice enforces size/alignment bounds and Scheduler.recordHos
     rows_t.strides[0] = 8; // row stride wider than the inner dim
     rows_t.strides[1] = 1;
     rows_t.refreshRowContiguous();
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&rows_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&rows_t, RdmaSeq.from(5)));
     rows_t.strides[0] = 4; // dense rows are fine
     rows_t.refreshRowContiguous();
-    try t.expect(rs.stageSlice(&rows_t, 5) != null);
+    try t.expect(rs.stageSlice(&rows_t, RdmaSeq.from(5)) != null);
 
     // A slot size that is not a multiple of 4 or a misaligned staging base is rejected.
     var odd_slot = rs;
     odd_slot.stage_slot_bytes = 62;
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_slot.stageSlice(&src_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_slot.stageSlice(&src_t, RdmaSeq.from(5)));
     var odd_ptr = rs;
     odd_ptr.stage_ptr = @as([*]u8, &stage_mem) + 2;
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_ptr.stageSlice(&src_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), odd_ptr.stageSlice(&src_t, RdmaSeq.from(5)));
 
     // Oversized tensor (> stage_slot_bytes) is rejected.
     src_t.shape[0] = 65;
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, RdmaSeq.from(5)));
 
     // Zero-length tensor is rejected.
     src_t.shape[0] = 0;
-    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, 5));
+    try t.expectEqual(@as(?RdmaSync.StageSlice, null), rs.stageSlice(&src_t, RdmaSeq.from(5)));
 
     // recordHostSyncedRdma records both store RDMA fences and scheduler watermarks.
     var sched: Scheduler = .{};
-    sched.recordHostSyncedRdma(&src_t, &dst_t, 9);
-    try t.expectEqual(@as(u64, 9), src_store.rdma.get().read_seq);
-    try t.expectEqual(@as(u64, 9), dst_store.rdma.get().write_seq);
-    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_seq_submitted);
-    try t.expectEqual(@as(u64, 9), sched.rdma.rdma_pending_src_rdma_seq);
+    sched.recordHostSyncedRdma(&src_t, &dst_t, RdmaSeq.from(9));
+    try t.expectEqual(RdmaSeq.from(9), src_store.rdma.get().read_seq);
+    try t.expectEqual(RdmaSeq.from(9), dst_store.rdma.get().write_seq);
+    try t.expectEqual(RdmaSeq.from(9), sched.rdma.rdma_seq_submitted);
+    try t.expectEqual(RdmaSeq.from(9), sched.rdma.rdma_pending_src_rdma_seq);
 }
 
 test "pass Scheduler recovers a stalled wait, drains timing, and switches to Metal 3 fences" {
@@ -3343,7 +3353,7 @@ test "NoCopy commit-before-unmap: freeAlias, releaseMappedSlab, and batched drai
     // 3. `Scheduler.drainRetired`: batches 3 ready aliases into ONE `commitResident()` BEFORE all 3 unmaps,
     // while keeping 1 still-live alias (`seq > sched.done`) retired and un-freed.
     Log.reset();
-    var sched: Scheduler = .{ .done = 5, .seq = 7 };
+    var sched: Scheduler = .{ .done = PassSeq.from(5), .seq = PassSeq.from(7) };
     var profiler: KernelProfiler = .{};
     var refused_fill: RefusedFill = .{};
     var retired: std.ArrayList(*Store) = .empty;
@@ -3376,7 +3386,7 @@ test "NoCopy commit-before-unmap: freeAlias, releaseMappedSlab, and batched drai
             .at = 0,
             .ptr = @ptrCast(&dummy_byte),
             .len = 4096,
-            .seq = seq_val,
+            .seq = PassSeq.from(seq_val),
             .origin = .{ .mapped = .{ .payload = null, .release = &Log.onUnmap } },
         };
         try retired.append(gpa, st);
@@ -3384,40 +3394,40 @@ test "NoCopy commit-before-unmap: freeAlias, releaseMappedSlab, and batched drai
     sched.drainRetired(env);
     try t.expectEqualSlices(Ev, &.{ .commit, .unmap, .unmap, .unmap }, Log.events[0..Log.len]);
     try t.expectEqual(@as(usize, 1), retired.items.len);
-    try t.expectEqual(@as(u64, 6), retired.items[0].seq);
+    try t.expectEqual(PassSeq.from(6), retired.items[0].seq);
     try t.expectEqual(@as(u64, 4096), stats.mapped_bytes);
 }
 
 test "waitUpto timeout safety: computeDoneAdvance never advances done past uncompleted timed-out pass" {
     const t = std.testing;
     // 1. Normal completion advances `done` to `done_to`.
-    const ok = Scheduler.computeDoneAdvance(0, null, 4, 3, false, null);
-    try t.expectEqual(@as(u64, 3), ok.done);
-    try t.expectEqual(@as(?u64, null), ok.timeout_cap);
+    const ok = Scheduler.computeDoneAdvance(.none, null, PassSeq.from(4), PassSeq.from(3), false, null);
+    try t.expectEqual(PassSeq.from(3), ok.done);
+    try t.expectEqual(@as(?PassSeq, null), ok.timeout_cap);
     try t.expect(!ok.has_uncompleted_timeout);
 
     // 2. GPU error where all flying passes actually completed advances `done` to `seq - 1`.
-    const err_completed = Scheduler.computeDoneAdvance(0, null, 4, 1, true, null);
-    try t.expectEqual(@as(u64, 3), err_completed.done);
-    try t.expectEqual(@as(?u64, null), err_completed.timeout_cap);
+    const err_completed = Scheduler.computeDoneAdvance(.none, null, PassSeq.from(4), PassSeq.from(1), true, null);
+    try t.expectEqual(PassSeq.from(3), err_completed.done);
+    try t.expectEqual(@as(?PassSeq, null), err_completed.timeout_cap);
     try t.expect(!err_completed.has_uncompleted_timeout);
 
     // 3. Uncompleted Metal 4 timeout on pass 2 (passes 1..3 flying): `done` MUST stop at 1 and latch `timeout_cap = 1`.
-    const timed_out = Scheduler.computeDoneAdvance(0, null, 4, 1, true, 2);
-    try t.expectEqual(@as(u64, 1), timed_out.done);
-    try t.expectEqual(@as(?u64, 1), timed_out.timeout_cap);
+    const timed_out = Scheduler.computeDoneAdvance(.none, null, PassSeq.from(4), PassSeq.from(1), true, PassSeq.from(2));
+    try t.expectEqual(PassSeq.from(1), timed_out.done);
+    try t.expectEqual(@as(?PassSeq, PassSeq.from(1)), timed_out.timeout_cap);
     try t.expect(timed_out.has_uncompleted_timeout);
 
     // 4. Subsequent sync/wait while `timeout_cap = 1` is still active MUST keep `done` clamped at 1.
-    const still_wedged = Scheduler.computeDoneAdvance(timed_out.done, timed_out.timeout_cap, 6, 5, false, null);
-    try t.expectEqual(@as(u64, 1), still_wedged.done);
-    try t.expectEqual(@as(?u64, 1), still_wedged.timeout_cap);
+    const still_wedged = Scheduler.computeDoneAdvance(timed_out.done, timed_out.timeout_cap, PassSeq.from(6), PassSeq.from(5), false, null);
+    try t.expectEqual(PassSeq.from(1), still_wedged.done);
+    try t.expectEqual(@as(?PassSeq, PassSeq.from(1)), still_wedged.timeout_cap);
     try t.expect(!still_wedged.has_uncompleted_timeout);
 
     // 5. Once `timeout_cap` clears (`!metal.hasInFlightTimeout()`), `done` advances normally.
-    const cleared = Scheduler.computeDoneAdvance(still_wedged.done, null, 6, 5, false, null);
-    try t.expectEqual(@as(u64, 5), cleared.done);
-    try t.expectEqual(@as(?u64, null), cleared.timeout_cap);
+    const cleared = Scheduler.computeDoneAdvance(still_wedged.done, null, PassSeq.from(6), PassSeq.from(5), false, null);
+    try t.expectEqual(PassSeq.from(5), cleared.done);
+    try t.expectEqual(@as(?PassSeq, null), cleared.timeout_cap);
 }
 
 test "pass Scheduler: repeat protects inputs and outputs through last replay" {
@@ -3467,7 +3477,7 @@ test "pass Scheduler: drainRetired preserves live stores appended by re-entrant 
 
     var counters: storage.MappedCounters = .{};
     var stats: Stats = .{};
-    var sched: Scheduler = .{ .done = 5, .seq = 10 };
+    var sched: Scheduler = .{ .done = PassSeq.from(5), .seq = PassSeq.from(10) };
     var profiler: KernelProfiler = .{};
     var refused_fill: RefusedFill = .{};
     var retired: std.ArrayList(*Store) = .empty;
@@ -3479,7 +3489,7 @@ test "pass Scheduler: drainRetired preserves live stores appended by re-entrant 
         .at = 0,
         .ptr = @ptrCast(&dummy_byte),
         .len = 4096,
-        .seq = 9,
+        .seq = PassSeq.from(9),
         .origin = .{ .mapped = .{ .payload = null, .release = &Hook.onUnmap } },
     };
     defer {
@@ -3524,7 +3534,7 @@ test "pass Scheduler: drainRetired preserves live stores appended by re-entrant 
             .at = 0,
             .ptr = @ptrCast(&dummy_byte),
             .len = 4096,
-            .seq = 3,
+            .seq = PassSeq.from(3),
             .origin = .{ .mapped = .{
                 .payload = if (i == 0) @ptrCast(&dummy_byte) else null,
                 .release = &Hook.onUnmap,

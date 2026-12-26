@@ -8,16 +8,19 @@ test "RDMA storage marks belong to one queue even when the replacement starts at
     const t = @import("std").testing;
     const storage = @import("tensor/storage.zig");
     var retained: storage.StoreFences = .{};
-    retained.update().* = .{ .read_seq = 500, .write_seq = 499 };
-    try t.expectEqual(@as(u64, 500), retained.get().last());
+    retained.update().* = .{ .read_seq = .from(500), .write_seq = .from(499) };
+    try t.expectEqual(storage.RdmaSeq.from(500), retained.get().last());
     storage.changeRdmaQueue();
-    try t.expectEqual(@as(u64, 0), retained.get().last());
-    retained.update().read_seq = 1;
-    try t.expectEqual(@as(u64, 0), retained.get().write_seq);
+    try t.expectEqual(storage.RdmaSeq.none, retained.get().last());
+    retained.update().read_seq = .from(1);
+    try t.expectEqual(storage.RdmaSeq.none, retained.get().write_seq);
     storage.changeRdmaQueue();
-    retained.update().write_seq = 1;
-    try t.expectEqual(@as(u64, 0), retained.get().read_seq);
-    try t.expectEqual(@as(u64, 1), retained.get().last());
+    retained.update().write_seq = .from(1);
+    try t.expectEqual(storage.RdmaSeq.none, retained.get().read_seq);
+    try t.expectEqual(storage.RdmaSeq.from(1), retained.get().last());
+    comptime {
+        @import("std").debug.assert(storage.PassSeq != storage.RdmaSeq);
+    }
 }
 
 test "Sushi peer snapshot round trip preserves model, tokens and KV rows and rejects corruption" {
