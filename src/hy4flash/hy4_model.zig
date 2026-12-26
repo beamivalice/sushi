@@ -414,8 +414,11 @@ pub const Model = struct {
     prefetch_lead_rows: u8 = 0,
     prefetch_n: u8 = 12,
     prefetch_m: u8 = 1,
-    /// Cached host copy of each MoE layer's router bias (`[E]` f32) for zero-readback prefetch ranking.
+    /// Cached host copy of each MoE layer's router bias (`[E]` f32) for zero-readback prefetch ranking,
+    /// packed `[2*E]` cache-bias uploads, and `bias_auto` gap calibration.
     router_bias_host: [max_layers]?[]f32 = @splat(null),
+    /// Per-layer robust `q05` anchor `b0` of `router_bias_host[l]` (one-time at init, ~0 bytes).
+    router_bias_b0: [max_layers]f32 = @splat(0),
     /// Reusable host scratch buffers for `moeStqStreamed` (picks, occurrences, slots, group mapping, masks, penalty).
     stream_scratch: StreamScratch = .{},
     /// Temporary `[in, in]` BF16 identity matrix reused across layers during `initWith` for `decodeDense`; always freed before init returns.
@@ -469,6 +472,7 @@ pub const Model = struct {
             .stream_scratch = &self.stream_scratch,
             .last_moe_acc = &self.last_moe_acc,
             .router_bias_host = &self.router_bias_host,
+            .router_bias_b0 = &self.router_bias_b0,
             .prefetch_lead_rows = self.prefetch_lead_rows,
             .prefetch_n = self.prefetch_n,
             .prefetch_m = self.prefetch_m,
@@ -701,7 +705,22 @@ pub const Model = struct {
     }
 
     pub fn initPrefetchBias(self: *Model) !void {
-        return hy4_weights.initPrefetchBias(self.gpa, self.s, self.config, &self.layers, &self.router_bias_host);
+        try hy4_weights.initPrefetchBias(self.gpa, self.s, self.config, &self.layers, &self.router_bias_host);
+        const expert_bias_math = @import("../expert_bias/math.zig");
+        var max_e: usize = 0;
+        for (self.router_bias_host[0..self.config.layers]) |opt_b| {
+            if (opt_b) |b| max_e = @max(max_e, b.len);
+        }
+        if (max_e == 0) return;
+        const scratch = try self.gpa.alloc(f32, max_e);
+        defer self.gpa.free(scratch);
+        for (0..self.config.layers) |l| {
+            if (self.router_bias_host[l]) |b| {
+                self.router_bias_b0[l] = expert_bias_math.biasAnchorQ05(b, scratch);
+            } else {
+                self.router_bias_b0[l] = 0;
+            }
+        }
     }
 
     pub fn deinit(self: *Model) void {

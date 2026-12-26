@@ -138,6 +138,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (shell.expert_stream) |eng| {
         try arch_host.awaitStreamedExperts(eng);
         try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), config.ssdPrefetchAuto(), prefetch_lead_rows);
+        // Ensure host router biases and per-layer q05 anchors are always ready even when `--ssd-prefetch 0`.
+        try st.model.?.initPrefetchBias();
     }
     arch_host.finishCoolerBoot(&config);
     return shell;
@@ -551,16 +553,32 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return planHost().ownsModuleDecodeState(xfm);
 }
 
-pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
-    .low = 0.05,
-    .medium = 0.15,
-    .high = 0.35,
-    .max = 1.00,
+const expert_bias_preset = @import("../expert_bias/preset.zig");
+const expert_bias_contract = @import("../expert_bias/contract.zig");
+
+/// Unified dimensionless log-weight tolerance scale (`delta in [0, 2.0]`) for `--expert-cache-bias`.
+pub const cache_bias_scale: expert_bias_preset.CacheBiasScale = expert_bias_preset.CacheBiasScale.unified;
+
+pub const ExpertBiasSpec = struct {
+    pub const descriptor: expert_bias_contract.BiasSpecDescriptor = .{
+        .arch = "hy4flash",
+        .supports_auto = true,
+        .has_gap_sampler = true,
+        .has_warmup_guard = true,
+        .has_prefix_isolation = true,
+        .preset_scale = cache_bias_scale,
+    };
+
+    pub fn routerScoreKind(cfg: *const Config) ?expert_bias_contract.RouterScoreKind {
+        return if (cfg.expert_layout == .trellis_k4) .positive_score_with_bias else null;
+    }
 };
+
+pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_contract.bindModel(ExpertBiasSpec);
 
 pub fn expertStream(config: *const Config) arch_config.ExpertStreamTraits {
     const stq = config.expert_layout == .trellis_k4;
-    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq };
+    return .{ .prefetch = true, .stq_experts = stq, .tile_major = stq, .cache_bias = stq, .cache_bias_auto = stq };
 }
 
 pub const memory_bill = struct {

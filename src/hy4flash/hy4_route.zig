@@ -8,6 +8,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const kcfg = @import("hy4_row.zig");
+const types = @import("hy4_forward_types.zig");
 
 /// The most experts one threadgroup ranks.
 pub const max_experts = 1024;
@@ -37,12 +38,18 @@ fn getKernel() !api.Kernel {
     return k;
 }
 
-/// Whether `pick` takes a router's `logits` [T, E] f32: a GPU stream, 1 ≤ T ≤ `max_rows`, `k` ≤ E ≤ `max_experts`.
+/// True when `bias` carries `[E]` plain router biases or `[2*E]` packed `[eff_bias, mult]`.
+pub const biasWidthValid = types.biasWidthValid;
+
+/// Whether `pick` takes a router's `logits` [T, E] f32: a GPU stream, 1 ≤ T ≤ `max_rows`, `k` ≤ E ≤ `max_experts`,
+/// and 1D `bias` of length `E` (plain) or `2*E` (packed `[eff_bias, mult]`).
 pub fn applies(s: api.Stream, logits: Arr, bias: Arr, k: c_int) bool {
     const sh = api.getShape(logits);
+    const bsh = api.getShape(bias);
     const bd = api.dtype(bias);
     return api.streamIsGpu(s) and sh.len == 2 and sh[0] >= 1 and api.dtype(logits) == .float32 and
-        k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and api.size(bias) == @as(usize, @intCast(sh[1])) and
+        k >= 1 and k <= max_k and k <= sh[1] and sh[1] <= max_experts and
+        bsh.len == 1 and bsh[0] > 0 and biasWidthValid(@intCast(bsh[0]), @intCast(sh[1])) and
         (bd == .float32 or bd == .bfloat16);
 }
 
@@ -95,9 +102,11 @@ pub fn pick(s: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?A
 /// `pick` with the selection path chosen by the caller (a test's full-sort reference); the bytes are the same either way.
 fn pickWith(_: api.Stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map: ?Arr, fast: bool) !Picked {
     const sh = api.getShape(logits);
+    const bsh = api.getShape(bias);
     const t = sh[0];
     const e = sh[1];
     if (t < 1 or e < 1 or e > max_experts or k < 1 or k > max_k or k > e) return error.Hy4RouteBounds;
+    if (bsh.len != 1 or bsh[0] <= 0 or !biasWidthValid(@intCast(bsh[0]), @intCast(e))) return error.Hy4RouteBounds;
     if (fast and (e <= 256 or e > 512 or k > 16)) return error.Hy4RouteBounds;
     const kern = try getKernel();
     const cfg = try cfgs.get(.{ .t = t, .e = e, .k = k, .map = map != null, .scale = kcfg.bits(scale), .fast = fast }, build);
@@ -508,4 +517,18 @@ test "hy4 route: wide prefill rows past max_rows run in one launch and match the
     try testing.expectEqualSlices(u8, wp, try hostBytes(&o, got.picks));
     try testing.expectEqualSlices(u8, ww, try hostBytes(&o, got.weights));
     try testing.expectEqualSlices(u8, wsl, try hostBytes(&o, got.slots.?));
+}
+
+test "hy4 route: biasWidthValid accepts [E] and [2*E] packed bias and MSL checks bias_shape[0] == 2 * E with metal::fma" {
+    try testing.expect(biasWidthValid(512, 512));
+    try testing.expect(biasWidthValid(1024, 512));
+    try testing.expect(biasWidthValid(8, 8));
+    try testing.expect(biasWidthValid(16, 8));
+    try testing.expect(!biasWidthValid(0, 0));
+    try testing.expect(!biasWidthValid(0, 512));
+    try testing.expect(!biasWidthValid(511, 512));
+    try testing.expect(!biasWidthValid(513, 512));
+    try testing.expect(!biasWidthValid(1536, 512));
+    try testing.expect(std.mem.indexOf(u8, source, "bias_shape[0] == 2 * E") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "metal::fma(") != null);
 }

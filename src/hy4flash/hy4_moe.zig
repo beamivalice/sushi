@@ -9,6 +9,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const expert_stream = @import("../expert_stream_types.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
@@ -25,6 +26,7 @@ pub const Pinned = types.Pinned;
 pub const StreamScratch = types.StreamScratch;
 pub const StqBatches = types.StqBatches;
 pub const MoeCtx = types.MoeCtx;
+pub const packDeltaGapRow = types.packDeltaGapRow;
 
 pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
     if (last_moe_acc.*) |a| {
@@ -302,6 +304,83 @@ fn issueHy4Prefetch(ctx: MoeCtx, engine: *expert_stream.Engine, pred_layer: usiz
     engine.issueRankedPrefetch(.sigmoid, ctx.s, pred_layer, pred_logits, bias, top_k, ctx.prefetch_n, ctx.prefetch_m);
 }
 
+fn packedBiasRouter(
+    ctx: MoeCtx,
+    o: *Ops,
+    engine: *expert_stream.Engine,
+    l: usize,
+    router: fwd.Router,
+    rows_in: usize,
+    joined_max: usize,
+    dry: bool,
+) !fwd.Router {
+    if (rows_in == 0 or rows_in > joined_max or !(engine.cache_bias > 0.0)) return router;
+    const experts: usize = @intCast(api.getShape(router.weight)[0]);
+    const pen_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.penalty, ctx.gpa, experts);
+    if (!try engine.cachePenaltyHost(@intCast(l), pen_buf)) return router;
+    const delta = engine.layerBias(l);
+    if (!(delta > 0.0)) return router;
+    if (ctx.router_bias_host[l]) |base_bias| {
+        if (base_bias.len == experts) {
+            const cached_map = try StreamScratch.ensure(i32, &ctx.stream_scratch.cached_map, ctx.gpa, experts);
+            for (pen_buf, cached_map) |p, *cm| cm.* = if (p == 0.0) 0 else -1;
+            const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
+            expert_bias_math.fillPackedBias(cached_map, base_bias, ctx.router_bias_b0[l], delta, packed_buf);
+            const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
+            return .{ .weight = router.weight, .bias = packed_arr };
+        }
+    }
+    if (dry) {
+        const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
+        @memset(packed_buf[0..experts], 0.0);
+        @memset(packed_buf[experts .. 2 * experts], 1.0);
+        const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
+        return .{ .weight = router.weight, .bias = packed_arr };
+    }
+    const pen_arr = try o.own(try api.newData(pen_buf.ptr, &[_]c_int{@intCast(experts)}, .float32));
+    return fwd.cacheBiased(o, router, pen_arr);
+}
+
+fn sampleHy4RouterGaps(
+    ctx: MoeCtx,
+    o: *Ops,
+    engine: *expert_stream.Engine,
+    l: usize,
+    logits: Arr,
+    experts: usize,
+) void {
+    if (experts < 2) return;
+    const bias = ctx.router_bias_host[l] orelse return;
+    if (bias.len != experts) return;
+    const had = api.engine.errorPending();
+    defer api.engine.dropLatchedErrorUnless(had);
+    const vals: []const f32 = if (api.isStream(o.s) and api.isOurs(logits)) blk: {
+        api.engine.waitWritten(logits) catch return;
+        break :blk api.hostResult(f32, logits, null) catch return;
+    } else blk: {
+        api.eval(logits) catch return;
+        break :blk api.data(f32, logits) catch return;
+    };
+    const total = api.size(logits);
+    if (total == 0 or total % experts != 0 or vals.len < total) return;
+    const rows = total / experts;
+    const scores = StreamScratch.ensure(f32, &ctx.stream_scratch.gap_scores, ctx.gpa, experts) catch return;
+    const gap_row = StreamScratch.ensure(f32, &ctx.stream_scratch.penalty, ctx.gpa, experts) catch return;
+    const b0 = ctx.router_bias_b0[l];
+    for (0..rows) |r| {
+        const row_logits = vals[r * experts ..][0..experts];
+        for (row_logits, scores) |xv, *sv| {
+            const y = 1.0 / (1.0 + @exp(@abs(xv)));
+            sv.* = if (xv < 0.0) y else 1.0 - y;
+        }
+        if (expert_bias_math.criticalDeltaGap(scores, bias, b0, .positive_score_with_bias)) |delta_gap| {
+            // Post-B2a: switch to `engine.biasAutoSampleDelta(l, delta_gap)`.
+            packDeltaGapRow(delta_gap, gap_row);
+            engine.biasAutoSample(l, gap_row, experts);
+        }
+    }
+}
+
 fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
     std.debug.assert(!ctx.stream_scratch.in_use);
     ctx.stream_scratch.in_use = true;
@@ -317,9 +396,15 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         if (!dry and !engine.canPrefetch(@intCast(target))) break :blk null;
         break :blk target;
     };
-    if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.cache_bias > 0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
-    const pen = if (rows_in <= joined_max) try cachePenalty(ctx.gpa, ctx.stream_scratch, o, engine, l, m.router) else null;
-    const r = try fwd.route(o, x, try fwd.cacheBiased(o, m.router, pen), g.top_k, g.scale);
+    if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.layerBias(l) > 0.0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
+    const biased_router = try packedBiasRouter(ctx, o, engine, l, m.router, rows_in, joined_max, dry);
+    const sample_gaps = !dry and at == null and rows_in > 0 and rows_in <= joined_max and !engine.warming and engine.biasAutoActive(l);
+    var gap_logits: ?Arr = null;
+    const r = if (sample_gaps) blk: {
+        const logits = try o.contiguous(try fwd.linearF32(o, x, m.router.weight));
+        gap_logits = logits;
+        break :blk try fwd.routeFromLogits(o, logits, biased_router, g.top_k, g.scale);
+    } else try fwd.route(o, x, biased_router, g.top_k, g.scale);
     const picks_c = if (api.dtype(r.picks) == .uint32) try o.contiguous(r.picks) else try o.contiguous(try o.cast(r.picks, .uint32));
     const pred_logits: ?Arr = if (pred_layer) |pl|
         try o.contiguous(try fwd.linearF32(o, x, ctx.layers[pl].ffn.moe.router.weight))
@@ -357,6 +442,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
         try fwd.hostPicksInto(ctx.gpa, &ctx.stream_scratch.picks, o, picks_c, @intCast(experts))
     else
         try fwd.hostPicksAsyncInto(ctx.gpa, &ctx.stream_scratch.picks, o, picks_c, @intCast(experts));
+    if (gap_logits) |gl| sampleHy4RouterGaps(ctx, o, engine, l, gl, experts);
     if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, host, r.weights);
     const occurrences = try StreamScratch.ensure(u16, &ctx.stream_scratch.occurrences, ctx.gpa, host.len);
     const slots = try StreamScratch.ensure(u32, &ctx.stream_scratch.slots, ctx.gpa, host.len);
