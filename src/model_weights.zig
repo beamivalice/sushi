@@ -1592,10 +1592,33 @@ fn ownInPlaceBatchMode(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
     }
 }
 
+/// Checks under `SUSHI_MEM_GUARD=2` that a `MappedRegion` is not being unmapped while an async
+/// `mlock` (`pin_busy`) is still running on its pages. Returns `true` when safe, `false` on race.
+pub fn checkRegionUnmapGuard(region: *const MappedRegion, pc: usize) bool {
+    if (!timeline.memGuardDeepEnabled()) return true;
+    if (wired_pin.checkUnmapSafety(region.pin_busy) == .pin_busy_race) {
+        timeline.recordGuardFaultDetail(.{
+            .reason = "residency_unmap_race",
+            .tag = "weight_region",
+            .id = @intFromPtr(region),
+            .ptr = @intFromPtr(region.ptr),
+            .bytes = region.len,
+            .pc = pc,
+        });
+        return false;
+    }
+    return true;
+}
+
 /// Releases a region that was never wrapped (also called by `unmapRegion` after span removal).
 pub fn destroyRegion(region: *MappedRegion) void {
-    if (timeline.memTraceEnabled()) {
-        timeline.recordMemLife(.{
+    if (timeline.memGuardDeepEnabled()) {
+        @branchHint(.unlikely);
+        _ = checkRegionUnmapGuard(region, @returnAddress());
+    }
+    if (timeline.memTraceEnabled() or timeline.memGuardDeepEnabled()) {
+        @branchHint(.unlikely);
+        timeline.recordMemLifeDeep(.{
             .op = "unmap",
             .id = @intFromPtr(region),
             .ptr = @intFromPtr(region.ptr),
@@ -2151,4 +2174,115 @@ test "mem guard: SUSHI_MEM_GUARD catches Cooler double-free, UAF, and GPU async 
     try testing.expect(has_double_free);
     try testing.expect(has_uaf);
     try testing.expect(has_gpu_async_uaf);
+}
+
+test "mem guard deep: SUSHI_MEM_GUARD=2 catches redzone_corrupt, waf_gpu, mem.bind, and residency_unmap_race" {
+    const testing = std.testing;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    var path_buf: [512]u8 = undefined;
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/mem_guard_deep.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    const prev_level = timeline.memGuardLevel();
+    try timeline.openPathForTest(full);
+    defer {
+        timeline.setMemGuardLevelForTest(prev_level);
+        timeline.resetGuardFaultCountForTest();
+        timeline.closeForTest();
+    }
+
+    // 1. Run full Cooler deep guard self-test (redzone_corrupt, waf_gpu, mem.bind, residency_unmap_race).
+    try testing.expectEqual(@as(u32, 0), core.runMemGuardDeepSelfTest());
+
+    // 2. Verify MappedRegion pin_busy unmap race guard (level 0/1 off, level 2 catches pin_busy=true).
+    var fake_page: [64]u8 align(std.heap.page_size_min) = @splat(0);
+    var fake_reg: MappedRegion = .{
+        .ptr = &fake_page,
+        .len = fake_page.len,
+        .pin_busy = true,
+    };
+    timeline.resetGuardFaultCountForTest();
+    timeline.setMemGuardLevelForTest(0);
+    try testing.expect(checkRegionUnmapGuard(&fake_reg, @returnAddress()));
+    timeline.setMemGuardLevelForTest(1);
+    try testing.expect(checkRegionUnmapGuard(&fake_reg, @returnAddress()));
+    try testing.expectEqual(@as(u64, 0), timeline.guardFaultCount());
+
+    timeline.setMemGuardLevelForTest(2);
+    try testing.expect(!checkRegionUnmapGuard(&fake_reg, @returnAddress()));
+    try testing.expectEqual(@as(u64, 1), timeline.guardFaultCount());
+    fake_reg.pin_busy = false;
+    try testing.expect(checkRegionUnmapGuard(&fake_reg, @returnAddress()));
+    try testing.expectEqual(@as(u64, 1), timeline.guardFaultCount());
+
+    timeline.flush();
+    try testing.expectEqual(@as(u64, 0), timeline.droppedCount());
+
+    const data = try tmp_dir.dir.readFileAlloc(io, "mem_guard_deep.jsonl", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(data);
+
+    var has_redzone = false;
+    var has_waf = false;
+    var has_bind = false;
+    var has_res_add = false;
+    var has_res_rem = false;
+    var has_res_commit = false;
+    var has_slab_race = false;
+    var has_region_race = false;
+
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const ev = obj.get("event").?.string;
+        const meta = obj.get("meta").?.object;
+        if (std.mem.eql(u8, ev, "mem.bind")) {
+            has_bind = true;
+            try testing.expectEqual(@as(i64, 77), meta.get("cb_seq").?.integer);
+            try testing.expectEqual(@as(i64, 2), meta.get("level").?.integer);
+            try testing.expectEqual(@as(i64, 3), meta.get("dispatch").?.integer);
+            try testing.expectEqual(@as(i64, 1), meta.get("slot").?.integer);
+            try testing.expectEqualStrings("sushi_test_gemm_nax", meta.get("kernel").?.string);
+            try testing.expectEqualStrings("w", meta.get("rw").?.string);
+            try testing.expectEqual(false, meta.get("inplace").?.bool);
+        } else if (std.mem.eql(u8, ev, "mem.life")) {
+            const op = meta.get("op").?.string;
+            if (std.mem.eql(u8, op, "residency_add")) has_res_add = true;
+            if (std.mem.eql(u8, op, "residency_remove")) has_res_rem = true;
+            if (std.mem.eql(u8, op, "commit_resident")) has_res_commit = true;
+            if (std.mem.eql(u8, op, "guard_fault")) {
+                const reason = meta.get("reason").?.string;
+                const tag = meta.get("tag").?.string;
+                if (std.mem.eql(u8, reason, "redzone_corrupt")) {
+                    has_redzone = true;
+                    try testing.expectEqual(@as(i64, 269), meta.get("offset").?.integer);
+                    try testing.expect(meta.get("expected") != null);
+                    try testing.expect(meta.get("actual") != null);
+                } else if (std.mem.eql(u8, reason, "waf_gpu")) {
+                    has_waf = true;
+                    try testing.expectEqual(@as(i64, 16384 - 16), meta.get("offset").?.integer);
+                    try testing.expectEqual(@as(i64, 0x7FC0DEAD), meta.get("expected").?.integer);
+                    try testing.expectEqual(@as(i64, 0x12345678), meta.get("actual").?.integer);
+                } else if (std.mem.eql(u8, reason, "residency_unmap_race")) {
+                    if (std.mem.eql(u8, tag, "mapped_slab")) has_slab_race = true;
+                    if (std.mem.eql(u8, tag, "weight_region")) has_region_race = true;
+                }
+            }
+        }
+    }
+    try testing.expect(has_redzone);
+    try testing.expect(has_waf);
+    try testing.expect(has_bind);
+    try testing.expect(has_res_add);
+    try testing.expect(has_res_rem);
+    try testing.expect(has_res_commit);
+    try testing.expect(has_slab_race);
+    try testing.expect(has_region_race);
 }

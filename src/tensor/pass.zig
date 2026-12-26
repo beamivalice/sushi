@@ -1144,6 +1144,11 @@ pub const Scheduler = struct {
         const added = self.next_in.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         if (dry_on) return;
         if (added and kernel_prof_on) self.pass_kernels.read += t.reach();
+        if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+            @branchHint(.unlikely);
+            const inplace = !added and self.next_out.contains(t.store);
+            p.noteBindMeta(index, t.reach(), .r, inplace);
+        }
         self.bindBuffer(p, t, index, arena_tail_range);
     }
 
@@ -1157,10 +1162,15 @@ pub const Scheduler = struct {
         kernel_prof_on: bool,
         arena_tail_range: ?Range,
     ) void {
-        _ = self.next_in.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        const added_in = self.next_in.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         if (dry_on) {
             _ = self.next_out.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
             return;
+        }
+        if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+            @branchHint(.unlikely);
+            const inplace = !added_in;
+            p.noteBindMeta(index, t.reach(), if (inplace) .rw else .w, inplace);
         }
         self.bindBuffer(p, t, index, arena_tail_range);
         self.bindOutTail(t, kernel_prof_on);
@@ -1181,6 +1191,10 @@ pub const Scheduler = struct {
         if (dry_on) {
             _ = self.next_out.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
             return;
+        }
+        if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+            @branchHint(.unlikely);
+            p.noteBindMeta(index, t.reach(), .w, false);
         }
         self.bindBuffer(p, t, index, arena_tail_range);
         self.bindOutTail(t, kernel_prof_on);
@@ -1892,7 +1906,7 @@ pub const Scheduler = struct {
             // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
             if (released_any) metal.commitResident();
             if (!detached_any) break;
-            for (batch[0..batch_len]) |p| p.release(p.payload);
+            for (batch[0..batch_len]) |p| p.invoke(@returnAddress());
         }
     }
 

@@ -543,7 +543,9 @@ pub const fns = struct {
     pub const tl_flush = timeline.flush;
     pub const tl_guardFaultCount = timeline.guardFaultCount;
     pub const tl_memArrayTraceEnabled = timeline.memArrayTraceEnabled;
+    pub const tl_memGuardDeepEnabled = timeline.memGuardDeepEnabled;
     pub const tl_memGuardEnabled = timeline.memGuardEnabled;
+    pub const tl_memGuardLevel = timeline.memGuardLevel;
     pub const tl_memTraceEnabled = timeline.memTraceEnabled;
     pub const tl_nextBatchId = timeline.nextBatchId;
     pub const tl_noteDropped = timeline.noteDropped;
@@ -651,6 +653,7 @@ const test_fns = if (@import("build_options").test_seams) struct {
     pub const tl_set_mem_trace = timeline.setMemTraceForTest;
     pub const tl_set_mem_array_trace = timeline.setMemArrayTraceForTest;
     pub const tl_set_mem_guard = timeline.setMemGuardForTest;
+    pub const tl_set_mem_guard_level = timeline.setMemGuardLevelForTest;
     pub const tl_reset_guard_faults = timeline.resetGuardFaultCountForTest;
     pub const tensor_reset_fault_chunk = tensor.resetFaultChunkForTest;
     pub const tensor_forget_device = tensor.forgetDeviceForTest;
@@ -661,6 +664,7 @@ const test_fns = if (@import("build_options").test_seams) struct {
     pub const core_reset_kv_offload = core.resetKvOffloadForTest;
     pub const core_reset_suspended = core.resetSuspendedForTest;
     pub const core_mem_guard_selftest = core.runMemGuardSelfTest;
+    pub const core_mem_guard_deep_selftest = core.runMemGuardDeepSelfTest;
 } else struct {};
 
 pub fn exportAll() void {

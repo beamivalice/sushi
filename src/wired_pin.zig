@@ -262,6 +262,16 @@ pub fn retryPin(ptr: [*]const u8, len: usize, state: *PinState) bool {
     return false;
 }
 
+pub const UnmapPinCheck = enum(u8) {
+    ok,
+    pin_busy_race,
+};
+
+/// Pure zero-overhead guard predicate checked under `SUSHI_MEM_GUARD=2` before unmapping a pinned region.
+pub inline fn checkUnmapSafety(pin_busy: bool) UnmapPinCheck {
+    return if (pin_busy) .pin_busy_race else .ok;
+}
+
 /// Releases the pin accounting (and calls `munlock` when `.pinned`) before freeing/unmapping `[ptr, ptr + len)`.
 /// Idempotent: clears `state.* = .none` so a duplicate call never double-unlocks or underflows counters.
 pub fn unpin(ptr: [*]const u8, len: usize, state: *PinState) void {
