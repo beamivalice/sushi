@@ -4777,3 +4777,64 @@ test "NativeWorker.ControlState tagged union preserves compaction and dominates 
     cs.setCompactPending(true);
     try t.expect(!cs.compactPending());
 }
+
+fn createReproWorker(a: std.mem.Allocator, tel: *Telemetry, id: []const u8) !*NativeWorker {
+    return NativeWorker.create(a, std.testing.io, tel, .{
+        .worker_id = id,
+        .worker_name = id,
+        .cwd = ".",
+        .model = "mock-model",
+        .sushi_url = "http://127.0.0.1:1",
+        .initial_prompt = "work",
+    });
+}
+
+test "SH-02: softAbort on paused worker is not clobbered by resumePaused" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    const nw = try createReproWorker(t.allocator, &tel, "w-sh02a");
+    defer nw.deinit();
+
+    tel.state = .idle;
+    try t.expect(nw.pause());
+    try t.expectEqual(WorkerState.paused, tel.state);
+    t.allocator.free(try nw.softAbort());
+    try t.expect(nw.isAbortRequested());
+
+    try t.expect(!nw.resumePaused());
+    try t.expect(nw.isAbortRequested());
+    try t.expectEqual(WorkerState.paused, tel.state);
+    try t.expectEqual(NativeWorker.CancelReason.aborted, nw.classifyCancel(false));
+}
+
+test "SH-02: softAbort on running worker is not clobbered by pause" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    const nw = try createReproWorker(t.allocator, &tel, "w-sh02b");
+    defer nw.deinit();
+
+    tel.state = .running;
+    t.allocator.free(try nw.softAbort());
+    try t.expect(nw.isAbortRequested());
+
+    try t.expect(!nw.pause());
+    try t.expect(nw.isAbortRequested());
+    try t.expectEqual(WorkerState.running, tel.state);
+    try t.expectEqual(NativeWorker.CancelReason.aborted, nw.classifyCancel(false));
+}
+
+test "SH-02: requestCompact never clears a latched abort" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    const nw = try createReproWorker(t.allocator, &tel, "w-sh02c");
+    defer nw.deinit();
+
+    tel.state = .running;
+    t.allocator.free(try nw.softAbort());
+    nw.requestCompact();
+    try t.expect(nw.isAbortRequested());
+    try t.expect(!nw.control.compactPending());
+}
