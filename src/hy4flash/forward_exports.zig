@@ -155,6 +155,9 @@ pub const fns = struct {
     pub fn fwdOutput(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, span: ?c_int) anyerror!Arr {
         return hy4_forward.output(o, gated, w, g, span);
     }
+    pub fn fwdOutputLocal(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, span: ?c_int) anyerror!Arr {
+        return hy4_forward.outputLocal(o, gated, w, g, span);
+    }
     pub fn fwdOutputWhole(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, o_left: ?*types.OLeft) anyerror!Arr {
         return hy4_forward.outputWhole(o, gated, w, g, o_left);
     }

@@ -66,6 +66,7 @@ pub const Plans = struct {
     joined: usize = 0,
     kv: KVQuantConfig,
     drafter: ?*const Drafter = null,
+    verify_on: bool = false,
     sample: @import("hy4_sample_plan.zig").State = .{},
     narrow: plan.region.Need = .{},
     encode: plan.region.Need = .{},
@@ -272,10 +273,11 @@ noinline fn measureJoinedGroupProbe(
 ) !void {
     var depths: [joined_rows_max]usize = undefined;
     for (groups, 0..) |w, i| depths[i] = depth orelse p.reach - w;
-    var probe = Probe{ .rows = total, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depths[0], .ns = depths[0..groups.len], .phase = .joined, .groups = groups };
+    const ro_all: Readout = if (m.hasLmHead()) .all else .none;
+    var probe = Probe{ .rows = total, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depths[0], .ns = depths[0..groups.len], .phase = .joined, .groups = groups };
     try measureProbe(m, p, probe);
     probes.* += 1;
-    if (total > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
+    if (m.hasLmHead() and total > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
         probe.lm_head_nax = true;
         try measureProbe(m, p, probe);
         probes.* += 1;
@@ -285,6 +287,7 @@ noinline fn measureJoinedGroupProbe(
 /// Sizes Hy4-Flash's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
 pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const Drafter, kv: KVQuantConfig, encode: ?Encode, joined: usize) !*Plans {
     const drafts = drafter != null;
+    const verify_on = drafts or (m.isFollower() and m.keep_hidden and m.config.dfly.layers > 0);
     const t0 = @import("../load_clock.zig").now();
     try m.probeWide();
     const p = try gpa.create(Plans);
@@ -294,6 +297,7 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
         .joined = if (joined > 1) @min(joined, joined_rows_max) else 0,
         .kv = kv,
         .drafter = drafter,
+        .verify_on = verify_on,
     };
     errdefer p.deinit(gpa);
 
@@ -302,31 +306,33 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
     try m.makeIdsBlock();
 
     const c = &m.config;
+    const ro_last: Readout = if (m.hasLmHead()) .last else .none;
+    const ro_all: Readout = if (m.hasLmHead()) .all else .none;
     var probes: usize = 0;
 
     // 1. Serial 1-row decode at shallow (past group=1) and deepest context (past window/threshold/split).
     const serial_pos = [_]usize{ 0, @min(1, reach -| 1), @min(c.window + 1, reach -| 1), reach -| 1 };
     for (serial_pos, 0..) |n, idx| {
         if (idx > 0 and n == serial_pos[idx - 1]) continue;
-        try measureProbe(m, p, .{ .rows = 1, .readout = .last, .keep_hidden = drafts or m.keep_hidden, .kv = kv, .n = n });
+        try measureProbe(m, p, .{ .rows = 1, .readout = ro_last, .keep_hidden = verify_on or m.keep_hidden, .kv = kv, .n = n });
         probes += 1;
         if (drafts) {
-            try measureProbe(m, p, .{ .rows = 1, .readout = .all, .keep_hidden = true, .kv = kv, .n = n });
+            try measureProbe(m, p, .{ .rows = 1, .readout = ro_all, .keep_hidden = true, .kv = kv, .n = n });
             probes += 1;
         }
     }
 
     // 2. Drafter verify blocks, rollback replay, single draft, and batched draft.
     const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
-    if (drafts) {
+    if (verify_on) {
         if (verify_max >= 2) {
             var vrows_buf: [plan_host.cliffs.verify_buf_len]usize = undefined;
             for (plan_host.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
-                try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
+                try measureProbe(m, p, .{ .rows = vr, .readout = ro_all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
                 if (straddleDepth(c, reach, vr)) |n_straddle| if (n_straddle != n_deep) {
-                    try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_straddle });
+                    try measureProbe(m, p, .{ .rows = vr, .readout = ro_all, .keep_hidden = true, .kv = kv, .n = n_straddle });
                     probes += 1;
                 };
             }
@@ -376,14 +382,14 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
         const deep = reach -| 1;
         var plain_buf: [plan_host.cliffs.plain_joined_buf_len]usize = undefined;
         for (plan_host.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
-            try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
+            try measureProbe(m, p, .{ .rows = jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
             probes += 1;
-            if (jw > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
-                try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+            if (m.hasLmHead() and jw > @as(usize, @intCast(trellis.project_rows.PROJECT_ROWS_MAX)) and trellis.kernels.gemmNaxOn()) {
+                try measureProbe(m, p, .{ .rows = jw, .readout = ro_all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
                 probes += 1;
             }
         }
-        if (drafter != null and p.joined > 2) {
+        if (verify_on and p.joined > 2) {
             var probe_slots: [joined_rows_max]usize = undefined;
             const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
             for (valid_slots, 0..) |slots, si| {
@@ -494,26 +500,28 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         .moe_bm32_tail = trellis.policy.moeI8Bm32WarmRowsFor(rows, m.config.experts, @intCast(m.config.top_k), trellis.device.current().class),
     }, &widths_buf);
     var most: plan.region.Need = .{};
+    const ro_last: Readout = if (m.hasLmHead()) .last else .none;
+    const with_vision = m.config.vision != null and !m.isFollower();
     for (widths) |r| {
-        try measureWide(m, p, &most, r, p.reach -| r, .last, 0);
+        try measureWide(m, p, &most, r, p.reach -| r, ro_last, 0);
         try measureWide(m, p, &most, r, 0, .none, 0);
         if (straddleDepth(&m.config, p.reach, r)) |n| {
-            try measureWide(m, p, &most, r, n, .last, 0);
+            try measureWide(m, p, &most, r, n, ro_last, 0);
         }
-        if (m.config.vision != null and r > 0) {
-            try measureWide(m, p, &most, r, p.reach -| r, .last, @intCast(r));
-            try measureWide(m, p, &most, r, 0, .last, @intCast(r));
+        if (with_vision and r > 0) {
+            try measureWide(m, p, &most, r, p.reach -| r, ro_last, @intCast(r));
+            try measureWide(m, p, &most, r, 0, ro_last, @intCast(r));
             if (straddleDepth(&m.config, p.reach, r)) |n| {
-                try measureWide(m, p, &most, r, n, .last, @intCast(r));
+                try measureWide(m, p, &most, r, n, ro_last, @intCast(r));
             }
         }
     }
     {
         var interior_buf: [8]usize = undefined;
         for (wideInteriorProbeDepths(&m.config, p.reach, rows, &interior_buf)) |n_mid| {
-            try measureWide(m, p, &most, rows, n_mid, .last, 0);
-            if (m.config.vision != null and rows > 0) {
-                try measureWide(m, p, &most, rows, n_mid, .last, @intCast(rows));
+            try measureWide(m, p, &most, rows, n_mid, ro_last, 0);
+            if (with_vision and rows > 0) {
+                try measureWide(m, p, &most, rows, n_mid, ro_last, @intCast(rows));
             }
         }
     }
@@ -774,7 +782,7 @@ pub fn coveringProbes(
 /// without executing GPU forwards or reading streamed SSD experts. Returns false when no plans exist or sealed.
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
-    if (!plan.dryWarmEligibleNow(true, true, false)) return false;
+    if (!plan.dryWarmEligibleNow(true, true, m.tp_shard != null or @import("../tp_types.zig").on())) return false;
     if (m.plans) |pl| try pl.host.releaseAliasLease();
     const drafts = p.drafter != null;
     const keep_h = drafts or m.keep_hidden;
@@ -1084,6 +1092,8 @@ pub const EnvelopeKeyInput = struct {
     widen_block_bytes: u64 = 0,
     index_score_sheet_bytes: u64 = hy4_config.index_score_sheet_bytes,
     prefetch_lead_rows: u8 = 0,
+    tp_size: u32 = 1,
+    has_lm_head: bool = true,
     trunk_rates_hash: [16]u8 = @splat('0'),
     expert_rates_hash: [16]u8 = @splat('0'),
 };
@@ -1300,6 +1310,8 @@ pub noinline fn envelopeKeyFor(
         .widen_block_bytes = fwd.widenBlockBytes(),
         .index_score_sheet_bytes = hy4_config.index_score_sheet_bytes,
         .prefetch_lead_rows = m.prefetch_lead_rows,
+        .tp_size = if (m.tp_shard) |sh| sh.size else 1,
+        .has_lm_head = m.hasLmHead(),
         .trunk_rates_hash = trunkRatesHash(m),
         .expert_rates_hash = expertRatesHash(m),
     });
@@ -1327,6 +1339,7 @@ pub noinline fn restoreFromEnvelope(
         .joined = if (joined > 1) @min(joined, joined_rows_max) else 0,
         .kv = kv,
         .drafter = drafter,
+        .verify_on = drafter != null or (m.isFollower() and m.keep_hidden and m.config.dfly.layers > 0),
         .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
         .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
         .envelope_key = env.key,
@@ -1338,7 +1351,7 @@ pub noinline fn restoreFromEnvelope(
     m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
-    try @import("hy4_sample_plan.zig").initCached(m, p, masks);
+    if (m.hasLmHead()) try @import("hy4_sample_plan.zig").initCached(m, p, masks);
 
     cooler_pipelines.logEnvelopeRestored("[hy4-plan]", p.narrow, p.alignment, env.wide.len, t0, "; skipped probeWide and dry probes");
     return p;

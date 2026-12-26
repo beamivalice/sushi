@@ -1387,7 +1387,7 @@ pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g:
         return api.none;
     }
     const u_lat = try o.binary(.mm, p, c32);
-    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+    return gatedOutWith(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold, false);
 }
 
 /// What an attention span reads beside its queries and keys: its rows' gate product as stored (`linearStored` of
@@ -2192,6 +2192,10 @@ pub fn absorbValueGatedRows(o: *Ops, u_rows: Arr, gate_rows: Arr, w: Attn, g: At
 
 /// The attended latent [H, T, latent] out through `W_v`, gated by `σ` of its rows' `gate` (as stored), as `W_o` reads it.
 fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr) !Arr {
+    return gatedOutWith(o, gate_rows, u_lat, w_v, w, g, at, whole, o_left, dst, rows_as, hold, true);
+}
+
+fn gatedOutWith(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr, tp_reduce: bool) !Arr {
     const t = api.getShape(u_lat)[1];
     const ag = absorbGeometry(g);
     const wide_sg = w_v == null and !hy4_absorb.applies(o.s, w.kv_b, ag, t);
@@ -2229,12 +2233,16 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
         return gated;
     }
     // The chunk's only span: W_o and its norm in one launch here, the bytes `output` gives its rows.
-    if (whole) return outputWhole(o, gated, w, g, o_left);
+    if (whole) return outputWholeWith(o, gated, w, g, o_left, tp_reduce);
     return linearInput(o, gated, w.o);
 }
 
 pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) !Arr {
-    if (tp.on()) {
+    return outputWholeWith(o, gated, w, g, o_left, true);
+}
+
+fn outputWholeWith(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft, tp_reduce: bool) !Arr {
+    if (tp_reduce and tp.on()) {
         const y = try tpSumBf16(o, try linearStored(o, gated, w.o));
         return norm(o, y, w.post_norm, g.eps);
     }
@@ -2254,11 +2262,20 @@ pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLef
 /// The gated attention rows (`attendGated`, as `W_o` reads them) through `W_o` and `post_proj_norm`, in f32; with `span`
 /// each row as its own attention span's launch would give it (`linearSpans`).
 pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
+    return outputWith(o, gated, w, g, span, true);
+}
+
+/// Rank-local `output` without TP AllReduce (used by rank-0-local DFly2.1 drafter).
+pub fn outputLocal(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
+    return outputWith(o, gated, w, g, span, false);
+}
+
+fn outputWith(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int, tp_reduce: bool) !Arr {
     var y = if (span) |r| blk: {
         const s = try linearSpans(o, gated, w.o, r);
         break :blk if (api.streamIsGpu(o.s)) s else try o.cast(s, .float32);
     } else try linear(o, gated, w.o);
-    if (tp.on()) y = try tpSumBf16(o, y);
+    if (tp_reduce and tp.on()) y = try tpSumBf16(o, y);
     return norm(o, y, w.post_norm, g.eps);
 }
 
@@ -3041,5 +3058,263 @@ test "hy4_forward: ownAll frees remaining handles without double-free on GraphTo
         }
         try testing.expectEqual(dr_before, api.core_mod.doubleReleases());
         for (arrs) |a| try testing.expect(!api.core_mod.of(a).live);
+    }
+}
+
+test "hy4 TP2 mathematical equivalence: rank0 + rank1 == full for STQ slice, MLA attention, and expert-ID MoE" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const model_weights = @import("../model_weights.zig");
+    const owned_w = @import("../owned_weights.zig");
+    const trunk_stq = @import("../trunk_stq.zig");
+    const trellis = @import("sushi_trellis");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x4741_7032);
+    const rnd = prng.random();
+    const dec_trunk = trellis.format.Decode.tabled(.spec1, .w15);
+
+    // 1. STQ trunk row-slice & col-slice equivalence:
+    //    concat(row0(x), row1(x)) == full(x) and col0(x0) + col1(x1) == full(x).
+    {
+        const bank_raw = try trunk_stq.TestBank.init(alloc, rnd, 256, 256, 48);
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        const ts = try bank_raw.tensors();
+        inline for (.{ "trellis", "suh", "svh" }, 0..) |suf, i| {
+            try w.map.put(try std.fmt.allocPrint(w.allocator, "p." ++ suf, .{}), ts[i]);
+        }
+        var owned_arrs: std.ArrayList(Arr) = .empty;
+        defer {
+            for (owned_arrs.items) |a| api.free(a);
+            owned_arrs.deinit(testing.allocator);
+        }
+        const b_full = (try hy4_stq.load(&w, "p", dec_trunk, &owned_arrs, testing.allocator, s)).?;
+        const b_r0 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .rows, 0, 128, &owned_arrs, testing.allocator, s)).?;
+        const b_r1 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .rows, 128, 256, &owned_arrs, testing.allocator, s)).?;
+        const b_c0 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .cols, 0, 128, &owned_arrs, testing.allocator, s)).?;
+        const b_c1 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .cols, 128, 256, &owned_arrs, testing.allocator, s)).?;
+
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const x = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -512, 4 * 256), &.{ 4, 256 }), try o.scalar(1e-3, .float32));
+        const x0 = try o.slice(x, 1, 0, 128);
+        const x1 = try o.slice(x, 1, 128, 256);
+
+        const y_full = try hy4_stq.apply(&o, x, b_full);
+        const y_row = try o.concat(&.{ try hy4_stq.apply(&o, x, b_r0), try hy4_stq.apply(&o, x, b_r1) }, 1);
+        const y_col = try o.binary(.add, try hy4_stq.apply(&o, x0, b_c0), try hy4_stq.apply(&o, x1, b_c1));
+        try api.evalAll(&.{ y_full, y_row, y_col });
+        const f_dat = try api.data(f32, y_full);
+        const r_dat = try api.data(f32, y_row);
+        const c_dat = try api.data(f32, y_col);
+        for (f_dat, r_dat, c_dat) |fv, rv, cv| {
+            const scale = @max(@as(f32, 1.0), @abs(fv));
+            try testing.expectApproxEqAbs(fv, rv, 1e-3 * scale);
+            try testing.expectApproxEqAbs(fv, cv, 1e-2 * scale);
+        }
+    }
+
+    // 2. MLA Attention head sharding (H=4 -> 2/rank) with replicated latent KV & post-norm after AllReduce sum.
+    {
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const H: c_int = 4;
+        const nope: c_int = 16;
+        const rope_d: c_int = 16;
+        const qk: c_int = nope + rope_d;
+        const v_d: c_int = 16;
+        const lat: c_int = 32;
+        const dim: c_int = 64;
+        const ql: c_int = 32;
+
+        const q_a_w = try o.cast(try o.reshape(try arangeFrom(&o, -300, ql * dim), &.{ ql, dim }), .bfloat16);
+        const one = try o.scalar(1.0, .float32);
+        const q_a_n = try o.cast(try o.binary(.add, try o.zeros(&.{ql}, .float32), one), .bfloat16);
+        const q_b_w = try o.cast(try o.reshape(try arangeFrom(&o, -400, H * qk * ql), &.{ H * qk, ql }), .bfloat16);
+        const kv_a_w = try o.cast(try o.reshape(try arangeFrom(&o, -200, (lat + rope_d) * dim), &.{ lat + rope_d, dim }), .bfloat16);
+        const kv_a_n = try o.cast(try o.binary(.add, try o.zeros(&.{lat}, .float32), one), .bfloat16);
+        const kv_b_w = try o.cast(try o.reshape(try arangeFrom(&o, -500, H * (nope + v_d) * lat), &.{ H * (nope + v_d), lat }), .bfloat16);
+        const gate_w = try o.cast(try o.reshape(try arangeFrom(&o, -250, H * v_d * dim), &.{ H * v_d, dim }), .bfloat16);
+        const o_w = try o.cast(try o.reshape(try arangeFrom(&o, -350, dim * H * v_d), &.{ dim, H * v_d }), .bfloat16);
+        const post_n = try o.cast(try o.binary(.add, try o.zeros(&.{dim}, .float32), one), .bfloat16);
+        const sinks = try o.reshape(try arangeFrom(&o, -2, H), &.{H});
+        try api.evalAll(&.{ q_a_w, q_a_n, q_b_w, kv_a_w, kv_a_n, kv_b_w, gate_w, o_w, post_n, sinks });
+
+        const attn_full: Attn = .{
+            .q_a = Lin.dense(q_a_w),
+            .q_a_norm = q_a_n,
+            .q_b = Lin.dense(q_b_w),
+            .kv_a = Lin.dense(kv_a_w),
+            .kv_a_norm = kv_a_n,
+            .kv_b = kv_b_w,
+            .gate = Lin.dense(gate_w),
+            .o = Lin.dense(o_w),
+            .post_norm = post_n,
+            .sinks = sinks,
+        };
+        const g_full: AttnGeometry = .{ .heads = H, .nope = nope, .rope = rope_d, .v = v_d, .latent = lat, .theta = 1e4, .eps = 1e-6 };
+        const g_half: AttnGeometry = .{ .heads = H / 2, .nope = nope, .rope = rope_d, .v = v_d, .latent = lat, .theta = 1e4, .eps = 1e-6 };
+
+        var attn_ranks: [2]Attn = undefined;
+        var owned_slices: [10]Arr = undefined;
+        var sl_n: usize = 0;
+        defer for (owned_slices[0..sl_n]) |a| api.free(a);
+        for (0..2) |rk| {
+            const h0: usize = rk * @as(usize, @intCast(H / 2));
+            const h1: usize = h0 + @as(usize, @intCast(H / 2));
+            const qb = try owned_w.sliceOwned(q_b_w, 0, h0 * @as(usize, @intCast(qk)), h1 * @as(usize, @intCast(qk)), s);
+            owned_slices[sl_n] = qb;
+            sl_n += 1;
+            const kvb = try owned_w.sliceOwned(kv_b_w, 0, h0 * @as(usize, @intCast(nope + v_d)), h1 * @as(usize, @intCast(nope + v_d)), s);
+            owned_slices[sl_n] = kvb;
+            sl_n += 1;
+            const gw = try owned_w.sliceOwned(gate_w, 0, h0 * @as(usize, @intCast(v_d)), h1 * @as(usize, @intCast(v_d)), s);
+            owned_slices[sl_n] = gw;
+            sl_n += 1;
+            const ow = try owned_w.sliceOwned(o_w, 1, h0 * @as(usize, @intCast(v_d)), h1 * @as(usize, @intCast(v_d)), s);
+            owned_slices[sl_n] = ow;
+            sl_n += 1;
+            const sk = try owned_w.sliceOwned(sinks, 0, h0, h1, s);
+            owned_slices[sl_n] = sk;
+            sl_n += 1;
+            attn_ranks[rk] = .{
+                .q_a = attn_full.q_a,
+                .q_a_norm = attn_full.q_a_norm,
+                .q_b = Lin.dense(qb),
+                .kv_a = attn_full.kv_a,
+                .kv_a_norm = attn_full.kv_a_norm,
+                .kv_b = kvb,
+                .gate = Lin.dense(gw),
+                .o = Lin.dense(ow),
+                .post_norm = attn_full.post_norm,
+                .sinks = sk,
+            };
+        }
+
+        for ([_]c_int{ 1, 4 }) |rows| {
+            const x = try o.reshape(try arangeFrom(&o, -120, rows * dim), &.{ rows, dim });
+            const p_f = try project(&o, x, attn_full, g_full, 0);
+            const g_f = try linear(&o, x, attn_full.gate);
+            const y_f = try attendGatedCausal(&o, .{ .gate = g_f, .whole = true }, p_f.q, p_f.c, p_f.k_pe, attn_full, g_full, 0, 0, null);
+
+            var partials: [2]Arr = undefined;
+            for (0..2) |rk| {
+                const pr = try project(&o, x, attn_ranks[rk], g_half, 0);
+                const gr = try linear(&o, x, attn_ranks[rk].gate);
+                const gated_r = try attendGatedCausal(&o, .{ .gate = gr, .whole = false }, pr.q, pr.c, pr.k_pe, attn_ranks[rk], g_half, 0, 0, null);
+                partials[rk] = try linear(&o, gated_r, attn_ranks[rk].o);
+            }
+            const summed = try o.binary(.add, partials[0], partials[1]);
+            const y_tp = try norm(&o, summed, attn_full.post_norm, g_full.eps);
+            try api.evalAll(&.{ y_f, y_tp });
+            const fd = try api.data(f32, y_f);
+            const td = try api.data(f32, y_tp);
+            for (fd, td) |fv, tv| try testing.expectApproxEqAbs(fv, tv, 1e-2 * @max(@as(f32, 1.0), @abs(fv)));
+        }
+    }
+
+    // 3. Expert-ID sharded multi-group PAIR1 STQ routed MoE (g0=3 @ 48, g1=3 @ 64, split [0..2) + [2..6))
+    //    with sentinel skipping across BOTH decode (t=1, 4) and prefill (t=32).
+    {
+        const dec_exp = trellis.format.Decode.tabled(.pair1, .w16);
+        const hidden_d: usize = 128;
+        const inter_d: usize = 128;
+        const n_exp: usize = 6;
+        const top_k: c_int = 4;
+
+        const makePmGroup = struct {
+            fn build(r: std.Random, e: usize, n_pack: usize) !trellis.Bank {
+                const it = hidden_d / 16;
+                const ot = inter_d / 16;
+                const mkProj = struct {
+                    fn one(rng: std.Random, ex: usize, it_: usize, ot_: usize, n_: usize) !trellis.Proj {
+                        const t_cnt = ex * (ot_ / 2) * it_ * 2 * n_;
+                        const t_buf = try testing.allocator.alloc(u16, t_cnt);
+                        defer testing.allocator.free(t_buf);
+                        for (t_buf) |*v| v.* = rng.int(u16);
+                        const su_buf = try testing.allocator.alloc(u16, ex * it_ * 16);
+                        defer testing.allocator.free(su_buf);
+                        const sv_buf = try testing.allocator.alloc(u16, ex * ot_ * 16);
+                        defer testing.allocator.free(sv_buf);
+                        const scale_bits: u16 = @bitCast(@as(f16, 0.25));
+                        @memset(su_buf, scale_bits);
+                        @memset(sv_buf, scale_bits);
+                        const tr = try api.newData(t_buf.ptr, &.{ @intCast(ex), @intCast(ot_ / 2), @intCast(it_), 2, @intCast(n_) }, .uint16);
+                        errdefer api.free(tr);
+                        const su = try api.newData(su_buf.ptr, &.{ @intCast(ex), @intCast(it_ * 16) }, .float16);
+                        errdefer api.free(su);
+                        const sv = try api.newData(sv_buf.ptr, &.{ @intCast(ex), @intCast(ot_ * 16) }, .float16);
+                        try api.evalAll(&.{ tr, su, sv });
+                        return .{ .trellis = tr, .suh = su, .svh = sv };
+                    }
+                }.one;
+                return .{
+                    .gate = try mkProj(r, e, it, ot, n_pack),
+                    .up = try mkProj(r, e, it, ot, n_pack),
+                    .down = try mkProj(r, e, ot, it, n_pack),
+                };
+            }
+        }.build;
+
+        var banks = [_]trellis.Bank{
+            try makePmGroup(rnd, 3, 48),
+            try makePmGroup(rnd, 3, 64),
+        };
+        defer for (banks) |b| for ([_]Arr{ b.gate.trellis, b.gate.suh, b.gate.svh, b.up.trellis, b.up.suh, b.up.svh, b.down.trellis, b.down.suh, b.down.svh }) |a| api.free(a);
+
+        var rb_full = try owned_w.raggedOwned(s, &banks, .pair_major, null);
+        defer rb_full.deinit();
+        // Split across the g0/g1 boundary ([0..2) inside g0; [2..6) spans 1 expert of g0 + all 3 of g1).
+        var rb_r0 = try owned_w.raggedOwnedRange(s, &banks, .pair_major, null, .{ .lo = 0, .hi = 2 });
+        defer rb_r0.deinit();
+        var rb_r1 = try owned_w.raggedOwnedRange(s, &banks, .pair_major, null, .{ .lo = 2, .hi = 6 });
+        defer rb_r1.deinit();
+        try testing.expectEqual(@as(usize, 2), rb_r0.experts);
+        try testing.expectEqual(@as(usize, 4), rb_r1.experts);
+        try testing.expectEqual(@as(usize, 1), rb_r0.count);
+        try testing.expectEqual(@as(usize, 2), rb_r1.count);
+
+        for ([_]c_int{ 1, 4, 32 }) |rows| {
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const lat = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -200, rows * @as(c_int, @intCast(hidden_d))), &.{ rows, @intCast(hidden_d) }), try o.scalar(1e-3, .float32));
+            const n_slots: usize = @intCast(rows * top_k);
+            const p_full_h = try alloc.alloc(u32, n_slots);
+            const p_r0_h = try alloc.alloc(u32, n_slots);
+            const p_r1_h = try alloc.alloc(u32, n_slots);
+            const w_h = try alloc.alloc(f32, n_slots);
+            for (0..@as(usize, @intCast(rows))) |r_i| {
+                for (0..@as(usize, @intCast(top_k))) |k_i| {
+                    const idx = r_i * @as(usize, @intCast(top_k)) + k_i;
+                    const eid: u32 = @intCast((r_i + k_i) % n_exp);
+                    p_full_h[idx] = eid;
+                    p_r0_h[idx] = if (eid < 2) eid else 2;
+                    p_r1_h[idx] = if (eid >= 2) eid - 2 else 4;
+                    w_h[idx] = 0.25;
+                }
+            }
+            const p_full = try o.own(try api.newData(p_full_h.ptr, &.{ rows, top_k }, .uint32));
+            const p_r0 = try o.own(try api.newData(p_r0_h.ptr, &.{ rows, top_k }, .uint32));
+            const p_r1 = try o.own(try api.newData(p_r1_h.ptr, &.{ rows, top_k }, .uint32));
+            const w_arr = try o.own(try api.newData(w_h.ptr, &.{ rows, top_k }, .float32));
+
+            const out_full = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_full, lat, p_full, w_arr));
+            const out_r0 = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_r0, lat, p_r0, w_arr));
+            const out_r1 = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_r1, lat, p_r1, w_arr));
+            const out_sum = try o.binary(.add, out_r0, out_r1);
+            try api.evalAll(&.{ out_full, out_sum });
+            const fd = try api.data(f32, out_full);
+            const sd = try api.data(f32, out_sum);
+            for (fd, sd) |fv, sv| try testing.expectApproxEqAbs(fv, sv, 2e-2 * @max(@as(f32, 1.0), @abs(fv)));
+        }
     }
 }

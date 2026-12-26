@@ -43,7 +43,7 @@ const WarmBiasGuard = struct {
 };
 
 pub fn canDryWarm(self: *const Model) bool {
-    return plan_api.dryWarmEligibleNow(api.isStream(self.s), self.plans != null or self.recorded != null, tp.on());
+    return plan_api.dryWarmEligibleNow(api.isStream(self.s), self.plans != null or self.recorded != null, self.tp_shard != null or tp.on());
 }
 
 fn runDryStage(m: *Model, stage: *plan_api.DryStage, ctx: anytype, comptime body: anytype) !void {
@@ -69,8 +69,9 @@ fn seedWarmReq(self: *Model, req_: *Request, need_handover: bool) !void {
     defer bias_guard.end();
     if (self.experts) |e| e.beginForward();
     defer if (self.experts) |e| e.finishForward(1);
-    const logits = try self.forward(&.{0});
-    api.free(logits);
+    const ro: Model.Readout = if (self.hasLmHead()) .all else .none;
+    const logits = try self.forwardReadout(&.{0}, ro);
+    if (logits.ctx != null) api.free(logits);
 }
 
 const KernelsCtx = struct { m: *Model, kv: kv_quant.KVQuantConfig };
@@ -79,8 +80,9 @@ const DrafterCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, kv: kv_quant.
 const GroupsDraftCtx = struct { m: *Model, d: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig };
 
 /// Runs all Hy4.1-Flash warmup stages (`warmKernels`, `warmJoined`, and when present DFly2.1 `warmDrafter` +
-/// `warmJoinedGroups`) under `sym_i8_gs16` or BF16 KV.
-pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+/// `warmJoinedGroups`) under `sym_i8_gs16` or BF16 KV. Under TP, `drafter_on` keeps rank 0 and rank 1 in exact
+/// collective lockstep even though `drafter` is null on followers (`drafter_locality = .rank0_local`).
+pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig, drafter_on: bool) !void {
     const bias_guard = WarmBiasGuard.begin(self.experts);
     defer bias_guard.end();
     if (canDryWarm(self)) {
@@ -129,9 +131,9 @@ pub noinline fn warmAll(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: u
     }
     try warmKernelsBody(self, kv);
     try warmJoinedBody(self, rows, kv);
-    if (drafter) |d| {
-        try warmDrafterBody(self, d, kv);
-        try warmJoinedGroupsBody(self, d, rows, kv);
+    if (drafter_on) {
+        try warmDrafterBody(self, drafter, kv);
+        try warmJoinedGroupsBody(self, drafter, rows, kv);
     }
 }
 
@@ -170,39 +172,42 @@ noinline fn warmJoinedBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig
                 if (!dry) if (self.experts) |e| e.beginForward();
                 defer if (!dry) if (self.experts) |e| e.finishForward(w);
                 const out = try hy4_joined.extendRows(self, segs[0..w]);
-                defer api.free(out);
-                try api.eval(out);
+                if (out.ctx != null) {
+                    defer api.free(out);
+                    try api.eval(out);
+                }
             }
         }
     }
 }
 
-noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmDrafterBody(self: *Model, drafter: ?*const hy4_dfly.Drafter, kv: kv_quant.KVQuantConfig) !void {
     var req_ = try Request.init(self.gpa, 0);
     defer req_.deinit();
     req_.kv = kv;
     const keep_was = self.keep_hidden;
-    self.keep_hidden = true;
+    self.keep_hidden = drafter != null or keep_was;
     defer self.keep_hidden = keep_was;
     const lent = self.lend(&req_);
     defer lent.end();
+    const ro: Model.Readout = if (self.hasLmHead()) .all else .none;
     {
         const bias_guard = WarmBiasGuard.begin(self.experts);
         defer bias_guard.end();
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(1);
-        const logits = try self.forward(&.{0});
-        api.free(logits);
+        const logits = try self.forwardReadout(&.{0}, ro);
+        if (logits.ctx != null) api.free(logits);
     }
-    // DFly2.1: warm `1..dfly.draft` (query_width=7, fuse012 + logit_correction + confidence_head_with_lc).
-    if (self.config.dfly.draft > 0) {
+    // DFly2.1: rank0-local draft warmup (0 collectives), reusing the seeded request above.
+    if (drafter) |d| if (self.config.dfly.draft > 0) {
         for (1..@as(usize, self.config.dfly.draft)) |d_w| {
-            var d_w_out = try drafter.draftLimit(self, 0, d_w);
+            var d_w_out = try d.draftLimit(self, 0, d_w);
             d_w_out.deinit();
         }
-        var d_full = try drafter.draft(self, 0);
+        var d_full = try d.draft(self, 0);
         d_full.deinit();
-    }
+    };
     var zeros: [fwd.verify_rows_max]u32 = @splat(0);
     const start_w: usize = @min(@as(usize, self.config.dfly.draft) + 2, @as(usize, @intCast(fwd.verify_rows_max)) + 1);
     for (start_w..@as(usize, @intCast(fwd.verify_rows_max)) + 1) |w| {
@@ -210,8 +215,8 @@ noinline fn warmDrafterBody(self: *Model, drafter: *const hy4_dfly.Drafter, kv: 
         defer bias_guard.end();
         if (self.experts) |e| e.beginForward();
         defer if (self.experts) |e| e.finishForward(w);
-        const logits = try self.forwardReadout(zeros[0..w], .all);
-        api.free(logits);
+        const logits = try self.forwardReadout(zeros[0..w], ro);
+        if (logits.ctx != null) api.free(logits);
     }
 }
 
@@ -309,16 +314,19 @@ noinline fn warmExtendGroups(self: *Model, groups: []const hy4_joined.Group, tot
         if (!dry) if (self.experts) |e| e.beginForward();
         defer if (!dry) if (self.experts) |e| e.finishForward(total_rows);
         const out = try hy4_joined.extendGroups(self, groups);
-        defer api.free(out);
-        try api.eval(out);
+        if (out.ctx != null) {
+            defer api.free(out);
+            try api.eval(out);
+        }
     }
 }
 
-noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+noinline fn warmJoinedGroupsExtendWithDrafter(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
     const cap = @min(rows, @as(usize, @intCast(fwd.joinedRowsMax())));
     if (cap < 4) return;
     const dry = core.dryOn();
     const Drafter = hy4_dfly.Drafter;
+    const GemmScope = trellis.linear.GemmScope;
     const max_g: usize = @intCast(trellis.project_rows.NAX_ROWS_MAX);
     const max_slots = @min(cap / 2, Drafter.max_batch_slots);
     if (max_slots < 2) return;
@@ -327,13 +335,31 @@ noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.K
     var made: usize = 0;
     defer for (reqs[0..made]) |*r| r.deinit();
     const keep_was = self.keep_hidden;
-    self.keep_hidden = true;
+    self.keep_hidden = drafter != null or keep_was or dry;
     defer self.keep_hidden = keep_was;
     for (0..max_slots) |i| {
         reqs[i] = try Request.init(self.gpa, 0);
         made = i + 1;
         reqs[i].kv = kv;
         try seedWarmReq(self, &reqs[i], false);
+    }
+    // Rank-0-local DFly2.1 batch draft warmup (0 collectives), reusing the seeded requests above.
+    if (drafter) |d| {
+        var req_ptrs: [Drafter.max_batch_slots]*Request = undefined;
+        var t1s: [Drafter.max_batch_slots]u32 = @splat(0);
+        var drafts: [Drafter.max_batch_slots]Drafter.Draft = undefined;
+        for (2..max_slots + 1) |slots| {
+            const max_n_use = hy4_plan.groupDraftWidth(@as(usize, self.config.dfly.draft), cap, slots);
+            if (max_n_use == 0) continue;
+            for (0..slots) |i| req_ptrs[i] = &reqs[i];
+            for (1..max_n_use + 1) |n_use| {
+                if (slots * d.queryWidth(n_use) > 64) continue;
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                try d.draftBatch(self, req_ptrs[0..slots], t1s[0..slots], n_use, drafts[0..slots]);
+                for (drafts[0..slots]) |*dr| dr.deinit();
+            }
+        }
     }
     var zeros: [fwd.verify_rows_max]u32 = @splat(0);
     var groups: [Drafter.max_batch_slots]hy4_joined.Group = undefined;
@@ -381,9 +407,12 @@ noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.K
     }
 }
 
-fn warmJoinedGroupsBody(self: *Model, drafter: *const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
-    try warmJoinedGroupsDraftBody(self, drafter, rows, kv);
-    try warmJoinedGroupsExtendBody(self, rows, kv);
+noinline fn warmJoinedGroupsExtendBody(self: *Model, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+    try warmJoinedGroupsExtendWithDrafter(self, null, rows, kv);
+}
+
+fn warmJoinedGroupsBody(self: *Model, drafter: ?*const hy4_dfly.Drafter, rows: usize, kv: kv_quant.KVQuantConfig) !void {
+    try warmJoinedGroupsExtendWithDrafter(self, drafter, rows, kv);
 }
 
 noinline fn warmKernelsBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
@@ -422,7 +451,7 @@ noinline fn warmKernelsBody(self: *Model, kv: kv_quant.KVQuantConfig) !void {
             try api.eval(sc);
         }
     }
-    if (self.config.vision != null) {
+    if (self.config.vision != null and !self.isFollower()) {
         var o: Ops = .{ .s = self.s };
         defer o.deinit();
         const rows = try o.own(try api.zeros(&.{ 1, @intCast(self.config.dim) }, .float32));
@@ -514,6 +543,13 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
         }
     }
     if (api.isStream(self.s)) {
+        if (kv.scheme != .off and kv.bits == 8 and kv.group_size >= 4 and kv.group_size % 4 == 0 and self.config.kv_lora % kv.group_size == 0) {
+            var o_lat: Ops = .{ .s = self.s };
+            defer o_lat.deinit();
+            const codes = try o_lat.zeros(&.{ 1, @intCast(self.config.kv_lora) }, .uint8);
+            const scales = try o_lat.zeros(&.{ 1, @intCast(self.config.kv_lora / kv.group_size) }, .float16);
+            try api.eval(try o_lat.own(try @import("hy4_forward_call.zig").latent.range(self.s, codes, scales, kv.group_size)));
+        }
         const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: api.Dtype, gate_dt: api.Dtype, suh_dt: ?api.Dtype };
         const RingKey = struct { h: c_int, latent: c_int, rope: c_int, n: c_int, sparse: bool };
         var seen_gated: [16]GatedKey = undefined;

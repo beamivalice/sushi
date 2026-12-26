@@ -7,6 +7,7 @@ const std = @import("std");
 const plan = @import("../tensor/plan/plan_api.zig");
 const fixed_ring = @import("../tensor/plan/plan_host.zig").fixed_ring;
 const api = @import("../tensor/api.zig");
+const tp_mod = @import("../tp_types.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const fwd = @import("hy4_forward_call.zig").fwd;
 const hy4_latent = @import("hy4_forward_call.zig").latent;
@@ -356,7 +357,7 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 gated_joined = try o.concat(gated[0..n], 0);
             }
             var o_left: fwd.OLeft = .normed;
-            const offered = if (fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
+            const offered = if (!tp_mod.on() and fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
             const y_joined = try fwd.outputWhole(&o, gated_joined, L.attn, L.geometry, offered);
             const em = try fwd.expandWhole(&o, hs, mixed.post, y_joined, o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             mid = try o.result(em.m);
@@ -385,7 +386,8 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         hs = next_hs;
     }
     const logits = try self.readoutStreams(hs, .all);
-    errdefer api.free(logits);
+    errdefer if (logits.ctx != null) api.free(logits);
+    if (logits.ctx == null and !api.engine.dryOn()) try api.eval(hs);
     const env = self.kvEnv();
     for (segs, 0..) |sg, i| {
         const lent = self.lend(sg.request);
@@ -683,7 +685,7 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 gated_joined = try o.concat(gated[0..n], 0);
             }
             var o_left: fwd.OLeft = .normed;
-            const offered = if (fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
+            const offered = if (!tp_mod.on() and fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
             const y_joined = try fwd.outputWhole(&o, gated_joined, L.attn, L.geometry, offered);
             const em = try fwd.expandWhole(&o, hs, mixed.post, y_joined, o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             mid = try o.result(em.m);
@@ -712,7 +714,8 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         hs = next_hs;
     }
     const logits = try self.readoutStreams(hs, .all);
-    errdefer api.free(logits);
+    errdefer if (logits.ctx != null) api.free(logits);
+    if (logits.ctx == null and !api.engine.dryOn()) try api.eval(hs);
     const env = self.kvEnv();
     for (groups, 0..) |g, i| {
         const lent = self.lend(g.request);

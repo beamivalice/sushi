@@ -12,8 +12,9 @@ pub const Config = model_mod.ModelConfig;
 pub const OwnConfig = hy4_config.Config;
 pub const bucket0_bytes: usize = 16384;
 
-/// Per-rank Hy4.1-Flash TP shard geometry (128-element Hadamard grain sharding for 3-matrix SwiGLU MoEs
-/// & dense layer 0, plus MLA head sharding across sparse 32-head and sliding 64-head layers).
+/// Per-rank Hy4.1-Flash TP shard geometry (128-element Hadamard grain sharding for dense layer 0 & shared
+/// experts, MLA head sharding across sparse 32-head and sliding 64-head layers, and expert-ID sharding
+/// across the 512 routed MoE experts).
 pub const ShardSpec = struct {
     world: tp.TpWorld,
     rank: u32,
@@ -27,6 +28,8 @@ pub const ShardSpec = struct {
     moe_grain_lo: u32,
     moe_grain_hi: u32,
     moe_k_offset: tp.KGrainOffset,
+    expert_lo: u32,
+    expert_hi: u32,
 
     pub fn localSparseHeads(self: ShardSpec) u32 {
         return self.sparse_heads_hi - self.sparse_heads_lo;
@@ -43,6 +46,27 @@ pub const ShardSpec = struct {
     pub fn localMoeInter(self: ShardSpec) u32 {
         return (self.moe_grain_hi - self.moe_grain_lo) * 128;
     }
+
+    pub fn localExperts(self: ShardSpec) u32 {
+        return self.expert_hi - self.expert_lo;
+    }
+
+    pub fn toForwardShard(self: ShardSpec) @import("hy4_forward_types.zig").TpShard {
+        return .{
+            .rank = self.rank,
+            .size = self.world.ranks(),
+            .sparse_heads_lo = self.sparse_heads_lo,
+            .sparse_heads_hi = self.sparse_heads_hi,
+            .sliding_heads_lo = self.sliding_heads_lo,
+            .sliding_heads_hi = self.sliding_heads_hi,
+            .dense_grain_lo = self.dense_grain_lo,
+            .dense_grain_hi = self.dense_grain_hi,
+            .moe_grain_lo = self.moe_grain_lo,
+            .moe_grain_hi = self.moe_grain_hi,
+            .expert_lo = self.expert_lo,
+            .expert_hi = self.expert_hi,
+        };
+    }
 };
 
 /// Validates Hy4.1-Flash TP geometry and derives the per-rank `ShardSpec` across TP2/TP4/TP8.
@@ -53,12 +77,17 @@ pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
     if (c.sliding_heads == 0 or c.sliding_heads % size != 0) return error.SushiTpGeometry;
     if (c.moe_inter == 0 or c.moe_inter % 128 != 0) return error.SushiTpGeometry;
     if (c.dense_layers > 0 and (c.dense_inter == 0 or c.dense_inter % 128 != 0)) return error.SushiTpGeometry;
+    if (c.dense_layers < c.layers and (c.experts == 0 or c.experts % size != 0)) return error.SushiTpGeometry;
 
     const sparse_r = try tp.grainRange(c.sparse_heads, rank, size);
     const sliding_r = try tp.grainRange(c.sliding_heads, rank, size);
     const moe_r = try tp.grainRange(c.moe_inter / 128, rank, size);
     const dense_r = if (c.dense_layers > 0)
         try tp.grainRange(c.dense_inter / 128, rank, size)
+    else
+        tp.slice_plan.GrainRange{ .lo = 0, .hi = 0 };
+    const expert_r = if (c.dense_layers < c.layers)
+        try tp.grainRange(c.experts, rank, size)
     else
         tp.slice_plan.GrainRange{ .lo = 0, .hi = 0 };
 
@@ -77,7 +106,26 @@ pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
         .moe_grain_lo = moe_r.lo,
         .moe_grain_hi = moe_r.hi,
         .moe_k_offset = tp.KGrainOffset.checkedFromElements(moe_k_lo) catch return error.SushiTpGeometry,
+        .expert_lo = expert_r.lo,
+        .expert_hi = expert_r.hi,
     };
+}
+
+/// Resolves effective TP `(rank, size)` via CLI overrides, `MLX_RANK`/`MLX_WORLD_SIZE`, and `--ibv-devices`.
+pub fn resolvedRankSize(config: *const Config) !tp.slice_plan.RankSize {
+    return tp.slice_plan.resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices);
+}
+
+/// Non-failable `resolvedRankSize` for pure-host classification and digest sites (defaults to single-rank on error).
+pub fn resolvedRankSizeOrSingle(config: *const Config) tp.slice_plan.RankSize {
+    return resolvedRankSize(config) catch .{ .rank = 0, .size = 1 };
+}
+
+/// Returns this rank's `ShardSpec` when TP is active (`size > 1`), or `null` for TP1.
+pub fn activeShard(c: *const OwnConfig, config: *const Config) !?ShardSpec {
+    const rs = try resolvedRankSize(config);
+    if (rs.size <= 1) return null;
+    return try shardForOwn(c, rs.rank, rs.size);
 }
 
 /// Validates and constructs Hy4.1-Flash's model-agnostic per-rank `TpShardSpec` (`tp_shard_spec` vtable hook).
@@ -93,7 +141,7 @@ pub fn tpShardSpec(config: *const Config, rank: u32, size: u32) !?tp.TpShardSpec
         .size = world,
         .wire = wire,
         .attn_heads = .{ .lo = sh.sparse_heads_lo, .hi = sh.sparse_heads_hi, .total = c.sparse_heads },
-        .moe_sharding = .{ .inter_grain = .{ .grain_elements = 128, .codec = codecOf(config) } },
+        .moe_sharding = .{ .expert_id = .{ .expert_alignment = 1, .codec = codecOf(config) } },
         .drafter_locality = TpModelSpec.drafter_locality,
         .head_locality = TpModelSpec.head_locality,
         .vocab = tp.ShardRange.full(c.vocab),
@@ -340,7 +388,7 @@ pub fn specProfile(config: *const Config, tp_world: tp.TpWorld) tp.TpSpecDescrip
 pub const TpModelSpec = struct {
     pub const arch_name: []const u8 = "hy4flash";
     pub const moe_sharding: tp.contract.MoeSharding = .{
-        .inter_grain = .{ .grain_elements = 128, .codec = .stq_trellis },
+        .expert_id = .{ .expert_alignment = 1, .codec = .stq_trellis },
     };
     pub const drafter_locality: tp.contract.Locality = .rank0_local;
     pub const head_locality: tp.contract.Locality = .rank0_local;
@@ -391,8 +439,8 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
     try t.expect(tp_arch_token.spec_capable);
     switch (tp_arch_token.moe_sharding) {
-        .inter_grain => |g| {
-            try t.expectEqual(@as(u32, 128), g.grain_elements);
+        .expert_id => |g| {
+            try t.expectEqual(@as(u32, 1), g.expert_alignment);
             try t.expectEqual(tp.CodecKind.stq_trellis, g.codec);
         },
         else => return error.TestUnexpectedResult,
@@ -460,12 +508,12 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
     }
 }
 
-test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
+test "hy4 MoeSharding expert_id shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
     const t = std.testing;
     const mc = try releaseModelConfig();
     const c = hy4_config.ofPtr(&mc).?;
 
-    // TP2: 12 MoE grains (1536 el) -> 6 grains/rank (768 el); 108 dense grains (13824 el) -> 54/rank (6912 el).
+    // TP2: 256 experts/rank, 16 sparse / 32 sliding heads, 6 shared grains (768 el), 54 dense grains (6912 el).
     const s0 = try shardForOwn(c, 0, 2);
     const s1 = try shardForOwn(c, 1, 2);
     try t.expectEqual(@as(u32, 16), s0.localSparseHeads());
@@ -479,31 +527,45 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     try t.expectEqual(@as(u32, 0), s0.moe_k_offset.grains());
     try t.expectEqual(@as(u32, 6), s1.moe_k_offset.grains());
     try t.expectEqual(@as(u64, 768), s1.moe_k_offset.elements());
+    try t.expectEqual(@as(u32, 0), s0.expert_lo);
+    try t.expectEqual(@as(u32, 256), s0.expert_hi);
+    try t.expectEqual(@as(u32, 256), s0.localExperts());
+    try t.expectEqual(@as(u32, 256), s1.expert_lo);
+    try t.expectEqual(@as(u32, 512), s1.expert_hi);
+    try t.expectEqual(@as(u32, 256), s1.localExperts());
 
-    // TP4: 12 MoE grains -> 3 grains/rank (384 el); 108 dense grains -> 27/rank (3456 el); 32 sparse -> 8/rank; 64 sliding -> 16/rank.
+    // TP4: 128 experts/rank, 8 sparse / 16 sliding heads, 3 shared grains (384 el), 27 dense grains (3456 el).
     var total_moe: u32 = 0;
     var total_dense: u32 = 0;
     var total_sparse: u32 = 0;
     var total_sliding: u32 = 0;
+    var total_experts: u32 = 0;
     for (0..4) |r| {
         const s = try shardForOwn(c, @intCast(r), 4);
         try t.expectEqual(@as(u32, @intCast(r * 3)), s.moe_k_offset.grains());
         try t.expectEqual(@as(u32, @intCast(r * 27)), s.dense_k_offset.grains());
+        try t.expectEqual(@as(u32, @intCast(r * 128)), s.expert_lo);
+        try t.expectEqual(@as(u32, @intCast((r + 1) * 128)), s.expert_hi);
         total_moe += s.localMoeInter();
         total_dense += s.localDenseInter();
         total_sparse += s.localSparseHeads();
         total_sliding += s.localSlidingHeads();
+        total_experts += s.localExperts();
         const sp = (try tpShardSpec(&mc, @intCast(r), 4)).?;
         try sp.validateWithToken(tp_arch_token);
         try t.expectEqual(tp.TpWorld.tp4, sp.size);
         try t.expectEqual(@as(u32, @intCast(r)), sp.rank);
         try t.expectEqual(r == 0, sp.drafterActiveOnRank());
         try t.expect(!sp.headShardActive());
+        const er = try sp.expertRange(c.experts);
+        try t.expectEqual(s.expert_lo, er.lo);
+        try t.expectEqual(s.expert_hi, er.hi);
     }
     try t.expectEqual(@as(u32, 1536), total_moe);
     try t.expectEqual(@as(u32, 13824), total_dense);
     try t.expectEqual(@as(u32, 32), total_sparse);
     try t.expectEqual(@as(u32, 64), total_sliding);
+    try t.expectEqual(@as(u32, 512), total_experts);
     try t.expectEqual(@as(?tp.TpShardSpec, null), try tpShardSpec(&mc, 0, 1));
 
     var mc_tp = mc;
@@ -514,9 +576,10 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     try sp_tp.validateWithToken(tp_arch_token);
     try expectError(error.SushiTpUnsupportedArch, mc_tp.tpSlicePlan());
     const geom = try mc_tp.checkedExpertGeometry();
-    try t.expectEqual(@as(u16, @intCast(c.experts)), geom.experts);
-    try t.expectEqual(@as(u32, 768), geom.intermediate);
-    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, .{ .lo = 6, .hi = 12, .grains = 12 }), geom.tp_moe_slice);
+    try t.expectEqual(@as(u16, 256), geom.experts);
+    try t.expectEqual(@as(u32, c.moe_inter), geom.intermediate);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, null), geom.tp_moe_slice);
+    try t.expectEqual(@as(?@import("../expert_geometry.zig").TpExpertRange, .{ .lo = 256, .hi = 512, .total = 512 }), geom.tp_expert_range);
 
     // codec_slice descriptors validate exact byte shapes and typed KGrainOffset for rank 1 MoE/dense down_proj.
     const bf16_moe = try describeWeightSlice(.bf16, .k_cols, c.dim, c.moe_inter, s1.moe_grain_lo, s1.moe_grain_hi);
@@ -537,6 +600,9 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     var bad_heads = c.*;
     bad_heads.sparse_heads = 30;
     try expectError(error.SushiTpGeometry, shardForOwn(&bad_heads, 0, 4));
+    var bad_exp = c.*;
+    bad_exp.experts = 510;
+    try expectError(error.SushiTpGeometry, shardForOwn(&bad_exp, 0, 4));
 }
 
 test "hy4 tpConfigDigest determinism, field sensitivity, and tail canonicalization" {
@@ -613,7 +679,10 @@ test "hy4 FollowerContract dispatches warm, prefill, verify, forward_rows, drop_
     defer follower.deinit();
 
     const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    // `stop_on_warm == true` is the `followUntilWarmDone` completion sentinel and must not re-run warmup.
     try fc.on_warm(fc.ctx, true);
+    try t.expectEqual(@as(usize, 0), mock.warm_n);
+    try fc.on_warm(fc.ctx, false);
     try t.expectEqual(@as(usize, 1), mock.warm_n);
 
     try fc.on_prefill(fc.ctx, (tp.Header{ .rows = 4, .pos = 0 }).withReqId(7), &.{ 1, 2, 3, 4 }, null);
@@ -641,4 +710,89 @@ test "hy4 FollowerContract dispatches warm, prefill, verify, forward_rows, drop_
 
     try expectError(error.SushiTpInvalidPayload, fc.on_prefill(fc.ctx, (tp.Header{ .rows = 3 }).withReqId(1), &.{1}, null));
     try expectError(error.SushiTpInvalidPayload, fc.on_forward_rows(fc.ctx, .{}, &.{}));
+}
+
+test "hy4 CoolerFollower batched run_rows and single-slot verify begin_group/finish_group lifecycle" {
+    const t = std.testing;
+    const Mock = struct {
+        rows_calls: usize = 0,
+        rows_segs: usize = 0,
+        rows_total_tokens: usize = 0,
+        begin_n: usize = 0,
+        finish_n: usize = 0,
+        last_accepted: u32 = 0,
+        drop_group_n: usize = 0,
+        tokens_n: usize = 0,
+
+        fn warmup(_: *anyopaque) !void {}
+        fn reset(_: *anyopaque) !void {}
+        fn runTokens(raw: *anyopaque, _: u64, ids: []const u32, _: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.tokens_n += ids.len;
+        }
+        fn verifyTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32) !void {
+            try beginGroup(raw, rid, ids);
+            try runTokens(raw, rid, ids, pos);
+        }
+        fn runRows(raw: *anyopaque, segs: []const tp.ForwardRowSeg) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.rows_calls += 1;
+            m.rows_segs += segs.len;
+            for (segs) |sg| m.rows_total_tokens += sg.ids.len;
+        }
+        fn beginGroup(raw: *anyopaque, _: u64, _: []const u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.begin_n += 1;
+        }
+        fn finishGroup(raw: *anyopaque, _: u64, accepted: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.finish_n += 1;
+            m.last_accepted = accepted;
+        }
+        fn dropGroup(raw: *anyopaque, _: u64) void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.drop_group_n += 1;
+        }
+        fn dropReq(_: *anyopaque, _: u64) void {}
+    };
+
+    var mock: Mock = .{};
+    var follower: Hy4Follower = .{
+        .gpa = t.allocator,
+        .ctx = @ptrCast(&mock),
+        .ops = .{
+            .warmup = Mock.warmup,
+            .reset_cache = Mock.reset,
+            .run_tokens = Mock.runTokens,
+            .verify_tokens = Mock.verifyTokens,
+            .run_rows = Mock.runRows,
+            .drop_req = Mock.dropReq,
+            .begin_group = Mock.beginGroup,
+            .finish_group = Mock.finishGroup,
+            .drop_group = Mock.dropGroup,
+        },
+    };
+    defer follower.deinit();
+
+    const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    // 2 concurrent segments in ONE forward_rows RPC must invoke run_rows ONCE (single collective batch).
+    const r1 = tp.packU64(101);
+    const r2 = tp.packU64(202);
+    try fc.on_forward_rows(fc.ctx, .{}, &.{ 2, r1[0], r1[1], 1, 42, r2[0], r2[1], 2, 7, 8 });
+    try t.expectEqual(@as(usize, 1), mock.rows_calls);
+    try t.expectEqual(@as(usize, 2), mock.rows_segs);
+    try t.expectEqual(@as(usize, 3), mock.rows_total_tokens);
+    try t.expectEqual(@as(usize, 0), mock.tokens_n);
+    try t.expectEqual(@as(?u32, 1), follower.active_reqs.get(101));
+    try t.expectEqual(@as(?u32, 2), follower.active_reqs.get(202));
+
+    // Single-slot verify invokes begin_group before run_tokens, then on_end invokes finish_group and advances pos.
+    try fc.on_verify(fc.ctx, (tp.Header{ .rows = 4, .pos = 1 }).withReqId(101), 101, &.{ 10, 11, 12, 13 });
+    try t.expectEqual(@as(usize, 1), mock.begin_n);
+    try t.expectEqual(@as(usize, 4), mock.tokens_n);
+    try t.expectEqual(@as(?u32, 5), follower.active_reqs.get(101));
+    try fc.on_end.?(fc.ctx, 101, 2);
+    try t.expectEqual(@as(usize, 1), mock.finish_n);
+    try t.expectEqual(@as(u32, 2), mock.last_accepted);
+    try t.expectEqual(@as(?u32, 4), follower.active_reqs.get(101)); // mark_pos(1) + 1 + accepted(2) == 4
 }

@@ -371,7 +371,7 @@ pub fn PlanHost(comptime Spec: type) type {
                     try Spec.afterRunPrime(xfm, m, r, host, want_prime);
                 }
             }
-            if (ctx.skip_lm_head) return logits;
+            if (ctx.skip_lm_head or logits.ctx == null) return logits;
             defer _ = mlx.mlx_array_free(logits);
             var out = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(out);
@@ -396,7 +396,8 @@ pub fn PlanExec(comptime Spec: type) type {
 
     return struct {
         pub fn isNarrowForward(m: *const ModelT, p: *const PlansT, ids: []const u32, vision: ?ModelT.VisionRows, req_: *const RequestT) bool {
-            const verify_max: usize = if (p.drafter != null) @intCast(Spec.verify_rows_max) else 1;
+            const has_verify = if (comptime @hasField(PlansT, "verify_on")) p.verify_on else p.drafter != null;
+            const verify_max: usize = if (has_verify) @intCast(Spec.verify_rows_max) else 1;
             return plan_host.dispatch.narrowForwardFits(.{
                 .rows = ids.len,
                 .max_narrow = verify_max,
@@ -841,13 +842,15 @@ pub fn PlanExec(comptime Spec: type) type {
                     groups[i] = .{ .request = &reqs[i], .ids = ids[i][0..w] };
                 }
                 const joined = try Spec.extendGroups(m, groups[0..n]);
-                defer _ = mlx.mlx_array_free(joined);
-                var start: usize = 0;
-                for (groups[0..n], 0..) |g, i| {
-                    const w_i: usize = probe.groups[i];
-                    const v = try Spec.writeGroupBlock(m, g.request, joined, @intCast(start), @intCast(start + w_i), w_i, m.s);
-                    _ = mlx.mlx_array_free(v);
-                    start += w_i;
+                if (joined.ctx != null) {
+                    defer _ = mlx.mlx_array_free(joined);
+                    var start: usize = 0;
+                    for (groups[0..n], 0..) |g, i| {
+                        const w_i: usize = probe.groups[i];
+                        const v = try Spec.writeGroupBlock(m, g.request, joined, @intCast(start), @intCast(start + w_i), w_i, m.s);
+                        _ = mlx.mlx_array_free(v);
+                        start += w_i;
+                    }
                 }
             }
             return rec.end() catch |e| {

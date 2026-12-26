@@ -608,9 +608,18 @@ pub fn BulkFor(comptime Engine: type) type {
         pub fn buildResidentMap(self: *Engine, li: u16) !void {
             const layer = &self.layers[li];
             const gl = layer.grouped orelse return error.ExpertLayerNotGrouped;
-            const host = try self.allocator.alloc(i32, self.geometry.experts);
+            const map_len: usize = if (self.geometry.tp_expert_range) |r| blk: {
+                if (r.lo >= r.hi or r.hi > r.total or r.hi - r.lo != self.geometry.experts) return error.InvalidExpertGeometry;
+                break :blk r.total;
+            } else self.geometry.experts;
+            const host = try self.allocator.alloc(i32, map_len);
             defer self.allocator.free(host);
-            for (host, 0..) |*slot, e| {
+            if (self.geometry.tp_expert_range != null) {
+                @memset(host, @as(i32, @intCast(gl.cache_ragged.experts)));
+            }
+            const dst_base: usize = if (self.geometry.tp_expert_range) |r| r.lo else 0;
+            for (0..self.geometry.experts) |e| {
+                const slot = &host[dst_base + e];
                 // A dropped expert has no slot; the router never picks it.
                 if (self.isDropped(li, @intCast(e))) {
                     slot.* = -1;

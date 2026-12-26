@@ -75,11 +75,17 @@ pub fn warmJoinedNeeded(c: *const @import("model.zig").ModelConfig) bool {
 
 /// True when `warmServed` needs to run the vision `imageRequest` warm stage.
 pub fn warmImageNeeded(c: *const @import("model.zig").ModelConfig) bool {
+    const tp_slice = @import("tp/slice_plan.zig");
+    const tp_rs: tp_slice.RankSize = tp_slice.resolveRankSize(c.tp.rank, c.tp.size, c.tp.ibv_devices) catch .{ .rank = 0, .size = 1 };
+    if (tp_rs.size > 1 and @import("arch/config.zig").fact(c, "tp_vision_unsupported")) return false;
     return c.visionEnabled() and c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0;
 }
 
 /// True when `warmServed` needs to run the vision `spliceAhead` warm stage.
 pub fn warmSpliceNeeded(c: *const @import("model.zig").ModelConfig) bool {
+    const tp_slice = @import("tp/slice_plan.zig");
+    const tp_rs: tp_slice.RankSize = tp_slice.resolveRankSize(c.tp.rank, c.tp.size, c.tp.ibv_devices) catch .{ .rank = 0, .size = 1 };
+    if (tp_rs.size > 1 and @import("arch/config.zig").fact(c, "tp_vision_unsupported")) return false;
     return c.visionEnabled() and c.image_token_id != 0;
 }
 
@@ -1547,4 +1553,21 @@ test "cooler warm: every WarmMarkerKey field and MtpMarkerOpts subfield changes 
         }
         try t.expect(!std.mem.eql(u8, &h0, &warmMarkerHash(mut)));
     }
+}
+
+test "cooler_warm: warmImageNeeded and warmSpliceNeeded resolve TP2 via ibv_devices when tp.size is null" {
+    const t = std.testing;
+    var cfg: @import("model.zig").ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .vocab_size = 128000,
+        .has_vision = true,
+        .image_token_id = 100,
+        .mrope_section = .{ 16, 24, 24 },
+    };
+    try t.expect(warmImageNeeded(&cfg));
+    try t.expect(warmSpliceNeeded(&cfg));
+
+    cfg.tp = .{ .rank = null, .size = null, .ibv_devices = "[[null,\"rdma_en2\"],[\"rdma_en2\",null]]" };
+    try t.expect(!warmImageNeeded(&cfg));
+    try t.expect(!warmSpliceNeeded(&cfg));
 }

@@ -73,6 +73,7 @@ pub const Sigs = struct {
     pub const fwdNorm = fn (*Ops, Arr, Arr, f32) anyerror!Arr;
     pub const fwdOPartsReady = fn (*Ops, Arr, types.Mix, types.Attn) bool;
     pub const fwdOutput = fn (*Ops, Arr, types.Attn, types.AttnGeometry, ?c_int) anyerror!Arr;
+    pub const fwdOutputLocal = fn (*Ops, Arr, types.Attn, types.AttnGeometry, ?c_int) anyerror!Arr;
     pub const fwdOutputWhole = fn (*Ops, Arr, types.Attn, types.AttnGeometry, ?*types.OLeft) anyerror!Arr;
     pub const fwdPool = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!Arr;
     pub const fwdProject = fn (*Ops, Arr, types.Attn, types.AttnGeometry, c_int) anyerror!types.Projected;
@@ -360,6 +361,9 @@ pub const fwd = struct {
     }
     pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) anyerror!Arr {
         return call("fwdOutput", .{ o, gated, w, g, span });
+    }
+    pub fn outputLocal(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) anyerror!Arr {
+        return call("fwdOutputLocal", .{ o, gated, w, g, span });
     }
     pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) anyerror!Arr {
         return call("fwdOutputWhole", .{ o, gated, w, g, o_left });

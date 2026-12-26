@@ -84,6 +84,9 @@ pub const config_facts: arch_config.Facts = .{
     .ssd_first_capable = true,
     .ssd_tables = &.{".engram_layer.multi_head_embedding."},
     .mtp_head_markers = &.{"\"model.dfly_layers.0."},
+    .tp_vision_rank0_only = true,
+    .tp_vision_unsupported = true,
+    .tp_prefix_cache_unsupported = true,
 };
 
 fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
@@ -124,6 +127,20 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
     const quant = try @import("hy4_forward_call.zig").stq.readQuant(io, allocator, dir);
     try arch_host.prepareStqNax(&config, quant.expert, if (config.expert_tile_order == .pair_major) .tile_major else .pack, quant.trunk, model_stream);
+    const tp_shard = try hy4_tp.activeShard(&own, &config);
+    if (tp_shard != null and config.expert_streaming and !config.expert_resident) {
+        @import("../log.zig").err("hy_v4_flash: TP2/TP4 requires resident experts (non-resident SSD expert streaming is unsupported under TP)\n", .{});
+        return error.SushiTpUnsupportedArch;
+    }
+    if (tp_shard) |sh| {
+        @import("../tp_types.zig").setPlannedSize(sh.toForwardShard().size);
+        @import("../log.zig").info("[hy4] tensor parallel: planned rank {d}/{d} (sparse_heads={d}, sliding_heads={d}, dense_inter={d}, shared_inter={d}, experts=[{d}..{d}))\n", .{
+            sh.rank,              sh.toForwardShard().size, sh.localSparseHeads(), sh.localSlidingHeads(),
+            sh.localDenseInter(), sh.localMoeInter(),       sh.expert_lo,          sh.expert_hi,
+        });
+    }
+    errdefer if (tp_shard != null and !@import("../tp_types.zig").configured()) @import("../tp_types.zig").setPlannedSize(1);
+    const is_follower = tp_shard != null and tp_shard.?.rank > 0;
     st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{
         .experts = shell.expert_stream,
         .dir = dir,
@@ -131,12 +148,22 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .served = true,
         .engram_cache_rows = bill.engramCacheRows(&config),
         .engram_source = config.engramOptions().rows_source,
+        .tp_shard = if (tp_shard) |sh| sh.toForwardShard() else null,
     });
     shell.config.engram_host_bytes = st.model.?.engram_host_bytes;
     try st.model.?.setSeats(config.max_concurrent);
-    if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
+    if (!is_follower and drafterOn(&config)) {
+        st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
+    } else if (is_follower and drafterOn(&config)) {
+        // Mirror Rank 0's `Drafter.init` `keep_hidden = true` so STQ partial verify accepts take `keepRows` (0 collectives) in lockstep.
+        st.model.?.keep_hidden = true;
+    }
     if (shell.expert_stream) |eng| {
         try arch_host.awaitStreamedExperts(eng);
+        if (tp_shard != null and !eng.allResident()) {
+            @import("../log.zig").err("hy_v4_flash: TP2/TP4 requires all routed expert layers resident on GPU\n", .{});
+            return error.SushiTpUnsupportedArch;
+        }
         try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), config.ssdPrefetchAuto(), prefetch_lead_rows);
         // Ensure host router biases and per-layer q05 anchors are always ready even when `--ssd-prefetch 0`.
         try st.model.?.initPrefetchBias();
@@ -208,6 +235,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config_file.ofPtr(config) orelse return @splat('0');
+    const tp_rs = hy4_tp.resolvedRankSizeOrSingle(config);
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
@@ -222,7 +250,8 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "expert layout", @backingInt(config.expert_layout) }, .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },  .{ "dfly21", @intFromBool(drafterOn(config)) },
         .{ "engram n", c.engram.n },                             .{ "engram sym_i8_row", @intFromBool(c.engram.sym_i8_row) },
-        .{ "start width", config.prefillStartWidth() },
+        .{ "start width", config.prefillStartWidth() },          .{ "tp size", tp_rs.size },
+        .{ "tp rank", tp_rs.rank },
     }) |f| d.addInt(f[0], f[1]);
     if (drafterOn(config)) {
         d.addInt("dfly layers", c.dfly.layers);
@@ -286,43 +315,234 @@ fn warmupLocal(xfm: Model) !void {
     const hy4_warm = @import("hy4_warm.zig");
     if (st.model) |m| {
         const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (st.drafter) |*d| d else null;
-        try hy4_warm.warmAll(m, dfly, joined, kv);
+        try hy4_warm.warmAll(m, dfly, joined, kv, drafterOn(&xfm.config));
     }
     try arch_host.warmupHost(xfm);
     cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
 }
 
 fn hy4FollowerOps() hy4_tp.RuntimeOps {
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_joined = @import("hy4_joined.zig");
+    const fwd = @import("hy4_forward_call.zig").fwd;
+    const GemmScope = @import("sushi_trellis").linear.GemmScope;
     const OpsImpl = struct {
         fn selfOf(raw: *anyopaque) Model {
             return @ptrCast(@alignCast(raw));
         }
+        fn getOrCreateReq(xfm: Model, st: *State, rid: u64) !*State.FollowerReq {
+            const gop = try st.follower_reqs.getOrPut(xfm.allocator, rid);
+            if (!gop.found_existing) {
+                const r = try xfm.allocator.create(hy4_model.Request);
+                errdefer xfm.allocator.destroy(r);
+                r.* = try hy4_model.Request.init(xfm.allocator, 0);
+                r.kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
+                gop.value_ptr.* = .{ .req = r };
+            }
+            return gop.value_ptr;
+        }
+        fn logFollowerErr(comptime where: []const u8, err: anyerror) anyerror {
+            @import("../log.zig").err("[hy4-follower] {s} failed: {s}\n", .{ where, @errorName(err) });
+            return err;
+        }
         fn onWarmup(raw: *anyopaque) anyerror!void {
-            return warmup(selfOf(raw));
+            return warmup(selfOf(raw)) catch |err| logFollowerErr("onWarmup", err);
         }
         fn onResetCache(raw: *anyopaque) anyerror!void {
-            return resetCache(selfOf(raw));
-        }
-        fn onRunTokens(raw: *anyopaque, _: u64, ids_u32: []const u32, pos: u32) anyerror!void {
             const xfm = selfOf(raw);
-            const m = hy4_state.of(xfm).model orelse return error.Hy4ModelMissing;
-            if (pos == 0) m.reset();
-            const out = try m.forwardReadout(ids_u32, .none);
+            hy4_state.of(xfm).clearFollowerReqs(xfm.allocator);
+            return resetCache(xfm) catch |err| logFollowerErr("onResetCache", err);
+        }
+        fn onRunTokens(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+            return onRunTokensInner(raw, rid, ids_u32, pos) catch |err| logFollowerErr("onRunTokens", err);
+        }
+        fn onRunTokensInner(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+            const xfm = selfOf(raw);
+            const st = hy4_state.of(xfm);
+            const m = st.model orelse return error.Hy4ModelMissing;
+            const fr = try getOrCreateReq(xfm, st, rid);
+            const lent = m.lend(fr.req);
+            defer lent.end();
+            if (pos == 0 and fr.req.pos != 0) {
+                fr.mark = null;
+                fr.verify_ids.clearRetainingCapacity();
+                m.reset();
+            }
+            if (m.plans != null and fr.req.pos + ids_u32.len > fr.req.reach) {
+                try m.reserveFor(@max(fr.req.reach, fr.req.pos + ids_u32.len));
+            }
+            if (fr.mark != null and fr.verify_ids.items.len == 0) {
+                try fr.verify_ids.appendSlice(xfm.allocator, ids_u32);
+            }
+            if (xfm.expert_stream) |eng| eng.beginForward();
+            defer if (xfm.expert_stream) |eng| eng.finishForward(ids_u32.len);
+            const out = try hy4_plan.run(m, ids_u32, null, .none);
             if (out.ctx != null) {
                 defer api.free(out);
                 try api.eval(out);
+            } else {
+                try api.engine.sync();
             }
         }
-        fn onDropReq(raw: *anyopaque, _: u64) void {
+        fn onVerifyTokens(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+            try onBeginGroup(raw, rid, ids_u32);
+            errdefer onDropGroup(raw, rid);
+            try onRunTokens(raw, rid, ids_u32, pos);
+        }
+        fn onRunRows(raw: *anyopaque, segs: []const tp_mod.ForwardRowSeg) anyerror!void {
+            return onRunRowsInner(raw, segs) catch |err| logFollowerErr("onRunRows", err);
+        }
+        fn onRunRowsInner(raw: *anyopaque, segs: []const tp_mod.ForwardRowSeg) anyerror!void {
+            if (segs.len == 0) return;
             const xfm = selfOf(raw);
-            if (hy4_state.of(xfm).model) |m| m.reset();
+            const st = hy4_state.of(xfm);
+            const m = st.model orelse return error.Hy4ModelMissing;
+            if (segs.len == 1) {
+                const rid = segs[0].rid.toU64();
+                const fr = try getOrCreateReq(xfm, st, rid);
+                return onRunTokensInner(raw, rid, segs[0].ids, @intCast(fr.req.pos));
+            }
+            const max_g: usize = @intCast(@import("sushi_trellis").project_rows.NAX_ROWS_MAX);
+            if (segs.len > max_g) return error.Hy4RowsWidth;
+            var all_single = true;
+            var total_rows: usize = 0;
+            var req_ptrs: [max_g]*hy4_model.Request = undefined;
+            for (segs, 0..) |sg, i| {
+                if (sg.ids.len != 1) all_single = false;
+                total_rows += sg.ids.len;
+                const fr = try getOrCreateReq(xfm, st, sg.rid.toU64());
+                if (m.plans != null and fr.req.pos + sg.ids.len > fr.req.reach) {
+                    const lent = m.lend(fr.req);
+                    defer lent.end();
+                    try m.reserveFor(@max(fr.req.reach, fr.req.pos + sg.ids.len));
+                }
+                if (fr.mark != null and fr.verify_ids.items.len == 0) {
+                    try fr.verify_ids.appendSlice(xfm.allocator, sg.ids);
+                }
+                req_ptrs[i] = fr.req;
+            }
+            if (xfm.expert_stream) |eng| eng.beginForward();
+            defer if (xfm.expert_stream) |eng| eng.finishForward(total_rows);
+            if (all_single) {
+                var jsegs: [max_g]hy4_joined.Seg = undefined;
+                for (segs, 0..) |sg, i| jsegs[i] = .{ .request = req_ptrs[i], .id = sg.ids[0] };
+                var jg: ?hy4_plan.ArenaHost.NarrowGuard = if (m.plans != null) try hy4_plan.beginJoined(m, jsegs[0..segs.len]) else null;
+                defer if (jg) |*g| g.deinit();
+                // GemmScope MUST close before `endJoined` so cached GEMM arena temps are freed before `endRegion`.
+                {
+                    const scope = try GemmScope.begin();
+                    defer scope.end();
+                    const out = try hy4_joined.extendRows(m, jsegs[0..segs.len]);
+                    if (out.ctx != null) {
+                        defer api.free(out);
+                        try api.eval(out);
+                    }
+                }
+                if (jg) |*g| try hy4_plan.endJoined(g, jsegs[0..segs.len]);
+                try api.engine.sync();
+                return;
+            }
+            var groups: [max_g]hy4_joined.Group = undefined;
+            for (segs, 0..) |sg, i| groups[i] = .{ .request = req_ptrs[i], .ids = sg.ids };
+            var jg: ?hy4_plan.ArenaHost.NarrowGuard = if (m.plans != null) try hy4_plan.beginJoinedGroups(m, groups[0..segs.len]) else null;
+            defer if (jg) |*g| g.deinit();
+            // GemmScope MUST close before `endJoinedGroups` so cached GEMM arena temps are freed before `endRegion`.
+            {
+                const scope = try GemmScope.begin();
+                defer scope.end();
+                const out = try hy4_joined.extendGroups(m, groups[0..segs.len]);
+                if (out.ctx != null) {
+                    defer api.free(out);
+                    try api.eval(out);
+                }
+            }
+            if (jg) |*g| try hy4_plan.endJoinedGroups(g, groups[0..segs.len]);
+            try api.engine.sync();
+        }
+        fn onBeginGroup(raw: *anyopaque, rid: u64, ids_u32: []const u32) anyerror!void {
+            return onBeginGroupInner(raw, rid, ids_u32) catch |err| logFollowerErr("onBeginGroup", err);
+        }
+        fn onBeginGroupInner(raw: *anyopaque, rid: u64, ids_u32: []const u32) anyerror!void {
+            const xfm = selfOf(raw);
+            const st = hy4_state.of(xfm);
+            const m = st.model orelse return error.Hy4ModelMissing;
+            const fr = try getOrCreateReq(xfm, st, rid);
+            const lent = m.lend(fr.req);
+            defer lent.end();
+            if (fr.mark) |*old| {
+                m.dropMark(old);
+                fr.mark = null;
+            }
+            fr.verify_ids.clearRetainingCapacity();
+            if (ids_u32.len > 1) {
+                try fr.verify_ids.appendSlice(xfm.allocator, ids_u32);
+                const span = @max(ids_u32.len, @as(usize, @intCast(fwd.verify_rows_max)));
+                fr.mark = try m.markSpan(span);
+            }
+        }
+        fn onFinishGroup(raw: *anyopaque, rid: u64, accepted: u32) anyerror!void {
+            return onFinishGroupInner(raw, rid, accepted) catch |err| logFollowerErr("onFinishGroup", err);
+        }
+        fn onFinishGroupInner(raw: *anyopaque, rid: u64, accepted: u32) anyerror!void {
+            const xfm = selfOf(raw);
+            const st = hy4_state.of(xfm);
+            const m = st.model orelse return error.Hy4ModelMissing;
+            const fr = st.follower_reqs.getPtr(rid) orelse return;
+            const lent = m.lend(fr.req);
+            defer lent.end();
+            if (fr.mark) |*mk| {
+                defer {
+                    m.dropMark(mk);
+                    fr.mark = null;
+                    fr.verify_ids.clearRetainingCapacity();
+                }
+                const keep: usize = 1 + @as(usize, accepted);
+                const verify_len: usize = fr.req.pos -| mk.pos;
+                if (keep < verify_len) {
+                    if (drafter.widthExact(xfm) and m.keepRowsApplies(mk, keep)) {
+                        try m.keepRows(mk, keep);
+                    } else {
+                        const replay = fr.verify_ids.items[0..@min(keep, fr.verify_ids.items.len)];
+                        try m.rollbackTo(mk, replay);
+                        try api.engine.sync();
+                    }
+                }
+            }
+        }
+        fn onDropGroup(raw: *anyopaque, rid: u64) void {
+            const xfm = selfOf(raw);
+            const st = hy4_state.of(xfm);
+            const m = st.model orelse return;
+            const fr = st.follower_reqs.getPtr(rid) orelse return;
+            const lent = m.lend(fr.req);
+            defer lent.end();
+            if (fr.mark) |*mk| {
+                m.rollbackTo(mk, &.{}) catch {};
+                m.dropMark(mk);
+                fr.mark = null;
+                fr.verify_ids.clearRetainingCapacity();
+            }
+        }
+        fn onDropReq(raw: *anyopaque, rid: u64) void {
+            const xfm = selfOf(raw);
+            const st = hy4_state.of(xfm);
+            if (st.follower_reqs.fetchRemove(rid)) |kv| {
+                var fr = kv.value;
+                fr.deinit(st.model, xfm.allocator);
+            }
         }
     };
     return .{
         .warmup = OpsImpl.onWarmup,
         .reset_cache = OpsImpl.onResetCache,
         .run_tokens = OpsImpl.onRunTokens,
+        .verify_tokens = OpsImpl.onVerifyTokens,
+        .run_rows = OpsImpl.onRunRows,
         .drop_req = OpsImpl.onDropReq,
+        .begin_group = OpsImpl.onBeginGroup,
+        .finish_group = OpsImpl.onFinishGroup,
+        .drop_group = OpsImpl.onDropGroup,
     };
 }
 
@@ -420,12 +640,14 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
         (if (lt.as(.hy4flash, media.Tower)) |t| &t.tower else null)
     else
         null;
-    const has_resident_weight = v != null and if (st.loader_weights) |w| w.get(load.canonical_vision_weight) != null else false;
-    try checkTowerBilling(xfm.config.keeps_tower, xfm.config.vision_dynamic, has_resident_weight, tower_ptr != null);
+    const has_resident_weight = !m.isFollower() and v != null and if (st.loader_weights) |w| w.get(load.canonical_vision_weight) != null else false;
+    if (!m.isFollower()) try checkTowerBilling(xfm.config.keeps_tower, xfm.config.vision_dynamic, has_resident_weight, tower_ptr != null);
 
     var fallback_dry: ?media.Tower = null;
     defer if (fallback_dry) |*dt| dt.deinit();
-    const effective_tower_ptr: ?*const @import("hy4_forward_call.zig").vision.Tower = if (tower_ptr) |tp|
+    const effective_tower_ptr: ?*const @import("hy4_forward_call.zig").vision.Tower = if (m.isFollower())
+        null
+    else if (tower_ptr) |tp|
         tp
     else if (xfm.config.vision_dynamic and v != null) blk: {
         fallback_dry = try media.initDryTowerForPlan(xfm.allocator, xfm.config);
@@ -471,7 +693,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const encode: ?hy4_plan.Encode = if (encode_tower) |t| .{ .tower = t, .max_patches = max_patches } else null;
     const p = try hy4_plan.record(m, xfm.allocator, reach, dfly, kv, encode, joined);
     errdefer p.deinit(xfm.allocator);
-    try @import("hy4_sample_plan.zig").record(m, p, masks);
+    if (m.hasLmHead()) try @import("hy4_sample_plan.zig").record(m, p, masks);
     p.envelope_key = env_key;
     p.envelope_dirty = env_key != null;
     m.recorded = p;
@@ -516,6 +738,10 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
+    if (ctx.vision_embeddings != null and tp_mod.on()) {
+        @import("../log.zig").err("hy_v4_flash: multimodal vision splice is not yet supported under TP2\n", .{});
+        return error.InvalidHy4Input;
+    }
     const c = hy4_state.ctxOfConst(ctx);
     if (c.request) |r| {
         try r.ensureMropeTable();
