@@ -1685,7 +1685,7 @@ test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, an
     _ = std.c.close(sv[0]);
     th.join();
 
-    try testing.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    try testing.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.rawError());
     try testing.expect(driver.observed_cancel.load(.acquire));
 
     // Drain everything the peer received before timeout: must contain SSE headers, never 500 or [DONE].

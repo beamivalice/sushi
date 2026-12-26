@@ -13,6 +13,7 @@
 const std = @import("std");
 pub const posix = std.posix;
 const fast_model = @import("../fast_model.zig");
+const board_routes = @import("../board_routes.zig");
 const mcp_types = @import("../mcp_types.zig");
 const http = @import("../http.zig");
 const http_head = @import("../http_head.zig");
@@ -1408,13 +1409,7 @@ pub const WorkerLogQueryParams = struct {
 };
 
 pub fn extractWorkerLogId(path: []const u8, prefix: []const u8) ?[]const u8 {
-    const suffix = "/log";
-    if (!std.mem.startsWith(u8, path, prefix)) return null;
-    if (!std.mem.endsWith(u8, path, suffix)) return null;
-    if (path.len <= prefix.len + suffix.len) return null;
-    const id = path[prefix.len .. path.len - suffix.len];
-    if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    return id;
+    return board_routes.extractWorkerLogId(path, prefix, false);
 }
 
 /// Finds the matching `]` closing the JSON array starting at `open_pos`, respecting
@@ -1452,22 +1447,12 @@ fn findMatchingJsonArrayEnd(buf: []const u8, open_pos: usize) ?usize {
 
 /// Extracts `<id>` from `/board/workers/external/<id>/heartbeat`.
 pub fn extractExternalHeartbeatId(path: []const u8) ?[]const u8 {
-    const prefix = "/board/workers/external/";
-    const suffix = "/heartbeat";
-    if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return null;
-    if (path.len <= prefix.len + suffix.len) return null;
-    const id = path[prefix.len .. path.len - suffix.len];
-    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    return id;
+    return board_routes.extractExternalHeartbeatId(path, "/board/workers/external/");
 }
 
 /// Extracts `<id>` from `/board/workers/external/<id>` (DELETE + heartbeat share the prefix).
 pub fn extractExternalWorkerId(path: []const u8) ?[]const u8 {
-    const prefix = "/board/workers/external/";
-    if (!std.mem.startsWith(u8, path, prefix)) return null;
-    const id = path[prefix.len..];
-    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    return id;
+    return board_routes.extractExternalWorkerId(path, "/board/workers/external/");
 }
 
 pub fn parseWorkerLogQuery(query: []const u8) !WorkerLogQueryParams {
@@ -1774,101 +1759,58 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/*` endpoints.
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/*` endpoints (`board_routes.zig`).
     const is_mcp = std.mem.eql(u8, path, "/mcp");
-    const is_board_messages = std.mem.eql(u8, path, "/board/messages");
-    const is_board_wait = std.mem.eql(u8, path, "/board/wait");
-    const is_board_post = std.mem.eql(u8, path, "/board/post");
-    const is_board_clear = std.mem.eql(u8, path, "/board/clear");
-    const is_board_namer_suggest = std.mem.eql(u8, path, "/board/namer/suggest");
-    const is_board_workers = std.mem.eql(u8, path, "/board/workers");
-    const is_board_workers_spawn = std.mem.eql(u8, path, "/board/workers/spawn");
-    const is_board_workers_compact = std.mem.eql(u8, path, "/board/workers/compact");
-    const is_board_workers_pause = std.mem.eql(u8, path, "/board/workers/pause");
-    const is_board_workers_resume = std.mem.eql(u8, path, "/board/workers/resume");
-    const is_board_workers_abort = std.mem.eql(u8, path, "/board/workers/abort");
-    const is_board_workers_abort_all = std.mem.eql(u8, path, "/board/workers/abort-all");
-    const is_board_workers_delete = std.mem.eql(u8, path, "/board/workers/delete");
-    const is_board_workers_max_turns = std.mem.eql(u8, path, "/board/workers/max-turns");
-    var board_worker_log_id = extractWorkerLogId(path, "/board/workers/");
-    // In `/board/workers/external/log`, `log` is the external worker id.
-    if (board_worker_log_id != null and std.mem.eql(u8, board_worker_log_id.?, "external")) board_worker_log_id = null;
-    const is_board_ext_register = std.mem.eql(u8, path, "/board/workers/external/register");
-    const ext_heartbeat_id = extractExternalHeartbeatId(path);
-    const ext_worker_id = extractExternalWorkerId(path);
-
-    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and
-        !is_board_namer_suggest and !is_board_workers and !is_board_workers_spawn and !is_board_workers_compact and
-        !is_board_workers_pause and !is_board_workers_resume and !is_board_workers_abort and
-        !is_board_workers_abort_all and !is_board_workers_delete and !is_board_workers_max_turns and
-        !is_board_ext_register and ext_heartbeat_id == null and ext_worker_id == null and
-        board_worker_log_id == null)
-    {
+    const board_match = if (is_mcp) null else board_routes.matchBoardPath(path);
+    if (!is_mcp and board_match == null) {
         sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
 
-    // External-worker DELETE (no body): unregister + drop the row.
-    if (ext_worker_id != null and ext_heartbeat_id == null and !is_board_ext_register and std.mem.eql(u8, method, "DELETE")) {
-        const resp = self.handleBoardWorkerExternalDelete(a, ext_worker_id.?, "");
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-
-    if (is_board_messages or is_board_wait or is_board_namer_suggest or is_board_workers or board_worker_log_id != null) {
-        if (!std.mem.eql(u8, method, "GET")) {
-            sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use GET)");
+    if (board_match) |bm| {
+        if (!bm.spec.mcp_method.matches(method)) {
+            const msg = switch (bm.spec.mcp_method) {
+                .get => "Method Not Allowed (use GET)",
+                .post => "Method Not Allowed (use POST)",
+                .delete => "Method Not Allowed (use DELETE)",
+            };
+            sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", msg);
             return;
         }
-        const resp = if (is_board_messages)
-            self.handleBoardMessages(a, query)
-        else if (is_board_wait)
-            self.handleBoardWaitWithPeer(a, query, fd, mcp_board.MAX_WAIT_MS)
-        else if (is_board_namer_suggest)
-            self.handleBoardNamerSuggest(a)
-        else if (board_worker_log_id) |wid|
-            self.handleBoardWorkerLog(a, wid, query)
-        else
-            self.handleBoardWorkers(a);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-
-    // `/board/workers/external/<id>` (item delete route) only allows DELETE (never fall through to POST /mcp).
-    if (ext_worker_id != null and ext_heartbeat_id == null and !is_board_ext_register) {
-        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use DELETE)");
-        return;
-    }
-
-    // Remaining routes require POST.
-    if (!std.mem.eql(u8, method, "POST")) {
-        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST)");
-        return;
-    }
-    if (is_board_clear or is_board_workers_abort_all) {
-        if (has_content_length and content_length > MAX_BOARD_POST_BYTES) {
-            const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+        if (bm.spec.mcp_method == .get or bm.spec.mcp_method == .delete or bm.spec.optional_body) {
+            if (bm.spec.mcp_method == .post and has_content_length and content_length > MAX_BOARD_POST_BYTES) {
+                const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+                defer resp.deinit(a);
+                sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+                return;
+            }
+            const resp = switch (bm.route) {
+                .messages => self.handleBoardMessages(a, query),
+                .wait => self.handleBoardWaitWithPeer(a, query, fd, mcp_board.MAX_WAIT_MS),
+                .namer_suggest => self.handleBoardNamerSuggest(a),
+                .workers => self.handleBoardWorkers(a),
+                .worker_log => self.handleBoardWorkerLog(a, bm.sub_id, query),
+                .workers_external_delete => self.handleBoardWorkerExternalDelete(a, bm.sub_id, ""),
+                .clear => self.handleBoardClear(a),
+                .workers_abort_all => self.handleBoardWorkerAbortAll(a),
+                else => unreachable,
+            };
             defer resp.deinit(a);
             sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
             return;
         }
-        const resp = if (is_board_clear) self.handleBoardClear(a) else self.handleBoardWorkerAbortAll(a);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+    } else if (!std.mem.eql(u8, method, "POST")) {
+        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST)");
         return;
     }
+
     if (!has_content_length) {
         sendSimpleResponse(fd, "411 Length Required", "text/plain", "Content-Length required");
         return;
     }
-    const is_board_small_post = is_board_post or is_board_workers_spawn or is_board_workers_compact or
-        is_board_workers_pause or is_board_workers_resume or is_board_workers_abort or
-        is_board_workers_delete or is_board_workers_max_turns or is_board_ext_register or ext_heartbeat_id != null;
-    const max_len: usize = if (is_board_small_post) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
+    const max_len: usize = if (board_match != null) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
     if (content_length > max_len) {
-        if (is_board_small_post) {
+        if (board_match != null) {
             const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
             defer resp.deinit(a);
             sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
@@ -1894,62 +1836,20 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     if (self.stopping.load(.acquire)) return;
     const body = raw.items[body_start..target_total];
 
-    if (is_board_ext_register) {
-        const resp = self.handleBoardWorkerExternalRegister(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (ext_heartbeat_id) |eid| {
-        const resp = self.handleBoardWorkerExternalHeartbeat(a, eid, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_post) {
-        const resp = self.handleBoardPost(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_spawn) {
-        const resp = self.handleBoardWorkerSpawn(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_compact) {
-        const resp = self.handleBoardWorkerCompact(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_pause) {
-        const resp = self.handleBoardWorkerPause(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_resume) {
-        const resp = self.handleBoardWorkerResume(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_abort) {
-        const resp = self.handleBoardWorkerAbort(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_delete) {
-        const resp = self.handleBoardWorkerDelete(a, body);
-        defer resp.deinit(a);
-        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
-        return;
-    }
-    if (is_board_workers_max_turns) {
-        const resp = self.handleBoardWorkerMaxTurns(a, body);
+    if (board_match) |bm| {
+        const resp = switch (bm.route) {
+            .workers_external_register => self.handleBoardWorkerExternalRegister(a, body),
+            .workers_external_heartbeat => self.handleBoardWorkerExternalHeartbeat(a, bm.sub_id, body),
+            .post => self.handleBoardPost(a, body),
+            .workers_spawn => self.handleBoardWorkerSpawn(a, body),
+            .workers_compact => self.handleBoardWorkerCompact(a, body),
+            .workers_pause => self.handleBoardWorkerPause(a, body),
+            .workers_resume => self.handleBoardWorkerResume(a, body),
+            .workers_abort => self.handleBoardWorkerAbort(a, body),
+            .workers_delete => self.handleBoardWorkerDelete(a, body),
+            .workers_max_turns => self.handleBoardWorkerMaxTurns(a, body),
+            else => unreachable,
+        };
         defer resp.deinit(a);
         sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;

@@ -516,7 +516,7 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
             launch.host,
             launch.port,
             launch.ctx_size,
-            if (launch.vision) "--vision" else if (launch.no_vision) "--no-vision" else "default",
+            launch.visionBootLabel(),
             sleep_inhibit_mod.isEnabled(),
         });
     }
@@ -665,7 +665,7 @@ pub fn loadPrimaryCpuState(
         }
     }
 
-    const load_vision = config.has_vision and !launch.no_vision;
+    const load_vision = config.has_vision and !launch.visionDisabled();
     config.keeps_tower = load_vision;
 
     return .{
@@ -746,7 +746,7 @@ pub fn runModelServe(
         cpu.owned_by_registry = true;
     };
 
-    const load_vision = cpu.config.has_vision and !launch.no_vision;
+    const load_vision = cpu.config.has_vision and !launch.visionDisabled();
     const params = model_load.LoadParams{
         .registry = registry,
         .entry = entry,
@@ -755,7 +755,7 @@ pub fn runModelServe(
         .chat_config = cpu.chat_config,
         .model_dir = launch.model_dir,
         .ctx_size = launch.ctx_size,
-        .mtp = launch.mtp_flag,
+        .mtp = launch.mtpFlag(),
         .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
         .mtp_depth = depth_bounds.shared().active.max,
         .load_vision = load_vision,
@@ -777,7 +777,7 @@ pub fn runModelServe(
     serve_cfg.on_ready = if (launch.prompt != null) PromptClient.ready else null;
     serve_cfg.embedded_client = in_process.embedded_client;
     serve_cfg.hosted = in_process.hosted;
-    serve_cfg.default_force_mtp = launch.mtp_flag == true;
+    serve_cfg.default_force_mtp = launch.mtpFlag() == true;
     server_mod.serve(io, allocator, params, cpu.config, launch.host, launch.port, serve_cfg) catch |err| {
         // A connection thread outlived the shutdown and still holds what main's defers would free.
         if (err == error.ConnectionsOutliveShutdown and !in_process.hosted) std.process.exit(1);
@@ -868,7 +868,7 @@ pub fn runHeadlessServe(
         .load_vision = false,
         .warmup_eager = false,
         .kv_quant = launch.kv_quant_flag,
-        .mtp = launch.mtp_flag,
+        .mtp = launch.mtpFlag(),
         .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
         .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else model_load.wrapMemResolver(bills.prefixCacheMemForLoad),
         .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else model_load.wrapDiskResolver(bills.prefixCacheDiskForLoad),
@@ -886,7 +886,7 @@ pub fn runHeadlessServe(
     var serve_cfg = launch_serve.serverConfig();
     // On-demand MLX loads auto-attach an MTP sidecar (MTP is on unless a flag or the
     // file says off), so the MoE force flag has to reach this path too.
-    serve_cfg.default_force_mtp = launch.mtp_flag == true;
+    serve_cfg.default_force_mtp = launch.mtpFlag() == true;
     server_mod.serve(io, allocator, params, stub.config, launch.host, launch.port, serve_cfg) catch |err| {
         // A connection thread outlived the shutdown and still holds what main's defers would free.
         if (err == error.ConnectionsOutliveShutdown) std.process.exit(1);

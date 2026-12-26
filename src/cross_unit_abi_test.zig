@@ -471,7 +471,7 @@ test "Conn.rebindLocalIoIf rebinds io/reader/writer vtables, preserves buffer st
 
         // Simulate read & write errors latched while inside the foreign unit.
         conn.read_state.err = error.ConnectionResetByPeer;
-        conn.write_state.err = error.BrokenPipe;
+        conn.write_state.latchError(error.BrokenPipe);
     }
 
     // Original vtables restored; raw foreign error IDs cleared; error names preserved safely.
@@ -483,7 +483,7 @@ test "Conn.rebindLocalIoIf rebinds io/reader/writer vtables, preserves buffer st
 
     try std.testing.expectEqual(@as(?std.Io.net.Stream.Reader.Error, null), conn.read_state.err);
     try std.testing.expectEqualStrings("ConnectionResetByPeer", conn.readErrorName().?);
-    try std.testing.expectEqual(@as(?anyerror, null), conn.write_state.err);
+    try std.testing.expectEqual(@as(?anyerror, null), conn.write_state.rawError());
     try std.testing.expect(conn.write_state.hasError());
     try std.testing.expectEqualStrings("BrokenPipe", conn.write_state.errorName().?);
 }

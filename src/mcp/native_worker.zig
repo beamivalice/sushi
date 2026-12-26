@@ -176,13 +176,81 @@ pub const NativeWorker = struct {
     mailbox_cv: std.Io.Condition = .init,
     steer_queue: std.Deque(QueuedPrompt) = .empty,
     follow_up_queue: std.Deque(QueuedPrompt) = .empty,
-    abort_requested: bool = false,
-    pause_requested: bool = false,
-    is_paused: bool = false,
-    resume_requested: bool = false,
-    compact_requested: bool = false,
-    terminating: bool = false,
+    control: ControlState = .{ .running = .{} },
     cmd_seq: u64 = 0,
+
+    /// Mutually exclusive worker control state (guarded by `mailbox_mu`).
+    /// Replaces 6 independent control booleans so impossible combinations (e.g.
+    /// paused + resuming, terminating + compacting, aborting + paused) are
+    /// unrepresentable at compile time.
+    pub const ControlState = union(enum) {
+        running: struct { compact_pending: bool = false },
+        pausing: struct { compact_pending: bool = false },
+        paused: struct { compact_pending: bool = false },
+        resuming: struct { compact_pending: bool = false },
+        aborting,
+        terminating,
+
+        pub fn isTerminating(self: ControlState) bool {
+            return self == .terminating;
+        }
+
+        pub fn isAborting(self: ControlState) bool {
+            return self == .aborting;
+        }
+
+        pub fn isAbortedOrTerminating(self: ControlState) bool {
+            return self == .terminating or self == .aborting;
+        }
+
+        pub fn isPauseRequested(self: ControlState) bool {
+            return self == .pausing;
+        }
+
+        pub fn isPausedOrPausing(self: ControlState) bool {
+            return self == .pausing or self == .paused;
+        }
+
+        pub fn cancelsInflight(self: ControlState) bool {
+            return switch (self) {
+                .terminating, .aborting, .pausing => true,
+                .running, .paused, .resuming => false,
+            };
+        }
+
+        pub fn compactPending(self: ControlState) bool {
+            return switch (self) {
+                .running => |s| s.compact_pending,
+                .pausing => |s| s.compact_pending,
+                .paused => |s| s.compact_pending,
+                .resuming => |s| s.compact_pending,
+                .aborting, .terminating => false,
+            };
+        }
+
+        pub fn setCompactPending(self: *ControlState, pending: bool) void {
+            switch (self.*) {
+                .running => |*s| s.compact_pending = pending,
+                .pausing => |*s| s.compact_pending = pending,
+                .paused => |*s| s.compact_pending = pending,
+                .resuming => |*s| s.compact_pending = pending,
+                .aborting, .terminating => {},
+            }
+        }
+
+        pub fn consumeCompactPending(self: *ControlState) bool {
+            if (!self.compactPending()) return false;
+            self.setCompactPending(false);
+            return true;
+        }
+
+        pub fn clearResuming(self: *ControlState) void {
+            switch (self.*) {
+                .resuming => |s| self.* = .{ .running = .{ .compact_pending = s.compact_pending } },
+                else => {},
+            }
+        }
+    };
 
     /// Constructs a `NativeWorker` and initializes its mailbox and telemetry state without
     /// creating a disk `.jsonl` log or spawning its OS thread yet. Callers (e.g. `WorkerPool.spawn`)
@@ -298,7 +366,7 @@ pub const NativeWorker = struct {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
 
-        if (self.terminating) return error.ShuttingDown;
+        if (self.control.isTerminating()) return error.ShuttingDown;
         if (self.thread != null) return;
 
         self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
@@ -376,7 +444,7 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return error.WorkerNotRunning;
+            if (self.control.isTerminating()) return error.WorkerNotRunning;
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
@@ -456,7 +524,7 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return .exited;
+            if (self.control.isTerminating()) return .exited;
 
             if (seq != 0) {
                 if (self.queuedBoardSeqLocked(seq, clear_gen)) |existing| return existing;
@@ -540,7 +608,7 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return error.WorkerNotRunning;
+            if (self.control.isTerminating()) return error.WorkerNotRunning;
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
@@ -627,12 +695,12 @@ pub const NativeWorker = struct {
     pub fn requestCompact(self: *NativeWorker) void {
         self.mailbox_mu.lockUncancelable(self.io);
         var wake = false;
-        if (!self.terminating) {
+        if (!self.control.isTerminating()) {
             self.tel.mu.lockUncancelable(self.io);
             const alive = self.tel.state != .exited;
             self.tel.mu.unlock(self.io);
             if (alive) {
-                self.compact_requested = true;
+                self.control.setCompactPending(true);
                 wake = true;
             }
         }
@@ -650,22 +718,21 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return false;
+            if (self.control.isTerminating()) return false;
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
             if (self.tel.state == .exited) return false;
-            if (self.is_paused and self.tel.state == .paused) return true;
+            if (self.control.isPausedOrPausing() and self.tel.state == .paused) return true;
 
-            self.is_paused = true;
-            self.resume_requested = false;
+            const compact = self.control.compactPending();
             self.clearWatchdogNudgesLocked();
             turn_snap = self.tel.turns;
             if (self.tel.state == .running or self.tel.compacting) {
-                self.pause_requested = true;
+                self.control = .{ .pausing = .{ .compact_pending = compact } };
                 need_cancel = true;
             } else {
-                self.pause_requested = false;
+                self.control = .{ .paused = .{ .compact_pending = compact } };
                 self.tel.thinking_chars = 0;
                 self.tel.clearLiveThinkingLocked();
                 self.tel.stream_text_buf.clearRetainingCapacity();
@@ -702,16 +769,15 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating) return false;
+            if (self.control.isTerminating()) return false;
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
             if (self.tel.state == .exited) return false;
-            if (!self.is_paused and self.tel.state != .paused) return false;
+            if (!self.control.isPausedOrPausing() and self.tel.state != .paused) return false;
 
-            self.is_paused = false;
-            self.pause_requested = false;
-            self.resume_requested = true;
+            const compact = self.control.compactPending();
+            self.control = .{ .resuming = .{ .compact_pending = compact } };
             turn_snap = self.tel.turns;
             self.tel.setStateLocked(.running);
             self.tel.run_had_error = false;
@@ -736,15 +802,11 @@ pub const NativeWorker = struct {
     /// unwinding the current run cleanly to `idle` while keeping the worker alive for future wakes.
     pub fn softAbort(self: *NativeWorker) ![]u8 {
         self.mailbox_mu.lockUncancelable(self.io);
-        if (self.terminating) {
+        if (self.control.isTerminating()) {
             self.mailbox_mu.unlock(self.io);
             return error.WorkerNotRunning;
         }
-        self.abort_requested = true;
-        self.pause_requested = false;
-        self.is_paused = false;
-        self.resume_requested = false;
-        self.compact_requested = false;
+        self.control = .aborting;
         self.clearQueuedTexts(&self.steer_queue);
         self.clearQueuedTexts(&self.follow_up_queue);
         self.cmd_seq += 1;
@@ -764,8 +826,7 @@ pub const NativeWorker = struct {
         defer self.terminate_mu.unlock(self.io);
 
         self.mailbox_mu.lockUncancelable(self.io);
-        self.terminating = true;
-        self.abort_requested = true;
+        self.control = .terminating;
         self.mailbox_mu.unlock(self.io);
 
         self.turn_cancel.cancel(self.io);
@@ -825,30 +886,34 @@ pub const NativeWorker = struct {
         a.destroy(self);
     }
 
+    pub fn isAbortRequested(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.control.isAborting();
+    }
+
     fn isAbortedOrTerminating(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.terminating or self.abort_requested;
+        return self.control.isAbortedOrTerminating();
     }
 
     fn isPauseRequested(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.pause_requested;
+        return self.control.isPauseRequested();
     }
 
     fn isCancelledByControl(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.terminating or self.abort_requested or self.pause_requested;
+        return self.control.cancelsInflight();
     }
 
     fn consumeCompactRequest(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        if (!self.compact_requested) return false;
-        self.compact_requested = false;
-        return true;
+        return self.control.consumeCompactPending();
     }
 
     const CancelReason = enum { terminating, aborted, paused, resumed, watchdog };
@@ -859,15 +924,16 @@ pub const NativeWorker = struct {
     fn classifyCancel(self: *NativeWorker, watchdog_tripped: bool) CancelReason {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        if (self.terminating) return .terminating;
-        if (self.abort_requested) return .aborted;
-        if (self.pause_requested or self.is_paused) return .paused;
-        if (self.resume_requested) return .resumed;
-        if (watchdog_tripped) {
-            self.turn_cancel.reset(self.io);
-            return .watchdog;
-        }
-        return .aborted;
+        return switch (self.control) {
+            .terminating => .terminating,
+            .aborting => .aborted,
+            .pausing, .paused => .paused,
+            .resuming => .resumed,
+            .running => if (watchdog_tripped) blk: {
+                self.turn_cancel.reset(self.io);
+                break :blk .watchdog;
+            } else .aborted,
+        };
     }
 
     fn shouldRunAutoCompactNow(self: *const NativeWorker) bool {
@@ -884,7 +950,7 @@ pub const NativeWorker = struct {
     fn isTerminating(self: *NativeWorker) bool {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
-        return self.terminating;
+        return self.control.isTerminating();
     }
 
     pub fn popNextSteer(self: *NativeWorker) ?QueuedPrompt {
@@ -1348,16 +1414,12 @@ pub const NativeWorker = struct {
             var resuming_burst = false;
             self.mailbox_mu.lockUncancelable(self.io);
             while (true) {
-                if (self.terminating) {
+                if (self.control.isTerminating()) {
                     self.mailbox_mu.unlock(self.io);
                     break :outer;
                 }
-                if (self.abort_requested) {
-                    self.abort_requested = false;
-                    self.pause_requested = false;
-                    self.is_paused = false;
-                    self.resume_requested = false;
-                    self.compact_requested = false;
+                if (self.control.isAborting()) {
+                    self.control = .{ .running = .{} };
                     var logged_abort = false;
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running or self.tel.state == .paused) {
@@ -1384,15 +1446,14 @@ pub const NativeWorker = struct {
                     self.tel.cv.broadcast(self.io);
                     continue;
                 }
-                if (self.compact_requested) {
-                    self.compact_requested = false;
+                if (self.control.consumeCompactPending()) {
                     self.mailbox_mu.unlock(self.io);
                     _ = self.runCompaction(&history, true, false);
                     self.mailbox_mu.lockUncancelable(self.io);
                     continue;
                 }
-                if (self.is_paused) {
-                    self.pause_requested = false;
+                if (self.control.isPausedOrPausing()) {
+                    self.control = .{ .paused = .{ .compact_pending = self.control.compactPending() } };
                     var logged_pause = false;
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state != .paused and self.tel.state != .exited) {
@@ -1422,16 +1483,16 @@ pub const NativeWorker = struct {
                 self.clearWatchdogNudgesLocked();
                 if (self.steer_queue.len > 0) {
                     next_prompt = self.steer_queue.popFront();
-                    self.resume_requested = false;
+                    self.control.clearResuming();
                     break;
                 }
                 if (self.follow_up_queue.len > 0) {
                     next_prompt = self.follow_up_queue.popFront();
-                    self.resume_requested = false;
+                    self.control.clearResuming();
                     break;
                 }
-                if (self.resume_requested) {
-                    self.resume_requested = false;
+                if (self.control == .resuming) {
+                    self.control.clearResuming();
                     resuming_burst = true;
                     break;
                 }
@@ -1446,8 +1507,8 @@ pub const NativeWorker = struct {
                 self.tel.cv.broadcast(self.io);
                 self.mailbox_cv.waitUncancelable(self.io, &self.mailbox_mu);
             }
-            self.abort_requested = false;
-            if (!self.terminating and !self.pause_requested) {
+            if (self.control.isAborting()) self.control = .{ .running = .{} };
+            if (!self.control.cancelsInflight()) {
                 self.turn_cancel.reset(self.io);
             }
             self.mailbox_mu.unlock(self.io);
@@ -2002,19 +2063,22 @@ pub const NativeWorker = struct {
                     var user_steered_any = false;
                     while (true) {
                         self.mailbox_mu.lockUncancelable(self.io);
-                        if (self.terminating) {
-                            self.mailbox_mu.unlock(self.io);
-                            break :outer;
-                        }
-                        if (self.abort_requested) {
-                            self.mailbox_mu.unlock(self.io);
-                            self.settleAborted();
-                            break :burst;
-                        }
-                        if (self.pause_requested) {
-                            self.mailbox_mu.unlock(self.io);
-                            self.settlePaused(false);
-                            break :burst;
+                        switch (self.control) {
+                            .terminating => {
+                                self.mailbox_mu.unlock(self.io);
+                                break :outer;
+                            },
+                            .aborting => {
+                                self.mailbox_mu.unlock(self.io);
+                                self.settleAborted();
+                                break :burst;
+                            },
+                            .pausing => {
+                                self.mailbox_mu.unlock(self.io);
+                                self.settlePaused(false);
+                                break :burst;
+                            },
+                            .running, .paused, .resuming => {},
                         }
                         _ = self.pruneStaleBoardMailboxLocked();
                         self.tel.mu.lockUncancelable(self.io);
@@ -2108,19 +2172,22 @@ pub const NativeWorker = struct {
                 }
 
                 self.mailbox_mu.lockUncancelable(self.io);
-                if (self.terminating) {
-                    self.mailbox_mu.unlock(self.io);
-                    break :outer;
-                }
-                if (self.abort_requested) {
-                    self.mailbox_mu.unlock(self.io);
-                    self.settleAborted();
-                    break :burst;
-                }
-                if (self.pause_requested or self.is_paused) {
-                    self.mailbox_mu.unlock(self.io);
-                    self.settlePaused(false);
-                    break :burst;
+                switch (self.control) {
+                    .terminating => {
+                        self.mailbox_mu.unlock(self.io);
+                        break :outer;
+                    },
+                    .aborting => {
+                        self.mailbox_mu.unlock(self.io);
+                        self.settleAborted();
+                        break :burst;
+                    },
+                    .pausing, .paused => {
+                        self.mailbox_mu.unlock(self.io);
+                        self.settlePaused(false);
+                        break :burst;
+                    },
+                    .running, .resuming => {},
                 }
                 _ = self.pruneStaleBoardMailboxLocked();
                 while (self.steer_queue.len > 0) {
@@ -2220,7 +2287,7 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating or self.abort_requested or self.pause_requested) return .cancelled;
+            if (self.control.cancelsInflight()) return .cancelled;
             self.turn_cancel.reset(self.io);
         }
 
@@ -2384,18 +2451,16 @@ pub const NativeWorker = struct {
     fn settlePaused(self: *NativeWorker, force_pause: bool) void {
         self.mailbox_mu.lockUncancelable(self.io);
         self.clearWatchdogNudgesLocked();
-        if (self.terminating or self.abort_requested) {
+        if (self.control.isAbortedOrTerminating()) {
             self.mailbox_mu.unlock(self.io);
             return;
         }
-        if (!force_pause and !self.is_paused) {
-            // Concurrent `resumePaused()` cleared `is_paused`: never clobber `.running` back to `.paused`.
+        if (!force_pause and !self.control.isPausedOrPausing()) {
+            // Concurrent `resumePaused()` cleared pause: never clobber `.running` back to `.paused`.
             self.mailbox_mu.unlock(self.io);
             return;
         }
-        self.pause_requested = false;
-        self.is_paused = true;
-        self.resume_requested = false;
+        self.control = .{ .paused = .{ .compact_pending = self.control.compactPending() } };
         self.tel.mu.lockUncancelable(self.io);
         const turn_snap = self.tel.turns;
         self.tel.thinking_chars = 0;
@@ -2439,7 +2504,7 @@ pub const NativeWorker = struct {
         const turn = blk: {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.terminating or self.abort_requested or self.pause_requested or self.is_paused) return;
+            if (self.control.isAbortedOrTerminating() or self.control.isPausedOrPausing()) return;
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
             if (self.tel.state == .exited) return;
@@ -2540,7 +2605,7 @@ pub const NativeWorker = struct {
 
     fn settleAborted(self: *NativeWorker) void {
         self.mailbox_mu.lockUncancelable(self.io);
-        self.abort_requested = false;
+        if (self.control.isAborting()) self.control = .{ .running = .{} };
         _ = self.pruneStaleBoardMailboxLocked();
         self.clearWatchdogNudgesLocked();
         const has_queued = self.steer_queue.len > 0 or self.follow_up_queue.len > 0;

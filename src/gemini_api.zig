@@ -418,28 +418,29 @@ pub fn handleGemini(
     };
 
     if (gen_err) |err| {
-        if (stream.chunked_json_stream) {
-            // Headers and `[` were already sent on a Transfer-Encoding: chunked response:
-            // never emit a second HTTP status line into the open JSON array. If the socket
-            // is still writable, append the Gemini error envelope as the final element and
-            // terminate the chunked body cleanly.
-            if (!stream.write_state.hasError() and !stream.peer_gone) {
-                if (generation_stream.mapGenerationError(allocator, err)) |mapped| {
-                    defer mapped.deinit(allocator);
-                    if (mapped.envelope().body(allocator, .gemini)) |err_body| {
-                        defer allocator.free(err_body);
-                        if (stream.chunked_json_has_items) {
-                            http_conn.writeHttpChunk2(stream, ",", err_body) catch {};
-                        } else {
-                            http_conn.writeHttpChunk(stream, err_body) catch {};
-                        }
-                        http_conn.writeHttpChunk(stream, "]") catch {};
-                        http_conn.finishHttpChunked(stream) catch {};
+        switch (stream.wire_mode) {
+            .chunked_json => |cj| {
+                // Headers and `[` were already sent on a Transfer-Encoding: chunked response:
+                // never emit a second HTTP status line into the open JSON array. If the socket
+                // is still writable, append the Gemini error envelope as the final element and
+                // terminate the chunked body cleanly.
+                if (!stream.write_state.hasError() and !stream.peer_gone) {
+                    if (generation_stream.mapGenerationError(allocator, err)) |mapped| {
+                        defer mapped.deinit(allocator);
+                        if (mapped.envelope().body(allocator, .gemini)) |err_body| {
+                            defer allocator.free(err_body);
+                            if (cj.has_items) {
+                                http_conn.writeHttpChunk2(stream, ",", err_body) catch {};
+                            } else {
+                                http_conn.writeHttpChunk(stream, err_body) catch {};
+                            }
+                            http_conn.writeHttpChunk(stream, "]") catch {};
+                            http_conn.finishHttpChunked(stream) catch {};
+                        } else |_| {}
                     } else |_| {}
-                } else |_| {}
-            }
-        } else {
-            generation_stream.sendGenerationError(allocator, stream, err, .gemini) catch {};
+                }
+            },
+            else => generation_stream.sendGenerationError(allocator, stream, err, .gemini) catch {},
         }
     }
 }
@@ -668,8 +669,7 @@ const GeminiSink = struct {
         if (self.alt_mode == .sse) {
             // Google's `google.golang.org/genai` SDK (`iterateResponseStream`) does not
             // ignore SSE `:` comment lines and aborts with `invalid stream chunk`.
-            self.stream.sse_comments_ok = false;
-            try http_conn.sendSseHeaders(self.stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS);
+            try http_conn.sendSseHeadersWithComments(self.stream, "gemini.streamGenerateContent", http.CORS_ALLOW_HEADERS, false);
         } else {
             // Default `:streamGenerateContent` (`alt=json` or omitted) streams an RFC 8259
             // JSON array incrementally over HTTP/1.1 Transfer-Encoding: chunked: headers + `[`
@@ -698,7 +698,7 @@ const GeminiSink = struct {
                 try http_conn.writeHttpChunk(self.stream, chunk);
             }
             self.emitted_chunks += 1;
-            self.stream.chunked_json_has_items = true;
+            self.stream.noteChunkedJsonItem();
         }
     }
 
@@ -1206,8 +1206,7 @@ test "gemini_api: ?alt=sse never emits SSE comment lines on tool_beat, idle, or 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
-        conn.sse_headers_sent = true;
-        conn.sse_comments_ok = false;
+        conn.wire_mode = .{ .sse = .{ .comments_ok = false } };
         conn.heartbeat = .{ .last_write_ms = io_util.nowMsMonotonic(testing.io) - Conn.STREAM_KEEPALIVE_MS - 1000 };
         try testing.expect(conn.keepaliveDue());
 
@@ -1310,7 +1309,7 @@ test "gemini_api: ?alt=sse never emits SSE comment lines on tool_beat, idle, or 
         _ = std.c.close(server_fd);
         th.join();
 
-        try testing.expect(!conn.sse_comments_ok);
+        try testing.expect(!conn.sseCommentsOk());
         try testing.expect(!conn.fin_probed);
 
         var out: std.ArrayList(u8) = .empty;

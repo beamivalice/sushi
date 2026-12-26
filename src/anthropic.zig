@@ -1615,7 +1615,7 @@ test "anthropic stream: a thought after visible text ends the text block and tak
     defer events.out.deinit(a);
     var bridge: WsBridge = .{ .impl = &events, .sendTextFn = &AnthropicEventLog.record };
     var conn: Conn = undefined;
-    conn.ws_mode = &bridge;
+    conn.wire_mode = .{ .ws = &bridge };
 
     var index: u32 = 1;
     var text_open = true;
@@ -1642,7 +1642,7 @@ test "anthropic stream: emitAnthropicTextClosingThink closes an open thinking bl
     defer events.out.deinit(a);
     var bridge: WsBridge = .{ .impl = &events, .sendTextFn = &AnthropicEventLog.record };
     var conn: Conn = undefined;
-    conn.ws_mode = &bridge;
+    conn.wire_mode = .{ .ws = &bridge };
 
     var index: u32 = 0;
     var text_open = false;

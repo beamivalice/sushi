@@ -353,7 +353,7 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
     const w = try mapGenerationError(allocator, err);
     defer w.deinit(allocator);
 
-    if (!stream.sse_headers_sent) return http_conn.sendError(allocator, stream, w.status_line, .{ .openai = w.openai_type, .anthropic = w.anthropic_type }, w.message, w.code, "");
+    if (!stream.isSse()) return http_conn.sendError(allocator, stream, w.status_line, .{ .openai = w.openai_type, .anthropic = w.anthropic_type }, w.message, w.code, "");
 
     switch (surface) {
         .openai, .completions => {
@@ -373,7 +373,7 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
             defer allocator.free(body);
             try http_conn.sendResponsesEvent(allocator, stream, seq, "error", body);
             // Same gate as the success path: no `[DONE]` over the WS bridge.
-            if (stream.ws_mode == null) try stream.writeAll("data: [DONE]\n\n");
+            if (!stream.isWs()) try stream.writeAll("data: [DONE]\n\n");
         },
         .gemini => {
             const body = try w.envelope().geminiStreamFrame(allocator);
@@ -1678,7 +1678,7 @@ pub fn formatPerfBracket(
 /// WebSocket transport — a raw comment line would corrupt WS framing, and
 /// WS has protocol-level liveness of its own.
 fn sendStreamKeepalive(stream: *Conn) !void {
-    if (stream.ws_mode != null) return;
+    if (stream.isWs()) return;
     try stream.writeAll(": keepalive\n\n");
 }
 
@@ -1686,7 +1686,7 @@ fn sendStreamKeepalive(stream: *Conn) !void {
 /// behind another, the comment says so. It is a comment, so no client reads it as content.
 pub fn sendStreamIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
     const w = queued orelse return sendStreamKeepalive(stream);
-    if (stream.ws_mode != null) return;
+    if (stream.isWs()) return;
     var buf: [196]u8 = undefined;
     const line = slot_admission.queueWaitText(buf[0..192], w, false);
     buf[line.len] = '\n';
@@ -3255,8 +3255,8 @@ test "sendGenerationError writes nothing on WriteFailed, write_state.err, or pee
                 const conn = try a.create(Conn);
                 defer a.destroy(conn);
                 Conn.init(conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-                conn.sse_headers_sent = streamed;
-                if (case == .write_state_err) conn.write_state.err = error.SendTimedOut;
+                if (streamed) conn.wire_mode = .{ .sse = .{} };
+                if (case == .write_state_err) conn.write_state.latchError(error.SendTimedOut);
                 if (case == .peer_gone) conn.peer_gone = true;
 
                 // Seed threadlocal refusal latches to confirm early return also clears them cleanly.

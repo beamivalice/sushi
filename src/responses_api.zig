@@ -361,7 +361,7 @@ pub fn handleResponses(
     var seq_num: u64 = 0;
     handleResponsesInner(allocator, stream, body, lm, turn, &seq_num) catch |err| {
         // The WS transport keeps its error: it has its own terminal frame and cleanup.
-        if (stream.ws_mode != null) return err;
+        if (stream.isWs()) return err;
         log.err("  -> responses error: {s}\n", .{@errorName(err)});
         generation_stream.sendGenerationError(allocator, stream, err, .{ .responses = &seq_num }) catch {};
     };
@@ -838,7 +838,7 @@ fn sendResponsesStreamStart(
     owned_echo: *const OwnedResponseEcho,
     tokenize_ns: u64,
 ) !void {
-    if (stream.ws_mode == null) {
+    if (!stream.isWs()) {
         try http_conn.sendSseHeaders(stream, "responses", http.SSE_ALLOW_HEADERS_DEFAULT);
     }
 
@@ -1121,7 +1121,7 @@ fn finishResponsesTurn(
         // per-response terminator is the `response.completed` (or `.incomplete`) event, and a
         // trailing [DONE] frame would be misread as the NEXT turn's marker
         // on a chained session (see the WS turn loop below).
-        if (stream.ws_mode == null) {
+        if (!stream.isWs()) {
             http.logHttpSseData("[DONE]");
             try stream.writeAll("data: [DONE]\n\n");
         }
@@ -4880,7 +4880,7 @@ pub fn handleResponsesWebSocket(
         },
         else => return err,
     };
-    stream.length_framed = true;
+    stream.wire_mode = .length_framed;
     log.info("WS /v1/responses connected\n", .{});
 
     var ws_conn = WsConnT.init(stream, &server_state.shared().max_request_bytes);
@@ -5002,8 +5002,8 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         };
         const want_user_store: bool = turn_req.flag("store") orelse true;
 
-        stream.ws_mode = &bridge;
-        defer stream.ws_mode = null;
+        const prev_wire_mode = stream.enterWsMode(&bridge);
+        defer stream.restoreWireMode(prev_wire_mode);
 
         bridge.reset();
         const model_id = turn_req.text("model") orelse "";
@@ -5105,7 +5105,7 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
             defer _ = std.c.close(sv[1]);
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-            conn.sse_headers_sent = streamed;
+            if (streamed) conn.wire_mode = .{ .sse = .{} };
             server_state.slotRefusals().memory_context = kind.context;
             server_state.slotRefusals().forward = if (kind.forward) blk: {
                 forward_refusal.record(&forward);
@@ -5199,7 +5199,7 @@ test "M-38: ResponsesSink.emitEvents does not double-free call_item_id on mid-st
     var wire: http_conn.TestWire = undefined;
     try wire.init();
     defer wire.deinit();
-    wire.conn.ws_mode = &bridge;
+    wire.conn.wire_mode = .{ .ws = &bridge };
 
     var seq_num: u64 = 0;
     var sink = ResponsesSink{ .allocator = a, .stream = &wire.conn, .seq = &seq_num };

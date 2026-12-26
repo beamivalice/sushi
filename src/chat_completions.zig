@@ -962,7 +962,7 @@ fn beatToolCall(
     tools_json: ?[]const u8,
 ) !void {
     // A WebSocket has liveness of its own, and its frames are not a stream a client times.
-    if (stream.ws_mode == null) {
+    if (!stream.isWs()) {
         if (try progress.beat(allocator, stream.io, buffered, origin, tools_json, .{})) |beat| {
             const delta = try tool_progress.chatBeat(allocator, progress, beat);
             defer allocator.free(delta);

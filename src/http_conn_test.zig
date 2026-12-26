@@ -306,8 +306,7 @@ test "M-34: Conn.peerClosed distinguishes AF_UNIX shutdown(SHUT_WR) from close()
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
-        conn.sse_headers_sent = true;
-        conn.sse_comments_ok = false;
+        conn.wire_mode = .{ .sse = .{ .comments_ok = false } };
         _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
         try testing.expect(!conn.peerClosed());
         try testing.expect(!conn.fin_probed);
@@ -367,7 +366,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.sse_headers_sent = true;
+        conn.wire_mode = .{ .sse = .{} };
         _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -395,7 +394,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.sse_headers_sent = true;
+        conn.wire_mode = .{ .sse = .{} };
         _ = std.c.close(pair.client_fd);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -411,8 +410,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.sse_headers_sent = true;
-        conn.sse_comments_ok = false;
+        conn.wire_mode = .{ .sse = .{ .comments_ok = false } };
         _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -434,7 +432,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.sse_headers_sent = true;
+        conn.wire_mode = .{ .sse = .{} };
         _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -464,7 +462,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.chunked_json_stream = true;
+        conn.wire_mode = .{ .chunked_json = .{} };
         _ = std.posix.system.shutdown(pair.client_fd, std.posix.SHUT.WR);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -482,7 +480,7 @@ test "M-34: Conn.peerClosed on AF_INET TCP distinguishes shutdown(SHUT_WR) from 
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = pair.server_fd, .address = .{ .ip4 = .loopback(0) } } }, testing.io);
-        conn.chunked_json_stream = true;
+        conn.wire_mode = .{ .chunked_json = .{} };
         _ = std.c.close(pair.client_fd);
         try testing.expect(waitUntilReadableForTest(pair.server_fd, 1000));
 
@@ -745,7 +743,7 @@ test "served model rides X-Sushi-Model on 2xx JSON/SSE/chunked responses and rej
         defer _ = std.c.close(sv[1]);
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
-        conn.head_only = true;
+        conn.wire_mode = .head_only;
         conn.served_model = "Qwen4-35B";
         try sendResponseFramed(&conn, "200 OK", "application/json", "{\"ok\":true}");
         var buf: [2048]u8 = undefined;
@@ -759,7 +757,7 @@ test "served model rides X-Sushi-Model on 2xx JSON/SSE/chunked responses and rej
         defer _ = std.c.close(sv[1]);
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
-        conn.head_only = true;
+        conn.wire_mode = .head_only;
         conn.served_model = "Qwen4-35B";
         try sendResponseFramed(&conn, "404 Not Found", "application/json", "{\"error\":true}");
         var buf: [2048]u8 = undefined;
@@ -1865,7 +1863,7 @@ test "SocketWriter: a shutdown wakes a write blocked on a full socket buffer and
         return error.WriteOutlivedShutdown;
     }
     try t.expectEqual(@as(?anyerror, error.WriteFailed), st.write_err);
-    try t.expectEqual(@as(?anyerror, error.Shutdown), conn.write_state.err);
+    try t.expectEqual(@as(?anyerror, error.Shutdown), conn.write_state.rawError());
     try t.expectEqual(@as(u32, 0), st.flushes_in_close);
 }
 
@@ -1887,10 +1885,10 @@ test "Conn.close does not wait out a second send limit after a write fails" {
 
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-    conn.length_framed = true;
+    conn.wire_mode = .length_framed;
     var chunk: [4096]u8 = @splat('y');
     try expectError(error.WriteFailed, conn.writeAll(&chunk));
-    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.rawError());
     const Watch = struct {
         io: std.Io,
         peer: std.posix.fd_t,
@@ -2286,7 +2284,7 @@ test "Conn.close closes immediately for silent/stalled sockets and errored strea
 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-        conn.sse_headers_sent = true;
+        conn.wire_mode = .{ .sse = .{} };
         if (via_peer_gone) {
             conn.peer_gone = true;
         } else {
@@ -2296,7 +2294,7 @@ test "Conn.close closes immediately for silent/stalled sockets and errored strea
             fillSocketNonBlocking(sv[0]);
             var chunk: [4096]u8 = @splat('y');
             try expectError(error.WriteFailed, conn.writeAll(&chunk));
-            try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+            try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.rawError());
         }
         var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
         const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
@@ -2324,7 +2322,7 @@ test "Conn.close closes immediately for silent/stalled sockets and errored strea
         };
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
-        conn.ws_mode = &bridge;
+        conn.wire_mode = .{ .ws = &bridge };
         var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
         const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
         conn.close();
@@ -2387,7 +2385,7 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
 
     var chunk: [4096]u8 = @splat('y');
     try expectError(error.WriteFailed, conn.writeAll(&chunk));
-    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.rawError());
 
     // Simulate a slow peer resuming reads so the socket buffer becomes writable again.
     {
@@ -2407,7 +2405,7 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
     try expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
     const elapsed_ms = nowMsMonotonic(t.io) - t0;
     try t.expect(elapsed_ms < 500);
-    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.rawError());
 
     // Confirm zero bytes reached the peer after the drain.
     _ = std.c.shutdown(sv[0], std.posix.SHUT.WR);
@@ -2755,7 +2753,7 @@ test "hunt repro: sendResponseFramed injects effort_notice with leading comma in
         var wire: TestWire = undefined;
         try wire.init();
         defer wire.deinit();
-        wire.conn.head_only = true;
+        wire.conn.wire_mode = .head_only;
         wire.conn.effort_notice = "rerouted";
         wire.conn.effort_notice_json = notice_json;
         try sut.sendResponseFramed(&wire.conn, "200 OK", c.content_type, c.body);
@@ -2808,4 +2806,22 @@ test "repro: main API-key auth gate fails closed on duplicate credential headers
         try t.expect(requestAuthorized("s3cret", "adm-key", true, true, false, false, h, target));
         try t.expect(sut.requestAuthorizedParsed("s3cret", "adm-key", true, true, false, false, parsed, target));
     }
+}
+
+test "LatchedError pairs error and name and detaches unit-local error IDs cleanly" {
+    const t = std.testing;
+    var le: sut.LatchedError = .none;
+    try t.expect(!le.isSet());
+    try t.expectEqual(@as(?anyerror, null), le.rawError());
+    try t.expectEqual(@as(?[]const u8, null), le.errorName());
+
+    le = sut.LatchedError.fromError(error.BrokenPipe);
+    try t.expect(le.isSet());
+    try t.expectEqual(@as(?anyerror, error.BrokenPipe), le.rawError());
+    try t.expectEqualStrings("BrokenPipe", le.errorName().?);
+
+    le.detachUnitId();
+    try t.expect(le.isSet());
+    try t.expectEqual(@as(?anyerror, null), le.rawError());
+    try t.expectEqualStrings("BrokenPipe", le.errorName().?);
 }

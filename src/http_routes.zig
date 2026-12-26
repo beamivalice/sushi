@@ -4,6 +4,7 @@
 //!
 //! Strictly MLX-free host-tier leaf (`src/tests_host.zig`).
 const std = @import("std");
+const board_routes = @import("board_routes.zig");
 
 pub const RouteId = enum {
     chat_page,
@@ -185,36 +186,65 @@ pub const table = [_]Spec{
 
 /// Extracts `<id>` from `/api/board/workers/<id>/log` (rejecting empty or multi-segment ids).
 pub fn boardWorkerLogId(path: []const u8) ?[]const u8 {
-    const prefix = "/api/board/workers/";
-    const suffix = "/log";
-    if (!std.mem.startsWith(u8, path, prefix)) return null;
-    if (!std.mem.endsWith(u8, path, suffix)) return null;
-    if (path.len <= prefix.len + suffix.len) return null;
-    const id = path[prefix.len .. path.len - suffix.len];
-    if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    // `external` heads the external-worker namespace, never a log worker id.
-    if (std.mem.eql(u8, id, "external")) return null;
-    return id;
+    return board_routes.extractWorkerLogId(path, "/api/board/workers/", true);
 }
 
 /// Extracts `<id>` from `/api/board/workers/external/<id>` (DELETE form).
 pub fn boardWorkerExternalId(path: []const u8) ?[]const u8 {
-    const prefix = "/api/board/workers/external/";
-    if (!std.mem.startsWith(u8, path, prefix)) return null;
-    const id = path[prefix.len..];
-    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    return id;
+    return board_routes.extractExternalWorkerId(path, "/api/board/workers/external/");
 }
 
 /// Extracts `<id>` from `/api/board/workers/external/<id>/heartbeat`.
 pub fn boardWorkerExternalHeartbeatId(path: []const u8) ?[]const u8 {
-    const prefix = "/api/board/workers/external/";
-    const suffix = "/heartbeat";
-    if (!std.mem.startsWith(u8, path, prefix) or !std.mem.endsWith(u8, path, suffix)) return null;
-    if (path.len <= prefix.len + suffix.len) return null;
-    const id = path[prefix.len .. path.len - suffix.len];
-    if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return null;
-    return id;
+    return board_routes.extractExternalHeartbeatId(path, "/api/board/workers/external/");
+}
+
+/// Maps every `board_routes.BoardRoute` to its `http_routes.RouteId` (exhaustive at comptime).
+pub fn routeIdForBoard(route: board_routes.BoardRoute) RouteId {
+    return switch (route) {
+        .messages => .board_messages,
+        .wait => .board_wait,
+        .post => .board_post,
+        .clear => .board_clear,
+        .namer_suggest => .board_namer_suggest,
+        .workers => .board_workers,
+        .workers_spawn => .board_workers_spawn,
+        .workers_compact => .board_workers_compact,
+        .workers_pause => .board_workers_pause,
+        .workers_resume => .board_workers_resume,
+        .workers_abort => .board_workers_abort,
+        .workers_abort_all => .board_workers_abort_all,
+        .workers_delete => .board_workers_delete,
+        .workers_max_turns => .board_workers_max_turns,
+        .worker_log => .board_worker_log,
+        .workers_external_register => .board_workers_external_register,
+        .workers_external_heartbeat, .workers_external_delete => .board_workers_external_item,
+    };
+}
+
+comptime {
+    // Guarantee `http_routes.table` stays in lockstep with `board_routes.board_routes`
+    // (pattern, allow methods, admin + cross-origin guards).
+    for (board_routes.board_routes) |bs| {
+        const want_id = routeIdForBoard(bs.route);
+        const want_pattern = "/api/board" ++ bs.sub_path;
+        var matched = false;
+        for (table) |r| {
+            if (r.id != want_id) continue;
+            if (!std.mem.eql(u8, r.pattern, want_pattern)) {
+                @compileError("http_routes pattern drifted from board_routes for " ++ @tagName(bs.route));
+            }
+            if (!r.admin or r.cross_origin != .always) {
+                @compileError("http_routes board route must be admin + cross_origin.always: " ++ @tagName(bs.route));
+            }
+            if (bs.kind == .exact and !std.mem.eql(u8, r.allow, bs.api_allow)) {
+                @compileError("http_routes Allow header drifted from board_routes for " ++ @tagName(bs.route));
+            }
+            matched = true;
+            break;
+        }
+        if (!matched) @compileError("http_routes.table is missing board_routes entry " ++ @tagName(bs.route));
+    }
 }
 
 const exact_route_index = blk: {
@@ -328,6 +358,10 @@ pub fn isAdminRequest(method: []const u8, path: []const u8) bool {
 // ── Tests (MLX-free, host tier) ──
 
 const testing = std.testing;
+
+test {
+    _ = board_routes;
+}
 
 test "http_routes: external worker register/heartbeat/delete routes resolve without shadowing log route" {
     try testing.expectEqual(RouteId.board_workers_external_register, find("/api/board/workers/external/register").?.id);
@@ -656,4 +690,39 @@ test "http_routes: /v1/downloads/settings is POST-only, admin-gated, and cross-o
     try testing.expect(isAdminRoute("/v1/downloads/settings"));
     try testing.expectEqual(CrossOriginGuard.always, spec.cross_origin);
     try testing.expect(restrictsCorsPath("/v1/downloads/settings"));
+}
+
+test "board_routes: matches all exact and prefix routes identically under /board and /api/board" {
+    inline for (board_routes.board_routes) |spec| {
+        if (spec.kind == .exact) {
+            const b = board_routes.matchBoardPath("/board" ++ spec.sub_path) orelse return error.TestUnexpectedResult;
+            const a = board_routes.matchApiBoardPath("/api/board" ++ spec.sub_path) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(spec.route, b.route);
+            try testing.expectEqual(spec.route, a.route);
+            try testing.expectEqualStrings("", b.sub_id);
+        }
+    }
+    const ext_log = board_routes.matchBoardPath("/board/workers/external/log").?;
+    try testing.expectEqual(board_routes.BoardRoute.workers_external_delete, ext_log.route);
+    try testing.expectEqualStrings("log", ext_log.sub_id);
+
+    const ext_log_hb = board_routes.matchApiBoardPath("/api/board/workers/external/log/heartbeat").?;
+    try testing.expectEqual(board_routes.BoardRoute.workers_external_heartbeat, ext_log_hb.route);
+    try testing.expectEqualStrings("log", ext_log_hb.sub_id);
+
+    const ext_hb_name = board_routes.matchBoardPath("/board/workers/external/heartbeat").?;
+    try testing.expectEqual(board_routes.BoardRoute.workers_external_delete, ext_hb_name.route);
+    try testing.expectEqualStrings("heartbeat", ext_hb_name.sub_id);
+
+    const reg = board_routes.matchBoardPath("/board/workers/external/register").?;
+    try testing.expectEqual(board_routes.BoardRoute.workers_external_register, reg.route);
+
+    const log_route = board_routes.matchApiBoardPath("/api/board/workers/honey-bee-2/log").?;
+    try testing.expectEqual(board_routes.BoardRoute.worker_log, log_route.route);
+    try testing.expectEqualStrings("honey-bee-2", log_route.sub_id);
+
+    try testing.expect(board_routes.matchBoardPath("/board/workers/external/ext-1/log") == null);
+    try testing.expect(board_routes.matchBoardPath("/board/workers/external/") == null);
+    try testing.expect(board_routes.matchBoardPath("/board/workers/external") == null);
+    try testing.expect(board_routes.matchBoardPath("/board/workers//log") == null);
 }
