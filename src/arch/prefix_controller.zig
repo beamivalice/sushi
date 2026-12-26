@@ -1393,12 +1393,23 @@ pub fn Controller(comptime B: type, comptime A: type) type {
     };
 }
 
-/// Shared SSD namespace key suffix for cache-biased loads (`--expert-cache-bias`): returns null for exact loads.
+/// Shared SSD namespace key suffix for cache-biased loads (`--expert-cache-bias`, `-cbias3-*`, or locked
+/// `SUSHI_BIAS_PROFILE`, `-cbias3-env<hex16>`): returns null for exact (`.off`) loads so lossless SSD prefix
+/// caches keep identical keys.
 pub fn cacheBiasDiskLayoutKey(allocator: std.mem.Allocator, config: anytype) !?[]u8 {
-    const bias = config.expertCacheBiasLayoutKey();
-    if (bias == 0) return null;
+    var sbuf: [48]u8 = undefined;
+    const suffix: []const u8 = if (config.activeEnvBiasProfileHash(allocator)) |env_h|
+        try std.fmt.bufPrint(&sbuf, "-cbias3-env{x:0>16}", .{env_h})
+    else blk: {
+        const key = config.expertCacheBiasKey();
+        if (key == .off) return null;
+        break :blk try key.formatSuffix(&sbuf);
+    };
     const ns = config.cacheLayoutNamespace() orelse "";
-    return try std.fmt.allocPrint(allocator, "{s}{s}cbias{x:0>8}", .{ ns, if (ns.len > 0) "-" else "", @as(u32, @bitCast(bias)) });
+    return if (ns.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}{s}", .{ ns, suffix })
+    else
+        try allocator.dupe(u8, suffix[1..]);
 }
 
 /// Full point-based prefix-cache controller mixin for whole-state row-store architectures whose

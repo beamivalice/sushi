@@ -865,7 +865,7 @@ fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !vo
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_forward_call.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     if (comptime @import("build_options").test_seams) if (m.adaptive_tp and tp.shared().planned_size > 1) {
-        shared().sharded_probes_for_test[@intFromEnum(probe.phase)] += 1;
+        shared().sharded_probes_for_test[@backingInt(probe.phase)] += 1;
     };
     var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
@@ -3995,14 +3995,10 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
-    const bias_active = if (engine) |e|
-        (e.cache_bias > 0 or (e.bias_ctrl.isEnvLocked() and e.cache_bias_per_layer != null))
-    else
-        false;
+    const bias_active = cooler_pipelines.EnvelopeStreaming.engineBiasActive(engine);
     const cache_bias_on = bias_active and @import("../expert_plan_types.zig").shared().pick_tolerance == 0;
     const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
-    var streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
-    if (bias_active) streaming.cache_bias_on = true;
+    const streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -4330,8 +4326,10 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
-    // Any positive cache_bias maps to cache_bias_on=true (same key).
-    eng.cache_bias = 1.25;
+    // Any positive cache_bias (verylow..max..auto) maps to cache_bias_mode=1 (unified_norm_v1, zero reseal).
+    eng.cache_bias = 0.20;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+    eng.cache_bias = 2.00;
     try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
     // `SUSHI_BIAS_PROFILE` with `cache_bias == 0` still activates cache bias and matches `k_bias`.
     var env_prof = [_]f32{ 0.5, 0.9 };

@@ -245,7 +245,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
     try testing.expect((try m5_prefix.diskLayoutKey(testing.allocator, &off_cfg, "", undefined)) == null);
     const dk_biased = (try m5_prefix.diskLayoutKey(testing.allocator, &bias_off, "", undefined)).?;
     defer testing.allocator.free(dk_biased);
-    try testing.expect(std.mem.startsWith(u8, dk_biased, "mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1-cbias"));
+    try testing.expect(std.mem.startsWith(u8, dk_biased, "mistral5-gdp-dsa-mtp-i8gs16-v3-kvoff1-cbias3-p3-"));
     const scope_on = m5_arch.coolerPipelineScope(&off_cfg);
     const scope_off = m5_arch.coolerPipelineScope(&res_cfg);
     try testing.expect(!std.mem.eql(u8, &scope_on, &scope_off));

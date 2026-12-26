@@ -1241,18 +1241,41 @@ pub const hashStruct = @import("../tensor/plan/envelope_hash.zig").hashStruct;
 /// Shared expert-streaming fields hashed into every Cooler architecture's plan-envelope key.
 /// Embedded directly in each arch's `EnvelopeKeyInput` and populated via
 /// `EnvelopeStreaming.fromEngine(streamed, engine)` so no arch can omit
-/// `pick_tolerance_on`, `cache_bias_on`, `borrow_from`, `resident_layer_hash`, or slot geometry.
+/// `pick_tolerance_on`, `cache_bias_mode`, `borrow_from`, `resident_layer_hash`, or slot geometry.
 pub const EnvelopeStreaming = struct {
+    pub const bias_mode_off: u8 = 0;
+    pub const bias_mode_unified_norm_v1: u8 = 1;
+
     streamed: bool = false,
     resident: bool = true,
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
-    cache_bias_on: bool = false,
+    /// `0 = off` (exact lossless), `1 = unified_norm_v1` (any active preset/raw/auto/env-profile).
+    cache_bias_mode: u8 = bias_mode_off,
     pick_tolerance_on: bool = false,
     borrow_from: usize = std.math.maxInt(usize),
     /// Non-zero FNV-1a digest of active layer indices pinned via per-layer resident bypass on a streamed engine
     /// (`!plan.resident and layerResident(li)`). Always 0 on full-resident or all-streamed loads so their keys stay unchanged.
     resident_layer_hash: u64 = 0,
+
+    /// True when `engine` applies expert cache bias via either `cache_bias > 0` or a locked `SUSHI_BIAS_PROFILE`
+    /// (`isEnvLocked()` with a positive per-layer delta).
+    pub fn engineBiasActive(engine: ?*const @import("../expert_stream_types.zig").Engine) bool {
+        const e = engine orelse return false;
+        if (e.cache_bias > 0 or e.bias_ctrl.target_delta > 0) return true;
+        if (e.bias_ctrl.isEnvLocked()) {
+            if (e.cache_bias_per_layer) |pl| {
+                for (pl) |v| if (v > 0) return true;
+            }
+            if (e.bias_ctrl.per_layer) |pl| {
+                for (pl) |v| if (v > 0) return true;
+            }
+            for (0..e.layers.len) |li| {
+                if (e.layerDelta(li) > 0) return true;
+            }
+        }
+        return false;
+    }
 
     pub fn fromEngine(streamed: bool, engine: ?*const @import("../expert_stream_types.zig").Engine) EnvelopeStreaming {
         var res_hash: u64 = 0;
@@ -1273,7 +1296,7 @@ pub const EnvelopeStreaming = struct {
             .resident = if (engine) |e| e.plan.resident else true,
             .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
             .drop_n = if (engine) |e| e.geometry.drop_n else 0,
-            .cache_bias_on = if (engine) |e| e.cache_bias > 0 else false,
+            .cache_bias_mode = if (engineBiasActive(engine)) bias_mode_unified_norm_v1 else bias_mode_off,
             .pick_tolerance_on = @import("../expert_plan_types.zig").shared().pick_tolerance > 0,
             .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
             .resident_layer_hash = res_hash,
@@ -2111,13 +2134,59 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
             .resident = false,
             .slots_per_layer = 16,
             .drop_n = 2,
-            .cache_bias_on = true,
+            .cache_bias_mode = EnvelopeStreaming.bias_mode_unified_norm_v1,
             .pick_tolerance_on = false,
             .borrow_from = 4,
         },
     };
     const h0 = digestOf(key, base);
     try t.expectEqualSlices(u8, &h0, &digestOf(key, base));
+
+    var s_bias_off = base;
+    s_bias_off.streaming.cache_bias_mode = EnvelopeStreaming.bias_mode_off;
+    try t.expect(!std.mem.eql(u8, &h0, &digestOf(key, s_bias_off)));
+
+    // EnvelopeStreaming.fromEngine: cache_bias_mode is 0 for off, 1 for any positive delta or locked env profile.
+    {
+        const es_mod = @import("../expert_stream_types.zig");
+        var eng = es_mod.Engine{
+            .allocator = t.allocator,
+            .geometry = .{ .layers = 2, .experts = 4, .hidden = 8, .intermediate = 8, .first_moe_layer = 0 },
+            .plan = .{ .slots_per_layer = 2, .resident = false, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0 },
+            .store = undefined,
+            .layers = &.{},
+            .s = .{},
+            .forward_clock = undefined,
+        };
+        try t.expectEqual(EnvelopeStreaming.bias_mode_off, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        for ([_]f32{ 0.20, 0.40, 0.70, 1.20, 2.00 }) |delta| {
+            eng.cache_bias = delta;
+            try t.expectEqual(EnvelopeStreaming.bias_mode_unified_norm_v1, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        }
+        eng.cache_bias = 0;
+        var prof = [_]f32{ 0.0, 0.7 };
+        eng.bias_ctrl.env_profile_locked = true;
+        eng.cache_bias_per_layer = &prof;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_unified_norm_v1, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        var zero_prof = [_]f32{ 0.0, 0.0 };
+        eng.cache_bias_per_layer = &zero_prof;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_off, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        // `-0.0` normalizes to off, and `bias_ctrl.target_delta > 0` activates even with `cache_bias == 0`.
+        eng.bias_ctrl.env_profile_locked = false;
+        eng.cache_bias_per_layer = null;
+        eng.cache_bias = -0.0;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_off, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        eng.bias_ctrl.target_delta = 0.20;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_unified_norm_v1, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        // Padding-byte invariance: pre-filling backing storage with 0x00 vs 0xFF must hash identically.
+        var raw0: [@sizeOf(SampleInput)]u8 align(@alignOf(SampleInput)) = @splat(0x00);
+        var raw1: [@sizeOf(SampleInput)]u8 align(@alignOf(SampleInput)) = @splat(0xFF);
+        const p0: *SampleInput = @ptrCast(&raw0);
+        const p1: *SampleInput = @ptrCast(&raw1);
+        p0.* = base;
+        p1.* = base;
+        try t.expectEqualSlices(u8, &digestOf(key, p0.*), &digestOf(key, p1.*));
+    }
 
     var s_kv = base;
     s_kv.kv = kv_cfg.affine(8);
