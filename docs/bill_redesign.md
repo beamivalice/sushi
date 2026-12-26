@@ -42,7 +42,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 <a id="memory-map"></a>
 ## 3. Memory map: owners and the ledger
 
-`src/billing/ledger.zig` (pure std-only, host tier) tracks eleven `Line` owners under a single budget `B`, guarded by a seqlock (`Ledger.Mutable` cache-line-separated from sealed read-mostly fields):
+`src/billing/ledger.zig` (pure std-only, host tier) tracks twelve `Line` owners (partitioned by `Line.class()` into `LineClass` `.model_fixed` / `.request_live` / `.parked`) under a single budget `B`, guarded by a seqlock (`Ledger.Mutable` cache-line-separated from `terms`/`context` and the atomic 32 B `PhaseSlot` encoding `Phase = union(enum) { open, sealed }`; `RequestLease` provides idempotent release):
 
 | Line | Owner | Committed |
 |---|---|---|
@@ -57,6 +57,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | `state` | Running requests' reserved conversation state + vision encode `Media` rows (+ ablation workspace if active) | Admission |
 | `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries + live `VisionEmbCache.total_bytes`; evictable on admission or donor cede | Request end / sync |
 | `media` | Running requests' decoded f32 image/video pixels (host) | Admission |
+| `vision_attach` | Dynamic vision tower weights transiently attached during image/video encoding (single-charged, released on detach) | Encode attach |
 
 ```text
 model bill   = weights + slots + kv_slab + static + pipelines + arena + host + margin

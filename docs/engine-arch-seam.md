@@ -68,7 +68,7 @@ Before coding kernels or dispatch policy, walk [engine-arch-perf-checklist](engi
 1. Create `src/<arch>/` with `arch.zig` (all 6 trait structs via `traits.make`, `Config`, `Model`, `packs`, `flags`, optional `cooler`/`cooler_contract`/`ubench`/`tools`), `<arch>_chat.zig` (host-tier face + `fixtures`), `<arch>_bill.zig`, `<arch>_sched.zig`, forward/state/media/prefix modules, and (for Cooler archs) `metallib.zig`.
 2. Add one `// arch:<arch>` line in `src/arch/registry.zig` (with `pub const metallib = ...` for Cooler archs; `registry_test.zig` checks required decls).
 3. List folder tests in `src/<arch>/arch_tests.zig` (`pub const tests = .{ ... }` for the arch's GPU domain root `src/tests_<arch>.zig`, and optional `pub const host_tests = .{ ... }` for host-only tests, one `@import("<file>.zig"),` per line). Add `// arch:<arch>` lines in `src/tests_host_bills*.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig` as applicable.
-4. Register the arch in `build/test_plan.zig`: add its `TestModel` enum tag and its `test_domains` entry (`cooler`, `cooler-requests`, `deepseek`, `qwen`, `mistral5`, `hy4`, `kernels`, `generate`, `load`, `server`, `prefix-cache`).
+4. Register the arch in the single build manifest `build/units.zig` (`ArchSpec` / `UnitSpec`, driving `build.zig`, `build/metallib.zig`, `build/engine_digest.zig`, and `build/test_plan.zig` under comptime lockstep checks) and add its `TestModel` enum tag and `test_domains` entry in `build/test_plan.zig` (`cooler`, `cooler-requests`, `deepseek`, `qwen`, `mistral5`, `hy4`, `kernels`, `generate`, `load`, `server`, `prefix-cache`).
 5. Add pack `aliases` in `arch.zig`, tier/launch entries in [usage](usage.md) and `README.md`, `docs/<arch>-*.md` + index rows in [AGENTS.md](../AGENTS.md#docs-index), [source-map](source-map.md), [pack-format](pack-format.md), [flags](flags.md), and [envvar](envvar.md), live tests in `tests/<arch>/`, and `NOTICE` entries for any ported kernels.
 6. Add `<arch>` to `DROPPABLE` in `tests/test_arch_drop.sh` in the same landing.
 
@@ -90,5 +90,5 @@ Options: `--since <ref>` (only archs whose `src/<arch>/` changed), `--plan`, `DR
 
 A permanent drop commit removes:
 - `src/<arch>/`, its `// arch:<arch>` lines (`src/arch/registry.zig`, `src/tests_host_bills*.zig`, `src/tests_cooler.zig`, `src/tests_prefix_cache.zig`), its `src/tests_<arch>.zig` root, any direct test imports in `src/tests_server.zig`, and its `tests/guards/lint.allow` lines;
-- its `build/test_plan.zig` (`TestModel`, `test_domains`, `AloneTest`/`TestRef`) entries and `src/fixtures/model-configs/parsed.pins` sections;
+- its `build/units.zig` (`ArchSpec` / `UnitSpec`) and `build/test_plan.zig` (`TestModel`, `test_domains`, `AloneTest`/`TestRef`) entries and `src/fixtures/model-configs/parsed.pins` sections;
 - `tests/<arch>/`, `docs/<arch>-*.md`, index/pack/flag/README/`NOTICE`/web UI references, plus a `CHANGELOG.md` line.
