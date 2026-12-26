@@ -79,6 +79,10 @@ pub const Facts = struct {
     tp_vision_rank0_only: bool = false,
     tp_vision_unsupported: bool = false,
     tp_prefix_cache_unsupported: bool = false,
+    /// Architecture enforces a per-layer `trimFreeAbove` working-set cap inside wide prefill
+    /// forwards (`chunk_rows >= 64`), allowing `PrefillJob` to skip the narrow inter-chunk
+    /// off-ledger pool wipe between consecutive wide chunks.
+    trims_pool_per_layer_wide: bool = false,
 };
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major.

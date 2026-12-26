@@ -588,3 +588,12 @@ test "inferModelType honors runtime arch registration and omits unregistered arc
         }
     }
 }
+
+test "trims_pool_per_layer_wide is enabled strictly for arches with per-layer wide trimFreeAbove" {
+    for (vtable.all()) |vt| {
+        const want = std.mem.eql(u8, vt.name, "mistral5");
+        try std.testing.expectEqual(want, vt.config.facts.trims_pool_per_layer_wide);
+    }
+    const unknown: model.ModelConfig = .{ .model_type = "unknown_dense" };
+    try std.testing.expect(!fact(&unknown, "trims_pool_per_layer_wide"));
+}

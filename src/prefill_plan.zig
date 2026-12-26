@@ -523,6 +523,23 @@ pub fn clearsPoolAfterChunk(on_engine: bool, last: bool) bool {
     return !on_engine or last;
 }
 
+/// Non-blocking inter-chunk free-pool trim cap for Cooler models (`end < loop_end`).
+/// Ledger-managed models keep their fixed `256 MiB` cap. Off-ledger models whose architecture
+/// enforces its own per-layer working-set cap (`trims_per_layer_wide`, e.g. `mistral5`'s
+/// `layerPoolKeepBytes`, bounded by `<= 6 GiB` and `pool_limit / 3`) inside wide forwards
+/// (`chunk_rows >= 64`) skip the narrow `384 MiB` inter-chunk wipe so Rank 0 does not evict its
+/// active chunk working set right before the next identical-width chunk re-allocates it (while
+/// TP followers keep theirs, inducing RDMA peer skew). Off-ledger models without per-layer
+/// trimming keep `offledger_keep` at every width so long prefills stay bounded; explicit
+/// `SUSHI_OFFLEDGER_POOL_KEEP_MB=0` always trims off-ledger chunks to `0 B`, and narrow chunks
+/// (`chunk_rows < 64`) retain `offledger_keep`.
+pub fn interChunkPoolTrimCap(static_ledger: bool, trims_per_layer_wide: bool, offledger_keep: u64, chunk_rows: usize) ?u64 {
+    if (static_ledger) return 256 << 20;
+    if (offledger_keep == 0) return 0;
+    if (trims_per_layer_wide and chunk_rows >= 64) return null;
+    return offledger_keep;
+}
+
 /// Walk a chunked prefill as `runPrefill` does, taking the width from `widths` at each boundary (the last entry repeats).
 pub fn walkChunkEnds(
     out: []usize,
@@ -1069,4 +1086,27 @@ test "prefill_plan: fixed_shortcut matches clamped nextChunkEnd across grids and
             }
         }
     }
+}
+
+test "prefill_plan: interChunkPoolTrimCap skips narrow inter-chunk wipe only for wide per-layer-trimming off-ledger chunks" {
+    const t = testing;
+    const default_keep: u64 = 384 << 20;
+    // Ledger-managed models keep the fixed 256 MiB inter-chunk cap regardless of width or per-layer flag.
+    try t.expectEqual(@as(?u64, 256 << 20), interChunkPoolTrimCap(true, true, default_keep, 8192));
+    try t.expectEqual(@as(?u64, 256 << 20), interChunkPoolTrimCap(true, false, default_keep, 8192));
+    try t.expectEqual(@as(?u64, 256 << 20), interChunkPoolTrimCap(true, true, 0, 8192));
+    try t.expectEqual(@as(?u64, 256 << 20), interChunkPoolTrimCap(true, true, default_keep, 32));
+    // Explicit SUSHI_OFFLEDGER_POOL_KEEP_MB=0 always trims off-ledger chunks to 0 B.
+    try t.expectEqual(@as(?u64, 0), interChunkPoolTrimCap(false, true, 0, 8192));
+    try t.expectEqual(@as(?u64, 0), interChunkPoolTrimCap(false, false, 0, 8192));
+    try t.expectEqual(@as(?u64, 0), interChunkPoolTrimCap(false, true, 0, 32));
+    // Narrow off-ledger chunks (<64 rows, where per-layer trim is inactive) keep offledger_keep.
+    try t.expectEqual(@as(?u64, default_keep), interChunkPoolTrimCap(false, true, default_keep, 1));
+    try t.expectEqual(@as(?u64, default_keep), interChunkPoolTrimCap(false, true, default_keep, 63));
+    // Wide off-ledger chunks (>=64 rows) without per-layer trimming MUST keep offledger_keep (no unbounded bloat).
+    try t.expectEqual(@as(?u64, default_keep), interChunkPoolTrimCap(false, false, default_keep, 64));
+    try t.expectEqual(@as(?u64, default_keep), interChunkPoolTrimCap(false, false, default_keep, 8192));
+    // Wide off-ledger chunks (>=64 rows) with per-layer trimming defer to layerPoolKeepBytes instead of wiping to 384 MiB.
+    try t.expectEqual(@as(?u64, null), interChunkPoolTrimCap(false, true, default_keep, 64));
+    try t.expectEqual(@as(?u64, null), interChunkPoolTrimCap(false, true, default_keep, 8192));
 }

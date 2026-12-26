@@ -74,6 +74,7 @@ pub const config_facts: ac.Facts = .{
     .expert_source = .mxfp4_w12,
     .mtp_head_markers = &.{"\"mtp_linear.weight\""},
     .tp_vision_rank0_only = true,
+    .trims_pool_per_layer_wide = true,
 };
 
 pub fn serveDefaults(comptime D: type) D {
