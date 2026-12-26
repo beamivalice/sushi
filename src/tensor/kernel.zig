@@ -667,11 +667,16 @@ pub fn launchPrecompiledCounted(spec: Precompiled, inputs: []const *Tensor, opts
 
 /// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`.
 pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor) LaunchError!void {
+    return launchPrecompiledInPlaceWithConst(spec, inputs, grid, group, dsts, null);
+}
+
+/// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`
+/// with an optional D97-safe inline `ConstParams` buffer.
+pub fn launchPrecompiledInPlaceWithConst(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor, const_params: ?ConstParams) LaunchError!void {
     if (inputs.len > max_inputs or dsts.len > max_outputs) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
     try validateLaunchDims(grid, group);
-    if (bindingSlotsFor(spec.shape_infos, inputs, dsts.len) > metal.max_buffer_slots)
-        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    _ = try bindingSlotsWithConst(bindingSlotsFor(spec.shape_infos, inputs, dsts.len), const_params);
 
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
@@ -696,7 +701,7 @@ pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group, null);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group, if (const_params) |*cp| cp else null);
 }
 
 fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, how: Outputs) LaunchError!void {
@@ -734,7 +739,7 @@ fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: Launc
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group, opts.const_params);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group, if (opts.const_params) |*cp| cp else null);
 }
 
 fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max_inputs]*Tensor, copied: *[max_inputs]bool, n_bound: *usize) LaunchError!void {
@@ -763,14 +768,14 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     }
 }
 
-fn bindConstParams(p: metal.Pass, const_params: ?ConstParams, next_index: usize) void {
-    if (const_params) |*cp| {
+fn bindConstParams(p: metal.Pass, const_params: ?*const ConstParams, next_index: usize) void {
+    if (const_params) |cp| {
         const slot_idx: usize = if (cp.slot) |s| s else next_index;
         p.bytes(cp.slice(), slot_idx);
     }
 }
 
-fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int, const_params: ?ConstParams) LaunchError!void {
+fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int, const_params: ?*const ConstParams) LaunchError!void {
     const p = try core.pass();
     p.pipeline(pipeline);
     var index: usize = 0;
@@ -948,8 +953,8 @@ test "kernel.ConstParams: metal_abi packing, slot accounting <= 31, collision re
     var rec: metal.Recorder = .{};
     defer rec.arena.deinit(std.heap.c_allocator);
     const pass: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &rec };
-    bindConstParams(pass, cp, 7);
-    bindConstParams(pass, cp_slot10, 7);
+    bindConstParams(pass, &cp, 7);
+    bindConstParams(pass, &cp_slot10, 7);
     try t.expectEqual(@as(u32, (@as(u32, 1) << 7) | (@as(u32, 1) << 10)), rec.bytes_set);
     try t.expectEqual(@as(u32, 32), rec.bytes_at[7].len);
     try t.expectEqual(@as(u32, 32), rec.bytes_at[10].len);

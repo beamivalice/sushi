@@ -232,6 +232,11 @@ pub fn identityHook(
     comptime stage: HookStage,
     comptime iface: HookIface,
 ) HookContract {
+    comptime {
+        if (iface == .none) {
+            @compileError("metal_compose.identityHook: `iface` must not be `.none` (pass `null` for cores with `.none` hook interface)");
+        }
+    }
     return .{
         .name = name,
         .stage = stage,
@@ -306,6 +311,12 @@ fn validateHookSlot(
         }
         return null;
     };
+    if (expected_iface == .none) {
+        return std.fmt.comptimePrint(
+            "metal_compose: core `{s}` declares `{s}_iface = .none` and does not accept hook `{s}`",
+            .{ core.name, @tagName(expected_stage), hook.name },
+        );
+    }
     if (hook.name.len == 0) {
         return "metal_compose: hook name must be non-empty";
     }
@@ -497,9 +508,19 @@ fn defaultParamsName(comptime P: type, comptime explicit: []const u8) []const u8
     return if (std.mem.lastIndexOfScalar(u8, full, '.')) |dot| full[dot + 1 ..] else full;
 }
 
+fn isValidMslIdent(comptime s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
+    for (s[1..]) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    }
+    return true;
+}
+
 /// Emits zero-overhead Metal C++ `static inline` policy glue plus `metal_abi.mslStruct(...)`
 /// declarations (with `sizeof`/`alignof`/`__builtin_offsetof` `static_assert`s) for any
-/// non-null `params_type` on `core`, `prologue`, or `epilogue`.
+/// `.generated` `params_type` on `core`, `prologue`, or `epilogue`. Deduplicates identical
+/// `params_type` structs across slots and rejects name collisions across distinct types.
 pub fn emitComposedMsl(
     comptime core: CoreContract,
     comptime prologue: ?HookContract,
@@ -508,14 +529,54 @@ pub fn emitComposedMsl(
 ) []const u8 {
     comptime {
         validateComposed(core, prologue, epilogue);
-        var out: []const u8 = "";
-        if (core.params_type) |P| {
-            out = out ++ metal_abi_mod.mslStruct(P, defaultParamsName(P, opts.core_params_name));
+        if (prologue != null and !isValidMslIdent(opts.prologue_policy_name)) {
+            @compileError("metal_compose.emitComposedMsl: invalid `prologue_policy_name` identifier `" ++ opts.prologue_policy_name ++ "`");
         }
-        if (prologue) |h| {
-            if (h.params_type) |P| {
-                out = out ++ metal_abi_mod.mslStruct(P, defaultParamsName(P, opts.prologue_params_name));
+        if (epilogue != null and !isValidMslIdent(opts.epilogue_policy_name)) {
+            @compileError("metal_compose.emitComposedMsl: invalid `epilogue_policy_name` identifier `" ++ opts.epilogue_policy_name ++ "`");
+        }
+        if (prologue != null and epilogue != null and std.mem.eql(u8, opts.prologue_policy_name, opts.epilogue_policy_name)) {
+            @compileError("metal_compose.emitComposedMsl: `prologue_policy_name` and `epilogue_policy_name` must differ (`" ++ opts.prologue_policy_name ++ "`)");
+        }
+
+        const ParamEntry = struct { ty: type, name: []const u8 };
+        var emitted: [3]ParamEntry = undefined;
+        var n_emitted: usize = 0;
+
+        var out: []const u8 = "";
+        const Slot = struct { ty: ?type, name: []const u8 };
+        const slots = [_]Slot{
+            .{ .ty = core.params_type, .name = opts.core_params_name },
+            .{ .ty = if (prologue) |h| h.params_type else null, .name = opts.prologue_params_name },
+            .{ .ty = if (epilogue) |h| h.params_type else null, .name = opts.epilogue_params_name },
+        };
+        for (slots) |slot| {
+            if (slot.ty) |P| {
+                if (P.metal_abi == .generated) {
+                    const msl_name = defaultParamsName(P, slot.name);
+                    if (!isValidMslIdent(msl_name)) {
+                        @compileError("metal_compose.emitComposedMsl: invalid MSL struct name `" ++ msl_name ++ "`");
+                    }
+                    var already_emitted = false;
+                    for (emitted[0..n_emitted]) |prev| {
+                        const same_name = std.mem.eql(u8, prev.name, msl_name);
+                        if (prev.ty == P and same_name) {
+                            already_emitted = true;
+                            break;
+                        }
+                        if (same_name) {
+                            @compileError("metal_compose.emitComposedMsl: duplicate MSL struct name `" ++ msl_name ++ "` for distinct Zig types");
+                        }
+                    }
+                    if (!already_emitted) {
+                        emitted[n_emitted] = .{ .ty = P, .name = msl_name };
+                        n_emitted += 1;
+                        out = out ++ metal_abi_mod.mslStruct(P, msl_name);
+                    }
+                }
             }
+        }
+        if (prologue != null) {
             out = out ++ "struct " ++ opts.prologue_policy_name ++ " {\n";
             if (opts.prologue_policy_body.len > 0) {
                 out = out ++ opts.prologue_policy_body;
@@ -525,10 +586,7 @@ pub fn emitComposedMsl(
             }
             out = out ++ "};\n";
         }
-        if (epilogue) |h| {
-            if (h.params_type) |P| {
-                out = out ++ metal_abi_mod.mslStruct(P, defaultParamsName(P, opts.epilogue_params_name));
-            }
+        if (epilogue != null) {
             out = out ++ "struct " ++ opts.epilogue_policy_name ++ " {\n";
             if (opts.epilogue_policy_body.len > 0) {
                 out = out ++ opts.epilogue_policy_body;
@@ -608,11 +666,17 @@ pub fn armFromToken(
 /// or buffer slots including the 1 `HorizontalGridParams` constant buffer).
 pub fn horizontalValidationError(comptime a: HorizontalArm, comptime b: HorizontalArm) ?[]const u8 {
     comptime {
-        if (a.name.len == 0 or b.name.len == 0) {
-            return "metal_compose: horizontal arm names must be non-empty";
+        if (!isValidMslIdent(a.name) or !isValidMslIdent(b.name)) {
+            return "metal_compose: horizontal arm names must be valid non-empty Metal identifiers";
         }
-        if (a.body_fn_name.len == 0 or b.body_fn_name.len == 0) {
-            return "metal_compose: horizontal arm body_fn_name must be non-empty";
+        if (!isValidMslIdent(a.body_fn_name) or !isValidMslIdent(b.body_fn_name)) {
+            return "metal_compose: horizontal arm body_fn_name must be a valid non-empty Metal identifier";
+        }
+        if (a.tg_struct_decl.len > 0 and a.tg_bytes == 0) {
+            return "metal_compose: horizontal arm `" ++ a.name ++ "` declares non-empty tg_struct_decl with tg_bytes == 0";
+        }
+        if (b.tg_struct_decl.len > 0 and b.tg_bytes == 0) {
+            return "metal_compose: horizontal arm `" ++ b.name ++ "` declares non-empty tg_struct_decl with tg_bytes == 0";
         }
         if (a.exec_unit != b.exec_unit) {
             return std.fmt.comptimePrint(
@@ -620,10 +684,10 @@ pub fn horizontalValidationError(comptime a: HorizontalArm, comptime b: Horizont
                 .{ a.name, @tagName(a.exec_unit), b.name, @tagName(b.exec_unit) },
             );
         }
-        if (a.threads_per_tg == 0 or a.threads_per_tg > max_threads_per_tg) {
+        if (a.threads_per_tg == 0 or a.threads_per_tg > max_threads_per_tg or (a.threads_per_tg % simd_width) != 0) {
             return std.fmt.comptimePrint(
-                "metal_compose: horizontal arm `{s}` threads_per_tg {d} out of range 1..{d}",
-                .{ a.name, a.threads_per_tg, max_threads_per_tg },
+                "metal_compose: horizontal arm `{s}` threads_per_tg {d} must be a non-zero multiple of {d} <= {d}",
+                .{ a.name, a.threads_per_tg, simd_width, max_threads_per_tg },
             );
         }
         if (a.threads_per_tg != b.threads_per_tg) {
@@ -661,33 +725,55 @@ fn ensureNewline(comptime s: []const u8) []const u8 {
     return if (s[s.len - 1] == '\n') s else s ++ "\n";
 }
 
-/// Comptime-validated horizontal 2-arm fusion specification emitting C++ `namespace h_a` /
-/// `namespace h_b`, unioned threadgroup SRAM (`union TgUnion { h_a::Tg a; h_b::Tg b; }`),
-/// `metal_abi.mslStruct(HorizontalGridParams, "HorizontalGridParams")`, and TG-uniform dispatch.
+/// Comptime-validated horizontal 2-arm fusion specification emitting an isolated pair namespace
+/// containing C++ `namespace h_a` / `namespace h_b`, unioned threadgroup SRAM (`union TgUnion`),
+/// `static_assert` TG budget checks, include-guarded `HorizontalGridParams`, and TG-uniform dispatch.
 pub fn HorizontalSpec(comptime a: HorizontalArm, comptime b: HorizontalArm) type {
     comptime validateHorizontal(a, b);
     return struct {
         pub const arm_a: HorizontalArm = a;
         pub const arm_b: HorizontalArm = b;
+        pub const pair_ns: []const u8 = "hz_" ++ a.name ++ "__" ++ b.name;
         pub const exec_unit: ExecUnit = a.exec_unit;
         pub const threads_per_tg: u16 = a.threads_per_tg;
         pub const union_tg_bytes: u32 = @max(a.tg_bytes, b.tg_bytes);
         pub const total_buffers: u8 = a.buffers + b.buffers + 1;
         pub const params_slot: u8 = a.buffers + b.buffers;
 
-        /// Emits `HorizontalGridParams` (+ `static_assert`s), `namespace h_a`, `namespace h_b`,
-        /// and `union TgUnion` (`max(TG_A, TG_B)` SRAM instead of `TG_A + TG_B`).
+        /// Emits include-guarded `HorizontalGridParams` (+ `static_assert`s) and an isolated
+        /// `namespace hz_<a>__<b>` containing `h_a`, `h_b`, `union TgUnion` (`max(TG_A, TG_B)`),
+        /// and Metal compile-time `sizeof` assertions against declared `tg_bytes` and `32 KiB`.
         pub fn mslHeader() []const u8 {
             comptime {
                 const tg_a = if (a.tg_struct_decl.len > 0) ensureNewline(a.tg_struct_decl) else "struct Tg { uchar _unused; };\n";
                 const tg_b = if (b.tg_struct_decl.len > 0) ensureNewline(b.tg_struct_decl) else "struct Tg { uchar _unused; };\n";
-                return metal_abi_mod.mslStruct(HorizontalGridParams, "HorizontalGridParams") ++
+                const assert_a = if (a.tg_struct_decl.len > 0)
+                    std.fmt.comptimePrint("static_assert(sizeof(h_a::Tg) <= {d}, \"h_a::Tg exceeds HorizontalArm.tg_bytes\");\n", .{a.tg_bytes})
+                else
+                    "";
+                const assert_b = if (b.tg_struct_decl.len > 0)
+                    std.fmt.comptimePrint("static_assert(sizeof(h_b::Tg) <= {d}, \"h_b::Tg exceeds HorizontalArm.tg_bytes\");\n", .{b.tg_bytes})
+                else
+                    "";
+                const union_cap: u32 = @max(union_tg_bytes, 1);
+                const assert_u = std.fmt.comptimePrint(
+                    "static_assert(sizeof(TgUnion) <= {d}, \"TgUnion exceeds declared union_tg_bytes\");\n" ++
+                        "static_assert(sizeof(TgUnion) <= {d}, \"TgUnion exceeds 32 KiB hardware threadgroup memory cap\");\n",
+                    .{ union_cap, max_tg_bytes },
+                );
+                return "#ifndef SUSHI_HORIZONTAL_GRID_PARAMS_DEFINED\n" ++
+                    "#define SUSHI_HORIZONTAL_GRID_PARAMS_DEFINED\n" ++
+                    metal_abi_mod.mslStruct(HorizontalGridParams, "HorizontalGridParams") ++
+                    "#endif\n" ++
+                    "namespace " ++ pair_ns ++ " {\n" ++
                     "namespace h_a {\n" ++ tg_a ++ ensureNewline(a.body_source) ++ "} // namespace h_a\n" ++
                     "namespace h_b {\n" ++ tg_b ++ ensureNewline(b.body_source) ++ "} // namespace h_b\n" ++
                     "union TgUnion {\n" ++
                     "    h_a::Tg a;\n" ++
                     "    h_b::Tg b;\n" ++
-                    "};\n";
+                    "};\n" ++
+                    assert_a ++ assert_b ++ assert_u ++
+                    "} // namespace " ++ pair_ns ++ "\n";
             }
         }
 
@@ -700,6 +786,9 @@ pub fn HorizontalSpec(comptime a: HorizontalArm, comptime b: HorizontalArm) type
             comptime call_b_args: []const u8,
         ) []const u8 {
             comptime {
+                if (!isValidMslIdent(kernel_name)) {
+                    @compileError("metal_compose.HorizontalSpec.mslKernel: invalid `kernel_name` identifier `" ++ kernel_name ++ "`");
+                }
                 const comma = if (buffer_args_decl.len > 0) ",\n" else "";
                 const a_tail = if (call_a_args.len > 0) ", " ++ call_a_args else "";
                 const b_tail = if (call_b_args.len > 0) ", " ++ call_b_args else "";
@@ -709,16 +798,17 @@ pub fn HorizontalSpec(comptime a: HorizontalArm, comptime b: HorizontalArm) type
                     \\    uint tgid [[threadgroup_position_in_grid]],
                     \\    uint tid [[thread_index_in_threadgroup]]
                     \\) {{
+                    \\    using namespace {s};
                     \\    threadgroup TgUnion tg;
                     \\    const bool run_b = hgrid.b_first ? (tgid < hgrid.nb) : (tgid >= hgrid.na);
                     \\    if (!run_b) {{
                     \\        const uint local_tg = hgrid.b_first ? (tgid - hgrid.nb) : tgid;
-                    \\        if (local_tg >= hgrid.na) return;
+                    \\        if (hgrid.ax == 0u || local_tg >= hgrid.na) return;
                     \\        const uint2 bid = uint2(local_tg % hgrid.ax, local_tg / hgrid.ax);
                     \\        h_a::{s}(tg.a, bid, tid{s});
                     \\    }} else {{
                     \\        const uint local_tg = hgrid.b_first ? tgid : (tgid - hgrid.na);
-                    \\        if (local_tg >= hgrid.nb) return;
+                    \\        if (hgrid.bx == 0u || local_tg >= hgrid.nb) return;
                     \\        const uint2 bid = uint2(local_tg % hgrid.bx, local_tg / hgrid.bx);
                     \\        h_b::{s}(tg.b, bid, tid{s});
                     \\    }}
@@ -729,6 +819,7 @@ pub fn HorizontalSpec(comptime a: HorizontalArm, comptime b: HorizontalArm) type
                     buffer_args_decl,
                     comma,
                     params_slot,
+                    pair_ns,
                     a.body_fn_name,
                     a_tail,
                     b.body_fn_name,
@@ -884,6 +975,38 @@ test "metal_compose: Core+Hook bindComposed, verifyComposed, emitComposedMsl, an
     comptime var bad_threads = base_core;
     bad_threads.tile.threads_per_tg = 64; // nsg=4 expects 128
     try t.expect(std.mem.indexOf(u8, comptime composedValidationError(bad_threads, null, good_epi).?, "threads_per_tg") != null);
+
+    // Negative 11: passing a hook into a `.none` hook slot is rejected.
+    const no_slot_hook: HookContract = comptime .{
+        .name = "bogus_none",
+        .stage = .prologue,
+        .iface = .none,
+        .allowed_roles = RoleMask.all,
+        .allowed_exec = ExecMask.both,
+        .extra_tg_bytes = 0,
+        .extra_buffers = 0,
+        .extra_fc_ints = 0,
+        .extra_fc_bools = 0,
+        .params_type = null,
+    };
+    try t.expect(std.mem.indexOf(u8, comptime composedValidationError(base_core, no_slot_hook, good_epi).?, ".none") != null);
+
+    // Shared params_type across core + epilogue emits struct once (no duplicate C++ definition);
+    // `.hand_verified` params_type is validated without re-emitting a vendored struct definition.
+    comptime var shared_p_core = base_core;
+    shared_p_core.params_type = ScaleParams;
+    const dedup_msl = comptime emitComposedMsl(shared_p_core, null, good_epi, .{});
+    const first_sp = std.mem.indexOf(u8, dedup_msl, "struct ScaleParams {").?;
+    try t.expect(std.mem.indexOf(u8, dedup_msl[first_sp + 1 ..], "struct ScaleParams {") == null);
+
+    const HandParams = extern struct {
+        pub const metal_abi: metal_abi_mod.ParamsTag = .hand_verified;
+        k: u32,
+    };
+    comptime var hv_core = base_core;
+    hv_core.params_type = HandParams;
+    const hv_msl = comptime emitComposedMsl(hv_core, null, id_epi, .{});
+    try t.expect(std.mem.indexOf(u8, hv_msl, "struct HandParams") == null);
 }
 
 test "metal_compose: HorizontalGridParams 32 B layout, HorizontalSpec union TG SRAM, and FuseThreadsDiffer rejection" {
@@ -925,19 +1048,28 @@ test "metal_compose: HorizontalGridParams 32 B layout, HorizontalSpec union TG S
     try t.expectEqual(@as(u8, 11), H.params_slot);
 
     const hdr = comptime H.mslHeader();
+    try t.expect(std.mem.indexOf(u8, hdr, "#ifndef SUSHI_HORIZONTAL_GRID_PARAMS_DEFINED\n") != null);
     try t.expect(std.mem.indexOf(u8, hdr, "struct HorizontalGridParams {") != null);
     try t.expect(std.mem.indexOf(u8, hdr, "static_assert(sizeof(HorizontalGridParams) == 32,") != null);
+    try t.expect(std.mem.indexOf(u8, hdr, "namespace hz_hy4_q_a__hy4_kv_a {") != null);
     try t.expect(std.mem.indexOf(u8, hdr, "namespace h_a {") != null);
     try t.expect(std.mem.indexOf(u8, hdr, "namespace h_b {") != null);
     try t.expect(std.mem.indexOf(u8, hdr, "union TgUnion {\n    h_a::Tg a;\n    h_b::Tg b;\n};") != null);
+    try t.expect(std.mem.indexOf(u8, hdr, "static_assert(sizeof(h_a::Tg) <= 20480,") != null);
+    try t.expect(std.mem.indexOf(u8, hdr, "static_assert(sizeof(h_b::Tg) <= 20480,") != null);
+    try t.expect(std.mem.indexOf(u8, hdr, "static_assert(sizeof(TgUnion) <= 20480,") != null);
 
     const kern = comptime H.mslKernel("sushi_hy4_front_horiz", "    device float* out_a [[buffer(0)]]", "out_a", "");
     try t.expect(std.mem.indexOf(u8, kern, "const constant HorizontalGridParams& hgrid [[buffer(11)]],") != null);
+    try t.expect(std.mem.indexOf(u8, kern, "using namespace hz_hy4_q_a__hy4_kv_a;") != null);
+    try t.expect(std.mem.indexOf(u8, kern, "if (hgrid.ax == 0u || local_tg >= hgrid.na) return;") != null);
+    try t.expect(std.mem.indexOf(u8, kern, "if (hgrid.bx == 0u || local_tg >= hgrid.nb) return;") != null);
     try t.expect(std.mem.indexOf(u8, kern, "threadgroup TgUnion tg;") != null);
     try t.expect(std.mem.indexOf(u8, kern, "h_a::run_q_a(tg.a, bid, tid, out_a);") != null);
     try t.expect(std.mem.indexOf(u8, kern, "h_b::run_kv_a(tg.b, bid, tid);") != null);
 
-    // Rejections: mismatched exec_unit, mismatched threads_per_tg (FuseThreadsDiffer), union TG > 32 KiB, buffers + 1 > 31.
+    // Rejections: mismatched exec_unit, mismatched threads_per_tg (FuseThreadsDiffer), non-SIMD threads,
+    // non-empty tg_struct_decl with tg_bytes == 0, union TG > 32 KiB, buffers + 1 > 31.
     comptime var bad_exec = arm_b;
     bad_exec.exec_unit = .nax;
     try t.expect(std.mem.indexOf(u8, comptime horizontalValidationError(arm_a, bad_exec).?, "exec_unit") != null);
@@ -945,6 +1077,16 @@ test "metal_compose: HorizontalGridParams 32 B layout, HorizontalSpec union TG S
     comptime var bad_threads = arm_b;
     bad_threads.threads_per_tg = 256;
     try t.expect(std.mem.indexOf(u8, comptime horizontalValidationError(arm_a, bad_threads).?, "FuseThreadsDiffer") != null);
+
+    comptime var non_simd_a = arm_a;
+    non_simd_a.threads_per_tg = 48;
+    comptime var non_simd_b = arm_b;
+    non_simd_b.threads_per_tg = 48;
+    try t.expect(std.mem.indexOf(u8, comptime horizontalValidationError(non_simd_a, non_simd_b).?, "multiple of 32") != null);
+
+    comptime var zero_tg_with_decl = arm_b;
+    zero_tg_with_decl.tg_bytes = 0;
+    try t.expect(std.mem.indexOf(u8, comptime horizontalValidationError(arm_a, zero_tg_with_decl).?, "tg_bytes == 0") != null);
 
     comptime var bad_tg = arm_b;
     bad_tg.tg_bytes = 32 * 1024 + 16;
