@@ -89,10 +89,12 @@ test "hy4 vision: encodeHeldBytes accounts for BF16 split-K NAX partials and mat
     try testing.expect(held > 0);
     // Sub-cell grids (`cells == 0`, e.g. 1x1 with merge=2) must never divide by zero.
     try testing.expect((try hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 1, 1)) > 0);
-    // Full 4.19MP (128x128 patches = 16,384) chunked encode stays well below 1.2 GiB (down from >2.4 GiB),
-    // while strictly covering attention `flat` + last-chunk MLP/merger concurrency.
+    // Full 4.19MP (128x128 patches = 16,384) chunked encode Replay sums per-pool-class high-water
+    // marks across embed (~402 MiB), attention (~946 MiB), chunked MLP (~1,258 MiB), and chunked
+    // merger (~1,650 MiB total = 1.61 GiB), down ~3x from >4.5 GiB pre-M-06 while strictly covering
+    // attention `flat` + chunked MLP/merger pool classes.
     const held_4mp = try hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 128, 128);
-    try testing.expect(held_4mp > (600 << 20) and held_4mp < (1200 << 20));
+    try testing.expect(held_4mp > (1400 << 20) and held_4mp < (1900 << 20));
     try testing.expect(held_4mp > held);
 }
 
