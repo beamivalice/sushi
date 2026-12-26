@@ -462,7 +462,7 @@ pub fn wideInteriorProbeDepths(
         }
     }.add;
 
-    var peak_buf: [4]u64 = undefined;
+    var peak_buf: [5]u64 = undefined;
     for (hy4_config.indexScorePeakGroups(rows, max_groups, &peak_buf)) |pg| {
         const kv = std.math.mul(usize, @intCast(pg), ratio) catch continue;
         pushKv(buf, &len, kv, rows, reach, n_deep, sparse_floor);

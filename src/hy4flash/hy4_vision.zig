@@ -57,7 +57,7 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
     const nd4 = try mulU64(4, nd);
     const pos_rows = @min(@as(u64, mlp_chunk_rows), n);
     const mlp_rows = @min(@as(u64, mlp_chunk_rows), n);
-    const merger_rows = @min(@as(u64, mlp_chunk_rows), cells);
+    const merger_rows = @max(@as(u64, 1), @min(@as(u64, mlp_chunk_rows), cells));
     var r: Replay = .{};
     // Embedding: scoped patch linear, chunked position taps, their sum; stream x stays.
     var e = r.mark();
@@ -97,11 +97,13 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
         }
         if (rem > 0) try r.repeatScratchAndKeep(try mul4(4, h, rem, n), 2, try mul4(4, h, rem, hd), 1);
         if (chunks > 1) try r.make(nd4, 1);
+        try r.make(nd4, 1);
         r.release(&qkv);
     }
     try r.affineScoped(n, d, d);
     try r.make(nd4, 1);
     r.release(&ba);
+    try r.drop(nd4);
     // Block MLP phase: row-chunked over mlp_rows, token-independent.
     var bm = r.mark();
     const mfull = n / mlp_rows;
@@ -118,15 +120,19 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
     // Merger, in the forward's scope beside x, row-chunked over merger_rows.
     try r.make(try mulU64(4, d), 1);
     try r.make(nd4, 2);
-    const cfull = cells / merger_rows;
-    const crem = cells % merger_rows;
-    const cchunks = cfull + @intFromBool(crem > 0);
-    if (cfull > 0) {
-        const cfull_u32 = std.math.cast(u32, cfull) orelse return error.Overflow;
-        try r.repeatMergerChunk(merger_rows, dm, out, cfull_u32);
+    if (cells > 0) {
+        var mo = r.mark();
+        const cfull = cells / merger_rows;
+        const crem = cells % merger_rows;
+        const cchunks = cfull + @intFromBool(crem > 0);
+        if (cfull > 0) {
+            const cfull_u32 = std.math.cast(u32, cfull) orelse return error.Overflow;
+            try r.repeatMergerChunk(merger_rows, dm, out, cfull_u32);
+        }
+        if (crem > 0) try r.repeatMergerChunk(crem, dm, out, 1);
+        if (cchunks > 1) try r.make(try mul3(4, cells, out), 1);
+        r.release(&mo);
     }
-    if (crem > 0) try r.repeatMergerChunk(crem, dm, out, 1);
-    if (cchunks > 1) try r.make(try mul3(4, cells, out), 1);
     try r.make(try mulU64(4, out), 1);
     const merged_cols = try addU64(grid_w / v.merge, 1);
     try r.make(try mul4(4, grid_h / v.merge, merged_cols, out), 1);
@@ -229,18 +235,19 @@ const Replay = struct {
     fn repeatPosChunk(r: *Replay, rows: u64, d: u64, count: u32) !void {
         if (count == 0) return;
         const keep = try mul3(4, rows, d);
+        if (count > 1) try r.make(keep, count - 1);
         var m = r.mark();
         try r.make(try mulU64(16, rows), 2);
         try r.make(try mul3(8, rows, d), 1);
         try r.make(try mul3(16, rows, d), 2);
         try r.make(keep, 1);
         r.release(&m);
-        if (count > 1) try r.make(keep, count - 1);
     }
 
     fn repeatMlpChunk(r: *Replay, rows: u64, d: u64, inter: u64, count: u32) !void {
         if (count == 0) return;
         const keep = try mul3(4, rows, d);
+        if (count > 1) try r.make(keep, count - 1);
         var m = r.mark();
         try r.make(try mulU64(4, d), 2);
         try r.make(keep, 1);
@@ -249,18 +256,17 @@ const Replay = struct {
         try r.affineScoped(rows, inter, d);
         try r.make(keep, 1);
         r.release(&m);
-        if (count > 1) try r.make(keep, count - 1);
     }
 
     fn repeatMergerChunk(r: *Replay, rows: u64, dm: u64, out: u64, count: u32) !void {
         if (count == 0) return;
         const keep = try mul3(4, rows, out);
+        if (count > 1) try r.make(keep, count - 1);
         var m = r.mark();
         try r.affineScoped(rows, dm, dm);
         try r.geluScoped(try mulU64(rows, dm));
         try r.affineScoped(rows, dm, out);
         r.release(&m);
-        if (count > 1) try r.make(keep, count - 1);
     }
 
     fn affine(r: *Replay, rows: u64, in: u64, out: u64) !void {
@@ -710,12 +716,15 @@ fn towerPositions(self: *const Tower, o: *Ops, grid_h: u32, grid_w: u32) !Arr {
             @memcpy(chunk_wts[k * len ..][0..len], wts[k * n + r0 ..][0..len]);
         }
         const ni: c_int = @intCast(len);
-        var co: Ops = .{ .s = o.s };
-        defer co.deinit();
-        const ids = try co.own(try api.newData(chunk_idx.ptr, &.{4 * ni}, .uint32));
-        const ws = try co.own(try api.newData(chunk_wts.ptr, &.{ 4, ni, 1 }, .float32));
-        const rows = try co.reshape(try co.cast(try co.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
-        out.* = try po.own(try co.result(try co.reduce(try co.binary(.mul, rows, ws), 0, false, false)));
+        // Close `co` before `api.eval` so host-ring `ids`/`ws` asks are dead at the wait and reclaimed per chunk.
+        out.* = blk_pos: {
+            var co: Ops = .{ .s = o.s };
+            defer co.deinit();
+            const ids = try co.own(try api.newData(chunk_idx.ptr, &.{4 * ni}, .uint32));
+            const ws = try co.own(try api.newData(chunk_wts.ptr, &.{ 4, ni, 1 }, .float32));
+            const rows = try co.reshape(try co.cast(try co.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
+            break :blk_pos try po.own(try co.result(try co.reduce(try co.binary(.mul, rows, ws), 0, false, false)));
+        };
         try api.eval(out.*);
         try handOver();
     }
@@ -735,8 +744,10 @@ fn towerMerger(self: *const Tower, o: *Ops, x: Arr, grid_h: u32, grid_w: u32) !A
     const chunk_rows: c_int = @intCast(@min(mlp_chunk_rows, @as(u32, @intCast(total_cells))));
     const chunks: usize = @intCast(@divFloor(total_cells + chunk_rows - 1, chunk_rows));
     const proj = if (chunks == 1) blk: {
-        const conv = try affineScoped(o, cells, .{ .w = self.merge }, self.merge_b);
-        break :blk try affineScoped(o, try geluTanhScoped(o, conv), .{ .w = self.out }, self.out_b);
+        var co: Ops = .{ .s = o.s };
+        defer co.deinit();
+        const conv = try affineScoped(&co, cells, .{ .w = self.merge }, self.merge_b);
+        break :blk try o.own(try co.result(try affineScoped(&co, try geluTanhScoped(&co, conv), .{ .w = self.out }, self.out_b)));
     } else blk: {
         const outs = try self.gpa.alloc(Arr, chunks);
         defer self.gpa.free(outs);

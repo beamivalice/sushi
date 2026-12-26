@@ -230,9 +230,12 @@ fn fast8LinearBytes(rows: u64, in_w: u64, out_w: u64) u64 {
     const pad_bytes: u64 = if (k_pad > in_w) f32b *| rows *| (k_pad - in_w) +| f32b *| rows *| k_pad else 0;
     const rpad = rows +| 128;
     const quant_bytes = rpad *| k_pad +| f32b *| rpad *| (k_pad / 128);
+    // Cover both NAX W8A8 (`quant_bytes`) and non-NAX/small-M W8A16 (`rotateA16Rows` f32 `[rows, k_pad]`).
+    const act_bytes = @max(quant_bytes, f32b *| rows *| k_pad);
     // Conservative upper bound covering W8A8 split-K partials when rows <= 64.
     const splitk_bytes: u64 = if (rows <= 64) 8 *| f32b *| rows *| out_w else 0;
-    return pad_bytes +| quant_bytes +| f32b *| rows *| out_w +| f32b *| out_w +| splitk_bytes;
+    // Two `f32 [rows, out_w]` buffers live simultaneously across `affine`'s `linear + bias`.
+    return pad_bytes +| act_bytes +| 2 *| f32b *| rows *| out_w +| f32b *| out_w +| splitk_bytes;
 }
 
 /// Pre-load closed-form D97 arena bound for Hy4.1's vision tower (`hy4_vision.Tower.forward`) over `n` patches.
@@ -267,7 +270,7 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
     // `chunkContext` drops unscaled matmul before softmax (2x score sheet); entire attention dropped before MLP.
     const rows = @min(@as(u64, hy4_config.vision_attn_query_rows), n);
     const s_block_qkv = 16 *| n *| d +| 8 *| d +| projBytes(n, d, d, codec);
-    const s_block_attn_loop = 20 *| n *| d +| @max(8 *| h *| rows *| n, if (n > rows) 8 *| n *| d else 0);
+    const s_block_attn_loop = 20 *| n *| d +| @max(8 *| h *| rows *| n, if (n > rows) 8 *| n *| d else 4 *| n *| d);
     const s_block_o = 12 *| n *| d +| projBytes(n, d, d, codec);
     const s_block_attn = @max(@max(s_block_qkv, s_block_attn_loop), s_block_o);
     // Block MLP: row-chunked over `vision_mlp_rows`, with `q/k/v` already released.
@@ -277,7 +280,7 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
             projBytes(mlp_rows, d, inter, codec),
             @max(
                 4 *| mlp_rows *| inter +| 28 *| mlp_rows *| inter,
-                4 *| mlp_rows *| inter +| projBytes(mlp_rows, inter, d, codec) +| 4 *| mlp_rows *| d,
+                8 *| mlp_rows *| inter +| projBytes(mlp_rows, inter, d, codec) +| 4 *| mlp_rows *| d,
             ),
         );
     const s_block_mlp = @max(s_block_mlp_chunk, 12 *| n *| d);
@@ -288,7 +291,7 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
             denseLinearBytes(merger_rows, dm, dm),
             @max(
                 4 *| merger_rows *| dm +| 28 *| merger_rows *| dm,
-                4 *| merger_rows *| dm +| denseLinearBytes(merger_rows, dm, out),
+                8 *| merger_rows *| dm +| denseLinearBytes(merger_rows, dm, out),
             ),
         );
     const s_merger = @max(s_merger_chunk, 12 *| n *| d +| 8 *| cells *| out +| 8 *| rows_max *| out);

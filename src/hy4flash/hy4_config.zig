@@ -44,19 +44,19 @@ pub fn indexScoreRowsPerTile(rows: u64, pooled_groups: u64) u64 {
     const max_rows = index_score_sheet_bytes / per_row;
     if (rows <= max_rows) return rows;
     const aligned = (max_rows / index_score_row_tile) * index_score_row_tile;
-    return @max(index_score_min_rows, @min(rows, aligned));
+    return @min(rows, @max(index_score_min_rows, aligned));
 }
 
 /// Interior pooled-group counts `g < max_groups` where `recalledPrepared`'s row-tiled score sheet hits
 /// local sawtooth peaks strictly below `max_groups` (mirroring `qwen4_qsa_select.qsaScorePeakBlocks`).
-pub fn indexScorePeakGroups(rows: u64, max_groups: u64, buf: *[4]u64) []const u64 {
+pub fn indexScorePeakGroups(rows: u64, max_groups: u64, buf: *[5]u64) []const u64 {
     if (rows <= index_score_min_rows or max_groups <= 1) return buf[0..0];
     const cap_cells = index_score_sheet_bytes / 4;
     const g_unsplit = cap_cells / rows;
     if (max_groups <= g_unsplit) return buf[0..0];
     var len: usize = 0;
     const push = struct {
-        fn add(out: *[4]u64, n: *usize, g: u64, limit: u64) void {
+        fn add(out: *[5]u64, n: *usize, g: u64, limit: u64) void {
             if (g == 0 or g >= limit) return;
             for (out[0..n.*]) |prev| if (prev == g) return;
             if (n.* < out.len) {
@@ -88,6 +88,28 @@ pub fn indexScorePeakGroups(rows: u64, max_groups: u64, buf: *[4]u64) []const u6
     if (k_max < rows) {
         const k_prev = @min(rows, k_max + index_score_row_tile);
         if (k_prev > 0) push(buf, &len, cap_cells / k_prev, max_groups);
+    }
+
+    // 5. For non-power-of-2 `rows`, emit the exact highest-sheet interior plateau if it exceeds all pushed peaks
+    //    (e.g. a power-of-2 `k` in `(k_max, rows)` hitting `cap_cells` exactly when `rows` does not divide `cap_cells`).
+    var best_cells: u64 = indexScoreRowsPerTile(rows, max_groups) * max_groups;
+    for (buf[0..len]) |pg| {
+        best_cells = @max(best_cells, indexScoreRowsPerTile(rows, pg) * pg);
+    }
+    if (best_cells < cap_cells and k_max < rows) {
+        var best_g: u64 = 0;
+        var k: u64 = k_max + index_score_row_tile;
+        while (k < rows) : (k += index_score_row_tile) {
+            const g_k = cap_cells / k;
+            if (g_k == 0 or g_k >= max_groups) continue;
+            const cells_k = indexScoreRowsPerTile(rows, g_k) * g_k;
+            if (cells_k > best_cells) {
+                best_cells = cells_k;
+                best_g = g_k;
+                if (best_cells == cap_cells) break;
+            }
+        }
+        if (best_g > 0) push(buf, &len, best_g, max_groups);
     }
 
     return buf[0..len];
@@ -856,21 +878,26 @@ test "hy4 default prefill admits an 8K chunk within the wide arena limit" {
 
 test "hy4 indexScoreRowsPerTile and indexScorePeakGroups bracket every score-sheet sawtooth peak" {
     const testing = std.testing;
-    // Below 128 MiB cap: unsplit.
+    // Below 128 MiB cap: unsplit; tiny rows < index_score_min_rows never return > rows.
     try testing.expectEqual(@as(u64, 32), indexScoreRowsPerTile(32, 262_144));
     try testing.expectEqual(@as(u64, 4096), indexScoreRowsPerTile(4096, 8192));
+    try testing.expectEqual(@as(u64, 8), indexScoreRowsPerTile(8, 5_000_000));
     // Above 128 MiB cap: tiles down to 8-row multiples staying <= 128 MiB.
     try testing.expectEqual(@as(u64, 128), indexScoreRowsPerTile(4096, 262_144));
     try testing.expect(indexScoreRowsPerTile(4096, 262_144) * 262_144 * 4 <= index_score_sheet_bytes);
 
-    // Exhaustive check: max sheet bytes across all g in 1..max_groups is reached by max_groups or one of indexScorePeakGroups.
+    // Exhaustive check: max sheet bytes across all g in 1..max_groups is reached by max_groups or one of indexScorePeakGroups,
+    // including non-power-of-2 row counts where an interior plateau hits exact 128 MiB.
     for ([_]struct { rows: u64, max_g: u64 }{
+        .{ .rows = 240, .max_g = 160_000 },
         .{ .rows = 256, .max_g = 262_144 },
+        .{ .rows = 300, .max_g = 196_608 },
         .{ .rows = 512, .max_g = 262_144 },
         .{ .rows = 2048, .max_g = 196_608 },
+        .{ .rows = 3000, .max_g = 20_000 },
         .{ .rows = 4096, .max_g = 262_144 },
     }) |c| {
-        var peak_buf: [4]u64 = undefined;
+        var peak_buf: [5]u64 = undefined;
         const peaks = indexScorePeakGroups(c.rows, c.max_g, &peak_buf);
         try testing.expect(peaks.len > 0);
         var probed_max: u64 = indexScoreRowsPerTile(c.rows, c.max_g) * c.max_g * 4;

@@ -87,9 +87,13 @@ test "hy4 vision: encodeHeldBytes accounts for BF16 split-K NAX partials and mat
     const parts = matmul.splitKNaxPartialsBytesMost(64, 3072, 1152 * 4);
     try testing.expect(held >= parts);
     try testing.expect(held > 0);
-    // Full 4.19MP (128x128 patches = 16,384) chunked encode stays well below 1.2 GiB (down from >2.4 GiB).
+    // Sub-cell grids (`cells == 0`, e.g. 1x1 with merge=2) must never divide by zero.
+    try testing.expect((try hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 1, 1)) > 0);
+    // Full 4.19MP (128x128 patches = 16,384) chunked encode stays well below 1.2 GiB (down from >2.4 GiB),
+    // while strictly covering attention `flat` + last-chunk MLP/merger concurrency.
     const held_4mp = try hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 128, 128);
-    try testing.expect(held_4mp > 0 and held_4mp < (1200 << 20));
+    try testing.expect(held_4mp > (600 << 20) and held_4mp < (1200 << 20));
+    try testing.expect(held_4mp > held);
 }
 
 test "hy4 vision: Stages clear resets handles safely without double-free (#1446)" {

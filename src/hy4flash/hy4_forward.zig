@@ -2524,7 +2524,8 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
         return recalledPreparedTile(o, idx, s0, s1, take, scale, g, p0, n, use_nax_span);
     }
     const max_tiles: usize = 128;
-    const min_step: c_int = @intCast(@divTrunc(@as(u64, @intCast(t)) + max_tiles - 1, max_tiles));
+    const raw_min: u64 = (@as(u64, @intCast(t)) + max_tiles - 1) / max_tiles;
+    const min_step: c_int = @intCast(std.mem.alignForward(u64, raw_min, hy4_config.index_score_row_tile));
     const step: c_int = @max(@as(c_int, @intCast(tile_u64)), min_step);
     var rows_parts: [max_tiles]Arr = undefined;
     var keep_parts: [max_tiles]Arr = undefined;

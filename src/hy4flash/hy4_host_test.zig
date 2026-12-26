@@ -655,12 +655,15 @@ test "M-06: hy4 ViT encode chunking bounds 4.19MP arena and score-sheet tiling b
     try testing.expectEqual(@as(u64, 4096), hy4_config.indexScoreRowsPerTile(4096, 8192));
     try testing.expectEqual(@as(u64, 128), hy4_config.indexScoreRowsPerTile(4096, 262_144));
     for ([_]struct { rows: u64, max_g: u64 }{
+        .{ .rows = 240, .max_g = 160_000 },
         .{ .rows = 256, .max_g = 262_144 },
+        .{ .rows = 300, .max_g = 196_608 },
         .{ .rows = 512, .max_g = 262_144 },
         .{ .rows = 2048, .max_g = 196_608 },
+        .{ .rows = 3000, .max_g = 20_000 },
         .{ .rows = 4096, .max_g = 262_144 },
     }) |tc| {
-        var peak_buf: [4]u64 = undefined;
+        var peak_buf: [5]u64 = undefined;
         const peaks = hy4_config.indexScorePeakGroups(tc.rows, tc.max_g, &peak_buf);
         try testing.expect(peaks.len > 0);
         var probed_max: u64 = hy4_config.indexScoreRowsPerTile(tc.rows, tc.max_g) * tc.max_g * 4;
