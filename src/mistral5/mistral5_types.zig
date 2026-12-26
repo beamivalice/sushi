@@ -448,6 +448,208 @@ pub const SnapTakeResult = struct {
     peer_gdp: ?Arr = null,
 };
 
+// ── Exhaustive Mistral-5 Codec × TpWorld Spec Profile (`TpSpecDescriptor`) ──
+
+pub const default_group_cost_policy: tp_contract.CostPolicy = .{
+    .resident = .{ .base_ms = 8.0, .row_ms = 1.8, .draft_ms = 1.5 },
+    .streamed = .{ .base_ms = 30.0, .row_ms = 5.0, .draft_ms = 3.0 },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+};
+
+/// Resolves Mistral-5's routed-expert codec (`STQ PAIR1`, Lossless Ragged `MXFP4`, or Raw Dense `MXFP4`).
+pub fn codecOf(config: *const ModelConfig) tp_contract.CodecKind {
+    if (cfg_mod.Config.ofPtr(config)) |c| {
+        if (c.pack) |pack| {
+            return switch (pack.expert_format) {
+                .pair1 => .stq_pair1,
+                .mxfp4 => .mxfp4_ragged,
+            };
+        }
+    }
+    return switch (config.expert_layout) {
+        .pair1_w12 => .stq_pair1,
+        .mxfp4_w12_ragged => .mxfp4_ragged,
+        else => .mxfp4_dense,
+    };
+}
+
+/// True for Flash-422B (`dim = 5632`, `expert_hidden_dim = 7168`), false for Nano-95B (`dim <= 4096`).
+pub fn isFlashConfig(config: *const ModelConfig) bool {
+    if (cfg_mod.Config.ofPtr(config)) |c| {
+        if (c.dim > 4096 or c.moe.expert_hidden_dim > 4096) return true;
+        if (c.dim > 0 or c.moe.expert_hidden_dim > 0) return false;
+    }
+    return config.hidden_size > 4096;
+}
+
+/// Fused MoE AllReduce wire geometry packing `[shared(dim) || latent(moe.latent_dim)]` in BF16:
+/// Flash-422B = `(5632 + 1536) * 2 = 14,336 B` (`34` rows in `480 KiB`);
+/// Nano-95B = `(3072 + 768) * 2 = 7,680 B` (`64` rows in `480 KiB`).
+pub fn wireGeometry(config: *const ModelConfig) tp_contract.WireGeometry {
+    if (cfg_mod.Config.ofPtr(config)) |c| {
+        if (c.dim > 0 and c.moe.latent_dim > 0) {
+            return tp_contract.WireGeometry.bf16Row(c.dim + c.moe.latent_dim);
+        }
+    }
+    return tp_contract.WireGeometry.bf16Row(if (isFlashConfig(config)) 7168 else 3840);
+}
+
+/// Exhaustive solo latency priors over `(Nano/Flash) × CodecKind × (G17/SIMD) × TpWorld`.
+/// Drafter & LM head are `.rank0_local`, so `draft_ms` stays invariant while `plain_ms` / `step_ms` scale with TP.
+pub fn soloCostPriorsForWorld(
+    is_flash: bool,
+    codec: tp_contract.CodecKind,
+    has_g17: bool,
+    tp_world: tp_contract.TpWorld,
+) tp_contract.SoloCostPriors {
+    if (!has_g17) {
+        if (!is_flash) {
+            return switch (tp_world) {
+                .tp1 => .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 },
+                .tp2 => .{ .plain_ms = 10.0, .step_ms = 1.8, .draft_ms = 3.5 },
+                .tp4, .tp8 => .{ .plain_ms = 7.2, .step_ms = 1.1, .draft_ms = 3.5 },
+            };
+        }
+        return switch (tp_world) {
+            .tp1 => .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 },
+            .tp2 => .{ .plain_ms = 25.0, .step_ms = 4.2, .draft_ms = 4.5 },
+            .tp4, .tp8 => .{ .plain_ms = 17.0, .step_ms = 2.5, .draft_ms = 4.5 },
+        };
+    }
+
+    if (!is_flash) {
+        return switch (codec) {
+            .stq_pair1 => switch (tp_world) {
+                .tp1 => .{ .plain_ms = 7.2, .step_ms = 0.65, .draft_ms = 0.8 },
+                .tp2 => .{ .plain_ms = 4.6, .step_ms = 0.40, .draft_ms = 0.8 },
+                .tp4, .tp8 => .{ .plain_ms = 3.4, .step_ms = 0.28, .draft_ms = 0.8 },
+            },
+            .mxfp4_dense, .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                .tp1 => .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 },
+                .tp2 => .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 },
+                .tp4, .tp8 => .{ .plain_ms = 3.6, .step_ms = 0.30, .draft_ms = 0.8 },
+            },
+        };
+    }
+
+    return switch (codec) {
+        .stq_pair1 => switch (tp_world) {
+            .tp1 => .{ .plain_ms = 17.5, .step_ms = 1.9, .draft_ms = 1.0 },
+            .tp2 => .{ .plain_ms = 11.2, .step_ms = 1.15, .draft_ms = 1.0 },
+            .tp4, .tp8 => .{ .plain_ms = 8.2, .step_ms = 0.75, .draft_ms = 1.0 },
+        },
+        .mxfp4_ragged => switch (tp_world) {
+            .tp1 => .{ .plain_ms = 21.0, .step_ms = 2.3, .draft_ms = 1.0 },
+            .tp2 => .{ .plain_ms = 13.2, .step_ms = 1.4, .draft_ms = 1.0 },
+            .tp4, .tp8 => .{ .plain_ms = 9.6, .step_ms = 0.9, .draft_ms = 1.0 },
+        },
+        .mxfp4_dense, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+            .tp1 => .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 },
+            .tp2 => .{ .plain_ms = 13.0, .step_ms = 1.35, .draft_ms = 1.0 },
+            .tp4, .tp8 => .{ .plain_ms = 9.4, .step_ms = 0.85, .draft_ms = 1.0 },
+        },
+    };
+}
+
+/// Exhaustive Mistral-5 `TpSpecDescriptor` over Nano/Flash, all 3 routed codecs
+/// (`STQ PAIR1`, Raw `MXFP4` dense, Lossless Ragged `MXFP4`), G17/SIMD, and `TpWorld`.
+pub fn specProfileForDevice(
+    config: *const ModelConfig,
+    tp_world: tp_contract.TpWorld,
+    has_g17: bool,
+) tp_contract.TpSpecDescriptor {
+    const codec = codecOf(config);
+    const is_flash = isFlashConfig(config);
+    const rdma_max_rows: usize = if (tp_world.isDistributed()) wireGeometry(config).rdmaZeroCreditMaxRows() else 0;
+    const solo = soloCostPriorsForWorld(is_flash, codec, has_g17, tp_world);
+
+    const policy: tp_contract.CostPolicy = if (!has_g17) blk: {
+        var p = default_group_cost_policy;
+        p.resident.rdma_zero_credit_max_rows = rdma_max_rows;
+        if (tp_world.isDistributed()) {
+            p.resident.base_ms = @floatCast(solo.plain_ms * 0.85);
+            p.resident.row_ms = @floatCast(solo.step_ms);
+            p.resident.plain_row_drift = 0.08;
+        }
+        break :blk p;
+    } else blk: {
+        const cliff_1: usize = switch (codec) {
+            .stq_pair1 => if (is_flash) 4 else 16,
+            .mxfp4_dense => 15,
+            .mxfp4_ragged => 24,
+            .stq_trellis, .fast6_fast8, .bf16_fp8 => 16,
+        };
+        const cliff_2: usize = 32;
+        const base_row: struct { base_ms: f64, row_ms: f64 } = if (!is_flash) switch (codec) {
+            .stq_pair1 => switch (tp_world) {
+                .tp1 => .{ .base_ms = 7.2, .row_ms = 0.90 },
+                .tp2 => .{ .base_ms = 4.6, .row_ms = 0.55 },
+                .tp4, .tp8 => .{ .base_ms = 3.4, .row_ms = 0.35 },
+            },
+            .mxfp4_dense => switch (tp_world) {
+                .tp1 => .{ .base_ms = 7.8, .row_ms = 1.00 },
+                .tp2 => .{ .base_ms = 4.9, .row_ms = 0.60 },
+                .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.40 },
+            },
+            .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                .tp1 => .{ .base_ms = 7.8, .row_ms = 1.05 },
+                .tp2 => .{ .base_ms = 4.9, .row_ms = 0.65 },
+                .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.42 },
+            },
+        } else switch (codec) {
+            .stq_pair1 => switch (tp_world) {
+                .tp1 => .{ .base_ms = 15.0, .row_ms = 3.50 },
+                .tp2 => .{ .base_ms = 10.5, .row_ms = 1.90 },
+                .tp4, .tp8 => .{ .base_ms = 7.8, .row_ms = 1.10 },
+            },
+            .mxfp4_dense => switch (tp_world) {
+                .tp1 => .{ .base_ms = 18.5, .row_ms = 3.80 },
+                .tp2 => .{ .base_ms = 12.2, .row_ms = 2.10 },
+                .tp4, .tp8 => .{ .base_ms = 8.8, .row_ms = 1.25 },
+            },
+            .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                .tp1 => .{ .base_ms = 19.0, .row_ms = 3.90 },
+                .tp2 => .{ .base_ms = 12.5, .row_ms = 2.20 },
+                .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 1.30 },
+            },
+        };
+        break :blk .{
+            .resident = .{
+                .base_ms = base_row.base_ms,
+                .row_ms = base_row.row_ms,
+                .draft_ms = 1.5,
+                .cliff_rows = cliff_1,
+                .cliff_rows_2 = cliff_2,
+                .rdma_zero_credit_max_rows = rdma_max_rows,
+                .plain_row_drift = if (tp_world.isDistributed()) 0.08 else null,
+                .outlier_cap_mult = 1.5,
+            },
+            .streamed = default_group_cost_policy.streamed,
+            .plain_row_drift = default_group_cost_policy.plain_row_drift,
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+            .stale_plain_rounds = 16,
+            .row_alpha = default_group_cost_policy.row_alpha,
+        };
+    };
+
+    return .{
+        .codec = codec,
+        .tp_world = tp_world,
+        .drafter_locality = .rank0_local,
+        .head_locality = .rank0_local,
+        .cost_policy = policy,
+        .solo_priors = solo,
+    };
+}
+
+pub fn specProfile(config: *const ModelConfig, tp_world: tp_contract.TpWorld) tp_contract.TpSpecDescriptor {
+    return specProfileForDevice(config, tp_world, @import("sushi_device").current().has(.matrix_g17));
+}
+
 // ── Core hooks exported by `mistral5_forward.o` for `mistral5_state.zig` (`State` & `Request`) ──
 pub const CoreHookSigs = struct {
     pub const modelDeinit = fn (*ModelOpaque) void;

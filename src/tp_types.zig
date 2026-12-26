@@ -29,6 +29,7 @@ pub const EpochedSnapId = contract.EpochedSnapId;
 pub const HandshakeMode = contract.HandshakeMode;
 pub const TpLifecyclePhase = contract.TpLifecyclePhase;
 pub const TpArchToken = contract.TpArchToken;
+pub const TpSpecDescriptor = contract.TpSpecDescriptor;
 pub const SlicePlan = slice_plan.SlicePlan;
 pub const AxisSlice = slice_plan.AxisSlice;
 pub const Rule = slice_plan.Rule;

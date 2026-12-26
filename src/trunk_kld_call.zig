@@ -15,6 +15,9 @@ const model_weights = @import("model_weights.zig");
 const model_weights_types = @import("model_weights_types.zig");
 const checkpoint_catalog = @import("checkpoint_catalog.zig");
 const expert_quant = @import("expert_geometry.zig");
+const spec_commit = @import("spec/commit.zig");
+const spec_cost_model = @import("spec/cost_model.zig");
+const spec_planner = @import("spec/planner.zig");
 const trunk = @import("trunk.zig");
 const mlx = @import("tensor.zig");
 
@@ -45,6 +48,26 @@ pub const Sigs = struct {
     pub const trunk_resetTrunk = fn (*Trunk) anyerror!void;
     pub const trunk_flushImatrix = fn (*Trunk) void;
     pub const trunk_deinitTrunk = fn (*Trunk) void;
+
+    pub const spec_groupCostObservePlain = @TypeOf(spec_cost_model.GroupCost.observePlainWithFillOptDriftImpl);
+    pub const spec_groupCostObserveVerify = @TypeOf(spec_cost_model.GroupCost.observeVerifyWithFillWideImpl);
+    pub const spec_groupCostPlainAt = @TypeOf(spec_cost_model.GroupCost.plainAtImpl);
+    pub const spec_allocateGroupWidthsCurve = @TypeOf(spec_planner.allocateGroupWidthsCurveImpl);
+    pub const spec_allocateGroupWidthsPiecewise = @TypeOf(spec_planner.allocateGroupWidthsPiecewiseImpl);
+    pub const spec_allocateDraftWidthsWithFloor = @TypeOf(spec_planner.allocateDraftWidthsWithFloorImpl);
+    pub const spec_predraftBatchProfitable = @TypeOf(spec_planner.predraftBatchProfitableImpl);
+    pub const spec_groupSchedEnsure = @TypeOf(spec_planner.GroupSchedState.ensureImpl);
+    pub const spec_groupSchedShouldSkipPredraft = @TypeOf(spec_planner.GroupSchedState.shouldSkipPredraftImpl);
+    pub const spec_groupSchedMaybeProbePlainGain = @TypeOf(spec_planner.GroupSchedState.maybeProbePlainGainImpl);
+    pub const spec_groupSchedObserveVerify = @TypeOf(spec_planner.GroupSchedState.observeVerifyWithLookupFillWideImpl);
+    pub const spec_groupSchedObservePlain = @TypeOf(spec_planner.GroupSchedState.observePlainWithFillImpl);
+    pub const spec_groupSchedCompletePendingTick = @TypeOf(spec_planner.GroupSchedState.completePendingTickImpl);
+    pub const spec_soloRowsWithCutoff = @TypeOf(spec_planner.SoloPolicy.rowsWithCutoffImpl);
+    pub const spec_soloObserveRoundBounded = @TypeOf(spec_planner.SoloPolicy.observeRoundBoundedImpl);
+    pub const spec_soloObserveGroupedRound = @TypeOf(spec_planner.SoloPolicy.observeGroupedRoundImpl);
+    pub const spec_filteredRowInit = @TypeOf(spec_commit.FilteredRow.initImpl);
+    pub const spec_filteredRowProbOf = @TypeOf(spec_commit.FilteredRow.probOfImpl);
+    pub const spec_filteredRowSample = @TypeOf(spec_commit.FilteredRow.sampleImpl);
 };
 
 inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {

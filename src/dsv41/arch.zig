@@ -251,6 +251,30 @@ pub const TpModelSpec = struct {
         // DS4.1 BF16 hidden row: 5120 * 2 = 10,240 B (fits Bucket 0 = 16,384 B).
         return tp.contract.WireGeometry.bf16Row(d.dim);
     }
+
+    pub fn specProfile(config: *const Config, tp_world: tp.TpWorld) tp.TpSpecDescriptor {
+        const codec: tp.CodecKind = switch (config.expert_layout) {
+            .trellis_k4 => .stq_trellis,
+            .pair1_w12 => .stq_pair1,
+            .mxfp4_w12, .mxfp4_w123 => .mxfp4_dense,
+            .mxfp4_w12_ragged => .mxfp4_ragged,
+            else => .stq_trellis,
+        };
+        const layers: usize = if (config_file.ofPtr(config)) |d| d.layers else 0;
+        const extra: usize = if (config_file.ofPtr(config)) |d| d.loopExtraLayers() else 0;
+        var solo = drafter.soloCostPriorsForWorld(tp_world);
+        if (tp_world == .tp1 and layers > 0 and extra > 0) {
+            solo.plain_ms *= @as(f32, @floatFromInt(layers + extra)) / @as(f32, @floatFromInt(layers));
+        }
+        return .{
+            .codec = codec,
+            .tp_world = tp_world,
+            .drafter_locality = drafter_locality,
+            .head_locality = head_locality,
+            .cost_policy = sched.groupCostPolicyFor(layers, extra, tp_world.ranks()),
+            .solo_priors = solo,
+        };
+    }
 };
 
 pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
@@ -665,12 +689,48 @@ test "dsv41 TpModelSpec wireGeometry validates 10240 B row against 16 KiB Bucket
     try t.expectEqualStrings("dsv41", tp_arch_token.arch_name);
     try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.drafter_locality);
     try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.head_locality);
+    try t.expect(tp_arch_token.spec_capable);
     const own = try config_file.parseText(config_file.release_config);
     const cfg: Config = (Config{ .model_type = "deepseek_v41" }).withOwnConfig(own);
     const wg = TpModelSpec.wireGeometry(&cfg);
     try t.expectEqual(@as(u32, 5120), wg.fused_allreduce_cols);
     try t.expectEqual(@as(u32, 10240), wg.max_row_bytes);
     try wg.validateBucket0(16384);
+    try t.expectEqual(@as(usize, 48), wg.rdmaZeroCreditMaxRows());
+}
+
+test "dsv41 TpModelSpec.specProfile covers all expert layouts and TpWorld sizes with Wave 1-6 parity" {
+    const t = std.testing;
+    const own = try config_file.parseText(config_file.release_config);
+    const layouts = [_]struct { layout: @import("../expert_quant.zig").Layout, want_codec: tp.CodecKind }{
+        .{ .layout = .trellis_k4, .want_codec = .stq_trellis },
+        .{ .layout = .pair1_w12, .want_codec = .stq_pair1 },
+        .{ .layout = .mxfp4_w12, .want_codec = .mxfp4_dense },
+        .{ .layout = .mxfp4_w123, .want_codec = .mxfp4_dense },
+        .{ .layout = .mxfp4_w12_ragged, .want_codec = .mxfp4_ragged },
+    };
+    for (layouts) |lc| {
+        var cfg: Config = (Config{ .model_type = "deepseek_v41", .expert_layout = lc.layout }).withOwnConfig(own);
+        for (std.enums.values(tp.TpWorld)) |world| {
+            const desc = TpModelSpec.specProfile(&cfg, world);
+            try t.expectEqual(lc.want_codec, desc.codec);
+            try t.expectEqual(world, desc.tp_world);
+            try t.expectEqual(tp.Locality.tp_sharded, desc.drafter_locality);
+            try t.expectEqual(tp.Locality.tp_sharded, desc.head_locality);
+            if (world == .tp1) {
+                try t.expectEqual(@as(usize, 0), desc.cost_policy.resident.cliff_rows);
+                try t.expectEqual(@as(usize, 0), desc.cost_policy.resident.cliff_rows_2);
+                try t.expectEqual(@as(usize, 0), desc.cost_policy.resident.rdma_zero_credit_max_rows);
+                try t.expectApproxEqAbs(@as(f32, 14.5), desc.solo_priors.plain_ms, 1e-6);
+                try t.expectApproxEqAbs(@as(f32, 2.5), desc.solo_priors.step_ms, 1e-6);
+            } else {
+                try t.expectEqual(@as(usize, 16), desc.cost_policy.resident.cliff_rows);
+                try t.expectEqual(@as(usize, 32), desc.cost_policy.resident.cliff_rows_2);
+                try t.expectEqual(@as(usize, 48), desc.cost_policy.resident.rdma_zero_credit_max_rows);
+                try t.expect(desc.solo_priors.step_ms < 2.5);
+            }
+        }
+    }
 }
 
 test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {

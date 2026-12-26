@@ -1,8 +1,17 @@
 //! Type-enforced Tensor Parallel architecture contract, lifecycle state machine,
-//! session epoching, and wire-geometry validation (pure `std` leaf, zero runtime cost).
+//! session epoching, wire-geometry validation, and non-defaulted `TpSpecDescriptor`
+//! (host-tier pure-CPU leaf, zero runtime cost).
 const std = @import("std");
+const cost_model = @import("../spec/cost_model.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
+
+pub const CostPolicy = cost_model.CostPolicy;
+pub const CostPriors = cost_model.CostPriors;
+pub const SoloCostPriors = cost_model.SoloCostPriors;
+
+/// RDMA zero-credit inline buffer capacity (`480 KiB`).
+pub const RDMA_ZERO_CREDIT_BYTES: usize = 480 * 1024;
 
 /// Supported TP world sizes (`1, 2, 4, 8`).
 pub const TpWorld = enum(u32) {
@@ -91,7 +100,42 @@ pub const WireGeometry = struct {
     pub fn validateBucket0(self: WireGeometry, bucket0_bytes: usize) error{WireRowExceedsBucket0}!void {
         if (self.max_row_bytes > bucket0_bytes) return error.WireRowExceedsBucket0;
     }
+
+    /// Maximum rows fitting inside the RDMA zero-credit staging buffer (`480 KiB`).
+    pub fn rdmaZeroCreditMaxRows(self: WireGeometry) usize {
+        if (self.max_row_bytes == 0) return 0;
+        return RDMA_ZERO_CREDIT_BYTES / @as(usize, self.max_row_bytes);
+    }
 };
+
+/// Non-defaulted, type-enforced speculation & TP cost descriptor required from every
+/// spec-capable TP architecture (`Spec.specProfile(cfg, tp_world)`).
+/// Every field is intentionally non-defaulted so omitting ANY field is a compile error.
+pub const TpSpecDescriptor = struct {
+    codec: CodecKind,
+    tp_world: TpWorld,
+    drafter_locality: Locality,
+    head_locality: Locality,
+    cost_policy: CostPolicy,
+    solo_priors: SoloCostPriors,
+};
+
+/// Returns true if any field of struct `T` declares a default value.
+pub fn hasDefaultField(comptime T: type) bool {
+    const info = @typeInfo(T).@"struct";
+    for (info.field_attrs) |fattr| {
+        if (fattr.default_value_ptr != null) return true;
+    }
+    return false;
+}
+
+comptime {
+    const info = @typeInfo(TpSpecDescriptor).@"struct";
+    for (info.field_names, info.field_attrs) |fname, fattr| {
+        if (fattr.default_value_ptr != null)
+            @compileError("TpSpecDescriptor field '" ++ fname ++ "' must not have a default value");
+    }
+}
 
 /// Monotonic per-process TP session epoch bumped on every `bringUp()` and `takeDown()`.
 /// Zero (`invalid`) represents no active session and never matches any live epoch.
@@ -210,11 +254,13 @@ pub const TpArchToken = struct {
     moe_sharding: MoeSharding,
     drafter_locality: Locality,
     head_locality: Locality,
+    spec_capable: bool = true,
 };
 
 /// Validates a model architecture's TP contract at `comptime` and returns a sealed `TpArchToken`.
 /// Requires non-defaulted `moe_sharding`, `drafter_locality`, `head_locality`, `wireGeometry`,
-/// and `configDigest` declarations on `Spec`.
+/// `configDigest`, and (for every spec-capable model, default `spec_capable = true`)
+/// `specProfile(cfg, tp_world: TpWorld) TpSpecDescriptor`.
 pub fn bindModel(comptime Spec: type) TpArchToken {
     comptime {
         if (!@hasDecl(Spec, "moe_sharding"))
@@ -253,6 +299,22 @@ pub fn bindModel(comptime Spec: type) TpArchToken {
         if (cd_info != .@"fn")
             @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): `configDigest` must be a function");
 
+        const spec_capable: bool = if (@hasDecl(Spec, "spec_capable")) blk: {
+            if (@TypeOf(Spec.spec_capable) != bool)
+                @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): `spec_capable` must have type `bool`");
+            break :blk Spec.spec_capable;
+        } else true;
+
+        if (spec_capable) {
+            if (!@hasDecl(Spec, "specProfile"))
+                @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): missing `pub fn specProfile(cfg, tp_world: TpWorld) TpSpecDescriptor`");
+            const sp_info = @typeInfo(@TypeOf(Spec.specProfile));
+            if (sp_info != .@"fn" or sp_info.@"fn".return_type != TpSpecDescriptor)
+                @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): `specProfile` must be a function returning `TpSpecDescriptor`");
+            if (sp_info.@"fn".param_types.len != 2 or sp_info.@"fn".param_types[1] != TpWorld)
+                @compileError("TP contract violation (" ++ @typeName(Spec) ++ "): `specProfile` must have signature `(cfg, tp_world: TpWorld) TpSpecDescriptor` (TP-blind cost policies are forbidden)");
+        }
+
         const name: []const u8 = if (@hasDecl(Spec, "arch_name")) Spec.arch_name else @typeName(Spec);
         return .{
             ._sealed = {},
@@ -260,6 +322,7 @@ pub fn bindModel(comptime Spec: type) TpArchToken {
             .moe_sharding = Spec.moe_sharding,
             .drafter_locality = Spec.drafter_locality,
             .head_locality = Spec.head_locality,
+            .spec_capable = spec_capable,
         };
     }
 }
@@ -344,6 +407,7 @@ test "contract: TpWorld, TpSessionEpoch, EpochedSnapId, and bindModel" {
     try testing.expect(!(EpochedSnapId{ .epoch = e1, .id = 0 }).matches(e1));
     try testing.expect(!(EpochedSnapId{ .epoch = .invalid, .id = 7 }).matches(e1));
 
+    const FakeCfg = struct { dim: u32 = 4096 };
     const FakeSpec = struct {
         pub const arch_name: []const u8 = "fake";
         pub const moe_sharding: MoeSharding = .{ .dense_inter = .{ .grain_elements = 128, .codec = .bf16_fp8 } };
@@ -353,9 +417,52 @@ test "contract: TpWorld, TpSessionEpoch, EpochedSnapId, and bindModel" {
             return WireGeometry.bf16Row(4096);
         }
         pub fn configDigest() void {}
+        pub fn specProfile(_: *const FakeCfg, tp_world: TpWorld) TpSpecDescriptor {
+            return .{
+                .codec = .bf16_fp8,
+                .tp_world = tp_world,
+                .drafter_locality = drafter_locality,
+                .head_locality = head_locality,
+                .cost_policy = CostPolicy.default,
+                .solo_priors = .{ .plain_ms = 12.0, .step_ms = 1.5, .draft_ms = 2.0 },
+            };
+        }
     };
     const tok = comptime bindModel(FakeSpec);
     try testing.expectEqualStrings("fake", tok.arch_name);
     try testing.expectEqual(Locality.rank0_local, tok.drafter_locality);
     try testing.expectEqual(Locality.tp_sharded, tok.head_locality);
+    try testing.expect(tok.spec_capable);
+
+    const fake_cfg: FakeCfg = .{};
+    const desc = FakeSpec.specProfile(&fake_cfg, .tp2);
+    try testing.expectEqual(CodecKind.bf16_fp8, desc.codec);
+    try testing.expectEqual(TpWorld.tp2, desc.tp_world);
+    try testing.expectEqual(Locality.rank0_local, desc.drafter_locality);
+    try testing.expectEqual(Locality.tp_sharded, desc.head_locality);
+
+    // Non-spec-capable models may opt out explicitly via `spec_capable = false`.
+    const NonSpecModel = struct {
+        pub const arch_name: []const u8 = "non_spec";
+        pub const moe_sharding: MoeSharding = .none;
+        pub const drafter_locality: Locality = .rank0_local;
+        pub const head_locality: Locality = .tp_sharded;
+        pub const spec_capable: bool = false;
+        pub fn wireGeometry() WireGeometry {
+            return WireGeometry.bf16Row(4096);
+        }
+        pub fn configDigest() void {}
+    };
+    const non_spec_tok = comptime bindModel(NonSpecModel);
+    try testing.expect(!non_spec_tok.spec_capable);
+
+    // Verify non-defaulted field guard genuinely detects defaulted vs non-defaulted structs.
+    const WithDefault = struct { a: u32, b: u32 = 1 };
+    try testing.expect(!comptime hasDefaultField(TpSpecDescriptor));
+    try testing.expect(comptime hasDefaultField(WithDefault));
+
+    // Verify WireGeometry RDMA zero-credit row limits for DS4.1 (5120), Nano (3840), Flash (7168).
+    try testing.expectEqual(@as(usize, 48), WireGeometry.bf16Row(5120).rdmaZeroCreditMaxRows());
+    try testing.expectEqual(@as(usize, 64), WireGeometry.bf16Row(3840).rdmaZeroCreditMaxRows());
+    try testing.expectEqual(@as(usize, 34), WireGeometry.bf16Row(7168).rdmaZeroCreditMaxRows());
 }

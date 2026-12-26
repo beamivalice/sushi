@@ -12,6 +12,9 @@ const model_weights = @import("model_weights.zig");
 const model_weights_types = @import("model_weights_types.zig");
 const checkpoint_catalog = @import("checkpoint_catalog.zig");
 const expert_quant = @import("expert_geometry.zig");
+const spec_commit = @import("spec/commit.zig");
+const spec_cost_model = @import("spec/cost_model.zig");
+const spec_planner = @import("spec/planner.zig");
 const trunk = @import("trunk.zig");
 const mlx = @import("tensor.zig");
 
@@ -78,6 +81,26 @@ pub const fns = struct {
     pub fn trunk_deinitTrunk(self: *Trunk) void {
         return self.deinitTrunkImpl();
     }
+
+    pub const spec_groupCostObservePlain = spec_cost_model.GroupCost.observePlainWithFillOptDriftImpl;
+    pub const spec_groupCostObserveVerify = spec_cost_model.GroupCost.observeVerifyWithFillWideImpl;
+    pub const spec_groupCostPlainAt = spec_cost_model.GroupCost.plainAtImpl;
+    pub const spec_allocateGroupWidthsCurve = spec_planner.allocateGroupWidthsCurveImpl;
+    pub const spec_allocateGroupWidthsPiecewise = spec_planner.allocateGroupWidthsPiecewiseImpl;
+    pub const spec_allocateDraftWidthsWithFloor = spec_planner.allocateDraftWidthsWithFloorImpl;
+    pub const spec_predraftBatchProfitable = spec_planner.predraftBatchProfitableImpl;
+    pub const spec_groupSchedEnsure = spec_planner.GroupSchedState.ensureImpl;
+    pub const spec_groupSchedShouldSkipPredraft = spec_planner.GroupSchedState.shouldSkipPredraftImpl;
+    pub const spec_groupSchedMaybeProbePlainGain = spec_planner.GroupSchedState.maybeProbePlainGainImpl;
+    pub const spec_groupSchedObserveVerify = spec_planner.GroupSchedState.observeVerifyWithLookupFillWideImpl;
+    pub const spec_groupSchedObservePlain = spec_planner.GroupSchedState.observePlainWithFillImpl;
+    pub const spec_groupSchedCompletePendingTick = spec_planner.GroupSchedState.completePendingTickImpl;
+    pub const spec_soloRowsWithCutoff = spec_planner.SoloPolicy.rowsWithCutoffImpl;
+    pub const spec_soloObserveRoundBounded = spec_planner.SoloPolicy.observeRoundBoundedImpl;
+    pub const spec_soloObserveGroupedRound = spec_planner.SoloPolicy.observeGroupedRoundImpl;
+    pub const spec_filteredRowInit = spec_commit.FilteredRow.initImpl;
+    pub const spec_filteredRowProbOf = spec_commit.FilteredRow.probOfImpl;
+    pub const spec_filteredRowSample = spec_commit.FilteredRow.sampleImpl;
 };
 
 pub const hashed_fns = struct {

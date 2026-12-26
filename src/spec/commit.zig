@@ -15,6 +15,8 @@ const sampler = @import("../sampler.zig");
 const sched_policy = @import("../sched_policy.zig");
 const spec_types = @import("types.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
+const unit_call = @import("../unit_call.zig");
+const unit_split = @import("../unit_split.zig");
 
 const Constraint = decode_constraints.Constraint;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -558,7 +560,19 @@ pub const FilteredRow = struct {
         logits: []const f32,
         suppress: ?[]const bool,
         sampling: sampler.SamplingParams,
-    ) !FilteredRow {
+    ) anyerror!FilteredRow {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_filteredRowInit", @TypeOf(initImpl), .{ allocator, logits, suppress, sampling });
+        }
+        return initImpl(allocator, logits, suppress, sampling);
+    }
+
+    pub fn initImpl(
+        allocator: std.mem.Allocator,
+        logits: []const f32,
+        suppress: ?[]const bool,
+        sampling: sampler.SamplingParams,
+    ) anyerror!FilteredRow {
         if (logits.len == 0 or !(sampling.temperature > 0.0) or !std.math.isFinite(sampling.temperature)) {
             return degenerate(logits, suppress);
         }
@@ -1188,6 +1202,13 @@ pub const FilteredRow = struct {
     }
 
     pub fn probOf(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, id: u32) f64 {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_filteredRowProbOf", @TypeOf(probOfImpl), .{ self, logits, suppress, id });
+        }
+        return self.probOfImpl(logits, suppress, id);
+    }
+
+    pub fn probOfImpl(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, id: u32) f64 {
         return switch (self.kind) {
             .degenerate, .point_mass => if (id == self.point_id) 1.0 else 0.0,
             .dense => blk: {
@@ -1291,6 +1312,13 @@ pub const FilteredRow = struct {
     }
 
     pub fn sample(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, u: f32) u32 {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_filteredRowSample", @TypeOf(sampleImpl), .{ self, logits, suppress, u });
+        }
+        return self.sampleImpl(logits, suppress, u);
+    }
+
+    pub fn sampleImpl(self: *const FilteredRow, logits: []const f32, suppress: ?[]const bool, u: f32) u32 {
         return switch (self.kind) {
             .degenerate, .point_mass => self.point_id,
             .sparse => blk: {

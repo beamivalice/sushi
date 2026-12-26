@@ -4,6 +4,7 @@
 const std = @import("std");
 const drafter_rows = @import("../drafter_rows.zig");
 const spec_kind = @import("../spec_kind.zig");
+const tp = @import("../tp_types.zig");
 const trunk_mod = @import("../trunk.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_state = @import("dsv41_state.zig");
@@ -48,29 +49,38 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (dsv41_state.modelOf(xfm)) |m| m.cfg.dspark.block else drafter_rows.default_block;
 }
 
+/// Resident DeepSeek-V4.1 STQ solo latency priors keyed by `TpWorld` on M5 Ultra.
+pub fn soloCostPriorsForWorld(tp_world: tp.TpWorld) drafter_rows.CostPriors {
+    return switch (tp_world) {
+        .tp1 => .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 },
+        .tp2 => .{ .plain_ms = 11.7, .step_ms = 1.2, .draft_ms = 1.55 },
+        .tp4, .tp8 => .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 },
+    };
+}
+
 /// Resident DeepSeek-V4.1 STQ marginal verify cost scales down with TP world size on M5 Ultra
 /// (TP1: ~2.5 ms/row; TP2: ~1.2 ms/row; TP4: ~0.65 ms/row vs 9 ms streamed prior);
 /// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
     const model = dsv41_state.modelOf(xfm);
-    const world: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
-    if (world >= 4) return .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 };
-    if (world >= 2) return .{ .plain_ms = 11.7, .step_ms = 1.2, .draft_ms = 1.55 };
-    // TP1 stock decode is ~14 ms. Only trunk visits repeat, not DSpark.
-    var plain_ms: f32 = 14.5;
-    if (model) |m| if (m.loop) |lp| {
-        const layers: usize = m.cfg.layers;
-        if (lp.depth > 1 and layers > 0) {
-            plain_ms *= @as(f32, @floatFromInt(layers + lp.extraLayers())) / @as(f32, @floatFromInt(layers));
-        }
-    };
-    return .{ .plain_ms = plain_ms, .step_ms = 2.5, .draft_ms = 3.0 };
+    const world_u32: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
+    const world: tp.TpWorld = tp.TpWorld.checkedFromSize(world_u32) catch (if (world_u32 >= 4) .tp4 else if (world_u32 >= 2) .tp2 else .tp1);
+    var priors = soloCostPriorsForWorld(world);
+    if (world == .tp1) {
+        // TP1 stock decode is ~14 ms. Only trunk visits repeat, not DSpark.
+        if (model) |m| if (m.loop) |lp| {
+            const layers: usize = m.cfg.layers;
+            if (lp.depth > 1 and layers > 0) {
+                priors.plain_ms *= @as(f32, @floatFromInt(layers + lp.extraLayers())) / @as(f32, @floatFromInt(layers));
+            }
+        };
+    }
+    return priors;
 }
 
 pub fn testLoopCostPriors() !void {
     const model = @import("dsv41_types.zig");
-    const tp = @import("../tp_types.zig");
     var xfm: Trunk = undefined;
     xfm.config = .{ .expert_resident = true };
     xfm.arch_state = .{};

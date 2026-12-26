@@ -17,6 +17,7 @@ pub const CostPriors = cost_model.CostPriors;
 pub const RowAlpha = cost_model.RowAlpha;
 pub const CostPolicy = cost_model.CostPolicy;
 pub const GroupCost = cost_model.GroupCost;
+pub const TpSpecDescriptor = @import("tp/contract.zig").TpSpecDescriptor;
 
 pub const ConfLogit = planner.ConfLogit;
 pub const UnitProb = planner.UnitProb;
@@ -45,6 +46,11 @@ pub const expectedAllocationRateWithDraft = planner.expectedAllocationRateWithDr
 pub const allocationBeatsPlainWithDraft = planner.allocationBeatsPlainWithDraft;
 pub const predraftBatchProfitable = planner.predraftBatchProfitable;
 pub const allocateGroupWidthsPiecewise = planner.allocateGroupWidthsPiecewise;
+pub const fair_draft_min_prior = planner.fair_draft_min_prior;
+pub const allocateDraftWidths = planner.allocateDraftWidths;
+pub const allocateDraftWidthsWithFloor = planner.allocateDraftWidthsWithFloor;
+pub const observeVerifyConf = planner.observeVerifyConf;
+pub const shouldSkipPredraft = planner.shouldSkipPredraft;
 pub const PendingTickObs = planner.PendingTickObs;
 pub const initGroupGates = planner.initGroupGates;
 pub const identityCalibration = planner.identityCalibration;
@@ -2440,4 +2446,127 @@ test "joinedGroupProbeSlots clamps max_batch_slots == 0 and oversized bounds cle
     try t.expectEqual(max_rows, wide.len);
     try t.expectEqual(@as(usize, 2), wide[0]);
     try t.expectEqual(@as(usize, max_rows + 1), wide[wide.len - 1]);
+}
+
+test "group spec policy: two-cliff piecewise GroupCost isolates cliff_rows and cliff_rows_2 cleanly" {
+    const t = std.testing;
+    const two_cliff_policy: CostPolicy = .{
+        .resident = .{
+            .base_ms = 10.5,
+            .row_ms = 1.9,
+            .draft_ms = 1.5,
+            .cliff_rows = 4,
+            .cliff_rows_2 = 32,
+            .rdma_zero_credit_max_rows = 34,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 1.5,
+        },
+        .streamed = .{ .base_ms = 30.0, .row_ms = 5.0, .draft_ms = 3.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .stale_plain_rounds = 16,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    var cost = GroupCost.forLoad(two_cliff_policy, true);
+    try t.expect(cost.hasSecondCliff());
+    try t.expectEqual(@as(usize, 4), cost.cliff_rows);
+    try t.expectEqual(@as(usize, 32), cost.cliff_rows_2);
+    try t.expectEqual(@as(usize, 34), cost.rdma_zero_credit_max_rows);
+    try t.expectEqual(@as(usize, 34), cost.effectiveRowCap(8, 64));
+    try t.expectEqual(@as(usize, 32), cost.effectiveRowCap(8, 32));
+    try t.expectEqual(@as(usize, 40), cost.effectiveRowCap(40, 64));
+
+    // At n = 8 (> cliff_1 = 4, <= cliff_2 = 32): rows <= 32 train narrow row_ms, rows > 32 train cliff2_ms + wide2_row_ms.
+    cost.observePlain(8, 25.0);
+    cost.observeVerify(8, 24, 25.0 + 1.5 * 16.0, 0.5, 1.5);
+    try t.expectEqual(@as(u32, 1), cost.row_samples);
+    try t.expectEqual(@as(u32, 0), cost.wide2_samples);
+
+    // Crossing cliff_rows_2 = 32 with a +24ms RDMA/tile step at T=40 must NOT contaminate row_ms.
+    const row_ms_before = cost.row_ms;
+    cost.observeVerify(8, 40, 25.0 + 24.0 + 1.6 * 32.0, 0.5, 1.5);
+    cost.observeVerify(8, 40, 25.0 + 24.0 + 1.6 * 32.0, 0.5, 1.5);
+    try t.expectApproxEqAbs(row_ms_before, cost.row_ms, 1e-12);
+    try t.expectEqual(@as(u32, 2), cost.wide2_samples);
+    try t.expect(cost.cliff2_ms > 10.0);
+    try t.expect(cost.expectedMs(8, 40) > cost.expectedMs(8, 32) + 15.0);
+
+    // At moderate confidence (0.72), two-cliff allocator stops cleanly at cliff_rows_2 = 32 instead of crossing into +24ms cliff2.
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(6);
+    const p72 = [_]f32{ 0.72, 0.72, 0.72, 0.72, 0.72 };
+    const probs8: [8][]const f32 = @splat(&p72);
+    var out8: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&cost, 8, 48, &mins8, &maxs8, &probs8, &out8);
+    var sum8: usize = 0;
+    for (out8) |w| sum8 += w;
+    try t.expect(sum8 <= 32);
+    try t.expect(sum8 > 8);
+
+    // Plain drift decays cliff2_ms downward cleanly.
+    const cliff2_before = cost.cliff2_ms;
+    cost.observePlain(8, 25.0);
+    try t.expect(cost.cliff2_ms < cliff2_before);
+
+    // At n = 4 (<= cliff_1 = 4 < cliff_2 = 32): crossing both cliffs sums cliff_ms + cliff2_ms.
+    cost.observePlain(4, 16.0);
+    cost.cliff_ms = 6.0;
+    cost.wide_row_ms = 1.6;
+    cost.cliff2_ms = 20.0;
+    cost.wide2_row_ms = 1.7;
+    try t.expectApproxEqAbs(@as(f64, 16.0 + 6.0 + 1.6 * 12.0), cost.expectedMs(4, 16), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 16.0 + 6.0 + 20.0 + 1.7 * 32.0), cost.expectedMs(4, 36), 1e-9);
+
+    // effectiveRowCap caps high-confidence allocation at rdma_zero_credit_max_rows (34) under cap = 48,
+    // while still honoring forced min_rows > 34 and allowing crossing cliff2 up to 48 when rdma_max = 48.
+    cost.cliff2_ms = 0.5;
+    cost.wide2_row_ms = 1.2;
+    const p98 = [_]f32{ 0.98, 0.98, 0.98, 0.98, 0.98 };
+    const probs8_hi: [8][]const f32 = @splat(&p98);
+    allocateGroupWidthsPiecewise(&cost, 8, 48, &mins8, &maxs8, &probs8_hi, &out8);
+    var sum_rdma: usize = 0;
+    for (out8) |w| sum_rdma += w;
+    try t.expectEqual(@as(usize, 34), sum_rdma);
+
+    // Forced min_rows (min_sum = 40 > 34) is preserved cleanly.
+    const forced_mins8: [8]usize = @splat(5);
+    allocateGroupWidthsPiecewise(&cost, 8, 48, &forced_mins8, &maxs8, &probs8_hi, &out8);
+    var sum_forced: usize = 0;
+    for (out8) |w| sum_forced += w;
+    try t.expectEqual(@as(usize, 40), sum_forced);
+
+    // predraftBatchProfitable stops drafting once n >= rdma_zero_credit_max_rows.
+    const p98_34: [34]f32 = @splat(0.98);
+    const maxd_34: [34]usize = @splat(3);
+    try t.expect(!predraftBatchProfitable(&cost, 34, 64, &p98_34, &maxd_34, 0.85));
+
+    // With DS4.1 rdma_zero_credit_max_rows = 48 and small cliff2_ms, high confidence crosses cliff2 = 32 up to 48.
+    cost.rdma_zero_credit_max_rows = 48;
+    allocateGroupWidthsPiecewise(&cost, 8, 64, &mins8, &maxs8, &probs8_hi, &out8);
+    var sum_48: usize = 0;
+    for (out8) |w| sum_48 += w;
+    try t.expect(sum_48 > 32 and sum_48 <= 48);
+}
+
+test "group spec policy: observeVerifyConf skips non-finite logits and allocateDraftWidthsWithFloor respects floor" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(fast_test_policy, true);
+    const seen_before = gs.calib.seen;
+    observeVerifyConf(&gs, &.{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }, 3);
+    try t.expectEqualSlices(f32, &seen_before, &gs.calib.seen);
+
+    const mins = [_]usize{ 1, 1, 1, 1 };
+    const maxs = [_]usize{ 5, 5, 5, 5 };
+    const priors = [_]f32{ 0.90, 0.20, 0.85, 0.25 };
+    const forced = [_]bool{ false, false, false, true };
+    var widths: [4]u32 = undefined;
+    allocateDraftWidthsWithFloor(4, 12, &mins, &maxs, &priors, &forced, 0.50, 0, &widths);
+    try t.expect(widths[0] >= 4);
+    try t.expectEqual(@as(u32, 0), widths[1]);
+    try t.expect(widths[2] >= 4);
+    try t.expect(widths[3] >= 1); // forced slot bypasses floor
+    try t.expectEqual(@as(u32, 12), widths[0] + widths[1] + widths[2] + widths[3]);
 }
