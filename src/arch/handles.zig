@@ -16,6 +16,12 @@ pub const MediaTowerOpaque = opaque {};
 /// Type-erased handle to `trunk.Trunk` across vtable and unit boundaries.
 pub const TrunkOpaque = opaque {};
 
+/// Type-erased handle to a per-slot arch request (`SlotRequest` / `CtxBox.request_ptr`).
+pub const SlotRequestOpaque = opaque {};
+
+/// Type-erased handle to an arch's live prefix-cache restore target (`PrefixState`).
+pub const PrefixStateOpaque = opaque {};
+
 /// Fixed-capacity inline value storage for an architecture's `OwnConfig` inside `ModelConfig`.
 /// Value-copyable with zero heap allocation and compile-time size/alignment verification.
 pub const OwnConfigBox = OpaqueBox(8192, 16);
@@ -58,8 +64,8 @@ pub const StateBox = struct {
 /// Value-copied on every `defaultCtx()` / forward call with zero heap allocation.
 pub const CtxBox = struct {
     tag: ?Tag = null,
-    /// Optional raw pointer to a slot's active arch `Request` (when the arch keeps per-slot requests).
-    request_ptr: ?*anyopaque = null,
+    /// Optional typed opaque pointer to a slot's active arch `Request` (when the arch keeps per-slot requests).
+    request_ptr: ?*SlotRequestOpaque = null,
     box: OpaqueBox(512, 16) = .{},
 
     pub fn get(self: *const CtxBox, comptime T: type) ?*const T {
@@ -115,12 +121,27 @@ pub const RequestRef = struct {
     pub fn as(self: RequestRef, comptime T: type) *T {
         return @ptrCast(@alignCast(self.ptr));
     }
+
+    pub fn asChecked(self: RequestRef, comptime expected: Tag, comptime T: type) *T {
+        if (self.tag != expected) @panic("RequestRef.asChecked: arch tag mismatch");
+        return @ptrCast(@alignCast(self.ptr));
+    }
+
+    pub fn asCheckedConst(self: RequestRef, comptime expected: Tag, comptime T: type) *const T {
+        if (self.tag != expected) @panic("RequestRef.asCheckedConst: arch tag mismatch");
+        return @ptrCast(@alignCast(self.ptr));
+    }
+
+    pub fn tryAs(self: RequestRef, comptime expected: Tag, comptime T: type) ?*T {
+        if (self.tag != expected) return null;
+        return @ptrCast(@alignCast(self.ptr));
+    }
 };
 
 /// Type-erased heap-owned per-slot request state (`Slot.request`).
 pub const SlotRequest = struct {
     tag: Tag,
-    ptr: *anyopaque,
+    ptr: *SlotRequestOpaque,
     allocator: std.mem.Allocator,
     deinit_fn: *const fn (*anyopaque, *const std.mem.Allocator) callconv(.c) void,
     reset_fn: *const fn (*anyopaque) callconv(.c) void,
@@ -152,7 +173,7 @@ pub const SlotRequest = struct {
         };
         return .{
             .tag = tag,
-            .ptr = p,
+            .ptr = @ptrCast(p),
             .allocator = allocator,
             .deinit_fn = &Ops.deinitImpl,
             .reset_fn = &Ops.resetImpl,
@@ -186,7 +207,7 @@ pub const SlotRequest = struct {
         };
         return .{
             .tag = tag,
-            .ptr = p,
+            .ptr = @ptrCast(p),
             .allocator = allocator,
             .deinit_fn = &Ops.deinitImpl,
             .reset_fn = &Ops.resetImpl,
@@ -208,21 +229,21 @@ pub const SlotRequest = struct {
     pub fn ref(self: *SlotRequest) RequestRef {
         return .{
             .tag = self.tag,
-            .ptr = self.ptr,
+            .ptr = @ptrCast(self.ptr),
             .position_fn = self.position_fn,
         };
     }
 
     pub fn deinit(self: *SlotRequest) void {
-        self.deinit_fn(self.ptr, &self.allocator);
+        self.deinit_fn(@ptrCast(self.ptr), &self.allocator);
     }
 
     pub fn reset(self: *SlotRequest) void {
-        self.reset_fn(self.ptr);
+        self.reset_fn(@ptrCast(self.ptr));
     }
 
     pub fn residentBytes(self: *const SlotRequest) u64 {
-        return self.resident_bytes_fn(self.ptr);
+        return self.resident_bytes_fn(@ptrCast(self.ptr));
     }
 };
 
@@ -230,7 +251,7 @@ pub const SlotRequest = struct {
 /// Every arch with prefix state already stores a pointer (e.g. `*Model`).
 pub const PrefixState = struct {
     tag: Tag,
-    ptr: *anyopaque,
+    ptr: *PrefixStateOpaque,
 
     pub fn of(comptime tag: Tag, ptr: anytype) PrefixState {
         return .{ .tag = tag, .ptr = @ptrCast(ptr) };
@@ -239,7 +260,30 @@ pub const PrefixState = struct {
     pub fn as(self: PrefixState, comptime T: type) T {
         return @ptrCast(@alignCast(self.ptr));
     }
+
+    pub fn asChecked(self: PrefixState, comptime expected: Tag, comptime T: type) T {
+        if (self.tag != expected) @panic("PrefixState.asChecked: arch tag mismatch");
+        return @ptrCast(@alignCast(self.ptr));
+    }
 };
+
+comptime {
+    const BaselineStateBox = struct {
+        tag: ?Tag = null,
+        box: OpaqueBox(20480, 16) = .{},
+    };
+    const BaselineCtxBox = struct {
+        tag: ?Tag = null,
+        request_ptr: ?*anyopaque = null,
+        box: OpaqueBox(512, 16) = .{},
+    };
+    if (@sizeOf(StateBox) != @sizeOf(BaselineStateBox)) {
+        @compileError("StateBox must not grow beyond its OpaqueBox(20480, 16) baseline");
+    }
+    if (@sizeOf(CtxBox) != @sizeOf(BaselineCtxBox)) {
+        @compileError("CtxBox must not grow beyond its OpaqueBox(512, 16) baseline");
+    }
+}
 
 /// Type-erased per-`HotPrefixCache` arch state (`arch/prefix.CacheState`).
 /// Lazily heap-allocated on first access by the owning arch and freed in `deinitCacheState`.
@@ -396,6 +440,43 @@ test "PrefixCacheState guards against same-tag type confusion and CtxBox.set cle
         ctx_box.set(tag_a, TypeA{});
         try std.testing.expect(ctx_box.request_ptr != null);
         ctx_box.set(tag_b, TypeB{});
-        try std.testing.expectEqual(@as(?*anyopaque, null), ctx_box.request_ptr);
+        try std.testing.expectEqual(@as(?*SlotRequestOpaque, null), ctx_box.request_ptr);
+    }
+}
+
+test "RequestRef.asChecked/tryAs and PrefixState.asChecked enforce arch tag discipline with zero box growth" {
+    const tags = comptime std.meta.tags(Tag);
+    const tag_a = tags[0];
+
+    const DummyReq = struct {
+        offset: usize = 42,
+        pub fn deinit(_: *@This()) void {}
+        pub fn reset(_: *@This()) void {}
+        pub fn residentBytes(_: *const @This()) u64 {
+            return 0;
+        }
+    };
+
+    var sr = try SlotRequest.create(tag_a, std.testing.allocator, DummyReq{});
+    defer sr.deinit();
+
+    const rref = sr.ref();
+    try std.testing.expectEqual(@as(usize, 42), rref.asChecked(tag_a, DummyReq).offset);
+    try std.testing.expectEqual(@as(usize, 42), rref.asCheckedConst(tag_a, DummyReq).offset);
+    try std.testing.expect(rref.tryAs(tag_a, DummyReq) != null);
+
+    var state_target: u64 = 0xfeedface;
+    const ps = PrefixState.of(tag_a, &state_target);
+    try std.testing.expectEqual(@as(u64, 0xfeedface), ps.asChecked(tag_a, *u64).*);
+
+    var ctx: CtxBox = .{ .tag = tag_a, .request_ptr = sr.ptr };
+    try std.testing.expectEqual(@as(?*SlotRequestOpaque, sr.ptr), ctx.request_ptr);
+
+    if (comptime tags.len >= 2) {
+        const tag_b = tags[1];
+        try std.testing.expectEqual(@as(?*DummyReq, null), rref.tryAs(tag_b, DummyReq));
+        try std.testing.expectEqual(@as(?*DummyReq, null), sr.as(tag_b, DummyReq));
+        ctx.set(tag_b, DummyReq{});
+        try std.testing.expectEqual(@as(?*SlotRequestOpaque, null), ctx.request_ptr);
     }
 }

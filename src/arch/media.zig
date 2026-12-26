@@ -41,24 +41,25 @@ pub fn claimed(config: *const model.ModelConfig) bool {
 }
 
 /// Zero-I/O check against the open `CheckpointCatalog` for whether the pack ships vision weights.
-/// Returns `true` when the arch has not yet implemented `has_vision_weights` so resident loads degrade via `init_tower`.
+/// Returns `true` when the arch has not yet implemented `dynamic_vision` so resident loads degrade via `init_tower`.
 pub fn hasVisionWeights(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig) bool {
     const vt = ofConfig(config) orelse return false;
-    if (vt.media.has_vision_weights) |f| return f(catalog, config);
+    if (vt.media.dynamic_vision) |dv| return dv.has_vision_weights(catalog, config);
     return true;
 }
 
 /// Peak attach bytes `B_attach` reported by the arch for dynamic vision mode (honoring `vision_bf16`), or null if unimplemented.
 pub fn visionAttachBytes(catalog: *const catalog_mod.CheckpointCatalog, config: *const model.ModelConfig, vision_bf16: bool) ?u64 {
     const vt = ofConfig(config) orelse return null;
-    if (vt.media.vision_attach_bytes) |f| return f(catalog, config, vision_bf16);
+    if (vt.media.dynamic_vision) |dv| return dv.vision_attach_bytes(catalog, config, vision_bf16);
     return null;
 }
 
 /// True when the arch claiming `config` implements `attach_tower` for on-demand dynamic vision.
 pub fn supportsDynamicVision(config: *const model.ModelConfig) bool {
     const vt = ofConfig(config) orelse return false;
-    return vt.media.attach_tower != null;
+    const dv = vt.media.dynamic_vision orelse return false;
+    return dv.attach_tower != null;
 }
 
 /// True when the arch claiming `config` writes encoded image rows into a Cooler media buffer.
@@ -105,7 +106,8 @@ pub const Tower = struct {
     /// whose `deinit()` frees both the tower and its backing weights.
     pub fn attachDynamic(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: model.ModelConfig) !Tower {
         const vt = ofConfig(&config) orelse return error.MissingVisionWeights;
-        const f = vt.media.attach_tower orelse return error.DynamicVisionUnsupported;
+        const dv = vt.media.dynamic_vision orelse return error.DynamicVisionUnsupported;
+        const f = dv.attach_tower orelse return error.DynamicVisionUnsupported;
         const ptr = try f(io, allocator, model_dir, config).unwrap();
         return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
     }
@@ -114,7 +116,8 @@ pub const Tower = struct {
     /// Returns null when the arch does not provide `init_dry_tower_for_plan`.
     pub fn initDryForPlan(allocator: std.mem.Allocator, config: model.ModelConfig) !?Tower {
         const vt = ofConfig(&config) orelse return null;
-        const f = vt.media.init_dry_tower_for_plan orelse return null;
+        const dv = vt.media.dynamic_vision orelse return null;
+        const f = dv.init_dry_tower_for_plan orelse return null;
         const ptr = try f(allocator, config).unwrap();
         return .{ .handle = .{ .tag = vt.tag, .ptr = ptr, .allocator = allocator } };
     }
@@ -269,7 +272,7 @@ pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?ImagePlan {
 
 pub fn decodesItself(vp: chat.VisionPreproc) bool {
     const vt = ofMode(vp.mode) orelse return false;
-    return vt.media.has_decode_image;
+    return vt.media.decode_image != null;
 }
 
 pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, vp: chat.VisionPreproc) ?chat.ImageData {
@@ -296,7 +299,7 @@ pub fn normalizeChw(
 
 pub fn hasVideo(vp: chat.VisionPreproc) bool {
     const vt = ofMode(vp.mode) orelse return false;
-    return vt.media.has_video_resize;
+    return vt.media.video_resize != null;
 }
 
 pub fn videoResize(vp: chat.VisionPreproc, frames: u32, first_h: u32, first_w: u32, factor: u32) ?vision_common.Resized {
@@ -384,4 +387,30 @@ test "a config no arch claims has no tower, no scratch and no image processor" {
     try std.testing.expect(!decodesItself(.{}));
     const none = try mropePositions(std.testing.allocator, &.{ 1, 2 }, &.{}, &.{}, &config);
     try std.testing.expectEqual(@as(?[]const i32, null), none.pos);
+}
+
+test "capability sub-structs wire coherently across all registered arch vtables" {
+    var dynamic_vision_count: usize = 0;
+    var slot_request_count: usize = 0;
+    var prefix_state_count: usize = 0;
+    var draft_head_count: usize = 0;
+    for (vtable.all()) |vt| {
+        if (vt.media.dynamic_vision != null) dynamic_vision_count += 1;
+        if (vt.state.keepsRequest()) {
+            slot_request_count += 1;
+            try std.testing.expect(vt.state.slot_request != null);
+        }
+        if (vt.prefix.ownsState()) {
+            prefix_state_count += 1;
+            const pe = vtable.prefixEntryOf(vt);
+            try std.testing.expect(pe.reset != null and pe.restore_disk != null and pe.restore_entry != null);
+        }
+        if (vt.drafter.hasHead()) draft_head_count += 1;
+        try std.testing.expectEqual(vt.media.decode_image != null, decodesItself(.{ .mode = vt.media.mode }));
+        try std.testing.expectEqual(vt.media.video_resize != null, hasVideo(.{ .mode = vt.media.mode }));
+    }
+    try std.testing.expect(dynamic_vision_count > 0);
+    try std.testing.expect(slot_request_count > 0);
+    try std.testing.expect(prefix_state_count > 0);
+    try std.testing.expect(draft_head_count > 0);
 }

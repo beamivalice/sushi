@@ -1329,19 +1329,17 @@ test "splithunt_slice2: S1-1 buildHost preserves pure-CPU StateVTable, OfflineVT
         try testing.expectEqual(@as(?usize, 8), arch_handle.verifyRowsMax(&m5_cfg));
         try testing.expect(arch_handle.keepsRequest(.mistral5));
         const st = arch_vtable.get(.mistral5).state;
-        try testing.expect(st.init_request != null);
-        try testing.expect(st.ctx_for_slot != null);
-        try testing.expect(st.request_of_ctx != null);
+        const sr_ops = st.slot_request orelse return error.TestUnexpectedResult;
+        try testing.expect(sr_ops.init_request != null);
     }
     if (comptime @hasField(arch_meta.Tag, "dsv41")) {
         const dsv_cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
         try testing.expect(arch_handle.keepsRequest(.dsv41));
         const st = arch_vtable.get(.dsv41).state;
-        const init_req = st.init_request orelse return error.TestUnexpectedResult;
-        try testing.expect(st.ctx_for_slot != null);
-        try testing.expect(st.request_of_ctx != null);
-        try testing.expect(st.request_ablated != null);
-        try testing.expect(st.stamp_request != null);
+        const sr_ops = st.slot_request orelse return error.TestUnexpectedResult;
+        const init_req = sr_ops.init_request orelse return error.TestUnexpectedResult;
+        try testing.expect(sr_ops.request_ablated != null);
+        try testing.expect(sr_ops.stamp_request != null);
 
         // OOM on SlotRequest.createHost must not leak; success path round-trips ctx_for_slot/request_of_ctx/ablation.
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
@@ -1355,9 +1353,9 @@ test "splithunt_slice2: S1-1 buildHost preserves pure-CPU StateVTable, OfflineVT
         const req_ref = arch_handle.requestOf(&fwd_ctx) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(arch_meta.Tag.dsv41, req_ref.arch());
         try testing.expectEqual(@as(usize, 0), req_ref.position());
-        try testing.expect(!st.request_ablated.?(sr.ptr));
-        st.stamp_request.?(sr.ptr, .{ .direction = &.{1.0}, .strength = 0.5, .profile_idx = 0, .hash = 1 }, @splat(0xab));
-        try testing.expect(st.request_ablated.?(sr.ptr));
+        try testing.expect(!sr_ops.request_ablated.?(sr.ptr));
+        sr_ops.stamp_request.?(sr.ptr, .{ .direction = &.{1.0}, .strength = 0.5, .profile_idx = 0, .hash = 1 }, @splat(0xab));
+        try testing.expect(sr_ops.request_ablated.?(sr.ptr));
 
         const cancel_cp = arch_vtable.get(.dsv41).sched.cancelled_needs_checkpoints orelse return error.TestUnexpectedResult;
         try testing.expect(cancel_cp());

@@ -491,7 +491,8 @@ pub fn joinedRowsMin(xfm: *const Trunk) usize {
 /// The state a new slot owns beside its KV cache; null where the arch keeps none per request.
 pub fn initRequest(allocator: std.mem.Allocator, config: *const ModelConfig) !?NativeRequest {
     const tag = tagOfConfig(config) orelse return null;
-    const f = vtable.get(tag).state.init_request orelse return null;
+    const sr = vtable.get(tag).state.slot_request orelse return null;
+    const f = sr.init_request orelse return null;
     return try f(allocator, config).unwrap();
 }
 

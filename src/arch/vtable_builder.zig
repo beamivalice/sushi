@@ -302,59 +302,53 @@ pub fn buildStateHost(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVT
                 return C.verifyRowsMax(cfg);
             }
         }.call else null,
-        .keeps_request = keeps_req,
-        .init_request = if (keeps_req and @hasDecl(Mod.sched, "initRequest")) &struct {
-            fn call(allocator: std.mem.Allocator, config: *const ModelConfig) err_name.Result(?handles.SlotRequest) {
-                const req = (Mod.sched.initRequest(allocator, config) catch |e| return .fail(e)) orelse return .of(null);
-                const sr = handles.SlotRequest.createHost(tag, allocator, req) catch |e| return .fail(e);
-                return .of(sr);
-            }
-        }.call else null,
-        .ctx_for_slot = if (keeps_req) &struct {
+        .slot_request = if (keeps_req) blk: {
             const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            fn call(req: *handles.SlotRequest) handles.CtxBox {
-                var out: handles.CtxBox = .{ .tag = tag };
-                var c: C = .{};
-                if (req.as(tag, ReqT)) |typed| {
-                    c.request = typed;
-                    out.request_ptr = req.ptr;
-                }
-                out.set(tag, c);
-                return out;
-            }
-        }.call else null,
-        .request_of_ctx = if (keeps_req) &struct {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            fn posFn(raw: *const anyopaque) callconv(.c) usize {
-                const typed: *const ReqT = @ptrCast(@alignCast(raw));
-                return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
-            }
-            fn call(box: *const handles.CtxBox) ?handles.RequestRef {
-                const c = box.get(C) orelse return null;
-                const r = c.request orelse return null;
-                return .{ .tag = tag, .ptr = @ptrCast(r), .position_fn = &posFn };
-            }
-        }.call else null,
-        .request_ablated = if (keeps_req) blk: {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            if (!@hasField(ReqT, "ablation")) break :blk null;
-            break :blk &struct {
-                fn call(raw: *const anyopaque) bool {
-                    const r: *const ReqT = @ptrCast(@alignCast(raw));
-                    return r.ablation != null;
-                }
-            }.call;
-        } else null,
-        .stamp_request = if (keeps_req) blk: {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            if (!@hasField(ReqT, "ablation")) break :blk null;
-            break :blk &struct {
-                fn call(raw: *anyopaque, active: ?ablation.Active, session: [32]u8) void {
-                    const r: *ReqT = @ptrCast(@alignCast(raw));
-                    r.ablation = active;
-                    r.session_tag = session;
-                }
-            }.call;
+            break :blk .{
+                .init_request = if (@hasDecl(Mod.sched, "initRequest")) &struct {
+                    fn call(allocator: std.mem.Allocator, config: *const ModelConfig) err_name.Result(?handles.SlotRequest) {
+                        const req = (Mod.sched.initRequest(allocator, config) catch |e| return .fail(e)) orelse return .of(null);
+                        const sr = handles.SlotRequest.createHost(tag, allocator, req) catch |e| return .fail(e);
+                        return .of(sr);
+                    }
+                }.call else null,
+                .ctx_for_slot = &struct {
+                    fn call(req: *handles.SlotRequest) handles.CtxBox {
+                        var out: handles.CtxBox = .{ .tag = tag };
+                        var c: C = .{};
+                        if (req.as(tag, ReqT)) |typed| {
+                            c.request = typed;
+                            out.request_ptr = req.ptr;
+                        }
+                        out.set(tag, c);
+                        return out;
+                    }
+                }.call,
+                .request_of_ctx = &struct {
+                    fn posFn(raw: *const anyopaque) callconv(.c) usize {
+                        const typed: *const ReqT = @ptrCast(@alignCast(raw));
+                        return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
+                    }
+                    fn call(box: *const handles.CtxBox) ?handles.RequestRef {
+                        const c = box.get(C) orelse return null;
+                        const r = c.request orelse return null;
+                        return .{ .tag = tag, .ptr = @ptrCast(r), .position_fn = &posFn };
+                    }
+                }.call,
+                .request_ablated = if (@hasField(ReqT, "ablation")) &struct {
+                    fn call(raw: *const handles.SlotRequestOpaque) bool {
+                        const r: *const ReqT = @ptrCast(@alignCast(raw));
+                        return r.ablation != null;
+                    }
+                }.call else null,
+                .stamp_request = if (@hasField(ReqT, "ablation")) &struct {
+                    fn call(raw: *handles.SlotRequestOpaque, active: ?ablation.Active, session: [32]u8) void {
+                        const r: *ReqT = @ptrCast(@alignCast(raw));
+                        r.ablation = active;
+                        r.session_tag = session;
+                    }
+                }.call else null,
+            };
         } else null,
     };
 }
@@ -520,62 +514,56 @@ pub fn buildState(comptime tag: meta.Tag, comptime Mod: type) vtable.StateVTable
                 return if (comptime @hasDecl(@TypeOf(rt.*), "consumeColdRoundFlag")) rt.consumeColdRoundFlag() else false;
             }
         }.call else null,
-        .keeps_request = keeps_req,
-        .init_request = if (keeps_req and @hasDecl(Mod.sched, "initRequest")) &struct {
-            fn call(allocator: std.mem.Allocator, config: *const ModelConfig) err_name.Result(?handles.SlotRequest) {
-                var req = (Mod.sched.initRequest(allocator, config) catch |e| return .fail(e)) orelse return .of(null);
-                const sr = handles.SlotRequest.create(tag, allocator, req) catch |e| {
-                    req.deinit();
-                    return .fail(e);
-                };
-                return .of(sr);
-            }
-        }.call else null,
-        .ctx_for_slot = if (keeps_req) &struct {
+        .slot_request = if (keeps_req) blk: {
             const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            fn call(req: *handles.SlotRequest) handles.CtxBox {
-                var out: handles.CtxBox = .{ .tag = tag };
-                var c: C = .{};
-                if (req.as(tag, ReqT)) |typed| {
-                    c.request = typed;
-                    out.request_ptr = req.ptr;
-                }
-                out.set(tag, c);
-                return out;
-            }
-        }.call else null,
-        .request_of_ctx = if (keeps_req) &struct {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            fn posFn(raw: *const anyopaque) callconv(.c) usize {
-                const typed: *const ReqT = @ptrCast(@alignCast(raw));
-                return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
-            }
-            fn call(box: *const handles.CtxBox) ?handles.RequestRef {
-                const c = box.get(C) orelse return null;
-                const r = c.request orelse return null;
-                return .{ .tag = tag, .ptr = @ptrCast(r), .position_fn = &posFn };
-            }
-        }.call else null,
-        .request_ablated = if (keeps_req) blk: {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            if (!@hasField(ReqT, "ablation")) break :blk null;
-            break :blk &struct {
-                fn call(raw: *const anyopaque) bool {
-                    const r: *const ReqT = @ptrCast(@alignCast(raw));
-                    return r.ablation != null;
-                }
-            }.call;
-        } else null,
-        .stamp_request = if (keeps_req) blk: {
-            const ReqT = @typeInfo(@typeInfo(@FieldType(C, "request")).optional.child).pointer.child;
-            if (!@hasField(ReqT, "ablation")) break :blk null;
-            break :blk &struct {
-                fn call(raw: *anyopaque, active: ?ablation.Active, session: [32]u8) void {
-                    const r: *ReqT = @ptrCast(@alignCast(raw));
-                    r.ablation = active;
-                    r.session_tag = session;
-                }
-            }.call;
+            break :blk .{
+                .init_request = if (@hasDecl(Mod.sched, "initRequest")) &struct {
+                    fn call(allocator: std.mem.Allocator, config: *const ModelConfig) err_name.Result(?handles.SlotRequest) {
+                        var req = (Mod.sched.initRequest(allocator, config) catch |e| return .fail(e)) orelse return .of(null);
+                        const sr = handles.SlotRequest.create(tag, allocator, req) catch |e| {
+                            req.deinit();
+                            return .fail(e);
+                        };
+                        return .of(sr);
+                    }
+                }.call else null,
+                .ctx_for_slot = &struct {
+                    fn call(req: *handles.SlotRequest) handles.CtxBox {
+                        var out: handles.CtxBox = .{ .tag = tag };
+                        var c: C = .{};
+                        if (req.as(tag, ReqT)) |typed| {
+                            c.request = typed;
+                            out.request_ptr = req.ptr;
+                        }
+                        out.set(tag, c);
+                        return out;
+                    }
+                }.call,
+                .request_of_ctx = &struct {
+                    fn posFn(raw: *const anyopaque) callconv(.c) usize {
+                        const typed: *const ReqT = @ptrCast(@alignCast(raw));
+                        return if (comptime @hasDecl(ReqT, "position")) typed.position() else typed.offset;
+                    }
+                    fn call(box: *const handles.CtxBox) ?handles.RequestRef {
+                        const c = box.get(C) orelse return null;
+                        const r = c.request orelse return null;
+                        return .{ .tag = tag, .ptr = @ptrCast(r), .position_fn = &posFn };
+                    }
+                }.call,
+                .request_ablated = if (@hasField(ReqT, "ablation")) &struct {
+                    fn call(raw: *const handles.SlotRequestOpaque) bool {
+                        const r: *const ReqT = @ptrCast(@alignCast(raw));
+                        return r.ablation != null;
+                    }
+                }.call else null,
+                .stamp_request = if (@hasField(ReqT, "ablation")) &struct {
+                    fn call(raw: *handles.SlotRequestOpaque, active: ?ablation.Active, session: [32]u8) void {
+                        const r: *ReqT = @ptrCast(@alignCast(raw));
+                        r.ablation = active;
+                        r.session_tag = session;
+                    }
+                }.call else null,
+            };
         } else null,
     };
 }
@@ -652,6 +640,19 @@ fn buildPrefixDisk(comptime Disk: type) *const vtable.PrefixDiskVTable {
     return &V.table;
 }
 
+fn hostStubPrefixReset(_: *handles.PrefixStateOpaque) void {
+    unreachable;
+}
+fn hostStubPrefixStateDigest(_: *handles.PrefixStateOpaque, _: *std.crypto.hash.sha2.Sha256, _: mlx.mlx_stream) err_name.Result(void) {
+    unreachable;
+}
+fn hostStubPrefixRestoreDisk(_: *pc_abi.HotPrefixCacheOpaque, _: *kv_disk_types.DiskTierOpaque, _: *handles.PrefixStateOpaque, _: *KVCache, _: usize, _: []const u32, _: bool, _: kv_disk_types.MediaLimits, _: mlx.mlx_stream) ?pc_abi.LookupResult {
+    unreachable;
+}
+fn hostStubPrefixRestoreEntry(_: *pc_abi.HotPrefixCacheOpaque, _: *handles.PrefixStateOpaque, _: *pc_abi.EntryOpaque, _: usize, _: []const u32) err_name.Result(usize) {
+    unreachable;
+}
+
 fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bool) vtable.PrefixVTable {
     _ = tag;
     const pt = if (host_only and @hasDecl(Mod, "host_prefix_traits")) Mod.host_prefix_traits else Mod.prefix_traits;
@@ -663,13 +664,18 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
 
     if (host_only) {
         return .{
-            .owns_state = has_state,
             .has_cache_state = has_cache,
             .checkpoint_max = pt.checkpoint_max,
             .entry_checkpoint_max = pt.entry_checkpoint_max,
             .lean_points = pt.lean_points,
             .disk_checkpoint_cap = pt.disk_checkpoint_cap,
             .disk_layout_key = pt.disk_layout_key,
+            .state = if (has_state) .{
+                .reset = &hostStubPrefixReset,
+                .state_digest = &hostStubPrefixStateDigest,
+                .restore_disk = &hostStubPrefixRestoreDisk,
+                .restore_entry = &hostStubPrefixRestoreEntry,
+            } else null,
             .restorable_at = pt.restorable_at,
             .request_checkpoint_stride = pt.request_checkpoint_stride,
             .request_capture_stride = pt.request_capture_stride,
@@ -679,7 +685,6 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
     }
 
     return .{
-        .owns_state = has_state,
         .has_cache_state = has_cache,
         .restore_point_model = pt.restore_point_model,
         .ram_backing = pt.ram_backing,
@@ -697,51 +702,53 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
         .head_digest = pt.head_digest,
         .commit_kv_offload_sidecar = if (@hasDecl(P, "commitKvOffloadSidecar")) adapt(*const fn (*TrunkOpaque, *KVCache, ?*const KVCache, usize, *kv_disk_types.DiskTierOpaque, u64, usize, mlx.mlx_stream) void, P.commitKvOffloadSidecar) else null,
         .restore_kv_offload_sidecar = if (@hasDecl(P, "restoreKvOffloadSidecar")) adapt(*const fn (*TrunkOpaque, *KVCache, ?[]trunk_types.SSMCacheEntry, ?*KVCache, *kv_disk_types.DiskTierOpaque, u64, usize, usize, mlx.mlx_stream) err_name.Result(bool), P.restoreKvOffloadSidecar) else null,
-        .reset = if (has_state and pt.reset != null) &struct {
-            fn call(raw: *anyopaque) void {
-                pt.reset.?(@ptrCast(@alignCast(raw)));
-            }
-        }.call else null,
-        .state_digest = if (has_state and pt.state_digest != null) &struct {
-            fn call(raw: *anyopaque, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) err_name.Result(void) {
-                return pt.state_digest.?(@ptrCast(@alignCast(raw)), h, st);
-            }
-        }.call else null,
-        .live_variant = if (has_state and pt.live_variant != null) &struct {
-            fn call(raw: *anyopaque) bool {
-                return pt.live_variant.?(@ptrCast(@alignCast(raw)));
-            }
-        }.call else null,
-        .check_lent = if (has_state and pt.check_lent != null) &struct {
-            fn call(raw: *anyopaque) err_name.Result(void) {
-                return pt.check_lent.?(@ptrCast(@alignCast(raw)));
-            }
-        }.call else null,
-        .handover = if (has_state and pt.handover != null) &struct {
-            fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *anyopaque, st: mlx.mlx_stream) void {
-                pt.handover.?(hc, @ptrCast(@alignCast(raw)), st);
-            }
-        }.call else null,
-        .rollback_live = if (has_state and pt.rollback_live != null) &struct {
-            fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *anyopaque, kc: *KVCache, off: *usize, st: mlx.mlx_stream, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits, rm: ?pc_abi.RamMatch) ?pc_abi.LookupResult {
-                return pt.rollback_live.?(hc, @ptrCast(@alignCast(raw)), kc, off, st, ids, tools, ml, rm);
-            }
-        }.call else null,
-        .plan_disk_restore = if (has_state and pt.plan_disk_restore != null) &struct {
-            fn call(hc: *pc_abi.HotPrefixCacheOpaque, d: *kv_disk_types.DiskTierOpaque, raw: *anyopaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits) ?pc_abi.LookupResult {
-                return pt.plan_disk_restore.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml);
-            }
-        }.call else null,
-        .restore_disk = if (has_state and pt.restore_disk != null) &struct {
-            fn call(hc: *pc_abi.HotPrefixCacheOpaque, d: *kv_disk_types.DiskTierOpaque, raw: *anyopaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits, st: mlx.mlx_stream) ?pc_abi.LookupResult {
-                return pt.restore_disk.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml, st);
-            }
-        }.call else null,
-        .restore_entry = if (has_state and pt.restore_entry != null) &struct {
-            fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *anyopaque, e: *pc_abi.EntryOpaque, cap: usize, ids: []const u32) err_name.Result(usize) {
-                return pt.restore_entry.?(hc, @ptrCast(@alignCast(raw)), e, cap, ids);
-            }
-        }.call else null,
+        .state = if (has_state) .{
+            .reset = &struct {
+                fn call(raw: *handles.PrefixStateOpaque) void {
+                    pt.reset.?(@ptrCast(@alignCast(raw)));
+                }
+            }.call,
+            .state_digest = &struct {
+                fn call(raw: *handles.PrefixStateOpaque, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) err_name.Result(void) {
+                    return pt.state_digest.?(@ptrCast(@alignCast(raw)), h, st);
+                }
+            }.call,
+            .live_variant = if (pt.live_variant != null) &struct {
+                fn call(raw: *handles.PrefixStateOpaque) bool {
+                    return pt.live_variant.?(@ptrCast(@alignCast(raw)));
+                }
+            }.call else null,
+            .check_lent = if (pt.check_lent != null) &struct {
+                fn call(raw: *handles.PrefixStateOpaque) err_name.Result(void) {
+                    return pt.check_lent.?(@ptrCast(@alignCast(raw)));
+                }
+            }.call else null,
+            .handover = if (pt.handover != null) &struct {
+                fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *handles.PrefixStateOpaque, st: mlx.mlx_stream) void {
+                    pt.handover.?(hc, @ptrCast(@alignCast(raw)), st);
+                }
+            }.call else null,
+            .rollback_live = if (pt.rollback_live != null) &struct {
+                fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *handles.PrefixStateOpaque, kc: *KVCache, off: *usize, st: mlx.mlx_stream, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits, rm: ?pc_abi.RamMatch) ?pc_abi.LookupResult {
+                    return pt.rollback_live.?(hc, @ptrCast(@alignCast(raw)), kc, off, st, ids, tools, ml, rm);
+                }
+            }.call else null,
+            .plan_disk_restore = if (pt.plan_disk_restore != null) &struct {
+                fn call(hc: *pc_abi.HotPrefixCacheOpaque, d: *kv_disk_types.DiskTierOpaque, raw: *handles.PrefixStateOpaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits) ?pc_abi.LookupResult {
+                    return pt.plan_disk_restore.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml);
+                }
+            }.call else null,
+            .restore_disk = &struct {
+                fn call(hc: *pc_abi.HotPrefixCacheOpaque, d: *kv_disk_types.DiskTierOpaque, raw: *handles.PrefixStateOpaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_types.MediaLimits, st: mlx.mlx_stream) ?pc_abi.LookupResult {
+                    return pt.restore_disk.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml, st);
+                }
+            }.call,
+            .restore_entry = &struct {
+                fn call(hc: *pc_abi.HotPrefixCacheOpaque, raw: *handles.PrefixStateOpaque, e: *pc_abi.EntryOpaque, cap: usize, ids: []const u32) err_name.Result(usize) {
+                    return pt.restore_entry.?(hc, @ptrCast(@alignCast(raw)), e, cap, ids);
+                }
+            }.call,
+        } else null,
         .live_record = if (has_cache and pt.live_record != null) &struct {
             fn call(raw: *const anyopaque, i: usize) ?traits.LiveRecord {
                 return pt.live_record.?(@ptrCast(@alignCast(raw)), i);
@@ -762,16 +769,53 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
     };
 }
 
+fn hostStubHeadOf(_: *TrunkOpaque, _: bool, _: ?*anyopaque) ?*TrunkOpaque {
+    unreachable;
+}
+fn hostStubCacheActivate(_: *const handles.DraftCacheHandle) void {
+    unreachable;
+}
+fn hostStubCacheStep(_: *const handles.DraftCacheHandle) usize {
+    unreachable;
+}
+fn hostStubCacheKv(_: *const handles.DraftCacheHandle) ?*KVCache {
+    unreachable;
+}
+fn hostStubCacheTruncate(_: *handles.DraftCacheHandle, _: usize, _: mlx.mlx_stream) err_name.Result(void) {
+    unreachable;
+}
+fn hostStubCacheDeinit(_: *handles.DraftCacheHandle) void {
+    unreachable;
+}
+fn hostStubCacheAppendEvalArrays(_: *const handles.DraftCacheHandle, _: mlx.mlx_vector_array) void {
+    unreachable;
+}
+fn hostStubCacheReserve(_: *const handles.DraftCacheHandle, _: trunk_types.Hold, _: mlx.mlx_stream) err_name.Result(void) {
+    unreachable;
+}
+
 fn buildDrafterHost(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable {
     _ = tag;
     const st = if (@hasDecl(Mod, "host_spec_traits")) Mod.host_spec_traits else Mod.spec_traits;
+    const has_head = Mod.SpecTypes.Head != void;
+    const has_cache = Mod.SpecTypes.Cache != void;
     return .{
-        .has_head = Mod.SpecTypes.Head != void,
-        .has_cache = Mod.SpecTypes.Cache != void,
         .kinds = st.kinds,
         .head_kind = st.head_kind,
         .uses_drafter_rounds = st.uses_drafter_rounds,
         .batches_head_rows = st.batches_head_rows,
+        .head = if (has_head) .{
+            .head_of = &hostStubHeadOf,
+        } else null,
+        .cache = if (has_cache) .{
+            .activate = &hostStubCacheActivate,
+            .step = &hostStubCacheStep,
+            .kv = &hostStubCacheKv,
+            .truncate = &hostStubCacheTruncate,
+            .deinit = &hostStubCacheDeinit,
+            .append_eval_arrays = &hostStubCacheAppendEvalArrays,
+            .reserve = &hostStubCacheReserve,
+        } else null,
         .solo_cost_priors = st.solo_cost_priors,
     };
 }
@@ -784,104 +828,107 @@ fn buildDrafter(comptime tag: meta.Tag, comptime Mod: type) vtable.DrafterVTable
     const has_cache = CacheT != void;
     comptime {
         if (has_head and HeadT != *Trunk) @compileError(@tagName(tag) ++ ": Drafter Head must be *Trunk");
+        if (has_head and st.head_of == null) @compileError(@tagName(tag) ++ ": Drafter Head must provide spec_traits.head_of");
     }
 
     return .{
-        .has_head = has_head,
-        .has_cache = has_cache,
         .kinds = st.kinds,
         .head_kind = st.head_kind,
         .uses_drafter_rounds = st.uses_drafter_rounds,
         .batches_head_rows = st.batches_head_rows,
-        .head_of = if (has_head and st.head_of != null) adapt(*const fn (*TrunkOpaque, bool, ?*anyopaque) ?*TrunkOpaque, st.head_of.?) else null,
-        .lookup_only = if (has_head and st.lookup_only != null) adapt(*const fn (*TrunkOpaque) bool, st.lookup_only.?) else null,
-        .module_owned = if (has_head and st.module_owned != null) adapt(*const fn (*TrunkOpaque) bool, st.module_owned.?) else null,
-        .destroy_head = if (has_head and st.destroy_head != null) adapt(*const fn (*TrunkOpaque, std.mem.Allocator) void, st.destroy_head.?) else null,
-        .make_cache = if (has_head and has_cache and st.make_cache != null) &struct {
-            fn call(h: *TrunkOpaque, a: std.mem.Allocator) err_name.Result(handles.DraftCacheHandle) {
-                const r = st.make_cache.?(Trunk.fromOpaque(h), a);
-                if (!r.ok) return .{ .ok = false, .err_ptr = r.err_ptr, .err_len = r.err_len };
-                return .of(handles.DraftCacheHandle.of(tag, r.value));
-            }
-        }.call else null,
-        .cache_activate = if (has_cache) &struct {
-            fn call(c: *const handles.DraftCacheHandle) void {
-                c.as(CacheT).activate();
-            }
-        }.call else null,
-        .cache_step = if (has_cache) &struct {
-            fn call(c: *const handles.DraftCacheHandle) usize {
-                return c.as(CacheT).step();
-            }
-        }.call else null,
-        .cache_kv = if (has_cache) &struct {
-            fn call(c: *const handles.DraftCacheHandle) ?*KVCache {
-                return c.as(CacheT).kv();
-            }
-        }.call else null,
-        .cache_head = if (has_cache and @hasDecl(CacheT, "head")) &struct {
-            fn call(c: *const handles.DraftCacheHandle) ?*TrunkOpaque {
-                return if (c.as(CacheT).head()) |h| h.toOpaque() else null;
-            }
-        }.call else null,
-        .cache_truncate = if (has_cache) &struct {
-            fn call(c: *handles.DraftCacheHandle, len: usize, s: mlx.mlx_stream) err_name.Result(void) {
-                return .from(c.asMut(CacheT).truncate(len, s));
-            }
-        }.call else null,
-        .cache_deinit = if (has_cache) &struct {
-            fn call(c: *handles.DraftCacheHandle) void {
-                c.asMut(CacheT).deinit();
-            }
-        }.call else null,
-        .cache_append_eval_arrays = if (has_cache) &struct {
-            fn call(c: *const handles.DraftCacheHandle, vec: mlx.mlx_vector_array) void {
-                c.as(CacheT).appendEvalArrays(vec);
-            }
-        }.call else null,
-        .cache_rebuilt_from_tail = has_cache and @hasDecl(CacheT, "rebuilt_from_tail") and CacheT.rebuilt_from_tail,
-        .cache_position_drift = if (has_cache and @hasDecl(CacheT, "positionDrift")) &struct {
-            fn call(c: *const handles.DraftCacheHandle, off0: usize) i64 {
-                return c.as(CacheT).positionDrift(off0);
-            }
-        }.call else null,
-        .cache_reserve = if (has_cache) &struct {
-            fn call(c: *const handles.DraftCacheHandle, hold: trunk_types.Hold, s: mlx.mlx_stream) err_name.Result(void) {
-                return .from(c.as(CacheT).reserve(hold, s));
-            }
-        }.call else null,
-        .cache_reseed_after_forced_commit = if (has_cache and @hasDecl(CacheT, "reseedAfterForcedCommit")) &struct {
-            fn call(c: *const handles.DraftCacheHandle) err_name.Result(bool) {
-                c.as(CacheT).reseedAfterForcedCommit() catch |e| return .fail(e);
-                return .of(true);
-            }
-        }.call else null,
-        .forward = if (has_head and has_cache and st.forward != null) &struct {
-            fn call(h: *TrunkOpaque, target: *TrunkOpaque, cache: *handles.DraftCacheHandle, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_types.StepWant, mrope_ctx: ?mtp_types.MropeContext, host_ids: ?[]const u32) err_name.Result(mtp_types.StepOut) {
-                return st.forward.?(Trunk.fromOpaque(h), target, cache.asMut(CacheT), id_arr, hidden, rope_offset, want, mrope_ctx, host_ids);
-            }
-        }.call else null,
-        .append_history = if (has_head and has_cache and st.append_history != null) &struct {
-            fn call(h: *TrunkOpaque, target: *TrunkOpaque, cache: *handles.DraftCacheHandle, token_ids: []const u32, hidden: mlx.mlx_array, rope_offset: c_int, mrope_ctx: ?mtp_types.MropeContext, a: std.mem.Allocator) err_name.Result(void) {
-                return st.append_history.?(Trunk.fromOpaque(h), target, cache.asMut(CacheT), token_ids, hidden, rope_offset, mrope_ctx, a);
-            }
-        }.call else null,
-        .forward_batched_step = if (has_head and has_cache and st.forward_batched_step != null) &struct {
-            fn call(h: *TrunkOpaque, target: *TrunkOpaque, caches: []const *const handles.DraftCacheHandle, rows: []const spec_types.MtpBatchRowView, step_idx: u32, to: u32, want: mtp_types.StepWant, outs: []mtp_types.StepOut) err_name.Result(void) {
-                var arch_caches: [trunk_types.MAX_BATCH_ROWS]*const CacheT = undefined;
-                if (caches.len > arch_caches.len) return .fail(error.MtpBatchTooWide);
-                for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = c.as(CacheT);
-                return st.forward_batched_step.?(Trunk.fromOpaque(h), target, arch_caches[0..caches.len], rows, step_idx, to, want, outs);
-            }
-        }.call else null,
-        .draft_select_batched = if (has_head and st.draft_select_batched != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array), st.draft_select_batched.?) else null,
-        .can_rerank_drafts = if (has_head and st.can_rerank_drafts != null) adapt(*const fn (*TrunkOpaque) bool, st.can_rerank_drafts.?) else null,
-        .draft_select = if (has_head and st.draft_select != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array), st.draft_select.?) else null,
-        .draft_shortlist = if (has_head and st.draft_shortlist != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(?mtp_types.Shortlist), st.draft_shortlist.?) else null,
-        .cost_surface = if (has_head and st.cost_surface != null) adapt(*const fn (*TrunkOpaque, *const TrunkOpaque, KVQuantConfig) spec_kind.MtpCostSurface, st.cost_surface.?) else null,
-        .ev_seed = if (has_head and st.ev_seed != null) adapt(*const fn (*TrunkOpaque) ?spec_types.EvSeed, st.ev_seed.?) else null,
-        .set_ev_seed = if (has_head and st.set_ev_seed != null) adapt(*const fn (*TrunkOpaque, [mtp_types.MAX_DEPTH]f32, u32) void, st.set_ev_seed.?) else null,
-        .local_history_window = if (has_head and st.local_history_window != null) adapt(*const fn (*TrunkOpaque, *const TrunkOpaque) ?spec_types.LocalHistoryWindow, st.local_history_window.?) else null,
+        .head = if (has_head) .{
+            .head_of = adapt(*const fn (*TrunkOpaque, bool, ?*anyopaque) ?*TrunkOpaque, st.head_of.?),
+            .lookup_only = if (st.lookup_only != null) adapt(*const fn (*TrunkOpaque) bool, st.lookup_only.?) else null,
+            .module_owned = if (st.module_owned != null) adapt(*const fn (*TrunkOpaque) bool, st.module_owned.?) else null,
+            .destroy_head = if (st.destroy_head != null) adapt(*const fn (*TrunkOpaque, std.mem.Allocator) void, st.destroy_head.?) else null,
+            .make_cache = if (has_cache and st.make_cache != null) &struct {
+                fn call(h: *TrunkOpaque, a: std.mem.Allocator) err_name.Result(handles.DraftCacheHandle) {
+                    const r = st.make_cache.?(Trunk.fromOpaque(h), a);
+                    if (!r.ok) return .{ .ok = false, .err_ptr = r.err_ptr, .err_len = r.err_len };
+                    return .of(handles.DraftCacheHandle.of(tag, r.value));
+                }
+            }.call else null,
+            .forward = if (has_cache and st.forward != null) &struct {
+                fn call(h: *TrunkOpaque, target: *TrunkOpaque, cache: *handles.DraftCacheHandle, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_int, want: mtp_types.StepWant, mrope_ctx: ?mtp_types.MropeContext, host_ids: ?[]const u32) err_name.Result(mtp_types.StepOut) {
+                    return st.forward.?(Trunk.fromOpaque(h), target, cache.asMut(CacheT), id_arr, hidden, rope_offset, want, mrope_ctx, host_ids);
+                }
+            }.call else null,
+            .append_history = if (has_cache and st.append_history != null) &struct {
+                fn call(h: *TrunkOpaque, target: *TrunkOpaque, cache: *handles.DraftCacheHandle, token_ids: []const u32, hidden: mlx.mlx_array, rope_offset: c_int, mrope_ctx: ?mtp_types.MropeContext, a: std.mem.Allocator) err_name.Result(void) {
+                    return st.append_history.?(Trunk.fromOpaque(h), target, cache.asMut(CacheT), token_ids, hidden, rope_offset, mrope_ctx, a);
+                }
+            }.call else null,
+            .forward_batched_step = if (has_cache and st.forward_batched_step != null) &struct {
+                fn call(h: *TrunkOpaque, target: *TrunkOpaque, caches: []const *const handles.DraftCacheHandle, rows: []const spec_types.MtpBatchRowView, step_idx: u32, to: u32, want: mtp_types.StepWant, outs: []mtp_types.StepOut) err_name.Result(void) {
+                    var arch_caches: [trunk_types.MAX_BATCH_ROWS]*const CacheT = undefined;
+                    if (caches.len > arch_caches.len) return .fail(error.MtpBatchTooWide);
+                    for (caches, arch_caches[0..caches.len]) |c, *dst| dst.* = c.as(CacheT);
+                    return st.forward_batched_step.?(Trunk.fromOpaque(h), target, arch_caches[0..caches.len], rows, step_idx, to, want, outs);
+                }
+            }.call else null,
+            .draft_select_batched = if (st.draft_select_batched != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array), st.draft_select_batched.?) else null,
+            .can_rerank_drafts = if (st.can_rerank_drafts != null) adapt(*const fn (*TrunkOpaque) bool, st.can_rerank_drafts.?) else null,
+            .draft_select = if (st.draft_select != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(mlx.mlx_array), st.draft_select.?) else null,
+            .draft_shortlist = if (st.draft_shortlist != null) adapt(*const fn (*TrunkOpaque, *TrunkOpaque, mlx.mlx_array, ?mlx.mlx_array) err_name.Result(?mtp_types.Shortlist), st.draft_shortlist.?) else null,
+            .cost_surface = if (st.cost_surface != null) adapt(*const fn (*TrunkOpaque, *const TrunkOpaque, KVQuantConfig) spec_kind.MtpCostSurface, st.cost_surface.?) else null,
+            .ev_seed = if (st.ev_seed != null) adapt(*const fn (*TrunkOpaque) ?spec_types.EvSeed, st.ev_seed.?) else null,
+            .set_ev_seed = if (st.set_ev_seed != null) adapt(*const fn (*TrunkOpaque, [mtp_types.MAX_DEPTH]f32, u32) void, st.set_ev_seed.?) else null,
+            .local_history_window = if (st.local_history_window != null) adapt(*const fn (*TrunkOpaque, *const TrunkOpaque) ?spec_types.LocalHistoryWindow, st.local_history_window.?) else null,
+        } else null,
+        .cache = if (has_cache) .{
+            .activate = &struct {
+                fn call(c: *const handles.DraftCacheHandle) void {
+                    c.as(CacheT).activate();
+                }
+            }.call,
+            .step = &struct {
+                fn call(c: *const handles.DraftCacheHandle) usize {
+                    return c.as(CacheT).step();
+                }
+            }.call,
+            .kv = &struct {
+                fn call(c: *const handles.DraftCacheHandle) ?*KVCache {
+                    return c.as(CacheT).kv();
+                }
+            }.call,
+            .head = if (@hasDecl(CacheT, "head")) &struct {
+                fn call(c: *const handles.DraftCacheHandle) ?*TrunkOpaque {
+                    return if (c.as(CacheT).head()) |h| h.toOpaque() else null;
+                }
+            }.call else null,
+            .truncate = &struct {
+                fn call(c: *handles.DraftCacheHandle, len: usize, s: mlx.mlx_stream) err_name.Result(void) {
+                    return .from(c.asMut(CacheT).truncate(len, s));
+                }
+            }.call,
+            .deinit = &struct {
+                fn call(c: *handles.DraftCacheHandle) void {
+                    c.asMut(CacheT).deinit();
+                }
+            }.call,
+            .append_eval_arrays = &struct {
+                fn call(c: *const handles.DraftCacheHandle, vec: mlx.mlx_vector_array) void {
+                    c.as(CacheT).appendEvalArrays(vec);
+                }
+            }.call,
+            .rebuilt_from_tail = @hasDecl(CacheT, "rebuilt_from_tail") and CacheT.rebuilt_from_tail,
+            .position_drift = if (@hasDecl(CacheT, "positionDrift")) &struct {
+                fn call(c: *const handles.DraftCacheHandle, off0: usize) i64 {
+                    return c.as(CacheT).positionDrift(off0);
+                }
+            }.call else null,
+            .reserve = &struct {
+                fn call(c: *const handles.DraftCacheHandle, hold: trunk_types.Hold, s: mlx.mlx_stream) err_name.Result(void) {
+                    return .from(c.as(CacheT).reserve(hold, s));
+                }
+            }.call,
+            .reseed_after_forced_commit = if (@hasDecl(CacheT, "reseedAfterForcedCommit")) &struct {
+                fn call(c: *const handles.DraftCacheHandle) err_name.Result(bool) {
+                    c.as(CacheT).reseedAfterForcedCommit() catch |e| return .fail(e);
+                    return .of(true);
+                }
+            }.call else null,
+        } else null,
         .drafter_diag = st.drafter_diag,
         .stage_block = st.stage_block,
         .solo_cost_priors = st.solo_cost_priors,
@@ -902,10 +949,16 @@ fn hostStubTowerForward(_: *anyopaque, _: mlx.mlx_array, _: u32, _: u32) err_nam
 fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bool) vtable.MediaVTable {
     const M = Mod.media;
     const TowerT = M.Tower;
+    const has_dyn_vision = @hasDecl(M, "hasVisionWeights") or @hasDecl(M, "visionAttachBytes") or @hasDecl(M, "attachTower") or @hasDecl(M, "initDryTowerForPlan");
     comptime {
         const expected = meta.mediaModeOf(tag);
         if (!std.mem.eql(u8, @tagName(M.mode), @tagName(expected))) {
             @compileError(@tagName(tag) ++ ": media.mode disagrees with src/arch/meta.zig");
+        }
+        if (has_dyn_vision) {
+            if (!@hasDecl(M, "hasVisionWeights") or !@hasDecl(M, "visionAttachBytes")) {
+                @compileError(@tagName(tag) ++ ": dynamic vision requires both media.hasVisionWeights and media.visionAttachBytes");
+            }
         }
     }
     return .{
@@ -929,28 +982,30 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
                 a.destroy(p);
             }
         }.call,
-        .has_vision_weights = if (@hasDecl(M, "hasVisionWeights")) &M.hasVisionWeights else null,
-        .vision_attach_bytes = if (@hasDecl(M, "visionAttachBytes")) &M.visionAttachBytes else null,
-        .attach_tower = if (!host_only and @hasDecl(M, "attachTower")) &struct {
-            fn call(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, cfg: ModelConfig) err_name.Result(*anyopaque) {
-                const p = a.create(TowerT) catch |e| return .fail(e);
-                p.* = M.attachTower(io, a, model_dir, cfg) catch |e| {
-                    a.destroy(p);
-                    return .fail(e);
-                };
-                return .of(@ptrCast(p));
-            }
-        }.call else null,
-        .init_dry_tower_for_plan = if (!host_only and @hasDecl(M, "initDryTowerForPlan")) &struct {
-            fn call(a: std.mem.Allocator, cfg: ModelConfig) err_name.Result(*anyopaque) {
-                const p = a.create(TowerT) catch |e| return .fail(e);
-                p.* = M.initDryTowerForPlan(a, cfg) catch |e| {
-                    a.destroy(p);
-                    return .fail(e);
-                };
-                return .of(@ptrCast(p));
-            }
-        }.call else null,
+        .dynamic_vision = if (has_dyn_vision) .{
+            .has_vision_weights = &M.hasVisionWeights,
+            .vision_attach_bytes = &M.visionAttachBytes,
+            .attach_tower = if (!host_only and @hasDecl(M, "attachTower")) &struct {
+                fn call(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, cfg: ModelConfig) err_name.Result(*anyopaque) {
+                    const p = a.create(TowerT) catch |e| return .fail(e);
+                    p.* = M.attachTower(io, a, model_dir, cfg) catch |e| {
+                        a.destroy(p);
+                        return .fail(e);
+                    };
+                    return .of(@ptrCast(p));
+                }
+            }.call else null,
+            .init_dry_tower_for_plan = if (!host_only and @hasDecl(M, "initDryTowerForPlan")) &struct {
+                fn call(a: std.mem.Allocator, cfg: ModelConfig) err_name.Result(*anyopaque) {
+                    const p = a.create(TowerT) catch |e| return .fail(e);
+                    p.* = M.initDryTowerForPlan(a, cfg) catch |e| {
+                        a.destroy(p);
+                        return .fail(e);
+                    };
+                    return .of(@ptrCast(p));
+                }
+            }.call else null,
+        } else null,
         .tower_own_stream = if (!host_only and @hasDecl(TowerT, "ownStream")) &struct {
             fn call(raw: *const anyopaque) ?mlx.mlx_stream {
                 const p: *const TowerT = @ptrCast(@alignCast(raw));
@@ -1011,10 +1066,8 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .mrope_positions = if (@hasDecl(M, "mropePositions")) adapt(*const fn (std.mem.Allocator, []const u32, []const chat.ImageData, []const chat.VideoData, *const ModelConfig) err_name.Result(config_types.Mrope), M.mropePositions) else null,
         .plan_image = if (@hasDecl(M, "planImage")) &M.planImage else null,
         .resize = if (@hasDecl(M, "resize")) &M.resize else null,
-        .has_decode_image = @hasDecl(M, "decodeImage"),
         .decode_image = if (@hasDecl(M, "decodeImage")) &M.decodeImage else null,
         .normalize_chw = if (@hasDecl(M, "normalizeChw")) adapt(*const fn (std.mem.Allocator, chat.VisionPreproc, []f32, []const u8, u32, u32, u32, u32, u32) err_name.Result(void), M.normalizeChw) else null,
-        .has_video_resize = @hasDecl(M, "videoResize"),
         .video_resize = if (@hasDecl(M, "videoResize")) &M.videoResize else null,
         .test_config = if (build_options.test_seams and @hasDecl(M, "testConfig")) &M.testConfig else null,
         .quant_group_at_load = if (@hasDecl(M, "quantGroupAtLoad")) &M.quantGroupAtLoad else null,

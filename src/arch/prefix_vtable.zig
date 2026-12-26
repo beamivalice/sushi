@@ -106,14 +106,14 @@ pub const PrefixDiskVTable = struct {
 pub const PrefixEntry = struct {
     tag: Tag,
     adopt_spec_head: ?*const fn (*TrunkOpaque, pc_abi.SpecAdopt, *const pc_abi.SpecSnapOpaque, *usize) ?usize = null,
-    reset: ?*const fn (*anyopaque) void = null,
-    live_variant: ?*const fn (*anyopaque) bool = null,
-    check_lent: ?*const fn (*anyopaque) err_name.Result(void) = null,
-    handover: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, mlx.mlx_stream) void = null,
-    rollback_live: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_types.MediaLimits, ?pc_abi.RamMatch) ?pc_abi.LookupResult = null,
-    plan_disk_restore: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *anyopaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits) ?pc_abi.LookupResult = null,
-    restore_disk: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *anyopaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits, mlx.mlx_stream) ?pc_abi.LookupResult = null,
-    restore_entry: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, *pc_abi.EntryOpaque, usize, []const u32) err_name.Result(usize) = null,
+    reset: ?*const fn (*handles.PrefixStateOpaque) void = null,
+    live_variant: ?*const fn (*handles.PrefixStateOpaque) bool = null,
+    check_lent: ?*const fn (*handles.PrefixStateOpaque) err_name.Result(void) = null,
+    handover: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, mlx.mlx_stream) void = null,
+    rollback_live: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_types.MediaLimits, ?pc_abi.RamMatch) ?pc_abi.LookupResult = null,
+    plan_disk_restore: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *handles.PrefixStateOpaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits) ?pc_abi.LookupResult = null,
+    restore_disk: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *handles.PrefixStateOpaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits, mlx.mlx_stream) ?pc_abi.LookupResult = null,
+    restore_entry: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, *pc_abi.EntryOpaque, usize, []const u32) err_name.Result(usize) = null,
     live_record: ?*const fn (*const anyopaque, usize) ?LiveRecord = null,
     aux: ?*const PrefixAuxVTable = null,
     disk: ?*const PrefixDiskVTable = null,
@@ -140,7 +140,7 @@ pub fn registerAll(entries: []const *const PrefixEntry) void {
                 tbl.aux = null;
                 tbl.disk = null;
                 for (entries) |pe| {
-                    tbl.entries[@intFromEnum(pe.tag)] = @ptrCast(pe);
+                    tbl.entries[@backingInt(pe.tag)] = @ptrCast(pe);
                     if (tbl.aux == null and pe.aux != null) tbl.aux = @ptrCast(pe.aux.?);
                     if (tbl.disk == null and pe.disk != null) tbl.disk = @ptrCast(pe.disk.?);
                 }
@@ -183,13 +183,13 @@ fn ensureRegisteredSlow(tbl: *vtable_cell.PrefixTableRaw) void {
 
 pub fn get(tag: Tag) *const PrefixEntry {
     ensureRegistered();
-    const ptr = vtable_cell.prefix_table_cell.get().entries[@intFromEnum(tag)] orelse @panic("unregistered arch prefix vtable");
+    const ptr = vtable_cell.prefix_table_cell.get().entries[@backingInt(tag)] orelse @panic("unregistered arch prefix vtable");
     return @ptrCast(@alignCast(ptr));
 }
 
 pub fn getOpt(tag: Tag) ?*const PrefixEntry {
     ensureRegistered();
-    const ptr = vtable_cell.prefix_table_cell.get().entries[@intFromEnum(tag)] orelse return null;
+    const ptr = vtable_cell.prefix_table_cell.get().entries[@backingInt(tag)] orelse return null;
     return @ptrCast(@alignCast(ptr));
 }
 
