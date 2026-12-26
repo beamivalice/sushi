@@ -36,6 +36,7 @@ pub const State = struct {
             dsv41_stream.stqStreamDestroy(allocator, st);
             self.stq_experts = null;
         }
+        self.group_sched.deinit();
         self.group_sched = .{};
     }
 

@@ -414,6 +414,22 @@ const GroupTraits = struct {
         /// Non-blocking early Engram Table 0 warm-up launched before grouped DSpark; finished in `deinit`.
         engram_warm: ?*@import("dsv41_engram.zig").Prefetch = null,
 
+        pub fn reset(self: *DraftScope) void {
+            self.n_dspark_blocks = 0;
+            @memset(&self.ids_len, 0);
+            @memset(&self.dspark_drafts, 0);
+            @memset(&self.block_idx, null);
+            @memset(&self.is_copy, false);
+            @memset(&self.copy_strong, false);
+            @memset(&self.predraft_gated, false);
+            @memset(&self.slot_draft_idx, null);
+            self.n_drafting = 0;
+            self.draft_ns = 0;
+            self.planned = false;
+            self.wide = null;
+            self.engram_warm = null;
+        }
+
         pub fn deinit(self: *DraftScope) void {
             if (self.engram_warm) |pf| pf.finish();
             self.engram_warm = null;

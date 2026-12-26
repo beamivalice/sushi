@@ -298,6 +298,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State, _: std.mem.Allocator) void {
         if (self.model) |m| types.callCore("modelDeinit", .{m});
+        self.group_sched.deinit();
         self.* = .{};
     }
 

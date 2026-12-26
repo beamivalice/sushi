@@ -318,8 +318,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
     const cols = hs.cols();
     const n_layers = hs.n_layers;
     if (n_layers != m.engrams.len or cols > engram.MAX_COLS) return;
-    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
-    const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
+    const all_ids = m.ensureEngramPrefetchIds(total_rows * n_layers * cols) orelse return;
     var off: usize = 0;
     for (ps) |p| {
         @memcpy(all_ids[off..][0..p.rows.len], p.rows);
@@ -353,8 +352,7 @@ fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, to
     if (m.engram_pool == null) {
         // No shared pool: a standalone-thread prefetch still overlaps the embedding work.
     }
-    var all_ids_buf: [JOINED_NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
-    const all_ids = all_ids_buf[0 .. total_rows * n_layers * cols];
+    const all_ids = m.ensureEngramPrefetchIds(total_rows * n_layers * cols) orelse return;
     var off: usize = 0;
     for (segs) |sg| {
         const st = sg.request.state orelse return;

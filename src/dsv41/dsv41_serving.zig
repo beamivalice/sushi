@@ -1318,9 +1318,23 @@ pub fn warmJoinedEngramEarly(
     if (n_layers == 0 or n_layers != m.engrams.len or cols == 0 or cols > dsv41_engram.MAX_COLS) return null;
 
     const max_warm_rows = dsv41_weights.JOINED_NARROW_ROWS;
+    var cap_rows: usize = 0;
+    var max_take: usize = 0;
+    for (reqs, token_slices) |req, toks| {
+        if (toks.len == 0 or cap_rows >= max_warm_rows) continue;
+        if (req.state == null) continue;
+        const take = @min(toks.len, max_warm_rows - cap_rows);
+        cap_rows += take;
+        if (take > max_take) max_take = take;
+    }
+    if (cap_rows == 0) return null;
+
+    const mine_len = cap_rows * cols;
+    const row_len = max_take * n_layers * cols;
+    const scratch = m.ensureEngramPrefetchIds(mine_len + row_len) orelse return null;
+    const mine_buf = scratch[0..mine_len];
+    const row_buf = scratch[mine_len..][0..row_len];
     var comp_buf: [max_warm_rows]u32 = undefined;
-    var row_buf: [max_warm_rows * dsv41_config.max_engram * dsv41_engram.MAX_COLS]u32 = undefined;
-    var mine_buf: [max_warm_rows * dsv41_engram.MAX_COLS]u32 = undefined;
     var total_rows: usize = 0;
 
     for (reqs, token_slices) |req, toks| {
@@ -2968,6 +2982,8 @@ test "dsv41 serving: warmJoinedEngramEarly gates on pool/cache and warms RowCach
     m.hash = hash;
     m.token_map = &token_map;
     m.engram_pool = null;
+    m.engram_prefetch_ids = &.{};
+    defer t.allocator.free(m.engram_prefetch_ids);
     m.decode_engram_ahead = true;
     m.tap = null;
     m.profile = null;

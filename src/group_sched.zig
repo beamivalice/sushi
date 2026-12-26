@@ -459,6 +459,15 @@ pub fn BlockDraftScope(comptime Draft: type) type {
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
 
+        pub fn reset(self: *@This()) void {
+            self.n_copy = 0;
+            @memset(&self.predraft_gated, false);
+            @memset(&self.slot_max_d, 0);
+            @memset(&self.slot_draft_idx, null);
+            self.n_drafting = 0;
+            self.draft_ns = 0;
+        }
+
         pub fn deinit(self: *@This()) void {
             for (self.blocks[self.n_copy..self.n_drafting]) |*b| b.deinit();
             self.n_drafting = 0;
@@ -1745,6 +1754,220 @@ pub fn Runtime(comptime Traits: type) type {
             }
         }
 
+        /// Persistent inference-thread scratch owned by `GroupSchedState.scratch` (heap-allocated
+        /// once on the first grouped tick and freed via `GroupSchedState.deinit`), keeping all
+        /// `[max_rows]` arrays and `Traits.DraftScope` off the `groupForward` stack frame.
+        const GroupScratch = struct {
+            draft_scope: Traits.DraftScope,
+            prob_buf: [max_rows][max_rows]f32,
+            reqs: [max_rows]Traits.Request,
+            wants_draft: [max_rows]bool,
+            min_rows_slot: [max_rows]usize,
+            max_rows_slot: [max_rows]usize,
+            prob_slices: [max_rows][]const f32,
+            desired_rows: [max_rows]usize,
+            alloc_census: group_policy.AllocCensus,
+            perm: [max_rows]usize,
+            final_rows: [max_rows]usize,
+            plain_ids: [max_rows][1]u32,
+            seg_ids: [max_rows][]const u32,
+            opened_ctxs: [max_rows]?*ForwardCtx,
+            views: [max_rows]mlx.mlx_array,
+            verify_slot_idx: [max_rows]usize,
+            verify_reqs: [max_rows]Traits.Request,
+            verify_ctxs: [max_rows]*ForwardCtx,
+            slot_verify_idx: [max_rows]?usize,
+            verify_heads: [max_rows]mlx.mlx_array,
+            verify_logits: [max_rows]mlx.mlx_array,
+            verify_ids: [max_rows][]const u32,
+            plain_slot_idx: [max_rows]usize,
+            plain_logits: [max_rows]mlx.mlx_array,
+            slot_plain_idx: [max_rows]?usize,
+            verdicts: [max_rows]Traits.Rounds.Verdict,
+            accepteds: [max_rows]usize,
+            plain_tokens: [max_rows]i32,
+            results: [max_rows]Generator.DrafterStepResult,
+            committed_confs: [max_rows][]const f32,
+            predraft_flags: [max_rows]bool,
+
+            fn destroyOpaque(raw: *anyopaque, alloc: std.mem.Allocator) void {
+                const self: *GroupScratch = @ptrCast(@alignCast(raw));
+                alloc.destroy(self);
+            }
+        };
+
+        fn allocScratch(gs: *group_policy.GroupSchedState, allocator: std.mem.Allocator) !*GroupScratch {
+            const p = try allocator.create(GroupScratch);
+            gs.scratch = .{
+                .ptr = p,
+                .deinit_fn = GroupScratch.destroyOpaque,
+                .allocator = allocator,
+            };
+            return p;
+        }
+
+        inline fn acquireScratch(gs: *group_policy.GroupSchedState, allocator: std.mem.Allocator) !*GroupScratch {
+            if (gs.scratch.ptr) |raw| return @ptrCast(@alignCast(raw));
+            return @call(.never_inline, allocScratch, .{ gs, allocator });
+        }
+
+        fn finishPlainFallbackAfterDraft(
+            sch: BatchCtx,
+            allocator: std.mem.Allocator,
+            xfm: *Trunk,
+            gs: *group_policy.GroupSchedState,
+            batch: []*Slot,
+            next_tokens: []const u32,
+            ctxs: []const *ForwardCtx,
+            sc: *GroupScratch,
+            n: usize,
+            all_copy: bool,
+            copy_only_gate: bool,
+            draft_ns: u64,
+            draft_ms: f64,
+            epoch_moved: bool,
+            allow_plain: bool,
+            template_cap_blocked: bool,
+        ) ![]mlx.mlx_array {
+            for (batch, 0..) |slot, i| {
+                if (slot.decodeState()) |gen| if (gen.drafter_on) {
+                    const slot_is_copy = if (sc.draft_scope.slot_draft_idx[i]) |d|
+                        (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false)
+                    else
+                        false;
+                    if (!slot_is_copy) {
+                        if (sc.draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                            gen.drafter_policy.observeGroupPlainPrune();
+                        }
+                        if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
+                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                                Traits.onPlainSlotAfterDraft(gen, sc.draft_scope.slot_draft_idx[i], sc.prob_slices[i]);
+                            }
+                        }
+                    }
+                };
+            }
+            const lookup_plain = all_copy and !copy_only_gate;
+            const res = try @call(.never_inline, plainBatchedForwardTimedWithKind, .{
+                sch,
+                allocator,
+                xfm,
+                batch,
+                next_tokens,
+                ctxs,
+                allow_plain or copy_only_gate,
+                @as(?f64, if (all_copy or copy_only_gate) null else draft_ms),
+                lookup_plain,
+                false,
+                epoch_moved or anyEpochMoved(batch),
+            });
+            const predraft_slice: ?[]const bool = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) blk: {
+                for (0..n) |i| sc.predraft_flags[i] = sc.draft_scope.predraftGated(i);
+                break :blk sc.predraft_flags[0..n];
+            } else null;
+            recordGroupPlainPostDraftWithSuppression(
+                batch,
+                sc.draft_scope.slot_draft_idx[0..n],
+                sc.max_rows_slot[0..n],
+                sc.desired_rows[0..n],
+                &sc.alloc_census,
+                draft_ns + res.plain_ns,
+                template_cap_blocked,
+                if (copy_only_gate) sc.wants_draft[0..n] else null,
+                predraft_slice,
+            );
+            return res.out;
+        }
+
+        fn finishZeroVerifyPlain(
+            allocator: std.mem.Allocator,
+            xfm: *Trunk,
+            gs: *group_policy.GroupSchedState,
+            batch: []*Slot,
+            ctxs: []const *ForwardCtx,
+            sc: *GroupScratch,
+            n: usize,
+            cap: usize,
+            planned: bool,
+            fwd_anchor: mlx.mlx_array,
+            verify_timer: *io_util.Stopwatch,
+            draft_ns: u64,
+            draft_ms: f64,
+            verify_fill_ms: ?f64,
+            any_forced: bool,
+            all_copy: bool,
+            copy_only_gate: bool,
+            epoch_moved: bool,
+        ) ![]mlx.mlx_array {
+            var can_fuse_all = plainFusionAllowed(planned, cap, n);
+            if (can_fuse_all) {
+                for (batch, 0..) |slot, i| {
+                    if (!canFusePlainSlot(slot, planned)) {
+                        can_fuse_all = false;
+                        break;
+                    }
+                    sc.plain_slot_idx[i] = i;
+                    sc.plain_logits[i] = sc.views[i];
+                }
+            }
+            if (can_fuse_all) {
+                try @call(.never_inline, evalGroupVerdictsWithPlain, .{
+                    xfm,
+                    batch,
+                    @as([]const usize, &.{}),
+                    @as([]const mlx.mlx_array, &.{}),
+                    @as([]const []const u32, &.{}),
+                    sc.plain_slot_idx[0..n],
+                    sc.plain_logits[0..n],
+                    planned,
+                    @as([]Traits.Rounds.Verdict, &.{}),
+                    @as(?[]usize, null),
+                    sc.plain_tokens[0..n],
+                });
+            } else {
+                const eval_target = if (fwd_anchor.ctx != null) fwd_anchor else sc.views[0];
+                try mlx.check(mlx.mlx_array_eval(eval_target));
+            }
+            const verify_ns = verify_timer.read();
+            const out = try allocator.alloc(mlx.mlx_array, n);
+            if (comptime !build_options.test_seams) {
+                const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
+                const moved = epoch_moved or anyEpochMoved(batch);
+                observeZeroVerifyPlain(gs, n, verify_ms, draft_ms, verify_fill_ms, any_forced, all_copy, copy_only_gate, moved);
+            }
+            for (batch, ctxs, sc.reqs[0..n], 0..) |slot, ctx, req, i| {
+                ctx.cache.step = Traits.requestPos(req).?;
+                if (can_fuse_all) slot.setFusedSample(sc.plain_tokens[i]);
+                out[i] = sc.views[i];
+                sc.views[i] = mlx.mlx_array_new();
+                if (slot.decodeState()) |gen| if (gen.drafter_on) {
+                    const slot_is_copy = if (sc.draft_scope.slot_draft_idx[i]) |d|
+                        (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false)
+                    else
+                        false;
+                    if (!slot_is_copy) {
+                        if (sc.draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                            gen.drafter_policy.observeGroupPlainPrune();
+                        }
+                        if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
+                            Traits.onPlainSlotAfterDraft(gen, sc.draft_scope.slot_draft_idx[i], sc.prob_slices[i]);
+                        }
+                    }
+                    gen.drafter_stats.group_refused_drafts += sc.alloc_census.refused_drafts[i];
+                    gen.drafter_stats.group_refused_exp_tok += sc.alloc_census.refused_exp_tok[i];
+                    const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) sc.draft_scope.predraftGated(i) else false;
+                    const plain_reason: group_policy.PlainReason = if (copy_only_gate and sc.wants_draft[i] and sc.draft_scope.slot_draft_idx[i] == null)
+                        .gate
+                    else if (is_predraft_gated and sc.draft_scope.slot_draft_idx[i] == null)
+                        .gain
+                    else
+                        group_policy.classifyGroupPlain(sc.draft_scope.slot_draft_idx[i], sc.max_rows_slot[i], sc.alloc_census.cap_blocked_first_draft[i]);
+                    recordGroupPlainSlot(gen, draft_ns + verify_ns, plain_reason);
+                };
+            }
+            return out;
+        }
+
         pub fn groupForward(
             sch: BatchCtx,
             allocator: std.mem.Allocator,
@@ -1762,7 +1985,8 @@ pub fn Runtime(comptime Traits: type) type {
             const epoch_moved = anyEpochMoved(batch.*);
 
             if (!Traits.groupFitsCap(m, cap, n)) {
-                return plainBatchedForward(
+                const reason: group_policy.PlainReason = if (Traits.draftBlockLen(m) == 0) .ineligible else .cap;
+                return @call(.never_inline, plainBatchedForward, .{
                     sch,
                     allocator,
                     xfm,
@@ -1770,26 +1994,26 @@ pub fn Runtime(comptime Traits: type) type {
                     next_tokens,
                     ctxs,
                     false,
-                    null,
+                    @as(?f64, null),
                     epoch_moved,
-                    if (Traits.draftBlockLen(m) == 0) .ineligible else .cap,
-                );
+                    reason,
+                });
             }
 
-            var reqs: [max_rows]Traits.Request = undefined;
-            var wants_draft: [max_rows]bool = @splat(false);
+            const sc = try acquireScratch(gs, allocator);
+            @memset(sc.wants_draft[0..n], false);
             var n_elig: usize = 0;
             var any_forced = false;
             for (batch.*, ctxs, 0..) |slot, ctx, i| {
-                reqs[i] = Traits.requestOf(ctx) orelse return Traits.NoRequestErr;
+                sc.reqs[i] = Traits.requestOf(ctx) orelse return Traits.NoRequestErr;
                 const gen = slot.decodeState() orelse continue;
-                if (!Traits.slotReadyToDraft(m, gen, ctx, reqs[i])) continue;
-                wants_draft[i] = true;
+                if (!Traits.slotReadyToDraft(m, gen, ctx, sc.reqs[i])) continue;
+                sc.wants_draft[i] = true;
                 n_elig += 1;
                 if (slotForcesDraft(gen)) any_forced = true;
             }
             if (n_elig == 0) {
-                return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, null, epoch_moved, .ineligible);
+                return @call(.never_inline, plainBatchedForward, .{ sch, allocator, xfm, batch.*, next_tokens, ctxs, false, @as(?f64, null), epoch_moved, group_policy.PlainReason.ineligible });
             }
 
             // Clear any stale `.plain` cooldown inherited from an earlier low-acceptance batch when batch
@@ -1800,23 +2024,23 @@ pub fn Runtime(comptime Traits: type) type {
             // architectures with grouped copy-drafting still probe free context-copy matches without running the stage drafter.
             const copy_only_gate = gate_plain and gs.copyOnlyAllowedDuringPlain(n) and @hasDecl(Traits, "draftGroupWithCopy");
             if (gate_plain and !copy_only_gate) {
-                return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, null, epoch_moved, .gate);
+                return @call(.never_inline, plainBatchedForward, .{ sch, allocator, xfm, batch.*, next_tokens, ctxs, true, @as(?f64, null), epoch_moved, group_policy.PlainReason.gate });
             }
 
             gs.predraft_probed = false;
             gs.tick_all_copy = false;
             gs.tick_predraft_skip = false;
-            var draft_scope: Traits.DraftScope = .{};
-            defer draft_scope.deinit();
+            sc.draft_scope.reset();
+            defer sc.draft_scope.deinit();
             const draft_fallback = if (comptime @hasDecl(Traits, "draftGroupWithCopy"))
-                try Traits.draftGroupWithCopy(sch, allocator, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, copy_only_gate, &draft_scope)
+                try Traits.draftGroupWithCopy(sch, allocator, xfm, m, gs, batch.*, ctxs, sc.reqs[0..n], sc.wants_draft[0..n], cap, copy_only_gate, &sc.draft_scope)
             else
-                try Traits.draftGroup(sch, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, &draft_scope);
+                try Traits.draftGroup(sch, xfm, m, gs, batch.*, ctxs, sc.reqs[0..n], sc.wants_draft[0..n], cap, &sc.draft_scope);
             if (draft_fallback) |fallback_reason| {
                 const predraft_skip = gs.tick_predraft_skip and !copy_only_gate;
                 gs.tick_predraft_skip = false;
                 if (predraft_skip) {
-                    const res = try plainBatchedForwardTimedWithKind(
+                    const res = try @call(.never_inline, plainBatchedForwardTimedWithKind, .{
                         sch,
                         allocator,
                         xfm,
@@ -1824,17 +2048,18 @@ pub fn Runtime(comptime Traits: type) type {
                         next_tokens,
                         ctxs,
                         true,
-                        null,
+                        @as(?f64, null),
                         false,
                         true,
                         epoch_moved,
-                    );
+                    });
                     if (Traits.hasDrafter(xfm)) {
                         recordPlainBatch(Traits.modelOf(xfm), batch.*, ctxs, res.plain_ns, fallback_reason);
                     }
                     return res.out;
                 }
-                return plainBatchedForward(
+                const reason: group_policy.PlainReason = if (copy_only_gate) .gate else fallback_reason;
+                return @call(.never_inline, plainBatchedForward, .{
                     sch,
                     allocator,
                     xfm,
@@ -1842,58 +2067,57 @@ pub fn Runtime(comptime Traits: type) type {
                     next_tokens,
                     ctxs,
                     copy_only_gate,
-                    null,
+                    @as(?f64, null),
                     epoch_moved,
-                    if (copy_only_gate) .gate else fallback_reason,
-                );
+                    reason,
+                });
             }
-            const all_copy = if (comptime @hasDecl(Traits.DraftScope, "allCopy")) draft_scope.allCopy() else false;
+            const all_copy = if (comptime @hasDecl(Traits.DraftScope, "allCopy")) sc.draft_scope.allCopy() else false;
             gs.tick_all_copy = all_copy;
-            const draft_ns = draft_scope.draft_ns;
+            const draft_ns = sc.draft_scope.draft_ns;
             const draft_ms: f64 = @as(f64, @floatFromInt(draft_ns)) / 1e6;
 
             // Allocate verify widths across all slots by calibrated confidence marginal gain (exact greedy knapsack).
-            var min_rows_slot: [max_rows]usize = @splat(1);
-            var max_rows_slot: [max_rows]usize = @splat(1);
-            var prob_buf: [max_rows][max_rows]f32 = undefined;
-            var prob_slices: [max_rows][]const f32 = @splat(&.{});
-            var desired_rows: [max_rows]usize = @splat(1);
+            @memset(sc.min_rows_slot[0..n], 1);
+            @memset(sc.max_rows_slot[0..n], 1);
+            @memset(sc.prob_slices[0..n], &.{});
+            @memset(sc.desired_rows[0..n], 1);
             Traits.fillSlotBounds(
                 m,
                 gs,
                 batch.*,
-                &draft_scope,
+                &sc.draft_scope,
                 cap,
                 n,
-                min_rows_slot[0..n],
-                max_rows_slot[0..n],
-                &prob_buf,
-                prob_slices[0..n],
-                desired_rows[0..n],
+                sc.min_rows_slot[0..n],
+                sc.max_rows_slot[0..n],
+                &sc.prob_buf,
+                sc.prob_slices[0..n],
+                sc.desired_rows[0..n],
             );
 
-            var alloc_census: group_policy.AllocCensus = .{};
+            @memset(&sc.alloc_census.refused_drafts, 0);
+            @memset(&sc.alloc_census.refused_exp_tok, 0);
+            @memset(&sc.alloc_census.cap_blocked_first_draft, false);
             if (comptime !(Traits.uniform_widths_in_test and build_options.test_seams)) {
                 if (comptime @hasDecl(Traits, "allocateWidths")) {
-                    Traits.allocateWidths(&gs.cost, n, cap, min_rows_slot[0..n], max_rows_slot[0..n], prob_slices[0..n], desired_rows[0..n], &alloc_census);
+                    Traits.allocateWidths(&gs.cost, n, cap, sc.min_rows_slot[0..n], sc.max_rows_slot[0..n], sc.prob_slices[0..n], sc.desired_rows[0..n], &sc.alloc_census);
                 } else group_policy.allocateGroupWidthsWithCensus(
                     n,
                     cap,
                     gs.cost.plainAt(n),
                     gs.cost.row_ms,
-                    min_rows_slot[0..n],
-                    max_rows_slot[0..n],
-                    prob_slices[0..n],
-                    desired_rows[0..n],
-                    &alloc_census,
+                    sc.min_rows_slot[0..n],
+                    sc.max_rows_slot[0..n],
+                    sc.prob_slices[0..n],
+                    sc.desired_rows[0..n],
+                    &sc.alloc_census,
                 );
             }
 
-            var perm: [max_rows]usize = undefined;
-            var final_rows: [max_rows]usize = @splat(1);
             for (0..n) |i| {
-                perm[i] = i;
-                final_rows[i] = desired_rows[i];
+                sc.perm[i] = i;
+                sc.final_rows[i] = sc.desired_rows[i];
             }
             if (comptime @hasDecl(Traits, "finalizeWidths")) {
                 switch (Traits.finalizeWidths(
@@ -1902,101 +2126,69 @@ pub fn Runtime(comptime Traits: type) type {
                     n,
                     cap,
                     any_forced,
-                    min_rows_slot[0..n],
-                    max_rows_slot[0..n],
-                    prob_slices[0..n],
-                    desired_rows[0..n],
-                    perm[0..n],
-                    final_rows[0..n],
+                    sc.min_rows_slot[0..n],
+                    sc.max_rows_slot[0..n],
+                    sc.prob_slices[0..n],
+                    sc.desired_rows[0..n],
+                    sc.perm[0..n],
+                    sc.final_rows[0..n],
                 )) {
                     .proceed => {},
                     .plain_fallback => |fb| {
-                        for (batch.*, 0..) |slot, i| {
-                            if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                                const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
-                                    (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
-                                else
-                                    false;
-                                if (!slot_is_copy) {
-                                    if (draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
-                                        gen.drafter_policy.observeGroupPlainPrune();
-                                    }
-                                    if (gs.cost.stream_mode or (comptime @hasDecl(Traits, "resident_predraft") and Traits.resident_predraft)) {
-                                        if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                                            Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
-                                        }
-                                    }
-                                }
-                            };
-                        }
-                        const lookup_plain = all_copy and !copy_only_gate;
-                        const res = try plainBatchedForwardTimedWithKind(
+                        return @call(.never_inline, finishPlainFallbackAfterDraft, .{
                             sch,
                             allocator,
                             xfm,
+                            gs,
                             batch.*,
                             next_tokens,
                             ctxs,
-                            fb.allow_plain or copy_only_gate,
-                            if (all_copy or copy_only_gate) null else draft_ms,
-                            lookup_plain,
-                            false,
-                            epoch_moved or anyEpochMoved(batch.*),
-                        );
-                        var predraft_flags: [max_rows]bool = @splat(false);
-                        const predraft_slice: ?[]const bool = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) blk: {
-                            for (0..n) |i| predraft_flags[i] = draft_scope.predraftGated(i);
-                            break :blk predraft_flags[0..n];
-                        } else null;
-                        recordGroupPlainPostDraftWithSuppression(
-                            batch.*,
-                            draft_scope.slot_draft_idx[0..n],
-                            max_rows_slot[0..n],
-                            desired_rows[0..n],
-                            &alloc_census,
-                            draft_ns + res.plain_ns,
+                            sc,
+                            n,
+                            all_copy,
+                            copy_only_gate,
+                            draft_ns,
+                            draft_ms,
+                            epoch_moved,
+                            fb.allow_plain,
                             fb.template_cap_blocked,
-                            if (copy_only_gate) wants_draft[0..n] else null,
-                            predraft_slice,
-                        );
-                        return res.out;
+                        });
                     },
                 }
             }
 
-            var plain_ids: [max_rows][1]u32 = undefined;
-            var seg_ids: [max_rows][]const u32 = undefined;
-            var opened_ctxs: [max_rows]?*ForwardCtx = @splat(null);
+            @memset(sc.opened_ctxs[0..n], null);
             var rollback_reset = false;
-            errdefer unwindGroupForwardOnError(xfm, m, ctxs, reqs[0..n], opened_ctxs[0..n], rollback_reset);
+            errdefer unwindGroupForwardOnError(xfm, m, ctxs, sc.reqs[0..n], sc.opened_ctxs[0..n], rollback_reset);
 
             var total_rows: usize = 0;
             var n_verifying_pre: usize = 0;
             for (0..n) |k| {
-                const orig = perm[k];
-                const w_k = final_rows[orig];
+                const orig = sc.perm[k];
+                const w_k = sc.final_rows[orig];
                 if (w_k >= 2) {
-                    const d = draft_scope.slot_draft_idx[orig].?;
-                    const ids = draft_scope.idsFor(d)[0..w_k];
+                    const d = sc.draft_scope.slot_draft_idx[orig].?;
+                    const ids = sc.draft_scope.idsFor(d)[0..w_k];
                     try Traits.beginGroupVerify(xfm, ctxs[orig], ids);
-                    opened_ctxs[orig] = ctxs[orig];
-                    seg_ids[orig] = ids;
+                    sc.opened_ctxs[orig] = ctxs[orig];
+                    sc.seg_ids[orig] = ids;
                     n_verifying_pre += 1;
                 } else {
-                    plain_ids[orig] = .{next_tokens[orig]};
-                    seg_ids[orig] = &plain_ids[orig];
+                    sc.plain_ids[orig] = .{next_tokens[orig]};
+                    sc.seg_ids[orig] = &sc.plain_ids[orig];
                 }
                 total_rows += w_k;
             }
 
             if (comptime @hasDecl(Traits, "onVerifyForwardEnter")) {
-                Traits.onVerifyForwardEnter(gs, n, n_verifying_pre, total_rows, perm[0..n], final_rows[0..n]);
+                Traits.onVerifyForwardEnter(gs, n, n_verifying_pre, total_rows, sc.perm[0..n], sc.final_rows[0..n]);
             }
 
             var verify_timer = io_util.Stopwatch.init(sch.io);
-            var views: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
-            defer for (views[0..n]) |v| if (v.ctx != null) {
-                _ = mlx.mlx_array_free(v);
+            @memset(sc.views[0..n], mlx.mlx_array_new());
+            defer for (sc.views[0..n]) |*v| if (v.ctx != null) {
+                _ = mlx.mlx_array_free(v.*);
+                v.* = mlx.mlx_array_new();
             };
             const nax_ok = batchAllowsLmHeadNax(Traits.lmHeadNaxEligible(m), batch.*, total_rows);
             const prev_stream_fwd: u64 = if (!build_options.test_seams and !xfm.config.expert_resident)
@@ -2006,14 +2198,14 @@ pub fn Runtime(comptime Traits: type) type {
             const fwd_anchor = try Traits.forwardVerify(
                 xfm,
                 m,
-                reqs[0..n],
-                perm[0..n],
-                seg_ids[0..n],
+                sc.reqs[0..n],
+                sc.perm[0..n],
+                sc.seg_ids[0..n],
                 total_rows,
                 nax_ok,
-                &draft_scope,
+                &sc.draft_scope,
                 &rollback_reset,
-                views[0..n],
+                sc.views[0..n],
             );
             defer _ = mlx.mlx_array_free(fwd_anchor);
             // Capture streamed SSD fill telemetry for this exact verify forward before any post-verify
@@ -2028,125 +2220,69 @@ pub fn Runtime(comptime Traits: type) type {
 
             // If confidence pruning kept every slot at 1 row, fuse plain sampling into one eval when allowed
             // (eliminating the second GPU wait in `decode_tick`), else evaluate once and return plain views.
-            const planned = Traits.samplePlanned(m, &draft_scope);
+            const planned = Traits.samplePlanned(m, &sc.draft_scope);
             if (n_verifying_pre == 0) {
-                var plain_slot_idx: [max_rows]usize = undefined;
-                var plain_logits: [max_rows]mlx.mlx_array = undefined;
-                var can_fuse_all = plainFusionAllowed(planned, cap, n);
-                if (can_fuse_all) {
-                    for (batch.*, 0..) |slot, i| {
-                        if (!canFusePlainSlot(slot, planned)) {
-                            can_fuse_all = false;
-                            break;
-                        }
-                        plain_slot_idx[i] = i;
-                        plain_logits[i] = views[i];
-                    }
-                }
-                var plain_tokens: [max_rows]i32 = undefined;
-                if (can_fuse_all) {
-                    try evalGroupVerdictsWithPlain(
-                        xfm,
-                        batch.*,
-                        &.{},
-                        &.{},
-                        &.{},
-                        plain_slot_idx[0..n],
-                        plain_logits[0..n],
-                        planned,
-                        &.{},
-                        null,
-                        plain_tokens[0..n],
-                    );
-                } else {
-                    const eval_target = if (fwd_anchor.ctx != null) fwd_anchor else views[0];
-                    try mlx.check(mlx.mlx_array_eval(eval_target));
-                }
-                const verify_ns = verify_timer.read();
-                const out = try allocator.alloc(mlx.mlx_array, n);
-                if (comptime !build_options.test_seams) {
-                    const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-                    const moved = epoch_moved or anyEpochMoved(batch.*);
-                    observeZeroVerifyPlain(gs, n, verify_ms, draft_ms, verify_fill_ms, any_forced, all_copy, copy_only_gate, moved);
-                }
-                for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
-                    ctx.cache.step = Traits.requestPos(req).?;
-                    if (can_fuse_all) slot.setFusedSample(plain_tokens[i]);
-                    out[i] = views[i];
-                    views[i] = mlx.mlx_array_new();
-                    if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                        const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
-                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
-                        else
-                            false;
-                        if (!slot_is_copy) {
-                            if (draft_scope.slot_draft_idx[i] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
-                                gen.drafter_policy.observeGroupPlainPrune();
-                            }
-                            if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                                Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
-                            }
-                        }
-                        gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
-                        gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
-                        const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) draft_scope.predraftGated(i) else false;
-                        const plain_reason: group_policy.PlainReason = if (copy_only_gate and wants_draft[i] and draft_scope.slot_draft_idx[i] == null)
-                            .gate
-                        else if (is_predraft_gated and draft_scope.slot_draft_idx[i] == null)
-                            .gain
-                        else
-                            group_policy.classifyGroupPlain(draft_scope.slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]);
-                        recordGroupPlainSlot(gen, draft_ns + verify_ns, plain_reason);
-                    };
-                }
-                return out;
+                return @call(.never_inline, finishZeroVerifyPlain, .{
+                    allocator,
+                    xfm,
+                    gs,
+                    batch.*,
+                    ctxs,
+                    sc,
+                    n,
+                    cap,
+                    planned,
+                    fwd_anchor,
+                    &verify_timer,
+                    draft_ns,
+                    draft_ms,
+                    verify_fill_ms,
+                    any_forced,
+                    all_copy,
+                    copy_only_gate,
+                    epoch_moved,
+                });
             }
 
             // Phase 1: evaluate ALL verifying slots' verdicts AND any fusable plain slots' 1-row draws
             // in one GPU wait before any state cutback or async `finishGroupVerify` work queues.
-            var verify_slot_idx: [max_rows]usize = undefined;
-            var verify_reqs: [max_rows]Traits.Request = undefined;
-            var verify_ctxs: [max_rows]*ForwardCtx = undefined;
-            var slot_verify_idx: [max_rows]?usize = @splat(null);
-            var verify_heads: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
-            defer for (verify_heads) |h| if (h.ctx != null) {
-                _ = mlx.mlx_array_free(h);
+            @memset(sc.slot_verify_idx[0..n], null);
+            @memset(sc.verify_heads[0..n], mlx.mlx_array_new());
+            defer for (sc.verify_heads[0..n]) |*h| if (h.ctx != null) {
+                _ = mlx.mlx_array_free(h.*);
+                h.* = mlx.mlx_array_new();
             };
-            var verify_logits: [max_rows]mlx.mlx_array = undefined;
-            var verify_ids: [max_rows][]const u32 = undefined;
             var n_verifying: usize = 0;
 
-            var plain_slot_idx: [max_rows]usize = undefined;
-            var plain_logits: [max_rows]mlx.mlx_array = undefined;
-            var slot_plain_idx: [max_rows]?usize = @splat(null);
+            @memset(sc.slot_plain_idx[0..n], null);
             var n_plain_cand: usize = 0;
 
             for (batch.*, 0..) |slot, orig| {
-                const w = final_rows[orig];
+                const w = sc.final_rows[orig];
                 if (w < 2) {
                     if (canFusePlainSlot(slot, planned)) {
-                        slot_plain_idx[orig] = n_plain_cand;
-                        plain_slot_idx[n_plain_cand] = orig;
-                        plain_logits[n_plain_cand] = views[orig];
+                        sc.slot_plain_idx[orig] = n_plain_cand;
+                        sc.plain_slot_idx[n_plain_cand] = orig;
+                        sc.plain_logits[n_plain_cand] = sc.views[orig];
                         n_plain_cand += 1;
                     }
                     continue;
                 }
                 const gen = slot.decodeState() orelse return Traits.NoGeneratorErr;
-                const cut = Traits.Rounds.roundRows(gen, seg_ids[orig], w);
+                const cut = Traits.Rounds.roundRows(gen, sc.seg_ids[orig], w);
                 if (cut < w) {
-                    const vocab = mlx.getShape(views[orig])[2];
+                    const vocab = mlx.getShape(sc.views[orig])[2];
                     const verdict_s = Traits.verdictStream(xfm, xfm.outStream());
-                    try mlx.check(mlx.mlx_slice(&verify_heads[n_verifying], views[orig], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(cut), vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, verdict_s));
-                    verify_logits[n_verifying] = verify_heads[n_verifying];
+                    try mlx.check(mlx.mlx_slice(&sc.verify_heads[n_verifying], sc.views[orig], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(cut), vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, verdict_s));
+                    sc.verify_logits[n_verifying] = sc.verify_heads[n_verifying];
                 } else {
-                    verify_logits[n_verifying] = views[orig];
+                    sc.verify_logits[n_verifying] = sc.views[orig];
                 }
-                slot_verify_idx[orig] = n_verifying;
-                verify_slot_idx[n_verifying] = orig;
-                verify_reqs[n_verifying] = reqs[orig];
-                verify_ctxs[n_verifying] = ctxs[orig];
-                verify_ids[n_verifying] = seg_ids[orig][0..cut];
+                sc.slot_verify_idx[orig] = n_verifying;
+                sc.verify_slot_idx[n_verifying] = orig;
+                sc.verify_reqs[n_verifying] = sc.reqs[orig];
+                sc.verify_ctxs[n_verifying] = ctxs[orig];
+                sc.verify_ids[n_verifying] = sc.seg_ids[orig][0..cut];
                 n_verifying += 1;
             }
 
@@ -2154,24 +2290,21 @@ pub fn Runtime(comptime Traits: type) type {
                 n_plain_cand
             else
                 0;
-            if (n_plain_fused == 0) @memset(slot_plain_idx[0..n], null);
+            if (n_plain_fused == 0) @memset(sc.slot_plain_idx[0..n], null);
 
-            var verdicts: [max_rows]Traits.Rounds.Verdict = undefined;
-            var accepteds: [max_rows]usize = undefined;
-            var plain_tokens: [max_rows]i32 = undefined;
-            try evalGroupVerdictsWithPlain(
+            try @call(.never_inline, evalGroupVerdictsWithPlain, .{
                 xfm,
                 batch.*,
-                verify_slot_idx[0..n_verifying],
-                verify_logits[0..n_verifying],
-                verify_ids[0..n_verifying],
-                plain_slot_idx[0..n_plain_fused],
-                plain_logits[0..n_plain_fused],
+                sc.verify_slot_idx[0..n_verifying],
+                sc.verify_logits[0..n_verifying],
+                sc.verify_ids[0..n_verifying],
+                sc.plain_slot_idx[0..n_plain_fused],
+                sc.plain_logits[0..n_plain_fused],
                 planned,
-                verdicts[0..n_verifying],
-                accepteds[0..n_verifying],
-                plain_tokens[0..n_plain_fused],
-            );
+                sc.verdicts[0..n_verifying],
+                @as(?[]usize, sc.accepteds[0..n_verifying]),
+                sc.plain_tokens[0..n_plain_fused],
+            });
             const verify_eval_ns = verify_timer.read();
 
             // Pre-allocate exact plain logits output before Phase 2 cuts so OOM rolls back cleanly while marks are open.
@@ -2182,52 +2315,50 @@ pub fn Runtime(comptime Traits: type) type {
             // Phase 2: cut back and commit kept rows across verifying requests.
             try Traits.finishGroupVerify(
                 xfm,
-                verify_ctxs[0..n_verifying],
-                verify_reqs[0..n_verifying],
-                verify_slot_idx[0..n_verifying],
-                accepteds[0..n_verifying],
-                &draft_scope,
-                opened_ctxs[0..n],
+                sc.verify_ctxs[0..n_verifying],
+                sc.verify_reqs[0..n_verifying],
+                sc.verify_slot_idx[0..n_verifying],
+                sc.accepteds[0..n_verifying],
+                &sc.draft_scope,
+                sc.opened_ctxs[0..n],
             );
             const finish_ns = verify_timer.read();
             // Snapshot epoch_moved AFTER timed forward/eval/finish and BEFORE compaction overwrites `batch.*`.
             const post_epoch_moved = epoch_moved or anyEpochMoved(batch.*);
 
             // Phase 3: complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
-            var results: [max_rows]Generator.DrafterStepResult = undefined;
-            var committed_confs: [max_rows][]const f32 = undefined;
             var committed: usize = 0;
-            errdefer for (results[0..committed]) |r| allocator.free(r.tokens);
+            errdefer for (sc.results[0..committed]) |r| allocator.free(r.tokens);
             for (0..n_verifying) |vi| {
-                const orig = verify_slot_idx[vi];
+                const orig = sc.verify_slot_idx[vi];
                 const slot = batch.*[orig];
                 const gen = slot.decodeState() orelse return Traits.NoGeneratorErr;
-                const d = draft_scope.slot_draft_idx[orig].?;
-                const ids = verify_ids[vi];
-                const full_conf = draft_scope.confFor(d);
+                const d = sc.draft_scope.slot_draft_idx[orig].?;
+                const ids = sc.verify_ids[vi];
+                const full_conf = sc.draft_scope.confFor(d);
                 const conf_slice = full_conf[0..@min(ids.len -| 1, full_conf.len)];
-                committed_confs[vi] = conf_slice;
-                const is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false;
+                sc.committed_confs[vi] = conf_slice;
+                const is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false;
                 const slot_draft_ns: u64 = if (is_copy) 0 else draft_ns;
-                results[vi] = if (comptime @hasDecl(Traits.Rounds, "commitGroupedVerdict"))
-                    try Traits.Rounds.commitGroupedVerdict(gen, allocator, ids, conf_slice, verdicts[vi], slot_draft_ns, finish_ns, .{
+                sc.results[vi] = if (comptime @hasDecl(Traits.Rounds, "commitGroupedVerdict"))
+                    try Traits.Rounds.commitGroupedVerdict(gen, allocator, ids, conf_slice, sc.verdicts[vi], slot_draft_ns, finish_ns, .{
                         .is_copy = is_copy,
                         .group_slots = n,
                     })
                 else
-                    try Traits.Rounds.commitVerdict(gen, allocator, ids, conf_slice, verdicts[vi], slot_draft_ns, finish_ns);
+                    try Traits.Rounds.commitVerdict(gen, allocator, ids, conf_slice, sc.verdicts[vi], slot_draft_ns, finish_ns);
                 committed = vi + 1;
             }
 
             // All fallible work is done; publish accepted blocks and compact plain slots infallibly.
             var total_tokens: u32 = 0;
             var kept: usize = 0;
-            for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, orig| {
-                const w = final_rows[orig];
+            for (batch.*, ctxs, sc.reqs[0..n], 0..) |slot, ctx, req, orig| {
+                const w = sc.final_rows[orig];
                 ctx.cache.step = Traits.requestPos(req).?;
                 if (slot.decodeState()) |gen| {
-                    const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) draft_scope.predraftGated(orig) else false;
-                    const suppression: group_policy.PlainReason = if (copy_only_gate and wants_draft[orig])
+                    const is_predraft_gated = if (comptime @hasDecl(Traits.DraftScope, "predraftGated")) sc.draft_scope.predraftGated(orig) else false;
+                    const suppression: group_policy.PlainReason = if (copy_only_gate and sc.wants_draft[orig])
                         .gate
                     else if (is_predraft_gated)
                         .gain
@@ -2235,22 +2366,22 @@ pub fn Runtime(comptime Traits: type) type {
                         .none;
                     recordGroupSlotCensusWithSuppression(
                         gen,
-                        draft_scope.slot_draft_idx[orig],
-                        max_rows_slot[orig],
-                        desired_rows[orig],
+                        sc.draft_scope.slot_draft_idx[orig],
+                        sc.max_rows_slot[orig],
+                        sc.desired_rows[orig],
                         w,
-                        prob_slices[orig],
-                        alloc_census.refused_drafts[orig],
-                        alloc_census.refused_exp_tok[orig],
-                        alloc_census.cap_blocked_first_draft[orig],
+                        sc.prob_slices[orig],
+                        sc.alloc_census.refused_drafts[orig],
+                        sc.alloc_census.refused_exp_tok[orig],
+                        sc.alloc_census.cap_blocked_first_draft[orig],
                         draft_ns + finish_ns,
                         suppression,
                     );
                 }
-                if (slot_verify_idx[orig]) |vi| {
+                if (sc.slot_verify_idx[orig]) |vi| {
                     const gen = slot.decodeState().?;
-                    if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
-                    const result = results[vi];
+                    if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= sc.verdicts[vi].accepted + 1;
+                    const result = sc.results[vi];
                     defer allocator.free(result.tokens);
                     total_tokens += @intCast(result.tokens.len);
                     if (comptime @hasDecl(Traits, "beforePublishVerifySlot")) {
@@ -2258,40 +2389,40 @@ pub fn Runtime(comptime Traits: type) type {
                     }
                     sch.publishSpeculativeBlock(slot, gen, result.tokens);
                     if (comptime @hasDecl(Traits, "afterPublishVerifySlot")) {
-                        Traits.afterPublishVerifySlot(gs, slot, gen, result.tokens, committed_confs[vi], verify_ids[vi], verdicts[vi]);
+                        Traits.afterPublishVerifySlot(gs, slot, gen, result.tokens, sc.committed_confs[vi], sc.verify_ids[vi], sc.verdicts[vi]);
                     }
                     if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
-                        const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
-                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                        const slot_is_copy = if (sc.draft_scope.slot_draft_idx[orig]) |d|
+                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false)
                         else
                             false;
-                        if (!slot_is_copy and committed_confs[vi].len > 0) {
-                            const stage_verified = @min(verify_ids[vi].len -| 1, committed_confs[vi].len);
-                            const stage_accepted: u32 = @min(verdicts[vi].accepted, @as(u32, @intCast(stage_verified)));
-                            const pld_extended_full = verify_ids[vi].len > 1 + committed_confs[vi].len and verdicts[vi].accepted >= stage_verified;
+                        if (!slot_is_copy and sc.committed_confs[vi].len > 0) {
+                            const stage_verified = @min(sc.verify_ids[vi].len -| 1, sc.committed_confs[vi].len);
+                            const stage_accepted: u32 = @min(sc.verdicts[vi].accepted, @as(u32, @intCast(stage_verified)));
+                            const pld_extended_full = sc.verify_ids[vi].len > 1 + sc.committed_confs[vi].len and sc.verdicts[vi].accepted >= stage_verified;
                             gen.drafter_policy.observeGroupDraftOutcome(stage_accepted, pld_extended_full, gs.cost.allowShortDraftClamp(n));
                         }
                     }
-                    _ = mlx.mlx_array_free(views[orig]);
-                    views[orig] = mlx.mlx_array_new();
+                    _ = mlx.mlx_array_free(sc.views[orig]);
+                    sc.views[orig] = mlx.mlx_array_new();
                 } else {
                     if (slot.decodeState()) |gen| if (gen.drafter_on) {
-                        const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
-                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                        const slot_is_copy = if (sc.draft_scope.slot_draft_idx[orig]) |d|
+                            (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false)
                         else
                             false;
                         if (!slot_is_copy) {
-                            if (draft_scope.slot_draft_idx[orig] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+                            if (sc.draft_scope.slot_draft_idx[orig] != null and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
                                 gen.drafter_policy.observeGroupPlainPrune();
                             }
                             if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                                Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
+                                Traits.onPlainSlotAfterDraft(gen, sc.draft_scope.slot_draft_idx[orig], sc.prob_slices[orig]);
                             }
                         }
                     };
-                    if (slot_plain_idx[orig]) |pi| slot.setFusedSample(plain_tokens[pi]);
-                    out[kept] = views[orig];
-                    views[orig] = mlx.mlx_array_new();
+                    if (sc.slot_plain_idx[orig]) |pi| slot.setFusedSample(sc.plain_tokens[pi]);
+                    out[kept] = sc.views[orig];
+                    sc.views[orig] = mlx.mlx_array_new();
                     batch.*[kept] = slot;
                     kept += 1;
                     total_tokens += 1;
@@ -2307,9 +2438,9 @@ pub fn Runtime(comptime Traits: type) type {
                 var wide_draft = false;
                 if (!lookup_only) {
                     for (0..n) |i| {
-                        const d = draft_scope.slot_draft_idx[i] orelse continue;
-                        const slot_is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false;
-                        if (!slot_is_copy and draft_scope.confFor(d).len > group_policy.default_block) {
+                        const d = sc.draft_scope.slot_draft_idx[i] orelse continue;
+                        const slot_is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) sc.draft_scope.isCopy(d) else false;
+                        if (!slot_is_copy and sc.draft_scope.confFor(d).len > group_policy.default_block) {
                             wide_draft = true;
                             break;
                         }

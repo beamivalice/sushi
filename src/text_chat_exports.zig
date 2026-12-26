@@ -406,10 +406,8 @@ pub const fns = struct {
     pub fn tokenBytes_build(gpa: std.mem.Allocator, tok: *const abi.TokenizerOpaque) anyerror!*abi.TokenBytesOpaque {
         const box = try gpa.create(BoxedTokenBytes);
         errdefer gpa.destroy(box);
-        box.* = .{
-            .gpa = gpa,
-            .tb = try real_tmask.build(gpa, real_tok.Tokenizer.fromOpaqueConst(tok)),
-        };
+        box.gpa = gpa;
+        try real_tmask.buildInto(&box.tb, gpa, real_tok.Tokenizer.fromOpaqueConst(tok));
         return @ptrCast(box);
     }
 
@@ -424,12 +422,10 @@ pub const fns = struct {
         for (bytes, duped) |b, *dst| {
             dst.* = if (b) |s| try a.dupe(u8, s) else null;
         }
-        // `real_tmask.TokenBytes.init` takes ownership of `arena` and frees it on error.
+        // `real_tmask.TokenBytes.initInto` takes ownership of `arena` and frees it on error.
         arena_owned = false;
-        box.* = .{
-            .gpa = gpa,
-            .tb = try real_tmask.TokenBytes.init(arena, duped, eos_id),
-        };
+        box.gpa = gpa;
+        try real_tmask.TokenBytes.initInto(&box.tb, arena, duped, eos_id);
         return @ptrCast(box);
     }
 

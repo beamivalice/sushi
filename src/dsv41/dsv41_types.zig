@@ -2123,6 +2123,8 @@ pub const Model = struct {
     draft_engram_warm: ?*engram.Prefetch = null,
     engram_pool: ?*engram.ReadPool = null,
     engram_host_bytes: u64 = 0,
+    /// Reusable inference-thread scratch buffer for joined Engram prefetch row-id hashing.
+    engram_prefetch_ids: []u32 = &.{},
     engram_ahead_used: u64 = 0,
     state_only_used: u64 = 0,
     lazy_head: bool = true,
@@ -2179,6 +2181,15 @@ pub const Model = struct {
 
     pub fn hasVerifySlack(self: *const Model) bool {
         return self.dspark != null or self.lookup_spec;
+    }
+
+    /// Ensures `engram_prefetch_ids` holds at least `len` elements and returns the prefix slice.
+    pub fn ensureEngramPrefetchIds(self: *Model, len: usize) ?[]u32 {
+        if (len == 0) return &.{};
+        if (self.engram_prefetch_ids.len < len) {
+            self.engram_prefetch_ids = self.gpa.realloc(self.engram_prefetch_ids, len) catch return null;
+        }
+        return self.engram_prefetch_ids[0..len];
     }
 
     pub fn drafting(self: *const Model, st: *const State) bool {

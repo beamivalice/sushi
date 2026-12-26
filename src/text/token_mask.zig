@@ -182,30 +182,29 @@ pub const TokenBytes = struct {
     string_body_cache: *StringBodyCache,
     arena: std.heap.ArenaAllocator,
 
-    /// Index `bytes` (which must live in `arena`); takes ownership of the arena.
-    pub fn init(arena: std.heap.ArenaAllocator, bytes: []const ?[]const u8, eos_id: ?u32) BuildError!TokenBytes {
-        var self: TokenBytes = .{
-            .bytes = bytes,
-            .eos_id = eos_id,
-            .probe_bytes = &.{},
-            .by_first_single = @splat(&.{}),
-            .by_first_multi = @splat(.empty),
-            .second_off = @splat(@splat(0)),
-            .second_two_end = @splat(@splat(0)),
-            .string_plain = .empty,
-            .plain_chars_off = &.{},
-            .string_plain_mask = &.{},
-            .max_plain_chars = 0,
-            .string_body_noquote = .empty,
-            .string_body_quote = .empty,
-            .string_body_cache = undefined,
-            .arena = arena,
-        };
-        errdefer self.arena.deinit();
-        const a = self.arena.allocator();
+    /// Index `bytes` (which must live in `arena`) directly into `out`; takes ownership of the arena.
+    /// Reuses `out.second_off`, `out.second_two_end`, and `out.by_first_multi` in place so callers
+    /// writing into heap storage (`BoxedTokenBytes`) avoid MiB-scale stack frames on connection threads.
+    pub fn initInto(out: *TokenBytes, arena: std.heap.ArenaAllocator, bytes: []const ?[]const u8, eos_id: ?u32) BuildError!void {
+        out.bytes = bytes;
+        out.eos_id = eos_id;
+        out.probe_bytes = &.{};
+        @memset(&out.by_first_single, &.{});
+        @memset(&out.by_first_multi, .empty);
+        @memset(std.mem.asBytes(&out.second_off), 0);
+        @memset(std.mem.asBytes(&out.second_two_end), 0);
+        out.string_plain = .empty;
+        out.plain_chars_off = &.{};
+        out.string_plain_mask = &.{};
+        out.max_plain_chars = 0;
+        out.string_body_noquote = .empty;
+        out.string_body_quote = .empty;
+        out.string_body_cache = undefined;
+        out.arena = arena;
+        errdefer out.arena.deinit();
+        const a = out.arena.allocator();
 
         var single_counts: [256]u32 = @splat(0);
-        var two_counts: [256][SECOND_BYTES]u32 = @splat(@splat(0));
         var small_char_counts: [256]u32 = @splat(0);
         var n_plain: usize = 0;
         var n_body_noquote: usize = 0;
@@ -217,8 +216,8 @@ pub const TokenBytes = struct {
             if (b.len == 1) {
                 single_counts[b[0]] += 1;
             } else {
-                self.second_off[b[0]][@as(usize, b[1]) + 1] += 1;
-                if (b.len == 2) two_counts[b[0]][b[1]] += 1;
+                out.second_off[b[0]][@as(usize, b[1]) + 1] += 1;
+                if (b.len == 2) out.second_two_end[b[0]][b[1]] += 1;
                 total_probe_bytes += b.len;
             }
             if (isStringPlain(b)) {
@@ -241,12 +240,13 @@ pub const TokenBytes = struct {
         for (0..256) |b| {
             var acc: u32 = 0;
             for (0..SECOND_BYTES) |c| {
-                const cnt = self.second_off[b][c + 1];
-                self.second_off[b][c] = acc;
-                self.second_two_end[b][c] = acc + two_counts[b][c];
+                const cnt = out.second_off[b][c + 1];
+                const two_cnt = out.second_two_end[b][c];
+                out.second_off[b][c] = acc;
+                out.second_two_end[b][c] = acc + two_cnt;
                 acc += cnt;
             }
-            self.second_off[b][SECOND_BYTES] = acc;
+            out.second_off[b][SECOND_BYTES] = acc;
         }
 
         const plain_chars_off = try a.alloc(u32, @as(usize, max_plain_chars) + 1);
@@ -277,12 +277,13 @@ pub const TokenBytes = struct {
         var single_buckets: [256][]u32 = undefined;
         for (&single_buckets, single_counts) |*bucket, n| bucket.* = try a.alloc(u32, n);
 
-        var multi_lists: [256]std.MultiArrayList(ProbeToken) = @splat(.empty);
-        for (&multi_lists, self.second_off) |*list, offs| {
-            const multi_len = offs[SECOND_BYTES];
+        for (0..256) |b| {
+            const multi_len = out.second_off[b][SECOND_BYTES];
             if (multi_len > 0) {
+                var list: std.MultiArrayList(ProbeToken) = .empty;
                 try list.setCapacity(a, multi_len);
                 list.len = multi_len;
+                out.by_first_multi[b] = list.slice();
             }
         }
 
@@ -299,34 +300,31 @@ pub const TokenBytes = struct {
         var body_quote: std.MultiArrayList(ProbeToken) = .empty;
         if (n_body_quote > 0) try body_quote.setCapacity(a, n_body_quote);
 
-        var single_fill: [256]usize = @splat(0);
-        var two_cur: [256][SECOND_BYTES]u32 = undefined;
-        var long_cur: [256][SECOND_BYTES]u32 = undefined;
-        for (0..256) |b| {
-            @memcpy(&two_cur[b], self.second_off[b][0..SECOND_BYTES]);
-            @memcpy(&long_cur[b], &self.second_two_end[b]);
-        }
+        // Reuse `single_counts` as the write cursor for `single_buckets`, and advance
+        // `out.second_off[b][c]` (S_c -> M_c) and `out.second_two_end[b][c]` (M_c -> S_{c+1})
+        // in place as write cursors, then restore both tables in one linear pass below.
+        @memset(&single_counts, 0);
 
         for (bytes, 0..) |maybe, id| {
             const b = probeable(maybe, id, eos_id) orelse continue;
             const id32 = std.math.cast(u32, id) orelse return error.OutOfMemory;
             if (b.len == 1) {
                 const first_byte = b[0];
-                single_buckets[first_byte][single_fill[first_byte]] = id32;
-                single_fill[first_byte] += 1;
+                single_buckets[first_byte][single_counts[first_byte]] = id32;
+                single_counts[first_byte] += 1;
             } else {
                 const first_byte = b[0];
                 const second_byte = b[1];
                 const pos = if (b.len == 2) blk: {
-                    const p = two_cur[first_byte][second_byte];
-                    two_cur[first_byte][second_byte] = p + 1;
+                    const p = out.second_off[first_byte][second_byte];
+                    out.second_off[first_byte][second_byte] = p + 1;
                     break :blk p;
                 } else blk: {
-                    const p = long_cur[first_byte][second_byte];
-                    long_cur[first_byte][second_byte] = p + 1;
+                    const p = out.second_two_end[first_byte][second_byte];
+                    out.second_two_end[first_byte][second_byte] = p + 1;
                     break :blk p;
                 };
-                multi_lists[first_byte].items(.id)[pos] = id32;
+                out.by_first_multi[first_byte].items(.id)[pos] = id32;
             }
             if (isStringPlain(b)) {
                 const chars: u32 = @intCast(charCount(b));
@@ -344,6 +342,20 @@ pub const TokenBytes = struct {
             }
         }
         std.debug.assert(plain_chars_off[max_plain_chars] == n_plain);
+
+        // Restore `out.second_off[b][c] = S_c` and `out.second_two_end[b][c] = M_c` in place:
+        // after the fill loop, `out.second_off[b][c] == M_c` and `out.second_two_end[b][c] == S_{c+1}`.
+        for (0..256) |b| {
+            var prev_end: u32 = 0;
+            for (0..SECOND_BYTES) |c| {
+                const two_end = out.second_off[b][c];
+                const run_end = out.second_two_end[b][c];
+                out.second_off[b][c] = prev_end;
+                out.second_two_end[b][c] = two_end;
+                prev_end = run_end;
+            }
+            std.debug.assert(out.second_off[b][SECOND_BYTES] == prev_end);
+        }
 
         // Pack probe_bytes contiguously in exact walk order:
         // 1) string_body_noquote, 2) string_body_quote, 3) by_first_multi[0..256].
@@ -365,8 +377,8 @@ pub const TokenBytes = struct {
             probe_cursor += tok_len;
         }
         for (0..256) |b| {
-            self.by_first_single[b] = single_buckets[b];
-            const slice = multi_lists[b].slice();
+            out.by_first_single[b] = single_buckets[b];
+            const slice = out.by_first_multi[b];
             const ids = slice.items(.id);
             const offs = slice.items(.off);
             const lens = slice.items(.len);
@@ -378,17 +390,16 @@ pub const TokenBytes = struct {
                 len.* = tok_len;
                 probe_cursor += tok_len;
             }
-            self.by_first_multi[b] = slice;
         }
         std.debug.assert(probe_cursor == total_probe_len);
 
-        self.probe_bytes = probe_buf;
-        self.string_plain = plain.slice();
-        self.plain_chars_off = plain_chars_off;
-        self.string_plain_mask = plain_mask;
-        self.max_plain_chars = max_plain_chars;
-        self.string_body_noquote = body_noquote.slice();
-        self.string_body_quote = body_quote.slice();
+        out.probe_bytes = probe_buf;
+        out.string_plain = plain.slice();
+        out.plain_chars_off = plain_chars_off;
+        out.string_plain_mask = plain_mask;
+        out.max_plain_chars = max_plain_chars;
+        out.string_body_noquote = body_noquote.slice();
+        out.string_body_quote = body_quote.slice();
         const cache = try a.create(StringBodyCache);
         // `create` leaves the memory undefined: the slots must start empty (state 0), not as stack garbage.
         cache.* = .{};
@@ -396,7 +407,13 @@ pub const TokenBytes = struct {
         if (bits_len > 0) {
             for (&cache.slots_buf) |*slot| slot.bits = try a.alloc(u64, bits_len);
         }
-        self.string_body_cache = cache;
+        out.string_body_cache = cache;
+    }
+
+    /// Index `bytes` (which must live in `arena`); takes ownership of the arena.
+    pub fn init(arena: std.heap.ArenaAllocator, bytes: []const ?[]const u8, eos_id: ?u32) BuildError!TokenBytes {
+        var self: TokenBytes = undefined;
+        try initInto(&self, arena, bytes, eos_id);
         return self;
     }
 
@@ -560,11 +577,11 @@ fn canStartInStringBody(b: []const u8) bool {
 
 pub const BuildError = error{OutOfMemory};
 
-/// Precompute the byte sequence for every token id in `tokenizer`.
+/// Precompute the byte sequence for every token id in `tokenizer` directly into `out`.
 ///
 /// This reverses the GPT-2 byte→unicode mapping. Special tokens
 /// (BOS/EOS/PAD/chat-template tags) decode to `null`.
-pub fn build(gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!TokenBytes {
+pub fn buildInto(out: *TokenBytes, gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     var arena_owned = true;
     errdefer if (arena_owned) arena.deinit();
@@ -577,7 +594,7 @@ pub fn build(gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!Tok
             bytes[i] = try a.dupe(u8, tk.tokens[i]);
         }
         arena_owned = false;
-        return TokenBytes.init(arena, bytes, tokenizer.eos_id);
+        return TokenBytes.initInto(out, arena, bytes, tokenizer.eos_id);
     }
 
     // Vocab size = max id + 1 (id_to_token may have gaps; treat missing ids as null).
@@ -612,7 +629,14 @@ pub fn build(gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!Tok
     }
 
     arena_owned = false;
-    return TokenBytes.init(arena, bytes, tokenizer.eos_id);
+    return TokenBytes.initInto(out, arena, bytes, tokenizer.eos_id);
+}
+
+/// Precompute the byte sequence for every token id in `tokenizer`.
+pub fn build(gpa: std.mem.Allocator, tokenizer: *const Tokenizer) BuildError!TokenBytes {
+    var self: TokenBytes = undefined;
+    try buildInto(&self, gpa, tokenizer);
+    return self;
 }
 
 fn decodeSingle(arena: std.mem.Allocator, tokenizer: *const Tokenizer, id: u32) ![]const u8 {
@@ -2321,4 +2345,70 @@ test "token_mask.build decodes normal Tekken BPE tokens and leaves specials null
     try testing.expect(tb.bytes[2] == null);
     try testing.expectEqualStrings("{", tb.bytes[3 + '{'].?);
     try testing.expectEqualStrings("{\"a\":", tb.bytes[259].?);
+}
+
+test "token_mask: TokenBytes.initInto writes in-place with exact parity and cleans up arena on OOM" {
+    const a = testing.allocator;
+    const vocab = [_]?[]const u8{
+        "{",     "}",    "a",    "ab",  "abc",
+        "ac",    "acd",  "a\"b", "\\n", "\"end",
+        "hello",
+        "héllo",
+        "ab",    "abcd", null,   "",    "<eos>",
+    };
+    const eos_id: u32 = @intCast(vocab.len - 1);
+
+    const box = try a.create(TokenBytes);
+    defer {
+        box.deinit();
+        a.destroy(box);
+    }
+    const arena = std.heap.ArenaAllocator.init(a);
+    try TokenBytes.initInto(box, arena, &vocab, eos_id);
+
+    // Verify in-place restored second_off / second_two_end partition invariant for every (b, c):
+    // [second_off[b][c]..second_two_end[b][c]) holds len == 2 tokens,
+    // [second_two_end[b][c]..second_off[b][c+1]) holds len >= 3 tokens.
+    for (0..256) |b| {
+        const slice = box.by_first_multi[b];
+        const ids = slice.items(.id);
+        const offs = slice.items(.off);
+        const lens = slice.items(.len);
+        try testing.expectEqual(box.second_off[b][SECOND_BYTES], @as(u32, @intCast(ids.len)));
+        for (0..SECOND_BYTES) |c| {
+            const s = box.second_off[b][c];
+            const m = box.second_two_end[b][c];
+            const e = box.second_off[b][c + 1];
+            try testing.expect(s <= m and m <= e);
+            for (s..m) |k| {
+                const tok = vocab[ids[k]].?;
+                try testing.expectEqual(@as(usize, 2), tok.len);
+                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
+            }
+            for (m..e) |k| {
+                const tok = vocab[ids[k]].?;
+                try testing.expect(tok.len >= 3);
+                try testing.expectEqual(@as(u8, @intCast(b)), tok[0]);
+                try testing.expectEqual(@as(u8, @intCast(c)), tok[1]);
+                try testing.expectEqualStrings(tok, box.probe_bytes[offs[k]..][0..lens[k]]);
+            }
+        }
+    }
+
+    // Verify OOM during initInto frees the passed arena without leaking.
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        const oom_box = try a.create(TokenBytes);
+        defer a.destroy(oom_box);
+        const oom_arena = std.heap.ArenaAllocator.init(failing.allocator());
+        if (TokenBytes.initInto(oom_box, oom_arena, &vocab, eos_id)) |_| {
+            oom_box.deinit();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
