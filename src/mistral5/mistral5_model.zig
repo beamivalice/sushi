@@ -121,24 +121,79 @@ fn hasFast8Trunk(bound: *const schema.ModelWeights) bool {
     return false;
 }
 
-fn warmFast8Pipelines(s: api.Stream, vocab: usize, has_fast8_output: bool, has_fast8_trunk: bool, has_g17: bool) !void {
+fn hasFast6G1Trunk(bound: *const schema.ModelWeights) bool {
+    for (bound.blocks) |b| {
+        switch (b.attention) {
+            .gdp => |g| {
+                if (g.in_proj) |ip| if (ip.mode == .fast6_g1) return true;
+                for ([_]schema.DenseLin{ g.wq, g.wk, g.wv, g.wo, g.wo_gate, g.w_beta, g.w_decay }) |l| {
+                    if (l.mode == .fast6_g1) return true;
+                }
+            },
+            .dsa => |d| {
+                if (d.qkv_proj) |qkv| if (qkv.mode == .fast6_g1) return true;
+                for ([_]schema.DenseLin{ d.wq, d.wk, d.wv, d.wo, d.indexer.wq_b, d.indexer.wk, d.indexer.weights_proj }) |l| {
+                    if (l.mode == .fast6_g1) return true;
+                }
+            },
+        }
+        switch (b.ffn) {
+            .dense => |d| if (d.w1.mode == .fast6_g1 or d.w2.mode == .fast6_g1) return true,
+            .moe => |m| if (m.shared_experts.w1.mode == .fast6_g1 or m.shared_experts.w2.mode == .fast6_g1 or
+                m.routed_expert_up_proj.mode == .fast6_g1 or m.routed_expert_down_proj.mode == .fast6_g1) return true,
+            .none => {},
+        }
+    }
+    if (bound.mtp) |mt| {
+        if (mt.linear.mode == .fast6_g1) return true;
+        if (mt.attention.qkv_proj) |qkv| if (qkv.mode == .fast6_g1) return true;
+        for ([_]schema.DenseLin{ mt.attention.wq, mt.attention.wk, mt.attention.wv, mt.attention.wo, mt.moe.shared_experts.w1, mt.moe.shared_experts.w2 }) |l| {
+            if (l.mode == .fast6_g1) return true;
+        }
+    }
+    return false;
+}
+
+fn warmFast8Pipelines(
+    s: api.Stream,
+    vocab: usize,
+    dim: usize,
+    output_w: schema.DenseLin,
+    has_fast8_output: bool,
+    has_fast8_trunk: bool,
+    has_g17: bool,
+) !void {
     const scope = api.enter(s);
     defer scope.end();
     const fast8 = @import("../fast8_dense.zig");
     if (has_fast8_output) {
         // Dummy FAST8 weight (G=128) so gemvW8A16 warms BM_V=1..8 (NR=4 for BM_V<=2, NR=2 for BM_V=3..8),
-        // plus t=9 to warm the smat Y=f32 PSO.
+        // plus t=9 to warm BN=64 NAX verify (or non-NAX smat Y=f32), and on G17 t=33/64 for BM=64 prefill.
         const n = fast8HeadWarmWidth(vocab);
         const dw = try api.zeros(&.{ n, 128 }, .int8);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, n }, .float16);
         defer api.free(dsc);
-        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |t| {
+        const warm_ts: []const c_int = if (has_g17) &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 33, 64 } else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        for (warm_ts) |t| {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y = try fast8.linearF32Out(s, x, dw, dsc);
             defer api.free(y);
             try api.evalAll(&.{y});
+        }
+        // On G17, real wide heads (N >= 65536) select BN=128 for verify (t=9) and HEAD=true BM=32
+        // for grouped verify (t=17..32, ALIGNED_MN=false/true). Reuse the resident output weight so
+        // warming costs zero dummy weight memory.
+        if (has_g17 and output_w.weight.ctx != null and output_w.scales.ctx != null and dim >= 128 and @rem(dim, 128) == 0) {
+            const k_c: c_int = @intCast(dim);
+            for ([_]c_int{ 9, 17, 32 }) |t| {
+                const x = try api.zeros(&.{ t, k_c }, .bfloat16);
+                defer api.free(x);
+                const y = try fast8.linearF32Out(s, x, output_w.weight, output_w.scales);
+                defer api.free(y);
+                try api.evalAll(&.{y});
+            }
         }
         if (vocab == 262144) try fast8.warmGreedyHead(s);
     }
@@ -169,12 +224,12 @@ fn fast6WarmRegnaxK(dim: usize) c_int {
     return 128;
 }
 
-fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
+fn warmFast6NaxPipelines(s: api.Stream, dim: usize, has_fast6_output: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
     const fast6 = @import("../fast6_dense.zig");
     const tables = @import("../fast6_g1_tables.zig");
-    // 1. Small N <= 4096, M=1..3 -> sushi_fast6_g1_gemv_w6a16_splitk (T=bf16, BM_V=1/2/3).
+    // 1. Small N <= 4096, M=1..3 -> sushi_fast6_g1_gemv_w6a16_splitk (T=bf16/f32, BM_V=1/2/3).
     {
         const k_words: c_int = @intCast(tables.wordsForK(128));
         const dw = try api.zeros(&.{ 1024, k_words }, .int32);
@@ -186,12 +241,16 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
             defer api.free(x);
             const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
-            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
-            defer api.free(y_f32);
-            try api.evalAll(&.{ y_bf, y_f32 });
+            if (has_fast6_output) {
+                const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+                defer api.free(y_f32);
+                try api.evalAll(&.{ y_bf, y_f32 });
+            } else {
+                try api.evalAll(&.{y_bf});
+            }
         }
     }
-    // 2. Medium N > 1024, M=4..8 -> sushi_fast6_g1_gemv_w6a16 (T=bf16, BM_V=4..8).
+    // 2. Medium N > 1024, M=4..8 -> sushi_fast6_g1_gemv_w6a16 (T=bf16/f32, BM_V=4..8).
     {
         const k_words: c_int = @intCast(tables.wordsForK(128));
         const dw = try api.zeros(&.{ 1032, k_words }, .int32);
@@ -203,9 +262,13 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
             defer api.free(x);
             const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
-            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
-            defer api.free(y_f32);
-            try api.evalAll(&.{ y_bf, y_f32 });
+            if (has_fast6_output) {
+                const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+                defer api.free(y_f32);
+                try api.evalAll(&.{ y_bf, y_f32 });
+            } else {
+                try api.evalAll(&.{y_bf});
+            }
         }
     }
     // 3. Large N > 4096, K >= 12*64 (768), M=1..2 -> gemv_w6a16 (BM_V=1) + sushi_fast6_g1_sg8x8_w6a16.
@@ -220,12 +283,17 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
             defer api.free(x);
             const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
             defer api.free(y_bf);
-            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
-            defer api.free(y_f32);
-            try api.evalAll(&.{ y_bf, y_f32 });
+            if (has_fast6_output) {
+                const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+                defer api.free(y_f32);
+                try api.evalAll(&.{ y_bf, y_f32 });
+            } else {
+                try api.evalAll(&.{y_bf});
+            }
         }
     }
-    // 4. M=9 on G17 -> quantized sushi_fast6_g1_regnax16 (F32-out) using representative K so SPLITS matches `dim`.
+    // 4. Quantized NAX tiers on G17: regnax16 (M=9), regnax32 (M=17 SPLITS=8 & M=33 SPLITS=4),
+    //    tgnax64 (M=65), and tgnax128 (M=128) for trunk BF16 and (when fast6 head) F32 logits.
     {
         const k: c_int = fast6WarmRegnaxK(dim);
         const k_words: c_int = @intCast(tables.wordsForK(@intCast(k)));
@@ -233,15 +301,53 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
         defer api.free(dsc);
-        const x = try api.zeros(&.{ 9, k }, .bfloat16);
-        defer api.free(x);
-        const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
-        defer api.free(y_f32);
-        try api.evalAll(&.{y_f32});
+        for ([_]c_int{ 9, 17, 33, 65, 128 }) |t| {
+            const x = try api.zeros(&.{ t, k }, .bfloat16);
+            defer api.free(x);
+            const y_bf = try fast6.linear(s, x, dw, dsc, .zero);
+            defer api.free(y_bf);
+            if (has_fast6_output and t <= 65) {
+                const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+                defer api.free(y_f32);
+                try api.evalAll(&.{ y_bf, y_f32 });
+            } else {
+                try api.evalAll(&.{y_bf});
+            }
+        }
+        if (k >= 1536) {
+            const k_mid: c_int = 768;
+            const kw_mid: c_int = @intCast(tables.wordsForK(@intCast(k_mid)));
+            const dw_mid = try api.zeros(&.{ 1032, kw_mid }, .int32);
+            defer api.free(dw_mid);
+            for ([_]c_int{ 9, 17 }) |t| {
+                const x = try api.zeros(&.{ t, k_mid }, .bfloat16);
+                defer api.free(x);
+                const y_bf = try fast6.linear(s, x, dw_mid, dsc, .zero);
+                defer api.free(y_bf);
+                try api.evalAll(&.{y_bf});
+            }
+        }
     }
 }
 
+const Pair1WarmKey = struct {
+    experts: c_int,
+    width: c_int,
+    max_h: c_int,
+};
+
+fn addUniquePair1WarmKey(keys: []Pair1WarmKey, count: *usize, key: Pair1WarmKey) bool {
+    for (keys[0..count.*]) |existing| {
+        if (std.meta.eql(existing, key)) return false;
+    }
+    if (count.* >= keys.len) return false;
+    keys[count.*] = key;
+    count.* += 1;
+    return true;
+}
+
 const RaggedWarmKey = struct {
+    experts: c_int,
     l: c_int,
     max_h: c_int,
     topk: c_int,
@@ -269,9 +375,12 @@ fn warmMoeAndGdpPipelines(
     const scope = api.enter(s);
     defer scope.end();
 
-    // Locate first pair1 MoE bank, all unique ragged MoE bank shapes, resident router expert counts, and first GDP block.
+    // Locate all unique pair1 and ragged MoE bank shapes (trunk + unsharded MTP), resident router expert counts, and first GDP block.
+    const pair1_mod = @import("mistral5_pair1_moe.zig");
     const ragged_mod = @import("mistral5_lossless_kernels.zig");
-    var first_pair1: ?@import("mistral5_pair1_moe.zig").Pair1MoeBank = null;
+    var pair1_keys: [config.max_blocks + 1]Pair1WarmKey = undefined;
+    var pair1_banks: [config.max_blocks + 1]pair1_mod.Pair1MoeBank = undefined;
+    var pair1_count: usize = 0;
     var ragged_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
     var ragged_banks: [config.max_blocks + 1]ragged_mod.RaggedBank = undefined;
     var ragged_count: usize = 0;
@@ -298,11 +407,19 @@ fn warmMoeAndGdpPipelines(
                     if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
                 }
                 switch (moe_w.bank) {
-                    .pair1 => |bank| if (first_pair1 == null) {
-                        first_pair1 = bank;
+                    .pair1 => |bank| {
+                        const key: Pair1WarmKey = .{
+                            .experts = bank.experts,
+                            .width = bank.width,
+                            .max_h = bank.max_h,
+                        };
+                        if (addUniquePair1WarmKey(&pair1_keys, &pair1_count, key)) {
+                            pair1_banks[pair1_count - 1] = bank;
+                        }
                     },
                     .ragged => |bank| {
                         const key: RaggedWarmKey = .{
+                            .experts = @intCast(api.size(bank.expert_h)),
                             .l = @intCast(c.moe.latent_dim),
                             .max_h = bank.max_h,
                             .topk = @intCast(c.moe.top_k),
@@ -331,11 +448,19 @@ fn warmMoeAndGdpPipelines(
             if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
         }
         switch (mtp_w.moe.bank) {
-            .pair1 => |bank| if (first_pair1 == null) {
-                first_pair1 = bank;
+            .pair1 => |bank| {
+                const key: Pair1WarmKey = .{
+                    .experts = bank.experts,
+                    .width = bank.width,
+                    .max_h = bank.max_h,
+                };
+                if (addUniquePair1WarmKey(&pair1_keys, &pair1_count, key)) {
+                    pair1_banks[pair1_count - 1] = bank;
+                }
             },
             .ragged => |bank| {
                 const key: RaggedWarmKey = .{
+                    .experts = @intCast(api.size(bank.expert_h)),
                     .l = @intCast(c.moe.latent_dim),
                     .max_h = bank.max_h,
                     .topk = @intCast(c.moe.top_k),
@@ -434,47 +559,64 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=64/WIN=32 buckets.
-    if (first_pair1) |bank| {
-        const pair1 = @import("mistral5_pair1_moe.zig");
+    // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=16/32/64 buckets
+    //    for every unique `(experts, width, max_h)` bank (covering both TP-sharded trunk and unsharded MTP).
+    if (pair1_count > 0) {
         const mlp_mod = @import("mistral5_mlp.zig");
-        const l: c_int = bank.width;
         const topk: c_int = @intCast(c.moe.top_k);
-        const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
-        const max_t: usize = @intCast(@max(1, t_int8));
-        const id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
-        defer std.heap.c_allocator.free(id_buf);
-        for (0..max_t) |row| {
-            for (0..@as(usize, @intCast(topk))) |k| {
-                id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
-            }
-        }
-        const widths: [2]c_int = .{ 1, t_int8 };
-        for (widths) |t| {
-            if (t <= 0) continue;
-            const tu: usize = @intCast(t);
-            const ku: usize = @intCast(topk);
-            const latent = try api.zeros(&.{ t, l }, .bfloat16);
-            defer api.free(latent);
-            const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
-            defer api.free(ids);
-            const weights = try api.zeros(&.{ t, topk }, .float32);
-            defer api.free(weights);
-            const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
-            defer api.free(out);
-            try api.evalAll(&.{out});
-        }
+        const ku: usize = @intCast(topk);
         const b_ids = try api.zeros(&.{ 1, 1 }, .uint32);
         defer api.free(b_ids);
-        for ([_]c_int{ 64, 32 }) |win| {
-            var b_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-            try b_cfg.addTemplate("EXPERTS", .{ .int = bank.experts });
-            try b_cfg.addTemplate("WIN", .{ .int = win });
-            try b_cfg.addOutput(&.{1}, .uint32);
-            try b_cfg.addOutput(&.{ 1, 3 }, .uint32);
-            const b_out = try api.launch2(try mlp_mod.kernel(pair1.sort_spec), &.{b_ids}, &b_cfg);
-            defer for (b_out) |v| api.free(v);
-            try api.evalAll(&b_out);
+        var warmed_bucket_exps: [4]c_int = undefined;
+        var warmed_bucket_count: usize = 0;
+        for (pair1_banks[0..pair1_count]) |bank| {
+            const l: c_int = bank.width;
+            const t_int8: c_int = if (has_g17) pair1_mod.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
+            const max_t: usize = @intCast(@max(1, t_int8));
+            const id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
+            defer std.heap.c_allocator.free(id_buf);
+            for (0..max_t) |row| {
+                for (0..ku) |k| {
+                    id_buf[row * ku + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
+                }
+            }
+            const widths: [2]c_int = .{ 1, t_int8 };
+            for (widths) |t| {
+                if (t <= 0) continue;
+                const tu: usize = @intCast(t);
+                const latent = try api.zeros(&.{ t, l }, .bfloat16);
+                defer api.free(latent);
+                const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+                defer api.free(ids);
+                const weights = try api.zeros(&.{ t, topk }, .float32);
+                defer api.free(weights);
+                const out = try pair1_mod.forwardPair1Moe(latent, ids, weights, bank, topk);
+                defer api.free(out);
+                try api.evalAll(&.{out});
+            }
+            var bucket_seen = false;
+            for (warmed_bucket_exps[0..warmed_bucket_count]) |e| {
+                if (e == bank.experts) {
+                    bucket_seen = true;
+                    break;
+                }
+            }
+            if (!bucket_seen) {
+                if (warmed_bucket_count < warmed_bucket_exps.len) {
+                    warmed_bucket_exps[warmed_bucket_count] = bank.experts;
+                    warmed_bucket_count += 1;
+                }
+                for ([_]c_int{ 16, 32, 64 }) |win| {
+                    var b_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
+                    try b_cfg.addTemplate("EXPERTS", .{ .int = bank.experts });
+                    try b_cfg.addTemplate("WIN", .{ .int = win });
+                    try b_cfg.addOutput(&.{1}, .uint32);
+                    try b_cfg.addOutput(&.{ 1, 3 }, .uint32);
+                    const b_out = try api.launch2(try mlp_mod.kernel(pair1_mod.sort_spec), &.{b_ids}, &b_cfg);
+                    defer for (b_out) |v| api.free(v);
+                    try api.evalAll(&b_out);
+                }
+            }
         }
     }
 
@@ -533,6 +675,12 @@ fn warmMoeAndGdpPipelines(
         if (gw.in_proj != null) {
             const p_in = try api.zeros(&.{ 2, packed_w }, .bfloat16);
             defer api.free(p_in);
+            // Warm plain batched decode (`gdp_conv_batch` + `gdp_step_batch`) alongside trace batch.
+            c0.cold = true;
+            c1.cold = false;
+            const y_plain = try gdp.applyPackedBatch(&caches, p_in, params, opts);
+            defer api.free(y_plain);
+            try api.evalAll(&.{y_plain});
             const y = try trace.applyPackedTraceBatch(&caches, p_in, 1, params, opts, &holds, &hist_seqs);
             defer api.free(y);
             try api.evalAll(&.{y});
@@ -576,6 +724,11 @@ fn warmMoeAndGdpPipelines(
             defer api.free(db);
             const decay = try api.zeros(&.{ 2, @intCast(heads) }, .bfloat16);
             defer api.free(decay);
+            c0.cold = true;
+            c1.cold = false;
+            const y_plain = try gdp.applySeparateBatch(&caches, q, k, v, gate, decay, db, params, opts);
+            defer api.free(y_plain);
+            try api.evalAll(&.{y_plain});
             const y = try trace.applySeparateTraceBatch(&caches, 1, q, k, v, gate, decay, db, params, opts, &holds, &hist_seqs);
             defer api.free(y);
             try api.evalAll(&.{y});
@@ -1044,13 +1197,14 @@ pub const Model = struct {
             const has_f8_out = bound.output.mode == .fast8;
             const has_f8_trunk = hasFast8Trunk(&bound);
             if (has_f8_out or has_f8_trunk) {
-                try warmFast8Pipelines(s, c.vocab_size, has_f8_out, has_f8_trunk, has_g17);
+                try warmFast8Pipelines(s, c.vocab_size, c.dim, bound.output, has_f8_out, has_f8_trunk, has_g17);
             }
             if (bound.output.mode == .fast6_g1 and (c.vocab_size == 131072 or c.vocab_size == 262144)) {
                 try @import("../fast6_dense.zig").warmGreedyHead(s);
             }
             if (has_g17) {
-                if (bound.output.mode == .fast6_g1) try warmFast6NaxPipelines(s, c.dim);
+                const has_f6_out = bound.output.mode == .fast6_g1;
+                if (has_f6_out or hasFast6G1Trunk(&bound)) try warmFast6NaxPipelines(s, c.dim, has_f6_out);
             } else {
                 try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, hasFast6G1LargeTrunk(&bound));
             }
@@ -2326,25 +2480,44 @@ test "mistral5 finishRecorded handover initializes GPU stream cleanly" {
     try std.testing.expectEqual(states[2], (try api.data(u8, r.hidden))[0]);
 }
 
-test "mistral5 RaggedWarmKey deduplicates identical FC shapes and respects capacity" {
-    var keys: [2]RaggedWarmKey = undefined;
+test "mistral5 RaggedWarmKey and Pair1WarmKey distinguish TP-sharded trunk vs unsharded MTP expert counts" {
+    var keys: [3]RaggedWarmKey = undefined;
     var count: usize = 0;
-    const a: RaggedWarmKey = .{ .l = 1536, .max_h = 4096, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
-    const b: RaggedWarmKey = .{ .l = 1536, .max_h = 7168, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
-    const c: RaggedWarmKey = .{ .l = 1536, .max_h = 4000, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const a: RaggedWarmKey = .{ .experts = 256, .l = 1536, .max_h = 4096, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const a_mtp: RaggedWarmKey = .{ .experts = 512, .l = 1536, .max_h = 4096, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const b: RaggedWarmKey = .{ .experts = 256, .l = 1536, .max_h = 7168, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const c: RaggedWarmKey = .{ .experts = 256, .l = 1536, .max_h = 4000, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
     try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, a));
     try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, a));
+    try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, a_mtp));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, a_mtp));
     try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, b));
     try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, b));
     try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, c));
-    try std.testing.expectEqual(@as(usize, 2), count);
-    try std.testing.expectEqual(@as(c_int, 4096), keys[0].max_h);
-    try std.testing.expectEqual(@as(c_int, 7168), keys[1].max_h);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(c_int, 256), keys[0].experts);
+    try std.testing.expectEqual(@as(c_int, 512), keys[1].experts);
+    try std.testing.expectEqual(@as(c_int, 7168), keys[2].max_h);
+
+    var p1_keys: [3]Pair1WarmKey = undefined;
+    var p1_count: usize = 0;
+    const p_trunk: Pair1WarmKey = .{ .experts = 256, .width = 1536, .max_h = 7168 };
+    const p_mtp: Pair1WarmKey = .{ .experts = 512, .width = 1536, .max_h = 7168 };
+    const p_other: Pair1WarmKey = .{ .experts = 256, .width = 1536, .max_h = 4096 };
+    const p_extra: Pair1WarmKey = .{ .experts = 256, .width = 1536, .max_h = 3072 };
+    try std.testing.expect(addUniquePair1WarmKey(&p1_keys, &p1_count, p_trunk));
+    try std.testing.expect(!addUniquePair1WarmKey(&p1_keys, &p1_count, p_trunk));
+    try std.testing.expect(addUniquePair1WarmKey(&p1_keys, &p1_count, p_mtp));
+    try std.testing.expect(!addUniquePair1WarmKey(&p1_keys, &p1_count, p_mtp));
+    try std.testing.expect(addUniquePair1WarmKey(&p1_keys, &p1_count, p_other));
+    try std.testing.expect(!addUniquePair1WarmKey(&p1_keys, &p1_count, p_extra));
+    try std.testing.expectEqual(@as(usize, 3), p1_count);
 
     var full_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
     var full_count: usize = 0;
     for (0..config.max_blocks + 1) |i| {
         const k: RaggedWarmKey = .{
+            .experts = 256,
             .l = 1536,
             .max_h = @intCast(32 * (i + 1)),
             .topk = 10,

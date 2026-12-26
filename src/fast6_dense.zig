@@ -814,7 +814,7 @@ pub fn linearPreQuant(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_TILE", bm_tile));
 
-        const mk = try makeKernel(&g1_tgnax_kernel, "sushi_fast6_g1_tgnax", &.{ "xq", "xs", "w", "sc", "M_size" }, &.{"y"}, G1_TGNAX_SOURCE, G1_NAX_HEADER);
+        const mk = try makeKernel(&g1_tgnax_kernel, "sushi_fast6_g1_tgnax", &.{ "xq", "xs", "w", "sc", "M_size" }, &.{"y"}, G1_TGNAX_SOURCE, g1_regnax_header);
         var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
         try applyKernel(mk, cfg, &.{ qa.xq, qa.xs, wc, scc, m_arr }, &outs, s);
         return outs[0];

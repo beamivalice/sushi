@@ -1277,8 +1277,8 @@ test "M5 PAIR1 zero-shuffle NAX INT8 loader matches decodePair and int8WeightSca
             const off_last: u32 = (end - 1) >> 5;
             const off_prev: u32 = if (off_last != 0) off_last - 1 else w - 1;
             const off_prev2: u32 = if (off_prev != 0) off_prev - 1 else w - 1;
-            const s: u6 = @intCast((0 -% end) & 31);
-            const s2: u6 = @intCast((@as(u32, s) + w) & 31);
+            const s: u5 = @intCast((0 -% end) & 31);
+            const s2: u5 = @intCast((@as(u32, s) + w) & 31);
             const small: bool = (@as(u32, s) + w) < 32;
             const d: u5 = @intCast(end - e2);
 
@@ -1286,11 +1286,13 @@ test "M5 PAIR1 zero-shuffle NAX INT8 loader matches decodePair and int8WeightSca
             try std.testing.expect(off_last < 32 and off_prev < 32 and off_prev2 < 32 and w - 12 < 21);
             try std.testing.expect(d <= 16);
 
-            const wl: u64 = std.mem.readInt(u32, raw[off_last * 4 ..][0..4], .little);
-            const wp: u64 = std.mem.readInt(u32, raw[off_prev * 4 ..][0..4], .little);
-            const lo: u32 = @truncate(((wp << 32) | wl) >> s);
-            const w2: u64 = if (small) 0 else std.mem.readInt(u32, raw[off_prev2 * 4 ..][0..4], .little);
-            const hi: u32 = @truncate((((if (small) wp else w2) << 32) | (if (small) wl else wp)) >> s2);
+            const wl = std.mem.readInt(u32, raw[off_last * 4 ..][0..4], .little);
+            const wp = std.mem.readInt(u32, raw[off_prev * 4 ..][0..4], .little);
+            const w2 = std.mem.readInt(u32, raw[off_prev2 * 4 ..][0..4], .little);
+            const lo: u32 = (wl >> s) | ((wp << (31 - s)) << 1);
+            const h0: u32 = if (small) wl else wp;
+            const h1: u32 = if (small) wp else w2;
+            const hi: u32 = (h0 >> s2) | ((h1 << (31 - s2)) << 1);
 
             const got_cws = [4]u16{
                 @truncate(hi >> d),
