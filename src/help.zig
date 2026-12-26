@@ -436,6 +436,9 @@ const shared =
     \\  --world-size <n>    Tensor-parallel world size (overrides MLX_WORLD_SIZE)
     \\  --tp-coord <ip:p>   JACCL coordinator address (overrides MLX_JACCL_COORDINATOR)
     \\  --ibv-devices <p>   JACCL IBV device matrix JSON path or string (overrides MLX_IBV_DEVICES)
+    \\  --tp-reconnect-ms <n>
+    \\                      Static TP reconnect window in ms on transport loss
+    \\                        (default: 5000, overrides SUSHI_TP_RECONNECT_MS; 0 = exit immediately)
     \\  --no-update-check   Never ask GitHub for a newer release (a server
     \\                        otherwise checks at most once a day)
     \\  --version           Print version and exit

@@ -105,7 +105,7 @@ pub fn requestShutdown() void {
     if (server_state.shared().global_registry) |r| r.beginShutdown();
 }
 
-fn onTpLost() callconv(.c) void {
+fn triggerTpLostShutdown() callconv(.c) void {
     const tp = @import("tp_types.zig");
     // Planned teardown (`tp.cancelLink` / `tp.markShutdown`) and adaptive TP mode (which recovers
     // back to TP1 and quarantines via `adaptive.Runtime`) must not terminate the server.
@@ -114,6 +114,20 @@ fn onTpLost() callconv(.c) void {
         tp_lost_shutdown.store(true, .release);
     }
     server_state.wakeShutdown();
+}
+
+fn onTpLost() callconv(.c) void {
+    const tp = @import("tp_types.zig");
+    // Planned teardown (`tp.cancelLink` / `tp.markShutdown`) and adaptive TP mode (which recovers
+    // back to TP1 and quarantines via `adaptive.Runtime`) must not terminate the server.
+    if (tp.leaving() or tp.isShuttingDown() or runtime_state.shared().adaptive_tp) return;
+    if (runtime_state.resolvedTpReconnectMs() > 0) {
+        // Static TP reconnect window enabled: wake the inference thread immediately so it
+        // enters `handleStaticTpLoss` while `/health` answers 503.
+        if (server_state.shared().global_scheduler) |sch| sch.wakeInferenceLoop();
+        return;
+    }
+    triggerTpLostShutdown();
 }
 
 /// Clickjacking defenses emitted on every served Web UI HTML response.
@@ -271,6 +285,8 @@ pub fn serve(
     tp_lost_shutdown.store(false, .release);
     const prev_tp_hook = @import("tp_types.zig").swapOnLostHook(&onTpLost);
     defer @import("tp_types.zig").setOnLostHook(prev_tp_hook);
+    const prev_tp_fatal_hook = @import("tp_types.zig").swapOnLostFatalHook(&triggerTpLostShutdown);
+    defer @import("tp_types.zig").setOnLostFatalHook(prev_tp_fatal_hook);
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
@@ -500,6 +516,7 @@ pub fn serve(
     stopped = true;
     drained = stopServing(io, &accept_thread, &listener, &client_thread);
     @import("tp_types.zig").setOnLostHook(prev_tp_hook);
+    @import("tp_types.zig").setOnLostFatalHook(prev_tp_fatal_hook);
     if (!drained) return error.ConnectionsOutliveShutdown;
     if (tp_lost_shutdown.load(.acquire)) {
         log.err("\nShutting down due to tensor-parallel link loss...\n", .{});
@@ -750,7 +767,8 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
             }
         }
     }
-    if (@import("tp_types.zig").isFollower()) @import("tp_types.zig").cancelLink();
+    const tp_mod = @import("tp_types.zig");
+    if (tp_mod.isFollower() or tp_mod.isReconnecting() or tp_mod.isLost()) tp_mod.cancelLink();
     if (server_state.shared().global_scheduler) |sch| sch.beginShutdown();
     // The embedded client may still send after the shutdown: it ends before the drain counts the connections.
     if (listener.*) |*l| {
@@ -1110,7 +1128,7 @@ pub fn handleConnection(
             const tp = @import("tp_types.zig");
             const health = boot_gate.process.healthWithFaults(
                 @import("metal.zig").healthFault() != null,
-                tp.isLost() and !tp.leaving(),
+                tp.isHealthLost(),
             );
             log.debug("GET  /health -> {s}\n", .{health.status});
             try http_conn.sendResponse(stream, health.status, "application/json", health.body);
@@ -3241,7 +3259,16 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
     try t.expect(std.mem.startsWith(u8, leaving_resp, "HTTP/1.1 200 OK\r\n"));
     try t.expect(std.mem.indexOf(u8, leaving_resp, "{\"status\":\"ok\"}") != null);
 
+    // While reconnecting (even when `lost_flag` is cleared during teardown/retry), `/health` MUST stay 503.
     tp.deinit();
+    tp.shared().reconnecting.store(true, .release);
+    const reconnecting_resp = try probeHealth(t.allocator, t.io);
+    defer t.allocator.free(reconnecting_resp);
+    try t.expect(std.mem.startsWith(u8, reconnecting_resp, "HTTP/1.1 503 Service Unavailable\r\n"));
+    try t.expect(std.mem.indexOf(u8, reconnecting_resp, "{\"status\":\"error\",\"reason\":\"tp_lost\"}") != null);
+
+    // Once reconnect succeeds (`reconnecting == false`, `isLost() == false`), `/health` returns 200 OK.
+    tp.shared().reconnecting.store(false, .release);
     const ok_resp = try probeHealth(t.allocator, t.io);
     defer t.allocator.free(ok_resp);
     try t.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200 OK\r\n"));
@@ -3255,16 +3282,21 @@ test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and gu
     const prev_shutdown = shut.swap(false, .acq_rel);
     const prev_tp_lost = tp_lost_shutdown.swap(false, .acq_rel);
     const prev_adaptive_tp = runtime_state.shared().adaptive_tp;
+    const prev_reconnect_ms = runtime_state.shared().tp_reconnect_ms_flag;
     const prev_hook = tp.swapOnLostHook(null);
+    const prev_fatal_hook = tp.swapOnLostFatalHook(null);
     defer {
         tp.setOnLostHook(prev_hook);
+        tp.setOnLostFatalHook(prev_fatal_hook);
         tp.deinit();
         runtime_state.shared().adaptive_tp = prev_adaptive_tp;
+        runtime_state.shared().tp_reconnect_ms_flag = prev_reconnect_ms;
         tp_lost_shutdown.store(prev_tp_lost, .release);
         shut.store(prev_shutdown, .release);
         server_state.drainShutdownWakeIfNotRequested();
     }
     runtime_state.shared().adaptive_tp = false;
+    runtime_state.shared().tp_reconnect_ms_flag = 0;
     server_state.drainShutdownWakeIfNotRequested();
 
     // 0. Adaptive TP mode (`runtime_state.shared().adaptive_tp`) must NOT terminate the server even during formation/teardown.
@@ -3328,6 +3360,24 @@ test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and gu
     try t.expect(shut.load(.acquire));
     try t.expect(tp_lost_shutdown.load(.acquire));
     try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), tp.firstLostError());
+
+    // 5. With reconnect window > 0: `onTpLost` defers shutdown to the reconnect loop while
+    //    `triggerTpLostShutdown` (invoked on timeout/teardown failure) wakes acceptLoop and latches tp_lost_shutdown.
+    tp.deinit();
+    shut.store(false, .release);
+    tp_lost_shutdown.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.setOnLostHook(&onTpLost);
+    tp.setOnLostFatalHook(&triggerTpLostShutdown);
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try t.expect(!shut.load(.acquire));
+    try t.expect(!tp_lost_shutdown.load(.acquire));
+    tp.notifyLostFatal();
+    try t.expect(shut.load(.acquire));
+    try t.expect(tp_lost_shutdown.load(.acquire));
 }
 
 test "POST /v1/models/delete: validates request, enforces origin/HF/root guards before unload, and deletes by id, alias, and path" {

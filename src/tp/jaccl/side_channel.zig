@@ -356,7 +356,7 @@ fn tcpRecvAll(sock: c_int, buf: []u8, deadline_ms: i64, cancel: ?*const std.atom
     }
 }
 
-fn sleepCancelableMs(ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+pub fn sleepCancelableMs(ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     var rem = ms;
     while (rem > 0) {
         if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;

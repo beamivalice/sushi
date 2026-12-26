@@ -234,6 +234,7 @@ pub const RuntimeState = struct {
     shutdown_wake_read: std.atomic.Value(std.posix.fd_t) = .init(-1),
     shutdown_wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1),
     adaptive_tp: bool = false,
+    tp_reconnect_ms_flag: ?u32 = null,
     server_config: ServerConfig = .{},
     configured_mtp: ?bool = null,
     configured_kv_quant: ?kv_quant_config.KVQuantConfig = null,

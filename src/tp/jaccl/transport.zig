@@ -15,6 +15,7 @@ const SEND_WR = common.SEND_WR;
 const RECV_WR = common.RECV_WR;
 const STALL_CHECK_POLLS = common.STALL_CHECK_POLLS;
 const STALL_QUERY_NS = common.STALL_QUERY_NS;
+const PRE_POST_QP_CHECK_IDLE_NS = common.PRE_POST_QP_CHECK_IDLE_NS;
 const DEFAULT_COLLECTIVE_TIMEOUT_NS = common.DEFAULT_COLLECTIVE_TIMEOUT_NS;
 const IDLE_SPIN_NS = common.IDLE_SPIN_NS;
 const IDLE_SLEEP_MIN_NS = common.IDLE_SLEEP_MIN_NS;
@@ -91,6 +92,9 @@ pub const Connection = struct {
     allow_idle_wait: bool = false,
     peer_closed_fn: ?*const fn (ctx: *const anyopaque) bool = null,
     peer_closed_ctx: ?*const anyopaque = null,
+    qp_in_error_fn: ?*const fn (ctx: *const anyopaque) bool = null,
+    qp_in_error_ctx: ?*const anyopaque = null,
+    last_ok_ns: i64 = 0,
     empty_polls: u64 = 0,
     stall_start_ns: i64 = 0,
     last_query_ns: i64 = 0,
@@ -227,8 +231,43 @@ pub const Connection = struct {
         }
     }
 
+    /// Live QP health probe (test hook takes precedence over `ibv_shim_qp_in_error`).
+    pub fn isQpInError(self: *const Connection) bool {
+        if (self.qp_in_error_fn) |f| return f(self.qp_in_error_ctx.?);
+        if (self.qp) |qp| return c.ibv_shim_qp_in_error(qp) == 1;
+        return false;
+    }
+
+    /// Verifies that the connection's QP has not entered error state.
+    /// Does NOT refresh `last_ok_ns`, so idle health polling never masks a subsequent pre-post check.
+    pub fn checkQpHealth(self: *Connection, context: []const u8) !void {
+        try self.checkFailureState();
+        if (self.isQpInError()) {
+            if (self.claimFirstLog()) {
+                log.err("[jaccl] QP entered error state ({s}): peer={d} wire={d} qpn={d} pending_sends={d} arrived_len={d}\n", .{
+                    context, self.peerLabel(), self.wire_idx, self.src.qpn, self.pending_sends, self.arrived_len,
+                });
+            }
+            if (self.failure) |f| f.markFailed();
+            return error.JacclQpErrorState;
+        }
+    }
+
+    /// Zero-hot-path-overhead pre-post QP guard: skipped while completions arrived within
+    /// `PRE_POST_QP_CHECK_IDLE_NS`, and queries live QP state before posting after any idle gap
+    /// so macOS `libthunderboltrdma.dylib tbt_post_send` is never called on a torn-down QP.
+    pub fn ensureQpHealthyForPost(self: *Connection, context: []const u8) !void {
+        if (self.qp == null and self.qp_in_error_fn == null) return;
+        const now = nowNs();
+        if (self.last_ok_ns == 0 or now - self.last_ok_ns >= PRE_POST_QP_CHECK_IDLE_NS) {
+            try self.checkQpHealth(context);
+            self.last_ok_ns = now;
+        }
+    }
+
     pub fn postRecvBytes(self: *Connection, slot: usize, byte_len: usize) !void {
         try self.checkFailureState();
+        try self.ensureQpHealthyForPost("post_recv");
         self.resetStall();
         const buf = &self.recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
@@ -248,6 +287,7 @@ pub const Connection = struct {
 
     pub fn postWideRecvBytes(self: *Connection, slot: usize, byte_len: usize) !void {
         try self.checkFailureState();
+        try self.ensureQpHealthyForPost("post_wide_recv");
         self.resetStall();
         if (slot >= self.wide_recv_pool_len) return error.JacclRecvTooLarge;
         const buf = &self.wide_recv_pool[slot];
@@ -291,6 +331,7 @@ pub const Connection = struct {
     // the immutable credit send have disjoint regions in the last registered buffer.
     pub fn postReadyRecv(self: *Connection) !void {
         try self.checkFailureState();
+        try self.ensureQpHealthyForPost("post_ready_recv");
         self.resetStall();
         const buf = &self.recv_pool[RECV_POOL - 1];
         const rc = c.ibv_shim_post_recv(self.qp.?, ready_recv_wr << 16, @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?));
@@ -311,6 +352,7 @@ pub const Connection = struct {
         try self.checkFailureState();
         try self.postReadyRecv();
         try self.checkFailureState();
+        try self.ensureQpHealthyForPost("announce_ready");
         const buf = &self.recv_pool[RECV_POOL - 1];
         const rc = c.ibv_shim_post_send(self.qp.?, ready_send_wr << 16, @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?));
         if (rc != 0) {
@@ -346,10 +388,12 @@ pub const Connection = struct {
         if (!self.has_src) _ = try self.queryDest();
         if (c.ibv_shim_qp_rtr(qp, dst, 1, self.src.sgid_index) != 0) return error.JacclQpRtrFailed;
         if (c.ibv_shim_qp_rts(qp, self.src.psn) != 0) return error.JacclQpRtsFailed;
+        self.last_ok_ns = nowNs();
     }
 
     pub fn postSendBytes(self: *Connection, buf: *const SharedBuffer, byte_len: usize, wr_id: u64) !void {
         try self.checkFailureState();
+        try self.ensureQpHealthyForPost("post_send");
         self.resetStall();
         if (byte_len > buf.num_bytes) return error.JacclSendTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
@@ -419,6 +463,7 @@ pub const Connection = struct {
             if (n_raw > 0) {
                 const n: usize = @intCast(n_raw);
                 for (wcs[0..n]) |wc| try self.applyWc(wc, send_buf_done);
+                self.last_ok_ns = nowNs();
                 self.resetStall();
                 return n;
             } else if (n_raw < 0) {
@@ -468,17 +513,15 @@ pub const Connection = struct {
                 }
                 if (now - self.last_query_ns >= STALL_QUERY_NS) {
                     self.last_query_ns = now;
-                    if (self.qp) |qp| {
-                        if (c.ibv_shim_qp_in_error(qp) == 1) {
-                            const elapsed_ms = @divTrunc(now - self.stall_start_ns, std.time.ns_per_ms);
-                            if (self.claimFirstLog()) {
-                                log.err("[jaccl] QP entered error state: peer={d} wire={d} qpn={d} elapsed_ms={d} idle_wait={} pending_sends={d} arrived_len={d}\n", .{
-                                    self.peerLabel(), self.wire_idx, self.src.qpn, elapsed_ms, self.allow_idle_wait, self.pending_sends, self.arrived_len,
-                                });
-                            }
-                            if (self.failure) |f| f.markFailed();
-                            return error.JacclQpErrorState;
+                    if (self.isQpInError()) {
+                        const elapsed_ms = @divTrunc(now - self.stall_start_ns, std.time.ns_per_ms);
+                        if (self.claimFirstLog()) {
+                            log.err("[jaccl] QP entered error state: peer={d} wire={d} qpn={d} elapsed_ms={d} idle_wait={} pending_sends={d} arrived_len={d}\n", .{
+                                self.peerLabel(), self.wire_idx, self.src.qpn, elapsed_ms, self.allow_idle_wait, self.pending_sends, self.arrived_len,
+                            });
                         }
+                        if (self.failure) |f| f.markFailed();
+                        return error.JacclQpErrorState;
                     }
                     if (self.peer_closed_fn) |closed_fn| {
                         if (closed_fn(self.peer_closed_ctx.?)) {

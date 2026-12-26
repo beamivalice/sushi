@@ -317,10 +317,16 @@ int ibv_shim_qp_in_error(ibv_shim_qp* qp) {
     struct ibv_qp_init_attr init_attr;
     memset(&attr, 0, sizeof(attr));
     memset(&init_attr, 0, sizeof(init_attr));
-    if (g_ibv.query_qp(qp, &attr, IBV_QP_STATE, &init_attr) != 0) {
-        return -1;
+    int rc = g_ibv.query_qp(qp, &attr, IBV_QP_STATE, &init_attr);
+    if (rc != 0 && errno == EINTR) {
+        memset(&attr, 0, sizeof(attr));
+        memset(&init_attr, 0, sizeof(init_attr));
+        rc = g_ibv.query_qp(qp, &attr, IBV_QP_STATE, &init_attr);
     }
-    return (attr.qp_state == IBV_QPS_ERR || attr.qp_state == IBV_QPS_SQE) ? 1 : 0;
+    if (rc != 0) {
+        return 1;
+    }
+    return (attr.qp_state == IBV_QPS_ERR || attr.qp_state == IBV_QPS_SQE || attr.qp_state == IBV_QPS_RESET) ? 1 : 0;
 }
 
 int ibv_shim_post_send(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey) {

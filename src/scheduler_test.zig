@@ -6731,3 +6731,237 @@ test "runTpFollowerIfNeeded sets shutdown_requested and wakes shutdown pipe on f
     try testing.expectEqual(@as(u32, 0), Hook.calls.load(.acquire));
     try testing.expect(shut.load(.acquire));
 }
+
+test "static TP follower reconnects within window, falls back on timeout, and respects reconnect_ms=0" {
+    const runtime_state = @import("runtime_state.zig");
+    const tp = @import("tp.zig");
+    const shut = &runtime_state.shared().shutdown_requested;
+    const prev_shutdown = shut.swap(false, .acq_rel);
+    const prev_reconnect = runtime_state.shared().tp_reconnect_ms_flag;
+    const prev_adaptive = runtime_state.shared().adaptive_tp;
+    const prev_hook = tp.swapOnLostHook(null);
+    const prev_fatal = tp.swapOnLostFatalHook(null);
+    defer {
+        tp.setOnLostHook(prev_hook);
+        tp.setOnLostFatalHook(prev_fatal);
+        tp.deinit();
+        runtime_state.shared().tp_reconnect_ms_flag = prev_reconnect;
+        runtime_state.shared().adaptive_tp = prev_adaptive;
+        shut.store(prev_shutdown, .release);
+        runtime_state.drainShutdownWakeIfNotRequested();
+    }
+    runtime_state.shared().adaptive_tp = false;
+
+    const FatalCounter = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn hit() callconv(.c) void {
+            _ = calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    tp.setOnLostFatalHook(&FatalCounter.hit);
+
+    // 1. Reconnect succeeds: follower re-enters followLoop and finishes cleanly on leader `.shutdown`.
+    const RecoverCase = struct {
+        var follow_calls: u32 = 0;
+        var reconnect_calls: u32 = 0;
+        var last_window_ms: u64 = 0;
+        fn follow(_: void) anyerror!void {
+            follow_calls += 1;
+            if (follow_calls == 1) return error.TpLost;
+            return;
+        }
+        fn reconnect(_: std.mem.Allocator, window_ms: u64) anyerror!void {
+            reconnect_calls += 1;
+            last_window_ms = window_ms;
+            tp.shared().lost_flag.store(false, .release);
+        }
+    };
+    RecoverCase.follow_calls = 0;
+    RecoverCase.reconnect_calls = 0;
+    FatalCounter.calls.store(0, .release);
+    shut.store(false, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
+    scheduler.runTpFollowerWith(testing.allocator, testing.io, {}, RecoverCase.follow, RecoverCase.reconnect);
+    try testing.expectEqual(@as(u32, 2), RecoverCase.follow_calls);
+    try testing.expectEqual(@as(u32, 1), RecoverCase.reconnect_calls);
+    try testing.expectEqual(@as(u64, 5000), RecoverCase.last_window_ms);
+    try testing.expectEqual(@as(u32, 0), FatalCounter.calls.load(.acquire));
+    try testing.expect(shut.load(.acquire));
+    tp.deinit();
+
+    // 2. Reconnect times out: invokes fatal hook and requests shutdown.
+    const TimeoutCase = struct {
+        var follow_calls: u32 = 0;
+        var reconnect_calls: u32 = 0;
+        fn follow(_: void) anyerror!void {
+            follow_calls += 1;
+            return error.TpLost;
+        }
+        fn reconnect(_: std.mem.Allocator, _: u64) anyerror!void {
+            reconnect_calls += 1;
+            return error.JacclCoordinatorTimeout;
+        }
+    };
+    TimeoutCase.follow_calls = 0;
+    TimeoutCase.reconnect_calls = 0;
+    FatalCounter.calls.store(0, .release);
+    shut.store(false, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
+    scheduler.runTpFollowerWith(testing.allocator, testing.io, {}, TimeoutCase.follow, TimeoutCase.reconnect);
+    try testing.expectEqual(@as(u32, 1), TimeoutCase.follow_calls);
+    try testing.expectEqual(@as(u32, 1), TimeoutCase.reconnect_calls);
+    try testing.expectEqual(@as(u32, 1), FatalCounter.calls.load(.acquire));
+    try testing.expect(shut.load(.acquire));
+    tp.deinit();
+
+    // 3. `reconnect_ms == 0`: immediate fail-fast exit without calling reconnect.
+    TimeoutCase.follow_calls = 0;
+    TimeoutCase.reconnect_calls = 0;
+    FatalCounter.calls.store(0, .release);
+    shut.store(false, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 0;
+    tp.shared().size = 2;
+    tp.shared().rank = 1;
+    scheduler.runTpFollowerWith(testing.allocator, testing.io, {}, TimeoutCase.follow, TimeoutCase.reconnect);
+    try testing.expectEqual(@as(u32, 1), TimeoutCase.follow_calls);
+    try testing.expectEqual(@as(u32, 0), TimeoutCase.reconnect_calls);
+    try testing.expectEqual(@as(u32, 1), FatalCounter.calls.load(.acquire));
+    try testing.expect(shut.load(.acquire));
+}
+
+test "static TP leader handleStaticTpLossWith reconnects, resets state, or falls back on failure/0ms" {
+    const runtime_state = @import("runtime_state.zig");
+    const tp = @import("tp.zig");
+    const prev_reconnect = runtime_state.shared().tp_reconnect_ms_flag;
+    const prev_adaptive = runtime_state.shared().adaptive_tp;
+    const prev_hook = tp.swapOnLostHook(null);
+    const prev_fatal = tp.swapOnLostFatalHook(null);
+    defer {
+        tp.setOnLostHook(prev_hook);
+        tp.setOnLostFatalHook(prev_fatal);
+        tp.deinit();
+        runtime_state.shared().tp_reconnect_ms_flag = prev_reconnect;
+        runtime_state.shared().adaptive_tp = prev_adaptive;
+    }
+    runtime_state.shared().adaptive_tp = false;
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    defer {
+        sch.decoding.deinit(testing.allocator);
+        sch.prefilling.deinit(testing.allocator);
+        sch.pending.deinit(testing.allocator);
+    }
+    var loop: scheduler.inference_loop_mod.LoopState = .{};
+    defer loop.active.deinit(testing.allocator);
+
+    // Put a live decoding slot in `sch.decoding` and prove `handleStaticTpLossWith` evicts and fails it with `TpLost`.
+    var live_slot = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    defer if (live_slot.error_code) |ec| testing.allocator.free(ec);
+    live_slot.bindCtxForTest();
+    try sch.decoding.append(testing.allocator, &live_slot);
+
+    const State = struct {
+        var reconnect_calls: u32 = 0;
+        var post_reset_calls: u32 = 0;
+        var saw_health_lost_during_reset: bool = false;
+        var fatal_calls: std.atomic.Value(u32) = .init(0);
+        fn okReconnect(_: std.mem.Allocator, _: u64) anyerror!void {
+            reconnect_calls += 1;
+            tp.shared().reconnecting.store(true, .seq_cst);
+            tp.shared().lost_flag.store(false, .seq_cst);
+        }
+        fn failReconnect(_: std.mem.Allocator, _: u64) anyerror!void {
+            reconnect_calls += 1;
+            return error.JacclCoordinatorTimeout;
+        }
+        fn postReset(_: *Scheduler) anyerror!void {
+            post_reset_calls += 1;
+            saw_health_lost_during_reset = tp.isHealthLost() and tp.isReconnecting();
+        }
+        fn failPostReset(_: *Scheduler) anyerror!void {
+            post_reset_calls += 1;
+            saw_health_lost_during_reset = tp.isHealthLost() and tp.isReconnecting();
+            return error.TpLost;
+        }
+        fn onFatal() callconv(.c) void {
+            _ = fatal_calls.fetchAdd(1, .acq_rel);
+        }
+    };
+    tp.setOnLostFatalHook(&State.onFatal);
+
+    // 1. Successful reconnect evicts in-flight decoding slot with `TpLost`, keeps `/health` 503
+    //    throughout `postReset`, clears `reconnecting` only after `postReset` succeeds, and does NOT trigger fatal shutdown.
+    State.reconnect_calls = 0;
+    State.post_reset_calls = 0;
+    State.saw_health_lost_during_reset = false;
+    State.fatal_calls.store(0, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.shared().size = 2;
+    tp.shared().rank = 0;
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try testing.expect(scheduler.handleStaticTpLossWith(&sch, &loop, State.okReconnect, State.postReset));
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    try testing.expectEqualStrings("TpLost", live_slot.error_code.?);
+    try testing.expectEqual(@as(u32, 1), State.reconnect_calls);
+    try testing.expectEqual(@as(u32, 1), State.post_reset_calls);
+    try testing.expect(State.saw_health_lost_during_reset);
+    try testing.expect(!tp.isReconnecting());
+    try testing.expect(!tp.isHealthLost());
+    try testing.expectEqual(@as(u32, 0), State.fatal_calls.load(.acquire));
+
+    // 2. Failed reconnect returns false and triggers fatal shutdown.
+    State.reconnect_calls = 0;
+    State.post_reset_calls = 0;
+    State.fatal_calls.store(0, .release);
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try testing.expect(!scheduler.handleStaticTpLossWith(&sch, &loop, State.failReconnect, State.postReset));
+    try testing.expectEqual(@as(u32, 1), State.reconnect_calls);
+    try testing.expectEqual(@as(u32, 0), State.post_reset_calls);
+    try testing.expectEqual(@as(u32, 1), State.fatal_calls.load(.acquire));
+
+    // 3. `reconnect_ms == 0` skips reconnect and triggers fatal shutdown immediately.
+    State.reconnect_calls = 0;
+    State.post_reset_calls = 0;
+    State.fatal_calls.store(0, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 0;
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try testing.expect(!scheduler.handleStaticTpLossWith(&sch, &loop, State.okReconnect, State.postReset));
+    try testing.expectEqual(@as(u32, 0), State.reconnect_calls);
+    try testing.expectEqual(@as(u32, 0), State.post_reset_calls);
+    try testing.expectEqual(@as(u32, 1), State.fatal_calls.load(.acquire));
+
+    // 4. Failed post-reconnect `resetCache` keeps `/health` 503 with zero flicker, does NOT resume
+    //    serving, and triggers fatal shutdown.
+    State.reconnect_calls = 0;
+    State.post_reset_calls = 0;
+    State.saw_health_lost_during_reset = false;
+    State.fatal_calls.store(0, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try testing.expect(!scheduler.handleStaticTpLossWith(&sch, &loop, State.okReconnect, State.failPostReset));
+    try testing.expectEqual(@as(u32, 1), State.reconnect_calls);
+    try testing.expectEqual(@as(u32, 1), State.post_reset_calls);
+    try testing.expect(State.saw_health_lost_during_reset);
+    try testing.expect(!tp.isReconnecting());
+    try testing.expect(tp.isLost());
+    try testing.expect(tp.isHealthLost());
+    try testing.expectEqual(@as(u32, 1), State.fatal_calls.load(.acquire));
+
+    // 5. SIGTERM (`shutdown_requested == true`) short-circuits `handleStaticTpLossWith` before
+    //    entering the 5 s reconnect loop and does not invoke the fatal TP-loss hook.
+    const prev_shut = runtime_state.shared().shutdown_requested.swap(true, .acq_rel);
+    defer runtime_state.shared().shutdown_requested.store(prev_shut, .release);
+    State.reconnect_calls = 0;
+    State.post_reset_calls = 0;
+    State.fatal_calls.store(0, .release);
+    runtime_state.shared().tp_reconnect_ms_flag = 5000;
+    tp.markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try testing.expect(!scheduler.handleStaticTpLossWith(&sch, &loop, State.okReconnect, State.postReset));
+    try testing.expectEqual(@as(u32, 0), State.reconnect_calls);
+    try testing.expectEqual(@as(u32, 0), State.post_reset_calls);
+    try testing.expectEqual(@as(u32, 0), State.fatal_calls.load(.acquire));
+}

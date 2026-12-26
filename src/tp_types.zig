@@ -29,6 +29,7 @@ pub const local_forward_tls = cells.tp_local_forward_tls;
 
 pub const MAX_PEERS: usize = 8;
 pub const DEFAULT_FORMATION_DEADLINE_MS: i64 = 1900;
+pub const LEADER_IDLE_HEALTH_POLL_NS: u64 = 150 * std.time.ns_per_ms;
 
 pub const Listening = struct {
     ctx: *anyopaque,
@@ -106,11 +107,32 @@ pub inline fn effSize() u32 {
 }
 
 pub inline fn configured() bool {
-    return shared().size > 1 and shared().grp_live.load(.acquire);
+    return @atomicLoad(u32, &shared().size, .acquire) > 1 and shared().grp_live.load(.acquire);
 }
 
 pub inline fn isLost() bool {
-    return shared().size > 1 and (shared().lost_flag.load(.acquire) or shared().rdma_err_seq.load(.acquire) != 0);
+    const lost_or_err = shared().lost_flag.load(.seq_cst) or shared().rdma_err_seq.load(.acquire) != 0;
+    return lost_or_err and @atomicLoad(u32, &shared().size, .acquire) > 1;
+}
+
+pub inline fn isReconnecting() bool {
+    return shared().reconnecting.load(.seq_cst);
+}
+
+/// Clears the `reconnecting` health gate once post-reconnect state reset (`resetCache`) completes.
+pub inline fn finishReconnect() void {
+    shared().reconnecting.store(false, .seq_cst);
+}
+
+/// Flicker-free `/health` fault predicate across `lost -> reconnecting -> takeDown -> restoreLost`:
+/// double-checking `isLost()` around `.seq_cst` `isReconnecting()` closes both transition windows.
+pub inline fn isHealthLost() bool {
+    if (leaving()) return false;
+    return isLost() or isReconnecting() or isLost();
+}
+
+pub inline fn shouldPollIdleHealth() bool {
+    return configured() and isLead() and !isLost() and !isReconnecting() and !leaving() and !isShuttingDown();
 }
 
 pub inline fn on() bool {
@@ -124,7 +146,7 @@ pub inline fn isLead() bool {
 }
 
 pub inline fn isFollower() bool {
-    return shared().size > 1 and shared().rank > 0;
+    return @atomicLoad(u32, &shared().size, .acquire) > 1 and shared().rank > 0;
 }
 
 pub inline fn setSuppressLead(on_val: bool) void {
@@ -157,6 +179,18 @@ pub inline fn setOnLostHook(hook: ?OnLostFn) void {
 
 pub inline fn swapOnLostHook(hook: ?OnLostFn) ?OnLostFn {
     return shared().on_lost_hook.swap(hook, .acq_rel);
+}
+
+pub inline fn setOnLostFatalHook(hook: ?OnLostFn) void {
+    shared().on_lost_fatal_hook.store(hook, .release);
+}
+
+pub inline fn swapOnLostFatalHook(hook: ?OnLostFn) ?OnLostFn {
+    return shared().on_lost_fatal_hook.swap(hook, .acq_rel);
+}
+
+pub inline fn notifyLostFatal() void {
+    if (shared().on_lost_fatal_hook.load(.acquire)) |hook| hook();
 }
 
 pub inline fn resetStats() void {
@@ -233,6 +267,24 @@ pub fn deinit() void {
     call_mod.call("tp_deinit", .{});
 }
 
+pub fn checkIdleLinkHealth() bool {
+    return call_mod.call("tp_checkIdleLinkHealth", .{});
+}
+
+pub fn reconnect(allocator: std.mem.Allocator, window_ms: u64) !void {
+    return call_mod.call("tp_reconnect", .{ allocator, window_ms, false });
+}
+
+/// Same as `reconnect`, but leaves `isReconnecting() == true` on success so `/health` stays 503
+/// until the caller finishes post-reconnect state reset (`resetCache`) and calls `finishReconnect()`.
+pub fn reconnectHoldingHealth(allocator: std.mem.Allocator, window_ms: u64) !void {
+    return call_mod.call("tp_reconnect", .{ allocator, window_ms, true });
+}
+
+pub fn setCollectiveTimeoutNs(ns: u64, cap_only: bool) u64 {
+    return call_mod.call("tp_setCollectiveTimeoutNs", .{ ns, cap_only });
+}
+
 pub fn waitWorkerIdle() !void {
     return call_mod.call("tp_waitWorkerIdle", .{});
 }
@@ -275,7 +327,7 @@ fn execCollective(
 
     const xc = try sc.contiguous(x);
     var out_h: AsyncSum = .{};
-    try call_mod.call("tp_execCollective", .{ @intFromEnum(op), xc, force_commit, esz, @as(*anyopaque, @ptrCast(&out_h)) });
+    try call_mod.call("tp_execCollective", .{ @backingInt(op), xc, force_commit, esz, @as(*anyopaque, @ptrCast(&out_h)) });
     return out_h;
 }
 

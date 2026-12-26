@@ -26,8 +26,10 @@ const prefill_driver = @import("prefill_driver.zig");
 const prefill_job = @import("../prefill_job.zig");
 const prefix_cache_admin = @import("../prefix_cache_ops.zig");
 const sched_policy = @import("../sched_policy.zig");
+const runtime_state = @import("../runtime_state.zig");
 const sleep_inhibit = @import("../sleep_inhibit.zig");
 const prefill_rows = @import("../prefill_rows.zig");
+const tp = @import("../tp_types.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const PrefillStep = prefill_driver.PrefillStep;
@@ -176,7 +178,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             sch.syncModelRuntime();
             log.info("Model ready (loaded on inference thread).\n", .{});
             mlbSignalStarted(sch);
-            if (scheduler_mod.runTpFollowerIfNeeded(params.entry.handle)) return;
+            if (scheduler_mod.runTpFollowerFor(sch.allocator, sch.io, params.entry.handle)) return;
         } else |err| {
             sch.syncModelRuntime();
             const ename = err_name.format(err);
@@ -193,6 +195,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     // decode tick (`worked`).
     var warm_since: ?io_util.Stopwatch = null;
     var warm_ticks: u32 = 0;
+    var last_warm_tick_ns: u64 = 0;
     var live_idle_since: ?io_util.Stopwatch = null;
     // A model that just loaded opens the warm window, as a finished request does: idle, the pack's wired pages go.
     var worked = !params.no_initial_load;
@@ -205,6 +208,10 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         sch.allocator.destroy(g);
     };
     while (!sch.shutdown.load(.acquire)) {
+        if (staticTpLossDue()) {
+            if (!handleStaticTpLoss(sch, &loop)) break;
+            continue;
+        }
         // 0a. Drain slots queued for cleanup. Conn threads hand finished
         //     slots here in `complete()` — we own the mlx stream binding,
         //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
@@ -269,6 +276,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         }
         if (worked or admin_res.unloaded) {
             warm_ticks = 0;
+            last_warm_tick_ns = 0;
             live_idle_since = null;
         }
         worked = false;
@@ -280,28 +288,50 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             defer sch.queue_mu.unlock(sch.io);
             const warm_secs = control_plane.gpuWarmSecs();
             const warm_ns: u64 = @as(u64, warm_secs) * std.time.ns_per_s;
-            while (!scheduler_mod.hasWorkPendingLocked(sch) and !scheduler_mod.rearmCheckDue(sch) and !sch.shutdown.load(.acquire)) {
+            while (!scheduler_mod.hasWorkPendingLocked(sch) and !scheduler_mod.rearmCheckDue(sch) and !sch.shutdown.load(.acquire) and !staticTpLossDue()) {
                 // No later tick runs while parked, so release here.
                 sleep_inhibit.setActive(false);
                 sch.parked = true;
                 defer sch.parked = false;
+                const poll_tp = shouldPollStaticTpIdle();
+                const tp_poll_ns: u64 = if (poll_tp) tp.LEADER_IDLE_HEALTH_POLL_NS else std.math.maxInt(u64);
                 if (effectiveGpuWarmParkNs(if (warm_since) |sw| sw.read() else null, warm_ns)) |park_ns| {
+                    const warm_rem: u64 = if (warm_since) |sw| blk: {
+                        const el = sw.read();
+                        const next_due = last_warm_tick_ns +| park_ns;
+                        break :blk if (el >= next_due) 0 else next_due - el;
+                    } else park_ns;
+                    const wait_ns = @min(@max(warm_rem, 1), tp_poll_ns);
                     const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
-                        .raw = .fromNanoseconds(@intCast(park_ns)),
+                        .raw = .fromNanoseconds(@intCast(wait_ns)),
                         .clock = .awake,
                     } })) |_| false else |err| err == error.Timeout;
-                    if (timed_out and gpuWarmTickDue(scheduler_mod.hasWorkPendingLocked(sch), if (warm_since) |sw| sw.read() else null, warm_ns)) {
-                        if (warm_ticks == 0) log.debug("[gpu-warm] keeping the GPU awake for {d} s\n", .{warm_secs});
-                        warm_ticks += 1;
-                        sch.parked = false;
-                        sch.queue_mu.unlock(sch.io);
-                        scheduler_mod.gpuWarmTick(sch);
-                        sch.queue_mu.lockUncancelable(sch.io);
+                    if (timed_out) {
+                        if (poll_tp and !sch.shutdown.load(.acquire)) {
+                            sch.parked = false;
+                            sch.queue_mu.unlock(sch.io);
+                            _ = tp.checkIdleLinkHealth();
+                            sch.queue_mu.lockUncancelable(sch.io);
+                            if (staticTpLossDue()) break;
+                        }
+                        if (!scheduler_mod.hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
+                            const el = if (warm_since) |sw| sw.read() else 0;
+                            if (el >= last_warm_tick_ns +| park_ns and gpuWarmTickDue(false, if (warm_since) |sw| sw.read() else null, warm_ns)) {
+                                if (warm_ticks == 0) log.debug("[gpu-warm] keeping the GPU awake for {d} s\n", .{warm_secs});
+                                warm_ticks += 1;
+                                last_warm_tick_ns = el;
+                                sch.parked = false;
+                                sch.queue_mu.unlock(sch.io);
+                                scheduler_mod.gpuWarmTick(sch);
+                                sch.queue_mu.lockUncancelable(sch.io);
+                            }
+                        }
                     }
                 } else {
                     if (warm_ticks > 0) log.debug("[gpu-warm] idle window over after {d} ticks\n", .{warm_ticks});
                     warm_since = null;
                     warm_ticks = 0;
+                    last_warm_tick_ns = 0;
                     if (sch.live_unflushed.load(.acquire)) {
                         const flush_ns: u64 = live_flush_idle_secs * std.time.ns_per_s;
                         if (live_idle_since == null) live_idle_since = io_util.Stopwatch.init(sch.io);
@@ -321,28 +351,55 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                                 (sch.rearm.wait_ns -| sch.rearm.sw.read()) + std.time.ns_per_ms
                             else
                                 std.math.maxInt(u64);
-                            const wait_ns = @min(flush_left, rearm_wait);
-                            const waiting_for_flush = flush_left <= rearm_wait;
+                            const wait_ns = @min(@min(flush_left, rearm_wait), tp_poll_ns);
+                            const waiting_for_flush = flush_left <= rearm_wait and flush_left <= tp_poll_ns;
                             const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
                                 .raw = .fromNanoseconds(@intCast(wait_ns)),
                                 .clock = .awake,
                             } })) |_| false else |err| err == error.Timeout;
-                            if (timed_out and !scheduler_mod.hasWorkPendingLocked(sch) and (waiting_for_flush or live_idle_since.?.read() >= flush_ns)) {
-                                live_idle_since = null;
-                                sch.parked = false;
-                                sch.queue_mu.unlock(sch.io);
-                                scheduler_mod.flushLiveStates(sch, "idle");
-                                sch.queue_mu.lockUncancelable(sch.io);
+                            if (timed_out) {
+                                if (poll_tp and !sch.shutdown.load(.acquire)) {
+                                    sch.parked = false;
+                                    sch.queue_mu.unlock(sch.io);
+                                    _ = tp.checkIdleLinkHealth();
+                                    sch.queue_mu.lockUncancelable(sch.io);
+                                    if (staticTpLossDue()) break;
+                                }
+                                if (!scheduler_mod.hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire) and (waiting_for_flush or live_idle_since.?.read() >= flush_ns)) {
+                                    live_idle_since = null;
+                                    sch.parked = false;
+                                    sch.queue_mu.unlock(sch.io);
+                                    scheduler_mod.flushLiveStates(sch, "idle");
+                                    sch.queue_mu.lockUncancelable(sch.io);
+                                }
                             }
                         }
                     } else {
                         live_idle_since = null;
                         if (sch.tiers_declined.load(.acquire) > 0) {
                             const left = sch.rearm.wait_ns -| sch.rearm.sw.read();
-                            _ = sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
-                                .raw = .fromNanoseconds(@intCast(left + std.time.ns_per_ms)),
+                            const wait_ns = @min(left + std.time.ns_per_ms, tp_poll_ns);
+                            const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
+                                .raw = .fromNanoseconds(@intCast(wait_ns)),
                                 .clock = .awake,
-                            } }) catch {};
+                            } })) |_| false else |err| err == error.Timeout;
+                            if (timed_out and poll_tp and !sch.shutdown.load(.acquire)) {
+                                sch.parked = false;
+                                sch.queue_mu.unlock(sch.io);
+                                _ = tp.checkIdleLinkHealth();
+                                sch.queue_mu.lockUncancelable(sch.io);
+                            }
+                        } else if (poll_tp) {
+                            const timed_out = if (sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{
+                                .raw = .fromNanoseconds(@intCast(tp_poll_ns)),
+                                .clock = .awake,
+                            } })) |_| false else |err| err == error.Timeout;
+                            if (timed_out and !sch.shutdown.load(.acquire)) {
+                                sch.parked = false;
+                                sch.queue_mu.unlock(sch.io);
+                                _ = tp.checkIdleLinkHealth();
+                                sch.queue_mu.lockUncancelable(sch.io);
+                            }
                         } else {
                             sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
                         }
@@ -350,6 +407,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
                 }
             }
             if (sch.shutdown.load(.acquire)) break;
+            if (staticTpLossDue()) continue;
             // POST /metrics/enable publishes the sink from another thread; only this thread ever stores `sch.metrics`.
             sch.metrics = metrics_mod.adoptPublished(sch.metrics, metrics_mod.current());
             // Hold until the loop parks again.
@@ -376,6 +434,123 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     if (sch.adaptive_exit) |cb| cb.run(cb.ctx);
     scheduler_mod.flushLiveStates(sch, "shutdown");
     scheduler_mod.flushImatrixCaptures(sch);
+}
+
+/// True when an idle static-TP leader should poll RDMA QP and side-channel health while parked.
+fn shouldPollStaticTpIdle() bool {
+    return !runtime_state.shared().adaptive_tp and tp.shouldPollIdleHealth();
+}
+
+/// True when a static-TP leader has observed transport loss and must evict in-flight work and
+/// attempt bounded reconnect (or fall through to fail-fast shutdown).
+fn staticTpLossDue() bool {
+    return tp.isLost() and !tp.leaving() and !tp.isShuttingDown() and !runtime_state.shared().adaptive_tp and !runtime_state.shared().shutdown_requested.load(.acquire);
+}
+
+const post_reconnect_reset_timeout_ns: u64 = 5 * std.time.ns_per_s;
+
+fn resetLeaderModelsAfterTpReconnect(sch: *Scheduler) !void {
+    var ready_models: [16]*LoadedModel = undefined;
+    var n_models: usize = 0;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    var it = sch.registry.entries.valueIterator();
+    while (it.next()) |ep| {
+        const lm = ep.*;
+        if (lm.state != .ready) continue;
+        if (n_models < ready_models.len) {
+            ready_models[n_models] = lm;
+            n_models += 1;
+        }
+    }
+    sch.registry.mutex.unlock(sch.io);
+    const prev_timeout_ns = tp.setCollectiveTimeoutNs(post_reconnect_reset_timeout_ns, true);
+    defer _ = tp.setCollectiveTimeoutNs(prev_timeout_ns, false);
+    for (ready_models[0..n_models]) |lm| {
+        if (lm.prefix_cache) |*hc| hc.clearRamEntries("tp_reconnect");
+        if (lm.handle) |h| {
+            const turn = arch_handle.turnFor(h, lm.config);
+            defer turn.end();
+            try arch_handle.resetCache(h);
+        }
+    }
+}
+
+/// Handles static-TP transport loss on the leader inference thread: fails every in-flight
+/// prefilling/decoding slot cleanly with `TpLost`, then tries `tp.reconnectHoldingHealth` for the
+/// configured bounded window (`--tp-reconnect-ms` / `SUSHI_TP_RECONNECT_MS`, default 5 s). Keeps
+/// `/health` at 503 until post-reconnect `resetCache` succeeds. Returns `true` if the group
+/// re-formed and reset cleanly so serving can resume, or `false` to exit the inference loop.
+pub fn handleStaticTpLoss(sch: *Scheduler, loop: *LoopState) bool {
+    return handleStaticTpLossWith(sch, loop, tp.reconnectHoldingHealth, resetLeaderModelsAfterTpReconnect);
+}
+
+pub fn handleStaticTpLossWith(
+    sch: *Scheduler,
+    loop: *LoopState,
+    comptime reconnect_fn: fn (std.mem.Allocator, u64) anyerror!void,
+    comptime post_reconnect_fn: fn (*Scheduler) anyerror!void,
+) bool {
+    if (loopPackedGroup(loop)) |g| {
+        g.deinit();
+        sch.allocator.destroy(g);
+        loop.packed_group = null;
+    }
+    loop.paid_for = null;
+    loop.decode_idle = null;
+    while (true) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        const next: ?*Slot = if (sch.prefilling.items.len > 0) sch.prefilling.items[0] else null;
+        sch.queue_mu.unlock(sch.io);
+        const slot = next orelse break;
+        scheduler_mod.failPrefill(slot, error.TpLost);
+        scheduler_mod.endPrefillPass(sch, slot);
+    }
+    scheduler_mod.evictAllDecodingForTpLoss(sch);
+    if (mlx.engine.recoverTickState()) |recovered| {
+        log.warn("[engine] recovered {s} after TP link loss\n", .{recovered});
+    }
+    if (tp.leaving() or tp.isShuttingDown() or sch.shutdown.load(.acquire) or runtime_state.shared().shutdown_requested.load(.acquire)) return false;
+
+    const window_ms = runtime_state.resolvedTpReconnectMs();
+    if (window_ms == 0) {
+        tp.notifyLostFatal();
+        return false;
+    }
+    log.warn("[tp] rank {d}: transport lost ({s}); attempting static TP reconnect for {d} ms...\n", .{
+        tp.shared().rank, tp.firstLostErrorName() orelse "TpLost", window_ms,
+    });
+    const t0_ms = io_util.nowMsMonotonic(sch.io);
+    if (reconnect_fn(sch.allocator, window_ms)) |_| {
+        post_reconnect_fn(sch) catch |reset_err| {
+            const elapsed_ms = @max(@as(i64, 0), io_util.nowMsMonotonic(sch.io) - t0_ms);
+            const reset_name = mlx.settledErrorName(reset_err);
+            // Re-latch lost BEFORE clearing `reconnecting` so `/health` never flickers 200 OK.
+            tp.markLostWith(reset_err, "post_reconnect_reset");
+            tp.finishReconnect();
+            if (!tp.leaving() and !tp.isShuttingDown() and !sch.shutdown.load(.acquire) and !runtime_state.shared().shutdown_requested.load(.acquire)) {
+                log.err("[tp] rank {d}: post-reconnect state reset failed after {d} ms ({s}); shutting down\n", .{
+                    tp.shared().rank, elapsed_ms, reset_name,
+                });
+                tp.notifyLostFatal();
+            }
+            return false;
+        };
+        tp.finishReconnect();
+        const elapsed_ms = @max(@as(i64, 0), io_util.nowMsMonotonic(sch.io) - t0_ms);
+        log.info("[tp] rank {d}: static TP group re-formed in {d} ms; resuming serving\n", .{
+            tp.shared().rank, elapsed_ms,
+        });
+        return true;
+    } else |err| {
+        const elapsed_ms = @max(@as(i64, 0), io_util.nowMsMonotonic(sch.io) - t0_ms);
+        if (!tp.leaving() and !tp.isShuttingDown() and !sch.shutdown.load(.acquire) and !runtime_state.shared().shutdown_requested.load(.acquire)) {
+            log.err("[tp] rank {d}: static TP reconnect failed after {d} ms ({s}); shutting down\n", .{
+                tp.shared().rank, elapsed_ms, @errorName(err),
+            });
+            tp.notifyLostFatal();
+        }
+        return false;
+    }
 }
 
 /// The loop stops with requests still prefilling (a shutdown cancelled them): each one's pass ends here, so its
