@@ -407,6 +407,19 @@ pub const fns = struct {
     pub fn weightsFreePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
         hy4_weights.freePrefetchBias(gpa, router_bias_host);
     }
+    pub fn weightsFuseStqPair(
+        gpa: std.mem.Allocator,
+        s: api.Stream,
+        stq_owned: *std.ArrayList(Arr),
+        w: *model_weights.Weights,
+        a: *types.Lin,
+        b: *types.Lin,
+        base_a: []const u8,
+        base_b: []const u8,
+        min_rows_cap: c_int,
+    ) anyerror!?trellis.trunk.Shared {
+        return hy4_weights.fuseStqPair(gpa, s, stq_owned, w, a, b, base_a, base_b, min_rows_cap);
+    }
 
     // ── hy4_moe ──
     pub fn moeFfnOne(ctx: types.MoeCtx, l: usize, x: Arr) anyerror!Arr {
