@@ -22,6 +22,8 @@ const admission = @import("../arch/config.zig");
 const arch_meta = @import("../arch/meta.zig");
 const arch_handle = @import("../arch/handle.zig");
 const traits = @import("../arch/traits.zig");
+const tp = @import("../tp_types.zig");
+const qwen4_tp = @import("qwen4_tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
@@ -262,7 +264,6 @@ pub const spec_rounds = struct {};
 
 pub const load = @import("qwen4_load.zig");
 
-
 pub const sched = @import("qwen4_sched.zig"); // slot:sched (S2b)
 
 pub const prefix = @import("qwen4_prefix.zig"); // slot:prefix (S2c)
@@ -301,6 +302,11 @@ pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.mod
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
 pub const samplingDefaults = config_file.samplingDefaults;
+
+pub const TpModelSpec = qwen4_tp.TpModelSpec;
+pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
+pub const tpSlicePlan = qwen4_tp.slicePlan;
+pub const tpConfigDigest = qwen4_tp.tpConfigDigest;
 
 /// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, etc.)
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
@@ -497,6 +503,10 @@ fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
 }
 
 pub fn deinit(xfm: Model) void {
+    if (tp.on() and tp.isLead()) {
+        tp.lead(.shutdown, .{}, &.{}) catch {};
+        tp.deinit();
+    }
     const rt = if (xfm.arch_state.getMut(qwen4_state.State)) |qs| blk: {
         const r = qs.kv_offload;
         qs.kv_offload = null;
@@ -511,7 +521,6 @@ pub fn deinit(xfm: Model) void {
 const qwen4_cooler = @import("qwen4_cooler.zig");
 
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
-
 pub const cooler_contract = @import("qwen4_contract.zig");
 
 /// A Cooler load runs on the engine's stream.
@@ -568,6 +577,10 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try tp.lead(.reset_cache, .{}, &.{});
+    }
     if (qwen4_state.ofConst(xfm).kv_offload) |rt| rt.resetAllSlots();
     return xfm.resetTrunk();
 }
@@ -581,9 +594,17 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
 }
 
 pub fn warmup(xfm: Model) !void {
+    if (tp.isLost()) return error.TpLost;
+    const was_suppressed = tp.leadSuppressed();
+    const suppressed = tp.on();
+    if (suppressed) tp.setSuppressLead(true);
+    defer if (suppressed) tp.setSuppressLead(was_suppressed);
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null;
+    const marker: ?[16]u8 = if (!suppressed)
+        (if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null)
+    else
+        null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] qwen4 trunk warmup skipped: the manifest holds all trunk pipelines\n")) return;
     if (try qwen4_plan.warmTrunkDry(xfm, kv)) {
         cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
@@ -591,6 +612,58 @@ pub fn warmup(xfm: Model) !void {
     }
     try xfm.warmupTrunk();
     cooler_pipelines.recordWarmMarker("qwen4 trunk warm", marker);
+}
+
+fn qwen4FollowerOps() qwen4_tp.RuntimeOps {
+    const OpsImpl = struct {
+        fn selfOf(raw: *anyopaque) Model {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn onWarmup(raw: *anyopaque) anyerror!void {
+            return warmup(selfOf(raw));
+        }
+        fn onResetCache(raw: *anyopaque) anyerror!void {
+            return resetCache(selfOf(raw));
+        }
+        fn onRunTokens(raw: *anyopaque, _: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+            const xfm = selfOf(raw);
+            var ids_stack: [64]i32 = undefined;
+            var ids_heap: ?[]i32 = null;
+            defer if (ids_heap) |h| xfm.allocator.free(h);
+            const ids_i32: []i32 = if (ids_u32.len <= ids_stack.len)
+                ids_stack[0..ids_u32.len]
+            else blk: {
+                const h = try xfm.allocator.alloc(i32, ids_u32.len);
+                ids_heap = h;
+                break :blk h;
+            };
+            for (ids_u32, ids_i32) |tok, *dst| dst.* = @intCast(tok);
+            const ids_arr = try mlx.newData(ids_i32.ptr, &[_]c_int{ 1, @intCast(ids_i32.len) }, .int32);
+            defer _ = mlx.mlx_array_free(ids_arr);
+            var ctx = xfm.defaultCtx();
+            ctx.cache.step = pos;
+            ctx.moe_seq_offset.* = pos;
+            const out = try forward(xfm, &ctx, ids_arr);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        fn onDropReq(_: *anyopaque, _: u64) void {}
+    };
+    return .{
+        .warmup = OpsImpl.onWarmup,
+        .reset_cache = OpsImpl.onResetCache,
+        .run_tokens = OpsImpl.onRunTokens,
+        .drop_req = OpsImpl.onDropReq,
+    };
+}
+
+/// Tensor-parallel follower loop connected exclusively through `tp.runFollower(FollowerContract)`.
+pub fn followLoop(xfm: Model) !void {
+    return qwen4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), qwen4FollowerOps(), false);
+}
+
+pub fn followUntilWarmDone(xfm: Model) !void {
+    return qwen4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), qwen4FollowerOps(), true);
 }
 
 pub fn warmDryPipelines(xfm: Model, chunk: u32, beside: u32) !bool {
@@ -897,6 +970,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .deinit = deinit,
     .reset_cache = resetCache,
     .warmup = warmup,
+    .follow_loop = followLoop,
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
@@ -919,6 +993,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .load_resident_bytes = load.residentLoadBytes,
     .load_warm_verify = load.warmVerify,
     .load_check_ple_placement = load.checkPlePlacement,
+    .load_follow_until_warm_done = followUntilWarmDone,
     .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,
 });
@@ -1190,6 +1265,31 @@ test "a model stamped as qwen4 is dispatched to qwen4" {
     var xfm: Trunk = undefined;
     xfm.arch = tag;
     try std.testing.expectEqual(tag, arch_handle.handleOf(&xfm).tag);
+}
+
+test "qwen4 arch TpModelSpec binds comptime tp_arch_token, specProfile, and validates Bucket 0" {
+    const t = std.testing;
+    try t.expectEqualStrings("qwen4", tp_arch_token.arch_name);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.drafter_locality);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
+    try t.expect(tp_arch_token.spec_capable);
+    const exp_cfg: Config = .{ .model_type = "qwen4_exp", .hidden_size = 2560, .expert_layout = .trellis_k4 };
+    const exp_wg = TpModelSpec.wireGeometry(&exp_cfg);
+    try t.expectEqual(@as(u32, 5120), exp_wg.max_row_bytes);
+    try t.expectEqual(@as(usize, 96), exp_wg.rdmaZeroCreditMaxRows());
+    try exp_wg.validateBucket0(qwen4_tp.bucket0_bytes);
+    const exp_desc = TpModelSpec.specProfile(&exp_cfg, .tp2);
+    try t.expectEqual(tp.CodecKind.stq_trellis, exp_desc.codec);
+    try t.expectEqual(@as(usize, 96), exp_desc.cost_policy.resident.rdma_zero_credit_max_rows);
+
+    const moe_cfg: Config = .{ .model_type = "qwen4_moe", .hidden_size = 2048, .expert_layout = .trellis_k4 };
+    const moe_wg = TpModelSpec.wireGeometry(&moe_cfg);
+    try t.expectEqual(@as(u32, 4096), moe_wg.max_row_bytes);
+    try t.expectEqual(@as(usize, 120), moe_wg.rdmaZeroCreditMaxRows());
+    try moe_wg.validateBucket0(qwen4_tp.bucket0_bytes);
+    const moe_desc = TpModelSpec.specProfile(&moe_cfg, .tp2);
+    try t.expectEqual(tp.CodecKind.stq_trellis, moe_desc.codec);
+    try t.expectEqual(@as(usize, 120), moe_desc.cost_policy.resident.rdma_zero_credit_max_rows);
 }
 
 test "an unbound persistent group releases nothing, so a forward on another arch needs no release" {

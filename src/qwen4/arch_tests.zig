@@ -61,4 +61,5 @@ pub const host_tests = .{
     @import("qwen4_hc_pick.zig"),
     @import("qwen4_loop.zig"),
     @import("qwen4_slab_layout.zig"),
+    @import("qwen4_tp.zig"),
 };
