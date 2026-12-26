@@ -807,6 +807,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .head_state_per_token = bill.headStatePerToken,
     .holds_off_grid_points = prefix.holds_off_grid_points,
     .ledger_terms = bill.ledgerTerms,
+    .ledger_terms_env = bill.ledgerTermsEnv,
     .load_fused_stream_folds_norm = load.fusedStreamFoldsNorm,
     .load_fused_stream_key = load.fusedStreamKey,
     .resident_checkpoint_cap = bill.residentCheckpointCap,

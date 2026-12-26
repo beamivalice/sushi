@@ -6,6 +6,7 @@ const Ledger = ledger_mod.Ledger;
 const Line = ledger_mod.Line;
 const ModelBill = ledger_mod.ModelBill;
 const Refusal = ledger_mod.Refusal;
+const RequestLease = ledger_mod.RequestLease;
 const RequestTerms = ledger_mod.RequestTerms;
 const Snapshot = ledger_mod.Snapshot;
 const Verdict = ledger_mod.Verdict;
@@ -771,7 +772,9 @@ test "Ledger isolates read-mostly sealed admission terms from mutable seqlock co
     inline for (.{ "terms", "context", "phase" }) |sealed_field| {
         try t.expectEqual(sealed_line, @offsetOf(Ledger, sealed_field) / cl);
     }
-    try t.expect(@sizeOf(Ledger) - @offsetOf(Ledger, "terms") <= cl);
+    const sealed_end = @offsetOf(Ledger, "phase") + @sizeOf(@FieldType(Ledger, "phase"));
+    try t.expect(sealed_end - @offsetOf(Ledger, "terms") <= cl);
+    try t.expectEqual(sealed_line, (sealed_end - 1) / cl);
     // No mutable seqlock field shares that cache line.
     inline for (.{ "seq", "limit", "total", "high", "by_line", "seen", "live_seen", "unseen", "held_whole" }) |mut_field| {
         try t.expect(sealed_line != (mut_base + @offsetOf(Ledger.Mutable, mut_field)) / cl);
@@ -803,10 +806,10 @@ test "Ledger open/sealed phase union enforces unsealed non-cedability and Reques
 
     // RequestLease: over-budget leaves 0 held, active release returns bytes once, repeat release is an idempotent no-op.
     var why: Refusal = undefined;
-    try expectError(error.OverBudget, ledger.RequestLease.acquire(&l, .state, 200_000, &why));
+    try expectError(error.OverBudget, RequestLease.acquire(&l, .state, 200_000, &why));
     try t.expectEqual(@as(u64, 0), l.of(.state));
 
-    var lease = try ledger.RequestLease.acquire(&l, .state, 20_000, &why);
+    var lease = try RequestLease.acquire(&l, .state, 20_000, &why);
     try t.expect(lease.isActive());
     try t.expectEqual(@as(u64, 20_000), l.of(.state));
     lease.release(&l);
@@ -814,6 +817,12 @@ test "Ledger open/sealed phase union enforces unsealed non-cedability and Reques
     try t.expectEqual(@as(u64, 0), l.of(.state));
     // Double-release must not underflow or decrement again.
     lease.release(&l);
+    try t.expectEqual(@as(u64, 0), l.releaseUnderflows());
+
+    // Zero-byte lease is inactive and release is a no-op.
+    var zero_lease = try RequestLease.acquire(&l, .state, 0, &why);
+    try t.expect(!zero_lease.isActive());
+    zero_lease.release(&l);
     try t.expectEqual(@as(u64, 0), l.releaseUnderflows());
 
     // Seal transitions open -> sealed: open rooms disappear, sole_arena preserved, floor/cede active.
@@ -837,6 +846,57 @@ test "Ledger open/sealed phase union enforces unsealed non-cedability and Reques
     try t.expectEqual(@as(u64, 0), l.modelBillBytes());
     try t.expectEqual(@as(u32, 0), l.servedContext());
     try t.expectEqual(@as(u64, std.math.maxInt(u64)), l.floorBytes());
+}
+
+test "Ledger Phase seqlock delivers tear-free atomic snapshots under concurrent open/seal/letGo churn" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    defer l.letGo();
+    l.setBudget(200_000);
+
+    var done = std.atomic.Value(bool).init(false);
+    var torn = std.atomic.Value(u64).init(0);
+
+    const Reader = struct {
+        fn run(led: *const Ledger, stop: *const std.atomic.Value(bool), bad: *std.atomic.Value(u64)) void {
+            while (!stop.load(.acquire)) {
+                switch (led.readPhase()) {
+                    .open => |o| {
+                        // Valid open states written below: (null,null,true), (40k,45k,false), (40k,null,true).
+                        if (o.room) |r| {
+                            if (r != 40_000) _ = bad.fetchAdd(1, .monotonic);
+                        }
+                        if (o.mount_room) |m| {
+                            if (m != 45_000) _ = bad.fetchAdd(1, .monotonic);
+                        }
+                    },
+                    .sealed => |s| {
+                        // Valid sealed tuple: model_bill=50k, floor=70k, served=4096, window=16384.
+                        if (s.model_bill_bytes != 50_000 or s.floor != 70_000 or s.served_context != 4_096 or s.window != 16_384) {
+                            _ = bad.fetchAdd(1, .monotonic);
+                        }
+                    },
+                }
+                const cs = led.cedeSnapshot();
+                if (cs.floor != cs.budget and cs.floor != 70_000) {
+                    _ = bad.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    var readers: [3]std.Thread = undefined;
+    for (&readers) |*th| th.* = try std.Thread.spawn(.{}, Reader.run, .{ &l, &done, &torn });
+    for (0..8_000) |_| {
+        l.setOpenRoom(40_000);
+        l.setOpenMountRoom(45_000);
+        l.setOpenSoleArena(false);
+        l.sealFloor(50_000, 4_096, 16_384, 70_000);
+        l.letGo();
+    }
+    done.store(true, .release);
+    for (readers) |th| th.join();
+    try t.expectEqual(@as(u64, 0), torn.load(.acquire));
 }
 
 // Splithunt Round-2 RED test attacking #1094 (`Ledger.decide` vs `Ledger.reserveMany` parity):

@@ -383,6 +383,9 @@ pub const ModelConfig = struct {
     /// Actual CPU host-RAM bytes allocated for Engram/N-gram tables (RowCache + resident scales;
     /// 0 when mmap-only or disabled), stamped after model load; null before load.
     engram_host_bytes: ?u64 = null,
+    /// Optional host-RAM size override for pure offline evaluation (`memory-bill` synthetic machine
+    /// profiles), avoiding process-global `status.shared().total_mem_override` mutation.
+    host_total_mem_bytes: ?u64 = null,
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
     ssd_prefetch: ?SsdPrefetchMode = null,

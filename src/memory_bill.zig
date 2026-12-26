@@ -475,15 +475,16 @@ fn catalogResidentSplit(
     streaming_layout: ?expert_quant.Layout,
     want_vision: bool,
     mtp_on: bool,
+    vision_bf16: bool,
 ) !model_weights.ResidentSplit {
     const engine = true;
-    if (try arch_memory_bill.catalogResidentSplit(allocator, catalog, config, streaming_layout != null, want_vision, mtp_on, engine)) |split| {
+    if (try arch_memory_bill.catalogResidentSplit(allocator, catalog, config, streaming_layout != null, want_vision, mtp_on, engine, vision_bf16)) |split| {
         return split;
     }
     if (!catalog.has_index) {
         return unindexedCatalogSplit(catalog, want_vision, mtp_on);
     }
-    const split = try model_weights.indexedResidentSplitFromCatalog(catalog, streaming_layout, mtp_on, engine);
+    const split = try model_weights.indexedResidentSplitFromCatalogWithVisionBf16(catalog, streaming_layout, mtp_on, engine, vision_bf16);
     return .{
         .trunk = split.trunk,
         .mtp = split.mtp,
@@ -652,11 +653,6 @@ fn applyBillOptions(
     bill_env.applyToConfig(config);
     config.max_concurrent = opts.max_concurrent;
     config.drop_expert = opts.drop_expert;
-    if (opts.ctx_size > 0) config.overrides.ctx = opts.ctx_size;
-    config.overrides.kv_quant = opts.kv_quant_flag;
-    config.overrides.mtp = opts.mtp_flag;
-    config.overrides.prefill_chunk_max = opts.prefill_chunk_max;
-    config.overrides.prefill_chunk_min = opts.prefill_chunk_min;
     arch_flags.configureKv(config, opts.kv_quant_flag);
     settings_resolve.resolvePrefixCacheWith(config, resolve_env);
 }
@@ -725,7 +721,6 @@ fn handleStreamedMtpFallback(
         .drop_default, .drop_settings, .off => {
             report.mtp_on = false;
             billing_env.mtp_flag = false;
-            config.overrides.mtp = false;
             config.stream_mtp_head = false;
             arch_memory_bill.disableDrafter(config);
         },
@@ -878,7 +873,6 @@ fn planMemoryBudgetStreaming(
             if (mtp_on and !streamed_mtp_supported and mtp_choice.source == .default) {
                 report.mtp_on = false;
                 billing_env.mtp_flag = false;
-                config.overrides.mtp = false;
             }
             if (early_refusal.* == null) {
                 var min_buf: [16]u8 = undefined;
@@ -952,7 +946,7 @@ fn planWeightsAndExperts(
         }
         if (drop_set) |*d| geometry.drop = d;
 
-        const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, true, mtp_on);
+        const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, true, mtp_on, opts.vision_bf16);
         const expert_bill = try expert_plan.expertBillFromCatalog(allocator, catalog, geometry, lay);
 
         const geom: streaming_budget.StreamingGeometry = .{
@@ -1019,7 +1013,7 @@ fn planWeightsAndExperts(
     } else {
         // Non-streaming (resident dense or resident MoE when no budget flag forces streaming).
         const resident_vision = vision_on and !config.vision_dynamic;
-        const split = try catalogResidentSplit(allocator, catalog, config, null, resident_vision, mtp_on);
+        const split = try catalogResidentSplit(allocator, catalog, config, null, resident_vision, mtp_on, opts.vision_bf16);
         config.expert_resident = true;
         config.stream_mtp_head = mtp_on;
         arch_config.adoptPlan(config);
@@ -1028,7 +1022,7 @@ fn planWeightsAndExperts(
         report.weights_vision_bytes = split.vision;
         if (streaming_layout) |lay| {
             // Separate routed expert banks from trunk so resident MoE output matches the streamed breakdown layout.
-            const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, resident_vision, mtp_on);
+            const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, resident_vision, mtp_on, opts.vision_bf16);
             const routed_all = raw_split.expertCharge(resident_vision, split.trunk -| raw_split.trunk);
             report.weights_trunk_bytes = if (raw_split.trunk <= split.trunk) raw_split.trunk else split.trunk;
             if (raw_split.resident_experts != null) {
@@ -1084,7 +1078,7 @@ fn sizeLedgerAdmission(
     const fixed_before_arena = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes +| report.host_restore_points_bytes +| report.host_overhead_bytes +| report.margin_bytes;
     const room_before_arena = effective_budget -| fixed_before_arena;
 
-    const narrow_terms = bills_ledger.ledgerTermsAt(config, kv_bits, chunk_bounds.min).?;
+    const narrow_terms = bills_ledger.ledgerTermsAtEnv(config, kv_bits, chunk_bounds.min, billing_env).?;
     const tail_alias = bills_ledger.tailAliasesWideArena(config);
     const mount_room: ?u64 = if (tail_alias and report.planning_ceiling_bytes > 0)
         report.planning_ceiling_bytes -| report.weights_and_slots_total_bytes -| report.kv_offload_slab_bytes
@@ -1128,7 +1122,7 @@ fn sizeLedgerAdmission(
         for (cands) |rows| {
             const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows, billing_env);
             const a_raw = a.narrow +| a.wide;
-            const t = bills_ledger.ledgerTermsAt(config, kv_bits, rows).?;
+            const t = bills_ledger.ledgerTermsAtEnv(config, kv_bits, rows, billing_env).?;
             const req_need: u64 = if (opts.ctx_size > 0)
                 conc *| t.at(target_ctx)
             else
@@ -1366,6 +1360,7 @@ pub fn compute(
     });
     const resolve_env = resolveEnvFor(opts, machine);
     var billing_env = billingEnvFor(opts, machine, resolve_env);
+    if (machine.total_ram_bytes > 0) config.host_total_mem_bytes = machine.total_ram_bytes;
     applyBillOptions(&config, opts, bill_env, resolve_env);
     load_settings.applyTableCacheSettings(&config, opts.table_cache, model_settings.overrideFor(allocator, io, abs_dir));
 
@@ -1403,7 +1398,6 @@ pub fn compute(
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
     if (!mtp_on) {
         billing_env.mtp_flag = false;
-        config.overrides.mtp = false;
     }
 
     const is_ledger = bills_ledger.ledgerArch(&config);
@@ -1467,7 +1461,7 @@ pub fn compute(
     var vision_attach_bytes: u64 = 0;
     if (vision_dynamic) {
         vision_attach_bytes = arch_media.visionAttachBytes(&catalog, &config, opts.vision_bf16) orelse blk: {
-            const split_est = catalogResidentSplit(allocator, &catalog, &config, streaming_layout, true, false) catch null;
+            const split_est = catalogResidentSplit(allocator, &catalog, &config, streaming_layout, true, false, opts.vision_bf16) catch null;
             break :blk if (split_est) |sp| sp.vision else 0;
         };
     }
@@ -1638,7 +1632,7 @@ pub fn compute(
                 const conc: u64 = @max(1, report.max_concurrent);
                 const capped_ctx = report.effective_context_tokens;
                 if (is_ledger) {
-                    if (bills_ledger.ledgerTermsAt(&config, kv_bits, report.admitted_chunk_rows)) |terms| {
+                    if (bills_ledger.ledgerTermsAtEnv(&config, kv_bits, report.admitted_chunk_rows, billing_env)) |terms| {
                         report.kv_per_request_bytes = if (capped_ctx > 0) terms.at(capped_ctx) else terms.fixed +| terms.points;
                     } else {
                         report.kv_per_request_bytes = report.request_fixed_bytes +| report.request_points_bytes +| report.kv_bytes_per_token *| capped_ctx;
@@ -2290,9 +2284,12 @@ test "memory-bill: BillingEnv eliminates ScopedGlobals and leaves all process gl
         .max_concurrent = 2,
     };
 
-    // Baseline with clean globals.
+    // Baseline with clean globals (both explicit flags and auto/null defaults).
     var clean = try compute(a, io, dir_path, opts, mac);
     defer clean.deinit(a);
+    const auto_opts: Options = .{ .pack = dir_path };
+    var clean_auto = try compute(a, io, dir_path, auto_opts, mac);
+    defer clean_auto.deinit(a);
 
     // Save and poison every global that ScopedGlobals previously mutated.
     const saved_ctx = server_state.shared().server_config.max_context_size;
@@ -2347,8 +2344,10 @@ test "memory-bill: BillingEnv eliminates ScopedGlobals and leaves all process gl
 
     var dirty = try compute(a, io, dir_path, opts, mac);
     defer dirty.deinit(a);
+    var dirty_auto = try compute(a, io, dir_path, auto_opts, mac);
+    defer dirty_auto.deinit(a);
 
-    // 1. Report matches clean baseline bit-for-bit (zero ambient global leakage).
+    // 1. Both explicit-flag and auto-default reports match clean baselines bit-for-bit (zero ambient global leakage).
     try testing.expectEqual(clean.fits, dirty.fits);
     try testing.expectEqual(clean.kv_bits, dirty.kv_bits);
     try testing.expectEqual(clean.max_concurrent, dirty.max_concurrent);
@@ -2357,6 +2356,14 @@ test "memory-bill: BillingEnv eliminates ScopedGlobals and leaves all process gl
     try testing.expectEqual(clean.model_bill_bytes, dirty.model_bill_bytes);
     try testing.expectEqual(clean.kv_total_bytes, dirty.kv_total_bytes);
     try testing.expectEqual(clean.total_need_bytes, dirty.total_need_bytes);
+    try testing.expectEqual(clean_auto.fits, dirty_auto.fits);
+    try testing.expectEqual(clean_auto.kv_bits, dirty_auto.kv_bits);
+    try testing.expectEqual(clean_auto.max_concurrent, dirty_auto.max_concurrent);
+    try testing.expectEqual(clean_auto.admitted_chunk_rows, dirty_auto.admitted_chunk_rows);
+    try testing.expectEqual(clean_auto.effective_context_tokens, dirty_auto.effective_context_tokens);
+    try testing.expectEqual(clean_auto.model_bill_bytes, dirty_auto.model_bill_bytes);
+    try testing.expectEqual(clean_auto.kv_total_bytes, dirty_auto.kv_total_bytes);
+    try testing.expectEqual(clean_auto.total_need_bytes, dirty_auto.total_need_bytes);
 
     // 2. Every process global retains its exact sentinel value.
     try testing.expectEqual(@as(u32, 7777), server_state.shared().server_config.max_context_size);

@@ -156,8 +156,21 @@ fn heldRate(rate: u64) u64 {
 
 /// What a Hy4.1 load's requests hold on the ledger.
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
+    return ledgerTermsImpl(config, kv_bits, chunk, null);
+}
+
+/// Pure `TermsEnv` variant of `ledgerTerms` (zero process global reads for MTP).
+pub fn ledgerTermsEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, tenv: ledger.TermsEnv) ?Terms {
+    return ledgerTermsImpl(config, kv_bits, chunk, tenv);
+}
+
+fn ledgerTermsImpl(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, tenv: ?ledger.TermsEnv) ?Terms {
     const c = hy4_config.ofPtr(config) orelse return null;
-    const drafts = @import("arch.zig").drafterOn(config) and bills_policy.mtpHeadDefaultOn(config);
+    const mtp_default = if (tenv) |e|
+        bills_policy.mtpHeadDefaultOnEnv(config, .{ .mtp_flag = e.mtp_flag })
+    else
+        bills_policy.mtpHeadDefaultOn(config);
+    const drafts = @import("arch.zig").drafterOn(config) and mtp_default;
     // One axis-major int32 position table for the full image prompt. Include
     // pool rounding in the rate and its minimum allocation in the fixed part.
     const thw = c.vision != null and config.visionEnabled();
@@ -319,7 +332,7 @@ pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
 }
 
 pub fn engramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
-    const total = @import("../status.zig").getTotalMemBytes();
+    const total = config.host_total_mem_bytes orelse @import("../status.zig").getTotalMemBytes();
     const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
         config.expert_memory_budget_tenths
     else

@@ -35,6 +35,14 @@ pub const BillingEnv = struct {
     margin_bytes: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES,
     resolve_env: settings_resolve.ResolveEnv = .{},
 
+    pub fn termsEnv(self: BillingEnv) ledger_mod.TermsEnv {
+        return .{
+            .ctx_size = self.ctx_size,
+            .mtp_flag = self.mtp_flag,
+            .mtp_head_kv_quant = self.mtp_head_kv_quant,
+        };
+    }
+
     /// Snapshot the current live process/launch globals into an explicit `BillingEnv`.
     pub fn fromProcess() BillingEnv {
         const launch_mtp: ?bool = if (launch_state.liveSchedulerLaunch()) |sch|
@@ -790,6 +798,17 @@ pub fn mtpHeadKvBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     return if (billingOf(config).head_kv_per_token) |f| (f(config) orelse 0) else 0;
 }
 
+/// Pure `BillingEnv` variant of `mtpHeadKvBytesPerToken`.
+pub fn mtpHeadKvBytesPerTokenEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    if (billingOf(config).head_kv_per_token == null) return 0;
+    if (billingOf(config).head_kv_bits != null) {
+        const n = config.attnCacheLayerCount();
+        if (n == 0) return 0;
+        return kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, headKvBitsOrDefaultEnv(config, env));
+    }
+    return mtpHeadKvBytesPerToken(config);
+}
+
 pub fn mtpHeadQsaRingBytes(config: *const model_mod.ModelConfig) u64 {
     return if (billingOf(config).head_qsa_ring) |f| (f(config) orelse 0) else 0;
 }
@@ -812,7 +831,7 @@ pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) 
 /// Pure `BillingEnv` variant of `sessionBytesPerToken`.
 pub fn sessionBytesPerTokenEnv(config: *const model_mod.ModelConfig, kv_bits: u64, env: BillingEnv) u64 {
     if (billingOf(config).session_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
-    const head: u64 = if (mtpHeadDefaultOnEnv(config, env)) mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config) else 0;
+    const head: u64 = if (mtpHeadDefaultOnEnv(config, env)) mtpHeadKvBytesPerTokenEnv(config, env) +| mtpHeadStateBytesPerToken(config) else 0;
     return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config) +| head;
 }
 
@@ -1224,11 +1243,19 @@ pub fn decodeRegrowBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_t
 }
 
 pub fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, _: u64) u64 {
+    return decodeRegrowBytesForHoldWithHead(config, seq, kv_bits, warm, hold, if (head) mtpHeadKvBytesPerToken(config) else 0);
+}
+
+pub fn decodeRegrowBytesForHoldEnv(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, env: BillingEnv) u64 {
+    return decodeRegrowBytesForHoldWithHead(config, seq, kv_bits, warm, hold, if (head) mtpHeadKvBytesPerTokenEnv(config, env) else 0);
+}
+
+fn decodeRegrowBytesForHoldWithHead(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head_row_init: u64) u64 {
     if (!config.reservesKvCapacity()) return 0;
     const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
     var most: u64 = ringCompactionBytes(config, kv_bits);
     if (hold.end > 0 and trunk.KVCache.heldRows(start, seq, hold, &.{}) >= hold.end) return most;
-    var head_row: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
+    var head_row: u64 = head_row_init;
     var last: ?[4]u64 = null;
     var li: u32 = 0;
     while (li < config.num_hidden_layers) : (li += 1) {
@@ -1310,12 +1337,19 @@ pub fn cacheStorageAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens
 }
 
 pub fn cacheStorageForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64, kv_per_tok: u64) CacheStorage {
+    return cacheStorageForHoldWithHead(config, seq, kv_bits, warm, hold, head, head_bits, kv_per_tok, if (head) mtpHeadKvBytesPerToken(config) else 0);
+}
+
+pub fn cacheStorageForHoldEnv(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64, kv_per_tok: u64, env: BillingEnv) CacheStorage {
+    return cacheStorageForHoldWithHead(config, seq, kv_bits, warm, hold, head, head_bits, kv_per_tok, if (head) mtpHeadKvBytesPerTokenEnv(config, env) else 0);
+}
+
+fn cacheStorageForHoldWithHead(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64, kv_per_tok: u64, head_kv_per_tok: u64) CacheStorage {
     // Each buffer grows on its own steps: the KV and the head's on MLX's page grid at their bits, the history on the policy.
     const rows = @max(cacheCapacityTokensForHold(config, hold, kv_bits), seq);
     const head_state: u64 = if (head) mtpHeadStateBytesPerToken(config) else 0;
     const state_per_tok = statePerTokenBilled(config) +| head_state;
     const state_rows = if (state_per_tok > 0) @max(cacheCapacityTokensForHold(config, hold, null), seq) else 0;
-    const head_kv_per_tok: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
     const head_rows = if (head_kv_per_tok > 0)
         (if (head_bits == kv_bits) rows else @max(cacheCapacityTokensForHold(config, hold, head_bits), seq))
     else
@@ -1325,7 +1359,7 @@ pub fn cacheStorageForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bi
         .kv = pooledCacheBytes(config, rows *| kv_per_tok),
         .state = if (state_per_tok > 0) pooledCacheBytes(config, state_rows *| state_per_tok) else 0,
         .head_kv = if (head_kv_per_tok > 0) pooledCacheBytes(config, head_rows *| head_kv_per_tok) else 0,
-        .regrow = decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits),
+        .regrow = decodeRegrowBytesForHoldWithHead(config, seq, kv_bits, warm, hold, head_kv_per_tok),
     };
 }
 

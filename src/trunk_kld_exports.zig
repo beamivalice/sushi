@@ -50,6 +50,9 @@ pub const fns = struct {
     pub fn weights_indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
         return model_weights.indexedResidentSplitFromCatalogImpl(catalog, streaming, mtp_on, engine);
     }
+    pub fn weights_indexedResidentSplitFromCatalogWithVisionBf16(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool, vision_bf16: bool) anyerror!ResidentSplit {
+        return model_weights.indexedResidentSplitFromCatalogWithVisionBf16Impl(catalog, streaming, mtp_on, engine, vision_bf16);
+    }
     pub fn weights_cancelAndJoinAsyncPin() void {
         return model_weights.cancelAndJoinAsyncPinImpl();
     }

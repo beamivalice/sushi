@@ -35,6 +35,7 @@ pub const Sigs = struct {
     pub const weights_residentWeightBytesFromCatalog = fn (*const CheckpointCatalog, bool, bool, bool) anyerror!ResidentSplit;
     pub const weights_residentWeightBytes = fn (std.Io, std.mem.Allocator, []const u8, bool, bool, bool) anyerror!ResidentSplit;
     pub const weights_indexedResidentSplitFromCatalog = fn (*const CheckpointCatalog, ?expert_quant.Layout, bool, bool) anyerror!ResidentSplit;
+    pub const weights_indexedResidentSplitFromCatalogWithVisionBf16 = fn (*const CheckpointCatalog, ?expert_quant.Layout, bool, bool, bool) anyerror!ResidentSplit;
     pub const weights_cancelAndJoinAsyncPin = fn () void;
     pub const weights_joinAndPinPending = fn () void;
     pub const weights_retryUnpinned = fn () void;
@@ -77,6 +78,9 @@ pub fn weightsResidentWeightBytes(io: std.Io, allocator: std.mem.Allocator, mode
 }
 pub fn weightsIndexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
     return call("weights_indexedResidentSplitFromCatalog", .{ catalog, streaming, mtp_on, engine });
+}
+pub fn weightsIndexedResidentSplitFromCatalogWithVisionBf16(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool, vision_bf16: bool) anyerror!ResidentSplit {
+    return call("weights_indexedResidentSplitFromCatalogWithVisionBf16", .{ catalog, streaming, mtp_on, engine, vision_bf16 });
 }
 pub fn weightsCancelAndJoinAsyncPin() void {
     return call("weights_cancelAndJoinAsyncPin", .{});
