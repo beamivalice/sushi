@@ -1459,7 +1459,7 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
     s = try replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
     s = try replaceOnceAlloc(a, s, "constexpr uint CT = uint(CHUNK) / TILE;", "const uint CT = uint(CHUNK) / TILE;");
     if (kind == .nax and !is_counted) {
-        s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = (NAX_K32 && KPH == 2 && RC_ == 8u) ? {d}u : {d}u;", .{ @divExact(tg_caps.rows_prep_halves, 4), @divExact(tg_caps.rows_prep_halves, 2) }));
+        s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = (NAX_K32 && KPH == 2 && RC_ == 8u) ? {d}u : (WIDE_EP ? {d}u : {d}u);", .{ @divExact(tg_caps.rows_prep_halves, 4), tg_caps.rows_prep_halves, @divExact(tg_caps.rows_prep_halves, 2) }));
     } else {
         s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = {d}u;", .{@divExact(tg_caps.rows_prep_halves, 2)}));
     }
@@ -1469,7 +1469,12 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
 
     switch (kind) {
         .nax => {
-            s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint RC_ = uint(ROW_CAP); constexpr uint PART_F = ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_) * 128u;");
+            if (!is_counted) {
+                s = try replaceOnceAlloc(a, s, "constexpr bool WIDE_EP = false;", "constexpr uint RC_ = uint(ROW_CAP);\nconstexpr bool WIDE_EP = (NAX_K32 && KPH == 4 && RC_ == 16u);");
+                s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint PART_F = (WIDE_EP ? (16u * KPARTS) : ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_)) * 128u;");
+            } else {
+                s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;", "constexpr uint RC_ = uint(ROW_CAP); constexpr uint PART_F = ((RC_ <= 8u ? RC_ : 8u) * KPARTS > RC_ ? (RC_ <= 8u ? RC_ : 8u) * KPARTS : RC_) * 128u;");
+            }
             s = try replaceOnceAlloc(a, s, "constexpr uint NBUF = PART_F >= 2u * PREP_F ? 2u : 1u;", "const uint NBUF = ((PREP_F > PART_F ? PREP_F : PART_F) >= uint(ROWS) * uint(CHUNK)) ? 2u : 1u;");
             s = try replaceOnceAlloc(a, s, "if constexpr (NBUF == 1u) {", "if (NBUF == 1u) {");
             s = try replaceAllAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
@@ -1787,16 +1792,36 @@ pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsF
             s = try replaceOnceAlloc(
                 a,
                 s,
-                \\    yr[0] = trellis_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
-                \\    yr[32] = trellis_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
-                \\    yr[64] = trellis_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
-                \\    yr[96] = trellis_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+                \\    if (head_base + 128u <= uint(HD - RD)) {
+                \\      yr[0] = OutT(v.x * psc * float(svh[ob]));
+                \\      yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+                \\      yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+                \\      yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+                \\    } else {
+                \\      const float pf = float(pos[r_base + r]);
+                \\      #pragma clang loop unroll(disable)
+                \\      for (uint q = 0u; q < 4u; q++) {
+                \\        const uint off = q * 32u;
+                \\        const float vq = q == 0u ? v.x : (q == 1u ? v.y : (q == 2u ? v.z : v.w));
+                \\        yr[off] = trellis_rope_lane<OutT>(OutT(vq * psc * float(svh[ob + off])), head_base + lane + off, lane, pf, freqs, HD, RD);
+                \\      }
+                \\    }
             ,
                 try std.fmt.allocPrint(a,
-                    \\    sushi_fc_st(y, yoff, trellis_rope_lane_fc(sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), ch, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 32u, trellis_rope_lane_fc(sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), ch + 32u, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 64u, trellis_rope_lane_fc(sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), ch + 64u, lane, pf, freqs, HD, RD, {0s}), {1s});
-                    \\    sushi_fc_st(y, yoff + 96u, trellis_rope_lane_fc(sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), ch + 96u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    if (head_base + 128u <= uint(HD - RD)) {{
+                    \\      sushi_fc_st(y, yoff, sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), {1s});
+                    \\      sushi_fc_st(y, yoff + 32u, sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), {1s});
+                    \\      sushi_fc_st(y, yoff + 64u, sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), {1s});
+                    \\      sushi_fc_st(y, yoff + 96u, sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), {1s});
+                    \\    }} else {{
+                    \\      const float pf = float(pos[r_base + r]);
+                    \\      #pragma clang loop unroll(disable)
+                    \\      for (uint q = 0u; q < 4u; q++) {{
+                    \\        const uint off = q * 32u;
+                    \\        const float vq = q == 0u ? v.x : (q == 1u ? v.y : (q == 2u ? v.z : v.w));
+                    \\        sushi_fc_st(y, yoff + off, trellis_rope_lane_fc(sushi_fc_round(vq * psc * float(svh[ob + off]), {0s}), head_base + lane + off, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\      }}
+                    \\    }}
                 , .{ odt, ydt }),
             );
         } else {

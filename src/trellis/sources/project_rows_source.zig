@@ -180,13 +180,22 @@ const ROWS_NAX_FOLD_HALF_ROPE: []const u8 =
     \\    }
     \\    v = trellis_h128(v, lane);
     \\    const uint ob = ot0 * TILE + lane;
-    \\    const uint ch = (ot0 * TILE) % uint(HD) + lane;
-    \\    const float pf = float(pos[r_base + r]);
+    \\    const uint head_base = (ot0 * TILE) % uint(HD);
     \\    const auto yr = y + trellis_seg_at(r_base + r, ob, uint(ROWS), uint(ODIM), uint(SB1), uint(SB2), uint(SB3));
-    \\    yr[0] = trellis_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
-    \\    yr[32] = trellis_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
-    \\    yr[64] = trellis_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
-    \\    yr[96] = trellis_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+    \\    if (head_base + 128u <= uint(HD - RD)) {
+    \\      yr[0] = OutT(v.x * psc * float(svh[ob]));
+    \\      yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+    \\      yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+    \\      yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+    \\    } else {
+    \\      const float pf = float(pos[r_base + r]);
+    \\      #pragma clang loop unroll(disable)
+    \\      for (uint q = 0u; q < 4u; q++) {
+    \\        const uint off = q * 32u;
+    \\        const float vq = q == 0u ? v.x : (q == 1u ? v.y : (q == 2u ? v.z : v.w));
+    \\        yr[off] = trellis_rope_lane<OutT>(OutT(vq * psc * float(svh[ob + off])), head_base + lane + off, lane, pf, freqs, HD, RD);
+    \\      }
+    \\    }
     \\  }
     \\
 ;
@@ -653,6 +662,8 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\constexpr uint TGT = 8u;
     \\constexpr bool NAX_K32 = (uint(KPH) >= 2u) && (TGT == 8u);
     \\constexpr uint KPARTS = NAX_K32 ? (uint(KPH) / 2u) : uint(KPH);
+    \\constexpr bool WIDE_EP = false;
+    \\constexpr uint EP_PASSES = WIDE_EP ? 1u : 2u;
     \\constexpr uint PART_F = ((ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS > (uint)ROWS ? (ROWS <= 8 ? (uint)ROWS : 8u) * KPARTS : (uint)ROWS) * 128u;
     \\
 ++ ROWS_HEAD ++
@@ -729,35 +740,48 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for (uint h = 0u; h < (ROWS > 8 ? 2u : 1u); h++) {
+    \\for (uint h = 0u; h < (ROWS > 8 ? EP_PASSES : 1u); h++) {
     \\  if (h > 0u) {
     \\    if constexpr (FOLD || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
-    \\  const uint row = uint(origin.y) + 8u * h;
-    \\  if (row < uint(ROWS)) {
-    \\    if constexpr (NAX_K32) {
-    \\      if constexpr (FOLD || KPARTS > 1u) {
-    \\        const uint col_s = (col_k32 * 16u + uint(origin.x)) ^ ((uint(origin.y) & 3u) << 3u);
-    \\        *(threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice_k32) * 128u + col_s) =
-    \\          float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
-    \\      } else {
-    \\        for (uint c = 0u; c < 4u; c++) {
-    \\          const uint col = col_k32 * 16u + uint(origin.x) + c;
-    \\          trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[4u * h + c])));
+    \\  if constexpr (WIDE_EP) {
+    \\    if constexpr (FOLD || KPARTS > 1u) {
+    \\      for (uint ph = 0u; ph < 2u; ph++) {
+    \\        const uint row = uint(origin.y) + 8u * ph;
+    \\        if (row < uint(ROWS)) {
+    \\          const uint col_s = (col_k32 * 16u + uint(origin.x)) ^ ((uint(origin.y) & 3u) << 3u);
+    \\          *(threadgroup float4 *)(tgm + (row * KPARTS + kslice_k32) * 128u + col_s) =
+    \\            float4(destination[4u * ph], destination[4u * ph + 1u], destination[4u * ph + 2u], destination[4u * ph + 3u]);
     \\        }
     \\      }
-    \\    } else if constexpr (FOLD || KPARTS > 1u) {
-    \\      // Spread each eight-lane store across 32 banks. XOR within each 32-column
-    \\      // block keeps the fold reads contiguous as a set and preserves float4 alignment.
-    \\      const uint slot = (uint(origin.x) >> 2u) ^ ((uint(origin.y) & 3u) << 1u);
-    \\      threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u);
-    \\      tp[slot] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
-    \\      tp[slot ^ 4u] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
-    \\    } else {
-    \\      for (uint ct = 0u; ct < 2u; ct++) {
-    \\        for (uint c = 0u; c < 4u; c++) {
-    \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\          trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
+    \\    }
+    \\  } else {
+    \\    const uint row = uint(origin.y) + 8u * h;
+    \\    if (row < uint(ROWS)) {
+    \\      if constexpr (NAX_K32) {
+    \\        if constexpr (FOLD || KPARTS > 1u) {
+    \\          const uint col_s = (col_k32 * 16u + uint(origin.x)) ^ ((uint(origin.y) & 3u) << 3u);
+    \\          *(threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice_k32) * 128u + col_s) =
+    \\            float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\        } else {
+    \\          for (uint c = 0u; c < 4u; c++) {
+    \\            const uint col = col_k32 * 16u + uint(origin.x) + c;
+    \\            trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[4u * h + c])));
+    \\          }
+    \\        }
+    \\      } else if constexpr (FOLD || KPARTS > 1u) {
+    \\        // Spread each eight-lane store across 32 banks. XOR within each 32-column
+    \\        // block keeps the fold reads contiguous as a set and preserves float4 alignment.
+    \\        const uint slot = (uint(origin.x) >> 2u) ^ ((uint(origin.y) & 3u) << 1u);
+    \\        threadgroup float4 *const tp = (threadgroup float4 *)(tgm + (uint(origin.y) * KPARTS + kslice) * 128u + col0 * 32u);
+    \\        tp[slot] = float4(destination[4u * h], destination[4u * h + 1u], destination[4u * h + 2u], destination[4u * h + 3u]);
+    \\        tp[slot ^ 4u] = float4(destination[8u + 4u * h], destination[8u + 4u * h + 1u], destination[8u + 4u * h + 2u], destination[8u + 4u * h + 3u]);
+    \\      } else {
+    \\        for (uint ct = 0u; ct < 2u; ct++) {
+    \\          for (uint c = 0u; c < 4u; c++) {
+    \\            const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+    \\            trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
+    \\          }
     \\        }
     \\      }
     \\    }
@@ -765,14 +789,14 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\  if constexpr (FOLD) {
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    const float psc = trellis_out(0.08838834764831845f);
-    \\    const uint r_base = 8u * h;
-    \\    const uint h_rows = min(8u, uint(ROWS) - r_base);
+    \\    const uint r_base = WIDE_EP ? 0u : (8u * h);
+    \\    const uint h_rows = WIDE_EP ? uint(ROWS) : min(8u, uint(ROWS) - r_base);
     \\
 ++ ROWS_NAX_FOLD_HALF ++
     \\  } else if constexpr (KPARTS > 1u) {
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    const uint r_base = 8u * h;
-    \\    const uint h_rows = min(8u, uint(ROWS) - r_base);
+    \\    const uint r_base = WIDE_EP ? 0u : (8u * h);
+    \\    const uint h_rows = WIDE_EP ? uint(ROWS) : min(8u, uint(ROWS) - r_base);
     \\    for (uint i = lid; i < h_rows * 128u; i += SGS * 32u) {
     \\      const uint r = i / 128u;
     \\      const uint c = i - r * 128u;
@@ -1017,6 +1041,25 @@ pub const ROWS_FINISH_RMS_SOURCE: [:0]const u8 =
 ;
 
 pub const ROWS_RING_HELPERS: [:0]const u8 = ROWS_HELPERS ++
+    \\static inline float4 trellis_finish4_mlp(const device float *part, uint splits, uint stride, uint lane) {
+    \\  float4 v = 0.0f;
+    \\  uint s = 0u;
+    \\  for (; s + 4u <= splits; s += 4u) {
+    \\    const float4 p0 = *((const device float4 *)(part + (size_t)s * stride));
+    \\    const float4 p1 = *((const device float4 *)(part + (size_t)(s + 1u) * stride));
+    \\    const float4 p2 = *((const device float4 *)(part + (size_t)(s + 2u) * stride));
+    \\    const float4 p3 = *((const device float4 *)(part + (size_t)(s + 3u) * stride));
+    \\    v = (((v + p0) + p1) + p2) + p3;
+    \\  }
+    \\  for (; s < splits; ++s) v += *((const device float4 *)(part + (size_t)s * stride));
+    \\  const float4 a(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    \\  v = float4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 other = simd_shuffle_xor(v, bit);
+    \\    v = (lane & bit) == 0u ? v + other : other - v;
+    \\  }
+    \\  return v;
+    \\}
     \\static inline float trellis_round_scale(float v) {
     \\  uint b = as_type<uint>(v);
     \\  int e = int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
@@ -1122,15 +1165,83 @@ pub const ROWS_FINISH_RMS_RING_SOURCE: [:0]const u8 =
 ++ ROWS_FINISH_RMS_RING_BODY;
 
 /// In-place variant of `ROWS_FINISH_RMS_RING_SOURCE`: writes `ROWS` rows directly into `rout` (the owned KV ring)
-/// with no `ring` read and no copy threadgroups.
+/// with no `ring` read and no copy threadgroups. Splits `Q` (`tgid = 2*r`) and `KV` (`tgid = 2*r + 1`) into 2
+/// independent threadgroups per row (2x core occupancy, 1 barrier instead of 2, 0B alloca, vectorized 8B/16B I/O,
+/// and 4-way MLP split loads preserving exact left-to-right sum order).
 pub const ROWS_FINISH_RMS_RING_IP_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
-    \\const uint r = uint(threadgroup_position_in_grid.x);
+    \\const uint tgid = uint(threadgroup_position_in_grid.x);
+    \\const uint r = tgid >> 1u;
+    \\const bool is_kv = (tgid & 1u) != 0u;
     \\const int cap = int(CAP);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\
-++ ROWS_FINISH_RMS_RING_BODY;
+    \\threadgroup float sums[32];
+    \\const uint seg_sgs = is_kv ? (uint(KV_D) / 128u) : (uint(NORM) / 128u);
+    \\const bool active = sg < seg_sgs;
+    \\const uint col_off = is_kv ? uint(NORM) : 0u;
+    \\const uint local_b = sg * 128u + lane * 4u;
+    \\const uint b = col_off + local_b;
+    \\float4 tx = float4(0.0f);
+    \\float acc = 0.0f;
+    \\if (active) {
+    \\  const float4 v = trellis_finish4_mlp(part + (size_t)r * uint(NSPLIT) * uint(ODIM) + b, uint(NSPLIT), uint(ODIM), lane);
+    \\  const float psc = 0.08838834764831845f;
+    \\  const float4 sv = float4(*(const device half4 *)(svh + b));
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint i = 0; i < 4; ++i) {
+    \\    tx[i] = float(OutT(v[i] * psc * sv[i]));
+    \\    acc = metal::fma(tx[i], tx[i], acc);
+    \\  }
+    \\  acc = simd_sum(acc);
+    \\  if (lane == 0u) sums[sg] = acc;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (!active) return;
+    \\const float s = simd_sum(lane < seg_sgs ? sums[lane] : 0.0f);
+    \\const float inv = metal::precise::rsqrt(s / float(is_kv ? uint(KV_D) : uint(NORM)) + eps[0]);
+    \\if (!is_kv) {
+    \\  const metal::vec<OutT, 4> wv = *(const device metal::vec<OutT, 4> *)(w + local_b);
+    \\  metal::vec<OutT, 4> ov;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) ov[i] = wv[i] * OutT(tx[i] * inv);
+    \\  *(device metal::vec<OutT, 4> *)(qout + (size_t)r * uint(NORM) + local_b) = ov;
+    \\} else {
+    \\  const metal::vec<OutT, 4> kwv = *(const device metal::vec<OutT, 4> *)(kw + local_b);
+    \\  float4 kv;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) kv[i] = float(kwv[i] * OutT(tx[i] * inv));
+    \\  const int p_row = int(pos[r]);
+    \\  const uint KHEAD = uint(KV_D - RD);
+    \\  if (local_b + 2u >= KHEAD) {
+    \\    const float pf = float(p_row);
+    \\    if (local_b >= KHEAD) {
+    \\      const float theta = pf * freqs[(local_b - KHEAD) >> 1u];
+    \\      const float cs = metal::precise::cos(theta), sn = metal::precise::sin(theta);
+    \\      const float x1 = kv.x, x2 = kv.y;
+    \\      kv.x = float(OutT(x1 * cs - x2 * sn));
+    \\      kv.y = float(OutT(x1 * sn + x2 * cs));
+    \\    }
+    \\    {
+    \\      const float theta = pf * freqs[(local_b + 2u - KHEAD) >> 1u];
+    \\      const float cs = metal::precise::cos(theta), sn = metal::precise::sin(theta);
+    \\      const float x1 = kv.z, x2 = kv.w;
+    \\      kv.z = float(OutT(x1 * cs - x2 * sn));
+    \\      kv.w = float(OutT(x1 * sn + x2 * cs));
+    \\    }
+    \\  }
+    \\  if (QAT != 0) {
+    \\    float amax = metal::max(metal::max(metal::abs(kv.x), metal::abs(kv.y)), metal::max(metal::abs(kv.z), metal::abs(kv.w)));
+    \\    for (ushort m = 4; m > 0; m >>= 1) amax = metal::max(amax, metal::simd_shuffle_xor(amax, m));
+    \\    const float sc = trellis_qat_scale0(amax);
+    \\    kv.x = trellis_qat_round0(kv.x, sc);
+    \\    kv.y = trellis_qat_round0(kv.y, sc);
+    \\    kv.z = trellis_qat_round0(kv.z, sc);
+    \\    kv.w = trellis_qat_round0(kv.w, sc);
+    \\  }
+    \\  *(device metal::vec<OutT, 4> *)(rout + (size_t)(p_row % cap) * uint(KV_D) + local_b) = metal::vec<OutT, 4>(OutT(kv.x), OutT(kv.y), OutT(kv.z), OutT(kv.w));
+    \\}
+;
 
 pub const ROWS_NAX_ROPE_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_NAX_SOURCE, ROWS_NAX_FOLD_HALF, ROWS_NAX_FOLD_HALF_ROPE);
 

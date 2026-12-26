@@ -2984,6 +2984,141 @@ test "pass.zig encodes waitForFence before replay/encodeSignal across normal & R
     try core.sync();
 }
 
+test "pass.zig encodes wait_fence strictly before RDMA fence_wait across commitPassWithSignal and flushPassForRdma and fence_wait orders CPU writes" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    const stock = @import("stock.zig");
+    try core.sync();
+    core.trim();
+
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq = std.atomic.Value(u64).init(0);
+
+    const Ctx = struct {
+        fn waitFn(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
+    };
+    var ctx: Ctx = .{};
+
+    const prev_stride = core.rdmaCbStride();
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    defer {
+        pass_mod.test_pass_events = null;
+        core.sync() catch {};
+        core.setRdmaSync(null);
+        core.setRdmaCbStride(prev_stride);
+    }
+    // Runs before `core.sync()` in the defer above so any spinning `fence_wait` always exits on error.
+    defer {
+        rdma_ptr.store(100, .release);
+        done_seq.store(100, .release);
+    }
+
+    var events: std.ArrayList(pass_mod.TestPassEvent) = .empty;
+    defer events.deinit(std.heap.c_allocator);
+
+    const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer core.release(a);
+
+    // 1. commitPassWithSignal: Pass 1 submits RDMA seq 1 and stays in `flying`; Pass 2 reads RDMA output `y1`,
+    //    so `encodePassWaitFences` (`wait_fence`) MUST precede `rdma.flushWait` (`fence_wait`), `replay`, `update_fence`.
+    core.setRdmaCbStride(1);
+    const p1 = try ops.binary(.add, a, a);
+    defer core.release(p1);
+    const y1 = try core.freshHost(.float32, &.{4});
+    defer core.release(y1);
+    @memset(y1.store.ptr[y1.offset..][0..16], 0);
+    try core.submitForRdma(p1, y1, 1);
+
+    events.clearRetainingCapacity();
+    pass_mod.test_pass_events = &events;
+    const z1 = try ops.binary(.add, y1, y1);
+    defer core.release(z1);
+    try core.submit();
+    pass_mod.test_pass_events = null;
+
+    try t.expectEqualSlices(pass_mod.TestPassEvent, &.{ .wait_fence, .fence_wait, .replay, .update_fence }, events.items);
+
+    // Pass 2 must remain blocked in `fence_wait(1)` while CPU delays before writing `y1` and publishing
+    // `rdma_done = 1`, and once released must observe the CPU-written payload in `z1 = y1 + y1`.
+    while (gpu_ptr.load(.acquire) < 1) std.atomic.spinLoopHint();
+    const nap1: std.c.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&nap1, null);
+    const y1_vals = [_]f32{ 5, 10, 15, 20 };
+    @memcpy(y1.store.ptr[y1.offset..][0..16], std.mem.sliceAsBytes(&y1_vals));
+    rdma_ptr.store(1, .release);
+    done_seq.store(1, .release);
+
+    const z1_bytes = try core.hostRead(z1);
+    try t.expectEqualSlices(f32, &[_]f32{ 10, 20, 30, 40 }, @as(*const [4]f32, @ptrCast(@alignCast(z1_bytes.ptr))));
+    try core.sync();
+
+    // 2. flushPassForRdma (`rdma_cb_stride > 1`): Pass A commits RDMA seq 2 so `flying.len > 0`;
+    //    Pass B reads `y2` and calls `submitForRdma(..., 3)` -> `flushPassForRdma` MUST emit
+    //    `wait_fence` strictly before `fence_wait`, `replay`, and `encode_signal`.
+    core.setRdmaCbStride(1);
+    const p2 = try ops.binary(.add, a, a);
+    defer core.release(p2);
+    const y2 = try core.freshHost(.float32, &.{4});
+    defer core.release(y2);
+    @memset(y2.store.ptr[y2.offset..][0..16], 0);
+    try core.submitForRdma(p2, y2, 2);
+
+    core.setRdmaCbStride(4);
+    const y3 = try core.freshHost(.float32, &.{4});
+    defer core.release(y3);
+    @memset(y3.store.ptr[y3.offset..][0..16], 0);
+
+    events.clearRetainingCapacity();
+    pass_mod.test_pass_events = &events;
+    const z2 = try ops.binary(.add, y2, y2);
+    defer core.release(z2);
+    try core.submitForRdma(z2, y3, 3);
+    pass_mod.test_pass_events = null;
+
+    try t.expectEqualSlices(pass_mod.TestPassEvent, &.{ .wait_fence, .fence_wait, .replay, .encode_signal }, events.items);
+
+    // Commit the open strided pass, verify it waits on `rdma_done = 2` before running `z2` and signaling `gpu_done = 3`.
+    try core.submit();
+    while (gpu_ptr.load(.acquire) < 2) std.atomic.spinLoopHint();
+    const nap: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+    _ = std.c.nanosleep(&nap, null);
+    try t.expectEqual(@as(u32, 2), gpu_ptr.load(.acquire));
+
+    const y2_vals = [_]f32{ 7, 14, 21, 28 };
+    @memcpy(y2.store.ptr[y2.offset..][0..16], std.mem.sliceAsBytes(&y2_vals));
+    rdma_ptr.store(2, .release);
+    done_seq.store(2, .release);
+
+    while (gpu_ptr.load(.acquire) < 3) std.atomic.spinLoopHint();
+    const z2_bytes = try core.hostRead(z2);
+    try t.expectEqualSlices(f32, &[_]f32{ 14, 28, 42, 56 }, @as(*const [4]f32, @ptrCast(@alignCast(z2_bytes.ptr))));
+    rdma_ptr.store(3, .release);
+    done_seq.store(3, .release);
+    try core.sync();
+}
+
 test "drainRetired defers mapped aliases with pending RDMA under rdma_cb_stride > 1 until syncState" {
     const t = std.testing;
     try mlx.requireGpu();
@@ -4470,4 +4605,295 @@ test "core.shouldQuarantineExternalSlab retains slabs while timeout cap or synce
     // Clean completed state permits freeing.
     try t.expect(!core.shouldQuarantineExternalSlab(null, true, 5, 4, 2, 2));
     try t.expect(!core.shouldQuarantineExternalSlab(null, false, 5, 3, 0, std.math.maxInt(u64)));
+}
+
+test "core: RdmaSync.stagePlan selects fused <=16KiB, multi-TG v4 >16KiB, and legacy unaligned fallback" {
+    const t = std.testing;
+    var stage_mem: [4 * 64]u8 align(16) = @splat(0);
+    var dummy_gpu: std.atomic.Value(u32) = .init(0);
+    var dummy_rdma: std.atomic.Value(u32) = .init(0);
+    const noopWait = struct {
+        fn f(_: *anyopaque, _: u64) err_name.Result(void) {
+            return .of({});
+        }
+    }.f;
+    var dummy_ctx: u8 = 0;
+
+    const rs: core.RdmaSync = .{
+        .gpu_done_buf = .{ .raw = null },
+        .rdma_done_buf = .{ .raw = null },
+        .gpu_done_ptr = &dummy_gpu,
+        .rdma_done_ptr = &dummy_rdma,
+        .fence_wait = .{ .raw = null, .max_threads = 1 },
+        .input_coherent = .{ .raw = null, .max_threads = 1 },
+        .fence_update = .{ .raw = null, .max_threads = 1 },
+        .stage_copy = .{ .raw = null, .max_threads = 1024 },
+        .stage_copy_v4 = .{ .raw = null, .max_threads = 1024 },
+        .stage_signal = .{ .raw = null, .max_threads = 1024 },
+        .stage_buf = .{ .raw = null },
+        .stage_ptr = &stage_mem,
+        .stage_slots = 4,
+        .stage_slot_bytes = 2 * 1024 * 1024,
+        .wait_fn = noopWait,
+        .ctx = &dummy_ctx,
+    };
+
+    var src_store: core.Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &stage_mem,
+        .len = 2 * 1024 * 1024,
+        .origin = .{ .pool = 0 },
+    };
+    var src_t: core.Tensor = .{
+        .store = &src_store,
+        .offset = 0,
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = .{ 10240, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    // 1. <= 16 KiB (16B-aligned) strictly selects single-TG fused_signal.
+    //    c=1 DS4.1 BF16 hidden state (5120 * 2 = 10,240 B) -> 1 TG x 512t.
+    const p_10k = rs.stagePlan(&src_t, 1).?;
+    try t.expectEqual(core.RdmaSync.StageMode.fused_signal, p_10k.mode);
+    try t.expectEqual(@as(u32, 640), p_10k.nvecs);
+    try t.expectEqual(@as(usize, 1), p_10k.grid.x);
+    try t.expectEqual(@as(usize, 512), p_10k.group.x);
+
+    //    Exact 16 KiB boundary -> fused_signal (1 TG x 512t).
+    src_t.shape[0] = 16 * 1024;
+    const p_16k = rs.stagePlan(&src_t, 2).?;
+    try t.expectEqual(core.RdmaSync.StageMode.fused_signal, p_16k.mode);
+    try t.expectEqual(@as(u32, 1024), p_16k.nvecs);
+    try t.expectEqual(@as(usize, 1), p_16k.grid.x);
+    try t.expectEqual(@as(usize, 512), p_16k.group.x);
+
+    //    Tiny 16 B aligned -> fused_signal (1 TG x 32t).
+    src_t.shape[0] = 16;
+    const p_16b = rs.stagePlan(&src_t, 3).?;
+    try t.expectEqual(core.RdmaSync.StageMode.fused_signal, p_16b.mode);
+    try t.expectEqual(@as(u32, 1), p_16b.nvecs);
+    try t.expectEqual(@as(usize, 1), p_16b.grid.x);
+    try t.expectEqual(@as(usize, 32), p_16b.group.x);
+
+    // 2. > 16 KiB (16B-aligned) NEVER uses single-TG fused_signal; always multi-TG copy_v4.
+    src_t.shape[0] = 16 * 1024 + 16;
+    const p_over = rs.stagePlan(&src_t, 1).?;
+    try t.expectEqual(core.RdmaSync.StageMode.copy_v4, p_over.mode);
+    try t.expectEqual(@as(u32, 1025), p_over.nvecs);
+    try t.expectEqual(@as(usize, 9), p_over.grid.x);
+    try t.expectEqual(@as(usize, 128), p_over.group.x);
+
+    //    c=4 plain (40 KiB) -> 20 TGs x 128t; c=8 verify (240 KiB) -> 120 TGs x 128t.
+    src_t.shape[0] = 40 * 1024;
+    const p_40k = rs.stagePlan(&src_t, 1).?;
+    try t.expectEqual(core.RdmaSync.StageMode.copy_v4, p_40k.mode);
+    try t.expectEqual(@as(usize, 20), p_40k.grid.x);
+    try t.expectEqual(@as(usize, 128), p_40k.group.x);
+
+    src_t.shape[0] = 240 * 1024;
+    const p_240k = rs.stagePlan(&src_t, 1).?;
+    try t.expectEqual(core.RdmaSync.StageMode.copy_v4, p_240k.mode);
+    try t.expectEqual(@as(usize, 120), p_240k.grid.x);
+    try t.expectEqual(@as(usize, 128), p_240k.group.x);
+
+    //    Max 2 MiB slot -> capped at stage_copy_v4_max_tgs (256 TGs x 128t = 64B/thread).
+    src_t.shape[0] = 2 * 1024 * 1024;
+    const p_2m = rs.stagePlan(&src_t, 1).?;
+    try t.expectEqual(core.RdmaSync.StageMode.copy_v4, p_2m.mode);
+    try t.expectEqual(@as(usize, core.RdmaSync.stage_copy_v4_max_tgs), p_2m.grid.x);
+    try t.expectEqual(@as(usize, 128), p_2m.group.x);
+
+    // 3. Unaligned length / offset / store.at / stage offset fall back to legacy stage_copy.
+    src_t.shape[0] = 31;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, rs.stagePlan(&src_t, 1).?.mode);
+
+    src_t.shape[0] = 16 * 1024 + 4;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, rs.stagePlan(&src_t, 1).?.mode);
+
+    src_t.shape[0] = 10240;
+    src_t.offset = 4;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, rs.stagePlan(&src_t, 1).?.mode);
+    src_t.offset = 0;
+
+    src_store.at = 8;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, rs.stagePlan(&src_t, 1).?.mode);
+    src_store.at = 0;
+
+    var unaligned_slot = rs;
+    unaligned_slot.stage_slot_bytes = 24 * 1024 + 4;
+    try t.expectEqual(core.RdmaSync.StageMode.fused_signal, unaligned_slot.stagePlan(&src_t, 0).?.mode);
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, unaligned_slot.stagePlan(&src_t, 1).?.mode);
+
+    var unaligned_ptr = rs;
+    unaligned_ptr.stage_ptr = @as([*]u8, &stage_mem) + 4;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, unaligned_ptr.stagePlan(&src_t, 0).?.mode);
+
+    // 4. Missing fused pipeline falls back cleanly to copy_v4, and missing both falls back to legacy.
+    var no_fused = rs;
+    no_fused.stage_signal = null;
+    try t.expectEqual(core.RdmaSync.StageMode.copy_v4, no_fused.stagePlan(&src_t, 1).?.mode);
+
+    var legacy_only = no_fused;
+    legacy_only.stage_copy_v4 = null;
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, legacy_only.stagePlan(&src_t, 1).?.mode);
+
+    // 5. Mock setRdmaSync with null Metal handles leaves auto-load skipped cleanly on host-only runs.
+    const prev = core.test_hooks.rdmaSyncPtr().*;
+    defer core.setRdmaSync(prev);
+    core.setRdmaSync(legacy_only);
+    const installed = core.test_hooks.rdmaSyncPtr().*.?;
+    try t.expect(installed.stage_copy_v4 == null);
+    try t.expect(installed.stage_signal == null);
+}
+
+test "RDMA staged submit exercises <=16KiB fused signal, >16KiB multi-TG v4 copy, unaligned fallback, and CPU-visible coherent writes" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const stock = @import("stock.zig");
+    const ops = @import("ops.zig");
+    try core.sync();
+    const dev = try metal.device();
+    const prev_stride = core.rdmaCbStride();
+    defer core.setRdmaCbStride(prev_stride);
+
+    const slots: u32 = 4;
+    const slot_bytes: usize = 64 * 1024;
+    const gbuf = try dev.alloc(64);
+    defer metal.commitResident();
+    defer gbuf.release();
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    const sbuf = try dev.alloc(slots * slot_bytes);
+    defer sbuf.release();
+    @memset(gbuf.bytes(), 0);
+    @memset(rbuf.bytes(), 0);
+    @memset(sbuf.bytes(), 0xEE);
+
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    var done_seq: std.atomic.Value(u64) = .init(0);
+    const Ctx = struct {
+        rdma_ptr: *std.atomic.Value(u32),
+        done_seq: *std.atomic.Value(u64),
+        fn waitFn(ptr: *anyopaque, seq: u64) err_name.Result(void) {
+            const c: *@This() = @ptrCast(@alignCast(ptr));
+            c.rdma_ptr.store(@truncate(seq), .release);
+            c.done_seq.store(seq, .release);
+            return .of({});
+        }
+    };
+    var ctx: Ctx = .{ .rdma_ptr = rdma_ptr, .done_seq = &done_seq };
+    core.setRdmaCbStride(1);
+    // Pass only legacy `stage_copy`; `core.setRdmaSync` must auto-load `stage_copy_v4` and `stage_signal`.
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .rdma_done_seq = &done_seq,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("sushi_rdma_fence_update"),
+        .stage_copy = try stock.kernel("sushi_rdma_stage_copy"),
+        .stage_buf = sbuf,
+        .stage_ptr = sbuf.bytes().ptr,
+        .stage_slots = slots,
+        .stage_slot_bytes = slot_bytes,
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    defer {
+        core.sync() catch {};
+        core.setRdmaSync(null);
+    }
+    defer {
+        rdma_ptr.store(100, .release);
+        done_seq.store(100, .release);
+    }
+
+    const active_rs = core.test_hooks.rdmaSyncPtr().*.?;
+    try t.expect(active_rs.stage_copy_v4 != null);
+    try t.expect(active_rs.stage_signal != null);
+
+    // Helper: run a GPU op (a + a), stage via submitForRdma, spin ONLY on gpu_ptr (no core.sync),
+    // and assert CPU immediately observes bit-exact coherent staged writes + untouched sentinel.
+    const Cases = [_]struct {
+        seq: u64,
+        n_u32: usize,
+        seed: u32,
+        expected_mode: core.RdmaSync.StageMode,
+    }{
+        .{ .seq = 1, .n_u32 = 10240 / 4, .seed = 0x1100_0000, .expected_mode = .fused_signal }, // 10 KiB c=1
+        .{ .seq = 2, .n_u32 = (16 * 1024) / 4, .seed = 0x2200_0000, .expected_mode = .fused_signal }, // 16 KiB boundary
+        .{ .seq = 3, .n_u32 = (16 * 1024 + 16) / 4, .seed = 0x3300_0000, .expected_mode = .copy_v4 }, // 16 KiB + 16 B
+        .{ .seq = 4, .n_u32 = (64 * 1024) / 4, .seed = 0x4400_0000, .expected_mode = .copy_v4 }, // 64 KiB multi-TG
+    };
+
+    for (Cases) |c| {
+        const host_in = try t.allocator.alloc(u32, c.n_u32);
+        defer t.allocator.free(host_in);
+        for (host_in, 0..) |*v, i| v.* = c.seed + @as(u32, @intCast(i));
+        const a = try core.fromHost(std.mem.sliceAsBytes(host_in), .uint32, &.{@intCast(c.n_u32)});
+        defer core.release(a);
+        const x = try ops.binary(.add, a, a);
+        defer core.release(x);
+        const y = try core.freshHost(.uint32, &.{@intCast(c.n_u32)});
+        defer core.release(y);
+
+        try t.expectEqual(c.expected_mode, active_rs.stagePlan(x, c.seq).?.mode);
+        try core.submitForRdma(x, y, c.seq);
+        while (gpu_ptr.load(.acquire) < @as(u32, @truncate(c.seq))) std.atomic.spinLoopHint();
+
+        const p = core.rdmaStagePtr(x, c.seq).?;
+        const got = @as([*]const u32, @ptrCast(@alignCast(p)))[0..c.n_u32];
+        for (got, 0..) |v, i| {
+            const want: u32 = (c.seed + @as(u32, @intCast(i))) * 2;
+            try t.expectEqual(want, v);
+        }
+        const nbytes = c.n_u32 * 4;
+        if (nbytes < slot_bytes) try t.expectEqual(@as(u8, 0xEE), p[nbytes]);
+        // Complete RDMA seq `c.seq` before releasing `x`/`y` back to the pool so the next iteration
+        // reusing those pooled buffers does not block in GPU `fence_wait(c.seq)`.
+        rdma_ptr.store(@truncate(c.seq), .release);
+        done_seq.store(c.seq, .release);
+    }
+
+    // Unaligned fallback #1: non-16B-aligned length (20 B = 5 u32).
+    const unaligned_len_in = [_]u32{ 10, 20, 30, 40, 50 };
+    const u_a = try core.fromHost(std.mem.sliceAsBytes(&unaligned_len_in), .uint32, &.{5});
+    defer core.release(u_a);
+    const u_x = try ops.binary(.add, u_a, u_a);
+    defer core.release(u_x);
+    const u_y = try core.freshHost(.uint32, &.{5});
+    defer core.release(u_y);
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, active_rs.stagePlan(u_x, 5).?.mode);
+    try core.submitForRdma(u_x, u_y, 5);
+    while (gpu_ptr.load(.acquire) < 5) std.atomic.spinLoopHint();
+    const u_got = @as([*]const u32, @ptrCast(@alignCast(core.rdmaStagePtr(u_x, 5).?)))[0..5];
+    try t.expectEqualSlices(u32, &[_]u32{ 20, 40, 60, 80, 100 }, u_got);
+    rdma_ptr.store(5, .release);
+    done_seq.store(5, .release);
+
+    // Unaligned fallback #2: 4B-aligned (not 16B-aligned) source offset view (offset = 4, len = 64 B).
+    var off_in: [20]u32 = undefined;
+    for (&off_in, 0..) |*v, i| v.* = @intCast(100 + i);
+    const o_a = try core.fromHost(std.mem.sliceAsBytes(&off_in), .uint32, &.{20});
+    defer core.release(o_a);
+    const o_x_full = try ops.binary(.add, o_a, o_a);
+    defer core.release(o_x_full);
+    const o_x = try ops.slice(o_x_full, &.{1}, &.{17}, &.{1});
+    defer core.release(o_x);
+    const o_y = try core.freshHost(.uint32, &.{16});
+    defer core.release(o_y);
+    try t.expectEqual(@as(usize, 4), o_x.offset);
+    try t.expectEqual(core.RdmaSync.StageMode.legacy, active_rs.stagePlan(o_x, 6).?.mode);
+    try core.submitForRdma(o_x, o_y, 6);
+    while (gpu_ptr.load(.acquire) < 6) std.atomic.spinLoopHint();
+    const o_got = @as([*]const u32, @ptrCast(@alignCast(core.rdmaStagePtr(o_x, 6).?)))[0..16];
+    for (o_got, 0..) |v, i| try t.expectEqual(@as(u32, @intCast((101 + i) * 2)), v);
+    rdma_ptr.store(6, .release);
+    done_seq.store(6, .release);
 }

@@ -565,6 +565,7 @@ pub const GroupCost = struct {
 
     pub fn observePlainWithFillOptDrift(self: *GroupCost, n: usize, ms: f64, fill_ms: ?f64, apply_drift: bool) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
+        const first_plain_n = self.plain_ms[n] == 0.0;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
         self.sparse_recent_len = 0;
         self.sparse_recent_idx = 0;
@@ -577,6 +578,13 @@ pub const GroupCost = struct {
             self.recent_idx = 0;
             self.wide_recent_len = 0;
             self.wide_recent_idx = 0;
+        }
+        // A cliff learned at another concurrency (e.g. c=4) is measured relative to that concurrency's
+        // plain baseline; soften it once when a newly-measured n (e.g. c=8) establishes its own plain_ms[n]
+        // so stale cross-concurrency cliffs cannot lock out wide verification before n probes wide.
+        if (!self.stream_mode and self.cliff_rows > 0 and first_plain_n and self.last_wide_n != 0 and self.last_wide_n != n) {
+            self.cliff_ms *= 0.5;
+            self.wide_samples = 0;
         }
         self.plain_streak +|= 1;
         const stale = self.policy.stale_plain_rounds > 0 and self.plain_streak >= self.policy.stale_plain_rounds;
@@ -657,7 +665,7 @@ pub const GroupCost = struct {
             const alpha = @min(self.stepAlpha(self.row_samples +| 1), 0.2);
             self.row_ms = (1.0 - alpha) * self.row_ms + alpha * target;
             if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
-                self.wide_row_ms = self.row_ms;
+                self.wide_row_ms = if (!self.stream_mode) @min(self.row_ms, self.prior_row_ms) else self.row_ms;
             }
             return;
         }
@@ -677,7 +685,14 @@ pub const GroupCost = struct {
                 const raw_net_slope = std.math.clamp((raw_excess - self.cliff_ms) / extra, 0.05, 80.0);
                 const med_slope = pushWindowMedian(&self.wide_recent, &self.wide_recent_len, &self.wide_recent_idx, raw_net_slope);
                 const max_slope = self.winsorizeUp(med_slope, self.wide_row_ms);
-                const max_excess = self.cliff_ms + max_slope * extra;
+                const base_max_excess = self.cliff_ms + max_slope * extra;
+                // Resident loads with an unlearned kernel cliff (`wide_samples < 3`) must not winsorize away
+                // a deterministic step jump at `total_rows > cliff_rows` before `cliff_ms` converges, while
+                // still capping transient single-round stalls; streamed loads keep strict SSD spike capping.
+                const max_excess = if (!self.stream_mode and self.wide_samples < 3)
+                    @max(base_max_excess, self.wide_row_ms * extra + 45.0)
+                else
+                    base_max_excess;
                 if (raw_excess > max_excess) {
                     excess = max_excess;
                     avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
@@ -686,11 +701,18 @@ pub const GroupCost = struct {
             self.wide_samples +|= 1;
             const alpha = self.stepAlpha(self.wide_samples);
             var cliff_slope = self.wide_row_ms;
+            // On resident piecewise loads, narrow T=9..16 steps (e.g. g2->g4) can inflate `row_ms` above
+            // `prior_row_ms` while wide T>16 remains flatter; never let an inflated narrow `row_ms`, a non-zero
+            // `cliff_ms`, or an already pair-fitted wide slope pull `wide_row_ms` upward toward `row_ms`.
+            const allow_narrow_wide_pull = self.stream_mode or
+                (self.wide_pair_samples == 0 and self.cliff_ms < 1.0 and self.row_ms <= self.prior_row_ms);
             if (self.last_wide_n == n and self.last_wide_extra > 0) {
                 const diff_extra: isize = @as(isize, @intCast(extra_rows)) - @as(isize, @intCast(self.last_wide_extra));
                 if (@abs(diff_extra) >= 4) {
+                    const eff_diff = extra - self.effExtraRows(n, n + self.last_wide_extra);
+                    const pair_denom = if (@abs(eff_diff) >= 1e-3) eff_diff else @as(f64, @floatFromInt(diff_extra));
                     const raw_pair_slope = std.math.clamp(
-                        (excess - self.last_wide_excess) / @as(f64, @floatFromInt(diff_extra)),
+                        (excess - self.last_wide_excess) / pair_denom,
                         0.05,
                         80.0,
                     );
@@ -715,7 +737,7 @@ pub const GroupCost = struct {
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
                         cliff_slope = self.wide_row_ms;
-                    } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and eff_slope <= self.row_ms * 1.15) {
+                    } else if (allow_narrow_wide_pull and self.row_samples > 0 and self.wide_row_ms < self.row_ms and eff_slope <= self.row_ms * 1.15) {
                         self.wide_slope_samples +|= 1;
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(eff_slope, self.row_ms);
@@ -728,7 +750,7 @@ pub const GroupCost = struct {
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
                         cliff_slope = eff_slope;
-                    } else if (self.wide_pair_samples == 0 and (self.row_samples == 0 or narrow_res > 40.0)) {
+                    } else if (self.wide_pair_samples == 0 and ((self.stream_mode and self.row_samples == 0) or narrow_res > 40.0)) {
                         self.wide_slope_samples +|= 1;
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
@@ -744,7 +766,7 @@ pub const GroupCost = struct {
                     const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                     self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
                     cliff_slope = self.wide_row_ms;
-                } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and avg_slope <= self.row_ms * 1.15) {
+                } else if (allow_narrow_wide_pull and self.row_samples > 0 and self.wide_row_ms < self.row_ms and avg_slope <= self.row_ms * 1.15) {
                     self.wide_slope_samples +|= 1;
                     const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                     self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(avg_slope, self.row_ms);
@@ -752,11 +774,16 @@ pub const GroupCost = struct {
                 }
             }
             const raw_cliff = std.math.clamp(excess - cliff_slope * extra, -200.0, 200.0);
-            self.cliff_ms = std.math.clamp((1.0 - alpha) * self.cliff_ms + alpha * raw_cliff, 0.0, 200.0);
+            const cliff_alpha = if (!self.stream_mode) blk: {
+                if (raw_cliff < self.cliff_ms) break :blk @max(alpha, 0.25);
+                if (self.wide_samples <= 2 and raw_cliff > self.cliff_ms) break :blk @max(alpha, 0.5);
+                break :blk @max(alpha, 0.15);
+            } else alpha;
+            self.cliff_ms = std.math.clamp((1.0 - cliff_alpha) * self.cliff_ms + cliff_alpha * raw_cliff, 0.0, 200.0);
             if (self.row_samples == 0) {
                 if (self.wide_row_ms < self.row_ms) {
                     self.row_ms = self.wide_row_ms;
-                } else if (self.wide_pair_samples == 0 and self.wide_slope_samples >= 2 and self.cliff_ms < 10.0) {
+                } else if (self.stream_mode and self.wide_pair_samples == 0 and self.wide_slope_samples >= 2 and self.cliff_ms < 10.0) {
                     self.row_ms = self.wide_row_ms;
                 }
             }
@@ -772,7 +799,7 @@ pub const GroupCost = struct {
         const alpha = self.stepAlpha(self.row_samples);
         self.row_ms = (1.0 - alpha) * self.row_ms + alpha * sample;
         if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
-            self.wide_row_ms = self.row_ms;
+            self.wide_row_ms = if (!self.stream_mode) @min(self.row_ms, self.prior_row_ms) else self.row_ms;
         }
     }
 

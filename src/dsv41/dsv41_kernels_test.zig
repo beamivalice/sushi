@@ -3377,6 +3377,20 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
     try testing.expect(catalog.resolve("dsv41_markov_pick_batch", &mpb_ins, &.{.int32}, &.{}, &res));
     try checkPso(dev, lib, &res, 256);
 
+    const mpkb_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part_val", .dtype = .float32 },
+        .{ .name = "part_idx", .dtype = .int32 },
+        .{ .name = "v_off", .dtype = .uint32 },
+    };
+    try testing.expect(catalog.resolve("dsv41_markov_pack_batch", &mpkb_ins, &.{.uint32}, &.{}, &res));
+    try checkPso(dev, lib, &res, 256);
+
+    const mgpb_ins = [_]catalog.RuntimeInput{
+        .{ .name = "gathered", .dtype = .uint32 },
+    };
+    try testing.expect(catalog.resolve("dsv41_markov_global_pick_batch", &mgpb_ins, &.{.int32}, &.{}, &res));
+    try checkPso(dev, lib, &res, 1);
+
     const mro_ins = [_]catalog.RuntimeInput{
         .{ .name = "logits", .dtype = .float32 },
         .{ .name = "head", .dtype = .bfloat16 },
@@ -4570,6 +4584,238 @@ test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and ML
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.zeros(&.{ v_tie, 257 }, .bfloat16), try sc.ints(&.{ 0, 1 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, false));
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ 0, 4 }, false));
         try expectError(error.TensorShape, markovStepBatch(&sc, lg, zeros, zeros, try sc.ints(&.{ 0, 1 }, &.{2}), hout, cw, &.{ -1, 0 }, false));
+    }
+}
+
+test "dsv41 markovStepPackBatch and markovPickGlobalBatch: bit-exact parity across M=1..8, size=2,4, and tie-breaks" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const Case = struct { v_local: usize, r: usize, d: usize, size: usize, dt: mlx.mlx_dtype, hdt: mlx.mlx_dtype };
+    const cases = [_]Case{
+        .{ .v_local = 517, .r = 256, .d = 64, .size = 2, .dt = .bfloat16, .hdt = .bfloat16 },
+        .{ .v_local = 301, .r = 65, .d = 48, .size = 4, .dt = .bfloat16, .hdt = .float32 },
+        .{ .v_local = 260, .r = 128, .d = 32, .size = 2, .dt = .float32, .hdt = .float32 },
+    };
+    const prev_vals = [_]i32{ 17, 513, 0, 500, 42, 333, 128, 499 };
+    const row_vals = [_]i32{ 0, 2, 5, 7, 1, 3, 4, 6 };
+    const total_rows: usize = 8;
+
+    for (cases) |c| {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const v_full = c.v_local * c.size;
+        var prng = std.Random.DefaultPrng.init(0x70ca1 ^ c.r ^ (c.v_local << 4) ^ (c.size << 16));
+        const rnd = prng.random();
+
+        const embed_h = try testing.allocator.alloc(f32, v_full * c.r);
+        defer testing.allocator.free(embed_h);
+        for (embed_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+        const hout_h = try testing.allocator.alloc(f32, total_rows * c.d);
+        defer testing.allocator.free(hout_h);
+        for (hout_h) |*v| v.* = rnd.float(f32) * 0.5 - 0.25;
+        const cw_h = try testing.allocator.alloc(f32, c.d + c.r);
+        defer testing.allocator.free(cw_h);
+        for (cw_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+
+        const embed = try sc.astype(try sc.floats(embed_h, &.{ ci(v_full), ci(c.r) }), c.dt);
+        const hout = try sc.astype(try sc.floats(hout_h, &.{ ci(total_rows), ci(c.d) }), c.hdt);
+        const cw = try sc.floats(cw_h, &.{ 1, ci(c.d + c.r) });
+
+        var rank_logits: [4]A = undefined;
+        var rank_heads: [4]A = undefined;
+        for (0..c.size) |rk| {
+            const lg_h = try testing.allocator.alloc(f32, total_rows * c.v_local);
+            defer testing.allocator.free(lg_h);
+            for (lg_h) |*v| v.* = rnd.float(f32) * 4.0 - 2.0;
+            const hd_h = try testing.allocator.alloc(f32, c.v_local * c.r);
+            defer testing.allocator.free(hd_h);
+            for (hd_h) |*v| v.* = rnd.float(f32) * 0.2 - 0.1;
+            rank_logits[rk] = try sc.floats(lg_h, &.{ ci(total_rows), ci(c.v_local) });
+            rank_heads[rk] = try sc.astype(try sc.floats(hd_h, &.{ ci(c.v_local), ci(c.r) }), c.dt);
+        }
+
+        // Verify M = 1..8 bit-exact parity against unbatched markovStepPack + markovPickGlobal.
+        for (1..9) |m| {
+            const prevs = try sc.ints(prev_vals[0..m], &.{ci(m)});
+            var rank_pairs: [4]A = undefined;
+            var rank_confs: [4]A = undefined;
+            for (0..c.size) |rk| {
+                const v_off: u32 = @intCast(rk * c.v_local);
+                const step = if (m == 1)
+                    try kernels.markovStepPack(&sc, rank_logits[rk], rank_heads[rk], embed, prevs, hout, cw, @intCast(row_vals[0]), v_off)
+                else
+                    try kernels.markovStepPackBatch(&sc, rank_logits[rk], rank_heads[rk], embed, prevs, hout, cw, row_vals[0..m], v_off);
+                rank_pairs[rk] = step.packed_pair;
+                rank_confs[rk] = step.conf;
+            }
+            const gathered = try sc.concat(rank_pairs[0..c.size], 0);
+            const bp = try sc_mod.hostI32(try kernels.markovPickGlobalBatch(&sc, gathered, m));
+            const bc = try sc_mod.hostF32(rank_confs[0]);
+
+            for (0..m) |i| {
+                var ref_pairs: [4]A = undefined;
+                const prev_i = try sc.ints(prev_vals[i .. i + 1], &.{1});
+                var ref_conf: f32 = 0;
+                for (0..c.size) |rk| {
+                    const v_off: u32 = @intCast(rk * c.v_local);
+                    const single = try kernels.markovStepPack(&sc, rank_logits[rk], rank_heads[rk], embed, prev_i, hout, cw, @intCast(row_vals[i]), v_off);
+                    ref_pairs[rk] = single.packed_pair;
+                    if (rk == 0) ref_conf = (try sc_mod.hostF32(single.conf))[0];
+                    const got_u32 = try sc_mod.hostI32(try sc.view(try sc.slice(rank_pairs[rk], 0, i, i + 1), .int32));
+                    const ref_u32 = try sc_mod.hostI32(try sc.view(single.packed_pair, .int32));
+                    try testing.expectEqualSlices(i32, ref_u32, got_u32);
+                }
+                const ref_pick = try sc_mod.hostI32(try kernels.markovPickGlobal(&sc, try sc.concat(ref_pairs[0..c.size], 0)));
+                try testing.expectEqual(ref_pick[0], bp[i]);
+                try testing.expectEqual(@as(u32, @bitCast(ref_conf)), @as(u32, @bitCast(bc[i])));
+            }
+        }
+    }
+
+    // Tie-break and NaN/-inf edge cases across M=6, size=2 and size=4.
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const v_local: usize = 300;
+        const m_edge: usize = 6;
+        const head = try sc.zeros(&.{ ci(v_local), 4 }, .bfloat16);
+        const embed = try sc.zeros(&.{ 1, 4 }, .bfloat16);
+        const hout = try sc.zeros(&.{ ci(m_edge), 8 }, .bfloat16);
+        const cw = try sc.zeros(&.{ 1, 12 }, .float32);
+        const prevs = try sc.ints(&.{ 0, 0, 0, 0, 0, 0 }, &.{ci(m_edge)});
+        const rows = [_]i32{ 0, 1, 2, 3, 4, 5 };
+
+        var lg0: [m_edge * v_local]f32 = @splat(-10.0);
+        var lg1: [m_edge * v_local]f32 = @splat(-10.0);
+        // Row 0: cross-rank equal-score tie -> lower global index (rank 0 idx 200 vs rank 1 idx 300+50).
+        lg0[0 * v_local + 200] = 5.0;
+        lg1[0 * v_local + 50] = 5.0;
+        // Row 1: rank 1 strictly wins with global offset 300 + 270 = 570.
+        lg0[1 * v_local + 10] = 2.0;
+        lg1[1 * v_local + 270] = 2.5;
+        // Row 2: intra-shard cross-TG tie on rank 1 (260 vs 10) -> 300 + 10 = 310.
+        lg1[2 * v_local + 260] = 4.0;
+        lg1[2 * v_local + 10] = 4.0;
+        // Row 3: all-NaN across both shards -> fallback 0.
+        @memset(lg0[3 * v_local .. 4 * v_local], std.math.nan(f32));
+        @memset(lg1[3 * v_local .. 4 * v_local], std.math.nan(f32));
+        // Row 4: rank 0 all-NaN, rank 1 has real -inf at idx 12 -> 300 + 12 = 312 (beats sentinel).
+        @memset(lg0[4 * v_local .. 5 * v_local], std.math.nan(f32));
+        @memset(lg1[4 * v_local .. 5 * v_local], std.math.nan(f32));
+        lg1[4 * v_local + 12] = -std.math.inf(f32);
+        // Row 5: -0.0 on rank 0 at idx 299 vs +0.0 on rank 1 at idx 0 -> lower global idx 299 wins.
+        lg0[5 * v_local + 299] = -0.0;
+        lg1[5 * v_local + 0] = 0.0;
+
+        const p0 = try kernels.markovStepPackBatch(&sc, try sc.floats(&lg0, &.{ ci(m_edge), ci(v_local) }), head, embed, prevs, hout, cw, &rows, 0);
+        const p1 = try kernels.markovStepPackBatch(&sc, try sc.floats(&lg1, &.{ ci(m_edge), ci(v_local) }), head, embed, prevs, hout, cw, &rows, @intCast(v_local));
+        const got_picks = try sc_mod.hostI32(try kernels.markovPickGlobalBatch(&sc, try sc.concat(&.{ p0.packed_pair, p1.packed_pair }, 0), m_edge));
+        try testing.expectEqualSlices(i32, &.{ 200, 570, 310, 0, 312, 299 }, got_picks);
+
+        // Synthetic 4-rank out-of-order tie-break: rank 3 has lower global idx than rank 0 at same score.
+        const s_val: u32 = @bitCast(@as(f32, 3.25));
+        const synth = [_]u32{
+            // rank 0: m=0..1
+            s_val, 500, s_val, 10,
+            // rank 1: m=0..1
+            s_val, 400, s_val, 20,
+            // rank 2: m=0..1
+            s_val, 300, s_val, 5,
+            // rank 3: m=0..1
+            s_val, 100, s_val, 30,
+        };
+        const synth_i32: [synth.len]i32 = @bitCast(synth);
+        const synth_arr = try sc.view(try sc.ints(&synth_i32, &.{ 8, 2 }), .uint32);
+        try testing.expectEqualSlices(i32, &.{ 100, 5 }, try sc_mod.hostI32(try kernels.markovPickGlobalBatch(&sc, synth_arr, 2)));
+
+        // Host bounds checks.
+        const lg_small = try sc.zeros(&.{ 4, ci(v_local) }, .float32);
+        try expectError(error.TensorShape, kernels.markovStepPackBatch(&sc, lg_small, head, embed, try sc.ints(&.{0}, &.{1}), hout, cw, &.{0}, 0));
+        try expectError(error.TensorShape, kernels.markovStepPackBatch(&sc, lg_small, head, embed, try sc.ints(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &.{9}), hout, cw, &.{ 0, 1, 2, 3, 0, 1, 2, 3, 0 }, 0));
+        try expectError(error.TensorShape, kernels.markovStepPackBatch(&sc, lg_small, try sc.zeros(&.{ ci(v_local), 257 }, .bfloat16), try sc.zeros(&.{ 1, 257 }, .bfloat16), try sc.ints(&.{ 0, 0 }, &.{2}), hout, try sc.zeros(&.{ 1, 265 }, .float32), &.{ 0, 1 }, 0));
+        try expectError(error.TensorShape, kernels.markovStepPackBatch(&sc, lg_small, head, embed, try sc.ints(&.{ 0, 0 }, &.{2}), hout, cw, &.{ 0, 4 }, 0));
+        try expectError(error.TensorShape, kernels.markovStepPackBatch(&sc, lg_small, head, embed, try sc.ints(&.{ 0, 0 }, &.{2}), hout, cw, &.{ -1, 0 }, 0));
+        try expectError(error.TensorShape, kernels.markovPickGlobalBatch(&sc, synth_arr, 0));
+        try expectError(error.TensorShape, kernels.markovPickGlobalBatch(&sc, synth_arr, 3));
+        try expectError(error.TensorShape, kernels.markovPickGlobalBatch(&sc, try sc.zeros(&.{ 4, 3 }, .uint32), 2));
+    }
+}
+
+test "dsv41 markovPackBatch/markovGlobalPickBatch: host catalog, source contract, and tie-break parity across M=1..8, size=2,4" {
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = undefined;
+    const mpkb_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part_val", .dtype = .float32 },
+        .{ .name = "part_idx", .dtype = .int32 },
+        .{ .name = "v_off", .dtype = .uint32 },
+    };
+    try testing.expect(catalog.resolve("dsv41_markov_pack_batch", &mpkb_ins, &.{.uint32}, &.{}, &res));
+    try testing.expect(catalog.resolve("dsv41_markov_global_pick_batch", &.{.{ .name = "gathered", .dtype = .uint32 }}, &.{.int32}, &.{}, &res));
+    try testing.expect(std.mem.indexOf(u8, kernels.MARKOV_PACK_BATCH_SOURCE, "fi == 0x7fffffff ? 0xffffffffu : uint(fi) + v_off[0]") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.MARKOV_GLOBAL_PICK_BATCH_SOURCE, "(fi == 0xffffffffu) ? 0 : int(fi)") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.MARKOV_GLOBAL_PICK_BATCH_SOURCE, "if (v > fv || (v == fv && idx < fi))") != null);
+
+    // Verify batched [size * M, 2] reduction matches unbatched [size, 2] per-row reduction for M=1..8, size=2,4.
+    const nan_bits: u32 = @bitCast(std.math.nan(f32));
+    const ninf_bits: u32 = @bitCast(-std.math.inf(f32));
+    const neg0_bits: u32 = @bitCast(@as(f32, -0.0));
+    const pos0_bits: u32 = @bitCast(@as(f32, 0.0));
+    const tie_bits: u32 = @bitCast(@as(f32, 1.75));
+    const hi_bits: u32 = @bitCast(@as(f32, 4.5));
+    for ([_]usize{ 2, 4 }) |size| {
+        for (1..9) |m| {
+            var gathered: [4 * 8 * 2]u32 = undefined;
+            for (0..size) |rk| {
+                for (0..m) |i| {
+                    const off = (rk * m + i) * 2;
+                    switch (i % 6) {
+                        0 => { // equal-score cross-rank tie; higher rank carries lower global idx
+                            gathered[off + 0] = tie_bits;
+                            gathered[off + 1] = @intCast((size - 1 - rk) * 1000 + i);
+                        },
+                        1 => { // strict max on last rank
+                            gathered[off + 0] = if (rk == size - 1) hi_bits else tie_bits;
+                            gathered[off + 1] = @intCast(rk * 64640 + 77 + i);
+                        },
+                        2 => { // all-NaN sentinel across all ranks -> 0
+                            gathered[off + 0] = ninf_bits;
+                            gathered[off + 1] = std.math.maxInt(u32);
+                        },
+                        3 => { // NaN on rank 0, real -inf on last rank -> last rank index
+                            gathered[off + 0] = if (rk == size - 1) ninf_bits else nan_bits;
+                            gathered[off + 1] = if (rk == size - 1) @intCast(rk * 64640 + 19) else std.math.maxInt(u32);
+                        },
+                        4 => { // -0.0 vs +0.0 tie -> lowest global index
+                            gathered[off + 0] = if (rk == 0) neg0_bits else pos0_bits;
+                            gathered[off + 1] = @intCast(rk * 64640 + 50);
+                        },
+                        else => { // strict max on rank 0
+                            gathered[off + 0] = if (rk == 0) hi_bits else tie_bits;
+                            gathered[off + 1] = @intCast(rk * 64640 + 13);
+                        },
+                    }
+                }
+            }
+            var batched_out: [8]u32 = undefined;
+            kernels.reduceGatheredMax(gathered[0 .. size * m * 2], size, m, batched_out[0..m]);
+            for (0..m) |i| {
+                var single_g: [4 * 2]u32 = undefined;
+                for (0..size) |rk| {
+                    const src = (rk * m + i) * 2;
+                    single_g[rk * 2 + 0] = gathered[src + 0];
+                    single_g[rk * 2 + 1] = gathered[src + 1];
+                }
+                var single_out = [_]u32{999};
+                kernels.reduceGatheredMax(single_g[0 .. size * 2], size, 1, &single_out);
+                try testing.expectEqual(single_out[0], batched_out[i]);
+            }
+        }
     }
 }
 
@@ -6784,6 +7030,38 @@ test "dsv41 NVFP4 unpack_f16: early epilogue preserves the final tile correction
     try testing.expectEqual(@as(f32, 1), scratch[511]);
 }
 
+test "dsv41 NVFP4 kt32 prefill: 10,560 B TG layout fits 3 TG/slice with optimal 4w float4 sp and 2w half4 pf_h banks" {
+    const src = @import("msl.zig").k.ATTN_NAX_FP4_KT32_SOURCE;
+    try testing.expect(std.mem.indexOf(u8, src, "constexpr int SP_STRIDE = 36;") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "constexpr int PF_STRIDE = 40;") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "sv_sp[") == null);
+
+    const nsg: usize = 8;
+    const hb: usize = 16;
+    const sp_stride: usize = 36;
+    const pf_stride: usize = 40;
+    const sp_floats = (nsg / 2) * hb * sp_stride;
+    const tg_bytes = sp_floats * @sizeOf(f32) + hb * @sizeOf(f32) + hb * pf_stride * @sizeOf(u16);
+    try testing.expectEqual(@as(usize, 10_560), tg_bytes);
+    try testing.expect(tg_bytes <= 16_384);
+    try testing.expect(tg_bytes <= 10_922); // 3 TG / 32 KiB slice on Apple10
+    try testing.expect(sp_floats >= 512 + hb); // RoPE cos/sin [0..511] + norm [512..527]
+
+    // Verify 32-lane NAX fragment bank distributions for SP_STRIDE=36 (float4, 4w optimal) and PF_STRIDE=40 (half4, 2w optimal).
+    var sp_banks: [32]u8 = @splat(0);
+    var pf_banks: [32]u8 = @splat(0);
+    for (0..32) |lane| {
+        const qid = lane >> 2;
+        const nr0 = (qid & 4) | ((lane >> 1) & 3);
+        const nc0 = ((qid & 2) | (lane & 1)) * 4;
+        const sp_b0 = (nr0 * sp_stride + nc0) % 32;
+        for (0..4) |w| sp_banks[(sp_b0 + w) % 32] += 1;
+        const pf_b0 = ((nr0 * pf_stride + nc0) * 2 / 4) % 32;
+        for (0..2) |w| pf_banks[(pf_b0 + w) % 32] += 1;
+    }
+    for (sp_banks) |c| try testing.expectEqual(@as(u8, 4), c);
+    for (pf_banks) |c| try testing.expectEqual(@as(u8, 2), c);
+}
 test "dsv41 NVFP4 unpack_f16: prefill window BF16 above FP16 max stays finite and matches non-NAX" {
     try mlx.requireGpu();
     if (!kernels.attnNaxFits(16, 256)) return error.SkipZigTest;
@@ -7214,15 +7492,24 @@ test "dsv41 markovGridGroups: M5 Ultra occupancy-cliff cap and env precedence" {
         _ = env.unsetenv(opt_env);
     };
 
-    _ = env.unsetenv(cap_env);
-    _ = env.unsetenv(tgs_env);
-    _ = env.unsetenv(opt_env);
-    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
-
     const cur = device.current();
     const is_m5u = cur.class == .d and cur.has(.matrix_g17);
     const cur_default: usize = if (cur.gpu_cores > 0) @as(usize, cur.gpu_cores) * 2 else kernels.default_m5u_markov_tgs;
 
+    // Default ON on matrix_g17 Class.d (uncapped on non-M5U).
+    _ = env.unsetenv(cap_env);
+    _ = env.unsetenv(tgs_env);
+    _ = env.unsetenv(opt_env);
+    try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+
+    // Explicit opt-out via SUSHI_DSV41_M5U_MARKOV_CAP=0 or SUSHI_M5U_KERNEL_OPT=0.
+    _ = env.setenv(cap_env, "0", 1);
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+    _ = env.unsetenv(cap_env);
+    _ = env.setenv(opt_env, "0", 1);
+    try testing.expectEqual(@as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
+
+    _ = env.unsetenv(opt_env);
     _ = env.setenv(cap_env, "1", 1);
     try testing.expectEqual(if (is_m5u) @min(@as(usize, 505), cur_default) else @as(usize, 505), kernels.markovGridGroups(V_FULL, TG));
 
@@ -7264,4 +7551,155 @@ test "dsv41 woPairRowsOkFor: Class.d, low-nsplit NAX, and L=0 guards" {
     try testing.expect(!mla_mod.woPairRowsOkFor(5, 8, .d, true, true));
     try testing.expect(mla_mod.woPairRowsOkFor(2, 4, .d, true, true));
     try testing.expect(mla_mod.woPairRowsOkFor(6, 4, .d, true, true));
+}
+
+test "dsv41 gateGridTgs & shader invariants: multi-row TG cap <= 384 (1 expert/TG for E <= 384) and hc_stage_fast TG/contract invariants" {
+    // Empty inputs yield zero workgroups.
+    try testing.expectEqual([3]usize{ 0, 0, 1 }, kernels.gateGridTgs(0, 384));
+    try testing.expectEqual([3]usize{ 0, 0, 1 }, kernels.gateGridTgs(8, 0));
+
+    // L == 1 preserves existing 1 TG/expert fast path (even for E > 384).
+    try testing.expectEqual([3]usize{ 512, 1, 1 }, kernels.gateGridTgs(1, 512));
+    try testing.expectEqual([3]usize{ 384, 1, 1 }, kernels.gateGridTgs(1, 384));
+    try testing.expectEqual([3]usize{ 37, 1, 1 }, kernels.gateGridTgs(1, 37));
+
+    // L > 1 preserves 1 expert/TG for E <= 384 (no 192-TG 2-expert tail imbalance) and caps E > 384 at 384
+    // while keeping grid.y == 1 (single DRAM pass over w across all L rows).
+    for ([_]usize{ 2, 4, 8, 9, 16, 24, 64 }) |L| {
+        try testing.expectEqual([3]usize{ 384, 1, 1 }, kernels.gateGridTgs(L, 512));
+        try testing.expectEqual([3]usize{ 384, 1, 1 }, kernels.gateGridTgs(L, 384));
+        try testing.expectEqual([3]usize{ 256, 1, 1 }, kernels.gateGridTgs(L, 256));
+        try testing.expectEqual([3]usize{ 192, 1, 1 }, kernels.gateGridTgs(L, 192));
+        try testing.expectEqual([3]usize{ 37, 1, 1 }, kernels.gateGridTgs(L, 37));
+        try testing.expectEqual([3]usize{ 1, 1, 1 }, kernels.gateGridTgs(L, 1));
+    }
+
+    // Inline fallback sources mirror the precompiled .metal invariants.
+    try testing.expect(std.mem.indexOf(u8, kernels.GATE_SOURCE, "threadgroups_per_grid.x") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.GATE_SOURCE, "t_part[2][4][8]") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.GATE_SOURCE, "if (nr >") == null);
+    try testing.expect(std.mem.indexOf(u8, kernels.GATE_SOURCE, "else if (nr == 1)") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.GATE_SOURCE, "else if (nr <= 4)") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_SOURCE, "#pragma clang fp contract(off)") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_SOURCE, "t_m[8][9]") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_EX_SOURCE, "#pragma clang fp contract(off)") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_EX_SOURCE, "t_m[16][9]") != null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_EX_SOURCE, "t_po[8]") == null);
+    try testing.expect(std.mem.indexOf(u8, kernels.HC_STAGE_FAST_EX_SOURCE, "t_cb[8][4]") == null);
+}
+
+test "dsv41 gateLogits multi-row grid-stride parity: L=1,2,3,4,5,6,7,8,9,15,16,23,24,31,32,64 across BF16/F32 and E=37,256,384" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const D: usize = 5120;
+    for ([_]usize{ 384, 256, 37 }) |E| {
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+            const w = try sc.astype(try randn(&sc, &.{ ci(E), ci(D) }, .float32, @intCast(510 + E), 0.05), dt);
+            const x64 = try sc.astype(try randn(&sc, &.{ 64, ci(D) }, .float32, @intCast(610 + E), 1.5), dt);
+            const ref_1 = try testing.allocator.dupe(f32, try sc_mod.hostF32(try gateLogits(&sc, try sc.slice(x64, 0, 0, 1), w)));
+            defer testing.allocator.free(ref_1);
+            const ref_64 = try testing.allocator.dupe(f32, try sc_mod.hostF32(try gateLogits(&sc, x64, w)));
+            defer testing.allocator.free(ref_64);
+            const wide_64 = blk: {
+                const exact = mlx.engine.exactF32();
+                defer exact.end();
+                break :blk try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x64, w));
+            };
+            try expectLe("gateLogits L=64 vs gateLogitsWide", relErrF(ref_64, wide_64), 1e-4);
+            try expectBitEqual("gateLogits L=64 row 0 vs L=1", ref_64[0..E], ref_1);
+
+            for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 23, 24, 31, 32, 64 }) |L| {
+                const x = try sc.slice(x64, 0, 0, L);
+                const got = try sc_mod.hostF32(try gateLogits(&sc, x, w));
+                try expectBitEqual("gateLogits width invariance vs L=64", got, ref_64[0 .. L * E]);
+                try expectBitEqual("gateLogits row 0 vs L=1", got[0..E], ref_1);
+            }
+
+            // Exact-sized [L, D] allocations for non-multiple-of-8 tails verify clamped strides never read OOB
+            // and match both exactF32 gateLogitsWide and single-row L=1 bit-for-bit on the final row.
+            for ([_]usize{ 2, 3, 5, 7, 9, 15, 23, 31 }) |L| {
+                const x_exact = try sc.astype(try randn(&sc, &.{ ci(L), ci(D) }, .float32, @intCast(710 + E + L), 1.5), dt);
+                const got = try sc_mod.hostF32(try gateLogits(&sc, x_exact, w));
+                const wide = blk: {
+                    const exact = mlx.engine.exactF32();
+                    defer exact.end();
+                    break :blk try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x_exact, w));
+                };
+                try expectLe("gateLogits exact tail vs gateLogitsWide", relErrF(got, wide), 1e-4);
+                const last_ref = try sc_mod.hostF32(try gateLogits(&sc, try sc.slice(x_exact, 0, L - 1, L), w));
+                try expectBitEqual("gateLogits exact tail last row vs L=1", got[(L - 1) * E .. L * E], last_ref);
+            }
+        }
+    }
+}
+
+test "dsv41 hcStageFast & hcStageFastEx: RBLK=1..8 bit-exact parity across BF16/F32 and multi-block L=9,16" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const D: usize = 5120;
+    const HC: usize = 4;
+    const MIX: usize = 24;
+    const x16_f = try trialValues(&sc, &.{ 16, HC, D }, .float32, 0xa10, 0.7);
+    const y16_f = try trialValues(&sc, &.{ 16, D }, .float32, 0xa20, 0.6);
+    const pre16 = try trialValues(&sc, &.{ 16, HC }, .float32, 0xa30, 0.3);
+    const post16 = try trialValues(&sc, &.{ 16, HC }, .float32, 0xa40, 0.4);
+    const comb16 = try trialValues(&sc, &.{ 16, HC, HC }, .float32, 0xa50, 0.25);
+    const norm_w_f = try trialValues(&sc, &.{D}, .float32, 0xa60, 0.5);
+    const fn_w = try trialValues(&sc, &.{ MIX, HC * D }, .float32, 0xa70, 0.02);
+    const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+    const base = try trialValues(&sc, &.{MIX}, .float32, 0xa80, 0.4);
+    const eps = try hcEps(&sc, 1e-6, 1e-6);
+    const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+        const x16 = try sc.astype(x16_f, dt);
+        const y16 = try sc.astype(y16_f, dt);
+        const norm_w = try sc.astype(norm_w_f, dt);
+
+        // Baseline RBLK=1..8 (L=1..8) and multi-block L=9, 16: verify bit-exact x1, h, and width-invariant z.
+        const st16 = try hcStageFastEx(&sc, x16, y16, post16, comb16, pre16, norm_w, hw, eps);
+        const ref_x1 = try testing.allocator.dupe(f32, try hostOf(&sc, st16.x1));
+        defer testing.allocator.free(ref_x1);
+        const ref_h = try testing.allocator.dupe(f32, try hostOf(&sc, st16.h));
+        defer testing.allocator.free(ref_h);
+        const ref_z = try testing.allocator.dupe(f32, try sc_mod.hostF32(st16.z));
+        defer testing.allocator.free(ref_z);
+
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 16 }) |L| {
+            const x = try sc.slice(x16, 0, 0, L);
+            const y = try sc.slice(y16, 0, 0, L);
+            const pre = try sc.slice(pre16, 0, 0, L);
+            const post = try sc.slice(post16, 0, 0, L);
+            const comb = try sc.slice(comb16, 0, 0, L);
+
+            const x1_ref = try hcExpandFusedDef(&sc, x, y, post, comb, true);
+            const fast_ref = try hcStageFast(&sc, x1_ref, pre, norm_w, hw, eps);
+            const fast_ex = try hcStageFastEx(&sc, x, y, post, comb, pre, norm_w, hw, eps);
+
+            const got_x1 = try hostOf(&sc, fast_ex.x1);
+            const got_h = try hostOf(&sc, fast_ex.h);
+            const got_z = try sc_mod.hostF32(fast_ex.z);
+            try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), got_x1));
+            try testing.expect(bitsEqual(try hostOf(&sc, fast_ref.h), got_h));
+            try expectBitEqual("hcStageFastEx x1 width invariance", got_x1, ref_x1[0 .. L * HC * D]);
+            try expectBitEqual("hcStageFastEx h width invariance", got_h, ref_h[0 .. L * D]);
+            try expectBitEqual("hcStageFastEx z width invariance across RBLK=1..8", got_z, ref_z[0 .. L * 125]);
+
+            const ref_sp = try hcSplitZ(&sc, fast_ref.z, HC, 20, eps);
+            const ex_sp = try hcSplitZ(&sc, fast_ex.z, HC, 20, eps);
+            try expectLe("hcStageFastEx RBLK=1..8 pre vs ref", relErrF(try sc_mod.hostF32(ex_sp.pre), try sc_mod.hostF32(ref_sp.pre)), 1e-4);
+            try expectLe("hcStageFastEx RBLK=1..8 post vs ref", relErrF(try sc_mod.hostF32(ex_sp.post), try sc_mod.hostF32(ref_sp.post)), 1e-4);
+            try expectLe("hcStageFastEx RBLK=1..8 comb vs ref", relErrF(try sc_mod.hostF32(ex_sp.comb), try sc_mod.hostF32(ref_sp.comb)), 1e-4);
+        }
+    }
 }

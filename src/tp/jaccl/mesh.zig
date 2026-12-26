@@ -14,6 +14,7 @@ const c = common.c;
 const MAX_PEERS = common.MAX_PEERS;
 const RING_MAX_CONNS = common.RING_MAX_CONNS;
 const PIPELINE = common.PIPELINE;
+const RECV_POOL = common.RECV_POOL;
 const MAX_BUFFER_SIZE = common.MAX_BUFFER_SIZE;
 const WIDE_MIN_BYTES = common.WIDE_MIN_BYTES;
 const WIDE_PIPELINE = common.WIDE_PIPELINE;
@@ -62,13 +63,18 @@ const FixedPeer = mesh_fixed.FixedPeer;
 const prepareMeshReceives = mesh_fixed.prepareMeshReceives;
 const exchangeFour = mesh_fixed.exchangeFour;
 const fixed_sum_bucket_bytes = mesh_fixed.fixed_sum_bucket_bytes;
+const fixed_sum_bucket_recv_depth = mesh_fixed.fixed_sum_bucket_recv_depth;
+const fixed_chunked_bucket_idx = mesh_fixed.fixed_chunked_bucket_idx;
+const fixed_chunked_max_frames = mesh_fixed.fixed_chunked_max_frames;
 const fixedBucketIndex = mesh_fixed.fixedBucketIndex;
+const fixedChunkPlan = mesh_fixed.fixedChunkPlan;
 const allFixedQueuesReady = mesh_fixed.allFixedQueuesReady;
-const primeFixedReceives = mesh_fixed.primeFixedReceives;
+const primeFixedReceivesDepth = mesh_fixed.primeFixedReceivesDepth;
 const FixedSendTracker = mesh_fixed.FixedSendTracker;
 const drainFixedSlotWith = mesh_fixed.drainFixedSlotWith;
 const ReadySignal = mesh_fixed.ReadySignal;
 const sumFixed = mesh_fixed.sumFixed;
+const sumFixedChunked = mesh_fixed.sumFixedChunked;
 const gatherFixed = mesh_fixed.gatherFixed;
 
 pub const MeshGroup = struct {
@@ -281,7 +287,8 @@ pub const MeshGroup = struct {
         }
     }
 
-    fn makeFixedPeers(self: *MeshGroup, wire_bytes: usize, local: []c.ibv_shim_dest) ![]Connection {
+    fn makeFixedPeers(self: *MeshGroup, wire_bytes: usize, recv_depth: usize, local: []c.ibv_shim_dest) ![]Connection {
+        std.debug.assert(recv_depth >= 2 and recv_depth <= RECV_POOL);
         const peers = try self.allocator.alloc(Connection, self.size);
         @memset(peers, .{});
         errdefer self.closeFixedPeers(peers);
@@ -290,7 +297,7 @@ pub const MeshGroup = struct {
             // Each extra QP borrows the original PD. Its tentative setup must not mark the live mesh failed.
             conn.* = .{ .ctx = base.ctx, .pd = base.pd, .peer_rank = @intCast(peer), .wire_idx = 0 };
             try conn.allocCqQp();
-            for (0..2) |slot| {
+            for (0..recv_depth) |slot| {
                 conn.recv_pool[slot] = try SharedBuffer.init(wire_bytes);
                 conn.recv_pool_len += 1;
                 try conn.recv_pool[slot].registerPd(conn.pd.?);
@@ -301,15 +308,15 @@ pub const MeshGroup = struct {
         return peers;
     }
 
-    fn connectFixedPeers(self: *MeshGroup, peers: []Connection, wire_bytes: usize, all: []const c.ibv_shim_dest) !void {
+    fn connectFixedPeers(self: *MeshGroup, peers: []Connection, wire_bytes: usize, recv_depth: usize, all: []const c.ibv_shim_dest) !void {
         for (peers, 0..) |*conn, peer| {
             if (peer == self.rank) continue;
             try conn.qpRtrRts(&all[peer * self.size + self.rank]);
-            try primeFixedReceives(FixedPeer.from(Connection, conn), wire_bytes);
+            try primeFixedReceivesDepth(FixedPeer.from(Connection, conn), wire_bytes, recv_depth);
         }
     }
 
-    /// Opens dedicated per-bucket queues per peer for `sumFixed` (TP2 and TP4).
+    /// Opens dedicated per-bucket queues per peer for `sumFixed` / `sumFixedChunked` (TP2 and TP4).
     /// Any rank's failure on a bucket leaves that bucket closed without affecting earlier buckets or the credit mesh.
     fn openFixedSum(self: *MeshGroup) !void {
         const side_ch = rpc.Channel.from(TcpSideChannel, &self.side_channel);
@@ -317,11 +324,11 @@ pub const MeshGroup = struct {
         var ready_count: usize = 0;
         var min_ready_bytes: usize = 0;
         var max_ready_bytes: usize = 0;
-        for (fixed_sum_bucket_bytes, 0..) |wire_bytes, b_idx| {
+        for (fixed_sum_bucket_bytes, fixed_sum_bucket_recv_depth, 0..) |wire_bytes, recv_depth, b_idx| {
             var local_buf = std.mem.zeroes([MAX_PEERS]c.ibv_shim_dest);
             const local = local_buf[0..self.size];
             var local_error: ?anyerror = null;
-            const peers: ?[]Connection = self.makeFixedPeers(wire_bytes, local) catch |err| blk: {
+            const peers: ?[]Connection = self.makeFixedPeers(wire_bytes, recv_depth, local) catch |err| blk: {
                 local_error = err;
                 break :blk null;
             };
@@ -332,7 +339,7 @@ pub const MeshGroup = struct {
                 var all_buf: [MAX_PEERS * MAX_PEERS]c.ibv_shim_dest = undefined;
                 const all = all_buf[0 .. self.size * self.size];
                 try self.side_channel.allGather(std.mem.sliceAsBytes(local), std.mem.sliceAsBytes(all));
-                self.connectFixedPeers(peers.?, wire_bytes, all) catch |err| {
+                self.connectFixedPeers(peers.?, wire_bytes, recv_depth, all) catch |err| {
                     local_error = err;
                 };
                 if (try allFixedQueuesReady(side_ch, local_error, self.size)) {
@@ -348,8 +355,16 @@ pub const MeshGroup = struct {
             }
         }
         if (ready_count > 0) {
-            log.info("[jaccl] rank {d}: TP{d} fixed BF16 sum ready, buckets={d}/{d} ({d}..{d} B) receive_depth=2 send_slots={d}\n", .{
-                self.rank, self.size, ready_count, fixed_sum_bucket_bytes.len, min_ready_bytes, max_ready_bytes, PIPELINE,
+            log.info("[jaccl] rank {d}: TP{d} fixed BF16 sum ready, buckets={d}/{d} ({d}..{d} B) receive_depth={d}/{d} send_slots={d}\n", .{
+                self.rank,
+                self.size,
+                ready_count,
+                fixed_sum_bucket_bytes.len,
+                min_ready_bytes,
+                max_ready_bytes,
+                fixed_sum_bucket_recv_depth[0],
+                fixed_sum_bucket_recv_depth[fixed_sum_bucket_recv_depth.len - 1],
+                PIPELINE,
             });
         } else {
             log.warn("[jaccl] rank {d}: TP{d} fixed BF16 sum unavailable, using mesh readiness credits\n", .{ self.rank, self.size });
@@ -614,6 +629,15 @@ pub const MeshGroup = struct {
         if (w == 0) try self.drainAllFixedSends();
     }
 
+    /// Pure routing check for 2-rank zero-credit multi-frame `sumFixedChunked` on bucket 1 (`60..480 KiB`).
+    /// Single-wire 2-rank meshes (`n_wires == 1`) route `60..480 KiB` (`rows = 7..48` BF16 5120) here;
+    /// multi-wire 2-rank meshes (`n_wires > 1`) prefer multi-wire striping at `>= TWO_RANK_MULTI_WIRE_MIN_BYTES`.
+    pub fn shouldUseFixedChunked(size: usize, n_wires: usize, dt: DType, total_bytes: usize) bool {
+        if (size != 2) return false;
+        if (n_wires > 1 and total_bytes >= TWO_RANK_MULTI_WIRE_MIN_BYTES) return false;
+        return fixedChunkPlan(dt, total_bytes, fixed_sum_bucket_bytes[fixed_chunked_bucket_idx], fixed_chunked_max_frames) != null;
+    }
+
     pub fn allSum(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
         return self.allSumWithSignal(dt, in_ptr, out_ptr, count, null);
     }
@@ -664,6 +688,31 @@ pub const MeshGroup = struct {
                 try self.allSumTwoRankMultiWire(dt, true, in_ptr, out_ptr, count);
                 if (ready) |r| r.fire();
                 return;
+            }
+        }
+        if (shouldUseFixedChunked(self.size, self.n_wires, dt, total_bytes)) {
+            const b_idx = fixed_chunked_bucket_idx;
+            if (self.fixed_sum_buckets[b_idx]) |peers| {
+                try self.drainBaseWireSends(0);
+                const slot = self.fixed_send_tracker.slot;
+                try self.drainFixedSlot(slot);
+                self.fixed_send_tracker.slot = (slot + 1) % PIPELINE;
+                var fixed_peers: [2]FixedPeer = undefined;
+                for (peers, 0..) |*cn, i| fixed_peers[i] = FixedPeer.from(Connection, cn);
+                return sumFixedChunked(
+                    dt,
+                    &fixed_peers,
+                    self.rank,
+                    fixed_sum_bucket_bytes[b_idx],
+                    fixed_sum_bucket_recv_depth[b_idx],
+                    self.sendBuf(0, slot),
+                    slot,
+                    b_idx,
+                    &self.fixed_send_tracker,
+                    ready,
+                    in_ptr[0..total_bytes],
+                    out_ptr,
+                );
             }
         }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {

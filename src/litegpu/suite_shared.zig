@@ -5,10 +5,11 @@
 //! - EXL3 MoE utilities & folded pair: `sushi_trellis_token_pair_prepare`, `sushi_gated_fold_pair` (lane-order half4 prepared loads)
 //! - EXL3 MoE SNAX: pair and down (g2 pack & pair-major, g4 pair-major, m=1..4)
 //! - EXL3 Dense NAX rows: `rows_nax_16_1_2`, `rows_nax_16_2_2`, `rows_nax_rope_16_2_2`, `rows_nax_8_4_2` (L=1,2,8,16 & KPH parity)
-//! - EXL3 Dense INT8 fused: `sushi_trellis_dense_i8_decode` + `sushi_trellis_dense_i8_gemm_fused` (bf16, M=1,17,32,33, G=1,2)
+//! - EXL3 Dense INT8 fused: `sushi_trellis_dense_i8_decode` + `sushi_trellis_dense_i8_gemm_fused` (bf16, M=1,17,32,33,64,65, G=1,2)
 const std = @import("std");
 const spec = @import("../tensor/metallib_spec.zig");
-const trellis_fmt = @import("sushi_trellis_sources").format;
+const trellis_sources = @import("sushi_trellis_sources");
+const trellis_fmt = trellis_sources.format;
 const h = @import("harness.zig");
 const math = @import("math.zig");
 
@@ -1110,9 +1111,11 @@ fn testExl3RowsNax8_4_2(ctx: *Context) !void {
 
 fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
     const a = ctx.alloc();
-    const IDIM: usize = 128;
+    const tile = trellis_sources.kernels_source_i8.dense_i8_fused_tile;
+    const IDIM: usize = 256; // 2 K-blocks to verify kb pointer increments on both fast & tail paths
     const ODIM: usize = 128;
     const NHW: usize = 64;
+    const KB: usize = IDIM / 128;
     const rate: trellis_fmt.Rate = .{ .n = NHW };
     const dec: trellis_fmt.Decode = .{ .codebook = .mcg, .window = .w16 };
     const wscale = trellis_fmt.int8WeightScale(dec, rate) orelse return error.InvalidScale;
@@ -1120,7 +1123,7 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
 
     var rng = math.Rng.init(0x54A0_000B);
     const max_G: usize = 2;
-    const max_M: usize = 33; // crosses BM=32 tile boundary!
+    const max_M: usize = 65; // crosses both 32-row stripe & BM=64 tile boundaries!
     const e_hw = (IDIM / 16) * (ODIM / 16) * NHW;
 
     const trellis = try a.alloc(u16, max_G * e_hw);
@@ -1175,13 +1178,16 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
         _ = try ctx.commitAndVerify(pass, &.{ bt, bw_i8 });
     }
 
-    // Run `sushi_trellis_dense_i8_gemm_fused` (bf16) across tiny & tile-crossing shapes.
+    // Run `sushi_trellis_dense_i8_gemm_fused` (bf16) across tiny, fast-path & BM=64 tile-crossing shapes.
     const Cases = [_]struct { M: usize, G: usize, row_major: i32 }{
         .{ .M = 1, .G = 1, .row_major = 0 },
         .{ .M = 17, .G = 1, .row_major = 0 },
         .{ .M = 32, .G = 1, .row_major = 0 },
         .{ .M = 33, .G = 2, .row_major = 0 },
+        .{ .M = 64, .G = 1, .row_major = 0 },
+        .{ .M = 65, .G = 2, .row_major = 0 },
         .{ .M = 17, .G = 2, .row_major = 1 },
+        .{ .M = 65, .G = 2, .row_major = 1 },
     };
 
     for (Cases) |c| {
@@ -1224,10 +1230,10 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
         Context.bindBuffer(pass, bw_i8, 3);
         Context.bindBuffer(pass, bsvh, 4);
         Context.bindBuffer(pass, by, 5);
-        pass.dispatchGroups(.{ .x = ODIM / 128, .y = (c.M + 31) / 32, .z = c.G }, .{ .x = 128, .y = 1, .z = 1 });
+        pass.dispatchGroups(.{ .x = ODIM / 128, .y = (c.M + tile.bm() - 1) / tile.bm(), .z = c.G }, .{ .x = tile.threads(), .y = 1, .z = 1 });
         _ = try ctx.commitAndVerify(pass, &.{ bx, bxs, bw_i8, bsvh, by });
 
-        // Exact CPU reference: i8*i8 -> i32, * xs * sw_f32 -> f16, H128 * HAD_SCALE * svh -> bf16.
+        // Exact CPU reference: i8*i8 -> i32 per 128-K block, * xs * sw_f32 -> f16, H128 * HAD_SCALE * svh -> bf16.
         const ref = try a.alloc(f32, total_rows * ODIM);
         var blk: [math.had_dim]f32 = undefined;
         for (0..c.G) |g| {
@@ -1236,12 +1242,17 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
             for (0..c.M) |r| {
                 const row_idx = g * c.M + r;
                 const xr = x_i8[row_idx * IDIM ..][0..IDIM];
-                const scale_x = xs[row_idx];
                 for (0..ODIM) |o| {
-                    var acc: i32 = 0;
-                    for (0..IDIM) |k| acc += @as(i32, xr[k]) * @as(i32, wg[k * ODIM + o]);
-                    const prod = @as(f32, @floatFromInt(acc)) * scale_x * wscale.sw_f32;
-                    blk[o] = math.roundF16(prod);
+                    var sum: f32 = 0.0;
+                    for (0..KB) |kb| {
+                        var acc: i32 = 0;
+                        for (0..128) |kk| {
+                            const k = kb * 128 + kk;
+                            acc += @as(i32, xr[k]) * @as(i32, wg[k * ODIM + o]);
+                        }
+                        sum += @as(f32, @floatFromInt(acc)) * xs[row_idx * KB + kb];
+                    }
+                    blk[o] = math.roundF16(sum * wscale.sw_f32);
                 }
                 math.hadamard128(&blk);
                 for (0..ODIM) |o| {

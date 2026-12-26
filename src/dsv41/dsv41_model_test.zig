@@ -5227,3 +5227,201 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
     try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 4));
     try testing.expect(forward.canNextSpecRows(&m, 2, 4));
 }
+
+test "dsv41 defer expand: L==1 eligibility, PassFixed ping-pong non-aliasing, and layer/loop/spec boundaries" {
+    const base: dsv41_model.DeferExpandGate = .{
+        .tp_on = true,
+        .has_loop = false,
+        .li = 0,
+        .layers = 40,
+        .spec_on = false,
+        .spec_ring_empty = true,
+        .rows = 1,
+        .piped = false,
+        .wait = false,
+        .has_trace = false,
+        .has_tap = false,
+        .has_width_probe = false,
+        .has_prof = false,
+        .has_img = false,
+        .next_has_engram = false,
+        .next_is_dspark_target = false,
+        .next_is_ced_replay = false,
+        .fused = true,
+        .next_hc_mix_ok = true,
+        .dim_mod32_ok = true,
+        .next_stage_fast_fits = true,
+    };
+
+    // 1. L == 1 through NARROW_ROWS (16) are eligible; L == 0 and L > NARROW_ROWS are excluded.
+    try testing.expect(!dsv41_model.canDeferExpand(blk: {
+        var g = base;
+        g.rows = 0;
+        break :blk g;
+    }));
+    for ([_]usize{ 1, 2, 6, NARROW_ROWS }) |rows| {
+        var g = base;
+        g.rows = rows;
+        try testing.expect(dsv41_model.canDeferExpand(g));
+    }
+    try testing.expect(!dsv41_model.canDeferExpand(blk: {
+        var g = base;
+        g.rows = NARROW_ROWS + 1;
+        break :blk g;
+    }));
+
+    // 2. Boundary / safety guards: TP off, loop active, final layer, speculative layer or non-empty spec_ring,
+    // next Engram / DSpark target / CED replay, diagnostic hooks, and kernel shape checks.
+    const must_reject = [_]struct { label: []const u8, g: dsv41_model.DeferExpandGate }{
+        .{ .label = "tp_off", .g = blk: {
+            var g = base;
+            g.tp_on = false;
+            break :blk g;
+        } },
+        .{ .label = "has_loop", .g = blk: {
+            var g = base;
+            g.has_loop = true;
+            break :blk g;
+        } },
+        .{ .label = "final_layer", .g = blk: {
+            var g = base;
+            g.li = 39;
+            break :blk g;
+        } },
+        .{ .label = "spec_on", .g = blk: {
+            var g = base;
+            g.spec_on = true;
+            break :blk g;
+        } },
+        .{ .label = "spec_ring_nonempty", .g = blk: {
+            var g = base;
+            g.spec_ring_empty = false;
+            break :blk g;
+        } },
+        .{ .label = "piped", .g = blk: {
+            var g = base;
+            g.piped = true;
+            break :blk g;
+        } },
+        .{ .label = "wait", .g = blk: {
+            var g = base;
+            g.wait = true;
+            break :blk g;
+        } },
+        .{ .label = "trace", .g = blk: {
+            var g = base;
+            g.has_trace = true;
+            break :blk g;
+        } },
+        .{ .label = "tap", .g = blk: {
+            var g = base;
+            g.has_tap = true;
+            break :blk g;
+        } },
+        .{ .label = "width_probe", .g = blk: {
+            var g = base;
+            g.has_width_probe = true;
+            break :blk g;
+        } },
+        .{ .label = "prof", .g = blk: {
+            var g = base;
+            g.has_prof = true;
+            break :blk g;
+        } },
+        .{ .label = "img", .g = blk: {
+            var g = base;
+            g.has_img = true;
+            break :blk g;
+        } },
+        .{ .label = "next_engram", .g = blk: {
+            var g = base;
+            g.next_has_engram = true;
+            break :blk g;
+        } },
+        .{ .label = "next_dspark_target", .g = blk: {
+            var g = base;
+            g.next_is_dspark_target = true;
+            break :blk g;
+        } },
+        .{ .label = "next_ced_replay", .g = blk: {
+            var g = base;
+            g.next_is_ced_replay = true;
+            break :blk g;
+        } },
+        .{ .label = "not_fused", .g = blk: {
+            var g = base;
+            g.fused = false;
+            break :blk g;
+        } },
+        .{ .label = "hc_mix_mismatch", .g = blk: {
+            var g = base;
+            g.next_hc_mix_ok = false;
+            break :blk g;
+        } },
+        .{ .label = "dim_not_mod32", .g = blk: {
+            var g = base;
+            g.dim_mod32_ok = false;
+            break :blk g;
+        } },
+        .{ .label = "stage_fast_no_fit", .g = blk: {
+            var g = base;
+            g.next_stage_fast_fits = false;
+            break :blk g;
+        } },
+    };
+    for (must_reject) |case| {
+        try testing.expect(!dsv41_model.canDeferExpand(case.g));
+    }
+
+    // 3. Full 40-layer DS4.1 schedule + PassFixed ping-pong non-aliasing invariant across L=1 (plain & DSpark):
+    // Layer 0 starts with pf.x[0] live (`x_turn = 0`), `pend_ex = false`. Every layer reads `pf.x[x_turn]` (and
+    // `pend_ex` if deferred by `li - 1`), writes `out.x` into the strictly disjoint opposite slot `pf.x[x_turn ^ 1]`,
+    // releases `pf.x[x_turn]`, and flips `x_turn`. Engram layers (1, 14), DSpark targets, and post-layer-39 head
+    // always observe materialized `p.x` (`pend_ex == false`).
+    const c = try cfg_mod.parseText(cfg_mod.release_config);
+    for ([_]bool{ false, true }) |drafting| {
+        var x_turn: u1 = 0;
+        var cpre_turn: u1 = 0;
+        var pend_ex = false;
+        var deferred_count: usize = 0;
+        for (0..c.layers) |li| {
+            // Consumers that read materialized `p.x` before `blockWith` must never see deferred `pend_ex`.
+            if (c.engram.layerAt(li) != null or (drafting and c.isDsparkTarget(li))) {
+                try testing.expect(!pend_ex);
+            }
+            const read_x_slot = x_turn;
+            const read_cpre_slot = cpre_turn;
+            // `engramWrite` flips `x_turn` into the opposite sole slot when Engram fires on `li`.
+            const post_input_x_slot: u1 = if (c.engram.layerAt(li) != null) read_x_slot ^ 1 else read_x_slot;
+            const write_x_slot: u1 = post_input_x_slot ^ 1;
+            const write_cpre_slot: u1 = read_cpre_slot ^ 1;
+            // Read and write PassFixed slots are strictly disjoint on every layer regardless of deferral.
+            try testing.expect(write_x_slot != post_input_x_slot);
+            try testing.expect(write_cpre_slot != read_cpre_slot);
+
+            const has_next = li + 1 < c.layers;
+            var g = base;
+            g.li = li;
+            g.layers = c.layers;
+            g.next_has_engram = has_next and c.engram.layerAt(li + 1) != null;
+            g.next_is_dspark_target = has_next and drafting and c.isDsparkTarget(li + 1);
+            const defer_this = dsv41_model.canDeferExpand(g);
+            if (defer_this) deferred_count += 1;
+            pend_ex = defer_this;
+            x_turn = write_x_slot;
+            cpre_turn = write_cpre_slot;
+        }
+        // Final layer must never defer so `finishPass` / `headLogits` always read materialized `p.x`.
+        try testing.expect(!pend_ex);
+        // Without DSpark drafting: 40 layers - 1 final - 2 pre-Engram (layers 0 and 13) = 37 deferred layers.
+        if (!drafting) try testing.expectEqual(@as(usize, c.layers - 1 - c.engram.n), deferred_count);
+    }
+}
+
+test "dsv41 moe: joinedDecodeMoeOutDtype selects native BF16 on TP joined 17..192 rows and stays F32 otherwise" {
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, moe_mod.joinedDecodeMoeOutDtype(true, true, .bfloat16, .bfloat16));
+    try testing.expectEqual(mlx.mlx_dtype.float32, moe_mod.joinedDecodeMoeOutDtype(false, true, .bfloat16, .bfloat16));
+    try testing.expectEqual(mlx.mlx_dtype.float32, moe_mod.joinedDecodeMoeOutDtype(true, false, .bfloat16, .bfloat16));
+    try testing.expectEqual(mlx.mlx_dtype.float32, moe_mod.joinedDecodeMoeOutDtype(true, true, .bfloat16, .float32));
+    try testing.expectEqual(mlx.mlx_dtype.float32, moe_mod.joinedDecodeMoeOutDtype(true, true, .float32, .bfloat16));
+}

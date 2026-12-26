@@ -2146,9 +2146,64 @@ pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused
         kernels.kvRowFits(c.head_dim);
 }
 
+/// Per-segment ring write descriptor and batched in-place KV window ring writer forwarded from `dsv41_mla_joined`.
+pub const RingTarget = mla_joined.RingTarget;
+pub const kvRowRingBatchInPlace = mla_joined.kvRowRingBatchInPlace;
+
+/// Contiguous zero-copy slice bounds inside a ring buffer for `[lo, hi)`, or null when the window wraps.
+pub const StageWindowSlice = struct { start: usize, end: usize };
+
+pub fn stageWindowSliceBounds(cap: usize, lo: usize, hi: usize) !?StageWindowSlice {
+    if (lo > hi or hi - lo > cap) return error.Dsv41RingBounds;
+    const len = hi - lo;
+    if (len == 0) return .{ .start = 0, .end = 0 };
+    const start = lo % cap;
+    if (start + len <= cap) return .{ .start = start, .end = start + len };
+    return null;
+}
+
+/// Fills `[rows, hc]` initial hyper-connection pre-weights (`1.0` in column 0, `0.0` elsewhere).
+pub fn fillDraftPreHost(out: []f32, rows: usize, hc: usize) void {
+    std.debug.assert(out.len == rows * hc);
+    @memset(out, 0.0);
+    if (hc == 0) return;
+    for (0..rows) |r| out[r * hc] = 1.0;
+}
+
+/// Compact lane selection plan mapping surviving `next_slots` back to their positions in `prev_slots`.
+pub const LaneSpan = union(enum) {
+    slice: struct { lo: usize, hi: usize },
+    take: usize,
+};
+
+pub fn planSurvivingLanes(prev_slots: []const usize, next_slots: []const usize, out_lanes: []i32) LaneSpan {
+    std.debug.assert(next_slots.len > 0 and next_slots.len <= prev_slots.len and out_lanes.len >= next_slots.len);
+    var p: usize = 0;
+    var contiguous = true;
+    var first_lane: usize = 0;
+    for (next_slots, 0..) |slot, a| {
+        while (p < prev_slots.len and prev_slots[p] != slot) : (p += 1) {}
+        std.debug.assert(p < prev_slots.len);
+        out_lanes[a] = @intCast(p);
+        if (a == 0) {
+            first_lane = p;
+        } else if (p != first_lane + a) {
+            contiguous = false;
+        }
+        p += 1;
+    }
+    if (contiguous) return .{ .slice = .{ .lo = first_lane, .hi = first_lane + next_slots.len } };
+    return .{ .take = next_slots.len };
+}
+
+/// Whether batched NAX `dsparkAttention` may fold `hcExpand` into `wo_b`'s finish (`linearExpanded`).
+pub fn dsparkBatchCanExpand(allow_expand: bool, tp_on: bool, has_wo_b_stq: bool, has_width_probe: bool) bool {
+    return allow_expand and !tp_on and has_wo_b_stq and !has_width_probe;
+}
+
 /// A DSpark stage's attention for the draft block `h` `[B, dim]`: every row sees the stage's window of committed main
 /// rows and every row of the block, its own too (there is no causal mask). With `ds.batch`, hoists `attnQuery`,
-/// `wq_b`, RoPE, `windowRow`, and `attnOut` once across all requests' draft blocks.
+/// `wq_b`, RoPE, `windowRow`, `hcSplitZ`, and `attnOut` once across all requests' draft blocks.
 pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0: usize, ride: ?RideSplit) !A {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
@@ -2180,8 +2235,18 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
             else
                 try ropeQ(sc, ctx, try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(B), ci(c.heads), ci(hd) }), rope, batch.pos, false, .none, null);
             const kv_all = try kernels.kvRow(sc, in[1], ly.kv_norm, rope, batch.pos, c.rope_dim, c.eps, ctx.qat_on);
-            const heads_g = try sc.a.alloc(A, n);
-            defer sc.a.free(heads_g);
+            // Split hyper-connection mixes once for all rows ahead of attention/RDMA (matching `attentionRowsJoined`),
+            // hiding `hc_split_part` ahead of `tp.sum`, unlocking fused `segFfnIn` for `B <= 8`, and enabling
+            // `linearExpanded` on TP1.
+            var split_all: ?kernels.HcSplit = null;
+            if (ride) |rs| {
+                const s = try kernels.hcSplitZ(sc, rs.z, c.hc_mult, c.hc_iters, try kernels.hcEps(sc, c.eps, c.hc_eps));
+                split_all = s;
+                rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
+            }
+            var heads_local: [store_mod.max_joined_slots]A = undefined;
+            const heads_g = try scratch(A, sc.a, &heads_local, n);
+            defer if (heads_g.len > heads_local.len) sc.a.free(heads_g);
             var r0: usize = 0;
             for (batch.rows, batch.keys, batch.p0s, 0..) |br, win_k, p0_i, i| {
                 const r1 = r0 + br;
@@ -2189,12 +2254,19 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
                 r0 = r1;
             }
             const joined_g = if (n == 1) heads_g[0] else try sc.concat(heads_g, 1);
+            if (ride) |rs| if (split_all) |s| if (dsparkBatchCanExpand(rs.allow_expand, tp.on(), ly.wo_b.stq != null, w_mod.shared().width_probe != null)) {
+                var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
+                const y = try attnOutGrouped(sc, ctx, li, ly, joined_g, &exp);
+                rs.expanded.* = exp.done;
+                return y;
+            };
             return attnOutGrouped(sc, ctx, li, ly, joined_g, null);
         }
         const q_all = try ropeQ(sc, ctx, try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(B), ci(c.heads), ci(hd) }), rope, batch.pos, false, .none, null);
         const kv_all = try windowRow(sc, ctx, ly, in[1], rope, batch.pos);
-        const heads = try sc.a.alloc(A, n);
-        defer sc.a.free(heads);
+        var heads_local: [store_mod.max_joined_slots]A = undefined;
+        const heads = try scratch(A, sc.a, &heads_local, n);
+        defer if (heads.len > heads_local.len) sc.a.free(heads);
         var r0: usize = 0;
         for (batch.rows, batch.keys, 0..) |br, win_k, i| {
             const r1 = r0 + br;
@@ -2322,12 +2394,14 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
     // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, or TP2 `o_groups <= 4`
-    // under opt-in `SUSHI_DSV41_M5U_WO_PAIR=1` on M5 Ultra `Class.d` when `wo_a` resolves to low-split NAX),
-    // the second sums the first's partials where it reads its input, eliminating the intermediate finish dispatch.
+    // default-ON on `matrix_g17` `Class.d` when `wo_a` resolves to low-split NAX, unless opted out via
+    // `SUSHI_DSV41_M5U_WO_PAIR=0` or `SUSHI_M5U_KERNEL_OPT=0`), the second sums the first's partials where it reads
+    // its input, eliminating the intermediate finish dispatch.
     if (ctx.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
         const opt_on = woPairOptOn();
-        const gpu_class = device.current().class;
-        const woa_low_nsplit: bool = if (L >= 2 and L <= 6 and ctx.cfg.o_groups > 2 and ctx.cfg.o_groups <= 4 and opt_on and gpu_class == .d) blk: {
+        const gpu_profile = device.current();
+        const gpu_class = gpu_profile.class;
+        const woa_low_nsplit: bool = if (L >= 2 and L <= 6 and ctx.cfg.o_groups > 2 and ctx.cfg.o_groups <= 4 and opt_on and gpu_class == .d and gpu_profile.has(.matrix_g17)) blk: {
             const ta = mlx.getShape(qa.p.trellis);
             if (ta.len != 4 or ta[0] <= 0 or ta[1] <= 0 or ta[2] <= 0 or ta[3] <= 0 or @rem(ta[1], 8) != 0 or @rem(ta[2], 8) != 0) break :blk false;
             const ga = exl3.project_rows.rowsGeometry(ta[1] * 16, ta[2] * 16, ci(L), ta[0], ta[3], sc.rows);
@@ -2353,10 +2427,11 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
     return ly.wo_b.apply(sc, mid);
 }
 
-fn woPairOptOn() bool {
-    const raw = std.c.getenv("SUSHI_DSV41_M5U_WO_PAIR") orelse return false;
-    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+/// Default-ON on `matrix_g17` `Class.d` (`attnOutGrouped` gates on `gpu_class == .d and gpu_profile.has(.matrix_g17)`
+/// and `ga.nax and ga.nsplit <= 4`). Honors explicit `SUSHI_DSV41_M5U_WO_PAIR`, falling back to `SUSHI_M5U_KERNEL_OPT`.
+pub fn woPairOptOn() bool {
+    if (exl3.policy.m5uOptEnvBool(std.c.getenv("SUSHI_DSV41_M5U_WO_PAIR"))) |v| return v;
+    return exl3.policy.m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true;
 }
 
 pub fn woPairRowsOkFor(L: usize, o_groups: usize, class: device.Class, opt_on: bool, woa_low_nsplit: bool) bool {
@@ -3474,4 +3549,116 @@ test "dsv41_mla: emit_ids boundary at nb = cand_span, cand_span+1, and (3*cand_s
             try testing.expect(cand.ctx == null or mlx.mlx_array_dtype(cand) != .int32);
         }
     }
+}
+
+test "dsv41_mla: woPairOptOn defaults ON with =0 opt-out and Class.d / non-Class.d guards" {
+    const testing = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const wo_env: [*:0]const u8 = "SUSHI_DSV41_M5U_WO_PAIR";
+    const opt_env: [*:0]const u8 = "SUSHI_M5U_KERNEL_OPT";
+    const saved_wo = if (std.c.getenv(wo_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_wo) |v| {
+        _ = env.setenv(wo_env, v, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = env.unsetenv(wo_env);
+    };
+    const saved_opt = if (std.c.getenv(opt_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_opt) |v| {
+        _ = env.setenv(opt_env, v, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = env.unsetenv(opt_env);
+    };
+
+    _ = env.unsetenv(wo_env);
+    _ = env.unsetenv(opt_env);
+    // Default ON: TP2 L=2..6 engages on Class.d with low-split NAX, stays off on non-Class.d.
+    try testing.expect(woPairOptOn());
+    for ([_]usize{ 2, 3, 4, 5, 6 }) |rows| {
+        try testing.expect(woPairRowsOkFor(rows, 4, .d, woPairOptOn(), true));
+        try testing.expect(!woPairRowsOkFor(rows, 4, .s, woPairOptOn(), true));
+        try testing.expect(!woPairRowsOkFor(rows, 4, .c, woPairOptOn(), true));
+        try testing.expect(!woPairRowsOkFor(rows, 4, .d, woPairOptOn(), false));
+        try testing.expect(!woPairRowsOkFor(rows, 8, .d, woPairOptOn(), true));
+        try testing.expect(woPairRowsOkFor(rows, 2, .s, woPairOptOn(), false));
+    }
+
+    // Explicit SUSHI_DSV41_M5U_WO_PAIR=0/false/off disables TP2 L=2..6 even if umbrella=1.
+    _ = env.setenv(opt_env, "1", 1);
+    for ([_][*:0]const u8{ "0", "false", "off" }) |off_val| {
+        _ = env.setenv(wo_env, off_val, 1);
+        try testing.expect(!woPairOptOn());
+        try testing.expect(!woPairRowsOkFor(4, 4, .d, woPairOptOn(), true));
+        try testing.expect(woPairRowsOkFor(1, 4, .d, woPairOptOn(), false));
+        try testing.expect(woPairRowsOkFor(4, 2, .d, woPairOptOn(), false));
+    }
+
+    // Umbrella SUSHI_M5U_KERNEL_OPT=0 disables woPairOptOn, and explicit WO_PAIR=1 overrides it.
+    _ = env.unsetenv(wo_env);
+    _ = env.setenv(opt_env, "0", 1);
+    try testing.expect(!woPairOptOn());
+    try testing.expect(!woPairRowsOkFor(4, 4, .d, woPairOptOn(), true));
+    _ = env.setenv(wo_env, "1", 1);
+    try testing.expect(woPairOptOn());
+    try testing.expect(woPairRowsOkFor(4, 4, .d, woPairOptOn(), true));
+}
+
+test "dsv41_mla: dsparkBatchCanExpand guards TP, ablation, STQ, and width_probe" {
+    const testing = std.testing;
+    try testing.expect(dsparkBatchCanExpand(true, false, true, false));
+    try testing.expect(!dsparkBatchCanExpand(false, false, true, false));
+    try testing.expect(!dsparkBatchCanExpand(true, true, true, false));
+    try testing.expect(!dsparkBatchCanExpand(true, false, false, false));
+    try testing.expect(!dsparkBatchCanExpand(true, false, true, true));
+}
+
+test "dsv41_mla: stageWindowSliceBounds detects contiguous unwrapped and wrap-aligned slices" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 0, .end = 0 }), try stageWindowSliceBounds(128, 0, 0));
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 0, .end = 0 }), try stageWindowSliceBounds(128, 70, 70));
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 0, .end = 70 }), try stageWindowSliceBounds(128, 0, 70));
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 0, .end = 128 }), try stageWindowSliceBounds(128, 0, 128));
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 0, .end = 128 }), try stageWindowSliceBounds(128, 256, 384));
+    try testing.expectEqual(@as(?StageWindowSlice, .{ .start = 32, .end = 96 }), try stageWindowSliceBounds(128, 160, 224));
+    try testing.expectEqual(@as(?StageWindowSlice, null), try stageWindowSliceBounds(128, 1, 129));
+    try testing.expectEqual(@as(?StageWindowSlice, null), try stageWindowSliceBounds(128, 100, 140));
+    try expectError(error.Dsv41RingBounds, stageWindowSliceBounds(128, 10, 9));
+    try expectError(error.Dsv41RingBounds, stageWindowSliceBounds(128, 0, 129));
+}
+
+test "dsv41_mla: fillDraftPreHost and planSurvivingLanes cover one-hot init and ragged survivor lanes" {
+    const testing = std.testing;
+    var buf: [20 * 4]f32 = undefined;
+    fillDraftPreHost(&buf, 20, 4);
+    for (0..20) |r| {
+        try testing.expectEqual(@as(f32, 1.0), buf[r * 4]);
+        for (1..4) |k| try testing.expectEqual(@as(f32, 0.0), buf[r * 4 + k]);
+    }
+
+    var lanes: [8]i32 = undefined;
+    const prev_front = [_]usize{ 0, 1, 2, 3 };
+    const next_front = [_]usize{ 0, 1 };
+    try testing.expectEqual(LaneSpan{ .slice = .{ .lo = 0, .hi = 2 } }, planSurvivingLanes(&prev_front, &next_front, &lanes));
+    try testing.expectEqualSlices(i32, &.{ 0, 1 }, lanes[0..2]);
+
+    const next_suffix = [_]usize{ 2, 3 };
+    try testing.expectEqual(LaneSpan{ .slice = .{ .lo = 2, .hi = 4 } }, planSurvivingLanes(&prev_front, &next_suffix, &lanes));
+    try testing.expectEqualSlices(i32, &.{ 2, 3 }, lanes[0..2]);
+
+    const next_gap = [_]usize{ 0, 2, 3 };
+    try testing.expectEqual(LaneSpan{ .take = 3 }, planSurvivingLanes(&prev_front, &next_gap, &lanes));
+    try testing.expectEqualSlices(i32, &.{ 0, 2, 3 }, lanes[0..3]);
+
+    // Multi-step ragged survivor progression matching widths [2, 4, 2, 3].
+    const step1 = [_]usize{ 1, 3 };
+    try testing.expectEqual(LaneSpan{ .take = 2 }, planSurvivingLanes(&prev_front, &step1, &lanes));
+    try testing.expectEqualSlices(i32, &.{ 1, 3 }, lanes[0..2]);
+    const step2 = [_]usize{1};
+    try testing.expectEqual(LaneSpan{ .slice = .{ .lo = 0, .hi = 1 } }, planSurvivingLanes(&step1, &step2, &lanes));
+    try testing.expectEqualSlices(i32, &.{0}, lanes[0..1]);
 }

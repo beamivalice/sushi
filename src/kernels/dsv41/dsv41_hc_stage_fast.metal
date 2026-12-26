@@ -1,7 +1,7 @@
-threadgroup float t_m[8][8];
-// Inline both widths so the compiler sees constant chunk counts and can promote hv.
-auto stage = [&](int L, int D, int chunks) __attribute__((always_inline)) {
 #pragma clang fp contract(off)
+threadgroup float t_m[8][9];
+const int L = x_shape[0];
+const int D = x_shape[2];
 const uint role = threadgroup_position_in_grid.x;
 const int l0 = int(threadgroup_position_in_grid.y) * RBLK;
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -12,15 +12,17 @@ if (int(role) < RBLK) {
   const size_t x_off = size_t(l) * 4 * D;
   const float4 cp = *(const device float4*)(cpre + l * 4);
   float ss = 0.0f, sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
-  float hv[8][4];
+  metal::vec<bfloat16_t, 4> hv_bf[8];
+  float4 hv_f[8];
   #pragma clang loop unroll(full)
-  for (int c = 0; c < chunks; ++c) {
+  for (int c = 0; c < 8; ++c) {
     const int d = int(tid) * 4 + c * 1024;
     if (d < D) {
       const float4 x0 = sushi_fc_ld4(x, x_off + d, T_DT);
       const float4 x1 = sushi_fc_ld4(x, x_off + D + d, T_DT);
       const float4 x2 = sushi_fc_ld4(x, x_off + 2 * D + d, T_DT);
       const float4 x3 = sushi_fc_ld4(x, x_off + 3 * D + d, T_DT);
+      float4 hc4;
       #pragma clang loop unroll(full)
       for (int k = 0; k < 4; ++k) {
         const float v0 = x0[k], v1 = x1[k], v2 = x2[k], v3 = x3[k];
@@ -31,9 +33,11 @@ if (int(role) < RBLK) {
           sq3 = metal::fma(v3, v3, sq3);
         }
         const float h = sushi_fc_round(cp[0] * v0 + cp[1] * v1 + cp[2] * v2 + cp[3] * v3, T_DT);
-        hv[c][k] = h;
+        hc4[k] = h;
         ss += h * h;
       }
+      if (T_DT == SUSHI_DT_BF16) hv_bf[c] = metal::vec<bfloat16_t, 4>(hc4);
+      else hv_f[c] = hc4;
     }
   }
   ss = metal::simd_sum(ss);
@@ -48,13 +52,14 @@ if (int(role) < RBLK) {
   for (int g = 0; g < 8; ++g) tot += t_m[0][g];
   const float inv = metal::precise::rsqrt(tot / float(D) + eps[0]);
   #pragma clang loop unroll(full)
-  for (int c = 0; c < chunks; ++c) {
+  for (int c = 0; c < 8; ++c) {
     const int d = int(tid) * 4 + c * 1024;
     if (d < D) {
       const float4 wv = sushi_fc_ld4(w, d, T_DT);
+      const float4 hc4 = (T_DT == SUSHI_DT_BF16) ? float4(hv_bf[c]) : hv_f[c];
       float4 ov;
       #pragma clang loop unroll(full)
-      for (int k = 0; k < 4; ++k) ov[k] = dsv41_fc_mul(wv[k], sushi_fc_round(hv[c][k] * inv, T_DT), T_DT);
+      for (int k = 0; k < 4; ++k) ov[k] = dsv41_fc_mul(wv[k], sushi_fc_round(hc4[k] * inv, T_DT), T_DT);
       sushi_fc_st4(h_out, size_t(l) * D + d, ov, T_DT);
     }
   }
@@ -143,6 +148,3 @@ if (int(tid) < nr) {
   z_part[size_t(l0 + r) * 125 + m * 5 + i] = a * sc;
   if (i == 0) z_part[size_t(l0 + r) * 125 + m * 5 + 4] = base[m];
 }
-};
-if (x_shape[2] == 5120) stage(x_shape[0], 5120, 5);
-else stage(x_shape[0], x_shape[2], 8);

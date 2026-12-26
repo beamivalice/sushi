@@ -1303,6 +1303,27 @@ pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@im
     return sc.keep(start.out(x));
 }
 
+/// Zero-copy slice read of `ring` for `[lo, hi)` when contiguous (all unwrapped prefixes `n <= cap` and
+/// wrap-aligned windows), falling back to `ring.read` (`take`) when wrapped; 100% bit-exact.
+fn readStageWindow(ring: *const store_mod.Ring, sc: *Scope, lo: usize, hi: usize) !A {
+    if (try mla.stageWindowSliceBounds(ring.cap, lo, hi)) |bounds| {
+        return sc.slice(ring.buf.array, 0, bounds.start, bounds.end);
+    }
+    return ring.read(sc, lo, hi);
+}
+
+/// Builds `[rows, hc]` f32 `pre` (`col 0 = 1.0`, others `0.0`) directly from host constants (0 GPU dispatches),
+/// falling back to the op chain only for oversized synthetic `rows * hc`.
+fn draftPreMatrix(sc: *Scope, rows: usize, hc: usize) !A {
+    var host_buf: [JOINED_NARROW_ROWS * 8]f32 = undefined;
+    const total = rows * hc;
+    if (total <= host_buf.len) {
+        mla.fillDraftPreHost(host_buf[0..total], rows, hc);
+        return sc.floats(host_buf[0..total], &.{ ci(rows), ci(hc) });
+    }
+    return sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(rows), ci(hc) });
+}
+
 pub const markovHeadGathersForTestPtr = types.markovHeadGathersForTestPtr;
 
 /// Whether a DSpark draft with `with_heads` needs the full `[vocab, rank]` `markov_head` on static TP
@@ -1412,12 +1433,12 @@ fn draftPass(
     for (in[0..B], 0..) |*v, k| v.* = @intCast(if (k == 0) t1 else c.dspark.noise_id);
     const emb = try m.embed.rows(&sc, try sc.ints(in[0..B], &.{ci(B)}), m.act);
     var x = try draftStart(&sc, m, emb, B, st.ablation);
-    var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(B), ci(hc) });
+    var pre = try draftPreMatrix(&sc, B, hc);
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);
     const window = @min(c.window, n);
     for (0..c.n_mtp) |si| {
-        const keys = try st.ds[si].read(&sc, n - window, n);
+        const keys = try readStageWindow(&st.ds[si], &sc, n - window, n);
         const out = try dsv41_model.block(&sc, m, st, c.layers + si, x, pre, n, &dummy, SPAN, .{ .keys = keys }, &.{});
         x = try sc.keep(out.x);
         pre = try sc.keep(out.pre);
@@ -1543,9 +1564,27 @@ fn draftPass(
         cur = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_argmax_axis(&am, row, -1, false, sc.s), &am), &.{1}), .int32);
         picks[k] = cur;
     }
-    const all = try sc.concat(picks[0..B], 0);
-    const heads = if (with_heads) try sc.concat(rows[0..B], 0) else all;
-    const conf = if (with_conf) try sc.reshape(try sc.concat(confs[0..B], 0), &.{ci(B)}) else all;
+    // Evaluate per-step pick/conf/row outputs directly without concatenating tiny scalars on GPU;
+    // keep a single `[B, vocab]` GPU concat only when `keep_gpu_heads` exports `out.logits_gpu`.
+    const heads = if (keep_gpu_heads) try sc.concat(rows[0..B], 0) else none;
+    var eval_buf: [cfg_mod.max_block * 3 + 1]A = undefined;
+    var n_eval: usize = 0;
+    for (picks[0..B]) |p| {
+        eval_buf[n_eval] = p;
+        n_eval += 1;
+    }
+    if (with_conf) {
+        for (confs[0..B]) |cf| {
+            eval_buf[n_eval] = cf;
+            n_eval += 1;
+        }
+    }
+    if (want_host_heads) {
+        for (rows[0..B]) |rw| {
+            eval_buf[n_eval] = rw;
+            n_eval += 1;
+        }
+    }
     const timed_pick = if (meter) |timing| timing.fence_draft else false;
     if (meter) |timing| if (!timed_pick) timing.mark(.markov);
     var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .logits_gpu = none, .conf = &.{} };
@@ -1558,21 +1597,40 @@ fn draftPass(
         var view = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
-        // Settle `all`, `view`, and `conf` in one call after queuing `writeFixed` (on Cooler `landed` settles `heads` eagerly).
-        try evalAll(&.{ all, view, conf });
+        // Settle picks, `view`, and confidences in one call after queuing `writeFixed` (on Cooler `landed` settles `heads` eagerly).
+        eval_buf[n_eval] = view;
+        n_eval += 1;
+        try evalAll(eval_buf[0..n_eval]);
         out.logits_gpu = view;
     } else {
-        try evalAll(&.{ all, heads, conf });
+        if (keep_gpu_heads) {
+            eval_buf[n_eval] = heads;
+            n_eval += 1;
+        }
+        try evalAll(eval_buf[0..n_eval]);
         if (keep_gpu_heads) out.logits_gpu = sc.out(heads);
     }
     if (meter) |timing| if (timed_pick) timing.mark(.markov);
     out.ids = try gpa.alloc(u32, B + 1);
     out.ids[0] = t1;
-    for (try sc_mod.hostResultI32(all, @intCast(c.vocab)), out.ids[1..]) |v, *o| o.* = @intCast(v);
+    for (picks[0..B], out.ids[1..]) |p, *o| {
+        const ph = try mlx.hostResult(i32, p, @intCast(c.vocab));
+        o.* = @intCast(ph[0]);
+    }
     out.logits = try gpa.alloc(f32, if (want_host_heads) B * c.vocab else 0);
     out.conf = try gpa.alloc(f32, if (with_conf) B else 0);
-    if (want_host_heads) @memcpy(out.logits, try sc_mod.hostResultF32(heads));
-    if (with_conf) @memcpy(out.conf, try sc_mod.hostResultF32(conf));
+    if (want_host_heads) {
+        for (rows[0..B], 0..) |rw, k| {
+            const rh = try mlx.hostResult(f32, rw, null);
+            @memcpy(out.logits[k * c.vocab .. (k + 1) * c.vocab], rh[0..c.vocab]);
+        }
+    }
+    if (with_conf) {
+        for (confs[0..B], out.conf) |cf, *dst_c| {
+            const ch = try mlx.hostResult(f32, cf, null);
+            dst_c.* = ch[0];
+        }
+    }
     return out;
 }
 
@@ -1686,7 +1744,7 @@ pub fn draftBatch(
     const pos_all = try sc.ints(pos_host[0..total_b], &.{ci(total_b)});
     const emb = try m.embed.rows(&sc, try sc.ints(in_ids[0..total_b], &.{ci(total_b)}), m.act);
     var x = try draftStart(&sc, m, emb, total_b, null);
-    var pre = try sc.broadcast(try sc.astype(try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0)), .float32), &.{ ci(total_b), ci(hc) });
+    var pre = try draftPreMatrix(&sc, total_b, hc);
     var dummy = try Shared.init(gpa, 1);
     defer dummy.deinit(gpa);
 
@@ -1697,7 +1755,7 @@ pub fn draftBatch(
         for (reqs, 0..) |req, i| {
             const st_i = &req.state.?;
             const win = @min(c.window, st_i.n);
-            stage_keys[i] = try st_i.ds[si].read(&sc, st_i.n - win, st_i.n);
+            stage_keys[i] = try readStageWindow(&st_i.ds[si], &sc, st_i.n - win, st_i.n);
         }
         const out = try dsv41_model.block(&sc, m, &reqs[0].state.?, c.layers + si, x, pre, 0, &dummy, SPAN, .{
             .batch = .{ .keys = stage_keys[0..n_reqs], .rows = rows_usize[0..n_reqs], .p0s = stage_p0s[0..n_reqs], .pos = pos_all },
@@ -1725,112 +1783,222 @@ pub fn draftBatch(
         return;
     }
 
-    var picks_all: [JOINED_NARROW_ROWS]A = undefined;
-    var rows_all: [JOINED_NARROW_ROWS]A = undefined;
-    var confs_all: [JOINED_NARROW_ROWS]A = undefined;
-    var r0: usize = 0;
-    const can_batch_markov = !use_packed and fused and n_reqs >= 2 and n_reqs <= store_mod.max_joined_slots and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
+    // Collect chunked pick / conf / head outputs directly (0 per-element slices or `copy_into` GPU concats)
+    // and scatter into `out_drafts` on host after ONE shared `evalAll`.
+    const DraftChunk = struct {
+        arr: A,
+        depth: u16,
+        off: u16,
+        len: u16,
+    };
+    const DraftChunkList = struct {
+        chunks: [JOINED_NARROW_ROWS]DraftChunk = undefined,
+        slots: [JOINED_NARROW_ROWS]u16 = undefined,
+        n_chunks: usize = 0,
+        n_slots: usize = 0,
+
+        fn pushMany(self: *@This(), arr: A, depth: u16, slot_slice: []const usize) void {
+            self.chunks[self.n_chunks] = .{ .arr = arr, .depth = depth, .off = @intCast(self.n_slots), .len = @intCast(slot_slice.len) };
+            self.n_chunks += 1;
+            for (slot_slice) |slot| {
+                self.slots[self.n_slots] = @intCast(slot);
+                self.n_slots += 1;
+            }
+        }
+
+        fn pushOne(self: *@This(), arr: A, depth: u16, slot: u16) void {
+            self.chunks[self.n_chunks] = .{ .arr = arr, .depth = depth, .off = @intCast(self.n_slots), .len = 1 };
+            self.n_chunks += 1;
+            self.slots[self.n_slots] = slot;
+            self.n_slots += 1;
+        }
+    };
+    var picks: DraftChunkList = .{};
+    var confs: DraftChunkList = .{};
+    var heads: DraftChunkList = .{};
+
+    const can_batch_markov = fused and n_reqs >= 2 and n_reqs <= store_mod.max_joined_slots and dim(mhead, 1) >= 1 and dim(mhead, 1) <= 256;
     if (can_batch_markov) {
         var batch = MarkovBatch.init(widths);
         var first: [store_mod.max_joined_slots]i32 = undefined;
         for (t1s, 0..) |t1, i| first[i] = @intCast(t1);
         var prevs = try sc.ints(first[0..n_reqs], &.{ci(n_reqs)});
+        const max_markov_chunks = (store_mod.max_joined_slots + 7) / 8;
         while (batch.len > 0) {
             const count = batch.len;
+            const depth_u16: u16 = @intCast(batch.depth);
+            var prev_slots_buf: [store_mod.max_joined_slots]usize = undefined;
+            @memcpy(prev_slots_buf[0..count], batch.slots[0..count]);
             const active_rows = batch.rows();
             var single_pick: A = none;
+            var depth_pick_chunks: [max_markov_chunks]A = undefined;
+            var n_depth_pick_chunks: usize = 0;
             var chunk_off: usize = 0;
-            while (chunk_off < count) {
-                const chunk = @min(@as(usize, 8), count - chunk_off);
-                const chunk_rows = active_rows[chunk_off .. chunk_off + chunk];
-                const chunk_prevs = if (chunk_off == 0 and chunk == count) prevs else try sc.slice(prevs, 0, chunk_off, chunk_off + chunk);
-                const step = if (chunk == 1)
-                    try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, @intCast(chunk_rows[0]), with_heads)
-                else
-                    try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, chunk_rows, with_heads);
-                if (chunk_off == 0 and chunk == count) single_pick = step.pick;
-                for (chunk_rows, 0..) |row, a| {
-                    const pos: usize = @intCast(row);
-                    picks_all[pos] = if (chunk == 1) step.pick else try sc.slice(step.pick, 0, a, a + 1);
-                    if (with_heads) rows_all[pos] = if (chunk == 1) step.row else try sc.slice(step.row, 0, a, a + 1);
-                    if (with_conf) confs_all[pos] = if (chunk == 1) step.conf else try sc.slice(step.conf, 0, a, a + 1);
+            if (use_packed) {
+                var packed_chunks: [max_markov_chunks]A = undefined;
+                var n_chunks: usize = 0;
+                while (chunk_off < count) {
+                    const chunk = @min(@as(usize, 8), count - chunk_off);
+                    const chunk_rows = active_rows[chunk_off .. chunk_off + chunk];
+                    const chunk_prevs = if (chunk_off == 0 and chunk == count) prevs else try sc.slice(prevs, 0, chunk_off, chunk_off + chunk);
+                    const step = if (chunk == 1)
+                        try kernels.markovStepPack(&sc, logits, ds.markov_head, ds.markov_embed, chunk_prevs, hout, ds.conf, @intCast(chunk_rows[0]), m.vocab_lo)
+                    else
+                        try kernels.markovStepPackBatch(&sc, logits, ds.markov_head, ds.markov_embed, chunk_prevs, hout, ds.conf, chunk_rows, m.vocab_lo);
+                    packed_chunks[n_chunks] = step.packed_pair;
+                    n_chunks += 1;
+                    if (with_conf) confs.pushMany(step.conf, depth_u16, prev_slots_buf[chunk_off .. chunk_off + chunk]);
+                    chunk_off += chunk;
                 }
-                chunk_off += chunk;
+                const packed_all = if (n_chunks == 1) packed_chunks[0] else try sc.concat(packed_chunks[0..n_chunks], 0);
+                const gathered = try tp.allGather(&sc, packed_all);
+                const step_pick = if (count == 1)
+                    try kernels.markovPickGlobal(&sc, gathered)
+                else
+                    try kernels.markovPickGlobalBatch(&sc, gathered, count);
+                single_pick = step_pick;
+                picks.pushMany(step_pick, depth_u16, prev_slots_buf[0..count]);
+            } else {
+                while (chunk_off < count) {
+                    const chunk = @min(@as(usize, 8), count - chunk_off);
+                    const chunk_rows = active_rows[chunk_off .. chunk_off + chunk];
+                    const chunk_prevs = if (chunk_off == 0 and chunk == count) prevs else try sc.slice(prevs, 0, chunk_off, chunk_off + chunk);
+                    const step = if (chunk == 1)
+                        try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, @intCast(chunk_rows[0]), with_heads)
+                    else
+                        try kernels.markovStepBatch(&sc, logits, mhead, ds.markov_embed, chunk_prevs, hout, ds.conf, chunk_rows, with_heads);
+                    if (chunk_off == 0 and chunk == count) single_pick = step.pick;
+                    depth_pick_chunks[n_depth_pick_chunks] = step.pick;
+                    n_depth_pick_chunks += 1;
+                    const c_slots = prev_slots_buf[chunk_off .. chunk_off + chunk];
+                    picks.pushMany(step.pick, depth_u16, c_slots);
+                    if (with_heads) heads.pushMany(step.row, depth_u16, c_slots);
+                    if (with_conf) confs.pushMany(step.conf, depth_u16, c_slots);
+                    chunk_off += chunk;
+                }
             }
             batch.advance(widths);
             if (batch.len != 0) {
-                if (batch.len == count and single_pick.ctx != null) {
-                    prevs = single_pick;
+                const depth_picks = if (single_pick.ctx != null)
+                    single_pick
+                else if (n_depth_pick_chunks == 1)
+                    depth_pick_chunks[0]
+                else
+                    try sc.concat(depth_pick_chunks[0..n_depth_pick_chunks], 0);
+                if (batch.len == count) {
+                    prevs = depth_picks;
                 } else {
-                    var active: [store_mod.max_joined_slots]A = undefined;
-                    for (batch.rows(), 0..) |row, a| active[a] = picks_all[@intCast(row - 1)];
-                    prevs = try sc.concat(active[0..batch.len], 0);
+                    var keep_lanes: [store_mod.max_joined_slots]i32 = undefined;
+                    switch (mla.planSurvivingLanes(prev_slots_buf[0..count], batch.slots[0..batch.len], keep_lanes[0..batch.len])) {
+                        .slice => |sp| prevs = try sc.slice(depth_picks, 0, sp.lo, sp.hi),
+                        .take => |len| prevs = try sc.take(depth_picks, try sc.ints(keep_lanes[0..len], &.{ci(len)}), 0),
+                    }
                 }
             }
         }
-    } else for (t1s, widths) |t1, b| {
-        const r1 = r0 + b;
-        const lg_i = try sc.slice(logits, 0, r0, r1);
-        const h_i = try sc.slice(hout, 0, r0, r1);
-        var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
-        for (0..b) |k| {
-            if (use_packed) {
-                const step = try kernels.markovStepPack(&sc, lg_i, ds.markov_head, ds.markov_embed, cur, h_i, ds.conf, k, m.vocab_lo);
-                const gathered = try tp.allGather(&sc, step.packed_pair);
-                cur = try kernels.markovPickGlobal(&sc, gathered);
-                if (with_conf) confs_all[r0 + k] = step.conf;
-                picks_all[r0 + k] = cur;
-                continue;
+    } else {
+        var r0: usize = 0;
+        for (t1s, widths, 0..) |t1, b, slot_i| {
+            const r1 = r0 + b;
+            const lg_i = try sc.slice(logits, 0, r0, r1);
+            const h_i = try sc.slice(hout, 0, r0, r1);
+            var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
+            for (0..b) |k| {
+                const depth_u16: u16 = @intCast(k);
+                const slot_u16: u16 = @intCast(slot_i);
+                if (use_packed) {
+                    const step = try kernels.markovStepPack(&sc, lg_i, ds.markov_head, ds.markov_embed, cur, h_i, ds.conf, k, m.vocab_lo);
+                    const gathered = try tp.allGather(&sc, step.packed_pair);
+                    cur = try kernels.markovPickGlobal(&sc, gathered);
+                    if (with_conf) confs.pushOne(step.conf, depth_u16, slot_u16);
+                    picks.pushOne(cur, depth_u16, slot_u16);
+                    continue;
+                }
+                if (fused) {
+                    const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur, h_i, ds.conf, k, with_heads);
+                    if (with_heads) heads.pushOne(step.row, depth_u16, slot_u16);
+                    if (with_conf) confs.pushOne(step.conf, depth_u16, slot_u16);
+                    cur = step.pick;
+                    picks.pushOne(cur, depth_u16, slot_u16);
+                } else {
+                    const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32);
+                    const row = try sc.add(try sc.slice(lg_i, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
+                    if (with_heads) heads.pushOne(row, depth_u16, slot_u16);
+                    if (with_conf) {
+                        const cf = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(h_i, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
+                        confs.pushOne(cf, depth_u16, slot_u16);
+                    }
+                    var am = mlx.mlx_array_new();
+                    cur = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_argmax_axis(&am, row, -1, false, sc.s), &am), &.{1}), .int32);
+                    picks.pushOne(cur, depth_u16, slot_u16);
+                }
             }
-            if (fused) {
-                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur, h_i, ds.conf, k, with_heads);
-                rows_all[r0 + k] = step.row;
-                if (with_conf) confs_all[r0 + k] = step.conf;
-                cur = step.pick;
-                picks_all[r0 + k] = cur;
-            } else {
-                const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32);
-                const row = try sc.add(try sc.slice(lg_i, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
-                rows_all[r0 + k] = row;
-                if (with_conf) confs_all[r0 + k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(h_i, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
-                var am = mlx.mlx_array_new();
-                cur = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_argmax_axis(&am, row, -1, false, sc.s), &am), &.{1}), .int32);
-                picks_all[r0 + k] = cur;
-            }
+            r0 = r1;
         }
-        r0 = r1;
     }
-    const all_p = try sc.concat(picks_all[0..total_b], 0);
-    const all_h = if (with_heads) try sc.concat(rows_all[0..total_b], 0) else all_p;
-    const all_c = if (with_conf) try sc.reshape(try sc.concat(confs_all[0..total_b], 0), &.{ci(total_b)}) else all_p;
-    // Evaluate once for the entire group. hostResult preserves dry-plan
-    // readbacks without another array_eval / evalPoint per output.
-    if (with_heads) {
-        try evalAll(&.{ all_p, all_h, all_c });
-    } else if (with_conf) {
-        try evalAll(&.{ all_p, all_c });
-    } else try evalAll(&.{all_p});
 
-    const p_host = try mlx.hostResult(i32, all_p, @intCast(c.vocab));
-    const h_host = if (with_heads) try mlx.hostResult(f32, all_h, null) else &[_]f32{};
-    const c_host = if (with_conf) try mlx.hostResult(f32, all_c, null) else &[_]f32{};
+    // Evaluate once for the entire group with zero GPU `copy_into` scalar concats.
+    // `hostResult` preserves dry-plan readbacks without another `array_eval` / `evalPoint` per output.
+    var eval_buf: [JOINED_NARROW_ROWS * 3]A = undefined;
+    var n_eval: usize = 0;
+    for (picks.chunks[0..picks.n_chunks]) |ch| {
+        eval_buf[n_eval] = ch.arr;
+        n_eval += 1;
+    }
+    if (with_heads) {
+        for (heads.chunks[0..heads.n_chunks]) |ch| {
+            eval_buf[n_eval] = ch.arr;
+            n_eval += 1;
+        }
+    }
+    if (with_conf) {
+        for (confs.chunks[0..confs.n_chunks]) |ch| {
+            eval_buf[n_eval] = ch.arr;
+            n_eval += 1;
+        }
+    }
+    try evalAll(eval_buf[0..n_eval]);
 
     var filled: usize = 0;
     errdefer for (out_drafts[0..filled]) |*d| d.deinit();
-    r0 = 0;
     for (t1s, widths, out_drafts) |t1, b, *dst| {
         var d: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
         errdefer d.deinit();
         d.ids = try gpa.alloc(u32, b + 1);
         d.ids[0] = t1;
-        for (p_host[r0 .. r0 + b], d.ids[1..]) |v, *o| o.* = @intCast(v);
         d.logits = try gpa.alloc(f32, if (with_heads) b * c.vocab else 0);
         d.conf = try gpa.alloc(f32, if (with_conf) b else 0);
-        if (with_heads) @memcpy(d.logits, h_host[r0 * c.vocab .. (r0 + b) * c.vocab]);
-        if (with_conf) @memcpy(d.conf, c_host[r0 .. r0 + b]);
         dst.* = d;
         filled += 1;
-        r0 += b;
+    }
+
+    for (picks.chunks[0..picks.n_chunks]) |ch| {
+        const vals = try mlx.hostResult(i32, ch.arr, @intCast(c.vocab));
+        const depth: usize = ch.depth;
+        for (picks.slots[ch.off .. ch.off + ch.len], 0..) |slot, a| {
+            out_drafts[slot].ids[1 + depth] = @intCast(vals[a]);
+        }
+    }
+    if (with_heads) {
+        for (heads.chunks[0..heads.n_chunks]) |ch| {
+            const vals = try mlx.hostResult(f32, ch.arr, null);
+            const depth: usize = ch.depth;
+            for (heads.slots[ch.off .. ch.off + ch.len], 0..) |slot, a| {
+                @memcpy(
+                    out_drafts[slot].logits[depth * c.vocab .. (depth + 1) * c.vocab],
+                    vals[a * c.vocab .. (a + 1) * c.vocab],
+                );
+            }
+        }
+    }
+    if (with_conf) {
+        for (confs.chunks[0..confs.n_chunks]) |ch| {
+            const vals = try mlx.hostResult(f32, ch.arr, null);
+            const depth: usize = ch.depth;
+            for (confs.slots[ch.off .. ch.off + ch.len], 0..) |slot, a| {
+                out_drafts[slot].conf[depth] = vals[a];
+            }
+        }
     }
 }
 
@@ -2041,19 +2209,46 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
         const main_x = try sc.rms(try ds.main_proj.apply(&sc, all_rows), ds.main_norm, c.eps);
         const fus = dsv41_model.fusedOn(&sc, m) and kernels.kvRowFits(c.head_dim);
         const actx = m.attnCtx();
+        // Hoist a single joined position vector across all DSpark stages for batched in-place ring writes.
+        var pos_host_buf: [JOINED_NARROW_ROWS]i32 = undefined;
+        const pos_all: A = if (fus and total_kept <= pos_host_buf.len) blk_pos: {
+            var p_off: usize = 0;
+            for (0..n_commit) |i| {
+                for (0..kept_len[i]) |k| {
+                    pos_host_buf[p_off] = @intCast(kept_n0[i] + k);
+                    p_off += 1;
+                }
+            }
+            break :blk_pos try sc.ints(pos_host_buf[0..total_kept], &.{ci(total_kept)});
+        } else none;
         for (0..c.n_mtp) |si| {
             const ly = &m.layers[c.layers + si];
             const kv_all = try ly.wkv.apply(&sc, main_x);
+            const kv_dt = mlx.mlx_array_dtype(kv_all);
+            var targets: [store_mod.max_joined_slots]mla.RingTarget = undefined;
+            var batch_ok = pos_all.ctx != null;
             var r0: usize = 0;
+            for (0..n_commit) |i| {
+                const ring = &kept_st[i].ds[si];
+                if (kept_st[i].verify) |*v| if (kept_n0[i] + kept_len[i] > ring.cap) {
+                    v.ds_dirty = true;
+                };
+                if (ring.dt != kv_dt or ring.width != c.head_dim or kept_len[i] > ring.cap) {
+                    batch_ok = false;
+                }
+                targets[i] = .{ .ring = ring.buf.array, .cap = ring.cap, .row = r0, .rows = kept_len[i] };
+                r0 += kept_len[i];
+            }
+            if (batch_ok and try mla.kvRowRingBatchInPlace(&sc, kv_all, ly.kv_norm, m.rope_plain.freqs, pos_all, c.rope_dim, c.eps, m.qat_on, targets[0..n_commit])) {
+                continue;
+            }
+            r0 = 0;
             for (0..n_commit) |i| {
                 const r1 = r0 + kept_len[i];
                 const ring = &kept_st[i].ds[si];
                 const kv_mine = try sc.slice(kv_all, 0, r0, r1);
                 const pos = try w_mod.posArray(&sc, kept_n0[i], kept_len[i], 1);
-                if (kept_st[i].verify) |*v| if (kept_n0[i] + kept_len[i] > ring.cap) {
-                    v.ds_dirty = true;
-                };
-                if (!(fus and ring.dt == mlx.mlx_array_dtype(kv_mine) and ring.width == c.head_dim and
+                if (!(fus and ring.dt == kv_dt and ring.width == c.head_dim and
                     try kernels.kvRowRingInPlace(&sc, kv_mine, ly.kv_norm, m.rope_plain.freqs, pos, c.rope_dim, c.eps, m.qat_on, ring.buf.array, ring.cap)))
                 {
                     try ring.write(try mla.windowRow(&sc, actx, ly, kv_mine, m.rope_plain.freqs, pos), kept_n0[i], sc.s);

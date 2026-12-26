@@ -2422,6 +2422,16 @@ pub fn canRunEncoderMicrobatch(m: *const Model, p: *const Pass, end_layer: usize
     return microbatchSplit(m, p.ids.len, p.span, end_layer);
 }
 
+fn takeEngramAt(m: *Model, pf: *engram.Prefetch, at: usize, ei: usize, n: usize) !A {
+    // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+    // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+    if (!pf.isReady(at, ei, 0)) try mlx.engine.submit();
+    const raw = try pf.take(at, ei, 0);
+    defer raw.deinit(m.gpa);
+    if (raw.w.len < n * m.engrams[ei].table.w_row) return error.EngramRead;
+    return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+}
+
 pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize) !A {
     if (p.engram_inputs[ei]) |rows| {
         p.engram_inputs[ei] = null;
@@ -2429,16 +2439,99 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
         return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
     }
     if (pf.isSharded()) {
+        // Flush any open GPU pass (e.g. Layer 0) before waiting on local SSD reads or the peer's
+        // TP vote/exchange so prior GPU compute overlaps SSD I/O and collective wait.
+        try mlx.engine.submit();
         const rows = try pf.exchangeInput(p.p0, ei, 0);
         defer rows.deinit(m.gpa);
         return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
     }
-    // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
-    // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
-    if (!pf.isReady(p.p0, ei, 0)) try mlx.engine.submit();
-    const raw = try pf.take(p.p0, ei, 0);
-    defer raw.deinit(m.gpa);
-    return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+    const nc = m.hash.?.cols();
+    const read_tokens = n / nc;
+    if (pf.covers(p.p0, read_tokens)) {
+        return takeEngramAt(m, pf, p.p0, ei, n);
+    }
+    // Reassemble a 2-microbatch split local prefetch when consumed monolithically (e.g. direct passLayer call).
+    var slice_buf: [2][2]usize = undefined;
+    const slices = engramLocalSlices(m, p, p.ids.len, p.span, &slice_buf) orelse return error.EngramRead;
+    if (slices.len != 2) return error.EngramRead;
+    const len_a = slices[0][1] - slices[0][0];
+    const len_b = slices[1][1] - slices[1][0];
+    if (len_a + len_b != read_tokens) return error.EngramRead;
+    if (!pf.covers(p.p0, len_a) or !pf.covers(p.p0 + len_a, len_b)) return error.EngramRead;
+    const a_rows = try takeEngramAt(m, pf, p.p0, ei, len_a * nc);
+    defer _ = mlx.mlx_array_free(a_rows);
+    const b_rows = try takeEngramAt(m, pf, p.p0 + len_a, ei, len_b * nc);
+    defer _ = mlx.mlx_array_free(b_rows);
+    var sc = m.scope();
+    defer sc.deinit();
+    return sc.out(try sc.concat(&.{ a_rows, b_rows }, 0));
+}
+
+fn loadMicrobatchEngramSpan(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, at: usize, n: usize, last_span: bool) !A {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    defer {
+        const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+        m.engram_wait_ns += dt;
+        timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(m.cfg.engram.layers[ei]));
+    }
+    const rt = w_mod.readStart();
+    defer w_mod.readDone(.engram, rt);
+    const rows = try takeEngramAt(m, pf, at, ei, n);
+    if (last_span and ei + 1 == m.engrams.len and plan_api.current().mode != .dry) aheadEngram(m, p) catch {};
+    return rows;
+}
+
+fn loadMicrobatchEngramPair(
+    m: *Model,
+    p: *Pass,
+    pf: *engram.Prefetch,
+    ei: usize,
+    at0: usize,
+    n0: usize,
+    at1: usize,
+    n1: usize,
+    last_span: bool,
+) !A {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    defer {
+        const dt: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .boot).nanoseconds));
+        m.engram_wait_ns += dt;
+        timeline.recordCpuSpan("cpu.engram_wait", dt, @intCast(m.cfg.engram.layers[ei]));
+    }
+    const rt = w_mod.readStart();
+    defer w_mod.readDone(.engram, rt);
+    const r0 = try takeEngramAt(m, pf, at0, ei, n0);
+    defer _ = mlx.mlx_array_free(r0);
+    const r1 = try takeEngramAt(m, pf, at1, ei, n1);
+    defer _ = mlx.mlx_array_free(r1);
+    if (last_span and ei + 1 == m.engrams.len and plan_api.current().mode != .dry) aheadEngram(m, p) catch {};
+    var sc = m.scope();
+    defer sc.deinit();
+    return sc.out(try sc.concat(&.{ r0, r1 }, 0));
+}
+
+/// Starts reading `p.ahead` as soon as the current pass's Engram prefetch has finished all SSD reads,
+/// instead of waiting until Layer 14 GPU executes (giving the next chunk ~800 ms of extra SSD overlap).
+fn maybeAheadEngram(m: *Model, p: *Pass) void {
+    if (p.ahead_started or p.ahead.len == 0 or plan_api.current().mode == .dry) return;
+    if (p.engram_pf) |pf| {
+        if (pf.finished()) aheadEngram(m, p) catch {};
+    }
+}
+
+fn matchesCarriedEngram(pf: *const engram.Prefetch, p0: usize, want_rows: []const u32, slices: ?[]const [2]usize, stride: usize, read_tokens: usize, sharded: bool) bool {
+    if (pf.isSharded() != sharded) return false;
+    if (!sharded) if (slices) |sl| if (sl.len == 2) {
+        const len_a = sl[0][1] - sl[0][0];
+        const len_b = sl[1][1] - sl[1][0];
+        return pf.spanLen() >= @max(len_a, len_b) and
+            pf.matches(p0, want_rows[0 .. len_a * stride]) and
+            pf.matches(p0 + len_a, want_rows[len_a * stride ..]);
+    };
+    return pf.spanLen() >= read_tokens and pf.matches(p0, want_rows);
 }
 
 fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
@@ -2482,16 +2575,14 @@ const spIndexRows = types.spIndexRows;
 
 const engramShard = types.engramShard;
 
-/// The `[lo, hi)` token ranges of an `L`-row wide chunk whose Engram rows this rank needs: with `wkv` row-sharded, a rank
-/// applies only its own `L / size` rows of each microbatch (or of the whole chunk), so it reads only those and nothing
-/// is exchanged. Null when any apply of the chunk takes whole rows. It repeats the decisions of
-/// `canRunEncoderMicrobatch` and `moe_mod.engramShardFits`: one that differs makes the apply refuse the local rows.
-fn engramLocalSlices(m: *const Model, p: *const Pass, L: usize, span: usize, out: *[2][2]usize) ?[]const [2]usize {
+/// Shared local Engram shard partitioning used by both `engramLocalSlices` and `prefetchExtendEarly`
+/// so early prefetch and pass consumption always agree on local vs sharded prefetch grids.
+fn engramLocalSlicesFor(m: *const Model, L: usize, span: usize, micro_eligible: bool, out: *[2][2]usize) ?[]const [2]usize {
     if (m.tap != null or m.loop != null or L <= NARROW_ROWS) return null;
     const sp = engramShard() orelse return null;
     if (sp.sim) return null;
     const ctx = m.moeCtx();
-    const half = if (microEligible(p)) (if (m.ced_split) |split| microbatchSplit(m, L, span, split) else null) else null;
+    const half = if (micro_eligible) (if (m.ced_split) |split| microbatchSplit(m, L, span, split) else null) else null;
     const parts: [2][2]usize = if (half) |h| .{ .{ 0, h }, .{ h, L } } else .{ .{ 0, L }, .{ L, L } };
     var n: usize = 0;
     for (parts) |part| {
@@ -2502,6 +2593,14 @@ fn engramLocalSlices(m: *const Model, p: *const Pass, L: usize, span: usize, out
         n += 1;
     }
     return out[0..n];
+}
+
+/// The `[lo, hi)` token ranges of an `L`-row wide chunk whose Engram rows this rank needs: with `wkv` row-sharded, a rank
+/// applies only its own `L / size` rows of each microbatch (or of the whole chunk), so it reads only those and nothing
+/// is exchanged. Null when any apply of the chunk takes whole rows. It repeats the decisions of
+/// `canRunEncoderMicrobatch` and `moe_mod.engramShardFits`: one that differs makes the apply refuse the local rows.
+fn engramLocalSlices(m: *const Model, p: *const Pass, L: usize, span: usize, out: *[2][2]usize) ?[]const [2]usize {
+    return engramLocalSlicesFor(m, L, span, microEligible(p), out);
 }
 
 /// The rows `takeEngram` hands a pass: its local tokens' or the whole chunk's.
@@ -2712,6 +2811,713 @@ fn startMicroEngram(m: *const Model, mb: *const Micro, eng: MicroEngram, ectx: m
     return EngramFlight.start(m, ectx, &m.engrams[eng.ei], mb.x, rows, sp);
 }
 
+/// 4-quarter sub-split of a 2-microbatch encoder Chunk 0 (`[0, half)` -> `Q0, Q1`, `[half, L)` -> `Q2, Q3`).
+/// `Q0.len` and `Q2.len` are exact multiples of `span` (and all encoder alignment steps) so `Q0+Q1` and
+/// `Q2+Q3` rejoin into `MB0` and `MB1` at `rejoin_layer` with exact 1-to-1 `Shared` span transfer.
+pub const QuarterPlan = struct {
+    len: [4]usize,
+    off: [4]usize,
+    l0_local: [4][2]usize,
+    later_local: [4][2]usize,
+    local_len: [4]usize,
+    sp: [4]moe_mod.EngramShard,
+    k0: usize,
+    rejoin_layer: usize,
+};
+
+/// Even solo-prelude depth `K0` (`2` or `4`) for the 4-quarter convergent Chunk-0 schedule:
+/// `Q0` runs `K0` layers solo while `Q1` reads from NVMe, then all remaining steps pair two quarters
+/// until `(Q0, Q1) -> MB0` and `(Q2, Q3) -> MB1` rejoin at `l0 + (5 * K0) / 2` strictly before
+/// `@min(end_layer, next_eng)` — eliminating Phase-3 solo epilogue `fence_wait` and halving `Q0` wait.
+pub fn quarterConvergeK(len_b_local: usize, l0: usize, next_eng: usize, end_layer: usize) usize {
+    if (l0 >= end_layer or next_eng <= l0) return 0;
+    const avail = @min(end_layer, next_eng) - l0;
+    const want: usize = if (len_b_local >= 768) 4 else if (len_b_local >= 512) 2 else 0;
+    if (want == 4 and avail >= 11) return 4;
+    if (want >= 2 and avail >= 6) return 2;
+    return 0;
+}
+
+/// Deterministic 4-quarter Chunk-0 plan shared by `prefetchExtendEarly`, `prefetchEngram`, and
+/// `runEncoderMicrobatch` so both TP ranks always arm identical `Prefetch` grids before any sync.
+fn engramQuarterPlanFor(m: *const Model, st: *const State, L: usize, span: usize, p0: usize, has_vision: bool) ?QuarterPlan {
+    if (p0 != 0 or has_vision or span == 0 or m.sync_layers or st.offload_rt != null or st.verify != null) return null;
+    if (m.tap != null or m.loop != null or projection.shared().spans.len != 0) return null;
+    if (m.engrams.len == 0 or m.hash == null or moe_mod.streamsExperts(&m.experts)) return null;
+    if (comptime build_options.test_seams) if (m.visits_built != null) return null;
+    const split = m.ced_split orelse return null;
+    const c = &m.cfg;
+    if (c.engram.n == 0) return null;
+    const l0: usize = c.engram.layers[0];
+    const next_eng: usize = if (c.engram.n > 1) c.engram.layers[1] else split;
+    if (l0 >= split) return null;
+    if (l0 > 0 and (c.index_sources & ((@as(u64, 1) << @intCast(@min(l0, 63))) - 1)) != 0) return null;
+    if (m.drafting(st)) {
+        for (c.dspark.targets[0..c.dspark.n_targets]) |tl| if (tl < split) return null;
+    }
+    const half = microbatchSplit(m, L, span, split) orelse return null;
+    const ctx = m.moeCtx();
+    const sp_a = moe_mod.engramShardFits(ctx, half) orelse return null;
+    const sp_b = moe_mod.engramShardFits(ctx, L - half) orelse return null;
+    if (sp_a.sim or sp_b.sim or sp_a.size != sp_b.size or sp_a.rank != sp_b.rank) return null;
+
+    var align_step: usize = 16;
+    for (0..split) |li| {
+        const r = m.ratio(li);
+        if (r > 1) align_step = lcmUsize(align_step, r);
+    }
+    align_step = lcmUsize(align_step, sp_a.size);
+    if (spIndexRows()) |sp| align_step = lcmUsize(align_step, sp.size);
+    const step = lcmUsize(align_step, span);
+    const test_min_override = if (comptime build_options.test_seams) types.tpMicrobatchMinRowsForTestPtr().* != null else false;
+    const min_q: usize = if (test_min_override) NARROW_ROWS + 1 else 512;
+
+    const ha = ((half / 2) / step) * step;
+    const hb = (((L - half) / 2) / step) * step;
+    const lens = [4]usize{ ha, half - ha, hb, (L - half) - hb };
+    for (lens) |ql| if (ql < min_q or ql <= NARROW_ROWS) return null;
+    const offs = [4]usize{ 0, ha, half, half + hb };
+
+    var sps: [4]moe_mod.EngramShard = undefined;
+    var local_len: [4]usize = undefined;
+    var l0_local: [4][2]usize = undefined;
+    for (0..4) |q| {
+        var sp = moe_mod.engramShardFits(ctx, lens[q]) orelse return null;
+        if (sp.sim or sp.size != sp_a.size or sp.rank != sp_a.rank) return null;
+        sp.rows_local = true;
+        sps[q] = sp;
+        local_len[q] = lens[q] / sp.size;
+        l0_local[q] = .{ offs[q] + sp.rank * local_len[q], offs[q] + (sp.rank + 1) * local_len[q] };
+    }
+    const a_local = half / sp_a.size;
+    const b_local = (L - half) / sp_b.size;
+    if (local_len[0] + local_len[1] != a_local or local_len[2] + local_len[3] != b_local) return null;
+
+    const eff_b_local = if (test_min_override) @max(b_local, 1536) else b_local;
+    const k0 = quarterConvergeK(eff_b_local, l0, next_eng, split);
+    if (k0 == 0) return null;
+    const rejoin_layer = l0 + (5 * k0) / 2;
+    if (rejoin_layer >= @min(split, next_eng)) return null;
+
+    const mb0_base = sp_a.rank * a_local;
+    const mb1_base = half + sp_b.rank * b_local;
+    const later_local = [4][2]usize{
+        .{ mb0_base, mb0_base + local_len[0] },
+        .{ mb0_base + local_len[0], mb0_base + a_local },
+        .{ mb1_base, mb1_base + local_len[2] },
+        .{ mb1_base + local_len[2], mb1_base + b_local },
+    };
+    return .{
+        .len = lens,
+        .off = offs,
+        .l0_local = l0_local,
+        .later_local = later_local,
+        .local_len = local_len,
+        .sp = sps,
+        .k0 = k0,
+        .rejoin_layer = rejoin_layer,
+    };
+}
+
+fn hasQuarterPrefetch(pf: *const engram.Prefetch, p0: usize, qp: QuarterPlan) bool {
+    const l = qp.local_len;
+    return pf.covers(p0, l[0]) and
+        pf.covers(p0 + l[0], l[1]) and
+        pf.covers(p0 + l[0] + l[1], l[2]) and
+        pf.covers(p0 + l[0] + l[1] + l[2], l[3]) and
+        !pf.covers(p0, l[0] + l[1]);
+}
+
+fn startQuarterPrefetch(m: *const Model, tables: []const *const engram.Table, rows: []const u32, p0: usize, n_layers: usize, nc: usize, qp: QuarterPlan) !*engram.Prefetch {
+    const stride = n_layers * nc;
+    const want_rows = try engram.sliceQuarterIds(m.gpa, rows, n_layers, nc, qp.l0_local, qp.later_local);
+    defer m.gpa.free(want_rows);
+    var specs: [4]engram.Prefetch.Spec = undefined;
+    var at_tok = p0;
+    var off_u32: usize = 0;
+    var max_len: usize = 0;
+    for (0..4) |q| {
+        const ql = qp.local_len[q];
+        specs[q] = .{ .at = at_tok, .len = ql, .ids = want_rows[off_u32 .. off_u32 + ql * stride] };
+        at_tok += ql;
+        off_u32 += ql * stride;
+        max_len = @max(max_len, ql);
+    }
+    return engram.Prefetch.startLayerMajor(m.engram_pool, m.gpa, tables, &specs, nc, max_len, true);
+}
+
+/// Deterministic causal wavefront stagger depth `K` (layers MB0 leads MB1) when MB1's Layer-1
+/// Engram rows are cold on Chunk 0 (`p0 == 0`) and 4-quarter convergence is unavailable. Zero disables stagger.
+pub fn encoderStaggerLayers(len_b_local: usize, l0: usize, next_eng: usize, end_layer: usize) usize {
+    if (l0 >= end_layer or next_eng <= l0) return 0;
+    const max_no_eng = @min(end_layer, next_eng) - l0;
+    // Require at least 1 interleaved wavefront step (`l0 + K < end_layer`) and K >= 2.
+    const max_k = @min(max_no_eng, (end_layer - l0) -| 1);
+    if (max_k < 2) return 0;
+    const want_k: usize = if (len_b_local >= 1536) 5 else if (len_b_local >= 768) 4 else if (len_b_local >= 256) 2 else 0;
+    const k = @min(want_k, max_k);
+    return if (k >= 2) k else 0;
+}
+
+fn detectColdMb1(m: *const Model, p: *const Pass, ectx: moe_mod.MoeCtx, qplan: ?QuarterPlan) !bool {
+    if (m.engrams.len == 0 or m.hash == null) return false;
+    const e0 = &m.engrams[0];
+    const local_cold: bool = if (e0.table.isMapped())
+        false
+    else if (e0.table.cache) |cache| blk: {
+        const probe_slice: [2]usize = if (qplan) |qp|
+            qp.l0_local[3]
+        else b2: {
+            var slice_buf: [2][2]usize = undefined;
+            const slices = engramLocalSlices(m, p, p.ids.len, p.span, &slice_buf) orelse break :blk false;
+            if (slices.len != 2) break :blk false;
+            break :b2 slices[1];
+        };
+        const hs = &m.hash.?;
+        const nc = hs.cols();
+        break :blk engram.sampleSliceCold(cache, p.rows, hs.n_layers * nc, nc, probe_slice);
+    } else true;
+    const sim = if (ectx.engram_shard) |sp| sp.sim else true;
+    if (tp.on() and tp.configured() and !sim) {
+        const all_warm = (try tp.minU32(@intFromBool(!local_cold))) != 0;
+        return !all_warm;
+    }
+    return local_cold;
+}
+
+fn splitMicroFrom(m: *const Model, p: *const Pass, src: *const Micro, rel_off: usize, len: usize) !Micro {
+    var mb: Micro = .{
+        .off = src.off + rel_off,
+        .len = len,
+        .sh = try Shared.init(m.gpa, (len + p.span - 1) / p.span),
+    };
+    errdefer mb.deinit(m.gpa);
+    try mb.sh.setBos(m.gpa, m.s, &m.cfg, p.ids[mb.off..][0..len]);
+    mb.sh.floor = src.sh.floor;
+    var sc = m.scope();
+    defer sc.deinit();
+    mb.x = sc.out(try sc.contiguous(try sc.slice(src.x, 0, rel_off, rel_off + len)));
+    mb.cpre = sc.out(try sc.contiguous(try sc.slice(src.cpre, 0, rel_off, rel_off + len)));
+    return mb;
+}
+
+fn moveSharedSpans(dst: *Shared, src: *Shared, dst_span_off: usize) void {
+    const n = src.topk.len;
+    std.debug.assert(dst_span_off + n <= dst.topk.len);
+    for (0..n) |i| {
+        const d = dst_span_off + i;
+        w_mod.freeHandle(&dst.topk[d]);
+        dst.topk[d] = src.topk[i];
+        src.topk[i] = none;
+        dst.topk_ratio[d] = src.topk_ratio[i];
+        w_mod.freeHandle(&dst.cand[d]);
+        dst.cand[d] = src.cand[i];
+        src.cand[i] = none;
+        dst.clearUnpacked(d);
+        dst.urows[d] = src.urows[i];
+        src.urows[i] = none;
+        dst.uids[d] = src.uids[i];
+        src.uids[i] = none;
+        dst.usrc[d] = src.usrc[i];
+        dst.uclen[d] = src.uclen[i];
+        src.usrc[i] = std.math.maxInt(usize);
+        src.uclen[i] = 0;
+        dst.topk_windowed[d] = src.topk_windowed[i];
+    }
+}
+
+fn rejoinMicro(m: *const Model, dst: *Micro, left: *Micro, right: *Micro) !void {
+    std.debug.assert(left.off == dst.off and right.off == left.off + left.len and left.len + right.len == dst.len);
+    var sc = m.scope();
+    defer sc.deinit();
+    const nx = sc.out(try sc.concat(&.{ left.x, right.x }, 0));
+    errdefer _ = mlx.mlx_array_free(nx);
+    const npre = sc.out(try sc.concat(&.{ left.cpre, right.cpre }, 0));
+    replaceHandle(&dst.x, nx);
+    replaceHandle(&dst.cpre, npre);
+    w_mod.freeHandle(&left.x);
+    w_mod.freeHandle(&left.cpre);
+    w_mod.freeHandle(&right.x);
+    w_mod.freeHandle(&right.cpre);
+    const n_left = left.sh.topk.len;
+    std.debug.assert(n_left + right.sh.topk.len == dst.sh.topk.len);
+    moveSharedSpans(&dst.sh, &left.sh, 0);
+    moveSharedSpans(&dst.sh, &right.sh, n_left);
+}
+
+fn stepMicroSolo(
+    m: *Model,
+    p: *Pass,
+    mb: *Micro,
+    pend: *?Flight,
+    li: usize,
+    active: ?@import("../ablation.zig").Active,
+    actx: mla.AttnCtx,
+    mctx: moe_mod.MoeCtx,
+    ectx: moe_mod.MoeCtx,
+) !void {
+    maybeAheadEngram(m, p);
+    mb.sh.visit = li;
+    var f = if (pend.* != null)
+        try microAttnWithPend(m, p, mb, li, pend, active, actx)
+    else
+        try microAttn(m, p, mb, li, null, null, actx, ectx);
+    defer f.deinit();
+    pend.* = try microFfn(m, mb, li, &f, active, mctx);
+}
+
+fn stepMicroPair(
+    m: *Model,
+    p: *Pass,
+    a: *Micro,
+    pend_a: *?Flight,
+    li_a: usize,
+    b: *Micro,
+    pend_b: *?Flight,
+    li_b: usize,
+    active: ?@import("../ablation.zig").Active,
+    actx: mla.AttnCtx,
+    mctx: moe_mod.MoeCtx,
+    ectx: moe_mod.MoeCtx,
+) !void {
+    maybeAheadEngram(m, p);
+    a.sh.visit = li_a;
+    b.sh.visit = li_b;
+    var fa = if (pend_a.* != null)
+        try microAttnWithPend(m, p, a, li_a, pend_a, active, actx)
+    else
+        try microAttn(m, p, a, li_a, null, null, actx, ectx);
+    defer fa.deinit();
+    var fb = if (pend_b.* != null)
+        try microAttnWithPend(m, p, b, li_b, pend_b, active, actx)
+    else
+        try microAttn(m, p, b, li_b, null, null, actx, ectx);
+    defer fb.deinit();
+    pend_a.* = try microFfn(m, a, li_a, &fa, active, mctx);
+    pend_b.* = try microFfn(m, b, li_b, &fb, active, mctx);
+}
+
+const SettlePending = struct { mb: *Micro, pend: *?Flight };
+
+/// Interleaved step where `b` enters Layer `l0` (`li_b == l0`, `pend_b == null`) while `a` runs `li_a`,
+/// overlapping `b`'s L1 Engram `allGather` behind `a`'s attention in strict FIFO TP collective order.
+fn stepMicroWithEngramB(
+    m: *Model,
+    p: *Pass,
+    pf: *engram.Prefetch,
+    a: *Micro,
+    pend_a: *?Flight,
+    li_a: usize,
+    b: *Micro,
+    pend_b: *?Flight,
+    li_b: usize,
+    b_at: usize,
+    b_local_n: usize,
+    sp_b: moe_mod.EngramShard,
+    last_span: bool,
+    settle_before_a: ?SettlePending,
+    active: ?@import("../ablation.zig").Active,
+    actx: mla.AttnCtx,
+    mctx: moe_mod.MoeCtx,
+    ectx: moe_mod.MoeCtx,
+) !void {
+    maybeAheadEngram(m, p);
+    a.sh.visit = li_a;
+    b.sh.visit = li_b;
+    const rows_b = try loadMicrobatchEngramSpan(m, p, pf, 0, b_at, b_local_n, last_span);
+    defer _ = mlx.mlx_array_free(rows_b);
+    var eng_b = try EngramFlight.start(m, ectx, &m.engrams[0], b.x, rows_b, sp_b);
+    defer eng_b.deinit();
+    var fa = if (settle_before_a) |s| blk: {
+        try landPend(m, s.mb, s.pend, active);
+        break :blk try microAttn(m, p, a, li_a, null, null, actx, ectx);
+    } else try microAttnWithPend(m, p, a, li_a, pend_a, active, actx);
+    defer fa.deinit();
+    try eng_b.land(ectx, &b.x);
+    var fb = try microAttn(m, p, b, li_b, null, null, actx, ectx);
+    defer fb.deinit();
+    pend_a.* = try microFfn(m, a, li_a, &fa, active, mctx);
+    pend_b.* = try microFfn(m, b, li_b, &fb, active, mctx);
+}
+
+/// Runs one full-width lockstep `(mb_a, mb_b)` encoder layer `li`, handling both 2-half and 4-quarter
+/// split-local Engram prefetches cleanly.
+fn runEncoderLockstepLayer(
+    m: *Model,
+    p: *Pass,
+    mb_a: *Micro,
+    mb_b: *Micro,
+    pend_a: *?Flight,
+    pend_b: *?Flight,
+    li: usize,
+    qplan: ?QuarterPlan,
+    cold_mb1: bool,
+    defer_expand: bool,
+    active: ?@import("../ablation.zig").Active,
+    actx: mla.AttnCtx,
+    mctx: moe_mod.MoeCtx,
+    ectx: moe_mod.MoeCtx,
+) !void {
+    const gpa = m.gpa;
+    const c = &m.cfg;
+    mb_a.sh.visit = li;
+    mb_b.sh.visit = li;
+    if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(gpa, li);
+    maybeAheadEngram(m, p);
+    const eng_ei = c.engram.layerAt(li);
+    const dspark_slot: ?usize = if (m.drafting(p.st)) blk: {
+        for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
+        break :blk null;
+    } else null;
+    var tgt_a = none;
+    defer w_mod.freeHandle(&tgt_a);
+    var tgt_b = none;
+    defer w_mod.freeHandle(&tgt_b);
+
+    const sp_eng_a = if (eng_ei != null) moe_mod.engramShardFits(ectx, mb_a.len) else null;
+    const sp_eng_b = if (eng_ei != null) moe_mod.engramShardFits(ectx, mb_b.len) else null;
+    const split_local_engram = eng_ei != null and p.engram_local_tokens != 0 and
+        sp_eng_a != null and sp_eng_b != null and
+        plan_api.current().mode != .dry and
+        p.engram_pf != null and !p.engram_pf.?.covers(p.p0, p.engram_local_tokens);
+
+    if (split_local_engram) {
+        const ei = eng_ei.?;
+        const pf = p.engram_pf.?;
+        const nc = m.hash.?.cols();
+        const sp_a = sp_eng_a.?;
+        const sp_b = sp_eng_b.?;
+        const len_a_local = mb_a.len / sp_a.size;
+        const len_b_local = mb_b.len / sp_b.size;
+
+        if (qplan) |qp| {
+            const ql = qp.local_len;
+            const at0 = p.p0;
+            const at1 = at0 + ql[0];
+            const at2 = at1 + ql[1];
+            const at3 = at2 + ql[2];
+            if (ei == 0) {
+                // Warm Chunk 0 with 4-quarter L1 prefetch: pipeline all 4 quarter `allGather`s
+                // in strict FIFO order so every collective hides behind the next quarter's pack or Attn(MB0).
+                try landPend(m, mb_a, pend_a, active);
+                var xa0 = none;
+                defer w_mod.freeHandle(&xa0);
+                var xa1 = none;
+                defer w_mod.freeHandle(&xa1);
+                {
+                    var s_sc = m.scope();
+                    defer s_sc.deinit();
+                    xa0 = s_sc.out(try s_sc.slice(mb_a.x, 0, 0, qp.len[0]));
+                    xa1 = s_sc.out(try s_sc.slice(mb_a.x, 0, qp.len[0], mb_a.len));
+                }
+
+                const r0 = try loadMicrobatchEngramSpan(m, p, pf, 0, at0, ql[0] * nc, false);
+                defer _ = mlx.mlx_array_free(r0);
+                var eq0 = try EngramFlight.start(m, ectx, &m.engrams[0], xa0, r0, qp.sp[0]);
+                defer eq0.deinit();
+                const r1 = try loadMicrobatchEngramSpan(m, p, pf, 0, at1, ql[1] * nc, false);
+                defer _ = mlx.mlx_array_free(r1);
+                var eq1 = try EngramFlight.start(m, ectx, &m.engrams[0], xa1, r1, qp.sp[1]);
+                defer eq1.deinit();
+
+                try landPend(m, mb_b, pend_b, active);
+                var xb0 = none;
+                defer w_mod.freeHandle(&xb0);
+                var xb1 = none;
+                defer w_mod.freeHandle(&xb1);
+                {
+                    var s_sc = m.scope();
+                    defer s_sc.deinit();
+                    xb0 = s_sc.out(try s_sc.slice(mb_b.x, 0, 0, qp.len[2]));
+                    xb1 = s_sc.out(try s_sc.slice(mb_b.x, 0, qp.len[2], mb_b.len));
+                }
+
+                const r2 = try loadMicrobatchEngramSpan(m, p, pf, 0, at2, ql[2] * nc, false);
+                defer _ = mlx.mlx_array_free(r2);
+                var eq2 = try EngramFlight.start(m, ectx, &m.engrams[0], xb0, r2, qp.sp[2]);
+                defer eq2.deinit();
+                const r3 = try loadMicrobatchEngramSpan(m, p, pf, 0, at3, ql[3] * nc, m.engrams.len == 1);
+                defer _ = mlx.mlx_array_free(r3);
+                var eq3 = try EngramFlight.start(m, ectx, &m.engrams[0], xb1, r3, qp.sp[3]);
+                defer eq3.deinit();
+
+                try eq0.land(ectx, &xa0);
+                try eq1.land(ectx, &xa1);
+                {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&mb_a.x, jsc.out(try jsc.concat(&.{ xa0, xa1 }, 0)));
+                }
+                var fa = try microAttn(m, p, mb_a, li, null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+                defer fa.deinit();
+
+                try eq2.land(ectx, &xb0);
+                try eq3.land(ectx, &xb1);
+                {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&mb_b.x, jsc.out(try jsc.concat(&.{ xb0, xb1 }, 0)));
+                }
+                var fb = try microAttn(m, p, mb_b, li, null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+                defer fb.deinit();
+
+                if (dspark_slot) |t| {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+                }
+                pend_a.* = try microFfn(m, mb_a, li, &fa, active, mctx);
+                pend_b.* = try microFfn(m, mb_b, li, &fb, active, mctx);
+            } else {
+                // Table >= 1 (`L14`): `(at0, at1)` and `(at2, at3)` hold contiguous MB0/MB1 shards.
+                try landPend(m, mb_a, pend_a, active);
+                const rows_a = try loadMicrobatchEngramPair(m, p, pf, ei, at0, ql[0] * nc, at1, ql[1] * nc, false);
+                defer _ = mlx.mlx_array_free(rows_a);
+                var eng_a = try EngramFlight.start(m, ectx, &m.engrams[ei], mb_a.x, rows_a, sp_a);
+                defer eng_a.deinit();
+
+                try landPend(m, mb_b, pend_b, active);
+                const rows_b = try loadMicrobatchEngramPair(m, p, pf, ei, at2, ql[2] * nc, at3, ql[3] * nc, true);
+                defer _ = mlx.mlx_array_free(rows_b);
+                var eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei], mb_b.x, rows_b, sp_b);
+                defer eng_b.deinit();
+
+                try eng_a.land(ectx, &mb_a.x);
+                var fa = try microAttn(m, p, mb_a, li, null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+                defer fa.deinit();
+
+                try eng_b.land(ectx, &mb_b.x);
+                var fb = try microAttn(m, p, mb_b, li, null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+                defer fb.deinit();
+
+                if (dspark_slot) |t| {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+                }
+                pend_a.* = try microFfn(m, mb_a, li, &fa, active, mctx);
+                pend_b.* = try microFfn(m, mb_b, li, &fb, active, mctx);
+            }
+        } else {
+            try landPend(m, mb_a, pend_a, active);
+            const rows_a = try loadMicrobatchEngramSpan(m, p, pf, ei, p.p0, len_a_local * nc, false);
+            defer _ = mlx.mlx_array_free(rows_a);
+            var eng_a = try EngramFlight.start(m, ectx, &m.engrams[ei], mb_a.x, rows_a, sp_a);
+            defer eng_a.deinit();
+
+            try landPend(m, mb_b, pend_b, active);
+
+            if (ei == 0 and p.p0 == 0 and cold_mb1) {
+                try eng_a.land(ectx, &mb_a.x);
+                var fa = try microAttn(m, p, mb_a, li, null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+                defer fa.deinit();
+
+                const rows_b = try loadMicrobatchEngramSpan(m, p, pf, ei, p.p0 + len_a_local, len_b_local * nc, true);
+                defer _ = mlx.mlx_array_free(rows_b);
+                var eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei], mb_b.x, rows_b, sp_b);
+                defer eng_b.deinit();
+                try eng_b.land(ectx, &mb_b.x);
+
+                var fb = try microAttn(m, p, mb_b, li, null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+                defer fb.deinit();
+
+                if (dspark_slot) |t| {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+                }
+                pend_a.* = try microFfn(m, mb_a, li, &fa, active, mctx);
+                pend_b.* = try microFfn(m, mb_b, li, &fb, active, mctx);
+            } else {
+                const rows_b = try loadMicrobatchEngramSpan(m, p, pf, ei, p.p0 + len_a_local, len_b_local * nc, true);
+                defer _ = mlx.mlx_array_free(rows_b);
+                var eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei], mb_b.x, rows_b, sp_b);
+                defer eng_b.deinit();
+                try eng_a.land(ectx, &mb_a.x);
+
+                var fa = try microAttn(m, p, mb_a, li, null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+                defer fa.deinit();
+
+                try eng_b.land(ectx, &mb_b.x);
+                var fb = try microAttn(m, p, mb_b, li, null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+                defer fb.deinit();
+
+                if (dspark_slot) |t| {
+                    var jsc = m.scope();
+                    defer jsc.deinit();
+                    replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+                }
+                pend_a.* = try microFfn(m, mb_a, li, &fa, active, mctx);
+                pend_b.* = try microFfn(m, mb_b, li, &fb, active, mctx);
+            }
+        }
+    } else {
+        const eng: ?MicroEngram = if (eng_ei) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
+        const fuse_a = defer_expand and pend_a.* != null and eng == null and dspark_slot == null;
+        const fuse_b = defer_expand and pend_b.* != null and eng == null and dspark_slot == null;
+
+        if (!fuse_a) try landPend(m, mb_a, pend_a, active);
+
+        var eng_a: ?EngramFlight = if (sp_eng_a) |sp| try startMicroEngram(m, mb_a, eng.?, ectx, sp) else null;
+        defer if (eng_a) |*f| f.deinit();
+
+        if (eng_a != null or sp_eng_b != null) try landPend(m, mb_b, pend_b, active);
+        var eng_b: ?EngramFlight = if (sp_eng_b) |sp| try startMicroEngram(m, mb_b, eng.?, ectx, sp) else null;
+        defer if (eng_b) |*f| f.deinit();
+        if (eng_a) |*f| try f.land(ectx, &mb_a.x);
+
+        var fa = if (fuse_a)
+            try microAttnWithPend(m, p, mb_a, li, pend_a, active, actx)
+        else
+            try microAttn(m, p, mb_a, li, if (eng_a == null) eng else null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+        defer fa.deinit();
+
+        if (!fuse_b) {
+            if (eng_a == null and eng_b == null) try landPend(m, mb_b, pend_b, active);
+            if (eng_b) |*f| try f.land(ectx, &mb_b.x);
+        }
+        var fb = if (fuse_b)
+            try microAttnWithPend(m, p, mb_b, li, pend_b, active, actx)
+        else
+            try microAttn(m, p, mb_b, li, if (eng_b == null) eng else null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+        defer fb.deinit();
+
+        if (dspark_slot) |t| {
+            var jsc = m.scope();
+            defer jsc.deinit();
+            replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+        }
+
+        pend_a.* = try microFfn(m, mb_a, li, &fa, active, mctx);
+        pend_b.* = try microFfn(m, mb_b, li, &fb, active, mctx);
+    }
+
+    if (!defer_expand) {
+        try landPend(m, mb_a, pend_a, active);
+        try landPend(m, mb_b, pend_b, active);
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre, mb_b.x, mb_b.cpre });
+        if (dspark_slot) |t| try ev.append(gpa, p.targets[t]);
+        try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
+        try evalAll(ev.items);
+    }
+}
+
+/// Cold Chunk-0 4-quarter convergent schedule covering `l0 .. qp.rejoin_layer` (inclusive):
+/// splits `MB0 -> (Q0, Q1)` and `MB1 -> (Q2, Q3)`, starts `Q0` as soon as its quarter lands from NVMe
+/// (halving cold L1 wait), pairs every subsequent step across two quarters so RDMA AllReduces and
+/// `Q1..Q3` Engram `allGather`s stay 100% overlapped, and rejoins `(Q0, Q1) -> MB0` and `(Q2, Q3) -> MB1`
+/// at `qp.rejoin_layer` so all remaining layers (`rejoin_layer + 1 .. end_layer`, incl. `L14` Engram)
+/// execute in full-width lockstep with zero Phase-3 solo epilogue `fence_wait`.
+fn runEncoderQuarterConverge(
+    m: *Model,
+    p: *Pass,
+    mb_a: *Micro,
+    mb_b: *Micro,
+    pend_a: *?Flight,
+    pend_b: *?Flight,
+    qp: QuarterPlan,
+    l0: usize,
+    active: ?@import("../ablation.zig").Active,
+    actx: mla.AttnCtx,
+    mctx: moe_mod.MoeCtx,
+    ectx: moe_mod.MoeCtx,
+) !void {
+    const gpa = m.gpa;
+    const pf = p.engram_pf.?;
+    const nc = m.hash.?.cols();
+    const k0 = qp.k0;
+    const half_k = k0 / 2;
+    const ql = qp.local_len;
+    const at = [4]usize{ p.p0, p.p0 + ql[0], p.p0 + ql[0] + ql[1], p.p0 + ql[0] + ql[1] + ql[2] };
+
+    var qs: [4]?Micro = .{ null, null, null, null };
+    defer for (&qs) |*qm| if (qm.*) |*mb| mb.deinit(gpa);
+    var pends: [4]?Flight = .{ null, null, null, null };
+    defer for (&pends) |*fp| if (fp.*) |*f| f.deinit();
+
+    // Land `pend_a` (MB0 L0 FFN), split `MB0 -> (Q0, Q1)`, load `Q0` L1 Engram while `pend_b` is in flight,
+    // overlap `Q0` L1 `allGather` behind `landPend(MB1)` + splitting `MB1 -> (Q2, Q3)` in strict FIFO order.
+    try landPend(m, mb_a, pend_a, active);
+    qs[0] = try splitMicroFrom(m, p, mb_a, 0, qp.len[0]);
+    qs[1] = try splitMicroFrom(m, p, mb_a, qp.len[0], qp.len[1]);
+    w_mod.freeHandle(&mb_a.x);
+    w_mod.freeHandle(&mb_a.cpre);
+
+    const q0 = &qs[0].?;
+    const q1 = &qs[1].?;
+    q0.sh.visit = l0;
+    const rows_q0 = try loadMicrobatchEngramSpan(m, p, pf, 0, at[0], ql[0] * nc, false);
+    defer _ = mlx.mlx_array_free(rows_q0);
+    var eng_q0 = try EngramFlight.start(m, ectx, &m.engrams[0], q0.x, rows_q0, qp.sp[0]);
+    defer eng_q0.deinit();
+
+    try landPend(m, mb_b, pend_b, active);
+    qs[2] = try splitMicroFrom(m, p, mb_b, 0, qp.len[2]);
+    qs[3] = try splitMicroFrom(m, p, mb_b, qp.len[2], qp.len[3]);
+    w_mod.freeHandle(&mb_b.x);
+    w_mod.freeHandle(&mb_b.cpre);
+    const q2 = &qs[2].?;
+    const q3 = &qs[3].?;
+
+    try eng_q0.land(ectx, &q0.x);
+
+    // Stage 1: Q0 solo `l0 .. l0 + k0` while NVMe finishes Q1's L1 quarter.
+    for (l0..l0 + k0) |li| {
+        try stepMicroSolo(m, p, q0, &pends[0], li, active, actx, mctx, ectx);
+    }
+
+    // Stage 2: Pair `(Q0: l0+k0..l0+2*k0, Q1: l0..l0+k0)` while NVMe finishes Q2's L1 quarter.
+    try stepMicroWithEngramB(m, p, pf, q0, &pends[0], l0 + k0, q1, &pends[1], l0, at[1], ql[1] * nc, qp.sp[1], false, null, active, actx, mctx, ectx);
+    for (1..k0) |s| {
+        try stepMicroPair(m, p, q0, &pends[0], l0 + k0 + s, q1, &pends[1], l0 + s, active, actx, mctx, ectx);
+    }
+
+    // Stage 3: Pause Q0 at `l0 + 2*k0`; pair `(Q1: l0+k0..l0+2*k0, Q2: l0..l0+k0)` while NVMe finishes Q3's L1 quarter.
+    try landPend(m, q0, &pends[0], active);
+    try stepMicroWithEngramB(m, p, pf, q1, &pends[1], l0 + k0, q2, &pends[2], l0, at[2], ql[2] * nc, qp.sp[2], false, null, active, actx, mctx, ectx);
+    for (1..k0) |s| {
+        try stepMicroPair(m, p, q1, &pends[1], l0 + k0 + s, q2, &pends[2], l0 + s, active, actx, mctx, ectx);
+    }
+
+    // Stage 4: Pause Q2 at `l0 + k0`; catch Q3 up `l0..l0+k0` by pairing `half_k` steps with Q0 and `half_k` steps with Q1,
+    // advancing both Q0 and Q1 equally to `rejoin_layer = l0 + 2*k0 + half_k`.
+    try landPend(m, q1, &pends[1], active);
+    const l_st4 = l0 + 2 * k0;
+    try stepMicroWithEngramB(m, p, pf, q0, &pends[0], l_st4, q3, &pends[3], l0, at[3], ql[3] * nc, qp.sp[3], m.engrams.len == 1, .{ .mb = q2, .pend = &pends[2] }, active, actx, mctx, ectx);
+    for (1..half_k) |s| {
+        try stepMicroPair(m, p, q0, &pends[0], l_st4 + s, q3, &pends[3], l0 + s, active, actx, mctx, ectx);
+    }
+    try landPend(m, q0, &pends[0], active);
+    for (0..half_k) |s| {
+        try stepMicroPair(m, p, q1, &pends[1], l_st4 + s, q3, &pends[3], l0 + half_k + s, active, actx, mctx, ectx);
+    }
+
+    // Stage 5: Catch `(Q2, Q3)` up together `l0+k0 .. rejoin_layer` while Q0 & Q1 rest at `rejoin_layer`.
+    try landPend(m, q1, &pends[1], active);
+    for (l0 + k0..qp.rejoin_layer) |li| {
+        try stepMicroPair(m, p, q2, &pends[2], li, q3, &pends[3], li, active, actx, mctx, ectx);
+    }
+
+    // Rejoin `(Q0, Q1) -> MB0` and `(Q2, Q3) -> MB1` and execute `rejoin_layer` in full-width lockstep,
+    // overlapping `pends[3]` behind `MB0`'s attention in strict FIFO collective order.
+    maybeAheadEngram(m, p);
+    const rl = qp.rejoin_layer;
+    mb_a.sh.visit = rl;
+    mb_b.sh.visit = rl;
+    try rejoinMicro(m, mb_a, q0, q1);
+    try landPend(m, q2, &pends[2], active);
+    var fa = try microAttn(m, p, mb_a, rl, null, null, actx, ectx);
+    defer fa.deinit();
+    try landPend(m, q3, &pends[3], active);
+    try rejoinMicro(m, mb_b, q2, q3);
+    var fb = try microAttn(m, p, mb_b, rl, null, null, actx, ectx);
+    defer fb.deinit();
+    pend_a.* = try microFfn(m, mb_a, rl, &fa, active, mctx);
+    pend_b.* = try microFfn(m, mb_b, rl, &fb, active, mctx);
+}
+
 /// 2-microbatch pipelined encoder prefill (`0..end_layer`): splits `L` rows into `A = [0..half)` and
 /// `B = [half..L)` so causal Attention(A) writes KV rows `p0..p0+half`, starts its collective, and immediately runs
 /// causal Attention(B) (reading A's committed KV rows) while A's crosses TB5 RDMA; likewise overlaps the
@@ -2740,74 +3546,160 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     defer if (pend_b) |*f| f.deinit();
     const defer_expand = !m.sync_layers;
 
-    for (0..end_layer) |li| {
-        mb_a.sh.visit = li;
-        mb_b.sh.visit = li;
-        if (comptime build_options.test_seams) if (m.visits_built) |l| try l.append(gpa, li);
-        const eng: ?MicroEngram = if (c.engram.layerAt(li)) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
-        const dspark_slot: ?usize = if (m.drafting(p.st)) blk: {
-            for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
-            break :blk null;
-        } else null;
-        var tgt_a = none;
-        defer w_mod.freeHandle(&tgt_a);
-        var tgt_b = none;
-        defer w_mod.freeHandle(&tgt_b);
+    // On Chunk 0 (`p0 == 0`) with split local Engram, check once before Layer 0 (while TP worker is
+    // idle) whether Chunk 0 is cold. Warm chunks stay on the zero-overhead 2-microbatch lockstep path;
+    // cold large chunks use the 4-quarter convergent schedule (halving cold L1 wait + eliminating Phase-3
+    // solo epilogue `fence_wait`), falling back to 2-half wavefront stagger on smaller cold chunks.
+    const l0: usize = if (c.engram.n > 0) c.engram.layers[0] else end_layer;
+    const next_eng: usize = if (c.engram.n > 1) c.engram.layers[1] else end_layer;
+    const sp_l0_a = if (l0 < end_layer) moe_mod.engramShardFits(ectx, mb_a.len) else null;
+    const sp_l0_b = if (l0 < end_layer) moe_mod.engramShardFits(ectx, mb_b.len) else null;
+    const visits_untracked = if (comptime build_options.test_seams) m.visits_built == null else true;
+    const no_encoder_dspark = blk: {
+        if (!m.drafting(p.st)) break :blk true;
+        for (c.dspark.targets[0..c.dspark.n_targets]) |tl| if (tl < end_layer) break :blk false;
+        break :blk true;
+    };
+    const qplan: ?QuarterPlan = blk: {
+        if (plan_api.current().mode == .dry or p.engram_local_tokens == 0) break :blk null;
+        const pf = p.engram_pf orelse break :blk null;
+        const qp = engramQuarterPlanFor(m, p.st, L, p.span, p.p0, p.img.ctx != null) orelse break :blk null;
+        if (!hasQuarterPrefetch(pf, p.p0, qp)) break :blk null;
+        break :blk qp;
+    };
+    const can_check_cold = p.p0 == 0 and defer_expand and p.st.offload_rt == null and
+        !moe_mod.streamsExperts(&m.experts) and
+        plan_api.current().mode != .dry and
+        p.engram_local_tokens != 0 and p.engram_pf != null and !p.engram_pf.?.covers(p.p0, p.engram_local_tokens) and
+        l0 < end_layer and sp_l0_a != null and sp_l0_b != null and
+        m.hash != null and m.engrams.len > 0 and visits_untracked and no_encoder_dspark;
+    const cold_mb1: bool = if (can_check_cold) try detectColdMb1(m, p, ectx, qplan) else false;
+    const use_quarter_converge = cold_mb1 and qplan != null;
+    const stagger_k: usize = if (cold_mb1 and !use_quarter_converge)
+        encoderStaggerLayers(mb_b.len / sp_l0_b.?.size, l0, next_eng, end_layer)
+    else
+        0;
 
-        const sp_eng_a = if (eng != null) moe_mod.engramShardFits(ectx, mb_a.len) else null;
-        const sp_eng_b = if (eng != null) moe_mod.engramShardFits(ectx, mb_b.len) else null;
-        const fuse_a = defer_expand and pend_a != null and eng == null and dspark_slot == null;
-        const fuse_b = defer_expand and pend_b != null and eng == null and dspark_slot == null;
+    const normal_end = if (use_quarter_converge or stagger_k > 0) l0 else end_layer;
+    for (0..normal_end) |li| {
+        try runEncoderLockstepLayer(m, p, &mb_a, &mb_b, &pend_a, &pend_b, li, qplan, cold_mb1, defer_expand, active, actx, mctx, ectx);
+    }
 
-        // Materialize A before Engram or DSpark needs `mb_a.x`.
-        if (!fuse_a) try landPend(m, &mb_a, &pend_a, active);
-
-        // Overlap sharded Engram allGather(A) behind landPend(B) + B's e.wkv/pack, and allGather(B) behind A's attention.
-        var eng_a: ?EngramFlight = if (sp_eng_a) |sp| try startMicroEngram(m, &mb_a, eng.?, ectx, sp) else null;
-        defer if (eng_a) |*f| f.deinit();
-
-        if (eng_a != null or sp_eng_b != null) try landPend(m, &mb_b, &pend_b, active);
-        var eng_b: ?EngramFlight = if (sp_eng_b) |sp| try startMicroEngram(m, &mb_b, eng.?, ectx, sp) else null;
-        defer if (eng_b) |*f| f.deinit();
-        if (eng_a) |*f| try f.land(ectx, &mb_a.x);
-
-        var fa = if (fuse_a)
-            try microAttnWithPend(m, p, &mb_a, li, &pend_a, active, actx)
-        else
-            try microAttn(m, p, &mb_a, li, if (eng_a == null) eng else null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
-        defer fa.deinit();
-
-        if (!fuse_b) {
-            if (eng_a == null and eng_b == null) try landPend(m, &mb_b, &pend_b, active);
-            if (eng_b) |*f| try f.land(ectx, &mb_b.x);
+    if (use_quarter_converge) {
+        const qp = qplan.?;
+        try runEncoderQuarterConverge(m, p, &mb_a, &mb_b, &pend_a, &pend_b, qp, l0, active, actx, mctx, ectx);
+        for (qp.rejoin_layer + 1..end_layer) |li| {
+            try runEncoderLockstepLayer(m, p, &mb_a, &mb_b, &pend_a, &pend_b, li, qplan, false, defer_expand, active, actx, mctx, ectx);
         }
-        var fb = if (fuse_b)
-            try microAttnWithPend(m, p, &mb_b, li, &pend_b, active, actx)
-        else
-            try microAttn(m, p, &mb_b, li, if (eng_b == null) eng else null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
-        defer fb.deinit();
+    } else if (stagger_k > 0) {
+        const pf = p.engram_pf.?;
+        const nc = m.hash.?.cols();
+        const sp_a = sp_l0_a.?;
+        const sp_b = sp_l0_b.?;
+        const len_a_local = mb_a.len / sp_a.size;
+        const len_b_local = mb_b.len / sp_b.size;
 
-        if (dspark_slot) |t| {
-            var jsc = m.scope();
-            defer jsc.deinit();
-            replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
-        }
-
-        // MoE(A) overlaps Attention(B)'s collective; MoE(B) overlaps MoE(A)'s.
-        // With `defer_expand`, both carry into `li + 1` so `microAttnWithPend` fuses `hcExpand + hcPre`.
-        pend_a = try microFfn(m, &mb_a, li, &fa, active, mctx);
-        pend_b = try microFfn(m, &mb_b, li, &fb, active, mctx);
-
-        // On lazy MLX or sync-layers diagnostics, materialize both microbatches per layer so the lazy graph stays bounded.
-        if (!defer_expand) {
+        // Phase 1: MB0 solo prelude `l0 .. l0 + stagger_k` (`L1 .. L(stagger_k)`).
+        // Runs causally ahead (MB0 reads/writes only `[0, half)`) while NVMe reads MB1's Layer-1 rows.
+        {
+            maybeAheadEngram(m, p);
+            mb_a.sh.visit = l0;
             try landPend(m, &mb_a, &pend_a, active);
+            const rows_a = try loadMicrobatchEngramSpan(m, p, pf, 0, p.p0, len_a_local * nc, false);
+            defer _ = mlx.mlx_array_free(rows_a);
+            var eng_a = try EngramFlight.start(m, ectx, &m.engrams[0], mb_a.x, rows_a, sp_a);
+            defer eng_a.deinit();
             try landPend(m, &mb_b, &pend_b, active);
-            var ev: std.ArrayList(A) = .empty;
-            defer ev.deinit(gpa);
-            try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre, mb_b.x, mb_b.cpre });
-            if (dspark_slot) |t| try ev.append(gpa, p.targets[t]);
-            try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
-            try evalAll(ev.items);
+            try eng_a.land(ectx, &mb_a.x);
+            var fa = try microAttn(m, p, &mb_a, l0, null, null, actx, ectx);
+            defer fa.deinit();
+            pend_a = try microFfn(m, &mb_a, l0, &fa, active, mctx);
+        }
+        for (l0 + 1..l0 + stagger_k) |li_a| {
+            try stepMicroSolo(m, p, &mb_a, &pend_a, li_a, active, actx, mctx, ectx);
+        }
+
+        // Phase 2: Wavefront interleaved `(li_a = l0 + stagger_k + s, li_b = l0 + s)` keeping 100%
+        // GPU||RDMA overlap across all remaining layers (both MB0 and MB1 remain strictly monotonic).
+        const wave_steps = end_layer - (l0 + stagger_k);
+        for (0..wave_steps) |s| {
+            const li_a = l0 + stagger_k + s;
+            const li_b = l0 + s;
+            maybeAheadEngram(m, p);
+            mb_a.sh.visit = li_a;
+            mb_b.sh.visit = li_b;
+            const eng_a_ei = c.engram.layerAt(li_a);
+            const eng_b_ei = c.engram.layerAt(li_b);
+
+            if (eng_a_ei != null) {
+                const ei_a = eng_a_ei.?;
+                try landPend(m, &mb_a, &pend_a, active);
+                const rows_a = try loadMicrobatchEngramSpan(m, p, pf, ei_a, p.p0, len_a_local * nc, false);
+                defer _ = mlx.mlx_array_free(rows_a);
+                var eng_a = try EngramFlight.start(m, ectx, &m.engrams[ei_a], mb_a.x, rows_a, sp_a);
+                defer eng_a.deinit();
+
+                try landPend(m, &mb_b, &pend_b, active);
+                var eng_b: ?EngramFlight = null;
+                defer if (eng_b) |*f| f.deinit();
+                if (eng_b_ei) |ei_b| {
+                    const rows_b = try loadMicrobatchEngramSpan(m, p, pf, ei_b, p.p0 + len_a_local, len_b_local * nc, true);
+                    defer _ = mlx.mlx_array_free(rows_b);
+                    eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei_b], mb_b.x, rows_b, sp_b);
+                }
+
+                try eng_a.land(ectx, &mb_a.x);
+                var fa = try microAttn(m, p, &mb_a, li_a, null, null, actx, ectx);
+                defer fa.deinit();
+
+                if (eng_b) |*f| try f.land(ectx, &mb_b.x);
+                var fb = try microAttn(m, p, &mb_b, li_b, null, null, actx, ectx);
+                defer fb.deinit();
+
+                pend_a = try microFfn(m, &mb_a, li_a, &fa, active, mctx);
+                pend_b = try microFfn(m, &mb_b, li_b, &fb, active, mctx);
+            } else if (eng_b_ei) |ei_b| {
+                // Keep FIFO TP collective order: await `pend_a` (and launch `fa`), then await `pend_b`,
+                // overlap `eng_b` allGather behind `fa`, then launch `fb`, `microFfn(A)`, `microFfn(B)`.
+                var fa = if (pend_a != null)
+                    try microAttnWithPend(m, p, &mb_a, li_a, &pend_a, active, actx)
+                else
+                    try microAttn(m, p, &mb_a, li_a, null, null, actx, ectx);
+                defer fa.deinit();
+
+                try landPend(m, &mb_b, &pend_b, active);
+                const rows_b = try loadMicrobatchEngramSpan(m, p, pf, ei_b, p.p0 + len_a_local, len_b_local * nc, true);
+                defer _ = mlx.mlx_array_free(rows_b);
+                var eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei_b], mb_b.x, rows_b, sp_b);
+                defer eng_b.deinit();
+                try eng_b.land(ectx, &mb_b.x);
+
+                var fb = try microAttn(m, p, &mb_b, li_b, null, null, actx, ectx);
+                defer fb.deinit();
+
+                pend_a = try microFfn(m, &mb_a, li_a, &fa, active, mctx);
+                pend_b = try microFfn(m, &mb_b, li_b, &fb, active, mctx);
+            } else {
+                try stepMicroPair(m, p, &mb_a, &pend_a, li_a, &mb_b, &pend_b, li_b, active, actx, mctx, ectx);
+            }
+        }
+
+        // Phase 3: MB1 solo epilogue `end_layer - stagger_k .. end_layer` (FIFO collective order
+        // drains `pend_a` before MB1's final epilogue `pend_b` lands, then both join after the loop).
+        for (end_layer - stagger_k..end_layer) |li_b| {
+            if (c.engram.layerAt(li_b)) |ei_b| {
+                maybeAheadEngram(m, p);
+                mb_b.sh.visit = li_b;
+                try landPend(m, &mb_b, &pend_b, active);
+                const rows_b = try loadMicrobatchEngramSpan(m, p, pf, ei_b, p.p0 + len_a_local, len_b_local * nc, true);
+                defer _ = mlx.mlx_array_free(rows_b);
+                var eng_b = try EngramFlight.start(m, ectx, &m.engrams[ei_b], mb_b.x, rows_b, sp_b);
+                defer eng_b.deinit();
+                try eng_b.land(ectx, &mb_b.x);
+                try stepMicroSolo(m, p, &mb_b, &pend_b, li_b, active, actx, mctx, ectx);
+            } else {
+                try stepMicroSolo(m, p, &mb_b, &pend_b, li_b, active, actx, mctx, ectx);
+            }
         }
     }
 
@@ -3291,6 +4183,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         try tapInput(m, li, .dspark_in, try sc.astype(mean, m.act));
     }
     if (m.cfg.engram.layerAt(li)) |ei| if (ei + 1 == m.engrams.len and plan_api.current().mode != .dry) aheadEngram(m, p) catch {};
+    maybeAheadEngram(m, p);
     const c = &m.cfg;
     if (m.drafting(p.st)) for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) {
         if (p.targets[t].ctx != null) {
@@ -3324,6 +4217,45 @@ pub fn residentRidesCB(layers: usize, li: usize, rows: usize) bool {
 
 const RouteStats = types.RouteStats;
 
+/// Pure host-testable eligibility check for deferring layer `li`'s FFN `hcExpand` into layer `li + 1`'s
+/// attention `hcStageFastEx` (eliminating a standalone `hcExpand` dispatch + `[L, 4, D]` DRAM roundtrip).
+/// Safe across `L == 1..NARROW_ROWS` (`hcStageFastEx` uses `RBLK = @min(L, 8) = 1` at `L == 1`, precompiled
+/// in `sushi.metallib` and bit-exact on `x1`/`h`) and with `activePassFixed() != null` (`adoptFixedStream`
+/// writes fresh `out.x`/`out.pre` into the sole opposite ping-pong slot `pf.x[x_turn ^ 1]`/`pf.cpre[cpre_turn ^ 1]`
+/// while `p.pend_ex` holds fresh `{y, post, comb}` consumed by `li + 1`'s `hcStageFastEx` without aliasing `pf`).
+/// Requires `spec_ring_empty` so an earlier speculative miss rollback can never leave stale `p.pend_ex`.
+pub const DeferExpandGate = struct {
+    tp_on: bool,
+    has_loop: bool,
+    li: usize,
+    layers: usize,
+    spec_on: bool,
+    spec_ring_empty: bool,
+    rows: usize,
+    piped: bool,
+    wait: bool,
+    has_trace: bool,
+    has_tap: bool,
+    has_width_probe: bool,
+    has_prof: bool,
+    has_img: bool,
+    next_has_engram: bool,
+    next_is_dspark_target: bool,
+    next_is_ced_replay: bool,
+    fused: bool,
+    next_hc_mix_ok: bool,
+    dim_mod32_ok: bool,
+    next_stage_fast_fits: bool,
+};
+
+pub fn canDeferExpand(g: DeferExpandGate) bool {
+    return g.tp_on and !g.has_loop and g.li + 1 < g.layers and !g.spec_on and g.spec_ring_empty and
+        g.rows >= 1 and g.rows <= NARROW_ROWS and !g.piped and !g.wait and
+        !g.has_trace and !g.has_tap and !g.has_width_probe and !g.has_prof and !g.has_img and
+        !g.next_has_engram and !g.next_is_dspark_target and !g.next_is_ced_replay and
+        g.fused and g.next_hc_mix_ok and g.dim_mod32_ok and g.next_stage_fast_fits;
+}
+
 fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
     if (p.tail) |t| if (li == m.ced_split.?) {
@@ -3350,14 +4282,34 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         p.sh.img = p.img;
         if (w_mod.shared().width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
-        const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
-            !piped and !wait and m.trace == null and m.tap == null and w_mod.shared().width_probe == null and
-            prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
-            !(m.drafting(p.st) and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
-            m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
-            kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
+        const has_next = li + 1 < m.cfg.layers;
+        const can_defer = canDeferExpand(.{
+            .tp_on = tp.on(),
+            .has_loop = m.loop != null,
+            .li = li,
+            .layers = m.cfg.layers,
+            .spec_on = p.sh.spec_on,
+            .spec_ring_empty = p.spec_ring.isEmpty(),
+            .rows = L,
+            .piped = piped,
+            .wait = wait,
+            .has_trace = m.trace != null,
+            .has_tap = m.tap != null,
+            .has_width_probe = w_mod.shared().width_probe != null,
+            .has_prof = prof(m, L) != null,
+            .has_img = p.img.ctx != null,
+            .next_has_engram = has_next and m.cfg.engram.layerAt(li + 1) != null,
+            .next_is_dspark_target = has_next and m.drafting(p.st) and m.cfg.isDsparkTarget(li + 1),
+            .next_is_ced_replay = m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?,
+            .fused = m.fused,
+            .next_hc_mix_ok = has_next and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult,
+            .dim_mod32_ok = dim(p.x, 2) % 32 == 0,
+            .next_stage_fast_fits = has_next and kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base }),
+        });
         const dst_x: ?A = if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS) pf.x[p.x_turn ^ 1] else null else null;
         const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer, dst_x);
+        var next_pend_ex = out.pend_ex;
+        errdefer if (next_pend_ex) |ex| ex.deinit();
         if (p.pend_ex) |ex| {
             ex.deinit();
             p.pend_ex = null;
@@ -3366,13 +4318,16 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         p.sh.spec = null;
         if (m.activePassFixed() != null and L <= NARROW_ROWS) {
             try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, out.x, out.pre, sc.s);
+            p.pend_ex = next_pend_ex;
+            next_pend_ex = null;
             if (new_unres) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &p.unres_turn, u, sc.s);
         } else {
             _ = mlx.mlx_array_free(p.x);
             _ = mlx.mlx_array_free(p.cpre);
             p.x = out.x;
             p.cpre = out.pre;
-            p.pend_ex = out.pend_ex;
+            p.pend_ex = next_pend_ex;
+            next_pend_ex = null;
         }
     }
     if (new_unres) |u| try ev.append(gpa, u.idx);
@@ -3587,6 +4542,77 @@ pub fn extendVision(m: *Model, ids: []const u32, want: Want, span: usize, vision
     return extendAhead(m, ids, want, span, vision, &.{});
 }
 
+/// Starts the Engram prefetch for `extendAhead` before `beginPassWith` builds embeddings,
+/// `startStreams`, `evalAll`/`submitAll`, and `setBos`, overlapping SSD reads behind pass setup
+/// as well as Layer 0. Leaves carried lookahead (`m.engram_ahead != null`) and vision passes to
+/// `prefetchEngram`.
+fn prefetchExtendEarly(m: *Model, st: *const State, ids: []const u32, span: usize, vision: ?VisionRows) !?*engram.Prefetch {
+    if (plan_api.current().mode == .dry or m.engram_ahead != null or m.engrams.len == 0 or
+        ids.len == 0 or vision != null or (!m.decode_engram_ahead and ids.len <= NARROW_ROWS)) return null;
+    const hs = &(m.hash orelse return null);
+    const nc = hs.cols();
+    const stride = hs.n_layers * nc;
+
+    var stack_comp: [NARROW_ROWS]u32 = undefined;
+    const heap_comp = if (ids.len > stack_comp.len) try m.gpa.alloc(u32, ids.len) else null;
+    defer if (heap_comp) |c| m.gpa.free(c);
+    const comp = heap_comp orelse stack_comp[0..ids.len];
+    for (ids, comp) |t, *o| o.* = m.compressedId(t);
+
+    var stack_rows: [NARROW_ROWS * cfg_mod.max_engram * engram.MAX_COLS]u32 = undefined;
+    const total_ids = ids.len * stride;
+    const heap_rows = if (total_ids > stack_rows.len) try m.gpa.alloc(u32, total_ids) else null;
+    defer if (heap_rows) |r| m.gpa.free(r);
+    const rows = heap_rows orelse stack_rows[0..total_ids];
+    hs.rows(st.hist.items, comp, rows);
+
+    var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
+    for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
+
+    if (ids.len <= NARROW_ROWS) {
+        var all_cached = true;
+        var stack_mine: [NARROW_ROWS * engram.MAX_COLS]u32 = undefined;
+        for (m.engrams, 0..) |*e, ei| {
+            const cache = e.table.cache orelse {
+                all_cached = false;
+                break;
+            };
+            const mine = stack_mine[0 .. ids.len * nc];
+            for (0..ids.len) |t| @memcpy(mine[t * nc ..][0..nc], rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
+            if (!cache.hasAll(mine)) {
+                all_cached = false;
+                break;
+            }
+        }
+        if (all_cached) return null;
+        return try engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = st.n, .len = ids.len, .ids = rows }}, nc, ids.len);
+    }
+
+    // Wide chunk: match `engramLocalSlices` / `prefetchEngram` partitioning exactly.
+    if (engramQuarterPlanFor(m, st, ids.len, span, st.n, vision != null)) |qp| {
+        return try startQuarterPrefetch(m, tables[0..m.engrams.len], rows, st.n, hs.n_layers, nc, qp);
+    }
+    var slice_buf: [2][2]usize = undefined;
+    const slices = engramLocalSlicesFor(m, ids.len, span, projection.shared().spans.len == 0 and st.verify == null, &slice_buf);
+    const sharded_ex = if (slices != null) null else engram.tpShardExchange(ids.len);
+    if (sharded_ex) |ex| {
+        return try engram.Prefetch.startSharded(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = st.n, .len = ids.len, .ids = rows }}, nc, ids.len, ex);
+    }
+    const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, rows, stride, sl) else rows;
+    defer if (slices != null) m.gpa.free(want_rows);
+    if (slices) |sl| if (sl.len == 2) {
+        const len_a = sl[0][1] - sl[0][0];
+        const len_b = sl[1][1] - sl[1][0];
+        const specs = [_]engram.Prefetch.Spec{
+            .{ .at = st.n, .len = len_a, .ids = want_rows[0 .. len_a * stride] },
+            .{ .at = st.n + len_a, .len = len_b, .ids = want_rows[len_a * stride ..] },
+        };
+        return try engram.Prefetch.startLayerMajor(m.engram_pool, m.gpa, tables[0..m.engrams.len], &specs, nc, @max(len_a, len_b), true);
+    };
+    const read_tokens = if (slices) |sl| sliceTokens(sl) else ids.len;
+    return try engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = st.n, .len = read_tokens, .ids = want_rows }}, nc, read_tokens);
+}
+
 /// `extendVision` of a prefill chunk whose request goes on with the tokens `ahead`: their Engram rows are read while
 /// this chunk runs, and the next pass starts with them when it is that chunk. Any other pass reads its own.
 pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision: ?VisionRows, ahead: []const u32) !A {
@@ -3597,7 +4623,12 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     const st = try ensureState(m);
     transient_peak.begin();
     defer transient_peak.end(if (st.verify != null) .verify else if (ids.len > NARROW_ROWS) .prefill_chunk else .decode, ids.len, null);
-    var pass = try beginPassWith(m, st, ids, st.n, span, vision);
+    const early = prefetchExtendEarly(m, st, ids, span, vision) catch null;
+    var pass = beginPassWith(m, st, ids, st.n, span, vision) catch |err| {
+        if (early) |pf| pf.finish();
+        return err;
+    };
+    pass.engram_pf = early;
     defer pass.deinit(m.gpa);
     try adoptInitialPassFixed(m, &pass);
     pass.ahead = ahead;
@@ -3638,10 +4669,11 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or (!m.decode_engram_ahead and p.ids.len <= NARROW_ROWS)) return;
     const sharded_ex = if (slices != null) null else engram.tpShardExchange(p.ids.len);
-    const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
+    const stride = hs.n_layers * hs.cols();
+    const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, stride, sl) else p.rows;
     defer if (slices != null) m.gpa.free(want_rows);
     const read_tokens = if (slices != null) p.engram_local_tokens else p.ids.len;
-    if (carried) |pf| if (pf.matches(p.p0, want_rows) and pf.spanLen() >= read_tokens and (pf.isSharded() == (sharded_ex != null))) {
+    if (carried) |pf| if (matchesCarriedEngram(pf, p.p0, want_rows, slices, stride, read_tokens, sharded_ex != null)) {
         adopted = true;
         p.engram_pf = pf;
         m.engram_ahead_used += 1;
@@ -3671,15 +4703,31 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
         }
         var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
         for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
-        p.engram_pf = if (sharded_ex) |ex|
-            try engram.Prefetch.startSharded(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = p.ids.len, .ids = p.rows }}, hs.cols(), p.ids.len, ex)
-        else
-            try engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = read_tokens, .ids = want_rows }}, hs.cols(), read_tokens);
+        if (sharded_ex) |ex| {
+            p.engram_pf = try engram.Prefetch.startSharded(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = p.ids.len, .ids = p.rows }}, hs.cols(), p.ids.len, ex);
+        } else if (engramQuarterPlanFor(m, p.st, p.ids.len, p.span, p.p0, p.img.ctx != null)) |qp| {
+            p.engram_pf = try startQuarterPrefetch(m, tables[0..m.engrams.len], p.rows, p.p0, hs.n_layers, hs.cols(), qp);
+        } else if (slices != null and slices.?.len == 2) {
+            const sl = slices.?;
+            const len_a = sl[0][1] - sl[0][0];
+            const len_b = sl[1][1] - sl[1][0];
+            const specs = [_]engram.Prefetch.Spec{
+                .{ .at = p.p0, .len = len_a, .ids = want_rows[0 .. len_a * stride] },
+                .{ .at = p.p0 + len_a, .len = len_b, .ids = want_rows[len_a * stride ..] },
+            };
+            // Layer-major priority: reads Layer 1 MB0, then Layer 1 MB1, then Layer 14 MB0/MB1,
+            // so MB0 starts Layer 1 GPU compute as soon as its half lands instead of waiting for MB1.
+            p.engram_pf = try engram.Prefetch.startLayerMajor(m.engram_pool, m.gpa, tables[0..m.engrams.len], &specs, hs.cols(), @max(len_a, len_b), true);
+        } else {
+            // Priority (`imminent = true` on table 0): gives c=1 plain (24 rows) and c=1 mtp_verify
+            // (96-144 rows) parallel NVMe queue depth instead of 4-thread serial reads, and jumps
+            // ahead of any normal warm/ahead job queued on the shared pool.
+            p.engram_pf = try engram.Prefetch.startPriority(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = read_tokens, .ids = want_rows }}, hs.cols(), read_tokens);
+        }
     }
     if (p.engram_pf) |pf| {
-        if (pf.isSharded()) {
-            for (m.engrams, 0..) |_, ei| p.engram_inputs[ei] = try pf.exchangeInput(p.p0, ei, 0);
-        }
+        // Do NOT synchronously block on `pf.exchangeInput` before Layer 0: let Layer 0 GPU compute
+        // overlap Table 0 NVMe reads and run `exchangeInput` lazily at Layer 1 / Layer 14 in `takeEngram`.
         if (pf.finished()) aheadEngram(m, p) catch {};
     }
 }
@@ -3708,7 +4756,9 @@ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
     const mine0 = all_rows[0..nc];
     if (cache.hasAll(mine0)) return;
     const tables = [_]*const engram.Table{&e0.table};
-    m.draft_engram_warm = engram.Prefetch.startWithPool(pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
+    // Priority (`imminent = true`) fans all 24 rows across parallel threads so the warm finishes
+    // in ~0.25 ms inside `draftPass` instead of holding `PoolCore.part_busy` into `verify`.
+    m.draft_engram_warm = engram.Prefetch.startPriority(pool, m.gpa, &tables, &.{.{ .at = st.n, .len = 1, .ids = mine0 }}, nc, 1) catch null;
 }
 
 /// Starts reading the rows of `p.ahead` (a chunk of the request after this one) once this pass's own are in RAM, so they
@@ -3732,8 +4782,19 @@ fn aheadEngram(m: *Model, p: *Pass) !void {
     m.dropAhead();
     var slice_buf: [2][2]usize = undefined;
     if (engramLocalSlices(m, p, comp.len, p.span, &slice_buf)) |sl| {
-        const mine = try engram.Prefetch.sliceIds(gpa, rows, hs.n_layers * hs.cols(), sl);
+        const stride = hs.n_layers * hs.cols();
+        const mine = try engram.Prefetch.sliceIds(gpa, rows, stride, sl);
         defer gpa.free(mine);
+        if (sl.len == 2) {
+            const len_a = sl[0][1] - sl[0][0];
+            const len_b = sl[1][1] - sl[1][0];
+            const specs = [_]engram.Prefetch.Spec{
+                .{ .at = p.st.hist.items.len, .len = len_a, .ids = mine[0 .. len_a * stride] },
+                .{ .at = p.st.hist.items.len + len_a, .len = len_b, .ids = mine[len_a * stride ..] },
+            };
+            m.engram_ahead = try engram.Prefetch.startLayerMajor(m.engram_pool, gpa, tables[0..m.engrams.len], &specs, hs.cols(), @max(len_a, len_b), false);
+            return;
+        }
         const tokens = sliceTokens(sl);
         m.engram_ahead = try engram.Prefetch.startWithPool(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p.st.hist.items.len, .len = tokens, .ids = mine }}, hs.cols(), tokens);
         return;
@@ -3766,7 +4827,8 @@ pub fn cedRows(m: *const Model, st: *const State, L: usize, want: Want) ?usize {
 /// keys) every later layer reads.
 pub fn cedCompress(sc: *Scope, m: *Model, p: *Pass, li: usize) !void {
     const ly = &m.layers[li];
-    const pa = try w_mod.hcPre(sc, &m.cfg, m.fused, m.hc_mix_nax, p.x, null, p.cpre, &ly.hc_attn, ly.attn_norm);
+    const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
+    const pa = try w_mod.hcPre(sc, &m.cfg, m.fused, m.hc_mix_nax, p.x, in_ex, p.cpre, &ly.hc_attn, ly.attn_norm);
     try mla.compress(sc, m.attnCtx(), p.st, li, pa.h, p.p0, none, &p.sh, null);
 }
 
@@ -3963,4 +5025,67 @@ comptime {
     wide.add(4, &.{ 1, 385, 1, 1 });
     if (wide.visits != 1 or wide.total_slots != 4 or wide.unique_experts != 2 or wide.hits[1] != 2)
         @compileError("count valid experts above 383 and reject invalid visits atomically");
+}
+
+comptime {
+    const base: DeferExpandGate = .{
+        .tp_on = true,
+        .has_loop = false,
+        .li = 0,
+        .layers = 40,
+        .spec_on = false,
+        .spec_ring_empty = true,
+        .rows = 1,
+        .piped = false,
+        .wait = false,
+        .has_trace = false,
+        .has_tap = false,
+        .has_width_probe = false,
+        .has_prof = false,
+        .has_img = false,
+        .next_has_engram = false,
+        .next_is_dspark_target = false,
+        .next_is_ced_replay = false,
+        .fused = true,
+        .next_hc_mix_ok = true,
+        .dim_mod32_ok = true,
+        .next_stage_fast_fits = true,
+    };
+    if (!canDeferExpand(base)) @compileError("canDeferExpand must allow L == 1");
+    var narrow_hi = base;
+    narrow_hi.rows = NARROW_ROWS;
+    if (!canDeferExpand(narrow_hi)) @compileError("canDeferExpand must allow L == NARROW_ROWS");
+    var wide_rows = base;
+    wide_rows.rows = NARROW_ROWS + 1;
+    if (canDeferExpand(wide_rows)) @compileError("canDeferExpand must reject L > NARROW_ROWS");
+    var zero_rows = base;
+    zero_rows.rows = 0;
+    if (canDeferExpand(zero_rows)) @compileError("canDeferExpand must reject L == 0");
+    var last = base;
+    last.li = 39;
+    if (canDeferExpand(last)) @compileError("canDeferExpand must reject final layer");
+    var loop_g = base;
+    loop_g.has_loop = true;
+    if (canDeferExpand(loop_g)) @compileError("canDeferExpand must reject active loop");
+    var ring_busy = base;
+    ring_busy.spec_ring_empty = false;
+    if (canDeferExpand(ring_busy)) @compileError("canDeferExpand must reject non-empty spec_ring");
+}
+
+comptime {
+    if (quarterConvergeK(2048, 1, 14, 20) != 4) @compileError("8192-tok TP2 cold Chunk 0 must use 4-quarter K0=4 (rejoin L11)");
+    if (quarterConvergeK(1286, 1, 14, 20) != 4) @compileError("4876-tok TP2 cold Chunk 0 must use 4-quarter K0=4 (rejoin L11)");
+    if (quarterConvergeK(512, 1, 14, 20) != 2) @compileError("medium TP2 cold Chunk 0 must use 4-quarter K0=2 (rejoin L6)");
+    if (quarterConvergeK(256, 1, 14, 20) != 0) @compileError("small Chunk 0 must skip 4-quarter split");
+    if (quarterConvergeK(2048, 1, 12, 20) != 4) @compileError("rejoin L11 < L12 must still allow K0=4");
+    if (quarterConvergeK(2048, 1, 11, 20) != 2) @compileError("K0=4 must clamp to K0=2 when next_eng <= 11");
+    if (quarterConvergeK(2048, 1, 6, 20) != 0) @compileError("K0=2 must disable when next_eng <= 6");
+    if (encoderStaggerLayers(2048, 1, 14, 32) != 5) @compileError("8192-tok TP2 cold Chunk 0 must stagger 5 layers");
+    if (encoderStaggerLayers(1219, 1, 14, 32) != 4) @compileError("4876-tok TP2 cold Chunk 0 must stagger 4 layers");
+    if (encoderStaggerLayers(512, 1, 14, 32) != 2) @compileError("medium TP2 cold Chunk 0 must stagger 2 layers");
+    if (encoderStaggerLayers(128, 1, 14, 32) != 0) @compileError("small Chunk 0 must not stagger");
+    if (encoderStaggerLayers(2048, 1, 3, 32) != 2) @compileError("stagger must clamp below next Engram layer");
+    if (encoderStaggerLayers(2048, 1, 2, 32) != 0) @compileError("stagger must disable when max_k < 2");
+    if (encoderStaggerLayers(2048, 1, 14, 4) != 2) @compileError("stagger must leave >= 1 interleaved wavefront step");
+    if (encoderStaggerLayers(2048, 1, 14, 3) != 0) @compileError("stagger must disable when end_layer leaves < 2");
 }

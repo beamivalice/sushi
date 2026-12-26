@@ -435,15 +435,15 @@ pub fn g2UnifiedEpilogue(comptime is_pair: bool, comptime nsg: bool) []const u8 
         \\
     ;
     return
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (sg == 0u && lane < 4u * m * uint(OTPT)) {
-        \\  const uint to = lane >> 2u;
-        \\  const uint j = (uint(OTPT) == 1u) ? to : (uint(OTPT) == 2u ? (to >> 1u) : (to / uint(OTPT)));
-        \\  const uint o = (uint(OTPT) == 1u) ? 0u : (uint(OTPT) == 2u ? (to & 1u) : (to % uint(OTPT)));
-        \\  const uint q = lane & 3u;
-        \\  const uint mj = (j == 0u) ? members[0] : members[1];
-        \\  const threadgroup float *p = partial + to * 16u + q * 4u;
-        \\
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane < 4u * m * uint(OTPT)) {
+    \\  const uint to = lane >> 2u;
+    \\  const uint j = (uint(OTPT) == 1u) ? to : (uint(OTPT) == 2u ? (to >> 1u) : (to / uint(OTPT)));
+    \\  const uint o = (uint(OTPT) == 1u) ? 0u : (uint(OTPT) == 2u ? (to & 1u) : (to % uint(OTPT)));
+    \\  const uint q = lane & 3u;
+    \\  const uint mj = (j == 0u) ? members[0] : members[1];
+    \\  const threadgroup float *p = partial + to * 16u + q * 4u;
+    \\
     ++ sg_sum ++ store ++ "}\n";
 }
 
@@ -1744,9 +1744,26 @@ fn had4Net(comptime v: []const u8) []const u8 {
     return "{ const float s0 = " ++ v ++ ".x + " ++ v ++ ".y, s1 = " ++ v ++ ".x - " ++ v ++ ".y, s2 = " ++ v ++ ".z + " ++ v ++ ".w, s3 = " ++ v ++ ".z - " ++ v ++ ".w;\n" ++
         v ++ " = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3); }\n" ++
         "for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {\n" ++
-        "  const float4 p = float4(simd_shuffle_xor(" ++ v ++ ".x, bit), simd_shuffle_xor(" ++ v ++ ".y, bit), simd_shuffle_xor(" ++ v ++ ".z, bit), simd_shuffle_xor(" ++ v ++ ".w, bit));\n" ++
+        "  const float4 p = simd_shuffle_xor(" ++ v ++ ", bit);\n" ++
+        "  " ++ v ++ " = ((lane & bit) == 0u) ? (" ++ v ++ " + p) : (p - " ++ v ++ ");\n" ++
+        "}\n";
+}
+
+/// `H_8` over a lane's eight contiguous elements (`v0`, `v1`), then `H_16` across 16-lane halves
+/// (`lanes 0..15` and `16..31` process two independent 128-element blocks in parallel): exact same
+/// bit 0..6 butterfly order and floating-point operand pairs as `had4Net`, so every output is bit-exact.
+fn had8Net(comptime v0: []const u8, comptime v1: []const u8) []const u8 {
+    return "{ const float s0 = " ++ v0 ++ ".x + " ++ v0 ++ ".y, s1 = " ++ v0 ++ ".x - " ++ v0 ++ ".y, s2 = " ++ v0 ++ ".z + " ++ v0 ++ ".w, s3 = " ++ v0 ++ ".z - " ++ v0 ++ ".w;\n" ++
+        "  " ++ v0 ++ " = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3); }\n" ++
+        "{ const float s0 = " ++ v1 ++ ".x + " ++ v1 ++ ".y, s1 = " ++ v1 ++ ".x - " ++ v1 ++ ".y, s2 = " ++ v1 ++ ".z + " ++ v1 ++ ".w, s3 = " ++ v1 ++ ".z - " ++ v1 ++ ".w;\n" ++
+        "  " ++ v1 ++ " = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3); }\n" ++
+        "{ const float4 t = " ++ v0 ++ "; " ++ v0 ++ " = t + " ++ v1 ++ "; " ++ v1 ++ " = t - " ++ v1 ++ "; }\n" ++
+        "for (ushort bit = 1u; bit <= 8u; bit <<= 1u) {\n" ++
         "  const bool lower = (lane & bit) == 0u;\n" ++
-        "  " ++ v ++ " = lower ? " ++ v ++ " + p : p - " ++ v ++ ";\n" ++
+        "  const float4 p0 = simd_shuffle_xor(" ++ v0 ++ ", bit);\n" ++
+        "  " ++ v0 ++ " = lower ? (" ++ v0 ++ " + p0) : (p0 - " ++ v0 ++ ");\n" ++
+        "  const float4 p1 = simd_shuffle_xor(" ++ v1 ++ ", bit);\n" ++
+        "  " ++ v1 ++ " = lower ? (" ++ v1 ++ " + p1) : (p1 - " ++ v1 ++ ");\n" ++
         "}\n";
 }
 
@@ -1778,48 +1795,336 @@ fn i8QuantStore4(
         "}\n";
 }
 
+/// 16-lane INT8 quantize + `uint2` (`char8`, 8B) store for two independent 128-element blocks per SG
+/// (`sub_lane = lane & 15u`, `block = block_x * 2u + (lane >> 4u)`). Uses order-preserving unsigned max
+/// over IEEE-754 `abs(float)` bits so NaN/Inf are never dropped and finite maxima are bit-exact.
+fn i8QuantStore8(
+    comptime out_name: []const u8,
+    comptime scale_name: []const u8,
+    comptime dim: []const u8,
+    comptime out_idx: []const u8,
+    comptime pre_scaled_expr: []const u8,
+) []const u8 {
+    return "{\n" ++
+        "  const uint4 b4 = max(as_type<uint4>(metal::abs(g0)), as_type<uint4>(metal::abs(g1)));\n" ++
+        "  uint bits = max(max(b4.x, b4.y), max(b4.z, b4.w));\n" ++
+        "  bits = max(bits, simd_shuffle_xor(bits, 1u));\n" ++
+        "  bits = max(bits, simd_shuffle_xor(bits, 2u));\n" ++
+        "  bits = max(bits, simd_shuffle_xor(bits, 4u));\n" ++
+        "  bits = max(bits, simd_shuffle_xor(bits, 8u));\n" ++
+        "  const bool fin = bits < 0x7f800000u;\n" ++
+        "  const float m = as_type<float>(bits);\n" ++
+        "  const bool pre = " ++ pre_scaled_expr ++ ";\n" ++
+        "  const bool tiny = fin && !pre && (m > 0.0f) && (m < 0x1.0p-110f);\n" ++
+        "  const float mu = tiny ? (m * 0x1.0p64f) : m;\n" ++
+        "  const float inv = (fin && mu > 0.0f) ? (127.0f / mu) : 0.0f;\n" ++
+        "  if (tiny) { g0 *= 0x1.0p64f; g1 *= 0x1.0p64f; }\n" ++
+        "  const char4 c0 = char4(clamp(int4(metal::rint(g0 * inv)), int4(-127), int4(127)));\n" ++
+        "  const char4 c1 = char4(clamp(int4(metal::rint(g1 * inv)), int4(-127), int4(127)));\n" ++
+        "  *(device uint2 *)(" ++ out_name ++ " + " ++ out_idx ++ ") = uint2(as_type<uint>(c0), as_type<uint>(c1));\n" ++
+        "  if (sub_lane == 0u) {\n" ++
+        "    const float st = mu * (sc / 127.0f);\n" ++
+        "    " ++ scale_name ++ "[(size_t)slot * (size_t)(uint(" ++ dim ++ ") / 128u) + block] = fin ? ((mu > 0.0f && (pre || tiny)) ? -st : st) : NAN;\n" ++
+        "  }\n" ++
+        "}\n";
+}
+
 /// One bf16 element of a pre-scaled (`2^64` up) block as `i8Load4Block` builds it, from raw bits `u` and `a = u & 0x7fff`.
 fn bf16PreScaled(comptime u: []const u8, comptime a: []const u8) []const u8 {
     return "((" ++ a ++ " == 0u) ? 0.0f : ((" ++ a ++ " < 0x0080u) ? (((" ++ u ++ " & 0x8000u) ? -1.0f : 1.0f) * float(" ++ a ++ ") * 0x1.0p-69f) : as_type<float>((" ++ u ++ " + 0x2000u) << 16u)))";
 }
 
-/// `PREFILL_PAIR_PREP_I8_BASE` with a PSO-specialized token-order arm (`TOPK >= 65536`, as `PREFILL_PAIR_PREP_SOURCE`):
-/// one coalesced 64-bit load of a token row's lane slice, `H_4` then `H_32`, and a 32-bit `char4` store per pick.
+/// Coalesced 16B (`uint4`) load of 8 bf16 activations per lane (`2` independent 128-element blocks per SG)
+/// with per-block `x_pre` subnormal pre-scale detection; bit-exact with `i8Load4Block`.
+fn bf16Unpack8(comptime x_ptr: []const u8, comptime row_expr: []const u8, comptime idim_expr: []const u8, comptime base_expr: []const u8) []const u8 {
+    return "float4 xv0, xv1;\n" ++
+        "bool x_pre;\n" ++
+        "{\n" ++
+        "  const uint4 xu = *(const device uint4 *)((const device ushort *)" ++ x_ptr ++ " + (size_t)(" ++ row_expr ++ ") * (size_t)(" ++ idim_expr ++ ") + " ++ base_expr ++ ");\n" ++
+        "  const uint4 am = max(xu & 0x7FFFu, (xu >> 16u) & 0x7FFFu);\n" ++
+        "  uint max_ab = max(max(am.x, am.y), max(am.z, am.w));\n" ++
+        "  max_ab = max(max_ab, simd_shuffle_xor(max_ab, 1u));\n" ++
+        "  max_ab = max(max_ab, simd_shuffle_xor(max_ab, 2u));\n" ++
+        "  max_ab = max(max_ab, simd_shuffle_xor(max_ab, 4u));\n" ++
+        "  max_ab = max(max_ab, simd_shuffle_xor(max_ab, 8u));\n" ++
+        "  x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+        "  if (!x_pre) {\n" ++
+        "    xv0 = as_type<float4>(uint4(xu.x << 16u, xu.x & 0xFFFF0000u, xu.y << 16u, xu.y & 0xFFFF0000u));\n" ++
+        "    xv1 = as_type<float4>(uint4(xu.z << 16u, xu.z & 0xFFFF0000u, xu.w << 16u, xu.w & 0xFFFF0000u));\n" ++
+        "  } else {\n" ++
+        "    const uint u0 = xu.x & 0xFFFFu, u1 = xu.x >> 16u, u2 = xu.y & 0xFFFFu, u3 = xu.y >> 16u;\n" ++
+        "    const uint u4 = xu.z & 0xFFFFu, u5 = xu.z >> 16u, u6 = xu.w & 0xFFFFu, u7 = xu.w >> 16u;\n" ++
+        "    const uint a0 = u0 & 0x7FFFu, a1 = u1 & 0x7FFFu, a2 = u2 & 0x7FFFu, a3 = u3 & 0x7FFFu;\n" ++
+        "    const uint a4 = u4 & 0x7FFFu, a5 = u5 & 0x7FFFu, a6 = u6 & 0x7FFFu, a7 = u7 & 0x7FFFu;\n" ++
+        "    xv0 = float4(" ++ bf16PreScaled("u0", "a0") ++ ", " ++ bf16PreScaled("u1", "a1") ++ ", " ++ bf16PreScaled("u2", "a2") ++ ", " ++ bf16PreScaled("u3", "a3") ++ ");\n" ++
+        "    xv1 = float4(" ++ bf16PreScaled("u4", "a4") ++ ", " ++ bf16PreScaled("u5", "a5") ++ ", " ++ bf16PreScaled("u6", "a6") ++ ", " ++ bf16PreScaled("u7", "a7") ++ ");\n" ++
+        "  }\n" ++
+        "}\n";
+}
+
+/// Shared TG-SRAM scratch prefix prepended to fused `fz_prefill_prep_i8` / `fz_prefill_prep_shared_i8`
+/// bodies so the routed and shared 512-element zero-shuffle fast arms alias one 5,376 B scratch region
+/// (`5,888 B` total with `tg_meta`, `<= 8 KiB` Apple10 occupancy tier) instead of Metal allocating two
+/// separate copies across `if/else`. Dead-code eliminated automatically when `fast512` is not taken.
+pub const FZ_PREFILL_PREP_I8_TG_PREFIX: []const u8 =
+    "alignas(16) threadgroup float2 fz_tg_h[2][256];\n" ++
+    "alignas(16) threadgroup uint fz_tg_max[2][4][8];\n" ++
+    "threadgroup uint4 fz_tg_i8[2][32];\n";
+
+pub fn wrapFzPrefillPrepI8Tg(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
+    return std.fmt.allocPrintSentinel(a, "{s}{s}", .{ FZ_PREFILL_PREP_I8_TG_PREFIX, body }, 0);
+}
+
+/// One pre-scaled bf16 pair (`u_lo`, `u_hi`) packed losslessly into a `uint32`: every output of
+/// `bf16PreScaled` for `a < 0x0E00` has identically zero lower 16 bits in IEEE-754 float32 (`a == 0` -> `0`,
+/// subnormal `a in 1..127` has `<= 7` mantissa bits * `2^-69`, normal `(u + 0x2000) << 16`), keeping
+/// 16 activations in 8 registers (`uint4 xu0, xu1`) across the `for (k)` loop.
+fn bf16PackPreU32(comptime ua: []const u8, comptime ub: []const u8) []const u8 {
+    const pa = bf16PreScaled(ua, "(" ++ ua ++ " & 0x7FFFu)");
+    const pb = bf16PreScaled(ub, "(" ++ ub ++ " & 0x7FFFu)");
+    return "((as_type<uint>(" ++ pa ++ ") >> 16u) | (as_type<uint>(" ++ pb ++ ") & 0xFFFF0000u))";
+}
+
+/// Coalesced `2 x 16B` (`uint4`) load of 16 bf16 activations per lane (`4` independent 128-element blocks
+/// per SG, `8` lanes `sub = lane & 7` per block) with zero-shuffle TG-SRAM `x_pre` reduction (`fz_tg_max`).
+/// Bit-exact with `i8Load4Block`.
+fn bf16Load16Tg(comptime x_ptr: []const u8, comptime row_expr: []const u8, comptime idim_expr: []const u8, comptime base_expr: []const u8) []const u8 {
+    return "uint4 xu0, xu1;\n" ++
+        "bool x_pre;\n" ++
+        "{\n" ++
+        "  const size_t xoff = (size_t)(" ++ row_expr ++ ") * (size_t)(" ++ idim_expr ++ ") + " ++ base_expr ++ ";\n" ++
+        "  xu0 = *(const device uint4 *)((const device ushort *)" ++ x_ptr ++ " + xoff);\n" ++
+        "  xu1 = *(const device uint4 *)((const device ushort *)" ++ x_ptr ++ " + xoff + 8u);\n" ++
+        "  const uint4 am = max(max(xu0 & 0x7FFFu, (xu0 >> 16u) & 0x7FFFu), max(xu1 & 0x7FFFu, (xu1 >> 16u) & 0x7FFFu));\n" ++
+        "  fz_tg_max[sg][blk][sub] = max(max(am.x, am.y), max(am.z, am.w));\n" ++
+        "  simdgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "  const uint4 m0 = *(const threadgroup uint4 *)(&fz_tg_max[sg][blk][0]);\n" ++
+        "  const uint4 m1 = *(const threadgroup uint4 *)(&fz_tg_max[sg][blk][4]);\n" ++
+        "  const uint4 mm = max(m0, m1);\n" ++
+        "  const uint max_ab = max(max(mm.x, mm.y), max(mm.z, mm.w));\n" ++
+        "  x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+        "  if (x_pre) {\n" ++
+        "    const uint u0 = xu0.x & 0xFFFFu, u1 = xu0.x >> 16u, u2 = xu0.y & 0xFFFFu, u3 = xu0.y >> 16u;\n" ++
+        "    const uint u4 = xu0.z & 0xFFFFu, u5 = xu0.z >> 16u, u6 = xu0.w & 0xFFFFu, u7 = xu0.w >> 16u;\n" ++
+        "    const uint u8 = xu1.x & 0xFFFFu, u9 = xu1.x >> 16u, u10 = xu1.y & 0xFFFFu, u11 = xu1.y >> 16u;\n" ++
+        "    const uint u12 = xu1.z & 0xFFFFu, u13 = xu1.z >> 16u, u14 = xu1.w & 0xFFFFu, u15 = xu1.w >> 16u;\n" ++
+        "    xu0 = uint4(" ++ bf16PackPreU32("u0", "u1") ++ ", " ++ bf16PackPreU32("u2", "u3") ++ ", " ++ bf16PackPreU32("u4", "u5") ++ ", " ++ bf16PackPreU32("u6", "u7") ++ ");\n" ++
+        "    xu1 = uint4(" ++ bf16PackPreU32("u8", "u9") ++ ", " ++ bf16PackPreU32("u10", "u11") ++ ", " ++ bf16PackPreU32("u12", "u13") ++ ", " ++ bf16PackPreU32("u14", "u15") ++ ");\n" ++
+        "  }\n" ++
+        "}\n";
+}
+
+/// Zero-shuffle 8-lane x 16-element `H_128` (`H_16` on bits 0..3 -> XOR-swizzled bank-balanced `float2`
+/// TG transpose -> `2 x H_8` on bits 4..6 -> TG `uint4` max reduction -> `char2` TG untranspose ->
+/// coalesced 16B `uint4` global store). Exact `b0..b6` butterfly order, bit-exact with `i8QuantStore4`.
+fn tgHad128Quant16(
+    comptime su_ptr: []const u8,
+    comptime out_name: []const u8,
+    comptime scale_name: []const u8,
+    comptime dim_name: []const u8,
+    comptime pre_expr: []const u8,
+    comptime prefetch_stmt: []const u8,
+    comptime preloaded: bool,
+) []const u8 {
+    const load_su = if (preloaded)
+        "  const uint4 s0_u = su0;\n" ++
+            "  const uint4 s1_u = su1;\n"
+    else
+        "  const uint4 s0_u = *(const device uint4 *)((const device half *)" ++ su_ptr ++ " + sb);\n" ++
+            "  const uint4 s1_u = *(const device uint4 *)((const device half *)" ++ su_ptr ++ " + sb + 8u);\n";
+    return "{\n" ++
+        load_su ++
+        "  float4 g0 = as_type<float4>(uint4(xu0.x << 16u, xu0.x & 0xFFFF0000u, xu0.y << 16u, xu0.y & 0xFFFF0000u)) * float4(as_type<half4>(s0_u.xy));\n" ++
+        "  float4 g1 = as_type<float4>(uint4(xu0.z << 16u, xu0.z & 0xFFFF0000u, xu0.w << 16u, xu0.w & 0xFFFF0000u)) * float4(as_type<half4>(s0_u.zw));\n" ++
+        "  { const float a0 = g0.x + g0.y, a1 = g0.x - g0.y, a2 = g0.z + g0.w, a3 = g0.z - g0.w; g0 = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3); }\n" ++
+        "  { const float a0 = g1.x + g1.y, a1 = g1.x - g1.y, a2 = g1.z + g1.w, a3 = g1.z - g1.w; g1 = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3); }\n" ++
+        "  { const float4 t = g0; g0 = t + g1; g1 = t - g1; }\n" ++
+        "  float4 g2 = as_type<float4>(uint4(xu1.x << 16u, xu1.x & 0xFFFF0000u, xu1.y << 16u, xu1.y & 0xFFFF0000u)) * float4(as_type<half4>(s1_u.xy));\n" ++
+        "  float4 g3 = as_type<float4>(uint4(xu1.z << 16u, xu1.z & 0xFFFF0000u, xu1.w << 16u, xu1.w & 0xFFFF0000u)) * float4(as_type<half4>(s1_u.zw));\n" ++
+        "  { const float a0 = g2.x + g2.y, a1 = g2.x - g2.y, a2 = g2.z + g2.w, a3 = g2.z - g2.w; g2 = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3); }\n" ++
+        "  { const float a0 = g3.x + g3.y, a1 = g3.x - g3.y, a2 = g3.z + g3.w, a3 = g3.z - g3.w; g3 = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3); }\n" ++
+        "  { const float4 t = g2; g2 = t + g3; g3 = t - g3; }\n" ++
+        "  { const float4 t = g0; g0 = t + g2; g2 = t - g2; }\n" ++
+        "  { const float4 t = g1; g1 = t + g3; g3 = t - g3; }\n" ++
+        "  threadgroup float2 *th = fz_tg_h[sg];\n" ++
+        "  th[(0u << 5u) | (blk << 3u) | (sub ^ 0u)] = g0.xy;\n" ++
+        "  th[(1u << 5u) | (blk << 3u) | (sub ^ 1u)] = g0.zw;\n" ++
+        "  th[(2u << 5u) | (blk << 3u) | (sub ^ 2u)] = g1.xy;\n" ++
+        "  th[(3u << 5u) | (blk << 3u) | (sub ^ 3u)] = g1.zw;\n" ++
+        "  th[(4u << 5u) | (blk << 3u) | (sub ^ 4u)] = g2.xy;\n" ++
+        "  th[(5u << 5u) | (blk << 3u) | (sub ^ 5u)] = g2.zw;\n" ++
+        "  th[(6u << 5u) | (blk << 3u) | (sub ^ 6u)] = g3.xy;\n" ++
+        "  th[(7u << 5u) | (blk << 3u) | (sub ^ 7u)] = g3.zw;\n" ++
+        "  simdgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "  const uint col_base = (sub << 5u) | (blk << 3u);\n" ++
+        "  float2 q0 = th[col_base | (0u ^ sub)];\n" ++
+        "  float2 q1 = th[col_base | (1u ^ sub)];\n" ++
+        "  { const float2 t = q0; q0 = t + q1; q1 = t - q1; }\n" ++
+        "  float2 q2 = th[col_base | (2u ^ sub)];\n" ++
+        "  float2 q3 = th[col_base | (3u ^ sub)];\n" ++
+        "  { const float2 t = q2; q2 = t + q3; q3 = t - q3; }\n" ++
+        "  { const float2 t = q0; q0 = t + q2; q2 = t - q2; }\n" ++
+        "  { const float2 t = q1; q1 = t + q3; q3 = t - q3; }\n" ++
+        "  float2 q4 = th[col_base | (4u ^ sub)];\n" ++
+        "  float2 q5 = th[col_base | (5u ^ sub)];\n" ++
+        "  { const float2 t = q4; q4 = t + q5; q5 = t - q5; }\n" ++
+        "  float2 q6 = th[col_base | (6u ^ sub)];\n" ++
+        "  float2 q7 = th[col_base | (7u ^ sub)];\n" ++
+        "  { const float2 t = q6; q6 = t + q7; q7 = t - q7; }\n" ++
+        "  { const float2 t = q4; q4 = t + q6; q6 = t - q6; }\n" ++
+        "  { const float2 t = q5; q5 = t + q7; q7 = t - q7; }\n" ++
+        "  { const float2 t = q0; q0 = t + q4; q4 = t - q4; }\n" ++
+        "  { const float2 t = q1; q1 = t + q5; q5 = t - q5; }\n" ++
+        "  { const float2 t = q2; q2 = t + q6; q6 = t - q6; }\n" ++
+        "  { const float2 t = q3; q3 = t + q7; q7 = t - q7; }\n" ++
+        "  uint2 um = max(as_type<uint2>(metal::abs(q0)), as_type<uint2>(metal::abs(q1)));\n" ++
+        "  um = max(um, max(as_type<uint2>(metal::abs(q2)), as_type<uint2>(metal::abs(q3))));\n" ++
+        "  um = max(um, max(as_type<uint2>(metal::abs(q4)), as_type<uint2>(metal::abs(q5))));\n" ++
+        "  um = max(um, max(as_type<uint2>(metal::abs(q6)), as_type<uint2>(metal::abs(q7))));\n" ++
+        "  fz_tg_max[sg][blk][sub] = max(um.x, um.y);\n" ++
+        "  simdgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "  const uint4 m0 = *(const threadgroup uint4 *)(&fz_tg_max[sg][blk][0]);\n" ++
+        "  const uint4 m1 = *(const threadgroup uint4 *)(&fz_tg_max[sg][blk][4]);\n" ++
+        "  const uint4 mm = max(m0, m1);\n" ++
+        "  const uint bits = max(max(mm.x, mm.y), max(mm.z, mm.w));\n" ++
+        "  const bool fin = bits < 0x7f800000u;\n" ++
+        "  const float m = as_type<float>(bits);\n" ++
+        "  const bool pre = " ++ pre_expr ++ ";\n" ++
+        "  const bool tiny = fin && !pre && (m > 0.0f) && (m < 0x1.0p-110f);\n" ++
+        "  const float mu = tiny ? (m * 0x1.0p64f) : m;\n" ++
+        "  const float inv = (fin && mu > 0.0f) ? (127.0f / mu) : 0.0f;\n" ++
+        "  if (tiny) {\n" ++
+        "    q0 *= 0x1.0p64f; q1 *= 0x1.0p64f; q2 *= 0x1.0p64f; q3 *= 0x1.0p64f;\n" ++
+        "    q4 *= 0x1.0p64f; q5 *= 0x1.0p64f; q6 *= 0x1.0p64f; q7 *= 0x1.0p64f;\n" ++
+        "  }\n" ++
+        "  threadgroup ushort *ti = (threadgroup ushort *)fz_tg_i8[sg];\n" ++
+        "  ti[(((0u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q0 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((1u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q1 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((2u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q2 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((3u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q3 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((4u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q4 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((5u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q5 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((6u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q6 * inv)), int2(-127), int2(127))));\n" ++
+        "  ti[(((7u << 2u) | blk) << 3u) | sub] = as_type<ushort>(char2(clamp(int2(metal::rint(q7 * inv)), int2(-127), int2(127))));\n" ++
+        prefetch_stmt ++
+        "  simdgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+        "  *(device uint4 *)(" ++ out_name ++ " + yb) = fz_tg_i8[sg][(sub << 2u) | blk];\n" ++
+        "  if (sub == 0u) {\n" ++
+        "    const float st = mu * (sc / 127.0f);\n" ++
+        "    " ++ scale_name ++ "[(size_t)slot * (size_t)(uint(" ++ dim_name ++ ") / 128u) + block] = fin ? ((mu > 0.0f && (pre || tiny)) ? -st : st) : NAN;\n" ++
+        "  }\n" ++
+        "}\n";
+}
+
+/// `PREFILL_PAIR_PREP_I8_BASE` with a PSO-specialized block-major token-order arm (`TOPK >= 65536`):
+/// - when `IDIM % 512 == 0 && topk <= 32` (`2` SGs/TG, `64` threads): zero-shuffle 8-lane x 16-elem
+///   TG-SRAM `H_16 x H_8` transpose (`fz_tg_h`, `fz_tg_max`, `fz_tg_i8`) + 16B `uint4` loads & stores;
+/// - when `IDIM % 256 == 0 && topk <= 32` (`4` SGs/TG): `had8Net` + 16B `uint4` loads + 8B `uint2` stores.
 /// Bit-exact with `PREFILL_PAIR_PREP_I8_BASE`.
 pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 =
     "if (TOPK >= 65536) {\n" ++
     "  const uint topk_u = uint(TOPK & 65535);\n" ++
     "  const uint sg = uint(simdgroup_index_in_threadgroup);\n" ++
     "  const ushort lane = thread_index_in_simdgroup;\n" ++
-    "  const uint row = uint(threadgroup_position_in_grid.x) * 4u + sg;\n" ++
-    "  if (row >= uint(x_shape[0])) return;\n" ++
-    "  const uint block = uint(threadgroup_position_in_grid.y);\n" ++
-    "  const uint base = block * 128u + uint(lane) * 4u;\n" ++
+    "  const uint block_x = uint(threadgroup_position_in_grid.x);\n" ++
     "  const float sc = 0.08838834764831845f;\n" ++
-    "  using us4 = vec<ushort, 4>;\n" ++
-    "  const uint4 u = uint4(*(const device us4 *)((const device ushort *)x + (size_t)row * (size_t)(IDIM) + base));\n" ++
-    "  const uint4 a = u & 0x7FFFu;\n" ++
-    "  const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));\n" ++
-    "  const bool x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
-    "  float4 xv = as_type<float4>(u << 16u);\n" ++
-    "  if (x_pre) xv = float4(" ++ bf16PreScaled("u.x", "a.x") ++ ", " ++ bf16PreScaled("u.y", "a.y") ++ ", " ++ bf16PreScaled("u.z", "a.z") ++ ", " ++ bf16PreScaled("u.w", "a.w") ++ ");\n" ++
     "  const uint nexp = uint(suhg_shape[0]);\n" ++
-    "  for (uint k = 0u; k < topk_u; k++) {\n" ++
-    "    const uint orig = row * topk_u + k;\n" ++
-    "    const uint eid = uint(slots[orig]);\n" ++
-    "    if (eid >= nexp) continue;\n" ++
-    "    const uint slot = uint(order[orig]);\n" ++
-    "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
-    "    const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
-    "    {\n" ++
-    "      float4 g = xv * float4(*(const device half4 *)(suhg + sb));\n" ++
+    "  if ((uint(IDIM) & 511u) == 0u && topk_u <= 32u) {\n" ++
+    "    const uint row = uint(threadgroup_position_in_grid.y) * 2u + sg;\n" ++
+    "    if (row >= uint(x_shape[0])) return;\n" ++
+    "    threadgroup uint2 tg_meta[2][32];\n" ++
+    "    if (uint(lane) < topk_u) {\n" ++
+    "      const uint orig = row * topk_u + uint(lane);\n" ++
+    "      tg_meta[sg][lane] = uint2(uint(slots[orig]), uint(order[orig]));\n" ++
+    "    }\n" ++
+    "    const uint blk = uint(lane >> 3u);\n" ++
+    "    const uint sub = uint(lane & 7u);\n" ++
+    "    const uint block = block_x * 4u + blk;\n" ++
+    "    const uint base = block_x * 512u + uint(lane) * 16u;\n" ++
+    bf16Load16Tg("x", "row", "IDIM", "base") ++
+    "    for (uint k = 0u; k < topk_u; k++) {\n" ++
+    "      const uint2 ms = tg_meta[sg][k];\n" ++
+    "      const uint eid = ms.x;\n" ++
+    "      if (eid >= nexp) continue;\n" ++
+    "      const uint slot = ms.y;\n" ++
+    "      const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "      const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    "      uint4 su0, su1;\n" ++
+    tgHad128Quant16(
+        "suhg",
+        "yg",
+        "yg_s",
+        "IDIM",
+        "x_pre",
+        "  su0 = *(const device uint4 *)((const device half *)suhu + sb);\n  su1 = *(const device uint4 *)((const device half *)suhu + sb + 8u);\n",
+        false,
+    ) ++
+    tgHad128Quant16("suhu", "yu", "yu_s", "IDIM", "x_pre", "", true) ++
+    "    }\n" ++
+    "  } else if ((uint(IDIM) & 255u) == 0u && topk_u <= 32u) {\n" ++
+    "    const uint row = uint(threadgroup_position_in_grid.y) * 4u + sg;\n" ++
+    "    if (row >= uint(x_shape[0])) return;\n" ++
+    "    threadgroup uint2 tg_meta[4][32];\n" ++
+    "    if (uint(lane) < topk_u) {\n" ++
+    "      const uint orig = row * topk_u + uint(lane);\n" ++
+    "      tg_meta[sg][lane] = uint2(uint(slots[orig]), uint(order[orig]));\n" ++
+    "    }\n" ++
+    "    const ushort sub_lane = lane & 15u;\n" ++
+    "    const uint block = block_x * 2u + uint(lane >> 4u);\n" ++
+    "    const uint base = block_x * 256u + uint(lane) * 8u;\n" ++
+    bf16Unpack8("x", "row", "IDIM", "base") ++
+    "    simdgroup_barrier(mem_flags::mem_threadgroup);\n" ++
+    "    for (uint k = 0u; k < topk_u; k++) {\n" ++
+    "      const uint2 ms = tg_meta[sg][k];\n" ++
+    "      const uint eid = ms.x;\n" ++
+    "      if (eid >= nexp) continue;\n" ++
+    "      const uint slot = ms.y;\n" ++
+    "      const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "      const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    "      {\n" ++
+    "        const uint4 su = *(const device uint4 *)((const device half *)suhg + sb);\n" ++
+    "        float4 g0 = xv0 * float4(as_type<half4>(su.xy));\n" ++
+    "        float4 g1 = xv1 * float4(as_type<half4>(su.zw));\n" ++
+    had8Net("g0", "g1") ++
+    i8QuantStore8("yg", "yg_s", "IDIM", "yb", "x_pre") ++
+    "      }\n" ++
+    "      {\n" ++
+    "        const uint4 su = *(const device uint4 *)((const device half *)suhu + sb);\n" ++
+    "        float4 g0 = xv0 * float4(as_type<half4>(su.xy));\n" ++
+    "        float4 g1 = xv1 * float4(as_type<half4>(su.zw));\n" ++
+    had8Net("g0", "g1") ++
+    i8QuantStore8("yu", "yu_s", "IDIM", "yb", "x_pre") ++
+    "      }\n" ++
+    "    }\n" ++
+    "  } else {\n" ++
+    "    const uint row = uint(threadgroup_position_in_grid.y) * 4u + sg;\n" ++
+    "    if (row >= uint(x_shape[0])) return;\n" ++
+    "    const uint block = block_x;\n" ++
+    "    const uint base = block * 128u + uint(lane) * 4u;\n" ++
+    "    using us4 = vec<ushort, 4>;\n" ++
+    "    const uint4 u = uint4(*(const device us4 *)((const device ushort *)x + (size_t)row * (size_t)(IDIM) + base));\n" ++
+    "    const uint4 a = u & 0x7FFFu;\n" ++
+    "    const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));\n" ++
+    "    const bool x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+    "    float4 xv = as_type<float4>(u << 16u);\n" ++
+    "    if (x_pre) xv = float4(" ++ bf16PreScaled("u.x", "a.x") ++ ", " ++ bf16PreScaled("u.y", "a.y") ++ ", " ++ bf16PreScaled("u.z", "a.z") ++ ", " ++ bf16PreScaled("u.w", "a.w") ++ ");\n" ++
+    "    for (uint k = 0u; k < topk_u; k++) {\n" ++
+    "      const uint orig = row * topk_u + k;\n" ++
+    "      const uint eid = uint(slots[orig]);\n" ++
+    "      if (eid >= nexp) continue;\n" ++
+    "      const uint slot = uint(order[orig]);\n" ++
+    "      const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "      const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    "      {\n" ++
+    "        float4 g = xv * float4(*(const device half4 *)(suhg + sb));\n" ++
     had4Net("g") ++
     i8QuantStore4("yg", "yg_s", "IDIM", "yb", "x_pre") ++
-    "    }\n" ++
-    "    {\n" ++
-    "      float4 g = xv * float4(*(const device half4 *)(suhu + sb));\n" ++
+    "      }\n" ++
+    "      {\n" ++
+    "        float4 g = xv * float4(*(const device half4 *)(suhu + sb));\n" ++
     had4Net("g") ++
     i8QuantStore4("yu", "yu_s", "IDIM", "yb", "x_pre") ++
+    "      }\n" ++
     "    }\n" ++
     "  }\n" ++
     "} else {\n" ++
@@ -1852,7 +2157,92 @@ const PREFILL_PAIR_PREP_I8_BASE: [:0]const u8 = src_f16.metalReplaceFound(
     src_i8.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
 );
 
-pub const SHARED_PREFILL_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(PREFILL_PAIR_PREP_I8_BASE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+/// Shared-expert INT8 prefill prepare (1 row per SG, block-major):
+/// - when `TOPK >= 65536 && IDIM % 512 == 0` (`2` SGs/TG, `64` threads): zero-shuffle 8-lane x 16-elem
+///   TG-SRAM `H_16 x H_8` transpose (`fz_tg_h`, `fz_tg_max`, `fz_tg_i8`) + 16B `uint4` loads & stores;
+/// - otherwise (`4` SGs/TG, `128` threads): 16B `uint4` loads + 8B `uint2` stores when `IDIM % 256 == 0`,
+///   and 8B/4B vectorized ops otherwise. Bit-exact.
+pub const SHARED_PREFILL_PREP_I8_SOURCE: [:0]const u8 =
+    "const uint block_x = uint(threadgroup_position_in_grid.x);\n" ++
+    "const uint sg = uint(simdgroup_index_in_threadgroup);\n" ++
+    "const ushort lane = thread_index_in_simdgroup;\n" ++
+    "const float sc = 0.08838834764831845f;\n" ++
+    "if (TOPK >= 65536 && (uint(IDIM) & 511u) == 0u) {\n" ++
+    "  const uint slot = uint(threadgroup_position_in_grid.y) * 2u + sg;\n" ++
+    "  if (slot >= uint(slots_shape[0])) return;\n" ++
+    "  const uint eid = uint(slots[slot]);\n" ++
+    "  if (eid >= uint(suhg_shape[0])) return;\n" ++
+    "  const uint topk_u = uint(TOPK & 65535);\n" ++
+    "  const uint row = (topk_u == 1u) ? slot : (slot / topk_u);\n" ++
+    "  const uint blk = uint(lane >> 3u);\n" ++
+    "  const uint sub = uint(lane & 7u);\n" ++
+    "  const uint block = block_x * 4u + blk;\n" ++
+    "  const uint base = block_x * 512u + uint(lane) * 16u;\n" ++
+    "  const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "  const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    bf16Load16Tg("x", "row", "IDIM", "base") ++
+    "  uint4 su0, su1;\n" ++
+    tgHad128Quant16(
+        "suhg",
+        "yg",
+        "yg_s",
+        "IDIM",
+        "x_pre",
+        "  su0 = *(const device uint4 *)((const device half *)suhu + sb);\n  su1 = *(const device uint4 *)((const device half *)suhu + sb + 8u);\n",
+        false,
+    ) ++
+    tgHad128Quant16("suhu", "yu", "yu_s", "IDIM", "x_pre", "", true) ++
+    "} else {\n" ++
+    "  const uint slot = uint(threadgroup_position_in_grid.y) * 4u + sg;\n" ++
+    "  if (slot >= uint(slots_shape[0])) return;\n" ++
+    "  const uint eid = uint(slots[slot]);\n" ++
+    "  if (eid >= uint(suhg_shape[0])) return;\n" ++
+    "  const uint row = (uint(TOPK) == 1u) ? slot : (slot / uint(TOPK));\n" ++
+    "  if ((uint(IDIM) & 255u) == 0u) {\n" ++
+    "    const ushort sub_lane = lane & 15u;\n" ++
+    "    const uint block = block_x * 2u + uint(lane >> 4u);\n" ++
+    "    const uint base = block_x * 256u + uint(lane) * 8u;\n" ++
+    "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "    const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    bf16Unpack8("x", "row", "IDIM", "base") ++
+    "    {\n" ++
+    "      const uint4 su = *(const device uint4 *)((const device half *)suhg + sb);\n" ++
+    "      float4 g0 = xv0 * float4(as_type<half4>(su.xy));\n" ++
+    "      float4 g1 = xv1 * float4(as_type<half4>(su.zw));\n" ++
+    had8Net("g0", "g1") ++
+    i8QuantStore8("yg", "yg_s", "IDIM", "yb", "x_pre") ++
+    "    }\n" ++
+    "    {\n" ++
+    "      const uint4 su = *(const device uint4 *)((const device half *)suhu + sb);\n" ++
+    "      float4 g0 = xv0 * float4(as_type<half4>(su.xy));\n" ++
+    "      float4 g1 = xv1 * float4(as_type<half4>(su.zw));\n" ++
+    had8Net("g0", "g1") ++
+    i8QuantStore8("yu", "yu_s", "IDIM", "yb", "x_pre") ++
+    "    }\n" ++
+    "  } else {\n" ++
+    "    const uint block = block_x;\n" ++
+    "    const uint base = block * 128u + uint(lane) * 4u;\n" ++
+    "    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;\n" ++
+    "    const size_t yb = (size_t)slot * (size_t)(IDIM) + base;\n" ++
+    "    using us4 = vec<ushort, 4>;\n" ++
+    "    const uint4 u = uint4(*(const device us4 *)((const device ushort *)x + (size_t)row * (size_t)(IDIM) + base));\n" ++
+    "    const uint4 a = u & 0x7FFFu;\n" ++
+    "    const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));\n" ++
+    "    const bool x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
+    "    float4 xv = as_type<float4>(u << 16u);\n" ++
+    "    if (x_pre) xv = float4(" ++ bf16PreScaled("u.x", "a.x") ++ ", " ++ bf16PreScaled("u.y", "a.y") ++ ", " ++ bf16PreScaled("u.z", "a.z") ++ ", " ++ bf16PreScaled("u.w", "a.w") ++ ");\n" ++
+    "    {\n" ++
+    "      float4 g = xv * float4(*(const device half4 *)(suhg + sb));\n" ++
+    had4Net("g") ++
+    i8QuantStore4("yg", "yg_s", "IDIM", "yb", "x_pre") ++
+    "    }\n" ++
+    "    {\n" ++
+    "      float4 g = xv * float4(*(const device half4 *)(suhu + sb));\n" ++
+    had4Net("g") ++
+    i8QuantStore4("yu", "yu_s", "IDIM", "yb", "x_pre") ++
+    "    }\n" ++
+    "  }\n" ++
+    "}\n";
 
 /// Multi-row (4 SGs x 8 rows = 32 rows/TG) mid caching `svhg`/`svhu`/`suhd` and plane pointers across
 /// consecutive sorted slots of the same expert.
@@ -2308,66 +2698,116 @@ pub const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = blk: {
     \\  const uint odim = uint(ODIM & 65535);
     \\  const uint sg = uint(simdgroup_index_in_threadgroup);
     \\  const ushort lane = thread_index_in_simdgroup;
-    \\  const uint row = uint(threadgroup_position_in_grid.x) * 4u + sg;
+    \\  const uint block_x = uint(threadgroup_position_in_grid.x);
+    \\  const uint row = uint(threadgroup_position_in_grid.y) * 4u + sg;
     \\  if (row >= uint(s_inner_shape[0])) return;
-    \\  const uint block = uint(threadgroup_position_in_grid.y);
-    \\  const uint base = block * 128u + uint(lane) * 4u;
     \\  const float scv = 0.08838834764831845f;
     \\  const uint nexp = uint(svh_shape[0]);
     \\  const bool multi = (inner0 != inner1);
-    \\  float4 routed = float4(0.0f);
-    \\  for (uint k = 0u; k < uint(TOPK); k++) {
-    \\    const uint slot = row * uint(TOPK) + k;
-    \\    const float w = float(sc[slot]);
-    \\    if (w == 0.0f) continue;
-    \\    const uint eid = uint(slots[slot]);
-    \\    if (eid >= nexp) continue;
-    \\    const device half *inner = inner0;
-    \\    if (multi) {
-    \\      const uint pg = meta[eid * 8u + 3u];
+    \\  const uint topk_u = uint(TOPK);
+    \\  if ((odim & 255u) == 0u && topk_u <= 32u) {
+    \\    const uint base = block_x * 256u + uint(lane) * 8u;
+    \\    threadgroup uint4 tg_meta[4][32];
+    \\    if (uint(lane) < topk_u) {
+    \\      const uint slot = row * topk_u + uint(lane);
+    \\      const float w0 = float(sc[slot]);
+    \\      uint e0 = 0xffffffffu, inv0 = 0u, pg0 = 0u;
+    \\      if (w0 != 0.0f) {
+    \\        e0 = uint(slots[slot]);
+    \\        if (e0 < nexp) {
+    \\          inv0 = uint(inverse[slot]);
+    \\          if (multi) pg0 = meta[e0 * 8u + 3u];
+    \\        }
+    \\      }
+    \\      tg_meta[sg][lane] = uint4(as_type<uint>(w0), e0, inv0, pg0);
+    \\    }
+    \\    const uint4 s_in_u = *(const device uint4 *)((const device half *)s_inner + (size_t)row * (size_t)odim + base);
+    \\    float4 sv0 = float4(as_type<half4>(s_in_u.xy));
+    \\    float4 sv1 = float4(as_type<half4>(s_in_u.zw));
     \\
+    ++ had8Net("sv0", "sv1") ++
+        \\    const uint4 s_sv_u = *(const device uint4 *)((const device half *)s_svh + base);
+        \\    const float u0 = float(unit[0]);
+        \\    const metal::vec<ST, 4> sh0 = metal::vec<ST, 4>((sv0 * scv * float4(as_type<half4>(s_sv_u.xy))) * u0);
+        \\    const metal::vec<ST, 4> sh1 = metal::vec<ST, 4>((sv1 * scv * float4(as_type<half4>(s_sv_u.zw))) * u0);
+        \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\    float4 routed0 = float4(0.0f);
+        \\    float4 routed1 = float4(0.0f);
+        \\    for (uint k = 0u; k < topk_u; k++) {
+        \\      const uint4 m = tg_meta[sg][k];
+        \\      const float w = as_type<float>(m.x);
+        \\      if (w == 0.0f) continue;
+        \\      const uint eid = m.y;
+        \\      if (eid >= nexp) continue;
+        \\      const uint inv = m.z;
+        \\      const device half *inner = inner0;
+        \\      if (multi) {
+        \\        const uint pg = m.w;
+        \\
     ++ planePick("inner", "inner") ++
+        \\      }
+        \\      const size_t xb = (size_t)inv * (size_t)odim + base;
+        \\      const size_t sb = (size_t)eid * (size_t)odim + base;
+        \\      const uint4 in_u = *(const device uint4 *)((const device half *)inner + xb);
+        \\      const uint4 sv_u = *(const device uint4 *)((const device half *)svh + sb);
+        \\      float4 v0 = float4(as_type<half4>(in_u.xy));
+        \\      float4 v1 = float4(as_type<half4>(in_u.zw));
+        \\
+    ++ had8Net("v0", "v1") ++
+        \\      routed0 += (v0 * scv * float4(as_type<half4>(sv_u.xy))) * w;
+        \\      routed1 += (v1 * scv * float4(as_type<half4>(sv_u.zw))) * w;
         \\    }
-        \\    const size_t xb = (size_t)inverse[slot] * (size_t)odim + base;
-        \\    const size_t sb = (size_t)eid * (size_t)odim + base;
-        \\    float4 v = float4(*(const device half4 *)(inner + xb));
-        \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\      const float p0 = simd_shuffle_xor(v.x, bit);
-        \\      const float p1 = simd_shuffle_xor(v.y, bit);
-        \\      const float p2 = simd_shuffle_xor(v.z, bit);
-        \\      const float p3 = simd_shuffle_xor(v.w, bit);
-        \\      const bool lower = (lane & bit) == 0u;
-        \\      v.x = lower ? v.x + p0 : p0 - v.x;
-        \\      v.y = lower ? v.y + p1 : p1 - v.y;
-        \\      v.z = lower ? v.z + p2 : p2 - v.z;
-        \\      v.w = lower ? v.w + p3 : p3 - v.w;
+        \\    const metal::vec<OutT, 4> o0 = metal::vec<OutT, 4>(
+        \\      OutT(float(T(routed0.x)) + float(sh0.x)),
+        \\      OutT(float(T(routed0.y)) + float(sh0.y)),
+        \\      OutT(float(T(routed0.z)) + float(sh0.z)),
+        \\      OutT(float(T(routed0.w)) + float(sh0.w)));
+        \\    const metal::vec<OutT, 4> o1 = metal::vec<OutT, 4>(
+        \\      OutT(float(T(routed1.x)) + float(sh1.x)),
+        \\      OutT(float(T(routed1.y)) + float(sh1.y)),
+        \\      OutT(float(T(routed1.z)) + float(sh1.z)),
+        \\      OutT(float(T(routed1.w)) + float(sh1.w)));
+        \\    const size_t yoff = (size_t)row * (size_t)odim + base;
+        \\    if constexpr (sizeof(OutT) == 2) {
+        \\      *(device uint4 *)((device OutT *)y + yoff) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+        \\    } else {
+        \\      *(device metal::vec<OutT, 4> *)(y + yoff) = o0;
+        \\      *(device metal::vec<OutT, 4> *)(y + yoff + 4u) = o1;
         \\    }
-        \\    const float4 sv = float4(*(const device half4 *)(svh + sb));
-        \\    routed += (v * scv * sv) * w;
+        \\  } else {
+        \\    const uint base = block_x * 128u + uint(lane) * 4u;
+        \\    float4 routed = float4(0.0f);
+        \\    for (uint k = 0u; k < topk_u; k++) {
+        \\      const uint slot = row * topk_u + k;
+        \\      const float w = float(sc[slot]);
+        \\      if (w == 0.0f) continue;
+        \\      const uint eid = uint(slots[slot]);
+        \\      if (eid >= nexp) continue;
+        \\      const device half *inner = inner0;
+        \\      if (multi) {
+        \\        const uint pg = meta[eid * 8u + 3u];
+        \\
+    ++ planePick("inner", "inner") ++
+        \\      }
+        \\      const size_t xb = (size_t)inverse[slot] * (size_t)odim + base;
+        \\      const size_t sb = (size_t)eid * (size_t)odim + base;
+        \\      float4 v = float4(*(const device half4 *)(inner + xb));
+        \\
+    ++ had4Net("v") ++
+        \\      const float4 sv = float4(*(const device half4 *)(svh + sb));
+        \\      routed += (v * scv * sv) * w;
+        \\    }
+        \\    float4 v = float4(*(const device half4 *)(s_inner + (size_t)row * (size_t)odim + base));
+        \\
+    ++ had4Net("v") ++
+        \\    const float4 ssv = float4(*(const device half4 *)(s_svh + base));
+        \\    const float4 shared = (v * scv * ssv) * float(unit[0]);
+        \\    *(device metal::vec<OutT, 4> *)(y + (size_t)row * (size_t)odim + base) = metal::vec<OutT, 4>(
+        \\      OutT(float(T(routed.x)) + float(ST(shared.x))),
+        \\      OutT(float(T(routed.y)) + float(ST(shared.y))),
+        \\      OutT(float(T(routed.z)) + float(ST(shared.z))),
+        \\      OutT(float(T(routed.w)) + float(ST(shared.w))));
         \\  }
-        \\  float4 v = float4(*(const device half4 *)(s_inner + (size_t)row * (size_t)odim + base));
-        \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\    const float p0 = simd_shuffle_xor(v.x, bit);
-        \\    const float p1 = simd_shuffle_xor(v.y, bit);
-        \\    const float p2 = simd_shuffle_xor(v.z, bit);
-        \\    const float p3 = simd_shuffle_xor(v.w, bit);
-        \\    const bool lower = (lane & bit) == 0u;
-        \\    v.x = lower ? v.x + p0 : p0 - v.x;
-        \\    v.y = lower ? v.y + p1 : p1 - v.y;
-        \\    v.z = lower ? v.z + p2 : p2 - v.z;
-        \\    v.w = lower ? v.w + p3 : p3 - v.w;
-        \\  }
-        \\  const float4 ssv = float4(*(const device half4 *)(s_svh + base));
-        \\  const float4 shared = (v * scv * ssv) * float(unit[0]);
-        \\  *(device metal::vec<OutT, 4> *)(y + (size_t)row * (size_t)odim + base) = metal::vec<OutT, 4>(
-        \\    OutT(float(T(routed.x)) + float(ST(shared.x))),
-        \\    OutT(float(T(routed.y)) + float(ST(shared.y))),
-        \\    OutT(float(T(routed.z)) + float(ST(shared.z))),
-        \\    OutT(float(T(routed.w)) + float(ST(shared.w))));
         \\} else {
         \\
     ++ slow_arm ++
@@ -2804,6 +3244,25 @@ test "SELECT_G2, contiguous pair-partial layout, and prefill optimizations apply
     // Prefill bit-exact optimizations present (keep `simd_sum` anchor for `metallib_trellis_moe.foldPrepI8Max`).
     try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "const bool fin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);") != null);
     try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "m * 0x1.0p64f") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "threadgroup uint2 tg_meta[4][32];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "threadgroup uint2 tg_meta[2][32];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "*(const device uint4 *)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "*(device uint4 *)(yg + yb)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, SHARED_PREFILL_PREP_I8_SOURCE, "*(const device uint4 *)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, SHARED_PREFILL_PREP_I8_SOURCE, "*(device uint4 *)(yg + yb)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, SHARED_PREFILL_PREP_I8_SOURCE, "for (uint r = 0u; r < 8u; r++)") == null);
+    // Zero-shuffle 512-element TG-SRAM arm uses no simd_shuffle_xor in either routed or shared fast path.
+    const fast512_end_a = std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE, "} else if ((uint(IDIM) & 255u) == 0u") orelse return error.MissingAnchor;
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_PAIR_PREP_I8_SOURCE[0..fast512_end_a], "simd_shuffle") == null);
+    const fast512_end_b = std.mem.indexOf(u8, SHARED_PREFILL_PREP_I8_SOURCE, "} else {\n  const uint slot = uint(threadgroup_position_in_grid.y) * 4u + sg;") orelse return error.MissingAnchor;
+    try std.testing.expect(std.mem.indexOf(u8, SHARED_PREFILL_PREP_I8_SOURCE[0..fast512_end_b], "simd_shuffle") == null);
+    const wrapped = try wrapFzPrefillPrepI8Tg(a, "body");
+    defer a.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "threadgroup float2 fz_tg_h[2][256];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "threadgroup uint fz_tg_max[2][4][8];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "threadgroup uint4 fz_tg_i8[2][32];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_REDUCE_PLANES_SOURCE, "threadgroup uint4 tg_meta[4][32];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, PREFILL_REDUCE_PLANES_SOURCE, "*(device uint4 *)") != null);
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "half4 shg = half4(0.0h), shu = half4(0.0h), shd = half4(0.0h);") != null);
     try std.testing.expect(std.mem.indexOf(u8, MID_PLANES_MULTI_I8_SOURCE, "const bool fin = (simd_sum(uint(!metal::isfinite(ga))) == 0u);") != null);

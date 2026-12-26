@@ -528,15 +528,13 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
 ;
 
 pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(
-        src_f16.metalReplaceFound(
-            src_f16.MID_MULTI_SOURCE,
-            \\float4 shg = 0.0f;
-            \\float4 shu = 0.0f;
-            \\float4 shd = 0.0f;
-        ,
-            \\half4 hg = 0.0h, hu = 0.0h, hd = 0.0h;
-        ),
+    src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.MID_MULTI_SOURCE,
+        \\float4 shg = 0.0f;
+        \\float4 shu = 0.0f;
+        \\float4 shd = 0.0f;
+    ,
+        \\half4 hg = 0.0h, hu = 0.0h, hd = 0.0h;
+    ),
         \\    // Resident views can offset the scale row in half elements.
         \\    shg = float4(*(const device packed_half4 *)(svhg + sb));
         \\    shu = float4(*(const device packed_half4 *)(svhu + sb));
@@ -567,7 +565,7 @@ pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     \\    const float ost = omu * (sc / 127.0f);
     \\    yd_s[(size_t)slot * (size_t)(uint(ODIM) / 128u) + block] = ofin ? ((omu > 0.0f && otiny) ? -ost : ost) : NAN;
     \\  }
-,
+    ,
 );
 
 /// Row-1..32 dense INT8 NAX projection reading L2-resident pre-quantized `(x, xs)` from `PREPARE_I8_SOURCE`,
@@ -1172,20 +1170,194 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
 }
 
 /// Stage one 32-row stripe at a time so both halves share 8 KiB. The half4 XOR swizzle
-/// spreads fragment stores across banks and cancels on read before the H128 butterfly.
+/// spreads fragment stores across banks and cancels on read before the 2-row/SG H16 x H8 butterfly.
+/// Keeps live registers below the Apple10 64-GPR occupancy cliff (`~57` EstRegs, `0` in-loop shuffles):
+/// - Full-tile fast path (`rem_rows >= 31`) eliminates 4 hoisted `x`/`xs` offset pairs via compile-time
+///   `8/16/24 * IDIM` & `KB` strides and pointer increments, with 1 cold branch per scale (`4` vs `8`).
+/// - Accumulators convert to compact `half4 hacc[8]` (`16` vs `32` GPRs) before phase 0 so `sg_m == 1`
+///   holds half the live state across phase 0's butterfly.
+/// - Each half-warp (16 lanes) owns 1 row and processes two 64-elem halves (`H16` via 4 unrolled
+///   `simd_shuffle_xor`s + final in-register `v0 ± v1` `H2`), cutting dynamic shuffles by 20%,
+///   eliminating all in-loop shuffles, preserving exact bit-order `0..6` FP32 H128, exact 2w-optimal
+///   TG bank balance, and full 128 B cache-line coalesced output stores.
 pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
     if (t.rps != 32) @compileError("fused dense INT8 epilogue needs 32 rows per SIMD group");
-    const defs =
-        \\alignas(16) threadgroup half4 ep_tg[RPS][32];
+    if (t.sgm != 2 or t.sgn != 4) @compileError("fused dense INT8 epilogue needs 2x4 SGs (BM=64, BN=128)");
+    const defs = std.fmt.comptimePrint(
+        \\constexpr uint SGM = {d}u;
+        \\constexpr uint SGN = {d}u;
+        \\constexpr uint RPS = {d}u;
+        \\constexpr uint NP = RPS / 16u;
+        \\constexpr uint BM = SGM * RPS;
+        \\constexpr uint BN = SGN * 32u;
         \\
-    ;
-    return denseI8FastBody(t, defs ++
+    , .{ t.sgm, t.sgn, t.rps });
+    return defs ++
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint KB = uint(IDIM) / 128u;
+        \\const uint grp = uint(threadgroup_position_in_grid.z);
+        \\const uint groups = uint(threadgroups_per_grid.z);
+        \\const uint rows = uint(x_shape[0]) / groups;
+        \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * BM;
+        \\const uint sg_m = sg / SGN;
+        \\const uint sg_n = sg % SGN;
+        \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
+        \\const bool active = sg_row_in_grp < rows;
+        \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+        \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        \\matmul2d<desc_mul, execution_simdgroup> op_mul;
+        \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+        \\float4 acc[4u * NP] = {};
+        \\if (active) {
+        \\  const short2 origin = nax_origin(lane);
+        \\  const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
+        \\  const uint row0 = grp * rows + sg_row_in_grp;
+        \\  const uint rem_rows = rows - 1u - sg_row_in_grp;
+        \\  const device int8_t *wb = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
+        \\  if (__builtin_expect(rem_rows >= 31u, 1)) {
+        \\    const device int8_t *xb = x + (size_t)(row0 + uint(origin.y)) * (size_t)IDIM + (size_t)uint(origin.x);
+        \\    const device float *xs0 = xs + (size_t)(row0 + uint(origin.y)) * (size_t)KB;
+        \\    for (uint kb = 0u; kb < KB; kb++) {
+        \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto cT0 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\      auto cT1 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\      thread uint *ap = (thread uint *)&left;
+        \\      thread uint *bp = (thread uint *)&right;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint sub = 0u; sub < 4u; sub++) {
+        \\        const uint k_off = sub * 32u;
+        \\        const device int8_t *wk = wb + sub * 1024u;
+        \\        const uint4 b0 = *(const device uint4 *)(wk);
+        \\        const uint4 b1 = *(const device uint4 *)(wk + 16u);
+        \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
+        \\        bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
+        \\        ap[0] = *(const device uint *)(xb + k_off);
+        \\        ap[1] = *(const device uint *)(xb + 8u * (size_t)IDIM + k_off);
+        \\        ap[2] = *(const device uint *)(xb + k_off + 16u);
+        \\        ap[3] = *(const device uint *)(xb + 8u * (size_t)IDIM + k_off + 16u);
+        \\        if (sub == 0u) op_mul.run(left, right, cT0);
+        \\        else op_acc.run(left, right, cT0);
+        \\        ap[0] = *(const device uint *)(xb + 16u * (size_t)IDIM + k_off);
+        \\        ap[1] = *(const device uint *)(xb + 24u * (size_t)IDIM + k_off);
+        \\        ap[2] = *(const device uint *)(xb + 16u * (size_t)IDIM + k_off + 16u);
+        \\        ap[3] = *(const device uint *)(xb + 24u * (size_t)IDIM + k_off + 16u);
+        \\        if (sub == 0u) op_mul.run(left, right, cT1);
+        \\        else op_acc.run(left, right, cT1);
+        \\      }
+        \\      xb += 128u;
+        \\      wb += 4096u;
+        \\      {
+        \\        const float s0 = xs0[0];
+        \\        if (__builtin_expect(s0 < 0.0f, 0)) {
+        \\          acc[0] += ldexp(float4(cT0[0], cT0[1], cT0[2], cT0[3]) * (-s0), int4(-64));
+        \\          acc[2] += ldexp(float4(cT0[8], cT0[9], cT0[10], cT0[11]) * (-s0), int4(-64));
+        \\        } else {
+        \\          acc[0] = fma(float4(cT0[0], cT0[1], cT0[2], cT0[3]), float4(s0), acc[0]);
+        \\          acc[2] = fma(float4(cT0[8], cT0[9], cT0[10], cT0[11]), float4(s0), acc[2]);
+        \\        }
+        \\        const float s1 = xs0[8u * KB];
+        \\        if (__builtin_expect(s1 < 0.0f, 0)) {
+        \\          acc[1] += ldexp(float4(cT0[4], cT0[5], cT0[6], cT0[7]) * (-s1), int4(-64));
+        \\          acc[3] += ldexp(float4(cT0[12], cT0[13], cT0[14], cT0[15]) * (-s1), int4(-64));
+        \\        } else {
+        \\          acc[1] = fma(float4(cT0[4], cT0[5], cT0[6], cT0[7]), float4(s1), acc[1]);
+        \\          acc[3] = fma(float4(cT0[12], cT0[13], cT0[14], cT0[15]), float4(s1), acc[3]);
+        \\        }
+        \\      }
+        \\      {
+        \\        const float s2 = xs0[16u * KB];
+        \\        if (__builtin_expect(s2 < 0.0f, 0)) {
+        \\          acc[4] += ldexp(float4(cT1[0], cT1[1], cT1[2], cT1[3]) * (-s2), int4(-64));
+        \\          acc[6] += ldexp(float4(cT1[8], cT1[9], cT1[10], cT1[11]) * (-s2), int4(-64));
+        \\        } else {
+        \\          acc[4] = fma(float4(cT1[0], cT1[1], cT1[2], cT1[3]), float4(s2), acc[4]);
+        \\          acc[6] = fma(float4(cT1[8], cT1[9], cT1[10], cT1[11]), float4(s2), acc[6]);
+        \\        }
+        \\        const float s3 = xs0[24u * KB];
+        \\        if (__builtin_expect(s3 < 0.0f, 0)) {
+        \\          acc[5] += ldexp(float4(cT1[4], cT1[5], cT1[6], cT1[7]) * (-s3), int4(-64));
+        \\          acc[7] += ldexp(float4(cT1[12], cT1[13], cT1[14], cT1[15]) * (-s3), int4(-64));
+        \\        } else {
+        \\          acc[5] = fma(float4(cT1[4], cT1[5], cT1[6], cT1[7]), float4(s3), acc[5]);
+        \\          acc[7] = fma(float4(cT1[12], cT1[13], cT1[14], cT1[15]), float4(s3), acc[7]);
+        \\        }
+        \\      }
+        \\      xs0 += 1u;
+        \\    }
+        \\  } else {
+        \\    const uint r_pack = min(uint(origin.y), rem_rows)
+        \\                      | (min(uint(origin.y) + 8u, rem_rows) << 8u)
+        \\                      | (min(uint(origin.y) + 16u, rem_rows) << 16u)
+        \\                      | (min(uint(origin.y) + 24u, rem_rows) << 24u);
+        \\    const device int8_t *xb = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
+        \\    const device float *xs_base = xs + (size_t)row0 * (size_t)KB;
+        \\    for (uint kb = 0u; kb < KB; kb++) {
+        \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto cT0 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\      auto cT1 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\      thread uint *ap = (thread uint *)&left;
+        \\      thread uint *bp = (thread uint *)&right;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint sub = 0u; sub < 4u; sub++) {
+        \\        const uint k_off = sub * 32u;
+        \\        const device int8_t *wk = wb + sub * 1024u;
+        \\        const uint4 b0 = *(const device uint4 *)(wk);
+        \\        const uint4 b1 = *(const device uint4 *)(wk + 16u);
+        \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
+        \\        bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
+        \\        ap[0] = *(const device uint *)(xb + (r_pack & 31u) * (size_t)IDIM + k_off);
+        \\        ap[1] = *(const device uint *)(xb + ((r_pack >> 8u) & 31u) * (size_t)IDIM + k_off);
+        \\        ap[2] = *(const device uint *)(xb + (r_pack & 31u) * (size_t)IDIM + k_off + 16u);
+        \\        ap[3] = *(const device uint *)(xb + ((r_pack >> 8u) & 31u) * (size_t)IDIM + k_off + 16u);
+        \\        if (sub == 0u) op_mul.run(left, right, cT0);
+        \\        else op_acc.run(left, right, cT0);
+        \\        ap[0] = *(const device uint *)(xb + ((r_pack >> 16u) & 31u) * (size_t)IDIM + k_off);
+        \\        ap[1] = *(const device uint *)(xb + ((r_pack >> 24u) & 31u) * (size_t)IDIM + k_off);
+        \\        ap[2] = *(const device uint *)(xb + ((r_pack >> 16u) & 31u) * (size_t)IDIM + k_off + 16u);
+        \\        ap[3] = *(const device uint *)(xb + ((r_pack >> 24u) & 31u) * (size_t)IDIM + k_off + 16u);
+        \\        if (sub == 0u) op_mul.run(left, right, cT1);
+        \\        else op_acc.run(left, right, cT1);
+        \\      }
+        \\      xb += 128u;
+        \\      wb += 4096u;
+        \\      {
+        \\        const float s0 = xs_base[(r_pack & 31u) * KB];
+        \\        acc[0] = nax_i8_deq(float4(cT0[0], cT0[1], cT0[2], cT0[3]), s0, acc[0]);
+        \\        acc[2] = nax_i8_deq(float4(cT0[8], cT0[9], cT0[10], cT0[11]), s0, acc[2]);
+        \\        const float s1 = xs_base[((r_pack >> 8u) & 31u) * KB];
+        \\        acc[1] = nax_i8_deq(float4(cT0[4], cT0[5], cT0[6], cT0[7]), s1, acc[1]);
+        \\        acc[3] = nax_i8_deq(float4(cT0[12], cT0[13], cT0[14], cT0[15]), s1, acc[3]);
+        \\      }
+        \\      {
+        \\        const float s2 = xs_base[((r_pack >> 16u) & 31u) * KB];
+        \\        acc[4] = nax_i8_deq(float4(cT1[0], cT1[1], cT1[2], cT1[3]), s2, acc[4]);
+        \\        acc[6] = nax_i8_deq(float4(cT1[8], cT1[9], cT1[10], cT1[11]), s2, acc[6]);
+        \\        const float s3 = xs_base[((r_pack >> 24u) & 31u) * KB];
+        \\        acc[5] = nax_i8_deq(float4(cT1[4], cT1[5], cT1[6], cT1[7]), s3, acc[5]);
+        \\        acc[7] = nax_i8_deq(float4(cT1[12], cT1[13], cT1[14], cT1[15]), s3, acc[7]);
+        \\      }
+        \\      xs_base += 1u;
+        \\    }
+        \\  }
+        \\}
+        \\alignas(16) threadgroup half4 ep_tg[RPS][32];
+        \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+        \\const float sw_f32 = 1.0f / float(inv_sw_h);
+        \\half4 hacc[4u * NP];
+        \\#pragma clang loop unroll(full)
+        \\for (uint i = 0u; i < 4u * NP; i++) hacc[i] = half4(acc[i] * sw_f32);
+        \\const short2 origin = nax_origin(lane);
+        \\const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
         \\const float sc = 0.08838834764831845f;
-        \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
-        \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
+        \\const uint row_sub = lane >> 4u;
+        \\const uint sub_lane = lane & 15u;
+        \\const uint r_base = (sg & 3u) + ((sg >> 2u) << 3u) + (row_sub << 2u);
+        \\const uint r_swz = (r_base & 7u) << 2u;
         \\using Out4 = vec<OutT, 4>;
-        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\#pragma clang loop unroll(full)
         \\for (uint phase = 0u; phase < SGM; phase++) {
         \\  const uint stripe = row_in_grp + phase * RPS;
@@ -1194,35 +1366,60 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\    if (sg_m == phase) {
         \\      #pragma clang loop unroll(full)
         \\      for (uint h = 0u; h < NP; h++) {
-        \\        const uint r = h * 16u + uint(origin.y);
+        \\        const uint wr = h * 16u + uint(origin.y);
         \\        #pragma clang loop unroll(full)
         \\        for (uint ct = 0u; ct < 2u; ct++) {
         \\          const uint chunk = sg_n * 8u + ct * 4u + (uint(origin.x) >> 2u);
-        \\          const uint swz = chunk ^ ((r & 7u) << 2u);
+        \\          const uint swz = chunk ^ ((wr & 7u) << 2u);
         \\          const uint aoff = h * 4u + ct * 2u;
-        \\          ep_tg[r][swz] = half4(acc[aoff] * sw_f32);
-        \\          ep_tg[r + 8u][swz] = half4(acc[aoff + 1u] * sw_f32);
+        \\          ep_tg[wr][swz] = hacc[aoff];
+        \\          ep_tg[wr + 8u][swz] = hacc[aoff + 1u];
         \\        }
         \\      }
         \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    const uint m_live = min(RPS, rows - stripe);
-        \\    for (uint r = sg; r < m_live; r += NSG) {
-        \\      const uint swz = lane ^ ((r & 7u) << 2u);
-        \\      float4 v = float4(ep_tg[r][swz]);
-        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\        const float4 p = simd_shuffle_xor(v, bit);
-        \\        const bool lower = (lane & bit) == 0u;
-        \\        v = lower ? (v + p) : (p - v);
+        \\    const device half4 *svh4 = (const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base) + sub_lane;
+        \\    const half4 sh0_h = svh4[0];
+        \\    const half4 sh1_h = svh4[16];
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint p2 = 0u; p2 < 2u; p2++) {
+        \\      const uint r = r_base + p2 * 16u;
+        \\      float4 v0, v1;
+        \\      {
+        \\        float4 t = float4(ep_tg[r][sub_lane ^ r_swz]);
+        \\        const float s0 = t.x + t.y, s1 = t.x - t.y, s2 = t.z + t.w, s3 = t.z - t.w;
+        \\        t = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\        #pragma clang loop unroll(full)
+        \\        for (ushort bit = 1u; bit <= 8u; bit <<= 1u) {
+        \\          const float4 p = simd_shuffle_xor(t, bit);
+        \\          t = ((lane & bit) == 0u) ? (t + p) : (p - t);
+        \\        }
+        \\        v0 = t;
         \\      }
-        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (stripe + r) : (grp * rows + stripe + r);
-        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\      {
+        \\        float4 t = float4(ep_tg[r][(16u | sub_lane) ^ r_swz]);
+        \\        const float s0 = t.x + t.y, s1 = t.x - t.y, s2 = t.z + t.w, s3 = t.z - t.w;
+        \\        t = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\        #pragma clang loop unroll(full)
+        \\        for (ushort bit = 1u; bit <= 8u; bit <<= 1u) {
+        \\          const float4 p = simd_shuffle_xor(t, bit);
+        \\          t = ((lane & bit) == 0u) ? (t + p) : (p - t);
+        \\        }
+        \\        v1 = t;
+        \\      }
+        \\      if (r < m_live) {
+        \\        const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
+        \\        const uint out_row = (ROW_MAJOR_OUT != 0) ? (stripe + r) : (grp * rows + stripe + r);
+        \\        const uint y_col = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + sub_lane * 4u;
+        \\        const size_t y_row_off = (size_t)out_row * (size_t)out_stride + (size_t)y_col;
+        \\        *(device Out4 *)(y + y_row_off) = Out4(((v0 + v1) * sc) * float4(sh0_h));
+        \\        *(device Out4 *)(y + y_row_off + 64u) = Out4(((v0 - v1) * sc) * float4(sh1_h));
+        \\      }
         \\    }
         \\  }
         \\}
-    );
+    ;
 }
 
 pub const dense_i8_tile: DenseI8Tile = .{ .sgm = 2, .sgn = 4, .rps = 32 };
@@ -1247,9 +1444,28 @@ test "dense i8 fused BM64 preserves every half4 entering H128 across scratch reu
     try std.testing.expectEqual(128, t.bn());
     try std.testing.expectEqual(256, t.threads());
 
-    // A unique tag per half4 checks the entire input permutation before the unchanged butterfly.
+    // Verify exact 2w-optimal TG bank balance on both fragment writes and E2-128B reads,
+    // plus complete bijective coverage across scratch reuse for all M in 1..64.
     var scratch: [t.rps][32]u64 = undefined;
     try std.testing.expectEqual(8192, @sizeOf(@TypeOf(scratch)));
+    const nsg = t.threads() / 32;
+    for (0..nsg) |sg| {
+        for (0..2) |p2| {
+            for ([_]usize{ 0, 16 }) |k16| {
+                var banks: [32]u32 = @splat(0);
+                for (0..32) |lane| {
+                    const row_sub = lane >> 4;
+                    const sub_lane = lane & 15;
+                    const r_base = (sg & 3) + ((sg >> 2) << 3) + (row_sub << 2);
+                    const swz = (k16 | sub_lane) ^ ((r_base & 7) << 2);
+                    _ = p2;
+                    banks[(2 * swz) % 32] += 1;
+                    banks[(2 * swz + 1) % 32] += 1;
+                }
+                for (banks) |cnt| try std.testing.expectEqual(@as(u32, 2), cnt);
+            }
+        }
+    }
     for (1..65) |rows| {
         var flushed: usize = 0;
         for (0..t.sgm) |phase| {
@@ -1268,14 +1484,19 @@ test "dense i8 fused BM64 preserves every half4 entering H128 across scratch reu
                     }
                 }
             }
-            const nsg = t.threads() / 32;
+            const m_live = @min(t.rps, rows - base);
             for (0..nsg) |sg| {
-                var r = sg;
-                while (r < @min(t.rps, rows - base)) : (r += nsg) {
-                    for (0..32) |lane| {
-                        try std.testing.expectEqual((base + r) * 32 + lane, scratch[r][lane ^ ((r & 7) << 2)]);
+                for (0..2) |p2| {
+                    for (0..2) |row_sub| {
+                        const r = (sg & 3) + ((sg >> 2) << 3) + (row_sub << 2) + p2 * 16;
+                        if (r >= m_live) continue;
+                        const r_swz = (r & 7) << 2;
+                        for (0..16) |sub_lane| {
+                            try std.testing.expectEqual((base + r) * 32 + sub_lane, scratch[r][sub_lane ^ r_swz]);
+                            try std.testing.expectEqual((base + r) * 32 + (16 | sub_lane), scratch[r][(16 | sub_lane) ^ r_swz]);
+                        }
+                        flushed += 1;
                     }
-                    flushed += 1;
                 }
             }
         }

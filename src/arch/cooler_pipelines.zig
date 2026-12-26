@@ -80,6 +80,7 @@ const gpu_arch_digest_key = "SUSHI_METAL_GPU_ARCH";
 
 pub fn addRecipeEnv(d: *manifest.Digest) void {
     inline for (std.enums.values(KernelEnv)) |k| {
+        if (k == .trellis_m5u_k6_trunk or k == .m5u_kernel_opt) continue;
         if (getEnv(k)) |v| d.add(std.mem.span(comptime recipe_env.get(k).canonical), v);
     }
     if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
@@ -87,6 +88,8 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     d.addInt("int8_moe", @intFromBool(@import("sushi_trellis").kernels.int8MoeActive()));
     d.addInt("int8_moe_override", if (@import("sushi_trellis").kernels.int8MoeOverride()) |v| @as(u64, if (v) 2 else 1) else 0);
     d.addInt("routed_nax_off", @intFromBool(@import("sushi_trellis").kernels.routedNaxOff()));
+    d.addInt("m5u_kernel_opt", @intFromBool(@import("sushi_trellis").policy.m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true));
+    d.addInt("m5u_k6_trunk", @intFromBool(@import("sushi_trellis").policy.m5uK6TrunkOn()));
 }
 
 /// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.
@@ -2474,4 +2477,59 @@ test "cooler_pipelines: KernelEnv EnumArray and getEnv resolve canonical-over-le
 
     try t.expectEqual(@as(c_int, 0), env.setenv(entry.canonical, "64", 1));
     try t.expectEqualStrings("64", getEnv(.trellis_gemm_win).?);
+}
+
+test "addRecipeEnv normalizes m5u_k6_trunk default-ON boolean and =0 opt-out" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const k6_env: [*:0]const u8 = "SUSHI_TRELLIS_M5U_K6_TRUNK";
+    const opt_env: [*:0]const u8 = "SUSHI_M5U_KERNEL_OPT";
+    const saved_k6 = if (std.c.getenv(k6_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_k6) |v| t.allocator.free(v);
+    defer _ = if (saved_k6) |v| env.setenv(k6_env, v, 1) else env.unsetenv(k6_env);
+    const saved_opt = if (std.c.getenv(opt_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_opt) |v| t.allocator.free(v);
+    defer _ = if (saved_opt) |v| env.setenv(opt_env, v, 1) else env.unsetenv(opt_env);
+
+    _ = env.unsetenv(k6_env);
+    _ = env.unsetenv(opt_env);
+    var d_def: manifest.Digest = .{};
+    addRecipeEnv(&d_def);
+    const h_def = d_def.hex();
+
+    // Explicit =1/true matches default-ON digest cleanly.
+    _ = env.setenv(k6_env, "1", 1);
+    var d_on1: manifest.Digest = .{};
+    addRecipeEnv(&d_on1);
+    try t.expectEqualStrings(&h_def, &d_on1.hex());
+    _ = env.setenv(k6_env, "true", 1);
+    var d_on2: manifest.Digest = .{};
+    addRecipeEnv(&d_on2);
+    try t.expectEqualStrings(&h_def, &d_on2.hex());
+
+    // Explicit =0/false invalidates digest and normalizes together.
+    _ = env.setenv(k6_env, "0", 1);
+    var d_off1: manifest.Digest = .{};
+    addRecipeEnv(&d_off1);
+    const h_off1 = d_off1.hex();
+    try t.expect(!std.mem.eql(u8, &h_def, &h_off1));
+    _ = env.setenv(k6_env, "false", 1);
+    var d_off2: manifest.Digest = .{};
+    addRecipeEnv(&d_off2);
+    try t.expectEqualStrings(&h_off1, &d_off2.hex());
+
+    // Umbrella SUSHI_M5U_KERNEL_OPT=0 invalidates digest, and explicit K6_TRUNK=1 distinguishes it further.
+    _ = env.unsetenv(k6_env);
+    _ = env.setenv(opt_env, "0", 1);
+    var d_uoff: manifest.Digest = .{};
+    addRecipeEnv(&d_uoff);
+    const h_uoff = d_uoff.hex();
+    try t.expect(!std.mem.eql(u8, &h_def, &h_uoff));
+    _ = env.setenv(k6_env, "1", 1);
+    var d_uoff_k6on: manifest.Digest = .{};
+    addRecipeEnv(&d_uoff_k6on);
+    try t.expect(!std.mem.eql(u8, &h_uoff, &d_uoff_k6on.hex()));
 }

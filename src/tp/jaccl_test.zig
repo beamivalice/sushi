@@ -3,6 +3,7 @@ const std = @import("std");
 const rpc = @import("rpc.zig");
 const c = @import("ibv_shim");
 const sut = @import("jaccl.zig");
+const mesh_fixed = @import("jaccl/mesh_fixed.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const f32ToBf16 = sut.f32ToBf16;
 const bf16ToF32 = sut.bf16ToF32;
@@ -3310,4 +3311,700 @@ test "jaccl: pre-post QP guard skips active hot path and blocks post after idle 
 
     try cn.ensureQpHealthyForPost("post_send");
     try t.expectEqual(@as(u32, 2), call_count);
+}
+
+test "jaccl: fixedChunkPlan splits 2..8 element-aligned frames, enforces bucket/WR/CQ/TB5 invariants, and routes 250..480 KiB on single-wire TP2" {
+    const t = std.testing;
+    const wire = mesh_fixed.fixed_sum_bucket_bytes[mesh_fixed.fixed_chunked_bucket_idx];
+    const depth = mesh_fixed.fixed_sum_bucket_recv_depth[mesh_fixed.fixed_chunked_bucket_idx];
+    const max_frames = mesh_fixed.fixed_chunked_max_frames;
+
+    // Zero extra QPs (still 2 fixed buckets -> 3 QPs/PD total), 240 KiB << 4 MiB TB5 cap, WR/CQ & credit depth bounds.
+    try t.expectEqual(@as(usize, 2), mesh_fixed.fixed_sum_bucket_bytes.len);
+    try t.expectEqual(@as(usize, 16384), mesh_fixed.fixed_sum_bucket_bytes[0]);
+    try t.expectEqual(@as(usize, 61440), wire);
+    try t.expectEqual(@as(usize, 2), mesh_fixed.fixed_sum_bucket_recv_depth[0]);
+    try t.expectEqual(@as(usize, 4), depth);
+    try t.expectEqual(@as(usize, 8), max_frames);
+    try t.expectEqual(@as(usize, 491520), mesh_fixed.fixed_sum_chunked_max_bytes);
+    try t.expect(depth <= RECV_POOL);
+    try t.expect(depth >= 2 * mesh_fixed.fixed_chunked_window);
+    try t.expectEqual(@as(usize, 245760), wire * depth);
+    try t.expect(wire * depth < sut.TB5_MAX_POSTED_RECV_BYTES);
+    try t.expectEqual(@as(usize, 16), PIPELINE * max_frames);
+    try t.expect(PIPELINE * max_frames <= sut.MAX_SEND_WR);
+    try t.expect(depth <= sut.MAX_RECV_WR);
+    try t.expect(PIPELINE * max_frames + depth <= sut.MAX_SEND_WR + sut.MAX_RECV_WR);
+    try t.expect(mesh_fixed.fixed_sum_chunked_max_bytes <= MAX_BUFFER_SIZE);
+
+    // Rejects 0, <= 1 frame, > 8 frames, and non-element-aligned byte counts.
+    for ([_]DType{ .bf16, .f16, .f32, .u32, .u8 }) |dt| {
+        try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(dt, 0, wire, max_frames));
+        try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(dt, wire, wire, max_frames));
+        try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(dt, max_frames * wire + dt.elemBytes(), wire, max_frames));
+    }
+    try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(.bf16, wire + 1, wire, max_frames));
+    try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(.f16, wire + 3, wire, max_frames));
+    try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(.f32, wire + 2, wire, max_frames));
+    try t.expectEqual(@as(?mesh_fixed.FixedChunkPlan, null), mesh_fixed.fixedChunkPlan(.u32, wire + 6, wire, max_frames));
+
+    // Exact verify row sizes (70..480 KiB, rows 7..48) and non-multiples of 61,440.
+    const Case = struct { dt: DType, total: usize, n_frames: usize, last: usize };
+    const cases = [_]Case{
+        .{ .dt = .bf16, .total = 61442, .n_frames = 2, .last = 2 },
+        .{ .dt = .bf16, .total = 71680, .n_frames = 2, .last = 10240 }, // 7 rows (70 KiB)
+        .{ .dt = .bf16, .total = 122880, .n_frames = 2, .last = 61440 }, // 12 rows (120 KiB)
+        .{ .dt = .bf16, .total = 122882, .n_frames = 3, .last = 2 },
+        .{ .dt = .bf16, .total = 153600, .n_frames = 3, .last = 30720 }, // 15 rows (150 KiB)
+        .{ .dt = .bf16, .total = 184320, .n_frames = 3, .last = 61440 }, // 18 rows (180 KiB)
+        .{ .dt = .bf16, .total = 184322, .n_frames = 4, .last = 2 },
+        .{ .dt = .bf16, .total = 200000, .n_frames = 4, .last = 15680 }, // non-multiple of 61440
+        .{ .dt = .bf16, .total = 245760, .n_frames = 4, .last = 61440 }, // 24 rows (240 KiB)
+        .{ .dt = .bf16, .total = 245762, .n_frames = 5, .last = 2 },
+        .{ .dt = .bf16, .total = 256000, .n_frames = 5, .last = 10240 }, // 25 rows (250 KiB)
+        .{ .dt = .bf16, .total = 307200, .n_frames = 5, .last = 61440 }, // 30 rows (300 KiB)
+        .{ .dt = .bf16, .total = 307202, .n_frames = 6, .last = 2 },
+        .{ .dt = .bf16, .total = 368640, .n_frames = 6, .last = 61440 }, // 36 rows (360 KiB)
+        .{ .dt = .bf16, .total = 368642, .n_frames = 7, .last = 2 },
+        .{ .dt = .bf16, .total = 409600, .n_frames = 7, .last = 40960 }, // 40 rows (400 KiB)
+        .{ .dt = .bf16, .total = 430080, .n_frames = 7, .last = 61440 }, // 42 rows (420 KiB)
+        .{ .dt = .bf16, .total = 430082, .n_frames = 8, .last = 2 },
+        .{ .dt = .bf16, .total = 460000, .n_frames = 8, .last = 29920 }, // non-multiple of 61440
+        .{ .dt = .bf16, .total = 491520, .n_frames = 8, .last = 61440 }, // 48 rows (480 KiB)
+        .{ .dt = .f32, .total = 61444, .n_frames = 2, .last = 4 },
+        .{ .dt = .f32, .total = 71680, .n_frames = 2, .last = 10240 },
+        .{ .dt = .f32, .total = 122880, .n_frames = 2, .last = 61440 },
+        .{ .dt = .f32, .total = 184320, .n_frames = 3, .last = 61440 },
+        .{ .dt = .f32, .total = 245760, .n_frames = 4, .last = 61440 },
+        .{ .dt = .f32, .total = 307200, .n_frames = 5, .last = 61440 },
+        .{ .dt = .f32, .total = 368640, .n_frames = 6, .last = 61440 },
+        .{ .dt = .f32, .total = 430080, .n_frames = 7, .last = 61440 },
+        .{ .dt = .f32, .total = 491520, .n_frames = 8, .last = 61440 },
+        .{ .dt = .f16, .total = 133120, .n_frames = 3, .last = 10240 },
+        .{ .dt = .f16, .total = 327680, .n_frames = 6, .last = 20480 }, // 32 rows (320 KiB)
+        .{ .dt = .f16, .total = 491520, .n_frames = 8, .last = 61440 }, // 48 rows (480 KiB)
+    };
+    for (cases) |cs| {
+        const plan = mesh_fixed.fixedChunkPlan(cs.dt, cs.total, wire, max_frames).?;
+        try t.expectEqual(wire, plan.frame_bytes);
+        try t.expectEqual(cs.n_frames, plan.n_frames);
+        try t.expectEqual(cs.last, plan.last_frame_bytes);
+        try t.expectEqual(@as(usize, 0), plan.frame_bytes % cs.dt.elemBytes());
+        try t.expectEqual(@as(usize, 0), plan.last_frame_bytes % cs.dt.elemBytes());
+        try t.expectEqual(cs.total, (plan.n_frames - 1) * plan.frame_bytes + plan.last_frame_bytes);
+    }
+
+    // MeshGroup routing: single-wire TP2 routes 7..48 rows (70..480 KiB) to sumFixedChunked;
+    // <= 60 KiB uses sumFixed, >= 49 rows (> 480 KiB) falls back to single-chunk/direct,
+    // multi-wire TP2 prefers multi-wire striping at >= TWO_RANK_MULTI_WIRE_MIN_BYTES (64 KiB), and TP4 never uses it.
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 61440));
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 71680));
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 256000)); // 25 rows (250 KiB)
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 368640)); // 36 rows (360 KiB)
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 491520)); // 48 rows (480 KiB)
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .f16, 491520));
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 1, .f32, 491520));
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 491522));
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(2, 1, .bf16, 501760)); // 49 rows (490 KiB)
+    try t.expect(sut.MeshGroup.shouldUseFixedChunked(2, 2, .bf16, 63488)); // 60..64 KiB on 2-wire
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(2, 2, .bf16, sut.TWO_RANK_MULTI_WIRE_MIN_BYTES));
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(2, 2, .bf16, 256000));
+    try t.expect(!sut.MeshGroup.shouldUseFixedChunked(4, 1, .bf16, 256000));
+
+    // Even when wire_bytes is not a multiple of elemBytes (e.g. 66 B for f32), frame_bytes rounds down to element alignment.
+    const odd_wire_plan = mesh_fixed.fixedChunkPlan(.f32, 132, 66, max_frames).?;
+    try t.expectEqual(@as(usize, 64), odd_wire_plan.frame_bytes);
+    try t.expectEqual(@as(usize, 3), odd_wire_plan.n_frames);
+    try t.expectEqual(@as(usize, 4), odd_wire_plan.last_frame_bytes);
+}
+
+test "jaccl: sumFixedChunked matches rank-ordered BF16/F16/F32 single-chunk reduction across 70..480 KiB and in-place aliasing" {
+    const t = std.testing;
+    const a = t.allocator;
+    const wire = mesh_fixed.fixed_sum_bucket_bytes[mesh_fixed.fixed_chunked_bucket_idx];
+    const depth = mesh_fixed.fixed_sum_bucket_recv_depth[mesh_fixed.fixed_chunked_bucket_idx];
+
+    const SimPeer = struct {
+        wire_bytes: usize,
+        recv_pool: [RECV_POOL]SharedBuffer,
+        rq: [RECV_POOL]usize = .{ 0, 0, 0, 0 },
+        rq_head: usize = 0,
+        posted: usize = 0,
+        cq: [RECV_POOL]ArrivedRecv = undefined,
+        cq_head: usize = 0,
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+        remote_payload: []const u8,
+        frame_bytes: usize,
+        frames_sent: usize = 0,
+        frames_delivered: usize = 0,
+
+        pub fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
+            if (bytes != self.wire_bytes or slot >= RECV_POOL or self.posted >= RECV_POOL) return error.InvalidReceive;
+            self.rq[(self.rq_head + self.posted) % RECV_POOL] = slot;
+            self.posted += 1;
+        }
+        pub fn postSendBytes(self: *@This(), _: *const SharedBuffer, bytes: usize, _: u64) !void {
+            if (bytes != self.wire_bytes) return error.BadSendSize;
+            self.pending_sends += 1;
+            self.frames_sent += 1;
+            // Deliver the matching peer frame into the next posted RX slot.
+            if (self.posted == 0 or self.arrived_len >= RECV_POOL) return error.UcPacketDropped;
+            const slot = self.rq[self.rq_head % RECV_POOL];
+            self.rq_head += 1;
+            self.posted -= 1;
+            const off = self.frames_delivered * self.frame_bytes;
+            const len = @min(self.frame_bytes, self.remote_payload.len - off);
+            @memcpy(self.recv_pool[slot].data[0..len], self.remote_payload[off..][0..len]);
+            if (len < self.wire_bytes) @memset(self.recv_pool[slot].data[len..self.wire_bytes], 0xee);
+            self.cq[(self.cq_head + self.arrived_len) % RECV_POOL] = .{ .slot = @intCast(slot), .byte_len = @intCast(self.wire_bytes) };
+            self.arrived_len += 1;
+            self.frames_delivered += 1;
+        }
+        pub fn pollEvents(self: *@This(), _: ?*[PIPELINE]usize) !usize {
+            if (self.pending_sends == 0) return 0;
+            const n = self.pending_sends;
+            self.pending_sends = 0;
+            return n;
+        }
+        pub fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            const item = self.cq[self.cq_head % RECV_POOL];
+            self.cq_head += 1;
+            self.arrived_len -= 1;
+            return item;
+        }
+    };
+
+    const tx_storage = try a.alignedAlloc(u8, .@"16", mesh_fixed.fixed_sum_chunked_max_bytes);
+    defer a.free(tx_storage);
+    var rx_storage: [RECV_POOL][]align(16) u8 = undefined;
+    for (&rx_storage) |*buf| buf.* = try a.alignedAlloc(u8, .@"16", wire);
+    defer for (rx_storage) |buf| a.free(buf);
+
+    const bf16_edges = [_]u16{
+        f32ToBf16(1.0), f32ToBf16(-1.25), 0x3f81, 0x3b80, 0xbf81, 0xbb80, 0x0000, 0x8000,
+        0x7f80,         0xff80,           0x7fc1, 0x7fc2, 0x7f81, 0x0001, 0x007f, 0x7f7f,
+    };
+    const f32_edges = [_]u32{
+        0x3f80_0000, 0xbf80_0000, 0x4b80_0000, 0x0000_0000, 0x8000_0000, 0x0000_0001,
+        0x7f7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0001, 0x7fc0_0002, 0x3e20_0000,
+    };
+
+    const bf16_sizes = [_]usize{ 61442, 71680, 122880, 153600, 184320, 200000, 245760, 256000, 307200, 368640, 430080, 460000, 491520 };
+    for (bf16_sizes) |total_bytes| {
+        const r0 = try a.alignedAlloc(u8, .@"16", total_bytes);
+        defer a.free(r0);
+        const r1 = try a.alignedAlloc(u8, .@"16", total_bytes);
+        defer a.free(r1);
+        const ref = try a.alignedAlloc(u8, .@"16", total_bytes);
+        defer a.free(ref);
+        const out0 = try a.alignedAlloc(u8, .@"16", total_bytes);
+        defer a.free(out0);
+        const out1 = try a.alignedAlloc(u8, .@"16", total_bytes);
+        defer a.free(out1);
+
+        const r0_u16 = std.mem.bytesAsSlice(u16, r0);
+        const r1_u16 = std.mem.bytesAsSlice(u16, r1);
+        for (0..r0_u16.len) |i| {
+            r0_u16[i] = bf16_edges[(i * 7 + 1) % bf16_edges.len];
+            r1_u16[i] = bf16_edges[(i * 11 + 3) % bf16_edges.len];
+        }
+        reduceAddTwoSlice(.bf16, r0, r1, ref);
+
+        for ([_]usize{ 0, 1 }) |my_rank| {
+            var tx: SharedBuffer = .{ .data = tx_storage.ptr, .num_bytes = tx_storage.len };
+            var peers: [2]SimPeer = undefined;
+            var fp: [2]FixedPeer = undefined;
+            for (0..2) |p| {
+                peers[p] = .{
+                    .wire_bytes = wire,
+                    .recv_pool = .{
+                        .{ .data = rx_storage[0].ptr, .num_bytes = wire },
+                        .{ .data = rx_storage[1].ptr, .num_bytes = wire },
+                        .{ .data = rx_storage[2].ptr, .num_bytes = wire },
+                        .{ .data = rx_storage[3].ptr, .num_bytes = wire },
+                    },
+                    .remote_payload = if (my_rank == 0) r1 else r0,
+                    .frame_bytes = wire,
+                };
+                fp[p] = FixedPeer.from(SimPeer, &peers[p]);
+                if (p != my_rank) try mesh_fixed.primeFixedReceivesDepth(fp[p], wire, depth);
+            }
+            const dst = if (my_rank == 0) out0 else out1;
+            // Test in-place aliasing (`input.ptr == out`) on rank 1 and disjoint on rank 0.
+            if (my_rank == 1) {
+                @memcpy(dst, r1);
+                try mesh_fixed.sumFixedChunked(.bf16, &fp, my_rank, wire, depth, &tx, 0, 1, null, null, dst, dst.ptr);
+            } else {
+                try mesh_fixed.sumFixedChunked(.bf16, &fp, my_rank, wire, depth, &tx, 0, 1, null, null, r0, dst.ptr);
+            }
+            try t.expectEqual(depth, peers[1 - my_rank].posted);
+            try t.expectEqual(@as(usize, 0), peers[1 - my_rank].pending_sends);
+            try t.expectEqualSlices(u8, ref, dst);
+        }
+        try t.expectEqualSlices(u8, out0, out1);
+    }
+
+    // F32 and F16 parity across 70..480 KiB (K = 2..8 frames) and non-multiples of 61,440.
+    inline for (.{ DType.f32, DType.f16 }) |dt| {
+        const sizes = [_]usize{ 61444, 71680, 122880, 184320, 200000, 245760, 256000, 307200, 368640, 430080, 460000, 491520 };
+        for (sizes) |total_bytes| {
+            const r0 = try a.alignedAlloc(u8, .@"16", total_bytes);
+            defer a.free(r0);
+            const r1 = try a.alignedAlloc(u8, .@"16", total_bytes);
+            defer a.free(r1);
+            const ref = try a.alignedAlloc(u8, .@"16", total_bytes);
+            defer a.free(ref);
+            const out0 = try a.alignedAlloc(u8, .@"16", total_bytes);
+            defer a.free(out0);
+            const out1 = try a.alignedAlloc(u8, .@"16", total_bytes);
+            defer a.free(out1);
+
+            if (dt == .f32) {
+                const s0 = std.mem.bytesAsSlice(u32, r0);
+                const s1 = std.mem.bytesAsSlice(u32, r1);
+                for (0..s0.len) |i| {
+                    s0[i] = f32_edges[(i * 5 + 2) % f32_edges.len];
+                    s1[i] = f32_edges[(i * 13 + 7) % f32_edges.len];
+                }
+            } else {
+                const s0 = std.mem.bytesAsSlice(f16, r0);
+                const s1 = std.mem.bytesAsSlice(f16, r1);
+                for (0..s0.len) |i| {
+                    s0[i] = @floatFromInt(@as(i32, @intCast(i % 29)) - 14);
+                    s1[i] = @floatFromInt(@as(i32, @intCast((i * 3) % 23)) - 11);
+                }
+            }
+            reduceAddTwoSlice(dt, r0, r1, ref);
+
+            for ([_]usize{ 0, 1 }) |my_rank| {
+                var tx: SharedBuffer = .{ .data = tx_storage.ptr, .num_bytes = tx_storage.len };
+                var peers: [2]SimPeer = undefined;
+                var fp: [2]FixedPeer = undefined;
+                for (0..2) |p| {
+                    peers[p] = .{
+                        .wire_bytes = wire,
+                        .recv_pool = .{
+                            .{ .data = rx_storage[0].ptr, .num_bytes = wire },
+                            .{ .data = rx_storage[1].ptr, .num_bytes = wire },
+                            .{ .data = rx_storage[2].ptr, .num_bytes = wire },
+                            .{ .data = rx_storage[3].ptr, .num_bytes = wire },
+                        },
+                        .remote_payload = if (my_rank == 0) r1 else r0,
+                        .frame_bytes = wire,
+                    };
+                    fp[p] = FixedPeer.from(SimPeer, &peers[p]);
+                    if (p != my_rank) try mesh_fixed.primeFixedReceivesDepth(fp[p], wire, depth);
+                }
+                const dst = if (my_rank == 0) out0 else out1;
+                const src = if (my_rank == 0) r0 else r1;
+                try mesh_fixed.sumFixedChunked(dt, &fp, my_rank, wire, depth, &tx, 0, 1, null, null, src, dst.ptr);
+                try t.expectEqual(depth, peers[1 - my_rank].posted);
+                try t.expectEqualSlices(u8, ref, dst);
+            }
+            try t.expectEqualSlices(u8, out0, out1);
+        }
+    }
+}
+
+test "jaccl: bucket 1 depth=4 window=2 prevents UC RX underrun across back-to-back mixed K=1..8 collectives with fast-peer lookahead" {
+    const t = std.testing;
+    const wire_bytes: usize = 64;
+    const depth: usize = mesh_fixed.fixed_sum_bucket_recv_depth[1];
+    const window: usize = mesh_fixed.fixed_chunked_window;
+    const max_frames: usize = mesh_fixed.fixed_chunked_max_frames;
+    try t.expectEqual(@as(usize, 4), depth);
+    try t.expectEqual(@as(usize, 2), window);
+    try t.expectEqual(@as(usize, 8), max_frames);
+
+    // Sequence exercises transitions across K in {1, 2, 3, 4, 5, 6, 7, 8} (sumFixed + sumFixedChunked on bucket 1),
+    // including repeated K=8 bursts and every mixed transition among {1, 2, 4, 6, 8}.
+    const schedule = [_]usize{
+        8, 8, 1, 8, 2, 8, 4, 8, 6, 8,
+        1, 6, 2, 6, 4, 6, 6, 1, 4, 2,
+        4, 4, 1, 2, 2, 1, 1, 8, 7, 5,
+        3, 7, 8, 5, 6, 3, 4, 7, 1, 5,
+        2, 7, 6, 5, 8, 3, 1, 8,
+    };
+    var total_frames: usize = 0;
+    for (schedule) |k| total_frames += k;
+
+    // Maximally adversarial fast-peer model:
+    // Peer B runs arbitrarily fast ahead of Rank A (strictly bounded only by causality `S_B <= S_A + W`
+    // and collective boundaries: within collective k of K_k frames, once B receives all K_k frames of k,
+    // B immediately enters k+1 and blasts min(W, K_{k+1}) frames BEFORE Rank A even finishes k!).
+    const AdversarialUcPeer = struct {
+        recv_pool: [RECV_POOL]SharedBuffer,
+        rq: [RECV_POOL]usize = .{ 0, 0, 0, 0 },
+        rq_head: usize = 0,
+        posted: usize = 0,
+        cq: [RECV_POOL]ArrivedRecv = undefined,
+        cq_head: usize = 0,
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+        s_a: usize = 0, // frames Rank A has sent
+        s_b: usize = 0, // frames fast Peer B has sent into Rank A's RX queue
+        min_posted_seen: usize = RECV_POOL,
+        max_arrived_seen: usize = 0,
+        sched: []const usize,
+
+        fn peerMaxSendable(self: *const @This()) usize {
+            // Compute the maximum global frame index Peer B could causally have sent given `self.s_a` frames sent by A.
+            var base: usize = 0;
+            for (self.sched) |k| {
+                const end = base + k;
+                if (self.s_a < end) {
+                    // Peer B has received at most `self.s_a` frames, so it is in this collective `k`
+                    // and can send up to `min(end, self.s_a + W)`.
+                    return @min(end, self.s_a + window);
+                }
+                base = end;
+            }
+            return base;
+        }
+
+        fn advanceFastPeer(self: *@This()) !void {
+            const target = self.peerMaxSendable();
+            while (self.s_b < target) {
+                if (self.posted == 0) return error.UcRxUnderrun;
+                if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
+                const slot = self.rq[self.rq_head % RECV_POOL];
+                self.rq_head += 1;
+                self.posted -= 1;
+                if (self.posted < self.min_posted_seen) self.min_posted_seen = self.posted;
+                const tag: u16 = f32ToBf16(@floatFromInt((self.s_b % 64) + 1));
+                @memset(std.mem.bytesAsSlice(u16, self.recv_pool[slot].data[0..wire_bytes]), tag);
+                self.cq[(self.cq_head + self.arrived_len) % RECV_POOL] = .{ .slot = @intCast(slot), .byte_len = @intCast(wire_bytes) };
+                self.arrived_len += 1;
+                if (self.arrived_len > self.max_arrived_seen) self.max_arrived_seen = self.arrived_len;
+                self.s_b += 1;
+            }
+        }
+
+        pub fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
+            if (bytes != wire_bytes or slot >= depth or self.posted >= depth) return error.InvalidReceive;
+            self.rq[(self.rq_head + self.posted) % RECV_POOL] = slot;
+            self.posted += 1;
+        }
+        pub fn postSendBytes(self: *@This(), tx: *const SharedBuffer, bytes: usize, _: u64) !void {
+            if (bytes != wire_bytes) return error.BadSendSize;
+            const want_local: u16 = f32ToBf16(@floatFromInt((self.s_a % 64) + 10));
+            try t.expectEqual(want_local, std.mem.bytesToValue(u16, tx.data[0..2]));
+            self.pending_sends += 1;
+            self.s_a += 1;
+            try self.advanceFastPeer();
+        }
+        pub fn pollEvents(self: *@This(), _: ?*[PIPELINE]usize) !usize {
+            try self.advanceFastPeer();
+            if (self.pending_sends == 0) return 0;
+            const n = self.pending_sends;
+            self.pending_sends = 0;
+            return n;
+        }
+        pub fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            const item = self.cq[self.cq_head % RECV_POOL];
+            self.cq_head += 1;
+            self.arrived_len -= 1;
+            return item;
+        }
+    };
+
+    var rx: [2][RECV_POOL][wire_bytes]u8 align(16) = @splat(@splat(@splat(0)));
+    var tx_mem: [max_frames * wire_bytes]u8 align(16) = @splat(0);
+    var tx: SharedBuffer = .{ .data = &tx_mem, .num_bytes = tx_mem.len };
+    var peers: [2]AdversarialUcPeer = undefined;
+    var fp: [2]FixedPeer = undefined;
+    for (0..2) |p| {
+        peers[p] = .{
+            .recv_pool = .{
+                .{ .data = &rx[p][0], .num_bytes = wire_bytes },
+                .{ .data = &rx[p][1], .num_bytes = wire_bytes },
+                .{ .data = &rx[p][2], .num_bytes = wire_bytes },
+                .{ .data = &rx[p][3], .num_bytes = wire_bytes },
+            },
+            .sched = &schedule,
+        };
+        fp[p] = FixedPeer.from(AdversarialUcPeer, &peers[p]);
+        if (p != 0) try mesh_fixed.primeFixedReceivesDepth(fp[p], wire_bytes, depth);
+    }
+
+    // Even before Rank 0 enters collective 0, fast Peer B already blasts its initial window!
+    try peers[1].advanceFastPeer();
+    try t.expectEqual(@as(usize, 2), peers[1].s_b);
+    try t.expectEqual(@as(usize, 2), peers[1].posted);
+
+    var frame_base: usize = 0;
+    var in_buf: [max_frames * (wire_bytes / 2)]u16 align(16) = undefined;
+    var out_buf: [max_frames * (wire_bytes / 2)]u16 align(16) = undefined;
+    for (schedule) |k| {
+        const elems_per_frame = wire_bytes / 2;
+        const total_elems = k * elems_per_frame;
+        for (0..k) |f| {
+            const local_val = f32ToBf16(@floatFromInt(((frame_base + f) % 64) + 10));
+            @memset(in_buf[f * elems_per_frame ..][0..elems_per_frame], local_val);
+        }
+        const in_bytes = std.mem.sliceAsBytes(in_buf[0..total_elems]);
+        const out_bytes = std.mem.sliceAsBytes(out_buf[0..total_elems]);
+        if (k == 1) {
+            // Single-frame sumFixed on bucket 1 must accept all 4 RX slots (0..3) cleanly.
+            try sumFixed(&fp, 0, wire_bytes, &tx, 0, 1, null, null, in_bytes, out_bytes.ptr);
+        } else {
+            try mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx, 0, 1, null, null, in_bytes, out_bytes.ptr);
+        }
+        for (0..k) |f| {
+            const a_v = f32ToBf16(@floatFromInt(((frame_base + f) % 64) + 10));
+            const b_v = f32ToBf16(@floatFromInt(((frame_base + f) % 64) + 1));
+            const want = f32ToBf16(bf16ToF32(a_v) + bf16ToF32(b_v));
+            for (out_buf[f * elems_per_frame ..][0..elems_per_frame]) |got| try t.expectEqual(want, got);
+        }
+        frame_base += k;
+    }
+
+    try t.expectEqual(total_frames, peers[1].s_a);
+    try t.expectEqual(total_frames, peers[1].s_b);
+    try t.expectEqual(depth, peers[1].posted);
+    try t.expectEqual(@as(usize, 0), peers[1].arrived_len);
+    // Confirm the adversarial test actually hit the tight boundary (0 spare RX / 4 arrived) without dropping!
+    try t.expectEqual(@as(usize, 0), peers[1].min_posted_seen);
+    try t.expectEqual(@as(usize, 4), peers[1].max_arrived_seen);
+}
+
+test "jaccl: sumFixedChunked tracker mid-collective reap, 2-slot K=8 WR bound, ReadySignal ordering, and errdefer cleanup" {
+    const t = std.testing;
+    const wire_bytes: usize = 64;
+    const depth: usize = 4;
+    const max_frames: usize = mesh_fixed.fixed_chunked_max_frames;
+
+    const TrackPeer = struct {
+        recv_pool: [RECV_POOL]SharedBuffer,
+        failure: *FailureState,
+        rq: [RECV_POOL]usize = .{ 0, 1, 2, 3 },
+        rq_head: usize = 0,
+        posted: usize = 4,
+        cq: [RECV_POOL]ArrivedRecv = undefined,
+        cq_head: usize = 0,
+        arrived_len: usize = 0,
+        pending_sends: usize = 0,
+        max_pending_sends_seen: usize = 0,
+        deferred_slots: [32]usize = undefined,
+        deferred_len: usize = 0,
+        send_posts: usize = 0,
+        recv_reposts: usize = 0,
+        reposts_before_ready: usize = 0,
+        reposts_after_ready: usize = 0,
+        ready_ptr: ?*const std.atomic.Value(u32) = null,
+        reap_after_first_poll: bool = false,
+        defer_send_completions: bool = false,
+        fail_send_on_post: ?usize = null,
+        fail_recv_on_repost: ?usize = null,
+        bad_arrived_on_pop: ?usize = null,
+        bad_arrived: ArrivedRecv = .{ .slot = 4, .byte_len = wire_bytes },
+        pop_count: usize = 0,
+
+        pub fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
+            if (bytes != wire_bytes or slot >= depth) return error.InvalidReceive;
+            self.recv_reposts += 1;
+            if (self.fail_recv_on_repost) |n| if (self.recv_reposts == n) return error.JacclPostRecvFailed;
+            if (self.ready_ptr) |rp| {
+                if (rp.load(.acquire) != 0) self.reposts_after_ready += 1 else self.reposts_before_ready += 1;
+            }
+            self.rq[(self.rq_head + self.posted) % RECV_POOL] = slot;
+            self.posted += 1;
+        }
+        pub fn postSendBytes(self: *@This(), _: *const SharedBuffer, bytes: usize, wr_id: u64) !void {
+            if (bytes != wire_bytes) return error.BadSendSize;
+            if (self.fail_send_on_post) |n| if (self.send_posts == n) return error.JacclPostSendFailed;
+            self.send_posts += 1;
+            const slot: usize = @intCast((wr_id >> 8) & 0xff);
+            self.deferred_slots[self.deferred_len] = slot;
+            self.deferred_len += 1;
+            self.pending_sends += 1;
+            if (self.pending_sends > self.max_pending_sends_seen) self.max_pending_sends_seen = self.pending_sends;
+            if (!self.reap_after_first_poll) {
+                // Deliver immediately into RX queue.
+                const rslot = self.rq[self.rq_head % RECV_POOL];
+                self.rq_head += 1;
+                self.posted -= 1;
+                @memset(std.mem.bytesAsSlice(u16, self.recv_pool[rslot].data[0..wire_bytes]), f32ToBf16(2.0));
+                self.cq[(self.cq_head + self.arrived_len) % RECV_POOL] = .{ .slot = @intCast(rslot), .byte_len = @intCast(wire_bytes) };
+                self.arrived_len += 1;
+            }
+        }
+        pub fn pollEvents(self: *@This(), send_buf_done: ?*[PIPELINE]usize) !usize {
+            if (self.failure.isFailed()) return error.JacclPeerFailed;
+            var n: usize = 0;
+            if (!self.defer_send_completions and self.deferred_len > 0) {
+                for (self.deferred_slots[0..self.deferred_len]) |s| {
+                    if (send_buf_done) |d| d[s] += 1;
+                }
+                n = self.deferred_len;
+                self.pending_sends -|= n;
+                self.deferred_len = 0;
+            }
+            if (self.reap_after_first_poll and self.arrived_len == 0 and self.posted > 0) {
+                const rslot = self.rq[self.rq_head % RECV_POOL];
+                self.rq_head += 1;
+                self.posted -= 1;
+                @memset(std.mem.bytesAsSlice(u16, self.recv_pool[rslot].data[0..wire_bytes]), f32ToBf16(2.0));
+                self.cq[(self.cq_head + self.arrived_len) % RECV_POOL] = .{ .slot = @intCast(rslot), .byte_len = @intCast(wire_bytes) };
+                self.arrived_len += 1;
+                n += 1;
+            }
+            return n;
+        }
+        pub fn popArrived(self: *@This()) ?ArrivedRecv {
+            if (self.arrived_len == 0) return null;
+            self.pop_count += 1;
+            const item = self.cq[self.cq_head % RECV_POOL];
+            self.cq_head += 1;
+            self.arrived_len -= 1;
+            if (self.bad_arrived_on_pop) |n| if (self.pop_count == n) return self.bad_arrived;
+            return item;
+        }
+    };
+
+    // Case 1: Mid-collective reap zeroes pending[0] after initial frames; posting frames 2..7 (K = 8) must
+    // re-stamp bucket[0] = 1 so drainFixedSlotWith drains remaining frames! Also verifies ReadySignal fires
+    // after 7 reposts and before the 8th (final) repost.
+    {
+        var rx: [2][RECV_POOL][wire_bytes]u8 align(16) = @splat(@splat(@splat(0)));
+        var tx_mem: [max_frames * wire_bytes]u8 align(16) = @splat(0);
+        var tx: SharedBuffer = .{ .data = &tx_mem, .num_bytes = tx_mem.len };
+        var failure: FailureState = .{};
+        var rdma_val: std.atomic.Value(u32) = .init(0);
+        var peers: [2]TrackPeer = undefined;
+        var fp: [2]FixedPeer = undefined;
+        for (0..2) |p| {
+            peers[p] = .{
+                .failure = &failure,
+                .ready_ptr = &rdma_val,
+                .reap_after_first_poll = true,
+                .recv_pool = .{
+                    .{ .data = &rx[p][0], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][1], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][2], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][3], .num_bytes = wire_bytes },
+                },
+            };
+            fp[p] = FixedPeer.from(TrackPeer, &peers[p]);
+        }
+        var tracker: FixedSendTracker = .{};
+        var sig: ReadySignal = .{ .ptr = &rdma_val, .value = 19 };
+        var input: [max_frames * (wire_bytes / 2)]u16 = @splat(f32ToBf16(1.5));
+        var out: [max_frames * (wire_bytes / 2)]u16 = @splat(0);
+        try mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx, 0, 1, &tracker, &sig, std.mem.sliceAsBytes(&input), @ptrCast(&out));
+        try t.expect(sig.signalled);
+        try t.expectEqual(@as(u32, 19), rdma_val.load(.acquire));
+        try t.expectEqual(@as(usize, max_frames - 1), peers[1].reposts_before_ready);
+        try t.expectEqual(@as(usize, 1), peers[1].reposts_after_ready);
+        try t.expectEqual(@as(usize, 4), peers[1].posted);
+        for (out) |v| try t.expectEqual(f32ToBf16(3.5), v);
+
+        // Drain any remaining sends via drainFixedSlotWith; tracker must stay synchronized with peer.pending_sends.
+        const buckets: [2]?[]const FixedPeer = .{ null, &fp };
+        try drainFixedSlotWith(&tracker, &buckets, 0, 0);
+        try t.expectEqual(@as(usize, 0), tracker.pending[0]);
+        try t.expectEqual(@as(?usize, null), tracker.bucket[0]);
+        try t.expectEqual(@as(usize, 0), peers[1].pending_sends);
+    }
+
+    // Case 1b: Back-to-back K = 8 collectives rotating across both PIPELINE slots (0 -> 1) with all TX
+    // completions deferred peaks at exactly 2 * 8 = 16 pending sends <= MAX_SEND_WR (32) and drains cleanly.
+    {
+        var rx: [2][RECV_POOL][wire_bytes]u8 align(16) = @splat(@splat(@splat(0)));
+        var tx_mem: [PIPELINE][max_frames * wire_bytes]u8 align(16) = @splat(@splat(0));
+        var tx_bufs = [PIPELINE]SharedBuffer{
+            .{ .data = &tx_mem[0], .num_bytes = tx_mem[0].len },
+            .{ .data = &tx_mem[1], .num_bytes = tx_mem[1].len },
+        };
+        var failure: FailureState = .{};
+        var peers: [2]TrackPeer = undefined;
+        var fp: [2]FixedPeer = undefined;
+        for (0..2) |p| {
+            peers[p] = .{
+                .failure = &failure,
+                .defer_send_completions = true,
+                .recv_pool = .{
+                    .{ .data = &rx[p][0], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][1], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][2], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][3], .num_bytes = wire_bytes },
+                },
+            };
+            fp[p] = FixedPeer.from(TrackPeer, &peers[p]);
+        }
+        var tracker: FixedSendTracker = .{};
+        var input: [max_frames * (wire_bytes / 2)]u16 = @splat(f32ToBf16(1.5));
+        var out: [max_frames * (wire_bytes / 2)]u16 = @splat(0);
+        try mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx_bufs[0], 0, 1, &tracker, null, std.mem.sliceAsBytes(&input), @ptrCast(&out));
+        try mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx_bufs[1], 1, 1, &tracker, null, std.mem.sliceAsBytes(&input), @ptrCast(&out));
+        try t.expectEqual(@as(usize, 8), tracker.pending[0]);
+        try t.expectEqual(@as(usize, 8), tracker.pending[1]);
+        try t.expectEqual(@as(usize, 16), peers[1].pending_sends);
+        try t.expectEqual(@as(usize, 16), peers[1].max_pending_sends_seen);
+        try t.expect(peers[1].max_pending_sends_seen <= sut.MAX_SEND_WR);
+
+        peers[1].defer_send_completions = false;
+        const buckets: [2]?[]const FixedPeer = .{ null, &fp };
+        try drainAllFixedSendsWith(&tracker, &buckets, 0);
+        try t.expectEqual(@as(usize, 0), tracker.pending[0]);
+        try t.expectEqual(@as(usize, 0), tracker.pending[1]);
+        try t.expectEqual(@as(?usize, null), tracker.bucket[0]);
+        try t.expectEqual(@as(?usize, null), tracker.bucket[1]);
+        try t.expectEqual(@as(usize, 0), peers[1].pending_sends);
+    }
+
+    // Case 2: Mid-chunk send failure (frame 5 in K = 8), invalid arrived slot (>= 4 on pop 6), and
+    // post-ready recv failure (8th repost) all drain pending sends, clear bucket tracker, and latch failure.
+    const FaultCase = struct {
+        fail_send: ?usize = null,
+        fail_recv: ?usize = null,
+        bad_pop: ?usize = null,
+        want_err: anyerror,
+        expect_sig: bool = false,
+    };
+    const faults = [_]FaultCase{
+        .{ .fail_send = 5, .want_err = error.JacclPostSendFailed },
+        .{ .bad_pop = 6, .want_err = error.JacclUnexpectedFixedSum },
+        .{ .fail_recv = max_frames, .want_err = error.JacclPostRecvFailed, .expect_sig = true },
+    };
+    for (faults) |fc| {
+        var rx: [2][RECV_POOL][wire_bytes]u8 align(16) = @splat(@splat(@splat(0)));
+        var tx_mem: [max_frames * wire_bytes]u8 align(16) = @splat(0);
+        var tx: SharedBuffer = .{ .data = &tx_mem, .num_bytes = tx_mem.len };
+        var failure: FailureState = .{};
+        var rdma_val: std.atomic.Value(u32) = .init(0);
+        var peers: [2]TrackPeer = undefined;
+        var fp: [2]FixedPeer = undefined;
+        for (0..2) |p| {
+            peers[p] = .{
+                .failure = &failure,
+                .ready_ptr = &rdma_val,
+                .fail_send_on_post = fc.fail_send,
+                .fail_recv_on_repost = fc.fail_recv,
+                .bad_arrived_on_pop = fc.bad_pop,
+                .recv_pool = .{
+                    .{ .data = &rx[p][0], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][1], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][2], .num_bytes = wire_bytes },
+                    .{ .data = &rx[p][3], .num_bytes = wire_bytes },
+                },
+            };
+            fp[p] = FixedPeer.from(TrackPeer, &peers[p]);
+        }
+        var tracker: FixedSendTracker = .{};
+        var sig: ReadySignal = .{ .ptr = &rdma_val, .value = 77 };
+        var input: [max_frames * (wire_bytes / 2)]u16 = @splat(f32ToBf16(1.0));
+        var out: [max_frames * (wire_bytes / 2)]u16 = @splat(0);
+        try expectError(fc.want_err, mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx, 0, 1, &tracker, &sig, std.mem.sliceAsBytes(&input), @ptrCast(&out)));
+        try t.expect(failure.isFailed());
+        try t.expectEqual(fc.expect_sig, sig.signalled);
+        try t.expectEqual(@as(usize, 0), tracker.pending[0]);
+        try t.expectEqual(@as(?usize, null), tracker.bucket[0]);
+        try t.expectEqual(@as(usize, 0), peers[1].pending_sends);
+        // Subsequent call fails fast with JacclPeerFailed.
+        try expectError(error.JacclPeerFailed, mesh_fixed.sumFixedChunked(.bf16, &fp, 0, wire_bytes, depth, &tx, 0, 1, &tracker, null, std.mem.sliceAsBytes(&input), @ptrCast(&out)));
+    }
 }

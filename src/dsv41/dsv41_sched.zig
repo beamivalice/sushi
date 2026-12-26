@@ -362,8 +362,52 @@ fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: boo
     return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
 }
 
+/// Resident grouped cost priors when TP (`world >= 2`) is active: on TP2+ M5 Ultra, `rows <= 16`
+/// (`DECODE_ROWS_MAX`) stays on fused decode MoE + `rows_nax_16_*` (`~1.35 ms/row`, `plain_ms[4] ~ 16.4 ms`,
+/// `plain_ms[8] ~ 21.8 ms`), while `rows > 16` switches to sorted `k4_gemm_nax_kpar_tm` + `dense_row32_i8`
+/// with a step cliff. Setting `cliff_rows = DECODE_ROWS_MAX` isolates `rows > 16` step jumps into `cliff_ms`
+/// + `wide_row_ms` so narrow `row_ms` stays uncontaminated (preventing false `plain_gain` aborts on `c=4`/`c=8`)
+/// while still allowing `c=8` to cross `> 16` whenever batch confidence beats the measured cliff.
+const tp2_resident_priors: group_policy.CostPriors = .{
+    .base_ms = 11.0,
+    .row_ms = 1.35,
+    .draft_ms = 3.0,
+    .cliff_rows = @import("sushi_trellis").kernels.DECODE_ROWS_MAX,
+    .plain_row_drift = 0.08,
+    .outlier_cap_mult = 1.5,
+    .moe_row_decay = 378.0 / 384.0,
+    .moe_floor_frac = 0.15,
+};
+
+const tp4_resident_priors: group_policy.CostPriors = .{
+    .base_ms = 10.0,
+    .row_ms = 0.8,
+    .draft_ms = 2.0,
+    .cliff_rows = @import("sushi_trellis").kernels.DECODE_ROWS_MAX,
+    .plain_row_drift = 0.08,
+    .outlier_cap_mult = 1.5,
+    .moe_row_decay = 378.0 / 384.0,
+    .moe_floor_frac = 0.15,
+};
+
+fn tpWorldSize(m: ?*const dsv41_model.Model) u32 {
+    const tp = @import("../tp_types.zig");
+    if (tp.on()) return @max(tp.effSize(), 2);
+    if (m) |mod| if (mod.head_plan) |pl| return @max(pl.size, 1);
+    return 1;
+}
+
 pub fn groupCostPolicy(layers: usize, extra: usize) group_policy.CostPolicy {
+    return groupCostPolicyFor(layers, extra, 1);
+}
+
+fn groupCostPolicyFor(layers: usize, extra: usize, tp_world: u32) group_policy.CostPolicy {
     var policy = cost_policy;
+    if (tp_world >= 4) {
+        policy.resident = tp4_resident_priors;
+    } else if (tp_world >= 2) {
+        policy.resident = tp2_resident_priors;
+    }
     if (layers > 0 and extra > 0) {
         const ratio = @as(f64, @floatFromInt(layers + extra)) / @as(f64, @floatFromInt(layers));
         policy.resident.base_ms *= ratio;
@@ -472,10 +516,12 @@ const GroupTraits = struct {
         const gs = &dsv41_state.of(xfm).group_sched;
         // The shared scheduler's subsequent ensure is idempotent.
         if (!gs.inited and xfm.config.expert_resident) {
-            if (modelOf(xfm)) |m| {
-                if (m.loop) |lp| {
-                    if (lp.depth > 1) gs.ensure(groupCostPolicy(m.cfg.layers, lp.extraLayers()), true);
-                }
+            const m = modelOf(xfm);
+            const tp_world = tpWorldSize(m);
+            const layers: usize = if (m) |mod| mod.cfg.layers else 0;
+            const extra: usize = if (m) |mod| (if (mod.loop) |lp| (if (lp.depth > 1) lp.extraLayers() else 0) else 0) else 0;
+            if (tp_world > 1 or extra > 0) {
+                gs.ensure(groupCostPolicyFor(layers, extra, tp_world), true);
             }
         }
         return gs;
@@ -3576,4 +3622,436 @@ test "dsv41_sched: fillSlotBounds applies SUSHI_DSV41_SURV_CUTOFF per stream whi
     try testing.expectEqual(@as(usize, 1), prob_slices[0].len);
     try testing.expectEqual(@as(usize, 6), max_rows_slot[1]);
     try testing.expectEqual(@as(usize, 5), prob_slices[1].len);
+}
+
+test "dsv41_sched: TP2 resident policy selects cliff_rows=16, keeps TP1 untouched, and wins across c=1, c=4, and c=8" {
+    const testing = std.testing;
+    const tp = @import("../tp_types.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    const dsv41_drafter = @import("dsv41_drafter.zig");
+    const drafter_rows = @import("../drafter_rows.zig");
+    const cliff_16: usize = @import("sushi_trellis").kernels.DECODE_ROWS_MAX;
+
+    // 1. Policy selection invariants: TP1 stays bit-identical (cliff_rows == 0), TP2/TP4 get cliff_rows == 16
+    //    and realistic TP priors, and Loop scaling applies cleanly on both TP1 and TP2.
+    const tp1 = groupCostPolicyFor(40, 0, 1);
+    const tp2 = groupCostPolicyFor(40, 0, 2);
+    const tp4 = groupCostPolicyFor(40, 0, 4);
+    const tp2_loop = groupCostPolicyFor(40, 24, 2);
+    try testing.expectEqual(cost_policy.resident, tp1.resident);
+    try testing.expectEqual(@as(usize, 0), tp1.resident.cliff_rows);
+    try testing.expectEqual(cliff_16, tp2.resident.cliff_rows);
+    try testing.expectApproxEqAbs(@as(f64, 11.0), tp2.resident.base_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 1.35), tp2.resident.row_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 3.0), tp2.resident.draft_ms, 1e-9);
+    try testing.expectEqual(cliff_16, tp4.resident.cliff_rows);
+    try testing.expectApproxEqAbs(@as(f64, 0.8), tp4.resident.row_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 17.6), tp2_loop.resident.base_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 2.16), tp2_loop.resident.row_ms, 1e-9);
+    try testing.expectEqual(cliff_16, tp2_loop.resident.cliff_rows);
+
+    // 2. GroupTraits.groupSched wires TP2 resident policy automatically under tp.on() while leaving TP1 lazy/untouched.
+    {
+        const prev_mode = plan_api.current().mode;
+        const prev_planned = tp.shared().planned_size;
+        defer {
+            plan_api.current().mode = prev_mode;
+            tp.shared().planned_size = prev_planned;
+        }
+        var m_dummy: dsv41_model.Model = undefined;
+        m_dummy.cfg = .{ .layers = 40 };
+        m_dummy.head_plan = null;
+        m_dummy.loop = null;
+
+        // Non-TP1: groupSched leaves gs uninitialized for shared runtime's default cost_policy (cliff_rows == 0).
+        plan_api.current().mode = .off;
+        tp.shared().planned_size = 1;
+        var xfm_tp1 = testTrunk("deepseek_v41");
+        xfm_tp1.config = .{ .model_type = "deepseek_v41", .expert_resident = true };
+        dsv41_state.of(&xfm_tp1).model = &m_dummy;
+        const gs_tp1 = GroupTraits.groupSched(&xfm_tp1);
+        try testing.expect(!gs_tp1.inited);
+        gs_tp1.ensure(GroupTraits.cost_policy, true);
+        try testing.expectEqual(@as(usize, 0), gs_tp1.cost.cliff_rows);
+        try testing.expectApproxEqAbs(@as(f64, 24.0), gs_tp1.cost.base_ms, 1e-9);
+
+        // Active TP2 (dry-plan tp.on()): groupSched pre-initializes TP2 resident policy (cliff_rows == 16).
+        plan_api.current().mode = .dry;
+        tp.shared().planned_size = 2;
+        try testing.expect(tp.on());
+        var xfm_tp2 = testTrunk("deepseek_v41");
+        xfm_tp2.config = .{ .model_type = "deepseek_v41", .expert_resident = true };
+        dsv41_state.of(&xfm_tp2).model = &m_dummy;
+        const gs_tp2 = GroupTraits.groupSched(&xfm_tp2);
+        try testing.expect(gs_tp2.inited);
+        try testing.expectEqual(cliff_16, gs_tp2.cost.cliff_rows);
+        try testing.expectApproxEqAbs(@as(f64, 11.0), gs_tp2.cost.base_ms, 1e-9);
+        try testing.expectApproxEqAbs(@as(f64, 1.35), gs_tp2.cost.row_ms, 1e-9);
+        // Subsequent shared ensure(Traits.cost_policy, true) is an idempotent no-op.
+        gs_tp2.ensure(GroupTraits.cost_policy, true);
+        try testing.expectEqual(cliff_16, gs_tp2.cost.cliff_rows);
+        try testing.expectApproxEqAbs(@as(f64, 1.35), gs_tp2.cost.row_ms, 1e-9);
+    }
+
+    // 3. c=1 solo TP2: soloCostPriors + default survCutoff()==0.0 preserves full adaptive verify width at 72.8% acceptance.
+    {
+        var m_solo: dsv41_model.Model = undefined;
+        m_solo.cfg = .{ .layers = 40, .dspark = .{ .block = 5 } };
+        m_solo.head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, 129280);
+        m_solo.loop = null;
+        var xfm_solo = testTrunk("deepseek_v41");
+        xfm_solo.config = .{ .model_type = "deepseek_v41", .expert_resident = true };
+        dsv41_state.of(&xfm_solo).model = &m_solo;
+        const solo_priors = dsv41_drafter.soloCostPriors(&xfm_solo).?;
+        try testing.expectApproxEqAbs(@as(f32, 11.7), solo_priors.plain_ms, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.2), solo_priors.step_ms, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.55), solo_priors.draft_ms, 1e-6);
+
+        const prev_tau = dsv41_config.survCutoffForTestPtr().*;
+        defer dsv41_config.survCutoffForTestPtr().* = prev_tau;
+        dsv41_config.survCutoffForTestPtr().* = 0.0;
+        const solo_pol = drafter_rows.Policy.initWithPriors(.{}, 5, solo_priors);
+        // Raw logit 0.985 -> sigmoid ≈ 0.728. Solo TP2 picks 4-5 rows (3-4 drafts) cleanly.
+        const conf72 = [_]f32{ 0.985, 0.985, 0.985, 0.985, 0.985 };
+        const solo_w = solo_pol.rowsWithCutoff(&conf72, dsv41_config.survCutoff());
+        try testing.expect(solo_w >= 4 and solo_w <= 6);
+    }
+
+    var m: dsv41_model.Model = undefined;
+    m.plans = null;
+
+    // 4. c=4 TP2 grouped: Wave-0 curve (plain=16.4ms, narrow=1.35ms/row, +20.5ms cliff at rows > 16).
+    //    Stays <= 16 rows (4x4 = 3 drafts/slot), keeps row_ms clean after a cliff hit, and produces 0 plain_gain aborts at 72.8%.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(tp2, true);
+        gs.cost.observePlain(4, 16.4);
+        // Inject a Wave-0 cliff hit (T=19, +20.5ms step jump): must NOT contaminate narrow row_ms.
+        gs.cost.observeVerify(4, 19, 16.4 + 20.5 + 1.30 * 15.0, 0.5, 2.8);
+        try testing.expect(gs.cost.row_ms <= 1.40);
+        try testing.expect(gs.cost.cliff_ms >= 9.0);
+
+        const mins4: [4]usize = @splat(1);
+        const maxs4: [4]usize = @splat(6);
+        const p728 = [_]f32{ 0.728, 0.728, 0.728, 0.728, 0.728 };
+        const p90 = [_]f32{ 0.90, 0.90, 0.90, 0.90, 0.90 };
+        var perm4: [4]usize = undefined;
+        var out4: [4]usize = undefined;
+        gs.cost.sunk_draft_ms = 2.8;
+
+        for ([_][]const f32{ &p728, &p90 }) |p_vec| {
+            const probs4: [4][]const f32 = @splat(p_vec);
+            var cross: usize = 0;
+            var plain_gain: usize = 0;
+            for (0..30) |_| {
+                const dec = GroupTraits.finalizeWidths(&m, &gs, 4, 32, false, &mins4, &maxs4, &probs4, &mins4, &perm4, &out4);
+                try testing.expectEqual(group_sched.FinalizeWidthsDecision.proceed, dec);
+                var sum: usize = 0;
+                for (out4) |w| {
+                    if (w < 2) plain_gain += 1;
+                    sum += w;
+                }
+                if (sum > cliff_16) cross += 1;
+                const v_ms = if (sum <= cliff_16)
+                    16.4 + 1.35 * @as(f64, @floatFromInt(sum - 4))
+                else
+                    16.4 + 20.5 + 1.30 * @as(f64, @floatFromInt(sum - 4));
+                gs.cost.observeVerify(4, sum, v_ms, 0.5, 2.8);
+            }
+            try testing.expectEqual(@as(usize, 0), plain_gain);
+            try testing.expectEqual(@as(usize, 0), cross);
+            // High-confidence c=4 fills full 16-row narrow envelope (4x4 = 3 drafts/slot).
+            if (p_vec[0] > 0.85) try testing.expectEqual([4]usize{ 4, 4, 4, 4 }, out4);
+        }
+    }
+
+    // 5. c=8 TP2 grouped under real +18ms cliff: learns cliff_ms rapidly, stays at T=16 (8x2),
+    //    and has ZERO false plain_gain aborts at 72.8% acceptance (contrast with cliff_rows=0 poisoning row_ms).
+    {
+        var gs8: group_policy.GroupSchedState = .{};
+        gs8.ensure(tp2, true);
+        gs8.cost.observePlain(8, 21.8);
+        gs8.cost.sunk_draft_ms = 3.9;
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(4);
+        const p728 = [_]f32{ 0.728, 0.728, 0.728 };
+        const probs8: [8][]const f32 = @splat(&p728);
+        var perm8: [8]usize = undefined;
+        var out8: [8]usize = undefined;
+        var cross8: usize = 0;
+        var plain_gain8: usize = 0;
+        for (0..40) |_| {
+            const dec = GroupTraits.finalizeWidths(&m, &gs8, 8, 32, false, &mins8, &maxs8, &probs8, &mins8, &perm8, &out8);
+            try testing.expectEqual(group_sched.FinalizeWidthsDecision.proceed, dec);
+            var sum: usize = 0;
+            for (out8) |w| {
+                if (w < 2) plain_gain8 += 1;
+                sum += w;
+            }
+            if (sum > cliff_16) cross8 += 1;
+            const v_ms = if (sum <= cliff_16)
+                21.8 + 1.35 * @as(f64, @floatFromInt(sum - 8))
+            else
+                21.8 + 18.0 + 1.30 * @as(f64, @floatFromInt(sum - 8));
+            gs8.cost.observeVerify(8, sum, v_ms, 0.5, 3.9);
+        }
+        try testing.expectEqual(@as(usize, 0), plain_gain8);
+        try testing.expect(cross8 <= 2);
+        try testing.expectEqual([8]usize{ 2, 2, 2, 2, 2, 2, 2, 2 }, out8);
+        try testing.expect(gs8.cost.row_ms < 1.70);
+    }
+
+    // 6. c=8 TP2 grouped under mild (+6ms) or zero cliff with high acceptance (90%):
+    //    piecewise model is NOT a hard cap — it crosses > 16 to width 2-3 drafts/slot (24..32 total rows)!
+    {
+        var gs8_wide: group_policy.GroupSchedState = .{};
+        gs8_wide.ensure(tp2, true);
+        gs8_wide.cost.observePlain(8, 21.8);
+        gs8_wide.cost.sunk_draft_ms = 3.9;
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(4);
+        const p90 = [_]f32{ 0.90, 0.90, 0.90 };
+        const probs8: [8][]const f32 = @splat(&p90);
+        var perm8: [8]usize = undefined;
+        var out8: [8]usize = undefined;
+        var last_sum: usize = 0;
+        for (0..30) |_| {
+            const dec = GroupTraits.finalizeWidths(&m, &gs8_wide, 8, 32, false, &mins8, &maxs8, &probs8, &mins8, &perm8, &out8);
+            try testing.expectEqual(group_sched.FinalizeWidthsDecision.proceed, dec);
+            var sum: usize = 0;
+            for (out8) |w| {
+                try testing.expect(w >= 2);
+                sum += w;
+            }
+            last_sum = sum;
+            const v_ms = 21.8 + 6.0 + 1.05 * @as(f64, @floatFromInt(sum - 8));
+            gs8_wide.cost.observeVerify(8, sum, v_ms, 0.5, 3.9);
+        }
+        try testing.expect(last_sum >= 24);
+    }
+}
+
+test "dsv41_sched cost_model: resident cliff_rows with outlier_cap_mult learns step cliff rapidly without contaminating narrow row_ms" {
+    const t = std.testing;
+    const tp2 = groupCostPolicyFor(40, 0, 2);
+
+    // 1. Cold-start c=8 wide rounds (row_samples == 0) hitting a +20ms cliff at T=24:
+    //    cliff_ms absorbs the step within 2 rounds while narrow row_ms stays uncontaminated at 1.35.
+    {
+        var cost = group_policy.GroupCost.forLoad(tp2, true);
+        cost.observePlain(8, 21.8);
+        const extra24 = cost.effExtraRows(8, 24);
+        const v24 = 21.8 + 20.0 + 1.35 * extra24;
+        cost.observeVerify(8, 24, v24, 0.5, 3.9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), cost.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), cost.wide_row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 10.0), cost.cliff_ms, 0.2);
+
+        cost.observeVerify(8, 24, v24, 0.5, 3.9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), cost.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 15.0), cost.cliff_ms, 0.2);
+    }
+
+    // 2. Zero-cliff resident wide rounds keep cliff_ms == 0.0 and fit wide pair slope accurately under moe_row_decay < 1.
+    {
+        var flat = group_policy.GroupCost.forLoad(tp2, true);
+        flat.observePlain(8, 21.8);
+        const v20 = 21.8 + 1.35 * flat.effExtraRows(8, 20);
+        const v28 = 21.8 + 1.35 * flat.effExtraRows(8, 28);
+        flat.observeVerify(8, 20, v20, 0.5, 3.9);
+        flat.observeVerify(8, 28, v28, 0.5, 3.9);
+        try t.expectApproxEqAbs(@as(f64, 0.0), flat.cliff_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), flat.wide_row_ms, 0.05);
+        try t.expectEqual(@as(u32, 1), flat.wide_pair_samples);
+    }
+
+    // 3. Transient single-round stall (+200ms) on cold-start wide sample #1 is bounded (not unbounded 200ms cliff)
+    //    and decays back down when clean wide rounds follow.
+    {
+        var stall = group_policy.GroupCost.forLoad(tp2, true);
+        stall.observePlain(8, 21.8);
+        stall.observeVerify(8, 24, 21.8 + 200.0, 0.5, 3.9);
+        try t.expect(stall.cliff_ms <= 23.0);
+        try t.expectApproxEqAbs(@as(f64, 1.35), stall.row_ms, 1e-9);
+        for (0..30) |_| stall.observeVerify(8, 24, 21.8 + 1.35 * stall.effExtraRows(8, 24), 0.5, 3.9);
+        try t.expect(stall.cliff_ms < 4.0);
+    }
+}
+
+test "dsv41_sched: Wave-2 c=8 plain_gain trajectory, c=4 trajectory, downward cliff_ms convergence, and TP1/streamed invariance" {
+    const t = std.testing;
+    const tp2 = groupCostPolicyFor(40, 0, 2);
+    const tp4 = groupCostPolicyFor(40, 0, 4);
+    const tp1 = groupCostPolicyFor(40, 0, 1);
+
+    // Hardware latency curve matching Wave-2 TP2 DS4.1-Flash (f23263289):
+    // plain(4)=16.4ms, plain(8)=19.5ms, narrow T=9..16 hits g2->g4 + rows_nax_8->16 (29..32ms),
+    // wide T=17..32 runs sorted kpar_tm with verify(24) ≈ 37.0ms, verify(32) ≈ 41.0ms.
+    const hwMs = struct {
+        fn eval(total: usize) f64 {
+            if (total <= 4) return 16.4;
+            if (total <= 8) return 16.4 + (19.5 - 16.4) * @as(f64, @floatFromInt(total - 4)) / 4.0;
+            if (total <= 16) return 29.0 + (32.0 - 29.0) * @as(f64, @floatFromInt(total - 9)) / 7.0;
+            return 34.0 + (41.0 - 34.0) * @as(f64, @floatFromInt(total - 17)) / 15.0;
+        }
+    }.eval;
+
+    var m: dsv41_model.Model = undefined;
+    m.plans = null;
+
+    // 1. Reproduce Wave-2 c=4 -> c=8 trajectory:
+    //    c=4 runs narrow T=10..16 (inflating row_ms via g2->g4) + an occasional wide T=19 cliff hit,
+    //    then c=8 runs 100 heterogeneous ticks (p = 0.72..0.88 per-draft mix, plain(8)=19.5ms, draft=3.86ms).
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(tp2, true);
+        gs.cost.observePlain(4, 16.4);
+        gs.cost.sunk_draft_ms = 2.80;
+
+        const mins4: [4]usize = @splat(1);
+        const maxs4: [4]usize = @splat(6);
+        var perm4: [4]usize = undefined;
+        var out4: [4]usize = undefined;
+        const c4_levels = [_]f32{ 0.92, 0.85, 0.78, 0.72, 0.65, 0.55 };
+        var c4_pg: usize = 0;
+        var c4_tok: f64 = 0;
+        var c4_ms: f64 = 0;
+        for (0..80) |tick| {
+            var pbuf4: [4][5]f32 = undefined;
+            var probs4: [4][]const f32 = undefined;
+            for (0..4) |i| {
+                const bp = c4_levels[(tick * 3 + i * 2) % c4_levels.len];
+                var d: f32 = bp;
+                for (0..5) |j| {
+                    pbuf4[i][j] = d;
+                    d *= 0.94;
+                }
+                probs4[i] = &pbuf4[i];
+            }
+            _ = GroupTraits.finalizeWidths(&m, &gs, 4, 64, false, &mins4, &maxs4, &probs4, &mins4, &perm4, &out4);
+            var tot: usize = 0;
+            for (out4, 0..) |w, i| {
+                if (w < 2) c4_pg += 1;
+                tot += w;
+                c4_tok += 1.0;
+                var surv: f64 = 1.0;
+                for (0..w -| 1) |j| {
+                    surv *= pbuf4[i][j];
+                    c4_tok += surv;
+                }
+            }
+            if (tot == 4) {
+                c4_ms += 16.4 + 2.80;
+                gs.cost.observePlain(4, 16.4);
+            } else {
+                const v_ms = hwMs(tot);
+                c4_ms += v_ms + 2.80;
+                gs.cost.observeVerify(4, tot, v_ms, 0.5, 2.80);
+            }
+        }
+        // Inject 2 c=4 copy-extended wide T=19 cliff hits (like warmup/c4 rows=8..9) that raise cliff_ms.
+        gs.cost.observeVerify(4, 19, 46.0, 0.5, 2.80);
+        gs.cost.observeVerify(4, 19, 46.0, 0.5, 2.80);
+        try t.expect(c4_pg <= 15);
+        try t.expect(1000.0 * c4_tok / c4_ms > 300.0);
+
+        // Transition to c=8: initial plain probe (3 EpisodeGate probe ticks at 19.5ms) then 100 decode ticks.
+        for (0..4) |_| gs.cost.observePlain(8, 19.5);
+        gs.cost.sunk_draft_ms = 3.86;
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(6);
+        var perm8: [8]usize = undefined;
+        var out8: [8]usize = undefined;
+        const c8_levels = [_]f32{ 0.92, 0.86, 0.82, 0.78, 0.74, 0.72, 0.65, 0.58 };
+        var c8_pg: usize = 0;
+        var c8_wide: usize = 0;
+        var c8_tok: f64 = 0;
+        var c8_ms: f64 = 0;
+        for (0..100) |tick| {
+            var pbuf8: [8][5]f32 = undefined;
+            var probs8: [8][]const f32 = undefined;
+            for (0..8) |i| {
+                const bp = c8_levels[(tick * 5 + i * 3) % c8_levels.len];
+                var d: f32 = bp;
+                for (0..5) |j| {
+                    pbuf8[i][j] = d;
+                    d *= 0.94;
+                }
+                probs8[i] = &pbuf8[i];
+            }
+            _ = GroupTraits.finalizeWidths(&m, &gs, 8, 64, false, &mins8, &maxs8, &probs8, &mins8, &perm8, &out8);
+            var tot: usize = 0;
+            for (out8, 0..) |w, i| {
+                if (w < 2) c8_pg += 1;
+                tot += w;
+                c8_tok += 1.0;
+                var surv: f64 = 1.0;
+                for (0..w -| 1) |j| {
+                    surv *= pbuf8[i][j];
+                    c8_tok += surv;
+                }
+            }
+            if (tot == 8) {
+                c8_ms += 19.5 + 3.86;
+                gs.cost.observePlain(8, 19.5);
+            } else {
+                if (tot > 16) c8_wide += 1;
+                const v_ms = hwMs(tot);
+                c8_ms += v_ms + 3.86;
+                gs.cost.observeVerify(8, tot, v_ms, 0.5, 3.86);
+            }
+        }
+        // Before fix: narrow g2->g4 slope poisons wide_row_ms and sticky cliff_ms locks c=8 into narrow
+        // (c8_pg > 200, c8_wide == 0, pred24 > 50ms). After fix: c8_pg <= 80, pred24 ≈ 37ms, high wide engagement.
+        try t.expect(c8_pg <= 80);
+        try t.expect(c8_wide >= 80);
+        try t.expectApproxEqAbs(hwMs(24), gs.cost.expectedMs(8, 24), 2.5);
+        try t.expect(1000.0 * c8_tok / c8_ms > 460.0);
+    }
+
+    // 2. Resident TP2 downward cliff_ms convergence: an inflated cliff_ms (18ms) decays promptly when
+    //    clean verify(24)=37.0ms rounds arrive (raw_cliff < cliff_ms), without affecting streamed loads.
+    {
+        var res = group_policy.GroupCost.forLoad(tp2, true);
+        res.observePlain(8, 19.5);
+        res.cliff_ms = 18.0;
+        res.wide_samples = 10;
+        for (0..5) |_| res.observeVerify(8, 24, 37.0, 0.5, 3.86);
+        try t.expect(res.cliff_ms < 5.0);
+        try t.expectApproxEqAbs(@as(f64, 37.0), res.expectedMs(8, 24), 4.0);
+    }
+
+    // 3. Resident TP2/TP4 drift & probe interval vs TP1 and streamed invariance.
+    {
+        var gs_tp1: group_policy.GroupSchedState = .{};
+        gs_tp1.ensure(tp1, true);
+        try t.expectEqual(@as(usize, 0), gs_tp1.cost.cliff_rows);
+        try t.expectApproxEqAbs(@as(f64, 0.02), gs_tp1.cost.plain_row_drift, 1e-9);
+        try t.expectEqual(group_policy.GroupSchedState.plain_gain_probe_interval, gs_tp1.plainGainProbeInterval());
+
+        var gs_tp2: group_policy.GroupSchedState = .{};
+        gs_tp2.ensure(tp2, true);
+        try t.expectApproxEqAbs(@as(f64, 0.08), gs_tp2.cost.plain_row_drift, 1e-9);
+        try t.expectEqual(@as(u32, 3), gs_tp2.plainGainProbeInterval());
+
+        var gs_tp4: group_policy.GroupSchedState = .{};
+        gs_tp4.ensure(tp4, true);
+        try t.expectApproxEqAbs(@as(f64, 0.08), gs_tp4.cost.plain_row_drift, 1e-9);
+        try t.expectEqual(@as(u32, 3), gs_tp4.plainGainProbeInterval());
+
+        // Streamed path remains 100% untouched: slow cliff alpha and original drift/probe interval.
+        var gs_str: group_policy.GroupSchedState = .{};
+        gs_str.ensure(tp2, false);
+        try t.expect(gs_str.cost.stream_mode);
+        try t.expectApproxEqAbs(@as(f64, 0.08), gs_str.cost.plain_row_drift, 1e-9);
+        try t.expectEqual(group_policy.GroupSchedState.streamed_plain_gain_probe_interval, gs_str.plainGainProbeInterval());
+        gs_str.cost.observePlain(8, 60.0);
+        gs_str.cost.cliff_ms = 18.0;
+        gs_str.cost.wide_samples = 10;
+        gs_str.cost.wide_row_ms = 5.0;
+        const extra24 = gs_str.cost.effExtraRows(8, 24);
+        gs_str.cost.observeVerify(8, 24, 60.0 + 5.0 * extra24, 0.5, 5.0);
+        // alpha = 1 / min(11 + 3, 24) = 1/14 -> streamed cliff_ms decays by exactly 1/14 (not resident 0.25).
+        try t.expectApproxEqAbs(18.0 * (13.0 / 14.0), gs_str.cost.cliff_ms, 0.05);
+    }
 }

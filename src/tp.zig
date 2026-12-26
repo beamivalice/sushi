@@ -12,6 +12,7 @@ const core = @import("tensor/core.zig");
 const stock = @import("tensor/stock.zig");
 const route = @import("tensor/route.zig");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
 const expectError = @import("test_expect.zig").expectError;
 const err_name = @import("err_name.zig");
 
@@ -1214,6 +1215,20 @@ pub fn canLeadLive() bool {
     return configured() and phase().canLeadCollectives() and rt().rdma_queue.err_seq.load(.acquire) == 0 and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
 }
 
+inline fn rdmaEventName(op: RdmaOp) []const u8 {
+    return switch (op) {
+        .sum => "rdma.allreduce",
+        .all_gather => "rdma.allgather",
+    };
+}
+
+inline fn rdmaWireBytes(op: RdmaOp, dtype: jaccl.DType, count: usize) u64 {
+    return switch (op) {
+        .sum => @as(u64, count) *| @as(u64, dtype.elemBytes()),
+        .all_gather => @as(u64, count) *| @as(u64, if (shared().size > 1) shared().size - 1 else 1),
+    };
+}
+
 fn workerMain() void {
     if (comptime builtin.os.tag == .macos) {
         _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
@@ -1289,21 +1304,37 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
             _ = rt().overlap.wait_gpu_ns.fetchAdd(t_gpu -| t_pick, .monotonic);
             _ = rt().overlap.exec_ns.fetchAdd(t_end -| t_gpu, .monotonic);
         };
+        const trace_on = timeline.enabled();
+        var trace_start_ns: u64 = 0;
+        var rdma_ok = false;
         var ready: jaccl.ReadySignal = .{ .ptr = rdma_ptr, .value = target };
         if (gpu_ready and q.err_seq.load(.acquire) == 0 and !q.stop.load(.acquire)) {
+            if (trace_on) trace_start_ns = timeline.nowNs();
             const res = if (q.exec_fn) |efn|
                 efn(q.exec_ctx, job, &q.stop, &ready)
             else if (rt().grp) |*g| switch (job.op) {
                 .sum => g.allSumWithSignal(job.dtype, job.src_ptr, job.dst_ptr, job.count, &ready),
                 .all_gather => g.allGatherWithSignal(job.src_ptr, job.dst_ptr, job.count, &ready),
             } else error.TpNotInitialized;
-            res catch |e| {
+            if (res) |_| {
+                rdma_ok = true;
+            } else |e| {
                 recordQueueError(q, job.seq, e);
                 markLostWith(e, if (job.op == .sum) "worker_all_sum" else "worker_all_gather");
-            };
+            }
         }
         if (gpu_ready or q.err_seq.load(.acquire) != 0 or q.stop.load(.acquire)) {
             ready.fire();
+        }
+        if (trace_on and rdma_ok) {
+            const trace_end_ns = timeline.nowNs();
+            timeline.recordRdmaSpan(
+                rdmaEventName(job.op),
+                trace_start_ns,
+                trace_end_ns -| trace_start_ns,
+                -1,
+                rdmaWireBytes(job.op, job.dtype, job.count),
+            );
         }
         local_tail += 1;
         q.tail.store(local_tail, .release);
@@ -1653,11 +1684,23 @@ pub fn execCollectiveContig(
             try route.submit();
             const src_bytes = try core.hostRead(t_src);
             const g = &(rt().grp orelse return error.TpNotInitialized);
+            const trace_on = timeline.enabled();
+            const trace_start_ns = if (trace_on) timeline.nowNs() else 0;
             const res = switch (op) {
                 .sum => g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, count),
                 .all_gather => g.allGather(src_bytes.ptr, dst_bytes.ptr, count),
             };
             res catch |e| return failTransportAt(e, if (op == .sum) "all_sum" else "all_gather");
+            if (trace_on) {
+                const trace_end_ns = timeline.nowNs();
+                timeline.recordRdmaSpan(
+                    rdmaEventName(op),
+                    trace_start_ns,
+                    trace_end_ns -| trace_start_ns,
+                    -1,
+                    rdmaWireBytes(op, jd, count),
+                );
+            }
         } else {
             seq = try enqueueWorkerJob(op, jd, t_src, t_dst, count, force_commit);
         }
@@ -3898,4 +3941,82 @@ test "tp: reconnectWith recovers from transient failures, respects timeout/cance
         @memcpy(gathered[rpc.Handshake.wire_bytes..], &hs1_cold.encode());
         try expectError(error.SushiTpConfigMismatch, rpc.Handshake.verifyCluster(hs0, &gathered));
     }
+}
+
+test "tp: workerLoop emits rdma.allreduce and rdma.allgather timeline spans when enabled" {
+    const t = std.testing;
+    defer deinit();
+
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/tp_rdma.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try timeline.openPathForTest(full);
+    defer timeline.closeForTest();
+
+    const TraceCtx = struct {
+        gpu_done: std.atomic.Value(u32) = .init(2),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+
+        fn exec(_: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool), ready: *jaccl.ReadySignal) anyerror!void {
+            var slp: std.c.timespec = .{ .sec = 0, .nsec = 50_000 };
+            _ = std.c.nanosleep(&slp, null);
+            ready.fire();
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rt().rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+    };
+
+    var ctx: TraceCtx = .{};
+    shared().size = 2;
+    shared().rank = 0;
+    rt().rdma_seq = 2;
+    rt().rdma_queue = .{
+        .wait_timeout_ns = .init(5 * std.time.ns_per_s),
+        .rdma_done_override = &ctx.rdma_done,
+        .exec_fn = TraceCtx.exec,
+        .exec_ctx = &ctx,
+    };
+    rt().rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true, .op = .sum, .dtype = .bf16, .count = 20480 };
+    rt().rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true, .op = .all_gather, .dtype = .bf16, .count = 81920 };
+    rt().rdma_queue.head.store(2, .release);
+    rt().worker_thread = try std.Thread.spawn(.{}, TraceCtx.runWorker, .{&ctx});
+
+    try waitRdmaSeq(&rt().rdma_queue, 2);
+    timeline.flush();
+    try t.expectEqual(@as(u64, 0), timeline.droppedCount());
+
+    const data = try tmp_dir.dir.readFileAlloc(io, "tp_rdma.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expectEqualStrings("rdma", obj.get("lane").?.string);
+        try t.expectEqualStrings("rdma0", obj.get("tid").?.string);
+        try t.expectEqual(@as(i64, -1), obj.get("layer").?.integer);
+        try t.expect(obj.get("ts_ns").?.integer > 0);
+        try t.expect(obj.get("dur_ns").?.integer > 0);
+        if (lines == 0) {
+            try t.expectEqualStrings("rdma.allreduce", obj.get("event").?.string);
+            try t.expectEqual(@as(i64, 40960), obj.get("bytes").?.integer);
+        } else if (lines == 1) {
+            try t.expectEqualStrings("rdma.allgather", obj.get("event").?.string);
+            try t.expectEqual(@as(i64, 81920), obj.get("bytes").?.integer);
+        }
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 2), lines);
 }

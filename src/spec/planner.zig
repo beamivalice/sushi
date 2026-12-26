@@ -1537,6 +1537,7 @@ pub fn probeGroupCopyExtend(
 pub const GroupSchedState = struct {
     pub const plain_gain_probe_interval: u32 = 8;
     pub const streamed_plain_gain_probe_interval: u32 = 3;
+    pub const resident_cliff_plain_gain_probe_interval: u32 = 3;
     pub const predraft_slot_margin: f64 = 0.85;
     pub const predraft_draft_margin: f64 = 0.85;
     pub const predraft_probe_interval: u32 = 10;
@@ -1616,6 +1617,8 @@ pub const GroupSchedState = struct {
     pub fn plainGainProbeInterval(self: *const GroupSchedState) u32 {
         return if (self.cost.stream_mode and self.cost.robustOutlierOn())
             streamed_plain_gain_probe_interval
+        else if (!self.cost.stream_mode and self.cost.cliff_rows > 0)
+            resident_cliff_plain_gain_probe_interval
         else
             plain_gain_probe_interval;
     }
@@ -2542,4 +2545,185 @@ test "planner: branded ConfLogit/UnitProb and DraftCount/VerifyRows enforce doma
     const choice = chooseRows(&up, &costs);
     try t.expect(choice.rows.n >= 1 and choice.rows.n <= up.len + 1);
     try t.expectEqual(choice.rows.drafts().verifyRows(), choice.rows);
+}
+
+test "spec cost_model planner: Wave-2 TP2 c=8 plain_gain trajectory, downward cliff_ms convergence, and TP1/streamed invariance" {
+    const t = std.testing;
+    const tp2_policy: cost_model.CostPolicy = .{
+        .resident = .{
+            .base_ms = 11.0,
+            .row_ms = 1.35,
+            .draft_ms = 3.0,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 1.5,
+            .moe_row_decay = 378.0 / 384.0,
+            .moe_floor_frac = 0.15,
+        },
+        .streamed = .{
+            .base_ms = 35.0,
+            .row_ms = 5.0,
+            .draft_ms = 5.0,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 2.0,
+        },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .stale_plain_rounds = 16,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    const tp1_policy: cost_model.CostPolicy = .{
+        .resident = .{
+            .base_ms = 24.0,
+            .row_ms = 2.0,
+            .draft_ms = 4.5,
+            .cliff_rows = 0,
+            .outlier_cap_mult = 1.5,
+            .moe_row_decay = 378.0 / 384.0,
+            .moe_floor_frac = 0.15,
+        },
+        .streamed = tp2_policy.streamed,
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .stale_plain_rounds = 16,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    const hwMs = struct {
+        fn eval(total: usize) f64 {
+            if (total <= 4) return 16.4;
+            if (total <= 8) return 16.4 + (19.5 - 16.4) * @as(f64, @floatFromInt(total - 4)) / 4.0;
+            if (total <= 16) return 29.0 + (32.0 - 29.0) * @as(f64, @floatFromInt(total - 9)) / 7.0;
+            return 34.0 + (41.0 - 34.0) * @as(f64, @floatFromInt(total - 17)) / 15.0;
+        }
+    }.eval;
+
+    // 1. Reproduce Wave-2 c=4 -> c=8 trajectory (plain(8)=19.5ms, verify(16)=32ms, verify(24)=37.3ms, draft=3.86ms).
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(tp2_policy, true);
+        gs.cost.observePlain(4, 16.4);
+
+        const mins4: [4]usize = @splat(1);
+        const maxs4: [4]usize = @splat(6);
+        var out4: [4]usize = undefined;
+        const c4_levels = [_]f32{ 0.92, 0.85, 0.78, 0.72, 0.65, 0.55 };
+        for (0..80) |tick| {
+            var pbuf4: [4][5]f32 = undefined;
+            var probs4: [4][]const f32 = undefined;
+            for (0..4) |i| {
+                var d = c4_levels[(tick * 3 + i * 2) % c4_levels.len];
+                for (0..5) |j| {
+                    pbuf4[i][j] = d;
+                    d *= 0.94;
+                }
+                probs4[i] = &pbuf4[i];
+            }
+            var alloc = gs.cost;
+            alloc.plain_ms[4] = gs.cost.plainAt(4) + 2.80;
+            allocateGroupWidthsPiecewise(&alloc, 4, 64, &mins4, &maxs4, &probs4, &out4);
+            var tot: usize = 0;
+            for (out4) |w| tot += w;
+            if (tot == 4) gs.cost.observePlain(4, 16.4) else gs.cost.observeVerify(4, tot, hwMs(tot), 0.5, 2.80);
+        }
+        // Two c=4 wide T=19 cliff hits (46ms) spike cliff_ms while narrow T=10..16 inflated row_ms (~1.9-2.1).
+        gs.cost.observeVerify(4, 19, 46.0, 0.5, 2.80);
+        gs.cost.observeVerify(4, 19, 46.0, 0.5, 2.80);
+
+        // Transition to c=8: initial plain probe at 19.5ms + 100 heterogeneous medium/high-confidence ticks.
+        for (0..4) |_| gs.cost.observePlain(8, 19.5);
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(6);
+        var out8: [8]usize = undefined;
+        const c8_levels = [_]f32{ 0.92, 0.86, 0.82, 0.78, 0.74, 0.72, 0.65, 0.58 };
+        var c8_pg: usize = 0;
+        var c8_wide: usize = 0;
+        var c8_tok: f64 = 0;
+        var c8_ms: f64 = 0;
+        for (0..100) |tick| {
+            var pbuf8: [8][5]f32 = undefined;
+            var probs8: [8][]const f32 = undefined;
+            for (0..8) |i| {
+                var d = c8_levels[(tick * 5 + i * 3) % c8_levels.len];
+                for (0..5) |j| {
+                    pbuf8[i][j] = d;
+                    d *= 0.94;
+                }
+                probs8[i] = &pbuf8[i];
+            }
+            var alloc = gs.cost;
+            alloc.plain_ms[8] = gs.cost.plainAt(8) + 3.86;
+            allocateGroupWidthsPiecewise(&alloc, 8, 64, &mins8, &maxs8, &probs8, &out8);
+            var tot: usize = 0;
+            for (out8, 0..) |w, i| {
+                if (w < 2) c8_pg += 1;
+                tot += w;
+                c8_tok += 1.0;
+                var surv: f64 = 1.0;
+                for (0..w -| 1) |j| {
+                    surv *= pbuf8[i][j];
+                    c8_tok += surv;
+                }
+            }
+            if (tot == 8) {
+                c8_ms += 19.5 + 3.86;
+                gs.cost.observePlain(8, 19.5);
+            } else {
+                if (tot > 16) c8_wide += 1;
+                const v_ms = hwMs(tot);
+                c8_ms += v_ms + 3.86;
+                gs.cost.observeVerify(8, tot, v_ms, 0.5, 3.86);
+            }
+        }
+        try t.expect(c8_pg <= 80);
+        try t.expect(c8_wide >= 80);
+        try t.expectApproxEqAbs(hwMs(24), gs.cost.expectedMs(8, 24), 2.5);
+        try t.expect(1000.0 * c8_tok / c8_ms > 460.0);
+    }
+
+    // 2. Downward cliff_ms convergence on resident piecewise vs streamed invariance.
+    {
+        var res = cost_model.GroupCost.forLoad(tp2_policy, true);
+        res.observePlain(8, 19.5);
+        res.cliff_ms = 18.0;
+        res.wide_samples = 10;
+        for (0..5) |_| res.observeVerify(8, 24, 37.0, 0.5, 3.86);
+        try t.expect(res.cliff_ms < 5.0);
+
+        var str = cost_model.GroupCost.forLoad(tp2_policy, false);
+        str.observePlain(8, 60.0);
+        str.cliff_ms = 18.0;
+        str.wide_samples = 10;
+        str.wide_row_ms = 5.0;
+        const extra24 = str.effExtraRows(8, 24);
+        str.observeVerify(8, 24, 60.0 + 5.0 * extra24, 0.5, 5.0);
+        try t.expectApproxEqAbs(18.0 * (13.0 / 14.0), str.cliff_ms, 0.05);
+    }
+
+    // 3. Narrow g2->g4 slope inflation on resident piecewise never contaminates wide_row_ms.
+    {
+        var res = cost_model.GroupCost.forLoad(tp2_policy, true);
+        res.observePlain(8, 19.5);
+        for (0..12) |_| res.observeVerify(8, 14, 31.5, 0.5, 3.86);
+        try t.expect(res.row_ms > 1.75);
+        try t.expectApproxEqAbs(@as(f64, 1.35), res.wide_row_ms, 1e-9);
+    }
+
+    // 4. plainGainProbeInterval: 3 on resident piecewise (!stream_mode and cliff_rows > 0), 8 on TP1, 3 on streamed.
+    {
+        var gs_tp1: GroupSchedState = .{};
+        gs_tp1.ensure(tp1_policy, true);
+        try t.expectEqual(GroupSchedState.plain_gain_probe_interval, gs_tp1.plainGainProbeInterval());
+
+        var gs_tp2: GroupSchedState = .{};
+        gs_tp2.ensure(tp2_policy, true);
+        try t.expectEqual(@as(u32, 3), gs_tp2.plainGainProbeInterval());
+
+        var gs_str: GroupSchedState = .{};
+        gs_str.ensure(tp2_policy, false);
+        try t.expectEqual(GroupSchedState.streamed_plain_gain_probe_interval, gs_str.plainGainProbeInterval());
+    }
 }

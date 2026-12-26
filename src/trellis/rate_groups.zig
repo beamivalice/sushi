@@ -3452,17 +3452,30 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .prep_i8 => {
             const tgs = @divExact(g.hidden, 128);
-            const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
+            const tgs256 = if (@rem(g.hidden, 256) == 0) @divExact(g.hidden, 256) else tgs;
+            const fast512 = g.tok_prep and g.topk <= 32 and @rem(g.hidden, 512) == 0;
+            const threads: c_int = if (fast512) 64 else 128;
+            const a_tgs: [3]c_int = if (fast512)
+                .{ @divExact(g.hidden, 512), @divFloor(g.rows + 1, 2), 1 }
+            else if (g.tok_prep)
+                .{ if (g.topk <= 32) tgs256 else tgs, @divFloor(g.rows + 3, 4), 1 }
+            else
+                .{ tgs, @divFloor(g.n + 31, 32), 1 };
             const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
+            const b_tgs: [3]c_int = if (fast512)
+                .{ @divExact(g.hidden, 512), @divFloor(g.rows + 1, 2), 1 }
+            else
+                .{ tgs256, @divFloor(g.rows + 3, 4), 1 };
+            const b_topk: c_int = if (fast512) 65537 else 1;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = a_tgs, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try i8PairOuts(alloc, g.n, g.hidden) },
+                    .launch = .{ .tgs = a_tgs, .threads = threads, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try i8PairOuts(alloc, g.n, g.hidden) },
                     .body = rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
                     .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
                 },
                 .b = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
+                    .launch = .{ .tgs = b_tgs, .threads = threads, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", b_topk } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
                     .body = rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots" },
                     .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
@@ -3490,6 +3503,7 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .prep_shared_i8 => {
             const tgs = @divExact(g.hidden, 128);
+            const tgs256 = if (@rem(g.hidden, 256) == 0) @divExact(g.hidden, 256) else tgs;
             const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
             const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
             return .{
@@ -3500,7 +3514,7 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
                     .outs = &.{ "yg", "yu" },
                 },
                 .b = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.rows + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
+                    .launch = .{ .tgs = .{ tgs256, @divFloor(g.rows + 3, 4), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try i8PairOuts(alloc, g.rows, g.hidden) },
                     .body = rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots" },
                     .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
@@ -3543,7 +3557,8 @@ fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
     const resident = g.inter_stride != 0 and (stage == .mid or stage == .mid_i8 or stage == .mid_shared_i8);
     const slot = if (resident) &resident_mid_kernels[@backingInt(stage)] else &prefill_fused_kernels[@backingInt(stage)];
     const kernel = slot.* orelse blk: {
-        const full = try fuse.sourceRuntime(alloc, p.a, p.b);
+        const raw_full = try fuse.sourceRuntime(alloc, p.a, p.b);
+        const full = if (stage == .prep_i8 or stage == .prep_shared_i8) try rg_kernels.wrapFzPrefillPrepI8Tg(alloc, raw_full) else raw_full;
         const src = if (resident) try rg_kernels.residentPrefillMid(alloc, full) else full;
         const head = try fuse.header(alloc, p.a, p.b);
         const name = try std.fmt.allocPrintSentinel(alloc, "sushi_trellis_fz_prefill_{s}{s}", .{ @tagName(stage), if (resident) "_resident" else "" }, 0);
@@ -3811,7 +3826,8 @@ pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, in
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, dt));
         if (fast) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * @divFloor(rows + 3, 4), @divExact(rb.hidden, 128), 1));
+            const bx = if (@rem(rb.hidden, 256) == 0 and topk <= 32) @divExact(rb.hidden, 256) else @divExact(rb.hidden, 128);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * bx, @divFloor(rows + 3, 4), 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         } else {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));

@@ -1,4 +1,4 @@
-//! Four-rank fast-path mesh exchange (`exchangeFour`) and zero-credit fixed-bucket BF16 sum/gather (`sumFixed`, `gatherFixed`).
+//! Four-rank fast-path mesh exchange (`exchangeFour`) and zero-credit fixed-bucket sum/gather (`sumFixed`, `sumFixedChunked`, `gatherFixed`).
 const std = @import("std");
 const log = @import("../../log.zig");
 const rpc = @import("../rpc.zig");
@@ -10,6 +10,11 @@ const c = common.c;
 const MAX_PEERS = common.MAX_PEERS;
 const PIPELINE = common.PIPELINE;
 const MAX_BUFFER_SIZE = common.MAX_BUFFER_SIZE;
+const DType = common.DType;
+const RECV_POOL = common.RECV_POOL;
+const MAX_SEND_WR = common.MAX_SEND_WR;
+const MAX_RECV_WR = common.MAX_RECV_WR;
+const TB5_MAX_POSTED_RECV_BYTES = common.TB5_MAX_POSTED_RECV_BYTES;
 const FailureState = common.FailureState;
 const ArrivedRecv = common.ArrivedRecv;
 const reduceAddTwoSlice = reduce.reduceAddTwoSlice;
@@ -250,25 +255,54 @@ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHo
     }
 }
 
-/// Fixed payload buckets for zero-credit BF16 sums (TP2 and TP4).
+/// Fixed payload buckets for zero-credit sums/gathers (TP2 and TP4).
 /// Apple macOS TB5 `librdma` caps QPs at 3 per PD (1 base mesh QP + 2 fixed QPs), so two buckets
 /// cover 100% of single-row decode (`Bucket 0 = 16 KiB`: DS4.1 10,240 B, Mistral-5 Nano 7,680 B,
-/// Mistral-5 Flash fused `[5632 || 1536]` 14,336 B) and multi-row verify widths (`Bucket 1 = 60 KiB`)
-/// in a single zero-credit RTT with exact `recv_len == send_len`.
+/// Mistral-5 Flash fused `[5632 || 1536]` 14,336 B), single-frame multi-row verify widths (`Bucket 1 = 60 KiB`),
+/// and 2-rank multi-frame zero-credit verify widths (`60..480 KiB`, 2..8 frames on Bucket 1 using 4 pre-posted
+/// receives: `240 KiB << 4 MiB` TB5 cap, 0 extra QPs).
 pub const fixed_sum_bucket_bytes = [_]usize{
     16384, // 16 KiB: T=1 for DS4.1 (10,240 B) and Mistral-5 Nano/Flash (7,680 / 14,336 B)
-    61440, // 60 KiB: multi-row verify widths (DS4.1 r=2..6, Mistral-5 Nano r=2..8)
+    61440, // 60 KiB: multi-row verify single-frame & 2..8-frame chunked (60..480 KiB) on 2-rank meshes
 };
+
+/// Pre-posted receive depth per fixed bucket.
+/// Bucket 0 uses depth 2 (`W = 1`, `D = 2 >= 2*W`).
+/// Bucket 1 uses depth 4 (`4 * 60 KiB = 240 KiB << 4 MiB` TB5 cap, `<= RECV_POOL`) so 2-rank
+/// `sumFixedChunked` pipelines `W = 2` frames in flight with `D = 4 >= 2*W`, proving zero UC RX
+/// underrun across arbitrary back-to-back single- and multi-frame collectives.
+pub const fixed_sum_bucket_recv_depth = [_]usize{
+    2,
+    4,
+};
+
+pub const fixed_chunked_bucket_idx: usize = 1;
+pub const fixed_chunked_window: usize = 2;
+pub const fixed_chunked_max_frames: usize = 8;
+pub const fixed_sum_chunked_max_bytes: usize = fixed_sum_bucket_bytes[fixed_chunked_bucket_idx] * fixed_chunked_max_frames;
 
 comptime {
     std.debug.assert(fixed_sum_bucket_bytes.len > 0);
-    for (fixed_sum_bucket_bytes, 0..) |cap, idx| {
+    std.debug.assert(fixed_sum_bucket_recv_depth.len == fixed_sum_bucket_bytes.len);
+    std.debug.assert(fixed_chunked_bucket_idx < fixed_sum_bucket_bytes.len);
+    for (fixed_sum_bucket_bytes, fixed_sum_bucket_recv_depth, 0..) |cap, depth, idx| {
         std.debug.assert(cap > 0 and (cap & 1) == 0 and cap <= MAX_BUFFER_SIZE);
+        std.debug.assert(depth >= 2 and depth <= RECV_POOL);
+        std.debug.assert(cap * depth < TB5_MAX_POSTED_RECV_BYTES);
+        std.debug.assert(depth <= MAX_RECV_WR);
         if (idx > 0) std.debug.assert(cap > fixed_sum_bucket_bytes[idx - 1]);
     }
     contract.WireGeometry.bf16Row(5120).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("DS4.1 T=1 row exceeds Bucket 0");
     contract.WireGeometry.bf16Row(3840).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("Mistral-5 Nano T=1 fused row exceeds Bucket 0");
     contract.WireGeometry.bf16Row(7168).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("Mistral-5 Flash T=1 fused row exceeds Bucket 0");
+    // UC RX-underrun safety invariant: D >= 2 * W guarantees P_A - S_B >= D - 2*W >= 0 across back-to-back collectives.
+    std.debug.assert(fixed_sum_bucket_recv_depth[fixed_chunked_bucket_idx] >= 2 * fixed_chunked_window);
+    // Multi-frame TX & CQ capacity: rotated PIPELINE slots * max_frames fits inside MAX_SEND_WR, CQ depth, and one send buffer.
+    std.debug.assert(PIPELINE * fixed_chunked_max_frames <= MAX_SEND_WR);
+    std.debug.assert(PIPELINE * fixed_chunked_max_frames + fixed_sum_bucket_recv_depth[fixed_chunked_bucket_idx] <= MAX_SEND_WR + MAX_RECV_WR);
+    std.debug.assert(fixed_sum_chunked_max_bytes <= MAX_BUFFER_SIZE);
+    // Bucket 1 wire size is 64-byte aligned (hence element-aligned for all DTypes: 1, 2, 4 B).
+    std.debug.assert(fixed_sum_bucket_bytes[fixed_chunked_bucket_idx] % 64 == 0);
 }
 
 /// Smallest zero-credit fixed-sum bucket (`16 KiB`).
@@ -282,6 +316,32 @@ pub fn fixedBucketIndex(total_bytes: usize) ?usize {
     return null;
 }
 
+pub const FixedChunkPlan = struct {
+    frame_bytes: usize,
+    n_frames: usize,
+    last_frame_bytes: usize,
+};
+
+/// Plans a 2..`max_frames` element-aligned split of `total_bytes` across fixed-size `wire_bytes` frames.
+/// Returns null if `total_bytes` fits in a single frame, exceeds `max_frames * frame_bytes`,
+/// is zero, or is not a multiple of `dt.elemBytes()`.
+pub fn fixedChunkPlan(dt: DType, total_bytes: usize, wire_bytes: usize, max_frames: usize) ?FixedChunkPlan {
+    const elem_b = dt.elemBytes();
+    if (total_bytes == 0 or (total_bytes % elem_b) != 0) return null;
+    if (max_frames < 2) return null;
+    const frame_bytes = (wire_bytes / elem_b) * elem_b;
+    if (frame_bytes == 0) return null;
+    if (total_bytes <= frame_bytes) return null;
+    const n_frames = (total_bytes + frame_bytes - 1) / frame_bytes;
+    if (n_frames > max_frames) return null;
+    const last_frame_bytes = total_bytes - (n_frames - 1) * frame_bytes;
+    return .{
+        .frame_bytes = frame_bytes,
+        .n_frames = n_frames,
+        .last_frame_bytes = last_frame_bytes,
+    };
+}
+
 pub fn allFixedQueuesReady(channel: rpc.Channel, local_error: ?anyerror, size: usize) !bool {
     std.debug.assert(size > 0 and size <= MAX_PEERS);
     const ready = [1]u8{@intFromBool(local_error == null)};
@@ -291,8 +351,13 @@ pub fn allFixedQueuesReady(channel: rpc.Channel, local_error: ?anyerror, size: u
     return std.mem.indexOfScalar(u8, peers[0..size], 0) == null;
 }
 
+pub fn primeFixedReceivesDepth(conn: FixedPeer, wire_bytes: usize, depth: usize) !void {
+    std.debug.assert(depth >= 2 and depth <= RECV_POOL);
+    for (0..depth) |slot| try conn.postRecvBytes(slot, wire_bytes);
+}
+
 pub fn primeFixedReceives(conn: FixedPeer, wire_bytes: usize) !void {
-    for (0..2) |slot| try conn.postRecvBytes(slot, wire_bytes);
+    return primeFixedReceivesDepth(conn, wire_bytes, 2);
 }
 
 fn fixedFailureLatched(peers: []const FixedPeer, rank: usize) bool {
@@ -471,7 +536,8 @@ pub fn sumFixed(
             }
         }
         const msg = conn.popArrived().?;
-        if (msg.byte_len != wire_bytes or msg.slot >= 2) {
+        const max_slots: usize = if (bucket_idx < fixed_sum_bucket_recv_depth.len) fixed_sum_bucket_recv_depth[bucket_idx] else 2;
+        if (msg.byte_len != wire_bytes or msg.slot >= max_slots) {
             return error.JacclUnexpectedFixedSum;
         }
         parts[peer] = @ptrCast(@alignCast(conn.recv_data_fn(conn.ctx, msg.slot)));
@@ -489,6 +555,139 @@ pub fn sumFixed(
     for (peers, 0..) |conn, peer| {
         if (peer != rank) try conn.postRecvBytes(slots[peer], wire_bytes);
     }
+}
+
+/// Zero-credit multi-frame fixed-bucket element-wise sum across 2 ranks (`2..8` frames of `wire_bytes`).
+///
+/// UC RX-underrun safety invariant (`D = recv_depth >= 2 * W`, `W = fixed_chunked_window = 2`):
+/// Numbering all frames sent on this QP monotonically across back-to-back collectives (`K in {1..8}`):
+/// let `S_X` be total sends posted by rank X, `C_X` peer frames popped (`C_X <= S_peer`), and
+/// `P_X` total RX WRs posted (`D` primed + reposts; `P_X <= D + C_X`). Before posting send `base + f`
+/// (`f >= W`), rank X pops, reduces, and reposts peer frame `base + (f - W)`, maintaining
+/// `P_X >= D + S_X - W` and `S_X - C_X <= W` (`S_peer <= S_X + W`). Thus at every instant:
+///   `P_X - S_peer >= D - 2*W >= 0` (zero UC RX drop) and `S_peer - C_X <= D <= RECV_POOL` (zero FIFO overflow).
+/// Frames `0..K-2` repost immediately after reduction; at `ready.fire()` only frame `K-1` remains to repost,
+/// leaving `P_X - S_peer >= D - 1 - W >= 1` spare RX slot until the final repost completes before return.
+pub fn sumFixedChunked(
+    comptime dt: DType,
+    peers: []const FixedPeer,
+    rank: usize,
+    wire_bytes: usize,
+    recv_depth: usize,
+    tx: *SharedBuffer,
+    tx_slot: usize,
+    bucket_idx: usize,
+    tracker: ?*FixedSendTracker,
+    ready: ?*ReadySignal,
+    input: []const u8,
+    out: [*]u8,
+) !void {
+    std.debug.assert(peers.len == 2);
+    std.debug.assert(rank < 2);
+    std.debug.assert(tx_slot < PIPELINE);
+    std.debug.assert(recv_depth >= 2 * fixed_chunked_window and recv_depth <= RECV_POOL);
+
+    const plan = fixedChunkPlan(dt, input.len, wire_bytes, fixed_chunked_max_frames) orelse unreachable;
+    std.debug.assert((plan.n_frames - 1) * plan.frame_bytes + wire_bytes <= tx.num_bytes);
+
+    if (fixedFailureLatched(peers, rank)) return error.JacclPeerFailed;
+
+    const peer_rank: usize = 1 - rank;
+    const peer_conn = peers[peer_rank];
+
+    // Copy full payload into the registered TX slot before writing `out`, keeping in-place aliasing safe.
+    @memcpy(tx.data[0..input.len], input);
+
+    const wr_id: u64 = WrId.send(tx_slot, peer_rank).toU64();
+    if (tracker) |tr| {
+        std.debug.assert(tr.pending[tx_slot] == 0);
+        tr.bucket[tx_slot] = bucket_idx;
+        tr.pending[tx_slot] = 0;
+    }
+
+    var posted_count: usize = 0;
+    errdefer {
+        const needs_drain = posted_count > 0 or (if (tracker) |tr| tr.hasPendingBucket(bucket_idx) else false);
+        if (needs_drain) drainFixedSends(peers, rank);
+        if (tracker) |tr| tr.clearBucket(bucket_idx);
+        latchFixedFailure(peers, rank);
+    }
+
+    const postFrameSend = struct {
+        fn call(
+            conn: FixedPeer,
+            base_tx: *const SharedBuffer,
+            frame_idx: usize,
+            frame_bytes: usize,
+            w_bytes: usize,
+            send_wr_id: u64,
+            b_idx: usize,
+            slot: usize,
+            tr_opt: ?*FixedSendTracker,
+            posted: *usize,
+        ) !void {
+            const off = frame_idx * frame_bytes;
+            var frame_tx = base_tx.*;
+            frame_tx.data += off;
+            frame_tx.num_bytes -= off;
+            try conn.postSendBytes(&frame_tx, w_bytes, send_wr_id);
+            posted.* += 1;
+            if (tr_opt) |tr| {
+                // Re-stamp bucket in case an earlier poll reaped pending[slot] to 0 and cleared bucket[slot].
+                tr.bucket[slot] = b_idx;
+                tr.pending[slot] += 1;
+            }
+        }
+    }.call;
+
+    // Blast the initial sliding window (`W = 2` frames = 120 KiB > TB5 BDP) with zero credit RTT.
+    var next_send: usize = 0;
+    while (next_send < @min(fixed_chunked_window, plan.n_frames)) : (next_send += 1) {
+        try postFrameSend(peer_conn, tx, next_send, plan.frame_bytes, wire_bytes, wr_id, bucket_idx, tx_slot, tracker, &posted_count);
+    }
+
+    var last_slot: u8 = 0;
+    for (0..plan.n_frames) |f| {
+        const is_last = (f + 1 == plan.n_frames);
+        while (peer_conn.arrived_len_fn(peer_conn.ctx) == 0 or (is_last and tracker == null and peer_conn.pending_sends_fn(peer_conn.ctx) != 0)) {
+            if (tracker) |tr| {
+                var done: [PIPELINE]usize = @splat(0);
+                _ = try peer_conn.pollEvents(&done);
+                tr.reap(bucket_idx, done);
+            } else {
+                _ = try peer_conn.pollEvents(null);
+            }
+        }
+        const msg = peer_conn.popArrived().?;
+        if (msg.byte_len != wire_bytes or msg.slot >= recv_depth) {
+            return error.JacclUnexpectedFixedSum;
+        }
+
+        const off = f * plan.frame_bytes;
+        const chunk_len = if (is_last) plan.last_frame_bytes else plan.frame_bytes;
+        const local_slice = tx.data[off..][0..chunk_len];
+        const remote_slice = peer_conn.recv_data_fn(peer_conn.ctx, msg.slot)[0..chunk_len];
+        const dst_slice = out[off..][0..chunk_len];
+        if (rank == 0) {
+            reduceAddTwoSlice(dt, local_slice, remote_slice, dst_slice);
+        } else {
+            reduceAddTwoSlice(dt, remote_slice, local_slice, dst_slice);
+        }
+
+        if (!is_last) {
+            // Repost RX BEFORE posting send `f + W` so `P_X >= D + S_X - W` holds at every instant.
+            try peer_conn.postRecvBytes(msg.slot, wire_bytes);
+            if (next_send < plan.n_frames) {
+                try postFrameSend(peer_conn, tx, next_send, plan.frame_bytes, wire_bytes, wr_id, bucket_idx, tx_slot, tracker, &posted_count);
+                next_send += 1;
+            }
+        } else {
+            last_slot = msg.slot;
+        }
+    }
+
+    if (ready) |r| r.fire();
+    try peer_conn.postRecvBytes(last_slot, wire_bytes);
 }
 
 /// Zero-credit fixed-bucket byte allGather across 2 or 4 ranks on `fixed_sum_buckets[0]`.
@@ -546,7 +745,8 @@ pub fn gatherFixed(
             }
         }
         const msg = conn.popArrived().?;
-        if (msg.byte_len != wire_bytes or msg.slot >= 2) {
+        const max_slots: usize = if (bucket_idx < fixed_sum_bucket_recv_depth.len) fixed_sum_bucket_recv_depth[bucket_idx] else 2;
+        if (msg.byte_len != wire_bytes or msg.slot >= max_slots) {
             return error.JacclUnexpectedFixedSum;
         }
         parts[peer] = conn.recv_data_fn(conn.ctx, msg.slot);

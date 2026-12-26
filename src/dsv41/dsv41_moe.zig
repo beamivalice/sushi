@@ -730,6 +730,18 @@ pub fn joinedDecodeMoeDispatch(
     return .{ .dp = dp, .arm = arm };
 }
 
+/// Output dtype for non-expanded `moeDecodeClampedWith` in `stqRoutedEarlyWith`:
+/// under `tp.on()` on joined `17..JOINED_NARROW_ROWS`-row passes (`joined_decode == true`) with BF16 inputs and
+/// BF16 shared output (whether `sh_op` is `.layer` or precomputed `.array` from `moe`), emits `.bfloat16` directly
+/// from `finishSortedInverseShared` / `downFinishReduceWithShared` (both precompiled in `sushi.metallib` for
+/// `T=bf16, SH=bf16` and admitted by `sortedNaxArmFor`), eliminating the trailing `f32 -> bf16` `astype` dispatch
+/// and matching `prefillWithShared`'s `bf16(float(bf16(routed)) + float(shared))` rounding.
+/// Stays `.float32` whenever `!tp_on`, `!joined_decode`, or either input/shared dtype is not `.bfloat16`
+/// (since `sortedNaxArmFor` rejects `finish_dt=.bfloat16` with `sh_dt=.float32`).
+pub fn joinedDecodeMoeOutDtype(tp_on: bool, joined_decode: bool, x_dt: mlx.mlx_dtype, sy_dt: mlx.mlx_dtype) mlx.mlx_dtype {
+    return if (tp_on and joined_decode and x_dt == .bfloat16 and sy_dt == .bfloat16) .bfloat16 else .float32;
+}
+
 fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, sh_op: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
@@ -759,7 +771,8 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
             const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .expand = epi, .keep = keep, .keep_shared_f32 = keep_sh_f32 }));
             return sc.reshape(y, mlx.getShape(e.x));
         }
-        return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit, .{ .keep = keep, .keep_shared_f32 = keep_sh_f32 })), &.{ ci(L), ci(dim(x, 1)) });
+        const out_dt = joinedDecodeMoeOutDtype(tp.on(), joined_decode, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(sy));
+        return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClampedWith(sc.s, x, rb, flat, scores, k, out_dt, sy, null, limit, .{ .keep = keep, .keep_shared_f32 = keep_sh_f32 })), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (sh_op == .layer) {
         if (try prefillWithShared(sc, sh_op.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
@@ -2228,4 +2241,35 @@ test "dsv41 moe: verifyMaskRowRemap and applyVerifyRouteMask guard invariants" {
     ctx.verify_mask_exact_rows = 4;
     const full_res = try applyVerifyRouteMask(&sc, ctx, 0, 4, null, routes);
     try testing.expectEqual(routes.idx.ctx, full_res.idx.ctx);
+}
+
+test "dsv41 moe: joinedDecodeMoeOutDtype selects BF16 only on TP joined decode with BF16 input and shared" {
+    const t = std.testing;
+    // TP2 joined 17..192-row BF16 pass (both `.array` from backbone `moe` and `.layer` from DSpark) emits native BF16.
+    try t.expectEqual(mlx.mlx_dtype.bfloat16, joinedDecodeMoeOutDtype(true, true, .bfloat16, .bfloat16));
+    // Non-TP, <=16-row decode, or any non-BF16 input/shared stays FP32 (preserving `sortedNaxArmFor` BF16+F32 guard).
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(false, true, .bfloat16, .bfloat16));
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(true, false, .bfloat16, .bfloat16));
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(true, true, .float32, .bfloat16));
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(true, true, .bfloat16, .float32));
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(true, true, .float16, .bfloat16));
+    try t.expectEqual(mlx.mlx_dtype.float32, joinedDecodeMoeOutDtype(true, true, .bfloat16, .float16));
+
+    // Confirm TP2 M5U joined 17..192-row geometry dispatches `.sorted_nax_shared` with `shared_dtypes_ok = true`
+    // for `(finish_dt = .bfloat16, sh_dt = .bfloat16)` and rejects mismatched `(finish_dt = .bfloat16, sh_dt = .float32)`.
+    const sc = exl3.device.forceMatrix(true);
+    defer sc.end();
+    const os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    const m5u = exl3.device.Profile.from("applegpu_g17d", os, false);
+    const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    for ([_]usize{ 17, 24, 48, 64, 192 }) |rows| {
+        const res = joinedDecodeMoeDispatch(rows, 6, 384, 5120, 1152, true, false, rows_mode, m5u, .{}) orelse
+            return error.TestUnexpectedResult;
+        try t.expectEqual(exl3.policy.RaggedDecodeArm.sorted_nax_shared, res.arm);
+        const r: c_int = @intCast(rows);
+        const arm_bf16 = exl3.policy.raggedDecodeArmFor(res.dp, r, r * 6, 6, 7, true, false, false, true, true, true, true);
+        try t.expectEqual(exl3.policy.RaggedDecodeArm.sorted_nax_shared, arm_bf16);
+        const arm_bad_sh = exl3.policy.raggedDecodeArmFor(res.dp, r, r * 6, 6, 7, true, false, false, true, true, false, true);
+        try t.expectEqual(exl3.policy.RaggedDecodeArm.simd_decode, arm_bad_sh);
+    }
 }
