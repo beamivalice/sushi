@@ -382,7 +382,11 @@ pub fn serve(
             log.info("Prefix cache: SSD ONLY (RAM retention off)\n", .{});
         } else if (bills_policy.resolvedPrefixCacheMemFor(config) > 0) {
             const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMemFor(config))) / (1024.0 * 1024.0);
-            log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            if (std.mem.eql(u8, config.model_type, "hy_v4_flash") and config.max_concurrent > 1) {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, LRU byte-budgeted seats decoupled from max_concurrent={d})\n", .{ cap_mb, config.max_concurrent });
+            } else {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            }
         } else {
             log.info("Hot prefix cache: ENABLED (mem-cap=unlimited, {d} conversations = max_concurrent)\n", .{config.max_concurrent});
         }
