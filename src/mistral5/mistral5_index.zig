@@ -175,17 +175,18 @@ fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t:
     const weights = try view(scores.weights, @intCast(row_off), @intCast(row_off + t));
     defer api.free(weights);
     if (n > std.math.maxInt(c_int) / 32) return error.TensorShape;
-    const tile = scoreQTile(n);
+    const plan = scoreTiles(n, t, n_heads, t >= 4096 and @import("sushi_device").current().has(.matrix_g17));
+    const tile = plan.width;
     if (t <= tile) return try selectTile(s, fq, cache, weights, start, p0, t, n_heads, load);
 
     const allocator = std.heap.c_allocator;
-    const parts = try allocator.alloc(A, @intCast(@divTrunc(t - 1, tile) + 1));
+    const parts = try allocator.alloc(A, plan.count(t));
     defer allocator.free(parts);
     var count: usize = 0;
     defer for (parts[0..count]) |part| api.free(part);
     var row: c_int = 0;
     while (row < t) {
-        const chunk = @min(tile, t - row);
+        const chunk = plan.next(t - row);
         const pos = p0 + row;
         const offset = try api.newData(&pos, &.{1}, .int32);
         defer api.free(offset);
@@ -342,6 +343,33 @@ pub fn scoreQTile(n: c_int) c_int {
     if (raw >= 32) return 32;
     if (raw >= 16) return 16;
     return @max(1, raw);
+}
+
+const ScoreTiles = struct {
+    width: c_int,
+    short_tail: c_int = 0,
+
+    fn count(self: ScoreTiles, rows: c_int) usize {
+        const full: usize = @intCast(@divTrunc(rows - 1, self.width) + 1);
+        return full + @as(usize, @intFromBool(self.short_tail != 0));
+    }
+
+    fn next(self: ScoreTiles, remaining: c_int) c_int {
+        if (remaining == self.width) return self.width - self.short_tail;
+        return @min(self.width, remaining);
+    }
+};
+
+fn scoreTiles(n: c_int, t: c_int, heads: c_int, nax: bool) ScoreTiles {
+    const width = scoreQTile(n);
+    // The G17 scorer always executes 16 rows. For wide Flash prefill the existing
+    // DSA scratch bill includes t*t floats, enough for 16 rows through 1 Mi keys.
+    if (width >= 16 or n > 1048576 or t < 4096 or @rem(t, 16) != 0 or heads != 8 or !nax)
+        return .{ .width = width };
+    // A final 1..7 rows used the scalar scorer. Split the last group to preserve
+    // that boundary, leaving at least 9 MMA rows before the scalar tail.
+    const last = @rem(t, width);
+    return .{ .width = 16, .short_tail = if (last < 8) last else 0 };
 }
 
 fn scoreWidth(p0: c_int, t: c_int) c_int {
@@ -710,6 +738,94 @@ test "mistral5_index score_nax matches scoreRef across heads and partial key til
                     }
                 }
             }
+        }
+    }
+}
+
+test "mistral5 index fills billed G17 Flash tiles without changing scalar tails" {
+    const equal = std.testing.expectEqual;
+    const rows = 4096;
+    const end = 1048576;
+    for (8..16) |w| {
+        const n: c_int = @intCast(max_score_floats / w);
+        const old = scoreQTile(n);
+        try equal(@as(c_int, @intCast(w)), old);
+        const plan = scoreTiles(n, rows, 8, true);
+        try equal(16, plan.width);
+        try std.testing.expect(plan.width * n <= rows * rows);
+        var left: c_int = rows;
+        var count: usize = 0;
+        while (left > 0) {
+            const chunk = plan.next(left);
+            try std.testing.expect(chunk > 0 and chunk <= left and chunk <= plan.width);
+            // Only the same short final rows may take the scalar scorer.
+            if (chunk < 8) try equal(left, chunk);
+            if (chunk == left) {
+                const old_last = @rem(rows, old);
+                try equal(if (old_last < 8) old_last else 0, if (chunk < 8) chunk else 0);
+            }
+            left -= chunk;
+            count += 1;
+        }
+        try equal(plan.count(rows), count);
+    }
+    try equal(8, scoreTiles(end, 2048, 8, true).width);
+    try equal(8, scoreTiles(end, rows + 1, 8, true).width);
+    try equal(8, scoreTiles(end, rows, 4, true).width);
+    try equal(8, scoreTiles(end, rows, 8, false).width);
+    try equal(7, scoreTiles(end + 1, rows, 8, true).width);
+    try equal(128, scoreTiles(65536, rows, 8, true).width);
+}
+
+test "mistral5 index G17 full tile and split top-k preserve both eight-row selections" {
+    try api.requireGpu();
+    if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+    // Partial key tile above the 9 -> 8 row boundary. Two stock launches use
+    // unsplit top-k, the combined launch merges four chunks per causal row.
+    const n = 932083;
+    const heads = 8;
+    const p0: c_int = n - 16;
+    var rng = std.Random.DefaultPrng.init(611);
+    var seeds: [257]Block = undefined;
+    var row: [128]f32 = undefined;
+    for (&seeds) |*b| {
+        for (&row) |*v| v.* = rng.random().float(f32) - 0.5;
+        b.* = quantRef(&row, 1e-6);
+    }
+    const keys = blk: {
+        const data = try std.testing.allocator.alloc(Block, n);
+        defer std.testing.allocator.free(data);
+        for (data, 0..) |*b, i| {
+            b.* = seeds[i % seeds.len];
+            b.scale *= @floatFromInt(1 + i / (2 * seeds.len));
+        }
+        break :blk try api.newData(data.ptr, &.{ n, 132 }, .uint8);
+    };
+    defer api.free(keys);
+    var bits: [16 * heads]u16 = undefined;
+    for (&bits) |*w| w.* = @truncate(@as(u32, @bitCast(rng.random().float(f32) - 0.3)) >> 16);
+    var expected: [16 * topk]i32 = undefined;
+    for ([_]c_int{ 8, 8, 16 }, [_]usize{ 0, 8, 0 }) |t, off| {
+        const start_pos = p0 + @as(c_int, @intCast(off));
+        const start = try api.newData(&start_pos, &.{1}, .int32);
+        defer api.free(start);
+        const fq = try api.newData(&seeds[off * heads], &.{ t * heads, 132 }, .uint8);
+        defer api.free(fq);
+        const weights = try api.newData(&bits[off * heads], &.{ t, heads }, .bfloat16);
+        defer api.free(weights);
+        const picked = try selectTile(s, fq, keys, weights, start, start_pos, t, heads, .shared);
+        defer api.free(picked);
+        const ids = try api.data(i32, picked);
+        if (t == 8) {
+            @memcpy(expected[off * topk ..][0 .. 8 * topk], ids);
+        } else {
+            try std.testing.expectEqualSlices(i32, &expected, ids);
         }
     }
 }
