@@ -139,7 +139,8 @@ pub fn normedRingDimsFit(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm_cols
     if (l.thru or l.groups != 1 or rowsFolds(g)) return false;
     if (l.out_dt != .float16 and l.out_dt != .bfloat16 and l.out_dt != .float32) return false;
     if ((g.tgrp != 1 and g.tgrp != 2 and g.tgrp != 4) or g.tgrp * g.kph > 32) return false;
-    if (g.kph != 1 and g.kph != 2 and g.kph != 4 and g.kph != 8) return false;
+    // K loops step `2 * KPH` (NAX: `UNR * KPH`) tiles over 8-tile (128-element) chunk blocks: `KPH` must divide 4.
+    if (g.kph != 1 and g.kph != 2 and g.kph != 4) return false;
     if ((g.nax or g.smat) and g.tgrp != 4) return false;
     if (l.rows < 1 or l.rows > policy.geomRowsMax(g)) return false;
     if (l.out_dim <= 0 or l.out_dim > 4096 or @rem(l.out_dim, 128) != 0) return false;

@@ -463,4 +463,8 @@ test "exl3 project_rows: witnessed NormedRingPlan and CountedPlan must reject su
     const g_kph3: RowsGeom = .{ .tgrp = 4, .kph = 3, .nsplit = 2, .chunk = 512, .nax = false };
     try t.expect(!normedRingDimsFit(ring_l, g_kph3, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
     try t.expect(!countedKernelFits(ring_l, g_kph3, .stored, .spec1));
+    // 4. kph = 8 steps 16 tiles per K-loop pass, overrunning a 128-element (8-tile) chunk into the next chunk's prep/weights.
+    const g_kph8: RowsGeom = .{ .tgrp = 4, .kph = 8, .nsplit = 2, .chunk = 128, .nax = false };
+    try t.expect(!normedRingDimsFit(ring_l, g_kph8, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_kph8, .stored, .spec1));
 }
