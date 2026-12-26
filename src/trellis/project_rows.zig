@@ -1,9 +1,12 @@
 //! EXL3 multi-row projection facade: public policy, types, constants, and re-exports over
 //! `project_rows_source.zig`, `project_rows_finish.zig`, `project_rows_i8.zig`, and `project_rows_dispatch.zig`.
+const std = @import("std");
 const build_options = @import("build_options");
 const device = @import("sushi_device");
+const mlx = @import("tensor_host").tensor;
 const types = @import("types.zig");
 const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
 const policy = sources.policy;
 const kernels = @import("expert_trellis_kernels.zig");
 
@@ -132,6 +135,9 @@ pub const rowsFinishRms = finish.rowsFinishRms;
 pub const Rope = finish.Rope;
 pub const KvRing = finish.KvRing;
 pub const NormedRingOut = finish.NormedRingOut;
+pub const NormedRingPlan = finish.NormedRingPlan;
+pub const normedRingDimsFit = finish.normedRingDimsFit;
+pub const fitNormedRing = finish.fitNormedRing;
 pub const normedRingFits = finish.normedRingFits;
 pub const ropeDimsFit = finish.ropeDimsFit;
 pub const rowsFinishRope = finish.rowsFinishRope;
@@ -177,6 +183,9 @@ pub const projectRowsNax32Prepared = row32_i8.projectRowsNax32Prepared;
 pub const columnVariant = dispatch.columnVariant;
 pub const columnRowsGeometry = dispatch.columnRowsGeometry;
 pub const projectColumns = dispatch.projectColumns;
+pub const projectColumnsFor = dispatch.projectColumnsFor;
+pub const DynRowsPlan = dispatch.DynRowsPlan;
+pub const fitDynRows = dispatch.fitDynRows;
 pub const dynRowsFits = dispatch.dynRowsFits;
 pub const rowsPendKernel = dispatch.rowsPendKernel;
 pub const rowsPendKernelFor = dispatch.rowsPendKernelFor;
@@ -187,31 +196,52 @@ pub const countedRowsMax = dispatch.countedRowsMax;
 pub const Counted = dispatch.Counted;
 pub const COUNTED_BF16_ROWS_MAX = dispatch.COUNTED_BF16_ROWS_MAX;
 pub const CountedKind = dispatch.CountedKind;
+pub const CountedPlan = dispatch.CountedPlan;
+pub const CountedPairPlan = dispatch.CountedPairPlan;
 pub const countedKernelFits = dispatch.countedKernelFits;
+pub const fitCounted = dispatch.fitCounted;
+pub const fitCountedPair = dispatch.fitCountedPair;
+pub const countedFitsFor = dispatch.countedFitsFor;
 pub const countedFits = dispatch.countedFits;
+pub const pairFitsFor = dispatch.pairFitsFor;
 pub const pairFits = dispatch.pairFits;
+pub const launchRowsCountedPlanned = dispatch.launchRowsCountedPlanned;
+pub const launchRowsCountedBoundedFor = dispatch.launchRowsCountedBoundedFor;
 pub const launchRowsCountedBounded = dispatch.launchRowsCountedBounded;
 pub const launchRowsCounted = dispatch.launchRowsCounted;
+pub const launchRowsPairPlanned = dispatch.launchRowsPairPlanned;
+pub const launchRowsPairFor = dispatch.launchRowsPairFor;
 pub const launchRowsPair = dispatch.launchRowsPair;
 pub const rowsKernel = dispatch.rowsKernel;
 pub const rowsKernelFor = dispatch.rowsKernelFor;
 pub const SegPlan = dispatch.SegPlan;
 pub const parseSegBounds = dispatch.parseSegBounds;
 pub const tryCountedBf16 = dispatch.tryCountedBf16;
+pub const tryCountedBf16For = dispatch.tryCountedBf16For;
 pub const projectRows = dispatch.projectRows;
+pub const projectRowsFor = dispatch.projectRowsFor;
 pub const projectRowsSegmented = dispatch.projectRowsSegmented;
+pub const projectRowsSegmentedFor = dispatch.projectRowsSegmentedFor;
 pub const projectRowsWith = dispatch.projectRowsWith;
 pub const PinnedCfg = dispatch.PinnedCfg;
 pub const pinCfg = dispatch.pinCfg;
 pub const launchRows = dispatch.launchRows;
+pub const launchRowsFor = dispatch.launchRowsFor;
 pub const launchRowsNormed = dispatch.launchRowsNormed;
+pub const launchRowsNormedRingPlanned = dispatch.launchRowsNormedRingPlanned;
 pub const launchRowsNormedRing = dispatch.launchRowsNormedRing;
 pub const ropeKernelFits = dispatch.ropeKernelFits;
+pub const ropeFitsFor = dispatch.ropeFitsFor;
 pub const ropeFits = dispatch.ropeFits;
 pub const launchRowsRope = dispatch.launchRowsRope;
+pub const launchRowsRopeFor = dispatch.launchRowsRopeFor;
 pub const NAX_WIDE_CHUNK = dispatch.NAX_WIDE_CHUNK;
+pub const widenedNaxGeometry = dispatch.widenedNaxGeometry;
+pub const widenedNaxGeometryFor = dispatch.widenedNaxGeometryFor;
 pub const launchRowsParts = dispatch.launchRowsParts;
+pub const launchRowsPartsFor = dispatch.launchRowsPartsFor;
 pub const launchRowsFrom = dispatch.launchRowsFrom;
+pub const launchRowsFromFor = dispatch.launchRowsFromFor;
 pub const hasFinish = dispatch.hasFinish;
 
 // ── Re-exported parity helpers (`project_rows_test.zig`) ─────────────────────────────────────────────────────
@@ -301,4 +331,96 @@ test "exl3 project_rows: sealed Cooler joined INT8 dense and stacked parity thro
 }
 test "exl3 project_rows: ROW_CAP=1 multi-chunk wide NAX (TGRP=8, CHUNK=384,512) matches TGRP=4 bit-for-bit on rows_nax and rows_nax_pend" {
     try @import("project_rows_test.zig").testCase27();
+}
+
+test "exl3 project_rows: witnessed CountedPlan, DynRowsPlan, and NormedRingPlan reject out-of-bounds configs and accept legal configs" {
+    const t = std.testing;
+    const s = mlx.engine.stream();
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
+
+    const spec_dec = exl3.Decode.tabled(.spec1, .w15);
+    const pair1_dec: exl3.Decode = .{ .codebook = .pair1 };
+
+    // 1. CountedPlan / CountedPairPlan: legal configs return witnessed plans; #1490 TG-overflow,
+    //    pair1, bad rows/nsplit/chunk/seg-bounds, and missing counter pages are rejected.
+    const g_cnt: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 256, .nax = true, .unr = 2, .r32 = true, .sw = true };
+    const l_thru: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 8, .groups = 1, .n = 64, .out_dt = .float32, .thru = true };
+    const c_plan = fitCounted(s, l_thru, g_cnt, @splat(l_thru.out_dim), .thru, spec_dec) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(l_thru, c_plan.l);
+    try t.expectEqual(g_cnt, c_plan.g);
+    try t.expectEqual(spec_dec.effectiveForRate(.{ .n = l_thru.n }), c_plan.dec);
+
+    const p_plan = fitCountedPair(s, l_thru, g_cnt, spec_dec) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(c_int, 2), p_plan.l.groups);
+    try t.expectEqual(g_cnt, p_plan.g);
+
+    // #1490 TG-overflow: rows * chunk > ROWS_TG_BYTES / 2 (8 * 640 = 5120 > 4096).
+    var g_tg_ovf = g_cnt;
+    g_tg_ovf.chunk = 640;
+    try t.expect(fitCounted(s, l_thru, g_tg_ovf, @splat(l_thru.out_dim), .thru, spec_dec) == null);
+    try t.expect(fitCountedPair(s, l_thru, g_tg_ovf, spec_dec) == null);
+
+    // pair1, out-of-bounds rows, bad nsplit/chunk, non-multiple-of-128 dims, invalid segment bounds.
+    try t.expect(fitCounted(s, l_thru, g_cnt, @splat(l_thru.out_dim), .thru, pair1_dec) == null);
+    try t.expect(fitCountedPair(s, l_thru, g_cnt, pair1_dec) == null);
+    var l_bad = l_thru;
+    l_bad.rows = PROJECT_ROWS_MAX + 1;
+    try t.expect(fitCounted(s, l_bad, g_cnt, @splat(l_bad.out_dim), .thru, spec_dec) == null);
+    l_bad = l_thru;
+    l_bad.rows = 0;
+    try t.expect(fitCounted(s, l_bad, g_cnt, @splat(l_bad.out_dim), .thru, spec_dec) == null);
+    var g_bad_split = g_cnt;
+    g_bad_split.nsplit = 3; // 1024 not divisible by 3 * 128
+    try t.expect(fitCounted(s, l_thru, g_bad_split, @splat(l_thru.out_dim), .thru, spec_dec) == null);
+    try t.expect(fitCounted(s, l_thru, g_cnt, .{ 192, 1024, 1024 }, .thru, spec_dec) == null); // bound not multiple of 128
+
+    // Direct BF16 counted plan with valid segment bounds vs grouped segmented rejection.
+    const l_bf16: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 2, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
+    try t.expect(fitCounted(s, l_bf16, g_cnt, .{ 512, 1024, 1024 }, .stored, spec_dec) != null);
+    var l_grp_bf16 = l_bf16;
+    l_grp_bf16.groups = 2;
+    try t.expect(fitCounted(s, l_grp_bf16, g_cnt, @splat(l_grp_bf16.out_dim), .stored, spec_dec) != null);
+    try t.expect(fitCounted(s, l_grp_bf16, g_cnt, .{ 512, 1024, 1024 }, .stored, spec_dec) == null);
+
+    // 2. DynRowsPlan: legal NAX/SMAT plans return witnessed cap/chunk/dec; pair1, f32 input,
+    //    folded f32 out, ot_stride != 0, bad rows/nsplit/out_dim are rejected.
+    const l_dyn: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 5, .groups = 1, .n = 64, .out_dt = .bfloat16 };
+    const d_plan = fitDynRows(l_dyn, g_cnt, @splat(l_dyn.out_dim), spec_dec) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(c_int, 8), d_plan.cap);
+    try t.expect(@as(i64, d_plan.cap) * @as(i64, d_plan.d.chunk) <= policy.ROWS_TG_BYTES / 2);
+    try t.expectEqual(spec_dec.effectiveForRate(.{ .n = l_dyn.n }), d_plan.dec);
+
+    try t.expect(fitDynRows(l_dyn, g_cnt, @splat(l_dyn.out_dim), pair1_dec) == null);
+    var l_dyn_bad = l_dyn;
+    l_dyn_bad.rows = ROWS_NAX_BF16_MAX + 1;
+    try t.expect(fitDynRows(l_dyn_bad, g_cnt, @splat(l_dyn_bad.out_dim), spec_dec) == null);
+    l_dyn_bad = l_dyn;
+    l_dyn_bad.ot_stride = 64;
+    try t.expect(fitDynRows(l_dyn_bad, g_cnt, @splat(l_dyn_bad.out_dim), spec_dec) == null);
+    l_dyn_bad = l_dyn;
+    l_dyn_bad.out_dt = .float32; // xDt() == .float32
+    try t.expect(fitDynRows(l_dyn_bad, g_cnt, @splat(l_dyn_bad.out_dim), spec_dec) == null);
+    try t.expect(fitDynRows(l_dyn, g_bad_split, @splat(l_dyn.out_dim), spec_dec) == null);
+
+    // 3. NormedRingPlan dimension & TG-memory contract (`normedRingDimsFit`): legal config passes,
+    //    kv_dim > 2048, out_dim > 4096, #1490 TG-overflow, folded geom, bad rd/cap are rejected.
+    const ring_g: RowsGeom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 512, .nax = false };
+    const ring_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 4096, .rows = 1, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
+    try t.expect(normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+
+    // kv_dim > 2048 rejected even when out_dim <= 4096.
+    var ring_l_hi = ring_l;
+    ring_l_hi.out_dim = 3200;
+    try t.expect(!normedRingDimsFit(ring_l_hi, ring_g, .{ 1024, 3200, 3200 }, 1024, 2176, 64, 64));
+    // #1490 TG-overflow (rows=9, chunk=512 -> 4608 > 4096).
+    var ring_l_tg = ring_l;
+    ring_l_tg.rows = 9;
+    try t.expect(!normedRingDimsFit(ring_l_tg, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    // Folded geometry, cap < rows, rd == 0 rejected.
+    const ring_g_fold: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 1, .chunk = 512, .nax = true, .unr = 2 };
+    try t.expect(!normedRingDimsFit(ring_l, ring_g_fold, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 0));
+    try t.expect(!normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 0, 64));
 }

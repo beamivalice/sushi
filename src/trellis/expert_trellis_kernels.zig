@@ -705,8 +705,12 @@ pub fn int8MoeActive() bool {
 
 /// Records a successful INT8 NAX GEMM dispatch for funnel telemetry and NAX health latching.
 pub fn noteNaxI8Dispatch(n: u32) void {
+    noteNaxI8DispatchFor(n, activeDecode());
+}
+
+pub fn noteNaxI8DispatchFor(n: u32, dec: exl3.Decode) void {
     if (@import("build_options").test_seams) sorted_i8_nax_calls += 1;
-    logFunnel(activeDecode().effectiveForRate(.{ .n = n }), funnelReads(n), n, .nax, .int8);
+    logFunnel(dec.effectiveForRate(.{ .n = n }), funnelReads(n), n, .nax, .int8);
     gemm_nax_worked = true;
 }
 
@@ -1209,7 +1213,20 @@ pub fn innerGemmSortedTable(
     aligned: bool,
     tab: WindowTable,
 ) anyerror!mlx.mlx_array {
-    return innerGemmSortedTableOrdered(s, x, trellis, eids, win, aligned, tab, .pack);
+    return innerGemmSortedTableFor(s, x, trellis, eids, win, aligned, tab, activeDecode());
+}
+
+pub fn innerGemmSortedTableFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    dec: exl3.Decode,
+) anyerror!mlx.mlx_array {
+    return innerGemmSortedTableOrderedFor(s, x, trellis, eids, win, aligned, tab, .pack, dec);
 }
 
 /// `innerGemmSortedTable` over a bank whose tiles lie in `order`: the same words feed the same decode and MMA order,
@@ -1224,7 +1241,21 @@ pub fn innerGemmSortedTableOrdered(
     tab: WindowTable,
     order: TileOrder,
 ) !mlx.mlx_array {
-    return gemmSortedInto(s, x, trellis, eids, win, aligned, tab, order, null);
+    return innerGemmSortedTableOrderedFor(s, x, trellis, eids, win, aligned, tab, order, activeDecode());
+}
+
+pub fn innerGemmSortedTableOrderedFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
+    return gemmSortedInto(s, x, trellis, eids, win, aligned, tab, order, null, dec);
 }
 
 /// `innerGemmSortedTableOrdered` writing its windows' live rows over `into`, a plane of the engine's of the output's
@@ -1378,7 +1409,7 @@ pub fn residentGemmSortedFor(
                 bn128.calls += 1;
                 if (order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
             }
-            noteNaxI8Dispatch(rate.n);
+            noteNaxI8DispatchFor(rate.n, dec);
         }
         return out;
     }
@@ -1401,7 +1432,21 @@ pub fn innerGemmSortedTableOrderedI8(
     tab: WindowTable,
     order: TileOrder,
 ) anyerror!mlx.mlx_array {
-    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, null);
+    return innerGemmSortedTableOrderedI8For(s, x, trellis, eids, win, aligned, tab, order, activeDecode());
+}
+
+pub fn innerGemmSortedTableOrderedI8For(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    dec: exl3.Decode,
+) anyerror!mlx.mlx_array {
+    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, null, dec);
 }
 
 pub fn innerGemmSortedTableOrderedI8Into(
@@ -1415,7 +1460,22 @@ pub fn innerGemmSortedTableOrderedI8Into(
     order: TileOrder,
     into: mlx.mlx_array,
 ) !mlx.mlx_array {
-    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, into);
+    return innerGemmSortedTableOrderedI8IntoFor(s, x, trellis, eids, win, aligned, tab, order, into, activeDecode());
+}
+
+pub fn innerGemmSortedTableOrderedI8IntoFor(
+    s: mlx.mlx_stream,
+    x: PreparedI8,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    into: mlx.mlx_array,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
+    return gemmSortedI8Into(s, x, trellis, eids, win, aligned, tab, order, into, dec);
 }
 
 fn gemmNaxI8Cfg(key: GemmNaxI8Key) !mlx.mlx_fast_metal_kernel_config {
@@ -1443,6 +1503,7 @@ fn gemmSortedI8Into(
     tab: WindowTable,
     order: TileOrder,
     into: ?mlx.mlx_array,
+    policy_dec: exl3.Decode,
 ) !mlx.mlx_array {
     const scope = host_side.enter(s);
     defer scope.end();
@@ -1459,7 +1520,7 @@ fn gemmSortedI8Into(
     const rate = try packedRate(tsh[3]);
     if (tsh[1] * 16 != in_dim or xssh[0] != n or xssh[1] * 128 != in_dim) return error.BadTrellisShape;
     if (@rem(out_dim, 128) != 0 or tab.nwin <= 0 or !gemmNaxOn()) return error.BadTrellisShape;
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const ws = exl3.int8WeightScale(dec, rate) orelse return error.BadTrellisShape;
     logGemmSelector(win, aligned, tab.nwin, n);
     const allow_bn128 = !@import("build_options").test_seams or bn128.moe_i8_bn128_force != false;
@@ -1493,7 +1554,7 @@ fn gemmSortedI8Into(
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
     if (@import("build_options").test_seams and order == .pack and into != null) pack_i8_into_windows += @intCast(tab.nwin);
-    noteNaxI8Dispatch(rate.n);
+    noteNaxI8DispatchFor(rate.n, dec);
     return out;
 }
 
@@ -1892,7 +1953,22 @@ pub fn innerGemmSortedTableOrderedInto(
     order: TileOrder,
     into: mlx.mlx_array,
 ) !mlx.mlx_array {
-    return gemmSortedInto(s, x, trellis, eids, win, aligned, tab, order, into);
+    return innerGemmSortedTableOrderedIntoFor(s, x, trellis, eids, win, aligned, tab, order, into, activeDecode());
+}
+
+pub fn innerGemmSortedTableOrderedIntoFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    eids: mlx.mlx_array,
+    win: c_int,
+    aligned: bool,
+    tab: WindowTable,
+    order: TileOrder,
+    into: mlx.mlx_array,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
+    return gemmSortedInto(s, x, trellis, eids, win, aligned, tab, order, into, dec);
 }
 
 /// A kernel's one output, fresh or written over `into` (the engine's only).
@@ -1911,6 +1987,7 @@ fn gemmSortedInto(
     tab: WindowTable,
     order: TileOrder,
     into: ?mlx.mlx_array,
+    policy_dec: exl3.Decode,
 ) !mlx.mlx_array {
     const scope = host_side.enter(s);
     defer scope.end();
@@ -1927,7 +2004,7 @@ fn gemmSortedInto(
     if (tsh[1] * 16 != in_dim) return error.BadTrellisShape;
     if (tab.nwin <= 0) return error.BadTrellisShape;
     logGemmSelector(win, aligned, tab.nwin, n);
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n };
     if (gemmNaxOn() and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
         // The fallback below answers a NAX build or dispatch that failed, so the
@@ -2203,6 +2280,10 @@ var indexed_pair_coop_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
 var indexed_pair_coop_engaged: bool = false;
 
 pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array) !?[2]mlx.mlx_array {
+    return indexedPairCoopF16For(s, xg, xu, tg, tu, slots, activeDecode());
+}
+
+pub fn indexedPairCoopF16For(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, policy_dec: exl3.Decode) !?[2]mlx.mlx_array {
     const xs = mlx.getShape(xg);
     const ts = mlx.getShape(tg);
     const ss = mlx.getShape(slots);
@@ -2230,7 +2311,7 @@ pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_arra
         indexed_pair_coop_cfgs.put(key, c);
         break :blk c;
     };
-    const kernel = try kernel_src.codebookKernel(&indexed_pair_coop_kernel, activeDecode().effectiveForRate(rate), "sushi_trellis_indexed_pair_coop", &.{ "xg", "xu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, src_fused.INDEXED_PAIR_COOP_SOURCE);
+    const kernel = try kernel_src.codebookKernel(&indexed_pair_coop_kernel, policy_dec.effectiveForRate(rate), "sushi_trellis_indexed_pair_coop", &.{ "xg", "xu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, src_fused.INDEXED_PAIR_COOP_SOURCE);
     const outputs = try applyOuts(s, kernel, &.{ xg, xu, tg, tu, slots }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var result = [2]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -2246,6 +2327,10 @@ pub fn indexedPairCoopF16(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_arra
 }
 
 pub fn indexedGemvCoopF16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
+    return indexedGemvCoopF16For(s, x, trellis, slots, activeDecode());
+}
+
+pub fn indexedGemvCoopF16For(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, policy_dec: exl3.Decode) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     const ssh = mlx.getShape(slots);
@@ -2273,7 +2358,7 @@ pub fn indexedGemvCoopF16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_
     const inputs_arr = [_]mlx.mlx_array{ x, trellis, slots };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    const kernel = try getIndexedCoopKernel(activeDecode().effectiveForRate(rate));
+    const kernel = try getIndexedCoopKernel(policy_dec.effectiveForRate(rate));
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
@@ -2296,6 +2381,23 @@ pub fn downGemvFusedMid(
     in_dim: c_int,
     out_dim: c_int,
     nslots: c_int,
+) !mlx.mlx_array {
+    return downGemvFusedMidFor(s, ig, iu, trellis, svhg, svhu, suhd, slots, in_dim, out_dim, nslots, activeDecode());
+}
+
+pub fn downGemvFusedMidFor(
+    s: mlx.mlx_stream,
+    ig: mlx.mlx_array,
+    iu: mlx.mlx_array,
+    trellis: mlx.mlx_array,
+    svhg: mlx.mlx_array,
+    svhu: mlx.mlx_array,
+    suhd: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    in_dim: c_int,
+    out_dim: c_int,
+    nslots: c_int,
+    policy_dec: exl3.Decode,
 ) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
     const rate = try packedRate(tsh[tsh.len - 1]);
@@ -2320,7 +2422,7 @@ pub fn downGemvFusedMid(
     };
     const ins = [_][*:0]const u8{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" };
     const outs = [_][*:0]const u8{"y"};
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = try kernel_src.codebookKernel(&down_fused_kernel, dec, "sushi_trellis_k4_down_fused", &ins, &outs, src_fused.DOWN_FUSED_SOURCE);
     const ov = try applyOuts(s, kernel, &.{ ig, iu, trellis, svhg, svhu, suhd, slots }, cfg, 1);
     logFunnel(dec, layout.funnel, rate.n, .fused_mid_down, mlx.mlx_array_dtype(ig));
@@ -2451,6 +2553,10 @@ fn pairGemvConfig(in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, rat
 }
 
 pub fn pairGemv(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, group_ask: c_int) !struct { mlx.mlx_array, mlx.mlx_array } {
+    return pairGemvFor(s, x, suhg, suhu, tg, tu, slots, in_dim, out_dim, nslots, topk, group_ask, activeDecode());
+}
+
+pub fn pairGemvFor(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, group_ask: c_int, policy_dec: exl3.Decode) !struct { mlx.mlx_array, mlx.mlx_array } {
     const tsh = mlx.getShape(tg);
     const ush = mlx.getShape(tu);
     const rate = try packedRate(tsh[tsh.len - 1]);
@@ -2461,7 +2567,7 @@ pub fn pairGemv(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: 
     const cfg = try pairGemvConfig(in_dim, out_dim, nslots, topk, rate, layout, group);
     const ins = [_][*:0]const u8{ "x", "suhg", "suhu", "tg", "tu", "slots" };
     const outs = [_][*:0]const u8{ "yg", "yu" };
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = if (group > 0)
         try groupedKernel(&pair_gemv_grouped_kernel, null, dec, "sushi_trellis_pair_gemv_grouped", &ins, &outs, src_fused.pairGroupedSourceAlloc, null, group)
     else
@@ -2888,6 +2994,28 @@ pub fn moeSwigluFusedWithShared(
     shared: ?mlx.mlx_array,
     shared_gate: ?mlx.mlx_array,
 ) !mlx.mlx_array {
+    return moeSwigluFusedWithSharedFor(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, shared, shared_gate, activeDecode());
+}
+
+pub fn moeSwigluFusedWithSharedFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    gate_t: mlx.mlx_array,
+    gate_suh: mlx.mlx_array,
+    gate_svh: mlx.mlx_array,
+    up_t: mlx.mlx_array,
+    up_suh: mlx.mlx_array,
+    up_svh: mlx.mlx_array,
+    down_t: mlx.mlx_array,
+    down_suh: mlx.mlx_array,
+    down_svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    out_dtype: mlx.mlx_dtype,
+    shared: ?mlx.mlx_array,
+    shared_gate: ?mlx.mlx_array,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const ssh = mlx.getShape(slots);
     const tsh = mlx.getShape(gate_t);
@@ -2907,8 +3035,8 @@ pub fn moeSwigluFusedWithShared(
     const inners = if (up.pair_prepared) blk: {
         const prep = try pairPrepare(s, x, gate_suh, up_suh, slots, hidden, nslots, topk);
         defer _ = mlx.mlx_array_free(prep);
-        break :blk try pairGemvPrepared(s, prep, gate_t, up_t, slots, hidden, inter, nslots, topk, group);
-    } else try pairGemv(s, x, gate_suh, up_suh, gate_t, up_t, slots, hidden, inter, nslots, topk, group);
+        break :blk try pairGemvPreparedFor(s, prep, gate_t, up_t, slots, hidden, inter, nslots, topk, group, dec);
+    } else try pairGemvFor(s, x, gate_suh, up_suh, gate_t, up_t, slots, hidden, inter, nslots, topk, group, dec);
     defer _ = mlx.mlx_array_free(inners[0]);
     defer _ = mlx.mlx_array_free(inners[1]);
     try stageEval(inners[0], "pair_gemv");
@@ -2919,13 +3047,13 @@ pub fn moeSwigluFusedWithShared(
         try dumpAbsMax(s, inners[1], "iu");
     }
     const down_inner = if (prepared) blk: {
-        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group);
+        const y = try downGemvPreparedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, group, dec);
         if (!prepared_mid_engaged) {
             prepared_mid_engaged = true;
             log.info("[trellis-decode] prepared mid engaged dtype=bfloat16 middle=f16 after down-input Hadamard\n", .{});
         }
         break :blk y;
-    } else try downGemvFusedMid(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots);
+    } else try downGemvFusedMidFor(s, inners[0], inners[1], down_t, gate_svh, up_svh, down_suh, slots, inter, hidden, nslots, dec);
     defer _ = mlx.mlx_array_free(down_inner);
     try stageEval(down_inner, "down_gemv");
     // The SwiGLU product and the down inner plane are the f16 stores that can
@@ -3050,11 +3178,11 @@ pub fn moePrefill(
     return moePrefillWith(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, topk, window_meta, false);
 }
 
-fn uniformInt8Serves(trellis: mlx.mlx_array, in_dim: c_int, out_dim: c_int, experts: c_int) bool {
+fn uniformInt8Serves(trellis: mlx.mlx_array, in_dim: c_int, out_dim: c_int, experts: c_int, dec: exl3.Decode) bool {
     const sh = mlx.getShape(trellis);
     if (in_dim <= 0 or out_dim <= 0 or sh.len != 4 or sh[0] != experts or
         @as(i64, sh[1]) * 16 != in_dim or @as(i64, sh[2]) * 16 != out_dim) return false;
-    return int8NaxServes(activeDecode(), packedRate(sh[3]) catch return false, out_dim);
+    return int8NaxServes(dec, packedRate(sh[3]) catch return false, out_dim);
 }
 
 /// Only joined Cooler verify opts into quantization. Ordinary uniform prefill retains its FP16 contract.
@@ -3075,6 +3203,28 @@ pub fn moePrefillWith(
     topk: c_int,
     window_meta: ?bool,
     sorted_verify: bool,
+) !mlx.mlx_array {
+    return moePrefillWithFor(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, topk, window_meta, sorted_verify, activeDecode());
+}
+
+pub fn moePrefillWithFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    gate_t: mlx.mlx_array,
+    gate_suh: mlx.mlx_array,
+    gate_svh: mlx.mlx_array,
+    up_t: mlx.mlx_array,
+    up_suh: mlx.mlx_array,
+    up_svh: mlx.mlx_array,
+    down_t: mlx.mlx_array,
+    down_suh: mlx.mlx_array,
+    down_svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    topk: c_int,
+    window_meta: ?bool,
+    sorted_verify: bool,
+    dec: exl3.Decode,
 ) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const rows = xsh[0];
@@ -3100,8 +3250,8 @@ pub fn moePrefillWith(
     const aligned = gemmWindowAligned();
     if (sorted_verify and rows > DECODE_ROWS_MAX and engine_gpu_meta and window_meta != false and aligned and
         hidden > 0 and inter > 0 and int8MoeActive() and
-        uniformInt8Serves(gate_t, hidden, inter, gt[0]) and uniformInt8Serves(up_t, hidden, inter, gt[0]) and
-        uniformInt8Serves(down_t, inter, hidden, gt[0]))
+        uniformInt8Serves(gate_t, hidden, inter, gt[0], dec) and uniformInt8Serves(up_t, hidden, inter, gt[0], dec) and
+        uniformInt8Serves(down_t, inter, hidden, gt[0], dec))
     {
         const win = GEMM_I8_WINDOW_MAX_ROWS;
         const m = try sorted_windows.buildGpuWindowTable(s, sorted_slots, order_i, nslots, win, gt[0]);
@@ -3122,9 +3272,9 @@ pub fn moePrefillWith(
                     var prep = try pairPrepareFromTokensI8(s, x, gate_suh, up_suh, sorted_slots, order_i, hidden, nslots, topk);
                     defer prep.gate.deinit();
                     defer prep.up.deinit();
-                    const g = try innerGemmSortedTableOrderedI8(s, prep.gate, gate_t, sorted_slots, win, true, table, .pack);
+                    const g = try innerGemmSortedTableOrderedI8For(s, prep.gate, gate_t, sorted_slots, win, true, table, .pack, dec);
                     errdefer _ = mlx.mlx_array_free(g);
-                    const u = try innerGemmSortedTableOrderedI8(s, prep.up, up_t, sorted_slots, win, true, table, .pack);
+                    const u = try innerGemmSortedTableOrderedI8For(s, prep.up, up_t, sorted_slots, win, true, table, .pack, dec);
                     break :pair .{ g, u };
                 };
                 defer _ = mlx.mlx_array_free(inner[0]);
@@ -3132,7 +3282,7 @@ pub fn moePrefillWith(
                 break :mid try midWithScaleViewI8(s, inner[0], inner[1], gate_svh, up_svh, down_suh, sorted_slots, inter, nslots, 0, 0, 0);
             };
             defer down_x.deinit();
-            break :blk try innerGemmSortedTableOrderedI8(s, down_x, down_t, sorted_slots, win, true, table, .pack);
+            break :blk try innerGemmSortedTableOrderedI8For(s, down_x, down_t, sorted_slots, win, true, table, .pack, dec);
         };
         defer _ = mlx.mlx_array_free(d_inner);
         return sorted_windows.finishSortedInverse(s, d_inner, m.inverse, down_svh, slots, scores, hidden, rows, topk, mlx.mlx_array_dtype(x));
@@ -3157,14 +3307,14 @@ pub fn moePrefillWith(
     const tab = if (metadata) |m| m.table else try gemmWindowTable(s, sorted_slots, nslots, win, aligned);
     defer _ = mlx.mlx_array_free(tab.starts);
     defer _ = mlx.mlx_array_free(tab.nlives);
-    var g_inner: ?mlx.mlx_array = try innerGemmSortedTable(s, prep0.?, gate_t, sorted_slots, win, aligned, tab);
+    var g_inner: ?mlx.mlx_array = try innerGemmSortedTableFor(s, prep0.?, gate_t, sorted_slots, win, aligned, tab, dec);
     _ = mlx.mlx_array_free(prep0.?);
     prep0 = null;
     defer if (g_inner) |a| {
         _ = mlx.mlx_array_free(a);
     };
     try stageEval(g_inner.?, "gemm_gate");
-    var u_inner: ?mlx.mlx_array = try innerGemmSortedTable(s, prep1.?, up_t, sorted_slots, win, aligned, tab);
+    var u_inner: ?mlx.mlx_array = try innerGemmSortedTableFor(s, prep1.?, up_t, sorted_slots, win, aligned, tab, dec);
     _ = mlx.mlx_array_free(prep1.?);
     prep1 = null;
     defer if (u_inner) |a| {
@@ -3180,7 +3330,7 @@ pub fn moePrefillWith(
         _ = mlx.mlx_array_free(a);
     };
     try stageEval(down_x.?, "mid");
-    const d_inner = try innerGemmSortedTable(s, down_x.?, down_t, sorted_slots, win, aligned, tab);
+    const d_inner = try innerGemmSortedTableFor(s, down_x.?, down_t, sorted_slots, win, aligned, tab, dec);
     _ = mlx.mlx_array_free(down_x.?);
     down_x = null;
     defer _ = mlx.mlx_array_free(d_inner);
@@ -3225,21 +3375,44 @@ pub fn moeSwigluClampedWithShared(
     out_dtype: mlx.mlx_dtype,
     shared: ?mlx.mlx_array,
 ) !mlx.mlx_array {
+    return moeSwigluClampedWithSharedFor(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, topk, limit, out_dtype, shared, activeDecode());
+}
+
+pub fn moeSwigluClampedWithSharedFor(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    gate_t: mlx.mlx_array,
+    gate_suh: mlx.mlx_array,
+    gate_svh: mlx.mlx_array,
+    up_t: mlx.mlx_array,
+    up_suh: mlx.mlx_array,
+    up_svh: mlx.mlx_array,
+    down_t: mlx.mlx_array,
+    down_suh: mlx.mlx_array,
+    down_svh: mlx.mlx_array,
+    slots: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    topk: c_int,
+    limit: c_int,
+    out_dtype: mlx.mlx_dtype,
+    shared: ?mlx.mlx_array,
+    dec: exl3.Decode,
+) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     const rows = sh[0];
     const hidden = sh[1];
     const nslots = rows * topk;
     if (rows <= DECODE_ROWS_MAX) {
-        const pair = (try laneClampedPair(s, x, gate_t, up_t, gate_suh, up_suh, slots, hidden, rows, topk)) orelse blk: {
+        const pair = (try laneClampedPair(s, x, gate_t, up_t, gate_suh, up_suh, slots, hidden, rows, topk, dec)) orelse blk: {
             const prep = try pairPrepareFromTokens(s, x, gate_suh, up_suh, slots, null, hidden, nslots, topk);
             const prep_g = prep[0];
             const prep_u = prep[1];
             defer _ = mlx.mlx_array_free(prep_g);
             defer _ = mlx.mlx_array_free(prep_u);
-            break :blk (try indexedPairCoopF16(s, prep_g, prep_u, gate_t, up_t, slots)) orelse fallback: {
-                const gate = try indexedGemvCoopF16(s, prep_g, gate_t, slots);
+            break :blk (try indexedPairCoopF16For(s, prep_g, prep_u, gate_t, up_t, slots, dec)) orelse fallback: {
+                const gate = try indexedGemvCoopF16For(s, prep_g, gate_t, slots, dec);
                 errdefer _ = mlx.mlx_array_free(gate);
-                break :fallback [2]mlx.mlx_array{ gate, try indexedGemvCoopF16(s, prep_u, up_t, slots) };
+                break :fallback [2]mlx.mlx_array{ gate, try indexedGemvCoopF16For(s, prep_u, up_t, slots, dec) };
             };
         };
         const gate = pair[0];
@@ -3251,17 +3424,17 @@ pub fn moeSwigluClampedWithShared(
             const gs = mlx.getShape(gate_t);
             const us = mlx.getShape(up_t);
             const ds = mlx.getShape(down_t);
-            if (out_dtype == .bfloat16 and activeDecode().codebook.servesLaneFastPaths() and
+            if (out_dtype == .bfloat16 and dec.codebook.servesLaneFastPaths() and
                 gs[3] == us[3] and gs[3] == ds[3] and laneServesRate(gs[3]))
             {
                 const prepared = try downLanePrepare(s, gate, up, gate_svh, up_svh, down_suh, slots, mlx.getShape(gate)[1], nslots, limit);
                 defer _ = mlx.mlx_array_free(prepared);
                 lane_decode_dispatches += 1;
-                break :blk try downLaneCoopWith(s, prepared, down_t, slots, rows == 1 and oneRowCoopServes(ds[1], ds[2]));
+                break :blk try downLaneCoopWithFor(s, prepared, down_t, slots, rows == 1 and oneRowCoopServes(ds[1], ds[2]), dec);
             }
             const prepared = try midSwigluPrepWithLimit(s, gate, up, gate_svh, up_svh, down_suh, slots, mlx.getShape(gate)[1], nslots, limit);
             defer _ = mlx.mlx_array_free(prepared);
-            break :blk try indexedGemvCoopF16(s, prepared, down_t, slots);
+            break :blk try indexedGemvCoopF16For(s, prepared, down_t, slots, dec);
         };
         defer _ = mlx.mlx_array_free(down);
         if (shared) |value| return downFinishReduceWithShared(s, down, down_svh, slots, scores, hidden, rows, topk, out_dtype, value, null, true);
@@ -3289,13 +3462,13 @@ pub fn moeSwigluClampedWithShared(
     const tab = metadata.table;
     defer _ = mlx.mlx_array_free(tab.starts);
     defer _ = mlx.mlx_array_free(tab.nlives);
-    const gate = try innerGemmSortedTable(s, prep[0], gate_t, sorted_slots, win, aligned, tab);
+    const gate = try innerGemmSortedTableFor(s, prep[0], gate_t, sorted_slots, win, aligned, tab, dec);
     defer _ = mlx.mlx_array_free(gate);
-    const up = try innerGemmSortedTable(s, prep[1], up_t, sorted_slots, win, aligned, tab);
+    const up = try innerGemmSortedTableFor(s, prep[1], up_t, sorted_slots, win, aligned, tab, dec);
     defer _ = mlx.mlx_array_free(up);
     const prepared = try midSwigluPrepWithLimit(s, gate, up, gate_svh, up_svh, down_suh, sorted_slots, mlx.getShape(gate)[1], nslots, limit);
     defer _ = mlx.mlx_array_free(prepared);
-    const down = try innerGemmSortedTable(s, prepared, down_t, sorted_slots, win, aligned, tab);
+    const down = try innerGemmSortedTableFor(s, prepared, down_t, sorted_slots, win, aligned, tab, dec);
     defer _ = mlx.mlx_array_free(down);
     if (metadata.inverse.ctx != null)
         return sorted_windows.finishSortedInverse(s, down, metadata.inverse, down_svh, slots, scores, hidden, rows, topk, out_dtype);
@@ -3603,6 +3776,10 @@ pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suh
 
 /// `pairGemv` on `pairPrepare`'s output: the same planes, bit for bit.
 pub fn pairGemvPrepared(s: mlx.mlx_stream, prep: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, group_ask: c_int) !struct { mlx.mlx_array, mlx.mlx_array } {
+    return pairGemvPreparedFor(s, prep, tg, tu, slots, in_dim, out_dim, nslots, topk, group_ask, activeDecode());
+}
+
+pub fn pairGemvPreparedFor(s: mlx.mlx_stream, prep: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, topk: c_int, group_ask: c_int, policy_dec: exl3.Decode) !struct { mlx.mlx_array, mlx.mlx_array } {
     const tsh = mlx.getShape(tg);
     const rate = try packedRate(tsh[tsh.len - 1]);
     if (mlx.getShape(tu)[mlx.getShape(tu).len - 1] != tsh[tsh.len - 1]) return error.BadTrellisShape;
@@ -3612,7 +3789,7 @@ pub fn pairGemvPrepared(s: mlx.mlx_stream, prep: mlx.mlx_array, tg: mlx.mlx_arra
     const cfg = try pairGemvConfig(in_dim, out_dim, nslots, topk, rate, layout, group);
     const ins = [_][*:0]const u8{ "prep", "tg", "tu", "slots" };
     const outs = [_][*:0]const u8{ "yg", "yu" };
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = if (group > 0)
         try groupedKernel(&pair_gemv_prepared_grouped_kernel, &pair_gemv_prepared_grouped_g2_lr_kernel, dec, "sushi_trellis_pair_gemv_prepared_grouped", &ins, &outs, src_fused.pairPreparedGroupedSourceAlloc, src_fused.pairPreparedGroupedLowRegSourceAlloc, group)
     else
@@ -3668,7 +3845,7 @@ pub fn prepareDecodeMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array,
     return middle;
 }
 
-fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int) !mlx.mlx_array {
+fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, trellis: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, out_dim: c_int, nslots: c_int, group_ask: c_int, policy_dec: exl3.Decode) !mlx.mlx_array {
     const nsplit: c_int = @intCast(pairSplitCountFor(out_dim));
     const middle = try prepareDecodeMid(s, ig, iu, svhg, svhu, suhd, slots, in_dim, nslots, nsplit);
     defer _ = mlx.mlx_array_free(middle);
@@ -3693,7 +3870,7 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
         down_prepared_cfgs.put(key, c);
         break :blk c;
     };
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = if (group > 0)
         try groupedKernel(&down_prepared_grouped_kernel, null, dec, "sushi_trellis_down_prepared_grouped", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.downGroupedSourceAlloc, null, group)
     else
@@ -3848,6 +4025,10 @@ var clamped_middle_cfgs: kernel_src.CfgCache(ClampedMiddleKey, 8) = .{};
 var clamped_middle_kernels: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 fn clampedMiddleDownCoop(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, down: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, limit: c_int, tiles: c_int) !?mlx.mlx_array {
+    return clampedMiddleDownCoopFor(s, ig, iu, down, svhg, svhu, suhd, slots, limit, tiles, activeDecode());
+}
+
+fn clampedMiddleDownCoopFor(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, down: mlx.mlx_array, svhg: mlx.mlx_array, svhu: mlx.mlx_array, suhd: mlx.mlx_array, slots: mlx.mlx_array, limit: c_int, tiles: c_int, policy_dec: exl3.Decode) !?mlx.mlx_array {
     const x = mlx.getShape(ig);
     const w = mlx.getShape(down);
     const ids = mlx.getShape(slots);
@@ -3872,7 +4053,7 @@ fn clampedMiddleDownCoop(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array
         clamped_middle_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernel(&clamped_middle_kernels, activeDecode().effectiveForRate(rate), "sushi_trellis_clamped_middle_down", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, src_fused.CLAMPED_MIDDLE_DOWN_SOURCE);
+    const k = try kernel_src.codebookKernel(&clamped_middle_kernels, policy_dec.effectiveForRate(rate), "sushi_trellis_clamped_middle_down", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, src_fused.CLAMPED_MIDDLE_DOWN_SOURCE);
     const outputs = try applyOuts(s, k, &.{ ig, iu, down, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(outputs);
     var result = mlx.mlx_array_new();
@@ -3932,6 +4113,10 @@ pub fn lanePairCoop(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, tg:
 }
 
 pub fn lanePairCoopWith(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) anyerror!?[2]mlx.mlx_array {
+    return lanePairCoopWithFor(s, xg, xu, tg, tu, slots, one_row, activeDecode());
+}
+
+pub fn lanePairCoopWithFor(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool, policy_dec: exl3.Decode) anyerror!?[2]mlx.mlx_array {
     const xs = mlx.getShape(xg);
     const ts = mlx.getShape(tg);
     const ss = mlx.getShape(slots);
@@ -3961,7 +4146,7 @@ pub fn lanePairCoopWith(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array,
         cache.put(key, c);
         break :blk c;
     };
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = if (one_row)
         try kernel_src.codebookKernel(&lane_pair_one_kernel, dec, "sushi_lane_pair_one", &.{ "xg", "xu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, src_fused.ONE_ROW_PAIR_SOURCE)
     else
@@ -4023,14 +4208,14 @@ pub fn laneServesRate(n: c_int) bool {
     return n >= 0 and exl3.kFromPackedDim(@intCast(n)) != null;
 }
 
-fn laneClampedPair(s: mlx.mlx_stream, x: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, sg: mlx.mlx_array, su: mlx.mlx_array, slots: mlx.mlx_array, hidden: c_int, rows: c_int, topk: c_int) !?[2]mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !activeDecode().codebook.servesLaneFastPaths() or mlx.mlx_array_dtype(x) != .bfloat16 or rows < 1 or rows > 16 or hidden < 128 or @mod(hidden, 128) != 0) return null;
+fn laneClampedPair(s: mlx.mlx_stream, x: mlx.mlx_array, tg: mlx.mlx_array, tu: mlx.mlx_array, sg: mlx.mlx_array, su: mlx.mlx_array, slots: mlx.mlx_array, hidden: c_int, rows: c_int, topk: c_int, dec: exl3.Decode) !?[2]mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or !dec.codebook.servesLaneFastPaths() or mlx.mlx_array_dtype(x) != .bfloat16 or rows < 1 or rows > 16 or hidden < 128 or @mod(hidden, 128) != 0) return null;
     const gs = mlx.getShape(tg);
     if (gs.len != 4 or !std.mem.eql(c_int, gs, mlx.getShape(tu)) or !laneServesRate(gs[3])) return null;
     const prepared = try lanePairPrepare(s, x, sg, su, slots, null, hidden, rows * topk, topk);
     defer _ = mlx.mlx_array_free(prepared[0]);
     defer _ = mlx.mlx_array_free(prepared[1]);
-    const pair = (if (rows == 1) try lanePairCoopWith(s, prepared[0], prepared[1], tg, tu, slots, true) else null) orelse try lanePairCoop(s, prepared[0], prepared[1], tg, tu, slots);
+    const pair = (if (rows == 1) try lanePairCoopWithFor(s, prepared[0], prepared[1], tg, tu, slots, true, dec) else null) orelse try lanePairCoopWithFor(s, prepared[0], prepared[1], tg, tu, slots, false, dec);
     if (pair != null) lane_decode_dispatches += 1;
     return pair;
 }
@@ -4124,6 +4309,10 @@ fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slo
 }
 
 pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) anyerror!mlx.mlx_array {
+    return downLaneCoopWithFor(s, x, trellis, slots, one_row, activeDecode());
+}
+
+pub fn downLaneCoopWithFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool, policy_dec: exl3.Decode) anyerror!mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     const ssh = mlx.getShape(slots);
@@ -4153,7 +4342,7 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const inputs_arr = [_]mlx.mlx_array{ x, trellis, slots };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    const dec = activeDecode().effectiveForRate(rate);
+    const dec = policy_dec.effectiveForRate(rate);
     const kernel = if (one_row)
         try kernel_src.codebookKernel(&down_one_kernel, dec, "sushi_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, src_fused.ONE_ROW_COOP_SOURCE)
     else
