@@ -1539,24 +1539,26 @@ pub const wide_res = struct {
         \\  const device bfloat4* u4 = reinterpret_cast<const device bfloat4*>(update);
         \\  const device bfloat4* e4 = reinterpret_cast<const device bfloat4*>(extra);
         \\  const uint d4_u = uint(d4);
-        \\  const size_t u_base4 = row * size_t(d4_u);
-        \\  const size_t row_base4 = (3u * row) * size_t(d4_u);
+        \\  const size_t d4_sz = size_t(d4_u);
+        \\  const size_t u_base4 = row * d4_sz;
+        \\  const size_t row_base4 = (3u * row) * d4_sz;
         \\  if (d4_u <= threads) {
         \\    bfloat4 mx0 = bfloat4(bfloat16_t(0.f)), my0 = bfloat4(bfloat16_t(0.f));
         \\    if (tid < d4_u) {
-        \\      float4 u = float4(u4[u_base4 + tid]);
-        \\      if (EXTRA) u += float4(e4[u_base4 + tid]);
-        \\      const size_t col = row_base4 + tid;
+        \\      const size_t tid_sz = size_t(tid);
+        \\      float4 u = float4(u4[u_base4 + tid_sz]);
+        \\      if (EXTRA) u += float4(e4[u_base4 + tid_sz]);
+        \\      const size_t col = row_base4 + tid_sz;
         \\      float4 v = fma(u, float4(w0), s4[col] * float4(r0));
         \\      s4[col] = v;
         \\      float4 mx = fma(float4(g[0].x), v, float4(0.f));
         \\      float4 my = DUAL ? fma(float4(g[0].y), v, float4(0.f)) : float4(0.f);
-        \\      v = fma(u, float4(w1), s4[col + d4_u] * float4(r1));
-        \\      s4[col + d4_u] = v;
+        \\      v = fma(u, float4(w1), s4[col + d4_sz] * float4(r1));
+        \\      s4[col + d4_sz] = v;
         \\      mx = fma(float4(g[1].x), v, mx);
         \\      if (DUAL) my = fma(float4(g[1].y), v, my);
-        \\      v = fma(u, float4(w2), s4[col + 2u * size_t(d4_u)] * float4(r2));
-        \\      s4[col + 2u * size_t(d4_u)] = v;
+        \\      v = fma(u, float4(w2), s4[col + 2u * d4_sz] * float4(r2));
+        \\      s4[col + 2u * d4_sz] = v;
         \\      mx = fma(float4(g[2].x), v, mx);
         \\      mx0 = bfloat4(mx);
         \\      float4 fx = float4(mx0);
@@ -1579,43 +1581,44 @@ pub const wide_res = struct {
         \\    if (DUAL) ss.y = simd_sum(lane < threads/32 ? partial_y[lane] : 0.f);
         \\    float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
         \\    if (tid < d4_u) {
+        \\      const size_t tid_sz = size_t(tid);
         \\      device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
-        \\      const size_t out_row = row * size_t(d4_u);
-        \\      float4 wt0 = float4(reinterpret_cast<const device bfloat4*>(weight)[tid]);
+        \\      const size_t out_row = row * d4_sz;
+        \\      float4 wt0 = float4(reinterpret_cast<const device bfloat4*>(weight)[tid_sz]);
         \\      bfloat4 x = bfloat4(float4(mx0)*inv.x*wt0);
         \\      if (extra0) {
-        \\        out4[out_row + tid] = x;
-        \\        out4[(row + slot_extra0 * n_rows) * size_t(d4_u) + tid] = rotate_bf16(x, tid*4, lane);
-        \\      } else out4[out_row + tid] = ROTATE0 ? rotate_bf16(x, tid*4, lane) : x;
+        \\        out4[out_row + tid_sz] = x;
+        \\        out4[(row + slot_extra0 * n_rows) * d4_sz + tid_sz] = rotate_bf16(x, tid*4, lane);
+        \\      } else out4[out_row + tid_sz] = ROTATE0 ? rotate_bf16(x, tid*4, lane) : x;
         \\      if (DUAL) {
-        \\        const size_t out_row2 = (row + n_rows) * size_t(d4_u);
-        \\        float4 wt1 = float4(reinterpret_cast<const device bfloat4*>(weight2)[tid]);
+        \\        const size_t out_row2 = (row + n_rows) * d4_sz;
+        \\        float4 wt1 = float4(reinterpret_cast<const device bfloat4*>(weight2)[tid_sz]);
         \\        bfloat4 y = bfloat4(float4(my0)*inv.y*wt1);
         \\        if (extra1) {
-        \\          out4[out_row2 + tid] = y;
-        \\          out4[(row + slot_extra1 * n_rows) * size_t(d4_u) + tid] = rotate_bf16(y, tid*4, lane);
-        \\        } else out4[out_row2 + tid] = ROTATE1 ? rotate_bf16(y, tid*4, lane) : y;
+        \\          out4[out_row2 + tid_sz] = y;
+        \\          out4[(row + slot_extra1 * n_rows) * d4_sz + tid_sz] = rotate_bf16(y, tid*4, lane);
+        \\        } else out4[out_row2 + tid_sz] = ROTATE1 ? rotate_bf16(y, tid*4, lane) : y;
         \\      }
         \\    }
         \\    return;
         \\  }
         \\  #pragma clang loop unroll(full)
         \\  for (uint j=0; j<3; ++j) {
-        \\    uint i = tid + j*threads;
-        \\    if (i >= d4_u) continue;
-        \\    float4 u = float4(u4[u_base4 + i]);
-        \\    if (EXTRA) u += float4(e4[u_base4 + i]);
-        \\    const size_t col = row_base4 + i;
+        \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
+        \\    if (i_sz >= d4_sz) continue;
+        \\    float4 u = float4(u4[u_base4 + i_sz]);
+        \\    if (EXTRA) u += float4(e4[u_base4 + i_sz]);
+        \\    const size_t col = row_base4 + i_sz;
         \\    float4 v = fma(u, float4(w0), s4[col] * float4(r0));
         \\    s4[col] = v;
         \\    float4 mx = fma(float4(g[0].x), v, float4(0.f));
         \\    float4 my = DUAL ? fma(float4(g[0].y), v, float4(0.f)) : float4(0.f);
-        \\    v = fma(u, float4(w1), s4[col + d4_u] * float4(r1));
-        \\    s4[col + d4_u] = v;
+        \\    v = fma(u, float4(w1), s4[col + d4_sz] * float4(r1));
+        \\    s4[col + d4_sz] = v;
         \\    mx = fma(float4(g[1].x), v, mx);
         \\    if (DUAL) my = fma(float4(g[1].y), v, my);
-        \\    v = fma(u, float4(w2), s4[col + 2u * size_t(d4_u)] * float4(r2));
-        \\    s4[col + 2u * size_t(d4_u)] = v;
+        \\    v = fma(u, float4(w2), s4[col + 2u * d4_sz] * float4(r2));
+        \\    s4[col + 2u * d4_sz] = v;
         \\    mx = fma(float4(g[2].x), v, mx);
         \\    mixed_x[j] = bfloat4(mx);
         \\    float4 fx = float4(mixed_x[j]);
@@ -1632,13 +1635,13 @@ pub const wide_res = struct {
         \\  const float rs[3] = {r0, r1, r2};
         \\  #pragma unroll
         \\  for (uint j=0; j<16; ++j) {
-        \\    uint i = tid + j*threads;
-        \\    if (i >= uint(D)) continue;
-        \\    float u = float(update[row*d+i]);
-        \\    if (EXTRA) u += float(extra[row*d+i]);
+        \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
+        \\    if (i_sz >= d) continue;
+        \\    float u = float(update[row*d+i_sz]);
+        \\    if (EXTRA) u += float(extra[row*d+i_sz]);
         \\    float2 m = float2(0.f);
         \\    for (uint s=0; s<3; ++s) {
-        \\      const size_t idx = (3*row+s)*d+i;
+        \\      const size_t idx = (3u*row+size_t(s))*d+i_sz;
         \\      const float nv = fma(u, ws[s], streams[idx] * rs[s]);
         \\      streams[idx] = nv;
         \\      m = fma(g[s], float2(nv), m);
@@ -1662,38 +1665,45 @@ pub const wide_res = struct {
         \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
         \\if ((D & 3) == 0) {
         \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
-        \\  const uint d4_u = uint(d4);
-        \\  const size_t out_row = row * size_t(d4_u);
-        \\  const size_t out_row2 = DUAL ? (row + n_rows) * size_t(d4_u) : 0u;
-        \\  const size_t out_row_e0 = extra0 ? (row + slot_extra0 * n_rows) * size_t(d4_u) : 0u;
-        \\  const size_t out_row_e1 = extra1 ? (row + slot_extra1 * n_rows) * size_t(d4_u) : 0u;
+        \\  const size_t d4_sz = d4;
+        \\  const size_t out_row = row * d4_sz;
+        \\  const size_t out_row_e0 = extra0 ? (row + slot_extra0 * n_rows) * d4_sz : 0u;
         \\  #pragma clang loop unroll(full)
         \\  for (uint j=0; j<3; ++j) {
-        \\    uint i = tid + j*threads;
-        \\    if (i >= d4_u) continue;
-        \\    float4 wt = float4(reinterpret_cast<const device bfloat4*>(weight)[i]);
+        \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
+        \\    if (i_sz >= d4_sz) continue;
+        \\    const uint i4 = uint(i_sz) * 4u;
+        \\    float4 wt = float4(reinterpret_cast<const device bfloat4*>(weight)[i_sz]);
         \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*wt);
         \\    if (extra0) {
-        \\      out4[out_row + i] = x;
-        \\      out4[out_row_e0 + i] = rotate_bf16(x, i*4, lane);
-        \\    } else out4[out_row + i] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
-        \\    if (DUAL) {
-        \\      float4 wt2 = float4(reinterpret_cast<const device bfloat4*>(weight2)[i]);
+        \\      out4[out_row + i_sz] = x;
+        \\      out4[out_row_e0 + i_sz] = rotate_bf16(x, i4, lane);
+        \\    } else out4[out_row + i_sz] = ROTATE0 ? rotate_bf16(x, i4, lane) : x;
+        \\  }
+        \\  if (DUAL) {
+        \\    const size_t out_row2 = (row + n_rows) * d4_sz;
+        \\    const size_t out_row_e1 = extra1 ? (row + slot_extra1 * n_rows) * d4_sz : 0u;
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint j=0; j<3; ++j) {
+        \\      const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
+        \\      if (i_sz >= d4_sz) continue;
+        \\      const uint i4 = uint(i_sz) * 4u;
+        \\      float4 wt2 = float4(reinterpret_cast<const device bfloat4*>(weight2)[i_sz]);
         \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*wt2);
         \\      if (extra1) {
-        \\        out4[out_row2 + i] = y;
-        \\        out4[out_row_e1 + i] = rotate_bf16(y, i*4, lane);
-        \\      } else out4[out_row2 + i] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
+        \\        out4[out_row2 + i_sz] = y;
+        \\        out4[out_row_e1 + i_sz] = rotate_bf16(y, i4, lane);
+        \\      } else out4[out_row2 + i_sz] = ROTATE1 ? rotate_bf16(y, i4, lane) : y;
         \\    }
         \\  }
         \\} else {
         \\  #pragma unroll
         \\  for (uint j=0; j<16; ++j) {
-        \\    uint i = tid + j*threads;
-        \\    if (i >= uint(D)) continue;
+        \\    const size_t i_sz = size_t(tid) + size_t(j)*size_t(threads);
+        \\    if (i_sz >= d) continue;
         \\    float2 y = float2(mixed[j]) * inv;
-        \\    out[row*d+i] = bfloat16_t(y.x*float(weight[i]));
-        \\    if (DUAL) out[(row+n_rows)*d+i] = bfloat16_t(y.y*float(weight2[i]));
+        \\    out[row*d+i_sz] = bfloat16_t(y.x*float(weight[i_sz]));
+        \\    if (DUAL) out[(row+n_rows)*d+i_sz] = bfloat16_t(y.y*float(weight2[i_sz]));
         \\  }
         \\}
     ;
@@ -4028,41 +4038,86 @@ pub const moe = struct {
         \\            if(n_eq_1) {
         \\                float acc0=0.f, acc1=0.f;
         \\                uint k=lane*8u;
+        \\                for(;k+768u<K;k+=1024u) {
+        \\                    const size_t ks=size_t(k);
+        \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                    uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                    uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                    uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
+        \\                    uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
+        \\                    uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
+        \\                    uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
+        \\                    acc0+=m5g_dot8(x0,w0);
+        \\                    acc1+=m5g_dot8(x1,w1);
+        \\                    acc0+=m5g_dot8(x2,w2);
+        \\                    acc1+=m5g_dot8(x3,w3);
+        \\                }
         \\                for(;k+256u<K;k+=512u) {
-        \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
-        \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+        \\                    const size_t ks=size_t(k);
+        \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks), x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u), x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
         \\                    acc0+=m5g_dot8(x0,w0);
         \\                    acc1+=m5g_dot8(x1,w1);
         \\                }
-        \\                for(;k<K;k+=256u)
-        \\                    acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+        \\                for(;k<K;k+=256u) {
+        \\                    const size_t ks=size_t(k);
+        \\                    acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
+        \\                }
         \\                return simd_sum(acc0+acc1);
         \\            }
-        \\            for(uint k=lane*8u;k<K;k+=256u)
-        \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+        \\            uint k=lane*8u;
+        \\            for(;k+768u<K;k+=1024u) {
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
+        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
+        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
+        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
+        \\                a0+=m5g_dot8(x0,w0);
+        \\                a0+=m5g_dot8(x1,w1);
+        \\                a0+=m5g_dot8(x2,w2);
+        \\                a0+=m5g_dot8(x3,w3);
+        \\            }
+        \\            for(;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
+        \\            }
         \\        } else {
         \\            if(n_eq_1) {
         \\                float acc0=0.f, acc1=0.f;
         \\                uint k=lane*8u;
         \\                for(;k+256u<K;k+=512u) {
-        \\                    acc0+=m5g_dot8_bf(x_base+k,g_row+k);
-        \\                    acc1+=m5g_dot8_bf(x_base+k+256u,g_row+k+256u);
+        \\                    const size_t ks=size_t(k);
+        \\                    acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
+        \\                    acc1+=m5g_dot8_bf(x_base+ks+256u,g_row+ks+256u);
         \\                }
-        \\                for(;k<K;k+=256u)
-        \\                    acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+        \\                for(;k<K;k+=256u) {
+        \\                    const size_t ks=size_t(k);
+        \\                    acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
+        \\                }
         \\                return simd_sum(acc0+acc1);
         \\            }
-        \\            for(uint k=lane*8u;k<K;k+=256u)
-        \\                a0+=m5g_dot8_bf(x_base+k,g_row+k);
+        \\            for(uint k=lane*8u;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                a0+=m5g_dot8_bf(x_base+ks,g_row+ks);
+        \\            }
         \\        }
         \\    } else {
         \\        const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
         \\        if(aligned8) {
-        \\            for(uint k=lane*4u;k<K;k+=128u)
-        \\                a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),float4(*reinterpret_cast<const device bfloat4*>(g_row+k)));
+        \\            for(uint k=lane*4u;k<K;k+=128u) {
+        \\                const size_t ks=size_t(k);
+        \\                a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+ks)),float4(*reinterpret_cast<const device bfloat4*>(g_row+ks)));
+        \\            }
         \\        } else {
-        \\            for(uint k=lane*4u;k<K;k+=128u)
-        \\                a0+=m5g_dot4_bf(x_base+k,g_row+k);
+        \\            for(uint k=lane*4u;k<K;k+=128u) {
+        \\                const size_t ks=size_t(k);
+        \\                a0+=m5g_dot4_bf(x_base+ks,g_row+ks);
+        \\            }
         \\        }
         \\    }
         \\    return simd_sum(a0);
@@ -4074,12 +4129,18 @@ pub const moe = struct {
         \\inline __attribute__((always_inline)) float m5_coh_read_f32(const device float* p,size_t i){
         \\    return as_type<float>(((const device coherent(device) uint*)p)[i]);
         \\}
+        \\inline __attribute__((always_inline)) float4 m5_coh_read_f32x4(const device float* p,size_t i){
+        \\    return as_type<float4>(((const device coherent(device) uint4*)(p+i))[0]);
+        \\}
         \\inline __attribute__((always_inline)) void m5_coh_write_f32(device float* p,size_t i,float v){
         \\    ((device coherent(device) uint*)p)[i]=as_type<uint>(v);
         \\}
         \\#else
         \\inline __attribute__((always_inline)) float m5_coh_read_f32(const device float* p,size_t i){
         \\    return as_type<float>(metal::atomic_load_explicit((device metal::atomic_uint*)((const device uint*)p+i),metal::memory_order_relaxed));
+        \\}
+        \\inline __attribute__((always_inline)) float4 m5_coh_read_f32x4(const device float* p,size_t i){
+        \\    return float4(m5_coh_read_f32(p,i),m5_coh_read_f32(p,i+1u),m5_coh_read_f32(p,i+2u),m5_coh_read_f32(p,i+3u));
         \\}
         \\inline __attribute__((always_inline)) void m5_coh_write_f32(device float* p,size_t i,float v){
         \\    metal::atomic_store_explicit((device metal::atomic_uint*)((device uint*)p+i),as_type<uint>(v),metal::memory_order_relaxed);
@@ -4092,11 +4153,13 @@ pub const moe = struct {
         \\    float keys[NKEYS];
         \\    if(VEC128) {
         \\        // Coalesced float4 loads (1x..4x 16B per lane) + hardware fast::exp for 128/256/512 experts.
+        \\        const bool coh_aligned16 = !COHERENT || ((reinterpret_cast<size_t>(row_l) & 15u) == 0u);
         \\        #pragma unroll
         \\        for(uint g=0;g<NKEYS/4u;g++) {
-        \\            uint e=g*128u+lane*4u;
+        \\            const size_t e=size_t(g)*128u+size_t(lane)*4u;
         \\            float4 v=COHERENT
-        \\                ? float4(m5_coh_read_f32(row_l,e),m5_coh_read_f32(row_l,e+1u),m5_coh_read_f32(row_l,e+2u),m5_coh_read_f32(row_l,e+3u))
+        \\                ? (coh_aligned16 ? m5_coh_read_f32x4(row_l,e)
+        \\                    : float4(m5_coh_read_f32(row_l,e),m5_coh_read_f32(row_l,e+1u),m5_coh_read_f32(row_l,e+2u),m5_coh_read_f32(row_l,e+3u)))
         \\                : *reinterpret_cast<const device float4*>(row_l+e);
         \\            float4 b=*reinterpret_cast<const device float4*>(bias+e);
         \\            float4 k=bias_on_logits ? (v+b) : (1.f/(1.f+exp(-v))+b);
@@ -4107,8 +4170,9 @@ pub const moe = struct {
         \\        #pragma unroll
         \\        for(uint i=0;i<NKEYS;i++) {
         \\            uint e=i*32u+lane;
-        \\            float v=e<n?(COHERENT?m5_coh_read_f32(row_l,e):row_l[e]):0.f;
-        \\            float key=e<n?(bias_on_logits?v:1.f/(1.f+exp(-v)))+bias[e]:-INFINITY;
+        \\            const size_t es=size_t(e);
+        \\            float v=e<n?(COHERENT?m5_coh_read_f32(row_l,es):row_l[es]):0.f;
+        \\            float key=e<n?(bias_on_logits?v:1.f/(1.f+exp(-v)))+bias[es]:-INFINITY;
         \\            keys[i]=isnan(key)?INFINITY:key;
         \\        }
         \\    }
@@ -4132,7 +4196,7 @@ pub const moe = struct {
         \\        if(lane==k) selected=winner;
         \\    }
         \\    // One lane per rank. Preserve the serial normalization order with precise::exp on topk only.
-        \\    float lv=lane<topk ? (COHERENT?m5_coh_read_f32(row_l,selected):row_l[selected]) : 0.f;
+        \\    float lv=lane<topk ? (COHERENT?m5_coh_read_f32(row_l,size_t(selected)):row_l[size_t(selected)]) : 0.f;
         \\    float score=lane<topk ? 1.f/(1.f+precise::exp(-lv)) : 0.f;
         \\    float sum=0.f;
         \\    for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
@@ -4176,57 +4240,122 @@ pub const moe = struct {
         \\        if(n==1u) {
         \\            float acc0=0.f, acc1=0.f;
         \\            uint k=lane*8u;
+        \\            for(;k+768u<K;k+=1024u) {
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
+        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
+        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
+        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
+        \\                acc0+=m5g_dot8(x0,w0);
+        \\                acc1+=m5g_dot8(x1,w1);
+        \\                acc0+=m5g_dot8(x2,w2);
+        \\                acc1+=m5g_dot8(x3,w3);
+        \\            }
         \\            for(;k+256u<K;k+=512u) {
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks), x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u), x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
         \\                acc0+=m5g_dot8(x0,w0);
         \\                acc1+=m5g_dot8(x1,w1);
         \\            }
-        \\            for(;k<K;k+=256u)
-        \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+        \\            for(;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
+        \\            }
         \\            float y=simd_sum(acc0+acc1);
         \\            if(!lane) logits[size_t(t)*E+e]=y;
         \\            return;
         \\        }
-        \\        for(uint k=lane*8u;k<K;k+=256u) {
-        \\            uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-        \\            float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-        \\            a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+k),lo,hi);
-        \\            if(second) a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k),lo,hi);
+        \\        if(!second) {
+        \\            uint k=lane*8u;
+        \\            for(;k+768u<K;k+=1024u) {
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                uint4 w2=*reinterpret_cast<const device uint4*>(g_row+ks+512u);
+        \\                uint4 x2=*reinterpret_cast<const device uint4*>(x_base+ks+512u);
+        \\                uint4 w3=*reinterpret_cast<const device uint4*>(g_row+ks+768u);
+        \\                uint4 x3=*reinterpret_cast<const device uint4*>(x_base+ks+768u);
+        \\                a0+=m5g_dot8(x0,w0);
+        \\                a0+=m5g_dot8(x1,w1);
+        \\                a0+=m5g_dot8(x2,w2);
+        \\                a0+=m5g_dot8(x3,w3);
+        \\            }
+        \\            for(;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+ks),*reinterpret_cast<const device uint4*>(g_row+ks));
+        \\            }
+        \\        } else {
+        \\            const device bfloat16_t* x1_base=x_base+size_t(4u)*K;
+        \\            uint k=lane*8u;
+        \\            for(;k+256u<K;k+=512u) {
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                uint4 x00=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 x01=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                uint4 x10=*reinterpret_cast<const device uint4*>(x1_base+ks);
+        \\                uint4 x11=*reinterpret_cast<const device uint4*>(x1_base+ks+256u);
+        \\                float4 lo0=float4(as_type<bfloat4>(w0.xy)), hi0=float4(as_type<bfloat4>(w0.zw));
+        \\                float4 lo1=float4(as_type<bfloat4>(w1.xy)), hi1=float4(as_type<bfloat4>(w1.zw));
+        \\                a0+=m5g_dot8_w(x00,lo0,hi0);
+        \\                a1+=m5g_dot8_w(x10,lo0,hi0);
+        \\                a0+=m5g_dot8_w(x01,lo1,hi1);
+        \\                a1+=m5g_dot8_w(x11,lo1,hi1);
+        \\            }
+        \\            for(;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+        \\                a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+ks),lo,hi);
+        \\                a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x1_base+ks),lo,hi);
+        \\            }
         \\        }
         \\    } else {
         \\        if(n==1u) {
         \\            float acc0=0.f, acc1=0.f;
         \\            uint k=lane*8u;
         \\            for(;k+256u<K;k+=512u) {
-        \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
-        \\                acc1+=m5g_dot8_bf(x_base+k+256u,g_row+k+256u);
+        \\                const size_t ks=size_t(k);
+        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
+        \\                acc1+=m5g_dot8_bf(x_base+ks+256u,g_row+ks+256u);
         \\            }
-        \\            for(;k<K;k+=256u)
-        \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+        \\            for(;k<K;k+=256u) {
+        \\                const size_t ks=size_t(k);
+        \\                acc0+=m5g_dot8_bf(x_base+ks,g_row+ks);
+        \\            }
         \\            float y=simd_sum(acc0+acc1);
         \\            if(!lane) logits[size_t(t)*E+e]=y;
         \\            return;
         \\        }
         \\        for(uint k=lane*8u;k<K;k+=256u) {
-        \\            const device bfloat16_t* gp=g_row+k;
-        \\            a0+=m5g_dot8_bf(x_base+k,gp);
-        \\            if(second) a1+=m5g_dot8_bf(x_base+size_t(4u)*K+k,gp);
+        \\            const size_t ks=size_t(k);
+        \\            const device bfloat16_t* gp=g_row+ks;
+        \\            a0+=m5g_dot8_bf(x_base+ks,gp);
+        \\            if(second) a1+=m5g_dot8_bf(x_base+size_t(4u)*K+ks,gp);
         \\        }
         \\    }
         \\} else {
         \\    const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
         \\    if(aligned8) {
         \\        for(uint k=lane*4u;k<K;k+=128u) {
-        \\            float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-        \\            a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
-        \\            if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
+        \\            const size_t ks=size_t(k);
+        \\            float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+ks));
+        \\            a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+ks)),w);
+        \\            if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+ks)),w);
         \\        }
         \\    } else {
         \\        for(uint k=lane*4u;k<K;k+=128u) {
-        \\            const device bfloat16_t* gp=g_row+k;
-        \\            a0+=m5g_dot4_bf(x_base+k,gp);
-        \\            if(second) a1+=m5g_dot4_bf(x_base+size_t(4u)*K+k,gp);
+        \\            const size_t ks=size_t(k);
+        \\            const device bfloat16_t* gp=g_row+ks;
+        \\            a0+=m5g_dot4_bf(x_base+ks,gp);
+        \\            if(second) a1+=m5g_dot4_bf(x_base+size_t(4u)*K+ks,gp);
         \\        }
         \\    }
         \\}
@@ -4331,80 +4460,52 @@ pub const moe = struct {
         \\bool second=(sg+4u<n);
         \\if(sg<n) {
         \\    const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
-        \\    const device bfloat16_t* g0=gate+size_t(e_base)*K;
-        \\    const bool fast2=(e_per_tg==2u) && (e_base+1u<E) && !(K&7u) &&
-        \\        (((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g0))&15u)==0u);
-        \\    if(fast2) {
-        \\        const device bfloat16_t* g1=g0+K;
-        \\        if(n==1u) {
-        \\            float acc0_0=0.f, acc1_0=0.f, acc0_1=0.f, acc1_1=0.f;
+        \\    for(uint eo=0u;eo<e_per_tg;eo++) {
+        \\        uint e=e_base+eo;
+        \\        if(e>=E) break;
+        \\        const device bfloat16_t* g_row=gate+size_t(e)*K;
+        \\        if(second && !(K&7u) && (((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u)) {
+        \\            const device bfloat16_t* x1_base=x_base+size_t(4u)*K;
+        \\            float a0=0.f, a1=0.f;
         \\            uint k=lane*8u;
         \\            for(;k+256u<K;k+=512u) {
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-        \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
-        \\                uint4 w00=*reinterpret_cast<const device uint4*>(g0+k);
-        \\                uint4 w10=*reinterpret_cast<const device uint4*>(g1+k);
-        \\                uint4 w01=*reinterpret_cast<const device uint4*>(g0+k+256u);
-        \\                uint4 w11=*reinterpret_cast<const device uint4*>(g1+k+256u);
-        \\                acc0_0+=m5g_dot8(x0,w00);
-        \\                acc0_1+=m5g_dot8(x0,w10);
-        \\                acc1_0+=m5g_dot8(x1,w01);
-        \\                acc1_1+=m5g_dot8(x1,w11);
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+ks+256u);
+        \\                uint4 x00=*reinterpret_cast<const device uint4*>(x_base+ks);
+        \\                uint4 x01=*reinterpret_cast<const device uint4*>(x_base+ks+256u);
+        \\                uint4 x10=*reinterpret_cast<const device uint4*>(x1_base+ks);
+        \\                uint4 x11=*reinterpret_cast<const device uint4*>(x1_base+ks+256u);
+        \\                float4 lo0=float4(as_type<bfloat4>(w0.xy)), hi0=float4(as_type<bfloat4>(w0.zw));
+        \\                float4 lo1=float4(as_type<bfloat4>(w1.xy)), hi1=float4(as_type<bfloat4>(w1.zw));
+        \\                a0+=m5g_dot8_w(x00,lo0,hi0);
+        \\                a1+=m5g_dot8_w(x10,lo0,hi0);
+        \\                a0+=m5g_dot8_w(x01,lo1,hi1);
+        \\                a1+=m5g_dot8_w(x11,lo1,hi1);
         \\            }
         \\            for(;k<K;k+=256u) {
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-        \\                acc0_0+=m5g_dot8(x0,*reinterpret_cast<const device uint4*>(g0+k));
-        \\                acc0_1+=m5g_dot8(x0,*reinterpret_cast<const device uint4*>(g1+k));
+        \\                const size_t ks=size_t(k);
+        \\                uint4 w=*reinterpret_cast<const device uint4*>(g_row+ks);
+        \\                float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+        \\                a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+ks),lo,hi);
+        \\                a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x1_base+ks),lo,hi);
         \\            }
-        \\            float y0=simd_sum(acc0_0+acc1_0);
-        \\            float y1=simd_sum(acc0_1+acc1_1);
+        \\            float y0=simd_sum(a0), y1=simd_sum(a1);
         \\            if(!lane) {
-        \\                m5_coh_write_f32(scratch,size_t(t)*E+e_base,y0);
-        \\                m5_coh_write_f32(scratch,size_t(t)*E+e_base+1u,y1);
+        \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+size_t(e),y0);
+        \\                m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
         \\            }
         \\        } else {
-        \\            float a0_0=0.f, a1_0=0.f, a0_1=0.f, a1_1=0.f;
-        \\            for(uint k=lane*8u;k<K;k+=256u) {
-        \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-        \\                uint4 w0=*reinterpret_cast<const device uint4*>(g0+k);
-        \\                uint4 w1=*reinterpret_cast<const device uint4*>(g1+k);
-        \\                a0_0+=m5g_dot8(x0,w0);
-        \\                a0_1+=m5g_dot8(x0,w1);
-        \\                if(second) {
-        \\                    uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
-        \\                    a1_0+=m5g_dot8(x1,w0);
-        \\                    a1_1+=m5g_dot8(x1,w1);
-        \\                }
-        \\            }
-        \\            float y0=simd_sum(a0_0), y1=simd_sum(a0_1);
-        \\            if(!lane) {
-        \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+e_base,y0);
-        \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+e_base+1u,y1);
-        \\            }
-        \\            if(second) {
-        \\                y0=simd_sum(a1_0);
-        \\                y1=simd_sum(a1_1);
-        \\                if(!lane) {
-        \\                    m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e_base,y0);
-        \\                    m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e_base+1u,y1);
-        \\                }
-        \\            }
-        \\        }
-        \\    } else {
-        \\        for(uint eo=0u;eo<e_per_tg;eo++) {
-        \\            uint e=e_base+eo;
-        \\            if(e>=E) break;
-        \\            const device bfloat16_t* g_row=gate+size_t(e)*K;
         \\            float y=m5g_dot_row_expert(x_base,g_row,K,lane,n==1u);
-        \\            if(!lane) m5_coh_write_f32(scratch,size_t(t+sg)*E+e,y);
+        \\            if(!lane) m5_coh_write_f32(scratch,size_t(t+sg)*E+size_t(e),y);
         \\            if(second) {
         \\                float y1=m5g_dot_row_expert(x_base+size_t(4u)*K,g_row,K,lane,false);
-        \\                if(!lane) m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e,y1);
+        \\                if(!lane) m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+size_t(e),y1);
         \\            }
         \\        }
         \\    }
         \\}
-        \\metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
+        \\if(!lane) metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
         \\threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
         \\if(sg==0u && lane==0u) {
         \\    uint prev=metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr+ty,1u,metal::memory_order_relaxed);

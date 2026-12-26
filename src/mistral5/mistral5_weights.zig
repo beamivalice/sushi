@@ -747,7 +747,12 @@ pub fn pair1BankRange(a: std.mem.Allocator, r: anytype, p: []const u8, m: cfg.Mo
     if (!binding and full_cursor != m.num_experts) return error.InvalidWeightShape;
     if (layout.experts != local_e) return error.InvalidWeightShape;
     if (planning) try coalesce(r, p, kept_groups, meta.stride, prefixes[0 .. kept_groups * meta.stride]);
-    var bank = pair1_moe.Pair1MoeBank{ .width = @intCast(layout.width), .max_h = @intCast(layout.max_h), .experts = @intCast(layout.experts) };
+    var bank = pair1_moe.Pair1MoeBank{
+        .width = @intCast(layout.width),
+        .max_h = @intCast(layout.max_h),
+        .canonical_h = @intCast(std.mem.alignForward(u64, m.expert_hidden_dim, 128)),
+        .experts = @intCast(layout.experts),
+    };
     if (binding) {
         bank.meta = try r.field(p, "pair1_meta");
         const l = layout.width * layout.experts;

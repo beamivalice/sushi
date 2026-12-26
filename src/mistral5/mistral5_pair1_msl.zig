@@ -77,7 +77,7 @@ const mid =
     \\uint col=thread_position_in_grid.x*4;
     \\uint2 d=*(const device uint2*)(desc+4*row);
     \\if(col>=d.x) return;
-    \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=d.y+col;
+    \\size_t i=size_t(row)*up_stride+col,s=d.y+col;
     \\float4 v=m5_h128(*(const device float4*)(up+i),lane)*float4(*(const device half4*)(svh+s));
     \\float4 vb=float4(bfloat4(v));
     \\float4 c=0.f;
@@ -1028,8 +1028,8 @@ const smat = sorted_gemm ++
 ++ byRate("((const device half*)x,tiles,order,y,x_tg4,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
 // Zero-shuffle 21-rate PAIR1 INT8 NAX engine (0 user outlined calls, 0 B alloca, EstRegs < 64 LOW):
-//   - Prefill (`rows > single_int8_rows`, WIN=64): 4-SG BM=64 BN=32 cooperative 8 KiB uint4 TG
-//     weight cache (`bT_tg[2][4][2][32]`, 1 barrier/K=128, `grid_yx=1`, EstRegs ~53 LOW).
+//   - Prefill (`rows > single_int8_rows`, WIN=128): 8-SG BM=128 BN=32 cooperative 8 KiB uint4 TG
+//     weight cache (`bT_tg[2][4][2][32]`, 1 barrier/K=128, `col_tile` fast / `win` slow, EstRegs ~51 LOW).
 //   - Small-batch (`rows <= single_int8_rows`, WIN=16): K-parallel register-direct BM=16 BN=32
 //     (`KPAR=4` up / `KPAR=8` down, <= 8 KiB TG reduction, single-pass `parts=1`, EstRegs ~61 LOW).
 // Simdgroup-uniform codebook + branchless 32-bit funnel shifts + per-sub op_mul keep live GPRs
@@ -1093,25 +1093,32 @@ const nax_tg_source =
     \\using namespace mpp::tensor_ops;
     \\threadgroup uint4 bT_tg[2][4][2][32];
     \\const uint sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
-    \\const uint win=threadgroup_position_in_grid.x,col_tile=threadgroup_position_in_grid.y;
-    \\const uint count=windows[3u*win+2u];
+    \\const uint col_tile=threadgroup_position_in_grid.x,win=threadgroup_position_in_grid.y;
+    \\const uint count=windows[size_t(win)*3u+2u];
     \\if(!count) return;
-    \\const uint first=windows[3u*win+1u];
-    \\const uint H=desc[4u*first];
+    \\const uint first=windows[size_t(win)*3u+1u];
+    \\const uint H=desc[size_t(first)*4u];
     \\if(H==0u) return;
-    \\const uint x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.y*32u;
+    \\const uint x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.x*32u;
     \\const uint K=DOWN?H:x_pitch,Ndim=DOWN?outPitch:H;
     \\if(col_tile*32u>=Ndim) return;
-    \\const uint packed=desc[4u*first+(DOWN?3u:2u)],W=(packed&31u)+1u;
+    \\const uint packed=desc[size_t(first)*4u+(DOWN?3u:2u)],W=(packed&31u)+1u;
     \\const uint KB=K>>7u,xs_stride=x_pitch>>7u;
     \\const device uint* tiles=(const device uint*)trellis+size_t(packed&~31u)+size_t(col_tile)*(K>>4u)*(2u*W);
     \\const M5NaxBook bk=m5_nax_load_book(W);
     \\const uint2 meta=m5_nax_pack_meta(W,lane);
     \\const uint fm0=((lane>>2u)&4u)+((lane>>1u)&3u);
+    \\const uint k_lane=(((lane>>2u)&2u)+(lane&1u))*4u;
     \\const uint stop0=first+count;
     \\const bool act0=(sg*16u)<count;
     \\const uint r0=min(first+sg*16u+fm0,stop0-1u);
     \\const uint r1=min(first+sg*16u+fm0+8u,stop0-1u);
+    \\const device int8_t* xr0=x+size_t(r0)*x_pitch+k_lane;
+    \\const device int8_t* xr1=x+size_t(r1)*x_pitch+k_lane;
+    \\const device float* xsr0=xs+size_t(r0)*xs_stride;
+    \\const device float* xsr1=xs+size_t(r1)*xs_stride;
+    \\const uint tg_sub=sg>>1u,tg_hl=sg&1u;
+    \\const size_t sg_w_off=size_t(2u*sg)*W;
     \\constexpr auto mul=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
     \\constexpr auto mac=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<mul,execution_simdgroup> op_mul;
@@ -1120,19 +1127,15 @@ const nax_tg_source =
     \\#pragma clang loop unroll(disable)
     \\for(uint kb=0u;kb<KB;++kb) {
     \\    const uint buf=kb&1u;
-    \\    const device uint* blk=tiles+size_t(kb)*16u*W;
-    \\    threadgroup uint2* dst_tg=(threadgroup uint2*)&bT_tg[buf][0][0][0];
-    \\    #pragma clang loop unroll(disable)
-    \\    for(uint i=0u;i<4u;++i) {
-    \\        const uint t=sg+4u*(i>>1u);
-    \\        const uint half_t=i&1u;
-    \\        dst_tg[(t*32u+lane)*2u+half_t]=m5_nax_read_i8(blk+(2u*t+half_t)*W,meta,bk);
-    \\    }
+    \\    const device uint* blk=tiles+size_t(kb)*16u*W+sg_w_off;
+    \\    const uint2 v0=m5_nax_read_i8(blk,meta,bk);
+    \\    const uint2 v1=m5_nax_read_i8(blk+W,meta,bk);
+    \\    bT_tg[buf][tg_sub][tg_hl][lane]=uint4(v0,v1);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(act0) {
-    \\        const uint kbase=(kb<<7u)+(((lane>>2u)&2u)+(lane&1u))*4u;
-    \\        const device int8_t* x0=x+size_t(r0)*x_pitch+kbase;
-    \\        const device int8_t* x1=x+size_t(r1)*x_pitch+kbase;
+    \\        const size_t kb_off=size_t(kb)<<7u;
+    \\        const device int8_t* x0=xr0+kb_off;
+    \\        const device int8_t* x1=xr1+kb_off;
     \\        auto a=op_mul.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
     \\        auto b=op_mul.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
     \\        auto c=op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
@@ -1151,19 +1154,19 @@ const nax_tg_source =
     \\            bp[4]=hi.x; bp[5]=hi.y; bp[6]=hi.z; bp[7]=hi.w;
     \\            if(sub==0u) op_mul.run(a,b,c); else op_acc.run(a,b,c);
     \\        }
-    \\        const float s0=xs[size_t(r0)*xs_stride+kb];
+    \\        const float s0=xsr0[kb];
     \\        const float k0=s0<0.f?-s0:s0,p0=s0<0.f?0x1p-64f:1.f;
     \\        a0=fma(float4(c[0],c[1],c[2],c[3])*k0,float4(p0),a0);
     \\        a2=fma(float4(c[8],c[9],c[10],c[11])*k0,float4(p0),a2);
-    \\        const float s1=xs[size_t(r1)*xs_stride+kb];
+    \\        const float s1=xsr1[kb];
     \\        const float k1=s1<0.f?-s1:s1,p1=s1<0.f?0x1p-64f:1.f;
     \\        a1=fma(float4(c[4],c[5],c[6],c[7])*k1,float4(p1),a1);
     \\        a3=fma(float4(c[12],c[13],c[14],c[15])*k1,float4(p1),a3);
     \\    }
     \\}
     \\if(act0) {
-    \\    const uint e_first=windows[3u*win+1u];
-    \\    const uint e_stop=e_first+windows[3u*win+2u];
+    \\    const uint e_first=windows[size_t(win)*3u+1u];
+    \\    const uint e_stop=e_first+windows[size_t(win)*3u+2u];
     \\    const uint e_col=col_tile*32u+(((lane>>2u)&2u)+(lane&1u))*4u;
     \\    const uint e_fm=((lane>>2u)&4u)+((lane>>1u)&3u);
     \\    const float sw=1.f/float(as_type<half>(ushort(m5_books[W-12u][4])));
@@ -1343,7 +1346,7 @@ pub fn stageSpec(comptime hidden: bool, comptime path: Path) custom.KernelSpec {
     return .{
         .name = "sushi_m5_p1_" ++ (if (hidden) "mid_" else "prep_") ++ @tagName(path),
         .header = wht,
-        .source = (if (!hidden) prepare else if (path == .int8) mid else "const device float* up=y;\n" ++ mid) ++ pre ++ store,
+        .source = (if (!hidden) prepare else if (path == .int8) "const uint up_stride=uint(up_shape[1]);\n" ++ mid else "const device float* up=y;\nconst uint up_stride=threads_per_grid.x*4;\n" ++ mid) ++ pre ++ store,
         .inputs = if (hidden) (if (path == .int8) &([_]custom.InputSlot{input("up", .float32)} ++ mid_inputs) else &mid_inputs) else &.{ input("x", .bfloat16), input("suh", .float16), input("ids", .uint32), input("order", .uint32), input("meta", .uint32) },
         .outputs = if (hidden) (if (path == .int8) &outs else &.{output("y", .float32)}) else &(outs ++ [_]custom.OutputSlot{output("desc", .uint32)}),
         .params = &.{},

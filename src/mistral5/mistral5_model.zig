@@ -271,7 +271,7 @@ fn warmFast6NaxPipelines(s: api.Stream, dim: usize, has_fast6_output: bool) !voi
             }
         }
     }
-    // 3. Large N > 4096, K >= 12*64 (768), M=1..2 -> gemv_w6a16 (BM_V=1) + sushi_fast6_g1_sg8x8_w6a16.
+    // 3. Large N > 4096, K >= 12*64 (768), M=1..2 -> gemv_bm1_w6a16 (BM_V=1) + sushi_fast6_g1_sg8x8_w6a16.
     {
         const k_words: c_int = @intCast(tables.wordsForK(768));
         const dw = try api.zeros(&.{ 4104, k_words }, .int32);
@@ -559,7 +559,7 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=16/32/64 buckets
+    // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=16/32/128 buckets
     //    for every unique `(experts, width, max_h)` bank (covering both TP-sharded trunk and unsharded MTP).
     if (pair1_count > 0) {
         const mlp_mod = @import("mistral5_mlp.zig");
@@ -606,7 +606,7 @@ fn warmMoeAndGdpPipelines(
                     warmed_bucket_exps[warmed_bucket_count] = bank.experts;
                     warmed_bucket_count += 1;
                 }
-                for ([_]c_int{ 16, 32, 64 }) |win| {
+                for ([_]c_int{ 16, 32, 128 }) |win| {
                     var b_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
                     try b_cfg.addTemplate("EXPERTS", .{ .int = bank.experts });
                     try b_cfg.addTemplate("WIN", .{ .int = win });

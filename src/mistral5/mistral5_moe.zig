@@ -300,7 +300,7 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
         return router(logits, bias, opts);
     }
     const topk: c_int = @intCast(opts.top_k);
-    const e_per_tg: c_int = if (n_exp >= 256) 2 else 1;
+    const e_per_tg: c_int = 1;
     const group: c_int = @as(c_int, @min(t, 4)) * 32;
     const grid_x = (@divTrunc(n_exp - 1, e_per_tg) + 1) * group;
     const grid_y = @divTrunc(t - 1, 8) + 1;
