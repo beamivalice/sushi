@@ -4314,3 +4314,114 @@ test "fillStats: Engine.fillStats aggregates serving direct reads, prefetch dire
     try t.expect(all.bytes_bounced >= bounce_len);
     try t.expectEqual(a.add(b).add(.{ .bytes_read = bulk_bytes, .bytes_issued = bulk_bytes }), all);
 }
+
+test "expert stream: BiasController mirror sync, legacy settings_api edits, reconfigureCacheBias, and SUSHI_BIAS_PROFILE lock" {
+    const t = std.testing;
+    const a = t.allocator;
+    const bias_auto_mod = @import("expert_stream/bias_auto.zig");
+
+    var layers = [_]slabs_mod.LayerState{
+        .{ .cache = GroupCache.empty(a), .active = true },
+        .{ .cache = GroupCache.empty(a), .active = true },
+    };
+    var eng: Engine = .{
+        .allocator = a,
+        .geometry = .{ .layers = 2, .experts = 4, .hidden = 64, .intermediate = 64 },
+        .plan = .{ .resident = false, .cache_bytes = 1, .expert_bytes = 1, .slots_per_layer = 2, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0 },
+        .store = undefined,
+        .layers = &layers,
+        .s = .{ .ctx = null },
+        .forward_clock = @import("expert_stream/metrics.zig").Clock.init(),
+        .bias_ctrl = sut.BiasController.init(a, .{
+            .layers = 2,
+            .experts = 4,
+            .score_kind = .positive_score_with_bias,
+            .scale = sut.CacheBiasScale.unified,
+            .target_delta = 0.0,
+            .auto_calibrate = false,
+            .adaptive = false,
+            .load_env_profile = false,
+            .use_disk_cache = false,
+        }),
+    };
+    defer eng.bias_ctrl.deinit();
+
+    // 1. Reconfigure syncs `bias_ctrl` -> legacy mirrors and enforces `[0.20, 1.20]` adaptive bounds.
+    try eng.reconfigureCacheBias(.{
+        .target_delta = 0.70,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .use_disk_cache = false,
+    });
+    try t.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+    try t.expect(eng.bias_auto != null);
+    try t.expect(eng.bias_adaptive != null);
+    try t.expectEqual(@as(f32, 0.20), eng.bias_adaptive.?.floor);
+    try t.expectEqual(@as(f32, 1.20), eng.bias_adaptive.?.ceiling);
+
+    // 2. Simulate untouched legacy `settings_api.zig` directly freeing `bias_auto` and swapping in ratios/per_layer.
+    eng.bias_auto.?.deinit();
+    eng.bias_auto = null;
+    eng.bias_auto_ratios = try a.dupe(f32, &.{ 0.5, 1.5 });
+    eng.cache_bias_per_layer = try bias_auto_mod.scaleProfile(a, eng.bias_auto_ratios.?, 0.70);
+    eng.cache_bias = 0.70;
+
+    // 3. `reconfigureCacheBias` pulls mirrors into `bias_ctrl` (zero double-free), rescales in place, and
+    //    `setBiasWarmup` mirrors `warming` cleanly.
+    const pl_ptr = eng.cache_bias_per_layer.?.ptr;
+    try eng.reconfigureCacheBias(.{
+        .target_delta = 1.20,
+        .label = "high",
+        .auto_calibrate = true,
+        .adaptive = false,
+        .use_disk_cache = false,
+    });
+    try t.expectEqual(pl_ptr, eng.cache_bias_per_layer.?.ptr);
+    try t.expect(eng.bias_adaptive == null);
+    try t.expectApproxEqAbs(@as(f32, 0.60), eng.layerDelta(0), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 1.80), eng.layerDelta(1), 1e-6);
+    eng.setBiasWarmup(true);
+    try t.expect(eng.warming and eng.bias_ctrl.warming);
+    eng.setBiasWarmup(false);
+    try t.expect(!eng.warming and !eng.bias_ctrl.warming);
+
+    // 4. Transactional OOM rollback on `reconfigureCacheBias` leaves live mirrors & controller untouched.
+    try eng.reconfigureCacheBias(.{
+        .target_delta = 0.50,
+        .label = null,
+        .auto_calibrate = false,
+        .adaptive = false,
+        .use_disk_cache = false,
+    });
+    try t.expect(eng.cache_bias_per_layer == null);
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    eng.bias_ctrl.allocator = failing.allocator();
+    try expectError(error.OutOfMemory, eng.reconfigureCacheBias(.{
+        .target_delta = 0.70,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .use_disk_cache = false,
+    }));
+    eng.bias_ctrl.allocator = a;
+    try t.expectApproxEqAbs(@as(f32, 0.50), eng.cache_bias, 1e-6);
+    try t.expect(eng.cache_bias_per_layer == null);
+
+    // 5. `SUSHI_BIAS_PROFILE` lock: `layerDelta` stays active even when `cache_bias == 0`, and live
+    //    `reconfigureCacheBias` refuses with `error.EnvProfileLocked`.
+    eng.cache_bias = 0.0;
+    eng.cache_bias_per_layer = try a.dupe(f32, &.{ 0.45, 0.95 });
+    eng.bias_ctrl.env_profile_locked = true;
+    try t.expectApproxEqAbs(@as(f32, 0.45), eng.layerDelta(0), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 0.95), eng.layerDelta(1), 1e-6);
+    try expectError(error.EnvProfileLocked, eng.reconfigureCacheBias(.{
+        .target_delta = 0.70,
+        .label = "medium",
+        .auto_calibrate = true,
+        .adaptive = false,
+        .use_disk_cache = false,
+    }));
+    // Sync mirrors back into `bias_ctrl` so `defer eng.bias_ctrl.deinit()` frees the env profile cleanly.
+    eng.setBiasWarmup(false);
+}

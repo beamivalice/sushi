@@ -204,16 +204,18 @@ pub fn SpecFor(comptime Engine: type) type {
             const owned = mlx.engine.widePhase();
             defer owned.end();
             for (self.layers, 0..) |*layer, li| {
-                const target = groupedLayer(self, @intCast(li)) orelse routeLayer(self, @intCast(li)) orelse (if (self.cache_bias > 0 and !self.plan.resident) uniformLayer(self, @intCast(li)) else null) orelse continue;
+                const layer_delta = self.layerDelta(li);
+                const layer_biased = layer_delta > 0;
+                const target = groupedLayer(self, @intCast(li)) orelse routeLayer(self, @intCast(li)) orelse (if (layer_biased and !self.plan.resident) uniformLayer(self, @intCast(li)) else null) orelse continue;
                 target.spec_fixed = true;
                 const missing_idle = target.spec_slots_idle.ctx == null or target.spec_raw_idle.ctx == null;
-                const missing_pen = self.cache_bias > 0 and (target.spec_pen.ctx == null or target.spec_pen_idle.ctx == null);
+                const missing_pen = layer_biased and (target.spec_pen.ctx == null or target.spec_pen_idle.ctx == null);
                 if (target.spec_slots.ctx != null and (missing_idle or missing_pen)) {
                     target.freeSpecMaps();
                 } else if (target.spec_slots.ctx != null) {
                     target.spec_dirty = true;
                 }
-                try target.refreshSpec(self.allocator, self.s, self.layerBias(li));
+                try target.refreshSpec(self.allocator, self.s, layer_delta);
                 _ = layer;
             }
             if (self.geometry.drop) |d| if (self.geometry.experts > 0) {
@@ -267,12 +269,13 @@ pub fn SpecFor(comptime Engine: type) type {
             return if (grouped) groupedLayer(self, layer_index) else uniformLayer(self, layer_index);
         }
 
-        fn biasEngaged(self: *Engine) void {
+        fn biasEngaged(self: *Engine, delta: f32) void {
             if (!self.bias_logged) {
+                const shown = if (self.cache_bias > 0) self.cache_bias else delta;
                 if (self.cache_bias_label) |label| {
-                    log.info("[expert-bias] engaged: {s} (delta={d:.2}, lossy: an expert the cache lacks is discounted at decode widths)\n", .{ label, self.cache_bias });
+                    log.info("[expert-bias] engaged: {s} (delta={d:.2}, lossy: an expert the cache lacks is discounted at decode widths)\n", .{ label, shown });
                 } else {
-                    log.info("[expert-bias] engaged: delta={d:.2} (lossy: an expert the cache lacks is discounted at decode widths)\n", .{self.cache_bias});
+                    log.info("[expert-bias] engaged: delta={d:.2} (lossy: an expert the cache lacks is discounted at decode widths)\n", .{shown});
                 }
             }
             self.bias_logged = true;
@@ -286,7 +289,7 @@ pub fn SpecFor(comptime Engine: type) type {
             self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return null;
             try layer.refreshSpecHost(self.allocator);
-            biasEngaged(self);
+            biasEngaged(self, self.layerDelta(layer_index));
             return layer.spec_host;
         }
 
@@ -311,9 +314,10 @@ pub fn SpecFor(comptime Engine: type) type {
         pub fn cachePenalty(self: *Engine, layer_index: u16) !?mlx.mlx_array {
             self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.layerDelta(layer_index));
+            const delta = self.layerDelta(layer_index);
+            try layer.refreshSpec(self.allocator, self.s, delta);
             if (layer.spec_pen.ctx == null) return null;
-            biasEngaged(self);
+            biasEngaged(self, delta);
             return layer.spec_pen;
         }
 

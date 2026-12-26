@@ -2428,9 +2428,9 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         try t.expectEqual(@as(f32, 0.70), dsv_stq.effectiveExpertCacheBias());
         try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
         model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .high };
-        try t.expectEqual(@as(f32, 1.10), c.expertCacheBias());
+        try t.expectEqual(@as(f32, 1.20), c.expertCacheBias());
         model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .max };
-        try t.expectEqual(@as(f32, 1.50), c.expertCacheBias());
+        try t.expectEqual(@as(f32, 2.00), c.expertCacheBias());
     }
     if (registry.ofModelType("qwen4_exp") != null) {
         const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };

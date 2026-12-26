@@ -2536,3 +2536,63 @@ test "dsv41 moe: packed [2*E] bias matches fma router math under +57.6 DC offset
     try t.expectEqual(@as(f32, 1.20), ctrl.adaptive.?.ceiling);
     try t.expectEqual(@as(f32, 0.70), ctrl.layerDelta(0));
 }
+
+test "dsv41 moe: mixed BOS [R, 2*E] row packing isolates BOS vs non-BOS -10000 masks and -inf drops" {
+    const t = std.testing;
+    const E: usize = 24;
+    const R: usize = 3;
+    const bos_flags = [R]bool{ true, false, true };
+    var cmap: [E]i32 = @splat(-1);
+    cmap[0] = 0;
+    cmap[2] = 1;
+
+    var base_bos: [E]f32 = undefined;
+    for (0..E - 1) |i| base_bos[i] = 57.50 + 0.01 * @as(f32, @floatFromInt(i));
+    base_bos[E - 1] = -std.math.inf(f32);
+    var base_non = base_bos;
+    w_mod.applyNonBos(&base_non, &.{ 1, E - 1 });
+    // Expert 1 gets -10000 on non-BOS rows; dropped expert E-1 stays -inf on both.
+    try t.expectEqual(@as(f32, -10000.0), base_non[1]);
+    try t.expect(std.math.isNegativeInf(base_non[E - 1]));
+
+    var scratch_bos: [E]f32 = undefined;
+    var scratch_non: [E]f32 = undefined;
+    const b0_bos = expert_bias_math.biasAnchorQ05(&base_bos, &scratch_bos);
+    const b0_non = expert_bias_math.biasAnchorQ05(&base_non, &scratch_non);
+    try t.expect(b0_bos >= 57.49);
+    try t.expect(b0_non >= 57.49);
+
+    var row_bos: [2 * E]f32 = undefined;
+    var row_non: [2 * E]f32 = undefined;
+    const delta: f32 = 0.70;
+    expert_bias_math.fillPackedBias(&cmap, &base_bos, b0_bos, delta, &row_bos);
+    expert_bias_math.fillPackedBias(&cmap, &base_non, b0_non, delta, &row_non);
+
+    var mixed_packed: [R * 2 * E]f32 = undefined;
+    for (0..R) |r| {
+        const src = if (bos_flags[r]) row_bos else row_non;
+        @memcpy(mixed_packed[r * 2 * E ..][0 .. 2 * E], &src);
+    }
+
+    for (0..R) |r| {
+        const off = r * 2 * E;
+        const base = if (bos_flags[r]) &base_bos else &base_non;
+        const b0 = if (bos_flags[r]) b0_bos else b0_non;
+        // Dropped expert E-1 stays (-inf, 1.0) on every row.
+        try t.expect(std.math.isNegativeInf(mixed_packed[off + E - 1]));
+        try t.expectEqual(@as(f32, 1.0), mixed_packed[off + E + E - 1]);
+        for (0..E - 1) |e| {
+            const s = expert_bias_math.stableSoftplusSqrt(@as(f32, @floatFromInt(e)) * 0.25 - 1.5);
+            const fma_v = @mulAdd(f32, s, mixed_packed[off + E + e], mixed_packed[off + e]);
+            const ref_v = expert_bias_math.applyScoreBias(s, base[e], b0, cmap[e] >= 0, delta, .positive_score_with_bias);
+            try t.expectApproxEqAbs(ref_v, fma_v, 1e-4);
+        }
+        // Non-BOS row suppresses expert 1 deeply negative; BOS rows keep expert 1 near +57.5.
+        const e1_v = @mulAdd(f32, 1.0, mixed_packed[off + E + 1], mixed_packed[off + 1]);
+        if (bos_flags[r]) {
+            try t.expect(e1_v > 50.0);
+        } else {
+            try t.expect(e1_v < -4000.0);
+        }
+    }
+}

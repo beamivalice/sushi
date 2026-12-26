@@ -6325,7 +6325,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     try testing.expectEqual(@as(usize, 1), r_same.applied);
     try testing.expectEqual(@as(?[]const f32, prof), eng.cache_bias_per_layer);
     try testing.expectEqual(@as(?*bias_auto_mod.Calibrator, cal0), eng.bias_auto);
-    try testing.expectApproxEqAbs(@as(f32, 1.10), eng.cache_bias, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.20), eng.cache_bias, 1e-6);
 
     // 2. Preset -> explicit raw float detaches and frees both profile and calibrator cleanly.
     const r_raw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.75 } }}, &empty_locks);
@@ -6349,8 +6349,8 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     try testing.expectEqual(@as(usize, 1), r_low.applied);
     try testing.expect(eng.bias_auto == null);
     const low_ptr = eng.cache_bias_per_layer.?;
-    try testing.expectApproxEqAbs(@as(f32, 0.175), low_ptr[0], 1e-6);
-    try testing.expectApproxEqAbs(@as(f32, 0.525), low_ptr[3], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.20), low_ptr[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.60), low_ptr[3], 1e-6);
 
     // 5. Qwen4 (now cache_bias_auto = true) switching between presets reuses `cache_bias_per_layer` in-place.
     if (arch_config.ofConfigType("qwen4_exp") != null) {
@@ -6420,7 +6420,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         entry.prefix_cache.?.ram_enabled = false;
         entry.prefix_cache.?.seats_ram_enabled = false;
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
-        try testing.expectApproxEqAbs(@as(f32, 1.50), eng.cache_bias, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 2.00), eng.cache_bias, 1e-6);
     }
 
     // 8. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
