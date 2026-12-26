@@ -798,6 +798,16 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     return qwen4_forward.forwardQwen4With(xfm, ctx, ids);
 }
 
+pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
+    return qwen4_forward.macroPrefillChunkMax(xfm, ctx, base_step);
+}
+
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !mlx.mlx_array {
+    try qwen4_ssm_group.ssmGroupRelease(xfm, ctx);
+    try qwen4_forward.forwardMacroPrefill(xfm, ctx, ids);
+    return mlx.mlx_array_new();
+}
+
 pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
     return xfm.lmHeadProject(x, false);
 }
@@ -1001,6 +1011,9 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .sample_end = sampleEnd,
     .sample_fail = sampleFail,
     .forward_ids = forwardIds,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
+    .macro_prefill_captures = true,
     .glue_begin = glueBegin,
     .glue_keep = glueKeep,
     .glue_end = glueEnd,

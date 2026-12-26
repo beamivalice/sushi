@@ -532,6 +532,7 @@ QWEN4_FORWARD_FILES = {
     "src/qwen4/qwen4_mtp.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
     "src/qwen4/qwen4_hc.zig",
+    "src/qwen4/qwen4_macro.zig",
     "src/qwen4/qwen4_hc_pick.zig",
     "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/gdn_decode.zig",

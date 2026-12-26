@@ -857,11 +857,15 @@ pub const PrefillJob = struct {
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and !self.mtp_active)
+        const macro_captures = arch_cooler.macroPrefillCaptures(xfm);
+        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
-        var end = if (pack_end) |pe| pe else if (self.arch_request) |req|
+        // A capturing group takes its interior restore points itself, so from a grid position it runs past them.
+        const spans_points = macro_captures and step_chunk > base_step and
+            (!self.want_ssm_cp or (self.ssm_cp_stride % base_step == 0 and (self.pos + self.ssm_cp_offset) % base_step == 0));
+        var end = if (pack_end) |pe| pe else if (spans_points) @min(self.pos + step_chunk, self.loop_end) else if (self.arch_request) |req|
             prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
                 prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
@@ -917,6 +921,15 @@ pub const PrefillJob = struct {
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
         const chunk_mtp = self.mtp_active and end > self.mtp_start_pos;
+        var macro: trunk.MacroCapture = .{
+            .allocator = allocator,
+            .want_hidden = chunk_mtp,
+            .point_grid = if (self.want_ssm_cp) self.cp_grid else 0,
+            .base = self.pos + self.ssm_cp_offset,
+        };
+        defer macro.deinit();
+        ctx.macro_capture = if (use_macro_host and macro_captures) &macro else null;
+        defer ctx.macro_capture = null;
         const chunk_logits = if (use_macro_host)
             (try arch_cooler.forwardMacroPrefillIds(xfm, ctx, self.ids_i32[self.pos..end])) orelse unreachable
         else if (chunk_mtp) blk: {
@@ -953,6 +966,16 @@ pub const PrefillJob = struct {
                 .delta = positions.delta,
                 .base = self.mtp_position_base,
             } else null;
+            var at = self.pos;
+            for (macro.hidden.items) |hid| {
+                const rows: usize = @intCast(mlx.getShape(hid)[1]);
+                try options.mtp.?.appendHistory(xfm, &self.mtp_cache.?, self.prompt_ids[at + 1 ..][0..rows], hid, @intCast(self.mtp_cache.?.step()), mtp_mrope_ctx, allocator);
+                at += rows;
+                if (at < end and macro.point_grid > 0 and (at + self.ssm_cp_offset) % macro.point_grid == 0) {
+                    self.mtp_cache.?.activate();
+                    arch_state.markHeadCheckpointLogged(xfm, at + self.ssm_cp_offset -| self.mtp_position_base);
+                }
+            }
             var sliced_hidden = mlx.mlx_array_new();
             defer if (sliced_hidden.ctx != null) {
                 _ = mlx.mlx_array_free(sliced_hidden);
@@ -965,7 +988,7 @@ pub const PrefillJob = struct {
                 try mlx.check(mlx.mlx_slice(&sliced_hidden, chunk_hidden_all, &s0, 3, &s1, 3, &st, 3, xfm.s));
                 break :blk sliced_hidden;
             } else chunk_hidden_all;
-            try options.mtp.?.appendHistory(
+            if (!use_macro_host) try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
                 self.prompt_ids[self.pos + skip + 1 .. end + 1],
@@ -1035,6 +1058,16 @@ pub const PrefillJob = struct {
         // the thread: Metal returns zeros before it aborts, so a later read let the
         // write-through index garbage and a co-tenant decode eat the latch.
         try mlx.checkError();
+
+        while (macro.points.items.len > 0) {
+            try self.ssm_checkpoints.ensureUnusedCapacity(allocator, 1);
+            self.ssm_checkpoints.appendAssumeCapacity(macro.points.orderedRemove(0));
+            self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
+            const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
+            if (freed and mlx.engine.isStream(xfm.outStream())) {
+                if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
+            }
+        }
 
         // Phase 1: snapshot SSM state at stride-aligned boundaries.
         // We snapshot AFTER the eval above so the underlying buffers

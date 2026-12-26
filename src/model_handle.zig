@@ -13,6 +13,7 @@ const arch_state = @import("arch/handle.zig");
 
 pub const CaptureLayers = trunk_types.CaptureLayers;
 pub const ForwardCtx = trunk_types.ForwardCtx;
+pub const MacroCapture = trunk_types.MacroCapture;
 pub const PrefilledRow = trunk_types.PrefilledRow;
 
 // ── The loaded model's operations: each dispatches over the arch the model was loaded as ──
