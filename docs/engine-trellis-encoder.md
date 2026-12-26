@@ -58,12 +58,33 @@ steps per tile) with a 16-bit (or 18-bit) window state:
   host decoder weights.
 
 The host stores the winning branch in a `u16` because K5 has 1,024 choices. The predecessor is `cw >> kc` even
-when consecutive steps add more bits than the window holds. At W18, `n = 32..38` needs 16,384 states. One f16 cost row fills 32 KiB. Each lane reads its predecessors
-before the group overwrites that row. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
+when consecutive steps add more bits than the window holds. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
 Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
 map NaN to zero. With decoded weights below four in magnitude, the worst path costs at most
 `256 × (11 + 4)² = 57,600` before rounding. This keeps a spike from saturating every f16 path.
 Reported reconstruction error still uses the original input.
+
+### Dense W18 search
+
+Bento builds one 1 MiB lookup table per W18 rate, table version and scoring mode on first use. Each of the
+262,144 entries holds the pair of half weights used for scoring. Four or eight tiles share each load.
+The search still evaluates every candidate in f32 and saves the same f16 path costs for traceback.
+This applies to explicit v3 and to v2 when it uses the dense W18 search. Batches below 48 full
+threadgroups keep the one-tile hash kernel. It also handles devices with too few lanes for the group.
+
+| `n` | Tiles | Threads | Cost rows |
+|---|---:|---:|---|
+| 32 to 46 | 4 | 1,024 | Read and write traceback scratch directly |
+| 48 to 54 | 4 | 512 | One row per tile in threadgroup memory |
+| 56 to 62 | 8 | 512 | One row per tile in threadgroup memory |
+| 64 to 80 | 8 | 256 | Two rows per tile in threadgroup memory |
+
+At K2, a single tile has 16,384 states. Even one row takes 32 KiB. Using the existing traceback
+buffer lets four tiles share a lookup. A device memory barrier makes the previous step visible before
+the next step reads it. For a single row in threadgroup memory, a barrier protects the reads before
+any lane overwrites a cost. The tile stride and padding follow the same plan through packing.
+
+### W16 search
 
 Below `n = 24`, a single row of 16,384 half costs fills 32 KiB of threadgroup memory. A barrier ensures every
 thread has read its predecessors before overwriting the row.
