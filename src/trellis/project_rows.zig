@@ -437,3 +437,34 @@ test "exl3 project_rows: witnessed CountedPlan, DynRowsPlan, and NormedRingPlan 
     try t.expect(!normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 0));
     try t.expect(!normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 0, 64));
 }
+
+test "exl3 project_rows: witnessed NormedRingPlan and CountedPlan must reject sub-128 chunk, NAX/SMAT tgrp != 4, and non-divisor kph" {
+    const t = std.testing;
+    const ring_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 4096, .rows = 1, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
+    // 1. chunk = 64 (< 128) causes nb = (c1 - c0) / 8u == 0 in ROWS_CHUNK_OPEN / ROWS_NAX_CHUNK_OPEN (zero input prep!).
+    const g_chunk64_nax: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 2, .chunk = 64, .nax = true, .unr = 2 };
+    try t.expect(!normedRingDimsFit(ring_l, g_chunk64_nax, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_chunk64_nax, .stored, .spec1));
+
+    // 2. NAX / SMAT hardcode TGT=8 (TGRP=4); tgrp=1 launches 4x too many threadgroups (OOB write past part).
+    const g_nax_tgrp1: RowsGeom = .{ .tgrp = 1, .kph = 1, .nsplit = 2, .chunk = 512, .nax = true, .unr = 2 };
+    try t.expect(!normedRingDimsFit(ring_l, g_nax_tgrp1, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+
+    // 3. kph = 3 does not divide 8 tiles per 128-element block (ROWS_K_LOOP steps by 2*KPH = 6, overrunning prep/trellis).
+    const g_chunk160: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 2, .chunk = 160, .nax = false };
+    try t.expect(!normedRingDimsFit(ring_l, g_chunk160, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_chunk160, .stored, .spec1));
+    const g_smat_tgrp2: RowsGeom = .{ .tgrp = 2, .kph = 1, .nsplit = 2, .chunk = 512, .smat = true };
+    try t.expect(!normedRingDimsFit(ring_l, g_smat_tgrp2, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_smat_tgrp2, .stored, .spec1));
+    const g_nax_tgrp2: RowsGeom = .{ .tgrp = 2, .kph = 1, .nsplit = 2, .chunk = 512, .nax = true, .unr = 2 };
+    try t.expect(!normedRingDimsFit(ring_l, g_nax_tgrp2, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_nax_tgrp2, .stored, .spec1));
+    const g_kph3: RowsGeom = .{ .tgrp = 4, .kph = 3, .nsplit = 2, .chunk = 512, .nax = false };
+    try t.expect(!normedRingDimsFit(ring_l, g_kph3, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_kph3, .stored, .spec1));
+    // 4. kph = 8 steps 16 tiles per K-loop pass, overrunning a 128-element (8-tile) chunk into the next chunk's prep/weights.
+    const g_kph8: RowsGeom = .{ .tgrp = 4, .kph = 8, .nsplit = 2, .chunk = 128, .nax = false };
+    try t.expect(!normedRingDimsFit(ring_l, g_kph8, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!countedKernelFits(ring_l, g_kph8, .stored, .spec1));
+}
