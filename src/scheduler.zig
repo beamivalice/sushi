@@ -1241,7 +1241,7 @@ pub fn flushImatrixCaptures(sch: *Scheduler) void {
 
 pub fn runPrefixClear(sch: *Scheduler, req: *prefix_cache_admin.ClearRequest) void {
     prefix_cache_admin.runClear(sch.io, req);
-    publishDiskStats(sch);
+    publishHotCacheResidency(sch);
 }
 
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {

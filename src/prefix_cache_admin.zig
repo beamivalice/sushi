@@ -55,6 +55,27 @@ fn loadedTiers(allocator: std.mem.Allocator, registry: *model_registry_mod.Model
     return list.toOwnedSlice(allocator);
 }
 
+/// This process's models with any clearable cache state (SSD namespace, RAM `HotPrefixCache`, or `VisionEmbCache`).
+/// Used by `scope == "all"` so RAM-only and vision-only loaded models are cleared alongside SSD-backed ones.
+fn loadedClearableModels(allocator: std.mem.Allocator, registry: *model_registry_mod.ModelRegistry) ![]Loaded {
+    var list = std.ArrayList(Loaded).empty;
+    errdefer list.deinit(allocator);
+    registry.mutex.lockUncancelable(registry.io);
+    defer registry.mutex.unlock(registry.io);
+    var it = registry.entries.valueIterator();
+    while (it.next()) |p| {
+        const e = p.*;
+        switch (e.state) {
+            .loading, .ready, .evicting => {},
+            .unloaded, .error_state => continue,
+        }
+        const snap = e.disk_stats.snapshot();
+        if (snap.namespace == 0 and e.prefix_cache == null and e.vision_encoder == null and e.handle == null) continue;
+        try list.append(allocator, .{ .id = e.id, .entry = e, .snap = snap, .ready = e.state == .ready });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
 fn ownerOf(loaded: []const Loaded, id: u64) ?Loaded {
     for (loaded) |l| if (l.snap.namespace == id) return l;
     return null;
@@ -202,6 +223,8 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     defer allocator.free(root);
 
     var model_freed: u64 = 0;
+    var model_ram_freed: u64 = 0;
+    var model_vision_freed: u64 = 0;
     var model_entries: u32 = 0;
     var busy = std.ArrayList([]const u8).empty;
     defer busy.deinit(allocator);
@@ -242,7 +265,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         };
         switch (r.outcome) {
             .not_loaded => {
-                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no SSD prefix cache; use scope \"stale\" to delete the caches of unloaded models", 409);
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_not_loaded", "The model is not loaded or has no prefix or vision cache; use scope \"stale\" to delete the caches of unloaded models", 409);
                 return;
             },
             .busy => {
@@ -251,13 +274,15 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
             },
             .cleared => {
                 model_freed = r.freed_bytes;
+                model_ram_freed = r.ram_freed_bytes;
+                model_vision_freed = r.vision_freed_bytes;
                 model_entries = r.entries_removed;
             },
         }
     }
 
     if (scope == .all) {
-        const loaded = try loadedTiers(allocator, sch.registry);
+        const loaded = try loadedClearableModels(allocator, sch.registry);
         defer allocator.free(loaded);
         for (loaded) |l| {
             // A model mid-load or mid-eviction is left alone, as a busy one is.
@@ -269,6 +294,8 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
             switch (r.outcome) {
                 .cleared => {
                     model_freed +|= r.freed_bytes;
+                    model_ram_freed +|= r.ram_freed_bytes;
+                    model_vision_freed +|= r.vision_freed_bytes;
                     model_entries += r.entries_removed;
                 },
                 .busy => try busy.append(allocator, l.id),
@@ -318,8 +345,8 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"scope\":\"{s}\",\"freed_bytes\":{d},\"model_freed_bytes\":{d},\"model_entries_removed\":{d},\"stale_freed_bytes\":{d},\"stale_namespaces_removed\":{d},\"skipped_live_namespaces\":{d},\"refused_symlinks\":{d},\"busy_models\":[", .{
-        @tagName(scope), model_freed +| stale.bytes, model_freed, model_entries, stale.bytes, stale.namespaces, stale.skipped_live, stale.refused_links,
+    try w.print("{{\"scope\":\"{s}\",\"freed_bytes\":{d},\"model_freed_bytes\":{d},\"ram_freed_bytes\":{d},\"vision_freed_bytes\":{d},\"model_entries_removed\":{d},\"stale_freed_bytes\":{d},\"stale_namespaces_removed\":{d},\"skipped_live_namespaces\":{d},\"refused_symlinks\":{d},\"busy_models\":[", .{
+        @tagName(scope), model_freed +| stale.bytes, model_freed, model_ram_freed, model_vision_freed, model_entries, stale.bytes, stale.namespaces, stale.skipped_live, stale.refused_links,
     });
     for (busy.items, 0..) |id, i| {
         const esc = try http.jsonEscape(allocator, id);
@@ -327,7 +354,9 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         try w.print("{s}{s}", .{ if (i == 0) "" else ",", esc });
     }
     try w.writeAll("]}");
-    log.info("[prefix-cache-admin] clear scope={s}: freed {d} MB\n", .{ @tagName(scope), (model_freed +| stale.bytes) >> 20 });
+    log.info("[prefix-cache-admin] clear scope={s}: freed {d} MB (ram {d} MB, vision {d} MB)\n", .{
+        @tagName(scope), (model_freed +| stale.bytes) >> 20, model_ram_freed >> 20, model_vision_freed >> 20,
+    });
     try http_conn.sendResponse(stream, "200 OK", "application/json", out.written());
 }
 
@@ -968,4 +997,270 @@ test "prefix cache admin: kvp scope parses, the listing carries kvp bytes, and d
     try tmp.dir.access(io, "root/00000000000000a1/kvp/e1.kvp", .{});
     try tmp.dir.access(io, "root/00000000000000a1/p7-0/kvp/e1.kvp", .{});
     try testing.expectEqual(@as(u64, 0), scanNamespace(a, io, root, 0xb2).kvp_bytes);
+}
+
+test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmbCache, updates gauges/Line.parked, and stays atomic on .busy" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const kv_disk_cache = @import("kv_disk_client.zig");
+    const ledger = @import("billing/ledger.zig");
+    const static_bill = @import("billing/static_bill.zig");
+    const media_types = @import("media_types.zig");
+    const vision_emb_cache = @import("vision_emb_cache.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &pbuf);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 6, 0, null);
+    defer reg.deinit();
+
+    // Helper to append a host-only RAM entry with zero GPU arrays.
+    const addRamEntry = struct {
+        fn run(alloc: std.mem.Allocator, hc: *prefix_cache_mod.HotPrefixCache, id: u64, bytes: u64) !void {
+            const toks = try alloc.dupe(u32, &.{ 10, 20, 30 });
+            try hc.entries.append(alloc, .{
+                .id = id,
+                .tokens = toks,
+                .has_tools = false,
+                .quant_config = .dense,
+                .kv_bytes = bytes,
+                .last_used = id,
+                .snapshot = .{ .entries = &.{}, .step = 0, .allocator = alloc, .config = .dense },
+            });
+            hc.current_kv_bytes += bytes;
+        }
+    }.run;
+
+    // 1. loadedClearableModels vs loadedTiers: RAM-only and vision-only models appear in clearable models but not disk tiers.
+    {
+        const e_disk = try reg.registerStub("m-disk", "m-disk", 1);
+        e_disk.state = .ready;
+        e_disk.disk_stats.publish(.{ .namespace = 0x11 });
+
+        const e_ram = try reg.registerStub("m-ram-only", "m-ram-only", 1);
+        e_ram.state = .ready;
+        e_ram.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1 << 20);
+
+        var ve_only = media_types.VisionEncoder{
+            .allocator = a,
+            .s = .{ .ctx = null },
+            .emb_cache = vision_emb_cache.VisionEmbCache.init(a, 1 << 20),
+        };
+        defer ve_only.emb_cache.deinit();
+        const e_vis = try reg.registerStub("m-vis-only", "m-vis-only", 1);
+        e_vis.state = .ready;
+        e_vis.vision_encoder = &ve_only;
+
+        const e_plain = try reg.registerStub("m-none", "m-none", 1);
+        e_plain.state = .ready;
+
+        defer {
+            e_disk.state = .unloaded;
+            if (e_ram.prefix_cache) |*hc| hc.deinit();
+            e_ram.prefix_cache = null;
+            e_ram.state = .unloaded;
+            e_vis.vision_encoder = null;
+            e_vis.state = .unloaded;
+            e_plain.state = .unloaded;
+        }
+
+        const tiers = try loadedTiers(a, reg);
+        defer a.free(tiers);
+        try testing.expectEqual(@as(usize, 1), tiers.len);
+        try testing.expectEqualStrings("m-disk", tiers[0].id);
+
+        const clearable = try loadedClearableModels(a, reg);
+        defer a.free(clearable);
+        try testing.expectEqual(@as(usize, 3), clearable.len);
+    }
+
+    // 2. Disk + RAM + Vision clear: frees all three, resets last_restored_*, updates hot_gauge, syncs Line.parked to 0.
+    {
+        const entry = try reg.registerStub("m-both", "m-both", 1);
+        entry.state = .ready;
+        var l: ledger.Ledger = .{};
+        defer l.letGo();
+        l.setBudget(1 << 30);
+        var cfg: @import("model.zig").ModelConfig = .{};
+        cfg.static_ledger = &l;
+        entry.config = &cfg;
+
+        var ve = media_types.VisionEncoder{
+            .allocator = a,
+            .s = .{ .ctx = null },
+            .emb_cache = vision_emb_cache.VisionEmbCache.init(a, 1 << 20),
+        };
+        defer ve.emb_cache.deinit();
+        entry.vision_encoder = &ve;
+
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1 << 20);
+        entry.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(a, io, base, "00000000000000d1", 1 << 30, 128);
+        defer {
+            entry.hot_gauge.reset(a);
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.vision_encoder = null;
+            entry.config = null;
+            entry.state = .unloaded;
+        }
+
+        const hc = &entry.prefix_cache.?;
+        const d = &hc.disk.?;
+        try put(&tmp, io, "00000000000000d1/kvp/e7.kvp", filler(4096));
+        try d.entries.append(a, .{
+            .id = 7,
+            .tokens = &.{},
+            .kv_len = 0,
+            .has_tools = false,
+            .quant = .dense,
+            .bytes = 4096,
+            .kvp_bytes = 4096,
+            .chunk_bytes = &.{},
+            .ssm_positions = &.{},
+            .ssm_bytes = &.{},
+            .last_used = 1,
+        });
+        d.kvp_live_bytes = 4096;
+        try addRamEntry(a, hc, 42, 4096);
+        hc.last_restored_entry_id = 42;
+        hc.last_restored_snapshot_gen = 5;
+        hc.last_restored_live = true;
+        entry.hot_gauge.publish(a, io, hc);
+
+        const img_bytes = try a.alloc(u8, 2048);
+        @memset(img_bytes, 0xaa);
+        ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(2, 2, "both-img"), 2, 2, 1, img_bytes);
+        static_bill.syncParked(entry);
+        try testing.expectEqual(@as(u64, 4096 + 2048), l.of(.parked));
+        try testing.expectEqual(@as(u64, 4096), entry.hot_gauge.resident.load(.monotonic));
+
+        // 2a. Atomic `.busy` when refcount > 0: leaves disk, RAM, and VisionEmbCache untouched.
+        entry.refcount.store(1, .release);
+        var busy_ref: ClearRequest = .{ .entry = entry, .action = .clear };
+        runClear(io, &busy_ref);
+        try testing.expectEqual(ClearOutcome.busy, busy_ref.outcome);
+        try testing.expectEqual(@as(u64, 0), busy_ref.freed_bytes);
+        try testing.expectEqual(@as(u64, 0), busy_ref.ram_freed_bytes);
+        try testing.expectEqual(@as(u64, 0), busy_ref.vision_freed_bytes);
+        try testing.expectEqual(@as(usize, 1), d.entryCount());
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expectEqual(@as(u64, 2048), ve.emb_cache.total_bytes);
+        entry.refcount.store(0, .release);
+
+        // 2b. Atomic `.busy` when disk kvp is pinned: leaves disk, RAM, and VisionEmbCache untouched.
+        try d.pinKvpEntry(7);
+        var busy_pin: ClearRequest = .{ .entry = entry, .action = .clear };
+        runClear(io, &busy_pin);
+        try testing.expectEqual(ClearOutcome.busy, busy_pin.outcome);
+        try testing.expectEqual(@as(usize, 1), d.entryCount());
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expectEqual(@as(u64, 4096), hc.residentBytes());
+        try testing.expectEqual(@as(u64, 2048), ve.emb_cache.total_bytes);
+        d.unpinKvpEntry(7);
+
+        // 2c. Unpinned & idle: full clear succeeds across disk, RAM, VisionEmbCache, hot_gauge, and Line.parked.
+        var ok_req: ClearRequest = .{ .entry = entry, .action = .clear };
+        runClear(io, &ok_req);
+        try testing.expectEqual(ClearOutcome.cleared, ok_req.outcome);
+        try testing.expect(ok_req.freed_bytes >= 1024);
+        try testing.expectEqual(@as(u64, 4096), ok_req.ram_freed_bytes);
+        try testing.expectEqual(@as(u64, 2048), ok_req.vision_freed_bytes);
+        try testing.expectEqual(@as(u32, 2), ok_req.entries_removed);
+        try testing.expectEqual(@as(usize, 0), d.entryCount());
+        try testing.expectEqual(@as(usize, 0), hc.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.residentBytes());
+        try testing.expectEqual(@as(u64, 0), hc.last_restored_entry_id);
+        try testing.expectEqual(@as(u64, 0), hc.last_restored_snapshot_gen);
+        try testing.expect(!hc.last_restored_live);
+        try testing.expectEqual(@as(u64, 0), entry.hot_gauge.resident.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), ve.emb_cache.total_bytes);
+        try testing.expectEqual(@as(usize, 0), ve.emb_cache.count());
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    }
+
+    // 3. RAM-only (`disk == null`) clear succeeds on `.clear`, syncs Line.parked == 0, while `.set_cap`/`.clear_kvp` stay `.not_loaded`.
+    {
+        const entry = try reg.registerStub("m-ram-clear", "m-ram-clear", 1);
+        entry.state = .ready;
+        var l: ledger.Ledger = .{};
+        defer l.letGo();
+        l.setBudget(1 << 30);
+        var cfg: @import("model.zig").ModelConfig = .{};
+        cfg.static_ledger = &l;
+        entry.config = &cfg;
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1 << 20);
+        defer {
+            entry.hot_gauge.reset(a);
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+            entry.state = .unloaded;
+        }
+        const hc = &entry.prefix_cache.?;
+        try addRamEntry(a, hc, 99, 8192);
+        entry.hot_gauge.publish(a, io, hc);
+        static_bill.syncParked(entry);
+        try testing.expectEqual(@as(u64, 8192), l.of(.parked));
+
+        var cap_req: ClearRequest = .{ .entry = entry, .action = .set_cap, .cap_bytes = 1 << 20 };
+        runClear(io, &cap_req);
+        try testing.expectEqual(ClearOutcome.not_loaded, cap_req.outcome);
+
+        var kvp_req: ClearRequest = .{ .entry = entry, .action = .clear_kvp };
+        runClear(io, &kvp_req);
+        try testing.expectEqual(ClearOutcome.not_loaded, kvp_req.outcome);
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+
+        var req: ClearRequest = .{ .entry = entry, .action = .clear };
+        runClear(io, &req);
+        try testing.expectEqual(ClearOutcome.cleared, req.outcome);
+        try testing.expectEqual(@as(u64, 0), req.freed_bytes);
+        try testing.expectEqual(@as(u64, 8192), req.ram_freed_bytes);
+        try testing.expectEqual(@as(u64, 0), req.vision_freed_bytes);
+        try testing.expectEqual(@as(u32, 1), req.entries_removed);
+        try testing.expectEqual(@as(usize, 0), hc.entryCount());
+        try testing.expectEqual(@as(u64, 0), entry.hot_gauge.resident.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    }
+
+    // 4. Vision-only (`prefix_cache == null`, `vision_encoder != null`) clears VisionEmbCache and drops Line.parked to 0.
+    {
+        const entry = try reg.registerStub("m-vision-clear", "m-vision-clear", 1);
+        entry.state = .ready;
+        var l: ledger.Ledger = .{};
+        defer l.letGo();
+        l.setBudget(1 << 30);
+        var cfg: @import("model.zig").ModelConfig = .{};
+        cfg.static_ledger = &l;
+        entry.config = &cfg;
+        var ve = media_types.VisionEncoder{
+            .allocator = a,
+            .s = .{ .ctx = null },
+            .emb_cache = vision_emb_cache.VisionEmbCache.init(a, 1 << 20),
+        };
+        defer ve.emb_cache.deinit();
+        entry.vision_encoder = &ve;
+        defer {
+            entry.vision_encoder = null;
+            entry.config = null;
+            entry.state = .unloaded;
+        }
+        const img_bytes = try a.alloc(u8, 4096);
+        @memset(img_bytes, 0xcd);
+        ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(4, 4, "vis-only"), 4, 4, 1, img_bytes);
+        static_bill.syncParked(entry);
+        try testing.expectEqual(@as(u64, 4096), l.of(.parked));
+
+        var req: ClearRequest = .{ .entry = entry, .action = .clear };
+        runClear(io, &req);
+        try testing.expectEqual(ClearOutcome.cleared, req.outcome);
+        try testing.expectEqual(@as(u64, 0), req.freed_bytes);
+        try testing.expectEqual(@as(u64, 0), req.ram_freed_bytes);
+        try testing.expectEqual(@as(u64, 4096), req.vision_freed_bytes);
+        try testing.expectEqual(@as(u64, 0), ve.emb_cache.total_bytes);
+        try testing.expectEqual(@as(usize, 0), ve.emb_cache.count());
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    }
 }
