@@ -2743,6 +2743,65 @@ test "FAST6-G1 resolves quantization, both GEMVs, NAX, fallback and row operatio
     try std.testing.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_score_shortlist", &.{ x, w, sc, .{ .name = "ids", .dtype = .uint32 } }, &.{.bfloat16}, &.{ t, .{ .name = "IT", .value = cd(.uint32) } }, &out));
 }
 
+test "fast8_dense and fast6_dense rotate/quant specs always bind K_OFFSET function constant" {
+    const t = std.testing;
+    var out: custom.Resolved = undefined;
+    const m = custom.RuntimeInput{ .name = "M_size", .dtype = .int32, .scalar = true };
+    const rpad = custom.RuntimeInput{ .name = "RPAD_size", .dtype = .int32, .scalar = true };
+    const clamp = custom.RuntimeInput{ .name = "clamp_limit", .dtype = .float32, .scalar = true };
+
+    for ([_]custom.Dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const x = custom.RuntimeInput{ .name = "x", .dtype = dt };
+        const t_arg = custom.RuntimeTarg{ .name = "T", .value = cd(dt) };
+
+        // 1. Omitted K_OFFSET still binds default K_OFFSET=0 as a function constant (never 0-FC `.stock`).
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_rotate_a16", &.{x}, &.{dt}, &.{t_arg}, &out));
+        try t.expectEqual(@as(usize, 1), out.intSlice().len);
+        try t.expectEqual(@as(i32, 0), out.intSlice()[0].value);
+        try t.expect(std.mem.indexOf(u8, out.hashKey(), "|i") != null);
+
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_quant_a8", &.{x}, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try t.expectEqual(@as(usize, 1), out.intSlice().len);
+        try t.expectEqual(@as(i32, 0), out.intSlice()[0].value);
+
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_quant_a8_g1", &.{ x, m, rpad }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try t.expectEqual(@as(usize, 1), out.intSlice().len);
+        try t.expectEqual(@as(i32, 0), out.intSlice()[0].value);
+
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_swiglu_quant_a8", &.{
+            .{ .name = "gate", .dtype = dt },
+            .{ .name = "up", .dtype = dt },
+            clamp,
+        }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try t.expectEqual(@as(usize, 1), out.intSlice().len);
+        try t.expectEqual(@as(i32, 0), out.intSlice()[0].value);
+
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_quant_a8", &.{ x, m, rpad }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try t.expectEqual(@as(usize, 2), out.intSlice().len);
+        try t.expectEqual(@as(i32, 0), out.intSlice()[0].value); // ROTATED default
+        try t.expectEqual(@as(i32, 0), out.intSlice()[1].value); // K_OFFSET default
+
+        // 2. Explicit non-zero K_OFFSET binds the exact grain offset and distinguishes the cache key.
+        var key0_buf: [512]u8 = undefined;
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_rotate_a16", &.{x}, &.{dt}, &.{ t_arg, .{ .name = "K_OFFSET", .value = ci(0) } }, &out));
+        const key0 = key0_buf[0..out.hashKey().len];
+        @memcpy(key0, out.hashKey());
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast8_rotate_a16", &.{x}, &.{dt}, &.{ t_arg, .{ .name = "K_OFFSET", .value = ci(16) } }, &out));
+        try t.expectEqual(@as(usize, 1), out.intSlice().len);
+        try t.expectEqual(@as(i32, 16), out.intSlice()[0].value);
+        try t.expect(!std.mem.eql(u8, key0, out.hashKey()));
+
+        try t.expect(custom.resolveSpecs(specs, "sushi_fast6_g1_quant_a8", &.{ x, m, rpad }, &.{ .int8, .float32 }, &.{
+            t_arg,
+            .{ .name = "ROTATED", .value = ci(1) },
+            .{ .name = "K_OFFSET", .value = ci(48) },
+        }, &out));
+        try t.expectEqual(@as(usize, 2), out.intSlice().len);
+        try t.expectEqual(@as(i32, 1), out.intSlice()[0].value);
+        try t.expectEqual(@as(i32, 48), out.intSlice()[1].value);
+    }
+}
+
 test "shared sushi_router_pf_nax resolves bf16 and f16 to f32 logits" {
     var out: custom.Resolved = undefined;
     for (f16s) |dt| {
