@@ -1371,6 +1371,36 @@ test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard
     cfg.Config.ofMut(&mc).?.layers_buf[0].ffn = .none;
     try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
     cfg.Config.ofMut(&mc).?.layers_buf[0].ffn = nano.layers_buf[0].ffn;
+
+    // Comptime-exhaustive TpDigestFields also covers max_pos, unemb_fp32, mtp/vision sub-fields, and sublayer_buf
+    // while ignoring inactive tail slots past n_blocks/n_sublayers.
+    cfg.Config.ofMut(&mc).?.max_pos += 1;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    cfg.Config.ofMut(&mc).?.max_pos = nano.max_pos;
+
+    cfg.Config.ofMut(&mc).?.unemb_fp32 = !nano.unemb_fp32;
+    try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+    cfg.Config.ofMut(&mc).?.unemb_fp32 = nano.unemb_fp32;
+
+    if (cfg.Config.ofMut(&mc).?.mtp) |*mtp| {
+        const orig_depth = mtp.depth;
+        mtp.depth += 1;
+        try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+        mtp.depth = orig_depth;
+    }
+
+    if (cfg.Config.ofMut(&mc).?.vision) |*vis| {
+        const orig_patch = vis.patch_size;
+        vis.patch_size += 1;
+        try t.expect(!std.mem.eql(u8, &d_r0, &mc.tpConfigDigest()));
+        vis.patch_size = orig_patch;
+    }
+
+    if (nano.n_blocks < cfg.max_blocks) {
+        cfg.Config.ofMut(&mc).?.layers_buf[nano.n_blocks].block_idx = 999;
+        try t.expectEqualSlices(u8, &d_r0, &mc.tpConfigDigest());
+        cfg.Config.ofMut(&mc).?.layers_buf[nano.n_blocks] = .{};
+    }
 }
 
 test "mistral5 TP KGrainOffset native sm64Sign seeding restores exact rotated dot product on rank > 0" {

@@ -9,11 +9,11 @@ const c = common.c;
 const MAX_PEERS = common.MAX_PEERS;
 const PIPELINE = common.PIPELINE;
 const MAX_BUFFER_SIZE = common.MAX_BUFFER_SIZE;
-const SEND_WR = common.SEND_WR;
 const FailureState = common.FailureState;
 const ArrivedRecv = common.ArrivedRecv;
 const reduceAddTwoSlice = reduce.reduceAddTwoSlice;
 const SharedBuffer = transport.SharedBuffer;
+const WrId = transport.WrId;
 
 const four_exchange_alignment = 64;
 
@@ -435,7 +435,6 @@ pub fn sumFixed(
     var slots: [4]u8 = undefined;
     parts[rank] = @ptrCast(@alignCast(tx.data));
 
-    const wr_base: u64 = (SEND_WR << 16) | (@as(u64, tx_slot) << 8);
     if (tracker) |tr| {
         std.debug.assert(tr.pending[tx_slot] == 0);
         tr.bucket[tx_slot] = bucket_idx;
@@ -450,7 +449,7 @@ pub fn sumFixed(
     }
     for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        try conn.postSendBytes(tx, wire_bytes, wr_base | peer);
+        try conn.postSendBytes(tx, wire_bytes, WrId.send(tx_slot, peer).toU64());
         posted_count += 1;
         if (tracker) |tr| tr.pending[tx_slot] += 1;
     }
@@ -511,7 +510,6 @@ pub fn gatherFixed(
     var slots: [4]u8 = undefined;
     parts[rank] = tx.data;
 
-    const wr_base: u64 = (SEND_WR << 16) | (@as(u64, tx_slot) << 8);
     if (tracker) |tr| {
         std.debug.assert(tr.pending[tx_slot] == 0);
         tr.bucket[tx_slot] = bucket_idx;
@@ -526,7 +524,7 @@ pub fn gatherFixed(
     }
     for (peers, 0..) |conn, peer| {
         if (peer == rank) continue;
-        try conn.postSendBytes(tx, wire_bytes, wr_base | peer);
+        try conn.postSendBytes(tx, wire_bytes, WrId.send(tx_slot, peer).toU64());
         posted_count += 1;
         if (tracker) |tr| tr.pending[tx_slot] += 1;
     }

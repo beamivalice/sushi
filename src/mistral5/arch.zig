@@ -9,6 +9,7 @@ const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const native = @import("mistral5_state.zig");
 const tp = @import("../tp_types.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 pub const mistral5_config = @import("mistral5_config.zig");
 pub const Config = @import("../model.zig").ModelConfig;
 pub const OwnConfig = mistral5_config.Config;
@@ -142,66 +143,86 @@ pub fn tpSlicePlan(self: *const Config, rank: u32, size: u32) !?@import("../tp/s
     return try tp_slice.SlicePlan.initFull(rank, size, c.n_heads, c.moe.expert_hidden_dim, 0, true);
 }
 
+/// Explicit allowlist of `OwnConfig` fields that are rank-local and intentionally excluded from the
+/// cluster-wide TP handshake digest (empty: every `OwnConfig` field is cluster-wide from `params.json`).
+pub const tp_digest_rank_local_skip: []const []const u8 = &.{};
+
+/// Comptime-exhaustive payload hashed by `tpConfigDigest`. Every `OwnConfig` field MUST appear here
+/// with identical name and type OR in `tp_digest_rank_local_skip` (enforced by the comptime check below).
+pub const TpDigestFields = struct {
+    dim: u32,
+    n_sublayers: u32,
+    n_blocks: u32,
+    head_dim: u32,
+    hidden_dim: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    norm_eps: f32,
+    vocab_size: u32,
+    max_pos: u32,
+    clamp_scale: f32,
+    unemb_fp32: bool,
+    pack: ?mistral5_config.PackConfig,
+    fp8_trunk: bool,
+    quantize_attn_projections: bool,
+    quantize_indexer_q_projection: bool,
+    wide_res: mistral5_config.WideResidualConfig,
+    gdp: mistral5_config.GdpConfig,
+    dsa: mistral5_config.DsaConfig,
+    moe: mistral5_config.MoeConfig,
+    mtp: ?mistral5_config.MtpConfig,
+    vision: ?mistral5_config.VisionConfig,
+    layers_buf: [mistral5_config.max_blocks]mistral5_config.LayerSpec,
+    sublayer_buf: [mistral5_config.max_sublayers]u16,
+    num_gdp_blocks: u32,
+    num_dsa_blocks: u32,
+    num_moe_blocks: u32,
+    num_dense_blocks: u32,
+    // Runtime ModelConfig execution-mode flags that must match across all TP ranks.
+    expert_resident: bool,
+    expert_streaming: bool,
+};
+
+comptime {
+    for (@typeInfo(OwnConfig).@"struct".field_names) |fname| {
+        const in_digest = @hasField(TpDigestFields, fname);
+        var in_skip = false;
+        for (tp_digest_rank_local_skip) |skipped| {
+            if (std.mem.eql(u8, fname, skipped)) {
+                in_skip = true;
+                break;
+            }
+        }
+        if (in_digest and in_skip) {
+            @compileError("mistral5 TpDigestFields: OwnConfig field '" ++ fname ++ "' is in both TpDigestFields and tp_digest_rank_local_skip");
+        }
+        if (!in_digest and !in_skip) {
+            @compileError("mistral5 TpDigestFields: OwnConfig field '" ++ fname ++ "' is neither hashed in TpDigestFields nor listed in tp_digest_rank_local_skip");
+        }
+        if (in_digest and @FieldType(OwnConfig, fname) != @FieldType(TpDigestFields, fname)) {
+            @compileError("mistral5 TpDigestFields: field '" ++ fname ++ "' type mismatch with OwnConfig");
+        }
+    }
+    for (tp_digest_rank_local_skip) |skipped| {
+        if (!@hasField(OwnConfig, skipped)) {
+            @compileError("mistral5 TpDigestFields: tp_digest_rank_local_skip entry '" ++ skipped ++ "' does not exist on OwnConfig");
+        }
+    }
+}
+
 pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, _: ?*const Config.TpDigestEnvForTest) void {
     const c = OwnConfig.ofPtr(self) orelse return;
-    const mf = [_]u64{
-        c.n_blocks,
-        c.n_sublayers,
-        c.dim,
-        c.hidden_dim,
-        c.n_heads,
-        c.n_kv_heads,
-        c.head_dim,
-        c.vocab_size,
-        @as(u32, @bitCast(c.clamp_scale)),
-        @as(u32, @bitCast(c.norm_eps)),
-        c.wide_res.num_streams,
-        @as(u32, @bitCast(c.wide_res.max_forget)),
-        c.gdp.n_qk_heads,
-        c.gdp.n_v_heads,
-        c.gdp.qk_head_dim,
-        c.gdp.v_head_dim,
-        c.gdp.conv_kernel_size,
-        c.gdp.num_householder,
-        @intFromBool(c.gdp.lower_bound != null),
-        if (c.gdp.lower_bound) |lb| @as(u32, @bitCast(lb)) else 0,
-        c.dsa.n_heads,
-        c.dsa.head_dim,
-        c.dsa.topk,
-        @as(u32, @bitCast(c.dsa.norm_eps)),
-        @intFromBool(c.dsa.fp8_kv_cache),
-        c.moe.num_experts,
-        c.moe.top_k,
-        c.moe.expert_hidden_dim,
-        c.moe.latent_dim,
-        c.moe.num_shared_experts,
-        @intFromBool(c.moe.bias_on_score),
-        @as(u32, @bitCast(c.moe.routed_scale)),
-        @intFromBool(c.moe.shortcut_moe),
-        @intFromBool(c.moe.use_load_balancing_bias),
-        @intFromBool(c.moe.mxfp4),
-        @intFromBool(c.fp8_trunk),
-        @intFromBool(c.quantize_attn_projections),
-        @intFromBool(c.quantize_indexer_q_projection),
-        @intFromBool(c.pack != null),
-        if (c.pack) |pk| @backingInt(pk.expert_format) else 0,
-        if (c.pack) |pk| @intFromBool(pk.hybrid_probe) else 0,
-        if (c.pack) |pk| @backingInt(pk.trunk_codec) else 0,
-        if (c.pack) |pk| @backingInt(pk.output_codec) else 0,
-        if (c.pack) |pk| @backingInt(pk.vision_codec) else 0,
-        if (c.pack) |pk| @backingInt(pk.embedding_codec) else 0,
-        @intFromBool(c.mtp != null),
-        @intFromBool(self.expert_resident),
-        @intFromBool(self.expert_streaming),
-    };
-    for (mf) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
-    for (c.layerSlice()) |l| {
-        const tag: u64 = @as(u64, @backingInt(l.mixer)) |
-            (@as(u64, @backingInt(l.ffn)) << 4) |
-            (@as(u64, @intFromBool(l.use_sparse)) << 8) |
-            (@as(u64, @intFromBool(l.has_indexer)) << 9);
-        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, tag)));
+    var payload: TpDigestFields = undefined;
+    inline for (@typeInfo(OwnConfig).@"struct".field_names) |fname| {
+        if (comptime @hasField(TpDigestFields, fname)) {
+            @field(payload, fname) = @field(c, fname);
+        }
     }
+    if (c.n_blocks < mistral5_config.max_blocks) @memset(payload.layers_buf[c.n_blocks..], .{});
+    if (c.n_sublayers < mistral5_config.max_sublayers) @memset(payload.sublayer_buf[c.n_sublayers..], 0);
+    payload.expert_resident = self.expert_resident;
+    payload.expert_streaming = self.expert_streaming;
+    envelope_hash.hashStruct(h, payload);
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
