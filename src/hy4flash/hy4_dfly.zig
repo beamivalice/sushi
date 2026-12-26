@@ -22,6 +22,8 @@ const Model = hy4_model.Model;
 pub const max_probe_slots: usize = 16;
 /// Number of partial-argmax threadgroups in `hy4_dfly21_lc_add_argmax` (2 KiB/row L2-resident).
 pub const argmax_parts: usize = 256;
+/// Matches `trellis.project_rows_dispatch.COUNTED_ROWS_MAX`: above 3 rows, `matmulThruBf16Stored` casts to BF16.
+const counted_rows_max: usize = 3;
 
 // ── Cached Metal kernel defs (resolved from precompiled `sushi.metallib` via `hy4_dfly_msl`) ──
 
@@ -216,9 +218,24 @@ pub noinline fn addRmsLaunch(
     transpose_n: usize,
     transpose_t: usize,
 ) ![2]Arr {
+    return addRmsLaunchAs(s, x, y, w, eps, write_sum, transpose_n, transpose_t, .float32);
+}
+
+noinline fn addRmsLaunchAs(
+    s: api.Stream,
+    x: Arr,
+    y: Arr,
+    w: Arr,
+    eps: f32,
+    write_sum: bool,
+    transpose_n: usize,
+    transpose_t: usize,
+    norm_dt: api.Dtype,
+) ![2]Arr {
     const sh = api.getShape(x);
     const ysh = api.getShape(y);
     if (sh.len != 2 or ysh.len != 2 or sh[0] != ysh[0] or sh[1] != ysh[1] or sh[0] <= 0 or sh[1] <= 0) return error.Hy4DflyShape;
+    if (!checkDt(norm_dt)) return error.Hy4DflyShape;
     const rows: usize = @intCast(sh[0]);
     const dim: usize = @intCast(sh[1]);
     if (api.size(w) != dim) return error.Hy4DflyShape;
@@ -232,7 +249,7 @@ pub noinline fn addRmsLaunch(
         &.{ x, y, w },
         &.{
             .{ .shape = sum_shape, .dt = .float32 },
-            .{ .shape = &.{ ci(rows), ci(dim) }, .dt = .float32 },
+            .{ .shape = &.{ ci(rows), ci(dim) }, .dt = norm_dt },
         },
         .{ 256, rows, 1 },
         .{ 256, 1, 1 },
@@ -247,7 +264,7 @@ pub noinline fn addRmsLaunch(
             .{ .name = "T", .dt = api.dtype(x) },
             .{ .name = "TY", .dt = api.dtype(y) },
             .{ .name = "TW", .dt = api.dtype(w) },
-            .{ .name = "OT", .dt = .float32 },
+            .{ .name = "OT", .dt = norm_dt },
         },
         &outs,
     );
@@ -453,9 +470,72 @@ const Layer = struct {
     input_norm: Arr,
     post_norm: Arr,
     mlp: fwd.Swiglu,
+    mlp_shared: ?trellis.trunk.Shared = null,
     /// Target sparse layer whose cached `sym_i8_gs16` KV rows and indexer picks this layer reads.
     target: usize,
 };
+
+fn row32Bf16Input(gpu: bool, rows: usize) bool {
+    return gpu and rows > @as(usize, @intCast(trellis.project_rows.ROWS_NAX_BF16_MAX));
+}
+
+fn lcInputDtype(gpu: bool, rows: usize, has_shared: bool, gate_stq: bool, up_stq: bool) api.Dtype {
+    return if (gpu and (has_shared or (rows > counted_rows_max and gate_stq and up_stq))) .bfloat16 else .float32;
+}
+
+fn lcActDtype(gpu: bool, rows: usize, down_stq: bool) api.Dtype {
+    return if (gpu and rows > counted_rows_max and down_stq) .bfloat16 else .float32;
+}
+
+fn mlpInputDtype(gpu: bool, rows: usize, has_shared: bool, gate_stq: bool, up_stq: bool) api.Dtype {
+    return if (gpu and (has_shared or (row32Bf16Input(gpu, rows) and gate_stq and up_stq))) .bfloat16 else .float32;
+}
+
+fn attnInputDtype(gpu: bool, rows: usize, qa_stq: bool, gate_stq: bool) api.Dtype {
+    return if (row32Bf16Input(gpu, rows) and qa_stq and gate_stq) .bfloat16 else .float32;
+}
+
+fn linInputDtype(lin: fwd.Lin) api.Dtype {
+    return if (lin.stq != null or (lin.w.ctx != null and api.dtype(lin.w) == .bfloat16)) .bfloat16 else .float32;
+}
+
+fn fusePair(m: *Model, a: *fwd.Lin, b: *fwd.Lin, min_rows_cap: c_int) !?trellis.trunk.Shared {
+    if (!api.streamIsGpu(m.s)) return null;
+    const ga = a.stq orelse return null;
+    const ub = b.stq orelse return null;
+    if (!std.meta.eql(ga.dec, ub.dec)) return null;
+    if (trellis.project_rows.rowsMax(.{ .exact = true, .wide = true }) < min_rows_cap) return null;
+    const wide = api.engine.widePhase();
+    defer wide.end();
+    var ta: trellis.trunk.Triple = .{ .w = ga.w, .s = ga.suh, .b = ga.svh };
+    var tb: trellis.trunk.Triple = .{ .w = ub.w, .s = ub.suh, .b = ub.svh };
+    const sh = (try trellis.trunk.fuse(&.{ &ta, &tb }, &m.stq_owned, m.gpa, m.s)) orelse return null;
+    a.stq = .{ .w = ta.w, .suh = ta.s, .svh = ta.b, .dec = ga.dec };
+    b.stq = .{ .w = tb.w, .suh = tb.s, .svh = tb.b, .dec = ub.dec };
+    return sh;
+}
+
+fn sharedPair(o: *Ops, x: Arr, sh: trellis.trunk.Shared, dec: trellis.format.Decode) !?[2]Arr {
+    const xsh = api.getShape(x);
+    if (xsh.len != 2 or xsh[0] <= 0) return null;
+    const rows = xsh[0];
+    const opts: trellis.linear.Opts = .{
+        .rows = .{ .exact = true, .wide = true, .i8_row32 = true },
+        .decoded_billed = true,
+    };
+    if (rows > trellis.project_rows.rowsMax(opts.rows)) return null;
+    const xb = if (api.dtype(x) == .bfloat16) x else try o.cast(x, .bfloat16);
+    var outs = [2]Arr{ api.empty(), api.empty() };
+    if (!try trellis.linear.linearSharedGeo(o.s, xb, rows, sh, dec, &outs, opts)) {
+        try trellis.linear.linearSharedWith(o.s, xb, sh, dec, &outs, opts);
+    }
+    const g = o.own(outs[0]) catch |err| {
+        if (outs[1].ctx != null) api.free(outs[1]);
+        return err;
+    };
+    const u = try o.own(outs[1]);
+    return .{ g, u };
+}
 
 pub const Drafter = struct {
     gpa: std.mem.Allocator,
@@ -476,12 +556,15 @@ pub const Drafter = struct {
     lc_out: fwd.Lin,
     lc_slot_scale: Arr,
     lc_rank: usize,
+    lc_shared: ?trellis.trunk.Shared = null,
     // confidence_head_with_lc ([1, dim + lc_rank] = [1, 3200])
     conf_w: Arr,
     conf_b: Arr,
     final_norm: Arr,
     // block geometry (Hy4.1-flash: sample_from_anchor = true -> query_width = 7, slot_offset = 0)
     sample_from_anchor: bool,
+    // Unit scale `[1.0f]` for reusing `hy4_dfly21_lc_swiglu_scale` on fused draft MLP gate/up pairs.
+    swiglu_one: Arr = api.empty(),
 
     /// Loads DFly2.1 tensors (`model.dfly_layers.*`) from `w` (BF16 or STQ trellis banks).
     /// Marks the target model to retain its pre-norm final hidden state (`keep_hidden = true`).
@@ -502,6 +585,7 @@ pub const Drafter = struct {
         const layers = try gpa.alloc(Layer, d.layers);
         errdefer gpa.free(layers);
         const p = "model.dfly_layers.";
+        var any_mlp_shared = false;
         for (layers, 0..) |*ly, i| {
             const a = p ++ "{d}.self_attn.";
             const target: usize = d.targets[i];
@@ -537,6 +621,8 @@ pub const Drafter = struct {
                 },
                 .target = target,
             };
+            ly.mlp_shared = try fusePair(m, &ly.mlp.gate, &ly.mlp.up, 64);
+            if (ly.mlp_shared != null) any_mlp_shared = true;
         }
 
         const lc = p ++ "logit_correction.";
@@ -564,6 +650,19 @@ pub const Drafter = struct {
         const conf_b = try get(w, p ++ "confidence_head.proj.bias", .{});
         if (api.size(conf_b) < 1) return error.Hy4DflyConfig;
 
+        var lc_gate = try m.lin(w, lc ++ "gate_proj", .{});
+        var lc_up = try m.lin(w, lc ++ "up_proj", .{});
+        const lc_shared = try fusePair(m, &lc_gate, &lc_up, @intCast(max_batch_slots));
+
+        var swiglu_one: Arr = api.empty();
+        errdefer if (swiglu_one.ctx != null) api.free(swiglu_one);
+        if (any_mlp_shared) {
+            const wide = api.engine.widePhase();
+            defer wide.end();
+            swiglu_one = try api.newData(&[_]f32{1.0}, &.{1}, .float32);
+            try api.eval(swiglu_one);
+        }
+
         const out: Drafter = .{
             .gpa = gpa,
             .layers = layers,
@@ -575,22 +674,25 @@ pub const Drafter = struct {
             .fusion_gate2 = try get(w, p ++ "mtp_fusion.gate2", .{}),
             .lc_embed_norm = try get(w, lc ++ "embed_norm.weight", .{}),
             .lc_hidden_norm = try get(w, lc ++ "hidden_norm.weight", .{}),
-            .lc_gate = try m.lin(w, lc ++ "gate_proj", .{}),
-            .lc_up = try m.lin(w, lc ++ "up_proj", .{}),
+            .lc_gate = lc_gate,
+            .lc_up = lc_up,
             .lc_down = try m.lin(w, lc ++ "down_proj", .{}),
             .lc_out = lc_out,
             .lc_slot_scale = slot_scale,
             .lc_rank = lc_rank,
+            .lc_shared = lc_shared,
             .conf_w = conf_w,
             .conf_b = conf_b,
             .final_norm = try get(w, p ++ "final_norm.weight", .{}),
             .sample_from_anchor = d.sample_from_anchor,
+            .swiglu_one = swiglu_one,
         };
         m.keep_hidden = true;
         return out;
     }
 
     pub fn deinit(self: *Drafter) void {
+        if (self.swiglu_one.ctx != null) api.free(self.swiglu_one);
         self.gpa.free(self.layers);
     }
 
@@ -677,48 +779,75 @@ pub const Drafter = struct {
         return o.concat(rows, 0);
     }
 
-    fn pairNormConcat(o: *Ops, a: Arr, b: Arr, wa: Arr, wb: Arr, eps: f32) !Arr {
+    fn pairNormConcatAs(o: *Ops, a: Arr, b: Arr, wa: Arr, wb: Arr, eps: f32, out_dt: api.Dtype) !Arr {
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(a)) and checkDt(api.dtype(b)) and
             checkDt(api.dtype(wa)) and api.dtype(wb) == api.dtype(wa))
         {
-            return o.own(try lcPrepLaunch(o.s, a, b, wa, wb, eps, .float32));
+            return o.own(try lcPrepLaunch(o.s, a, b, wa, wb, eps, out_dt));
         }
-        return o.concat(&.{
+        const cat = try o.concat(&.{
             try fwd.norm(o, a, wa, eps),
             try fwd.norm(o, b, wb, eps),
         }, 1);
+        return if (out_dt == .float32) cat else o.cast(cat, out_dt);
     }
 
-    fn addRms(o: *Ops, x: Arr, y: Arr, w: Arr, eps: f32, write_sum: bool, transpose_n: usize, transpose_t: usize) !struct { sum: Arr, norm: Arr } {
+    fn addRms(o: *Ops, x: Arr, y: Arr, w: Arr, eps: f32, write_sum: bool, transpose_n: usize, transpose_t: usize, norm_dt: api.Dtype) !struct { sum: Arr, norm: Arr } {
         if (api.streamIsGpu(o.s) and checkDt(api.dtype(x)) and checkDt(api.dtype(y)) and checkDt(api.dtype(w))) {
-            const pair = try addRmsLaunch(o.s, x, y, w, eps, write_sum, transpose_n, transpose_t);
+            const pair = try addRmsLaunchAs(o.s, x, y, w, eps, write_sum, transpose_n, transpose_t, norm_dt);
             const sum_arr = o.own(pair[0]) catch |err| {
                 api.free(pair[1]);
                 return err;
             };
             return .{ .sum = sum_arr, .norm = try o.own(pair[1]) };
         }
-        const sum_arr = try o.binary(.add, x, y);
+        const sum_arr = try o.binary(.add, if (api.dtype(x) == .float32) x else try o.cast(x, .float32), if (api.dtype(y) == .float32) y else try o.cast(y, .float32));
         const norm_in = if (transpose_n > 0) blk: {
             const dim = api.getShape(x)[1];
             const s3 = try o.reshape(sum_arr, &.{ ci(transpose_n), ci(transpose_t), dim });
             const st = try o.contiguous(try o.transpose(s3, &.{ 1, 0, 2 }));
             break :blk try o.reshape(st, &.{ ci(transpose_n * transpose_t), dim });
         } else sum_arr;
-        return .{ .sum = sum_arr, .norm = try fwd.norm(o, norm_in, w, eps) };
+        const n_out = try fwd.norm(o, norm_in, w, eps);
+        return .{ .sum = sum_arr, .norm = if (norm_dt == .float32) n_out else try o.cast(n_out, norm_dt) };
     }
 
-    fn lcPrep(self: *const Drafter, o: *Ops, h: Arr, prev_e: Arr, eps: f32) !Arr {
+    fn applyMlp(self: *const Drafter, o: *Ops, ly: *const Layer, x: Arr, allow_stored_out: bool) !Arr {
+        if (api.streamIsGpu(o.s) and self.swiglu_one.ctx != null) {
+            if (ly.mlp_shared) |sh| if (ly.mlp.gate.stq) |gb| {
+                if (try sharedPair(o, x, sh, gb.dec)) |pair| {
+                    const rows: usize = @intCast(api.getShape(x)[0]);
+                    const act_dt: api.Dtype = if (rows <= counted_rows_max and ly.mlp.down.stq != null) .float32 else linInputDtype(ly.mlp.down);
+                    const act = try o.own(try lcSwigluScaleLaunch(o.s, pair[0], pair[1], self.swiglu_one, 0, act_dt));
+                    return if (allow_stored_out) fwd.linearStored(o, act, ly.mlp.down) else fwd.linear(o, act, ly.mlp.down);
+                }
+            };
+        }
+        return fwd.swiglu(o, x, ly.mlp, null);
+    }
+
+    fn lcPrep(self: *const Drafter, o: *Ops, h: Arr, prev_e: Arr, eps: f32, n: usize) !Arr {
         // Exact SGLang PR #61121 order: hidden_norm FIRST, embed_norm SECOND.
-        return pairNormConcat(o, h, prev_e, self.lc_hidden_norm, self.lc_embed_norm, eps);
+        const out_dt = lcInputDtype(api.streamIsGpu(o.s), n, self.lc_shared != null and self.lc_gate.stq != null, self.lc_gate.stq != null, self.lc_up.stq != null);
+        return pairNormConcatAs(o, h, prev_e, self.lc_hidden_norm, self.lc_embed_norm, eps, out_dt);
     }
 
-    fn lcLow(self: *const Drafter, o: *Ops, c_s: Arr, slot: usize) !Arr {
-        const project = if (api.streamIsGpu(o.s) and checkDt(api.dtype(self.lc_slot_scale))) &fwd.linearStored else &fwd.linear;
-        const g = try project(o, c_s, self.lc_gate);
-        const u = try project(o, c_s, self.lc_up);
-        if (api.streamIsGpu(o.s) and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale))) {
-            const act = try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, .float32));
+    fn lcLow(self: *const Drafter, o: *Ops, c_s: Arr, slot: usize, n: usize) !Arr {
+        const gpu = api.streamIsGpu(o.s);
+        const project = if (gpu and checkDt(api.dtype(self.lc_slot_scale))) &fwd.linearStored else &fwd.linear;
+        const pair: [2]Arr = blk: {
+            if (gpu) {
+                if (self.lc_shared) |sh| if (self.lc_gate.stq) |gb| {
+                    if (try sharedPair(o, c_s, sh, gb.dec)) |gu| break :blk gu;
+                };
+            }
+            break :blk .{ try project(o, c_s, self.lc_gate), try project(o, c_s, self.lc_up) };
+        };
+        const g = pair[0];
+        const u = pair[1];
+        if (gpu and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale))) {
+            const act_dt = lcActDtype(gpu, n, self.lc_down.stq != null);
+            const act = try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, act_dt));
             return project(o, act, self.lc_down);
         }
         const act = try o.binary(.mul, try o.silu(g), u);
@@ -773,7 +902,7 @@ pub const Drafter = struct {
             const e0 = try init_o.slice(e, 0, 0, 1);
             const dfly_eps = c.dfly.rms_norm_eps;
             const h_final = try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps);
-            const eh_in = try pairNormConcat(&init_o, e0, h_final, self.enorm, self.hnorm, dfly_eps);
+            const eh_in = try pairNormConcatAs(&init_o, e0, h_final, self.enorm, self.hnorm, dfly_eps, .float32);
             const f = try fwd.linear(&init_o, eh_in, self.eh_proj);
             x = try init_o.result(try self.applyFuse012(&init_o, e, f, q_len, dim));
             prev_e = try init_o.result(e0);
@@ -781,6 +910,7 @@ pub const Drafter = struct {
 
         // 5 draft decoder layers: single-stream pre-norm + causal GatedMLA (shared target sym_i8_gs16 KV)
         // + post_proj_norm (wired via ly.attn.post_norm) + dense SwiGLU FFN.
+        const gpu = api.streamIsGpu(o.s);
         const dfly_eps = c.dfly.rms_norm_eps;
         var masks: BlockMasks = .{};
         var layer_in: Arr = api.empty();
@@ -804,10 +934,12 @@ pub const Drafter = struct {
             const keep = if (req_.last_picks[ly.target]) |pk| pk.keep else null;
             const mask = try masks.get(&ol, o, t, api.getShape(keys_c)[0] - t, keep);
             const attn_y = try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
-            const post = try addRms(&ol, x, attn_y, ly.post_norm, dfly_eps, true, 0, 0);
-            const ffn = try fwd.swiglu(&ol, post.norm, ly.mlp, null);
+            const mlp_dt = mlpInputDtype(gpu, q_len, ly.mlp_shared != null and self.swiglu_one.ctx != null, ly.mlp.gate.stq != null, ly.mlp.up.stq != null);
+            const post = try addRms(&ol, x, attn_y, ly.post_norm, dfly_eps, true, 0, 0, mlp_dt);
+            const fuse_post = li + 1 < self.layers.len or (self.slotOffset() == 0 and n_draft == q_len);
+            const ffn = try self.applyMlp(&ol, ly, post.norm, fuse_post);
             if (li + 1 < self.layers.len) {
-                const next = try addRms(&ol, post.sum, ffn, self.layers[li + 1].input_norm, dfly_eps, true, 0, 0);
+                const next = try addRms(&ol, post.sum, ffn, self.layers[li + 1].input_norm, dfly_eps, true, 0, 0, .float32);
                 const next_x = try ol.result(next.sum);
                 errdefer api.free(next_x);
                 const next_a = try ol.result(next.norm);
@@ -815,7 +947,7 @@ pub const Drafter = struct {
                 x = next_x;
                 layer_in = next_a;
             } else if (self.slotOffset() == 0 and n_draft == q_len) {
-                const fin = try addRms(&ol, post.sum, ffn, self.final_norm, dfly_eps, false, 0, 0);
+                const fin = try addRms(&ol, post.sum, ffn, self.final_norm, dfly_eps, false, 0, 0, .float32);
                 layer_in = try ol.result(fin.norm);
                 api.free(x);
                 x = api.empty();
@@ -875,8 +1007,8 @@ pub const Drafter = struct {
             const r1: c_int = @intCast((s + 1) * n);
             const hs = try os.slice(hf_all, 0, r0, r1);
             const base_s = try os.slice(base_all, 0, r0, r1);
-            const c_s = try self.lcPrep(&os, hs, prev_e.*, m.config.dfly.rms_norm_eps);
-            const lc_low_s = try self.lcLow(&os, c_s, s);
+            const c_s = try self.lcPrep(&os, hs, prev_e.*, m.config.dfly.rms_norm_eps, n);
+            const lc_low_s = try self.lcLow(&os, c_s, s, n);
             const best_s = try self.lcCorrectAndPick(&os, base_s, lc_low_s);
             best_steps[s] = try o.own(try os.result(best_s));
             low_steps[s] = try o.own(try os.result(lc_low_s));
@@ -960,13 +1092,16 @@ pub const Drafter = struct {
             const dfly_eps = c.dfly.rms_norm_eps;
             const h_all = try init_o.own(try api.concat(h_parts[0..n], 0));
             const h_final = try fwd.norm(&init_o, h_all, m.final_norm, c.eps);
-            const eh_in = try pairNormConcat(&init_o, e0_all, h_final, self.enorm, self.hnorm, dfly_eps);
-            const f_all = try fwd.linear(&init_o, eh_in, self.eh_proj);
+            const eh_bf16 = api.streamIsGpu(o.s) and n > counted_rows_max and self.eh_proj.stq != null;
+            const eh_in = try pairNormConcatAs(&init_o, e0_all, h_final, self.enorm, self.hnorm, dfly_eps, if (eh_bf16) .bfloat16 else .float32);
+            const f_all = if (eh_bf16) try fwd.linearStored(&init_o, eh_in, self.eh_proj) else try fwd.linear(&init_o, eh_in, self.eh_proj);
 
             x = try init_o.result(try self.applyFuse012(&init_o, e_in, f_all, q_len, dim));
             prev_e = try init_o.result(e0_all);
         }
 
+        const gpu = api.streamIsGpu(o.s);
+        const row32_in = row32Bf16Input(gpu, total);
         const dfly_eps = c.dfly.rms_norm_eps;
         var masks: BlockMasks = .{};
         var layer_in: Arr = api.empty();
@@ -974,12 +1109,16 @@ pub const Drafter = struct {
         for (self.layers, 0..) |*ly, li| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
-            const a = if (layer_in.ctx != null) blk: {
+            var a = if (layer_in.ctx != null) blk: {
                 const owned = try ol.own(layer_in);
                 layer_in = api.empty();
                 break :blk owned;
             } else try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
-            const pr = try fwd.projectRowsJoined(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, .float32);
+            if (attnInputDtype(gpu, total, ly.attn.q_a.stq != null, ly.attn.gate.stq != null) == .bfloat16 and api.dtype(a) != .bfloat16) {
+                a = try ol.cast(a, .bfloat16);
+            }
+            const q_dt: api.Dtype = if (row32_in and ly.attn.q_b.stq != null) .bfloat16 else .float32;
+            const pr = try fwd.projectRowsJoined(&ol, a, ly.attn, ly.geometry, flat_pos[0..total], .float32, q_dt);
             const gate_all = try fwd.linearStored(&ol, a, ly.attn.gate);
             // Tail-only RoPE signals that both joined absorb kernels serve all rows.
             const q_lat = if (pr.q_pe_rows != null) try fwd.absorbQueryRows(&ol, pr.q_raw.?, ly.attn, ly.geometry) else null;
@@ -1051,11 +1190,18 @@ pub const Drafter = struct {
                 try fwd.absorbValueGatedRows(&ol, u, gate_all, ly.attn, ly.geometry)
             else
                 try ol.concat(gated_parts[0..n], 0);
-            const attn_out = try fwd.outputLocal(&ol, gated, ly.attn, ly.geometry, null);
-            const post = try addRms(&ol, x, attn_out, ly.post_norm, dfly_eps, true, 0, 0);
-            const ffn = try fwd.swiglu(&ol, post.norm, ly.mlp, null);
+            const attn_out = if (row32_in and ly.attn.o.stq != null) blk: {
+                const o_raw = try fwd.linearStored(&ol, gated, ly.attn.o);
+                break :blk try fwd.norm(&ol, o_raw, ly.attn.post_norm, ly.geometry.eps);
+            } else try fwd.outputLocal(&ol, gated, ly.attn, ly.geometry, null);
+            const mlp_dt = mlpInputDtype(gpu, total, ly.mlp_shared != null and self.swiglu_one.ctx != null, ly.mlp.gate.stq != null, ly.mlp.up.stq != null);
+            const post = try addRms(&ol, x, attn_out, ly.post_norm, dfly_eps, true, 0, 0, mlp_dt);
+            const fuse_post = li + 1 < self.layers.len or (self.slotOffset() == 0 and n_use == q_len);
+            const ffn = try self.applyMlp(&ol, ly, post.norm, fuse_post);
             if (li + 1 < self.layers.len) {
-                const next = try addRms(&ol, post.sum, ffn, self.layers[li + 1].input_norm, dfly_eps, true, 0, 0);
+                const next_ly = &self.layers[li + 1];
+                const next_dt = attnInputDtype(gpu, total, next_ly.attn.q_a.stq != null, next_ly.attn.gate.stq != null);
+                const next = try addRms(&ol, post.sum, ffn, next_ly.input_norm, dfly_eps, true, 0, 0, next_dt);
                 const next_x = try ol.result(next.sum);
                 errdefer api.free(next_x);
                 const next_a = try ol.result(next.norm);
@@ -1063,7 +1209,7 @@ pub const Drafter = struct {
                 x = next_x;
                 layer_in = next_a;
             } else if (self.slotOffset() == 0 and n_use == q_len) {
-                const fin = try addRms(&ol, post.sum, ffn, self.final_norm, dfly_eps, false, n, q_len);
+                const fin = try addRms(&ol, post.sum, ffn, self.final_norm, dfly_eps, false, n, q_len, .float32);
                 layer_in = try ol.result(fin.norm);
                 api.free(x);
                 x = api.empty();
@@ -1861,4 +2007,68 @@ fn expectRaggedAttention(lengths: []const usize, t: c_int, picked: bool) !void {
     const want = try o.concat(&.{ try o.slice(keys.pe, 0, 0, 1), try o.slice(wide, 0, 0, 2) }, 0);
     try api.evalAll(&.{ one.pe, want });
     try std.testing.expectEqualSlices(f32, try api.hostResult(f32, want, null), try api.hostResult(f32, one.pe, null));
+}
+
+test "hy4 dfly21: native BF16 dataflow thresholds preserve counted-thru arms and skip casts on wide/fused paths" {
+    const r32_min: usize = @intCast(trellis.project_rows.ROWS_NAX_BF16_MAX + 1);
+    try std.testing.expect(!row32Bf16Input(false, r32_min));
+    try std.testing.expect(!row32Bf16Input(true, r32_min - 1));
+    try std.testing.expect(row32Bf16Input(true, r32_min));
+
+    // LC input: BF16 whenever fused (including n=1 counted BF16) or n > 3 STQ; FP32 for unfused n <= 3 or CPU.
+    try std.testing.expectEqual(api.Dtype.float32, lcInputDtype(false, 4, true, true, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, lcInputDtype(true, 1, true, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, lcInputDtype(true, 3, false, true, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, lcInputDtype(true, 4, false, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, lcInputDtype(true, 4, false, true, false));
+
+    // LC SwiGLU activation: keep FP32 for n <= 3 so lc_down hits counted thru; BF16 for n >= 4.
+    try std.testing.expectEqual(api.Dtype.float32, lcActDtype(true, 1, true));
+    try std.testing.expectEqual(api.Dtype.float32, lcActDtype(true, 3, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, lcActDtype(true, 4, true));
+    try std.testing.expectEqual(api.Dtype.float32, lcActDtype(true, 4, false));
+
+    // MLP input: BF16 when fused (any row count) or row32 STQ; FP32 for unfused <= 16 rows.
+    try std.testing.expectEqual(api.Dtype.bfloat16, mlpInputDtype(true, 7, true, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, mlpInputDtype(true, 7, false, true, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, mlpInputDtype(true, r32_min, false, true, true));
+
+    // Attention input: FP32 for <= 16 rows (preserves fused rows_finish_rms_thru_f32 + gemv_thru), BF16 for row32.
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 7, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 16, true, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, attnInputDtype(true, r32_min, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, r32_min, true, false));
+}
+
+test "hy4 dfly21 gpu: native BF16 add_rms and unit-scale SwiGLU match FP32 + cast bit-for-bit" {
+    const s = api.stream();
+    if (!api.isStream(s) or !api.streamIsGpu(s)) return error.SkipZigTest;
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    var rng = std.Random.DefaultPrng.init(0xdf21bf16);
+    var x_data: [4 * 256]f32 = undefined;
+    var y_data: [4 * 256]f32 = undefined;
+    var w_data: [256]f32 = undefined;
+    for (&x_data) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 1.5;
+    for (&y_data) |*v| v.* = (rng.random().float(f32) * 2.0 - 1.0) * 1.5;
+    for (&w_data) |*v| v.* = 0.5 + rng.random().float(f32);
+
+    const x = try o.own(try api.newData(&x_data, &.{ 4, 256 }, .float32));
+    const y_f32 = try o.own(try api.newData(&y_data, &.{ 4, 256 }, .float32));
+    const y_bf16 = try o.cast(y_f32, .bfloat16);
+    const y_round = try o.cast(y_bf16, .float32);
+    const w = try o.cast(try o.own(try api.newData(&w_data, &.{256}, .float32)), .bfloat16);
+
+    const ref_pair = try Drafter.addRms(&o, x, y_round, w, 1e-6, true, 0, 0, .float32);
+    const ref_norm_bf16 = try o.cast(ref_pair.norm, .bfloat16);
+    const got_pair = try Drafter.addRms(&o, x, y_bf16, w, 1e-6, true, 0, 0, .bfloat16);
+
+    const one = try o.own(try api.newData(&[_]f32{1.0}, &.{1}, .float32));
+    const sw_got = try o.own(try lcSwigluScaleLaunch(s, got_pair.norm, y_bf16, one, 0, .bfloat16));
+    const sw_ref = try o.cast(try o.own(try lcSwigluScaleLaunch(s, ref_norm_bf16, y_bf16, one, 0, .float32)), .bfloat16);
+
+    try api.evalAll(&.{ ref_pair.sum, got_pair.sum, ref_norm_bf16, got_pair.norm, sw_ref, sw_got });
+    try std.testing.expectEqualSlices(f32, try api.hostResult(f32, ref_pair.sum, null), try api.hostResult(f32, got_pair.sum, null));
+    try std.testing.expectEqualSlices(u16, try api.hostResult(u16, ref_norm_bf16, null), try api.hostResult(u16, got_pair.norm, null));
+    try std.testing.expectEqualSlices(u16, try api.hostResult(u16, sw_ref, null), try api.hostResult(u16, sw_got, null));
 }
