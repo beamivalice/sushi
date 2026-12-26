@@ -151,75 +151,186 @@ pub const SnapBookOp = union(enum) {
     free: u64,
 };
 
-pub const snap_take_words: usize = 6;
-pub const snap_restore_words: usize = 6;
-pub const disk_restore_words: usize = 4;
+pub const SnapTakeFlags = packed struct(u32) {
+    want_kv: bool = false,
+    want_peer_gdp: bool = false,
+    _pad: u30 = 0,
+};
+
+pub const SnapTakeFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    snap_id_lo: u32,
+    snap_id_hi: u32,
+    pos: u32,
+    flags: SnapTakeFlags,
+};
+
+pub const SnapRestoreFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    cp_snap_id_lo: u32,
+    cp_snap_id_hi: u32,
+    rows_snap_id_lo: u32,
+    rows_snap_id_hi: u32,
+};
+
+pub const DiskRestoreFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    pos: u32,
+    gdp_bytes_per_rank: u32,
+};
+
+pub const SnapBookFrame = extern struct {
+    kind: u32,
+    snap_id_lo: u32,
+    snap_id_hi: u32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+};
+
+pub const ForwardFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    goal: u32,
+    reset_needed: u32,
+    ids_len: u32,
+};
+
+pub const ForwardGroupEntry = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    ids_len: u32,
+};
+
+pub const ForwardPrefillGroupEntry = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    goal: u32,
+    do_reset: u32,
+    rows: u32,
+};
+
+fn frameWords(comptime T: type) usize {
+    comptime {
+        std.debug.assert(@sizeOf(T) % 4 == 0);
+        std.debug.assert(@alignOf(T) <= 4);
+    }
+    return @sizeOf(T) / 4;
+}
+
+inline fn frameToWords(comptime T: type, frame: T) [frameWords(T)]u32 {
+    var out: [frameWords(T)]u32 = undefined;
+    @memcpy(std.mem.sliceAsBytes(&out), std.mem.asBytes(&frame));
+    return out;
+}
+
+inline fn writeFrame(comptime T: type, dst: []u32, frame: T) void {
+    @memcpy(std.mem.sliceAsBytes(dst[0..frameWords(T)]), std.mem.asBytes(&frame));
+}
+
+inline fn readFrame(comptime T: type, src: []const u32) error{Mistral5InvalidTpPayload}!T {
+    const n = comptime frameWords(T);
+    if (src.len < n) return error.Mistral5InvalidTpPayload;
+    return std.mem.bytesToValue(T, std.mem.sliceAsBytes(src[0..n]));
+}
+
+inline fn splitU64(v: u64) struct { lo: u32, hi: u32 } {
+    return .{ .lo = @truncate(v), .hi = @truncate(v >> 32) };
+}
+
+inline fn joinU64(lo: u32, hi: u32) u64 {
+    return @as(u64, lo) | (@as(u64, hi) << 32);
+}
+
+pub const snap_take_words: usize = frameWords(SnapTakeFrame);
+pub const snap_restore_words: usize = frameWords(SnapRestoreFrame);
+pub const disk_restore_words: usize = frameWords(DiskRestoreFrame);
+const forward_frame_words: usize = frameWords(ForwardFrame);
+const forward_group_entry_words: usize = frameWords(ForwardGroupEntry);
+const forward_prefill_group_entry_words: usize = frameWords(ForwardPrefillGroupEntry);
+
+comptime {
+    std.debug.assert(@sizeOf(SnapTakeFrame) == 6 * 4);
+    std.debug.assert(@sizeOf(SnapRestoreFrame) == 6 * 4);
+    std.debug.assert(@sizeOf(DiskRestoreFrame) == 4 * 4);
+    std.debug.assert(@sizeOf(SnapBookFrame) == tp.rpc.record_words * 4);
+    std.debug.assert(@sizeOf(ForwardFrame) == 5 * 4);
+    std.debug.assert(@sizeOf(ForwardGroupEntry) == 3 * 4);
+    std.debug.assert(@sizeOf(ForwardPrefillGroupEntry) == 5 * 4);
+}
 
 pub fn encodeSnapTake(w: SnapTakeWire) [snap_take_words]u32 {
-    const flags: u32 = @as(u32, @intFromBool(w.want_kv)) | (@as(u32, @intFromBool(w.want_peer_gdp)) << 1);
-    return .{
-        @truncate(w.rid),
-        @truncate(w.rid >> 32),
-        @truncate(w.snap_id),
-        @truncate(w.snap_id >> 32),
-        @intCast(w.pos),
-        flags,
-    };
+    const rid = splitU64(w.rid);
+    const sid = splitU64(w.snap_id);
+    return frameToWords(SnapTakeFrame, .{
+        .rid_lo = rid.lo,
+        .rid_hi = rid.hi,
+        .snap_id_lo = sid.lo,
+        .snap_id_hi = sid.hi,
+        .pos = @intCast(w.pos),
+        .flags = .{ .want_kv = w.want_kv, .want_peer_gdp = w.want_peer_gdp },
+    });
 }
 
 pub fn decodeSnapTake(payload: []const u32) error{Mistral5InvalidTpPayload}!SnapTakeWire {
     if (payload.len != snap_take_words) return error.Mistral5InvalidTpPayload;
-    const snap_id: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
-    const pos: usize = payload[4];
-    if (snap_id == 0 or pos == 0 or payload[5] > 3) return error.Mistral5InvalidTpPayload;
+    const f = try readFrame(SnapTakeFrame, payload);
+    const snap_id = joinU64(f.snap_id_lo, f.snap_id_hi);
+    if (snap_id == 0 or f.pos == 0 or f.flags._pad != 0) return error.Mistral5InvalidTpPayload;
     return .{
-        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
+        .rid = joinU64(f.rid_lo, f.rid_hi),
         .snap_id = snap_id,
-        .pos = pos,
-        .want_kv = (payload[5] & 1) != 0,
-        .want_peer_gdp = (payload[5] & 2) != 0,
+        .pos = f.pos,
+        .want_kv = f.flags.want_kv,
+        .want_peer_gdp = f.flags.want_peer_gdp,
     };
 }
 
 pub fn encodeDiskRestore(w: DiskRestoreWire) [disk_restore_words]u32 {
-    return .{
-        @truncate(w.rid),
-        @truncate(w.rid >> 32),
-        @intCast(w.pos),
-        @intCast(w.gdp_bytes_per_rank),
-    };
+    const rid = splitU64(w.rid);
+    return frameToWords(DiskRestoreFrame, .{
+        .rid_lo = rid.lo,
+        .rid_hi = rid.hi,
+        .pos = @intCast(w.pos),
+        .gdp_bytes_per_rank = @intCast(w.gdp_bytes_per_rank),
+    });
 }
 
 pub fn decodeDiskRestore(payload: []const u32) error{Mistral5InvalidTpPayload}!DiskRestoreWire {
     if (payload.len != disk_restore_words) return error.Mistral5InvalidTpPayload;
-    const pos: usize = payload[2];
-    const gdp_b: usize = payload[3];
-    if (pos == 0 or gdp_b == 0) return error.Mistral5InvalidTpPayload;
+    const f = try readFrame(DiskRestoreFrame, payload);
+    if (f.pos == 0 or f.gdp_bytes_per_rank == 0) return error.Mistral5InvalidTpPayload;
     return .{
-        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
-        .pos = pos,
-        .gdp_bytes_per_rank = gdp_b,
+        .rid = joinU64(f.rid_lo, f.rid_hi),
+        .pos = f.pos,
+        .gdp_bytes_per_rank = f.gdp_bytes_per_rank,
     };
 }
 
 pub fn encodeSnapRestore(w: SnapRestoreWire) [snap_restore_words]u32 {
-    return .{
-        @truncate(w.rid),
-        @truncate(w.rid >> 32),
-        @truncate(w.cp_snap_id),
-        @truncate(w.cp_snap_id >> 32),
-        @truncate(w.rows_snap_id),
-        @truncate(w.rows_snap_id >> 32),
-    };
+    const rid = splitU64(w.rid);
+    const cp = splitU64(w.cp_snap_id);
+    const rows = splitU64(w.rows_snap_id);
+    return frameToWords(SnapRestoreFrame, .{
+        .rid_lo = rid.lo,
+        .rid_hi = rid.hi,
+        .cp_snap_id_lo = cp.lo,
+        .cp_snap_id_hi = cp.hi,
+        .rows_snap_id_lo = rows.lo,
+        .rows_snap_id_hi = rows.hi,
+    });
 }
 
 pub fn decodeSnapRestore(payload: []const u32) error{Mistral5InvalidTpPayload}!SnapRestoreWire {
     if (payload.len != snap_restore_words) return error.Mistral5InvalidTpPayload;
-    const cp_snap_id: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
-    const rows_snap_id: u64 = @as(u64, payload[4]) | (@as(u64, payload[5]) << 32);
+    const f = try readFrame(SnapRestoreFrame, payload);
+    const cp_snap_id = joinU64(f.cp_snap_id_lo, f.cp_snap_id_hi);
+    const rows_snap_id = joinU64(f.rows_snap_id_lo, f.rows_snap_id_hi);
     if (cp_snap_id == 0 or rows_snap_id == 0) return error.Mistral5InvalidTpPayload;
     return .{
-        .rid = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32),
+        .rid = joinU64(f.rid_lo, f.rid_hi),
         .cp_snap_id = cp_snap_id,
         .rows_snap_id = rows_snap_id,
     };
@@ -227,9 +338,10 @@ pub fn decodeSnapRestore(payload: []const u32) error{Mistral5InvalidTpPayload}!S
 
 pub fn decodeSnapBook(rec: []const u32) error{Mistral5InvalidTpPayload}!SnapBookOp {
     if (rec.len != tp.rpc.record_words) return error.Mistral5InvalidTpPayload;
-    const kind = tp.rpc.decodeBook(rec[0]) catch return error.Mistral5InvalidTpPayload;
-    const snap_id: u64 = @as(u64, rec[1]) | (@as(u64, rec[2]) << 32);
-    if (snap_id == 0 or rec[3] != 0 or rec[4] != 0) return error.Mistral5InvalidTpPayload;
+    const f = try readFrame(SnapBookFrame, rec);
+    const kind = tp.rpc.decodeBook(f.kind) catch return error.Mistral5InvalidTpPayload;
+    const snap_id = joinU64(f.snap_id_lo, f.snap_id_hi);
+    if (snap_id == 0 or f.pad0 != 0 or f.pad1 != 0) return error.Mistral5InvalidTpPayload;
     return switch (kind) {
         .snap_slice => .{ .lean = snap_id },
         .snap_free => .{ .free = snap_id },
@@ -528,9 +640,8 @@ pub fn leadForward(
             vis_words = (vis_bytes.len + 3) / 4;
         }
     }
-    const rid = markLed(m, r);
-    const meta_words: usize = 5;
-    const total = meta_words + ids.len + vis_words;
+    const rid = splitU64(markLed(m, r));
+    const total = forward_frame_words + ids.len + vis_words;
     var stack_buf: [64]u32 = undefined;
     var heap_buf: ?[]u32 = null;
     defer if (heap_buf) |h| m.allocator.free(h);
@@ -539,14 +650,16 @@ pub fn leadForward(
         heap_buf = h;
         break :blk h;
     };
-    body[0] = @truncate(rid);
-    body[1] = @truncate(rid >> 32);
-    body[2] = goal_u32;
-    body[3] = @intFromBool(reset_needed);
-    body[4] = ids_len_u32;
-    @memcpy(body[meta_words..][0..ids.len], ids);
+    writeFrame(ForwardFrame, body, .{
+        .rid_lo = rid.lo,
+        .rid_hi = rid.hi,
+        .goal = goal_u32,
+        .reset_needed = @intFromBool(reset_needed),
+        .ids_len = ids_len_u32,
+    });
+    @memcpy(body[forward_frame_words..][0..ids.len], ids);
     if (vis_words > 0) {
-        const dst_b = std.mem.sliceAsBytes(body[meta_words + ids.len ..]);
+        const dst_b = std.mem.sliceAsBytes(body[forward_frame_words + ids.len ..]);
         @memset(dst_b, 0);
         @memcpy(dst_b[0..vis_bytes.len], vis_bytes);
     }
@@ -614,7 +727,7 @@ pub fn leadForwardGroups(m: *const model.Model, groups: []const state.GroupSpec)
     var total_words: usize = 1;
     for (groups) |g| {
         _ = std.math.cast(u32, g.ids.len) orelse return error.Mistral5InvalidTpPayload;
-        total_words += 3 + g.ids.len;
+        total_words += forward_group_entry_words + g.ids.len;
     }
     var stack_buf: [128]u32 = undefined;
     var heap_buf: ?[]u32 = null;
@@ -627,11 +740,13 @@ pub fn leadForwardGroups(m: *const model.Model, groups: []const state.GroupSpec)
     body[0] = count_u32;
     var at: usize = 1;
     for (groups) |g| {
-        const rid = markLed(m, g.req);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = @intCast(g.ids.len);
-        at += 3;
+        const rid = splitU64(markLed(m, g.req));
+        writeFrame(ForwardGroupEntry, body[at..], .{
+            .rid_lo = rid.lo,
+            .rid_hi = rid.hi,
+            .ids_len = @intCast(g.ids.len),
+        });
+        at += forward_group_entry_words;
         @memcpy(body[at..][0..g.ids.len], g.ids);
         at += g.ids.len;
     }
@@ -650,7 +765,7 @@ pub fn leadForwardPrefillGroups(
     for (groups, goals) |g, goal| {
         _ = std.math.cast(u32, goal) orelse return error.Mistral5InvalidTpPayload;
         _ = std.math.cast(u32, g.rows) orelse return error.Mistral5InvalidTpPayload;
-        total_words += 5 + g.rows;
+        total_words += forward_prefill_group_entry_words + g.rows;
     }
     const body = try m.allocator.alloc(u32, total_words);
     defer m.allocator.free(body);
@@ -658,13 +773,15 @@ pub fn leadForwardPrefillGroups(
     var at: usize = 1;
     var id_off: usize = 0;
     for (groups, goals, resets) |g, goal, do_reset| {
-        const rid = markLed(m, g.req);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = @intCast(goal);
-        body[at + 3] = @intFromBool(do_reset);
-        body[at + 4] = @intCast(g.rows);
-        at += 5;
+        const rid = splitU64(markLed(m, g.req));
+        writeFrame(ForwardPrefillGroupEntry, body[at..], .{
+            .rid_lo = rid.lo,
+            .rid_hi = rid.hi,
+            .goal = @intCast(goal),
+            .do_reset = @intFromBool(do_reset),
+            .rows = @intCast(g.rows),
+        });
+        at += forward_prefill_group_entry_words;
         @memcpy(body[at..][0..g.rows], ids[id_off..][0..g.rows]);
         at += g.rows;
         id_off += g.rows;
@@ -864,14 +981,13 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                 try host.resetHost(xfm);
             },
             .prefill => {
-                const meta_words: usize = 5;
-                if (payload.len < meta_words) return error.Mistral5InvalidTpPayload;
-                const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
-                const goal: usize = payload[2];
-                const reset_needed = payload[3] != 0;
-                const n_ids: usize = payload[4];
-                if (payload.len - meta_words < n_ids) return error.Mistral5InvalidTpPayload;
-                const ids = payload[meta_words..][0..n_ids];
+                const frame = try readFrame(ForwardFrame, payload);
+                const rid = joinU64(frame.rid_lo, frame.rid_hi);
+                const goal: usize = frame.goal;
+                const reset_needed = frame.reset_needed != 0;
+                const n_ids: usize = frame.ids_len;
+                if (payload.len - forward_frame_words < n_ids) return error.Mistral5InvalidTpPayload;
+                const ids = payload[forward_frame_words..][0..n_ids];
 
                 const scope = api.enter(m.s);
                 defer scope.end();
@@ -881,7 +997,7 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                 var vision: ?types.VisionRows = null;
                 if (hdr.media_ndim > 0) {
                     if (hdr.media_ndim > 3) return error.Mistral5InvalidTpPayload;
-                    const vis_bytes = std.mem.sliceAsBytes(payload[meta_words + n_ids ..]);
+                    const vis_bytes = std.mem.sliceAsBytes(payload[forward_frame_words + n_ids ..]);
                     const decoded = try decodeMediaDtype(hdr.media_dtype);
                     var shape: [3]c_int = .{ 0, 0, 0 };
                     var elems: usize = 1;
@@ -962,12 +1078,12 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                     var total: usize = 0;
                     var at: usize = 1;
                     for (0..count) |i| {
-                        if (payload.len - at < 5) return error.Mistral5InvalidTpPayload;
-                        const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                        const goal: usize = payload[at + 2];
-                        const do_reset = payload[at + 3] != 0;
-                        const n_ids: usize = payload[at + 4];
-                        at += 5;
+                        const entry = try readFrame(ForwardPrefillGroupEntry, payload[at..]);
+                        const rid = joinU64(entry.rid_lo, entry.rid_hi);
+                        const goal: usize = entry.goal;
+                        const do_reset = entry.do_reset != 0;
+                        const n_ids: usize = entry.rows;
+                        at += forward_prefill_group_entry_words;
                         if (n_ids == 0 or payload.len - at < n_ids or n_ids > ids_buf.len - total)
                             return error.Mistral5InvalidTpPayload;
                         const r = try resolveFollowerReq(gpa, m, &req_map, rid);
@@ -990,10 +1106,10 @@ fn followInternal(xfm: *trunk.Trunk, stop_on_warm: bool) !void {
                     var groups_buf: [types.max_batch]state.GroupSpec = undefined;
                     var at: usize = 1;
                     for (0..count) |i| {
-                        if (payload.len - at < 3) return error.Mistral5InvalidTpPayload;
-                        const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                        const n_ids: usize = payload[at + 2];
-                        at += 3;
+                        const entry = try readFrame(ForwardGroupEntry, payload[at..]);
+                        const rid = joinU64(entry.rid_lo, entry.rid_hi);
+                        const n_ids: usize = entry.ids_len;
+                        at += forward_group_entry_words;
                         if (n_ids == 0 or payload.len - at < n_ids) return error.Mistral5InvalidTpPayload;
                         const r = try resolveFollowerReq(gpa, m, &req_map, rid);
                         groups_buf[i] = .{ .req = r, .ids = payload[at..][0..n_ids] };
@@ -1722,6 +1838,49 @@ test "mistral5 TP snap_take, snap_restore, and snap_free/snap_lean wire round-tr
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.arm), 1, 0, 0, 0 }));
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.snap_free), 0, 0, 0, 0 }));
     try expectError(error.Mistral5InvalidTpPayload, decodeSnapBook(&.{ @backingInt(tp.Book.snap_free), 1, 0, 1, 0 }));
+
+    // Extern wire frame exact little-endian word layout parity (ForwardFrame, ForwardGroupEntry, ForwardPrefillGroupEntry).
+    const rid: u64 = 0xDEAD_BEEF_1234_5678;
+    const rid_s = splitU64(rid);
+    var fwd_buf: [forward_frame_words]u32 = undefined;
+    writeFrame(ForwardFrame, &fwd_buf, .{
+        .rid_lo = rid_s.lo,
+        .rid_hi = rid_s.hi,
+        .goal = 4096,
+        .reset_needed = 1,
+        .ids_len = 17,
+    });
+    try t.expectEqualSlices(u32, &.{ 0x1234_5678, 0xDEAD_BEEF, 4096, 1, 17 }, &fwd_buf);
+    const fwd_dec = try readFrame(ForwardFrame, &fwd_buf);
+    try t.expectEqual(rid, joinU64(fwd_dec.rid_lo, fwd_dec.rid_hi));
+    try t.expectEqual(@as(u32, 4096), fwd_dec.goal);
+    try t.expectEqual(@as(u32, 1), fwd_dec.reset_needed);
+    try t.expectEqual(@as(u32, 17), fwd_dec.ids_len);
+    try expectError(error.Mistral5InvalidTpPayload, readFrame(ForwardFrame, fwd_buf[0 .. forward_frame_words - 1]));
+
+    var grp_buf: [forward_group_entry_words]u32 = undefined;
+    writeFrame(ForwardGroupEntry, &grp_buf, .{ .rid_lo = rid_s.lo, .rid_hi = rid_s.hi, .ids_len = 5 });
+    try t.expectEqualSlices(u32, &.{ 0x1234_5678, 0xDEAD_BEEF, 5 }, &grp_buf);
+    const grp_dec = try readFrame(ForwardGroupEntry, &grp_buf);
+    try t.expectEqual(rid, joinU64(grp_dec.rid_lo, grp_dec.rid_hi));
+    try t.expectEqual(@as(u32, 5), grp_dec.ids_len);
+    try expectError(error.Mistral5InvalidTpPayload, readFrame(ForwardGroupEntry, grp_buf[0 .. forward_group_entry_words - 1]));
+
+    var pf_buf: [forward_prefill_group_entry_words]u32 = undefined;
+    writeFrame(ForwardPrefillGroupEntry, &pf_buf, .{
+        .rid_lo = rid_s.lo,
+        .rid_hi = rid_s.hi,
+        .goal = 8192,
+        .do_reset = 1,
+        .rows = 128,
+    });
+    try t.expectEqualSlices(u32, &.{ 0x1234_5678, 0xDEAD_BEEF, 8192, 1, 128 }, &pf_buf);
+    const pf_dec = try readFrame(ForwardPrefillGroupEntry, &pf_buf);
+    try t.expectEqual(rid, joinU64(pf_dec.rid_lo, pf_dec.rid_hi));
+    try t.expectEqual(@as(u32, 8192), pf_dec.goal);
+    try t.expectEqual(@as(u32, 1), pf_dec.do_reset);
+    try t.expectEqual(@as(u32, 128), pf_dec.rows);
+    try expectError(error.Mistral5InvalidTpPayload, readFrame(ForwardPrefillGroupEntry, pf_buf[0 .. forward_prefill_group_entry_words - 1]));
 }
 
 test "mistral5 TP SnapTracker refcounts shared, leaned, released, and freed checkpoints without leaks" {
