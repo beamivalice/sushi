@@ -9,6 +9,10 @@
 //! (replacing deleted `hy4_kcfg.zig`), and absorbs `hy4_gemv.zig`'s BF16-operand GEMV (`rowsThru`, `rowsStored`).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const custom = @import("../tensor/metallib_custom.zig");
+const metal = @import("../metal.zig");
+const metal_compose = @import("../metal_compose.zig");
+const hy4_metallib = @import("metallib.zig");
 const Arr = api.Arr;
 
 /// Cooler `*api.KernelConfig` cache (replaces deleted `hy4_kcfg.zig`).
@@ -225,6 +229,231 @@ pub fn rowsStored(s: api.Stream, x: Arr, w: Arr) !Arr {
     return runThru(s, x, w, .bfloat16);
 }
 
+// ── Horizontal Decode Fronts (metal_compose.HorizontalSpec + 32 B HorizontalGridParams) ──
+
+pub const gemv_horiz_max_rows: c_int = 8;
+pub const wide_horiz_max_rows: c_int = 4;
+
+pub const HorizPair = struct {
+    a: Arr,
+    b: Arr,
+};
+
+/// True when Hy4.1-Flash horizontal decode fronts are enabled (`SUSHI_HY4_HORIZ_FRONT`, default ON;
+/// `"0"/"false"/"off"/"no"` opts out).
+pub fn horizFrontOn() bool {
+    const raw = std.c.getenv("SUSHI_HY4_HORIZ_FRONT") orelse return true;
+    const v = std.mem.span(raw);
+    if (v.len == 0) return true;
+    if (std.mem.eql(u8, v, "0") or
+        std.ascii.eqlIgnoreCase(v, "false") or
+        std.ascii.eqlIgnoreCase(v, "off") or
+        std.ascii.eqlIgnoreCase(v, "no")) return false;
+    return true;
+}
+
+pub fn gemvHorizBucket(rows: c_int) c_int {
+    return if (rows <= 1) 1 else if (rows <= 4) 4 else 8;
+}
+
+pub fn wideHorizBucket(rows: c_int) c_int {
+    return if (rows <= 1) 1 else 4;
+}
+
+/// Builds the 32-byte `HorizontalGridParams` driving `sushi_hy4_gemv_horiz` (4 output rows per TG).
+pub fn gemvHorizGrid(n_a: c_int, n_b: c_int, b_first: bool) metal_compose.HorizontalGridParams {
+    const ax: u32 = @intCast(@divExact(n_a, tm * nsg));
+    const bx: u32 = @intCast(@divExact(n_b, tm * nsg));
+    return metal_compose.HorizontalGridParams.init(ax, 1, bx, 1, b_first);
+}
+
+/// Builds the 32-byte `HorizontalGridParams` driving `sushi_hy4_row_horiz_wide` (4 output rows per TG).
+pub fn wideHorizGrid(n_a: c_int, n_b: c_int, b_first: bool) metal_compose.HorizontalGridParams {
+    const ax: u32 = @intCast(@divExact(n_a, 4));
+    const bx: u32 = @intCast(@divExact(n_b, 4));
+    return metal_compose.HorizontalGridParams.init(ax, 1, bx, 1, b_first);
+}
+
+fn horizFnName(
+    comptime ks: *const custom.KernelSpec,
+    comptime rb: c_int,
+    comptime in_dts: []const custom.Dtype,
+    comptime out_dts: []const custom.Dtype,
+) []const u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(10000);
+        var buf: [256]u8 = undefined;
+        const vals = [_]custom.CtVal{.{ .int = rb }};
+        const name = custom.customFnName(&buf, ks, &vals, in_dts, out_dts) catch unreachable;
+        const frozen: [name.len]u8 = buf[0..name.len].*;
+        break :blk &frozen;
+    };
+}
+
+const gemv_horiz_in_dts: [4]custom.Dtype = .{ .bfloat16, .bfloat16, .uint8, .uint32 };
+const gemv_horiz_out_dts: [2]custom.Dtype = .{ .uint8, .uint8 };
+const gemv_horiz_fn_1 = horizFnName(&hy4_metallib.gemv_horiz_spec, 1, &gemv_horiz_in_dts, &gemv_horiz_out_dts);
+const gemv_horiz_fn_4 = horizFnName(&hy4_metallib.gemv_horiz_spec, 4, &gemv_horiz_in_dts, &gemv_horiz_out_dts);
+const gemv_horiz_fn_8 = horizFnName(&hy4_metallib.gemv_horiz_spec, 8, &gemv_horiz_in_dts, &gemv_horiz_out_dts);
+
+const wide_horiz_in_dts: [4]custom.Dtype = .{ .bfloat16, .bfloat16, .float32, .uint32 };
+const wide_horiz_out_dts: [2]custom.Dtype = .{ .float32, .float32 };
+const wide_horiz_fn_1 = horizFnName(&hy4_metallib.wide_horiz_spec, 1, &wide_horiz_in_dts, &wide_horiz_out_dts);
+const wide_horiz_fn_4 = horizFnName(&hy4_metallib.wide_horiz_spec, 4, &wide_horiz_in_dts, &wide_horiz_out_dts);
+
+pub fn gemvHorizFnName(rows: c_int) []const u8 {
+    return switch (gemvHorizBucket(rows)) {
+        1 => gemv_horiz_fn_1,
+        4 => gemv_horiz_fn_4,
+        else => gemv_horiz_fn_8,
+    };
+}
+
+pub fn wideHorizFnName(rows: c_int) []const u8 {
+    return switch (wideHorizBucket(rows)) {
+        1 => wide_horiz_fn_1,
+        else => wide_horiz_fn_4,
+    };
+}
+
+/// Whether `rowsThruHoriz` serves `(x · w_aᵀ, x · w_bᵀ)` in one TG-uniform horizontal dispatch.
+pub fn appliesThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+    if (!horizFrontOn()) return false;
+    const xs = api.getShape(x);
+    if (xs.len != 2 or xs[0] < 1 or xs[0] > gemv_horiz_max_rows) return false;
+    return thruOk(s, x, w_a) and thruOk(s, x, w_b);
+}
+
+/// Whether `rowF32WideHoriz` serves `(x · w_aᵀ, x · w_bᵀ)` f32 in one unioned-SRAM horizontal dispatch.
+pub fn appliesWideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+    if (!horizFrontOn()) return false;
+    const xs = api.getShape(x);
+    const wa = api.getShape(w_a);
+    const wb = api.getShape(w_b);
+    if (xs.len != 2 or wa.len != 2 or wb.len != 2) return false;
+    const rows = xs[0];
+    const k = xs[1];
+    if (rows < 1 or rows > wide_horiz_max_rows or wa[1] != k or wb[1] != k) return false;
+    if (!api.streamIsGpu(s) or api.dtype(x) != .float32 or api.dtype(w_a) != .bfloat16 or api.dtype(w_b) != .bfloat16) return false;
+    if (k <= 64 or @rem(k, 4) != 0) return false;
+    const n_a = wa[0];
+    const n_b = wb[0];
+    return wideTile(n_a, k) and wideTile(n_b, k) and n_a >= 4 and @rem(n_a, 4) == 0 and n_b >= 4 and @rem(n_b, 4) == 0;
+}
+
+fn dispatchHoriz(
+    spec: api.kernel_mod.Precompiled,
+    w_a: Arr,
+    w_b: Arr,
+    x: Arr,
+    hgrid: metal_compose.HorizontalGridParams,
+    odt: api.Dtype,
+    rows: c_int,
+    n_a: c_int,
+    n_b: c_int,
+    grid: metal.Size,
+    group: metal.Size,
+) !HorizPair {
+    const core = api.core_mod;
+    const cp = api.kernel_mod.ConstParams.of(hgrid);
+    _ = try api.kernel_mod.bindingSlotsWithConst(5, cp);
+
+    const tw_a_in = try core.ready(w_a);
+    const tw_a = try api.ops_mod.contiguous(tw_a_in);
+    defer core.release(tw_a);
+    const tw_b_in = try core.ready(w_b);
+    const tw_b = try api.ops_mod.contiguous(tw_b_in);
+    defer core.release(tw_b);
+    const tx_in = try core.ready(x);
+    const tx = try api.ops_mod.contiguous(tx_in);
+    defer core.release(tx);
+
+    const pipeline = try api.kernel_mod.precompiledPipeline(spec);
+    const out_a = try core.freshOut(odt, &.{ rows, n_a });
+    errdefer core.release(out_a);
+    const out_b = try core.freshOut(odt, &.{ rows, n_b });
+    errdefer core.release(out_b);
+
+    const p = try core.pass();
+    p.pipeline(pipeline);
+    core.bind(p, tw_a, 0);
+    core.bind(p, tw_b, 1);
+    core.bind(p, tx, 2);
+    p.bytes(cp.slice(), 3);
+    core.bindOut(p, out_a, 4);
+    core.bindOut(p, out_b, 5);
+    core.dispatch(p, grid, group);
+    return .{ .a = core.handle(out_a), .b = core.handle(out_b) };
+}
+
+/// Fused horizontal BF16-operand GEMV `(x · w_aᵀ, x · w_bᵀ)` in one launch (bit-exact with `rowsThru`/`rowsStored`).
+pub fn rowsThruHoriz(_: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) !HorizPair {
+    const xs = api.getShape(x);
+    if (xs[0] < 1 or xs[0] > gemv_horiz_max_rows) return error.Hy4RowRows;
+    const wa = api.getShape(w_a);
+    const wb = api.getShape(w_b);
+    const rows = xs[0];
+    const k = xs[1];
+    const hgrid = gemvHorizGrid(wa[0], wb[0], false);
+    const ints = [_]metal.IntConstant{
+        .{ .index = 0, .value = rows },
+        .{ .index = 1, .value = @backingInt(api.dtype(x)) },
+        .{ .index = 2, .value = @backingInt(odt) },
+        .{ .index = 3, .value = k },
+    };
+    const spec: api.kernel_mod.Precompiled = .{
+        .fn_name = gemvHorizFnName(rows),
+        .ints = &ints,
+    };
+    const total_tgs: usize = hgrid.totalThreadgroups();
+    return dispatchHoriz(
+        spec,
+        w_a,
+        w_b,
+        x,
+        hgrid,
+        odt,
+        rows,
+        wa[0],
+        wb[0],
+        .{ .x = 32 * total_tgs, .y = nsg, .z = 1 },
+        .{ .x = 32, .y = nsg, .z = 1 },
+    );
+}
+
+/// Fused horizontal wide f32 GEMV `(x · w_aᵀ, x · w_bᵀ)` in one unioned-SRAM launch (bit-exact with `rowF32`).
+pub fn rowF32WideHoriz(_: api.Stream, x: Arr, w_a: Arr, w_b: Arr) !HorizPair {
+    const xs = api.getShape(x);
+    if (xs[0] < 1 or xs[0] > wide_horiz_max_rows) return error.Hy4RowRows;
+    const wa = api.getShape(w_a);
+    const wb = api.getShape(w_b);
+    const rows = xs[0];
+    const k = xs[1];
+    const hgrid = wideHorizGrid(wa[0], wb[0], false);
+    const ints = [_]metal.IntConstant{
+        .{ .index = 0, .value = rows },
+        .{ .index = 1, .value = k },
+    };
+    const spec: api.kernel_mod.Precompiled = .{
+        .fn_name = wideHorizFnName(rows),
+        .ints = &ints,
+    };
+    const total_tgs: usize = hgrid.totalThreadgroups();
+    return dispatchHoriz(
+        spec,
+        w_a,
+        w_b,
+        x,
+        hgrid,
+        .float32,
+        rows,
+        wa[0],
+        wb[0],
+        .{ .x = 32 * total_tgs, .y = 8, .z = 1 },
+        .{ .x = 32, .y = 8, .z = 1 },
+    );
+}
+
 // ── tests ────────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -417,4 +646,101 @@ test "hy4 row: common launch shapes stay inline and survive cache spill" {
     for (5..cfg_cache_cap + 1) |i| _ = try cache.get(@intCast(i), Builder.make);
     try testing.expectEqual(1, cache.used);
     try testing.expectEqual(0, cache.map.count());
+}
+
+test "hy4 row: horizontal gemv and wide fronts match sequential launches bit-for-bit" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = api.stream();
+    const scope = api.enter(es);
+    defer scope.end();
+    const gpa = testing.allocator;
+
+    // 1. Horizontal BF16-operand GEMV (`q_a || kv_a` and `gate || up`) across all RB buckets {1, 4, 8}.
+    const gemv_cases = [_]struct { n_a: c_int, n_b: c_int, k: c_int, rows: c_int, odt: api.Dtype }{
+        .{ .n_a = 1024, .n_b = 576, .k = 3072, .rows = 1, .odt = .float32 },
+        .{ .n_a = 1024, .n_b = 576, .k = 3072, .rows = 4, .odt = .bfloat16 },
+        .{ .n_a = 1536, .n_b = 1536, .k = 3072, .rows = 8, .odt = .bfloat16 },
+        .{ .n_a = 1024, .n_b = 576, .k = 3072, .rows = 6, .odt = .float32 },
+    };
+    for (gemv_cases, 0..) |tc, ci| {
+        var prng = std.Random.DefaultPrng.init(700 + ci);
+        const rnd = prng.random();
+        const wa_bits = try gpa.alloc(u16, @intCast(tc.n_a * tc.k));
+        defer gpa.free(wa_bits);
+        fillRandomBf16(rnd, wa_bits);
+        const wb_bits = try gpa.alloc(u16, @intCast(tc.n_b * tc.k));
+        defer gpa.free(wb_bits);
+        fillRandomBf16(rnd, wb_bits);
+        const x_host = try gpa.alloc(f32, @intCast(tc.rows * tc.k));
+        defer gpa.free(x_host);
+        fillRandomF32(rnd, x_host);
+
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const wa = try o.own(try api.newData(wa_bits.ptr, &.{ tc.n_a, tc.k }, .bfloat16));
+        const wb = try o.own(try api.newData(wb_bits.ptr, &.{ tc.n_b, tc.k }, .bfloat16));
+        const x = try o.own(try api.newData(x_host.ptr, &.{ tc.rows, tc.k }, .float32));
+        try testing.expect(appliesThruHoriz(es, x, wa, wb));
+
+        const ref_a = try o.own(if (tc.odt == .float32) try rowsThru(es, x, wa) else try rowsStored(es, x, wa));
+        const ref_b = try o.own(if (tc.odt == .float32) try rowsThru(es, x, wb) else try rowsStored(es, x, wb));
+        const pair = try rowsThruHoriz(es, x, wa, wb, tc.odt);
+        const got_a = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        const got_b = try o.own(pair.b);
+        try api.evalAll(&.{ ref_a, ref_b, got_a, got_b });
+
+        if (tc.odt == .float32) {
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref_a)), std.mem.sliceAsBytes(try api.data(f32, got_a)));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref_b)), std.mem.sliceAsBytes(try api.data(f32, got_b)));
+        } else {
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, ref_a)), std.mem.sliceAsBytes(try api.data(u16, got_a)));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, ref_b)), std.mem.sliceAsBytes(try api.data(u16, got_b)));
+        }
+    }
+
+    // 2. Horizontal wide f32 GEMV (`token_key || head_weight`, plus leftover tail `k=128`) across RB buckets {1, 4}.
+    const wide_cases = [_]struct { n_a: c_int, n_b: c_int, k: c_int, rows: c_int }{
+        .{ .n_a = 128, .n_b = 16, .k = 3072, .rows = 1 },
+        .{ .n_a = 128, .n_b = 16, .k = 3072, .rows = 4 },
+        .{ .n_a = 4, .n_b = 4, .k = 128, .rows = 3 },
+    };
+    for (wide_cases, 0..) |tc, ci| {
+        var prng = std.Random.DefaultPrng.init(900 + ci);
+        const rnd = prng.random();
+        const wa_bits = try gpa.alloc(u16, @intCast(tc.n_a * tc.k));
+        defer gpa.free(wa_bits);
+        fillRandomBf16(rnd, wa_bits);
+        const wb_bits = try gpa.alloc(u16, @intCast(tc.n_b * tc.k));
+        defer gpa.free(wb_bits);
+        fillRandomBf16(rnd, wb_bits);
+        const x_host = try gpa.alloc(f32, @intCast(tc.rows * tc.k));
+        defer gpa.free(x_host);
+        fillRandomF32(rnd, x_host);
+
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const wa = try o.own(try api.newData(wa_bits.ptr, &.{ tc.n_a, tc.k }, .bfloat16));
+        const wb = try o.own(try api.newData(wb_bits.ptr, &.{ tc.n_b, tc.k }, .bfloat16));
+        const x = try o.own(try api.newData(x_host.ptr, &.{ tc.rows, tc.k }, .float32));
+        try testing.expect(appliesWideHoriz(es, x, wa, wb));
+
+        const ref_a = try o.own(try rowF32(es, x, wa));
+        const ref_b = try o.own(try rowF32(es, x, wb));
+        const pair = try rowF32WideHoriz(es, x, wa, wb);
+        const got_a = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        const got_b = try o.own(pair.b);
+        try api.evalAll(&.{ ref_a, ref_b, got_a, got_b });
+
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref_a)), std.mem.sliceAsBytes(try api.data(f32, got_a)));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, ref_b)), std.mem.sliceAsBytes(try api.data(f32, got_b)));
+    }
 }

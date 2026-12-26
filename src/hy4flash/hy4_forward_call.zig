@@ -33,6 +33,7 @@ pub const Sigs = struct {
     // hy4_forward mutable policy readers
     pub const fwdBackMixOn = fn () bool;
     pub const fwdCoreKernelOn = fn () bool;
+    pub const fwdHorizFrontOn = fn () bool;
     pub const fwdWidenBlockBytes = fn () u64;
 
     // hy4_forward
@@ -90,6 +91,7 @@ pub const Sigs = struct {
     pub const fwdSwiglu = fn (*Ops, Arr, types.Swiglu, ?types.At) anyerror!Arr;
     pub const fwdSwigluLocalBf16 = fn (*Ops, Arr, types.Swiglu) anyerror!Arr;
     pub const fwdTokenKeys = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!Arr;
+    pub const fwdTokenKeysAndHeadWeights = fn (*Ops, Arr, types.Indexer, types.IndexerGeometry) anyerror!types.TokenKeysAndHw;
 
     // hy4_stq
     pub const stqApplyPreparedStored = fn (*Ops, Arr, types.Bank) anyerror!Arr;
@@ -218,6 +220,7 @@ pub const fwd = struct {
     pub const GatedDst = types.GatedDst;
     pub const IndexIn = types.IndexIn;
     pub const SpanIn = types.SpanIn;
+    pub const TokenKeysAndHw = types.TokenKeysAndHw;
     pub const OLeft = types.OLeft;
     pub const MaskSpec = types.MaskSpec;
     pub const CoreKeys = types.CoreKeys;
@@ -238,6 +241,9 @@ pub const fwd = struct {
     }
     pub fn coreKernelOn() bool {
         return call("fwdCoreKernelOn", .{});
+    }
+    pub fn horizFrontOn() bool {
+        return call("fwdHorizFrontOn", .{});
     }
     pub fn widenBlockBytes() u64 {
         return call("fwdWidenBlockBytes", .{});
@@ -419,6 +425,9 @@ pub const fwd = struct {
     }
     pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) anyerror!Arr {
         return call("fwdTokenKeys", .{ o, x, w, g });
+    }
+    pub fn tokenKeysAndHeadWeights(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) anyerror!TokenKeysAndHw {
+        return call("fwdTokenKeysAndHeadWeights", .{ o, x, w, g });
     }
 };
 

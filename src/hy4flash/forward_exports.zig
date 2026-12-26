@@ -39,6 +39,9 @@ pub const fns = struct {
     pub fn fwdCoreKernelOn() bool {
         return hy4_forward.core_kernel_on;
     }
+    pub fn fwdHorizFrontOn() bool {
+        return hy4_forward.horizFrontOn();
+    }
     pub fn fwdWidenBlockBytes() u64 {
         return hy4_forward.widen_block_bytes;
     }
@@ -205,6 +208,9 @@ pub const fns = struct {
     }
     pub fn fwdTokenKeys(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.tokenKeys(o, x, w, g);
+    }
+    pub fn fwdTokenKeysAndHeadWeights(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!types.TokenKeysAndHw {
+        return hy4_forward.tokenKeysAndHeadWeights(o, x, w, g);
     }
 
     // ── hy4_stq ──
