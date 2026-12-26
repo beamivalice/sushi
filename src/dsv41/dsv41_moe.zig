@@ -213,6 +213,8 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     // Scoped to the router so the `[L, E]` bias does not stay pinned in the layer scope through `moe`.
     var bsc = sc.child();
     defer bsc.deinit();
+    // Registered after bsc so it runs first: the global never outlives the scope holding the array.
+    defer kernels.setRouteMult(null);
     var bias = pickBias(ly, bos.kind, false);
     if (img.ctx != null) {
         const vl = pickBias(ly, bos.kind, true);
@@ -232,7 +234,17 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
                         @memset(pen_buf, 0);
                         break :blk true;
                     } else try pen_host(hk.ctx, li, pen_buf);
-                    if (applied) bias = try bsc.add(bias, try bsc.floats(pen_buf, &.{ci(c.experts)}));
+                    if (applied) {
+                        if (routeCacheDiscountOn() and plan_api.current().mode != .dry) {
+                            const mr: usize = if (routeCacheDiscountRow0() and rows > 1) rows else 1;
+                            const mbuf = try sc.a.alloc(f32, c.experts * mr);
+                            defer sc.a.free(mbuf);
+                            softMultFromPenalty(pen_buf, mbuf, mr);
+                            kernels.setRouteMult(try bsc.floats(mbuf, &.{ ci(mr), ci(c.experts) }));
+                        } else {
+                            bias = try bsc.add(bias, try bsc.floats(pen_buf, &.{ci(c.experts)}));
+                        }
+                    }
                 }
             } else if (hk.penalty) |pen_fn| {
                 if (plan_api.current().mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
@@ -276,6 +288,8 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         try tapRoutes(sc, ctx, li, r);
         return r;
     }
+    // bias-soft: the discount rides the fused route kernels above; this non-fused fallback keeps
+    // additive bias only (no penalty is applied when SUSHI_DSV41_BIAS_SOFT reroutes the hook).
     const logits = try gateLogitsWide(sc, h, ly.gate_w); // [L, E]
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
     // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
@@ -409,6 +423,7 @@ pub const SegFfnIn = struct { x1: A, h2: A, r: kernels.Routes, sf: qat_mod.Split
 
 /// Fused segment FFN-in (HC-expand + FFN norm + routing with optional expert-stream penalty/slot_map).
 pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: bool, sa: qat_mod.Split, bos: BosBias, spec_on: bool) !SegFfnIn {
+    defer kernels.setRouteMult(null);
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const rows = dim(x_attn, 0);
@@ -424,7 +439,17 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
                     @memset(pen_buf, 0);
                     break :pen true;
                 } else try pen_host(hk.ctx, li, pen_buf);
-                if (applied) bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
+                if (applied) {
+                    if (routeCacheDiscountOn() and plan_api.current().mode != .dry) {
+                        const mr: usize = if (routeCacheDiscountRow0() and rows > 1) rows else 1;
+                        const mbuf = try sc.a.alloc(f32, c.experts * mr);
+                        defer sc.a.free(mbuf);
+                        softMultFromPenalty(pen_buf, mbuf, mr);
+                        kernels.setRouteMult(try sc.floats(mbuf, &.{ ci(mr), ci(c.experts) }));
+                    } else {
+                        bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
+                    }
+                }
             }
         } else if (hk.penalty) |pen_fn| {
             if (plan_api.current().mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
@@ -1058,6 +1083,42 @@ fn envBoolDefault(name: [*:0]const u8, default_val: bool) bool {
     if (std.mem.eql(u8, sl, "0") or std.mem.eql(u8, sl, "false") or std.mem.eql(u8, sl, "off")) return false;
     if (std.mem.eql(u8, sl, "1") or std.mem.eql(u8, sl, "true") or std.mem.eql(u8, sl, "on")) return true;
     return default_val;
+}
+
+/// Whether the expert-stream cache penalty is applied as a multiplicative route-score discount
+/// (`score * (1 - tol)` for uncached experts) instead of an additive bias subtraction.
+pub fn routeCacheDiscountOn() bool {
+    const S = struct {
+        var on: ?bool = null;
+    };
+    if (S.on) |o| return o;
+    S.on = envBoolDefault("SUSHI_DSV41_BIAS_SOFT", false);
+    return S.on.?;
+}
+
+/// Whether the discount spares row 0 of a multi-row pick (a lossless first row, e.g. a verify row).
+fn routeCacheDiscountRow0() bool {
+    const S = struct {
+        var on: ?bool = null;
+    };
+    if (S.on) |o| return o;
+    S.on = envBoolDefault("SUSHI_DSV41_BIAS_SOFT_ROW0", false);
+    return S.on.?;
+}
+
+/// The additive cache penalty `pen_buf` ({0, -tol} per expert, already layer-scaled) as multipliers
+/// ({1, 1-tol}) in `mbuf` (`mr` rows of `pen_buf.len`); row 0 stays all-ones where `mr > 1` (ROW0).
+fn softMultFromPenalty(pen_buf: []const f32, mbuf: []f32, mr: usize) void {
+    const E = pen_buf.len;
+    var r: usize = 0;
+    if (mr > 1) {
+        @memset(mbuf[0..E], 1);
+        r = 1;
+    }
+    while (r < mr) : (r += 1) {
+        const dst = mbuf[r * E ..][0..E];
+        for (dst, pen_buf) |*d, p| d.* = 1 + p;
+    }
 }
 
 /// Whether expert cache residency is tight enough (<50% of experts resident per layer, e.g. 64 GB)

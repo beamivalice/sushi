@@ -395,9 +395,22 @@ pub fn gateLogitsNaxFits(x: A, w: A) bool {
 pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
     return sc.keep(try router_pf_nax.matmulRowMajorDirect(sc.s, x, w));
 }
-var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
-var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
-var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
+/// Optional per-expert multiplicative route-score discount (`[1, E]` or `[R, E]` f32) from the MoE's
+/// expert-stream hook; null scores every expert by 1. Set before a routed call, reset right after.
+var route_mult: ?A = null;
+pub fn setRouteMult(m: ?A) void {
+    route_mult = m;
+}
+fn routeMultIn(sc: *Scope) !A {
+    if (route_mult) |m| {
+        if (m.ctx != null) return m;
+    }
+    return sc.floats(&.{1.0}, &.{ 1, 1 });
+}
+
+var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "mult", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
+var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "mult", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
+var route_split_slots_def = Def{ .name = "dsv41_route_split_slots", .ins = &.{ "logits", "bias", "mult", "scal", "z", "eps", "map" }, .outs = &.{ "idx", "wts", "pre", "post", "comb", "local" }, .source = ROUTE_SPLIT_SLOTS_SOURCE };
 var dense_f32x_def = Def{ .name = "dsv41_dense_f32x", .ins = &.{ "x", "w" }, .outs = &.{"out"}, .source = DENSE_F32X_SOURCE, .header = VEC_LOAD_HEADER };
 
 /// Simdgroups per gate threadgroup: the K-split inside one expert's dot (`SGS` at launch). One expert
@@ -428,7 +441,7 @@ pub fn route(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32) !
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [2]A = undefined;
-    try launch(sc, &route_def, &.{ logits, bias, try f32Const(sc, &.{scale}) }, &.{
+    try launch(sc, &route_def, &.{ logits, bias, try routeMultIn(sc), try f32Const(sc, &.{scale}) }, &.{
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .uint32 },
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .float32 },
     }, .{ tg, L, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "K", .v = ci(k) }, .{ .name = "NORM", .v = @intFromBool(norm) } }, &.{}, &o);
@@ -447,7 +460,7 @@ pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [5]A = undefined;
-    try launch(sc, &route_split_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps }, &.{
+    try launch(sc, &route_split_def, &.{ logits, bias, try routeMultIn(sc), try f32Const(sc, &.{scale}), z, eps }, &.{
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .uint32 },
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
@@ -464,7 +477,7 @@ pub fn routeSplitSlots(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, sca
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [6]A = undefined;
-    try launch(sc, &route_split_slots_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps, map }, &.{
+    try launch(sc, &route_split_slots_def, &.{ logits, bias, try routeMultIn(sc), try f32Const(sc, &.{scale}), z, eps, map }, &.{
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .uint32 },
         .{ .shape = &.{ ci(L), ci(k) }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
@@ -4149,28 +4162,28 @@ pub const SEG_FFN_IN_PLAIN_R1_SOURCE = arch_msl.k.SEG_FFN_IN_PLAIN_R1_SOURCE;
 
 var seg_ffn_in_exp_def = Def{
     .name = "dsv41_seg_ffn_in_exp",
-    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "mult", "scal", "eps", "map" },
     .outs = &.{ "x1", "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_EXP_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 var seg_ffn_in_exp_r1_def = Def{
     .name = "dsv41_seg_ffn_in_exp_r1",
-    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "mult", "scal", "eps", "map" },
     .outs = &.{ "x1", "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_EXP_R1_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 var seg_ffn_in_plain_def = Def{
     .name = "dsv41_seg_ffn_in_plain",
-    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "mult", "scal", "eps", "map" },
     .outs = &.{ "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_PLAIN_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 var seg_ffn_in_plain_r1_def = Def{
     .name = "dsv41_seg_ffn_in_plain_r1",
-    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "mult", "scal", "eps", "map" },
     .outs = &.{ "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_PLAIN_R1_SOURCE,
     .header = SEG_FFN_IN_HEADER,
@@ -4277,7 +4290,7 @@ pub fn segFfnIn(
         const y_bf = if (mlx.mlx_array_dtype(yv) == .bfloat16) yv else try sc.astype(yv, .bfloat16);
         const exp_def = if (r1_fast) &seg_ffn_in_exp_r1_def else &seg_ffn_in_exp_def;
         var o: [11]A = undefined;
-        try launchCounted(sc, exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+        try launchCounted(sc, exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, try routeMultIn(sc), scal, eps, map_in }, &.{
             .{ .shape = &.{ ci(R), ci(HC), ci(D) }, .dt = .bfloat16 },
             .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
             .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
@@ -4300,7 +4313,7 @@ pub fn segFfnIn(
     }
     const plain_def = if (r1_fast) &seg_ffn_in_plain_r1_def else &seg_ffn_in_plain_def;
     var o: [10]A = undefined;
-    try launchCounted(sc, plain_def, &.{ x, sa.pre, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+    try launchCounted(sc, plain_def, &.{ x, sa.pre, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, try routeMultIn(sc), scal, eps, map_in }, &.{
         .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
         .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
@@ -4329,14 +4342,14 @@ pub const SEG_GATE_ROUTE_SPLIT_R4_SOURCE = arch_msl.k.SEG_GATE_ROUTE_SPLIT_R4_SO
 
 var seg_gate_route_split_def = Def{
     .name = "dsv41_seg_gate_route_split",
-    .ins = &.{ "h2", "gate_w", "bias", "scal", "z", "eps", "map" },
+    .ins = &.{ "h2", "gate_w", "bias", "mult", "scal", "z", "eps", "map" },
     .outs = &.{ "pre", "post", "comb", "idx", "wts", "local", "scores", "ctr" },
     .source = SEG_GATE_ROUTE_SPLIT_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 var seg_gate_route_split_r4_def = Def{
     .name = "dsv41_seg_gate_route_split_r4",
-    .ins = &.{ "h2", "gate_w", "bias", "scal", "z", "eps", "map" },
+    .ins = &.{ "h2", "gate_w", "bias", "mult", "scal", "z", "eps", "map" },
     .outs = &.{ "pre", "post", "comb", "idx", "wts", "local", "scores", "ctr" },
     .source = SEG_GATE_ROUTE_SPLIT_R4_SOURCE,
     .header = SEG_FFN_IN_HEADER,
@@ -4399,7 +4412,7 @@ pub fn segGateRouteSplit(
     const ctr_words = mlx.engine.counter_page_words;
     const def = if (R * E <= 384 * 4) &seg_gate_route_split_r4_def else &seg_gate_route_split_def;
     var o: [8]A = undefined;
-    try launchCounted(sc, def, &.{ h2, gate_w, bias, scal, z, eps, map_in }, &.{
+    try launchCounted(sc, def, &.{ h2, gate_w, bias, try routeMultIn(sc), scal, z, eps, map_in }, &.{
         .{ .shape = &.{ ci(R), ci(hc) }, .dt = .float32 },
         .{ .shape = &.{ ci(R), ci(hc) }, .dt = .float32 },
         .{ .shape = &.{ ci(R), ci(hc), ci(hc) }, .dt = .float32 },

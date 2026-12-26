@@ -65,7 +65,7 @@ pub const k = struct {
         \\  const float y = metal::exp(-metal::abs(z)), yp = 1.0f + y;
         \\  const float lp = yp == 1.0f ? y : y * (metal::log(yp) / (yp - 1.0f));
         \\  s = metal::sqrt(metal::max(z, 0.0f) + lp);
-        \\  v = s + bias[(bias_shape[0] == 1 ? 0 : l) * E + e];
+        \\  v = s * (mult_shape[1] == 1 ? mult[0] : mult[(mult_shape[0] == 1 ? 0 : l) * E + e]) + bias[(bias_shape[0] == 1 ? 0 : l) * E + e];
         \\  t_s[e] = s;
         \\}
         \\if (e < K) t_pick[e] = 0;
@@ -3877,7 +3877,7 @@ pub const k = struct {
         \\  for (int i = tid; i < R * E; i += 256) {
         \\    const float s = dsv41_seg_read_f32(scores, uint(i));
         \\    const int rr = i / E, ee = i % E;
-        \\    const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
+        \\    const float b = s * (mult_shape[1] == 1 ? mult[0] : mult[(mult_shape[0] == 1 ? 0 : rr) * E + ee]) + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
         \\    tgm[i] = s;
         \\    tgm[R * E + i] = b;
         \\  }
@@ -4018,7 +4018,7 @@ pub const k = struct {
         \\for (int i = tid; i < R * E; i += 256) {
         \\  const float s = dsv41_seg_read_f32(scores, uint(i));
         \\  const int rr = i / E, ee = i % E;
-        \\  const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
+        \\  const float b = s * (mult_shape[1] == 1 ? mult[0] : mult[(mult_shape[0] == 1 ? 0 : rr) * E + ee]) + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
         \\  tgm[i] = b;
         \\}
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
