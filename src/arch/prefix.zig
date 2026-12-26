@@ -52,11 +52,11 @@ pub fn deinitCacheState(cs: *CacheState, allocator: std.mem.Allocator) void {
 }
 
 pub fn reset(s: State) void {
-    vtable.get(s.tag).prefix.reset.?(s.ptr);
+    vtable.get(s.tag).prefix.state.?.reset(s.ptr);
 }
 
 pub fn stateDigest(s: State, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !void {
-    if (vtable.get(s.tag).prefix.state_digest) |f| try f(s.ptr, h, st).unwrap();
+    if (vtable.get(s.tag).prefix.state) |ops| try ops.state_digest(s.ptr, h, st).unwrap();
 }
 
 pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.mlx_stream) !bool {
@@ -66,16 +66,16 @@ pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.ml
 }
 
 pub fn liveVariant(s: State) bool {
-    if (vtable.get(s.tag).prefix.live_variant) |f| return f(s.ptr);
+    if (vtable.get(s.tag).prefix.state) |ops| if (ops.live_variant) |f| return f(s.ptr);
     return false;
 }
 
 pub fn checkLent(s: State) !void {
-    if (vtable.get(s.tag).prefix.check_lent) |f| try f(s.ptr).unwrap();
+    if (vtable.get(s.tag).prefix.state) |ops| if (ops.check_lent) |f| try f(s.ptr).unwrap();
 }
 
 pub fn handover(hc: *pc.HotPrefixCache, s: State, st: mlx.mlx_stream) void {
-    if (vtable.get(s.tag).prefix.handover) |f| f(hc.toOpaque(), s.ptr, st);
+    if (vtable.get(s.tag).prefix.state) |ops| if (ops.handover) |f| f(hc.toOpaque(), s.ptr, st);
 }
 
 pub fn rollbackLive(
@@ -89,7 +89,8 @@ pub fn rollbackLive(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    const f = vtable.get(s.tag).prefix.rollback_live orelse return null;
+    const ops = vtable.get(s.tag).prefix.state orelse return null;
+    const f = ops.rollback_live orelse return null;
     return f(hc.toOpaque(), s.ptr, target_cache, target_moe_seq_offset, st, prompt_ids, has_tools, media_limits, ram_match);
 }
 
@@ -105,21 +106,21 @@ pub fn restoreDisk(
     st: mlx.mlx_stream,
     stepped: bool,
 ) ?pc.LookupResult {
-    const pv = vtable.get(s.tag).prefix;
-    if (pv.plan_disk_restore) |f| {
+    const ops = vtable.get(s.tag).prefix.state.?;
+    if (ops.plan_disk_restore) |f| {
         if (stepped) return f(hc.toOpaque(), d.toOpaque(), s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
     }
-    return pv.restore_disk.?(hc.toOpaque(), d.toOpaque(), s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, st);
+    return ops.restore_disk(hc.toOpaque(), d.toOpaque(), s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, st);
 }
 
 pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
-    return vtable.get(s.tag).prefix.restore_entry.?(hc.toOpaque(), s.ptr, e.toOpaque(), restore_cap, prompt_ids).unwrap();
+    return vtable.get(s.tag).prefix.state.?.restore_entry(hc.toOpaque(), s.ptr, e.toOpaque(), restore_cap, prompt_ids).unwrap();
 }
 
 pub fn ownsState(config: *const model.ModelConfig) bool {
     const tag = meta.ofModelType(config.model_type) orelse return false;
     const vt = vtable.getOpt(tag) orelse return false;
-    return vt.prefix.owns_state;
+    return vt.prefix.ownsState();
 }
 
 pub fn ssdFirstActive(config: *const model.ModelConfig, has_disk: bool, ram_enabled: bool) bool {
@@ -336,9 +337,10 @@ pub const disk = prefix_aux_mod.disk;
 test "every enabled arch has a valid prefix contract in vtable" {
     for (vtable.all()) |vt| {
         const pref = vt.prefix;
-        if (pref.owns_state) {
-            try std.testing.expect(pref.reset != null and pref.restore_disk != null and pref.restore_entry != null);
-        }
+        const pe = vtable.prefixEntryOf(vt);
+        try std.testing.expectEqual(pref.ownsState(), pe.reset != null);
+        try std.testing.expectEqual(pref.ownsState(), pe.restore_disk != null);
+        try std.testing.expectEqual(pref.ownsState(), pe.restore_entry != null);
     }
 }
 

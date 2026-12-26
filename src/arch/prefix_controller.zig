@@ -186,8 +186,29 @@ pub fn drop(comptime Request: type, seats: []Seat(Request), i: usize) void {
     seat.cached_bytes = null;
 }
 
+fn reqPos(comptime Request: type, r: *const Request) usize {
+    if (comptime @hasField(Request, "seat_payload")) {
+        const Payload = @FieldType(Request, "seat_payload");
+        if (comptime @hasField(Payload, "pos")) return r.seat_payload.pos;
+    }
+    return r.pos;
+}
+
+fn clearReqReach(comptime Request: type, r: *Request) void {
+    if (comptime @hasField(Request, "seat_payload")) {
+        const Payload = @FieldType(Request, "seat_payload");
+        if (comptime @hasField(Payload, "reach")) {
+            r.seat_payload.reach = 0;
+            return;
+        }
+    }
+    r.reach = 0;
+}
+
 /// Whole-request seat take for models whose `Request` owns its full KV/history state inline:
-/// swaps `r` with `seats[i].req` while keeping `logits_fixed`/`logits_turn` pinned to the slot request.
+/// when `Request` defines `seat_payload`, swaps only `seat_payload` so every slot-pinned field
+/// (`logits_fixed`, `logits_turn`, `mrope_ctx`, `ablation`, `tp_led`, etc.) stays pinned to `r`
+/// structurally; otherwise falls back to swapping `Request` while pinning `logits_fixed`/`logits_turn`.
 pub fn swapTake(
     comptime Request: type,
     comptime Model: type,
@@ -200,27 +221,32 @@ pub fn swapTake(
     i: usize,
 ) void {
     const seat = &seats[i];
-    std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and bound != r);
+    std.debug.assert(seat.holder == null and r.seat == null and reqPos(Request, r) == 0 and bound != r);
     seat_clock.* += 1;
     seat.used = seat_clock.*;
     seat.holder = r;
     seat.cached_bytes = null;
-    std.mem.swap(Request, r, &seat.req);
-    // Logits rings belong to the slot's Request, never to the parked seat: a cancelled slot's
-    // Generator may still hold a pending logits view until cleanup/deinit.
-    std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-    std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    if (comptime @hasField(Request, "seat_payload")) {
+        std.mem.swap(@FieldType(Request, "seat_payload"), &r.seat_payload, &seat.req.seat_payload);
+    } else {
+        std.mem.swap(Request, r, &seat.req);
+        // Logits rings belong to the slot's Request, never to the parked seat: a cancelled slot's
+        // Generator may still hold a pending logits view until cleanup/deinit.
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    }
     seat.req.seat = @intCast(i);
     seat.req.model = null;
     r.seat = @intCast(i);
     r.model = m;
     r.pending_turn = .{};
     // Never carry the evicted conversation's `reach` into the new request's lookup.
-    r.reach = 0;
+    clearReqReach(Request, r);
 }
 
 /// Whole-request seat park matching `swapTake`: parks `r`'s state back on its seat and restores the empty
-/// slot request while keeping `logits_fixed`/`logits_turn` pinned to `r`.
+/// slot request. When `Request` defines `seat_payload`, swaps only `seat_payload` so slot-pinned fields
+/// never cross onto the parked seat; otherwise swaps `Request` while keeping `logits_fixed`/`logits_turn` pinned.
 pub fn swapPark(
     comptime Request: type,
     comptime Arr: type,
@@ -234,15 +260,19 @@ pub fn swapPark(
     if (bound.* == r) bound.* = null;
     seat.holder = null;
     seat.cached_bytes = null;
-    if (r.pos > 0) {
+    if (reqPos(Request, r) > 0) {
         seat_clock.* += 1;
         seat.used = seat_clock.*;
     } else {
         seat.turn = .{};
     }
-    std.mem.swap(Request, r, &seat.req);
-    std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
-    std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    if (comptime @hasField(Request, "seat_payload")) {
+        std.mem.swap(@FieldType(Request, "seat_payload"), &r.seat_payload, &seat.req.seat_payload);
+    } else {
+        std.mem.swap(Request, r, &seat.req);
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+    }
     seat.req.model = null;
     seat.req.pending_turn = .{};
     r.pending_turn = .{};
@@ -3910,6 +3940,75 @@ test "Seat/Lent/swapTake/swapPark/ScopedOptBool preserve logits pins, borrow res
     try t.expectEqual(@as(?bool, true), m.rows_lm_head_nax);
     g.end();
     try t.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
+}
+
+test "swapTake/swapPark with seat_payload swaps only SeatPayload and keeps all slot-pinned fields untouched" {
+    const t = std.testing;
+    const Fixtures = struct {
+        const SeatPayload = struct {
+            pos: usize = 0,
+            reach: usize = 0,
+            kv_gen: u64 = 0,
+        };
+        const PayloadModel = struct {
+            bound: ?*PayloadReq = null,
+            seat_clock: u64 = 0,
+            seats: [1]Seat(PayloadReq) = .{.{ .req = .{ .seat = 0 } }},
+        };
+        const PayloadReq = struct {
+            model: ?*PayloadModel = null,
+            seat: ?u8 = null,
+            pending_turn: Turn = .{},
+            logits_fixed: [2]?u32 = .{ null, null },
+            logits_turn: u1 = 0,
+            mrope_token: u64 = 0,
+            ablation_id: u32 = 0,
+            tp_led: bool = false,
+            seat_payload: SeatPayload = .{},
+        };
+    };
+
+    var m: Fixtures.PayloadModel = .{};
+    m.seats[0].req.seat_payload = .{ .pos = 12, .reach = 77, .kv_gen = 999 };
+    m.seats[0].req.mrope_token = 0xaaaa;
+    m.seats[0].req.ablation_id = 5;
+
+    var r: Fixtures.PayloadReq = .{
+        .logits_fixed = .{ 21, 22 },
+        .logits_turn = 1,
+        .mrope_token = 0xbeef,
+        .ablation_id = 42,
+        .tp_led = true,
+    };
+
+    swapTake(Fixtures.PayloadReq, Fixtures.PayloadModel, u32, &m.seats, &m.seat_clock, m.bound, &m, &r, 0);
+    // Swapped payload moves into r; reach is cleared.
+    try t.expectEqual(@as(usize, 12), r.seat_payload.pos);
+    try t.expectEqual(@as(usize, 0), r.seat_payload.reach);
+    try t.expectEqual(@as(u64, 999), r.seat_payload.kv_gen);
+    try t.expectEqual(@as(usize, 0), m.seats[0].req.seat_payload.pos);
+    // Slot-pinned fields never moved onto the parked seat or changed on r.
+    try t.expectEqual([2]?u32{ 21, 22 }, r.logits_fixed);
+    try t.expectEqual(@as(u1, 1), r.logits_turn);
+    try t.expectEqual(@as(u64, 0xbeef), r.mrope_token);
+    try t.expectEqual(@as(u32, 42), r.ablation_id);
+    try t.expect(r.tp_led);
+    try t.expectEqual(@as(u64, 0xaaaa), m.seats[0].req.mrope_token);
+    try t.expectEqual(@as(u32, 5), m.seats[0].req.ablation_id);
+    try t.expect(!m.seats[0].req.tp_led);
+
+    r.seat_payload.pos = 30;
+    r.seat_payload.kv_gen = 1234;
+    swapPark(Fixtures.PayloadReq, u32, &m.seats, &m.seat_clock, &m.bound, &r);
+    try t.expectEqual(@as(?u8, null), r.seat);
+    try t.expectEqual(@as(usize, 0), r.seat_payload.pos);
+    try t.expectEqual(@as(usize, 30), m.seats[0].req.seat_payload.pos);
+    try t.expectEqual(@as(u64, 1234), m.seats[0].req.seat_payload.kv_gen);
+    // Slot-pinned fields remain intact on r after parking.
+    try t.expectEqual([2]?u32{ 21, 22 }, r.logits_fixed);
+    try t.expectEqual(@as(u64, 0xbeef), r.mrope_token);
+    try t.expectEqual(@as(u32, 42), r.ablation_id);
+    try t.expect(r.tp_led);
 }
 
 test "PointPrefix.Live.publishWithChain preserves sole pre-media anchor across post-image checkpoint saturation" {

@@ -145,10 +145,11 @@ test "cross-thread LoadRequest/LoadAttempt error name handoff resists stale call
     try std.testing.expectEqualStrings("ActualServeLoadError", entry.error_name.?);
 }
 
-test "ArchVTable.state.init_request cleans up allocated request on SlotRequest.create OOM" {
+test "ArchVTable.state.slot_request.init_request cleans up allocated request on SlotRequest.create OOM" {
     if (comptime !@hasField(arch_meta.Tag, "mistral5")) return;
     const vt = arch_vtable.getOpt(.mistral5) orelse return;
-    const init_req = vt.state.init_request orelse return;
+    const sr_ops = vt.state.slot_request orelse return;
+    const init_req = sr_ops.init_request orelse return;
     const fixture_json = (@import("arch/chat_vtable.zig").getOpt(.mistral5) orelse return).fixture_config orelse return;
 
     var cfg = try model_parse.parseConfigFromJson(std.testing.allocator, fixture_json);
@@ -730,17 +731,17 @@ test "vtable_builder.buildState.ctx_for_slot does not leak foreign request_ptr o
     const dst_tag = tags[0];
     const foreign_tag = tags[1];
     const st = comptime vtable_builder.buildState(dst_tag, FakeMod);
-    const ctx_for_slot = st.ctx_for_slot.?;
+    const ctx_for_slot = st.slot_request.?.ctx_for_slot;
 
     var own_req = try handles.SlotRequest.create(dst_tag, std.testing.allocator, DummyReq{ .offset = 5 });
     defer own_req.deinit();
     const own_ctx = ctx_for_slot(&own_req);
-    try std.testing.expectEqual(@as(?*anyopaque, own_req.ptr), own_ctx.request_ptr);
+    try std.testing.expectEqual(@as(?*handles.SlotRequestOpaque, own_req.ptr), own_ctx.request_ptr);
 
     var foreign_req = try handles.SlotRequest.create(foreign_tag, std.testing.allocator, DummyReq{ .offset = 9 });
     defer foreign_req.deinit();
     const foreign_ctx = ctx_for_slot(&foreign_req);
-    try std.testing.expectEqual(@as(?*anyopaque, null), foreign_ctx.request_ptr);
+    try std.testing.expectEqual(@as(?*handles.SlotRequestOpaque, null), foreign_ctx.request_ptr);
     try std.testing.expectEqual(@as(?*DummyReq, null), foreign_ctx.get(FakeMod.Ctx).?.request);
 }
 

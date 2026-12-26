@@ -567,13 +567,11 @@ test "mistral5 dynamic vision: hasVisionWeights, visionAttachBytes (FAST8 vs BF1
     // 1. MediaVTable dynamic hooks: host table registers zero-I/O hooks, full table registers all 4 dynamic hooks.
     const host_vt = vtable.get(.mistral5);
     try t.expect(host_vt.config.facts.tp_vision_rank0_only);
-    try t.expect(host_vt.media.has_vision_weights != null);
-    try t.expect(host_vt.media.vision_attach_bytes != null);
+    try t.expect(host_vt.media.dynamic_vision != null);
     const full_vt = comptime vtable_builder.build(.mistral5, arch_mod, &.{});
-    try t.expect(full_vt.media.has_vision_weights != null);
-    try t.expect(full_vt.media.vision_attach_bytes != null);
-    try t.expect(full_vt.media.attach_tower != null);
-    try t.expect(full_vt.media.init_dry_tower_for_plan != null);
+    const full_dv = full_vt.media.dynamic_vision orelse return error.TestUnexpectedResult;
+    try t.expect(full_dv.attach_tower != null);
+    try t.expect(full_dv.init_dry_tower_for_plan != null);
     try t.expect(full_vt.media.tower_make_media != null);
     try t.expect(full_vt.media.tower_encode_into != null);
     try t.expect(full_vt.media.tower_writes_media != null);

@@ -132,6 +132,14 @@ pub const FlagsVTable = struct {
     command: ?config_types.FlagCommandEntry = null,
 };
 
+pub const SlotRequestOps = struct {
+    init_request: ?*const fn (std.mem.Allocator, *const ModelConfig) err_name.Result(?handles.SlotRequest) = null,
+    ctx_for_slot: *const fn (*handles.SlotRequest) handles.CtxBox,
+    request_of_ctx: *const fn (*const handles.CtxBox) ?handles.RequestRef,
+    request_ablated: ?*const fn (*const handles.SlotRequestOpaque) bool = null,
+    stamp_request: ?*const fn (*handles.SlotRequestOpaque, ?ablation.Active, [32]u8) void = null,
+};
+
 pub const StateVTable = struct {
     ctx_of: ?*const fn (*handles.StateBox) handles.CtxBox = null,
     runs_own_model: ?*const fn (*const handles.StateBox) bool = null,
@@ -170,20 +178,31 @@ pub const StateVTable = struct {
     init_state: ?*const fn (*handles.StateBox, InitArgs) err_name.Result(?trunk_types.ExpertStreamPartsOpaque) = null,
     head_shortlist: ?*const fn (*const TrunkOpaque, mlx.mlx_array) err_name.Result(?mlx.mlx_array) = null,
     consume_kv_offload_cold_round: ?*const fn (*handles.StateBox) bool = null,
-    keeps_request: bool = false,
-    init_request: ?*const fn (std.mem.Allocator, *const ModelConfig) err_name.Result(?handles.SlotRequest) = null,
-    ctx_for_slot: ?*const fn (*handles.SlotRequest) handles.CtxBox = null,
-    request_of_ctx: ?*const fn (*const handles.CtxBox) ?handles.RequestRef = null,
-    request_ablated: ?*const fn (*const anyopaque) bool = null,
-    stamp_request: ?*const fn (*anyopaque, ?ablation.Active, [32]u8) void = null,
+    slot_request: ?SlotRequestOps = null,
+
+    pub fn keepsRequest(self: StateVTable) bool {
+        return self.slot_request != null;
+    }
 };
 
 pub const QsaKeyAppendPlan = prefix_vtable.QsaKeyAppendPlan;
 pub const PrefixAuxVTable = prefix_vtable.PrefixAuxVTable;
 pub const PrefixDiskVTable = prefix_vtable.PrefixDiskVTable;
 
+/// Non-null capability bundle for architectures owning live prefix restore state (`PrefixTypes.State != void`).
+pub const PrefixStateOps = struct {
+    reset: *const fn (*handles.PrefixStateOpaque) void,
+    state_digest: *const fn (*handles.PrefixStateOpaque, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) err_name.Result(void),
+    live_variant: ?*const fn (*handles.PrefixStateOpaque) bool = null,
+    check_lent: ?*const fn (*handles.PrefixStateOpaque) err_name.Result(void) = null,
+    handover: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, mlx.mlx_stream) void = null,
+    rollback_live: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_types.MediaLimits, ?pc_abi.RamMatch) ?pc_abi.LookupResult = null,
+    plan_disk_restore: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *handles.PrefixStateOpaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits) ?pc_abi.LookupResult = null,
+    restore_disk: *const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *handles.PrefixStateOpaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits, mlx.mlx_stream) ?pc_abi.LookupResult,
+    restore_entry: *const fn (*pc_abi.HotPrefixCacheOpaque, *handles.PrefixStateOpaque, *pc_abi.EntryOpaque, usize, []const u32) err_name.Result(usize),
+};
+
 pub const PrefixVTable = struct {
-    owns_state: bool = false,
     has_cache_state: bool = false,
     restore_point_model: ?*const fn (*TrunkOpaque) bool = null,
     ram_backing: ?*const fn (*TrunkOpaque) traits.RamBacking = null,
@@ -202,16 +221,8 @@ pub const PrefixVTable = struct {
     commit_kv_offload_sidecar: ?*const fn (*TrunkOpaque, *KVCache, ?*const KVCache, usize, *kv_disk_types.DiskTierOpaque, u64, usize, mlx.mlx_stream) void = null,
     restore_kv_offload_sidecar: ?*const fn (*TrunkOpaque, *KVCache, ?[]trunk_types.SSMCacheEntry, ?*KVCache, *kv_disk_types.DiskTierOpaque, u64, usize, usize, mlx.mlx_stream) err_name.Result(bool) = null,
 
-    // Type-erased State hooks (`*anyopaque` -> arch's `PrefixTypes.State` pointer).
-    reset: ?*const fn (*anyopaque) void = null,
-    state_digest: ?*const fn (*anyopaque, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) err_name.Result(void) = null,
-    live_variant: ?*const fn (*anyopaque) bool = null,
-    check_lent: ?*const fn (*anyopaque) err_name.Result(void) = null,
-    handover: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, mlx.mlx_stream) void = null,
-    rollback_live: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_types.MediaLimits, ?pc_abi.RamMatch) ?pc_abi.LookupResult = null,
-    plan_disk_restore: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *anyopaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits) ?pc_abi.LookupResult = null,
-    restore_disk: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *kv_disk_types.DiskTierOpaque, *anyopaque, *KVCache, usize, []const u32, bool, kv_disk_types.MediaLimits, mlx.mlx_stream) ?pc_abi.LookupResult = null,
-    restore_entry: ?*const fn (*pc_abi.HotPrefixCacheOpaque, *anyopaque, *pc_abi.EntryOpaque, usize, []const u32) err_name.Result(usize) = null,
+    // Type-erased State capability bundle (`*handles.PrefixStateOpaque` -> arch's `PrefixTypes.State`).
+    state: ?PrefixStateOps = null,
 
     // Type-erased CacheState hook.
     live_record: ?*const fn (*const anyopaque, usize) ?traits.LiveRecord = null,
@@ -226,31 +237,18 @@ pub const PrefixVTable = struct {
 
     aux: ?*const PrefixAuxVTable = null,
     disk: ?*const PrefixDiskVTable = null,
+
+    pub fn ownsState(self: PrefixVTable) bool {
+        return self.state != null;
+    }
 };
 
-pub const DrafterVTable = struct {
-    has_head: bool = false,
-    has_cache: bool = false,
-    kinds: []const spec_types.Kind = &.{},
-    head_kind: ?spec_types.Kind = null,
-    uses_drafter_rounds: bool = false,
-    batches_head_rows: bool = false,
-    head_of: ?*const fn (*TrunkOpaque, bool, ?*anyopaque) ?*TrunkOpaque = null,
+pub const DraftHeadOps = struct {
+    head_of: *const fn (*TrunkOpaque, bool, ?*anyopaque) ?*TrunkOpaque,
     lookup_only: ?*const fn (*TrunkOpaque) bool = null,
     module_owned: ?*const fn (*TrunkOpaque) bool = null,
     destroy_head: ?*const fn (*TrunkOpaque, std.mem.Allocator) void = null,
     make_cache: ?*const fn (*TrunkOpaque, std.mem.Allocator) err_name.Result(handles.DraftCacheHandle) = null,
-    cache_activate: ?*const fn (*const handles.DraftCacheHandle) void = null,
-    cache_step: ?*const fn (*const handles.DraftCacheHandle) usize = null,
-    cache_kv: ?*const fn (*const handles.DraftCacheHandle) ?*KVCache = null,
-    cache_head: ?*const fn (*const handles.DraftCacheHandle) ?*TrunkOpaque = null,
-    cache_truncate: ?*const fn (*handles.DraftCacheHandle, usize, mlx.mlx_stream) err_name.Result(void) = null,
-    cache_deinit: ?*const fn (*handles.DraftCacheHandle) void = null,
-    cache_append_eval_arrays: ?*const fn (*const handles.DraftCacheHandle, mlx.mlx_vector_array) void = null,
-    cache_rebuilt_from_tail: bool = false,
-    cache_position_drift: ?*const fn (*const handles.DraftCacheHandle, usize) i64 = null,
-    cache_reserve: ?*const fn (*const handles.DraftCacheHandle, trunk_types.Hold, mlx.mlx_stream) err_name.Result(void) = null,
-    cache_reseed_after_forced_commit: ?*const fn (*const handles.DraftCacheHandle) err_name.Result(bool) = null,
     forward: ?*const fn (*TrunkOpaque, *TrunkOpaque, *handles.DraftCacheHandle, mlx.mlx_array, mlx.mlx_array, c_int, mtp_types.StepWant, ?mtp_types.MropeContext, ?[]const u32) err_name.Result(mtp_types.StepOut) = null,
     append_history: ?*const fn (*TrunkOpaque, *TrunkOpaque, *handles.DraftCacheHandle, []const u32, mlx.mlx_array, c_int, ?mtp_types.MropeContext, std.mem.Allocator) err_name.Result(void) = null,
     forward_batched_step: ?*const fn (*TrunkOpaque, *TrunkOpaque, []const *const handles.DraftCacheHandle, []const spec_types.MtpBatchRowView, u32, u32, mtp_types.StepWant, []mtp_types.StepOut) err_name.Result(void) = null,
@@ -262,10 +260,53 @@ pub const DrafterVTable = struct {
     ev_seed: ?*const fn (*TrunkOpaque) ?spec_types.EvSeed = null,
     set_ev_seed: ?*const fn (*TrunkOpaque, [mtp_types.MAX_DEPTH]f32, u32) void = null,
     local_history_window: ?*const fn (*TrunkOpaque, *const TrunkOpaque) ?spec_types.LocalHistoryWindow = null,
+};
+
+pub const DraftCacheOps = struct {
+    activate: *const fn (*const handles.DraftCacheHandle) void,
+    step: *const fn (*const handles.DraftCacheHandle) usize,
+    kv: *const fn (*const handles.DraftCacheHandle) ?*KVCache,
+    head: ?*const fn (*const handles.DraftCacheHandle) ?*TrunkOpaque = null,
+    truncate: *const fn (*handles.DraftCacheHandle, usize, mlx.mlx_stream) err_name.Result(void),
+    deinit: *const fn (*handles.DraftCacheHandle) void,
+    append_eval_arrays: *const fn (*const handles.DraftCacheHandle, mlx.mlx_vector_array) void,
+    rebuilt_from_tail: bool = false,
+    position_drift: ?*const fn (*const handles.DraftCacheHandle, usize) i64 = null,
+    reserve: *const fn (*const handles.DraftCacheHandle, trunk_types.Hold, mlx.mlx_stream) err_name.Result(void),
+    reseed_after_forced_commit: ?*const fn (*const handles.DraftCacheHandle) err_name.Result(bool) = null,
+};
+
+pub const DrafterVTable = struct {
+    kinds: []const spec_types.Kind = &.{},
+    head_kind: ?spec_types.Kind = null,
+    uses_drafter_rounds: bool = false,
+    batches_head_rows: bool = false,
+    head: ?DraftHeadOps = null,
+    cache: ?DraftCacheOps = null,
     drafter_diag: ?*const fn () spec_leaf.Diag = null,
     stage_block: ?*const fn (*const TrunkOpaque) u32 = null,
     solo_cost_priors: ?*const fn (*const TrunkOpaque) ?spec_cost.SoloCostPriors = null,
     test_loop_cost_priors: ?*const fn () err_name.Result(void) = null,
+
+    pub fn hasHead(self: DrafterVTable) bool {
+        return self.head != null;
+    }
+
+    pub fn hasCache(self: DrafterVTable) bool {
+        return self.cache != null;
+    }
+};
+
+/// Dynamic on-demand vision capability bundle (`has_vision_weights` + `vision_attach_bytes` + attach/dry-plan hooks).
+pub const DynamicVisionOps = struct {
+    /// Zero-I/O check against the open `CheckpointCatalog` for whether the pack ships vision weights.
+    has_vision_weights: *const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig) bool,
+    /// Peak attach bytes `B_attach` (weights + BF16 upcast / attach scratch) for dynamic vision mode.
+    vision_attach_bytes: *const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig, bool) ?u64,
+    /// Dynamic on-demand tower attach (null in CPU-only `buildHost` tables; non-null in full arch builds).
+    attach_tower: ?*const fn (std.Io, std.mem.Allocator, []const u8, ModelConfig) err_name.Result(*anyopaque) = null,
+    /// Zero-weight dry tower for load-time Cooler encode-plan recording when dynamic vision is detached.
+    init_dry_tower_for_plan: ?*const fn (std.mem.Allocator, ModelConfig) err_name.Result(*anyopaque) = null,
 };
 
 pub const MediaVTable = struct {
@@ -274,16 +315,7 @@ pub const MediaVTable = struct {
     preproc: *const fn (*const ModelConfig) chat.VisionPreproc,
     init_tower: *const fn (std.mem.Allocator, ModelConfig, *model_weights_types.WeightsOpaque) err_name.Result(*anyopaque),
     deinit_tower: *const fn (*anyopaque, std.mem.Allocator) void,
-    /// Optional zero-I/O check against the open `CheckpointCatalog` for whether the pack ships vision weights.
-    /// Null on un-migrated arches (treated as `true` so existing loads fall back to `init_tower` error handling).
-    has_vision_weights: ?*const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig) bool = null,
-    /// Optional peak attach bytes `B_attach` (weights + BF16 upcast / attach scratch) for dynamic vision mode.
-    vision_attach_bytes: ?*const fn (*const catalog_mod.CheckpointCatalog, *const ModelConfig, bool) ?u64 = null,
-    /// Optional dynamic on-demand tower attach (arch loads vision-only weights via unpinned loader and owns them
-    /// inside its `Tower`, freeing them inside `deinit_tower` so `media.o` never imports `model_weights.zig` for attach).
-    attach_tower: ?*const fn (std.Io, std.mem.Allocator, []const u8, ModelConfig) err_name.Result(*anyopaque) = null,
-    /// Optional zero-weight dry tower for load-time Cooler encode-plan recording when dynamic vision is detached.
-    init_dry_tower_for_plan: ?*const fn (std.mem.Allocator, ModelConfig) err_name.Result(*anyopaque) = null,
+    dynamic_vision: ?DynamicVisionOps = null,
     tower_own_stream: ?*const fn (*const anyopaque) ?mlx.mlx_stream = null,
     tower_forward: *const fn (*anyopaque, mlx.mlx_array, u32, u32) err_name.Result(mlx.mlx_array),
     tower_writes_media: ?*const fn (*const anyopaque) bool = null,
@@ -300,10 +332,8 @@ pub const MediaVTable = struct {
     mrope_positions: ?*const fn (std.mem.Allocator, []const u32, []const chat.ImageData, []const chat.VideoData, *const ModelConfig) err_name.Result(config_types.Mrope) = null,
     plan_image: ?*const fn (chat.VisionPreproc, u32, u32) ?config_types.ImagePlan = null,
     resize: ?*const fn (chat.VisionPreproc, u32, u32, u32) vision_common.Resized = null,
-    has_decode_image: bool = false,
     decode_image: ?*const fn (std.mem.Allocator, []const u8, u32, u32, chat.VisionPreproc) ?chat.ImageData = null,
     normalize_chw: ?*const fn (std.mem.Allocator, chat.VisionPreproc, []f32, []const u8, u32, u32, u32, u32, u32) err_name.Result(void) = null,
-    has_video_resize: bool = false,
     video_resize: ?*const fn (chat.VisionPreproc, u32, u32, u32, u32) ?vision_common.Resized = null,
     test_config: ?*const fn () ModelConfig = null,
     quant_group_at_load: ?*const fn ([]const u8, bool, []const u64) ?u32 = null,
@@ -440,17 +470,18 @@ pub const max_mtp_markers: usize = 32;
 pub const max_loop_catalog: usize = 64;
 
 pub fn prefixEntryOf(vt: *const ArchVTable) prefix_vtable.PrefixEntry {
+    const st = vt.prefix.state;
     return .{
         .tag = vt.tag,
         .adopt_spec_head = vt.prefix.adopt_spec_head,
-        .reset = vt.prefix.reset,
-        .live_variant = vt.prefix.live_variant,
-        .check_lent = vt.prefix.check_lent,
-        .handover = vt.prefix.handover,
-        .rollback_live = vt.prefix.rollback_live,
-        .plan_disk_restore = vt.prefix.plan_disk_restore,
-        .restore_disk = vt.prefix.restore_disk,
-        .restore_entry = vt.prefix.restore_entry,
+        .reset = if (st) |s| s.reset else null,
+        .live_variant = if (st) |s| s.live_variant else null,
+        .check_lent = if (st) |s| s.check_lent else null,
+        .handover = if (st) |s| s.handover else null,
+        .rollback_live = if (st) |s| s.rollback_live else null,
+        .plan_disk_restore = if (st) |s| s.plan_disk_restore else null,
+        .restore_disk = if (st) |s| s.restore_disk else null,
+        .restore_entry = if (st) |s| s.restore_entry else null,
         .live_record = vt.prefix.live_record,
         .aux = vt.prefix.aux,
         .disk = vt.prefix.disk,
@@ -497,7 +528,7 @@ pub fn registerAll(vts: []const *const ArchVTable) void {
     tbl.* = .{};
 
     for (vts) |vt| {
-        const idx: usize = @intFromEnum(vt.tag);
+        const idx: usize = @backingInt(vt.tag);
         tbl.entries[idx] = vt;
         if (tbl.prefix_aux == null and vt.prefix.aux != null) tbl.prefix_aux = vt.prefix.aux;
         if (tbl.prefix_disk == null and vt.prefix.disk != null) tbl.prefix_disk = vt.prefix.disk;
@@ -505,7 +536,7 @@ pub fn registerAll(vts: []const *const ArchVTable) void {
 
     // Build deterministic enum-order slice + aggregated tables.
     inline for (comptime std.meta.tags(Tag)) |t| {
-        if (tbl.entries[@intFromEnum(t)]) |vt| {
+        if (tbl.entries[@backingInt(t)]) |vt| {
             tbl.ordered[tbl.count] = vt;
             tbl.prefix_entries[tbl.count] = prefixEntryOf(vt);
             tbl.count += 1;
@@ -526,7 +557,7 @@ pub fn registerAll(vts: []const *const ArchVTable) void {
 
     // Aliases follow `meta.gate_order` to preserve `sushi list` / `--help` ordering.
     inline for (comptime meta.gate_order) |t| {
-        if (tbl.entries[@intFromEnum(t)]) |vt| {
+        if (tbl.entries[@backingInt(t)]) |vt| {
             for (vt.config.aliases) |al| {
                 if (tbl.aliases_len < max_aliases) {
                     tbl.aliases[tbl.aliases_len] = al;
@@ -577,12 +608,12 @@ fn ensureRegisteredSlow() *const Table {
 
 /// Returns the registered `ArchVTable` for `tag`.
 pub fn get(tag: Tag) *const ArchVTable {
-    return tablePtr().entries[@intFromEnum(tag)] orelse @panic("unregistered arch vtable");
+    return tablePtr().entries[@backingInt(tag)] orelse @panic("unregistered arch vtable");
 }
 
 /// Returns the registered `ArchVTable` for `tag`, or null if not registered.
 pub fn getOpt(tag: Tag) ?*const ArchVTable {
-    return tablePtr().entries[@intFromEnum(tag)];
+    return tablePtr().entries[@backingInt(tag)];
 }
 
 /// Returns every registered `ArchVTable` in `meta.Tag` order.

@@ -756,12 +756,14 @@ pub fn served(c: *const ModelConfig) ablation.Served {
 
 pub fn requestAblated(request: *const ?SlotRequest) bool {
     const req = if (request.*) |*r| r else return false;
-    const f = vtable.get(req.tag).state.request_ablated orelse return false;
+    const sr = vtable.get(req.tag).state.slot_request orelse return false;
+    const f = sr.request_ablated orelse return false;
     return f(req.ptr);
 }
 
 pub fn stamp(req: *SlotRequest, active: ?ablation.Active, session: [32]u8) void {
-    if (vtable.get(req.tag).state.stamp_request) |f| f(req.ptr, active, session);
+    const sr = vtable.get(req.tag).state.slot_request orelse return;
+    if (sr.stamp_request) |f| f(req.ptr, active, session);
 }
 
 // ============================================================================
@@ -1027,19 +1029,19 @@ pub fn consumeKvOffloadColdRound(s: *State) bool {
 }
 
 pub fn keepsRequest(tag: Tag) bool {
-    return vtable.get(tag).state.keeps_request;
+    return vtable.get(tag).state.keepsRequest();
 }
 
 pub fn requestOf(ctx: *const ForwardCtx) ?RequestRef {
     const tag = ctx.arch_ctx.tag orelse return null;
-    const f = vtable.get(tag).state.request_of_ctx orelse return null;
-    return f(&ctx.arch_ctx);
+    const sr = vtable.get(tag).state.slot_request orelse return null;
+    return sr.request_of_ctx(&ctx.arch_ctx);
 }
 
 pub fn ctxForSlot(request: ?*SlotRequest) Ctx {
     const r = request orelse return .{};
-    const f = vtable.get(r.tag).state.ctx_for_slot orelse return .{};
-    return f(r);
+    const sr = vtable.get(r.tag).state.slot_request orelse return .{};
+    return sr.ctx_for_slot(r);
 }
 
 // ============================================================================
