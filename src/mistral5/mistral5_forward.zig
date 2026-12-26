@@ -419,7 +419,12 @@ const Block = struct {
 
     /// Shortcut MoE TP overlap: launches the mixer AllReduce via `AsyncFlight`, immediately executes
     /// the pre-mixer routed experts on the GPU while RDMA flies, then lands the mixer result before
-    /// `shared_experts` reads the updated residual streams. Bit-exact with `mix()` + `moe()`.
+    /// `shared_experts` reads the updated residual streams. When `shouldSplitFfnAr` is active
+    /// (`SUSHI_M5_SPLIT_FFN_AR_MIN_ROWS`, default `5`; `0` keeps fused `[sp || rp]`), splits the
+    /// FFN collective into two overlapped flights (`rp_flight` behind `sharedPartial`, then
+    /// `sp_flight` behind `mixNormRotated + routed_expert_up_proj`), eliminating `concat`/`slice`/
+    /// `contiguous` and keeping `mix_flight` overlapped across separate passes. Bit-exact with
+    /// `mix()` + `moe()`.
     fn mixAndMoeOverlapped(self: *Block) !void {
         const shortcut = try self.readShortcut();
         var mix_flight = blk: {
@@ -438,6 +443,36 @@ const Block = struct {
         errdefer mix_flight.deinit();
 
         const rp = try self.routedPartial(shortcut, self.shortcut_rot, true);
+        const w = self.w.ffn.moe;
+        const lat_c: c_int = @intCast(self.c.moe.latent_dim);
+        const t_rows: usize = @intCast(api.getShape(shortcut)[0]);
+
+        if (shouldSplitFfnAr(t_rows, cachedSplitFfnArMinRows())) {
+            // Commit the routed-partial pass (zero dependency on `mix_flight`) and launch
+            // `rp_flight` so `mix_flight` overlaps 100% with `routedPartial` and `rp_flight`
+            // overlaps 100% with `sharedPartial`.
+            var rp_flight = try Flight.startSum(.{ .s = self.o.s }, rp.latent_bf16);
+            errdefer rp_flight.deinit();
+
+            const y_attn = try mix_flight.land(self.o);
+            try self.write(self.w.attention_connection, y_attn, null);
+
+            const sp = try self.sharedPartial();
+            var sp_flight = try Flight.startSum(.{ .s = self.o.s }, sp);
+            errdefer sp_flight.deinit();
+
+            const latent_sum_bf16 = try rp_flight.land(self.o);
+            const latent_sum_f32 = try self.o.cast(latent_sum_bf16, .float32);
+            const y = try self.o.own(try moe_mod.mixNormRotated(latent_sum_f32, rp.weights, w.routed_expert_norm, self.c.norm_eps, lat_c, 0, rp.rot_up));
+            const routed_out = try linearMaybeRotated(self.o, y, w.routed_expert_up_proj, rp.rot_up);
+            // Hand off `cast + mixNorm + up_proj` immediately so it runs on the GPU while
+            // `sp_flight` is in flight, before the next block's `wide_write_read` binds `shared_out`.
+            try api.engine.submit();
+
+            const shared_out = try sp_flight.land(self.o);
+            try self.write(self.w.ffn_connection.?, routed_out, shared_out);
+            return;
+        }
 
         const y_attn = try mix_flight.land(self.o);
         try self.write(self.w.attention_connection, y_attn, null);
@@ -446,9 +481,7 @@ const Block = struct {
         const packed_ar = try self.o.concat(&.{ sp, rp.latent_bf16 }, 1);
         const summed = try tp.sum(self.o, packed_ar);
 
-        const w = self.w.ffn.moe;
         const dim_c: c_int = @intCast(self.c.dim);
-        const lat_c: c_int = @intCast(self.c.moe.latent_dim);
         const shared_out = try self.o.contiguous(try self.o.slice(summed, 1, 0, dim_c));
         const latent_sum_bf16 = try self.o.contiguous(try self.o.slice(summed, 1, dim_c, dim_c + lat_c));
         const latent_sum_f32 = try self.o.cast(latent_sum_bf16, .float32);
@@ -534,6 +567,32 @@ fn readoutStreams(streams: Arr, pending: *?wide.PendingWrite, final: wide.Read, 
     return wide.wideResidualReadout(streams, final);
 }
 
+const default_split_ffn_ar_min_rows: u32 = 5;
+
+fn parseSplitFfnArMinRows(raw: ?[]const u8) u32 {
+    const text = raw orelse return default_split_ffn_ar_min_rows;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return default_split_ffn_ar_min_rows;
+    return std.fmt.parseInt(u32, trimmed, 10) catch default_split_ffn_ar_min_rows;
+}
+
+fn cachedSplitFfnArMinRows() u32 {
+    const Cache = struct {
+        var loaded: std.atomic.Value(bool) = .init(false);
+        var val: std.atomic.Value(u32) = .init(default_split_ffn_ar_min_rows);
+    };
+    if (!Cache.loaded.load(.acquire)) {
+        const raw: ?[]const u8 = if (std.c.getenv("SUSHI_M5_SPLIT_FFN_AR_MIN_ROWS")) |p| std.mem.span(p) else null;
+        Cache.val.store(parseSplitFfnArMinRows(raw), .release);
+        Cache.loaded.store(true, .release);
+    }
+    return Cache.val.load(.acquire);
+}
+
+fn shouldSplitFfnAr(t_rows: usize, min_rows: u32) bool {
+    return min_rows > 0 and t_rows >= min_rows;
+}
+
 /// Nearest-32 balanced microbatch split for `runTwoMicrobatch` (`total_rows >= 256`).
 /// Keeping `|len_a - len_b| <= 31` keeps both microbatches in the same 1/16-octave pool size
 /// classes and avoids an extra 128-row `tgnax` pad tile on the tail microbatch (e.g. `4598 -> 2304 + 2294`).
@@ -541,21 +600,53 @@ fn twoMicrobatchSplit(total_rows: usize) usize {
     return ((total_rows / 2) + 16) & ~@as(usize, 31);
 }
 
+fn maxPair1Hidden(blocks: []const W.BlockW, c: *const cfg.Config) u32 {
+    var max_h: u32 = 0;
+    var has_streamed = false;
+    for (blocks) |b| {
+        if (b.ffn != .moe) continue;
+        switch (b.ffn.moe.bank) {
+            .pair1 => |bank| {
+                const eff_h = @max(bank.max_h, bank.canonical_h);
+                if (eff_h > 0) max_h = @max(max_h, @as(u32, @intCast(eff_h)));
+            },
+            .streamed => has_streamed = true,
+            else => {},
+        }
+    }
+    if (max_h == 0 and has_streamed) {
+        if (c.pack) |p| {
+            if (p.expert_format == .pair1) max_h = c.moe.expert_hidden_dim;
+        }
+    }
+    return max_h;
+}
+
 /// Reusable per-layer free-pool cap during wide prefill so `trimFreeAbove` evicts genuine dead
-/// one-shot size-class sprawl without discarding active layer scratch (`in_proj`, `gdp_z`, `p1`/`ragged`)
-/// that the next block immediately re-allocates via blocking `MTLDevice.newBufferWithLength:`.
+/// one-shot size-class sprawl without discarding active layer scratch (`in_proj`, `gdp_z`, `p1`/`ragged`,
+/// including PAIR1's FP32 `up` + INT8 `mid` buffers) that the next block immediately re-allocates via
+/// blocking `MTLDevice.newBufferWithLength:`.
 /// Strictly preserves explicit `SUSHI_OFFLEDGER_POOL_KEEP_MB=0` and respects live `pool_limit`.
-fn layerPoolKeepBytes(base_keep: u64, total_rows: usize, c: *const cfg.Config, two_mb: bool, pool_limit: ?u64) u64 {
+fn layerPoolKeepBytes(
+    base_keep: u64,
+    total_rows: usize,
+    c: *const cfg.Config,
+    max_pair1_h: u32,
+    two_mb: bool,
+    pool_limit: ?u64,
+) u64 {
     if (base_keep == 0) return 0;
     const mb_rows: u64 = @intCast(if (two_mb) (total_rows + 1) / 2 else total_rows);
     const gdp_heads: u64 = c.gdp.n_v_heads;
     const gdp_row_bytes: u64 = gdp_heads * (772 * 2 + 704 * 4);
+    const pair1_row_bytes: u64 = @as(u64, c.moe.top_k) * @as(u64, max_pair1_h) * 5;
     const moe_row_bytes: u64 = @as(u64, c.dim) * 8 +
         @as(u64, c.hidden_dim) * 4 +
-        @as(u64, c.moe.top_k) * @as(u64, c.moe.latent_dim) * 12;
+        @as(u64, c.moe.top_k) * @as(u64, c.moe.latent_dim) * 12 +
+        pair1_row_bytes;
     const est_single = mb_rows *| (gdp_row_bytes +| moe_row_bytes);
     const est = if (two_mb) est_single *| 2 else est_single;
-    const max_keep: u64 = 2048 << 20;
+    const max_keep: u64 = if (max_pair1_h > 0) (4096 << 20) else (2048 << 20);
     var keep = @min(@max(base_keep, est), max_keep);
     if (pool_limit) |limit| {
         keep = @min(keep, @max(base_keep, limit / 3));
@@ -577,7 +668,14 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
     const total_c: c_int = @intCast(total_rows);
     const trim_between_layers = total_rows >= 64 and !core.planActive();
     const keep_cap = if (trim_between_layers)
-        layerPoolKeepBytes(api.engine.offledgerPoolKeepBytes(), total_rows, &m.config, true, core.poolLimit())
+        layerPoolKeepBytes(
+            api.engine.offledgerPoolKeepBytes(),
+            total_rows,
+            &m.config,
+            maxPair1Hidden(m.weights.blocks, &m.config),
+            true,
+            core.poolLimit(),
+        )
     else
         0;
 
@@ -627,7 +725,7 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
         defer api.free(shortcut_rot_b);
 
         // 1. Microbatch A: land prev FFN_A + run mixer A -> launch mix_ar_a.
-        var mix_ar_a = blk: {
+        var mix_ar_a: ?Flight = blk: {
             var oa: Ops = .{ .s = m.s };
             defer oa.deinit();
             try landPendingFfn(&oa, streams_a, &pending_a, &pend_ffn_a, &m.config);
@@ -650,10 +748,10 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
             const mix_a = try ba.mixLocal(false);
             break :blk try Flight.startSum(.{ .s = m.s }, mix_a);
         };
-        errdefer mix_ar_a.deinit();
+        errdefer if (mix_ar_a) |*f| f.deinit();
 
         // 2. Microbatch B: land prev FFN_B + run mixer B (overlaps with mix_ar_a) -> launch mix_ar_b.
-        var mix_ar_b = blk: {
+        var mix_ar_b: ?Flight = blk: {
             var ob: Ops = .{ .s = m.s };
             defer ob.deinit();
             try landPendingFfn(&ob, streams_b, &pending_b, &pend_ffn_b, &m.config);
@@ -676,95 +774,105 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
             const mix_b = try bb.mixLocal(false);
             break :blk try Flight.startSum(.{ .s = m.s }, mix_b);
         };
-        errdefer mix_ar_b.deinit();
+        errdefer if (mix_ar_b) |*f| f.deinit();
 
-        // 3. Microbatch A: run pre-mixer routed MoE before landing `mix_ar_a`, then FFN_A -> launch `pend_ffn_a`.
-        {
-            var ofa: Ops = .{ .s = m.s };
-            defer ofa.deinit();
-            var ba: Block = .{
-                .o = &ofa,
-                .r = r,
-                .c = &m.config,
-                .stream = m.stream,
-                .shard = m.shard,
-                .streams = streams_a,
-                .w = weights,
-                .slot = slot,
-                .pending = &pending_a,
-            };
-            switch (spec.ffn) {
-                .none => {
-                    const y_attn_a = try mix_ar_a.land(&ofa);
-                    try ba.write(weights.attention_connection, y_attn_a, null);
-                },
-                .dense => {
-                    const y_attn_a = try mix_ar_a.land(&ofa);
-                    try ba.write(weights.attention_connection, y_attn_a, null);
-                    const dp = try ba.denseLocal();
-                    pend_ffn_a = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
-                },
-                .moe => {
-                    const rp = try ba.routedPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null, false);
-                    const y_attn_a = try mix_ar_a.land(&ofa);
-                    try ba.write(weights.attention_connection, y_attn_a, null);
-                    const sp = try ba.sharedPartial();
-                    const packed_ar = try ofa.concat(&.{ sp, rp.latent_bf16 }, 1);
-                    const mw = try Ops.share(rp.weights);
-                    errdefer api.free(mw);
-                    pend_ffn_a = .{
-                        .flight = try Flight.startSum(.{ .s = m.s }, packed_ar),
-                        .ffn_conn = weights.ffn_connection.?,
-                        .moe_w = weights.ffn.moe,
-                        .moe_weights = mw,
-                        .rot_up = rp.rot_up,
-                    };
-                },
+        if (spec.ffn == .none) {
+            // Defer both mixer collectives into `pend_ffn_{a,b}` so `mix_ar_b` stays in flight
+            // across the next layer's microbatch A mixer instead of landing early, returning
+            // `mix_b`'s source buffer to the pool while RDMA still reads it, and tripping a
+            // ~2.4 ms `fence_wait` on layer L+1 microbatch A.
+            std.debug.assert(pend_ffn_a == null and pend_ffn_b == null);
+            pend_ffn_a = .{ .flight = mix_ar_a.?, .ffn_conn = weights.attention_connection };
+            mix_ar_a = null;
+            pend_ffn_b = .{ .flight = mix_ar_b.?, .ffn_conn = weights.attention_connection };
+            mix_ar_b = null;
+        } else {
+            // 3. Microbatch A: run pre-mixer routed MoE before landing `mix_ar_a`, then FFN_A -> launch `pend_ffn_a`.
+            {
+                var ofa: Ops = .{ .s = m.s };
+                defer ofa.deinit();
+                var ba: Block = .{
+                    .o = &ofa,
+                    .r = r,
+                    .c = &m.config,
+                    .stream = m.stream,
+                    .shard = m.shard,
+                    .streams = streams_a,
+                    .w = weights,
+                    .slot = slot,
+                    .pending = &pending_a,
+                };
+                switch (spec.ffn) {
+                    .none => unreachable,
+                    .dense => {
+                        const y_attn_a = try mix_ar_a.?.land(&ofa);
+                        mix_ar_a = null;
+                        try ba.write(weights.attention_connection, y_attn_a, null);
+                        const dp = try ba.denseLocal();
+                        pend_ffn_a = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
+                    },
+                    .moe => {
+                        const rp = try ba.routedPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null, false);
+                        const y_attn_a = try mix_ar_a.?.land(&ofa);
+                        mix_ar_a = null;
+                        try ba.write(weights.attention_connection, y_attn_a, null);
+                        const sp = try ba.sharedPartial();
+                        const packed_ar = try ofa.concat(&.{ sp, rp.latent_bf16 }, 1);
+                        const mw = try Ops.share(rp.weights);
+                        errdefer api.free(mw);
+                        pend_ffn_a = .{
+                            .flight = try Flight.startSum(.{ .s = m.s }, packed_ar),
+                            .ffn_conn = weights.ffn_connection.?,
+                            .moe_w = weights.ffn.moe,
+                            .moe_weights = mw,
+                            .rot_up = rp.rot_up,
+                        };
+                    },
+                }
             }
-        }
 
-        // 4. Microbatch B: run pre-mixer routed MoE before landing `mix_ar_b`, then FFN_B -> launch `pend_ffn_b`.
-        {
-            var ofb: Ops = .{ .s = m.s };
-            defer ofb.deinit();
-            var bb: Block = .{
-                .o = &ofb,
-                .r = r,
-                .c = &m.config,
-                .stream = m.stream,
-                .shard = m.shard,
-                .streams = streams_b,
-                .w = weights,
-                .slot = slot,
-                .pending = &pending_b,
-            };
-            switch (spec.ffn) {
-                .none => {
-                    const y_attn_b = try mix_ar_b.land(&ofb);
-                    try bb.write(weights.attention_connection, y_attn_b, null);
-                },
-                .dense => {
-                    const y_attn_b = try mix_ar_b.land(&ofb);
-                    try bb.write(weights.attention_connection, y_attn_b, null);
-                    const dp = try bb.denseLocal();
-                    pend_ffn_b = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
-                },
-                .moe => {
-                    const rp = try bb.routedPartial(shortcut_b, if (shortcut_rot_b.ctx != null) shortcut_rot_b else null, false);
-                    const y_attn_b = try mix_ar_b.land(&ofb);
-                    try bb.write(weights.attention_connection, y_attn_b, null);
-                    const sp = try bb.sharedPartial();
-                    const packed_ar = try ofb.concat(&.{ sp, rp.latent_bf16 }, 1);
-                    const mw = try Ops.share(rp.weights);
-                    errdefer api.free(mw);
-                    pend_ffn_b = .{
-                        .flight = try Flight.startSum(.{ .s = m.s }, packed_ar),
-                        .ffn_conn = weights.ffn_connection.?,
-                        .moe_w = weights.ffn.moe,
-                        .moe_weights = mw,
-                        .rot_up = rp.rot_up,
-                    };
-                },
+            // 4. Microbatch B: run pre-mixer routed MoE before landing `mix_ar_b`, then FFN_B -> launch `pend_ffn_b`.
+            {
+                var ofb: Ops = .{ .s = m.s };
+                defer ofb.deinit();
+                var bb: Block = .{
+                    .o = &ofb,
+                    .r = r,
+                    .c = &m.config,
+                    .stream = m.stream,
+                    .shard = m.shard,
+                    .streams = streams_b,
+                    .w = weights,
+                    .slot = slot,
+                    .pending = &pending_b,
+                };
+                switch (spec.ffn) {
+                    .none => unreachable,
+                    .dense => {
+                        const y_attn_b = try mix_ar_b.?.land(&ofb);
+                        mix_ar_b = null;
+                        try bb.write(weights.attention_connection, y_attn_b, null);
+                        const dp = try bb.denseLocal();
+                        pend_ffn_b = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
+                    },
+                    .moe => {
+                        const rp = try bb.routedPartial(shortcut_b, if (shortcut_rot_b.ctx != null) shortcut_rot_b else null, false);
+                        const y_attn_b = try mix_ar_b.?.land(&ofb);
+                        mix_ar_b = null;
+                        try bb.write(weights.attention_connection, y_attn_b, null);
+                        const sp = try bb.sharedPartial();
+                        const packed_ar = try ofb.concat(&.{ sp, rp.latent_bf16 }, 1);
+                        const mw = try Ops.share(rp.weights);
+                        errdefer api.free(mw);
+                        pend_ffn_b = .{
+                            .flight = try Flight.startSum(.{ .s = m.s }, packed_ar),
+                            .ffn_conn = weights.ffn_connection.?,
+                            .moe_w = weights.ffn.moe,
+                            .moe_weights = mw,
+                            .rot_up = rp.rot_up,
+                        };
+                    },
+                }
             }
         }
 
@@ -817,7 +925,14 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     var dsa_idx: usize = 0;
     const trim_between_layers = total_rows >= 64 and !core.planActive();
     const keep_cap = if (trim_between_layers)
-        layerPoolKeepBytes(api.engine.offledgerPoolKeepBytes(), total_rows, &m.config, false, core.poolLimit())
+        layerPoolKeepBytes(
+            api.engine.offledgerPoolKeepBytes(),
+            total_rows,
+            &m.config,
+            maxPair1Hidden(m.weights.blocks, &m.config),
+            false,
+            core.poolLimit(),
+        )
     else
         0;
     const overlap_moe_tp = @TypeOf(sink) == @TypeOf(null) and tp.on() and m.shard.isActive();
@@ -1532,23 +1647,72 @@ test "mistral5 twoMicrobatchSplit balances rows to nearest 32 and keeps both hal
     }
 }
 
-test "mistral5 layerPoolKeepBytes preserves zero opt-out, scales with prefill working set, and respects pool_limit" {
+test "mistral5 layerPoolKeepBytes preserves zero opt-out, scales with PAIR1 working set, and respects pool_limit" {
     var c = std.mem.zeroes(cfg.Config);
     c.dim = 5632;
     c.hidden_dim = 12288;
     c.gdp = .{ .n_v_heads = 20 };
-    c.moe = .{ .top_k = 10, .latent_dim = 1536 };
+    c.moe = .{ .top_k = 10, .latent_dim = 1536, .expert_hidden_dim = 7168 };
 
     const base: u64 = 384 << 20;
-    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, true, null));
-    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, true, 16 << 30));
+    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, 0, true, null));
+    try std.testing.expectEqual(@as(u64, 0), layerPoolKeepBytes(0, 4598, &c, 7168, true, 16 << 30));
     // Narrow 64-row prefill stays at base floor (384 MiB).
-    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, &c, false, null));
-    // Wide 4.6k prefill raises keep cap above 1 GiB (capped at 2 GiB) so reusable buffers stay warm.
-    const wide_keep = layerPoolKeepBytes(base, 4598, &c, true, 180 << 30);
-    try std.testing.expect(wide_keep >= (1024 << 20));
-    try std.testing.expect(wide_keep <= (2048 << 20));
-    // Tight headroom clamps safely to pool_limit / 3 (with base_keep floor).
-    try std.testing.expectEqual(@as(u64, 512 << 20), layerPoolKeepBytes(base, 4598, &c, true, 1536 << 20));
-    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 4598, &c, true, 900 << 20));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, &c, 0, false, null));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 64, &c, 7168, false, null));
+    // MXFP4 (max_pair1_h = 0) wide 4.6k prefill raises keep cap above 1 GiB, capped at 2 GiB.
+    const wide_mxfp4 = layerPoolKeepBytes(base, 4598, &c, 0, true, 180 << 30);
+    try std.testing.expect(wide_mxfp4 >= (1024 << 20));
+    try std.testing.expect(wide_mxfp4 <= (2048 << 20));
+    // PAIR1 STQ (max_pair1_h = 7168) includes FP32 up + INT8 mid scratch above 2 GiB (up to 4 GiB)
+    // so `trimFreeAbove` never evicts the ~660 MiB PAIR1 `up` buffer between MoE layers.
+    const wide_pair1 = layerPoolKeepBytes(base, 4598, &c, 7168, true, 180 << 30);
+    try std.testing.expect(wide_pair1 > (2048 << 20));
+    try std.testing.expect(wide_pair1 <= (4096 << 20));
+    // Very wide prefill stays safely capped at 4 GiB on PAIR1.
+    try std.testing.expectEqual(@as(u64, 4096 << 20), layerPoolKeepBytes(base, 16384, &c, 7168, true, 180 << 30));
+    // Tight headroom clamps safely to pool_limit / 3 (with base_keep floor) for both MXFP4 and PAIR1.
+    try std.testing.expectEqual(@as(u64, 512 << 20), layerPoolKeepBytes(base, 4598, &c, 7168, true, 1536 << 20));
+    try std.testing.expectEqual(base, layerPoolKeepBytes(base, 4598, &c, 7168, true, 900 << 20));
+}
+
+test "mistral5 maxPair1Hidden extracts resident max_h and streamed PAIR1 fallback" {
+    var c = std.mem.zeroes(cfg.Config);
+    c.moe = .{ .expert_hidden_dim = 7168 };
+
+    var b_none: W.BlockW = undefined;
+    b_none.ffn = .none;
+    var b_p1_a: W.BlockW = undefined;
+    b_p1_a.ffn = .{ .moe = undefined };
+    b_p1_a.ffn.moe.bank = .{ .pair1 = .{ .experts = 256, .width = 1536, .max_h = 6912, .canonical_h = 7168 } };
+    var b_p1_b: W.BlockW = undefined;
+    b_p1_b.ffn = .{ .moe = undefined };
+    b_p1_b.ffn.moe.bank = .{ .pair1 = .{ .experts = 256, .width = 1536, .max_h = 4096, .canonical_h = 4096 } };
+    var b_streamed: W.BlockW = undefined;
+    b_streamed.ffn = .{ .moe = undefined };
+    b_streamed.ffn.moe.bank = .{ .streamed = 0 };
+
+    try std.testing.expectEqual(@as(u32, 0), maxPair1Hidden(&.{b_none}, &c));
+    try std.testing.expectEqual(@as(u32, 4096), maxPair1Hidden(&.{ b_none, b_p1_b }, &c));
+    try std.testing.expectEqual(@as(u32, 7168), maxPair1Hidden(&.{ b_none, b_p1_a, b_p1_b }, &c));
+    try std.testing.expectEqual(@as(u32, 0), maxPair1Hidden(&.{b_streamed}, &c));
+    c.pack = .{ .expert_format = .pair1 };
+    try std.testing.expectEqual(@as(u32, 7168), maxPair1Hidden(&.{b_streamed}, &c));
+}
+
+test "mistral5 split FFN AllReduce env parser and row threshold" {
+    try std.testing.expectEqual(@as(u32, 5), parseSplitFfnArMinRows(null));
+    try std.testing.expectEqual(@as(u32, 5), parseSplitFfnArMinRows(""));
+    try std.testing.expectEqual(@as(u32, 5), parseSplitFfnArMinRows("   "));
+    try std.testing.expectEqual(@as(u32, 5), parseSplitFfnArMinRows("bogus"));
+    try std.testing.expectEqual(@as(u32, 0), parseSplitFfnArMinRows("0"));
+    try std.testing.expectEqual(@as(u32, 1), parseSplitFfnArMinRows("1"));
+    try std.testing.expectEqual(@as(u32, 4), parseSplitFfnArMinRows(" 4\n"));
+    try std.testing.expect(!shouldSplitFfnAr(1, 0));
+    try std.testing.expect(!shouldSplitFfnAr(16, 0));
+    try std.testing.expect(!shouldSplitFfnAr(0, 1));
+    try std.testing.expect(shouldSplitFfnAr(1, 1));
+    try std.testing.expect(!shouldSplitFfnAr(4, 5));
+    try std.testing.expect(shouldSplitFfnAr(5, 5));
+    try std.testing.expect(shouldSplitFfnAr(16, 5));
 }

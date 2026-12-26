@@ -228,10 +228,7 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
         const pos: c_int = @intCast(pos_or_step);
         const aw = w.attention;
         try idx_mod.writeIndexKeys(o.s, attn_in, idxWeights(aw), cache.index, pos, head_cfg.dsa.norm_eps);
-        const kv_pair: [2]Arr = if (aw.qkv_proj != null) blk: {
-            const qkv = try projectQkv(&o, attn_in, aw);
-            break :blk .{ qkv[1], qkv[2] };
-        } else .{ try fwd.linear(&o, attn_in, aw.wk), try fwd.linear(&o, attn_in, aw.wv) };
+        const kv_pair = try projectKvOnly(&o, attn_in, aw);
         if (reqs[0].offload_rt) |raw_rt| {
             const rt = asOffload(raw_rt);
             const req_slot = reqs[0].offload_slot orelse return error.InvalidSlot;
@@ -251,6 +248,63 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     const branches = try fwd.experts(&o, w.moe, shared, routed, &m.config, null);
     const update = try o.binary(.add, branches.routed, branches.shared);
     return api.retain(try o.rms(try o.binary(.add, residual, update), w.norm, eps));
+}
+
+/// Minimum already-warmed FAST6-G1 output width covering the trailing 512 KV rows of `qkv_proj`.
+/// Keeps `mtp.prime` off the wasted Q rows (8,192/8,704 on Flash) without introducing unwarmed PSOs:
+/// - NAX `t <= 3`: `512` hits pre-warmed `splitk` (`BM_V = 1..3`); `t >= 9`: `512` hits pre-warmed `regnax`/`tgnax`.
+/// - NAX `4 <= t <= 8`: `1088` (`> 1024`, multiple of 64) hits pre-warmed `sg8x8` / `gemv_w6a16`.
+/// - Non-NAX `t <= 8`: `1088` hits pre-warmed `gemv_bm1` / `sg8x8_f16`; `t >= 9`: `512` hits pre-warmed `smat`/dequant.
+fn primeKvTailWidth(n_total: c_int, t: c_int, nax: bool) c_int {
+    const want: c_int = if (t >= 9 or (nax and t <= 3)) 512 else 1088;
+    return @min(n_total, want);
+}
+
+fn projectKvOnly(o: *Ops, x: Arr, w: DsaW) ![2]Arr {
+    const fast6 = @import("../fast6_dense.zig");
+    const fast8 = @import("../fast8_dense.zig");
+    if (w.qkv_proj) |proj| {
+        if (proj.mode == .fast6_g1 and fast6.isFast6G1(proj.weight, proj.scales)) {
+            const w_shape = api.getShape(proj.weight);
+            const sc_shape = api.getShape(proj.scales);
+            const x_shape = api.getShape(x);
+            const valid_sc = w_shape.len == 2 and
+                ((sc_shape.len == 2 and sc_shape[0] == 1 and sc_shape[1] == w_shape[0]) or
+                    (sc_shape.len == 1 and sc_shape[0] == w_shape[0]));
+            if (valid_sc and x_shape.len == 2 and w_shape[0] > 512) {
+                const n_total = w_shape[0];
+                const nax = @import("../nax_gate.zig").verifyQmmNaxAvailable();
+                const tail_n = primeKvTailWidth(n_total, x_shape[0], nax);
+                if (tail_n < n_total) {
+                    const n_start = n_total - tail_n;
+                    const w_kv = try api.slice(proj.weight, &.{ n_start, 0 }, &.{ n_total, w_shape[1] }, &.{ 1, 1 });
+                    defer api.free(w_kv);
+                    const sc_kv = if (sc_shape.len == 2)
+                        try api.slice(proj.scales, &.{ 0, n_start }, &.{ 1, n_total }, &.{ 1, 1 })
+                    else
+                        try api.slice(proj.scales, &.{n_start}, &.{n_total}, &.{1});
+                    defer api.free(sc_kv);
+                    const kv = try o.own(try fast6.linear(o.s, x, w_kv, sc_kv, proj.k_offset));
+                    const k_off = tail_n - 512;
+                    const k_out = try o.contiguous(try o.slice(kv, 1, k_off, k_off + 256));
+                    const v_out = try o.contiguous(try o.slice(kv, 1, k_off + 256, tail_n));
+                    return .{ k_out, v_out };
+                }
+            }
+        }
+        const qkv = try projectQkv(o, x, w);
+        return .{ qkv[1], qkv[2] };
+    }
+    if ((w.wk.mode == .fast6_g1 or w.wk.mode == .fast8) and w.wk.mode == w.wv.mode and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
+        if (o.values.len - o.count < 2) return error.GraphTooLarge;
+        const weights = [_]Arr{ w.wk.weight, w.wv.weight };
+        const scales = [_]Arr{ w.wk.scales, w.wv.scales };
+        var kv: [2]Arr = undefined;
+        if (w.wk.mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &kv) else try fast8.linearShared(o.s, x, &weights, &scales, &kv);
+        for (kv) |v| _ = try o.own(v);
+        return kv;
+    }
+    return .{ try fwd.linear(o, x, w.wk), try fwd.linear(o, x, w.wv) };
 }
 
 fn projectQkv(o: *Ops, x: Arr, w: DsaW) ![3]Arr {
@@ -358,6 +412,62 @@ fn attentionBatch(o: *Ops, m: *Model, reqs: []const *Request, step: usize, x: Ar
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), m.config.mtp.?.dsa.norm_eps, needsScores(reqs, step));
     defer proj.deinit();
     const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
+    if (reqs.len >= 2 and reqs.len <= attn_mod.batch_wave) {
+        var idx_caches: [attn_mod.batch_wave]Arr = undefined;
+        var kv_caches: [attn_mod.batch_wave]Arr = undefined;
+        var positions: [attn_mod.batch_wave]c_int = undefined;
+        const row_counts: [attn_mod.batch_wave]c_int = @splat(1);
+        var meta_buf: [attn_mod.batch_wave * 2]i32 = undefined;
+        var row_bytes: c_int = 0;
+        var uniform_kv = true;
+        for (reqs, 0..) |req, b| {
+            const cache = &req.cache.dsaSlice()[mtp_slot];
+            const pos: c_int = @intCast(req.cache.pos - 1 + step);
+            idx_caches[b] = cache.index;
+            kv_caches[b] = cache.kv;
+            positions[b] = pos;
+            meta_buf[b * 2 + 0] = @intCast(b);
+            meta_buf[b * 2 + 1] = pos;
+            const c_shape = api.getShape(cache.kv);
+            if (c_shape.len != 2 or (c_shape[1] != attn_mod.fp8_row_bytes and c_shape[1] != attn_mod.bf16_row_bytes)) {
+                uniform_kv = false;
+            } else if (b == 0) {
+                row_bytes = c_shape[1];
+            } else if (c_shape[1] != row_bytes) {
+                uniform_kv = false;
+            }
+        }
+        if (uniform_kv) {
+            const kv_meta = try api.newData(&meta_buf, &.{@intCast(reqs.len * 2)}, .int32);
+            defer api.free(kv_meta);
+            var picks_arr: [attn_mod.batch_wave]?Arr = @splat(null);
+            defer for (picks_arr[0..reqs.len]) |p| if (p) |ids| api.free(ids);
+            try idx_mod.selectWave(
+                o.s,
+                &proj,
+                0,
+                idx_caches[0..reqs.len],
+                positions[0..reqs.len],
+                row_counts[0..reqs.len],
+                kv_meta,
+                picks_arr[0..reqs.len],
+                .solo,
+            );
+            try attn_mod.attentionWave(
+                qkv[0],
+                qkv[1],
+                qkv[2],
+                kv_caches[0..reqs.len],
+                positions[0..reqs.len],
+                row_counts[0..reqs.len],
+                picks_arr[0..reqs.len],
+                kv_meta,
+                out,
+                0,
+            );
+            return fwd.linear(o, out, w.wo);
+        }
+    }
     for (reqs, 0..) |req, b| {
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
@@ -470,6 +580,35 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     // A surviving slot's source is its row before compaction.
     var source: [max_slots]usize = undefined;
     while (n != 0) : (step += 1) {
+        if (n == 1 and early and indirectEnabled()) {
+            const slot_idx = active[0];
+            const slot = &slots[slot_idx];
+            if (slot.cap - step >= 2 and reqs[slot_idx].offload_rt == null) {
+                var tail_tmp: Ops = .{ .s = m.s };
+                defer tail_tmp.deinit();
+                const h_in = if (step == 0)
+                    reqs[slot_idx].hidden
+                else if (api.getShape(hidden)[0] == 1)
+                    hidden
+                else
+                    try tail_tmp.own(try model_mod.rows(hidden, source[0], source[0] + 1));
+                if (try runIndirectFrom(
+                    m,
+                    reqs[slot_idx],
+                    reqs[slot_idx].cache.pos - 1 + step,
+                    h_in,
+                    slot.ids[step],
+                    step,
+                    slot.cap,
+                    slot.cum_p,
+                    slot.ids[1..],
+                    slot.conf[0..],
+                )) |k| {
+                    slot.count = k;
+                    break;
+                }
+            }
+        }
         var live: [max_slots]*Request = undefined;
         var ids: [max_slots]u32 = undefined;
         var rows: [max_slots]Arr = undefined;
@@ -526,19 +665,29 @@ fn indirectEnabled() bool {
     return mtp_gate.envEnabled(&indirect_env_cached, "SUSHI_MISTRAL5_MTP_INDIRECT");
 }
 
-/// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
-/// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
-/// Caller must reserve uncommitted KV rows via `draftCapacity(m, req, limit)` first.
-/// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
-fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
-    if (api.core_mod.dryOn() or req.offload_rt != null or cap < 2 or cap > depth) return null;
+/// Encodes steps `start_step..cap` into a single Cooler command buffer using GPU indirect-dispatch
+/// early-exit gating (`sushi_mtp_indirect_gate_step`), writing drafted tokens into `tokens_dst[start_step..k]`
+/// and confidences into `confs_dst[start_step..k]`. Returns final count `k`, or `null` when unavailable.
+fn runIndirectFrom(
+    m: *Model,
+    req: *Request,
+    pos0: usize,
+    initial_hidden: Arr,
+    pending: u32,
+    start_step: usize,
+    cap: usize,
+    init_cum_p: f32,
+    tokens_dst: []u32,
+    confs_dst: []f32,
+) !?usize {
+    if (api.core_mod.dryOn() or req.offload_rt != null or cap > depth or start_step >= cap or cap - start_step < 2) return null;
+    if (tokens_dst.len < cap or confs_dst.len < cap) return error.TensorShape;
     if (pending >= m.config.vocab_size) return error.InvalidMistral5Input;
-    const n_gated: usize = cap - 1;
     const words_per_step: usize = @as(usize, mtp_gate.max_gate_slots) * 3;
-    const total_words: usize = n_gated * words_per_step;
+    const total_words: usize = (cap - 1) * words_per_step;
 
-    const full_cpu = try m.allocator.alloc(u32, total_words);
-    defer m.allocator.free(full_cpu);
+    var full_stack: [(depth - 1) * mtp_gate.max_gate_slots * 3]u32 = undefined;
+    const full_cpu = full_stack[0..total_words];
     @memset(full_cpu, 0);
 
     const cond_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
@@ -546,7 +695,7 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     const full_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
     defer api.free(full_buf);
 
-    const state_init = [mtp_gate.step_state_words]u32{ 1, 0, @bitCast(@as(f32, 1.0)), 0 };
+    const state_init = [mtp_gate.step_state_words]u32{ 1, @intCast(start_step), @bitCast(init_cum_p), 0 };
     const state_buf = try api.newData(&state_init, &.{mtp_gate.step_state_words}, .uint32);
     defer api.free(state_buf);
     var tok_zero: [depth]u32 = @splat(0);
@@ -557,8 +706,7 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     defer api.free(confs_out);
 
     const thr = earlyStopThresholds();
-    const pos0 = req.cache.pos - 1;
-    var hidden = try api.retain(req.hidden);
+    var hidden = try api.retain(initial_hidden);
     defer api.free(hidden);
     var prev_tok = try api.newData(&pending, &.{1}, .uint32);
     defer api.free(prev_tok);
@@ -567,12 +715,12 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     defer api.endNoKick();
 
     var bad_total: u32 = 0;
-    for (0..cap) |i| {
+    for (start_step..cap) |i| {
         var gate_open = false;
         defer if (gate_open) {
             _ = api.endDispatchGate();
         };
-        if (i > 0) {
+        if (i > start_step) {
             const gidx = i - 1;
             const full_dst = full_cpu[gidx * words_per_step ..][0..words_per_step];
             gate_open = try api.beginDispatchGate(cond_buf, gidx * words_per_step * @sizeOf(u32), full_dst, mtp_gate.max_gate_slots);
@@ -581,7 +729,7 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
 
         const emb = try m.embedIndices(prev_tok);
         defer api.free(emb);
-        const h = try predict(m, req, pos0 + i, emb, hidden, false);
+        const h = try predict(m, req, pos0 + (i - start_step), emb, hidden, false);
         api.free(hidden);
         hidden = h;
         const dp = try shortlist.pickDraftDevice(m, h);
@@ -627,16 +775,29 @@ fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
     try api.evalAll(&.{ state_buf, tokens_out, confs_out });
     const state_host = try api.hostResult(u32, state_buf, null);
     const k: usize = state_host[1];
-    if (k == 0 or k > cap) return error.TensorShape;
+    if (k <= start_step or k > cap) return error.TensorShape;
     const tok_host = try api.hostResult(u32, tokens_out, @intCast(m.config.vocab_size));
-    for (tok_host[0..k]) |id| if (id >= m.config.vocab_size) return error.InvalidMistral5Input;
+    for (tok_host[start_step..k]) |id| if (id >= m.config.vocab_size) return error.InvalidMistral5Input;
     const conf_host = try api.hostResult(f32, confs_out, null);
 
+    @memcpy(tokens_dst[start_step..k], tok_host[start_step..k]);
+    @memcpy(confs_dst[start_step..k], conf_host[start_step..k]);
+    return k;
+}
+
+/// Encodes all `cap` draft steps into a single Cooler command buffer using GPU indirect-dispatch
+/// early-exit gating (`sushi_mtp_indirect_gate_step`). Reduces up to 7 CPU-GPU syncs/round to 1.
+/// Caller must reserve uncommitted KV rows via `draftCapacity(m, req, limit)` first.
+/// Returns `null` when unavailable (dry recording or gate incompatibility fallback).
+fn runIndirect(m: *Model, req: *Request, pending: u32, cap: usize) !?Draft {
+    var tok_buf: [depth]u32 = undefined;
+    var conf_buf: [depth]f32 = undefined;
+    const k = (try runIndirectFrom(m, req, req.cache.pos - 1, req.hidden, pending, 0, cap, 1.0, &tok_buf, &conf_buf)) orelse return null;
     var tokens = try m.allocator.alloc(u32, k + 1);
     errdefer m.allocator.free(tokens);
     tokens[0] = pending;
-    @memcpy(tokens[1 .. k + 1], tok_host[0..k]);
-    const conf = try m.allocator.dupe(f32, conf_host[0..k]);
+    @memcpy(tokens[1 .. k + 1], tok_buf[0..k]);
+    const conf = try m.allocator.dupe(f32, conf_buf[0..k]);
     return .{ .allocator = m.allocator, .ids = tokens, .conf = conf, .logits = &.{} };
 }
 
@@ -699,6 +860,31 @@ test "mistral5 draft contiguous range check detects edge-compacted batches" {
     try std.testing.expect(!isContiguousRange(&.{ 0, 2 }));
     try std.testing.expect(!isContiguousRange(&.{ 0, 1, 3, 4 }));
     try std.testing.expect(!isContiguousRange(&.{ 2, 1 }));
+}
+
+test "mistral5 primeKvTailWidth keeps KV tail within warmed FAST6-G1 regimes" {
+    for ([_]c_int{ 4608, 8704 }) |n_total| {
+        for ([_]c_int{ 1, 2, 3, 9, 17, 65, 512 }) |t| {
+            const w = primeKvTailWidth(n_total, t, true);
+            try std.testing.expectEqual(@as(c_int, 512), w);
+            try std.testing.expectEqual(@as(c_int, 0), @rem(n_total - w, 64));
+        }
+        for ([_]c_int{ 4, 5, 6, 7, 8 }) |t| {
+            const w = primeKvTailWidth(n_total, t, true);
+            try std.testing.expectEqual(@as(c_int, 1088), w);
+            try std.testing.expect(w > 1024);
+            try std.testing.expectEqual(@as(c_int, 0), @rem(w, 8));
+            try std.testing.expectEqual(@as(c_int, 0), @rem(n_total - w, 64));
+        }
+        for ([_]c_int{ 1, 2, 4, 8 }) |t| {
+            try std.testing.expectEqual(@as(c_int, 1088), primeKvTailWidth(n_total, t, false));
+        }
+        for ([_]c_int{ 9, 64 }) |t| {
+            try std.testing.expectEqual(@as(c_int, 512), primeKvTailWidth(n_total, t, false));
+        }
+    }
+    try std.testing.expectEqual(@as(c_int, 512), primeKvTailWidth(1024, 1, true));
+    try std.testing.expectEqual(@as(c_int, 1024), primeKvTailWidth(1024, 4, true));
 }
 
 test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
@@ -913,7 +1099,7 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
     defer for (&slots) |*r| r.deinit();
     var reqs: [4]*Request = undefined;
 
-    const limits = [_]usize{ 2, 4, 3, 5 };
+    const limits = [_]usize{ 2, 4, 3, 6 };
     for (&slots, lengths, ids, 0..) |*r, n, id, i| {
         reqs[i] = r;
         try r.reserve(n);

@@ -347,6 +347,7 @@ pub const Pair1SlotBank = struct {
             .experts = self.slots,
             .width = @intCast(self.layout.strides[1] / 2),
             .max_h = @intCast(self.layout.strides[2] / 2),
+            .canonical_h = @intCast(self.layout.strides[2] / 2),
             .meta = self.meta,
             .w1 = .{ .trellis_pm = f[0], .suh = f[1], .svh = f[2] },
             .w2 = .{ .trellis_pm = f[3], .suh = f[4], .svh = f[5] },

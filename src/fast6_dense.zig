@@ -624,6 +624,77 @@ fn smatG1W6A16(
     return outs[0];
 }
 
+const GemvG1Kind = enum {
+    sg8x8,
+    sg8x8_f16,
+    bm1_nr2,
+    bm1,
+    splitk,
+    gemv,
+};
+
+const GemvG1Plan = struct {
+    kind: GemvG1Kind,
+    bm_v: c_int,
+    threads: c_int,
+    rows_per_tg: i64,
+    sg8x8_f16_splits: c_int,
+    sg8x8_f16_bn_tiles: c_int,
+};
+
+fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int) GemvG1Plan {
+    // Eight SIMD groups each need a first K=64 slice. The tile has no N tail.
+    // On NAX, small/medium N (<= 4096) for M=1..3 and deep-K M=1 shapes (N <= 5632, K >= N, K >= 4096)
+    // use 8-SG split-K (4 rows/TG, 256 threads, TG-staged FP16 LUT). Remaining M=1 shapes use 8-SG
+    // 1-row/SG `bm1_w6a16` (8 rows/TG, 256 threads, 2x SGs/core, contiguous 384B streams, TG-staged LUT).
+    const sg8x8_min_m = 2;
+    const splitk_n_limit: c_int = if (nax and rows <= 3) 4096 else 1024;
+    const use_splitk = n <= splitk_n_limit or
+        (nax and rows == 1 and n <= 5632 and k >= n and k >= 4096);
+    const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
+        k >= 8 * 64 and !use_splitk and @mod(n, 8) == 0 and nax;
+    const use_sg8x8_f16 = !nax and rows >= 2 and rows <= 8 and k >= 4 * 64;
+    const sg8x8_f16_bn_tiles: c_int = if (n >= 4096) 2 else 1;
+    const sg8x8_f16_splits: c_int = if (n <= 2048 and k >= 8 * 64) 8 else 4;
+    const bm_v: c_int = @min(rows, 8);
+    const use_bm1_w6a16 = rows == 1 and !use_splitk;
+    const use_bm1_nr2 = !nax and use_bm1_w6a16 and n >= 12288;
+
+    const kind: GemvG1Kind = if (use_sg8x8)
+        .sg8x8
+    else if (use_sg8x8_f16)
+        .sg8x8_f16
+    else if (use_bm1_nr2)
+        .bm1_nr2
+    else if (use_bm1_w6a16)
+        .bm1
+    else if (use_splitk)
+        .splitk
+    else
+        .gemv;
+
+    const threads: c_int = switch (kind) {
+        .sg8x8, .bm1, .bm1_nr2 => 256,
+        .sg8x8_f16 => sg8x8_f16_splits * 32,
+        .splitk => if (bm_v <= 3) 256 else 128,
+        .gemv => 128,
+    };
+    const rows_per_tg: i64 = switch (kind) {
+        .sg8x8, .bm1, .gemv => 8,
+        .sg8x8_f16 => @as(i64, sg8x8_f16_bn_tiles) * 8,
+        .bm1_nr2 => 16,
+        .splitk => 4,
+    };
+    return .{
+        .kind = kind,
+        .bm_v = bm_v,
+        .threads = threads,
+        .rows_per_tg = rows_per_tg,
+        .sg8x8_f16_splits = sg8x8_f16_splits,
+        .sg8x8_f16_bn_tiles = sg8x8_f16_bn_tiles,
+    };
+}
+
 fn gemvG1W6A16(
     s: mlx.mlx_stream,
     x_2d: mlx.mlx_array,
@@ -638,57 +709,43 @@ fn gemvG1W6A16(
     const scc = try ensureContiguous(s, sc);
     defer _ = mlx.mlx_array_free(scc);
 
-    // Eight SIMD groups each need a first K=64 slice. The tile has no N tail.
-    // On NAX, small/medium N (<= 4096) for M=1..3 stays on split-K so 4 SGs share K
-    // with 2x more TGs and TG-staged LUT gathers; large N (>= 5632) keeps the BW-SAT paths.
     const nax = nax_gate.verifyQmmNaxAvailable();
-    const sg8x8_min_m = 2;
     const input_dtype = mlx.mlx_array_dtype(x_2d);
-    const splitk_n_limit: c_int = if (nax and rows <= 3) 4096 else 1024;
-    const use_splitk = wi.n <= splitk_n_limit;
-    const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
-        wi.k >= 8 * 64 and !use_splitk and @mod(wi.n, 8) == 0 and nax;
-    const use_sg8x8_f16 = !nax and rows >= 2 and rows <= 8 and wi.k >= 4 * 64;
-    const sg8x8_f16_bn_tiles: c_int = if (wi.n >= 4096) 2 else 1;
-    const sg8x8_f16_splits: c_int = if (wi.n <= 2048 and wi.k >= 8 * 64) 8 else 4;
-    const bm_v: c_int = @min(rows, 8);
-    const use_bm1_w6a16 = !nax and rows == 1 and !use_splitk;
-    const use_bm1_nr2 = use_bm1_w6a16 and wi.n >= 12288;
-    const threads: c_int = if (use_sg8x8) 8 * 32 else if (use_sg8x8_f16) sg8x8_f16_splits * 32 else if (use_bm1_w6a16) 256 else 128;
+    const plan = planGemvG1(nax, input_dtype, rows, wi.n, wi.k);
 
     // Both G1 GEMV kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
-    const rows_per_tg: i64 = if (use_sg8x8) 8 else if (use_sg8x8_f16) @as(i64, sg8x8_f16_bn_tiles) * 8 else if (use_bm1_nr2) 16 else if (use_splitk) 4 else 8;
-    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * threads) orelse return error.ShapeOverflow;
-    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, bm_v) - 1, @as(i64, bm_v))) orelse return error.ShapeOverflow;
+    const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + plan.rows_per_tg - 1, plan.rows_per_tg) * plan.threads) orelse return error.ShapeOverflow;
+    const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, plan.bm_v) - 1, @as(i64, plan.bm_v))) orelse return error.ShapeOverflow;
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, wi.n }, 2, out_dtype));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    if (use_sg8x8_f16) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLITS", sg8x8_f16_splits));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN_TILES", sg8x8_f16_bn_tiles));
-    } else if (use_bm1_w6a16) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
-    } else if (!use_sg8x8) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", bm_v));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, plan.threads, 1, 1));
+    switch (plan.kind) {
+        .sg8x8_f16 => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SPLITS", plan.sg8x8_f16_splits));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN_TILES", plan.sg8x8_f16_bn_tiles));
+        },
+        .bm1, .bm1_nr2 => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
+        },
+        .splitk, .gemv => {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", input_dtype));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", plan.bm_v));
+        },
+        .sg8x8 => {},
     }
 
-    const mk = if (use_sg8x8)
-        try makeKernel(&g1_sg8x8_kernel, "sushi_fast6_g1_sg8x8_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_W6A16_SOURCE, fast6_g1_tables.MSL_SG8X8_HEADER)
-    else if (use_sg8x8_f16)
-        try makeKernel(&g1_sg8x8_f16_kernel, "sushi_fast6_g1_sg8x8_f16_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_F16_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
-    else if (use_bm1_nr2)
-        try makeKernel(&g1_gemv_bm1_nr2_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_nr2_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_NR2_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
-    else if (use_bm1_w6a16)
-        try makeKernel(&g1_gemv_bm1_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
-    else if (use_splitk)
-        try makeKernel(&g1_gemv_w6a16_splitk_kernel, "sushi_fast6_g1_gemv_w6a16_splitk", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SPLITK_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
-    else
-        try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER);
+    const mk = switch (plan.kind) {
+        .sg8x8 => try makeKernel(&g1_sg8x8_kernel, "sushi_fast6_g1_sg8x8_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_W6A16_SOURCE, fast6_g1_tables.MSL_SG8X8_HEADER),
+        .sg8x8_f16 => try makeKernel(&g1_sg8x8_f16_kernel, "sushi_fast6_g1_sg8x8_f16_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_F16_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+        .bm1_nr2 => try makeKernel(&g1_gemv_bm1_nr2_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_nr2_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_NR2_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+        .bm1 => try makeKernel(&g1_gemv_bm1_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+        .splitk => try makeKernel(&g1_gemv_w6a16_splitk_kernel, "sushi_fast6_g1_gemv_w6a16_splitk", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SPLITK_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+        .gemv => try makeKernel(&g1_gemv_w6a16_kernel, "sushi_fast6_g1_gemv_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER),
+    };
     var outs = [_]mlx.mlx_array{mlx.mlx_array_new()};
     try applyKernel(mk, cfg, &.{ x_2d, wc, scc }, &outs, s);
     return outs[0];
@@ -2879,6 +2936,43 @@ test "fast6_dense: non-NAX BM_V=1 NR2 parity across bf16/f16/f32, bf16->f32, and
             try testing.expect(cpuRelL2(ref, got) < tol);
         }
     }
+}
+
+test "fast6_dense: planGemvG1 NAX and non-NAX routing across narrow, deep-K, warmup, and wide shapes" {
+    // NAX M=1 narrow & deep-K shapes -> 8-SG split-K (256 threads, 4 rows/TG).
+    for ([_][2]c_int{ .{ 1536, 5632 }, .{ 3584, 5632 }, .{ 4608, 5632 }, .{ 5632, 11264 }, .{ 576, 7168 }, .{ 1536, 7168 } }) |nk| {
+        const p = planGemvG1(true, .bfloat16, 1, nk[0], nk[1]);
+        try testing.expectEqual(GemvG1Kind.splitk, p.kind);
+        try testing.expectEqual(@as(c_int, 256), p.threads);
+        try testing.expectEqual(@as(i64, 4), p.rows_per_tg);
+    }
+    // NAX M=1 short-K medium-N & large-N shapes + warmFast6NaxPipelines (4104, 768) -> 8-SG bm1 (256 threads, 8 rows/TG).
+    for ([_][2]c_int{ .{ 4104, 768 }, .{ 5632, 1280 }, .{ 5632, 1536 }, .{ 5632, 3584 }, .{ 5632, 4096 }, .{ 7168, 5632 }, .{ 11264, 5632 }, .{ 15440, 5632 }, .{ 262144, 5632 } }) |nk| {
+        const p = planGemvG1(true, .bfloat16, 1, nk[0], nk[1]);
+        try testing.expectEqual(GemvG1Kind.bm1, p.kind);
+        try testing.expectEqual(@as(c_int, 256), p.threads);
+        try testing.expectEqual(@as(i64, 8), p.rows_per_tg);
+    }
+    // NAX M=2..3 N <= 4096 -> 8-SG split-K (256 threads); M=2..8 N > 4096 (incl. warmup 4104x768) -> sg8x8 unchanged.
+    for ([_]c_int{ 2, 3 }) |r| {
+        const p_sk = planGemvG1(true, .bfloat16, r, 3584, 5632);
+        try testing.expectEqual(GemvG1Kind.splitk, p_sk.kind);
+        try testing.expectEqual(@as(c_int, 256), p_sk.threads);
+        const p_sg = planGemvG1(true, .bfloat16, r, 4104, 768);
+        try testing.expectEqual(GemvG1Kind.sg8x8, p_sg.kind);
+        try testing.expectEqual(@as(c_int, 256), p_sg.threads);
+    }
+    // NAX M=4 N <= 1024 -> 4-SG split-K (128 threads); M=4 N > 1024 -> sg8x8 (or gemv when K < 512).
+    const p_m4_sk = planGemvG1(true, .bfloat16, 4, 1024, 5632);
+    try testing.expectEqual(GemvG1Kind.splitk, p_m4_sk.kind);
+    try testing.expectEqual(@as(c_int, 128), p_m4_sk.threads);
+    const p_m4_warm = planGemvG1(true, .bfloat16, 4, 1032, 128);
+    try testing.expectEqual(GemvG1Kind.gemv, p_m4_warm.kind);
+    try testing.expectEqual(@as(c_int, 128), p_m4_warm.threads);
+    // Non-NAX M=1 preserves splitk (N <= 1024), bm1 (1024 < N < 12288), and bm1_nr2 (N >= 12288).
+    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .bfloat16, 1, 1024, 5632).kind);
+    try testing.expectEqual(GemvG1Kind.bm1, planGemvG1(false, .bfloat16, 1, 5632, 5632).kind);
+    try testing.expectEqual(GemvG1Kind.bm1_nr2, planGemvG1(false, .bfloat16, 1, 15440, 5632).kind);
 }
 
 test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {

@@ -112,15 +112,33 @@ pub const specs = pair1_msl.specs;
 
 pub const single_int8_rows = 512;
 
+fn int8HiddenStride(max_h: c_int, canonical_h: c_int, rows: c_int) c_int {
+    if (rows > single_int8_rows and max_h > 0 and canonical_h >= max_h and @rem(canonical_h, 128) == 0) {
+        return canonical_h;
+    }
+    return max_h;
+}
+
+fn midInt8GridX(max_h: c_int, alloc_h: c_int) c_int {
+    const gx_raw: c_int = @divExact(max_h, 4);
+    if (alloc_h >= 1024) {
+        return @min(@divExact(alloc_h, 4), std.mem.alignForward(c_int, gx_raw, 256));
+    }
+    return gx_raw;
+}
+
 fn projectThreads(path: Path, rows: c_int, second: bool) c_int {
-    if (path == .int8 and rows <= single_int8_rows) return if (second) 256 else 128;
+    if (path == .int8) {
+        if (rows <= single_int8_rows) return if (second) 256 else 128;
+        return 256;
+    }
     return 128;
 }
 
 fn bucketWin(path: Path, rows: c_int) c_int {
     return switch (path) {
         .matrix => 32,
-        .int8 => if (rows > single_int8_rows) 64 else 16,
+        .int8 => if (rows > single_int8_rows) 128 else 16,
         .decode => 16,
     };
 }
@@ -196,6 +214,7 @@ pub const Pair1MoeBank = struct {
     experts: c_int,
     width: c_int,
     max_h: c_int,
+    canonical_h: c_int = 0,
     meta: A = api.none,
     w1: Matrix = undefined,
     w2: Matrix = undefined,
@@ -239,10 +258,17 @@ pub const Layout = struct {
     }
 };
 
-fn selectPath(m: c_int, has_g17: bool, max_h: c_int) Path {
+fn selectPathWith(m: c_int, has_g17: bool, max_h: c_int, g17_override: i32) Path {
     if (m == 1) return .decode;
-    if (has_g17) return if (m <= decodeTokensG17(@intCast(@max(0, max_h)))) .decode else .int8;
+    if (has_g17) {
+        const limit: c_int = if (g17_override > 0) @intCast(g17_override) else decodeTokensG17(@intCast(@max(0, max_h)));
+        return if (m <= limit) .decode else .int8;
+    }
     return if (m > decode_tokens) .matrix else .decode;
+}
+
+fn selectPath(m: c_int, has_g17: bool, max_h: c_int) Path {
+    return selectPathWith(m, has_g17, max_h, cachedDecodeEnv("SUSHI_M5_P1_DECODE_TOKENS"));
 }
 fn bucketCapacity(rows: c_int, experts: c_int, win: c_int) c_int {
     return @min(rows, @divTrunc(rows + win - 1, win) + experts - 1);
@@ -262,7 +288,9 @@ const Run = struct {
         const w = if (second) r.bank.w2 else r.bank.w1;
         const k = if (second) r.bank.max_h else r.bank.width;
         const n = if (second) r.bank.width else r.bank.max_h;
-        const gx: c_int = @divExact(k, 4);
+        const alloc_k = if (second and path == .int8) int8HiddenStride(k, r.bank.canonical_h, r.rows) else k;
+        const alloc_n = if (!second and path == .int8) int8HiddenStride(n, r.bank.canonical_h, r.rows) else n;
+        const gx: c_int = if (second and path == .int8) midInt8GridX(k, alloc_k) else @divExact(k, 4);
         const prep_group: c_int = if (second)
             (if (@rem(gx, 256) == 0) 256 else if (@rem(gx, 128) == 0) 128 else if (@rem(gx, 64) == 0) 64 else 32)
         else
@@ -279,8 +307,8 @@ const Run = struct {
         } else {
             defer if (second) api.free(x);
             const stage = try kernel(stageSpec(second, path));
-            try prep.addOutput(&.{ r.rows, k }, dtype(path));
-            if (path == .int8) try prep.addOutput(&.{ r.rows, @divExact(k, 128) }, .float32);
+            try prep.addOutput(&.{ r.rows, alloc_k }, dtype(path));
+            if (path == .int8) try prep.addOutput(&.{ r.rows, @divExact(alloc_k, 128) }, .float32);
             if (second) {
                 try api.launch(stage, &.{ x, r.bank.w1.svh, w.suh, r.desc }, &prep, tmp[0..2]);
             } else {
@@ -300,14 +328,11 @@ const Run = struct {
         const nsg: c_int = if (path == .decode) decodeSgs(second, k) else 1;
         const small_int8 = path == .int8 and r.rows <= single_int8_rows;
         const group_x: c_int = if (path == .decode) 32 * nsg else projectThreads(path, r.rows, second);
-        const col_tiles: c_int = @divTrunc(n + 31, 32);
+        const col_tiles: c_int = @divTrunc(alloc_n + 31, 32);
         const grid: [3]c_int = switch (path) {
             .decode => .{ col_tiles * group_x, r.capacity, parts },
             .matrix => .{ n, r.capacity, parts },
-            .int8 => if (small_int8)
-                .{ col_tiles * group_x, r.capacity, 1 }
-            else
-                .{ r.capacity * group_x, col_tiles, 1 },
+            .int8 => .{ col_tiles * group_x, r.capacity, 1 },
         };
         var cfg: api.KernelConfig = .{
             .grid = grid,
@@ -318,7 +343,7 @@ const Run = struct {
             try cfg.addTemplate("SINGLE", .{ .boolean = r.single });
             try cfg.addTemplate("NSG", .{ .int = nsg });
         }
-        try cfg.addOutput(&.{ parts * r.rows, n }, .float32);
+        try cfg.addOutput(&.{ parts * r.rows, alloc_n }, .float32);
         const tail = [_]A{ w.trellis_pm, r.desc, r.order, r.windows };
         const inputs = if (path == .int8) tmp[0..2].* ++ tail else tmp[0..1].* ++ tail;
         const op = if (small_int8)
@@ -740,7 +765,7 @@ test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_b
     try testFlashNonNaxPair1();
 }
 
-test "M5 PAIR1 group width uses multi-SG OT2 for decode, KPAR for small-batch int8, and BM=64 for prefill int8" {
+test "M5 PAIR1 group width uses multi-SG OT2 for decode, KPAR for small-batch int8, and BM=128 for prefill int8" {
     try std.testing.expectEqual(@as(c_int, 4), decodeSgsFor(false, 1536, 0, 0));
     try std.testing.expectEqual(@as(c_int, 4), decodeSgsFor(false, 768, 0, 0));
     try std.testing.expectEqual(@as(c_int, 16), decodeSgsFor(true, 7168, 0, 0));
@@ -753,15 +778,55 @@ test "M5 PAIR1 group width uses multi-SG OT2 for decode, KPAR for small-batch in
     try std.testing.expectEqual(@as(c_int, 256), projectThreads(.int8, 30, true));
     try std.testing.expectEqual(@as(c_int, 128), projectThreads(.int8, 512, false));
     try std.testing.expectEqual(@as(c_int, 256), projectThreads(.int8, 512, true));
-    try std.testing.expectEqual(@as(c_int, 128), projectThreads(.int8, 513, false));
-    try std.testing.expectEqual(@as(c_int, 128), projectThreads(.int8, 513, true));
+    try std.testing.expectEqual(@as(c_int, 256), projectThreads(.int8, 513, false));
+    try std.testing.expectEqual(@as(c_int, 256), projectThreads(.int8, 513, true));
     try std.testing.expectEqual(@as(c_int, 128), projectThreads(.matrix, 30, false));
     try std.testing.expectEqual(@as(c_int, 16), bucketWin(.int8, 512));
-    try std.testing.expectEqual(@as(c_int, 64), bucketWin(.int8, 513));
+    try std.testing.expectEqual(@as(c_int, 128), bucketWin(.int8, 513));
     try std.testing.expectEqual(@as(c_int, 32), bucketWin(.matrix, 513));
     try std.testing.expectEqual(@as(c_int, 16), bucketWin(.decode, 160));
     try std.testing.expectEqualStrings("sushi_m5_p1_int8_single", single_up.name);
     try std.testing.expectEqualStrings("sushi_m5_p1_int8_down_single", single_down.name);
+}
+
+test "M5 PAIR1 canonical int8 hidden stride, midInt8GridX alignment, and decode-tokens env sweep" {
+    // Small-batch (rows <= single_int8_rows) preserves exact bank.max_h.
+    for ([_]c_int{ 128, 256, 2304, 4992, 5376, 5632, 6400, 7040, 7168 }) |h| {
+        try std.testing.expectEqual(h, int8HiddenStride(h, 7168, 160));
+        try std.testing.expectEqual(h, int8HiddenStride(h, 7168, single_int8_rows));
+    }
+    // Wide prefill (rows > single_int8_rows) canonicalizes Flash layers (canonical_h=7168) to 7168 so all 36 MoE layers
+    // reuse one identical pool size class for up (FP32), mid_i8 (INT8), and mid_xs (FP32).
+    for ([_]c_int{ 2304, 4992, 5376, 5632, 6400, 7040, 7168 }) |h| {
+        const alloc_h = int8HiddenStride(h, 7168, single_int8_rows + 1);
+        try std.testing.expectEqual(@as(c_int, 7168), alloc_h);
+        try std.testing.expectEqual(@as(c_int, 0), @rem(alloc_h, 128));
+        const gx = midInt8GridX(h, alloc_h);
+        try std.testing.expect(gx * 4 >= h and gx * 4 <= alloc_h);
+        // Every wide-prefill layer aligns mid_int8 grid.x to 256 so prep_group stays 256 instead of 32/64.
+        try std.testing.expectEqual(@as(c_int, 0), @rem(gx, 256));
+    }
+    // Nano PAIR1 (canonical_h=4096) stays capped at 4096 (no +75% scratch over-allocation);
+    // unset (0), smaller-than-max_h, or unaligned canonical_h fall back cleanly to max_h.
+    for ([_]c_int{ 2304, 3072, 4096 }) |h| {
+        try std.testing.expectEqual(@as(c_int, 4096), int8HiddenStride(h, 4096, single_int8_rows + 1));
+    }
+    try std.testing.expectEqual(@as(c_int, 128), int8HiddenStride(128, 0, single_int8_rows + 1));
+    try std.testing.expectEqual(@as(c_int, 5120), int8HiddenStride(5120, 4096, single_int8_rows + 1));
+    try std.testing.expectEqual(@as(c_int, 2304), int8HiddenStride(2304, 7100, single_int8_rows + 1));
+    // Verify mid_int8 kernel source reads up_shape[1] so strided alloc_h > max_h indexes cleanly.
+    const mid_spec = stageSpec(true, .int8);
+    try std.testing.expect(std.mem.indexOf(u8, mid_spec.source, "uint(up_shape[1])") != null);
+    // Verify SUSHI_M5_P1_DECODE_TOKENS override sweeps T=4 -> 6 -> 8 on G17 without touching M=1 or non-G17.
+    try std.testing.expectEqual(Path.decode, selectPathWith(4, true, 7168, 0));
+    try std.testing.expectEqual(Path.int8, selectPathWith(5, true, 7168, 0));
+    try std.testing.expectEqual(Path.decode, selectPathWith(6, true, 7168, 6));
+    try std.testing.expectEqual(Path.int8, selectPathWith(7, true, 7168, 6));
+    try std.testing.expectEqual(Path.decode, selectPathWith(8, true, 7168, 8));
+    try std.testing.expectEqual(Path.int8, selectPathWith(9, true, 7168, 8));
+    try std.testing.expectEqual(Path.decode, selectPathWith(1, true, 7168, 0));
+    try std.testing.expectEqual(Path.decode, selectPathWith(24, false, 7168, 6));
+    try std.testing.expectEqual(Path.matrix, selectPathWith(25, false, 7168, 6));
 }
 
 test "M5 PAIR1 decodeSplitK defaults to single-pass 1 with OT2 NSG=16 and honors explicit split-K override" {
@@ -1328,7 +1393,7 @@ test "M5 PAIR1 zero-shuffle NAX INT8 loader matches decodePair and int8WeightSca
     }
 }
 
-test "M5 PAIR1 BM=64 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1..80 and rates 24..64" {
+test "M5 PAIR1 BM=128 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1..144 and rates 24..64" {
     try api.requireGpu();
     if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;
     const was = api.engine.enabled;
@@ -1340,8 +1405,8 @@ test "M5 PAIR1 BM=64 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1.
     const alloc = std.testing.allocator;
     const k_dim: usize = 256;
     const n_dim: usize = 128;
-    const max_rows: usize = 80;
-    const tg_counts = [_]usize{ 1, 8, 9, 16, 17, 32, 48, 49, 64, 65, 80 };
+    const max_rows: usize = 144;
+    const tg_counts = [_]usize{ 1, 8, 9, 16, 17, 64, 65, 96, 128, 129, 144 };
     const kpar_counts = [_]usize{ 1, 7, 8, 9, 16 };
 
     const x_i8 = try alloc.alloc(i8, max_rows * k_dim);
@@ -1438,32 +1503,34 @@ test "M5 PAIR1 BM=64 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1.
         const desc_arr = try api.newData(desc_data.ptr, &.{ max_rows, 4 }, .uint32);
         defer api.free(desc_arr);
 
-        // Verify BM=64 TG kernel (up + down, grid_yx=1) across ragged window counts 1..80.
+        // Verify BM=128 8-SG TG kernel (up + down, col_tile fast / win slow) across ragged window counts 1..144
+        // including strided output pitch (alloc_n = 256 > n_dim = 128) for canonical pool reuse.
         for (tg_counts) |cnt| {
-            const nwin: usize = (cnt + 63) / 64;
+            const nwin: usize = (cnt + 127) / 128;
             var win_data: [6]u32 = @splat(0);
             for (0..nwin) |wi| {
                 win_data[wi * 3 + 0] = 0;
-                win_data[wi * 3 + 1] = @intCast(wi * 64);
-                win_data[wi * 3 + 2] = @intCast(@min(@as(usize, 64), cnt - wi * 64));
+                win_data[wi * 3 + 1] = @intCast(wi * 128);
+                win_data[wi * 3 + 2] = @intCast(@min(@as(usize, 128), cnt - wi * 128));
             }
             const win_arr = try api.newData(&win_data, &.{ @intCast(nwin), 3 }, .uint32);
             defer api.free(win_arr);
 
             inline for (.{ false, true }) |down| {
                 if (down and n_dim != k_dim) continue;
+                const out_stride: usize = if (!down and cnt == 144) 256 else n_dim;
                 var cfg: api.KernelConfig = .{
-                    .grid = .{ @intCast(nwin * 128), @intCast(n_dim / 32), 1 },
-                    .group = .{ 128, 1, 1 },
+                    .grid = .{ @intCast((out_stride / 32) * 256), @intCast(nwin), 1 },
+                    .group = .{ 256, 1, 1 },
                 };
                 try cfg.addTemplate("DOWN", .{ .boolean = down });
-                try cfg.addOutput(&.{ max_rows, n_dim }, .float32);
+                try cfg.addOutput(&.{ max_rows, @intCast(out_stride) }, .float32);
                 const out = try api.launch1(if (down) k_tg_dn else k_tg_up, &.{ x_arr, xs_arr, trellis_arr, desc_arr, order_arr, win_arr }, &cfg);
                 defer api.free(out);
                 const got = try api.data(f32, out);
                 for (0..cnt) |r| {
                     const out_r = if (down) order_data[r] else r;
-                    for (want_all[r * n_dim ..][0..n_dim], got[out_r * n_dim ..][0..n_dim]) |want, actual| {
+                    for (want_all[r * n_dim ..][0..n_dim], got[out_r * out_stride ..][0..n_dim]) |want, actual| {
                         try std.testing.expect(std.math.isFinite(actual));
                         try std.testing.expectApproxEqAbs(want, actual, 1e-3 * @max(@as(f32, 1.0), @abs(want)));
                     }
@@ -1503,14 +1570,14 @@ test "M5 PAIR1 BM=64 TG and KPAR=4/8 INT8 NAX GPU parity across ragged counts 1.
                 }
             }
         }
-        // Also verify BM=64 TG DOWN=true (H=k_dim) on cnt=80 (two windows: 64 + 16).
+        // Also verify BM=128 8-SG TG DOWN=true (H=k_dim) on cnt=144 (two windows: 128 + 16).
         {
-            const win_data = [_]u32{ 0, 0, 64, 0, 64, 16 };
+            const win_data = [_]u32{ 0, 0, 128, 0, 128, 16 };
             const win_arr = try api.newData(&win_data, &.{ 2, 3 }, .uint32);
             defer api.free(win_arr);
             var cfg: api.KernelConfig = .{
-                .grid = .{ 2 * 128, @intCast(n_dim / 32), 1 },
-                .group = .{ 128, 1, 1 },
+                .grid = .{ @intCast((n_dim / 32) * 256), 2, 1 },
+                .group = .{ 256, 1, 1 },
             };
             try cfg.addTemplate("DOWN", .{ .boolean = true });
             try cfg.addOutput(&.{ max_rows, n_dim }, .float32);

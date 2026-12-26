@@ -1675,36 +1675,31 @@ pub const G1_GEMV_BM1_W6A16_SOURCE: [:0]const u8 =
     \\const uint tid = sg * 32u + lane;
     \\threadgroup uint4 tg_book_u4[256];
     \\tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_F16)[tid];
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const int n = int(threadgroup_position_in_grid.x) * 8 + int(sg);
-    \\if (n >= N) return;
-    \\const threadgroup half* tg_book = (const threadgroup half*)tg_book_u4;
     \\const uint lk = lane & 7u;
-    \\const device uint* w_row = (const device uint*)(w + int64_t(n) * K_words);
-    \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
-    \\float acc = 0.0f;
+    \\const uint meta_shift = (lane & 8u) << 1u;
     \\int g = int(lane >> 3u);
+    \\const bool active = (n < N);
+    \\const device uint* w_row = active ? (const device uint*)(w + int64_t(n) * K_words) : (const device uint*)w;
+    \\const device uint* meta_u32 = w_row + int64_t(G) * 24;
+    \\Fast6G1Block16 next = {};
+    \\if (active && g < G) {
+    \\  const uint mw = meta_u32[g >> 1];
+    \\  next = fast6_g1_load16(w_row + int64_t(g) * 24, (mw >> meta_shift) & 0xFFFFu, lk);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (!active) return;
+    \\const threadgroup half* tg_book = (const threadgroup half*)tg_book_u4;
+    \\float acc = 0.0f;
     \\if (g < G) {
-    \\  Fast6G1Block16 next = fast6_g1_load16(w_row + g * 24, meta_ptr[g], lk);
     \\  for (; g < G; g += 4) {
     \\    const device T* xp = x + g * 128 + lk * 16;
     \\    constexpr bool use_h4 = metal::is_same_v<T, half> && !metal::is_same_v<Y, float>;
-    \\    half4 xh0, xh1, xh2, xh3;
-    \\    float4 xf0, xf1, xf2, xf3;
-    \\    if constexpr (use_h4) {
-    \\      const uint4 p0 = ((const device uint4*)xp)[0];
-    \\      const uint4 p1 = ((const device uint4*)xp)[1];
-    \\      xh0 = as_type<half4>(p0.xy);
-    \\      xh1 = as_type<half4>(p0.zw);
-    \\      xh2 = as_type<half4>(p1.xy);
-    \\      xh3 = as_type<half4>(p1.zw);
-    \\    } else if constexpr (sizeof(T) == 2) {
-    \\      const uint4 p0 = ((const device uint4*)xp)[0];
-    \\      const uint4 p1 = ((const device uint4*)xp)[1];
-    \\      xf0 = float4(as_type<vec<T, 4>>(p0.xy));
-    \\      xf1 = float4(as_type<vec<T, 4>>(p0.zw));
-    \\      xf2 = float4(as_type<vec<T, 4>>(p1.xy));
-    \\      xf3 = float4(as_type<vec<T, 4>>(p1.zw));
+    \\    uint4 p0 = uint4(0u), p1 = uint4(0u);
+    \\    float4 xf0 = float4(0.0f), xf1 = float4(0.0f), xf2 = float4(0.0f), xf3 = float4(0.0f);
+    \\    if constexpr (sizeof(T) == 2) {
+    \\      p0 = ((const device uint4*)xp)[0];
+    \\      p1 = ((const device uint4*)xp)[1];
     \\    } else {
     \\      xf0 = ((const device float4*)xp)[0];
     \\      xf1 = ((const device float4*)xp)[1];
@@ -1713,13 +1708,19 @@ pub const G1_GEMV_BM1_W6A16_SOURCE: [:0]const u8 =
     \\    }
     \\    const Fast6G1Block16 cur = next;
     \\    if (g + 4 < G) {
-    \\      next = fast6_g1_load16(w_row + (g + 4) * 24, meta_ptr[g + 4], lk);
+    \\      const uint mw = meta_u32[(g + 4) >> 1];
+    \\      next = fast6_g1_load16(w_row + int64_t(g + 4) * 24, (mw >> meta_shift) & 0xFFFFu, lk);
     \\    }
     \\    half4 q0, q1, q2, q3;
     \\    fast6_g1_decode16_tg(cur, tg_book, lk, q0, q1, q2, q3);
     \\    if constexpr (use_h4) {
-    \\      acc += (float(dot(xh0, q0)) + float(dot(xh1, q1))) +
-    \\             (float(dot(xh2, q2)) + float(dot(xh3, q3)));
+    \\      acc += (float(dot(as_type<half4>(p0.xy), q0)) + float(dot(as_type<half4>(p0.zw), q1))) +
+    \\             (float(dot(as_type<half4>(p1.xy), q2)) + float(dot(as_type<half4>(p1.zw), q3)));
+    \\    } else if constexpr (sizeof(T) == 2) {
+    \\      acc += (dot(float4(as_type<vec<T, 4>>(p0.xy)), float4(q0)) +
+    \\              dot(float4(as_type<vec<T, 4>>(p0.zw)), float4(q1))) +
+    \\             (dot(float4(as_type<vec<T, 4>>(p1.xy)), float4(q2)) +
+    \\              dot(float4(as_type<vec<T, 4>>(p1.zw)), float4(q3)));
     \\    } else {
     \\      acc += (dot(xf0, float4(q0)) + dot(xf1, float4(q1))) +
     \\             (dot(xf2, float4(q2)) + dot(xf3, float4(q3)));
@@ -1835,7 +1836,7 @@ pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\}
 ;
 
-// Split K across four SIMD groups for N <= 1024.
+// Split K across eight SIMD groups (BM_V <= 3, 256 threads) or four SIMD groups (BM_V >= 4, 128 threads).
 pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
     \\const int M = x_shape[0];
@@ -1851,42 +1852,35 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
     \\const int safe_n = min(n, N - 1);
     \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
-    \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
+    \\constexpr uint NSG = (BM_V <= 3) ? 8u : 4u;
     \\float acc[BM_V] = {};
     \\if constexpr (BM_V <= 3) {
     \\  const uint tid = sg * 32u + lane;
     \\  threadgroup uint4 tg_book_u4[256];
     \\  tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_F16)[tid];
-    \\  tg_book_u4[tid + 128u] = ((const constant uint4*)FAST6_G1_BOOK_F16)[tid + 128u];
+    \\  const device uint* meta_u32 = w_row + int64_t(G) * 24;
+    \\  const uint meta_shift = (sg & 1u) << 4u;
+    \\  int g = int(sg);
+    \\  Fast6G1Block16 next = {};
+    \\  if (row_base < M && g < G) {
+    \\    const uint mw = meta_u32[g >> 1];
+    \\    next = fast6_g1_load16(w_row + int64_t(g) * 24, (mw >> meta_shift) & 0xFFFFu, lk);
+    \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (row_base >= M) return;
     \\  const threadgroup half* tg_book = (const threadgroup half*)tg_book_u4;
     \\  const device T* xr = x + int64_t(row_base) * K;
-    \\  const bool x_aligned16 = (reinterpret_cast<size_t>(x) & 15u) == 0u;
-    \\  int g = int(sg);
     \\  if (g < G) {
-    \\    Fast6G1Block16 next = fast6_g1_load16(w_row + int64_t(g) * 24, meta_ptr[g], lk);
-    \\    for (; g < G; g += 4) {
+    \\    for (; g < G; g += int(NSG)) {
     \\      const int k_off = g * 128 + int(lk) * 16;
+    \\      uint4 p0[BM_V], p1[BM_V];
     \\      float4 xf0[BM_V], xf1[BM_V], xf2[BM_V], xf3[BM_V];
     \\      #pragma clang loop unroll(full)
     \\      for (short r = 0; r < BM_V; r++) {
     \\        const device T* xp = xr + int64_t(r) * K + k_off;
     \\        if constexpr (sizeof(T) == 2) {
-    \\          if (x_aligned16) {
-    \\            const uint4 p0 = ((const device uint4*)xp)[0];
-    \\            const uint4 p1 = ((const device uint4*)xp)[1];
-    \\            xf0[r] = float4(as_type<vec<T, 4>>(p0.xy));
-    \\            xf1[r] = float4(as_type<vec<T, 4>>(p0.zw));
-    \\            xf2[r] = float4(as_type<vec<T, 4>>(p1.xy));
-    \\            xf3[r] = float4(as_type<vec<T, 4>>(p1.zw));
-    \\          } else {
-    \\            const device vec<T, 4>* xv = (const device vec<T, 4>*)xp;
-    \\            xf0[r] = float4(xv[0]);
-    \\            xf1[r] = float4(xv[1]);
-    \\            xf2[r] = float4(xv[2]);
-    \\            xf3[r] = float4(xv[3]);
-    \\          }
+    \\          p0[r] = ((const device uint4*)xp)[0];
+    \\          p1[r] = ((const device uint4*)xp)[1];
     \\        } else {
     \\          xf0[r] = ((const device float4*)xp)[0];
     \\          xf1[r] = ((const device float4*)xp)[1];
@@ -1895,20 +1889,29 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\        }
     \\      }
     \\      const Fast6G1Block16 cur = next;
-    \\      if (g + 4 < G) {
-    \\        next = fast6_g1_load16(w_row + int64_t(g + 4) * 24, meta_ptr[g + 4], lk);
+    \\      if (g + int(NSG) < G) {
+    \\        const uint mw = meta_u32[(g + int(NSG)) >> 1];
+    \\        next = fast6_g1_load16(w_row + int64_t(g + int(NSG)) * 24, (mw >> meta_shift) & 0xFFFFu, lk);
     \\      }
     \\      half4 q0, q1, q2, q3;
     \\      fast6_g1_decode16_tg(cur, tg_book, lk, q0, q1, q2, q3);
     \\      #pragma clang loop unroll(full)
     \\      for (short r = 0; r < BM_V; r++) {
-    \\        acc[r] += (dot(xf0[r], float4(q0)) + dot(xf1[r], float4(q1))) +
-    \\                  (dot(xf2[r], float4(q2)) + dot(xf3[r], float4(q3)));
+    \\        if constexpr (sizeof(T) == 2) {
+    \\          acc[r] += (dot(float4(as_type<vec<T, 4>>(p0[r].xy)), float4(q0)) +
+    \\                     dot(float4(as_type<vec<T, 4>>(p0[r].zw)), float4(q1))) +
+    \\                    (dot(float4(as_type<vec<T, 4>>(p1[r].xy)), float4(q2)) +
+    \\                     dot(float4(as_type<vec<T, 4>>(p1[r].zw)), float4(q3)));
+    \\        } else {
+    \\          acc[r] += (dot(xf0[r], float4(q0)) + dot(xf1[r], float4(q1))) +
+    \\                    (dot(xf2[r], float4(q2)) + dot(xf3[r], float4(q3)));
+    \\        }
     \\      }
     \\    }
     \\  }
     \\} else {
     \\  if (row_base >= M) return;
+    \\  const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
     \\  for (int g = int(sg); g < G; g += 4) {
     \\    char4 q0, q1, q2, q3;
     \\    fast6_g1_decode16(w_row + int64_t(g) * 24, meta_ptr[g], lk, q0, q1, q2, q3);
@@ -1921,7 +1924,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\constexpr int pitch = 4 * BM_V;
-    \\threadgroup float red[4 * pitch];
+    \\threadgroup float red[NSG * pitch];
     \\#pragma clang loop unroll(full)
     \\for (short r = 0; r < BM_V; r++) {
     \\  float s = acc[r];
@@ -1937,10 +1940,11 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\  for (short r = 0; r < BM_V; r++) {
     \\    const int row = row_base + int(r);
     \\    if (row < M) {
-    \\      const float total = red[0u * pitch + rn * uint(BM_V) + uint(r)] +
-    \\                          red[1u * pitch + rn * uint(BM_V) + uint(r)] +
-    \\                          red[2u * pitch + rn * uint(BM_V) + uint(r)] +
-    \\                          red[3u * pitch + rn * uint(BM_V) + uint(r)];
+    \\      float total = red[0u * pitch + rn * uint(BM_V) + uint(r)];
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint s = 1u; s < NSG; s++) {
+    \\        total += red[s * pitch + rn * uint(BM_V) + uint(r)];
+    \\      }
     \\      y[int64_t(row) * N + n] = Y(total * ws);
     \\    }
     \\  }

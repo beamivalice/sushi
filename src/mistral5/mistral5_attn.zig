@@ -135,8 +135,10 @@ pub fn attentionWave(
             api.free(try dispatchCausal(false, q_run, caches[i], api.none, picks[i], start, .{p0}, run_rows, qv.n_heads, fp8, dst_run));
         } else {
             const meta_len = @as(usize, @intCast(run_rows)) * 4;
-            const meta_buf = try std.heap.c_allocator.alloc(i32, meta_len);
-            defer std.heap.c_allocator.free(meta_buf);
+            var meta_stack: [batch_wave * 8 * 4]i32 = undefined;
+            const heap_meta = if (meta_len > meta_stack.len) try std.heap.c_allocator.alloc(i32, meta_len) else null;
+            defer if (heap_meta) |hm| std.heap.c_allocator.free(hm);
+            const meta_buf = heap_meta orelse meta_stack[0..meta_len];
             var mr: usize = 0;
             for (0..run_len) |s| {
                 const p0 = positions[i + s];
