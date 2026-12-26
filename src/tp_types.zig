@@ -12,9 +12,21 @@ const call_mod = @import("expert_io_tp_call.zig");
 
 pub const slice_plan = @import("tp/slice_plan.zig");
 pub const k_grain_offset = @import("tp/k_grain_offset.zig");
+pub const contract = @import("tp/contract.zig");
+pub const snap_mirror = @import("tp/snap_mirror.zig");
 pub const rpc = @import("tp/rpc_types.zig");
 
 pub const KGrainOffset = k_grain_offset.KGrainOffset;
+pub const TpWorld = contract.TpWorld;
+pub const CodecKind = contract.CodecKind;
+pub const MoeSharding = contract.MoeSharding;
+pub const Locality = contract.Locality;
+pub const WireGeometry = contract.WireGeometry;
+pub const TpSessionEpoch = contract.TpSessionEpoch;
+pub const EpochedSnapId = contract.EpochedSnapId;
+pub const HandshakeMode = contract.HandshakeMode;
+pub const TpLifecyclePhase = contract.TpLifecyclePhase;
+pub const TpArchToken = contract.TpArchToken;
 pub const SlicePlan = slice_plan.SlicePlan;
 pub const AxisSlice = slice_plan.AxisSlice;
 pub const Rule = slice_plan.Rule;
@@ -108,38 +120,50 @@ pub inline fn effSize() u32 {
     return shared().planned_size;
 }
 
+pub inline fn phase() TpLifecyclePhase {
+    return shared().phase.load(.seq_cst);
+}
+
+pub inline fn sessionEpoch() TpSessionEpoch {
+    return TpSessionEpoch.fromRaw(shared().session_epoch.load(.acquire));
+}
+
 pub inline fn configured() bool {
     return @atomicLoad(u32, &shared().size, .acquire) > 1 and shared().grp_live.load(.acquire);
 }
 
 pub inline fn isLost() bool {
-    const lost_or_err = shared().lost_flag.load(.seq_cst) or shared().rdma_err_seq.load(.acquire) != 0;
-    return lost_or_err and @atomicLoad(u32, &shared().size, .acquire) > 1;
+    const p = phase();
+    if (p.isLost()) return true;
+    if (p.isLeaving()) return false;
+    return shared().rdma_err_seq.load(.acquire) != 0 and @atomicLoad(u32, &shared().size, .acquire) > 1;
 }
 
 pub inline fn isReconnecting() bool {
-    return shared().reconnecting.load(.seq_cst);
+    return phase().isReconnecting();
 }
 
-/// Clears the `reconnecting` health gate once post-reconnect state reset (`resetCache`) completes.
+/// Clears the post-reconnect health gate (`reconnecting_reset_cache -> active`) once state reset completes.
+/// Preserves `.lost` or `.leaving` if a failure or cancel raced during reset.
 pub inline fn finishReconnect() void {
-    shared().reconnecting.store(false, .seq_cst);
+    _ = shared().phase.cmpxchgStrong(.reconnecting_reset_cache, .active, .seq_cst, .seq_cst);
 }
 
-/// Flicker-free `/health` fault predicate across `lost -> reconnecting -> takeDown -> restoreLost`:
-/// double-checking `isLost()` around `.seq_cst` `isReconnecting()` closes both transition windows.
+/// Flicker-free `/health` fault predicate driven directly by the single atomic `TpLifecyclePhase`.
 pub inline fn isHealthLost() bool {
-    if (leaving()) return false;
-    return isLost() or isReconnecting() or isLost();
+    const p = phase();
+    if (p.isLeaving()) return false;
+    if (p.isHealthLost()) return true;
+    return shared().rdma_err_seq.load(.acquire) != 0 and @atomicLoad(u32, &shared().size, .acquire) > 1;
 }
 
 pub inline fn shouldPollIdleHealth() bool {
-    return configured() and isLead() and !isLost() and !isReconnecting() and !leaving() and !isShuttingDown();
+    return configured() and isLead() and phase() == .active and !isShuttingDown() and shared().rdma_err_seq.load(.acquire) == 0;
 }
 
 pub inline fn on() bool {
     if (local_forward_tls.get().*) return false;
-    if (configured() and !isLost()) return true;
+    if (configured() and phase().canLeadCollectives() and shared().rdma_err_seq.load(.acquire) == 0) return true;
     return shared().planned_size > 1 and core.dryOn();
 }
 
@@ -160,7 +184,7 @@ pub inline fn leadSuppressed() bool {
 }
 
 pub inline fn leaving() bool {
-    return shared().cancel_asked.load(.seq_cst);
+    return phase().isLeaving();
 }
 
 pub inline fn markShutdown() void {
@@ -172,7 +196,7 @@ pub inline fn isShuttingDown() bool {
 }
 
 pub inline fn canLeadLive() bool {
-    return configured() and !isLost() and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
+    return configured() and phase().canLeadCollectives() and shared().rdma_err_seq.load(.acquire) == 0 and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
 }
 
 pub inline fn setOnLostHook(hook: ?OnLostFn) void {

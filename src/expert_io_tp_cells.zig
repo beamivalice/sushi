@@ -2,6 +2,7 @@
 //! Pure `std` + `shared_cell.zig` leaf — zero MLX, Metal, tensor, or ibverbs dependencies.
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
+const tp_contract = @import("tp/contract.zig");
 
 /// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
 pub const FillWaitHook = struct {
@@ -121,7 +122,8 @@ pub const ErrorNameLatch = struct {
 };
 
 /// Hot pure-`std` TP state shared across compile units for 0-ns inline predicates
-/// (`on`, `isLead`, `isFollower`, `isLost`, `configured`, `effSize`, `leaving`, `isShuttingDown`).
+/// (`on`, `isLead`, `isFollower`, `isLost`, `isHealthLost`, `isReconnecting`, `configured`,
+/// `effSize`, `leaving`, `isShuttingDown`, `phase`, `sessionEpoch`).
 /// Heavy JACCL/RDMA/Metal state lives unit-private inside `src/tp.zig`.
 pub const TpHotState = struct {
     rank: u32 = 0,
@@ -130,17 +132,16 @@ pub const TpHotState = struct {
     suppress_lead: bool = false,
     sums: std.atomic.Value(u64) = .init(0),
     sum_bytes: std.atomic.Value(u64) = .init(0),
-    lost_flag: std.atomic.Value(bool) = .init(false),
+    phase: std.atomic.Value(tp_contract.TpLifecyclePhase) = .init(.standalone),
+    session_epoch: std.atomic.Value(u64) = .init(0),
     lost_err_code: std.atomic.Value(QueueErrorInt) = .init(0),
     lost_err_name: ErrorNameLatch = .{},
     lost_logged: std.atomic.Value(bool) = .init(false),
     lost_log_count: std.atomic.Value(u32) = .init(0),
-    reconnecting: std.atomic.Value(bool) = .init(false),
     on_lost_hook: std.atomic.Value(?OnLostFn) = .init(null),
     on_lost_fatal_hook: std.atomic.Value(?OnLostFn) = .init(null),
     tp_sum_off: bool = false,
     shutting_down: std.atomic.Value(bool) = .init(false),
-    cancel_asked: std.atomic.Value(bool) = .init(false),
     grp_live: std.atomic.Value(bool) = .init(false),
     rdma_err_seq: std.atomic.Value(u64) = .init(0),
     lead_tid: ?std.Thread.Id = null,

@@ -237,6 +237,24 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, ov: 
     for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
 }
 
+pub const TpModelSpec = struct {
+    pub const arch_name: []const u8 = "dsv41";
+    pub const moe_sharding: tp.contract.MoeSharding = .{
+        .inter_grain = .{ .grain_elements = 128, .codec = .stq_trellis },
+    };
+    pub const drafter_locality: tp.contract.Locality = .tp_sharded;
+    pub const head_locality: tp.contract.Locality = .tp_sharded;
+    pub const configDigest = tpConfigDigest;
+
+    pub fn wireGeometry(config: *const Config) tp.contract.WireGeometry {
+        const d = config_file.ofPtr(config) orelse return tp.contract.WireGeometry.bf16Row(5120);
+        // DS4.1 BF16 hidden row: 5120 * 2 = 10,240 B (fits Bucket 0 = 16,384 B).
+        return tp.contract.WireGeometry.bf16Row(d.dim);
+    }
+};
+
+pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
+
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
     const tp_plan = try config.tpSlicePlan();
@@ -639,6 +657,19 @@ test "a model stamped as dsv41 is dispatched to dsv41" {
     var xfm: Trunk = undefined;
     xfm.arch = tag;
     try std.testing.expectEqual(tag, arch_handle.handleOf(&xfm).tag);
+}
+
+test "dsv41 TpModelSpec wireGeometry validates 10240 B row against 16 KiB Bucket 0" {
+    const t = std.testing;
+    try t.expectEqualStrings("dsv41", tp_arch_token.arch_name);
+    try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.drafter_locality);
+    try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.head_locality);
+    const own = try config_file.parseText(config_file.release_config);
+    const cfg: Config = (Config{ .model_type = "deepseek_v41" }).withOwnConfig(own);
+    const wg = TpModelSpec.wireGeometry(&cfg);
+    try t.expectEqual(@as(u32, 5120), wg.fused_allreduce_cols);
+    try t.expectEqual(@as(u32, 10240), wg.max_row_bytes);
+    try wg.validateBucket0(16384);
 }
 
 test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {

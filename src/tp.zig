@@ -17,8 +17,20 @@ const err_name = @import("err_name.zig");
 
 pub const jaccl = @import("tp/jaccl.zig");
 pub const slice_plan = @import("tp/slice_plan.zig");
+pub const contract = @import("tp/contract.zig");
+pub const snap_mirror = @import("tp/snap_mirror.zig");
 pub const rpc = @import("tp/rpc.zig");
 
+pub const TpWorld = contract.TpWorld;
+pub const CodecKind = contract.CodecKind;
+pub const MoeSharding = contract.MoeSharding;
+pub const Locality = contract.Locality;
+pub const WireGeometry = contract.WireGeometry;
+pub const TpSessionEpoch = contract.TpSessionEpoch;
+pub const EpochedSnapId = contract.EpochedSnapId;
+pub const HandshakeMode = contract.HandshakeMode;
+pub const TpLifecyclePhase = contract.TpLifecyclePhase;
+pub const TpArchToken = contract.TpArchToken;
 pub const SlicePlan = slice_plan.SlicePlan;
 pub const AxisSlice = slice_plan.AxisSlice;
 pub const Rule = slice_plan.Rule;
@@ -218,11 +230,56 @@ fn latchLostError(err: anyerror) void {
 
 fn resetLostState() void {
     const st = shared();
-    st.lost_flag.store(false, .seq_cst);
     st.lost_err_code.store(0, .release);
     st.lost_err_name.reset();
     st.lost_logged.store(false, .release);
     st.lost_log_count.store(0, .release);
+}
+
+fn bumpSessionEpoch() TpSessionEpoch {
+    const prev = shared().session_epoch.fetchAdd(1, .acq_rel);
+    const next = prev +% 1;
+    if (next == 0) {
+        _ = shared().session_epoch.cmpxchgStrong(0, 1, .acq_rel, .acquire);
+        return .fromRaw(1);
+    }
+    return .fromRaw(next);
+}
+
+fn transitionPhaseUnlessLeaving(target: TpLifecyclePhase) void {
+    const st = shared();
+    var cur = st.phase.load(.seq_cst);
+    while (cur != .leaving and cur != target) {
+        if (st.phase.cmpxchgWeak(cur, target, .seq_cst, .seq_cst)) |observed| {
+            cur = observed;
+        } else break;
+    }
+}
+
+/// Transitions live/resetting state to `.lost` without clobbering `.leaving` or an in-flight
+/// `.reconnecting_transport` teardown (where a dying worker thread may still report a stale error
+/// before `stopWorker()` joins it).
+fn transitionPhaseToLost() void {
+    const st = shared();
+    var cur = st.phase.load(.seq_cst);
+    while (cur != .leaving and cur != .reconnecting_transport and cur != .lost) {
+        if (st.phase.cmpxchgWeak(cur, .lost, .seq_cst, .seq_cst)) |observed| {
+            cur = observed;
+        } else break;
+    }
+}
+
+/// Transitions out of `.reconnecting_transport` / `.reconnecting_reset_cache` into `target`
+/// without ever clobbering a concurrent `.lost` or `.leaving` transition.
+fn transitionPhaseFromReconnect(target: TpLifecyclePhase) void {
+    const st = shared();
+    var cur = st.phase.load(.seq_cst);
+    while (cur == .reconnecting_transport or cur == .reconnecting_reset_cache) {
+        if (cur == target) return;
+        if (st.phase.cmpxchgWeak(cur, target, .seq_cst, .seq_cst)) |observed| {
+            cur = observed;
+        } else return;
+    }
 }
 
 fn recordQueueError(q: *RdmaQueue, seq: u64, err: anyerror) void {
@@ -407,14 +464,25 @@ pub fn notifyLostFatal() void {
     if (shared().on_lost_fatal_hook.load(.acquire)) |hook| hook();
 }
 
-/// True while a static-TP rank is inside its bounded reconnect window.
-pub fn isReconnecting() bool {
-    return shared().reconnecting.load(.seq_cst);
+/// Current atomic 6-state TP transport lifecycle phase.
+pub inline fn phase() TpLifecyclePhase {
+    return shared().phase.load(.seq_cst);
 }
 
-/// Clears the `reconnecting` health gate once post-reconnect state reset (`resetCache`) completes.
+/// Current monotonic TP session epoch (bumped on every `bringUp()` and `takeDown()`).
+pub inline fn sessionEpoch() TpSessionEpoch {
+    return TpSessionEpoch.fromRaw(shared().session_epoch.load(.acquire));
+}
+
+/// True while a static-TP rank is inside its bounded reconnect window (transport or reset_cache).
+pub fn isReconnecting() bool {
+    return phase().isReconnecting();
+}
+
+/// Clears the post-reconnect health gate (`reconnecting_reset_cache -> active`) once state reset completes.
+/// Preserves `.lost` or `.leaving` if a failure or cancel raced during reset.
 pub fn finishReconnect() void {
-    shared().reconnecting.store(false, .seq_cst);
+    _ = shared().phase.cmpxchgStrong(.reconnecting_reset_cache, .active, .seq_cst, .seq_cst);
 }
 
 /// Updates (or caps, when `cap_only` is true) the live RDMA worker + JACCL collective timeout
@@ -427,15 +495,17 @@ pub fn setCollectiveTimeoutNs(ns: u64, cap_only: bool) u64 {
     return cur;
 }
 
-/// Flicker-free `/health` fault predicate across `lost -> reconnecting -> takeDown -> restoreLost`.
+/// Flicker-free `/health` fault predicate driven directly by the single atomic `TpLifecyclePhase`.
 pub fn isHealthLost() bool {
-    if (leaving()) return false;
-    return isLost() or isReconnecting() or isLost();
+    const p = phase();
+    if (p.isLeaving()) return false;
+    if (p.isHealthLost()) return true;
+    return rt().rdma_queue.err_seq.load(.acquire) != 0 and @atomicLoad(u32, &shared().size, .acquire) > 1;
 }
 
 /// True when the idle leader should poll RDMA QP / TCP side-channel health while parked.
 pub fn shouldPollIdleHealth() bool {
-    return configured() and isLead() and !isLost() and !isReconnecting() and !leaving() and !isShuttingDown();
+    return configured() and isLead() and phase() == .active and !isShuttingDown() and rt().rdma_queue.err_seq.load(.acquire) == 0;
 }
 
 /// First underlying transport/queue error recorded when this rank lost its TP link, or null.
@@ -459,15 +529,17 @@ pub fn firstLostErrorName() ?[]const u8 {
 
 /// True when a configured TP rank has lost its peer link or hit a fatal RDMA error/timeout.
 pub fn isLost() bool {
-    const lost_or_err = shared().lost_flag.load(.seq_cst) or rt().rdma_queue.err_seq.load(.acquire) != 0;
-    return lost_or_err and @atomicLoad(u32, &shared().size, .acquire) > 1;
+    const p = phase();
+    if (p.isLost()) return true;
+    if (p.isLeaving()) return false;
+    return rt().rdma_queue.err_seq.load(.acquire) != 0 and @atomicLoad(u32, &shared().size, .acquire) > 1;
 }
 
 pub fn markLostWith(err: ?anyerror, context: []const u8) void {
     const st = shared();
     if (@atomicLoad(u32, &st.size, .acquire) <= 1) return;
     if (err) |e| latchLostError(e) else if (rt().rdma_queue.firstError()) |qe| latchLostError(qe);
-    st.lost_flag.store(true, .seq_cst);
+    transitionPhaseToLost();
     if (st.lost_logged.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
         _ = st.lost_log_count.fetchAdd(1, .monotonic);
         const cause = firstLostErrorName() orelse "unknown";
@@ -492,7 +564,7 @@ pub fn markLost() void {
 /// True when TP collectives should execute on a healthy live link (or during dry-plan recording).
 pub fn on() bool {
     if (local_forward_tls.get().*) return false;
-    return (configured() and !isLost()) or (core.dryOn() and shared().planned_size > 1);
+    return (configured() and phase().canLeadCollectives() and rt().rdma_queue.err_seq.load(.acquire) == 0) or (core.dryOn() and shared().planned_size > 1);
 }
 
 pub fn isLead() bool {
@@ -536,7 +608,7 @@ fn liveSessionMatches(cur: LiveSession, want: LiveSession) bool {
 /// Launch-time bring-up from the configured or environment settings; waits out ranks that still load.
 pub fn init(allocator: std.mem.Allocator) !void {
     errdefer dropCancel();
-    _ = try bringUp(allocator, jaccl.monotonicMs() + jaccl.DEFAULT_COORD_DEADLINE_MS, null, false);
+    _ = try bringUp(allocator, jaccl.monotonicMs() + jaccl.DEFAULT_COORD_DEADLINE_MS, null, .cold_boot);
 }
 
 /// Live switch into `spec`'s group on the inference thread: replaces any group in place and is formed, handshake
@@ -567,9 +639,9 @@ fn formAttempt(allocator: std.mem.Allocator, spec: FormSpec, end_ms: i64) !void 
         .ibv_devices = spec.ibv_devices,
         .config_digest = spec.config_digest,
     });
-    const brought = try bringUp(allocator, end_ms, spec.listening, false);
+    const brought = try bringUp(allocator, end_ms, spec.listening, .cold_boot);
     // A cancel that landed after the last exchange, or on a group that was already live, still ends the attempt.
-    if (shared().cancel_asked.load(.seq_cst)) return error.JacclCancelled;
+    if (leaving()) return error.JacclCancelled;
     // A formed group met the deadline at its commit; a kept one has met none yet.
     if (brought == .kept and jaccl.monotonicMs() >= end_ms) return error.JacclCoordinatorTimeout;
 }
@@ -599,14 +671,14 @@ pub fn cancelLink() void {
     const io = std.Io.Threaded.global_single_threaded.io();
     rt().cancel_mu.lockUncancelable(io);
     defer rt().cancel_mu.unlock(io);
-    shared().cancel_asked.store(true, .seq_cst);
+    shared().phase.store(.leaving, .seq_cst);
     rt().link_failure.cancel();
 }
 
 /// True from `cancelLink` until the rank is torn down: a wait that ended meanwhile with `error.TpLost` was
 /// this rank leaving its group, not a lost peer.
 pub fn leaving() bool {
-    return shared().cancel_asked.load(.seq_cst);
+    return phase().isLeaving();
 }
 
 const Brought = enum {
@@ -615,21 +687,25 @@ const Brought = enum {
     kept,
 };
 
-fn handshakeDigest(cfg_digest: [16]u8, is_reconnect: bool) [16]u8 {
-    if (!is_reconnect) return cfg_digest;
-    // Domain-separate live static-TP reconnects from cold startup (`tp.init`), so a cold-restarted
-    // follower entering startup `warm` collectives is rejected in < 1 ms instead of hanging against
-    // an already-warmed leader sending `.reset_cache`. Normal startup and adaptive `tp.form` are unchanged.
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("sushi-tp-reconnect-v1:");
-    h.update(&cfg_digest);
-    var full: [32]u8 = undefined;
-    h.final(&full);
-    return full[0..16].*;
+fn handshakeDigest(cfg_digest: [16]u8, mode: HandshakeMode) [16]u8 {
+    return switch (mode) {
+        .cold_boot => cfg_digest,
+        .warm_reconnect => blk: {
+            // Domain-separate live static-TP reconnects from cold startup (`tp.init`), so a cold-restarted
+            // follower entering startup `warm` collectives is rejected in < 1 ms instead of hanging against
+            // an already-warmed leader sending `.reset_cache`. Normal startup and adaptive `tp.form` are unchanged.
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            h.update("sushi-tp-reconnect-v1:");
+            h.update(&cfg_digest);
+            var full: [32]u8 = undefined;
+            h.final(&full);
+            break :blk full[0..16].*;
+        },
+    };
 }
 
 /// `end_ms` is the `jaccl.monotonicMs` instant the group must be formed and ready by.
-fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listening, is_reconnect: bool) !Brought {
+fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listening, mode: HandshakeMode) !Brought {
     const rs = try peekRankSize();
     if (rs.size <= 1) {
         if (rt().grp != null or rt().worker_thread != null or isLost() or @atomicLoad(u32, &shared().size, .acquire) > 1) deinit();
@@ -637,11 +713,12 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         @atomicStore(u32, &shared().size, 1, .release);
         shared().planned_size = 1;
         resetLostState();
+        transitionPhaseUnlessLeaving(.standalone);
         return .formed;
     }
     const cur_coord = resolvedCoord();
     const cur_ibv = resolvedIbv();
-    if (rt().grp != null and !isLost() and liveSessionMatches(
+    if (rt().grp != null and phase() == .active and !isLost() and liveSessionMatches(
         .{ .rank = shared().rank, .size = shared().size, .digest = rt().live_digest, .coord = rt().live_coord, .ibv = rt().live_ibv },
         .{ .rank = rs.rank, .size = rs.size, .digest = shared().cfg_digest, .coord = cur_coord, .ibv = cur_ibv },
     )) {
@@ -689,7 +766,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     }
     // Verify protocol version, wire ABI, rank/world_size, and model/config digest at connect time.
     {
-        const hs = rpc.Handshake.init(rs.rank, rs.size, handshakeDigest(shared().cfg_digest, is_reconnect));
+        const hs = rpc.Handshake.init(rs.rank, rs.size, handshakeDigest(shared().cfg_digest, mode));
         const SideAdapter = struct {
             g: *jaccl.JacclGroup,
             pub fn allGather(self: *@This(), src: []const u8, dst: []u8) !void {
@@ -700,13 +777,12 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         // Still inside the formation: the handshake ends at the same deadline as the exchanges before it.
         rpc.exchangeHandshake(rpc.Channel.from(SideAdapter, &side), hs) catch |err| {
             if (err == error.SushiTpConfigMismatch) {
-                if (is_reconnect) {
-                    log.err("[tp] reconnect handshake failed (rank {d}/{d}): SushiTpConfigMismatch — peer appears cold-restarted or config diverged\n", .{ rs.rank, rs.size });
-                } else {
-                    log.err("[tp] startup handshake failed (rank {d}/{d}): SushiTpConfigMismatch — verify checkpoint, flags, and sysctl iogpu.wired_limit_mb match across all ranks\n", .{ rs.rank, rs.size });
+                switch (mode) {
+                    .warm_reconnect => log.err("[tp] reconnect handshake failed (rank {d}/{d}): SushiTpConfigMismatch — peer appears cold-restarted or config diverged\n", .{ rs.rank, rs.size }),
+                    .cold_boot => log.err("[tp] startup handshake failed (rank {d}/{d}): SushiTpConfigMismatch — verify checkpoint, flags, and sysctl iogpu.wired_limit_mb match across all ranks\n", .{ rs.rank, rs.size }),
                 }
             } else {
-                log.err("[tp] {s} handshake failed (rank {d}/{d}): {s}\n", .{ if (is_reconnect) "reconnect" else "startup", rs.rank, rs.size, @errorName(err) });
+                log.err("[tp] {s} handshake failed (rank {d}/{d}): {s}\n", .{ if (mode == .warm_reconnect) "reconnect" else "startup", rs.rank, rs.size, @errorName(err) });
             }
             return err;
         };
@@ -793,6 +869,11 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     @atomicStore(u32, &shared().size, rs.size, .release);
     shared().planned_size = rs.size;
     shared().lead_tid = std.Thread.getCurrentId();
+    _ = bumpSessionEpoch();
+    transitionPhaseUnlessLeaving(switch (mode) {
+        .cold_boot => .active,
+        .warm_reconnect => .reconnecting_reset_cache,
+    });
     log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, stage={d}x{d}KB, input_coherent={})\n", .{ shared().rank, shared().size, ordered_rs, core.rdmaCbStride(), rdma_stage_slots, rdma_stage_slot_bytes / 1024, core.useInputCoherent() });
     return .formed;
 }
@@ -816,8 +897,11 @@ pub fn cancelForShutdown() void {
 /// resets lost/configured state cleanly so subsequent reloads recover without process restart.
 pub fn deinit() void {
     takeDown();
-    shared().reconnecting.store(false, .seq_cst);
-    dropCancel();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    rt().cancel_mu.lockUncancelable(io);
+    defer rt().cancel_mu.unlock(io);
+    rt().link_failure.reset();
+    shared().phase.store(.standalone, .seq_cst);
 }
 
 fn dropCancel() void {
@@ -825,7 +909,7 @@ fn dropCancel() void {
     rt().cancel_mu.lockUncancelable(io);
     defer rt().cancel_mu.unlock(io);
     rt().link_failure.reset();
-    shared().cancel_asked.store(false, .seq_cst);
+    _ = shared().phase.cmpxchgStrong(.leaving, .standalone, .seq_cst, .seq_cst);
 }
 
 fn stopWorker() void {
@@ -841,12 +925,12 @@ fn dropGroupFailure() void {
     rt().cancel_mu.lockUncancelable(io);
     defer rt().cancel_mu.unlock(io);
     rt().link_failure.reset();
-    if (shared().cancel_asked.load(.seq_cst)) rt().link_failure.cancel();
+    if (shared().phase.load(.seq_cst).isLeaving()) rt().link_failure.cancel();
 }
 
 /// `deinit` for the group a formation replaces: a `cancelLink` meant for that formation stays latched.
 fn takeDown() void {
-    if (rt().worker_thread != null and !isLost() and !shared().shutting_down.load(.acquire) and rt().rdma_queue.err_seq.load(.acquire) == 0 and rt().rdma_seq > 0) {
+    if (rt().worker_thread != null and !isHealthLost() and !leaving() and !shared().shutting_down.load(.acquire) and rt().rdma_queue.err_seq.load(.acquire) == 0 and rt().rdma_seq > 0) {
         if (rt().rdma_sync_installed and rt().rdma_queue.tail.load(.acquire) < rt().rdma_seq) {
             core.submit() catch {};
         }
@@ -918,12 +1002,21 @@ fn takeDown() void {
     rt().stream_state.book = .empty;
     rt().stream_state.seq = 0;
     resetLostState();
+    _ = bumpSessionEpoch();
     shared().rank = 0;
     @atomicStore(u32, &shared().size, 1, .release);
     shared().planned_size = 1;
     shared().tp_sum_off = false;
     shared().shutting_down.store(false, .seq_cst);
     shared().lead_tid = null;
+    {
+        var cur = shared().phase.load(.seq_cst);
+        while (cur != .leaving and cur != .reconnecting_transport and cur != .standalone) {
+            if (shared().phase.cmpxchgWeak(cur, .standalone, .seq_cst, .seq_cst)) |observed| {
+                cur = observed;
+            } else break;
+        }
+    }
 }
 
 /// Non-blocking idle link health poll for a parked TP leader (`rank 0`):
@@ -981,7 +1074,7 @@ fn restoreLostAfterFailedReconnect(saved_rank: u32, saved_size: u32, root_err: a
     st.lost_err_code.store(0, .release);
     latchLostError(root_err);
     @atomicStore(u32, &st.size, restored_size, .release);
-    st.lost_flag.store(true, .seq_cst);
+    transitionPhaseUnlessLeaving(.lost);
 }
 
 /// Tears down the dead static-TP transport cleanly and retries re-forming the group across a
@@ -991,8 +1084,8 @@ pub fn reconnect(allocator: std.mem.Allocator, window_ms: u64) !void {
     return reconnectImpl(allocator, window_ms, false);
 }
 
-/// Same as `reconnect`, but keeps `isReconnecting() == true` on success so `/health` stays 503
-/// until the leader completes post-reconnect `resetCache` and calls `finishReconnect()`.
+/// Same as `reconnect`, but keeps `phase == .reconnecting_reset_cache` on success so `/health`
+/// stays 503 while collectives are enabled until the leader finishes `resetCache` and calls `finishReconnect()`.
 pub fn reconnectHoldingHealth(allocator: std.mem.Allocator, window_ms: u64) !void {
     return reconnectImpl(allocator, window_ms, true);
 }
@@ -1000,8 +1093,8 @@ pub fn reconnectHoldingHealth(allocator: std.mem.Allocator, window_ms: u64) !voi
 fn reconnectImpl(allocator: std.mem.Allocator, window_ms: u64, hold_health: bool) !void {
     const LiveAttempt = struct {
         fn run(alloc: std.mem.Allocator, end_ms: i64) anyerror!void {
-            _ = try bringUp(alloc, end_ms, null, true);
-            if (shared().cancel_asked.load(.seq_cst)) return error.JacclCancelled;
+            _ = try bringUp(alloc, end_ms, null, .warm_reconnect);
+            if (leaving()) return error.JacclCancelled;
         }
     };
     return reconnectWithMode(allocator, window_ms, reconnect_retry_pause_ms, hold_health, LiveAttempt.run);
@@ -1029,7 +1122,8 @@ pub fn reconnectWithMode(
 
     const saved_rank = shared().rank;
     const saved_size = @atomicLoad(u32, &shared().size, .acquire);
-    shared().reconnecting.store(true, .seq_cst);
+    transitionPhaseUnlessLeaving(.reconnecting_transport);
+    if (leaving()) return error.JacclCancelled;
 
     const refused_before = jaccl.shared().release_failures.load(.monotonic);
     takeDown();
@@ -1038,7 +1132,6 @@ pub fn reconnectWithMode(
             jaccl.shared().pinned_bytes.load(.monotonic),
         });
         restoreLostAfterFailedReconnect(saved_rank, saved_size, error.TpTeardownFailed);
-        shared().reconnecting.store(false, .seq_cst);
         return error.TpTeardownFailed;
     }
 
@@ -1061,21 +1154,20 @@ pub fn reconnectWithMode(
         const refused_try = jaccl.shared().release_failures.load(.monotonic);
         if (attempt_fn(allocator, end_ms)) |_| {
             if (jaccl.shared().release_failures.load(.monotonic) != refused_try) {
+                transitionPhaseUnlessLeaving(.reconnecting_transport);
                 takeDown();
                 restoreLostAfterFailedReconnect(saved_rank, saved_size, error.TpTeardownFailed);
-                shared().reconnecting.store(false, .seq_cst);
                 return error.TpTeardownFailed;
             }
             if (leaving()) {
                 takeDown();
-                restoreLostAfterFailedReconnect(saved_rank, saved_size, error.JacclCancelled);
-                shared().reconnecting.store(false, .seq_cst);
                 return error.JacclCancelled;
             }
-            if (!hold_health) shared().reconnecting.store(false, .seq_cst);
+            transitionPhaseFromReconnect(if (hold_health) .reconnecting_reset_cache else .active);
             return;
         } else |err| {
             if (rt().grp != null or rt().worker_thread != null) {
+                transitionPhaseUnlessLeaving(.reconnecting_transport);
                 takeDown();
             } else {
                 // `bringUp`'s `errdefer` calls `g.cancel()`, which latches `rt().link_failure.cancelled`;
@@ -1100,12 +1192,13 @@ pub fn reconnectWithMode(
         }
     }
 
-    restoreLostAfterFailedReconnect(
-        saved_rank,
-        saved_size,
-        if (last_err == error.TpTeardownFailed) error.TpTeardownFailed else saved_err,
-    );
-    shared().reconnecting.store(false, .seq_cst);
+    if (!leaving()) {
+        restoreLostAfterFailedReconnect(
+            saved_rank,
+            saved_size,
+            if (last_err == error.TpTeardownFailed) error.TpTeardownFailed else saved_err,
+        );
+    }
     return last_err;
 }
 
@@ -1118,7 +1211,7 @@ pub fn isShuttingDown() bool {
 }
 
 pub fn canLeadLive() bool {
-    return configured() and !isLost() and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
+    return configured() and phase().canLeadCollectives() and rt().rdma_queue.err_seq.load(.acquire) == 0 and !shared().shutting_down.load(.acquire) and !core.dryOn() and isLead() and !leadSuppressed() and shared().lead_tid == std.Thread.getCurrentId();
 }
 
 fn workerMain() void {
@@ -2603,6 +2696,8 @@ fn testSeedLiveGroup(a: std.mem.Allocator, spec: FormSpec) !void {
     shared().rank = spec.rank;
     shared().size = spec.world_size;
     shared().planned_size = spec.world_size;
+    _ = bumpSessionEpoch();
+    shared().phase.store(.active, .seq_cst);
 }
 
 test "tp: a group that is already live answers a live switch only inside that switch's deadline" {
@@ -2662,7 +2757,7 @@ test "tp: a cancel is published, kept and dropped as one step" {
     // that ran now would drop the mark and leave the latch to stop the next formation.
     for ([_]*const fn () void{ &dropCancel, &dropGroupFailure }, [_]bool{ false, true }) |step, kept| {
         rt().cancel_mu.lockUncancelable(io);
-        shared().cancel_asked.store(true, .seq_cst);
+        shared().phase.store(.leaving, .seq_cst);
         var other: Other = .{};
         const thread = try std.Thread.spawn(.{}, Other.run, .{ &other, step });
         const held = other.held();
@@ -2682,7 +2777,7 @@ test "tp: a cancel is published, kept and dropped as one step" {
     const held = other.held();
     const early = leaving();
     rt().link_failure.reset();
-    shared().cancel_asked.store(false, .seq_cst);
+    shared().phase.store(.standalone, .seq_cst);
     rt().cancel_mu.unlock(io);
     thread.join();
     try t.expect(held and !early);
@@ -3454,12 +3549,12 @@ test "tp: on_lost_hook invokes on live TP loss only and resets cleanly" {
     defer setOnLostHook(prev_hook);
     defer deinit();
 
-    // TP1 (size == 1): markLostWith does not latch lost_flag/firstLostError or invoke on_lost_hook.
+    // TP1 (size == 1): markLostWith does not transition phase / latch firstLostError or invoke on_lost_hook.
     shared().size = 1;
     shared().rank = 0;
     markLostWith(error.JacclTcpClosed, "tp1_noop");
     try t.expectEqual(@as(u32, 0), Counter.calls.load(.acquire));
-    try t.expect(!shared().lost_flag.load(.acquire));
+    try t.expectEqual(TpLifecyclePhase.standalone, phase());
     try t.expectEqual(@as(?anyerror, null), firstLostError());
 
     // Transitioning to size = 2 must not inherit stale lost state from a TP1 markLost call.
@@ -3664,32 +3759,38 @@ test "tp: reconnectWith recovers from transient failures, respects timeout/cance
     try t.expect(!isReconnecting());
     deinit();
 
-    // 6. `isHealthLost()` transition coverage (zero 200 OK flicker across lost -> reconnecting ->
-    //    takeDown -> failed restore, and clean 200 OK on recovery or planned leave).
+    // 6. `isHealthLost()` & `sessionEpoch()` transition coverage across all 6 `TpLifecyclePhase` states:
+    //    zero 200 OK flicker across lost -> reconnecting_transport -> takeDown -> failed restore,
+    //    clean 200 OK on recovery or planned leave, and monotonic epoch bumps on takeDown().
     try t.expect(!isHealthLost());
+    const epoch_before = sessionEpoch();
     shared().size = 2;
     shared().rank = 0;
     markLostWith(error.JacclQpErrorState, "leader_idle_poll");
+    try t.expectEqual(TpLifecyclePhase.lost, phase());
     try t.expect(isHealthLost());
-    shared().reconnecting.store(true, .seq_cst);
-    takeDown(); // clears lost_flag and sets size=1 while reconnecting stays true
+    shared().phase.store(.reconnecting_transport, .seq_cst);
+    takeDown(); // bumps sessionEpoch and clears size=1 while preserving .reconnecting_transport
+    try t.expect(sessionEpoch() != epoch_before);
+    try t.expectEqual(TpLifecyclePhase.reconnecting_transport, phase());
     try t.expect(!isLost());
     try t.expect(isReconnecting());
     try t.expect(isHealthLost());
     restoreLostAfterFailedReconnect(0, 2, error.JacclQpErrorState);
-    shared().reconnecting.store(false, .seq_cst);
+    try t.expectEqual(TpLifecyclePhase.lost, phase());
     try t.expect(!isReconnecting());
     try t.expect(isLost());
     try t.expect(isHealthLost());
     cancelLink();
+    try t.expectEqual(TpLifecyclePhase.leaving, phase());
     try t.expect(!isHealthLost());
     deinit();
+    try t.expectEqual(TpLifecyclePhase.standalone, phase());
     try t.expect(!isHealthLost());
 
-    // 7. `hold_health = true` keeps `isReconnecting()` / `isHealthLost()` true across post-reconnect
-    //    `resetCache` until `finishReconnect()` is explicitly called, while `tp_types.on()` is
-    //    `false` during teardown/retry and `true` once the new group is live so `resetCache` sends
-    //    `.reset_cache` to followers.
+    // 7. `hold_health = true` transitions `.reconnecting_transport -> .reconnecting_reset_cache`:
+    //    keeps `isReconnecting()` / `isHealthLost()` true AND enables `tp_types.on()` across
+    //    post-reconnect `resetCache` until `finishReconnect()` moves `.reconnecting_reset_cache -> .active`.
     const tp_facade = @import("tp_types.zig");
     const HoldAttempt = struct {
         var attempts: u32 = 0;
@@ -3697,38 +3798,88 @@ test "tp: reconnectWith recovers from transient failures, respects timeout/cance
         fn run(_: std.mem.Allocator, _: i64) anyerror!void {
             attempts += 1;
             if (attempts == 1) {
-                saw_off_while_retrying = !tp_facade.on() and !on() and isReconnecting() and isHealthLost();
+                saw_off_while_retrying = !tp_facade.on() and !on() and isReconnecting() and isHealthLost() and phase() == .reconnecting_transport;
                 return error.JacclDeviceNotFound;
             }
             shared().rank = 0;
             @atomicStore(u32, &shared().size, 2, .release);
             shared().planned_size = 2;
             shared().grp_live.store(true, .release);
+            _ = bumpSessionEpoch();
         }
     };
     HoldAttempt.attempts = 0;
     HoldAttempt.saw_off_while_retrying = false;
     shared().size = 2;
     shared().rank = 0;
+    const epoch_pre_reconnect = sessionEpoch();
     markLostWith(error.JacclQpErrorState, "leader_idle_poll");
     try reconnectWithMode(t.allocator, 1000, 5, true, HoldAttempt.run);
     try t.expect(HoldAttempt.saw_off_while_retrying);
+    try t.expect(sessionEpoch() != epoch_pre_reconnect);
+    try t.expectEqual(TpLifecyclePhase.reconnecting_reset_cache, phase());
     try t.expect(tp_facade.on());
     try t.expect(isReconnecting());
     try t.expect(isHealthLost());
     finishReconnect();
+    try t.expectEqual(TpLifecyclePhase.active, phase());
     try t.expect(tp_facade.on());
     try t.expect(!isReconnecting());
     try t.expect(!isHealthLost());
     shared().grp_live.store(false, .release);
     deinit();
 
-    // 8. Reconnect handshake domain separation: reconnect matches reconnect, cold startup matches
-    //    cold startup, and a cold-restarted follower connecting to a reconnecting leader fails
-    //    immediately with SushiTpConfigMismatch during handshake instead of hanging on resetCache.
+    // 7b. DeepReview race regressions:
+    //     (a) A dying worker calling `markLostWith` while `phase == .reconnecting_transport` (before
+    //         `takeDown()` joins the worker and clears `size`) MUST NOT regress `.reconnecting_transport -> .lost`
+    //         or let `takeDown()` wipe phase to `.standalone` (zero `/health` 200 OK flicker).
+    //     (b) `finishReconnect()` MUST NOT clobber `.lost` or `.leaving`.
+    //     (c) `reconnectWithMode` MUST NOT clobber a concurrent `.lost` transition after `attempt_fn` returns.
+    shared().size = 2;
+    shared().rank = 0;
+    shared().phase.store(.reconnecting_transport, .seq_cst);
+    markLostWith(error.JacclWcError, "dying_worker_during_teardown");
+    try t.expectEqual(TpLifecyclePhase.reconnecting_transport, phase());
+    takeDown();
+    try t.expectEqual(TpLifecyclePhase.reconnecting_transport, phase());
+    try t.expect(isHealthLost());
+    try t.expect(isReconnecting());
+    deinit();
+
+    shared().phase.store(.lost, .seq_cst);
+    finishReconnect();
+    try t.expectEqual(TpLifecyclePhase.lost, phase());
+    shared().phase.store(.leaving, .seq_cst);
+    finishReconnect();
+    try t.expectEqual(TpLifecyclePhase.leaving, phase());
+    deinit();
+
+    const FaultDuringAttempt = struct {
+        fn run(_: std.mem.Allocator, _: i64) anyerror!void {
+            shared().rank = 0;
+            @atomicStore(u32, &shared().size, 2, .release);
+            shared().planned_size = 2;
+            shared().grp_live.store(true, .release);
+            shared().phase.store(.reconnecting_reset_cache, .seq_cst);
+            // Concurrent transport fault before `reconnectWithMode` completes.
+            markLostWith(error.JacclQpErrorState, "concurrent_fault");
+        }
+    };
+    shared().size = 2;
+    shared().rank = 0;
+    markLostWith(error.JacclTcpClosed, "initial_loss");
+    try reconnectWithMode(t.allocator, 1000, 5, false, FaultDuringAttempt.run);
+    try t.expectEqual(TpLifecyclePhase.lost, phase());
+    try t.expect(isHealthLost());
+    shared().grp_live.store(false, .release);
+    deinit();
+
+    // 8. Reconnect handshake domain separation (`HandshakeMode.cold_boot` vs `.warm_reconnect`):
+    //    warm_reconnect matches warm_reconnect, cold_boot matches cold_boot, and a cold-restarted
+    //    follower connecting to a reconnecting leader fails immediately with SushiTpConfigMismatch.
     const base_digest: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-    const start_d = handshakeDigest(base_digest, false);
-    const recon_d = handshakeDigest(base_digest, true);
+    const start_d = handshakeDigest(base_digest, .cold_boot);
+    const recon_d = handshakeDigest(base_digest, .warm_reconnect);
     try t.expectEqualSlices(u8, &base_digest, &start_d);
     try t.expect(!std.mem.eql(u8, &start_d, &recon_d));
     {

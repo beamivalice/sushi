@@ -9,6 +9,7 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../tensor_ops.zig").Ops;
 const unit_call = @import("../unit_call.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
+const tp_contract = @import("../tp/contract.zig");
 const cfg_mod = @import("mistral5_config.zig");
 const Allocator = std.mem.Allocator;
 const Arr = api.Arr;
@@ -444,7 +445,7 @@ pub const ShardInfo = struct {
 };
 
 pub const SnapTakeResult = struct {
-    snap_id: u64,
+    snap: tp_contract.EpochedSnapId,
     peer_gdp: ?Arr = null,
 };
 

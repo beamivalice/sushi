@@ -125,6 +125,13 @@ pub fn leanCheckpoint(cp: *Checkpoint) bool {
     return true;
 }
 
+fn cpSnapId(cp: *const Checkpoint) tp.EpochedSnapId {
+    return .{
+        .epoch = tp.TpSessionEpoch.fromRaw(cp.tp_snap_epoch),
+        .id = cp.tp_snap_id,
+    };
+}
+
 /// A point's rows are a prefix of every later point's on the same tokens, so an entry holds them once: every
 /// point below the newest row holder drops its attention rows and keeps the fixed GDP state and handover.
 pub fn leanPoints(cps: []Checkpoint) void {
@@ -132,7 +139,8 @@ pub fn leanPoints(cps: []Checkpoint) void {
     while (i > 0 and !holdsRows(&cps[i - 1])) i -= 1;
     for (cps[0..i -| 1]) |*cp| {
         if (!leanCheckpoint(cp)) continue;
-        if (cp.tp_snap_id != 0) fwd_call.tpOnSnapLean(cp.tp_snap_id);
+        const snap = cpSnapId(cp);
+        if (snap.isValid()) fwd_call.tpOnSnapLean(snap);
     }
 }
 
@@ -401,7 +409,8 @@ pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.Forw
         if (rid == 0 or r.tp_led) {
             const want_peer_gdp = (to_ssd or diskTierActive(&xfm.config)) and r.spec.gdp_count >= 2 and r.offload_rt == null;
             const taken = try fwd_call.tpLeadSnapTakeWithPeerGdp(m, r, pos, !omit_offloaded_kv, want_peer_gdp);
-            cp.tp_snap_id = taken.snap_id;
+            cp.tp_snap_id = taken.snap.id;
+            cp.tp_snap_epoch = taken.snap.epoch.raw();
             cp.tp_snap_hooks = fwd_call.tpSnapHooks();
             if (taken.peer_gdp) |pg| cp.layers[1].aux_state = pg;
         }
@@ -518,7 +527,13 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
     const rows = rowHolder(cps, cp) orelse return 0;
-    if (tp_live and (cp.tp_snap_id == 0 or rows.tp_snap_id == 0)) return 0;
+    const cp_snap = cpSnapId(cp);
+    const rows_snap = cpSnapId(rows);
+    if (tp_live) {
+        const cur_epoch = tp.sessionEpoch();
+        if (!cp_snap.matches(cur_epoch) or !rows_snap.matches(cur_epoch)) return 0;
+        if (!fwd_call.tpCanRestoreSnap(cp_snap, rows_snap)) return 0;
+    }
     if (r.offload_rt != null) {
         const gdp_n: usize = r.spec.gdp_count;
         const dsa_n: usize = r.spec.dsa_count;
@@ -529,7 +544,7 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     try install(r, cp, rows);
     if (tp_live) {
         errdefer r.reset();
-        try fwd_call.tpLeadSnapRestore(r, cp.tp_snap_id, rows.tp_snap_id);
+        try fwd_call.tpLeadSnapRestore(r, cp_snap, rows_snap);
     }
     return cp.pos;
 }

@@ -1327,16 +1327,17 @@ pub const SSMCheckpoint = struct {
     /// Its growing rows live on a newer checkpoint of the same entry (`PrefixTraits.lean_points`):
     /// it restores only beside that one and is never written to SSD.
     lean: bool = false,
-    /// Optional rank-0 TP mirror ID (0 = none) and lifecycle callbacks so an arch
-    /// (e.g. Mistral 5 TP2) can refcount, lean, and free follower-side RAM snapshots
-    /// across `shareSsmCheckpoint`, `release`, and `deinit` without `ssm_cache.zig`
+    /// Optional rank-0 TP mirror ID (`tp_snap_epoch` + `tp_snap_id`, 0 = none) and lifecycle
+    /// callbacks so an arch (e.g. Mistral 5 TP2) can refcount, lean, and free follower-side RAM
+    /// snapshots across `shareSsmCheckpoint`, `release`, and `deinit` without `ssm_cache.zig`
     /// importing arch or TP modules.
     tp_snap_id: u64 = 0,
+    tp_snap_epoch: u64 = 0,
     tp_snap_hooks: ?*const TpSnapHooks = null,
 
     pub const TpSnapHooks = struct {
-        retain: *const fn (snap_id: u64, is_lean: bool) callconv(.c) void,
-        release: *const fn (snap_id: u64, is_lean: bool) callconv(.c) void,
+        retain: *const fn (snap_epoch: u64, snap_id: u64, is_lean: bool) callconv(.c) void,
+        release: *const fn (snap_epoch: u64, snap_id: u64, is_lean: bool) callconv(.c) void,
     };
 
     /// Frees the recurrent state, keeping the position and clearing `layers.len` to 0 so
@@ -1347,11 +1348,13 @@ pub const SSMCheckpoint = struct {
         self.released = true;
         if (self.tp_snap_id != 0) {
             const id = self.tp_snap_id;
+            const epoch = self.tp_snap_epoch;
             const was_lean = self.lean;
             const hooks = self.tp_snap_hooks;
             self.tp_snap_id = 0;
+            self.tp_snap_epoch = 0;
             self.tp_snap_hooks = null;
-            if (hooks) |h| h.release(id, was_lean);
+            if (hooks) |h| h.release(epoch, id, was_lean);
         }
         self.lean = false;
         for (self.layers) |*l| {
@@ -1369,11 +1372,13 @@ pub const SSMCheckpoint = struct {
     pub fn deinit(self: *SSMCheckpoint, allocator: std.mem.Allocator) void {
         if (self.tp_snap_id != 0) {
             const id = self.tp_snap_id;
+            const epoch = self.tp_snap_epoch;
             const was_lean = self.lean;
             const hooks = self.tp_snap_hooks;
             self.tp_snap_id = 0;
+            self.tp_snap_epoch = 0;
             self.tp_snap_hooks = null;
-            if (hooks) |h| h.release(id, was_lean);
+            if (hooks) |h| h.release(epoch, id, was_lean);
         }
         for (self.layers) |*l| ssmSnapshotDeinit(l);
         if (self.layers.len > 0) allocator.free(self.layers);
@@ -1650,9 +1655,10 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         built = i + 1;
     }
     const share_snap_id: u64 = if (cp.isReleased()) 0 else cp.tp_snap_id;
+    const share_snap_epoch: u64 = if (share_snap_id != 0) cp.tp_snap_epoch else 0;
     const share_snap_hooks: ?*const SSMCheckpoint.TpSnapHooks = if (share_snap_id != 0) cp.tp_snap_hooks else null;
     if (share_snap_id != 0) {
-        if (share_snap_hooks) |h| h.retain(share_snap_id, cp.lean);
+        if (share_snap_hooks) |h| h.retain(share_snap_epoch, share_snap_id, cp.lean);
     }
     return .{
         .pos = cp.pos,
@@ -1661,6 +1667,7 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         .released = cp.released,
         .lean = cp.lean,
         .tp_snap_id = share_snap_id,
+        .tp_snap_epoch = share_snap_epoch,
         .tp_snap_hooks = share_snap_hooks,
     };
 }

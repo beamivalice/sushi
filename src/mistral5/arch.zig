@@ -179,6 +179,7 @@ pub const TpDigestFields = struct {
     num_moe_blocks: u32,
     num_dense_blocks: u32,
     // Runtime ModelConfig execution-mode flags that must match across all TP ranks.
+    drafter_on: bool,
     expert_resident: bool,
     expert_streaming: bool,
 };
@@ -220,10 +221,62 @@ pub fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, _: ?
     }
     if (c.n_blocks < mistral5_config.max_blocks) @memset(payload.layers_buf[c.n_blocks..], .{});
     if (c.n_sublayers < mistral5_config.max_sublayers) @memset(payload.sublayer_buf[c.n_sublayers..], 0);
+    payload.drafter_on = drafterOn(self);
     payload.expert_resident = self.expert_resident;
     payload.expert_streaming = self.expert_streaming;
     envelope_hash.hashStruct(h, payload);
+
+    // Hash collective- and dispatch-affecting SUSHI_M5_* env vars using each flag's exact runtime
+    // parser semantics so asymmetric ranks fail fast at handshake.
+    const io_util = @import("../io_util.zig");
+    const greedy_head_on: u64 = @intFromBool(if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| io_util.diagEnvValueOn(v) else true);
+    const gate_nax_on: u64 = @intFromBool(if (std.c.getenv("SUSHI_M5_GATE_NAX")) |v| blk: {
+        const s = std.mem.span(v);
+        break :blk !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
+    } else true);
+    const tile8_on: u64 = @intFromBool(if (std.c.getenv("SUSHI_M5_GDP_TRACE_TILE8")) |v| blk: {
+        const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        break :blk s.len == 0 or (!std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off"));
+    } else true);
+    for ([_]u64{ greedy_head_on, gate_nax_on, tile8_on }) |bit| {
+        h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, bit)));
+    }
+    const val_envs = [_][*:0]const u8{
+        "SUSHI_M5_NAX_MIN_ROWS",
+        "SUSHI_M5_P1_UP_NSG",
+        "SUSHI_M5_P1_DOWN_NSG",
+        "SUSHI_M5_P1_SPLITK",
+    };
+    for (val_envs) |env_name| {
+        if (std.c.getenv(env_name)) |v| {
+            const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+            h.update(&.{1});
+            h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, s.len)));
+            h.update(s);
+        } else {
+            h.update(&.{0});
+        }
+    }
 }
+
+pub const TpModelSpec = struct {
+    pub const arch_name: []const u8 = "mistral5";
+    pub const moe_sharding: tp.contract.MoeSharding = .{
+        .expert_id = .{ .expert_alignment = 1, .codec = .mxfp4_ragged },
+    };
+    pub const drafter_locality: tp.contract.Locality = .rank0_local;
+    pub const head_locality: tp.contract.Locality = .rank0_local;
+    pub const configDigest = tpConfigDigest;
+
+    pub fn wireGeometry(config: *const Config) tp.contract.WireGeometry {
+        const c = OwnConfig.ofPtr(config) orelse return tp.contract.WireGeometry.bf16Row(7168);
+        // Fused MoE AllReduce packs [shared(dim) || latent(moe.latent_dim)] in BF16:
+        // Flash-422B = (5632 + 1536) * 2 = 14,336 B; Nano-95B = (3072 + 768) * 2 = 7,680 B.
+        return tp.contract.WireGeometry.bf16Row(c.dim + c.moe.latent_dim);
+    }
+};
+
+pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     // v3 isolates sym_i8_gs16 (576 B/tok) caches from legacy v2 FP8 E4M3 (528 B/tok) entries.
@@ -362,6 +415,7 @@ pub fn resetCache(xfm: Model) !void {
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
+        fwd_call.tpResetSnaps();
     }
     const m = try fwd_call.of(xfm);
     const own = fwd_call.modelOwn(m);
@@ -996,4 +1050,89 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
         try t.expect(bill.prefillScratchBytesFor(c, 16, multi_wave) >= bill.prefillScratchBytesFor(c, 15, multi_wave));
     }
     try t.expectEqual(bill.ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + bill.checkpointReserve(&config, 15, 64) + fp32_peak, bill.requestBill(&config, 15, 1, 8, 64, .{}).?);
+}
+
+test "mistral5 TpModelSpec wireGeometry validates Nano/Flash against 16 KiB Bucket 0 and tpConfigDigest hashes drafterOn + SUSHI_M5 envs" {
+    const t = std.testing;
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    try t.expectEqualStrings("mistral5", tp_arch_token.arch_name);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.drafter_locality);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
+
+    var nano_cfg: Config = .{};
+    OwnConfig.set(&nano_cfg, try OwnConfig.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config));
+    defer OwnConfig.ofMut(&nano_cfg).?.deinit(t.allocator);
+    const nano_wg = TpModelSpec.wireGeometry(&nano_cfg);
+    try t.expectEqual(@as(u32, 3840), nano_wg.fused_allreduce_cols);
+    try t.expectEqual(@as(u32, 7680), nano_wg.max_row_bytes);
+    try nano_wg.validateBucket0(16384);
+
+    var flash_cfg: Config = .{};
+    OwnConfig.set(&flash_cfg, try OwnConfig.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").flash_config));
+    defer OwnConfig.ofMut(&flash_cfg).?.deinit(t.allocator);
+    const flash_wg = TpModelSpec.wireGeometry(&flash_cfg);
+    try t.expectEqual(@as(u32, 7168), flash_wg.fused_allreduce_cols);
+    try t.expectEqual(@as(u32, 14336), flash_wg.max_row_bytes);
+    try flash_wg.validateBucket0(16384);
+
+    // tpConfigDigest must hash `drafterOn(self)` (sensitive to stream_mtp_head even when c.mtp != null).
+    const digestOf = struct {
+        fn run(cfg: *const Config) [32]u8 {
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            tpConfigDigest(cfg, &h, null);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+    }.run;
+    nano_cfg.stream_mtp_head = false;
+    const d_no_mtp = digestOf(&nano_cfg);
+    nano_cfg.stream_mtp_head = true;
+    const d_with_mtp = digestOf(&nano_cfg);
+    try t.expect(!std.mem.eql(u8, &d_no_mtp, &d_with_mtp));
+
+    // Collective/dispatch-affecting SUSHI_M5_* env vars must change tpConfigDigest.
+    const prev_gh = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |p| try t.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (prev_gh) |v| {
+            _ = c_env.setenv("SUSHI_M5_GREEDY_HEAD", v, 1);
+            t.allocator.free(v);
+        } else _ = c_env.unsetenv("SUSHI_M5_GREEDY_HEAD");
+    }
+    _ = c_env.unsetenv("SUSHI_M5_GREEDY_HEAD");
+    const d_gh_default = digestOf(&nano_cfg);
+    _ = c_env.setenv("SUSHI_M5_GREEDY_HEAD", "0", 1);
+    const d_gh_off = digestOf(&nano_cfg);
+    try t.expect(!std.mem.eql(u8, &d_gh_default, &d_gh_off));
+    _ = c_env.unsetenv("SUSHI_M5_GREEDY_HEAD");
+
+    // `SUSHI_M5_GATE_NAX=false` and `SUSHI_M5_GDP_TRACE_TILE8=off` follow their exact runtime parsers.
+    const prev_gn = if (std.c.getenv("SUSHI_M5_GATE_NAX")) |p| try t.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (prev_gn) |v| {
+            _ = c_env.setenv("SUSHI_M5_GATE_NAX", v, 1);
+            t.allocator.free(v);
+        } else _ = c_env.unsetenv("SUSHI_M5_GATE_NAX");
+    }
+    const prev_t8 = if (std.c.getenv("SUSHI_M5_GDP_TRACE_TILE8")) |p| try t.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (prev_t8) |v| {
+            _ = c_env.setenv("SUSHI_M5_GDP_TRACE_TILE8", v, 1);
+            t.allocator.free(v);
+        } else _ = c_env.unsetenv("SUSHI_M5_GDP_TRACE_TILE8");
+    }
+    _ = c_env.unsetenv("SUSHI_M5_GATE_NAX");
+    _ = c_env.unsetenv("SUSHI_M5_GDP_TRACE_TILE8");
+    const d_env_default = digestOf(&nano_cfg);
+    _ = c_env.setenv("SUSHI_M5_GATE_NAX", "false", 1);
+    const d_gn_false = digestOf(&nano_cfg);
+    try t.expect(!std.mem.eql(u8, &d_env_default, &d_gn_false));
+    _ = c_env.unsetenv("SUSHI_M5_GATE_NAX");
+    _ = c_env.setenv("SUSHI_M5_GDP_TRACE_TILE8", "off", 1);
+    const d_t8_off = digestOf(&nano_cfg);
+    try t.expect(!std.mem.eql(u8, &d_env_default, &d_t8_off));
 }
