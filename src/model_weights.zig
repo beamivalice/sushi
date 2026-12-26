@@ -6,6 +6,7 @@ const mlx = @import("tensor.zig");
 const core = @import("tensor/core.zig");
 const log = @import("log.zig");
 const wired_pin = @import("wired_pin.zig");
+const timeline = @import("timeline_trace.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io_types.zig");
@@ -1044,6 +1045,8 @@ pub const MappedRegion = struct {
     /// Protected by `span_mu`: set by `unmapRegion` when unmapped while `pin_busy`, handing final
     /// `destroyRegion` off to the pin worker as soon as `mlock(2)` returns.
     unmap_pending: bool = false,
+    /// Tag choice captured at allocation (`pin_now or wants_pin`) so `SUSHI_TIMELINE_MEM` `alloc`/`unmap` match.
+    traced_pinned: bool = false,
 };
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
@@ -1085,6 +1088,7 @@ fn trackRegion(region: *MappedRegion) !void {
         defer unlockSpans();
         const idx = spanLowerBound(st.spans.items, lo);
         try st.spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = @ptrCast(region) });
+        wired_pin.noteWeightTrack(region.len, region.pin_state == .pinned);
     }
     _ = model.shared().owned_bytes.fetchAdd(region.len, .monotonic);
 }
@@ -1123,6 +1127,9 @@ fn pinPendingSpans(check_stop: bool) void {
         reg.pin_state = pin_res;
         reg.pin_busy = false;
         const destroy_now = reg.unmap_pending;
+        if (!destroy_now and pin_res == .pinned) {
+            wired_pin.noteWeightPromotedPinned(reg.len);
+        }
         unlockSpans();
 
         if (destroy_now) destroyRegion(reg);
@@ -1244,7 +1251,11 @@ pub fn retryUnpinnedImpl() void {
         };
         const reg = spanRegion(sp);
         const advance_hi = sp.hi;
+        const was_pinned = reg.pin_state == .pinned;
         _ = wired_pin.retryPin(reg.ptr, reg.len, &reg.pin_state);
+        if (!was_pinned and reg.pin_state == .pinned) {
+            wired_pin.noteWeightPromotedPinned(reg.len);
+        }
         unlockSpans();
         if (advance_hi <= next_lo or wired_pin.unpinnedBytes() == 0) return;
         next_lo = advance_hi;
@@ -1456,7 +1467,18 @@ fn allocMappedRegion(len: usize, pin_now: bool, wants_pin: bool) !*MappedRegion 
         _ = std.c.munmap(@alignCast(mapped), size);
         return error.OutOfMemory;
     };
-    region.* = .{ .ptr = ptr, .len = size, .pin_state = pin_state, .wants_pin = wants_pin };
+    const traced_pinned = pin_now or wants_pin;
+    region.* = .{ .ptr = ptr, .len = size, .pin_state = pin_state, .wants_pin = wants_pin, .traced_pinned = traced_pinned };
+    if (timeline.memTraceEnabled()) {
+        timeline.recordMemLife(.{
+            .op = "alloc",
+            .id = @intFromPtr(region),
+            .ptr = @intFromPtr(ptr),
+            .bytes = size,
+            .tag = if (traced_pinned) "weight_pinned" else "weight_unpinned",
+            .pc = @returnAddress(),
+        });
+    }
     return region;
 }
 
@@ -1572,6 +1594,16 @@ fn ownInPlaceBatchMode(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
 
 /// Releases a region that was never wrapped (also called by `unmapRegion` after span removal).
 pub fn destroyRegion(region: *MappedRegion) void {
+    if (timeline.memTraceEnabled()) {
+        timeline.recordMemLife(.{
+            .op = "unmap",
+            .id = @intFromPtr(region),
+            .ptr = @intFromPtr(region.ptr),
+            .bytes = region.len,
+            .tag = if (region.traced_pinned) "weight_pinned" else "weight_unpinned",
+            .pc = @returnAddress(),
+        });
+    }
     wired_pin.unpin(region.ptr, region.len, &region.pin_state);
     _ = std.c.munmap(region.ptr, region.len);
     std.heap.c_allocator.destroy(region);
@@ -1612,23 +1644,55 @@ pub fn wrapOwned(held: *?*MappedRegion, shape: []const c_int, dtype: mlx.mlx_dty
 }
 
 pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
-    const region: *MappedRegion = @ptrCast(@alignCast(payload.?));
-    _ = model.shared().owned_bytes.fetchSub(region.len, .monotonic);
-    const lo = @intFromPtr(region.ptr);
+    const raw = payload orelse {
+        if (timeline.memGuardEnabled()) {
+            timeline.recordGuardFault("double_free", "weight_region", 0, 0, 0, 0, @returnAddress(), 0, 0);
+        }
+        return;
+    };
+    const region: *MappedRegion = @ptrCast(@alignCast(raw));
+    const guard_on = timeline.memGuardEnabled();
     var defer_destroy = false;
+    var found_span = false;
+    var region_len: usize = 0;
     {
         lockSpans();
         defer unlockSpans();
         const st = state_cell.get();
-        const idx = spanLowerBound(st.spans.items, lo);
-        if (idx < st.spans.items.len and st.spans.items[idx].lo == lo) {
-            _ = st.spans.orderedRemove(idx);
-        }
-        if (region.pin_busy) {
-            region.unmap_pending = true;
-            defer_destroy = true;
+        if (guard_on) {
+            for (st.spans.items, 0..) |sp, i| {
+                if (sp.region == raw) {
+                    found_span = true;
+                    region_len = region.len;
+                    _ = st.spans.orderedRemove(i);
+                    wired_pin.noteWeightUntrack(region.len, region.pin_state == .pinned);
+                    if (region.pin_busy) {
+                        region.unmap_pending = true;
+                        defer_destroy = true;
+                    }
+                    break;
+                }
+            }
+            if (!found_span) {
+                timeline.recordGuardFault("double_free", "weight_region", @intFromPtr(raw), 0, 0, 0, @returnAddress(), 0, 0);
+                return;
+            }
+        } else {
+            region_len = region.len;
+            const lo = @intFromPtr(region.ptr);
+            const idx = spanLowerBound(st.spans.items, lo);
+            if (idx < st.spans.items.len and st.spans.items[idx].lo == lo) {
+                found_span = true;
+                _ = st.spans.orderedRemove(idx);
+                wired_pin.noteWeightUntrack(region.len, region.pin_state == .pinned);
+            }
+            if (region.pin_busy) {
+                region.unmap_pending = true;
+                defer_destroy = true;
+            }
         }
     }
+    _ = model.shared().owned_bytes.fetchSub(region_len, .monotonic);
     if (!defer_destroy) destroyRegion(region);
 }
 
@@ -1975,4 +2039,116 @@ test "WeightArena.allocateRegionsUnpinned skips mlock, tracks spans/owned_bytes,
     try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
     try t.expectEqual(@as(usize, 0), Hook.lock_calls.load(.acquire));
     try t.expectEqual(@as(usize, 0), Hook.unlock_calls.load(.acquire));
+}
+
+test "model_weights SUSHI_TIMELINE_MEM and SUSHI_MEM_GUARD track weight regions and catch double-unmap" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/weights_mem.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try timeline.openPathForTest(full);
+    timeline.setMemTraceForTest(true);
+    timeline.setMemGuardForTest(true);
+    timeline.resetGuardFaultCountForTest();
+    defer {
+        timeline.setMemGuardForTest(false);
+        timeline.resetGuardFaultCountForTest();
+        timeline.closeForTest();
+    }
+
+    const owned0 = model.shared().owned_bytes.load(.monotonic);
+    const wp0 = wired_pin.weightsPinnedBytes();
+    const wu0 = wired_pin.weightsUnpinnedBytes();
+
+    const reg = try ownedRegionUnpinned(4096);
+    const reg_len = reg.len;
+    try trackRegion(reg);
+    try t.expectEqual(owned0 + reg_len, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(wp0, wired_pin.weightsPinnedBytes());
+    try t.expectEqual(wu0 + reg_len, wired_pin.weightsUnpinnedBytes());
+
+    // First unmap releases cleanly and restores all counters.
+    unmapRegion(reg);
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(wu0, wired_pin.weightsUnpinnedBytes());
+    try t.expectEqual(@as(u64, 0), timeline.guardFaultCount());
+
+    // Synthetic double-unmap must be caught by SUSHI_MEM_GUARD without corrupting owned_bytes or crashing.
+    unmapRegion(reg);
+    try t.expectEqual(owned0, model.shared().owned_bytes.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), timeline.guardFaultCount());
+
+    timeline.flush();
+    const data = try tmp_dir.dir.readFileAlloc(io, "weights_mem.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+    try t.expect(std.mem.indexOf(u8, data, "\"tag\":\"weight_unpinned\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"op\":\"alloc\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"op\":\"unmap\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"op\":\"guard_fault\"") != null);
+    try t.expect(std.mem.indexOf(u8, data, "\"reason\":\"double_free\"") != null);
+}
+
+test "mem guard: SUSHI_MEM_GUARD catches Cooler double-free, UAF, and GPU async UAF and logs JSONL guard_faults" {
+    const testing = std.testing;
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    var path_buf: [512]u8 = undefined;
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/mem_guard.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try timeline.openPathForTest(full);
+    defer timeline.closeForTest();
+
+    // Verify cross-unit MemCounters ABI works cleanly on host tier (zero GPU).
+    const mc = core.memCounters();
+    try testing.expectEqual(core.poolLive(), mc.pool_live);
+    try testing.expectEqual(core.poolRequested(), mc.pool_requested);
+    try testing.expectEqual(core.mappedRetired(), mc.mapped_retired);
+    try testing.expectEqual(core.liveArrays(), mc.live_arrays);
+    try testing.expectEqual(core.arenaHwm(), mc.arena_hwm);
+
+    // Run full synthetic guard self-test inside the Cooler unit.
+    try testing.expectEqual(@as(u32, 0), core.runMemGuardSelfTest());
+    timeline.flush();
+    try testing.expectEqual(@as(u64, 0), timeline.droppedCount());
+
+    const data = try tmp_dir.dir.readFileAlloc(io, "mem_guard.jsonl", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(data);
+
+    var lines: usize = 0;
+    var has_double_free = false;
+    var has_uaf = false;
+    var has_gpu_async_uaf = false;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqualStrings("mem", obj.get("lane").?.string);
+        try testing.expectEqualStrings("mem.life", obj.get("event").?.string);
+        const meta = obj.get("meta").?.object;
+        try testing.expectEqualStrings("guard_fault", meta.get("op").?.string);
+        const reason = meta.get("reason").?.string;
+        if (std.mem.eql(u8, reason, "double_free")) has_double_free = true;
+        if (std.mem.eql(u8, reason, "use_after_free")) has_uaf = true;
+        if (std.mem.eql(u8, reason, "gpu_async_uaf")) has_gpu_async_uaf = true;
+        lines += 1;
+    }
+    try testing.expectEqual(@as(usize, 9), lines);
+    try testing.expect(has_double_free);
+    try testing.expect(has_uaf);
+    try testing.expect(has_gpu_async_uaf);
 }

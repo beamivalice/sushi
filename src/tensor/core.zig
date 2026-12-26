@@ -313,6 +313,7 @@ fn st() Error!*State {
         try profiler.initDoubleEnv();
         state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
         state.?.sched.setExternalEventAbort(ext_event_abort);
+        timeline.setCoolerSnapshotProvider(&populateSnapshotExtra);
     }
     return &state.?;
 }
@@ -563,6 +564,7 @@ pub fn allocExternalSlab(len: usize) Error!*ExternalSlab {
     if (pin_state == .failed) failed_external_slabs.append(gpa, ext) catch {};
     s.stats.mapped_bytes += len;
     mapped_counters.mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    storage.registerGuardSlab(mapped_slab, @returnAddress());
     _ = external_slab_bytes.fetchAdd(billed_len, .monotonic);
     _ = kv_offload_types.slab_bytes.fetchAdd(billed_len, .monotonic);
     return ext;
@@ -622,7 +624,7 @@ fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
     wired_pin.unpin(slab.ptr, slab.pin_len, &slab.pin_state);
     _ = external_slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
     _ = kv_offload_types.slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
-    storage.MappedStorage.releaseMappedSlab(slab.mapped_slab, &mapped_counters, if (state) |*s| &s.stats else null);
+    storage.MappedStorage.releaseMappedSlabWithSeq(slab.mapped_slab, &mapped_counters, if (state) |*s| &s.stats else null, if (state) |s| s.sched.done else null);
     metal.commitResident();
     gpa.destroy(slab);
 }
@@ -634,6 +636,7 @@ pub fn wrapExternalSlabTensor(slab: *ExternalSlab, offset: usize, dtype: Dtype, 
     const s = try st();
     const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab.mapped_slab, offset, dtype, shape);
     t.store.origin.mapped.owned = true;
+    noteTensorNew(t, @returnAddress());
     return t;
 }
 
@@ -687,6 +690,110 @@ pub fn mappedTotal() u64 {
 pub fn aliasedMappedTotal() u64 {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_aliasedMappedTotal", @TypeOf(aliasedMappedTotal), .{});
     return mapped_counters.aliasedMappedTotal();
+}
+
+/// Snapshot of lightweight Cooler memory counters readable off the inference thread in one cross-unit call.
+pub const MemCounters = struct {
+    pool_live: u64 = 0,
+    pool_free: u64 = 0,
+    pool_requested: u64 = 0,
+    pool_misses: u64 = 0,
+    pool_allocs: u64 = 0,
+    pool_trims: u64 = 0,
+    arena_cap: u64 = 0,
+    arena_hwm: u64 = 0,
+    mapped_total: u64 = 0,
+    mapped_retired: u64 = 0,
+    live_arrays: u64 = 0,
+    tail_leased: u64 = 0,
+};
+
+pub fn memCounters() MemCounters {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_memCounters", @TypeOf(memCounters), .{});
+    const pt = peaks.poolTotal();
+    const pf = peaks.poolFree();
+    const tail: u64 = if (arena_mgr.arenaLeaseHeld()) blk: {
+        if (arena_mgr.arenaLayout()) |l| {
+            break :blk l.g -| (l.keep orelse l.g);
+        }
+        break :blk 0;
+    } else 0;
+    return .{
+        .pool_live = pt -| pf,
+        .pool_free = pf,
+        .pool_requested = peaks.poolRequested(),
+        .pool_misses = peaks.poolMisses(),
+        .pool_allocs = peaks.poolAllocs(),
+        .pool_trims = peaks.poolTrims(),
+        .arena_cap = arena_mgr.arenaTotal(),
+        .arena_hwm = arena_mgr.arenaHwm(),
+        .mapped_total = mapped_counters.mappedTotal(),
+        .mapped_retired = mapped_counters.mappedRetired(),
+        .live_arrays = if (state) |*s| s.boxes.liveArrays() else 0,
+        .tail_leased = tail,
+    };
+}
+
+pub fn poolLive() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().pool_live;
+    return peaks.poolTotal() -| peaks.poolFree();
+}
+
+pub fn poolRequested() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().pool_requested;
+    return peaks.poolRequested();
+}
+
+pub fn poolMisses() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().pool_misses;
+    return peaks.poolMisses();
+}
+
+pub fn poolAllocs() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().pool_allocs;
+    return peaks.poolAllocs();
+}
+
+pub fn poolTrims() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().pool_trims;
+    return peaks.poolTrims();
+}
+
+pub fn mappedRetired() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().mapped_retired;
+    return mapped_counters.mappedRetired();
+}
+
+pub fn liveArrays() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().live_arrays;
+    return if (state) |*s| s.boxes.liveArrays() else 0;
+}
+
+pub fn arenaCap() u64 {
+    return arenaTotal();
+}
+
+pub fn arenaHwm() u64 {
+    if (comptime split.call_cooler_extern) return memCounters().arena_hwm;
+    return arena_mgr.arenaHwm();
+}
+
+/// Populates all Cooler pool/arena/mapped/array/tail_leased/metal_alloc fields of a `MemSnapshotExtra`.
+pub fn populateSnapshotExtra(extra: *timeline.MemSnapshotExtra) void {
+    const mc = memCounters();
+    extra.pool_live = mc.pool_live;
+    extra.pool_free = mc.pool_free;
+    extra.pool_requested = mc.pool_requested;
+    extra.pool_misses = mc.pool_misses;
+    extra.pool_allocs = mc.pool_allocs;
+    extra.pool_trims = mc.pool_trims;
+    extra.arena_cap = mc.arena_cap;
+    extra.arena_hwm = mc.arena_hwm;
+    extra.mapped_total = mc.mapped_total;
+    extra.mapped_retired = mc.mapped_retired;
+    extra.live_arrays = mc.live_arrays;
+    if (extra.tail_leased == 0) extra.tail_leased = mc.tail_leased;
+    if (extra.metal_alloc == 0 and metal.deviceInitialized()) extra.metal_alloc = metal.allocatedBytes();
 }
 
 /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
@@ -1019,19 +1126,58 @@ fn releaseTailBorrow(owner: *storage.ArenaHandle) void {
 fn freeAlias(s: *State, store: *Store) void {
     const Remover = struct {
         writers: *@TypeOf(s.sched.writers),
+        done_seq: u64,
         pub fn removeWriter(r: @This(), st_ptr: *Store) void {
             _ = r.writers.remove(st_ptr);
         }
         pub fn releaseTailBorrow(_: @This(), owner: *storage.ArenaHandle) void {
             arena_mgr.releaseTailBorrow(owner);
         }
+        pub fn schedDone(r: @This()) u64 {
+            return r.done_seq;
+        }
     };
-    storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers });
+    storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers, .done_seq = s.sched.done });
+}
+
+inline fn noteTensorNew(t: *const Tensor, pc: usize) void {
+    if (timeline.memArrayTraceEnabled()) {
+        @branchHint(.unlikely);
+        timeline.recordMemLife(.{
+            .op = "array_new",
+            .id = @intFromPtr(t),
+            .gen = t.gen,
+            .ptr = @intFromPtr(t.store.ptr) + t.offset,
+            .bytes = t.nbytes(),
+            .tag = "array",
+            .pc = pc,
+            .sched_done_seq = if (state) |s| s.sched.done else 0,
+            .last_use_seq = t.store.seq,
+        });
+    }
 }
 
 fn dropStore(store: *Store) void {
+    if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
+        if (store.refs == 0 or store.guard_freed) {
+            timeline.recordGuardFault(
+                "double_free",
+                "store",
+                @intFromPtr(store),
+                store.gen,
+                @intFromPtr(store.ptr),
+                store.len,
+                @returnAddress(),
+                if (state) |s| s.sched.done else 0,
+                store.seq,
+            );
+            return;
+        }
+    }
     store.refs -= 1;
     if (store.refs > 0) return;
+    store.guard_freed = true;
     const s = &state.?;
     if (recordingOn()) noteDeath(store);
     switch (store.origin) {
@@ -1040,10 +1186,28 @@ fn dropStore(store: *Store) void {
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
-        .mapped => {
+        .mapped => |m| {
             const pending = store.rdma.get().last();
             if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
-                s.mapped.retired.append(gpa, store) catch {
+                if (s.mapped.retired.append(gpa, store)) |_| {
+                    mapped_counters.addRetired(store.len);
+                    if (m.tail_owner == null and timeline.memTraceEnabled()) {
+                        @branchHint(.unlikely);
+                        const id: u64 = if (m.slab) |sl| @intFromPtr(sl) else @intFromPtr(store);
+                        const gen: u32 = if (m.slab) |sl| sl.gen else store.gen;
+                        timeline.recordMemLife(.{
+                            .op = "retire",
+                            .id = id,
+                            .gen = gen,
+                            .ptr = @intFromPtr(store.ptr),
+                            .bytes = store.len,
+                            .tag = "mapped_slab",
+                            .pc = @returnAddress(),
+                            .sched_done_seq = s.sched.done,
+                            .last_use_seq = store.seq,
+                        });
+                    }
+                } else |_| {
                     s.sched.waitFor(store.seq, execEnv(s)) catch {};
                     if (pending > 0) if (rdma_sync) |rs| {
                         s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
@@ -1051,7 +1215,7 @@ fn dropStore(store: *Store) void {
                     };
                     if (pool_mod.Pool.storeStillBound(store, &s.sched, rdma_sync)) return;
                     freeAlias(s, store);
-                };
+                }
             } else freeAlias(s, store);
         },
     }
@@ -1174,6 +1338,7 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
         t.store.plan_ref = rec.ask(len, for_host, false) catch return error.OutOfMemory;
         t.store.plan_gen = recording.gen;
     };
+    noteTensorNew(t, @returnAddress());
     return t;
 }
 
@@ -1734,7 +1899,9 @@ pub fn scalar(value: f64, dtype: Dtype) Error!*Tensor {
 pub fn counterPage() Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_counterPage", @TypeOf(counterPage), .{});
     const s = try st();
-    return s.boxes.counterPage(s.dev);
+    const t = try s.boxes.counterPage(s.dev);
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 /// A tensor holding a copy of `bytes`.
@@ -1758,28 +1925,36 @@ const TailBorrowHooks = struct {
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMapped", @TypeOf(wrapMapped), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
+    const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 /// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
 pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
+    const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 /// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
+    const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 /// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
 pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ptr, dtype, shape, payload, release_fn});
     const s = try st();
-    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
+    const t = try storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 /// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.
@@ -1800,14 +1975,16 @@ pub fn createMappedSlab(ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn
 /// Drops one reference on `slab`; when the last reference dies, releases its `metal.Buffer` and invokes `release_fn`.
 pub fn releaseMappedSlab(slab: *MappedSlab) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_releaseMappedSlab", @TypeOf(releaseMappedSlab), .{slab});
-    storage.MappedStorage.releaseMappedSlab(slab, &mapped_counters, if (state) |*s| &s.stats else null);
+    storage.MappedStorage.releaseMappedSlabWithSeq(slab, &mapped_counters, if (state) |*s| &s.stats else null, if (state) |s| s.sched.done else null);
 }
 
 /// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`.
 pub fn wrapMappedSlice(slab: *MappedSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_wrapMappedSlice", @TypeOf(wrapMappedSlice), .{slab, offset, dtype, shape});
     const s = try st();
-    return storage.MappedStorage.wrapMappedSlice(&s.boxes, slab, offset, dtype, shape);
+    const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab, offset, dtype, shape);
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 const Core = @This();
@@ -1857,7 +2034,9 @@ pub fn moveToMappedSlice(t: *Tensor, slab: *MappedSlab, offset: usize, already_s
 pub fn share(base: *const Tensor) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_share", @TypeOf(share), .{base});
     const s = try st();
-    return s.boxes.share(base);
+    const t = try s.boxes.share(base);
+    noteTensorNew(t, @returnAddress());
+    return t;
 }
 
 pub fn release(t: *Tensor) void {
@@ -1866,7 +2045,35 @@ pub fn release(t: *Tensor) void {
     // give two owners one tensor, and its store would go back to the pool while in use.
     if (!t.live) {
         double_releases += 1;
+        if (timeline.memGuardEnabled()) {
+            @branchHint(.unlikely);
+            timeline.recordGuardFault(
+                "double_free",
+                "array",
+                @intFromPtr(t),
+                t.gen,
+                0,
+                0,
+                @returnAddress(),
+                if (state) |s| s.sched.done else 0,
+                0,
+            );
+        }
         return mlx.latchError("[engine] release: a tensor released twice");
+    }
+    if (timeline.memArrayTraceEnabled()) {
+        @branchHint(.unlikely);
+        timeline.recordMemLife(.{
+            .op = "array_free",
+            .id = @intFromPtr(t),
+            .gen = t.gen,
+            .ptr = @intFromPtr(t.store.ptr) + t.offset,
+            .bytes = t.nbytes(),
+            .tag = "array",
+            .pc = @returnAddress(),
+            .sched_done_seq = if (state) |s| s.sched.done else 0,
+            .last_use_seq = t.store.seq,
+        });
     }
     if (t.pending) |p| freePending(p);
     dropStore(t.store);
@@ -1887,7 +2094,23 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_ready", @TypeOf(ready), .{a});
     const t = of(a);
     // Its box waits for the next tensor, and its store may already be another's.
-    if (!t.live) return refusing("a tensor used after its release", error.TensorUnsupported);
+    if (!t.live) {
+        if (timeline.memGuardEnabled()) {
+            @branchHint(.unlikely);
+            timeline.recordGuardFault(
+                "use_after_free",
+                "array",
+                @intFromPtr(t),
+                t.gen,
+                0,
+                0,
+                @returnAddress(),
+                if (state) |s| s.sched.done else 0,
+                0,
+            );
+        }
+        return refusing("a tensor used after its release", error.TensorUnsupported);
+    }
     if (t.pending != null) try @import("ops.zig").settle(t);
     return t;
 }
@@ -1895,6 +2118,20 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_adopt", @TypeOf(adopt), .{t, from});
+    if (timeline.memArrayTraceEnabled()) {
+        @branchHint(.unlikely);
+        timeline.recordMemLife(.{
+            .op = "array_free",
+            .id = @intFromPtr(from),
+            .gen = from.gen,
+            .ptr = @intFromPtr(from.store.ptr) + from.offset,
+            .bytes = from.nbytes(),
+            .tag = "array",
+            .pc = @returnAddress(),
+            .sched_done_seq = if (state) |s| s.sched.done else 0,
+            .last_use_seq = from.store.seq,
+        });
+    }
     dropStore(t.store);
     t.store = from.store;
     t.offset = from.offset;
@@ -2489,3 +2726,140 @@ pub const test_hooks = if (build_options.test_seams) struct {
         return testPtrs().into_taken;
     }
 } else struct {};
+
+/// Host-tier (zero-GPU) test seam verifying `SUSHI_MEM_GUARD=1` catches synthetic:
+///   1. Cooler `BoxPool` `live_arrays` + generation bump on reuse
+///   2. `Tensor` double-free (`release`) and UAF (`ready`)
+///   3. `Store` double-free (`dropStore`)
+///   4. `MappedSlab` GPU async UAF, double-free, and stale-generation UAF
+///   5. `Pool.checkPoolReuseGuard` GPU async UAF (host reuse & same-pass reuse)
+/// Returns 0 on pass, or a non-zero failure step code.
+pub fn runMemGuardSelfTest() u32 {
+    if (comptime !build_options.test_seams) return 0;
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(runMemGuardSelfTest);
+        return uc.callTyped("sushi_cooler_test_core_mem_guard_selftest_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    const prev_guard = timeline.memGuardEnabled();
+    timeline.setMemGuardForTest(true);
+    timeline.resetGuardFaultCountForTest();
+    defer {
+        timeline.setMemGuardForTest(prev_guard);
+        timeline.resetGuardFaultCountForTest();
+    }
+
+    // 1. BoxPool live_arrays + generation tags on reuse.
+    var bp: storage.BoxPool = .{};
+    defer {
+        for (bp.boxes.items) |b| gpa.destroy(b);
+        bp.boxes.deinit(gpa);
+    }
+    const t1 = bp.box() catch return 1;
+    const g1 = t1.gen;
+    if (g1 == 0 or bp.liveArrays() != 1) return 2;
+    bp.unbox(t1);
+    if (bp.liveArrays() != 0 or t1.live) return 3;
+    const t2 = bp.box() catch return 4;
+    if (t2 != t1 or t2.gen == g1 or bp.liveArrays() != 1) return 5;
+    bp.unbox(t2);
+    if (bp.liveArrays() != 0) return 6;
+
+    // 2. Tensor double-free (`release`) & UAF (`ready`) on a released box (zero GPU).
+    var fake_store: Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = storage.dry_ptr,
+        .len = 64,
+        .refs = 0,
+        .guard_freed = true,
+        .gen = 7,
+        .origin = .held,
+    };
+    var dead_tensor: Tensor = .{
+        .store = &fake_store,
+        .offset = 0,
+        .dtype = .float32,
+        .ndim = 1,
+        .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+        .live = false,
+        .gen = 42,
+    };
+    const dbl_before = double_releases;
+    release(&dead_tensor);
+    _ = mlx.takeError(&.{});
+    if (double_releases != dbl_before + 1) return 7;
+    if (timeline.guardFaultCount() != 1) return 8;
+    const uaf_res = ready(handle(&dead_tensor));
+    if (uaf_res != error.TensorUnsupported) return 9;
+    _ = takeRefusal();
+    if (timeline.guardFaultCount() != 2) return 10;
+
+    // 3. Store double-free (`dropStore` when refs == 0 / guard_freed == true).
+    dropStore(&fake_store);
+    if (fake_store.refs != 0 or timeline.guardFaultCount() != 3) return 11;
+
+    // 4. MappedSlab GPU async UAF + double-free + stale-generation UAF.
+    var dummy_buf: [64]u8 = @splat(0);
+    const noop = struct {
+        fn f(_: ?*anyopaque) callconv(.c) void {}
+    }.f;
+    var fake_slab: MappedSlab = .{
+        .buffer = .{ .raw = null },
+        .ptr = &dummy_buf,
+        .len = dummy_buf.len,
+        .payload = null,
+        .release_fn = noop,
+        .refs = .init(2),
+        .last_seq = 12,
+    };
+    storage.registerGuardSlab(&fake_slab, @returnAddress());
+    if (!storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 12;
+    // First release on multi-ref slab (2 -> 1) must keep slab live in guard_live_slabs with 0 faults.
+    if (storage.guardDetachMappedSlab(&fake_slab, 10, @returnAddress()) != .keep) return 25;
+    if (fake_slab.refs.load(.acquire) != 1 or timeline.guardFaultCount() != 3) return 26;
+    if (!storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 27;
+    // Stale-generation release at the same address must be caught as double_free without decrementing refs.
+    const saved_gen = fake_slab.gen;
+    fake_slab.gen +%= 1;
+    if (storage.guardDetachMappedSlab(&fake_slab, 12, @returnAddress()) != .abort) return 28;
+    if (fake_slab.refs.load(.acquire) != 1 or timeline.guardFaultCount() != 4) return 29;
+    fake_slab.gen = saved_gen;
+    // Final premature release (1 -> 0) while GPU done=10 < last_seq=12 -> records gpu_async_uaf & removes from live set.
+    if (storage.guardDetachMappedSlab(&fake_slab, 10, @returnAddress()) != .freed) return 13;
+    if (timeline.guardFaultCount() != 5) return 14;
+    // Second release on already-freed slab -> caught as double_free and returns false!
+    if (storage.checkGuardSlabRelease(&fake_slab, 12, @returnAddress())) return 15;
+    if (timeline.guardFaultCount() != 6) return 16;
+    // Subsequent alias check against stale slab -> caught as use_after_free!
+    if (storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 17;
+    if (timeline.guardFaultCount() != 7) return 18;
+
+    // 5. Pool reuse GPU async UAF check (host reuse with seq > done & same-pass reuse).
+    var sched: pass_mod.Scheduler = .{ .seq = 9, .done = 7 };
+    var pool_store: Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &dummy_buf,
+        .len = dummy_buf.len,
+        .seq = 8,
+        .gen = 3,
+        .origin = .{ .pool = 0 },
+    };
+    // Legal completed reuse (done=8 >= seq=8) -> passes with 0 new faults.
+    sched.done = 8;
+    if (!pool_mod.Pool.checkPoolReuseGuard(&pool_store, true, &sched, @returnAddress())) return 19;
+    if (timeline.guardFaultCount() != 7) return 20;
+    // Illegal host reuse (done=7 < seq=8) -> caught as gpu_async_uaf!
+    sched.done = 7;
+    if (pool_mod.Pool.checkPoolReuseGuard(&pool_store, true, &sched, @returnAddress())) return 21;
+    if (timeline.guardFaultCount() != 8) return 22;
+    // Illegal same-pass GPU reuse (store.seq == sched.seq with pass open) -> caught as gpu_async_uaf!
+    pool_store.seq = 9;
+    sched.pass = .{ .cmd = null, .encoder = null, .rec = null };
+    if (pool_mod.Pool.checkPoolReuseGuard(&pool_store, false, &sched, @returnAddress())) return 23;
+    if (timeline.guardFaultCount() != 9) return 24;
+
+    return 0;
+}

@@ -82,6 +82,9 @@ pub const Arena = struct {
     tail_leased: bool = false,
     /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
     tail_end_seq: u64 = 0,
+    /// High-water marks reached inside scratch and host-ring regions of this arena (for `arena_hwm` telemetry).
+    scratch_hwm: u64 = 0,
+    host_hwm: u64 = 0,
 
     pub fn asHandle(self: *Arena) *ArenaHandle {
         return @ptrCast(self);
@@ -290,6 +293,7 @@ pub const Manager = struct {
     arena_total: std.atomic.Value(u64) = .init(0),
     wide_arena_total: std.atomic.Value(u64) = .init(0),
     narrow_arena_total: std.atomic.Value(u64) = .init(0),
+    arena_hwm_atomic: std.atomic.Value(u64) = .init(0),
     region: Region = .{},
     /// Secondary region scratchpad swapped into `region` while an outer execution is suspended so hosted narrow
     /// executions keep a completely disjoint `Fit.gaps` buffer with zero steady-state heap allocation.
@@ -318,6 +322,11 @@ pub const Manager = struct {
 
     pub fn narrowArenaTotal(self: *const Manager) u64 {
         return self.narrow_arena_total.load(.monotonic);
+    }
+
+    /// High-water mark of bytes placed in the D97 arena (scratch + host ring), readable off the inference thread.
+    pub fn arenaHwm(self: *const Manager) u64 {
+        return self.arena_hwm_atomic.load(.monotonic);
     }
 
     pub fn arenaLayout(self: *const Manager) ?plan_region.Layout {
@@ -404,6 +413,7 @@ pub const Manager = struct {
         na.live.deinit(gpa);
         gpa.destroy(na);
         self.narrow_arena_bytes -= bytes;
+        if (self.wide_arena_bytes == 0 and self.narrow_arena_bytes == 0) self.arena_hwm_atomic.store(0, .monotonic);
         self.publishTotals();
     }
 
@@ -517,6 +527,7 @@ pub const Manager = struct {
         ar.live.deinit(gpa);
         self.arena = null;
         self.wide_arena_bytes = 0;
+        if (self.narrow_arena_bytes == 0) self.arena_hwm_atomic.store(0, .monotonic);
         self.publishTotals();
     }
 
@@ -760,6 +771,10 @@ pub const Manager = struct {
             env.stats.wide_high = @max(env.stats.wide_high, high);
             env.stats.wide_last_high = high;
         }
+        const ar_used = @min(ar.layout.arenaBytes(), ar.scratch_hwm +| ar.host_hwm);
+        if (ar_used > self.arena_hwm_atomic.load(.monotonic)) {
+            self.arena_hwm_atomic.store(ar_used, .monotonic);
+        }
         const marks = ar.rdma.update();
         if (self.region.host_replicas_used != 0) {
             const end_seq = if (sched.pass != null) sched.seq else sched.seq - 1;
@@ -860,6 +875,7 @@ pub const Manager = struct {
                 return refusal.refusing("an execution's scratch past the region the load holds", error.WideFull);
             }
             at = ar.layout.h * ar.layout.replicas + (if (in_band) bandMirror(ar, got.at, place_len) else got.at);
+            if (reach > ar.scratch_hwm) ar.scratch_hwm = reach;
             gap_mark = got.mark;
             after = @max(after, got.mark);
         }
@@ -867,6 +883,8 @@ pub const Manager = struct {
         try ar.live.ensureUnusedCapacity(gpa, 1);
         const popped = ar.spare.pop();
         const prev_bind_seq: u64 = if (popped) |s| s.bind_seq else 0;
+        const prev_gen: u32 = if (popped) |s| s.gen else 0;
+        const next_gen: u32 = if (prev_gen +% 1 == 0) 1 else prev_gen +% 1;
         const store = popped orelse (gpa.create(Store) catch return error.OutOfMemory);
         errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
         store.* = .{
@@ -875,6 +893,7 @@ pub const Manager = struct {
             .ptr = ar.base + at,
             .len = len,
             .bind_seq = prev_bind_seq,
+            .gen = next_gen,
             .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } },
             // Seed with the prior tenant's gap mark so dropping an undispatched store never regresses the gap's
             // ordering edge (or RDMA mark) back to 0.
@@ -903,6 +922,8 @@ pub const Manager = struct {
         if (comptime build_options.test_seams) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
         if (for_host) {
             ar.host_top += place_len;
+            const host_end = ar.host_replica * ar.layout.h + ar.host_top;
+            if (host_end > ar.host_hwm) ar.host_hwm = host_end;
             self.region.host_asked += place_len;
             self.region.host_replicas_used |= @as(u8, 1) << @intCast(ar.host_replica);
         }

@@ -1850,14 +1850,18 @@ pub const Scheduler = struct {
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
+            done_seq: u64,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
             }
             pub fn releaseTailBorrow(r: @This(), owner: *storage.ArenaHandle) void {
                 (r.release_tail_borrow_fn orelse unreachable)(owner);
             }
+            pub fn schedDone(r: @This()) u64 {
+                return r.done_seq;
+            }
         };
-        const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn };
+        const remover: WriterRemover = .{ .writers = &self.writers, .release_tail_borrow_fn = env.release_tail_borrow_fn, .done_seq = self.done };
         while (env.retired.items.len > 0) {
             var kept: usize = 0;
             var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
@@ -1872,6 +1876,7 @@ pub const Scheduler = struct {
                     kept += 1;
                     continue;
                 }
+                env.mapped_counters.subRetired(store.len);
                 const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
                 detached_any = true;
                 if (detached.released_buffer) released_any = true;

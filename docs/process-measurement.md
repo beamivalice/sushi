@@ -71,7 +71,11 @@ Max, inherited QoS pins work to the 12 Performance cores and never reaches the 6
   `launchctl bootout`). Never leave an agent-started `sushibar` running for the owner.
 - With `SUSHI_TIMELINE_TRACE=<path.jsonl>`, only the trace writer and optional CPU sampler
   (`SUSHI_TIMELINE_CPU_SAMPLE_US`) request background scheduling; sort events by `ts_ns`, drain with
-  `timeline.flush()` (or normal exit), and keep tracing out of signal handlers.
+  `timeline.flush()` (or normal exit), and keep tracing out of signal handlers. Serving phase boundaries
+  (`model_ready`, `prefill_done`, `request_end`, `idle`, `vision_attach`, `vision_detach`, `prefix_compact`) emit
+  enriched `mem.snapshot` records; add `SUSHI_TIMELINE_MEM=1` (`all` or `SUSHI_TIMELINE_MEM_ARRAYS=1` for per-array
+  lifecycle) for `mem.modules` + `mem.life` streams, and `SUSHI_MEM_GUARD=1` for opt-in double-free / GPU async UAF
+  guards (zero overhead when unset).
 
 ## 4b. Cool the box before a bench
 

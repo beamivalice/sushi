@@ -46,9 +46,11 @@ pub const Snapshot = struct {
 };
 
 const PinGlobals = struct {
-    mode_raw: std.atomic.Value(u8) = .init(@intFromEnum(Mode.auto)),
+    mode_raw: std.atomic.Value(u8) = .init(@backingInt(Mode.auto)),
     pinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
     unpinned_bytes_atomic: std.atomic.Value(u64) = .init(0),
+    weights_pinned_atomic: std.atomic.Value(u64) = .init(0),
+    weights_unpinned_atomic: std.atomic.Value(u64) = .init(0),
     last_errno_atomic: std.atomic.Value(i32) = .init(0),
     wired_limit_mb_override: ?u64 = null,
 };
@@ -100,20 +102,20 @@ pub fn parseMode(text: []const u8) ?Mode {
 /// `vm.user_wire_limit`/`vm.global_user_wire_limit`/`RLIMIT_MEMLOCK` is exceeded, and `ENOMEM`
 /// when pages cannot be faulted or wired).
 pub fn errnoLabel(code: i32) []const u8 {
-    if (code == @as(i32, @intCast(@intFromEnum(std.c.E.AGAIN)))) return "EAGAIN: wire limit reached";
-    if (code == @as(i32, @intCast(@intFromEnum(std.c.E.NOMEM)))) return "ENOMEM: out of wirable memory";
-    if (code == @as(i32, @intCast(@intFromEnum(std.c.E.PERM)))) return "EPERM: permission denied";
-    if (code == @as(i32, @intCast(@intFromEnum(std.c.E.INVAL)))) return "EINVAL: invalid range";
-    if (code == @as(i32, @intCast(@intFromEnum(std.c.E.NOSYS)))) return "ENOSYS: unsupported OS";
+    if (code == @as(i32, @intCast(@backingInt(std.c.E.AGAIN)))) return "EAGAIN: wire limit reached";
+    if (code == @as(i32, @intCast(@backingInt(std.c.E.NOMEM)))) return "ENOMEM: out of wirable memory";
+    if (code == @as(i32, @intCast(@backingInt(std.c.E.PERM)))) return "EPERM: permission denied";
+    if (code == @as(i32, @intCast(@backingInt(std.c.E.INVAL)))) return "EINVAL: invalid range";
+    if (code == @as(i32, @intCast(@backingInt(std.c.E.NOSYS)))) return "ENOSYS: unsupported OS";
     return "mlock failed";
 }
 
 pub fn setMode(m: Mode) void {
-    state_cell.get().mode_raw.store(@intFromEnum(m), .release);
+    state_cell.get().mode_raw.store(@backingInt(m), .release);
 }
 
 pub fn getMode() Mode {
-    return @enumFromInt(state_cell.get().mode_raw.load(.acquire));
+    return @fromBackingInt(@intCast(state_cell.get().mode_raw.load(.acquire)));
 }
 
 pub fn supported() bool {
@@ -126,6 +128,41 @@ pub fn pinnedBytes() u64 {
 
 pub fn unpinnedBytes() u64 {
     return state_cell.get().unpinned_bytes_atomic.load(.acquire);
+}
+
+pub fn weightsPinnedBytes() u64 {
+    return state_cell.get().weights_pinned_atomic.load(.acquire);
+}
+
+pub fn weightsUnpinnedBytes() u64 {
+    return state_cell.get().weights_unpinned_atomic.load(.acquire);
+}
+
+pub fn noteWeightTrack(bytes: u64, pinned: bool) void {
+    if (bytes == 0) return;
+    const st = state_cell.get();
+    if (pinned) {
+        _ = st.weights_pinned_atomic.fetchAdd(bytes, .acq_rel);
+    } else {
+        _ = st.weights_unpinned_atomic.fetchAdd(bytes, .acq_rel);
+    }
+}
+
+pub fn noteWeightPromotedPinned(bytes: u64) void {
+    if (bytes == 0) return;
+    const st = state_cell.get();
+    _ = st.weights_unpinned_atomic.fetchSub(bytes, .acq_rel);
+    _ = st.weights_pinned_atomic.fetchAdd(bytes, .acq_rel);
+}
+
+pub fn noteWeightUntrack(bytes: u64, pinned: bool) void {
+    if (bytes == 0) return;
+    const st = state_cell.get();
+    if (pinned) {
+        _ = st.weights_pinned_atomic.fetchSub(bytes, .acq_rel);
+    } else {
+        _ = st.weights_unpinned_atomic.fetchSub(bytes, .acq_rel);
+    }
 }
 
 pub fn lastErrno() i32 {
@@ -153,7 +190,7 @@ fn doLock(ptr: [*]const u8, len: usize) i32 {
             return f(ptr, len);
         }
     }
-    if (comptime !can_mlock) return @intCast(@intFromEnum(std.c.E.NOSYS));
+    if (comptime !can_mlock) return @intCast(@backingInt(std.c.E.NOSYS));
     if (mlock(ptr, len) == 0) return 0;
     return std.c._errno().*;
 }
@@ -183,7 +220,7 @@ pub fn pin(ptr: [*]const u8, len: usize) PinState {
         .auto => if (!hasActiveBackend()) return .none,
         .on => if (!hasActiveBackend()) {
             _ = st.unpinned_bytes_atomic.fetchAdd(len, .acq_rel);
-            st.last_errno_atomic.store(@intCast(@intFromEnum(std.c.E.NOSYS)), .release);
+            st.last_errno_atomic.store(@intCast(@backingInt(std.c.E.NOSYS)), .release);
             return .failed;
         },
     }
@@ -259,9 +296,9 @@ test "wired_pin: parseMode accepts auto, on, off case-insensitively and rejects 
 
 test "wired_pin: errnoLabel names EAGAIN, ENOMEM, ENOSYS, and unknown codes" {
     const t = std.testing;
-    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@intFromEnum(std.c.E.AGAIN))), "EAGAIN") != null);
-    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@intFromEnum(std.c.E.NOMEM))), "ENOMEM") != null);
-    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@intFromEnum(std.c.E.NOSYS))), "ENOSYS") != null);
+    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@backingInt(std.c.E.AGAIN))), "EAGAIN") != null);
+    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@backingInt(std.c.E.NOMEM))), "ENOMEM") != null);
+    try t.expect(std.mem.indexOf(u8, errnoLabel(@intCast(@backingInt(std.c.E.NOSYS))), "ENOSYS") != null);
     try t.expectEqualStrings("mlock failed", errnoLabel(9999));
 }
 
@@ -308,7 +345,7 @@ test "wired_pin: failed mlock (EAGAIN/ENOMEM) tracks unpinned_bytes, retries cle
             unlocks += 1;
         }
     };
-    Hook.err_code = @intCast(@intFromEnum(std.c.E.AGAIN));
+    Hook.err_code = @intCast(@backingInt(std.c.E.AGAIN));
     Hook.unlocks = 0;
     setHooksForTest(Hook.lock, Hook.unlock);
     defer setHooksForTest(null, null);
@@ -322,7 +359,7 @@ test "wired_pin: failed mlock (EAGAIN/ENOMEM) tracks unpinned_bytes, retries cle
 
     // 1. Both fail with EAGAIN/ENOMEM under transient load pressure.
     var st_a = pin(&a, a.len);
-    Hook.err_code = @intCast(@intFromEnum(std.c.E.NOMEM));
+    Hook.err_code = @intCast(@backingInt(std.c.E.NOMEM));
     var st_b = pin(&b, b.len);
     var st_c = pin(&c, c.len);
     try t.expectEqual(PinState.failed, st_a);
@@ -330,7 +367,7 @@ test "wired_pin: failed mlock (EAGAIN/ENOMEM) tracks unpinned_bytes, retries cle
     try t.expectEqual(PinState.failed, st_c);
     try t.expectEqual(pin0, pinnedBytes());
     try t.expectEqual(unp0 + a.len + b.len + c.len, unpinnedBytes());
-    try t.expectEqual(@as(i32, @intCast(@intFromEnum(std.c.E.NOMEM))), lastErrno());
+    try t.expectEqual(@as(i32, @intCast(@backingInt(std.c.E.NOMEM))), lastErrno());
 
     // 2. Temporary allocation `b` is freed without ever pinning: unpinned_bytes drops by b.len, zero munlock calls.
     //    Calling unpin a second time is a safe idempotent no-op.

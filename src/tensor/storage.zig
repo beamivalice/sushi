@@ -6,6 +6,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const metal = @import("../metal.zig");
+const timeline = @import("../timeline_trace.zig");
 const types = @import("types.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
@@ -115,6 +116,8 @@ pub const MappedSlab = struct {
     payload: ?*anyopaque,
     release_fn: MappedRelease,
     refs: std.atomic.Value(usize) = .init(1),
+    gen: u32 = 0,
+    last_seq: u64 = 0,
 };
 
 /// Queue-local watermarks on storage that may outlive a TP group. The engine thread owns
@@ -188,6 +191,10 @@ pub const Store = struct {
     /// True ONLY for streaming `PageSlab` mappings whose bytes may be asynchronously overwritten by `fill_marks`.
     /// Immutable static model weights leave this `false` so `Scheduler.bindBuffer` skips `pass_mapped` tracking.
     fillable: bool = false,
+    /// Set once `refs` reaches 0; checked under `SUSHI_MEM_GUARD=1` to catch double-free without underflowing `refs`.
+    guard_freed: bool = false,
+    /// Monotonic generation tag bumped on allocation / reuse for `SUSHI_TIMELINE_MEM` and `SUSHI_MEM_GUARD`.
+    gen: u32 = 0,
     /// Highest RDMA sequence reading from or writing into this store.
     rdma: StoreFences = .{},
 
@@ -240,6 +247,8 @@ pub const Tensor = struct {
     live: bool = true,
     /// Cached result of `computeRowContiguous()`, maintained at construction and every shape/stride mutation.
     row_contiguous: bool = true,
+    /// Monotonic generation tag bumped on each `BoxPool.box()` checkout so freed handles cannot be silently aliased.
+    gen: u32 = 0,
 
     pub fn dims(t: *const Tensor) []const c_int {
         return t.shape[0..t.ndim];
@@ -331,6 +340,12 @@ pub const Stats = struct {
     pool_asked: u64 = 0,
     /// Free buffers released to keep the pool inside its budget.
     pool_evictions: u64 = 0,
+    /// Fresh Metal buffer allocations (`dev.alloc`) caused by pool free-list misses.
+    pool_misses: u64 = 0,
+    /// Total pool buffer checkouts (both free-list reuses and fresh allocations).
+    pool_allocs: u64 = 0,
+    /// Explicit pool trim passes (`trim` / `trimFreeAbove`).
+    pool_trims: u64 = 0,
     /// Bytes `ops.zeros` wrote: a buffer new from the device is zeros already and takes none.
     zero_fill_bytes: u64 = 0,
     /// Passes handed over early: a burst's first because the GPU had none of ours to run, the rest behind it.
@@ -484,24 +499,43 @@ pub const BoxPool = struct {
     boxes: std.ArrayList(*Tensor) = .empty,
     /// The counter page (`counterPage`), made at its first ask.
     counters: ?*Tensor = null,
+    live_count: u64 = 0,
+    live_arrays_atomic: std.atomic.Value(u64) = .init(0),
+
+    pub fn liveArrays(self: *const BoxPool) u64 {
+        return self.live_arrays_atomic.load(.monotonic);
+    }
 
     pub fn box(self: *BoxPool) Error!*Tensor {
-        const t = self.boxes.pop() orelse (gpa.create(Tensor) catch return error.OutOfMemory);
+        const t = self.boxes.pop() orelse blk: {
+            const fresh = gpa.create(Tensor) catch return error.OutOfMemory;
+            fresh.gen = 0;
+            break :blk fresh;
+        };
         t.pending = null;
         t.live = true;
+        t.gen +%= 1;
+        if (t.gen == 0) t.gen = 1;
+        self.live_count += 1;
+        self.live_arrays_atomic.store(self.live_count, .monotonic);
         return t;
     }
 
     /// The box of a tensor that is gone, kept for the next one.
     pub fn unbox(self: *BoxPool, t: *Tensor) void {
         t.live = false;
+        self.live_count -|= 1;
+        self.live_arrays_atomic.store(self.live_count, .monotonic);
         self.boxes.append(gpa, t) catch gpa.destroy(t);
     }
 
     /// Another tensor on `base`'s bytes, to be given its own shape, strides and offset.
     pub fn share(self: *BoxPool, base: *const Tensor) Error!*Tensor {
         const t = try self.box();
+        const gen = t.gen;
         t.* = base.*;
+        t.gen = gen;
+        t.live = true;
         t.pending = null;
         t.store.refs += 1;
         return t;
@@ -540,6 +574,7 @@ pub fn newPending(update: *Tensor, start: []const c_int, stop: []const c_int) Er
 pub const MappedCounters = struct {
     mapped_total: std.atomic.Value(u64) = .init(0),
     aliased_mapped_total: std.atomic.Value(u64) = .init(0),
+    mapped_retired_bytes: std.atomic.Value(u64) = .init(0),
 
     /// `Stats.mapped_bytes`, readable off the inference thread.
     pub fn mappedTotal(self: *const MappedCounters) u64 {
@@ -550,7 +585,146 @@ pub const MappedCounters = struct {
     pub fn aliasedMappedTotal(self: *const MappedCounters) u64 {
         return self.aliased_mapped_total.load(.monotonic);
     }
+
+    /// Retired mapped alias bytes awaiting GPU pass completion (`s.mapped.retired`).
+    pub fn mappedRetired(self: *const MappedCounters) u64 {
+        return self.mapped_retired_bytes.load(.monotonic);
+    }
+
+    pub fn addRetired(self: *MappedCounters, bytes: u64) void {
+        _ = self.mapped_retired_bytes.fetchAdd(bytes, .monotonic);
+    }
+
+    pub fn subRetired(self: *MappedCounters, bytes: u64) void {
+        var cur = self.mapped_retired_bytes.load(.monotonic);
+        while (true) {
+            const next = cur -| bytes;
+            cur = self.mapped_retired_bytes.cmpxchgWeak(cur, next, .monotonic, .monotonic) orelse return;
+        }
+    }
 };
+
+var guard_slab_mu: std.c.pthread_mutex_t = .{};
+var guard_live_slabs: std.AutoHashMapUnmanaged(usize, u32) = .empty;
+var guard_slab_gen: std.atomic.Value(u32) = .init(1);
+
+fn nextSlabGen() u32 {
+    const g = guard_slab_gen.fetchAdd(1, .monotonic);
+    return if (g == 0) 1 else g;
+}
+
+pub fn registerGuardSlab(slab: *MappedSlab, pc: usize) void {
+    const guard_on = timeline.memGuardEnabled();
+    const trace_on = timeline.memTraceEnabled();
+    if (guard_on or trace_on) {
+        @branchHint(.unlikely);
+        slab.gen = nextSlabGen();
+        if (guard_on) {
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            guard_live_slabs.put(gpa, @intFromPtr(slab), slab.gen) catch {};
+        }
+        if (trace_on) {
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(slab),
+                .gen = slab.gen,
+                .ptr = @intFromPtr(slab.ptr),
+                .bytes = slab.len,
+                .tag = "mapped_slab",
+                .pc = pc,
+            });
+        }
+    }
+}
+
+pub const GuardSlabDetach = enum { abort, keep, freed };
+
+/// Atomically checks `SUSHI_MEM_GUARD=1` invariants (`guard_live_slabs` presence + generation match +
+/// non-zero refcount), decrements `slab.refs` via CAS, checks `gpu_async_uaf`, and removes `slab` from
+/// `guard_live_slabs` iff this thread won the `1 -> 0` last-reference transition.
+/// Eliminates TOCTOU races between multi-ref releases and never holds `guard_slab_mu` while logging faults.
+pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?u64, pc: usize) GuardSlabDetach {
+    const key = @intFromPtr(slab);
+    const Fault = struct {
+        reason: []const u8,
+        gen: u32 = 0,
+        ptr: u64 = 0,
+        len: u64 = 0,
+        last_seq: u64 = 0,
+    };
+    var fault: ?Fault = null;
+    var res: GuardSlabDetach = .keep;
+    {
+        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+        if (guard_live_slabs.get(key)) |live_gen| {
+            if (live_gen != slab.gen) {
+                fault = .{ .reason = "double_free", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                res = .abort;
+            } else {
+                var cur = slab.refs.load(.acquire);
+                while (true) {
+                    if (cur == 0) {
+                        fault = .{ .reason = "double_free", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                        res = .abort;
+                        break;
+                    }
+                    if (slab.refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |actual| {
+                        cur = actual;
+                        continue;
+                    }
+                    if (cur == 1) {
+                        if (sched_done) |done| {
+                            if (slab.last_seq > done) {
+                                fault = .{ .reason = "gpu_async_uaf", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                            }
+                        }
+                        _ = guard_live_slabs.remove(key);
+                        res = .freed;
+                    } else {
+                        res = .keep;
+                    }
+                    break;
+                }
+            }
+        } else {
+            fault = .{ .reason = "double_free" };
+            res = .abort;
+        }
+    }
+    if (fault) |f| {
+        timeline.recordGuardFault(f.reason, "mapped_slab", key, f.gen, f.ptr, f.len, pc, sched_done orelse 0, f.last_seq);
+    }
+    return res;
+}
+
+/// Checks `SUSHI_MEM_GUARD=1` invariants and decrements `slab.refs` when guard is enabled.
+/// Returns `false` if a double-free was caught (caller must abort release without dereferencing `slab`).
+pub fn checkGuardSlabRelease(slab: *MappedSlab, sched_done: ?u64, pc: usize) bool {
+    if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
+        return guardDetachMappedSlab(slab, sched_done, pc) != .abort;
+    }
+    return true;
+}
+
+pub fn checkGuardSlabLive(slab: *const MappedSlab, pc: usize) bool {
+    if (timeline.memGuardEnabled()) {
+        @branchHint(.unlikely);
+        const key = @intFromPtr(slab);
+        const live_gen: ?u32 = blk: {
+            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+            break :blk guard_live_slabs.get(key);
+        };
+        if (live_gen == null or live_gen.? != slab.gen) {
+            timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq);
+            return false;
+        }
+    }
+    return true;
+}
 
 pub const MappedStorage = struct {
     /// Mapped stores dropped while a pass that binds them had not run: released at the next sync.
@@ -611,6 +785,19 @@ pub const MappedStorage = struct {
             stats.mapped_bytes += len;
             counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         }
+        if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
+            store.gen = nextSlabGen();
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(ptr),
+                .bytes = len,
+                .tag = "mapped_slab",
+                .pc = @returnAddress(),
+            });
+        }
         return t;
     }
 
@@ -648,13 +835,36 @@ pub const MappedStorage = struct {
         };
         stats.mapped_bytes += len;
         counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        registerGuardSlab(slab, @returnAddress());
         return slab;
     }
 
     /// Decrements `slab`'s refcount; when the last reference dies, releases its `metal.Buffer`, subtracts
     /// `mapped_bytes`, destroys `slab`, and returns the deferred unmap callback to invoke AFTER `metal.commitResident()`.
-    fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) ?PendingUnmap {
-        if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
+    fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64, pc: usize) ?PendingUnmap {
+        if (timeline.memGuardEnabled()) {
+            @branchHint(.unlikely);
+            switch (guardDetachMappedSlab(slab, sched_done, pc)) {
+                .abort, .keep => return null,
+                .freed => {},
+            }
+        } else {
+            if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
+        }
+        if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
+            timeline.recordMemLife(.{
+                .op = "unmap",
+                .id = @intFromPtr(slab),
+                .gen = slab.gen,
+                .ptr = @intFromPtr(slab.ptr),
+                .bytes = slab.len,
+                .tag = "mapped_slab",
+                .pc = pc,
+                .sched_done_seq = sched_done orelse 0,
+                .last_use_seq = slab.last_seq,
+            });
+        }
         slab.buffer.release();
         if (stats_opt) |stats| {
             stats.mapped_bytes -= slab.len;
@@ -669,7 +879,11 @@ pub const MappedStorage = struct {
     /// in `slab` has completed), releases its single `metal.Buffer`, commits residency removal so
     /// `IOGPUMetalResidencySet` drops its strong ref before host pages unmap, and invokes `release_fn`.
     pub fn releaseMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) void {
-        const pending = detachMappedSlab(slab, counters, stats_opt) orelse return;
+        releaseMappedSlabWithSeq(slab, counters, stats_opt, null);
+    }
+
+    pub fn releaseMappedSlabWithSeq(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64) void {
+        const pending = detachMappedSlab(slab, counters, stats_opt, sched_done, @returnAddress()) orelse return;
         metal.commitResident();
         pending.release(pending.payload);
     }
@@ -683,6 +897,7 @@ pub const MappedStorage = struct {
         dtype: Dtype,
         shape: []const c_int,
     ) Error!*Tensor {
+        _ = checkGuardSlabLive(slab, @returnAddress());
         const t = try boxes.box();
         errdefer boxes.unbox(t);
         try t.setShape(shape);
@@ -733,8 +948,50 @@ pub const MappedStorage = struct {
         };
         old.* = store.*;
         old.refs = 1;
+        old.guard_freed = false;
         hooks.untrackPeak(store);
-        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
+        const old_pool_bytes = pool_class.classBytes(old.origin.pool);
+        const trace_on = timeline.memTraceEnabled();
+        var new_mapped_gen: u32 = 0;
+        if (trace_on) {
+            @branchHint(.unlikely);
+            new_mapped_gen = nextSlabGen();
+            const pc = @returnAddress();
+            const done_seq = hooks.done();
+            timeline.recordMemLife(.{
+                .op = "free",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(store.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = store.seq,
+            });
+            old.gen = nextSlabGen();
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(old),
+                .gen = old.gen,
+                .ptr = @intFromPtr(old.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = 0,
+            });
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(store),
+                .gen = new_mapped_gen,
+                .ptr = @intFromPtr(ptr),
+                .bytes = len,
+                .tag = "mapped_slab",
+                .pc = pc,
+            });
+        }
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .gen = new_mapped_gen, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
         stats.mapped_bytes += len;
         counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         hooks.dropStore(old);
@@ -762,7 +1019,37 @@ pub const MappedStorage = struct {
         const old = gpa.create(Store) catch return error.OutOfMemory;
         old.* = store.*;
         old.refs = 1;
+        old.guard_freed = false;
         hooks.untrackPeak(store);
+        if (timeline.memTraceEnabled()) {
+            @branchHint(.unlikely);
+            const pc = @returnAddress();
+            const done_seq = hooks.done();
+            const old_pool_bytes = pool_class.classBytes(old.origin.pool);
+            timeline.recordMemLife(.{
+                .op = "free",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(store.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = store.seq,
+            });
+            old.gen = nextSlabGen();
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(old),
+                .gen = old.gen,
+                .ptr = @intFromPtr(old.ptr),
+                .bytes = old_pool_bytes,
+                .tag = "pool",
+                .pc = pc,
+                .sched_done_seq = done_seq,
+                .last_use_seq = 0,
+            });
+        }
         _ = slab.refs.fetchAdd(1, .monotonic);
         store.* = .{
             .buffer = slab.buffer,
@@ -784,13 +1071,15 @@ pub const MappedStorage = struct {
         store: *Store,
         hooks: anytype,
     ) DetachedAlias {
+        const sched_done: ?u64 = if (@hasDecl(@TypeOf(hooks), "schedDone")) hooks.schedDone() else null;
         hooks.removeWriter(store);
         var out: DetachedAlias = .{};
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
-                    if (detachMappedSlab(slab, counters, stats)) |pending| {
+                    slab.last_seq = @max(slab.last_seq, store.seq);
+                    if (detachMappedSlab(slab, counters, stats, sched_done, @returnAddress())) |pending| {
                         out.unmap = pending;
                         out.released_buffer = true;
                     }
@@ -798,6 +1087,28 @@ pub const MappedStorage = struct {
                     hooks.releaseTailBorrow(owner);
                     out.unmap = .{ .release = m.release, .payload = m.payload };
                 } else {
+                    if (timeline.memGuardEnabled()) {
+                        @branchHint(.unlikely);
+                        if (sched_done) |done| {
+                            if (store.seq > done) {
+                                timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), store.len, @returnAddress(), done, store.seq);
+                            }
+                        }
+                    }
+                    if (timeline.memTraceEnabled()) {
+                        @branchHint(.unlikely);
+                        timeline.recordMemLife(.{
+                            .op = "unmap",
+                            .id = @intFromPtr(store),
+                            .gen = store.gen,
+                            .ptr = @intFromPtr(store.ptr),
+                            .bytes = store.len,
+                            .tag = "mapped_slab",
+                            .pc = @returnAddress(),
+                            .sched_done_seq = sched_done orelse 0,
+                            .last_use_seq = store.seq,
+                        });
+                    }
                     store.buffer.release();
                     if (m.aliased_metal) |aliased_bytes| {
                         stats.aliased_mapped_bytes -= aliased_bytes;
