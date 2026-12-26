@@ -26,6 +26,9 @@ const types = @import("types.zig");
 const timeline = @import("../timeline_trace.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
+pub const ReqSlot = types.ReqSlot;
+pub const LayerOrd = types.LayerOrd;
+pub const PageId = types.PageId;
 pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
 pub const invalid_slab = types.invalid_slab;
@@ -33,7 +36,7 @@ pub const invalid_slab = types.invalid_slab;
 pub const State = types.PoolState;
 pub const Tier = enum(u8) { none, spec_quarantine, probation, protected };
 
-const nil: u32 = std.math.maxInt(u32);
+const nil: u32 = SlabId.invalid.raw();
 const max_hit_count: u8 = 4;
 const scan_trigger: u32 = 8;
 const age_stride: u32 = 2;
@@ -41,7 +44,7 @@ pub const max_layers: usize = 256;
 const fairness_walk_cap: u32 = 512;
 
 pub const Slab = struct {
-    key: PageKey = .{ .req_slot = 0, .layer = 0, .req_gen = 0, .page_id = 0 },
+    key: PageKey = .fromRaw(0, 0, 0, 0),
     /// Tier list links (`probation` or `protected`; free list uses `next` only).
     prev: u32 = nil,
     next: u32 = nil,
@@ -267,8 +270,9 @@ pub const Pool = struct {
 
     /// The `page_bytes` of slab `id` inside the flat buffer.
     pub fn slabBytes(self: *Pool, id: SlabId) []u8 {
-        std.debug.assert(id < self.n_slabs);
-        const off = @as(usize, id) * self.page_bytes;
+        const idx = id.raw();
+        std.debug.assert(idx < self.n_slabs);
+        const off = @as(usize, idx) * self.page_bytes;
         return self.backing[off..][0..self.page_bytes];
     }
 
@@ -326,7 +330,7 @@ pub const Pool = struct {
     // ---------------------------------------------------------------- owner lists
 
     fn ownerIdx(key: PageKey) usize {
-        return (@as(usize, key.req_slot) << 8) | key.layer;
+        return (@as(usize, key.req_slot.raw()) << 8) | key.layer.raw();
     }
 
     /// Links `id` (key already set) into its `(req_slot, layer)` owner list.
@@ -338,7 +342,7 @@ pub const Pool = struct {
         s.onext = o.head;
         if (o.head != nil) self.slabs[o.head].oprev = id;
         o.head = id;
-        o.hi = @max(o.hi, s.key.page_id +| 1);
+        o.hi = @max(o.hi, s.key.page_id.raw() +| 1);
         s.in_owner = true;
     }
 
@@ -388,7 +392,7 @@ pub const Pool = struct {
                 if (s.prev != nil) self.slabs[s.prev].next = s.next else self.prot_head = s.next;
                 if (s.next != nil) self.slabs[s.next].prev = s.prev else self.prot_tail = s.prev;
                 self.prot_n -= 1;
-                self.layer_prot_n[s.key.layer] -= 1;
+                self.layer_prot_n[s.key.layer.raw()] -= 1;
             },
         }
         s.prev = nil;
@@ -439,11 +443,11 @@ pub const Pool = struct {
         self.prot_head = id;
         s.tier = .protected;
         self.prot_n += 1;
-        self.layer_prot_n[s.key.layer] += 1;
+        self.layer_prot_n[s.key.layer.raw()] += 1;
     }
 
     /// Bounded tail walk finding the oldest `protected` slab belonging to `layer` (falls back to `prot_tail`).
-    fn findLayerProtTail(self: *const Pool, layer: u8) u32 {
+    fn findLayerProtTail(self: *const Pool, layer: LayerOrd) u32 {
         var cur = self.prot_tail;
         var steps: u32 = 0;
         while (cur != nil and steps < fairness_walk_cap) : (steps += 1) {
@@ -514,7 +518,7 @@ pub const Pool = struct {
         }
         if (self.prot_cap > 0) {
             const layer = s.key.layer;
-            if (self.layer_prot_n[layer] >= self.layer_prot_cap) {
+            if (self.layer_prot_n[layer.raw()] >= self.layer_prot_cap) {
                 // Soft per-layer fairness cap: keep this layer within 1.25x fair share by demoting
                 // the oldest protected slab of *this same layer* instead of starving peer layers.
                 const victim = self.findLayerProtTail(layer);
@@ -660,7 +664,7 @@ pub const Pool = struct {
     /// and finally `protected` fallback for `.demand`/`.prefill`.
     /// For `.prefetch`, `hint_layer` prevents a layer's micro-batches from evicting each other while
     /// strictly refusing to evict demand-fetched (`!sealed and !prefetched`) or `protected` pages.
-    fn takeSlab(self: *Pool, evicted: *?PageKey, kind: EvictKind, hint_layer: u8) Error!u32 {
+    fn takeSlab(self: *Pool, evicted: *?PageKey, kind: EvictKind, hint_layer: LayerOrd) Error!u32 {
         if (self.free_head != nil) {
             const id = self.free_head;
             self.free_head = self.slabs[id].next;
@@ -849,7 +853,7 @@ pub const Pool = struct {
         self.noteHit();
         self.touchOnHit(id);
         self.counters.hits += 1;
-        return id;
+        return SlabId.fromInt(id);
     }
 
     /// Fast resident check without pinning or modifying tier/frequency state (used by P1 prefetch filtering).
@@ -872,10 +876,10 @@ pub const Pool = struct {
         var n: u32 = 0;
         for (pages, 0..) |pg, i| {
             if (i + prefetch_ahead < pages.len) {
-                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                const ahead: PageKey = .fromRaw(req_slot, layer, req_gen, pages[i + prefetch_ahead]);
                 @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
             }
-            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const key: PageKey = .fromRaw(req_slot, layer, req_gen, pg);
             const hit = if (self.tableFind(key)) |pos| self.slabs[self.table[pos]].state != .filling else false;
             out[i] = hit;
             if (hit) n += 1;
@@ -909,17 +913,18 @@ pub const Pool = struct {
         defer self.unlock();
         for (pages, 0..) |pg, i| {
             if (i + prefetch_ahead < pages.len) {
-                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                const ahead: PageKey = .fromRaw(req_slot, layer, req_gen, pages[i + prefetch_ahead]);
                 @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
             }
-            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const key: PageKey = .fromRaw(req_slot, layer, req_gen, pg);
             const pos = self.tableFind(key) orelse return false;
             const id = self.table[pos];
             if (self.slabs[id].state == .filling) return false;
-            phys_out[i] = id;
+            phys_out[i] = SlabId.fromInt(id);
         }
         const tl_on = timeline.enabled();
-        for (phys_out[0..pages.len], 0..) |id, i| {
+        for (phys_out[0..pages.len], 0..) |sid, i| {
+            const id = sid.raw();
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
             if (tl_on) self.countTierHit(s);
@@ -957,10 +962,10 @@ pub const Pool = struct {
         var res: BatchResult = .{};
         for (pages, 0..) |pg, i| {
             if (i + prefetch_ahead < pages.len) {
-                const ahead: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pages[i + prefetch_ahead] };
+                const ahead: PageKey = .fromRaw(req_slot, layer, req_gen, pages[i + prefetch_ahead]);
                 @prefetch(&self.table[self.home(ahead)], .{ .rw = .read, .locality = 3, .cache = .data });
             }
-            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = pg };
+            const key: PageKey = .fromRaw(req_slot, layer, req_gen, pg);
             const is_committed = promote and i < committed_count;
             if (is_committed and (i & 7) == 0) self.ageStep();
             if (self.tableFind(key)) |pos| {
@@ -975,7 +980,7 @@ pub const Pool = struct {
                     }
                 }
                 self.counters.hits += 1;
-                phys_out[i] = id;
+                phys_out[i] = SlabId.fromInt(id);
                 res.hits += 1;
                 if (s.state == .filling) res.filling_hits += 1;
                 res.acquired = i + 1;
@@ -983,7 +988,7 @@ pub const Pool = struct {
             }
             var evicted: ?PageKey = null;
             const kind: EvictKind = if (!promote) .prefill else .demand;
-            const id = self.takeSlab(&evicted, kind, layer) catch |err| {
+            const id = self.takeSlab(&evicted, kind, .fromInt(layer)) catch |err| {
                 // Roll back all non-miss pins first, then free every `.filling` miss slab we claimed.
                 var m_cur: usize = 0;
                 for (0..i) |j| {
@@ -991,10 +996,10 @@ pub const Pool = struct {
                         m_cur += 1;
                         continue;
                     }
-                    _ = self.slabs[phys_out[j]].pin_count.fetchSub(1, .acq_rel);
+                    _ = self.slabs[phys_out[j].raw()].pin_count.fetchSub(1, .acq_rel);
                 }
                 for (miss_indices[0..res.misses]) |mi| {
-                    self.freeSlab(phys_out[mi]);
+                    self.freeSlab(phys_out[mi].raw());
                 }
                 return err;
             };
@@ -1005,7 +1010,7 @@ pub const Pool = struct {
                 self.specPushHead(id);
             }
             self.counters.misses += 1;
-            phys_out[i] = id;
+            phys_out[i] = SlabId.fromInt(id);
             miss_indices[res.misses] = @intCast(i);
             res.misses += 1;
             res.acquired = i + 1;
@@ -1027,14 +1032,14 @@ pub const Pool = struct {
             self.noteHit();
             self.touchOnHit(id);
             self.counters.hits += 1;
-            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+            return .{ .slab = SlabId.fromInt(id), .hit = true, .filling = s.state == .filling };
         }
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .demand, key.layer);
         self.arm(id, key, .filling);
         self.probPushHead(id);
         self.counters.misses += 1;
-        return .{ .slab = id, .hit = false, .evicted = evicted };
+        return .{ .slab = SlabId.fromInt(id), .hit = false, .evicted = evicted };
     }
 
     /// MTP speculative-draft acquisition: hits pin the slab without promoting to `protected` or bumping
@@ -1048,14 +1053,14 @@ pub const Pool = struct {
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
             self.counters.hits += 1;
-            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+            return .{ .slab = SlabId.fromInt(id), .hit = true, .filling = s.state == .filling };
         }
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .demand, key.layer);
         self.arm(id, key, .filling);
         self.specPushHead(id);
         self.counters.misses += 1;
-        return .{ .slab = id, .hit = false, .evicted = evicted };
+        return .{ .slab = SlabId.fromInt(id), .hit = false, .evicted = evicted };
     }
 
     /// Prefill acquisition: hits do NOT promote `probation -> protected`, bump `hit_count`, or clear `sealed`;
@@ -1069,7 +1074,7 @@ pub const Pool = struct {
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
             self.counters.hits += 1;
-            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+            return .{ .slab = SlabId.fromInt(id), .hit = true, .filling = s.state == .filling };
         }
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .prefill, key.layer);
@@ -1078,7 +1083,7 @@ pub const Pool = struct {
         self.sealed_n += 1;
         self.probPushHead(id);
         self.counters.misses += 1;
-        return .{ .slab = id, .hit = false, .evicted = evicted };
+        return .{ .slab = SlabId.fromInt(id), .hit = false, .evicted = evicted };
     }
 
     /// Promotes already-resident pages of `(req_slot, req_gen, layer)` into `protected` up to `prot_cap`
@@ -1089,7 +1094,7 @@ pub const Pool = struct {
         defer self.unlock();
         var promoted: u32 = 0;
         for (pages) |page| {
-            const key: PageKey = .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = page };
+            const key: PageKey = .fromRaw(req_slot, layer, req_gen, page);
             const pos = self.tableFind(key) orelse continue;
             const id = self.table[pos];
             const s = &self.slabs[id];
@@ -1148,7 +1153,7 @@ pub const Pool = struct {
             const s = &self.slabs[id];
             _ = s.pin_count.fetchAdd(1, .acq_rel);
             self.counters.hits += 1;
-            return .{ .slab = id, .hit = true, .filling = s.state == .filling };
+            return .{ .slab = SlabId.fromInt(id), .hit = true, .filling = s.state == .filling };
         }
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .prefetch, key.layer);
@@ -1157,14 +1162,14 @@ pub const Pool = struct {
         self.probPushHead(id);
         self.counters.misses += 1;
         self.counters.pf_issued += 1;
-        return .{ .slab = id, .hit = false, .evicted = evicted };
+        return .{ .slab = SlabId.fromInt(id), .hit = false, .evicted = evicted };
     }
 
     /// The read into a `filling` slab landed.
     pub fn fillDone(self: *Pool, id: SlabId) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const s = &self.slabs[id.raw()];
         std.debug.assert(s.state == .filling);
         s.state = .resident;
     }
@@ -1173,52 +1178,53 @@ pub const Pool = struct {
     pub fn fillFailed(self: *Pool, id: SlabId) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const raw = id.raw();
+        const s = &self.slabs[raw];
         std.debug.assert(s.state == .filling);
         if (s.pin_count.load(.acquire) <= 1) {
-            self.freeSlab(id);
+            self.freeSlab(raw);
             return;
         }
         // Other waiters hold pins: unhash and mark stale/resident so waiters stop spinning and notice the failure,
         // and let the evictor reclaim the slab once every waiter releases its pin.
         s.state = .resident;
-        self.dropLocked(id);
+        self.dropLocked(raw);
         _ = s.pin_count.fetchSub(1, .acq_rel);
     }
 
     /// Releases one pin. Lock-free: the completion observer calls this and never blocks on the pool.
     pub fn unpinSlab(self: *Pool, id: SlabId) void {
-        const prev = self.slabs[id].pin_count.fetchSub(1, .acq_rel);
+        const prev = self.slabs[id.raw()].pin_count.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
     }
 
     pub fn pinCount(self: *const Pool, id: SlabId) u16 {
-        return self.slabs[id].pin_count.load(.acquire);
+        return self.slabs[id.raw()].pin_count.load(.acquire);
     }
 
     pub fn stateOf(self: *Pool, id: SlabId) State {
         self.lock();
         defer self.unlock();
-        return self.slabs[id].state;
+        return self.slabs[id.raw()].state;
     }
 
     pub fn isStale(self: *Pool, id: SlabId) bool {
         self.lock();
         defer self.unlock();
-        return self.slabs[id].stale;
+        return self.slabs[id.raw()].stale;
     }
 
     pub fn keyOf(self: *Pool, id: SlabId) PageKey {
         self.lock();
         defer self.unlock();
-        return self.slabs[id].key;
+        return self.slabs[id.raw()].key;
     }
 
     /// Keeps a resident page off the evictor (a pinned sink page) or hands it back.
     pub fn setSoftPin(self: *Pool, id: SlabId, on: bool) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const s = &self.slabs[id.raw()];
         switch (s.state) {
             .resident => if (on) {
                 s.state = .soft_pinned;
@@ -1240,7 +1246,7 @@ pub const Pool = struct {
         var evicted: ?PageKey = null;
         const id = try self.takeSlab(&evicted, .prefill, key.layer);
         self.arm(id, key, .pinned_tail);
-        return id;
+        return SlabId.fromInt(id);
     }
 
     /// The tail page is full and immutable: it becomes a dirty resident page (pin from the frame released) that
@@ -1248,7 +1254,8 @@ pub const Pool = struct {
     pub fn sealTail(self: *Pool, id: SlabId) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const raw = id.raw();
+        const s = &self.slabs[raw];
         std.debug.assert(s.state == .pinned_tail);
         s.state = .resident;
         s.dirty = true;
@@ -1258,8 +1265,8 @@ pub const Pool = struct {
             s.sealed = true;
             self.sealed_n += 1;
         }
-        self.probPushHead(id);
-        self.dirtyPushTail(id);
+        self.probPushHead(raw);
+        self.dirtyPushTail(raw);
         const prev = s.pin_count.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
     }
@@ -1268,27 +1275,29 @@ pub const Pool = struct {
     pub fn retagTail(self: *Pool, id: SlabId, new_key: PageKey) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const raw = id.raw();
+        const s = &self.slabs[raw];
         std.debug.assert(s.state == .pinned_tail);
-        self.unhash(id);
-        self.ownerUnlink(id);
+        self.unhash(raw);
+        self.ownerUnlink(raw);
         s.key = new_key;
-        self.tableInsert(id);
-        self.ownerLink(id);
+        self.tableInsert(raw);
+        self.ownerLink(raw);
     }
 
     /// The request ended without sealing this tail frame: free it (a window pin still on it defers the free).
     pub fn releaseTail(self: *Pool, id: SlabId) void {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const raw = id.raw();
+        const s = &self.slabs[raw];
         std.debug.assert(s.state == .pinned_tail);
         const remaining = s.pin_count.fetchSub(1, .acq_rel) - 1;
         if (remaining == 0) {
-            self.freeSlab(id);
+            self.freeSlab(raw);
         } else {
             s.state = .resident;
-            self.dropLocked(id);
+            self.dropLocked(raw);
         }
     }
 
@@ -1304,7 +1313,7 @@ pub const Pool = struct {
             const id = self.dirty_head;
             self.dirtyUnlink(id);
             _ = self.slabs[id].pin_count.fetchAdd(1, .acq_rel);
-            out[n] = id;
+            out[n] = SlabId.fromInt(id);
             n += 1;
         }
         self.flushing_n += @intCast(n);
@@ -1317,14 +1326,15 @@ pub const Pool = struct {
     pub fn finishFlush(self: *Pool, id: SlabId, ok: bool) bool {
         self.lock();
         defer self.unlock();
-        const s = &self.slabs[id];
+        const raw = id.raw();
+        const s = &self.slabs[raw];
         var valid = !s.stale;
         if (s.stale) {
             s.dirty = false;
         } else if (ok) {
             s.dirty = false;
         } else {
-            self.dirtyPushHead(id);
+            self.dirtyPushHead(raw);
             valid = true;
         }
         const prev = s.pin_count.fetchSub(1, .acq_rel);
@@ -1343,10 +1353,10 @@ pub const Pool = struct {
             const id = cur;
             cur = self.slabs[id].dnext;
             const k = self.slabs[id].key;
-            if (k.req_slot != req_slot or k.req_gen != req_gen) continue;
+            if (k.req_slot.raw() != req_slot or k.req_gen != req_gen) continue;
             self.dirtyUnlink(id);
             _ = self.slabs[id].pin_count.fetchAdd(1, .acq_rel);
-            out[n] = id;
+            out[n] = SlabId.fromInt(id);
             n += 1;
         }
         self.flushing_n += @intCast(n);
@@ -1430,7 +1440,7 @@ pub const Pool = struct {
             const s = &self.slabs[id];
             cur = s.onext;
             if (s.state == .free or s.stale) continue;
-            if (s.key.req_gen != req_gen or s.key.page_id != page_id) continue;
+            if (s.key.req_gen != req_gen or s.key.page_id.raw() != page_id) continue;
             if (s.state == .pinned_tail) continue;
             if (s.speculative) self.counters.spec_rejected_bytes += self.page_bytes;
             self.dropLocked(id);
@@ -1477,7 +1487,7 @@ pub const Pool = struct {
             const s = &self.slabs[id];
             cur = s.onext;
             if (s.state == .free or s.stale) continue;
-            if (s.key.req_gen != req_gen or s.key.page_id < first_page) continue;
+            if (s.key.req_gen != req_gen or s.key.page_id.raw() < first_page) continue;
             if (s.state == .pinned_tail) {
                 if (!tails) continue;
                 // The frame's own pin goes; a window pin keeps it stale until the GPU is done.
@@ -1620,7 +1630,7 @@ pub const Pool = struct {
                 .probation => slab_prob_n += 1,
                 .protected => {
                     slab_prot_n += 1;
-                    slab_layer_prot_n[s.key.layer] += 1;
+                    slab_layer_prot_n[s.key.layer.raw()] += 1;
                 },
             }
         }
@@ -1638,7 +1648,7 @@ pub const Pool = struct {
                 const os = &self.slabs[ocur];
                 if (!os.in_owner or os.oprev != olast) return error.OwnerBackLink;
                 if (ownerIdx(os.key) != oi) return error.OwnerListKey;
-                if (os.key.page_id >= o.hi) return error.OwnerHiBound;
+                if (os.key.page_id.raw() >= o.hi) return error.OwnerHiBound;
                 olast = ocur;
                 walk_owner_n += 1;
             }
@@ -1704,7 +1714,7 @@ pub const Pool = struct {
 const testing = std.testing;
 
 fn pk(slot: u8, layer: u8, gen: u32, page: u32) PageKey {
-    return .{ .req_slot = slot, .layer = layer, .req_gen = gen, .page_id = page };
+    return .fromRaw(slot, layer, gen, page);
 }
 
 fn fill(p: *Pool, id: SlabId, byte: u8) void {
@@ -1716,7 +1726,7 @@ test "pool: one flat 4096-aligned buffer, slabs index it, minRequiredSlabs match
     defer p.deinit();
     try testing.expect(@intFromPtr(p.backing.ptr) % 4096 == 0);
     try testing.expectEqual(@as(usize, 8 * 16384), p.backing.len);
-    try testing.expectEqual(@intFromPtr(p.backing.ptr) + 3 * 16384, @intFromPtr(p.slabBytes(3).ptr));
+    try testing.expectEqual(@intFromPtr(p.backing.ptr) + 3 * 16384, @intFromPtr(p.slabBytes(SlabId.fromInt(3)).ptr));
     const g: types.PageGeometry = .{ .offloaded_layers = 4, .pinned_tail_slabs_per_layer = 3, .max_unique_pages_per_window = 10, .max_pinned_windows = 2 };
     try testing.expectEqual(@as(u64, 2 * 4 * 3 + 2 * 10 * 2 + 5), Pool.minRequiredSlabs(g, 2, 5));
     try expectError(error.InvalidGeometry, Pool.init(testing.allocator, .{ .n_slabs = 0 }));
@@ -1747,7 +1757,7 @@ test "pool: exact LRU evicts the least recently used unpinned resident page" {
     p.fillDone(a.slab);
     p.unpinSlab(a.slab);
     const b = try p.acquire(pk(0, 0, 1, 11));
-    try testing.expectEqual(@as(u32, 3), b.evicted.?.page_id);
+    try testing.expectEqual(PageId.fromInt(3), b.evicted.?.page_id);
     p.fillDone(b.slab);
     p.unpinSlab(b.slab);
     try testing.expect(p.lookupPin(pk(0, 0, 1, 2)) == null);
@@ -1772,7 +1782,7 @@ test "pool: pinned, filling, soft-pinned and dirty slabs are never evicted; exha
     // Releasing the soft pin and the pin makes room, in LRU order.
     p.setSoftPin(c.slab, false);
     const d = try p.acquire(pk(0, 0, 1, 50));
-    try testing.expectEqual(@as(u32, 2), d.evicted.?.page_id);
+    try testing.expectEqual(PageId.fromInt(2), d.evicted.?.page_id);
     p.fillDone(d.slab);
     p.unpinSlab(d.slab);
     // A sealed (dirty) tail cannot be evicted until flushed.
@@ -1785,7 +1795,7 @@ test "pool: pinned, filling, soft-pinned and dirty slabs are never evicted; exha
     var evicted_pages: [3]u32 = undefined;
     for (&evicted_pages, 0..) |*e, i| {
         const x = try p.acquire(pk(0, 0, 1, @intCast(100 + i)));
-        e.* = x.evicted.?.page_id;
+        e.* = x.evicted.?.page_id.raw();
         p.fillDone(x.slab);
         p.unpinSlab(x.slab);
     }
@@ -1911,7 +1921,7 @@ test "pool: tail frame lifecycle - seal makes a dirty page, flush marks clean an
         p.unpinSlab(a.slab);
     }
     const a = try p.acquire(pk(0, 0, 1, 9));
-    try testing.expectEqual(@as(u32, 0), a.evicted.?.page_id);
+    try testing.expectEqual(PageId.fromInt(0), a.evicted.?.page_id);
     p.fillDone(a.slab);
     p.unpinSlab(a.slab);
     try p.verify();
@@ -1968,7 +1978,7 @@ test "pool: external backing is used in place and not freed by deinit" {
     try testing.expectEqual(@as(u32, 4), p.n_slabs);
     const a = try p.acquire(pk(0, 0, 1, 0));
     @memset(p.slabBytes(a.slab), 0x5A);
-    try testing.expectEqual(@as(u8, 0x5A), mem[@as(usize, a.slab) * 8192]);
+    try testing.expectEqual(@as(u8, 0x5A), mem[@as(usize, a.slab.raw()) * 8192]);
     p.fillDone(a.slab);
     p.unpinSlab(a.slab);
 }
@@ -2180,7 +2190,7 @@ test "pool: P1 acquirePrefetch evicts probation oldest-first without touching pr
     // P1 for a DIFFERENT layer (layer 3) CAN recycle an older-layer (layer 2) unconsumed prefetched slab.
     const recycled = try p.acquirePrefetch(pk(0, 3, 1, 777));
     try testing.expect(!recycled.hit);
-    try testing.expectEqual(@as(u8, 2), recycled.evicted.?.layer);
+    try testing.expectEqual(LayerOrd.fromInt(2), recycled.evicted.?.layer);
     p.fillDone(recycled.slab);
     p.unpinSlab(recycled.slab);
     try p.verify();
@@ -2486,7 +2496,7 @@ test "pool: MTP spec_quarantine evicts ahead of committed probation and promotes
     // Next 3 misses MUST evict the remaining quarantined draft slabs (100, 101, 102 FIFO) ahead of committed 0..11!
     for ([_]u32{ 100, 101, 102 }, 0..) |want_evict, i| {
         const a = try p.acquire(pk(0, 0, 1, @intCast(200 + i)));
-        try testing.expectEqual(want_evict, a.evicted.?.page_id);
+        try testing.expectEqual(PageId.fromInt(want_evict), a.evicted.?.page_id);
         p.fillDone(a.slab);
         p.unpinSlab(a.slab);
     }

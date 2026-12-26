@@ -714,7 +714,7 @@ pub const Runtime = struct {
             phys_dst[i] = if (job.use_prefill_slab)
                 SlabLayout.packPhysRow(@intCast(k), sub_row)
             else
-                SlabLayout.packPhysRow(self.upage_phys[k], sub_row);
+                SlabLayout.packPhysRow(self.upage_phys[k].raw(), sub_row);
         }
 
         // 5. Record compact unique pages as this layer's prev-step history for Phase-1 prefetch.

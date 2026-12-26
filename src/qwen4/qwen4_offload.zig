@@ -778,7 +778,7 @@ pub const Runtime = struct {
                 for (0..hi) |pg| {
                     const raw_id = lut[pg];
                     if (raw_id >= 0 and st.tails.find(@intCast(pg)) == null) {
-                        self.manager.sealTail(@intCast(raw_id));
+                        self.manager.sealTail(SlabId.fromInt(@intCast(raw_id)));
                     }
                 }
                 st.direct_unsealed_hi = 0;
@@ -1211,7 +1211,7 @@ pub const Runtime = struct {
                 };
                 errdefer self.manager.releaseTail(slab);
                 if (self.direct_lut_active.load(.acquire) and p < self.lut_stride) {
-                    self.pageLutSlice(req_slot, layer_ord)[p] = @intCast(slab);
+                    self.pageLutSlice(req_slot, layer_ord)[p] = @intCast(slab.raw());
                 }
                 try st.tails.append(.{ .page_id = p, .slab = slab, .write_seq = 0 });
             }
@@ -1221,7 +1221,7 @@ pub const Runtime = struct {
         while (b <= last_blk) : (b += 1) {
             const ps = layout.logicalToPageSub(b);
             const idx = st.tails.find(ps.page_id).?;
-            out.phys[b - first_blk] = SlabLayout.packPhysBlk(st.tails.frames[idx].slab, ps.sub_blk);
+            out.phys[b - first_blk] = SlabLayout.packPhysBlk(st.tails.frames[idx].slab.raw(), ps.sub_blk);
         }
         return out;
     }
@@ -1387,7 +1387,7 @@ pub const Runtime = struct {
                     if (@as(usize, st.tails.len) >= max_tail_frames) {
                         arch_kv.ageDirectTails(&st.tails, &st.direct_unsealed_hi, keep_pages, max_tail_frames - 1);
                     }
-                    try st.tails.append(.{ .page_id = keep_pages, .slab = @intCast(raw_id), .write_seq = 0 });
+                    try st.tails.append(.{ .page_id = keep_pages, .slab = SlabId.fromInt(@intCast(raw_id)), .write_seq = 0 });
                 }
             }
             st.pos = new_pos;
@@ -1513,7 +1513,7 @@ pub const Runtime = struct {
                     if (ctx.rt.direct_lut_active.load(.acquire) and pg < ctx.rt.lut_stride) {
                         const raw_slab = ctx.rt.pageLutSlice(ctx.req_slot, lo)[pg];
                         if (raw_slab < 0) return error.PageNotOnDisk;
-                        @memcpy(dst, ctx.rt.manager.poolPtr().slabBytes(@intCast(raw_slab)));
+                        @memcpy(dst, ctx.rt.manager.poolPtr().slabBytes(SlabId.fromInt(@intCast(raw_slab))));
                     } else {
                         const h = try ctx.rt.manager.hydrateBoundary(ctx.req_slot, lo, pg, dst);
                         if (h == .absent) return error.PageNotOnDisk;
@@ -1591,7 +1591,7 @@ pub const Runtime = struct {
                     fn onPage(ctx: Ctx, lo: u8, pg: u32, slab: SlabId, keep_tail: bool) anyerror!void {
                         const st = &ctx.rt.layers[ctx.req_slot][lo];
                         st.direct_unsealed_hi = pg + 1;
-                        ctx.rt.pageLutSlice(ctx.req_slot, lo)[pg] = @intCast(slab);
+                        ctx.rt.pageLutSlice(ctx.req_slot, lo)[pg] = @intCast(slab.raw());
                         if (keep_tail) try st.tails.append(.{ .page_id = pg, .slab = slab, .write_seq = 0 });
                     }
                 }.onPage,
@@ -2459,7 +2459,7 @@ pub const Runtime = struct {
             var sub_arr: [8]u32 = undefined;
             inline for (0..8) |k| {
                 const u = uid_arr[k];
-                slab_arr[k] = if (u == sentinel) 0 else dedup_phys[u];
+                slab_arr[k] = if (u == sentinel) 0 else dedup_phys[u].raw();
                 sub_arr[k] = subs[idx + k];
             }
             const packed_u: Vec8U32 = (@as(Vec8U32, slab_arr) << shift_v) | @as(Vec8U32, sub_arr);
@@ -2473,7 +2473,7 @@ pub const Runtime = struct {
             dst[idx] = if (uid == sentinel)
                 invalid_block
             else
-                SlabLayout.packPhysBlk(dedup_phys[uid], subs[idx]);
+                SlabLayout.packPhysBlk(dedup_phys[uid].raw(), subs[idx]);
         }
     }
 
@@ -2733,7 +2733,7 @@ pub const Runtime = struct {
                 tail_dst[s_row] = if (uid == sentinel)
                     invalid_block
                 else
-                    SlabLayout.packPhysBlk(self.dedup_phys[uid], self.dedup_tail_sub[s_row]);
+                    SlabLayout.packPhysBlk(self.dedup_phys[uid].raw(), self.dedup_tail_sub[s_row]);
             }
         } else {
             // Tiled kernel only reads `0 .. tile_counts[t]` per tile -> skip ~70% unused trailing writes!

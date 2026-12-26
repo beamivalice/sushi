@@ -459,7 +459,7 @@ pub const fns = struct {
     }
     pub fn kvo_mgrSetSlotClosing(raw: *kv_call.KvoMgrHandle, slot: u8, v: bool) void {
         const self: *kv_offload.Manager = @ptrCast(@alignCast(raw));
-        self.slots[slot].closing = v;
+        self.setSlotClosingForTest(slot, v);
     }
     pub fn kvo_hostPredict(prev_pages: []const u32, page_count: u32, out: []u32) usize {
         return kv_offload.hostPredict(prev_pages, page_count, out);

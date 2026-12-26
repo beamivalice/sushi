@@ -28,18 +28,85 @@ pub const Mode = enum(u8) { off, on };
 /// How a sparse layer's page set reaches the slab pool before its attention reads it (plan §5).
 pub const Policy = enum(u8) { exact_lookahead, host_predictive_exact, inline_cached };
 
+/// Branded request slot ordinal (`0..max_slots - 1`).
+pub const ReqSlot = enum(u8) {
+    _,
+
+    pub inline fn fromInt(v: u8) ReqSlot {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: ReqSlot) u8 {
+        return @backingInt(self);
+    }
+};
+
+/// Branded offloaded-layer ordinal (`0..offloaded_layers - 1`).
+pub const LayerOrd = enum(u8) {
+    _,
+
+    pub inline fn fromInt(v: u8) LayerOrd {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: LayerOrd) u8 {
+        return @backingInt(self);
+    }
+};
+
+/// Branded logical page index within `(req_slot, layer)`.
+pub const PageId = enum(u32) {
+    _,
+
+    pub inline fn fromInt(v: u32) PageId {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: PageId) u32 {
+        return @backingInt(self);
+    }
+};
+
 /// Index of a slab inside the pool's single flat buffer.
-pub const SlabId = u32;
-pub const invalid_slab: SlabId = std.math.maxInt(SlabId);
+pub const SlabId = enum(u32) {
+    invalid = std.math.maxInt(u32),
+    _,
+
+    pub inline fn fromInt(v: u32) SlabId {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: SlabId) u32 {
+        return @backingInt(self);
+    }
+
+    pub inline fn isValid(self: SlabId) bool {
+        return self != .invalid;
+    }
+};
+pub const invalid_slab: SlabId = .invalid;
 
 /// Identity of one KV page. `req_gen` is a monotonic per-slot request generation: bumping it invalidates every page
 /// of the slot's previous request without touching the pool (4 B requests before wrap).
 pub const PageKey = extern struct {
-    req_slot: u8,
-    layer: u8,
+    req_slot: ReqSlot,
+    layer: LayerOrd,
     _pad: u16 = 0,
     req_gen: u32,
-    page_id: u32,
+    page_id: PageId,
+
+    pub inline fn init(req_slot: ReqSlot, layer: LayerOrd, req_gen: u32, page_id: PageId) PageKey {
+        return .{ .req_slot = req_slot, .layer = layer, .req_gen = req_gen, .page_id = page_id };
+    }
+
+    pub inline fn fromRaw(req_slot: u8, layer: u8, req_gen: u32, page_id: u32) PageKey {
+        return .{
+            .req_slot = .fromInt(req_slot),
+            .layer = .fromInt(layer),
+            .req_gen = req_gen,
+            .page_id = .fromInt(page_id),
+        };
+    }
 
     pub fn eql(a: PageKey, b: PageKey) bool {
         return a.req_slot == b.req_slot and a.layer == b.layer and a.req_gen == b.req_gen and a.page_id == b.page_id;
@@ -47,7 +114,7 @@ pub const PageKey = extern struct {
 
     /// 64-bit mix of the four fields (splitmix-style finalizer; the pool masks it to its table size).
     pub fn hash(k: PageKey) u64 {
-        var x: u64 = (@as(u64, k.req_slot) << 56) ^ (@as(u64, k.layer) << 48) ^ (@as(u64, k.req_gen) << 16) ^ @as(u64, k.page_id) *% 0x9E3779B97F4A7C15;
+        var x: u64 = (@as(u64, k.req_slot.raw()) << 56) ^ (@as(u64, k.layer.raw()) << 48) ^ (@as(u64, k.req_gen) << 16) ^ @as(u64, k.page_id.raw()) *% 0x9E3779B97F4A7C15;
         x ^= x >> 30;
         x *%= 0xBF58476D1CE4E5B9;
         x ^= x >> 27;
@@ -59,6 +126,17 @@ pub const PageKey = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(PageKey) == 12);
+    std.debug.assert(@sizeOf(ReqSlot) == 1);
+    std.debug.assert(@sizeOf(LayerOrd) == 1);
+    std.debug.assert(@sizeOf(PageId) == 4);
+    std.debug.assert(@sizeOf(SlabId) == 4);
+    std.debug.assert(@offsetOf(PageKey, "req_slot") == 0);
+    std.debug.assert(@offsetOf(PageKey, "layer") == 1);
+    std.debug.assert(@offsetOf(PageKey, "req_gen") == 4);
+    std.debug.assert(@offsetOf(PageKey, "page_id") == 8);
+    std.debug.assert(ReqSlot != LayerOrd);
+    std.debug.assert(PageId != SlabId);
+    std.debug.assert(SlabId.invalid.raw() == std.math.maxInt(u32));
 }
 
 /// Per-arch page geometry; the offload core treats a page as `page_bytes` opaque interleaved bytes.
@@ -385,11 +463,18 @@ pub const HostPlan = struct {
 };
 
 test "PageKey is 12 bytes, hashes all four fields, and compares field-wise" {
-    const a: PageKey = .{ .req_slot = 1, .layer = 2, .req_gen = 3, .page_id = 4 };
+    const a: PageKey = .fromRaw(1, 2, 3, 4);
     try std.testing.expect(a.eql(a));
-    inline for (.{ "req_slot", "layer", "req_gen", "page_id" }) |f| {
-        var b = a;
-        @field(b, f) += 1;
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(PageKey));
+    try std.testing.expect(!SlabId.invalid.isValid());
+    try std.testing.expect(SlabId.fromInt(0).isValid());
+    const variants = [_]PageKey{
+        .fromRaw(2, 2, 3, 4),
+        .fromRaw(1, 3, 3, 4),
+        .fromRaw(1, 2, 4, 4),
+        .fromRaw(1, 2, 3, 5),
+    };
+    for (variants) |b| {
         try std.testing.expect(!a.eql(b));
         try std.testing.expect(a.hash() != b.hash());
     }

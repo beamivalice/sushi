@@ -291,11 +291,12 @@ pub fn releaseDirectUnsealedSlice(
         while (pg < hi) : (pg += 1) {
             const raw_id = lut[pg];
             if (raw_id >= 0 and tails.find(@intCast(pg)) == null) {
+                const sid = SlabId.fromInt(@intCast(raw_id));
                 if (commit_seal) {
-                    manager.sealTail(@intCast(raw_id));
+                    manager.sealTail(sid);
                     if (max_sealed_page) |msp| msp.* = @max(msp.*, @as(u32, @intCast(pg + 1)));
                 } else {
-                    manager.releaseTail(@intCast(raw_id));
+                    manager.releaseTail(sid);
                 }
             }
             lut[pg] = -1;
@@ -1603,19 +1604,20 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     while (pg < hi) : (pg += 1) {
                         const raw_id = all_lut[lut + pg];
                         if (raw_id >= 0 and ls.tails.find(@intCast(pg)) == null) {
+                            const sid = SlabId.fromInt(@intCast(raw_id));
                             if (pg < full_pages) {
-                                rt.manager.sealTail(@intCast(raw_id));
+                                rt.manager.sealTail(sid);
                                 ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
                             } else if (rem > 0 and pg == full_pages) {
                                 if (@as(usize, ls.tails.len) >= max_tail_frames) {
                                     _ = sealOldestFullTail(rt, ls, full_pages);
                                 }
-                                ls.tails.append(.{ .page_id = @intCast(pg), .slab = @intCast(raw_id), .mode = .sealed_file }) catch {
-                                    rt.manager.sealTail(@intCast(raw_id));
+                                ls.tails.append(.{ .page_id = @intCast(pg), .slab = sid, .mode = .sealed_file }) catch {
+                                    rt.manager.sealTail(sid);
                                     ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
                                 };
                             } else {
-                                rt.manager.releaseTail(@intCast(raw_id));
+                                rt.manager.releaseTail(sid);
                             }
                         }
                         all_lut[lut + pg] = -1;
@@ -1713,7 +1715,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 const split_for_tails = !rt.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames and ls.tails.find(p) == null and n_phys > 0;
                 if (n_phys >= max_batch_pages or split_for_tails) break;
                 if (ls.tails.find(p)) |idx| {
-                    phys_pages_out[n_phys] = @intCast(ls.tails.frames[idx].slab);
+                    phys_pages_out[n_phys] = @intCast(ls.tails.frames[idx].slab.raw());
                 } else if (rt.direct_lut_enabled and p < rt.max_pages and lutPtr(rt, req_slot, layer_ord, p).* >= 0) {
                     phys_pages_out[n_phys] = lutPtr(rt, req_slot, layer_ord, p).*;
                 } else {
@@ -1742,9 +1744,9 @@ pub fn OffloadEngine(comptime Rt: type) type {
                         .slab = slab,
                         .mode = if (rt.direct_lut_enabled) .pinned_direct else .sealed_file,
                     });
-                    phys_pages_out[n_phys] = @intCast(slab);
+                    phys_pages_out[n_phys] = @intCast(slab.raw());
                     if (rt.direct_lut_enabled) {
-                        lutPtr(rt, req_slot, layer_ord, p).* = @intCast(slab);
+                        lutPtr(rt, req_slot, layer_ord, p).* = @intCast(slab.raw());
                         ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, p + 1);
                     }
                 }
@@ -1994,7 +1996,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     const raw_id = all_lut[lut + last_page];
                     if (raw_id >= 0) {
                         if (@as(usize, ls.tails.len) >= max_tail_frames) E.ageDirectTails(ls, last_page, max_tail_frames - 1);
-                        try ls.tails.append(.{ .page_id = last_page, .slab = @intCast(raw_id), .mode = .pinned_direct });
+                        try ls.tails.append(.{ .page_id = last_page, .slab = SlabId.fromInt(@intCast(raw_id)), .mode = .pinned_direct });
                     }
                 }
             }
@@ -2022,7 +2024,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     .mode = if (rt.direct_lut_enabled) .pinned_direct else .sealed_file,
                 });
                 if (rt.direct_lut_enabled) {
-                    all_lut[lut + last_page] = @intCast(slab);
+                    all_lut[lut + last_page] = @intCast(slab.raw());
                     ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, last_page + 1);
                 }
             }
@@ -2080,7 +2082,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     slab_opt = ls.tails.frames[idx].slab;
                     pinned_tail = true;
                 } else if (rt.direct_lut_enabled and page < rt.max_pages and lutPtr(rt, req_slot, layer_ord, page).* >= 0) {
-                    slab_opt = @intCast(lutPtr(rt, req_slot, layer_ord, page).*);
+                    slab_opt = SlabId.fromInt(@intCast(lutPtr(rt, req_slot, layer_ord, page).*));
                     pinned_tail = true;
                 }
                 var fetched: [1]SlabId = undefined;
@@ -2137,7 +2139,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 const keep_ssd_tail = if (comptime cfg.write_host_keep_all_tails) keep_direct_tail else (page + 1 == n_pages);
                 if (rt.direct_lut_enabled) {
                     if (keep_direct_tail) try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .pinned_direct });
-                    all_lut[lut + page] = @intCast(slab);
+                    all_lut[lut + page] = @intCast(slab.raw());
                     ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, page + 1);
                 } else if (keep_ssd_tail) {
                     try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .sealed_file });
@@ -2195,7 +2197,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                     fn readPage(ctx: Ctx, ord8: u8, pg: u32, dst_slice: []u8) anyerror!void {
                         const ls = layerState(ctx.rt, ctx.req_slot, ord8);
                         if (ctx.rt.direct_lut_enabled and pg < ctx.rt.max_pages and lutPtr(ctx.rt, ctx.req_slot, ord8, pg).* >= 0) {
-                            @memcpy(dst_slice, ctx.rt.manager.poolPtr().slabBytes(@intCast(lutPtr(ctx.rt, ctx.req_slot, ord8, pg).*)));
+                            @memcpy(dst_slice, ctx.rt.manager.poolPtr().slabBytes(SlabId.fromInt(@intCast(lutPtr(ctx.rt, ctx.req_slot, ord8, pg).*))));
                         } else if (ls.tails.find(pg)) |idx| {
                             @memcpy(dst_slice, ctx.rt.manager.poolPtr().slabBytes(ls.tails.frames[idx].slab));
                         } else {
@@ -2267,7 +2269,7 @@ pub fn OffloadEngine(comptime Rt: type) type {
                         fn onPage(ctx: Ctx, ord8: u8, pg: u32, slab: SlabId, keep_tail: bool) anyerror!void {
                             const ls = layerState(ctx.rt, ctx.req_slot, ord8);
                             ls.direct_unsealed_hi = pg + 1;
-                            lutPtr(ctx.rt, ctx.req_slot, ord8, pg).* = @intCast(slab);
+                            lutPtr(ctx.rt, ctx.req_slot, ord8, pg).* = @intCast(slab.raw());
                             if (keep_tail) try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
                         }
                     }.onPage,
@@ -2417,9 +2419,9 @@ test "arch/kv_offload: shared TailTracker, DedupTable, DeferredSealQueue, JobQue
     // 1. TailTracker find / append / orderedRemove / overflow.
     var tt: TailTracker(error.TestTailOverflow) = .{};
     for (0..max_tail_frames) |i| {
-        try tt.append(.{ .page_id = @intCast(i * 3), .slab = @intCast(i), .mode = .pinned_direct });
+        try tt.append(.{ .page_id = @intCast(i * 3), .slab = SlabId.fromInt(@intCast(i)), .mode = .pinned_direct });
     }
-    try expectError(error.TestTailOverflow, tt.append(.{ .page_id = 999, .slab = 0 }));
+    try expectError(error.TestTailOverflow, tt.append(.{ .page_id = 999, .slab = SlabId.fromInt(0) }));
     try testing.expectEqual(@as(?usize, 5), tt.find(15));
     const rem = tt.orderedRemove(5);
     try testing.expectEqual(@as(u32, 15), rem.page_id);
@@ -2449,9 +2451,9 @@ test "arch/kv_offload: shared TailTracker, DedupTable, DeferredSealQueue, JobQue
     // 3. DeferredSealQueue bounded push & atomic count.
     var dsq: DeferredSealQueue = .{};
     for (0..max_deferred_seals) |i| {
-        try testing.expect(dsq.pushOrTry(.{ .slab = @intCast(i), .ready_seq = i + 1, .req_slot = 0, .layer_ord = 0, .page_id = @intCast(i) }));
+        try testing.expect(dsq.pushOrTry(.{ .slab = SlabId.fromInt(@intCast(i)), .ready_seq = i + 1, .req_slot = 0, .layer_ord = 0, .page_id = @intCast(i) }));
     }
-    try testing.expect(!dsq.pushOrTry(.{ .slab = 0, .ready_seq = 1 }));
+    try testing.expect(!dsq.pushOrTry(.{ .slab = SlabId.fromInt(0), .ready_seq = 1 }));
     try testing.expectEqual(@as(usize, max_deferred_seals), dsq.count.load(.acquire));
 
     // 4. JobQueue enqueue / pop / stop / poisoned rejection.
@@ -2580,8 +2582,8 @@ test "arch/kv_offload: flushKvpReadBatch tracks CRC by req.tag across in-place p
         const s1 = try mgr.allocTail(0, 0, 1);
 
         var lut_backing: [8]i32 = @splat(-1);
-        lut_backing[0] = @intCast(s0);
-        lut_backing[1] = @intCast(s1);
+        lut_backing[0] = @intCast(s0.raw());
+        lut_backing[1] = @intCast(s1.raw());
         lut_backing[5] = 77;
         var fake_lut: FakeLut = .{ .ptr = @ptrCast(&lut_backing) };
         const layers = try Engine.initLayers(a, 1, 4);
@@ -2643,7 +2645,7 @@ test "arch/kv_offload: EpochSet, DeferredSealQueueOf queries, and atomicFetchMax
     // 2. DeferredSealQueueOf custom capacity & slot/layer queries.
     var q: DeferredSealQueueOf(1024) = .{};
     try testing.expect(!q.hasForSlot(1));
-    try testing.expect(q.pushOrTry(.{ .slab = 3, .ready_seq = 10, .req_slot = 1, .layer_ord = 2, .page_id = 5 }));
+    try testing.expect(q.pushOrTry(.{ .slab = SlabId.fromInt(3), .ready_seq = 10, .req_slot = 1, .layer_ord = 2, .page_id = 5 }));
     try testing.expect(q.hasForSlot(1));
     try testing.expect(!q.hasForSlot(0));
     try testing.expect(q.hasForLayerFrom(1, 2, 5));
@@ -2763,7 +2765,7 @@ test "arch/kv_offload: fast_tail_truncate releases rolled-back tails in transiti
     for (0..3) |pg| {
         const s = try mgr.allocTail(0, 0, @intCast(pg));
         try layers[0].tails.append(.{ .page_id = @intCast(pg), .slab = s, .mode = .pinned_direct });
-        lut_backing[pg] = @intCast(s);
+        lut_backing[pg] = @intCast(s.raw());
     }
     layers[0].used_rows = 3 * rps;
     layers[0].direct_unsealed_hi = 3;
@@ -2789,7 +2791,7 @@ test "arch/kv_offload: fast_tail_truncate releases rolled-back tails in transiti
     for (0..3) |pg| {
         const s = try mgr.allocTail(0, 1, @intCast(pg));
         try layers[1].tails.append(.{ .page_id = @intCast(pg), .slab = s, .mode = .pinned_direct });
-        lut_backing[8 + pg] = @intCast(s);
+        lut_backing[8 + pg] = @intCast(s.raw());
     }
     layers[1].used_rows = rps; // 1 full page, rem == 0, pages 1 & 2 stale
     layers[1].direct_unsealed_hi = 3;

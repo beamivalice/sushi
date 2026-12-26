@@ -75,7 +75,7 @@ fn currentPid() u32 {
 
 fn isPidAlive(pid: u32) bool {
     if (pid == 0 or pid > std.math.maxInt(c.pid_t)) return false;
-    const rc = c.kill(@intCast(pid), @enumFromInt(0));
+    const rc = c.kill(@intCast(pid), @fromBackingInt(@intCast(0)));
     if (rc == 0) return true;
     // Fail closed: only unlink when the kernel confirms the PID does not exist (ESRCH).
     return errnoOf(rc) != .SRCH;
@@ -446,7 +446,7 @@ pub const LiveRef = struct {
 
 pub const Store = struct {
     gpa: std.mem.Allocator,
-    dir_fd: c_int,
+    dir_fd: ?std.posix.fd_t,
     page_bytes: u32,
     layers: u32,
     max_pages: u32,
@@ -525,15 +525,20 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) void {
-        if (self.dir_fd >= 0) _ = c.close(self.dir_fd);
-        self.dir_fd = -1;
+        if (self.dir_fd) |fd| _ = c.close(fd);
+        self.dir_fd = null;
+    }
+
+    fn requireDirFd(self: *const Store) Error!std.posix.fd_t {
+        return self.dir_fd orelse error.DirInvalid;
     }
 
     fn openNoFollow(self: *Store, name: [:0]const u8, flags: c.O) Error!c_int {
+        const dir_fd = try self.requireDirFd();
         var f = flags;
         f.NOFOLLOW = true;
         f.CLOEXEC = true;
-        const fd = c.openat(self.dir_fd, name.ptr, f, @as(c.mode_t, 0o600));
+        const fd = c.openat(dir_fd, name.ptr, f, @as(c.mode_t, 0o600));
         if (fd < 0) return switch (errnoOf(fd)) {
             .LOOP => error.SymlinkRejected,
             .EXIST => error.FileExists,
@@ -545,11 +550,13 @@ pub const Store = struct {
     }
 
     fn unlinkName(self: *Store, name: [:0]const u8) void {
-        _ = c.unlinkat(self.dir_fd, name.ptr, 0);
+        const dir_fd = self.dir_fd orelse return;
+        _ = c.unlinkat(dir_fd, name.ptr, 0);
     }
 
     fn renameName(self: *Store, from: [:0]const u8, to: [:0]const u8) Error!void {
-        if (c.renameat(self.dir_fd, from.ptr, self.dir_fd, to.ptr) != 0) return error.IoFailed;
+        const dir_fd = try self.requireDirFd();
+        if (c.renameat(dir_fd, from.ptr, dir_fd, to.ptr) != 0) return error.IoFailed;
     }
 
     fn indexLen(self: *const Store) usize {
@@ -577,7 +584,7 @@ pub const Store = struct {
         @memset(base_limits, if (base != null) base_limit else 0);
         d.* = .{
             .store = self,
-            .fd = -1,
+            .fd = null,
             .req_slot = req_slot,
             .req_gen = req_gen,
             .index = index,
@@ -612,7 +619,10 @@ pub const Store = struct {
             }
         }
         errdefer {
-            _ = c.close(d.fd);
+            if (d.fd) |fd| {
+                _ = c.close(fd);
+                d.fd = null;
+            }
             self.unlinkName(d.liveName());
         }
         try d.writeHeader(false);
@@ -740,7 +750,8 @@ pub const Store = struct {
 
     /// Deletes sealed entry `<id>` (both files). Idempotent.
     pub fn deleteEntry(self: *Store, entry_id: u64) void {
-        unlinkEntry(self.dir_fd, entry_id);
+        const dir_fd = self.dir_fd orelse return;
+        unlinkEntry(dir_fd, entry_id);
     }
 
     /// Opens sealed entry `<entry_id>` directly from `kvp_dir` using the entry's own header geometry
@@ -869,11 +880,12 @@ pub const Store = struct {
 
     /// Bytes `e<id>.kvp` + `e<id>.kvi` occupy, for the disk tier's on-volume accounting; null if absent.
     pub fn entryDiskBytes(self: *Store, entry_id: u64) ?u64 {
+        const dir_fd = self.dir_fd orelse return null;
         var nb: NameBuf = undefined;
         var total: u64 = 0;
         inline for (.{ "e{d}.kvp", "e{d}.kvi" }) |fmt| {
             const n = nameZ(&nb, fmt, .{entry_id}) catch return null;
-            const fd = c.openat(self.dir_fd, n.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
+            const fd = c.openat(dir_fd, n.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0));
             if (fd < 0) return null;
             defer _ = c.close(fd);
             total += fileLen(fd) orelse return null;
@@ -885,13 +897,15 @@ pub const Store = struct {
 
     /// Removes what no live request or known entry owns (`gcDir` on this store's directory).
     pub fn gc(self: *Store, live: []const LiveRef, keep_entries: ?[]const u64) Error!GcStats {
-        return gcDir(self.gpa, self.dir_fd, live, keep_entries, false);
+        const dir_fd = try self.requireDirFd();
+        return gcDir(self.gpa, dir_fd, live, keep_entries, false);
     }
 
     /// Removes PID-scoped `live_r<slot>_g<gen>_p<pid>_i<inst>.kvp` files whose owning PID is dead.
     /// Safe to run concurrently with sibling resident models and other live `sushi` processes.
     pub fn sweepDeadLive(self: *Store) u32 {
-        return sweepDeadLiveDir(self.gpa, self.dir_fd, if (self.live_pid != 0) self.live_pid else currentPid(), isPidAlive);
+        const dir_fd = self.dir_fd orelse return 0;
+        return sweepDeadLiveDir(self.gpa, dir_fd, if (self.live_pid != 0) self.live_pid else currentPid(), isPidAlive);
     }
 };
 
@@ -1024,7 +1038,7 @@ fn entryIdOf(name: []const u8, ext: []const u8) ?u64 {
 /// A sealed, immutable entry opened read-only, with its base chain.
 pub const Base = struct {
     gpa: std.mem.Allocator,
-    fd: c_int,
+    fd: ?std.posix.fd_t,
     entry_id: u64,
     page_bytes: u32,
     layers: u32,
@@ -1039,7 +1053,10 @@ pub const Base = struct {
 
     pub fn close(self: *Base) void {
         if (self.parent) |p| p.close();
-        _ = c.close(self.fd);
+        if (self.fd) |fd| {
+            _ = c.close(fd);
+            self.fd = null;
+        }
         self.gpa.free(self.index);
         self.gpa.free(self.page_crc);
         self.gpa.destroy(self);
@@ -1050,7 +1067,8 @@ pub const Base = struct {
         if (page < self.base_pages) return if (self.parent) |p| p.locate(layer, page) else null;
         const v = self.index[@as(usize, layer) * self.max_pages + page];
         if (v == 0) return null;
-        return .{ .fd = self.fd, .offset = header_bytes + @as(u64, v - 1) * self.page_bytes, .crc = self.page_crc[v - 1] };
+        const fd = self.fd orelse return null;
+        return .{ .fd = fd, .offset = header_bytes + @as(u64, v - 1) * self.page_bytes, .crc = self.page_crc[v - 1] };
     }
 
     pub inline fn pageBytes(self: *const Base) u32 {
@@ -1083,7 +1101,7 @@ pub const WriteResult = types.StoreWriteResult;
 /// worker, index mutation = the owner's lock).
 pub const Delta = struct {
     store: *Store,
-    fd: c_int,
+    fd: ?std.posix.fd_t,
     req_slot: u8,
     req_gen: u32,
     name: NameBuf = undefined,
@@ -1105,7 +1123,10 @@ pub const Delta = struct {
     /// Closes the file and the base. Unsealed files stay on disk for GC unless `abandon` ran.
     pub fn destroy(self: *Delta) void {
         const gpa = self.store.gpa;
-        if (self.fd >= 0) _ = c.close(self.fd);
+        if (self.fd) |fd| {
+            _ = c.close(fd);
+            self.fd = null;
+        }
         if (self.base) |b| b.close();
         gpa.free(self.index);
         gpa.free(self.index_crc);
@@ -1155,7 +1176,8 @@ pub const Delta = struct {
             .sealed = sealed,
         };
         h.encode(&hb);
-        if (!pwriteAll(self.fd, &hb, 0)) return error.IoFailed;
+        const fd = self.fd orelse return error.IoFailed;
+        if (!pwriteAll(fd, &hb, 0)) return error.IoFailed;
     }
 
     /// Appends `pages` (each exactly `page_bytes`) at the file's end, coalesced into `pwritev`s of at most
@@ -1230,10 +1252,11 @@ pub const Delta = struct {
     }
 
     fn writeChunk(self: *Delta, iov: []const c.iovec_const, off: u64, total: usize) bool {
+        const fd = self.fd orelse return false;
         const o = io_util.checkedOffT(off, total) orelse return false;
         _ = o;
         while (true) {
-            const n = c.pwritev(self.fd, iov.ptr, @intCast(iov.len), @intCast(off));
+            const n = c.pwritev(fd, iov.ptr, @intCast(iov.len), @intCast(off));
             if (n == @as(isize, @intCast(total))) return true;
             if (n < 0 and errnoOf(n) == .INTR) continue;
             break;
@@ -1241,7 +1264,7 @@ pub const Delta = struct {
         // Short or failed vectored write: redo the chunk page by page (idempotent: same offsets, same bytes).
         var o2 = off;
         for (iov) |v| {
-            if (!pwriteAll(self.fd, v.base[0..v.len], o2)) return false;
+            if (!pwriteAll(fd, v.base[0..v.len], o2)) return false;
             o2 += v.len;
         }
         return true;
@@ -1311,7 +1334,8 @@ pub const Delta = struct {
         const at = @as(usize, layer) * s.max_pages + page;
         const v = self.index[at];
         if (v != 0) {
-            return .{ .fd = self.fd, .offset = header_bytes + @as(u64, v - 1) * s.page_bytes, .crc = self.index_crc[at] };
+            const fd = self.fd orelse return null;
+            return .{ .fd = fd, .offset = header_bytes + @as(u64, v - 1) * s.page_bytes, .crc = self.index_crc[at] };
         }
         if (page < self.layerBaseLimit(layer)) return if (self.base) |b| b.locate(layer, page) else null;
         return null;
@@ -1474,9 +1498,10 @@ pub const Delta = struct {
         le64(foot[16..], total);
         le32(foot[24..], kvi_crc);
         le32(foot[28..], crc32c(foot[0..28]));
-        if (!pwriteAll(self.fd, &foot, total - footer_bytes)) return error.IoFailed;
+        const fd = self.fd orelse return error.IoFailed;
+        if (!pwriteAll(fd, &foot, total - footer_bytes)) return error.IoFailed;
         try self.writeHeader(true);
-        if (!fullFsync(self.fd)) return error.IoFailed;
+        if (!fullFsync(fd)) return error.IoFailed;
         var nb3: NameBuf = undefined;
         const kvp_name = try nameZ(&nb3, "e{d}.kvp", .{entry_id});
         try s.renameName(self.liveName(), kvp_name);
@@ -1754,7 +1779,7 @@ test "store: seal promotes by rename, reopens and verifies; tampering is refused
     b.close();
     // Tamper with the footer through a fresh RW descriptor: open refuses.
     var nb: NameBuf = undefined;
-    const fd = c.openat(st.dir_fd, (try nameZ(&nb, "e41.kvp", .{})).ptr, .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
+    const fd = c.openat(st.dir_fd.?, (try nameZ(&nb, "e41.kvp", .{})).ptr, .{ .ACCMODE = .RDWR }, @as(c.mode_t, 0));
     try testing.expect(fd >= 0);
     const len = fileLen(fd).?;
     var junk2 = [_]u8{0xAA};
@@ -1905,7 +1930,7 @@ test "store: orphan GC removes dead live files, temp files and half-promoted ent
         const fd = try st.openNoFollow(try nameZ(&nb, "{s}", .{n}), .{ .ACCMODE = .WRONLY, .CREAT = true });
         _ = c.close(fd);
     }
-    const stats = try gcDir(st.gpa, st.dir_fd, &.{.{ .req_slot = 1, .req_gen = 2 }}, null, true);
+    const stats = try gcDir(st.gpa, st.dir_fd.?, &.{.{ .req_slot = 1, .req_gen = 2 }}, null, true);
     try testing.expectEqual(@as(u32, 1), stats.removed_tmp);
     try testing.expectEqual(@as(u32, 1), stats.removed_live);
     try testing.expectEqual(@as(u32, 2), stats.removed_orphan_entries);
@@ -1963,16 +1988,16 @@ test "store: statSealed reads a sealed pair's sizes and chain without a page rea
         _ = try writePages(d, 1, 6, 3, false);
         _ = try d.seal(12);
     }
-    const info_a = try statSealed(st.dir_fd, 11);
+    const info_a = try statSealed(st.dir_fd.?, 11);
     try testing.expectEqual(@as(u64, 0), info_a.base_entry_id);
     try testing.expectEqual(@as(u32, 10), info_a.file_pages);
     try testing.expectEqual(st.entryDiskBytes(11).?, info_a.totalBytes());
-    const info_b = try statSealed(st.dir_fd, 12);
+    const info_b = try statSealed(st.dir_fd.?, 12);
     try testing.expectEqual(@as(u64, 11), info_b.base_entry_id);
     try testing.expectEqual(@as(u32, 6), info_b.base_pages);
-    try expectError(error.NotFound, statSealed(st.dir_fd, 13));
+    try expectError(error.NotFound, statSealed(st.dir_fd.?, 13));
     // The dir-level helpers agree with the Store's.
-    const fds = try openEntryRO(st.dir_fd, 11);
+    const fds = try openEntryRO(st.dir_fd.?, 11);
     _ = c.close(fds.kvp_fd);
     _ = c.close(fds.kvi_fd);
     // Live-name promotion: rename e12.kvp to a live name, adopt it back as e20 (index copied to e20.kvi by hand).
@@ -1980,16 +2005,16 @@ test "store: statSealed reads a sealed pair's sizes and chain without a page rea
     try testing.expect(!isLiveName("live_r3_g77.kvp/../x") and !isLiveName("e1.kvp") and !isLiveName("live_rx_g1.kvp"));
     var nb: NameBuf = undefined;
     const e12 = try nameZ(&nb, "e12.kvp", .{});
-    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd, e12.ptr, st.dir_fd, "live_r3_g77.kvp"));
+    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd.?, e12.ptr, st.dir_fd.?, "live_r3_g77.kvp"));
     var nb2: NameBuf = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd, (try nameZ(&nb2, "e12.kvi", .{})).ptr, st.dir_fd, "e20.kvi"));
-    try adoptLive(st.dir_fd, "live_r3_g77.kvp", 20);
+    try testing.expectEqual(@as(c_int, 0), c.renameat(st.dir_fd.?, (try nameZ(&nb2, "e12.kvi", .{})).ptr, st.dir_fd.?, "e20.kvi"));
+    try adoptLive(st.dir_fd.?, "live_r3_g77.kvp", 20);
     try testing.expect(!pathExists(root, "live_r3_g77.kvp") and pathExists(root, "e20.kvp"));
-    _ = try statSealed(st.dir_fd, 20);
-    restoreLive(st.dir_fd, "live_r3_g77.kvp", 20);
+    _ = try statSealed(st.dir_fd.?, 20);
+    restoreLive(st.dir_fd.?, "live_r3_g77.kvp", 20);
     try testing.expect(pathExists(root, "live_r3_g77.kvp") and !pathExists(root, "e20.kvp"));
-    try expectError(error.InvalidArgument, adoptLive(st.dir_fd, "../x.kvp", 20));
-    unlinkEntry(st.dir_fd, 11);
+    try expectError(error.InvalidArgument, adoptLive(st.dir_fd.?, "../x.kvp", 20));
+    unlinkEntry(st.dir_fd.?, 11);
     try testing.expect(!pathExists(root, "e11.kvp") and !pathExists(root, "e11.kvi"));
 }
 
@@ -2072,15 +2097,15 @@ test "kv_offload: sealed index overflow and incompatible parent geometry are rej
         if (i == 0) h.page_bytes *= 2 else h.layers += 1;
         h.encode(&hb);
         try testing.expect(pwriteAll(fd, &hb, 0));
-        try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
+        try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd.?, 2, 0));
     }
     var h = original;
     h.layers = std.math.maxInt(u32);
     h.max_pages = std.math.maxInt(u32);
     h.encode(&hb);
     try testing.expect(pwriteAll(fd, &hb, 0));
-    try expectError(error.BadPageBytes, statSealed(st.dir_fd, 2));
-    try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd, 2, 0));
+    try expectError(error.BadPageBytes, statSealed(st.dir_fd.?, 2));
+    try expectError(error.BadPageBytes, Store.openBaseAtDirFd(testing.allocator, st.dir_fd.?, 2, 0));
     try expectError(error.InvalidArgument, Store.open(testing.allocator, root, .{ .layers = h.layers, .max_pages = h.max_pages }));
 }
 
@@ -2358,7 +2383,7 @@ test "store: namespaced live deltas isolate concurrent stores, survive stale fil
 
     // Legacy stranded file is swept by gcDir(sweep_live=true); current-PID scoped name is preserved.
     try testing.expect(pathExists(root, "live_r0_g1.kvp"));
-    const gc_stats = try gcDir(testing.allocator, st1.dir_fd, &.{}, &.{7}, true);
+    const gc_stats = try gcDir(testing.allocator, st1.dir_fd.?, &.{}, &.{7}, true);
     try testing.expectEqual(@as(u32, 1), gc_stats.removed_live);
     try testing.expect(!pathExists(root, "live_r0_g1.kvp"));
     try testing.expect(pathExists(root, "e7.kvp"));
@@ -2413,7 +2438,7 @@ test "store: parseLiveName and sweepDeadLiveDir sweep only dead-PID scoped files
             return pid == 200;
         }
     };
-    const removed = sweepDeadLiveDir(testing.allocator, st.dir_fd, 100, FakePid.alive);
+    const removed = sweepDeadLiveDir(testing.allocator, st.dir_fd.?, 100, FakePid.alive);
     try testing.expectEqual(@as(u32, 2), removed);
     try testing.expect(pathExists(root, "live_r0_g1.kvp"));
     try testing.expect(pathExists(root, "live_r0_g1_p100_i1.kvp"));
@@ -2468,7 +2493,7 @@ test "store: gcDir sweep_live preserves active PID-scoped live deltas of current
         _ = c.close(fd);
     }
 
-    _ = try gcDir(testing.allocator, st2.dir_fd, &.{}, &.{}, true);
+    _ = try gcDir(testing.allocator, st2.dir_fd.?, &.{}, &.{}, true);
 
     try testing.expect(!pathExists(root, dead_other));
     try testing.expect(pathExists(root, alive_other));

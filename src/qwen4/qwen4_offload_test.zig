@@ -1441,7 +1441,7 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
 
     // Every sealed MTP page (0..13) MUST still be resident in pool (zero collateral wipe from kv8 trunk!).
     for (0..14) |pg| {
-        try testing.expect(rt.manager.poolPtr().isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
+        try testing.expect(rt.manager.poolPtr().isResident(.fromRaw(0, 1, 1, @intCast(pg))));
     }
 
     // Deep rollback on trunk layer 0 ONLY (122 -> 50, page 4): MUST NOT drop MTP layer 1's pages 5..13!
@@ -1451,7 +1451,7 @@ test "qwen4 offload: mixed-page_tokens MTP rollback (kv8 trunk + BF16 MTP) cause
     try testing.expectEqual(@as(usize, 50), rt.layerState(0, 0).pos);
     try testing.expectEqual(@as(usize, base_len + 2), rt.layerState(0, 1).pos);
     for (5..14) |pg| {
-        try testing.expect(rt.manager.poolPtr().isResident(.{ .req_slot = 0, .layer = 1, .req_gen = 1, .page_id = @intCast(pg) }));
+        try testing.expect(rt.manager.poolPtr().isResident(.fromRaw(0, 1, 1, @intCast(pg))));
     }
     try rt.truncateLayer(0, 0, 0, s);
     try testing.expect(!rt.layerState(0, 0).dense_retired);
