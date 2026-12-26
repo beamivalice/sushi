@@ -142,8 +142,8 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` → `.zig-toolchain/`), Sushi Cooler (`src/te
   `-Dstrip` defaults true on ReleaseFast/ReleaseSmall (`-Dstrip=false` for DWARF). `zig build test` does NOT refresh
   `zig-out/bin/sushi`: rebuild before live A/Bs.
 - `zig build` installs `sushi`, `sushibar`, `bento` (`src/bento/{core,codecs,pipeline,arch,tune}/`, 5-layer DAG checked
-  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on, compiling 36
-  parallel `.o` units (`shared_cells`, `host_http`, `host_net_tls`, `host_cli_ops`, `mcp`, `server_api_infer`,
+  by `scripts/bento_dag.py`) and `zig-out/lib/sushi.metallib`. On macOS `-Dunits=true` defaults on (driven by
+  `build/units.zig`), compiling 36 parallel `.o` units (`shared_cells`, `host_http`, `host_net_tls`, `host_cli_ops`, `mcp`, `server_api_infer`,
   `server_api_admin`, `scheduler`, `model_load_billing`, `trunk_kld`, `text_chat`, `engram`, `media`, `kv_cache_io`,
   `expert_io_tp`, `cooler`, `trellis`, 11 per-arch, 7 `bento*`, `metallib_resolve`) and 29 shared `*_test.o` units for
   `test-build`. Narrower steps: `units`, `units-budget`, `units-check`, `test-units-check`, `unit-closure`, `bento`,

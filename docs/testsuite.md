@@ -40,12 +40,12 @@ Every test has exactly one purpose; anything else is deleted.
 Builds with `build_options.host_tier = true` (host-only, no GPU runtime: live GPU reads in `src/gpu_mem.zig` panic; `src/nax_gate.zig` NAX probes return false) and runs `zig build lint` first:
 
 - **7 shared host buckets** (`host_buckets` in `build/test_plan.zig`, also run in `zig build test` and listed in `zig-out/test-plan.json`): `test-host-text` (`src/tests_host_text.zig`), `test-host-mcp` (`src/tests_host_mcp.zig`), `test-host-bills` (`src/tests_host_bills.zig`), `test-host-bills-dsv41` (`src/tests_host_bills_dsv41.zig`, `dsv41` `host_tests`), `test-host-bills-arch` (`src/tests_host_bills_arch.zig`, other archs' `pub const host_tests` from `src/<arch>/arch_tests.zig` plus every `*_bill.zig` via `*_bill.test.`), `test-host-core` (`src/tests_host_core.zig`), and `test-host-net` (`src/tests_host_net.zig`). Selected by exact `<dotPrefix>test.` prefixes (`buildHostSelection`). Live-GPU bill tests live in `src/billing/bills_live_test.zig` (or `<arch>_bill_test.zig`) in the GPU tier.
-- **3 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`), `test-host-webp` (`src/webp/root.zig`), and `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`, `sushi_mxfp8` leaf module).
+- **4 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`), `test-host-webp` (`src/webp/root.zig`), `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`, `sushi_mxfp8` leaf module), and `test-host-build-manifest` (`build/units.zig`).
 - **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-trellis-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/bento`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-trellis-policy-host` (`src/trellis/sources/policy.zig`).
 
 ### Full suite (`zig build test`)
 
-Runs `lint`, the 10 shared host binaries, the **15 domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 Trellis binaries** (`trellis_test_bins`), `test-encoder` (print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views) — **75 run steps** in `zig-out/test-plan.json`:
+Runs `lint`, the 11 shared host binaries, the **15 domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 Trellis binaries** (`trellis_test_bins`), `test-encoder` (print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views) — **76 run steps** in `zig-out/test-plan.json`:
 
 | binary | root / scope | run steps (`SUSHI_TEST_SELECT` splits) |
 |---|---|---|
