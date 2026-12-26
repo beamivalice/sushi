@@ -250,6 +250,28 @@ pub fn SampleAndForwardHost(comptime Spec: type) type {
     };
 }
 
+/// Broadcasts `.prefill` (carrying clamped `reserve_goal`) BEFORE Rank 0 allocates KV stores so
+/// all TP ranks run `reserveFor` in parallel instead of serializing cold-peer allocation behind L0.
+/// If Rank 0 fails in `reserve` or `run` after followers have already been woken, `markLost` fires
+/// so peers abort promptly instead of waiting 180s in the first collective.
+pub fn runPrefillWithParallelReserve(comptime Hooks: type, h: Hooks, reserve_goal: usize) !Hooks.Out {
+    var tp_led = false;
+    if (h.canLead()) {
+        try h.leadPrefill(@intCast(@min(reserve_goal, std.math.maxInt(u32))));
+        tp_led = true;
+    }
+    if (reserve_goal > 0) {
+        h.reserve(reserve_goal) catch |err| {
+            if (tp_led) h.markLost(err);
+            return err;
+        };
+    }
+    return h.run() catch |err| {
+        if (tp_led) h.markLost(err);
+        return err;
+    };
+}
+
 /// Shared `arch.zig` mechanical lifecycle, plan-arena/build/warm, sample-plan, and forward framing
 /// for Cooler-only architectures (`PlanHost`).
 pub fn PlanHost(comptime Spec: type) type {
@@ -312,8 +334,9 @@ pub fn PlanHost(comptime Spec: type) type {
         }
 
         /// Shared forward framing: enters per-request scope, resets on step 0, checks pos/shape,
-        /// reserves request capacity, transfers token ids to host, drives `plan_mod.run` inside
-        /// `expert_stream` begin/finish, updates vision splice offset, runs optional post-forward
+        /// transfers token ids to host, wakes TP followers with `reserve_tokens` BEFORE reserving
+        /// Rank 0 request capacity so all TP ranks allocate KV stores in parallel, drives `plan_mod.run`
+        /// inside `expert_stream` begin/finish, updates vision splice offset, runs optional post-forward
         /// drafter priming, and reshapes `.last` logits to `[1, 1, vocab]`.
         pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
             const st = xfm.arch_state.get(StateT) orelse return Spec.ModelMissingErr;
@@ -329,40 +352,85 @@ pub fn PlanHost(comptime Spec: type) type {
             const shape = mlx.getShape(ids);
             if (shape.len != 2 or shape[0] != 1) return Spec.InvalidInputErr;
             const n: usize = @intCast(shape[1]);
-            if (ctx.cache.end_tokens > 0) {
-                try m.reserveFor(@max(ctx.cache.end_tokens, r.pos + n));
-            } else if (comptime @hasDecl(Spec, "reserveWhenPlanned")) {
-                if (m.plans != null and r.needsReserve(r.pos + n)) {
-                    try m.reserveFor(@max(r.reach, r.pos + n));
-                }
-            }
+            const reserve_goal: usize = if (ctx.cache.end_tokens > 0)
+                @max(ctx.cache.end_tokens, r.pos + n)
+            else if (comptime @hasDecl(Spec, "reserveWhenPlanned"))
+                (if (m.plans != null and r.needsReserve(r.pos + n)) @max(r.reach, r.pos + n) else 0)
+            else
+                0;
             var flat = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(flat);
             try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
             try mlx.check(mlx.mlx_array_eval(flat));
             const host = (mlx.mlx_array_data_uint32(flat) orelse return Spec.InvalidInputErr)[0..n];
             if (tp.isLost()) return error.TpLost;
-            if (tpCanLead()) {
-                const req_opt = state_mod.requestOf(ctx);
-                markTpLed(req_opt);
-                const rid = tp.TpReqId.fromOptionalPtr(req_opt);
-                const flags: u32 = if (ctx.cache.step == 0) tp.rpc.prefill_flag_reset else 0;
-                try tp.leader.prefill(.{ .rid = rid, .rows = @intCast(n), .flags = flags }, host);
-            }
-            if (xfm.expert_stream) |engine| engine.beginForward();
             const vision: ?ModelT.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
             const spliced = if (vision) |v| m.splicesImage(host, v) else false;
+            const req_opt = state_mod.requestOf(ctx);
+            const flags: u32 = if (ctx.cache.step == 0) tp.rpc.prefill_flag_reset else 0;
 
-            const want_prime: usize = if (comptime @hasDecl(Spec, "beforeRunPrime"))
-                Spec.beforeRunPrime(xfm, m, n, ctx.prefill_rest, spliced)
-            else
-                0;
+            var want_prime: usize = 0;
             defer if (comptime @hasDecl(Spec, "clearPrime")) Spec.clearPrime(m);
 
-            const logits = blk: {
-                defer if (xfm.expert_stream) |engine| engine.finishForward(n);
-                break :blk try plan_mod.run(m, host, vision, if (ctx.skip_lm_head) .hidden_last else .last);
+            const RunHooks = struct {
+                pub const Out = mlx.mlx_array;
+                xfm: *Trunk,
+                m: *ModelT,
+                req_opt: @TypeOf(req_opt),
+                host: []const u32,
+                vision: ?ModelT.VisionRows,
+                spliced: bool,
+                flags: u32,
+                prefill_rest: usize,
+                skip_lm_head: bool,
+                want_prime: *usize,
+
+                pub fn canLead(_: @This()) bool {
+                    return tpCanLead();
+                }
+
+                pub fn leadPrefill(self: @This(), reserve_u32: u32) !void {
+                    markTpLed(self.req_opt);
+                    const rid = tp.TpReqId.fromOptionalPtr(self.req_opt);
+                    try tp.leader.prefill(.{
+                        .rid = rid,
+                        .rows = @intCast(self.host.len),
+                        .flags = self.flags,
+                        .reserve_tokens = reserve_u32,
+                    }, self.host);
+                }
+
+                pub fn reserve(self: @This(), goal: usize) !void {
+                    try self.m.reserveFor(goal);
+                }
+
+                pub fn markLost(_: @This(), err: anyerror) void {
+                    tp.markLostWith(err, "cooler_prefill_post_lead");
+                }
+
+                pub fn run(self: @This()) !mlx.mlx_array {
+                    if (self.xfm.expert_stream) |engine| engine.beginForward();
+                    self.want_prime.* = if (comptime @hasDecl(Spec, "beforeRunPrime"))
+                        Spec.beforeRunPrime(self.xfm, self.m, self.host.len, self.prefill_rest, self.spliced)
+                    else
+                        0;
+                    defer if (self.xfm.expert_stream) |engine| engine.finishForward(self.host.len);
+                    return plan_mod.run(self.m, self.host, self.vision, if (self.skip_lm_head) .hidden_last else .last);
+                }
             };
+
+            const logits = try runPrefillWithParallelReserve(RunHooks, .{
+                .xfm = xfm,
+                .m = m,
+                .req_opt = req_opt,
+                .host = host,
+                .vision = vision,
+                .spliced = spliced,
+                .flags = flags,
+                .prefill_rest = ctx.prefill_rest,
+                .skip_lm_head = ctx.skip_lm_head,
+                .want_prime = &want_prime,
+            }, reserve_goal);
             ctx.cache.step = r.pos;
             if (spliced) ctx.vision_splice_offset += std.mem.count(u32, host, &.{Spec.imageTokenId(m)});
             if (comptime @hasDecl(Spec, "afterRunPrime")) {
@@ -2511,4 +2579,110 @@ test "cooler reqIdFor and markTpLed respect is_own guard and non-own tp_led trac
     try std.testing.expectEqual(@as(u64, @intFromPtr(&slot_req)), reqIdFor(&slot_req).toU64());
     markTpLed(&slot_req);
     try std.testing.expect(slot_req.tp_led);
+}
+
+test "cooler runPrefillWithParallelReserve wakes followers before reserveFor and marks TP lost on post-lead errors" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const Event = enum { lead, reserve, run, mark_lost };
+    const State = struct {
+        can_lead: bool = true,
+        fail_lead: bool = false,
+        fail_reserve: bool = false,
+        fail_run: bool = false,
+        seen_reserve_u32: u32 = 0,
+        seen_reserve_goal: usize = 0,
+        lost_err: ?anyerror = null,
+        events: [8]Event = undefined,
+        n_events: usize = 0,
+
+        fn push(self: *@This(), ev: Event) void {
+            self.events[self.n_events] = ev;
+            self.n_events += 1;
+        }
+    };
+    const MockHooks = struct {
+        pub const Out = u32;
+        st: *State,
+
+        pub fn canLead(self: @This()) bool {
+            return self.st.can_lead;
+        }
+        pub fn leadPrefill(self: @This(), reserve_u32: u32) !void {
+            self.st.seen_reserve_u32 = reserve_u32;
+            self.st.push(.lead);
+            if (self.st.fail_lead) return error.TpLost;
+        }
+        pub fn reserve(self: @This(), goal: usize) !void {
+            self.st.seen_reserve_goal = goal;
+            self.st.push(.reserve);
+            if (self.st.fail_reserve) return error.OutOfMemory;
+        }
+        pub fn markLost(self: @This(), err: anyerror) void {
+            self.st.lost_err = err;
+            self.st.push(.mark_lost);
+        }
+        pub fn run(self: @This()) !u32 {
+            self.st.push(.run);
+            if (self.st.fail_run) return error.WideFull;
+            return 42;
+        }
+    };
+
+    // 1. Happy path under TP: leadPrefill runs strictly BEFORE reserve and run, carrying reserve_tokens.
+    {
+        var st: State = .{};
+        const out = try runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 16384);
+        try t.expectEqual(@as(u32, 42), out);
+        try t.expectEqual(@as(u32, 16384), st.seen_reserve_u32);
+        try t.expectEqual(@as(usize, 16384), st.seen_reserve_goal);
+        try t.expect(st.lost_err == null);
+        try t.expectEqualSlices(Event, &.{ .lead, .reserve, .run }, st.events[0..st.n_events]);
+    }
+
+    // 2. Rank-0 reserveFor OOM after leadPrefill MUST call markLost so woken followers never hang.
+    {
+        var st: State = .{ .fail_reserve = true };
+        try expectError(error.OutOfMemory, runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 65536));
+        try t.expectEqual(@as(?anyerror, error.OutOfMemory), st.lost_err);
+        try t.expectEqualSlices(Event, &.{ .lead, .reserve, .mark_lost }, st.events[0..st.n_events]);
+    }
+
+    // 3. Failure during leadPrefill itself must NOT call reserve/run or double-invoke markLost.
+    {
+        var st: State = .{ .fail_lead = true };
+        try expectError(error.TpLost, runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 4096));
+        try t.expect(st.lost_err == null);
+        try t.expectEqualSlices(Event, &.{.lead}, st.events[0..st.n_events]);
+    }
+
+    // 4. Failure during run after leadPrefill MUST call markLost.
+    {
+        var st: State = .{ .fail_run = true };
+        try expectError(error.WideFull, runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 4096));
+        try t.expectEqual(@as(?anyerror, error.WideFull), st.lost_err);
+        try t.expectEqualSlices(Event, &.{ .lead, .reserve, .run, .mark_lost }, st.events[0..st.n_events]);
+    }
+
+    // 5. Non-lead (TP1 / follower): reserve OOM skips leadPrefill and does NOT invoke markLost.
+    {
+        var st: State = .{ .can_lead = false, .fail_reserve = true };
+        try expectError(error.OutOfMemory, runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 4096));
+        try t.expect(st.lost_err == null);
+        try t.expectEqualSlices(Event, &.{.reserve}, st.events[0..st.n_events]);
+    }
+
+    // 6. Zero reserve_goal skips local reserveFor while still broadcasting leadPrefill(0); >u32 clamps cleanly.
+    {
+        var st: State = .{};
+        _ = try runPrefillWithParallelReserve(MockHooks, .{ .st = &st }, 0);
+        try t.expectEqual(@as(u32, 0), st.seen_reserve_u32);
+        try t.expectEqualSlices(Event, &.{ .lead, .run }, st.events[0..st.n_events]);
+
+        var st_big: State = .{};
+        const over_u32: usize = @as(usize, std.math.maxInt(u32)) + 1024;
+        _ = try runPrefillWithParallelReserve(MockHooks, .{ .st = &st_big }, over_u32);
+        try t.expectEqual(std.math.maxInt(u32), st_big.seen_reserve_u32);
+        try t.expectEqual(over_u32, st_big.seen_reserve_goal);
+    }
 }

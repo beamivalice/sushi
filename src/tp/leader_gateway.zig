@@ -185,6 +185,7 @@ pub const LeaderGateway = struct {
             .strength_bits = opts.strength_bits,
         };
         if (opts.rid.isValid()) hdr = hdr.withReqHandle(opts.rid);
+        if (opts.reserve_tokens > 0) hdr = hdr.withPrefillReserveTokens(opts.reserve_tokens);
         if (opts.media) |m| m.applyToHeader(&hdr);
         return self.sink.lead(self.sink.ctx, .prefill, hdr, payload);
     }

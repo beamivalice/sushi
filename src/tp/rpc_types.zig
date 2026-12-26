@@ -93,6 +93,7 @@ pub const PrefillOpts = struct {
     rows: u32 = 0,
     flags: u32 = 0,
     strength_bits: u32 = 0,
+    reserve_tokens: u32 = 0,
     media: ?MediaMeta = null,
 };
 
@@ -383,6 +384,19 @@ pub const Header = extern struct {
         out.media_shape[1] = stamp.slots_hash;
         return out;
     }
+
+    /// Extracts the optional prefill KV reserve goal (`reserve_tokens`) carried in `prev_accepted` on `.prefill`.
+    /// Zero means "no explicit reserve hint; fall back to `pos + rows`".
+    pub fn prefillReserveTokens(self: Header) u32 {
+        return self.prev_accepted;
+    }
+
+    /// Returns a copy of this header carrying `reserve_tokens` in `prev_accepted` for `.prefill`.
+    pub fn withPrefillReserveTokens(self: Header, reserve_tokens: u32) Header {
+        var out = self;
+        out.prev_accepted = reserve_tokens;
+        return out;
+    }
 };
 
 comptime {
@@ -578,6 +592,7 @@ pub const TpRpcMsg = union(enum) {
         rows: u32,
         flags: u32 = 0,
         strength_bits: u32 = 0,
+        reserve_tokens: u32 = 0,
         media: ?MediaMeta = null,
         body: []const u32,
     },
@@ -623,6 +638,7 @@ pub const TpRpcMsg = union(enum) {
                     .flags = p.flags,
                     .strength_bits = p.strength_bits,
                 };
+                if (p.reserve_tokens > 0) h = h.withPrefillReserveTokens(p.reserve_tokens);
                 if (p.media) |m| m.applyToHeader(&h);
                 break :blk h;
             },
@@ -958,6 +974,7 @@ pub const CoolerFollowerOps = struct {
     warmup: *const fn (*anyopaque) anyerror!void,
     reset_cache: *const fn (*anyopaque) anyerror!void,
     run_tokens: *const fn (*anyopaque, u64, []const u32, u32) anyerror!void,
+    prefill_tokens: ?*const fn (*anyopaque, u64, []const u32, u32, u32) anyerror!void = null,
     verify_tokens: ?*const fn (*anyopaque, u64, []const u32, u32) anyerror!void = null,
     run_rows: ?*const fn (*anyopaque, []const ForwardRowSeg) anyerror!void = null,
     drop_req: *const fn (*anyopaque, u64) void,
@@ -1009,7 +1026,12 @@ pub const CoolerFollower = struct {
         if (!entry.found_existing or (hdr.flags & prefill_flag_reset) != 0) entry.value_ptr.* = 0;
         const pos = entry.value_ptr.*;
         const next_pos = std.math.add(u32, pos, hdr.rows) catch return error.SushiTpInvalidPayload;
-        try self.ops.run_tokens(self.ctx, rid, payload[0..hdr.rows], pos);
+        const ids = payload[0..hdr.rows];
+        if (self.ops.prefill_tokens) |pcb| {
+            try pcb(self.ctx, rid, ids, pos, hdr.prefillReserveTokens());
+        } else {
+            try self.ops.run_tokens(self.ctx, rid, ids, pos);
+        }
         entry.value_ptr.* = next_pos;
     }
 
