@@ -2620,39 +2620,7 @@ fn replaceHandle(dst: *A, v: A) void {
 }
 
 /// An in-flight all-sum collective of a microbatch and the scope that holds its input until it lands.
-const Flight = struct {
-    sc: Scope,
-    h: tp.AsyncSum = .{},
-    live: bool = false,
-    open: bool = true,
-
-    /// Starts an async all-sum on `x`, taking ownership of handle `x`.
-    fn start(m: *const Model, x: A) !Flight {
-        var f: Flight = .{ .sc = m.scope() };
-        errdefer f.sc.deinit();
-        const held = try f.sc.keep(x);
-        f.h = try tp.sumBegin(&f.sc, held);
-        f.live = true;
-        return f;
-    }
-
-    /// The landed rows, moved into `dst`; the input's scope closes.
-    fn land(self: *Flight, dst: *Scope) !A {
-        const raw = try tp.sumAwait(&self.sc, &self.h);
-        self.live = false;
-        const kept = try dst.keep(self.sc.out(raw));
-        self.sc.deinit();
-        self.open = false;
-        return kept;
-    }
-
-    fn deinit(self: *Flight) void {
-        if (self.live) self.h.deinit();
-        self.live = false;
-        if (self.open) self.sc.deinit();
-        self.open = false;
-    }
-};
+const Flight = tp.flight.AsyncFlight(Scope);
 
 /// One microbatch of an encoder pass, rows `[off, off + len)` of the chunk.
 const Micro = struct {
@@ -2718,7 +2686,7 @@ fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt:
     replaceHandle(&mb.post, asc.out(sa.post));
     replaceHandle(&mb.comb, asc.out(sa.comb));
     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
-    return Flight.start(m, asc.out(o));
+    return Flight.startSum(m.scope(), o);
 }
 
 /// Lands the previous layer's deferred MoE collective `pend`, fuses `hcExpand + hcPre` for layer `li`'s attention
@@ -2744,7 +2712,7 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
     w_mod.freeHandle(&mb.x);
     w_mod.freeHandle(&mb.cpre);
     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
-    return Flight.start(m, asc.out(o));
+    return Flight.startSum(m.scope(), o);
 }
 
 /// Lands `mb`'s attention collective, runs the FFN stage's hcPre, router, and routed experts, and starts the MoE collective.
@@ -2764,7 +2732,7 @@ fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import
     replaceHandle(&mb.post, fsc.out(sf.post));
     replaceHandle(&mb.comb, fsc.out(sf.comb));
     const y = try moe_mod.moe(&fsc, mctx, li, pf.h, &mb.sh, routes, &.{ mb.pre, mb.post, mb.comb }, null);
-    return Flight.start(m, fsc.out(y));
+    return Flight.startSum(m.scope(), y);
 }
 
 const EngramFlight = struct {

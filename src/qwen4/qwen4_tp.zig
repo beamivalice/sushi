@@ -112,11 +112,25 @@ pub fn shardFor(config: *const Config, rank: u32, size: u32) !ShardSpec {
     };
 }
 
-/// Validates and constructs Qwen4's load-time `SlicePlan` (`tp_slice_plan` vtable hook).
-pub fn slicePlan(config: *const Config, rank: u32, size: u32) !?tp.SlicePlan {
-    _ = try shardFor(config, rank, size);
-    try TpModelSpec.wireGeometry(config).validateBucket0(bucket0_bytes);
-    return try tp.SlicePlan.initFull(rank, size, config.num_attention_heads, config.moe_intermediate_size, 0, true);
+/// Validates and constructs Qwen4's model-agnostic per-rank `TpShardSpec` (`tp_shard_spec` vtable hook).
+pub fn tpShardSpec(config: *const Config, rank: u32, size: u32) !?tp.TpShardSpec {
+    const world = try tp.TpWorld.checkedFromSize(size);
+    if (!world.isDistributed()) return null;
+    const sh = try shardFor(config, rank, size);
+    const wire = TpModelSpec.wireGeometry(config);
+    try wire.validateBucket0(bucket0_bytes);
+    const spec: tp.TpShardSpec = .{
+        .rank = rank,
+        .size = world,
+        .wire = wire,
+        .attn_heads = .{ .lo = sh.attn_heads_lo, .hi = sh.attn_heads_hi, .total = config.num_attention_heads },
+        .moe_sharding = .{ .inter_grain = .{ .grain_elements = 128, .codec = codecOf(config) } },
+        .drafter_locality = TpModelSpec.drafter_locality,
+        .head_locality = TpModelSpec.head_locality,
+        .vocab = tp.ShardRange.full(config.vocab_size),
+    };
+    try spec.validateWithToken(tp_arch_token);
+    return spec;
 }
 
 /// Typed `codec_slice` weight-slicing descriptor validated against 128-element grain bounds.
@@ -685,13 +699,26 @@ test "qwen4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slic
         prev_hi = s.moe_grain_hi;
         total_moe += s.localMoeInter();
         total_heads += s.localAttnHeads();
-        const pl = (try slicePlan(&cfg, @intCast(r), 4)).?;
-        try t.expectEqual(@as(u32, 4), pl.size);
-        try t.expectEqual(@as(u32, @intCast(r)), pl.rank);
-        try t.expect(pl.replicate_drafter_rank0);
+        const sp = (try tpShardSpec(&cfg, @intCast(r), 4)).?;
+        try sp.validateWithToken(tp_arch_token);
+        try t.expectEqual(tp.TpWorld.tp4, sp.size);
+        try t.expectEqual(@as(u32, @intCast(r)), sp.rank);
+        try t.expectEqual(r == 0, sp.drafterActiveOnRank());
+        try t.expect(!sp.headShardActive());
     }
     try t.expectEqual(@as(u32, 640), total_moe);
     try t.expectEqual(@as(u32, 24), total_heads);
+    try t.expectEqual(@as(?tp.TpShardSpec, null), try tpShardSpec(&cfg, 0, 1));
+
+    var exp_tp = cfg;
+    exp_tp.tp = .{ .rank = 1, .size = 2 };
+    const exp_sp = (try exp_tp.tpShardSpec()).?;
+    try exp_sp.validateWithToken(tp_arch_token);
+    try expectError(error.SushiTpUnsupportedArch, exp_tp.tpSlicePlan());
+    const exp_geom = try exp_tp.checkedExpertGeometry();
+    try t.expectEqual(@as(u16, 512), exp_geom.experts);
+    try t.expectEqual(@as(u32, 256), exp_geom.intermediate);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, .{ .lo = 3, .hi = 5, .grains = 5 }), exp_geom.tp_moe_slice);
 
     // qwen4_moe parity: 4 MoE grains (512 el) -> 2/rank on TP2, 1/rank on TP4; 16 attn heads -> 8/rank TP2, 4/rank TP4.
     const mcfg = qwen4MoeConfig();
@@ -703,9 +730,17 @@ test "qwen4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slic
     try t.expectEqual(@as(u32, 256), m0.localMoeInter());
     try t.expectEqual(@as(u32, 256), m1.localMoeInter());
     try t.expectEqual(@as(u32, 2), m1.moe_k_offset.grains());
-    const m_pl = (try slicePlan(&mcfg, 1, 4)).?;
-    try t.expectEqual(@as(u32, 4), m_pl.size);
-    try t.expectEqual(@as(u32, 1), m_pl.rank);
+    const m_sp = (try tpShardSpec(&mcfg, 1, 4)).?;
+    try m_sp.validateWithToken(tp_arch_token);
+    try t.expectEqual(tp.TpWorld.tp4, m_sp.size);
+    try t.expectEqual(@as(u32, 1), m_sp.rank);
+    try t.expect(!m_sp.drafterActiveOnRank());
+    var moe_tp = mcfg;
+    moe_tp.tp = .{ .rank = 1, .size = 2 };
+    const moe_geom = try moe_tp.checkedExpertGeometry();
+    try t.expectEqual(@as(u16, 256), moe_geom.experts);
+    try t.expectEqual(@as(u32, 256), moe_geom.intermediate);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, .{ .lo = 2, .hi = 4, .grains = 4 }), moe_geom.tp_moe_slice);
     const m_slice = try describeWeightSlice(.bf16, .k_cols, mcfg.hidden_size, mcfg.moe_intermediate_size, m1.moe_grain_lo, m1.moe_grain_hi);
     try t.expectEqual(@as(usize, 2048), m_slice.rows);
     try t.expectEqual(@as(usize, 256), m_slice.cols);

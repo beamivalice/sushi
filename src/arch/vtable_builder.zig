@@ -39,6 +39,8 @@ const spec_types = @import("../spec_types.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const tokenizer_types = @import("../text/tokenizer_types.zig");
+const tp_contract = @import("../tp/contract.zig");
+const tp_shard = @import("../tp/shard_spec.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk = @import("../trunk.zig");
 const trunk_types = @import("../trunk_types.zig");
@@ -175,10 +177,37 @@ fn validateContracts(comptime tag: meta.Tag, comptime Mod: type) void {
     if (pt.ram_backing != null and !(facts.ssd_first_capable or facts.long_ctx_gated)) {
         @compileError(@tagName(tag) ++ " declares prefix_traits.ram_backing without ssd_first_capable or long_ctx_gated");
     }
+
+    // Runtime TP follower hooks require the full sealed TP contract.
+    if (Mod.runtime_traits.follow_loop != null or Mod.runtime_traits.load_follow_until_warm_done != null) {
+        if (!@hasDecl(Mod, "TpModelSpec") or !@hasDecl(Mod, "tp_arch_token") or
+            !@hasDecl(Mod, "tpShardSpec") or !@hasDecl(Mod, "tpConfigDigest"))
+        {
+            @compileError(@tagName(tag) ++ " wires TP follower runtime hooks without full sealed TP contract");
+        }
+    }
+}
+
+fn validateTpContract(comptime Mod: type) void {
+    const has_follow_hook = @hasDecl(Mod, "followLoop") or (@hasDecl(Mod, "load") and @hasDecl(Mod.load, "followUntilWarmDone"));
+    const declares_tp = @hasDecl(Mod, "tpShardSpec") or @hasDecl(Mod, "tpSlicePlan") or
+        @hasDecl(Mod, "tpConfigDigest") or @hasDecl(Mod, "tp_arch_token") or
+        @hasDecl(Mod, "TpModelSpec") or has_follow_hook;
+    if (!declares_tp) return;
+    if (!@hasDecl(Mod, "TpModelSpec"))
+        @compileError(@typeName(Mod) ++ " declares TP hooks without `pub const TpModelSpec`");
+    if (!@hasDecl(Mod, "tp_arch_token"))
+        @compileError(@typeName(Mod) ++ " declares TP hooks without `pub const tp_arch_token = tp.contract.bindModel(TpModelSpec)`");
+    tp_contract.verifyBound(Mod.TpModelSpec, Mod.tp_arch_token);
+    if (!@hasDecl(Mod, "tpShardSpec"))
+        @compileError(@typeName(Mod) ++ " declares TP contract without `pub fn tpShardSpec`");
+    if (!@hasDecl(Mod, "tpConfigDigest"))
+        @compileError(@typeName(Mod) ++ " declares TP contract without `pub fn tpConfigDigest`");
 }
 
 fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable {
     _ = host_only;
+    comptime validateTpContract(Mod);
     return .{
         .facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else .{},
         .aliases = if (@hasDecl(Mod, "packs") and @hasDecl(Mod.packs, "aliases")) &Mod.packs.aliases else &.{},
@@ -216,6 +245,8 @@ fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable
         .resident_extra = if (@hasDecl(Mod, "residentExtra")) &Mod.residentExtra else null,
         .streamed_mtp_supported = if (@hasDecl(Mod, "streamed_mtp_head")) &Mod.streamed_mtp_head.supported else null,
         .expert_stream = &Mod.expertStream,
+        .tp_arch_token = if (@hasDecl(Mod, "tp_arch_token")) Mod.tp_arch_token else null,
+        .tp_shard_spec = if (@hasDecl(Mod, "tpShardSpec")) adapt(*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_shard.TpShardSpec), Mod.tpShardSpec) else null,
         .tp_slice_plan = if (@hasDecl(Mod, "tpSlicePlan")) adapt(*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_slice.SlicePlan), Mod.tpSlicePlan) else null,
         .tp_config_digest = if (@hasDecl(Mod, "tpConfigDigest")) &Mod.tpConfigDigest else null,
         .release_own = if (build_options.test_seams and @hasDecl(Mod, "releaseOwn")) &struct {

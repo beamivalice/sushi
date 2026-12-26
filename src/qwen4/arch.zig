@@ -22,6 +22,7 @@ const admission = @import("../arch/config.zig");
 const arch_meta = @import("../arch/meta.zig");
 const arch_handle = @import("../arch/handle.zig");
 const traits = @import("../arch/traits.zig");
+const tp_kit = @import("../arch/tp_kit.zig");
 const tp = @import("../tp_types.zig");
 const qwen4_tp = @import("qwen4_tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -305,7 +306,7 @@ pub const samplingDefaults = config_file.samplingDefaults;
 
 pub const TpModelSpec = qwen4_tp.TpModelSpec;
 pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
-pub const tpSlicePlan = qwen4_tp.slicePlan;
+pub const tpShardSpec = qwen4_tp.tpShardSpec;
 pub const tpConfigDigest = qwen4_tp.tpConfigDigest;
 
 /// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, etc.)
@@ -503,10 +504,10 @@ fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
 }
 
 pub fn deinit(xfm: Model) void {
-    if (tp.on() and tp.isLead()) {
-        tp.lead(.shutdown, .{}, &.{}) catch {};
-        tp.deinit();
-    }
+    tp_kit.deinitWithTp(xfm, deinitLocal);
+}
+
+fn deinitLocal(xfm: Model) void {
     const rt = if (xfm.arch_state.getMut(qwen4_state.State)) |qs| blk: {
         const r = qs.kv_offload;
         qs.kv_offload = null;
@@ -577,10 +578,10 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
 }
 
 pub fn resetCache(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        try tp.lead(.reset_cache, .{}, &.{});
-    }
+    return tp_kit.resetCacheWithTp(xfm, null, resetCacheLocal);
+}
+
+fn resetCacheLocal(xfm: Model) !void {
     if (qwen4_state.ofConst(xfm).kv_offload) |rt| rt.resetAllSlots();
     return xfm.resetTrunk();
 }
@@ -594,14 +595,13 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
 }
 
 pub fn warmup(xfm: Model) !void {
-    if (tp.isLost()) return error.TpLost;
-    const was_suppressed = tp.leadSuppressed();
-    const suppressed = tp.on();
-    if (suppressed) tp.setSuppressLead(true);
-    defer if (suppressed) tp.setSuppressLead(was_suppressed);
+    return tp_kit.warmupWithTp(xfm, warmupLocal);
+}
+
+fn warmupLocal(xfm: Model) !void {
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const kv = @import("../billing/policy.zig").configuredKvQuantFor(&xfm.config);
-    const marker: ?[16]u8 = if (!suppressed)
+    const marker: ?[16]u8 = if (!tp.on())
         (if (cooler_pipelines.settledScope()) |scope| trunkWarmMarker(scope, kv) else null)
     else
         null;
@@ -1269,6 +1269,7 @@ test "a model stamped as qwen4 is dispatched to qwen4" {
 
 test "qwen4 arch TpModelSpec binds comptime tp_arch_token, specProfile, and validates Bucket 0" {
     const t = std.testing;
+    try t.expect(tp_arch_token.isValid());
     try t.expectEqualStrings("qwen4", tp_arch_token.arch_name);
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.drafter_locality);
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);

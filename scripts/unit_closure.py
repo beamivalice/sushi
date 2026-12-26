@@ -1803,20 +1803,157 @@ def find_raw_tp_follow_calls(src):
     return hits
 
 
+SLICE_PLAN_FORBIDDEN_ARCH_TOKENS = (
+    "wq_b",
+    "wo_a",
+    "wo_b",
+    "switch_mlp",
+    "shared_experts",
+    "attn_sink",
+    "markov_head",
+    "trellis_pm",
+    "head.trellis",
+    "head.svh",
+    "head.weight",
+)
+
+TP_ARCH_TOKEN_LITERAL_RE = re.compile(r"\bTpArchToken\s*\{")
+TP_ARCH_TOKEN_SEAL_ASSIGN_RE = re.compile(r"\._seal(?:ed)?\s*=")
+TP_ARCH_TOKEN_DECL_RE = re.compile(r"\bpub\s+const\s+tp_arch_token\b[^;]*;", re.DOTALL)
+
+
+def _mask_strings_and_chars(line):
+    buf = []
+    in_str = False
+    in_char = False
+    esc = False
+    for ch in line:
+        if esc:
+            esc = False
+            buf.append(" ")
+            continue
+        if ch == "\\" and (in_str or in_char):
+            esc = True
+            buf.append(" ")
+            continue
+        if in_char:
+            if ch == "'":
+                in_char = False
+            buf.append(" ")
+            continue
+        if in_str:
+            if ch == '"':
+                in_str = False
+            buf.append(" ")
+            continue
+        if ch == "'":
+            in_char = True
+            buf.append(" ")
+            continue
+        if ch == '"':
+            in_str = True
+            buf.append(" ")
+            continue
+        buf.append(ch)
+    return "".join(buf)
+
+
+def find_slice_plan_arch_leaks(src):
+    """Return `(line_no, token)` for any hardcoded DS4.1 tensor name in `src/tp/slice_plan.zig`."""
+    hits = []
+    for line_no, line in enumerate(src.splitlines(), 1):
+        for tok in SLICE_PLAN_FORBIDDEN_ARCH_TOKENS:
+            if tok in line:
+                hits.append((line_no, tok))
+    return hits
+
+
+def find_tp_arch_token_forgeries(path, src):
+    """Detect direct `TpArchToken` construction or un-bound `tp_arch_token` declarations outside `src/tp/contract.zig`."""
+    if path == "src/tp/contract.zig":
+        return []
+    cleaned = strip_line_comments(src)
+    violations = []
+    masked_lines = []
+    for line_no, line in enumerate(cleaned.splitlines(), 1):
+        if line.lstrip().startswith("\\\\"):
+            masked_lines.append("")
+            continue
+        masked = _mask_strings_and_chars(line)
+        masked_lines.append(masked)
+        if TP_ARCH_TOKEN_LITERAL_RE.search(masked) or TP_ARCH_TOKEN_SEAL_ASSIGN_RE.search(masked):
+            violations.append(
+                f"{path}:{line_no}: forbidden direct `TpArchToken` construction — mint exclusively via `tp.contract.bindModel(TpModelSpec)`"
+            )
+    masked_full = "\n".join(masked_lines)
+    for m in TP_ARCH_TOKEN_DECL_RE.finditer(masked_full):
+        if "bindModel(" not in m.group(0):
+            line_no = masked_full.count("\n", 0, m.start()) + 1
+            violations.append(
+                f"{path}:{line_no}: `pub const tp_arch_token` must be initialized via `bindModel(...)`"
+            )
+    return violations
+
+
+def check_tp_contract_seal_integrity(contract_src, vtable_src, builder_src):
+    """Verify `src/tp/contract.zig`, `src/arch/vtable.zig`, and `src/arch/vtable_builder.zig` enforce unforgeable `TpArchToken`."""
+    violations = []
+    contract_clean = strip_line_comments(contract_src)
+    if re.search(r"\b_seal(?:ed)?\s*:\s*void\s*=\s*\{\s*\}", contract_clean):
+        violations.append("src/tp/contract.zig: TpArchToken seal must not be a defaulted `void = {}`")
+    if re.search(r"\b_seal(?:ed)?\s*:[^,\n}]*=", contract_clean):
+        violations.append("src/tp/contract.zig: TpArchToken `_seal` field must not have a default value")
+    if re.search(r"\bpub\s+const\s+(?:Seal|bound_seal)\b", contract_clean):
+        violations.append("src/tp/contract.zig: `Seal` and `bound_seal` must remain private (non-pub)")
+    if not re.search(r"(?m)^\s*const\s+Seal\s*=\s*opaque\s*\{\s*\}\s*;", contract_clean):
+        violations.append("src/tp/contract.zig: missing non-pub `const Seal = opaque {};` seal type")
+    if "pub fn bindModel(" not in contract_clean or "pub fn verifyBound(" not in contract_clean:
+        violations.append("src/tp/contract.zig: missing `bindModel` or `verifyBound` gateway")
+
+    vtable_clean = strip_line_comments(vtable_src)
+    if "tp_arch_token" not in vtable_clean or "tok.isValid()" not in vtable_clean:
+        violations.append("src/arch/vtable.zig: ConfigVTable must carry `tp_arch_token` and verify `tok.isValid()` on registration")
+
+    builder_clean = strip_line_comments(builder_src)
+    if "verifyBound(" not in builder_clean or "tp_arch_token" not in builder_clean:
+        violations.append("src/arch/vtable_builder.zig: must verify `tp_arch_token` via `tp_contract.verifyBound(...)`")
+    return violations
+
+
 def check_arch_tp_gateway():
-    """Enforce that NO architecture file calls raw `tp.follow(` directly; all models must use `tp.runFollower`."""
+    """Enforce TP single-gateway invariants across all arch and shared TP files."""
     violations = []
     for p in all_src_zig_files():
-        if not p.startswith(ARCH_PREFIXES):
-            continue
         try:
             raw = open(p, encoding="utf-8", errors="ignore").read()
         except OSError:
             continue
-        for line_no in find_raw_tp_follow_calls(raw):
+        if p.startswith(ARCH_PREFIXES):
+            for line_no in find_raw_tp_follow_calls(raw):
+                violations.append(
+                    f"{p}:{line_no}: forbidden direct `tp.follow(` in arch file — connect via `tp.runFollower(FollowerContract)`"
+                )
+        violations.extend(find_tp_arch_token_forgeries(p, raw))
+
+    slice_plan_path = "src/tp/slice_plan.zig"
+    if os.path.exists(slice_plan_path):
+        raw_sp = open(slice_plan_path, encoding="utf-8", errors="ignore").read()
+        for line_no, tok in find_slice_plan_arch_leaks(raw_sp):
             violations.append(
-                f"{p}:{line_no}: forbidden direct `tp.follow(` in arch file — connect via `tp.runFollower(FollowerContract)`"
+                f"{slice_plan_path}:{line_no}: forbidden arch-specific tensor name `{tok}` in model-agnostic `slice_plan.zig` — move rules to `src/<arch>/<arch>_tp_rules.zig`"
             )
+
+    contract_path = "src/tp/contract.zig"
+    vtable_path = "src/arch/vtable.zig"
+    builder_path = "src/arch/vtable_builder.zig"
+    if all(os.path.exists(p) for p in (contract_path, vtable_path, builder_path)):
+        violations.extend(
+            check_tp_contract_seal_integrity(
+                open(contract_path, encoding="utf-8", errors="ignore").read(),
+                open(vtable_path, encoding="utf-8", errors="ignore").read(),
+                open(builder_path, encoding="utf-8", errors="ignore").read(),
+            )
+        )
     return violations
 
 
@@ -1833,6 +1970,20 @@ def run_self_test():
     assert find_raw_tp_follow_calls('const h = try tp.follow(gpa, &body);\n') == [1]
     assert find_raw_tp_follow_calls('const h = try tp_types.follow(gpa, &body);\n') == [1]
     assert find_raw_tp_follow_calls('// try tp.follow(gpa, &body);\nconst s = "tp.follow(x)";\n    \\\\tp.follow(x)\ntry tp.runFollower(gpa, fc, false);\n') == []
+    # 5b. slice_plan.zig must contain zero hardcoded DS4.1 tensor names.
+    assert find_slice_plan_arch_leaks('if (eql(name, "layers.0.attn.wq_b.trellis")) return null;\n') == [(1, "wq_b")]
+    assert find_slice_plan_arch_leaks('const m = "mlp.switch_mlp.";\n') == [(1, "switch_mlp")]
+    assert find_slice_plan_arch_leaks('pub fn sliceForRule(self: SlicePlan, rule: Rule) !?Slice {}\n') == []
+    # 5c. TpArchToken cannot be forged outside src/tp/contract.zig or weakened to a defaulted void seal.
+    assert find_tp_arch_token_forgeries("src/dsv41/arch.zig", 'const f = TpArchToken{ .arch_name = "x" };\n') != []
+    assert find_tp_arch_token_forgeries("src/arch/vtable.zig", 'const f = .{ ._seal = @ptrFromInt(1) };\n') != []
+    assert find_tp_arch_token_forgeries("src/mistral5/arch.zig", 'pub const tp_arch_token: TpArchToken = fakeToken();\n') != []
+    assert find_tp_arch_token_forgeries("src/mistral5/arch.zig", 'pub const tp_arch_token: TpArchToken =\n    fakeToken();\n') != []
+    assert find_tp_arch_token_forgeries("src/mistral5/arch.zig", 'pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);\n') == []
+    assert find_tp_arch_token_forgeries("src/mistral5/arch.zig", 'pub const tp_arch_token: tp.contract.TpArchToken =\n    tp.contract.bindModel(TpModelSpec);\n') == []
+    assert check_tp_contract_seal_integrity("pub const TpArchToken = struct { _sealed: void = {} };", "", "") != []
+    assert check_tp_contract_seal_integrity("pub const Seal = opaque {}; pub fn bindModel() {} pub fn verifyBound() {}", "tp_arch_token tok.isValid()", "verifyBound( tp_arch_token") != []
+    assert check_tp_contract_seal_integrity("const Seal = opaque {}; pub const bound_seal = 1; pub fn bindModel() {} pub fn verifyBound() {}", "tp_arch_token tok.isValid()", "verifyBound( tp_arch_token") != []
     assert check_arch_tp_gateway() == []
     # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
     for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5", "bento_hy4"):
@@ -1995,7 +2146,7 @@ def main(argv):
 
     if (is_strict or enforced) and tp_gateway_violations:
         print(
-            f"\nunit_closure: {len(tp_gateway_violations)} direct `tp.follow(` violation(s) in arch files.",
+            f"\nunit_closure: {len(tp_gateway_violations)} TP single-gateway violation(s).",
             file=sys.stderr,
         )
         return 1

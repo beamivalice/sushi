@@ -424,8 +424,8 @@ pub const ShardInfo = struct {
 
     pub fn fromModelConfig(mc: *const ModelConfig) !ShardInfo {
         const c = cfg_mod.Config.ofPtr(mc) orelse return error.Mistral5ConfigMissing;
-        const pl = try mc.tpSlicePlan();
-        if (pl) |p| return fromConfig(c, p.rank, p.size);
+        const sp = try mc.tpShardSpec();
+        if (sp) |s| return fromConfig(c, s.rank, s.worldSize());
         return fromConfig(c, 0, 1);
     }
 

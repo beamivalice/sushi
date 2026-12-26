@@ -51,6 +51,8 @@ const spec_kind = @import("../spec_kind.zig");
 const spec_leaf = @import("../spec/types.zig");
 const spec_types = @import("../spec_types.zig");
 const tokenizer_types = @import("../text/tokenizer_types.zig");
+const tp_contract = @import("../tp/contract.zig");
+const tp_shard = @import("../tp/shard_spec.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk_types = @import("../trunk_types.zig");
 const vision_common = @import("../vision_common_types.zig");
@@ -102,6 +104,8 @@ pub const ConfigVTable = struct {
     resident_extra: ?*const fn (*const ModelConfig) u64 = null,
     streamed_mtp_supported: ?*const fn (expert_geometry.Layout) bool = null,
     expert_stream: *const fn (*const ModelConfig) config_types.ExpertStreamTraits,
+    tp_arch_token: ?tp_contract.TpArchToken = null,
+    tp_shard_spec: ?*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_shard.TpShardSpec) = null,
     tp_slice_plan: ?*const fn (*const ModelConfig, u32, u32) err_name.Result(?tp_slice.SlicePlan) = null,
     tp_config_digest: ?*const fn (*const ModelConfig, *std.crypto.hash.sha2.Sha256, ?*const model.ModelConfig.TpDigestEnvForTest) void = null,
     release_own: ?*const fn (*handles.OwnConfigBox) err_name.Result(void) = null,
@@ -528,6 +532,19 @@ pub fn registerAll(vts: []const *const ArchVTable) void {
     tbl.* = .{};
 
     for (vts) |vt| {
+        const declares_tp = vt.config.tp_shard_spec != null or
+            vt.config.tp_slice_plan != null or
+            vt.config.tp_config_digest != null or
+            vt.runtime.follow_loop != null or
+            vt.runtime.load_follow_until_warm_done != null;
+        if (declares_tp) {
+            if (vt.config.tp_shard_spec == null) @panic("TP arch registered without tp_shard_spec");
+            if (vt.config.tp_config_digest == null) @panic("TP arch registered without tp_config_digest");
+            const tok = vt.config.tp_arch_token orelse @panic("TP arch registered without sealed TpArchToken");
+            if (!tok.isValid()) @panic("TP arch registered with invalid TpArchToken");
+        } else if (vt.config.tp_arch_token) |tok| {
+            if (!tok.isValid()) @panic("arch registered with invalid TpArchToken");
+        }
         const idx: usize = @backingInt(vt.tag);
         tbl.entries[idx] = vt;
         if (tbl.prefix_aux == null and vt.prefix.aux != null) tbl.prefix_aux = vt.prefix.aux;

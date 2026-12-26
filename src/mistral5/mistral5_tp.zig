@@ -1197,7 +1197,7 @@ test "mistral5 TP ShardInfo.fromConfig validates Nano-95B and Flash-422B across 
     try expectError(error.SushiTpGeometry, ShardInfo.fromConfig(&nano, 0, 3));
 }
 
-test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard" {
+test "mistral5 ModelConfig tpShardSpec, tpConfigDigest, and expertGeometry guard" {
     const t = std.testing;
     const fixtures = @import("mistral5_fixtures.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1221,10 +1221,16 @@ test "mistral5 ModelConfig tpSlicePlan, tpConfigDigest, and expertGeometry guard
     };
     cfg.Config.set(&mc, nano);
 
-    const pl = (try mc.tpSlicePlan()).?;
-    try t.expectEqual(@as(u32, 1), pl.rank);
-    try t.expectEqual(@as(u32, 2), pl.size);
-    try t.expect(pl.replicate_drafter_rank0);
+    const sp = (try mc.tpShardSpec()).?;
+    try t.expectEqual(@as(u32, 1), sp.rank);
+    try t.expectEqual(tp.TpWorld.tp2, sp.size);
+    try t.expectEqual(@as(u32, 2), sp.worldSize());
+    try t.expectEqual(tp.Locality.rank0_local, sp.drafter_locality);
+    try t.expectEqual(tp.Locality.rank0_local, sp.head_locality);
+    try t.expect(!sp.drafterActiveOnRank());
+    try t.expectEqual(std.meta.Tag(tp.MoeSharding).expert_id, std.meta.activeTag(sp.moe_sharding));
+    try t.expectEqual(tp.ShardRange.full(nano.vocab_size), sp.vocab);
+    try expectError(error.SushiTpUnsupportedArch, mc.tpSlicePlan());
 
     const geom = try mc.checkedExpertGeometry();
     try t.expectEqual(nano.moe.expert_hidden_dim, geom.intermediate);
