@@ -1467,6 +1467,7 @@ const M4Slot = struct {
     fn hasOversizedStorage(self: *const M4Slot) bool {
         return self.param_cap > m4_param_shrink_threshold or
             self.dispatches.capacity > m4_dispatches_shrink_cap or
+            self.bind_recs.capacity > m4_dispatches_shrink_cap or
             self.ext_bufs.capacity > m4_ext_bufs_shrink_cap or
             self.ext_seen.capacity() > m4_ext_bufs_shrink_cap or
             self.dispatch_batch_buf.capacity > m4_dispatch_batch_shrink_cap;
@@ -6632,4 +6633,36 @@ test "metal: M4Slot fb_state, timing, ordering, BufferSlot, and Pass.backendView
     try t.expectEqual(&slot, p_m4.backendView().metal4);
     try t.expectEqual(&rec, p_rec_m3.backendView().recorder);
     try t.expectEqual(&rec, p_rec_m4.backendView().recorder);
+}
+
+test "SH-08: M4Slot.hasOversizedStorage and shrinkOversized must free oversized bind_recs when other vectors are small" {
+    const t = std.testing;
+    var dummy_state: M4State = .{
+        .dev_raw = null,
+        .queue = null,
+        .done_event = .{ .raw = null },
+        .touch_alloc = null,
+        .touch_cb = null,
+    };
+    var dummy_param: [16]u8 = @splat(0);
+    var slot: M4Slot = .{
+        .allocator = null,
+        .cmd = null,
+        .arg_table = null,
+        .param_buf = null,
+        .param_ptr = &dummy_param,
+        .param_addr = 0,
+        .param_cap = m4_param_init_cap,
+        .state = &dummy_state,
+    };
+    defer slot.bind_recs.deinit(std.heap.c_allocator);
+
+    try slot.bind_recs.ensureTotalCapacity(std.heap.c_allocator, m4_dispatches_shrink_cap + 64);
+    try t.expect(slot.bind_recs.capacity > m4_dispatches_shrink_cap);
+
+    // Under SUSHI_MEM_GUARD=2 without SUSHI_TIMELINE_DISPATCH=1, bind_recs is the only oversized vector.
+    // hasOversizedStorage() must count bind_recs.capacity so shrinkOversized() frees it.
+    try t.expect(slot.hasOversizedStorage());
+    slot.shrinkOversized();
+    try t.expectEqual(@as(usize, 0), slot.bind_recs.capacity);
 }

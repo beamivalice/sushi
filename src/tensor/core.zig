@@ -3126,6 +3126,9 @@ pub fn runMemGuardDeepSelfTest() u32 {
             .release_fn = noop,
             .refs = .init(1),
         };
+        // `moveToMappedSlice` checks slab liveness under the guard, so the slab must be registered.
+        storage.registerGuardSlab(&fake_slab, @returnAddress());
+        defer _ = storage.guardDetachMappedSlab(&fake_slab, null, @returnAddress());
         var why: ?[]const u8 = null;
         const move_refusal: storage.Refusal = .{ .why = &why };
         const MoveTestHooks = struct {

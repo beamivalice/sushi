@@ -44,3 +44,54 @@ test "Sushi peer snapshot round trip preserves model, tokens and KV rows and rej
     wire[wire.len - 33] ^= 1;
     try expectError(error.BadChecksum, transfer.decode(wire, id));
 }
+
+test "SH-06: guard registry OOM keeps the slab releasable exactly once" {
+    const std = @import("std");
+    const storage = @import("tensor/storage.zig");
+    const trace = @import("timeline_trace.zig");
+    const level = trace.memGuardLevel();
+    trace.setMemGuardLevelForTest(1);
+    defer trace.setMemGuardLevelForTest(level);
+    defer trace.resetGuardFaultCountForTest();
+
+    const release = struct {
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+    }.release;
+    var byte: [1]u8 = .{0};
+    // Register distinct slabs with host allocation failing until one insert needs to grow the registry.
+    const slabs = try std.testing.allocator.alloc(storage.MappedSlab, 1 << 15);
+    defer std.testing.allocator.free(slabs);
+    var n: usize = 0;
+    storage.test_host_alloc.fail_alloc = true;
+    while (n < slabs.len) {
+        slabs[n] = .{ .buffer = .{ .raw = null }, .ptr = &byte, .len = 1, .payload = null, .release_fn = release };
+        storage.registerGuardSlab(&slabs[n], @returnAddress());
+        n += 1;
+        if (slabs[n - 1].guard_reg_oom) break;
+    }
+    storage.test_host_alloc.fail_alloc = false;
+    try std.testing.expect(slabs[n - 1].guard_reg_oom);
+    const oom = &slabs[n - 1];
+    try std.testing.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(oom, null, @returnAddress()));
+    try std.testing.expectEqual(@as(u64, 0), trace.guardFaultCount());
+    for (slabs[0 .. n - 1]) |*s| {
+        try std.testing.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(s, null, @returnAddress()));
+    }
+    // A registered slab released twice is still a double free.
+    try std.testing.expectEqual(storage.GuardSlabDetach.abort, storage.guardDetachMappedSlab(&slabs[0], null, @returnAddress()));
+    try std.testing.expect(trace.guardFaultCount() >= 1);
+}
+
+test "SH-07: Pool.room covers a page-sized pool request under deep guard" {
+    const std = @import("std");
+    const Pool = @import("tensor/pool.zig").Pool;
+    const classes = @import("tensor/pool_class.zig");
+    const trace = @import("timeline_trace.zig");
+    const level = trace.memGuardLevel();
+    trace.setMemGuardLevelForTest(2);
+    defer trace.setMemGuardLevelForTest(level);
+
+    var pool: Pool = .{ .pool_limit = 0 };
+    pool.room(&.{classes.page_bytes});
+    try std.testing.expectEqual(classes.poolBytes(classes.page_bytes + Pool.guard_redzone_bytes), pool.pool_limit.?);
+}

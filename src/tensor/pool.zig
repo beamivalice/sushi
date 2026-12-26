@@ -866,9 +866,10 @@ pub const Pool = struct {
     pub fn room(self: *Pool, lens: []const usize) void {
         const limit = self.pool_limit orelse return;
         var bytes: u64 = 0;
+        const guard_pad: usize = if (timeline.memGuardDeepEnabled()) guard_redzone_bytes else 0;
         for (lens) |len| {
             if (len > 0) {
-                const class = classOf(len);
+                const class = classOf(len +| guard_pad);
                 if (class < classes) bytes += classBytes(class);
             }
         }
