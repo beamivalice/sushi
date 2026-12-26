@@ -350,39 +350,39 @@ pub fn hostResult(comptime T: type, a: Arr, below: ?u32) ![]const T {
 // ── Native Cooler tensor ops ─────────────────────────────────────────────────────────────────────
 
 pub fn zeros(shape: []const c_int, dt: Dtype) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_zeros", @TypeOf(zeros), .{shape, dt});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_zeros", @TypeOf(zeros), .{ shape, dt });
     const t = try ops.zeros(shape, dt);
     return core.handle(t);
 }
 
 pub fn zerosOnGpu(shape: []const c_int, dt: Dtype) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_zerosOnGpu", @TypeOf(zerosOnGpu), .{shape, dt});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_zerosOnGpu", @TypeOf(zerosOnGpu), .{ shape, dt });
     const t = try ops.zerosOnGpu(shape, dt);
     return core.handle(t);
 }
 
 pub fn arange(start: f64, stop: f64, step: f64, dt: Dtype) anyerror!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_arange", @TypeOf(arange), .{start, stop, step, dt});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_arange", @TypeOf(arange), .{ start, stop, step, dt });
     const t = try ops.arange(start, stop, step, dt);
     return core.handle(t);
 }
 
 pub fn astype(a: Arr, dt: Dtype) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_astype", @TypeOf(astype), .{a, dt});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_astype", @TypeOf(astype), .{ a, dt });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.astype(x, dt));
 }
 
 pub fn reshape(a: Arr, shape: []const c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_reshape", @TypeOf(reshape), .{a, shape});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_reshape", @TypeOf(reshape), .{ a, shape });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.reshape(x, shape));
 }
 
 pub fn slice(a: Arr, start: []const c_int, stop: []const c_int, step: []const c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_slice", @TypeOf(slice), .{a, start, stop, step});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_slice", @TypeOf(slice), .{ a, start, stop, step });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.slice(x, start, stop, step));
@@ -404,7 +404,7 @@ pub fn copyOwned(a: Arr) Error!Arr {
 
 /// Copies `src` into pre-allocated Cooler tensor `dst` (same shape) in place on the GPU.
 pub fn copyInto(dst: Arr, src: Arr) Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_copyInto", @TypeOf(copyInto), .{dst, src});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_copyInto", @TypeOf(copyInto), .{ dst, src });
     if (!core.isOurs(dst)) return core.refusing("copyInto destination is not engine-owned", error.TensorUnsupported);
     const td = try core.ready(dst);
     const ts = try core.take(src);
@@ -422,21 +422,21 @@ pub fn contiguous(a: Arr) Error!Arr {
 }
 
 pub fn argmaxAxis(a: Arr, axis: c_int, keepdims: bool) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argmaxAxis", @TypeOf(argmaxAxis), .{a, axis, keepdims});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argmaxAxis", @TypeOf(argmaxAxis), .{ a, axis, keepdims });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.argmax(x, axis, keepdims));
 }
 
 pub fn maxAxis(a: Arr, axis: c_int, keepdims: bool) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_maxAxis", @TypeOf(maxAxis), .{a, axis, keepdims});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_maxAxis", @TypeOf(maxAxis), .{ a, axis, keepdims });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try ops.reduce(.max, x, axis, keepdims));
 }
 
 pub fn sumAxis(a: Arr, axis: c_int, keepdims: bool) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_sumAxis", @TypeOf(sumAxis), .{a, axis, keepdims});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_sumAxis", @TypeOf(sumAxis), .{ a, axis, keepdims });
     const x = try core.take(a);
     defer core.release(x);
     const t = try dtype_rule.as(x, dtype_rule.sumOf(x.dtype));
@@ -445,7 +445,7 @@ pub fn sumAxis(a: Arr, axis: c_int, keepdims: bool) Error!Arr {
 }
 
 pub fn concat(parts: []const Arr, axis: c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_concat", @TypeOf(concat), .{parts, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_concat", @TypeOf(concat), .{ parts, axis });
     if (parts.len == 0) return error.TensorShape;
     var stack_buf: [32]*Tensor = undefined;
     const buf = if (parts.len <= stack_buf.len) stack_buf[0..parts.len] else try gpa.alloc(*Tensor, parts.len);
@@ -460,14 +460,14 @@ pub fn concat(parts: []const Arr, axis: c_int) Error!Arr {
 }
 
 pub fn argsortAxis(a: Arr, axis: c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argsortAxis", @TypeOf(argsortAxis), .{a, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argsortAxis", @TypeOf(argsortAxis), .{ a, axis });
     const x = try core.take(a);
     defer core.release(x);
     return core.handle(try sorting.sort(x, axis, true));
 }
 
 pub fn argpartitionAxis(a: Arr, kth: c_int, axis: c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argpartitionAxis", @TypeOf(argpartitionAxis), .{a, kth, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_argpartitionAxis", @TypeOf(argpartitionAxis), .{ a, kth, axis });
     const x = try core.take(a);
     defer core.release(x);
     const at = if (axis < 0) axis + @as(c_int, x.ndim) else axis;
@@ -478,7 +478,7 @@ pub fn argpartitionAxis(a: Arr, kth: c_int, axis: c_int) Error!Arr {
 }
 
 pub fn takeAlongAxis(a: Arr, indices: Arr, axis: c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_takeAlongAxis", @TypeOf(takeAlongAxis), .{a, indices, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_takeAlongAxis", @TypeOf(takeAlongAxis), .{ a, indices, axis });
     const x = try core.take(a);
     defer core.release(x);
     const idx = try core.take(indices);
@@ -487,7 +487,7 @@ pub fn takeAlongAxis(a: Arr, indices: Arr, axis: c_int) Error!Arr {
 }
 
 pub fn putAlongAxis(a: Arr, indices: Arr, values: Arr, axis: c_int) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_putAlongAxis", @TypeOf(putAlongAxis), .{a, indices, values, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_putAlongAxis", @TypeOf(putAlongAxis), .{ a, indices, values, axis });
     const x = try core.take(a);
     defer core.release(x);
     const idx = try core.take(indices);
@@ -498,7 +498,7 @@ pub fn putAlongAxis(a: Arr, indices: Arr, values: Arr, axis: c_int) Error!Arr {
 }
 
 pub fn where(cond: Arr, a: Arr, b: Arr) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_where", @TypeOf(where), .{cond, a, b});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_where", @TypeOf(where), .{ cond, a, b });
     const c = try core.take(cond);
     defer core.release(c);
     const x = try core.take(a);
@@ -589,7 +589,7 @@ pub fn unary(comptime op: ops.Unary, a: Arr) Error!Arr {
 }
 
 pub fn fastRope(x: Arr, dims: c_int, traditional: bool, base: ?f32, scale: f32, offset: c_int, freqs: Arr) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_fastRope", @TypeOf(fastRope), .{x, dims, traditional, base, scale, offset, freqs});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_fastRope", @TypeOf(fastRope), .{ x, dims, traditional, base, scale, offset, freqs });
     if ((freqs.ctx != null) == (base != null)) {
         return core.refusing("one of base and freqs, never both or neither", error.TensorUnsupported);
     }
@@ -605,7 +605,7 @@ pub fn fastRope(x: Arr, dims: c_int, traditional: bool, base: ?f32, scale: f32, 
 }
 
 pub fn gatherMm(a: Arr, b: Arr, lhs_indices: Arr, rhs_indices: Arr, sorted_indices: bool) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_gatherMm", @TypeOf(gatherMm), .{a, b, lhs_indices, rhs_indices, sorted_indices});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_gatherMm", @TypeOf(gatherMm), .{ a, b, lhs_indices, rhs_indices, sorted_indices });
     const ta = try core.take(a);
     defer core.release(ta);
     const tb = try core.take(b);
@@ -627,7 +627,7 @@ pub fn quantizedMatmul(
     bits: ?usize,
     mode: QuantMode,
 ) Error!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_quantizedMatmul", @TypeOf(quantizedMatmul), .{x, w, scales, biases, transpose_w, group_size, bits, mode});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_quantizedMatmul", @TypeOf(quantizedMatmul), .{ x, w, scales, biases, transpose_w, group_size, bits, mode });
     if (!transpose_w) return core.refusing("a weight that is not transposed is not ported", error.TensorUnsupported);
     const group = group_size orelse if (mode == .affine) @as(usize, 64) else @as(usize, 32);
     const width = bits orelse switch (mode) {
@@ -669,7 +669,7 @@ pub fn createKernel(
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
 ) anyerror!Kernel {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_createKernel", @TypeOf(createKernel), .{name, inputs, outputs, source, header, ensure_row_contiguous, atomic_outputs});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_createKernel", @TypeOf(createKernel), .{ name, inputs, outputs, source, header, ensure_row_contiguous, atomic_outputs });
     return kernel.Def.create(name, inputs, outputs, source, header, ensure_row_contiguous, atomic_outputs);
 }
 
@@ -690,7 +690,7 @@ pub fn freeKernelConfig(c: *KernelConfig) void {
 
 /// Launches `k` directly on Cooler (`kernel.launch`) with zero `mlx_vector_array` heap traffic.
 pub fn launch(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launch", @TypeOf(launch), .{k, inputs, cfg, outputs});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launch", @TypeOf(launch), .{ k, inputs, cfg, outputs });
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }
@@ -729,7 +729,7 @@ pub fn launch3(k: Kernel, inputs: []const Arr, cfg: *KernelConfig) LaunchError![
 
 /// Launches a single-output kernel writing over `into` (`kernel.launchInto`), or fresh disjoint when `into.ctx == null`.
 pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr) LaunchError!Arr {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchInto", @TypeOf(launchInto), .{k, inputs, cfg, into});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchInto", @TypeOf(launchInto), .{ k, inputs, cfg, into });
     if (inputs.len > kernel.max_inputs or cfg.n_out != 1) return error.TensorShape;
     if (into.ctx != null and !core.isOurs(into)) {
         return core.refusing("the output to write over is not the engine's", error.TensorUnsupported);
@@ -751,9 +751,23 @@ pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr)
     return core.handle(out_buf[0]);
 }
 
+/// Maximum threads per threadgroup granted to `k`'s pipeline for `(inputs, cfg)`.
+pub fn maxThreads(k: Kernel, inputs: []const Arr, cfg: *KernelConfig) LaunchError!usize {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_maxThreads", @TypeOf(maxThreads), .{ k, inputs, cfg });
+    if (inputs.len > kernel.max_inputs or cfg.n_out > kernel.max_outputs) return error.TensorShape;
+    var in_buf: [kernel.max_inputs]*Tensor = undefined;
+    var taken: usize = 0;
+    defer for (in_buf[0..taken]) |t| core.release(t);
+    for (inputs) |a| {
+        in_buf[taken] = try core.take(a);
+        taken += 1;
+    }
+    return kernel.maxThreads(k, in_buf[0..taken], cfg);
+}
+
 /// Launches `k` writing all outputs directly into pre-allocated Cooler tensors `dsts`.
 pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: []const Arr) LaunchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchInPlace", @TypeOf(launchInPlace), .{k, inputs, cfg, dsts});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchInPlace", @TypeOf(launchInPlace), .{ k, inputs, cfg, dsts });
     if (inputs.len > kernel.max_inputs or dsts.len > kernel.max_outputs) return error.TensorShape;
     var dst_buf: [kernel.max_outputs]*Tensor = undefined;
     for (dsts, 0..) |d, i| {
@@ -772,7 +786,7 @@ pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: [
 
 /// Launches `k` with its last output bound to Cooler's counter page (`kernel.launchCounted`).
 pub fn launchCounted(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchCounted", @TypeOf(launchCounted), .{k, inputs, cfg, outputs});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("api_launchCounted", @TypeOf(launchCounted), .{ k, inputs, cfg, outputs });
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }

@@ -262,6 +262,10 @@ pub fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate:
     return .{ .rows = rows, .n_heads = n_heads, .ch = ch, .out_dim = out_dim };
 }
 
+pub fn stepThreads(granted: usize) c_int {
+    return if (granted >= 1024) 1024 else if (granted >= 512) 512 else 256;
+}
+
 fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options, comptime fuse: bool) !Arr {
     const dims = try validate(cache, is_packed, q, k, v, wo_gate, decay, beta, p, opts);
     const rows = dims.rows;
@@ -286,17 +290,11 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         try step.addOutput(&.{ 3, ch }, .float32);
         // A smaller pipeline grant processes multiple row pairs per SIMD group.
         const k1 = try kernel(specs[3]);
-        var threads: c_int = 1024;
-        while (true) {
-            step.grid = .{ n_heads * threads, 1, 1 };
-            step.group = .{ threads, 1, 1 };
-            api.launchInPlace(k1, &.{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm }, &step, &stepOutputs(cache, out)) catch |err| {
-                if (err != error.ThreadGroupTooLarge or threads == 256) return err;
-                threads = @divExact(threads, 2);
-                continue;
-            };
-            break;
-        }
+        const inputs = [_]Arr{ q, p.conv, cache.hist, p.a_log, p.dt_bias, p.o_norm };
+        const threads = stepThreads(try api.maxThreads(k1, &inputs, &step));
+        step.grid = .{ n_heads * threads, 1, 1 };
+        step.group = .{ threads, 1, 1 };
+        try api.launchInPlace(k1, &inputs, &step, &stepOutputs(cache, out));
         cache.cold = false;
         return out;
     }
