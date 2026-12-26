@@ -1331,6 +1331,157 @@ pub const FinalizeWidthsDecision = union(enum) {
     },
 };
 
+/// RAII guard for `mlx.engine.setPassPhase` that unifies `verify_rows = total_rows -| active_slots`
+/// semantics across DS4.1, Mistral-5, and future grouped-spec architectures for `insight` tracing.
+pub const ScopedPassPhase = struct {
+    prev: mlx.engine.PassPhase,
+
+    pub fn makePhase(kind: mlx.engine.PassPhase.Kind, active_slots: usize, total_rows: usize) mlx.engine.PassPhase {
+        const verify_rows: usize = switch (kind) {
+            .mtp_verify, .decode_verify_mixed => total_rows -| active_slots,
+            else => 0,
+        };
+        return .{
+            .kind = kind,
+            .active_slots = @intCast(active_slots),
+            .total_rows = @intCast(total_rows),
+            .verify_rows = @intCast(verify_rows),
+        };
+    }
+
+    pub fn enter(kind: mlx.engine.PassPhase.Kind, active_slots: usize, total_rows: usize) ScopedPassPhase {
+        return .{ .prev = mlx.engine.setPassPhase(makePhase(kind, active_slots, total_rows)) };
+    }
+
+    pub fn end(self: ScopedPassPhase) void {
+        _ = mlx.engine.setPassPhase(self.prev);
+    }
+};
+
+/// Shared prompt-lookup copy-drafting eligibility check for grouped ticks:
+/// requires an exact layout, copy enabled, `.off`/`.log` diagnostics, no fixed-rows override
+/// (`fixed_rows == null`), and at least `mtp_lookup.NGRAM - 1` tokens of context.
+pub fn slotCopyEligible(gen: *const Generator, layout_exact: bool, fixed_rows: ?usize) bool {
+    if (!layout_exact or !gen.drafter_copy or gen.opts.lookup_disabled) return false;
+    if (gen.drafter_diag != .off and gen.drafter_diag != .log) return false;
+    if (fixed_rows != null) return false;
+    return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("mtp_lookup.zig").NGRAM - 1;
+}
+
+/// Options customizing `observeVerifySlot` telemetry across block drafters and MTP.
+pub const ObserveVerifySlotOpts = struct {
+    /// Update `gs.calib` on `.off`/`.log` diagnostics (false suppresses online calibration, e.g. under `test_seams`).
+    update_calib: bool = true,
+    /// Skip updating `gen.drafter_policy.group_accept_prior` when `slotForcesDraft(gen)` is true.
+    skip_prior_if_forced: bool = false,
+};
+
+/// Shared post-verify slot telemetry for grouped block drafters and MTP:
+/// updates `copy_accept` for pure copy slots (`conf_slice.len == 0`), updates `group_accept_prior`
+/// and `gs.calib` for stage-drafted slots, and attributes copy-extended tail tokens past `conf_slice.len`.
+pub fn observeVerifySlot(
+    gs: *group_policy.GroupSchedState,
+    gen: *Generator,
+    conf_slice: []const f32,
+    ids: []const u32,
+    accepted: u32,
+    opts: ObserveVerifySlotOpts,
+) void {
+    const verified_drafts = ids.len -| 1;
+    if (verified_drafts == 0) return;
+    if (conf_slice.len == 0) {
+        gs.copy_accept.observe(verified_drafts, accepted);
+        return;
+    }
+    const drafted_verified = @min(verified_drafts, conf_slice.len);
+    const drafted_accepted: u32 = @min(accepted, @as(u32, @intCast(drafted_verified)));
+    if (!opts.skip_prior_if_forced or !slotForcesDraft(gen)) {
+        const trials = @min(drafted_accepted + 1, drafted_verified);
+        gen.drafter_policy.observeGroupPrior(@floatFromInt(drafted_accepted), @floatFromInt(trials));
+    }
+    if (opts.update_calib and (gen.drafter_diag == .off or gen.drafter_diag == .log)) {
+        group_policy.observeVerifyConf(gs, conf_slice[0..drafted_verified], drafted_accepted);
+    }
+    if (verified_drafts > drafted_verified and accepted >= drafted_verified) {
+        gs.copy_accept.observe(verified_drafts - drafted_verified, accepted - @as(u32, @intCast(drafted_verified)));
+    }
+}
+
+/// Options customizing `finalizePiecewiseWidths`.
+pub const FinalizePiecewiseOpts = struct {
+    /// Check predicted `draft_ms` overhead on streamed non-copy ticks when no `sunk_draft_ms` was paid.
+    check_streamed_draft_overhead: bool = true,
+    /// When non-null, sort `perm` by descending `final_rows` / `prob_slices` on `.proceed`.
+    sort_perm: ?[]usize = null,
+    /// Whether falling back to plain 1-row forward is allowed when no slot verifies.
+    can_plain_fallback: bool = true,
+};
+
+/// Shared piecewise width finalizer for variable-width grouped speculation (DS4.1, Mistral-5,
+/// and future TP2 models): prices sunk draft latency against plain fallback without mutating
+/// measured `plain_ms[n]`, runs single- or two-cliff `allocateGroupWidthsPiecewise`, applies
+/// streamed draft-overhead checks, triggers periodic `plain_gain` exploration probes, and
+/// returns `.proceed` or `.plain_fallback`.
+pub fn finalizePiecewiseWidths(
+    gs: *group_policy.GroupSchedState,
+    n: usize,
+    cap: usize,
+    any_forced: bool,
+    min_rows_slot: []const usize,
+    max_rows_slot: []const usize,
+    prob_slices: []const []const f32,
+    final_rows: []usize,
+    opts: FinalizePiecewiseOpts,
+) FinalizeWidthsDecision {
+    // Both fallback and verify pay the completed draft. Keep the measured plain baseline intact.
+    var allocation = gs.cost;
+    const paid = std.math.isFinite(allocation.sunk_draft_ms) and allocation.sunk_draft_ms > 0;
+    if (paid and n > 0 and n <= max_rows) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
+    group_policy.allocateGroupWidthsPiecewise(
+        &allocation,
+        n,
+        cap,
+        min_rows_slot,
+        max_rows_slot,
+        prob_slices,
+        final_rows,
+    );
+    var any_verify = false;
+    for (final_rows[0..n]) |w| {
+        if (w >= 2) {
+            any_verify = true;
+            break;
+        }
+    }
+    // Charge predicted draft overhead only when no completed draft was timed.
+    if (opts.check_streamed_draft_overhead and any_verify and !paid and gs.cost.stream_mode and !any_forced and !gs.tick_all_copy and gs.cost.plainReady(n) and gs.cost.verifyReady()) {
+        if (!group_policy.allocationBeatsPlainWithDraft(&gs.cost, n, final_rows[0..n], prob_slices, gs.cost.draft_ms)) {
+            @memset(final_rows[0..n], 1);
+            any_verify = false;
+        }
+    }
+    if (any_verify) {
+        if (opts.sort_perm) |perm| group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
+        gs.resetPlainGain();
+        return .proceed;
+    }
+    if (comptime !build_options.test_seams) {
+        if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and
+            gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows))
+        {
+            if (opts.sort_perm) |perm| group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
+            return .proceed;
+        }
+    }
+    if (opts.can_plain_fallback) {
+        return .{ .plain_fallback = .{
+            .allow_plain = !build_options.test_seams and !any_forced,
+            .template_cap_blocked = false,
+        } };
+    }
+    return .proceed;
+}
+
 /// Whether a plain 1-row slot in a grouped verify tick can safely fuse its sampling into
 /// `evalGroupVerdictsWithPlain` (inside the same `beginSample` + single `mlx_eval` scope):
 /// requires an active generator, no grammar constraint or logprob request, and (on Cooler planned
@@ -3420,6 +3571,84 @@ test "group_sched: resident eight-slot verify retains a profitable 65 percent ta
     allocateFreeWidths(&cost, 8, 64, &mins, &maxs, &probs, &rows, &census, curve);
     try std.testing.expectEqual(@as(usize, 2), rows[7]);
     try std.testing.expectEqual(@as(f64, 3.5), cost.wide_row_ms);
+}
+
+test "group_sched: ScopedPassPhase unifies verify_rows = total - n across verify phases and restores previous phase" {
+    const t = std.testing;
+    try t.expectEqual(
+        mlx.engine.PassPhase{ .kind = .mtp_verify, .active_slots = 4, .total_rows = 16, .verify_rows = 12 },
+        ScopedPassPhase.makePhase(.mtp_verify, 4, 16),
+    );
+    try t.expectEqual(
+        mlx.engine.PassPhase{ .kind = .decode_verify_mixed, .active_slots = 8, .total_rows = 24, .verify_rows = 16 },
+        ScopedPassPhase.makePhase(.decode_verify_mixed, 8, 24),
+    );
+    try t.expectEqual(
+        mlx.engine.PassPhase{ .kind = .decode, .active_slots = 8, .total_rows = 8, .verify_rows = 0 },
+        ScopedPassPhase.makePhase(.decode, 8, 8),
+    );
+    try t.expectEqual(
+        mlx.engine.PassPhase{ .kind = .mtp_draft, .active_slots = 4, .total_rows = 4, .verify_rows = 0 },
+        ScopedPassPhase.makePhase(.mtp_draft, 4, 4),
+    );
+    try t.expectEqual(
+        mlx.engine.PassPhase{ .kind = .prefill, .active_slots = 2, .total_rows = 512, .verify_rows = 0 },
+        ScopedPassPhase.makePhase(.prefill, 2, 512),
+    );
+    // RAII enter/end restores prior PassPhase cleanly.
+    const outer_before = mlx.engine.setPassPhase(.{ .kind = .other });
+    defer _ = mlx.engine.setPassPhase(outer_before);
+    {
+        const inner = ScopedPassPhase.enter(.mtp_verify, 4, 18);
+        defer inner.end();
+        const active = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = 4, .total_rows = 18, .verify_rows = 14 });
+        try t.expectEqual(mlx.engine.PassPhase{ .kind = .mtp_verify, .active_slots = 4, .total_rows = 18, .verify_rows = 14 }, active);
+    }
+    const restored = mlx.engine.setPassPhase(.{ .kind = .other });
+    try t.expectEqual(mlx.engine.PassPhase{ .kind = .other }, restored);
+}
+
+test "group_sched: finalizePiecewiseWidths and observeVerifySlot handle copy, stage, and copy-extended tails" {
+    const t = std.testing;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(.{
+        .resident = .{ .base_ms = 11.0, .row_ms = 1.35, .draft_ms = 3.0, .cliff_rows = 16, .cliff_rows_2 = 32, .rdma_zero_credit_max_rows = 48 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+    }, true);
+    gs.cost.observePlain(4, 16.4);
+    gs.cost.sunk_draft_ms = 2.8;
+    const mins = [_]usize{ 1, 1, 1, 1 };
+    const maxs = [_]usize{ 4, 4, 4, 4 };
+    const p_hi = [_]f32{ 0.90, 0.88, 0.85 };
+    const p_lo = [_]f32{ 0.10, 0.10, 0.10 };
+    const probs = [_][]const f32{ &p_lo, &p_hi, &p_lo, &p_hi };
+    var perm = [_]usize{ 0, 1, 2, 3 };
+    var final_rows = [_]usize{ 1, 1, 1, 1 };
+    const dec = finalizePiecewiseWidths(&gs, 4, 32, false, &mins, &maxs, &probs, &final_rows, .{ .sort_perm = &perm });
+    try t.expectEqual(FinalizeWidthsDecision.proceed, dec);
+    try t.expectEqual(@as(usize, 1), final_rows[0]);
+    try t.expectEqual(@as(usize, 4), final_rows[1]);
+    try t.expectEqual(@as(usize, 1), final_rows[2]);
+    try t.expectEqual(@as(usize, 4), final_rows[3]);
+    try t.expect(perm[0] == 1 or perm[0] == 3);
+    try t.expect(perm[1] == 1 or perm[1] == 3);
+
+    // observeVerifySlot updates copy_accept on copy-only, calib+prior on stage, and copy_accept on extended tail.
+    var gen: Generator = undefined;
+    gen.drafter_policy = @import("drafter_rows.zig").Policy.init(.{}, 5);
+    gen.drafter_diag = .off;
+    const copy_trials_0 = gs.copy_accept.trials;
+    observeVerifySlot(&gs, &gen, &.{}, &.{ 1, 2, 3, 4 }, 3, .{});
+    try t.expect(gs.copy_accept.trials > copy_trials_0);
+
+    const prior_before = gen.drafter_policy.group_accept_prior;
+    const copy_trials_1 = gs.copy_accept.trials;
+    // 2 drafted confs + 2 copy-extended tail tokens, accepted = 3 -> reaches 1 tail token!
+    observeVerifySlot(&gs, &gen, &.{ 1.5, 1.5 }, &.{ 10, 11, 12, 13, 14 }, 3, .{});
+    try t.expect(gen.drafter_policy.group_accept_prior > prior_before);
+    try t.expect(gs.copy_accept.trials > copy_trials_1);
 }
 
 test "group_sched: parkStateShouldSync defers GPU drain while other seats decode unless memory pressure released seats" {

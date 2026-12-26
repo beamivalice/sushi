@@ -39,19 +39,18 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
 }
 
+pub fn soloCostPriorsForWorld(
+    config: *const @import("../model.zig").ModelConfig,
+    has_g17: bool,
+    tp_world: @import("../tp/contract.zig").TpWorld,
+) ?@import("../drafter_rows.zig").CostPriors {
+    if (!config.expert_resident) return null;
+    return types.specProfileForDevice(config, tp_world, has_g17).solo_priors;
+}
+
 pub fn soloCostPriorsForTp(hidden_size: usize, expert_resident: bool, has_g17: bool, tp_on: bool) ?@import("../drafter_rows.zig").CostPriors {
     if (!expert_resident) return null;
-    if (has_g17) {
-        if (tp_on and hidden_size <= 4096) return .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 };
-        return if (hidden_size <= 4096)
-            .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
-        else
-            .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
-    }
-    return if (hidden_size <= 4096)
-        .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }
-    else
-        .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 };
+    return types.soloCostPriorsForWorld(hidden_size > 4096, .mxfp4_dense, has_g17, if (tp_on) .tp2 else .tp1);
 }
 
 pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?@import("../drafter_rows.zig").CostPriors {
@@ -59,8 +58,14 @@ pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: boo
 }
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    const tp = @import("../tp_types.zig");
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
-    return soloCostPriorsForTp(xfm.config.hidden_size, xfm.config.expert_resident, has_g17, @import("../tp_types.zig").on());
+    const world: tp.TpWorld = if (tp.on())
+        (tp.TpWorld.checkedFromSize(tp.effSize()) catch .tp2)
+    else
+        .tp1;
+    return types.specProfileForDevice(&xfm.config, world, has_g17).solo_priors;
 }
 
 pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
@@ -802,6 +807,16 @@ test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX
         xfm.config.expert_resident = false;
         try std.testing.expectEqual(null, soloCostPriors(&xfm));
     }
+    // TP2 scaling applies to BOTH Nano (<= 4096) AND Flash (5632) across G17 and SIMD!
+    const nano_tp1 = soloCostPriorsForTp(3072, true, true, false).?;
+    const nano_tp2 = soloCostPriorsForTp(3072, true, true, true).?;
+    try std.testing.expect(nano_tp2.plain_ms < nano_tp1.plain_ms);
+    try std.testing.expect(nano_tp2.step_ms < nano_tp1.step_ms);
+    const flash_tp1 = soloCostPriorsForTp(5632, true, true, false).?;
+    const flash_tp2 = soloCostPriorsForTp(5632, true, true, true).?;
+    try std.testing.expect(flash_tp2.plain_ms < flash_tp1.plain_ms);
+    try std.testing.expect(flash_tp2.step_ms < flash_tp1.step_ms);
+    try std.testing.expectEqual(flash_tp1.draft_ms, flash_tp2.draft_ms);
 }
 
 test "mistral5 draft paired norms preserve BF16 rounding and row order" {

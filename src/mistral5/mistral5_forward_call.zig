@@ -337,16 +337,7 @@ pub const drafter = struct {
 
     pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?drafter_rows.CostPriors {
         if (!expert_resident) return null;
-        if (has_g17) {
-            return if (hidden_size <= 4096)
-                .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
-            else
-                .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
-        }
-        return if (hidden_size <= 4096)
-            .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }
-        else
-            .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 };
+        return types.soloCostPriorsForWorld(hidden_size > 4096, .mxfp4_dense, has_g17, .tp1);
     }
 
     pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {

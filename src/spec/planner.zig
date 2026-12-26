@@ -5,6 +5,8 @@ const std = @import("std");
 const cost_model = @import("cost_model.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const spec_types = @import("types.zig");
+const unit_call = @import("../unit_call.zig");
+const unit_split = @import("../unit_split.zig");
 
 pub const MAX_ROWS = cost_model.MAX_ROWS;
 pub const MAX_DRAFTS = cost_model.MAX_DRAFTS;
@@ -710,6 +712,13 @@ pub const SoloPolicy = struct {
     /// tail drafts whose cumulative calibrated survival `prod_{j=0..k} p[j] < surv_cutoff` are truncated
     /// before cost-model selection (still respecting `range.min_rows..range.max_rows`).
     pub fn rowsWithCutoff(self: *const SoloPolicy, conf: []const f32, surv_cutoff: f32) u32 {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_soloRowsWithCutoff", @TypeOf(rowsWithCutoffImpl), .{ self, conf, surv_cutoff });
+        }
+        return self.rowsWithCutoffImpl(conf, surv_cutoff);
+    }
+
+    pub fn rowsWithCutoffImpl(self: *const SoloPolicy, conf: []const f32, surv_cutoff: f32) u32 {
         var logits: [MAX_DRAFTS]ConfLogit = undefined;
         var p: [MAX_DRAFTS]UnitProb = undefined;
         const n_raw: usize = @min(conf.len, MAX_DRAFTS);
@@ -757,6 +766,13 @@ pub const SoloPolicy = struct {
     /// were unmasked and eligible for acceptance: calibration observes `exact_rows` so masked tail drafts
     /// are never recorded as false rejections, while the latency model observes the true `verified` width.
     pub fn observeRoundBounded(self: *SoloPolicy, conf: []const f32, verified: u32, exact_rows: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_soloObserveRoundBounded", @TypeOf(observeRoundBoundedImpl), .{ self, conf, verified, exact_rows, accepted, draft_ms, verify_ms });
+        }
+        return self.observeRoundBoundedImpl(conf, verified, exact_rows, accepted, draft_ms, verify_ms);
+    }
+
+    pub fn observeRoundBoundedImpl(self: *SoloPolicy, conf: []const f32, verified: u32, exact_rows: u32, accepted: u32, draft_ms: f32, verify_ms: f32) void {
         const max_d = self.range.maxDrafts().n;
         const wide_block = max_d > spec_types.default_block and self.range.min_rows == 1;
         const pre_rung = if (wide_block) @min(@max(self.draft_rung, self.ladderFloorRung()), ladderTopRung(max_d)) else 0;
@@ -791,6 +807,13 @@ pub const SoloPolicy = struct {
     }
 
     pub fn observeGroupedRound(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_soloObserveGroupedRound", @TypeOf(observeGroupedRoundImpl), .{ self, conf, verified, accepted });
+        }
+        return self.observeGroupedRoundImpl(conf, verified, accepted);
+    }
+
+    pub fn observeGroupedRoundImpl(self: *SoloPolicy, conf: []const f32, verified: u32, accepted: u32) void {
         var logits: [MAX_DRAFTS]ConfLogit = undefined;
         const n: usize = @min(conf.len, logits.len);
         for (conf[0..n], logits[0..n]) |c, *z| z.* = ConfLogit.fromRaw(c);
@@ -1173,6 +1196,25 @@ pub fn allocateGroupWidthsCurve(
     out_rows: []usize,
     census: ?*spec_types.AllocCensus,
 ) void {
+    if (comptime unit_split.call_trunk_kld_extern) {
+        return unit_call.callTyped("sushi_trunk_kld_spec_allocateGroupWidthsCurve", @TypeOf(allocateGroupWidthsCurveImpl), .{ n, cap, base_ms, row_ms, moe_row_decay, moe_floor_frac, min_rows, max_rows_slot, probs, out_rows, census });
+    }
+    return allocateGroupWidthsCurveImpl(n, cap, base_ms, row_ms, moe_row_decay, moe_floor_frac, min_rows, max_rows_slot, probs, out_rows, census);
+}
+
+pub fn allocateGroupWidthsCurveImpl(
+    n: usize,
+    cap: usize,
+    base_ms: f64,
+    row_ms: f64,
+    moe_row_decay: f64,
+    moe_floor_frac: f64,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+    census: ?*spec_types.AllocCensus,
+) void {
     if (census) |c| c.* = .{};
     if (n == 0 or n > max_rows) return;
     var total_rows: usize = 0;
@@ -1322,8 +1364,23 @@ pub fn predraftBatchProfitable(
     max_d: []const usize,
     draft_margin: f64,
 ) bool {
+    if (comptime unit_split.call_trunk_kld_extern) {
+        return unit_call.callTyped("sushi_trunk_kld_spec_predraftBatchProfitable", @TypeOf(predraftBatchProfitableImpl), .{ cost, n, cap, priors, max_d, draft_margin });
+    }
+    return predraftBatchProfitableImpl(cost, n, cap, priors, max_d, draft_margin);
+}
+
+pub fn predraftBatchProfitableImpl(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: []const usize,
+    draft_margin: f64,
+) bool {
     const n_cand = @min(priors.len, max_d.len);
-    if (n == 0 or n > max_rows or cap <= n or n_cand == 0) return false;
+    const eff_cap = cost.effectiveRowCap(n, cap);
+    if (n == 0 or n > max_rows or eff_cap <= n or n_cand == 0) return false;
     const base_ms = cost.plainAt(n);
     if (!std.math.isFinite(base_ms) or base_ms <= 0.0 or !std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return true;
     const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
@@ -1339,7 +1396,7 @@ pub fn predraftBatchProfitable(
         clamped[k] = if (std.math.isFinite(priors[k])) std.math.clamp(@as(f64, priors[k]), 0.05, 0.98) else 0.75;
     }
 
-    const extra_cap = cap - n;
+    const extra_cap = eff_cap - n;
     var extra_used: usize = 0;
     var surplus: f64 = 0.0;
     while (extra_used < extra_cap) {
@@ -1373,40 +1430,282 @@ pub fn allocateGroupWidthsPiecewise(
     probs: []const []const f32,
     out_rows: []usize,
 ) void {
-    if (n == 0 or n > max_rows) return;
-    const cliff = cost.cliff_rows;
-    if (cliff == 0 or n > cliff or cap <= cliff) {
-        allocateGroupWidthsCurve(n, cap, cost.plainAt(n), cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, out_rows, null);
-        return;
+    if (comptime unit_split.call_trunk_kld_extern) {
+        return unit_call.callTyped("sushi_trunk_kld_spec_allocateGroupWidthsPiecewise", @TypeOf(allocateGroupWidthsPiecewiseImpl), .{ cost, n, cap, min_rows, max_rows_slot, probs, out_rows });
     }
+    return allocateGroupWidthsPiecewiseImpl(cost, n, cap, min_rows, max_rows_slot, probs, out_rows);
+}
 
+pub fn allocateGroupWidthsPiecewiseImpl(
+    cost: *const cost_model.GroupCost,
+    n: usize,
+    cap: usize,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+) void {
+    if (n == 0 or n > max_rows or min_rows.len < n or max_rows_slot.len < n or probs.len < n or out_rows.len < n) return;
     var min_sum: usize = 0;
     for (0..n) |i| {
-        min_sum += @max(@as(usize, 1), @min(min_rows[i], max_rows_slot[i]));
+        min_sum +|= @max(@as(usize, 1), @min(min_rows[i], max_rows_slot[i]));
+    }
+    const eff_cap = @min(cap, @max(min_sum, cost.effectiveRowCap(n, cap)));
+    const cliff = cost.cliff_rows;
+    const cliff2 = cost.cliff_rows_2;
+    const crosses1 = cliff > 0 and n <= cliff and eff_cap > cliff;
+    const crosses2 = cost.hasSecondCliff() and n <= cliff2 and eff_cap > cliff2;
+    if (!crosses1 and !crosses2) {
+        allocateGroupWidthsCurve(n, eff_cap, cost.plainAt(n), cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, out_rows, null);
+        return;
     }
 
     const base_ms = cost.plainAt(n);
-    var wide_rows: [max_rows]usize = @splat(1);
-    allocateGroupWidthsCurve(n, cap, base_ms + cost.cliff_ms, cost.wide_row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, wide_rows[0..n], null);
-    if (min_sum > cliff) {
-        @memcpy(out_rows[0..n], wide_rows[0..n]);
-        return;
-    }
-
-    var narrow_rows: [max_rows]usize = @splat(1);
-    allocateGroupWidthsCurve(n, cliff, base_ms, cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, narrow_rows[0..n], null);
-
-    var wide_total: usize = 0;
-    for (wide_rows[0..n]) |w| wide_total += w;
-    if (wide_total > cliff) {
-        const rate_narrow = expectedAllocationRate(cost, n, narrow_rows[0..n], probs);
-        const rate_wide = expectedAllocationRate(cost, n, wide_rows[0..n], probs);
-        if (rate_wide > rate_narrow) {
+    if (!crosses2) {
+        var wide_rows: [max_rows]usize = @splat(1);
+        allocateGroupWidthsCurve(n, eff_cap, base_ms + cost.cliff_ms, cost.wide_row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, wide_rows[0..n], null);
+        if (min_sum > cliff) {
             @memcpy(out_rows[0..n], wide_rows[0..n]);
             return;
         }
+
+        var narrow_rows: [max_rows]usize = @splat(1);
+        allocateGroupWidthsCurve(n, cliff, base_ms, cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, narrow_rows[0..n], null);
+
+        var wide_total: usize = 0;
+        for (wide_rows[0..n]) |w| wide_total += w;
+        if (wide_total > cliff) {
+            const rate_narrow = expectedAllocationRate(cost, n, narrow_rows[0..n], probs);
+            const rate_wide = expectedAllocationRate(cost, n, wide_rows[0..n], probs);
+            if (rate_wide > rate_narrow) {
+                @memcpy(out_rows[0..n], wide_rows[0..n]);
+                return;
+            }
+        }
+        @memcpy(out_rows[0..n], narrow_rows[0..n]);
+        return;
     }
-    @memcpy(out_rows[0..n], narrow_rows[0..n]);
+
+    // Two-cliff piecewise selection: evaluate feasible narrow (<= cliff), mid (<= cliff2),
+    // and ultra-wide (<= eff_cap) allocations and keep the highest expected token/ms rate.
+    const step1 = if (crosses1) cost.cliff_ms else 0.0;
+    var ultra_rows: [max_rows]usize = @splat(1);
+    allocateGroupWidthsCurve(n, eff_cap, base_ms + step1 + cost.cliff2_ms, cost.wide2_row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, ultra_rows[0..n], null);
+    if (min_sum > cliff2) {
+        @memcpy(out_rows[0..n], ultra_rows[0..n]);
+        return;
+    }
+
+    var mid_rows: [max_rows]usize = @splat(1);
+    const mid_base = base_ms + step1;
+    const mid_slope = if (crosses1) cost.wide_row_ms else cost.row_ms;
+    allocateGroupWidthsCurve(n, cliff2, mid_base, mid_slope, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, mid_rows[0..n], null);
+
+    var best_rows: [max_rows]usize = undefined;
+    var best_rate: f64 = -1.0;
+
+    if (crosses1 and min_sum <= cliff) {
+        var narrow_rows: [max_rows]usize = @splat(1);
+        allocateGroupWidthsCurve(n, cliff, base_ms, cost.row_ms, cost.moe_row_decay, cost.moe_floor_frac, min_rows, max_rows_slot, probs, narrow_rows[0..n], null);
+        @memcpy(best_rows[0..n], narrow_rows[0..n]);
+        best_rate = expectedAllocationRate(cost, n, narrow_rows[0..n], probs);
+
+        var mid_total: usize = 0;
+        for (mid_rows[0..n]) |w| mid_total += w;
+        if (mid_total > cliff) {
+            const rate_mid = expectedAllocationRate(cost, n, mid_rows[0..n], probs);
+            if (rate_mid > best_rate) {
+                best_rate = rate_mid;
+                @memcpy(best_rows[0..n], mid_rows[0..n]);
+            }
+        }
+    } else {
+        @memcpy(best_rows[0..n], mid_rows[0..n]);
+        best_rate = expectedAllocationRate(cost, n, mid_rows[0..n], probs);
+    }
+
+    var ultra_total: usize = 0;
+    for (ultra_rows[0..n]) |w| ultra_total += w;
+    if (ultra_total > cliff2) {
+        const rate_ultra = expectedAllocationRate(cost, n, ultra_rows[0..n], probs);
+        if (rate_ultra > best_rate) {
+            @memcpy(best_rows[0..n], ultra_rows[0..n]);
+        }
+    }
+    @memcpy(out_rows[0..n], best_rows[0..n]);
+}
+
+/// Minimum acceptance prior for a slot to participate in the fair-share draft-depth pass (`cap / n_active`)
+/// before surplus drafts spill greedily to the highest-prior slots. Includes cold-start turns (`0.75`) and
+/// high-acceptance streams after a single miss while letting genuinely weak (`< 0.70`) slots cede budget.
+pub const fair_draft_min_prior: f64 = 0.70;
+
+fn clampGroupPrior(p: f32) f64 {
+    return if (!std.math.isFinite(p)) 0.75 else std.math.clamp(@as(f64, p), 0.05, 0.98);
+}
+
+/// Confidence-weighted greedy draft width allocator across `n_drafting` slots (`sum(out_widths) <= cap`):
+/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, fills healthy slots
+/// (`prior >= fair_draft_min_prior`) up to the fair share `cap / n_drafting` (when `>= 2`), then spills
+/// remaining budget greedily by marginal survival probability `prior^width`, breaking ties with `rr_offset`.
+pub fn allocateDraftWidths(
+    n_drafting: usize,
+    cap: usize,
+    min_d: []const usize,
+    max_d: []const usize,
+    priors: []const f32,
+    rr_offset: usize,
+    out_widths: []u32,
+) void {
+    allocateDraftWidthsWithFloor(n_drafting, cap, min_d, max_d, priors, &.{}, 0.0, rr_offset, out_widths);
+}
+
+/// Like `allocateDraftWidths`, with an optional streamed acceptance-prior floor (`min_prior > 0`):
+/// non-forced slots whose clamped `priors[i] < min_prior` receive `0` drafts (excluded from batched drafting)
+/// so draft budget concentrates on slots that can beat `q_min`. When `min_prior <= 0`, reduces identically
+/// to `allocateDraftWidths`.
+pub fn allocateDraftWidthsWithFloor(
+    n_drafting: usize,
+    cap: usize,
+    min_d: []const usize,
+    max_d: []const usize,
+    priors: []const f32,
+    forced: []const bool,
+    min_prior: f64,
+    rr_offset: usize,
+    out_widths: []u32,
+) void {
+    if (comptime unit_split.call_trunk_kld_extern) {
+        return unit_call.callTyped("sushi_trunk_kld_spec_allocateDraftWidthsWithFloor", @TypeOf(allocateDraftWidthsWithFloorImpl), .{ n_drafting, cap, min_d, max_d, priors, forced, min_prior, rr_offset, out_widths });
+    }
+    return allocateDraftWidthsWithFloorImpl(n_drafting, cap, min_d, max_d, priors, forced, min_prior, rr_offset, out_widths);
+}
+
+pub fn allocateDraftWidthsWithFloorImpl(
+    n_drafting: usize,
+    cap: usize,
+    min_d: []const usize,
+    max_d: []const usize,
+    priors: []const f32,
+    forced: []const bool,
+    min_prior: f64,
+    rr_offset: usize,
+    out_widths: []u32,
+) void {
+    if (n_drafting == 0 or n_drafting > max_rows or min_d.len < n_drafting or max_d.len < n_drafting or priors.len < n_drafting or out_widths.len < n_drafting) {
+        @memset(out_widths[0..@min(n_drafting, out_widths.len)], 0);
+        return;
+    }
+    const use_floor = std.math.isFinite(min_prior) and min_prior > 0.0;
+    var active: [max_rows]bool = @splat(false);
+    var clamped: [max_rows]f64 = @splat(0.0);
+    var n_active: usize = 0;
+    if (!use_floor) {
+        if (cap < n_drafting) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        }
+        for (max_d[0..n_drafting]) |hi| if (hi == 0) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        };
+        for (0..n_drafting) |i| {
+            active[i] = true;
+            clamped[i] = clampGroupPrior(priors[i]);
+        }
+        n_active = n_drafting;
+    } else {
+        for (0..n_drafting) |i| {
+            const p = clampGroupPrior(priors[i]);
+            clamped[i] = p;
+            const is_forced = i < forced.len and forced[i];
+            if (max_d[i] > 0 and (is_forced or p >= min_prior)) {
+                active[i] = true;
+                n_active += 1;
+            } else {
+                out_widths[i] = 0;
+            }
+        }
+        if (n_active == 0 or cap < n_active) {
+            @memset(out_widths[0..n_drafting], 0);
+            return;
+        }
+    }
+
+    var used: usize = 0;
+    var surv: [max_rows]f64 = @splat(0.0);
+    var rem_active: usize = n_active;
+    for (0..n_drafting) |i| {
+        if (!active[i]) continue;
+        rem_active -= 1;
+        const cap_here = @max(@as(usize, 1), cap -| used -| rem_active);
+        const lo = @max(@as(usize, 1), @min(@min(min_d[i], max_d[i]), cap_here));
+        out_widths[i] = @intCast(lo);
+        used += lo;
+        surv[i] = std.math.pow(f64, clamped[i], @floatFromInt(lo));
+    }
+    const fair_d = cap / n_active;
+    if (fair_d >= 2) {
+        while (used < cap) {
+            var best_i: ?usize = null;
+            var best_surv: f64 = -1.0;
+            for (0..n_drafting) |k| {
+                const idx = (rr_offset + k) % n_drafting;
+                if (!active[idx] or clamped[idx] < fair_draft_min_prior) continue;
+                const lim = @min(max_d[idx], fair_d);
+                if (out_widths[idx] >= lim) continue;
+                if (surv[idx] > best_surv) {
+                    best_surv = surv[idx];
+                    best_i = idx;
+                }
+            }
+            const bi = best_i orelse break;
+            out_widths[bi] += 1;
+            used += 1;
+            surv[bi] *= clamped[bi];
+        }
+    }
+    while (used < cap) {
+        var best_i: ?usize = null;
+        var best_surv: f64 = -1.0;
+        for (0..n_drafting) |k| {
+            const idx = (rr_offset + k) % n_drafting;
+            if (!active[idx] or out_widths[idx] >= max_d[idx]) continue;
+            if (surv[idx] > best_surv) {
+                best_surv = surv[idx];
+                best_i = idx;
+            }
+        }
+        const bi = best_i orelse break;
+        out_widths[bi] += 1;
+        used += 1;
+        surv[bi] *= clamped[bi];
+    }
+}
+
+/// Feeds one verified grouped slot's raw confidence logits (`f32`) and accepted count into `gs.calib`.
+/// Non-finite logits (`NaN` / `±Inf`) are skipped instead of polluting bin 0 or bin 11.
+pub fn observeVerifyConf(gs: *GroupSchedState, conf_slice: []const f32, accepted: u32) void {
+    const n_conf = @min(conf_slice.len, max_rows);
+    if (n_conf == 0) return;
+    for (0..n_conf) |k| {
+        if (k > accepted) break;
+        gs.calib.observeLogit(ConfLogit.fromRaw(conf_slice[k]), k < accepted);
+    }
+}
+
+/// Unified pre-draft profitability gate across both resident (`streamed_only = false`)
+/// and streamed (`streamed_only = true`) loads, with periodic exploration probes.
+pub fn shouldSkipPredraft(
+    gs: *GroupSchedState,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: []const usize,
+    any_forced: bool,
+    streamed_only: bool,
+) bool {
+    return gs.shouldSkipPredraft(n, cap, priors, max_d, any_forced, streamed_only);
 }
 
 /// Deferred end-of-tick observation captured before sampling/token emit and finalized via `completePendingTick`.
@@ -1611,6 +1910,13 @@ pub const GroupSchedState = struct {
     }
 
     pub fn ensure(self: *GroupSchedState, policy: cost_model.CostPolicy, resident: bool) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedEnsure", @TypeOf(ensureImpl), .{ self, policy, resident });
+        }
+        return self.ensureImpl(policy, resident);
+    }
+
+    pub fn ensureImpl(self: *GroupSchedState, policy: cost_model.CostPolicy, resident: bool) void {
         if (self.inited) return;
         self.inited = true;
         self.gates = initGroupGates();
@@ -1646,7 +1952,7 @@ pub const GroupSchedState = struct {
     pub fn plainGainProbeInterval(self: *const GroupSchedState) u32 {
         return if (self.cost.stream_mode and self.cost.robustOutlierOn())
             streamed_plain_gain_probe_interval
-        else if (!self.cost.stream_mode and self.cost.cliff_rows > 0)
+        else if (!self.cost.stream_mode and (self.cost.cliff_rows > 0 or self.cost.hasSecondCliff()))
             resident_cliff_plain_gain_probe_interval
         else
             plain_gain_probe_interval;
@@ -1656,15 +1962,35 @@ pub const GroupSchedState = struct {
         return self.cost.stream_mode and n >= 2 and self.cost.plainReady(n) and self.cost.verifyReady();
     }
 
-    pub fn shouldSkipPredraftBatch(
+    pub fn shouldSkipPredraft(
         self: *GroupSchedState,
         n: usize,
         cap: usize,
         priors: []const f32,
         max_d: []const usize,
         any_forced: bool,
+        streamed_only: bool,
     ) bool {
-        if (any_forced or !self.predraftGatingReady(n)) {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedShouldSkipPredraft", @TypeOf(shouldSkipPredraftImpl), .{ self, n, cap, priors, max_d, any_forced, streamed_only });
+        }
+        return self.shouldSkipPredraftImpl(n, cap, priors, max_d, any_forced, streamed_only);
+    }
+
+    pub fn shouldSkipPredraftImpl(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        priors: []const f32,
+        max_d: []const usize,
+        any_forced: bool,
+        streamed_only: bool,
+    ) bool {
+        const ready = if (streamed_only)
+            self.predraftGatingReady(n)
+        else
+            (n >= 2 and n <= max_rows and self.cost.plainReady(n) and self.cost.verifyReady());
+        if (any_forced or !ready) {
             self.predraft_skip_streak = 0;
             self.predraft_probed = false;
             return false;
@@ -1689,6 +2015,17 @@ pub const GroupSchedState = struct {
         return true;
     }
 
+    pub fn shouldSkipPredraftBatch(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        priors: []const f32,
+        max_d: []const usize,
+        any_forced: bool,
+    ) bool {
+        return self.shouldSkipPredraft(n, cap, priors, max_d, any_forced, true);
+    }
+
     pub fn predraftSlotMinPrior(self: *GroupSchedState, n: usize, any_forced: bool) f64 {
         if (any_forced or !self.predraftGatingReady(n) or self.predraft_probed) return 0.0;
         self.predraft_slot_probe_ticks +%= 1;
@@ -1704,10 +2041,25 @@ pub const GroupSchedState = struct {
         prob_slices: []const []const f32,
         final_rows: []usize,
     ) bool {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedMaybeProbePlainGain", @TypeOf(maybeProbePlainGainImpl), .{ self, n, cap, max_rows_slot, prob_slices, final_rows });
+        }
+        return self.maybeProbePlainGainImpl(n, cap, max_rows_slot, prob_slices, final_rows);
+    }
+
+    pub fn maybeProbePlainGainImpl(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        max_rows_slot: []const usize,
+        prob_slices: []const []const f32,
+        final_rows: []usize,
+    ) bool {
         if (n == 0 or n > max_rows) return false;
         var total_rows: usize = 0;
         for (final_rows[0..n]) |w| total_rows += w;
-        const avail = cap -| total_rows;
+        const eff_cap = self.cost.effectiveRowCap(n, cap);
+        const avail = eff_cap -| total_rows;
         if (avail == 0) {
             self.plain_gain_streak = 0;
             return false;
@@ -1837,6 +2189,26 @@ pub const GroupSchedState = struct {
         wide_draft: bool,
         epoch_moved: bool,
     ) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedObserveVerify", @TypeOf(observeVerifyWithLookupFillWideImpl), .{ self, n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, fill_ms, total_tokens, any_forced, lookup_only, wide_draft, epoch_moved });
+        }
+        return self.observeVerifyWithLookupFillWideImpl(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, fill_ms, total_tokens, any_forced, lookup_only, wide_draft, epoch_moved);
+    }
+
+    pub fn observeVerifyWithLookupFillWideImpl(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        wide_draft: bool,
+        epoch_moved: bool,
+    ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
         self.predraft_probed = false;
@@ -1918,6 +2290,20 @@ pub const GroupSchedState = struct {
         round_draft_ms: ?f64,
         epoch_moved: bool,
     ) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedObservePlain", @TypeOf(observePlainWithFillImpl), .{ self, n, ms, fill_ms, round_draft_ms, epoch_moved });
+        }
+        return self.observePlainWithFillImpl(n, ms, fill_ms, round_draft_ms, epoch_moved);
+    }
+
+    pub fn observePlainWithFillImpl(
+        self: *GroupSchedState,
+        n: usize,
+        ms: f64,
+        fill_ms: ?f64,
+        round_draft_ms: ?f64,
+        epoch_moved: bool,
+    ) void {
         const was_predraft_probe = self.predraft_probed;
         self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
@@ -1947,6 +2333,13 @@ pub const GroupSchedState = struct {
     }
 
     pub fn completePendingTick(self: *GroupSchedState, tick_ns: u64) void {
+        if (comptime unit_split.call_trunk_kld_extern) {
+            return unit_call.callTyped("sushi_trunk_kld_spec_groupSchedCompletePendingTick", @TypeOf(completePendingTickImpl), .{ self, tick_ns });
+        }
+        return self.completePendingTickImpl(tick_ns);
+    }
+
+    pub fn completePendingTickImpl(self: *GroupSchedState, tick_ns: u64) void {
         const obs = self.pending_tick_obs orelse return;
         self.pending_tick_obs = null;
         switch (obs) {

@@ -278,12 +278,8 @@ pub const TpModelSpec = struct {
     pub const head_locality: tp.contract.Locality = .rank0_local;
     pub const configDigest = tpConfigDigest;
 
-    pub fn wireGeometry(config: *const Config) tp.contract.WireGeometry {
-        const c = OwnConfig.ofPtr(config) orelse return tp.contract.WireGeometry.bf16Row(7168);
-        // Fused MoE AllReduce packs [shared(dim) || latent(moe.latent_dim)] in BF16:
-        // Flash-422B = (5632 + 1536) * 2 = 14,336 B; Nano-95B = (3072 + 768) * 2 = 7,680 B.
-        return tp.contract.WireGeometry.bf16Row(c.dim + c.moe.latent_dim);
-    }
+    pub const wireGeometry = types.wireGeometry;
+    pub const specProfile = types.specProfile;
 };
 
 pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
@@ -1142,4 +1138,86 @@ test "mistral5 TpModelSpec wireGeometry validates Nano/Flash against 16 KiB Buck
     _ = c_env.setenv("SUSHI_M5_GDP_TRACE_TILE8", "off", 1);
     const d_t8_off = digestOf(&nano_cfg);
     try t.expect(!std.mem.eql(u8, &d_env_default, &d_t8_off));
+}
+
+test "mistral5 TpModelSpec.specProfile covers all Nano/Flash x CodecKind x TpWorld combinations" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    try t.expect(tp_arch_token.spec_capable);
+
+    var nano_base: Config = .{};
+    OwnConfig.set(&nano_base, try OwnConfig.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config));
+    defer OwnConfig.ofMut(&nano_base).?.deinit(t.allocator);
+
+    var flash_base: Config = .{};
+    OwnConfig.set(&flash_base, try OwnConfig.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").flash_config));
+    defer OwnConfig.ofMut(&flash_base).?.deinit(t.allocator);
+
+    const CodecCase = struct {
+        pack: ?mistral5_config.PackConfig,
+        want_codec: tp.CodecKind,
+        nano_cliff1: usize,
+        flash_cliff1: usize,
+    };
+    const cases = [_]CodecCase{
+        .{ .pack = .{ .expert_format = .pair1 }, .want_codec = .stq_pair1, .nano_cliff1 = 16, .flash_cliff1 = 4 },
+        .{ .pack = null, .want_codec = .mxfp4_dense, .nano_cliff1 = 15, .flash_cliff1 = 15 },
+        .{ .pack = .{ .expert_format = .mxfp4 }, .want_codec = .mxfp4_ragged, .nano_cliff1 = 24, .flash_cliff1 = 24 },
+    };
+
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    for (cases) |cc| {
+        for ([_]struct { base: *const Config, is_flash: bool, cliff1: usize, rdma_max: usize }{
+            .{ .base = &nano_base, .is_flash = false, .cliff1 = cc.nano_cliff1, .rdma_max = 64 },
+            .{ .base = &flash_base, .is_flash = true, .cliff1 = cc.flash_cliff1, .rdma_max = 34 },
+        }) |model_case| {
+            var cfg = model_case.base.*;
+            var own = OwnConfig.ofPtr(model_case.base).?.*;
+            own.pack = cc.pack;
+            OwnConfig.set(&cfg, own);
+            try t.expectEqual(model_case.rdma_max, TpModelSpec.wireGeometry(&cfg).rdmaZeroCreditMaxRows());
+
+            const d1 = TpModelSpec.specProfile(&cfg, .tp1);
+            const d2 = TpModelSpec.specProfile(&cfg, .tp2);
+            const d4 = TpModelSpec.specProfile(&cfg, .tp4);
+            const d8 = TpModelSpec.specProfile(&cfg, .tp8);
+
+            for ([_]tp.TpSpecDescriptor{ d1, d2, d4, d8 }, [_]tp.TpWorld{ .tp1, .tp2, .tp4, .tp8 }) |d, w| {
+                try t.expectEqual(cc.want_codec, d.codec);
+                try t.expectEqual(w, d.tp_world);
+                try t.expectEqual(tp.Locality.rank0_local, d.drafter_locality);
+                try t.expectEqual(tp.Locality.rank0_local, d.head_locality);
+                try t.expectEqual(model_case.cliff1, d.cost_policy.resident.cliff_rows);
+                try t.expectEqual(@as(usize, 32), d.cost_policy.resident.cliff_rows_2);
+                const want_rdma: usize = if (w.isDistributed()) model_case.rdma_max else 0;
+                try t.expectEqual(want_rdma, d.cost_policy.resident.rdma_zero_credit_max_rows);
+            }
+
+            // Both Nano AND Flash scale plain_ms & step_ms down with TP while rank0_local draft_ms stays invariant!
+            try t.expect(d1.solo_priors.plain_ms > d2.solo_priors.plain_ms);
+            try t.expect(d2.solo_priors.plain_ms > d4.solo_priors.plain_ms);
+            try t.expect(d1.solo_priors.step_ms > d2.solo_priors.step_ms);
+            try t.expect(d2.solo_priors.step_ms > d4.solo_priors.step_ms);
+            try t.expectEqual(d1.solo_priors.draft_ms, d2.solo_priors.draft_ms);
+            try t.expectEqual(d2.solo_priors.draft_ms, d4.solo_priors.draft_ms);
+            try t.expect(d1.cost_policy.resident.base_ms > d2.cost_policy.resident.base_ms);
+            try t.expect(d2.cost_policy.resident.base_ms > d4.cost_policy.resident.base_ms);
+            try t.expect(d1.cost_policy.resident.row_ms > d2.cost_policy.resident.row_ms);
+            try t.expect(d2.cost_policy.resident.row_ms > d4.cost_policy.resident.row_ms);
+        }
+    }
+
+    // Non-G17 SIMD profile disables NAX cliffs while preserving TP scaling.
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        const s1 = TpModelSpec.specProfile(&flash_base, .tp1);
+        const s2 = TpModelSpec.specProfile(&flash_base, .tp2);
+        try t.expectEqual(@as(usize, 0), s1.cost_policy.resident.cliff_rows);
+        try t.expectEqual(@as(usize, 0), s1.cost_policy.resident.cliff_rows_2);
+        try t.expectEqual(@as(usize, 34), s2.cost_policy.resident.rdma_zero_credit_max_rows);
+        try t.expect(s1.solo_priors.plain_ms > s2.solo_priors.plain_ms);
+    }
 }
