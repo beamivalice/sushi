@@ -137,11 +137,13 @@ pub const NormedRingPlan = struct {
 /// Pure dimension and threadgroup-memory contract for `fitNormedRing` (independent of MLX array handles).
 pub fn normedRingDimsFit(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm_cols: c_int, kv_dim: c_int, rd: c_int, cap: c_int) bool {
     if (l.thru or l.groups != 1 or rowsFolds(g)) return false;
-    if (l.rows < 1 or l.rows > policy.ROWS_NAX_BF16_MAX) return false;
+    if (l.out_dt != .float16 and l.out_dt != .bfloat16 and l.out_dt != .float32) return false;
+    if ((g.tgrp != 1 and g.tgrp != 2 and g.tgrp != 4) or g.kph < 1 or g.tgrp * g.kph > 32) return false;
+    if (l.rows < 1 or l.rows > policy.geomRowsMax(g)) return false;
     if (l.out_dim <= 0 or l.out_dim > 4096 or @rem(l.out_dim, 128) != 0) return false;
     if (g.nsplit < 1 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return false;
     if (g.chunk <= 0 or @rem(g.chunk, 32) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
-    if (norm_cols < 128 or @rem(norm_cols, 128) != 0 or norm_cols > bounds[0] or norm_cols != @min(bounds[0], l.out_dim)) return false;
+    if (norm_cols < 128 or @rem(norm_cols, 128) != 0 or bounds[0] != norm_cols or bounds[1] != l.out_dim or bounds[2] != l.out_dim) return false;
     if (l.out_dim != norm_cols + kv_dim or kv_dim < 128 or kv_dim > 2048 or @rem(kv_dim, 128) != 0) return false;
     if (rd <= 0 or @rem(rd, 4) != 0 or rd > kv_dim or cap < l.rows) return false;
     const elem_bytes: c_int = if (l.out_dt == .float32) 4 else 2;

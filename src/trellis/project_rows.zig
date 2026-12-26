@@ -403,10 +403,15 @@ test "exl3 project_rows: witnessed CountedPlan, DynRowsPlan, and NormedRingPlan 
     l_dyn_bad.out_dt = .float32; // xDt() == .float32
     try t.expect(fitDynRows(l_dyn_bad, g_cnt, @splat(l_dyn_bad.out_dim), spec_dec) == null);
     try t.expect(fitDynRows(l_dyn, g_bad_split, @splat(l_dyn.out_dim), spec_dec) == null);
+    try t.expect(fitDynRows(l_dyn, g_cnt, .{ 192, 1024, 1024 }, spec_dec) == null);
+    var l_dyn_grp = l_dyn;
+    l_dyn_grp.groups = 2;
+    try t.expect(fitDynRows(l_dyn_grp, g_cnt, .{ 512, 1024, 1024 }, spec_dec) == null);
 
     // 3. NormedRingPlan dimension & TG-memory contract (`normedRingDimsFit`): legal config passes,
-    //    kv_dim > 2048, out_dim > 4096, #1490 TG-overflow, folded geom, bad rd/cap are rejected.
+    //    kv_dim > 2048, out_dim > 4096, #1490 TG-overflow, SIMD rows > 8, bad tgrp/kph/bounds/rd/cap are rejected.
     const ring_g: RowsGeom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 512, .nax = false };
+    const ring_g_nax: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 2, .chunk = 512, .nax = true, .unr = 2 };
     const ring_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 4096, .rows = 1, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
     try t.expect(normedRingDimsFit(ring_l, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
 
@@ -414,10 +419,18 @@ test "exl3 project_rows: witnessed CountedPlan, DynRowsPlan, and NormedRingPlan 
     var ring_l_hi = ring_l;
     ring_l_hi.out_dim = 3200;
     try t.expect(!normedRingDimsFit(ring_l_hi, ring_g, .{ 1024, 3200, 3200 }, 1024, 2176, 64, 64));
-    // #1490 TG-overflow (rows=9, chunk=512 -> 4608 > 4096).
+    // #1490 TG-overflow on NAX (rows=9 <= 16, chunk=512 -> 4608 > 4096).
     var ring_l_tg = ring_l;
     ring_l_tg.rows = 9;
-    try t.expect(!normedRingDimsFit(ring_l_tg, ring_g, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!normedRingDimsFit(ring_l_tg, ring_g_nax, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    // SIMD geomRowsMax (rows=9 > 8 even when chunk=256 fits TG) and invalid tgrp/kph/3-segment bounds rejected.
+    var ring_g_simd_small = ring_g;
+    ring_g_simd_small.chunk = 256;
+    try t.expect(!normedRingDimsFit(ring_l_tg, ring_g_simd_small, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    var ring_g_bad_tgrp = ring_g;
+    ring_g_bad_tgrp.tgrp = 0;
+    try t.expect(!normedRingDimsFit(ring_l, ring_g_bad_tgrp, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));
+    try t.expect(!normedRingDimsFit(ring_l, ring_g, .{ 2048, 3072, 4096 }, 2048, 2048, 64, 64));
     // Folded geometry, cap < rows, rd == 0 rejected.
     const ring_g_fold: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 1, .chunk = 512, .nax = true, .unr = 2 };
     try t.expect(!normedRingDimsFit(ring_l, ring_g_fold, .{ 2048, 4096, 4096 }, 2048, 2048, 64, 64));

@@ -227,6 +227,11 @@ pub fn fitDynRows(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, dec: exl3.Decode
     if (l.groups < 1 or l.rows < 1 or l.rows > ROWS_NAX_BF16_MAX) return null;
     if (l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return null;
     if (g.nsplit <= 0 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return null;
+    const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
+    if (!unsegmented) {
+        if (l.groups != 1) return null;
+        _ = parseSegBounds(l.out_dim, bounds) catch return null;
+    }
     const fold = rowsFolds(g);
     if (l.xDt() == .float32 or (fold and l.out_dt == .float32)) return null;
     const arm_ok = if (g.nax)
