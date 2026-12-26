@@ -266,11 +266,15 @@ pub noinline fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha
     envelope_hash.hashStruct(h, payload);
 }
 
+/// Calibrated resident Hy4.1-Flash STQ TP1 grouped cost policy (shared with `hy4_sched.zig`):
+/// aligns `row_ms` (`1.35 ms/row`) with measured M5U within-verify marginal scaling (`1.25-1.45 ms/row`,
+/// matching `verifyCurve`) so `GroupCost` wide observations isolate only the true kernel step into
+/// `cliff_ms` rather than dumping slope mismatch into a fake `T=16` cliff wall.
 pub const default_group_cost_policy: tp.contract.CostPolicy = .{
     .resident = .{
-        .base_ms = 20.0,
-        .row_ms = 0.7,
-        .draft_ms = 3.2,
+        .base_ms = 14.5,
+        .row_ms = 1.35,
+        .draft_ms = 2.7,
         .cliff_rows = 16,
         .outlier_cap_mult = 1.5,
         .plain_row_drift = 0.08,
@@ -280,7 +284,7 @@ pub const default_group_cost_policy: tp.contract.CostPolicy = .{
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
-    .stale_plain_rounds = 16,
+    .stale_plain_rounds = 8,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
 };
 
@@ -297,8 +301,9 @@ pub fn codecOf(config: *const Config) tp.CodecKind {
 }
 
 /// Exhaustive Hy4.1-Flash solo latency priors over `CodecKind × (G17 / SIMD) × TpWorld`.
-/// DFly2.1 drafter & LM head are `.rank0_local`, so `draft_ms` stays invariant across `tp_world`
-/// while `plain_ms` / `step_ms` scale down cleanly with TP.
+/// DFly2.1 drafter & LM head are `.rank0_local`: TP1 preserves the calibrated solo baseline
+/// (`draft_ms = 1.7`), while TP2+ carries the live 2x80c `insight spec` calibration (`draft_ms = 2.15`,
+/// invariant across distributed worlds) as `plain_ms` / `step_ms` scale down with TP.
 pub fn soloCostPriorsForWorld(
     codec: tp.CodecKind,
     has_g17: bool,
@@ -314,13 +319,14 @@ pub fn soloCostPriorsForWorld(
     return switch (codec) {
         .stq_trellis, .stq_pair1 => switch (tp_world) {
             .tp1 => .{ .plain_ms = 13.3, .step_ms = 1.60, .draft_ms = 1.7 },
-            .tp2 => .{ .plain_ms = 8.6, .step_ms = 0.95, .draft_ms = 1.7 },
-            .tp4, .tp8 => .{ .plain_ms = 6.2, .step_ms = 0.58, .draft_ms = 1.7 },
+            // Calibrated against live 2x80c Hy4.1-Flash STQ TP2 `insight spec` trace.
+            .tp2 => .{ .plain_ms = 13.29, .step_ms = 1.565, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .plain_ms = 9.5, .step_ms = 1.05, .draft_ms = 2.15 },
         },
         .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
             .tp1 => .{ .plain_ms = 15.5, .step_ms = 1.90, .draft_ms = 1.7 },
-            .tp2 => .{ .plain_ms = 10.0, .step_ms = 1.15, .draft_ms = 1.7 },
-            .tp4, .tp8 => .{ .plain_ms = 7.1, .step_ms = 0.70, .draft_ms = 1.7 },
+            .tp2 => .{ .plain_ms = 14.8, .step_ms = 1.75, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .plain_ms = 10.6, .step_ms = 1.18, .draft_ms = 2.15 },
         },
     };
 }
@@ -345,16 +351,23 @@ pub fn specProfileForDevice(
         p.resident.draft_ms = 4.2;
         break :blk p;
     } else blk: {
-        const base_row: struct { base_ms: f64, row_ms: f64 } = switch (tp_world) {
-            .tp1 => .{ .base_ms = 20.0, .row_ms = 0.70 },
-            .tp2 => .{ .base_ms = 12.8, .row_ms = 0.45 },
-            .tp4, .tp8 => .{ .base_ms = 9.2, .row_ms = 0.30 },
+        // TP2 resident priors align with live 2x80c Hy4.1-Flash STQ TP2 measurements:
+        // c=4 plain=16.1ms (plainAt(4)=16.0ms), draft=2.15ms (<0.20*plainAt(4)),
+        // within-verify marginal slope ~1.05 ms/row (matching TP2 VerifyCurve.marginalSlope).
+        const resident_timing: struct { base_ms: f64, row_ms: f64, draft_ms: f64 } = switch (tp_world) {
+            .tp1 => .{
+                .base_ms = default_group_cost_policy.resident.base_ms,
+                .row_ms = default_group_cost_policy.resident.row_ms,
+                .draft_ms = default_group_cost_policy.resident.draft_ms,
+            },
+            .tp2 => .{ .base_ms = 11.8, .row_ms = 1.05, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 0.80, .draft_ms = 2.15 },
         };
         break :blk .{
             .resident = .{
-                .base_ms = base_row.base_ms,
-                .row_ms = base_row.row_ms,
-                .draft_ms = 3.2,
+                .base_ms = resident_timing.base_ms,
+                .row_ms = resident_timing.row_ms,
+                .draft_ms = resident_timing.draft_ms,
                 .cliff_rows = 16,
                 .cliff_rows_2 = 32,
                 .rdma_zero_credit_max_rows = rdma_max_rows,
@@ -366,7 +379,7 @@ pub fn specProfileForDevice(
             .plain_row_drift = default_group_cost_policy.plain_row_drift,
             .require_measured_plain = true,
             .guard_sparse_verify = true,
-            .stale_plain_rounds = 16,
+            .stale_plain_rounds = default_group_cost_policy.stale_plain_rounds,
             .row_alpha = default_group_cost_policy.row_alpha,
         };
     };
@@ -484,14 +497,28 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
         try t.expect(d2.solo_priors.plain_ms > d4.solo_priors.plain_ms);
         try t.expect(d1.solo_priors.step_ms > d2.solo_priors.step_ms);
         try t.expect(d2.solo_priors.step_ms > d4.solo_priors.step_ms);
-        try t.expectEqual(d1.solo_priors.draft_ms, d2.solo_priors.draft_ms);
         try t.expectEqual(d2.solo_priors.draft_ms, d4.solo_priors.draft_ms);
         try t.expect(d1.cost_policy.resident.base_ms > d2.cost_policy.resident.base_ms);
         try t.expect(d2.cost_policy.resident.base_ms > d4.cost_policy.resident.base_ms);
+        try t.expect(d1.cost_policy.resident.row_ms > d2.cost_policy.resident.row_ms);
+        try t.expect(d2.cost_policy.resident.row_ms > d4.cost_policy.resident.row_ms);
+        try t.expectEqual(default_group_cost_policy.resident.base_ms, d1.cost_policy.resident.base_ms);
+        try t.expectEqual(default_group_cost_policy.resident.row_ms, d1.cost_policy.resident.row_ms);
+        try t.expectEqual(default_group_cost_policy.resident.draft_ms, d1.cost_policy.resident.draft_ms);
+        try t.expectApproxEqAbs(@as(f64, 14.5), d1.cost_policy.resident.base_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), d1.cost_policy.resident.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 2.7), d1.cost_policy.resident.draft_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 11.8), d2.cost_policy.resident.base_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.05), d2.cost_policy.resident.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 2.15), d2.cost_policy.resident.draft_ms, 1e-9);
         if (lc.want_codec == .stq_trellis) {
             try t.expectApproxEqAbs(@as(f32, 13.3), d1.solo_priors.plain_ms, 1e-6);
             try t.expectApproxEqAbs(@as(f32, 1.6), d1.solo_priors.step_ms, 1e-6);
             try t.expectApproxEqAbs(@as(f32, 1.7), d1.solo_priors.draft_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 13.29), d2.solo_priors.plain_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 1.565), d2.solo_priors.step_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 2.15), d2.solo_priors.draft_ms, 1e-6);
+            try t.expect(d2.solo_priors.draft_ms < 0.20 * d2.solo_priors.plain_ms);
         }
     }
 
@@ -506,6 +533,62 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
         try t.expectEqual(@as(usize, 80), s2.cost_policy.resident.rdma_zero_credit_max_rows);
         try t.expect(s1.solo_priors.plain_ms > s2.solo_priors.plain_ms);
     }
+}
+
+test "hy4 TP2 calibrated cost policy prevents fake T=16 cliff inflation and stays below short-draft clamp" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const group_policy = @import("../group_spec_policy.zig");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    const mc = try releaseModelConfig();
+    const tp2_policy = TpModelSpec.specProfile(&mc, .tp2).cost_policy;
+    var cal = group_policy.GroupCost.forLoad(tp2_policy, true);
+    var stale_pol = tp2_policy;
+    stale_pol.resident.row_ms = 0.45;
+    var stale = group_policy.GroupCost.forLoad(stale_pol, true);
+
+    // Cold-start TP2 draft_ms stays below the 0.20 * plainAt(4) short-draft clamp threshold.
+    try t.expect(!cal.allowShortDraftClamp(4));
+    try t.expectApproxEqAbs(@as(f64, 16.0), cal.plainAt(4), 1e-9);
+
+    // Under live 2x80c TP2 c=8 timings (plain=23.2ms, verify(24)=36.5ms, draft=3.0ms),
+    // calibrated row_ms=1.05 isolates only the true ~2ms kernel step instead of >7ms fake cliff.
+    cal.observePlain(8, 23.2);
+    stale.observePlain(8, 23.2);
+    for (0..6) |_| {
+        cal.observeVerify(8, 24, 36.5, 0.2, 3.0);
+        stale.observeVerify(8, 24, 36.5, 0.2, 3.0);
+    }
+    try t.expect(cal.cliff_ms < 3.5);
+    try t.expect(stale.cliff_ms > 7.0);
+    try t.expect(cal.cliff_ms + 4.0 < stale.cliff_ms);
+
+    // Predraft profitability and piecewise allocator accept live 66.3% TP2 acceptance and abort <20% acceptance.
+    const max_d: [8]usize = @splat(5);
+    const priors_66: [8]f32 = @splat(0.663);
+    const priors_15: [8]f32 = @splat(0.15);
+    const priors_19: [8]f32 = @splat(0.19);
+    try t.expect(group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_66, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+    try t.expect(!group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_15, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+    try t.expect(!group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_19, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    const p66 = [_]f32{ 0.663, 0.663, 0.663 };
+    const p15 = [_]f32{ 0.15, 0.15, 0.15 };
+    const p19 = [_]f32{ 0.19, 0.19, 0.19 };
+    const probs_66: [8][]const f32 = @splat(&p66);
+    const probs_15: [8][]const f32 = @splat(&p15);
+    const probs_19: [8][]const f32 = @splat(&p19);
+    var out: [8]usize = undefined;
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_66, &out);
+    for (out) |w| try t.expect(w >= 2);
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_15, &out);
+    try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_19, &out);
+    try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
 }
 
 test "hy4 MoeSharding expert_id shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
