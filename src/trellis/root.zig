@@ -326,6 +326,38 @@ const SPEC1_TABLE = ",\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f
 const PAIR1_TABLE = ",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"";
 const STD1_TABLE = ",\"codebook_table\":\"std1\",\"codebook_digest\":\"c5dba171\"";
 
+test "PAIR1 W18 v3 admits only stamped W18 at K2 through K5" {
+    const t = std.testing;
+    const v3 = comptime codebook_tables.lookup("pair1-w18-v3").?;
+    try t.expectEqualStrings(v3.digest, &codebook_tables.digestOfTable(v3));
+    const header = "{\"expert_quant\":{\"format\":\"stq\",\"codebook\":\"pair1\",\"codebook_table\":\"pair1-w18-v3\",\"codebook_digest\":\"";
+    const json = header ++ v3.digest ++ "\",\"window\":18,\"k\":";
+    const spec = try specFromConfigJson(t.allocator, json ++ "5}}");
+    const dec = format.Decode{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
+    try t.expect(dec.isPair1W18V3());
+    try dec.requireTable();
+    try dec.checkShardTable(v3.name, v3.digest);
+    try expectError(error.TrellisShardStampMismatch, dec.checkShardTable(null, null));
+    try expectError(error.TrellisShardStampMismatch, dec.checkShardTable(v3.name, "c089b4eb"));
+    try expectError(error.TrellisShardStampMismatch, dec.checkShardTable("pair1-w16-v1", v3.digest));
+    const old = format.Decode{ .codebook = .pair1, .window = .w18 };
+    try expectError(error.TrellisShardStampMismatch, old.checkShardTable(v3.name, v3.digest));
+    try old.checkShardTable(null, null);
+    try expectError(error.TrellisCodebookTableRateMissing, specFromConfigJson(t.allocator, json ++ "1.875}}"));
+    try expectError(error.TrellisCodebookTableRateMissing, specFromConfigJson(t.allocator, json ++ "5.125}}"));
+    try expectError(error.TrellisCodebookTableWindowMismatch, specFromConfigJson(t.allocator, header ++ v3.digest ++ "\",\"window\":16,\"k\":2}}"));
+    try expectError(error.TrellisCodebookTableWindowMismatch, specFromConfigJson(t.allocator, header ++ v3.digest ++ "\",\"window\":\"16+18\",\"k\":3}}"));
+    try expectError(error.TrellisCodebookTableDigestMismatch, specFromConfigJson(t.allocator, header ++ "c089b4eb\",\"window\":18,\"k\":3}}"));
+    for (16..129) |n| {
+        const rate: format.Rate = .{ .n = @intCast(n) };
+        const valid = n >= 32 and n <= 80 and n % 2 == 0;
+        try t.expectEqual(valid, rate.in(spec.rates));
+        try t.expectEqual(valid, dec.pairForRate(rate) != null);
+        try t.expectEqual(valid, format.int8WeightScale(dec, rate) != null);
+        try t.expectEqual(n >= 44 and n <= 64 and n % 2 == 0, old.pairForRate(rate) != null);
+    }
+}
+
 test "pair1-v2 reuses the middle rows and cannot be loaded as an inference pack" {
     const t = std.testing;
     const table = codebook_tables.lookup("pair1-v2") orelse return error.TestUnexpectedResult;

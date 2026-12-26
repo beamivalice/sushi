@@ -575,7 +575,7 @@ pub fn loadWeightsForConfigWithCatalogImpl(
             try pack_revision_mod.verify(io, allocator, catalog.dir_path, rev);
         }
     }
-    if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
+    if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
     if (config.expert_layout == .trellis_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateTrellisCatalog(catalog, allocator, config);
     const load_scope = try arch_cooler.WeightsScope.begin(config);
     defer load_scope.end();

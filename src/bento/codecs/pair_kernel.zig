@@ -42,7 +42,7 @@ pub const Shape = struct {
     ks: [8]u8,
     /// Cost slots per tile row: the most states any step has.
     sm: u32,
-    /// W16 below n24 fits one row. A barrier protects the reads before overwriting it.
+    /// W16 below n24 and W18 below n40 fit one row. A barrier protects the reads before overwriting it.
     cost_rows: u32,
     /// The pins live in device scratch when the threadgroup is full of costs.
     pins_device: bool,
@@ -66,7 +66,7 @@ pub fn isValidPlan(n: u32, policy: Plan) bool {
 pub fn isValidDensePlan(n: u32, policy: Plan, dec: format.Decode) bool {
     const plan = policy.effectiveForN(n);
     if (dec.pairForRate(.{ .n = n }) == null or dec.window.effectiveForRate(.{ .n = n }) != plan.window) return false;
-    if (plan.window != .w16 and !(plan.window == .w18 and n >= 44 and plan.table_rows == 0)) return false;
+    if (plan.window != .w16 and !(plan.window == .w18 and plan.table_rows == 0)) return false;
     if (plan.tiles == 0 or plan.threads < 32 or plan.threads > 1024) return false;
     if (!std.math.isPowerOfTwo(plan.threads)) return false;
     if (@as(u64, plan.tiles) * 32 > plan.threads) return false;

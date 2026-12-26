@@ -18,7 +18,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 | `src/trellis/sources/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
 | `src/trellis/pack.zig` | Std-only Trellis/STQ pack index helpers: tensor keys (`TRELLIS_PREFIXES`), bank completeness, tile order, `LayerGroups`, `groupedLayerSpans` |
 | `src/trellis/layout.zig` | Rate-group constants (`max_groups = 32`, `pad_prefix = "__pad__."`, `page = 16384`), `Name`, `Layout`, `tileMajor` / `tileMajorInverse` |
-| `src/trellis/sources/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
+| `src/trellis/sources/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `pair1-w18-v3`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
 | `src/trellis/sources/expert_trellis.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `TileOrder`, `Decode`, fixtures |
 | `src/trellis/host_side.zig`, `side_cache.zig` | Module-side host bridge (2 sides for Cooler/test) and per-side GPU/host cache (`dropAll`) |
 | `src/trellis/sources/` (`kernels_source_{f16,i8,fused}.zig`, `rate_groups_kernels.zig`, `project_rows_source.zig`, `*_source.zig`, `moe_i8.zig`, `kernel_helpers.zig`) | Zero-host `sushi_trellis_sources` module (zero `tensor_host` or arch imports, enforced by `scripts/lint/trellis_layer_import.zig`): F16/INT8/fused MSL sources, rate-group & dense-row templates, imported directly by `gen-metallib`, `metallib_resolve.o`, and `litegpu` |
@@ -98,25 +98,25 @@ Key policy constants and rules:
     `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`trellis_use_p2` cutoff `<= 44`), `n = 46..62`
     2-scalar + `rotate_up` + unmasked `c0`, and `n = 64` zero-shuffle 2-scalar, with constant-offset `extract_bits`,
     4-load-first hoisting, single-`if` tails, and a bank-free coalesced `PLANE` epilogue (`SGS > 4` uses `block2`).
-  - *Single-rate PAIR1 W18 GEMV:* The [synthetic benchmark](process-ubench.md) uses the ordered lane reader at
+  - *Single-rate PAIR1 W18 GEMV:* The runtime and [microbenchmark](process-ubench.md) share the ordered reader at
     K2 and K4.125 through K5. At K2 two lanes load the same 32-bit word. The even lane gets the preceding halfword
     from its neighbour. Above K4 each lane loads two adjacent words and sends the word its successor needs via
     `simd_shuffle_rotate_up`. Lane 31 supplies lane 0. Permuted dense readers and mixed rates keep their own paths.
-    These rates fall outside the v1 W18 pack range. Only the benchmark resolver admits the extra rows.
+    The `pair1-w18-v3` digest keys the kernel cache and selects the per-rate constants for both projections.
   - *simdgroup-matrix group:* 1–2 32-bit funnels split at the widest weight whose first codeword still fits.
   - *NAX fragment:* 1 funnel per weight quad (`> n50` reads 64 bits from 3 words; `nax_win2` uses two 32-bit funnels
     below `n64`; `n80` builds 4 pairs from 4 adjacent words via `nax_k5_frag`). PAIR1 at every 4-multiple rate
     `(N & 3) == 0` uses branch-free aligned `uint2` + scalar `uint` loads (`nax_wfrag_k` / `nax_wfrag_fc`).
 - **Codebook and window follow the model per dispatch:** `trellis.moe` calls `kernels.setDecodeParams` before each
   dispatch so multiple Trellis/STQ packs can coexist. Kernel slots key on `(codebook, window, table)`.
-  - `window`: absent = `16`; `8..16` for scalar codebooks; `16`, `18` (`n = 44..64`), or `"16+18"` (`W16` for `n < 48`,
+  - `window`: absent = `16`; `8..16` for scalar codebooks; `16`, `18` (`n = 44..64` on v1, `32..80` on W18 v3), or `"16+18"` (`W16` for `n < 48`,
     `W18` for `n = 48..64`) for `pair1`. Unrecognized windows refuse (`TrellisWindowUnsupported`).
   - `alpha` (`andonly` alias), `std1`, and `spec1` decode via `HashMask` (`mult`, `mask`, `scale = 4096`): `std1`/`spec1`
     look up `trellis_hash_row_at(N)` from the pack's table (`Decode.table`). Their `2^12` rescale is folded out of GEMV
     decodes (`trellis_decode2` divides it out; `trellis_out` reapplies it on the stored f32 sum — never after an f16 store).
     `trellis_pairh` (MMA operand) keeps the `2^12` so matrix units never see subnormals.
   - `pair1` decodes weights `2j` and `2j+1` from weight `2j+1`'s window (`cw.y`) using compile-time per-rate rows
-    (`trellis.pair1Pair`, `n = 24..64`). The `2^12` rescale folds like `std1`/`spec1`.
+    (`Decode.pairForRate`). The `2^12` rescale folds like `std1`/`spec1`.
   - Lane, one-row, cooperative-rows, and prefill-grid fast paths serve `Codebook.servesLaneFastPaths` (`mcg`, `alpha`,
     `std1`, `spec1`, `pair1`; `mul1` uses the generic reader).
 - **Shard validation:** `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.trellis_k4` packs ([pack-format](pack-format.md#the-shard-stamp)).

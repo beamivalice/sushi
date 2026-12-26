@@ -114,10 +114,10 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - `codebook`: `mul1`, `mcg`, `alpha` (fixed `HashMask`), `std1`, `spec1`, `pair1`. Any unknown name refuses
   (`ExpertLayoutUnsupported`).
 - `tile_order`: `"pair_major"` or absent (`TrellisTileOrderUnsupported` otherwise).
-- `window`: absent means `16`. Scalar codebooks admit `8..16`. `pair1` admits `16` (`n = 24..64`), `18` (`n = 44..64`),
+- `window`: absent means `16`. Scalar codebooks admit `8..16`. `pair1-w16-v1` admits `16` (`n = 24..64`), `18` (`n = 44..64`),
   or `"16+18"` (`W16` for `n = 24..46`, `W18` for `n = 48..64`; single-width shards stamp their physical width, mixed
   shards stamp `"16+18"` and widest `k`; re-encode older `16+18` packs that used W18 at `n = 44/46`). Unsupported
-  widths refuse (`TrellisWindowUnsupported`, never falling back to 16).
+  widths refuse (`TrellisWindowUnsupported`). `pair1-w18-v3` requires `18` at every rate.
 
 <a id="stq"></a>
 ### STQ: tabled codebooks (`src/trellis/sources/codebook_tables.zig`)
@@ -135,12 +135,17 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 | `spec1-w15` | `spec1` | any `8..16` | `16..128` (`K1..K8`) | `37f72431` | `2ac2594d` |
 | `spec1-w16` | `spec1` | any `8..16` | `16..128` (`K1..K8`) | `a8acacfc` | `753ffa03` |
 | `pair1-w16-v1` | `pair1` | `16`, `18`, `"16+18"` | `24..64` (`44..64` for `18`) | `c089b4eb` | — |
+| `pair1-w18-v3` | `pair1` | `18` | `32..80` (`K2..K5`) | `9ed5fd49` | — |
+
+For W18 v3, `expert_quant` and each routed expert shard's `__metadata__` must both name
+`codebook_table: "pair1-w18-v3"` and `codebook_digest: "9ed5fd49"`. A different table can decode
+the same bytes to different weights at the same rate. Sushi rejects missing or mismatched v3 stamps.
 
 - **Digest (`digestOf`):** first 8 lowercase hex digits of SHA-256 over lines `<n>,<c0>,...,\n` (8-hex-digit constants,
   ascending even `n`).
 - **Decode:** `std1`/`spec1` hash one codeword (`p = cw * mult`, add the two f16 halves of `p & mask` in f16, scale by
   `4096`; `std1` uses `0x840C1F37`/`0x8FFE8FD0` at every rate). `pair1` decodes weights `2j` and `2j+1` from weight
-  `2j+1`'s window with `(mult, rot, mask0, mask1)` (`pair1Pair`).
+  `2j+1`'s window with `(mult, rot, mask0, mask1)` (`Decode.pairForRate`).
 - **Refusals (`codebook_tables.resolve`):** `TrellisCodebookTableUnknown` (missing/unknown table, incl. removed
   `*-partial`), `TrellisCodebookTableDigestMismatch`, `TrellisCodebookTableWindowMismatch`,
   `TrellisCodebookTableCodebookMismatch`, `TrellisCodebookTableRateMissing`, `TrellisCodebookTableUndecodable`,

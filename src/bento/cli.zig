@@ -342,8 +342,8 @@ pub const USAGE_PACK =
     \\  --model <dir>         source checkpoint directory
     \\  --out <dir>           new pack directory; refused when it already holds
     \\                        files, except with --resume
-    \\  --experts-k <K>       routed-expert rate in bits per weight, 1.5 to 4 for
-    \\                        pair1 (up to 8 for spec1) in steps of 0.125 (default
+    \\  --experts-k <K>       routed-expert rate in bits per weight, 1.5 to 4 for v1,
+    \\                        2 to 5 for W18 v3, up to 8 for spec1, in 0.125 steps (default
     \\                        2.5); with --rate-plan, the rate of every layer the
     \\                        plan does not name
     \\  --rate-plan <file>    per-expert gate/up and down rates per layer (JSON);
@@ -354,7 +354,7 @@ pub const USAGE_PACK =
     \\                        decodes two weights from one codeword
     \\  --expert-codebook-table <name>
     \\                        named codebook table: pair1-w16-v1 (default for
-    \\                        pair1), spec1-w16, or spec1-w15
+    \\                        pair1), pair1-w18-v3, spec1-w16, or spec1-w15
     \\  --trunk-codebook <name>
     \\                        with --trunk stq, the trunk and lm_head codec:
     \\                        spec1 (default, the only one the trunk serves)
@@ -373,13 +373,13 @@ pub const USAGE_PACK =
     \\                        testing with identity Hessians
     \\  --drafter-experts-k <K>
     \\                        DeepSeek-V4.1 only: the rate of DSpark's routed
-    \\                        experts, 1.5 to 4 in steps of 0.125 (default 2)
+    \\                        experts on the same PAIR1 table (default 2)
     \\  --vision-codec <fast8|bf16>
     \\                        Hy4.1-Flash only: ViT linear projection codec (default fast8)
     \\  --engram-codec <sym_i8|bf16>
     \\                        Hy4.1-Flash only: Engram table codec (default sym_i8)
     \\  --window <n>          trellis search window, 12 to 16 (default 16)
-    \\  --pair1-window <16|18|16+18|auto>  18 requires pair1 at K2.75–4
+    \\  --pair1-window <16|18|16+18|auto>  W18 uses K2.75..4 on v1, K2..5 on v3
     \\  --calib <file>        calibration text (default: a built-in 64k-token mix
     \\                        of prose and code)
     \\  --calib-tokens <n>    calibration tokens, at least 2048 (default 65536)
@@ -464,9 +464,9 @@ pub const USAGE_QUANT =
     \\  --out <file|dir>        output .safetensors file or directory
     \\  --k <K>                 bits per weight in 0.125 steps (default 4), spec1 1.5 to 8, pair1 1 to 5
     \\  --codebook <name>       spec1 (default) or pair1 (stq- prefix accepted)
-    \\  --codebook-table <name> spec1-w16, spec1-w15, pair1-v2 (PAIR1 default), or pair1-w16-v1
+    \\  --codebook-table <name> spec1-w16, spec1-w15, pair1-v2 (PAIR1 default), pair1-w16-v1, or pair1-w18-v3
     \\  --window <12..16>       trellis window (default 16)
-    \\  --pair1-window <16|18|16+18|auto>   v2 defaults to auto (W18 from K3), W18 starts at K2.75
+    \\  --pair1-window <16|18|16+18|auto>   v2 defaults to auto (W18 from K3), v3 requires W18
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pair1-i8-aware <mode> PAIR1 search objective: blend (default), pure, or off
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
@@ -1647,10 +1647,14 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (o.out.len == 0) return error.MissingOut;
     if (pair_flag and o.expert_codebook != .pair1) return error.BadFlagValue;
     if (o.expert_codebook == .pair1) {
-        if (o.window_given and o.window != .w16 and o.window != .w18 and o.window != .w16_18) return error.Pair1WindowNot16;
-        if (o.window == .w18 and o.experts_n < 44) return error.Pair1RateUnsupported;
-        if (format.pair1Pair(.{ .n = o.experts_n }) == null) return error.Pair1RateUnsupported;
-        if (o.expert_codebook_table == null) o.expert_codebook_table = codebook_tables.lookup("pair1-w16-v1");
+        const table = o.expert_codebook_table orelse codebook_tables.lookup("pair1-w16-v1").?;
+        if (table.codebook != .pair1) return error.CodebookTableMismatch;
+        if (!o.window_given) o.window = table.window;
+        if (!table.admits(o.window)) return error.Pair1WindowNot16;
+        o.expert_codebook_table = table;
+        const dec = format.Decode{ .codebook = .pair1, .window = o.window, .table = codebook_tables.index(table) };
+        if (!encode.pairSearchable(dec, .{ .n = o.experts_n })) return error.Pair1RateUnsupported;
+        if (o.drafter_experts_n) |n| if (!encode.pairSearchable(dec, .{ .n = n })) return error.Pair1DrafterRateUnsupported;
     } else if (o.expert_codebook == .spec1) {
         if (o.window == .w18 or o.window == .w16_18) return error.BadFlagValue;
         if (!o.window_given) o.window = if (o.expert_codebook_table) |t| t.window else .w16;
@@ -1660,7 +1664,9 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     } else {
         return error.BadFlagValue;
     }
-    if (o.drafter_experts_n) |n| if (format.pair1Pair(.{ .n = n }) == null or (o.window == .w18 and n < 44)) return error.Pair1DrafterRateUnsupported;
+    if (o.expert_codebook != .pair1) {
+        if (o.drafter_experts_n) |n| if (format.pair1Pair(.{ .n = n }) == null) return error.Pair1DrafterRateUnsupported;
+    }
     if (o.expert_codebook_table) |t| {
         if (t.codebook != o.expert_codebook) return error.CodebookTableMismatch;
     } else if (encode.needsTable(o.expert_codebook)) return error.CodebookTableMismatch;
@@ -1736,9 +1742,9 @@ fn argMessage(err: ArgError) []const u8 {
         error.TrunkKNeedsStq => "--trunk-k needs --trunk stq",
         error.TrunkCodebookUnsupported => "the STQ trunk rounds only with codebook spec1",
         error.TrunkCodebookTableUnsupported => "the STQ trunk rounds only with table spec1-w15",
-        error.Pair1WindowNot16 => "PAIR1 requires window 16, 18 (K2.75–4), or 16+18 (auto)",
-        error.Pair1RateUnsupported => "PAIR1 has no table row at this rate (valid range: 1.5..4 in 0.125 steps)",
-        error.Pair1DrafterRateUnsupported => "PAIR1 has no table row at this --drafter-experts-k (valid range: 1.5..4 in 0.125 steps)",
+        error.Pair1WindowNot16 => "PAIR1 requires a window supported by the table (v3 requires 18)",
+        error.Pair1RateUnsupported => "PAIR1 has no row for this rate and window",
+        error.Pair1DrafterRateUnsupported => "PAIR1 has no row for this --drafter-experts-k and window (v1 K1.5..4, v3 K2..5)",
         error.CalibWindowsMissing => "--calib-ids and --calib-windows go together",
         error.FisherSourceRequired => "--fisher-power and --fisher-max-ratio require --fisher-dir or --fisher-swiglu",
         error.FisherDirectoryRequired => "--fisher-down-only requires --fisher-dir",
@@ -1750,8 +1756,8 @@ fn argMessage(err: ArgError) []const u8 {
 fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
     if (err == error.Pair1RateUnsupported) {
         return switch (sub) {
-            .quant => "PAIR1 has no row for this --k and window (v2 K1..5 with auto, v1 K1.5..4)",
-            .pack => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
+            .quant => "PAIR1 has no row for this --k and window (v2 K1..5 with auto, v1 K1.5..4, v3 K2..5)",
+            .pack => "PAIR1 has no row for this --experts-k and window (v1 K1.5..4, v3 K2..5)",
             else => argMessage(err),
         };
     }
@@ -2050,6 +2056,10 @@ fn unhonoredFlag(opts: PackOptions, arch: source.Arch) ?[]const u8 {
     };
     if (arch != .qwen4_exp) for (calib_flags) |f| if (f.given) return driverFlagRefusal(f.name);
     if (arch == .qwen4_exp and opts.trunk == .stq) {
+        // This route copies the source experts and only rounds the trunk.
+        if (opts.expert_codebook_table) |table| {
+            if (table.codebook == .pair1 and table.window == .w18) return "FlagUnsupported (--expert-codebook-table pair1-w18-v3 cannot change the experts copied by --trunk stq)";
+        }
         const stq_unhonored = [_]DriverFlag{
             .{ .name = "--rate-plan", .given = opts.rate_plan.len != 0 },
             .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 },
@@ -2288,6 +2298,7 @@ fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.I
         .drafter_rate = rates.drafter,
         .drafter_experts_rate = rates.drafter_experts,
         .expert_window = opts.window,
+        .expert_table = codebook_tables.index(opts.expert_codebook_table.?),
     }, .{ .write = progress }) catch |err| {
         printConvertError(err, "deepseek_v41");
         return err;
@@ -3504,4 +3515,28 @@ test "convert cli: pair1-v2 defaults for standalone tensors and mixed-rate rules
     try expectError(error.Pair1RateUnsupported, parseArgs(&(v2 ++ [_][]const u8{ "--k", "2.625", "--pair1-window", "18" }), null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--k", "1.125" }, null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "a", "--out", "b", "--expert-codebook", "pair1", "--expert-codebook-table", "pair1-v2" }, null));
+}
+
+test "convert cli: pair1-w18-v3 is explicit in quant and pack" {
+    const t = std.testing;
+    const quant = [_][]const u8{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--codebook-table", "pair1-w18-v3" };
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    const pack_v3 = base ++ [_][]const u8{ "--expert-codebook-table", "pair1-w18-v3" };
+    for ([_][]const u8{ "2", "2.375", "5" }) |k| {
+        const q = (try expectParse(&(quant ++ [_][]const u8{ "--k", k }))).quant.stq;
+        try t.expectEqual(format.Window.w18, q.dec.window);
+        const p = try expectPack(&(pack_v3 ++ [_][]const u8{ "--experts-k", k }));
+        try t.expectEqual(format.Window.w18, p.window);
+        try t.expectEqualStrings("pair1-w18-v3", p.expert_codebook_table.?.name);
+    }
+    const trunk_only = try expectPack(&(pack_v3 ++ [_][]const u8{ "--trunk", "stq", "--trunk-from", "old" }));
+    const refused = archRefusal(trunk_only, .qwen4_exp) orelse return error.TestUnexpectedResult;
+    try t.expect(std.mem.indexOf(u8, refused, "--expert-codebook-table") != null);
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--pair1-window", "18" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(pack_v3 ++ [_][]const u8{ "--experts-k", "1.875" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(pack_v3 ++ [_][]const u8{ "--experts-k", "5.125" }), null));
+    for ([_][]const u8{ "16", "auto", "16+18" }) |win| {
+        try expectError(error.Pair1WindowNot16, parseArgs(&(pack_v3 ++ [_][]const u8{ "--pair1-window", win }), null));
+        try expectError(error.Pair1WindowNot16, parseArgs(&(quant ++ [_][]const u8{ "--pair1-window", win }), null));
+    }
 }

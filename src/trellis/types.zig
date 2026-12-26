@@ -276,7 +276,7 @@ pub fn parseQuantBlock(block: std.json.Value) !Spec {
         return .{ .rate = rate, .codebook = codebook, .window = window };
     }
     const table = try codebook_tables.resolve(block.object, codebook, window);
-    const rates = if (window == .w18) table.rates() & (~@as(u128, 0) << 22) else table.rates();
+    const rates = if (window == .w18 and table.window != .w18) table.rates() & (~@as(u128, 0) << 22) else table.rates();
     if (!rate.in(rates)) return error.TrellisCodebookTableRateMissing;
     return .{ .rate = rate, .codebook = codebook, .window = window, .rates = rates, .table = codebook_tables.index(table) };
 }

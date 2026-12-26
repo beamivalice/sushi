@@ -30,10 +30,11 @@ pub const CodecMeta = struct {
         return .{
             .cb = dec.codebook,
             .win = dec.window,
-            .digest = if (dec.codebook.tabledHashMask())
-                (if (dec.table) |ti| (if (ti < tables.tables.len) tables.tables[ti].digest else null) else null)
-            else
-                null,
+            .digest = blk: {
+                // An invalid explicit table must never become implicit PAIR1 v1.
+                dec.requireTable() catch break :blk if (dec.codebook == .pair1) "" else null;
+                break :blk if (dec.usesTableKey()) tables.tables[dec.table.?].digest else null;
+            },
             .fold_out = fold_out,
         };
     }
@@ -135,12 +136,33 @@ fn cbKindInt(cb: format.Codebook) i32 {
 
 const HashMaskPair = struct { mult: u32, mask: u32 };
 
+fn pairDecode(meta: CodecMeta) ?format.Decode {
+    if (meta.cb != .pair1) return null;
+    const dig = meta.digest orelse return .{ .codebook = .pair1, .window = meta.win };
+    if (meta.win != .w18 or !std.mem.eql(u8, dig, tables.tables[common.w18_v3.table.?].digest)) return null;
+    return common.w18_v3;
+}
+
+fn pairRow(meta: CodecMeta, n: u32) ?format.Pair {
+    const dec = pairDecode(meta) orelse return null;
+    return dec.pairForRate(.{ .n = n });
+}
+
+fn admittedSingleRate(meta: CodecMeta, n: u32) bool {
+    if (meta.cb == .pair1) return pairRow(meta, n) != null;
+    return n >= format.Rate.min_n and n <= format.Rate.max_n and (n & 1) == 0;
+}
+
+fn mixedRates(meta: CodecMeta) *const [common.served_scalar_rates.len]i32 {
+    if (meta.cb == .pair1 and meta.digest != null) return &common.served_w18_rates;
+    return &common.served_scalar_rates;
+}
+
 fn lookupSingleHashMask(meta: CodecMeta, n: u32) ?HashMaskPair {
     if ((meta.win == .w18 or meta.win == .w16_18) and meta.cb != .pair1) return null;
-    if (meta.cb == .pair1 and meta.win == .w18 and n < 44) return null;
     switch (meta.cb) {
         .mul1, .mcg => return .{ .mult = 0, .mask = 0 },
-        .pair1 => return if (format.pair1Pair(.{ .n = n }) != null) .{ .mult = 0, .mask = 0 } else null,
+        .pair1 => return if (pairRow(meta, n) != null) .{ .mult = 0, .mask = 0 } else null,
         .alpha => {
             const hm = format.Codebook.alpha.hashMask().?;
             return .{ .mult = hm.mult, .mask = hm.mask };
@@ -160,7 +182,8 @@ fn lookupSingleHashMask(meta: CodecMeta, n: u32) ?HashMaskPair {
 
 fn lookupMixedTableId(meta: CodecMeta) ?i32 {
     switch (meta.cb) {
-        .mul1, .mcg, .pair1, .alpha => return 0,
+        .mul1, .mcg, .alpha => return 0,
+        .pair1 => return if ((pairDecode(meta) orelse return null).isPair1W18V3()) common.w18_table_id else 0,
         .spec1 => {
             const dig = meta.digest orelse return null;
             if (std.mem.eql(u8, dig, "37f72431")) return 1; // spec1-w15
@@ -215,8 +238,7 @@ fn appendPrimaryPair(out: *Resolved, meta: CodecMeta, n: u32, pair: format.Pair)
 fn appendPrimarySingleCodec(out: *Resolved, meta: CodecMeta, n: u32, hm: HashMaskPair) bool {
     if ((meta.win == .w18 or meta.win == .w16_18) and meta.cb != .pair1) return false;
     if (meta.cb == .pair1) {
-        if (meta.win == .w18 and n < 44) return false;
-        const pair = format.pair1Pair(.{ .n = n }) orelse return false;
+        const pair = pairRow(meta, n) orelse return false;
         return appendPrimaryPair(out, meta, n, pair);
     }
     if (!appendFcBool(out, common.fc_a_is_pair1, false)) return false;
@@ -232,8 +254,7 @@ fn appendPrimarySingleCodec(out: *Resolved, meta: CodecMeta, n: u32, hm: HashMas
 fn appendSecondaryCodec(out: *Resolved, b_meta: CodecMeta, b_n: u32) bool {
     if ((b_meta.win == .w18 or b_meta.win == .w16_18) and b_meta.cb != .pair1) return false;
     if (b_meta.cb == .pair1) {
-        if (b_meta.win == .w18 and b_n < 44) return false;
-        const pair = format.pair1Pair(.{ .n = b_n }) orelse return false;
+        const pair = pairRow(b_meta, b_n) orelse return false;
         if (!appendFcBool(out, common.fc_b_is_pair1, true)) return false;
         if (!appendFcU32(out, common.fc_b_pair1_rot, pair.rot)) return false;
         if (!appendFcU32(out, common.fc_b_win_mask, b_meta.win.effectiveForRate(.{ .n = b_n }).mask())) return false;
@@ -389,8 +410,8 @@ fn rateBit(slice: []const i32, n: u32) ?u32 {
 }
 
 fn validRateMask(mask: u32, meta: CodecMeta) bool {
-    const rates = &common.served_scalar_rates;
-    comptime std.debug.assert(rates.len <= 32);
+    const rates = mixedRates(meta);
+    comptime std.debug.assert(common.served_scalar_rates.len <= 32);
     const all_bits: u32 = @truncate((@as(u64, 1) << rates.len) - 1);
     if ((mask & ~all_bits) != 0) return false;
     var rem = mask;
@@ -409,10 +430,10 @@ fn validClassRateMasks(masks: ClassRateMasks, meta: CodecMeta, is_down: bool) bo
 }
 
 /// Verifies every `_<g>x<u>` class token in `s` uses rates covered by both the unified mixed-rate switch
-/// (`served_scalar_rates`) and `meta`'s codebook table, returning
+/// and `meta`'s codebook table, returning
 /// bitmasks of active gate/down (`g`) and up (`u`) rate indices for PSO DCE.
 fn parseClassRateMasks(s: []const u8, meta: CodecMeta) ?ClassRateMasks {
-    const rates: []const i32 = &common.served_scalar_rates;
+    const rates = mixedRates(meta);
     var it = std.mem.splitScalar(u8, s, '_');
     var saw_any = false;
     var masks: ClassRateMasks = .{ .g = 0, .u = 0 };
@@ -667,7 +688,7 @@ pub fn resolveFusedFzTyped(
 ) bool {
     if (q.resident and !hasResidentArgs(targs)) return false;
     if (!validClassRateMasks(q.rate_masks, q.a_codec, q.is_down)) return false;
-    if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
+    if (!admittedSingleRate(q.b_codec, q.b_rate_n)) return false;
     if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
 
     const a_tid = lookupMixedTableId(q.a_codec) orelse return false;
@@ -842,7 +863,7 @@ pub fn resolveFoldTyped(
         const nhw_i = common.findIntTarg(targs, "NHW") orelse return false;
         if (nhw_i <= 0) return false;
         a_nhw = @intCast(nhw_i);
-        if (!common.admittedSingleRate(q.a_codec.cb, a_nhw)) return false;
+        if (!admittedSingleRate(q.a_codec, a_nhw)) return false;
         a_hm_single = lookupSingleHashMask(q.a_codec, a_nhw) orelse return false;
     }
 
@@ -860,7 +881,7 @@ pub fn resolveFoldTyped(
         if (s_idim <= 0 or s_odim <= 0 or s_nsplit <= 0 or @rem(s_idim, 128) != 0 or @rem(s_odim, 128) != 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
         const s_chunk = common.findIntTarg(targs, "S_CHUNK") orelse return false;
         if (s_chunk < 128 or @rem(s_chunk, 128) != 0 or @as(i64, s_rows) * @as(i64, s_chunk) > common.tg_caps.rows_prep_halves) return false;
-        if (!common.admittedSingleRate(q.b_codec.cb, q.b_rate_n)) return false;
+        if (!admittedSingleRate(q.b_codec, q.b_rate_n)) return false;
         if (common.findIntTarg(targs, "S_NHW") != @as(i32, @intCast(q.b_rate_n))) return false;
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}{s}", .{
             prefix,
@@ -908,18 +929,6 @@ fn resolveSingleRate(
     return resolveSingleRateTyped(.{ .base = parsed.base, .codec = parsed.meta }, inputs, out_dtypes, targs, out);
 }
 
-// Only sushi-ubench can request the two synthetic GEMV projections. The pack,
-// mixed-rate and dense resolvers keep their normal window and table checks.
-fn benchW18Pair(q: SingleRateQuery, n: u32) ?format.Pair {
-    if (q.codec.cb != .pair1 or q.codec.win != .w18 or q.codec.digest != null) return null;
-    if (!std.mem.eql(u8, q.base, "sushi_trellis_pair_gemv") and
-        !std.mem.eql(u8, q.base, "sushi_trellis_k4_down_fused")) return null;
-    // K2 measures the original row with a wider reader. There is no W18 K2 pack.
-    if (n == 32) return format.pair1Pair(.{ .n = n });
-    const v2: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-v2") };
-    return v2.pairForRate(.{ .n = n });
-}
-
 /// Direct typed resolver for single-rate EXL3 kernels (`sushi_trellis_*`, `sushi_lane_*`, `sushi_down_*`, `sushi_prefill_grid_transpose`).
 pub fn resolveSingleRateTyped(
     q: SingleRateQuery,
@@ -932,8 +941,7 @@ pub fn resolveSingleRateTyped(
     const nhw_i = common.findIntTarg(targs, "NHW") orelse return false;
     if (nhw_i < format.Rate.min_n or nhw_i > format.Rate.max_n or (nhw_i & 1) != 0) return false;
     const nhw: u32 = @intCast(nhw_i);
-    const pair = if (custom.pair1_w18_bench) benchW18Pair(q, nhw) else null;
-    const hm: HashMaskPair = if (pair != null) .{ .mult = 0, .mask = 0 } else lookupSingleHashMask(parsed.meta, nhw) orelse return false;
+    const hm = lookupSingleHashMask(parsed.meta, nhw) orelse return false;
 
     const mapped_base: []const u8 = if (std.mem.eql(u8, parsed.base, "sushi_trellis_rows_columns")) blk: {
         if (!hasResidentArgs(targs)) return false;
@@ -1114,9 +1122,7 @@ pub fn resolveSingleRateTyped(
 
     if (!matched) return false;
 
-    if (pair) |row| {
-        if (!appendPrimaryPair(out, parsed.meta, nhw, row)) return false;
-    } else if (!appendPrimarySingleCodec(out, parsed.meta, nhw, hm)) return false;
+    if (!appendPrimarySingleCodec(out, parsed.meta, nhw, hm)) return false;
     return sortAndFinalize(out);
 }
 
@@ -1896,6 +1902,45 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
     try t.expectEqualStrings(fold_str.fnName(), fold_typ.fnName());
     try t.expectEqualStrings(fold_str.hashKey(), fold_typ.hashKey());
 
+    // V3 uses one digest for both projections, with separate rows and FC assignments.
+    const v3 = CodecMeta.fromDecode(common.w18_v3, true);
+    const tag = "_t" ++ tables.tables[common.w18_v3.table.?].digest;
+    const v3_masks = parseClassRateMasks("32x66_78x80", v3).?;
+    try t.expect(resolve("sushi_trellis_rg_pair_prepared_pair1_w18_g2" ++ tag ++ "_32x66_78x80_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_str));
+    try t.expect(resolveMixedRgTyped(.{
+        .kind = "pair_prepared",
+        .codec = v3,
+        .group = 2,
+        .tile_major = true,
+        .rate_masks = v3_masks,
+    }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_typ));
+    try t.expectEqualStrings(rg_str.hashKey(), rg_typ.hashKey());
+    try t.expect(resolve("sushi_trellis_fz_pair_pair1_w18" ++ tag ++ "_spair1_w18_n64" ++ tag ++ "_32x66_78x80_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_str));
+    try t.expect(resolveFusedFzTyped(.{
+        .is_down = false,
+        .a_codec = v3,
+        .b_codec = v3,
+        .b_rate_n = 64,
+        .group = 2,
+        .tile_major = true,
+        .b_mode = .shared_rows,
+        .rate_masks = v3_masks,
+    }, &fz_in, &fz_outs, &fz_args, &fz_typ));
+    try t.expectEqualStrings(fz_str.hashKey(), fz_typ.hashKey());
+    try t.expect(!resolve("sushi_trellis_fz_pair_pair1_w18" ++ tag ++ "_spair1_w18_n64_t00000000_32x66_78x80_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_str));
+    try t.expect(resolve("sushi_gated_fold_pair_pair1_w18" ++ tag ++ "_tr_simd_pair1_w18_n80_80" ++ tag, &fold_in, &fold_outs, &fold_args, &fold_str));
+    try t.expect(resolveFoldTyped(.{
+        .mixed = false,
+        .kind = .pair,
+        .a_codec = v3,
+        .has_tr = true,
+        .tr_simd = true,
+        .b_codec = v3,
+        .b_rate_n = 80,
+    }, &fold_in, &fold_outs, &fold_args, &fold_typ));
+    try t.expectEqualStrings(fold_str.hashKey(), fold_typ.hashKey());
+    try t.expect(!resolve("sushi_gated_fold_pair_pair1_w18_t00000000_tr_simd_pair1_w18_n80_80" ++ tag, &fold_in, &fold_outs, &fold_args, &fold_str));
+
     // 5. Typed query edge guards: OOB decode table index, zero rate_masks.g, invalid clamp_limit/tile_major.
     const oob_meta = CodecMeta.fromDecode(.{ .codebook = .spec1, .window = .w15, .table = 255 }, true);
     try t.expect(oob_meta.digest == null);
@@ -2445,21 +2490,61 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
     try t.expect(resolve("sushi_trellis_resident_gemm_kpar_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
 }
 
-test "PAIR1 W18 synthetic GEMV rows stay separate from pack admission" {
+test "PAIR1 W18 v3 resolves the exact row for both projections and mixed masks" {
     const t = std.testing;
-    const meta: CodecMeta = .{ .cb = .pair1, .win = .w18 };
-    const v2: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-v2") };
-    for ([_][]const u8{ "sushi_trellis_pair_gemv", "sushi_trellis_k4_down_fused" }) |base| {
-        const q: SingleRateQuery = .{ .base = base, .codec = meta };
-        try t.expectEqual(format.pair1Pair(.{ .n = 32 }), benchW18Pair(q, 32));
-        for ([_]u32{ 30, 34, 42, 65, 79, 82 }) |n| try t.expect(benchW18Pair(q, n) == null);
-        var n: u32 = 44;
-        while (n <= 80) : (n += 2) {
-            const expected = v2.pairForRate(.{ .n = n }).?;
-            try t.expectEqual(expected, benchW18Pair(q, n).?);
+    const meta = CodecMeta.fromDecode(common.w18_v3, true);
+    const table = tables.tables[common.w18_v3.table.?];
+    const inputs = [_]RuntimeInput{.{ .name = "trellis", .dtype = .uint16 }};
+    const base = "sushi_trellis_trunk_dense_nax";
+    try t.expectEqualStrings(table.digest, meta.digest.?);
+    try t.expectEqual(common.w18_table_id, lookupMixedTableId(meta).?);
+    var bits: u32 = 0;
+    for (table.rows, 0..) |row, i| {
+        const n = table.rateOf(i).n;
+        const args = [_]RuntimeTarg{
+            .{ .name = "NHW", .value = .{ .int = @intCast(n) } },
+            .{ .name = "IDIM", .value = .{ .int = 5120 } },
+            .{ .name = "ODIM", .value = .{ .int = 1024 } },
+        };
+        var named: Resolved = .{};
+        var typed: Resolved = .{};
+        try t.expect(resolve(base ++ "_pair1_w18_t" ++ table.digest, &inputs, &.{.float16}, &args, &named));
+        try t.expect(resolveSingleRateTyped(.{ .base = base, .codec = meta }, &inputs, &.{.float16}, &args, &typed));
+        try t.expectEqualStrings(named.hashKey(), typed.hashKey());
+        try t.expect(appendSecondaryCodec(&typed, meta, n));
+        const a = [_]u32{ common.fc_pair1_mult, common.fc_pair1_rot, common.fc_pair1_mask0, common.fc_pair1_mask1 };
+        const b = [_]u32{ common.fc_b_pair1_mult, common.fc_b_pair1_rot, common.fc_b_pair1_mask0, common.fc_b_pair1_mask1 };
+        for (a, b, row) |primary, secondary, value| {
+            var count: usize = 0;
+            for (typed.ints[0..typed.n_ints]) |fc| {
+                if (fc.index == primary or fc.index == secondary) {
+                    try t.expectEqual(value, @as(u32, @bitCast(fc.value)));
+                    count += 1;
+                }
+            }
+            try t.expectEqual(2, count);
         }
-        try t.expect(benchW18Pair(.{ .base = base, .codec = .{ .cb = .pair1, .win = .w16 } }, 80) == null);
+        const bit = rateBit(mixedRates(meta), n).?;
+        try t.expect(bits & bit == 0);
+        bits |= bit;
+        try t.expect(validClassRateMasks(.{ .g = bit, .u = bit }, meta, false));
     }
-    try t.expect(benchW18Pair(.{ .base = "sushi_trellis_rows", .codec = meta }, 80) == null);
-    for ([_]u32{ 32, 66, 80 }) |n| try t.expect(lookupSingleHashMask(meta, n) == null);
+    try t.expectEqual(25, @popCount(bits));
+    for ([_]u32{ 16, 26, 30, 33, 79, 82 }) |n| try t.expect(lookupSingleHashMask(meta, n) == null);
+    for ([_]CodecMeta{
+        .{ .cb = .pair1, .win = .w18, .digest = "00000000" },
+        .{ .cb = .pair1, .win = .w16, .digest = table.digest },
+        .{ .cb = .pair1, .win = .w16_18, .digest = table.digest },
+        CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-v2") }, true),
+        CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w18, .table = 255 }, true),
+    }) |bad| {
+        var out: Resolved = .{};
+        try t.expect(lookupSingleHashMask(bad, 48) == null);
+        try t.expect(lookupMixedTableId(bad) == null);
+        try t.expect(!appendSecondaryCodec(&out, bad, 48));
+        try t.expect(parseClassRateMasks("48x48", bad) == null);
+    }
+    const legacy = CodecMeta.fromDecode(.{ .codebook = .pair1, .window = .w18 }, true);
+    for ([_]u32{ 32, 42, 66, 80 }) |n| try t.expect(lookupSingleHashMask(legacy, n) == null);
+    try t.expectEqual(format.pair1Pair(.{ .n = 48 }), pairRow(legacy, 48));
 }

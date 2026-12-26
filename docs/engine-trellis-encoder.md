@@ -35,8 +35,8 @@ the Metal kernel's arithmetic (f32 squared error, f16 path costs) and matches th
 code-for-code at every admitted rate and window; every packed tile decodes to the exact values the search scored.
 
 - SPEC1 (`spec1-w15` and `spec1-w16`) supports even `n = 24..128` at windows `12..16`. For PAIR1, standalone
-  [tensor quantization](usage-stq.md#pair1-tables) defaults to `pair1-v2` at even `n = 16..80`. The model pack
-  contract remains `pair1-w16-v1` at even `n = 24..64`.
+  [tensor quantization](usage-stq.md#pair1-tables) defaults to `pair1-v2` at even `n = 16..80`. Model packs
+  default to `pair1-w16-v1` at even `n = 24..64`. Explicit `pair1-w18-v3` supports even `n = 32..80`.
 - **Threadgroup sizing:** `spec1_kernel.planFor` starts from `cap_in = 1024` threads/TG and clamps against the compiled
   Metal pipeline's `max_threads` (`MTLComputePipelineState.maxTotalThreadsPerThreadgroup` in `metal_ctx.zig`), dropping
   1024-thread single-cost plans to 256-thread plans on narrower GPUs while producing identical codes. When the carried
@@ -58,8 +58,9 @@ steps per tile) with a 16-bit (or 18-bit) window state:
   host decoder weights.
 
 The host stores the winning branch in a `u16` because K5 has 1,024 choices. The predecessor is `cw >> kc` even
-when consecutive steps add more bits than the window holds. The new rows at `n = 16..24` and `48..80` use the
-two-pass Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
+when consecutive steps add more bits than the window holds. At W18, `n = 32..38` needs 16,384 states. One f16 cost row fills 32 KiB. Each lane reads its predecessors
+before the group overwrites that row. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
+Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
 map NaN to zero. With decoded weights below four in magnitude, the worst path costs at most
 `256 × (11 + 4)² = 57,600` before rounding. This keeps a spike from saturating every f16 path.
 Reported reconstruction error still uses the original input.

@@ -1194,16 +1194,32 @@ pub const decode_chain: report.Bench = .{
     .run = runDecodeChain,
 };
 
-/// Single-token PAIR1 only. K2 is a reader probe with the original K2 row.
+pub const pair1_w16_decode: report.Bench = .{
+    .name = "shared.pair1_w16_decode",
+    .scope = .shared,
+    .what = "Single-token PAIR1 W16 GEMV chain on synthetic Flash-Next tensors (pair1-w16-v1, K1.5 to K4)",
+    .unit = .us,
+    .steps = 64,
+    .axes = &.{
+        .{ .name = "codebook", .values = &.{"pair16"}, .numeric = false },
+        .{ .name = "rate", .values = &.{ "24", "26", "28", "30", "32", "34", "36", "38", "40", "42", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64" }, .numeric = false },
+        .{ .name = "rows", .values = &.{"1"} },
+    },
+    .arms = decode_chain.arms,
+    .ref = decode_chain.ref,
+    .run = runDecodeChain,
+};
+
+/// Run all W18 rates through the same table and dispatch as a stamped expert pack.
 pub const pair1_w18_decode: report.Bench = .{
     .name = "shared.pair1_w18_decode",
     .scope = .shared,
-    .what = "Single-token PAIR1 W18 GEMV chain on synthetic Flash-Next tensors (K2 probe and v2 K2.75 to K5)",
+    .what = "Single-token PAIR1 W18 GEMV chain on synthetic Flash-Next tensors (pair1-w18-v3, K2 to K5)",
     .unit = .us,
     .steps = 64,
     .axes = &.{
         .{ .name = "codebook", .values = &.{"pair18"}, .numeric = false },
-        .{ .name = "rate", .values = &.{ "32", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64", "66", "68", "70", "72", "74", "76", "78", "80" }, .numeric = false },
+        .{ .name = "rate", .values = &.{ "32", "34", "36", "38", "40", "42", "44", "46", "48", "50", "52", "54", "56", "58", "60", "62", "64", "66", "68", "70", "72", "74", "76", "78", "80" }, .numeric = false },
         .{ .name = "rows", .values = &.{"1"} },
     },
     .arms = decode_chain.arms,
@@ -1242,7 +1258,9 @@ fn runDecodeChain(run: *report.Run) anyerror!void {
     const bases = [3]u32{ 32, 48, 64 };
     for (run.axis("codebook")) |cb_text| {
         const dec: exl3.Decode = if (std.mem.eql(u8, cb_text, "pair18"))
-            .{ .codebook = .pair1, .window = .w18 }
+            .{ .codebook = .pair1, .window = .w18, .table = root.codebook_tables.indexOf("pair1-w18-v3") }
+        else if (std.mem.eql(u8, cb_text, "pair16"))
+            .{ .codebook = .pair1, .window = .w16, .table = root.codebook_tables.indexOf("pair1-w16-v1") }
         else if (std.mem.eql(u8, cb_text, "spec1")) kernels.SPEC1_W15 else MCG_W15;
         try dec.requireTable();
         for (run.axis("rows")) |rows_text| {

@@ -14,7 +14,7 @@ const N_TABLES = codebook_tables.pack_table_count;
 
 const TABLED_ROW0 = 2 * N_CB;
 
-/// A SPEC1 kernel carries its table's rows, so each (table, folded or unfolded) pair has its own row after the codebooks'.
+/// A table-keyed kernel needs its own slot for both folded and unfolded weights.
 pub const SLOT_ROWS = TABLED_ROW0 + 2 * N_TABLES;
 
 pub const KernelSlots = [SLOT_ROWS][N_WIN]?mlx.mlx_fast_metal_kernel;
@@ -31,7 +31,7 @@ fn tableOf(dec: exl3.Decode) usize {
 
 /// The slot row of `dec`, `unfolded` for the test seam's scale-in-weights variant.
 pub fn slotRow(dec: exl3.Decode, unfolded: bool) usize {
-    if (dec.codebook.tabledHashMask()) return TABLED_ROW0 + 2 * tableOf(dec) + @intFromBool(unfolded);
+    if (dec.usesTableKey()) return TABLED_ROW0 + 2 * tableOf(dec) + @intFromBool(unfolded);
     const row: usize = if (unfolded) N_CB else 0;
     return row + cbIndex(dec.codebook);
 }
@@ -183,26 +183,38 @@ fn windowMask(comptime win: exl3.Window) [:0]const u8 {
     return std.fmt.comptimePrint("  cw &= uint2(0x{X}u);\n", .{win.mask()});
 }
 
-/// PAIR1's pair decode: weights 2j and 2j+1 both come from the window of weight 2j+1 (`cw.y`; `cw.x` is
-/// never read). A bank's rate is the kernel's `N`, which the macros of `rowedHelpers` look the constants up by in
-/// `trellis_pair_row_at`; the row table is generated from `exl3.pair1Pair`, the one definition the host decodes with.
-fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+const w18_v3: exl3.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w18-v3") };
+
+const w18_v3_rows = "#define TRELLIS_PAIR_TABLE 1\n" ++ pair1Rows(w18_v3);
+
+fn pair1Rows(comptime dec: exl3.Decode) [:0]const u8 {
     comptime {
         @setEvalBranchQuota(2_000_000);
         var rows: [:0]const u8 = "";
         var n: u32 = exl3.Rate.min_n;
         while (n <= exl3.Rate.max_n) : (n += 2) {
-            const p = exl3.pair1Pair(.{ .n = n }) orelse continue;
+            const p = dec.pairForRate(.{ .n = n }) orelse continue;
             if (p.scale != PAIR1_SCALE) @compileError("a PAIR1 row scales by 4096");
             rows = rows ++ std.fmt.comptimePrint("    case {d}u: return {{0x{X}u, {d}u, 0x{X}u, 0x{X}u}};\n", .{ n, p.mult, p.rot, p.mask0, p.mask1 });
         }
+        return "struct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
+            "static inline constexpr trellis_pair_row trellis_pair_row_at(uint n) {\n  switch (n) {\n" ++ rows ++
+            "  }\n  return {0u, 0u, 0u, 0u};\n}\n";
+    }
+}
+
+/// PAIR1's pair decode: weights 2j and 2j+1 both come from the window of weight 2j+1 (`cw.y`; `cw.x` is
+/// never read). A bank's rate is the kernel's `N`, which the macros of `rowedHelpers` look the constants up by in
+/// `trellis_pair_row_at`; the row table is generated from `Decode.pairForRate`, the one definition the host decodes with.
+fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
         const mask_y: [:0]const u8 = if (win == .w16_18)
             "  const uint c = cw.y & (N >= 48u ? 0x3ffffu : 0xffffu);\n"
         else
             std.fmt.comptimePrint("  const uint c = cw.y & 0x{X}u;\n", .{win.mask()});
-        return winMaskDefine(win) ++ "#define TRELLIS_LANE_FIRST 1u\nstruct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n" ++
-            "static inline constexpr trellis_pair_row trellis_pair_row_at(uint n) {\n  switch (n) {\n" ++ rows ++
-            "  }\n  return {0u, 0u, 0u, 0u};\n}\n" ++
+        return winMaskDefine(win) ++ "#define TRELLIS_LANE_FIRST 1u\n#ifndef TRELLIS_PAIR_TABLE\n" ++
+            pair1Rows(.{ .codebook = .pair1 }) ++ "#endif\n" ++
             "template<uint N> static inline half2 trellis_unscaled_n(uint2 cw) {\n" ++
             "  constexpr trellis_pair_row r = trellis_pair_row_at(N);\n" ++
             "  static_assert(r.mult != 0u, \"PAIR1 has no pair row at this rate\");\n" ++ mask_y ++
@@ -226,8 +238,9 @@ fn tabledHelpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
         rowedHelpers(fold, exl3.hash_mask_scale, "template<uint N> static inline float trellis_slot_n(thread const ushort *cw, uint slot) { return trellis_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x; }\n");
 }
 
-/// The row lookup `tabledHelpers` reads, generated from SPEC1 table `which`.
+/// Named tables supply their own row lookup before the codebook helpers.
 fn tableRowsText(alloc: std.mem.Allocator, which: u8) ![:0]u8 {
+    if (which == w18_v3.table.?) return alloc.dupeSentinel(u8, w18_v3_rows, 0);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     const table = &codebook_tables.tables[which];
@@ -259,18 +272,18 @@ fn decodePrefixFor(cb: exl3.Codebook, win: exl3.Window, unfolded: bool) [:0]cons
     return table[cbIndex(cb)][win.index()];
 }
 
-/// `header` as a kernel of `dec` needs it: SPEC1/STD1 gets its table's rows ahead of the helpers, on
+/// `header` as a kernel of `dec` needs it: a named table supplies rows ahead of the helpers, on
 /// `alloc` (a build's arena: MLX copies a kernel's header).
 pub fn withTableRows(alloc: std.mem.Allocator, dec: exl3.Decode, header: [:0]const u8) ![:0]const u8 {
-    if (!dec.codebook.tabledHashMask()) return header;
+    if (!dec.usesTableKey()) return header;
     const rows = try tableRowsText(alloc, dec.table.?);
     defer alloc.free(rows);
     return std.mem.concatWithSentinel(alloc, u8, &.{ rows, header }, 0);
 }
 
-/// MLX keys a kernel library by name, so a SPEC1/STD1 kernel's name spells its table (on `alloc`, a build's arena).
+/// MLX keys a kernel library by name, so include the digest for each table-keyed decode.
 pub fn tableKernelName(alloc: std.mem.Allocator, dec: exl3.Decode, name: [:0]const u8) ![:0]const u8 {
-    if (!dec.codebook.tabledHashMask()) return name;
+    if (!dec.usesTableKey()) return name;
     return std.fmt.allocPrintSentinel(alloc, "{s}_t{s}", .{ name, codebook_tables.tables[tableOf(dec)].digest }, 0);
 }
 
@@ -282,14 +295,14 @@ pub fn codebookKernelName(alloc: std.mem.Allocator, dec: exl3.Decode, base: [:0]
         if (unfolded) "_unfolded" else "",
         winSuffix(dec.window),
     }, 0);
-    if (!dec.codebook.tabledHashMask()) return raw;
+    if (!dec.usesTableKey()) return raw;
     defer alloc.free(raw);
     return tableKernelName(alloc, dec, raw);
 }
 
 /// Runtime kernel header for `dec`: optional table rows, `prefix`, codebook decode helpers, `frags`.
 pub fn codebookHeader(alloc: std.mem.Allocator, dec: exl3.Decode, unfolded: bool, prefix: [:0]const u8, frags: [:0]const u8) ![:0]const u8 {
-    const rows: ?[:0]u8 = if (dec.codebook.tabledHashMask()) try tableRowsText(alloc, dec.table.?) else null;
+    const rows: ?[:0]u8 = if (dec.usesTableKey()) try tableRowsText(alloc, dec.table.?) else null;
     defer if (rows) |r| alloc.free(r);
     return std.mem.concatWithSentinel(alloc, u8, &.{
         rows orelse "",
@@ -1216,6 +1229,27 @@ test "exl3 PAIR1 weight readers decode K1.5 to K4 exactly" {
     // Mixed 16+18 cutoff at n48 (#1091): n46 stays W16, n48/60/64 use W18.
     const w16_18_specs = comptime allThreeReaders(&.{ 46, 48, 60, 64 });
     try weightReaderBatch("pair1_w16_18_cutoff", &w16_18_specs, .pair1, .w16_18, false);
+}
+
+test "exl3 PAIR1 W18 v3 weight readers match decodeTile at all 25 rates" {
+    const specs = comptime allThreeReaders(&.{ 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80 });
+    try weightReaderBatchAt("pair1_w18_v3", &specs, .pair1, .w18, false, w18_v3.table);
+}
+
+test "exl3 PAIR1 W18 v3 has its own kernel names, slots and rows" {
+    const t = std.testing;
+    const v1: exl3.Decode = .{ .codebook = .pair1, .window = .w18 };
+    const table = codebook_tables.tables[w18_v3.table.?];
+    for ([_]bool{ false, true }) |unfolded| {
+        const slot = slotRow(w18_v3, unfolded);
+        try t.expect(slot < SLOT_ROWS and slot != slotRow(v1, unfolded));
+        const name = try codebookKernelName(t.allocator, w18_v3, "sushi_trellis_rows", unfolded);
+        defer t.allocator.free(name);
+        try t.expect(std.mem.endsWith(u8, name, "_w18_t" ++ table.digest));
+        const header = try codebookHeader(t.allocator, w18_v3, unfolded, "", "");
+        defer t.allocator.free(header);
+        try t.expect(std.mem.startsWith(u8, header, w18_v3_rows));
+    }
 }
 
 // The NAX fragment, simdgroup-matrix and decode-lane readers decode spec1 and std1 through the same

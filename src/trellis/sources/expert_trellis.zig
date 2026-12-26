@@ -272,7 +272,7 @@ var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rate
 
 fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
     if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
-    if (dec.window == .w18 and (dec.codebook != .pair1 or rate.n < 44)) return null;
+    if (dec.window == .w18 and dec.codebook != .pair1) return null;
     const wi = dec.window.index();
     return switch (dec.codebook) {
         .mul1 => &max_abs_scalar_cache[0][wi],

@@ -437,7 +437,7 @@ const StqTensorMeta = struct {
 
     fn decodeSpec(self: *const StqTensorMeta, shard: ShardStamp) !format.Decode {
         if (self.codebook != .spec1 and self.codebook != .pair1) return error.CodebookUnsupported;
-        if (self.codebook == .pair1 and self.window != .w16 and !(self.window == .w18 and self.n >= 44)) return error.Pair1WindowNot16;
+        if (self.codebook == .pair1 and self.window != .w16 and self.window != .w18) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
             const tb = codebook_tables.lookup(self.table_name) orelse return error.TrellisCodebookTableUnknown;
@@ -457,20 +457,23 @@ const StqTensorMeta = struct {
             },
             .std1, .mcg, .mul1, .alpha => unreachable,
         }
-        const v2 = &codebook_tables.tables[codebook_tables.indexOf("pair1-v2")];
-        if (dec.isPair1V2()) {
+        if (dec.isPair1V2() or dec.isPair1W18V3()) {
+            const table = codebook_tables.tables[dec.table.?];
             if (shard.codebook) |cb| if (!std.mem.eql(u8, cb, "pair1") and !std.mem.eql(u8, cb, "mixed")) return error.CodebookTableMismatch;
             if (shard.window) |win| {
                 const mixed = std.mem.eql(u8, win, "16+18");
-                if (mixed and self.window != format.Window.w16_18.effectiveForRate(rate)) return error.TrellisCodebookTableWindowMismatch;
+                if (mixed and (!table.admits(.w16_18) or self.window != format.Window.w16_18.effectiveForRate(rate))) return error.TrellisCodebookTableWindowMismatch;
                 if (!mixed and !std.mem.eql(u8, win, self.window.text())) return error.TrellisCodebookTableWindowMismatch;
             }
-            if (shard.table) |name| if (!std.mem.eql(u8, name, v2.name)) return error.CodebookTableMismatch;
-            if (shard.digest) |d| if (!std.mem.eql(u8, d, v2.digest)) return error.TrellisCodebookTableDigestMismatch;
-            if (self.digest) |d| if (!std.mem.eql(u8, d, v2.digest)) return error.TrellisCodebookTableDigestMismatch;
+            if (shard.table) |name| if (!std.mem.eql(u8, name, table.name)) return error.CodebookTableMismatch;
+            if (shard.digest) |d| if (!std.mem.eql(u8, d, table.digest)) return error.TrellisCodebookTableDigestMismatch;
+            if (self.digest) |d| if (!std.mem.eql(u8, d, table.digest)) return error.TrellisCodebookTableDigestMismatch;
             if (self.digest == null and shard.digest == null) return error.TrellisCodebookTableDigestMismatch;
-        } else if (std.mem.eql(u8, shard.table orelse "", v2.name) or std.mem.eql(u8, shard.digest orelse "", v2.digest) or std.mem.eql(u8, self.digest orelse "", v2.digest)) {
-            return error.CodebookTableMismatch;
+        } else {
+            for ([_][]const u8{ "pair1-v2", "pair1-w18-v3" }) |name| {
+                const digest = codebook_tables.lookup(name).?.digest;
+                if (std.mem.eql(u8, shard.table orelse "", name) or std.mem.eql(u8, shard.digest orelse "", digest) or std.mem.eql(u8, self.digest orelse "", digest)) return error.CodebookTableMismatch;
+            }
         }
         return dec;
     }
@@ -999,15 +1002,20 @@ pub fn decodeMatrix(
     }
 }
 
-fn openParentAndName(io: std.Io, path: []const u8, create_parent: bool) !struct { dir: std.Io.Dir, name: []const u8, close_dir: bool } {
-    const cwd = std.Io.Dir.cwd();
-    const base = std.fs.path.basename(path);
+fn openParentAndName(io: std.Io, path: []const u8) !struct { dir: std.Io.Dir, name: []const u8 } {
     const parent = std.fs.path.dirname(path);
-    if (parent) |p| {
-        if (create_parent) try io_util.makeDirPath(io, p);
-        return .{ .dir = try cwd.openDir(io, p, .{}), .name = base, .close_dir = true };
-    }
-    return .{ .dir = cwd, .name = base, .close_dir = false };
+    if (parent) |p| try io_util.makeDirPath(io, p);
+    // The rename needs a syncable directory descriptor even for a bare filename.
+    const dir = try std.Io.Dir.cwd().openDir(io, parent orelse ".", .{});
+    return .{ .dir = dir, .name = std.fs.path.basename(path) };
+}
+
+test "stq_tensor: a bare quant or dequant filename has a syncable parent" {
+    const t = std.testing;
+    var target = try openParentAndName(t.io, "weights.stq.safetensors");
+    defer target.dir.close(t.io);
+    try t.expectEqualStrings("weights.stq.safetensors", target.name);
+    try shard_mod.fullSyncDir(target.dir);
 }
 
 fn isDirectory(io: std.Io, path: []const u8) !bool {
@@ -1242,7 +1250,7 @@ fn quantizeOneFile(
         for (en.dims(), 0..) |d, di| try stq_meta.print(allocator, "{s}{d}", .{ if (di == 0) "" else ",", d });
         try stq_meta.print(allocator, "],\"padded_in\":{d},\"padded_out\":{d},\"n\":{d},\"codebook\":\"{s}\"", .{ pad_in, pad_out, n, @tagName(spec.dec.codebook) });
         if (table_name.len > 0) try stq_meta.print(allocator, ",\"table\":\"{s}\"", .{table_name});
-        if (spec.dec.isPair1V2()) try stq_meta.print(allocator, ",\"codebook_digest\":\"{s}\"", .{codebook_tables.tables[spec.dec.table.?].digest});
+        if (spec.dec.isPair1V2() or spec.dec.isPair1W18V3()) try stq_meta.print(allocator, ",\"codebook_digest\":\"{s}\"", .{codebook_tables.tables[spec.dec.table.?].digest});
         try stq_meta.print(allocator, ",\"window\":{d},\"tile_order\":\"{s}\",\"transposed\":{s}}}", .{
             spec.dec.window.effectiveForRate(spec.rate).bits(),
             if (pm) "pair_major" else "pack",
@@ -1659,8 +1667,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
     }
 
     if (!in_is_dir) {
-        var target = try openParentAndName(io, opts.out_path, true);
-        defer if (target.close_dir) target.dir.close(io);
+        var target = try openParentAndName(io, opts.out_path);
+        defer target.dir.close(io);
         if (target.dir.statFile(io, target.name, .{})) |_| return error.OutputExists else |_| {}
         if (opts.mode == .quantize) {
             var shard_hf: ?OpenedFile = if (hessians_is_dir) try openShardHessians(allocator, io, opts.hessians_path, std.fs.path.basename(opts.in_path)) else null;
@@ -1795,6 +1803,7 @@ test "stq_tensor: quantize (pair_major + pack), verify, and dequantize round-tri
         max_nmse: f64,
     }{
         .{ .tag = "spec1_pm", .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_tid }, .rate = .{ .n = 64 }, .order = .pair_major, .max_nmse = 0.012 },
+        .{ .tag = "pair1_w18", .dec = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w18-v3") }, .rate = .{ .n = 38 }, .order = .pair_major, .max_nmse = 0.10 },
         .{ .tag = "pair1_pack", .dec = .{ .codebook = .pair1, .window = .w16, .table = pair1_tid }, .rate = .{ .n = 32 }, .order = .pack, .max_nmse = 0.11 },
     };
 
@@ -2708,4 +2717,18 @@ test "stq_tensor: pair1-v2 verifies standalone and mixed table stamps and preser
     try expectError(error.TrellisCodebookTableWindowMismatch, meta.decodeSpec(.{ .window = "16" }));
     meta.n = 44;
     try expectError(error.TrellisCodebookTableWindowMismatch, meta.decodeSpec(.{ .window = "16+18" }));
+}
+
+test "stq_tensor: pair1-w18-v3 requires its own stamp and a fixed W18" {
+    const t = std.testing;
+    const v3 = codebook_tables.lookup("pair1-w18-v3").?;
+    var meta = StqTensorMeta{ .codebook = .pair1, .n = 32, .window = .w18, .table_name = v3.name };
+    try expectError(error.TrellisCodebookTableDigestMismatch, meta.decodeSpec(.{}));
+    meta.digest = v3.digest;
+    try t.expect((try meta.decodeSpec(.{ .codebook = "mixed" })).isPair1W18V3());
+    try expectError(error.TrellisCodebookTableDigestMismatch, meta.decodeSpec(.{ .digest = "8ce0c41f" }));
+    meta.n = 48;
+    try expectError(error.TrellisCodebookTableWindowMismatch, meta.decodeSpec(.{ .window = "16+18" }));
+    meta.table_name = "pair1-w16-v1";
+    try expectError(error.CodebookTableMismatch, meta.decodeSpec(.{}));
 }

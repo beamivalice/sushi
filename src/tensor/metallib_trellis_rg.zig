@@ -56,10 +56,22 @@ fn capDownDevicePreparedNsg(targs: []const custom.RuntimeTarg) bool {
     return nsg == 4 or ((nsg == 6 or nsg == 8 or nsg == 16) and @rem(k_tiles, 2 * @as(i64, nsg)) == 0);
 }
 
+// Return the mask slot for this switch case. A reused slot is live for
+// exactly one rate at specialization time, selected by the table ID.
+fn beginRateCase(out: *std.ArrayList(u8), a: std.mem.Allocator, rate: i32, index: usize) !usize {
+    try out.print(a, "case {d}u: if (", .{rate});
+    const extra = index >= common.served_scalar_rates.len;
+    const bit = if (extra) index - common.served_scalar_rates.len else index;
+    if (bit < common.w18_extra_rates.len) {
+        try out.print(a, "FC_I{d} {s} {d} && ", .{ common.fc_table_id, if (extra) "==" else "!=", common.w18_table_id });
+    }
+    return bit;
+}
+
 fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool, comptime nsg: bool) ![]u8 {
     const down = (kind == .down or kind == .down_prepared);
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
-    const rates: []const i32 = &common.served_scalar_rates;
+    const rates = common.served_scalar_rates ++ common.w18_extra_rates;
 
     const base_str: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
@@ -208,8 +220,9 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
             try out.appendSlice(a, pre);
         }
         try out.appendSlice(a, "switch (meta[eid * 8u + proj]) {\n");
-        for (rates, 0..) |r, ri| {
-            try out.print(a, "case {d}u: if (((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, common.fc_rate_mask_u, ri, r });
+        for (rates, 0..) |r, index| {
+            const ri = try beginRateCase(&out, a, r, index);
+            try out.print(a, "((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ common.fc_rate_mask_g, common.fc_rate_mask_u, ri, r });
             try out.appendSlice(a, body);
             try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
@@ -227,8 +240,9 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
 
     if (down) {
         try out.appendSlice(a, "switch (meta[eid * 8u + 2u]) {\n");
-        for (rates, 0..) |r, ri| {
-            try out.print(a, "case {d}u: if ((as_type<uint>(FC_I{d}) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, ri, r });
+        for (rates, 0..) |r, index| {
+            const ri = try beginRateCase(&out, a, r, index);
+            try out.print(a, "(as_type<uint>(FC_I{d}) & (1u << {d}u)) != 0u) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ common.fc_rate_mask_g, ri, r });
             try out.appendSlice(a, body);
             try out.appendSlice(a, if (unified_g2) "\n} else return;\nbreak;\n" else "\n} break;\n");
         }
@@ -239,12 +253,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
             try out.appendSlice(a, "default: break;\n}\n");
         }
     } else {
-        // Single MSL projection loop with one 30-case rate switch instead of Zig-unrolling 2x copies.
+        // Single MSL projection loop with one rate switch instead of Zig-unrolling 2x copies.
         // The combined FC_I46|FC_I47 guard lets Metal PSO specialization DCE every inactive rate first,
         // after which the backend can freely unroll the 2-iteration loop over the 1..3 surviving cases.
         try out.print(a, "for (uint proj = 0u; proj < 2u; ++proj) {{\nconst uint rmask = (proj == 0u) ? as_type<uint>(FC_I{d}) : as_type<uint>(FC_I{d});\nswitch (meta[eid * 8u + proj]) {{\n", .{ common.fc_rate_mask_g, common.fc_rate_mask_u });
-        for (rates, 0..) |r, ri| {
-            try out.print(a, "case {d}u: if ((((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) && ((rmask & (1u << {d}u)) != 0u)) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ r, common.fc_rate_mask_g, common.fc_rate_mask_u, ri, ri, r });
+        for (rates, 0..) |r, index| {
+            const ri = try beginRateCase(&out, a, r, index);
+            try out.print(a, "(((as_type<uint>(FC_I{d}) | as_type<uint>(FC_I{d})) & (1u << {d}u)) != 0u) && ((rmask & (1u << {d}u)) != 0u)) {{\nconstexpr uint N = {d}u;\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n", .{ common.fc_rate_mask_g, common.fc_rate_mask_u, ri, ri, r });
             try out.appendSlice(a, body);
             try out.appendSlice(a, "\n} break;\n");
         }

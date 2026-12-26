@@ -81,16 +81,17 @@ Implemented in `src/ubench_main.zig` with the shared steps in `src/bench_box.zig
   correctness half (bytes against an oracle) stays a test beside the code.
 - Knobs are `--opt` flags, never env vars.
 
-## PAIR1 W18 decode
+## PAIR1 decode
 
-Run the W18 reader across the K4 boundary with the same K3 reference on each rung.
+Compare the two windows with a K3 reference in each. Omit `--rungs` to time every rate in that table.
 
 ```sh
+zig-out/bin/sushi-ubench run shared.pair1_w16_decode --arms n48,rate --ref n48 --rounds 21 --steps 64
 zig-out/bin/sushi-ubench run shared.pair1_w18_decode --arms n48,rate --ref n48 --rungs rate=32,64,66,68,70,72,74,76,78,80 --rounds 21 --steps 64
 ```
 
 The timer measures a single routed layer on a fixed working set. K2 and rates above K4 exercise the
-[ordered W18 reader](engine-trellis-experts.md). The model loader still accepts W18 only at K2.75 through K4.
+[ordered W18 reader](engine-trellis-experts.md). The benchmark uses the same `pair1-w18-v3` rows as the model loader.
 
 ## Registry
 
@@ -126,7 +127,8 @@ benches are marked (pack).
 | `dsv41.seg_ffn_decode` | cold-weight 40-layer decode FFN/attention entry kernels: `segFfnIn` vs `hcStageFastEx` vs `hcStageFast` vs 3 dispatches |
 | `dsv41.wo_pair` | attention output (`wo_a` G8 4096->1024, `wo_b` 8192->5120): the pair launch vs two launches |
 | `shared.exl3_decode_chain` | Trellis decode chain at Flash-Next geometry: a rate vs n32, n48, n64, 1 to 4 rows |
-| `shared.pair1_w18_decode` | Single-token PAIR1 W18 on synthetic Flash-Next tensors. K2 uses the original K2 row as a reader probe. K2.75 through K5 use Bento v2 rows. |
+| `shared.pair1_w16_decode` | Single-token PAIR1 W16 with the 21 rates in `pair1-w16-v1`, K1.5 through K4. |
+| `shared.pair1_w18_decode` | Single-token PAIR1 W18 on synthetic Flash-Next tensors. All 25 rates from K2 through K5 use `pair1-w18-v3`. |
 | `shared.exl3_grouped_decode` | decode chain at 1 to 8 rows with verify rows sharing expert reads |
 | `shared.exl3_moe_layer` | a Flash-Next MoE layer (E512, top-10, K4) per codebook vs affine-4 `gather_qmm` x3 |
 | `shared.exl3_prefill_gemm` | sorted prefill GEMM of one projection: served body vs reference, a rate vs n32 and n64 |

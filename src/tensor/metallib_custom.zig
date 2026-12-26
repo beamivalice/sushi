@@ -16,9 +16,6 @@ const spec = @import("metallib_spec.zig");
 /// analyzing and LLVM-optimizing build-time-only Metal codegen closures and source strings.
 pub const is_codegen: bool = @hasDecl(build_options, "metallib_codegen") and build_options.metallib_codegen;
 
-/// Only the synthetic W18 bench can resolve its out-of-pack GEMV rates.
-pub const pair1_w18_bench = @hasDecl(build_options, "pair1_w18_bench") and build_options.pair1_w18_bench;
-
 pub inline fn codegenFn(comptime f: SourceFn) ?SourceFn {
     return if (is_codegen) f else null;
 }

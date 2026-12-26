@@ -113,12 +113,12 @@ fn stageFor(k: Key) !*const Built {
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_gated_fold_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
-    if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
+    if (k.dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     if (k.stage == .pair and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tr) |t| {
         const tag = if (t.gu.nax) "_tr_" else "_tr_simd_";
         try name.print(alloc, "{s}{s}_w{d}_n{d}_{d}", .{ tag, @tagName(t.dec.codebook), t.dec.window.key(), t.n_gu, t.n_dn });
-        if (t.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
+        if (t.dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
     }
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
@@ -190,7 +190,7 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, shape: BankShape,
         if (mlx.mlx_array_dtype(g) != .bfloat16 or mlx.mlx_array_size(g) != @as(usize, @intCast(rows))) return null;
     }
     dec.requireTable() catch return null;
-    if (dec.codebook == .pair1 and (dec.codebook.pair(.{ .n = shape.n }) == null or dec.codebook.pair(.{ .n = shape.down_n }) == null)) return null;
+    if (dec.codebook == .pair1 and (dec.pairForRate(.{ .n = shape.n }) == null or dec.pairForRate(.{ .n = shape.down_n }) == null)) return null;
     if (dec.codebook.isHashMask() and (dec.hashMask(.{ .n = shape.n }) == null or dec.hashMask(.{ .n = shape.down_n }) == null)) return null;
 
     kernels.setDecodeParams(dec);

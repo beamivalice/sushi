@@ -97,6 +97,25 @@ fn resolveText(raw: []const u8, codebook: format.Codebook, window: format.Window
     return resolve(parsed.value.object, codebook, window);
 }
 
+test "PAIR1 W18 v3 accepts only its own rows, explicit window and digest" {
+    const t = std.testing;
+    const table = comptime tables[indexOf("pair1-w18-v3")];
+    const config = "{\"codebook_table\":\"pair1-w18-v3\",\"codebook_digest\":\"" ++ table.digest ++ "\"}";
+    const resolved = try resolveText(config, .pair1, .w18);
+    try t.expectEqual(indexOf("pair1-w18-v3"), index(resolved));
+    try t.expectEqual(25, resolved.rows.len);
+    try t.expectEqual(32, resolved.rateOf(0).n);
+    try t.expectEqual(80, resolved.rateOf(resolved.rows.len - 1).n);
+    for ([_]format.Window{ .w16, .w16_18 }) |win|
+        try expectError(error.TrellisCodebookTableWindowMismatch, resolveText(config, .pair1, win));
+    try expectError(error.TrellisCodebookTableDigestMismatch, resolveText("{\"codebook_table\":\"pair1-w18-v3\",\"codebook_digest\":\"c089b4eb\"}", .pair1, .w18));
+    var other = table;
+    var rows = table.rows[0..25].*;
+    rows[24][3] ^= 1;
+    other.rows = &rows;
+    try t.expect(!other.decodable());
+}
+
 test "a config names its table and every refusal is named" {
     const t = std.testing;
     const ok_pair1 = "{\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"";

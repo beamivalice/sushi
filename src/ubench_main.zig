@@ -94,6 +94,7 @@ const registry = [_]report.Bench{
     trellis_ubench.dsv41_shared_prefill,
 } ++ arch_benches ++ [_]report.Bench{
     trellis_ubench.decode_chain,
+    trellis_ubench.pair1_w16_decode,
     trellis_ubench.pair1_w18_decode,
     trellis_ubench.grouped_decode,
     trellis_ubench.moe_layer,

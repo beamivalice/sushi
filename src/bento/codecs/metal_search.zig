@@ -73,7 +73,7 @@ fn buildPlan(rate: format.Rate, dec: format.Decode, max_threads: u32) Error!Plan
 
 // PAIR1 has its own pair-step plan. The scalar planner cannot size W18 scratch.
 fn validateSearch(rate: format.Rate, dec: format.Decode) Error!void {
-    if (dec.isPair1V2() or dec.window == .w18 or dec.window == .w16_18) {
+    if (dec.isPair1V2() or dec.isPair1W18V3() or dec.window == .w18 or dec.window == .w16_18) {
         if (!encode.pairSearchable(dec, rate)) return error.RateUnsupported;
         return;
     }
@@ -1225,7 +1225,7 @@ fn getPairKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, dec:
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
     const fp16 = !dec.needsDensePair(.{ .n = n }) and plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_search_w{d}_n{d}_g{d}_t{d}_r{d}_pin{d}{s}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "", if (dec.isPair1V2()) "_v2" else "" }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_search_w{d}_n{d}_g{d}_t{d}_r{d}_pin{d}{s}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, pin, if (fp16) "_h16" else "", if (dec.isPair1W18V3()) "_w18v3" else if (dec.isPair1V2()) "_v2" else "" }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
     const src = pair_kernel.sourceDecode(allocator, n, plan, pin, fp16, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
@@ -1639,7 +1639,7 @@ pub const Search = struct {
     ) Error!Search {
         _ = want_idx;
         _ = want_recon;
-        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec.effectiveForRate(rate), tiles, pre_permuted, pin_pass, max_threads, ring_slot, tensors);
+        if (dec.codebook == .pair1) return submitPair(allocator, pool, rate, dec, tiles, pre_permuted, pin_pass, max_threads, ring_slot, tensors);
         var cap = @min(max_threads, device_threads);
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
@@ -1684,7 +1684,7 @@ pub const Search = struct {
         allocator: std.mem.Allocator,
         pool: ?*Pool,
         rate: format.Rate,
-        dec: format.Decode,
+        policy: format.Decode,
         tiles: []const f32,
         pre_permuted: bool,
         pin_pass: u32,
@@ -1692,7 +1692,8 @@ pub const Search = struct {
         ring_slot: ?*RingSlot,
         tensors: u64,
     ) Error!Search {
-        if (!encode.pairSearchable(dec, rate)) return error.CodebookUnsupported;
+        if (!encode.pairSearchable(policy, rate)) return error.CodebookUnsupported;
+        const dec = policy.effectiveForRate(rate);
         if (!encode.validPinPass(pin_pass)) return error.PinPassUnsupported;
         if (tiles.len == 0) return error.EmptyTensor;
         if (tiles.len % tile_len != 0) return error.ShapeMismatch;
@@ -1707,7 +1708,7 @@ pub const Search = struct {
             }
         }
         var plan: pair_kernel.Plan = if (dec.window == .w18)
-            .{ .window = .w18, .threads = if (rate.n > 72) 256 else 512, .tiles = 1, .table_rows = 0 }
+            .{ .window = .w18, .threads = if (rate.n < 40) 1024 else if (rate.n > 72) 256 else 512, .tiles = 1, .table_rows = 0 }
         else if (dense)
             .{ .threads = 1024, .tiles = 1, .table_rows = 0 }
         else
@@ -9022,5 +9023,38 @@ test "metal_search: PAIR1 v2 Metal outliers preserve the normal coordinates and 
         defer cpu.deinit();
         _ = try cpu.encodeTile(&tile, want[0..n], null);
         try t.expectEqualSlices(u16, want[0..n], got[0..n]);
+    }
+}
+
+test "metal_search: pair1-w18-v3 uses a bounded row and matches CPU across a table switch" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const v3: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-w18-v3") };
+    const old = pair_search.i8_aware;
+    defer pair_search.i8_aware = old;
+    pair_search.i8_aware = .blend;
+    pair_wava_override = 0;
+    defer pair_wava_override = null;
+    var prng = std.Random.DefaultPrng.init(0x443800);
+    var tile: [tile_len]f32 = undefined;
+    for (&tile) |*x| x.* = prng.random().floatNorm(f32);
+    for ([_]u32{ 32, 38, 40, 44, 44, 80 }, 0..) |n, i| {
+        var dec = v3;
+        if (i == 3) dec.table = tables.indexOf("pair1-w16-v1");
+        const rate = format.Rate{ .n = n };
+        const shape = pair_kernel.shapeOf(n, .{ .window = .w18, .threads = 512, .tiles = 1, .table_rows = 0 });
+        try t.expectEqual(@as(u32, if (n < 40) 1 else 2), shape.cost_rows);
+        try t.expect(shape.sm * shape.cost_rows * @sizeOf(f16) <= 32768);
+        var got: [80]u16 = undefined;
+        var want: [80]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        var reference: [tile_len]f32 = undefined;
+        try encodeTiles(t.allocator, rate, dec, &tile, got[0..n], &recon, encode.default_pin_pass);
+        var cpu = try encode.Encoder.initPinned(t.allocator, rate, dec, encode.default_pin_pass);
+        defer cpu.deinit();
+        _ = try cpu.encodeTile(&tile, want[0..n], &reference);
+        try t.expectEqualSlices(u16, want[0..n], got[0..n]);
+        try t.expectEqualSlices(f32, &reference, &recon);
     }
 }

@@ -1789,6 +1789,14 @@ test "driver: config.json's expert_quant carries every provenance key a shard do
 }
 
 test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE decodes its experts as the host decoder does" {
+    try checkPair1Pack(.w16, "pair1-w16-v1", "c089b4eb");
+}
+
+test "driver: pair1-w18-v3 stamps every shard and serves the same K2 experts as the host decoder" {
+    try checkPair1Pack(.w18, "pair1-w18-v3", "9ed5fd49");
+}
+
+fn checkPair1Pack(comptime win: format.Window, comptime name: []const u8, digest: []const u8) !void {
     const t = std.testing;
     const io = t.io;
     var work = t.tmpDir(.{});
@@ -1802,7 +1810,7 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     const out_path = try tmpPath(t.allocator, &work, "pack");
     defer t.allocator.free(out_path);
     var opts = tinyOptions(model, out_path, false);
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = win, .table = api.codebook_tables.indexOf(name) };
     opts.dec = dec;
     opts.pin_pass = encode.default_pin_pass;
     _ = try run(t.allocator, io, opts, null, null);
@@ -1816,13 +1824,13 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     const eq = cfg.value.object.get("expert_quant").?.object;
     try t.expectEqualStrings("stq", eq.get("format").?.string);
     try t.expectEqualStrings("pair1", eq.get("codebook").?.string);
-    try t.expectEqualStrings("pair1-w16-v1", eq.get("codebook_table").?.string);
-    try t.expectEqualStrings("c089b4eb", eq.get("codebook_digest").?.string);
+    try t.expectEqualStrings(name, eq.get("codebook_table").?.string);
+    try t.expectEqualStrings(digest, eq.get("codebook_digest").?.string);
     const spec = try api.parseExpertQuant(cfg.value.object);
     try t.expectEqual(@as(u32, 32), spec.rate.n);
-    try t.expectEqual(format.Window.w16, spec.window);
+    try t.expectEqual(win, spec.window);
     try t.expectEqual(dec.table, spec.table);
-    _ = try api.codebook_tables.resolve(eq, .pair1, .w16);
+    _ = try api.codebook_tables.resolve(eq, .pair1, win);
 
     const raw = try pack_dir.readFileAlloc(io, "layer-0.safetensors", t.allocator, .limited(64 << 20));
     defer t.allocator.free(raw);
@@ -1832,7 +1840,19 @@ test "driver: a PAIR1 pack stamps pair1-w16-v1, and the engine's served MoE deco
     var shard_file = try st.parse(t.allocator, aligned);
     defer shard_file.deinit(t.allocator);
     try t.expectEqualStrings("pair1", shard_file.metadata.get("codebook").?);
-    try t.expectEqualStrings("16", shard_file.metadata.get("window").?);
+    try t.expectEqualStrings(win.text(), shard_file.metadata.get("window").?);
+    try dec.checkShardTable(shard_file.metadata.get("codebook_table"), shard_file.metadata.get("codebook_digest"));
+    if (dec.isPair1W18V3()) {
+        try t.expectEqual(@as(i64, 18), eq.get("window").?.integer);
+        for ([_][]const u8{ "layer-1.safetensors", "mtp-0.safetensors" }) |file| {
+            const data = try pack_dir.readFileAlloc(io, file, t.allocator, .limited(4 << 20));
+            defer t.allocator.free(data);
+            var parsed = try st.parse(t.allocator, data);
+            defer parsed.deinit(t.allocator);
+            try dec.checkShardTable(parsed.metadata.get("codebook_table"), parsed.metadata.get("codebook_digest"));
+            try t.expectEqualStrings("18", parsed.metadata.get("window").?);
+        }
+    }
 
     const cooler_ops = @import("../pipeline/cooler_ops.zig");
     cooler_ops.eng.hold();
@@ -2109,7 +2129,6 @@ fn fixtureStage(fx: *const StageFixture, layer: u32, kind: layer_stage.Kind, exp
     };
 }
 
-
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {
     try @import("../core/metal_ctx.zig").requireGpu();
     const t = std.testing;
@@ -2269,7 +2288,6 @@ fn record(trunk: *pack.Trunk, tensor: []const u8, file: []const u8) !void {
     try trunk.index.append(trunk.allocator, .{ .tensor = t, .file = f });
 }
 
-
 /// The layer a served router name belongs to (`language_model.model.layers.L.mlp.gate.weight`).
 fn routerLayer(name: []const u8) ?usize {
     const head = "language_model.model.layers.";
@@ -2410,7 +2428,6 @@ pub fn writeQwenTrunk(
     trunk.shard_files = shard_no;
     return trunk;
 }
-
 
 /// Preserve the source's original BF16 `ngram_embedding.shard_*.weight` tensors in standard
 /// `.safetensors` shards (`ngram-00000.safetensors`, ...) so quantized packs need no custom
@@ -2638,7 +2655,6 @@ pub fn writeNgramTable(
     return .{ .rows = total_rows, .dim = dim, .shards = shards.items.len };
 }
 
-
 test "pack: the Qwen trunk is renamed, affine-quantized by rule, and the experts and n-gram shards are left out" {
     const t = std.testing;
     const io = t.io;
@@ -2837,7 +2853,6 @@ test "pack: the n-gram shards merge into one 4-bit group-32 table the engine's r
     try t.expect((try writeNgramTable(t.allocator, io, none_dir.dir, &src, .{ .bits = 4, .group = 32 })) != null);
 }
 
-
 test "pack: an n-gram key shorter than the prefix is refused, not sliced backwards" {
     const t = std.testing;
     try t.expect((try ngramShardIndex("model.language_model.embed_tokens.weight")) == null);
@@ -2908,4 +2923,3 @@ test "source: qwen4 readGeometry rejects u32 overflow in num_hidden_layers and p
     try t.expectEqual(@as(u32, 2), ok.layers);
     try t.expectEqual(@as(u32, 1), ok.ple_layer);
 }
-
