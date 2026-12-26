@@ -204,6 +204,87 @@ pub const Digest = struct {
         d.add(label, &b);
     }
 
+    /// Validates at comptime that every type reachable from `T` is supported by `addStruct`:
+    /// ints, bools, enums, void, optionals, nested value structs, and fixed byte arrays `[N]u8`.
+    /// Rejects raw pointers, slices, floats, unions, and non-`u8` arrays (even inside inactive
+    /// optionals or nested structs) so no key field can be hashed ambiguously or by pointer address.
+    pub fn validateStructFieldType(comptime T: type) ?[]const u8 {
+        return switch (@typeInfo(T)) {
+            .void, .bool, .int, .@"enum" => null,
+            .optional => |info| validateStructFieldType(info.child),
+            .array => |info| if (info.child == u8)
+                null
+            else
+                "manifest.Digest.addStruct: only fixed [N]u8 arrays are supported, got " ++ @typeName(T),
+            .@"struct" => |info| {
+                inline for (info.field_types) |F| {
+                    if (validateStructFieldType(F)) |err| return err;
+                }
+                return null;
+            },
+            .pointer => "manifest.Digest.addStruct: pointer/slice type " ++ @typeName(T) ++ " cannot be hashed; pre-hash into a fixed [N]u8 array",
+            .float => "manifest.Digest.addStruct: float type " ++ @typeName(T) ++ " cannot be hashed directly",
+            else => "manifest.Digest.addStruct: unsupported type " ++ @typeName(T),
+        };
+    }
+
+    /// Deterministically hashes every field of struct `value` by field name and value without
+    /// reading padding bytes. Rejects pointers, slices, floats, unions, and non-`u8` arrays at comptime.
+    pub fn addStruct(d: *Digest, value: anytype) void {
+        const T = @TypeOf(value);
+        if (@typeInfo(T) != .@"struct") {
+            @compileError("manifest.Digest.addStruct requires a struct, got " ++ @typeName(T));
+        }
+        if (comptime validateStructFieldType(T)) |err| @compileError(err);
+        d.add("struct_v1", &.{});
+        inline for (@typeInfo(T).@"struct".field_names) |name| {
+            d.addField(name, @field(value, name));
+        }
+    }
+
+    fn addField(d: *Digest, label: []const u8, value: anytype) void {
+        const T = @TypeOf(value);
+        switch (@typeInfo(T)) {
+            .void => d.add(label, &.{0}),
+            .bool => d.add(label, &.{@intFromBool(value)}),
+            .int => |info| {
+                if (info.bits == 0) {
+                    d.add(label, &.{0});
+                    return;
+                }
+                const nbytes = (info.bits + 7) / 8;
+                const RawU = @Int(.unsigned, info.bits);
+                const WideU = @Int(.unsigned, nbytes * 8);
+                const raw: RawU = @bitCast(value);
+                const wide: WideU = raw;
+                var buf: [nbytes]u8 = undefined;
+                std.mem.writeInt(WideU, &buf, wide, .little);
+                d.add(label, &buf);
+            },
+            .@"enum" => d.addField(label, @backingInt(value)),
+            .optional => {
+                if (value) |payload| {
+                    d.add(label, &.{1});
+                    d.addField(label, payload);
+                } else {
+                    d.add(label, &.{0});
+                }
+            },
+            .array => |info| {
+                comptime std.debug.assert(info.child == u8);
+                d.add(label, &value);
+            },
+            .@"struct" => |info| {
+                d.add(label, "{");
+                inline for (info.field_names) |name| {
+                    d.addField(name, @field(value, name));
+                }
+                d.add(label, "}");
+            },
+            else => unreachable,
+        }
+    }
+
     /// Full 32-byte SHA-256 digest; the digest is spent.
     pub fn final(d: *Digest) [digest_len]u8 {
         var sum: [digest_len]u8 = undefined;
@@ -1883,4 +1964,141 @@ test "plan identity ignores pipeline builds but binds scope, engine, hardware an
         try planIdentity(a, "engine", "g17s", os, pack),
         try planIdentity(a, "engine", "g17s", profile, @splat(2)),
     }) |changed| try testing.expect(!std.meta.eql(key, changed));
+}
+
+test "pipeline manifest: Digest.addStruct hashes every field, ignores padding, and rejects pointers/slices/floats" {
+    const Mode = enum(u8) { off, fast, exact };
+    const Inner = struct { a: u16 = 7, flag: bool = false };
+    const KeyStruct = struct {
+        scope: [4]u8 = .{ 'a', 'b', 'c', 'd' },
+        flag: bool = true,
+        u8_v: u8 = 3,
+        u32_v: u32 = 42,
+        i32_v: i32 = -7,
+        u64_v: u64 = 0x1234_5678_9abc_def0,
+        usize_v: usize = 1024,
+        mode: Mode = .fast,
+        opt_u32: ?u32 = null,
+        opt_inner: ?Inner = .{ .a = 11, .flag = true },
+        nested: Inner = .{ .a = 5, .flag = false },
+    };
+
+    const hashOf = struct {
+        fn run(v: KeyStruct) [16]u8 {
+            var d: Digest = .{};
+            d.addStruct(v);
+            return d.hex();
+        }
+    }.run;
+
+    const base: KeyStruct = .{};
+    const h0 = hashOf(base);
+    try testing.expectEqualSlices(u8, &h0, &hashOf(base));
+
+    // Padding bytes must never affect the digest.
+    const Padded = struct { a: u8, b: u64, c: bool };
+    var p1: Padded = undefined;
+    @memset(std.mem.asBytes(&p1), 0xaa);
+    p1.a = 1;
+    p1.b = 2;
+    p1.c = true;
+    var p2: Padded = undefined;
+    @memset(std.mem.asBytes(&p2), 0x55);
+    p2.a = 1;
+    p2.b = 2;
+    p2.c = true;
+    var dp1: Digest = .{};
+    dp1.addStruct(p1);
+    var dp2: Digest = .{};
+    dp2.addStruct(p2);
+    try testing.expectEqualSlices(u8, &dp1.final(), &dp2.final());
+
+    // Optional null vs zero payload must differ.
+    var opt_zero = base;
+    opt_zero.opt_u32 = 0;
+    try testing.expect(!std.mem.eql(u8, &h0, &hashOf(opt_zero)));
+
+    // Mutating every field changes the digest.
+    const mutations = [_]KeyStruct{
+        blk: {
+            var v = base;
+            v.scope[0] = 'z';
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.flag = false;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.u8_v = 4;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.u32_v = 43;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.i32_v = -8;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.u64_v += 1;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.usize_v += 1;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.mode = .exact;
+            break :blk v;
+        },
+        opt_zero,
+        blk: {
+            var v = base;
+            v.opt_inner = null;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.opt_inner.?.a = 12;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.opt_inner.?.flag = false;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.nested.a = 6;
+            break :blk v;
+        },
+        blk: {
+            var v = base;
+            v.nested.flag = true;
+            break :blk v;
+        },
+    };
+    for (mutations) |mut| try testing.expect(!std.mem.eql(u8, &h0, &hashOf(mut)));
+
+    // Comptime validator accepts supported value types and rejects pointers, slices, floats, non-u8 arrays, and unions.
+    try testing.expect(Digest.validateStructFieldType(KeyStruct) == null);
+    try testing.expect(Digest.validateStructFieldType([16]u8) == null);
+    try testing.expect(Digest.validateStructFieldType(struct { p: *const u8 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { s: []const u8 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { f: f32 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { f: f64 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { a: [4]u32 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { o: ?[]const u8 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { o: ?f32 }) != null);
+    try testing.expect(Digest.validateStructFieldType(struct { n: struct { p: ?*u32 } }) != null);
+    try testing.expect(Digest.validateStructFieldType(union(enum) { a: u32, b: bool }) != null);
 }

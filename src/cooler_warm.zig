@@ -90,45 +90,85 @@ pub fn warmCheckpointStride(c: *const @import("model.zig").ModelConfig) u32 {
     return @import("module_root").model_load_billing_backend.billing_policy.launchCheckpointStride(c);
 }
 
+pub const MtpMarkerOpts = struct {
+    lookup_off: bool,
+    context_ceiling: u32,
+    min_depth: u32,
+    max_depth: u32,
+};
+
+pub const WarmMarkerKey = struct {
+    scope: [16]u8,
+    rung: u32,
+    chunk: u32,
+    interleave_chunk: u32,
+    longest: usize,
+    kv_scheme: @FieldType(trunk_mod.KVQuantConfig, "scheme"),
+    kv_bits: u8,
+    kv_group: u32,
+    drafter_kind: ?spec_types.Kind,
+    verify_drafts: u32,
+    mtp_opts: ?MtpMarkerOpts,
+    bill: u64,
+    checkpoint_stride: u32,
+    indexer_budget: u32,
+    vocab: u32,
+    image: bool,
+    splice: bool,
+    joined_warm: bool,
+    streaming: bool,
+    resident: bool,
+    suppress_mask: bool,
+};
+
+pub fn warmMarkerHash(key: WarmMarkerKey) [16]u8 {
+    var d: manifest.Digest = .{};
+    d.addStruct(key);
+    return d.hex();
+}
+
 /// What the served warm's requests are made of, as the key of its manifest marker: the manifest's scope (the pack, and
 /// what selects its kernels), the widths, the KV scheme, the drafter and the MTP settings its rounds read (lookup, the
 /// context ceiling, the depth bounds), the bill of its widest request (which reads the whole config), whether a logit
 /// suppression mask is active, and what the pool and the checkpoints hold around it. A load that differs in any of them
 /// makes or measures what these requests would not, so it warms in full.
 pub fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter: ?generate.MtpHeadRef, chunk: u32, top: u32, longest: usize, kv: trunk_mod.KVQuantConfig, has_suppress: bool) [16]u8 {
-    var d: manifest.Digest = .{};
-    d.add("scope", &scope);
-    d.addInt("rung", top);
-    d.addInt("chunk", chunk);
-    d.addInt("interleave chunk", besideChunk(c, chunk));
-    d.addInt("longest", longest);
-    d.addInt("kv scheme", @backingInt(kv.scheme));
-    d.addInt("kv bits", kv.bits);
-    d.addInt("kv group", kv.group_size);
-    d.addInt("drafter", if (drafter) |h| @as(u64, @backingInt(h.kind())) + 1 else 0);
-    d.addInt("verify drafts", mtp_policy.mtpVerifyDraftsMax(c));
-    if (drafter != null) {
+    const mtp_opts: ?MtpMarkerOpts = if (drafter != null) blk: {
         const depth = @import("mtp_depth_bounds.zig").shared().active;
-        d.addInt("mtp lookup off", @intFromBool(generate.shared().mtp_lookup_disabled));
-        d.addInt("mtp context ceiling", generate.shared().max_mtp_ctx);
-        d.addInt("mtp min depth", depth.min);
-        d.addInt("mtp max depth", depth.max);
-    }
+        break :blk .{
+            .lookup_off = generate.shared().mtp_lookup_disabled,
+            .context_ceiling = generate.shared().max_mtp_ctx,
+            .min_depth = depth.min,
+            .max_depth = depth.max,
+        };
+    } else null;
     const warm_bill = if (comptime split.call_model_load_billing_extern)
         billing_call.billingWarmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null)
     else
         @import("module_root").model_load_billing_backend.billing_warm.warmRequestBill(c, if (kv.scheme == .off) 16 else kv.bits, chunk, drafter != null);
-    d.addInt("bill", warm_bill);
-    d.addInt("checkpoint stride", warmCheckpointStride(c));
-    d.addInt("indexer budget", c.indexer_budget);
-    d.addInt("vocab", c.vocab_size);
-    d.addInt("image", @intFromBool(warmImageNeeded(c)));
-    d.addInt("splice", @intFromBool(warmSpliceNeeded(c)));
-    d.addInt("joined warm", @intFromBool(warmJoinedNeeded(c)));
-    d.addInt("streaming", @intFromBool(c.expert_streaming));
-    d.addInt("resident", @intFromBool(c.expert_resident));
-    d.addInt("suppress mask", @intFromBool(has_suppress));
-    return d.hex();
+    return warmMarkerHash(.{
+        .scope = scope,
+        .rung = top,
+        .chunk = chunk,
+        .interleave_chunk = besideChunk(c, chunk),
+        .longest = longest,
+        .kv_scheme = kv.scheme,
+        .kv_bits = kv.bits,
+        .kv_group = kv.group_size,
+        .drafter_kind = if (drafter) |h| h.kind() else null,
+        .verify_drafts = mtp_policy.mtpVerifyDraftsMax(c),
+        .mtp_opts = mtp_opts,
+        .bill = warm_bill,
+        .checkpoint_stride = warmCheckpointStride(c),
+        .indexer_budget = c.indexer_budget,
+        .vocab = c.vocab_size,
+        .image = warmImageNeeded(c),
+        .splice = warmSpliceNeeded(c),
+        .joined_warm = warmJoinedNeeded(c),
+        .streaming = c.expert_streaming,
+        .resident = c.expert_resident,
+        .suppress_mask = has_suppress,
+    });
 }
 
 /// Test seam: the bill the warm's widest request is held to, in place of its own.
@@ -1442,4 +1482,69 @@ test "cooler warm: warmCheckpointStride and warmMarker follow launchCheckpointSt
     disk_on.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
     try t.expectEqual(@as(u32, 8192), warmCheckpointStride(&disk_on));
     try t.expect(!std.mem.eql(u8, &m_off, &warmMarker(scope, &disk_on, null, 4096, 4096, 4097, kv, false)));
+}
+
+test "cooler warm: every WarmMarkerKey field and MtpMarkerOpts subfield changes warmMarkerHash" {
+    const t = std.testing;
+    const base: WarmMarkerKey = .{
+        .scope = @splat('a'),
+        .rung = 4096,
+        .chunk = 2048,
+        .interleave_chunk = 512,
+        .longest = 4097,
+        .kv_scheme = .sym_i8,
+        .kv_bits = 8,
+        .kv_group = 16,
+        .drafter_kind = .dspark,
+        .verify_drafts = 4,
+        .mtp_opts = .{
+            .lookup_off = false,
+            .context_ceiling = 32768,
+            .min_depth = 1,
+            .max_depth = 4,
+        },
+        .bill = 1 << 30,
+        .checkpoint_stride = 8192,
+        .indexer_budget = 2048,
+        .vocab = 152064,
+        .image = false,
+        .splice = false,
+        .joined_warm = true,
+        .streaming = true,
+        .resident = false,
+        .suppress_mask = false,
+    };
+    const h0 = warmMarkerHash(base);
+    try t.expectEqualSlices(u8, &h0, &warmMarkerHash(base));
+
+    inline for (@typeInfo(WarmMarkerKey).@"struct".field_names) |name| {
+        var mut = base;
+        const F = @FieldType(WarmMarkerKey, name);
+        if (comptime F == [16]u8) {
+            mut.scope[0] ^= 1;
+        } else if (comptime F == bool) {
+            @field(mut, name) = !@field(mut, name);
+        } else if (comptime F == @FieldType(trunk_mod.KVQuantConfig, "scheme")) {
+            mut.kv_scheme = .affine;
+        } else if (comptime F == ?spec_types.Kind) {
+            mut.drafter_kind = null;
+        } else if (comptime F == ?MtpMarkerOpts) {
+            mut.mtp_opts = null;
+        } else {
+            @field(mut, name) += 1;
+        }
+        try t.expect(!std.mem.eql(u8, &h0, &warmMarkerHash(mut)));
+    }
+
+    // Mutate every subfield of `MtpMarkerOpts` as well.
+    inline for (@typeInfo(MtpMarkerOpts).@"struct".field_names) |sub| {
+        var mut = base;
+        const SF = @FieldType(MtpMarkerOpts, sub);
+        if (comptime SF == bool) {
+            @field(mut.mtp_opts.?, sub) = !@field(mut.mtp_opts.?, sub);
+        } else {
+            @field(mut.mtp_opts.?, sub) += 1;
+        }
+        try t.expect(!std.mem.eql(u8, &h0, &warmMarkerHash(mut)));
+    }
 }
