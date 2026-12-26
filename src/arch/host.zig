@@ -14,6 +14,8 @@ const model_mod = @import("../model.zig");
 const trunk_mod = @import("../trunk.zig");
 const forward_diag = @import("../forward_diag.zig");
 const expert_stream_mod = @import("../expert_stream_types.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
+const expert_bias_preset = @import("../expert_bias/preset.zig");
 const expert_usage = @import("../expert_usage.zig");
 const expert_store = @import("../expert_store_types.zig");
 const imatrix_capture = @import("../imatrix.zig");
@@ -36,6 +38,7 @@ pub const ExpertStreamParts = struct {
 pub const ExpertEngineOpts = struct {
     defer_resident_load: bool = false,
     catalog: ?*const catalog_mod.CheckpointCatalog = null,
+    score_kind: expert_bias_math.RouterScoreKind = .pre_softmax_logit,
 };
 
 /// Opaque typed lifecycle slot for a model's `KvOffload` manager (symmetrical with `expert_stream`
@@ -247,6 +250,8 @@ pub fn newExpertEngineWithOptions(
         .cache_bias_adaptive = if (stream_traits.cache_bias_auto) config.expertCacheBiasAdaptive() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
+        .score_kind = engine_opts.score_kind,
+        .bias_scale = arch_admission.cacheBiasScale(config) orelse expert_bias_preset.CacheBiasScale.unified,
     });
     return engine;
 }

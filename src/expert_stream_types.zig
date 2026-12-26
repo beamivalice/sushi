@@ -14,6 +14,9 @@ const expert_usage = @import("expert_usage.zig");
 const prefetch_plan = @import("prefetch_plan.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const io_types = @import("expert_io_types.zig");
+const expert_bias_math = @import("expert_bias/math.zig");
+const expert_bias_preset = @import("expert_bias/preset.zig");
+const expert_bias_ctrl = @import("expert_bias/controller.zig");
 pub const quant = @import("expert_quant.zig");
 
 /// Per-group overflow counts for a dry ranged split bank (`Ragged.initSplit`): gives every spillable rate group
@@ -669,6 +672,11 @@ pub const PickScore = enum {
     sqrt_softplus,
 };
 
+pub const RouterScoreKind = expert_bias_math.RouterScoreKind;
+pub const CacheBiasScale = expert_bias_preset.CacheBiasScale;
+pub const BiasController = expert_bias_ctrl.BiasController;
+pub const BiasReconfigureOptions = expert_bias_ctrl.ReconfigureOptions;
+
 pub fn rankPicks(
     comptime mode: PickScore,
     logits: []const f32,
@@ -678,6 +686,19 @@ pub fn rankPicks(
     best: []f32,
 ) void {
     call_mod.call("es_rankPicks", .{ @as(u8, @backingInt(mode)), logits, bias, penalty, out, best });
+}
+
+pub fn rankPicksBiased(
+    comptime mode: PickScore,
+    logits: []const f32,
+    bias: []const f32,
+    cached_map: ?[]const i32,
+    delta: f32,
+    b0: f32,
+    out: []u16,
+    best: []f32,
+) void {
+    call_mod.call("es_rankPicksBiased", .{ @as(u8, @backingInt(mode)), logits, bias, cached_map, delta, b0, out, best });
 }
 
 pub const Prefetcher = struct {
@@ -705,6 +726,10 @@ pub const BiasSourceClient = union(enum) {
 
 pub fn initPrefetchBiases(gpa: std.mem.Allocator, s: Stream, sources: []const BiasSource, out: []?[]f32) !void {
     return call_mod.call("es_initPrefetchBiases", .{ gpa, s, @as(*const anyopaque, @ptrCast(sources.ptr)), sources.len, out });
+}
+
+pub fn initPrefetchBiasesWithAnchors(gpa: std.mem.Allocator, s: Stream, sources: []const BiasSource, out: []?[]f32, out_b0: ?[]f32) !void {
+    return call_mod.call("es_initPrefetchBiasesWithAnchors", .{ gpa, s, @as(*const anyopaque, @ptrCast(sources.ptr)), sources.len, out, out_b0 });
 }
 
 pub fn freePrefetchBiases(gpa: std.mem.Allocator, biases: []?[]f32) void {
@@ -827,6 +852,8 @@ pub const OptionsClient = struct {
     cache_bias_adaptive: bool = false,
     catalog: ?*const CheckpointCatalog = null,
     visit_layers: ?[]const u16 = null,
+    score_kind: expert_bias_math.RouterScoreKind = .pre_softmax_logit,
+    bias_scale: expert_bias_preset.CacheBiasScale = expert_bias_preset.CacheBiasScale.unified,
 };
 
 pub const PreparedClient = struct {
@@ -941,6 +968,14 @@ pub const EngineClient = struct {
     swapped_ids: u64 = 0,
     swap_seen_ids: u64 = 0,
     swap_reported_at: u64 = 0,
+    bias_ctrl: expert_bias_ctrl.BiasController = .{
+        .allocator = std.heap.c_allocator,
+        .layers = 0,
+        .experts = 0,
+        .score_kind = .pre_softmax_logit,
+    },
+    prefetch_b0_ptrs: []usize = &.{},
+    prefetch_b0_vals: []f32 = &.{},
     bias_logged: bool = false,
     cache_bias: f32 = 0,
     cache_bias_label: ?[]const u8 = null,
@@ -1050,6 +1085,22 @@ pub const EngineClient = struct {
 
     pub fn biasAutoSample(self: *EngineClient, layer: usize, values: []const f32, experts: usize) void {
         call_mod.call("es_biasAutoSample", .{ @as(*anyopaque, @ptrCast(self)), layer, values, experts });
+    }
+
+    pub fn biasAutoSampleDelta(self: *EngineClient, layer: usize, scores: []const f32, bias: ?[]const f32, b0: f32, experts: usize) void {
+        call_mod.call("es_biasAutoSampleDelta", .{ @as(*anyopaque, @ptrCast(self)), layer, scores, bias, b0, experts });
+    }
+
+    pub fn reconfigureCacheBias(self: *EngineClient, opts: BiasReconfigureOptions) anyerror!void {
+        return call_mod.call("es_reconfigureCacheBias", .{ @as(*anyopaque, @ptrCast(self)), @as(*const anyopaque, @ptrCast(&opts)) });
+    }
+
+    pub fn cacheMapHost(self: *EngineClient, layer_index: u16) !?[]const i32 {
+        return call_mod.call("es_cacheMapHost", .{ @as(*anyopaque, @ptrCast(self)), layer_index });
+    }
+
+    pub fn fillPackedBiasHost(self: *EngineClient, layer_index: u16, base_bias: []const f32, b0: f32, out_packed: []f32) !bool {
+        return call_mod.call("es_fillPackedBiasHost", .{ @as(*anyopaque, @ptrCast(self)), layer_index, base_bias, b0, out_packed });
     }
 
     pub fn borrowLayer(self: *EngineClient, li: u16) !u64 {
@@ -1167,6 +1218,10 @@ pub const EngineClient = struct {
         return call_mod.call("es_layerBias", .{ @as(*const anyopaque, @ptrCast(self)), layer_index });
     }
 
+    pub fn layerDelta(self: *const EngineClient, layer_index: usize) f32 {
+        return call_mod.call("es_layerDelta", .{ @as(*const anyopaque, @ptrCast(self)), layer_index });
+    }
+
     pub fn layerPools(self: *const EngineClient, layer_index: u16) SelfMod.LayerPoolsClient {
         var out: SelfMod.LayerPoolsClient = undefined;
         call_mod.call("es_layerPools", .{ @as(*const anyopaque, @ptrCast(self)), layer_index, @as(*anyopaque, @ptrCast(&out)) });
@@ -1207,6 +1262,10 @@ pub const EngineClient = struct {
 
     pub fn prefetchDetachForEncode(self: *EngineClient, layer: u16) void {
         call_mod.call("es_prefetchDetachForEncode", .{ @as(*anyopaque, @ptrCast(self)), layer });
+    }
+
+    pub fn prefetchCacheMap(self: *EngineClient, layer_index: u16, delta_out: *f32) ?[]const i32 {
+        return call_mod.call("es_prefetchCacheMap", .{ @as(*anyopaque, @ptrCast(self)), layer_index, delta_out });
     }
 
     pub fn prefetchPenalty(self: *EngineClient, layer_index: u16, out: []f32) bool {
@@ -1315,6 +1374,10 @@ pub const EngineClient = struct {
 
     pub fn setWarming(self: *EngineClient, on: bool) void {
         call_mod.call("es_setWarming", .{ @as(*anyopaque, @ptrCast(self)), on });
+    }
+
+    pub fn setBiasWarmup(self: *EngineClient, on: bool) void {
+        call_mod.call("es_setBiasWarmup", .{ @as(*anyopaque, @ptrCast(self)), on });
     }
 
     pub fn slotsPerLayer(self: *const EngineClient) u16 {

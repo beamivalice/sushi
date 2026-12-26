@@ -125,6 +125,8 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
         .defer_resident_load = true,
         .catalog = cat,
         .visit_layers = visit_layers,
+        .score_kind = .positive_score_with_bias,
+        .bias_scale = expert_stream_mod.CacheBiasScale.unified,
     });
     return engine;
 }

@@ -18,6 +18,7 @@ const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp_types.zig");
 const prefetch_mod = @import("../expert_stream_types.zig");
 const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
+const expert_bias_math = @import("../expert_bias/math.zig");
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
@@ -200,6 +201,101 @@ fn pickBias(ly: *const Layer, kind: BosKind, vision: bool) A {
     return if (vision) ly.gate_bias_vl else ly.gate_bias;
 }
 
+fn hostBiasSlice(ly: *const Layer, non_bos: bool, fallback_arr: A, out_b0: *f32) ?[]const f32 {
+    if (non_bos and ly.gate_bias_non_bos_host.len != 0) {
+        out_b0.* = ly.gate_bias_non_bos_b0;
+        return ly.gate_bias_non_bos_host;
+    }
+    if (!non_bos and ly.gate_bias_host.len != 0) {
+        out_b0.* = ly.gate_bias_b0;
+        return ly.gate_bias_host;
+    }
+    if (fallback_arr.ctx == null or mlx.mlx_array_dtype(fallback_arr) != .float32) return null;
+    const raw = sc_mod.hostResultF32Async(fallback_arr) catch return null;
+    var scratch_stack: [1024]f32 = undefined;
+    if (raw.len <= scratch_stack.len) {
+        out_b0.* = expert_bias_math.biasAnchorQ05(raw, scratch_stack[0..raw.len]);
+    } else {
+        out_b0.* = 0.0;
+    }
+    return raw;
+}
+
+/// Builds a host-packed `[1, 2*E]` (or `[R, 2*E]` for `.mixed` BOS batches) `[eff_bias, mult]`
+/// router bias array inside child scope `bsc`, matching the dry-mode static-bill shape 1:1.
+/// Returns `null` when cache bias is inactive on `li`.
+fn buildPackedBias(
+    bsc: *Scope,
+    allocator: std.mem.Allocator,
+    hk: w_mod.Experts.Hook,
+    li: usize,
+    ly: *const Layer,
+    bos: BosBias,
+    rows: usize,
+    experts: usize,
+) !?A {
+    const mixed = needsRowBias(ly, bos.kind);
+    const mr: usize = if (mixed) rows else 1;
+    if (plan_api.current().mode == .dry) {
+        const want = if (hk.has_penalty) |f| f(hk.ctx, li) else false;
+        if (!want) return null;
+        const total = mr * 2 * experts;
+        var stack_buf: [2048]f32 = undefined;
+        const buf = if (total <= stack_buf.len) stack_buf[0..total] else try allocator.alloc(f32, total);
+        defer if (total > stack_buf.len) allocator.free(buf);
+        @memset(buf, 0);
+        return try bsc.floats(buf, &.{ ci(mr), ci(2 * experts) });
+    }
+    if (hk.cache_map_host) |get_map| {
+        var delta: f32 = 0.0;
+        const map = try get_map(hk.ctx, li, &delta) orelse return null;
+        if (!(delta > 0.0) or map.len != experts) return null;
+        if (!mixed) {
+            const use_non_bos = bos.kind != .all and ly.gate_bias_non_bos.ctx != null;
+            var b0: f32 = 0.0;
+            const base_b = hostBiasSlice(ly, use_non_bos, pickBias(ly, bos.kind, false), &b0) orelse return null;
+            if (base_b.len != experts) return null;
+            const total = 2 * experts;
+            var stack_buf: [2048]f32 = undefined;
+            const buf = if (total <= stack_buf.len) stack_buf[0..total] else try allocator.alloc(f32, total);
+            defer if (total > stack_buf.len) allocator.free(buf);
+            expert_bias_math.fillPackedBias(map, base_b, b0, delta, buf);
+            return try bsc.floats(buf, &.{ 1, ci(2 * experts) });
+        }
+        var b0_bos: f32 = 0.0;
+        var b0_non: f32 = 0.0;
+        const base_bos = hostBiasSlice(ly, false, ly.gate_bias, &b0_bos) orelse return null;
+        const base_non = hostBiasSlice(ly, true, ly.gate_bias_non_bos, &b0_non) orelse return null;
+        if (base_bos.len != experts or base_non.len != experts) return null;
+        var row_bos_stack: [2048]f32 = undefined;
+        var row_non_stack: [2048]f32 = undefined;
+        const row_bos = if (2 * experts <= row_bos_stack.len) row_bos_stack[0 .. 2 * experts] else try allocator.alloc(f32, 2 * experts);
+        defer if (2 * experts > row_bos_stack.len) allocator.free(row_bos);
+        const row_non = if (2 * experts <= row_non_stack.len) row_non_stack[0 .. 2 * experts] else try allocator.alloc(f32, 2 * experts);
+        defer if (2 * experts > row_non_stack.len) allocator.free(row_non);
+        expert_bias_math.fillPackedBias(map, base_bos, b0_bos, delta, row_bos);
+        expert_bias_math.fillPackedBias(map, base_non, b0_non, delta, row_non);
+        if (bos.mask.ctx != null and mlx.mlx_array_dtype(bos.mask) == .bool_) {
+            if (mlx.hostResult(bool, bos.mask, null)) |mask_vals| {
+                if (mask_vals.len == rows) {
+                    const total = rows * 2 * experts;
+                    const out_buf = try allocator.alloc(f32, total);
+                    defer allocator.free(out_buf);
+                    for (0..rows) |r| {
+                        const src = if (mask_vals[r]) row_bos else row_non;
+                        @memcpy(out_buf[r * 2 * experts ..][0 .. 2 * experts], src);
+                    }
+                    return try bsc.floats(out_buf, &.{ ci(rows), ci(2 * experts) });
+                }
+            } else |_| {}
+        }
+        const a_bos = try bsc.floats(row_bos, &.{ 1, ci(2 * experts) });
+        const a_non = try bsc.floats(row_non, &.{ 1, ci(2 * experts) });
+        return try bsc.where(try bsc.expand(bos.mask, -1), a_bos, a_non);
+    }
+    return null;
+}
+
 /// The router's picks `idx` (`[L, k]` ids) and their weights `wts` (`[L, k]` f32): sqrt-softplus scores, the f32
 /// bias picks only, normalized, times the routed scale.
 /// `queued`: the layer's routed chain is queued from the cache map (`Hook.Spec.queue`), whose slots the router then gives.
@@ -209,8 +305,8 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     const K = ly.top_k;
     const norm = c.norm_topk and K > 1;
     const rows = dim(h, 0);
-    // `img` rows pick by the image bias; the kernel reads a `[L, E]` bias row by row.
-    // Scoped to the router so the `[L, E]` bias does not stay pinned in the layer scope through `moe`.
+    // `img` rows pick by the image bias; the kernel reads a `[L, E]` or `[L, 2*E]` bias row by row.
+    // Scoped to the router so the bias does not stay pinned in the layer scope through `moe`.
     var bsc = sc.child();
     defer bsc.deinit();
     var bias = pickBias(ly, bos.kind, false);
@@ -220,10 +316,15 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     }
     if (needsRowBias(ly, bos.kind)) bias = try bsc.where(try bsc.expand(bos.mask, -1), ly.gate_bias, bias);
     const sample_bias = bias;
-    // An expert the layer's cache lacks scores lower in a decode-width text pick; the weights stay unbiased.
+    // An expert the layer's cache lacks is discounted in a decode-width text pick via packed `[mr, 2*E]`
+    // `[eff_bias, mult]`; the weights stay unbiased.
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| {
-            if (hk.penalty_host) |pen_host| {
+            if (hk.cache_map_host != null) {
+                if (try buildPackedBias(&bsc, sc.a, hk, li, ly, bos, rows, c.experts)) |packed_bias| {
+                    bias = packed_bias;
+                }
+            } else if (hk.penalty_host) |pen_host| {
                 const want = if (plan_api.current().mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
                 if (want) {
                     const pen_buf = try sc.a.alloc(f32, c.experts);
@@ -251,9 +352,9 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
             try kernels.gateLogitsNax(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
-        // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
+        // `--expert-cache-bias auto`: real decode-width picks feed the v4 per-layer critical-delta calibrator.
         if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.current().mode != .dry) switch (ctx.experts.*) {
-            .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, sample_bias, c.experts, false),
+            .hook => |hk| sampleRouterGaps(sc.a, hk, li, ly, bos.kind, logits, sample_bias, c.experts, false),
             else => {},
         };
         var r = if (mix) |mx| blk: {
@@ -278,12 +379,19 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     }
     const logits = try gateLogitsWide(sc, h, ly.gate_w); // [L, E]
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
-    // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
+    // `--expert-cache-bias auto`: real decode-width picks feed the v4 per-layer critical-delta calibrator.
     if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.current().mode != .dry) switch (ctx.experts.*) {
-        .hook => |hk| sampleRouterGaps(sc.a, hk, li, scores, sample_bias, c.experts, true),
+        .hook => |hk| sampleRouterGaps(sc.a, hk, li, ly, bos.kind, scores, sample_bias, c.experts, true),
         else => {},
     };
-    const idx = try w_mod.topkRows(sc, ctx.fused, try sc.add(scores, bias), K);
+    const b_ndim = mlx.mlx_array_ndim(bias);
+    const b_last: usize = if (b_ndim >= 1) dim(bias, -1) else 0;
+    const pick_scores = if (b_last == 2 * c.experts) blk: {
+        const eff_bias = try bsc.slice(bias, -1, 0, c.experts);
+        const mult = try bsc.slice(bias, -1, c.experts, 2 * c.experts);
+        break :blk try bsc.add(try bsc.mul(scores, mult), eff_bias);
+    } else try bsc.add(scores, bias);
+    const idx = try w_mod.topkRows(sc, ctx.fused, pick_scores, K);
     var wts = try sc.takeAlong(scores, idx, -1);
     if (norm) wts = try sc.div(wts, try sc.add(try sc.sum(wts, -1, true), try sc.f(1e-20)));
     const r: kernels.Routes = .{ .idx = idx, .wts = try sc.mul(wts, try sc.f(c.route_scale)), .logits = logits };
@@ -319,24 +427,76 @@ pub fn gateLogitsWide(sc: *Scope, h: A, w: A) !A {
     return if (n_tiles == 1) tiles[0] else sc.concat(tiles, 0);
 }
 
-/// Router score transform matching `dsv41_seg_ffn_in` (`sqrt(softplus(x))`), safe for any finite f32.
-fn sqrtSoftplus(x: f32) f32 {
-    if (std.math.isNan(x) or x == std.math.inf(f32)) return x;
-    return @sqrt(@max(x, 0) + std.math.log1p(@exp(-@abs(x))));
-}
+/// Alias to `expert_bias.math.stableSoftplusSqrt` for tests verifying `sqrt(softplus(x))`.
+const sqrtSoftplus = expert_bias_math.stableSoftplusSqrt;
 
-/// Feeds decode-width router scores (`sqrt(softplus(z)) + bias`, the native space where `cache_bias` is added) to
-/// `Hook.gap_sample`. Converts raw logits and adds `bias_arr` on the host when available so `router` and `segFfnIn`
-/// produce identical score-space gaps across Cooler and MLX.
-fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: usize, arr: A, bias_arr: A, experts: usize, is_scores: bool) void {
+/// Feeds decode-width router scores (`sqrt(softplus(z))`) plus host `bias` and `q05` anchor `b0`
+/// to `Hook.gap_sample_delta` (`BiasController` v4 critical-delta calibrator), falling back to
+/// legacy `Hook.gap_sample` for mock hooks.
+fn sampleRouterGaps(
+    allocator: std.mem.Allocator,
+    hk: w_mod.Experts.Hook,
+    li: usize,
+    ly: *const Layer,
+    bos_kind: BosKind,
+    arr: A,
+    bias_arr: A,
+    experts: usize,
+    is_scores: bool,
+) void {
     if (plan_api.current().mode == .dry) return;
     const active = hk.gap_sample_active orelse return;
-    const gs = hk.gap_sample orelse return;
+    if (hk.gap_sample_delta == null and hk.gap_sample == null) return;
     if (!active(hk.ctx, li)) return;
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     const vals = sc_mod.hostResultF32Async(arr) catch return;
-    if (experts < 2) return;
+    if (experts < 2 or vals.len < experts) return;
+    const rows = vals.len / experts;
+
+    if (hk.gap_sample_delta) |gs_delta| {
+        const mixed = needsRowBias(ly, bos_kind);
+        var b0_single: f32 = 0.0;
+        const single_bias: ?[]const f32 = if (!mixed) blk: {
+            const use_non_bos = bos_kind != .all and ly.gate_bias_non_bos.ctx != null;
+            break :blk hostBiasSlice(ly, use_non_bos, bias_arr, &b0_single);
+        } else null;
+        const bsize = if (mixed and bias_arr.ctx != null and mlx.mlx_array_dtype(bias_arr) == .float32) mlx.mlx_array_size(bias_arr) else 0;
+        const mixed_bvals: ?[]const f32 = if (mixed and bsize == vals.len) sc_mod.hostResultF32Async(bias_arr) catch null else null;
+
+        if (is_scores and !mixed) {
+            gs_delta(hk.ctx, li, vals, single_bias, b0_single, experts);
+            return;
+        }
+        var stack_buf: [1024]f32 = undefined;
+        const row_buf: []f32 = if (experts <= stack_buf.len)
+            stack_buf[0..experts]
+        else
+            allocator.alloc(f32, experts) catch return;
+        defer if (experts > stack_buf.len) allocator.free(row_buf);
+        var scratch_b0: [1024]f32 = undefined;
+        for (0..rows) |r| {
+            const src = vals[r * experts ..][0..experts];
+            const score_row: []const f32 = if (is_scores) src else blk: {
+                for (src, row_buf) |x, *dst| dst.* = expert_bias_math.stableSoftplusSqrt(x);
+                break :blk row_buf;
+            };
+            if (mixed) {
+                if (mixed_bvals) |all_b| {
+                    const brow = all_b[r * experts ..][0..experts];
+                    const rb0 = if (experts <= scratch_b0.len) expert_bias_math.biasAnchorQ05(brow, scratch_b0[0..experts]) else 0.0;
+                    gs_delta(hk.ctx, li, score_row, brow, rb0, experts);
+                } else {
+                    gs_delta(hk.ctx, li, score_row, null, 0.0, experts);
+                }
+            } else {
+                gs_delta(hk.ctx, li, score_row, single_bias, b0_single, experts);
+            }
+        }
+        return;
+    }
+
+    const gs = hk.gap_sample.?;
     const bsize = if (bias_arr.ctx != null and mlx.mlx_array_dtype(bias_arr) == .float32) mlx.mlx_array_size(bias_arr) else 0;
     const bvals: ?[]const f32 = if (bsize == experts or bsize == vals.len)
         sc_mod.hostResultF32Async(bias_arr) catch null
@@ -346,7 +506,6 @@ fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: us
         gs(hk.ctx, li, vals, experts);
         return;
     }
-    const rows = vals.len / experts;
     var stack_buf: [1024]f32 = undefined;
     const row_buf: []f32 = if (experts <= stack_buf.len)
         stack_buf[0..experts]
@@ -357,9 +516,9 @@ fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: us
         const src = vals[r * experts ..][0..experts];
         if (bvals) |all_b| {
             const bv = if (all_b.len == vals.len) all_b[r * experts ..][0..experts] else all_b;
-            for (src, bv, row_buf) |x, b, *dst| dst.* = (if (is_scores) x else sqrtSoftplus(x)) + b;
+            for (src, bv, row_buf) |x, b, *dst| dst.* = (if (is_scores) x else expert_bias_math.stableSoftplusSqrt(x)) + b;
         } else {
-            for (src, row_buf) |x, *dst| dst.* = sqrtSoftplus(x);
+            for (src, row_buf) |x, *dst| dst.* = expert_bias_math.stableSoftplusSqrt(x);
         }
         gs(hk.ctx, li, row_buf, experts);
     }
@@ -407,15 +566,22 @@ fn sharedQuant(ly: *const Layer) ?kernels.SharedLins {
 
 pub const SegFfnIn = struct { x1: A, h2: A, r: kernels.Routes, sf: qat_mod.Split };
 
-/// Fused segment FFN-in (HC-expand + FFN norm + routing with optional expert-stream penalty/slot_map).
+/// Fused segment FFN-in (HC-expand + FFN norm + routing with optional expert-stream packed bias/slot_map).
 pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: bool, sa: qat_mod.Split, bos: BosBias, spec_on: bool) !SegFfnIn {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const rows = dim(x_attn, 0);
     const K = ly.top_k;
+    // Child scope for temporary packed `[1, 2*E]` bias upload so it never pins in parent scope `sc`.
+    var bsc = sc.child();
+    defer bsc.deinit();
     var bias = pickBias(ly, bos.kind, false);
     if (li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
-        .hook => |hk| if (hk.penalty_host) |pen_host| {
+        .hook => |hk| if (hk.cache_map_host != null) {
+            if (try buildPackedBias(&bsc, sc.a, hk, li, ly, bos, rows, c.experts)) |packed_bias| {
+                bias = packed_bias;
+            }
+        } else if (hk.penalty_host) |pen_host| {
             const want = if (plan_api.current().mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
             if (want) {
                 const pen_buf = try sc.a.alloc(f32, c.experts);
@@ -424,11 +590,11 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
                     @memset(pen_buf, 0);
                     break :pen true;
                 } else try pen_host(hk.ctx, li, pen_buf);
-                if (applied) bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
+                if (applied) bias = try bsc.add(bias, try bsc.floats(pen_buf, &.{ci(c.experts)}));
             }
         } else if (hk.penalty) |pen_fn| {
             if (plan_api.current().mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
-                bias = try sc.add(bias, pen);
+                bias = try bsc.add(bias, pen);
             };
         },
         .resident => {},
@@ -458,7 +624,7 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
     // them (throttled per layer by the engine) so plain decode calibrates without unfusing anything.
     // Skip `.mixed` batches here because `segFfnIn` uses a single 1D bias vector across all rows.
     if (li < c.layers and plan_api.current().mode != .dry and sfi.scores.ctx != null and !needsRowBias(ly, bos.kind)) switch (ctx.experts.*) {
-        .hook => |hk| sampleRouterGaps(sc.a, hk, li, sfi.scores, pickBias(ly, bos.kind, false), c.experts, true),
+        .hook => |hk| sampleRouterGaps(sc.a, hk, li, ly, bos.kind, sfi.scores, pickBias(ly, bos.kind, false), c.experts, true),
         else => {},
     };
     return .{
@@ -1145,29 +1311,41 @@ fn predictLogits(sc: *Scope, ctx: MoeCtx, h: A, j: usize) !A {
     return sc.matmul(try sc.astype(h, .float32), try sc.t2(try sc.astype(w, .float32)));
 }
 
-/// The `out.len` experts of `logits` with the highest router pick score (sqrt-softplus plus the pick bias and optional
-/// cache-bias penalty), best first; `best` receives their scores.
-fn rankPicks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
-    prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best);
-}
-
-/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
+/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`
+/// using the unified `expert_bias` `q05`-centered multiplicative score bias (`rankPicksBiased`).
 fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     if (plan_api.current().mode == .dry) return;
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
     const logits = try sc_mod.hostResultF32Async(u.pred);
-    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
+    const ly = &ctx.layers[u.pred_layer];
+    const use_non_bos = u.pred_bos != .all and ly.gate_bias_non_bos.ctx != null;
+    var b0: f32 = 0.0;
+    const bias = hostBiasSlice(ly, use_non_bos, pickBias(ly, u.pred_bos, false), &b0) orelse return;
     const rows = dim(u.pred, 0);
     const E = bias.len;
-    var pen_stack: [512]f32 = undefined;
-    const pen_buf = if (E <= pen_stack.len) pen_stack[0..E] else try ctx.gpa.alloc(f32, E);
-    defer if (E > pen_stack.len) ctx.gpa.free(pen_buf);
-    const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, u.pred_layer, pen_buf)) pen_buf else null) else null;
-    const n: usize = @min(if (pen != null) @min(ctx.prefetch_n, ctx.cfg.top_k) else ctx.prefetch_n, prefetch_cand_max, E);
+    if (E == 0 or logits.len != rows * E) return;
     var cand: [16 * prefetch_cand_max]u16 = undefined;
     var score: [16 * prefetch_cand_max]f32 = undefined;
-    for (0..rows) |r| rankPicks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    var n: usize = 0;
+    if (hk.prefetch_cache_map) |pf_map| {
+        var delta: f32 = 0.0;
+        const map_opt = blk: {
+            const m = pf_map(hk.ctx, u.pred_layer, &delta) orelse break :blk null;
+            break :blk if (m.len == E and delta > 0.0) m else null;
+        };
+        n = @min(if (map_opt != null) @min(ctx.prefetch_n, ctx.cfg.top_k) else ctx.prefetch_n, prefetch_cand_max, E);
+        if (n == 0) return;
+        for (0..rows) |r| prefetch_mod.rankPicksBiased(.sqrt_softplus, logits[r * E ..][0..E], bias, map_opt, delta, b0, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    } else {
+        var pen_stack: [512]f32 = undefined;
+        const pen_buf = if (E <= pen_stack.len) pen_stack[0..E] else try ctx.gpa.alloc(f32, E);
+        defer if (E > pen_stack.len) ctx.gpa.free(pen_buf);
+        const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, u.pred_layer, pen_buf)) pen_buf else null) else null;
+        n = @min(if (pen != null) @min(ctx.prefetch_n, ctx.cfg.top_k) else ctx.prefetch_n, prefetch_cand_max, E);
+        if (n == 0) return;
+        for (0..rows) |r| prefetch_mod.rankPicks(.sqrt_softplus, logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    }
     if (ctx.loop_depth > 1) if (hk.prefetch_visit) |pf_visit| {
         pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
         return;
@@ -2271,5 +2449,150 @@ test "dsv41 moe: joinedDecodeMoeOutDtype selects BF16 only on TP joined decode w
         try t.expectEqual(exl3.policy.RaggedDecodeArm.sorted_nax_shared, arm_bf16);
         const arm_bad_sh = exl3.policy.raggedDecodeArmFor(res.dp, r, r * 6, 6, 7, true, false, false, true, true, false, true);
         try t.expectEqual(exl3.policy.RaggedDecodeArm.simd_decode, arm_bad_sh);
+    }
+}
+
+test "dsv41 moe: isValidRouteBiasShape accepts [E] and packed [2*E] f32 shapes and rejects invalid widths/dtypes" {
+    const t = std.testing;
+    const E: usize = 384;
+    const R: usize = 4;
+    // Valid 1D and 2D (single-row broadcast and per-row mixed BOS) shapes in [E] and packed [2*E].
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 1, E, 0, R, E));
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 1, 2 * E, 0, R, E));
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 2, 1, E, R, E));
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 2, 1, 2 * E, R, E));
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 2, R, E, R, E));
+    try t.expect(kernels.isValidRouteBiasShape(.float32, 2, R, 2 * E, R, E));
+
+    // Invalid dtypes, ranks, row counts, and widths.
+    try t.expect(!kernels.isValidRouteBiasShape(.bfloat16, 2, 1, E, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float16, 2, 1, 2 * E, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 0, E, 0, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 3, 1, E, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 1, E + 1, 0, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 2, 1, 3 * E, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 2, R + 1, 2 * E, R, E));
+    try t.expect(!kernels.isValidRouteBiasShape(.float32, 2, 1, 0, R, 0));
+}
+
+test "dsv41 moe: packed [2*E] bias matches fma router math under +57.6 DC offset, -10000 non-BOS mask, and -inf drop" {
+    const t = std.testing;
+    const bias_ctrl_mod = @import("../expert_bias/controller.zig");
+    const bias_preset = @import("../expert_bias/preset.zig");
+
+    // Realistic DSv4.1 layer 39 bias (+57.6 DC offset, one -10000 non-BOS masked expert, one -inf dropped expert).
+    var base_bias: [24]f32 = undefined;
+    for (0..22) |i| base_bias[i] = 57.55 + 0.005 * @as(f32, @floatFromInt(i));
+    base_bias[22] = -10000.0;
+    base_bias[23] = -std.math.inf(f32);
+
+    var scratch: [24]f32 = undefined;
+    const b0 = expert_bias_math.biasAnchorQ05(&base_bias, &scratch);
+    // q05 ignores the single -10000 non-BOS outlier (index 1 of 23 finite values = 57.55).
+    try t.expect(b0 >= 57.54);
+
+    var cmap: [24]i32 = @splat(-1);
+    cmap[0] = 0;
+    cmap[5] = 1;
+    var packed_buf: [48]f32 = undefined;
+    const delta: f32 = 0.70;
+    expert_bias_math.fillPackedBias(&cmap, &base_bias, b0, delta, &packed_buf);
+
+    // Cached entries keep (base_bias, 1.0); dropped -inf stays (-inf, 1.0); uncached finite entries get mult = exp(-delta).
+    try t.expectEqual(base_bias[0], packed_buf[0]);
+    try t.expectEqual(@as(f32, 1.0), packed_buf[24]);
+    try t.expect(std.math.isNegativeInf(packed_buf[23]));
+    try t.expectEqual(@as(f32, 1.0), packed_buf[47]);
+    const want_m = expert_bias_math.multFromDelta(delta);
+    try t.expectApproxEqAbs(want_m, packed_buf[24 + 1], 1e-6);
+
+    // Non-BOS -10000 expert stays deeply negative (never flipped positive by DC subtraction!).
+    const non_bos_v = @mulAdd(f32, 1.5, packed_buf[24 + 22], packed_buf[22]);
+    try t.expect(non_bos_v < -9000.0);
+
+    // Uncached finite pick key matches `applyScoreBias` bit-accurately across fused FMA and non-fused fallback.
+    for (0..22) |e| {
+        const s = expert_bias_math.stableSoftplusSqrt(@as(f32, @floatFromInt(e)) * 0.25 - 2.0);
+        const fma_v = @mulAdd(f32, s, packed_buf[24 + e], packed_buf[e]);
+        const ref_v = expert_bias_math.applyScoreBias(s, base_bias[e], b0, cmap[e] >= 0, delta, .positive_score_with_bias);
+        try t.expectApproxEqAbs(ref_v, fma_v, 1e-4);
+    }
+
+    // BiasController integration for DSv4.1 `.positive_score_with_bias` + unified scale strictly bounds Adaptive in [0.20, 1.20].
+    var ctrl = bias_ctrl_mod.BiasController.init(t.allocator, .{
+        .layers = 2,
+        .experts = 24,
+        .score_kind = .positive_score_with_bias,
+        .scale = bias_preset.CacheBiasScale.unified,
+        .target_delta = bias_preset.CacheBiasScale.unified.medium,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .load_env_profile = false,
+        .use_disk_cache = false,
+    });
+    defer ctrl.deinit();
+    try t.expectEqual(@as(f32, 0.20), ctrl.adaptive.?.floor);
+    try t.expectEqual(@as(f32, 1.20), ctrl.adaptive.?.ceiling);
+    try t.expectEqual(@as(f32, 0.70), ctrl.layerDelta(0));
+}
+
+test "dsv41 moe: mixed BOS [R, 2*E] row packing isolates BOS vs non-BOS -10000 masks and -inf drops" {
+    const t = std.testing;
+    const E: usize = 24;
+    const R: usize = 3;
+    const bos_flags = [R]bool{ true, false, true };
+    var cmap: [E]i32 = @splat(-1);
+    cmap[0] = 0;
+    cmap[2] = 1;
+
+    var base_bos: [E]f32 = undefined;
+    for (0..E - 1) |i| base_bos[i] = 57.50 + 0.01 * @as(f32, @floatFromInt(i));
+    base_bos[E - 1] = -std.math.inf(f32);
+    var base_non = base_bos;
+    w_mod.applyNonBos(&base_non, &.{ 1, E - 1 });
+    // Expert 1 gets -10000 on non-BOS rows; dropped expert E-1 stays -inf on both.
+    try t.expectEqual(@as(f32, -10000.0), base_non[1]);
+    try t.expect(std.math.isNegativeInf(base_non[E - 1]));
+
+    var scratch_bos: [E]f32 = undefined;
+    var scratch_non: [E]f32 = undefined;
+    const b0_bos = expert_bias_math.biasAnchorQ05(&base_bos, &scratch_bos);
+    const b0_non = expert_bias_math.biasAnchorQ05(&base_non, &scratch_non);
+    try t.expect(b0_bos >= 57.49);
+    try t.expect(b0_non >= 57.49);
+
+    var row_bos: [2 * E]f32 = undefined;
+    var row_non: [2 * E]f32 = undefined;
+    const delta: f32 = 0.70;
+    expert_bias_math.fillPackedBias(&cmap, &base_bos, b0_bos, delta, &row_bos);
+    expert_bias_math.fillPackedBias(&cmap, &base_non, b0_non, delta, &row_non);
+
+    var mixed_packed: [R * 2 * E]f32 = undefined;
+    for (0..R) |r| {
+        const src = if (bos_flags[r]) row_bos else row_non;
+        @memcpy(mixed_packed[r * 2 * E ..][0 .. 2 * E], &src);
+    }
+
+    for (0..R) |r| {
+        const off = r * 2 * E;
+        const base = if (bos_flags[r]) &base_bos else &base_non;
+        const b0 = if (bos_flags[r]) b0_bos else b0_non;
+        // Dropped expert E-1 stays (-inf, 1.0) on every row.
+        try t.expect(std.math.isNegativeInf(mixed_packed[off + E - 1]));
+        try t.expectEqual(@as(f32, 1.0), mixed_packed[off + E + E - 1]);
+        for (0..E - 1) |e| {
+            const s = expert_bias_math.stableSoftplusSqrt(@as(f32, @floatFromInt(e)) * 0.25 - 1.5);
+            const fma_v = @mulAdd(f32, s, mixed_packed[off + E + e], mixed_packed[off + e]);
+            const ref_v = expert_bias_math.applyScoreBias(s, base[e], b0, cmap[e] >= 0, delta, .positive_score_with_bias);
+            try t.expectApproxEqAbs(ref_v, fma_v, 1e-4);
+        }
+        // Non-BOS row suppresses expert 1 deeply negative; BOS rows keep expert 1 near +57.5.
+        const e1_v = @mulAdd(f32, 1.0, mixed_packed[off + E + 1], mixed_packed[off + 1]);
+        if (bos_flags[r]) {
+            try t.expect(e1_v > 50.0);
+        } else {
+            try t.expect(e1_v < -4000.0);
+        }
     }
 }

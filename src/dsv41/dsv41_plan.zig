@@ -3995,8 +3995,14 @@ pub fn envelopeKeyFor(
         .vocab_hi = m.vocab_hi,
         .prefill = tp_prefill,
     } } else if (m.adaptive_tp) .{ .adaptive = tp_prefill } else .off;
-    const cache_bias_on = if (engine) |e| (e.cache_bias > 0 and @import("../expert_plan_types.zig").shared().pick_tolerance == 0) else false;
+    const bias_active = if (engine) |e|
+        (e.cache_bias > 0 or (e.bias_ctrl.isEnvLocked() and e.cache_bias_per_layer != null))
+    else
+        false;
+    const cache_bias_on = bias_active and @import("../expert_plan_types.zig").shared().pick_tolerance == 0;
     const tight_residency = if (engine) |e| dsv41_moe.isTightResidency(e.plan.slots_per_layer, e.geometry.experts) else false;
+    var streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
+    if (bias_active) streaming.cache_bias_on = true;
     return envelopeKey(.{
         .manifest_key = manifest_key,
         .reach = reach,
@@ -4048,7 +4054,7 @@ pub fn envelopeKeyFor(
         .index_stream_tile = m.index_stream_tile,
         .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
         .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
-        .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
+        .streaming = streaming,
         .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("../kv_offload/types.zig").Policy.host_predictive_exact), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,
         .has_engram = m.hash != null,
@@ -4255,6 +4261,13 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.kept = null;
     eng.borrow_from = std.math.maxInt(u16);
     eng.cache_bias = 0;
+    eng.cache_bias_per_layer = null;
+    eng.bias_ctrl = .{
+        .allocator = t.allocator,
+        .layers = 2,
+        .experts = 64,
+        .score_kind = .positive_score_with_bias,
+    };
     const mk: manifest.Key = .{ .scope = @splat('d'), .build = @splat('3') };
 
     {
@@ -4320,6 +4333,14 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     // Any positive cache_bias maps to cache_bias_on=true (same key).
     eng.cache_bias = 1.25;
     try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+    // `SUSHI_BIAS_PROFILE` with `cache_bias == 0` still activates cache bias and matches `k_bias`.
+    var env_prof = [_]f32{ 0.5, 0.9 };
+    eng.cache_bias = 0;
+    eng.bias_ctrl.env_profile_locked = true;
+    eng.cache_bias_per_layer = &env_prof;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false));
+    eng.bias_ctrl.env_profile_locked = false;
+    eng.cache_bias_per_layer = null;
 
     eng.cache_bias = 0;
     expert_plan.shared().pick_tolerance = 0.1;

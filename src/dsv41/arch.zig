@@ -645,13 +645,26 @@ pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
 /// One request at a time, unless the load joins rows: each request then runs a decode state of its own.
 pub const ownsModuleDecodeState = SampleHost.ownsModuleDecodeState;
 
-/// Calibrated sqrt-softplus router penalties for `--expert-cache-bias low|medium|high|max`.
-pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
-    .low = 0.35,
-    .medium = 0.70,
-    .high = 1.10,
-    .max = 1.50,
+/// Unified dimensionless log-weight scale for `--expert-cache-bias verylow|low|medium|high|max|auto`.
+pub const cache_bias_scale = @import("../expert_bias/preset.zig").CacheBiasScale.unified;
+
+pub const ExpertBiasSpec = struct {
+    const contract = @import("../expert_bias/contract.zig");
+    pub const descriptor: contract.BiasSpecDescriptor = .{
+        .arch = "dsv41",
+        .supports_auto = true,
+        .has_gap_sampler = true,
+        .has_warmup_guard = true,
+        .has_prefix_isolation = true,
+        .preset_scale = cache_bias_scale,
+    };
+
+    pub fn routerScoreKind(config: *const Config) ?contract.RouterScoreKind {
+        return if (config.expert_layout == .trellis_k4) .positive_score_with_bias else null;
+    }
 };
+
+pub const expert_bias_token = @import("../expert_bias/contract.zig").bindModel(ExpertBiasSpec);
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const stq = config.expert_layout == .trellis_k4;
