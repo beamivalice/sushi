@@ -404,3 +404,31 @@ test "MTP batch continue gate copies grids when any slot is alive and zeroes whe
     try t.expectEqual(@as(u32, 2), (try api.data(u32, s1))[1]);
     try t.expectEqual(@as(u32, 5), (try api.data(u32, ids_out))[1]);
 }
+
+test "MTP gate keeps a flat 5632-wide BF16 residual indirect and covers its last lane" {
+    try api.requireGpu();
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const t = std.testing;
+    const ones: [5632]u16 = @splat(0x3f80);
+    const x = try api.newData(&ones, &.{ 1, ones.len }, .bfloat16);
+    defer api.free(x);
+    var grid: [3]u32 = @splat(0);
+    const args = try api.newData(&grid, &.{3}, .uint32);
+    defer api.free(args);
+    try api.beginNoKick();
+    defer api.endNoKick();
+    try t.expect(try api.beginDispatchGate(args, 0, &grid, 1));
+    const y = api.binary(.add, x, x) catch |err| {
+        _ = api.endDispatchGate();
+        return err;
+    };
+    defer api.free(y);
+    const result = api.endDispatchGate();
+    try api.writeSharedWords(args, 0, &grid);
+    const out = try api.data(u16, y);
+    try t.expectEqual(0, result.bad);
+    try t.expectEqual(1, result.slots);
+    try t.expectEqual(ones.len, out.len);
+    for (out) |v| try t.expectEqual(@as(u16, 0x4000), v);
+}
