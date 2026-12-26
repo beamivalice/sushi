@@ -2795,7 +2795,7 @@ test "scheduler: starvation_trace bound guarantees started prefill advances unde
     }
     var host = sch.prefillHost();
     const sv = scheduler_mod.slotPrefillView(slot_a);
-    (try scheduler_mod.SlotPrefill.of(&host, &sv)).phase = .chunks;
+    (try scheduler_mod.SlotPrefill.of(&host, &sv)).state = .plan;
 
     var a_picked_at: ?usize = null;
     var round: usize = 0;

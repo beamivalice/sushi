@@ -201,8 +201,8 @@ pub const PrefillHooks = struct {
     /// Returns skipped soft-token rows when every deferred media block lies inside the restored prefix; null if any block remains.
     skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize,
     free_vision_array: *const fn (ve: mlx.mlx_array) void,
-    /// `media` must already be initialized (e.g. `.{}`): `begin()` may call `end()` first to release a live handle.
-    begin_media_encode: *const fn (media: *anyopaque, sch: *SchedOpaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void,
+    /// Initializes `*out_media` with a newly begun `MediaEncode` on success; does not read `*out_media` beforehand.
+    begin_media_encode: *const fn (out_media: *anyopaque, sch: *SchedOpaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void,
     admit_static_ledger: *const fn (sch: *SchedOpaque, slot: *SlotOpaque) anyerror!void,
     bind_mrope: *const fn (slot: *SlotOpaque) anyerror!void,
     release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void,
@@ -669,6 +669,19 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         const Self = @This();
         pub const LookupState = Lookup;
 
+        /// Exclusive phase-tagged state of a prefill driver: cross-phase payload combinations
+        /// (e.g. live `Lookup` during `.chunks`, or `.chunks` without a `PrefillJob`) are unrepresentable.
+        pub const PrefillState = union(Phase) {
+            /// Initial/restore phase; payload is non-null while a stepped SSD prefix restore is in flight.
+            restore: ?Lookup,
+            /// Deferred media encoding phase; payload is non-null once `begin_media_encode` returned a live handle.
+            encode: ?MediaEncode,
+            /// Admission, eviction-to-admit, chunk-width sizing, and `PrefillJob.init` phase.
+            plan: void,
+            /// Active prefill chunking phase; always owns a live `PrefillJob`.
+            chunks: prefill_job.PrefillJob,
+        };
+
         const WakeCtx = struct {
             slot: *SlotOpaque,
             call: *const fn (*SlotOpaque) void,
@@ -683,7 +696,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         /// Scheduler in-flight prefill gauges updated by `publish` and unwound by `reset`.
         inflight_tokens: *std.atomic.Value(u64),
         inflight_expected: *std.atomic.Value(u64),
-        phase: Phase = .restore,
+        state: PrefillState = .{ .restore = null },
         /// The units' own compute+restore time; ticks between units are billed to decoding streams.
         ns: u64 = 0,
         /// A decode tick ran between two of this prefill's units.
@@ -694,8 +707,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         hosted_ns: u64 = 0,
         /// Last restore descriptor re-applied to `HotPrefixCache` before a later unit reads it.
         restored: prefix_cache_mod.HotPrefixCache.Restored = .{},
-        /// Active restore targets while SSD restore runs across units.
-        lookup: ?Lookup = null,
         qsa_gap_retried: bool = false,
         /// `--metrics` was active when prefill started, plus this prefill's contribution to in-flight gauges.
         observed: bool = false,
@@ -712,13 +723,48 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         mtp_restored: ?generate_mod.MtpRestored = null,
         vision_consumed: usize = 0,
         vision_skipped: usize = 0,
-        media: ?MediaEncode = null,
         cp_stride: u32 = 0,
         write_through_on: bool = false,
         write_through: prefix_ops.WriteThroughCtx,
         wake: WakeCtx,
         width: ChunkWidthCtx,
-        job: ?prefill_job.PrefillJob = null,
+
+        pub fn phase(sp: *const Self) Phase {
+            return std.meta.activeTag(sp.state);
+        }
+
+        pub fn isRestoring(sp: *const Self) bool {
+            return switch (sp.state) {
+                .restore => |lk| lk != null,
+                .encode, .plan, .chunks => false,
+            };
+        }
+
+        pub fn activeJob(sp: *Self) ?*prefill_job.PrefillJob {
+            return switch (sp.state) {
+                .chunks => |*j| j,
+                .restore, .encode, .plan => null,
+            };
+        }
+
+        pub fn activeJobConst(sp: *const Self) ?*const prefill_job.PrefillJob {
+            return switch (sp.state) {
+                .chunks => |*j| j,
+                .restore, .encode, .plan => null,
+            };
+        }
+
+        pub fn isPrefixDone(sp: *const Self) bool {
+            return if (sp.activeJobConst()) |j| j.phase == .prefix_done else false;
+        }
+
+        pub fn hasStartedWork(sp: *const Self) bool {
+            return switch (sp.state) {
+                .restore => |lk| lk != null,
+                .chunks => true,
+                .encode, .plan => false,
+            };
+        }
 
         pub fn driverOf(slot: *const PrefillSlot) ?*Self {
             const raw = slot.get_driver(slot.raw) orelse return null;
@@ -753,21 +799,24 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             return sp;
         }
 
-        /// Frees resources held by the prefill driver and resets it to `.restore` (caller holds model turn).
+        /// Frees resources held by the active `PrefillState` payload and resets the driver to `.restore` (caller holds model turn).
         pub fn reset(sp: *Self, slot: *const PrefillSlot, hooks: *const PrefillHooks) void {
-            if (sp.lookup) |*lk| {
-                if (slot.model.prefix_cache) |*hc| if (hc.pending_restore != null) {
-                    const xfm = arch_handle.trunk(slot.model.handle.?);
-                    const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
-                    if (lk.target != null) hooks.restore_resume(slot.raw, xfm);
-                    _ = hc.finishRestore(slot.moe_seq_offset, error.Cancelled);
-                    if (had_deferred) hooks.publish_disk_stats(sp.sch_ctx);
-                    if (lk.target != null) hooks.restore_end(slot.raw, xfm);
-                };
-                lk.deinit();
+            switch (sp.state) {
+                .restore => |*lk_opt| if (lk_opt.*) |*lk| {
+                    if (slot.model.prefix_cache) |*hc| if (hc.pending_restore != null) {
+                        const xfm = arch_handle.trunk(slot.model.handle.?);
+                        const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
+                        if (lk.target != null) hooks.restore_resume(slot.raw, xfm);
+                        _ = hc.finishRestore(slot.moe_seq_offset, error.Cancelled);
+                        if (had_deferred) hooks.publish_disk_stats(sp.sch_ctx);
+                        if (lk.target != null) hooks.restore_end(slot.raw, xfm);
+                    };
+                    lk.deinit();
+                },
+                .encode => |*m_opt| if (m_opt.*) |*m| m.end(),
+                .plan => {},
+                .chunks => |*j| j.deinit(),
             }
-            if (sp.job) |*j| j.deinit();
-            if (sp.media) |*m| m.end();
             slot.release_vision_attach(slot.raw);
             if (sp.mtp_restored) |*mr| mr.cache.deinit();
             slot.cache.ring_marks = &.{};
@@ -813,7 +862,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         pub fn publish(sp: *Self, slot: *const PrefillSlot) void {
             if (!sp.observed) return;
             const tokens: u64 = slot.prefill_computed.*;
-            const expected: u64 = if (sp.job) |*j| j.loop_end else sp.gauge_expected;
+            const expected: u64 = if (sp.activeJobConst()) |j| j.loop_end else sp.gauge_expected;
             _ = sp.inflight_tokens.fetchAdd(tokens -% sp.gauge_tokens, .monotonic);
             _ = sp.inflight_expected.fetchAdd(expected -% sp.gauge_expected, .monotonic);
             sp.gauge_tokens = tokens;
@@ -847,15 +896,23 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         pub fn unitsLeftParts(sp_opt: ?*const Self, cfg: ?*const model_mod.ModelConfig, prompt_len: usize, has_deferred_media: bool) u32 {
             const sp = sp_opt orelse return 1;
-            if (sp.phase == .restore) return 1;
             const beside: usize = if (cfg) |c| c.interleave_prefill_chunk else 0;
-            if (sp.job) |*j| return j.stepsLeft(beside);
-            const pinned: usize = if (cfg) |c| c.pinned_prefill_chunk else 0;
-            const own = if (pinned != 0) pinned else sched_policy.UNPINNED_PICK_WIDTH;
-            const width = if (beside != 0) @min(own, beside) else own;
-            const chunks = std.math.divCeil(usize, prompt_len -| sp.hot_matched, width) catch 1;
-            const before: usize = if (sp.phase == .encode) (if (sp.media) |*m| m.stepsLeft() else @intFromBool(has_deferred_media)) else 0;
-            return @intCast(@min(@max(chunks, 1) + before, std.math.maxInt(u32)));
+            switch (sp.state) {
+                .restore => return 1,
+                .chunks => |*j| return j.stepsLeft(beside),
+                .encode, .plan => {
+                    const pinned: usize = if (cfg) |c| c.pinned_prefill_chunk else 0;
+                    const own = if (pinned != 0) pinned else sched_policy.UNPINNED_PICK_WIDTH;
+                    const width = if (beside != 0) @min(own, beside) else own;
+                    const chunks = std.math.divCeil(usize, prompt_len -| sp.hot_matched, width) catch 1;
+                    const before: usize = switch (sp.state) {
+                        .encode => |*m_opt| if (m_opt.*) |*m| m.stepsLeft() else @intFromBool(has_deferred_media),
+                        .plan => 0,
+                        .restore, .chunks => unreachable,
+                    };
+                    return @intCast(@min(@max(chunks, 1) + before, std.math.maxInt(u32)));
+                },
+            }
         }
 
         /// Drops a restored prefix entry that tripped `QsaHistoryGap` and resets the slot for a cold prefill retry.
@@ -903,8 +960,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
-            if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
-            if (sp.phase == .restore) {
+            if (shouldAbortEarlyOnCancel(sp.phase(), slot.cancelled.load(.acquire))) return error.Cancelled;
+            if (sp.state == .restore) {
                 if (comptime build_options.test_seams) if (recordRestoreOnlyForTestPtr().*) {
                     mlx.engine.fault.setPaused(false);
                 };
@@ -924,53 +981,59 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     }
                     break :blk true;
                 } else false;
-                sp.phase = if (has_media) .encode else .plan;
+                sp.state = if (has_media) .{ .encode = null } else .plan;
                 // Restore + admit + first chunk run in one unit so another request cannot interleave between
                 // restored state and first rows; media encode steps remain separate units.
                 sp.looked_up = has_media;
                 if (sp.looked_up) return .more;
             }
-            if (sp.phase == .encode) {
+            if (sp.state == .encode) {
                 if (slot.deferred_media) |d| return sp.encode(host, slot, d);
                 slot.release_vision_attach(slot.raw);
-                sp.phase = .plan;
+                sp.state = .plan;
             }
-            if (sp.phase == .plan) {
+            if (sp.state == .plan) {
                 slot.release_vision_attach(slot.raw);
                 try sp.plan(host, slot);
-                sp.phase = .chunks;
             }
             return sp.chunk(host, slot);
         }
 
         /// One step of deferred media encoding; yields back to the loop after each block so cancel stops promptly.
         pub fn encode(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot, d: *anyopaque) !PrefillStep {
-            if (sp.media == null) {
+            const media_slot: *?MediaEncode = switch (sp.state) {
+                .encode => |*m| m,
+                else => unreachable,
+            };
+            if (media_slot.* == null) {
                 if (slot.vision_embeddings.*) |old| {
                     host.hooks.free_vision_array(old);
                     slot.vision_embeddings.* = null;
                 }
-                sp.media = .{};
-                host.hooks.begin_media_encode(&sp.media.?, host.raw, slot.model, d, sp.vision_consumed, slot.cancelled) catch |e| {
-                    sp.media = null;
+                var started: MediaEncode = undefined;
+                host.hooks.begin_media_encode(&started, host.raw, slot.model, d, sp.vision_consumed, slot.cancelled) catch |e| {
                     slot.release_vision_attach(slot.raw);
                     return e;
                 };
+                media_slot.* = started;
             }
-            if (sp.media.?.step() == .more) return .more;
+            if (media_slot.*.?.step() == .more) return .more;
+            // Move out of `sp.state.encode` before `defer` and `sp.state = .plan` so `end()` runs cleanly
+            // without aliasing an inactive union arm or double-ending on `reset()`.
+            var media = media_slot.*.?;
+            media_slot.* = null;
             defer {
-                sp.media.?.end();
-                sp.media = null;
+                media.end();
                 slot.release_vision_attach(slot.raw);
             }
-            const encoded = sp.media.?.finish(slot.media_refusal) catch |err| {
+            const encoded = media.finish(slot.media_refusal) catch |err| {
                 if (err == error.MediaRefused) log.warn("[scheduler] media refused: {s}\n", .{if (slot.media_refusal.*) |*r| r.text() else "no text"});
                 return err;
             };
             slot.vision_embeddings.* = encoded.embeddings;
             sp.vision_skipped = encoded.skipped_rows;
             slot.ctx.vision_embeddings = slot.vision_embeddings.*;
-            sp.phase = .plan;
+            sp.state = .plan;
             return .more;
         }
 
@@ -1022,7 +1085,11 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         /// First prefill phase: admits request, wires spec modes, and runs prefix-cache lookup / stepped SSD restore.
         pub fn restore(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
             const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
-            const stepping = sp.lookup != null;
+            const lk_slot: *?Lookup = switch (sp.state) {
+                .restore => |*lk| lk,
+                else => unreachable,
+            };
+            const stepping = lk_slot.* != null;
             if (!stepping) try sp.admit(host, slot);
             const hc = if (slot.model.prefix_cache) |*c| c else {
                 sp.hot_matched = 0;
@@ -1041,8 +1108,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             var lookup_res: anyerror!prefix_cache_mod.LookupResult = undefined;
             if (!stepping) {
                 const target = host.hooks.restore_target(slot.raw, xfm_ptr);
-                sp.lookup = .{ .target = target, .rec = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none };
-                const lk = &sp.lookup.?;
+                lk_slot.* = .{ .target = target, .rec = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none };
+                const lk = &lk_slot.*.?;
                 if (sp.use_head_mtp and slot.mtp != null) lk.mtp = slot.mtp.?.makeCache(slot.allocator) catch null;
                 lookup_res = restoreLookup(host, slot, hc, lk, xfm_ptr, .stepped);
                 const pending = if (lookup_res) |r| r.pending else |_| false;
@@ -1052,7 +1119,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     return .more;
                 }
             } else {
-                const lk = &sp.lookup.?;
+                const lk = &lk_slot.*.?;
                 const failed: ?anyerror = if (hc.stepRestore(host.restore_unit_bytes)) |more| blk: {
                     if (more) {
                         lk.ns += sw.read();
@@ -1065,10 +1132,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 flush_budget = if (hc.disk) |*d| d.budget_deferred else false;
                 lookup_res = finished orelse restoreLookup(host, slot, hc, lk, xfm_ptr, .off);
             }
-            const lk = &sp.lookup.?;
+            const lk = &lk_slot.*.?;
             defer {
                 lk.deinit();
-                sp.lookup = null;
+                lk_slot.* = null;
             }
             lk.ns += sw.read();
             const lookup_ns = lk.ns;
@@ -1368,7 +1435,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const pricing_opt = sp.pricing();
             sp.cp_stride = cp_stride;
             sp.write_through_on = write_through_on;
-            sp.job = try prefill_job.PrefillJob.init(
+            sp.state = .{ .chunks = try prefill_job.PrefillJob.init(
                 host.io,
                 slot.allocator,
                 xfm_ptr,
@@ -1413,12 +1480,15 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .packed_recruit = host.packed_recruit,
                     .packed_recruit_ctx = host.packed_recruit_ctx,
                 },
-            );
+            ) };
         }
 
         /// One chunk of the prefix; the last finishes the job and installs `slot.decode_state`.
         pub fn chunk(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
-            const job = &sp.job.?;
+            const job: *prefill_job.PrefillJob = switch (sp.state) {
+                .chunks => |*j| j,
+                else => unreachable,
+            };
             const pricing_opt = sp.pricing();
             if (pricing_opt) |p| {
                 try job.repriceWidth(p);
@@ -1447,7 +1517,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             }
             var gen = try job.finish();
             job.deinit();
-            sp.job = null;
+            sp.state = .plan;
             const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
             const hot_matched = sp.hot_matched;
             const cp_stride = sp.cp_stride;
@@ -1801,7 +1871,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     defer TestPrefill.close(&sv0, &stub_prefill_hooks);
     try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
 
-    sp.phase = .plan;
+    sp.state = .plan;
     try testing.expectEqual(@as(u32, 4), TestPrefill.unitsLeft(&sv0));
     sp.hot_matched = 250;
     try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
@@ -1812,8 +1882,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     slot.deferred_media = &dummy_media;
     const sv1 = slot.view();
     try testing.expectEqual(@as(u32, 4), TestPrefill.unitsLeft(&sv1));
-    sp.phase = .encode;
-    sp.media = .{ .steps = 2 };
+    sp.state = .{ .encode = .{ .steps = 2 } };
     try testing.expectEqual(@as(u32, 6), TestPrefill.unitsLeft(&sv1));
 
     // Gauge publishing updates scheduler atomics and `close` unwinds them to 0 cleanly.
@@ -1882,31 +1951,32 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     try testing.expectEqual(&AdmitState.pos, sv2.mrope.pos.?);
 }
 
-test "prefill_driver: encode initializes MediaEncode sentinel before begin and cleans up on errors" {
+test "prefill_driver: encode writes MediaEncode by value via begin_media_encode and cleans up on errors" {
     const State = struct {
-        var seen_sentinel: u64 = 0;
         var begin_err: ?anyerror = null;
         var finish_err: ?anyerror = null;
         var end_calls: usize = 0;
         var step_calls: usize = 0;
+        var seen_tag: u64 = 0;
 
         fn reset(b_err: ?anyerror, f_err: ?anyerror) void {
-            seen_sentinel = 0;
             begin_err = b_err;
             finish_err = f_err;
             end_calls = 0;
             step_calls = 0;
+            seen_tag = 0;
         }
     };
     const StubMedia = struct {
-        const SENTINEL: u64 = 0x5a5a_a5a5_1234_5678;
-        sentinel: u64 = SENTINEL,
+        const TAG: u64 = 0x5a5a_a5a5_1234_5678;
+        tag: u64,
 
         pub fn stepsLeft(_: *const @This()) usize {
             return 1;
         }
-        pub fn step(_: *@This()) enum { more, done } {
+        pub fn step(self: *@This()) enum { more, done } {
             State.step_calls += 1;
+            State.seen_tag = self.tag;
             return .done;
         }
         pub fn finish(_: *@This(), _: *?services_mod.MediaRefusal) anyerror!struct { embeddings: ?mlx.mlx_array, skipped_rows: usize } {
@@ -1921,9 +1991,9 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
 
     const hooks_impl = struct {
         fn beginMedia(raw_media: *anyopaque, _: *SchedOpaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
-            const m: *StubMedia = @ptrCast(@alignCast(raw_media));
-            State.seen_sentinel = m.sentinel;
             if (State.begin_err) |e| return e;
+            const m: *StubMedia = @ptrCast(@alignCast(raw_media));
+            m.* = .{ .tag = StubMedia.TAG };
         }
     };
     const stub_prefix_hooks = prefix_ops.PrefixHooks.forTest(.{});
@@ -2031,31 +2101,29 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
     const sp = try TestPrefill.of(&host, &sv);
     defer TestPrefill.close(&sv, &stub_prefill_hooks);
 
-    // 1. begin_media_encode error: sentinel must be initialized before begin() and sp.media cleared.
+    // 1. begin_media_encode error: sp.state remains `.encode = null` and end() is not called.
     State.reset(error.MediaRefused, null);
-    sp.phase = .encode;
+    sp.state = .{ .encode = null };
     try expectError(error.MediaRefused, sp.encode(&host, &sv, &dummy_media));
-    try testing.expectEqual(StubMedia.SENTINEL, State.seen_sentinel);
-    try testing.expect(sp.media == null);
+    try testing.expect(sp.state == .encode and sp.state.encode == null);
     try testing.expectEqual(@as(usize, 0), State.end_calls);
 
-    // 2. finish() error: sp.media must be ended and cleared cleanly by encode() itself.
+    // 2. finish() error: sp.state.encode must be ended and cleared cleanly by encode() itself.
     State.reset(null, error.MediaRefused);
     try expectError(error.MediaRefused, sp.encode(&host, &sv, &dummy_media));
-    try testing.expectEqual(StubMedia.SENTINEL, State.seen_sentinel);
+    try testing.expectEqual(StubMedia.TAG, State.seen_tag);
     try testing.expectEqual(@as(usize, 1), State.step_calls);
     try testing.expectEqual(@as(usize, 1), State.end_calls);
-    try testing.expect(sp.media == null);
+    try testing.expect(sp.state == .encode and sp.state.encode == null);
 
-    // 3. Success path: ends media, clears sp.media, updates vision_skipped, advances to .plan.
+    // 3. Success path: ends media, updates vision_skipped, advances sp.state to .plan.
     State.reset(null, null);
     try testing.expectEqual(PrefillStep.more, try sp.encode(&host, &sv, &dummy_media));
-    try testing.expectEqual(StubMedia.SENTINEL, State.seen_sentinel);
+    try testing.expectEqual(StubMedia.TAG, State.seen_tag);
     try testing.expectEqual(@as(usize, 1), State.step_calls);
     try testing.expectEqual(@as(usize, 1), State.end_calls);
-    try testing.expect(sp.media == null);
     try testing.expectEqual(@as(usize, 3), sp.vision_skipped);
-    try testing.expectEqual(Phase.plan, sp.phase);
+    try testing.expectEqual(Phase.plan, sp.phase());
 }
 
 test "prefill_driver: early cancel aborts restore, encode, and plan but lets chunks salvage" {
@@ -2140,8 +2208,7 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
             const l = model.config.?.static_ledger.?;
             var why: ledger.Refusal = undefined;
             try l.acquireVisionAttach(attach, &why);
-            m.ledger_ptr = l;
-            m.attached = true;
+            m.* = .{ .ledger_ptr = l, .attached = true };
         }
     };
 
@@ -2287,9 +2354,9 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
 
         const sv = slot.view();
         const sp = try TestPrefill.of(&host, &sv);
-        sp.phase = .encode;
+        sp.state = .{ .encode = null };
         try testing.expectEqual(PrefillStep.more, try sp.phases(&host, &sv));
-        try testing.expect(sp.media != null);
+        try testing.expect(sp.state == .encode and sp.state.encode != null);
         try testing.expectEqual(@as(u32, 2), l.mut.vision_attach_holders.load(.monotonic));
         try testing.expectEqual(attach, l.of(.vision_attach));
 
@@ -2331,9 +2398,9 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
 
         const sv = slot.view();
         const sp = try TestPrefill.of(&host, &sv);
-        sp.phase = .encode;
+        sp.state = .{ .encode = null };
         try expectError(error.MediaRefused, sp.encode(&host, &sv, &dummy_media));
-        try testing.expect(sp.media == null);
+        try testing.expect(sp.state == .encode and sp.state.encode == null);
         try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
         try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
         try testing.expectEqual(@as(u64, 0), slot.ledger_hold.?.vision_attach);

@@ -98,6 +98,32 @@ pub fn isCompatibleType(comptime A: type, comptime B: type) bool {
     if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
     return switch (ta) {
         .@"struct" => hasIdenticalLayout(A, B),
+        .@"enum" => |ae| blk: {
+            const be = tb.@"enum";
+            if (ae.mode != be.mode or ae.tag_type != be.tag_type) break :blk false;
+            if (ae.field_names.len != be.field_names.len) break :blk false;
+            inline for (ae.field_names, ae.field_values, be.field_names, be.field_values) |an, av, bn, bv| {
+                if (!std.mem.eql(u8, an, bn) or av != bv) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |au| blk: {
+            const bu = tb.@"union";
+            if (au.layout != bu.layout) break :blk false;
+            if (au.layout == .@"packed" and (@bitSizeOf(A) != @bitSizeOf(B) or au.backing_integer != bu.backing_integer)) break :blk false;
+            if ((au.tag_type == null) != (bu.tag_type == null)) break :blk false;
+            if (au.tag_type != null and !isCompatibleType(au.tag_type.?, bu.tag_type.?)) break :blk false;
+            if (au.field_names.len != bu.field_names.len) break :blk false;
+            inline for (au.field_names, au.field_types, au.field_attrs, bu.field_names, bu.field_types, bu.field_attrs) |an, at, aa, bn, bt, ba| {
+                if (!std.mem.eql(u8, an, bn)) break :blk false;
+                const a_align = aa.@"align" orelse @alignOf(at);
+                const b_align = ba.@"align" orelse @alignOf(bt);
+                if (a_align != b_align) break :blk false;
+                if (@sizeOf(at) != @sizeOf(bt) or @alignOf(at) != @alignOf(bt)) break :blk false;
+                if (!isCompatibleType(at, bt)) break :blk false;
+            }
+            break :blk true;
+        },
         .array => |aa| blk: {
             const ba = tb.array;
             if (aa.len != ba.len) break :blk false;
@@ -175,10 +201,17 @@ pub fn verifyCompatibilityPredicates() void {
     const Align4 = struct { a: u32 align(4), b: u32 };
     const Align8 = struct { a: u32 align(8), b: u32 };
     const OpaqueHandle = opaque {};
+    const UnionA = union(enum) { unloaded, resident: AutoA, dynamic: *OpaqueHandle };
+    const UnionB = union(enum) { unloaded, resident: AutoB, dynamic: *AutoA };
+    const UnionSwap = union(enum) { unloaded, dynamic: *OpaqueHandle, resident: AutoA };
+    const UnionConst = union(enum) { unloaded, resident: AutoA, dynamic: *const OpaqueHandle };
 
     std.debug.assert(isCompatibleType(AutoA, AutoB));
     std.debug.assert(hasIdenticalLayout(AutoA, AutoB));
     std.debug.assert(isCompatibleType(*OpaqueHandle, *AutoA));
+    std.debug.assert(isCompatibleType(UnionA, UnionB));
+    std.debug.assert(!isCompatibleType(UnionA, UnionSwap));
+    std.debug.assert(!isCompatibleType(UnionA, UnionConst));
     std.debug.assert(!isCompatibleType(*u8, *const u8));
     std.debug.assert(!isCompatibleType([*:0]const u8, [*]const u8));
     std.debug.assert(!isCompatibleType([4:0]u8, [4:1]u8));
@@ -502,11 +535,16 @@ pub const DynamicVisionOpaque = opaque {};
 
 /// Resident or dynamic image tower of a served model (layout comptime-checked against `vision.VisionEncoder`).
 pub const VisionEncoder = struct {
+    pub const Mode = union(enum) {
+        unloaded,
+        resident: arch_media.Tower,
+        dynamic: *DynamicVisionOpaque,
+    };
+
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
-    tower: ?arch_media.Tower = null,
     emb_cache: vision_emb_cache.VisionEmbCache = .{},
-    dynamic: ?*DynamicVisionOpaque = null,
+    mode: Mode = .unloaded,
 
     pub fn init(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!VisionEncoder {
         if (comptime split.call_media_extern) return media_call.visionEncoderInit(allocator, config, weights);
@@ -628,17 +666,16 @@ pub const MediaEncodeHandle = opaque {};
 pub const MediaEncode = struct {
     handle: ?*MediaEncodeHandle = null,
 
-    /// Starts encoding into `self`. `self` must already be initialized (e.g. `.{}`):
-    /// `self.end()` runs first so re-using a live wrapper releases its previous handle.
-    pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!void {
+    /// Starts encoding and returns an initialized `MediaEncode` handle by value.
+    /// Returning by value eliminates uninitialized-`self.end()` UB at the call site.
+    pub fn begin(sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!MediaEncode {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);
-        self.end();
-        if (comptime split.call_media_extern) {
-            self.handle = try media_call.mediaEncodeBegin(ctx.allocator, ctx.io, ctx.vision, target, d, consumed_rows, steps);
-            return;
-        }
-        self.handle = try localMedia().vision_queue.createMediaEncode(ctx, target, d, consumed_rows, steps);
+        const handle = if (comptime split.call_media_extern)
+            try media_call.mediaEncodeBegin(ctx.allocator, ctx.io, ctx.vision, target, d, consumed_rows, steps)
+        else
+            try localMedia().vision_queue.createMediaEncode(ctx, target, d, consumed_rows, steps);
+        return .{ .handle = handle };
     }
 
     pub fn stepsLeft(self: *const MediaEncode) u32 {

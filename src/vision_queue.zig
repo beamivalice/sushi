@@ -35,7 +35,8 @@ pub const decode_workers = mt.decode_workers;
 pub const decode_window_max_bytes = mt.decode_window_max_bytes;
 
 /// The encode of what a restored prefix leaves uncovered, as a cursor the scheduler's loop steps between other
-/// requests' ticks: `begin` (in place: the run points into it), `step` until `.done`, then `finish`; `end` after either.
+/// requests' ticks: `begin` returns by value (move-safe: `EncodeRun` holds no pointer into `self.req`),
+/// `step` until `.done`, then `finish`; `end` after either.
 pub const MediaEncode = struct {
     ctx: EncodeContext,
     d: *const DeferredMedia,
@@ -52,17 +53,16 @@ pub const MediaEncode = struct {
     encode_ns: u64 = 0,
     logged: bool = false,
 
-    /// Encodes what `consumed_rows` of restored prefix leaves uncovered.
-    /// Overwrites/initializes `self` directly (safe on `undefined` storage such as `createMediaEncode`
-    /// or stack locals); unlike `media_types.MediaEncode.begin`, it does not call `self.end()` first.
-    pub fn begin(self: *MediaEncode, sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !void {
+    /// Encodes what `consumed_rows` of restored prefix leaves uncovered and returns an initialized,
+    /// trivially relocatable `MediaEncode` by value (zero internal self-pointers).
+    pub fn begin(sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !MediaEncode {
         const ctx = EncodeContext.from(sch);
         const target = EncodeTarget.from(model);
         const skip = skippedMedia(d.blocks, consumed_rows);
         const blocks = d.blocks[skip.blocks..];
         var rows: usize = 0;
         for (blocks) |b| rows += b.rows;
-        self.* = .{
+        var out: MediaEncode = .{
             .ctx = ctx,
             .d = d,
             .skip = skip,
@@ -72,21 +72,22 @@ pub const MediaEncode = struct {
             .req = .{ .model = target, .images = &.{}, .allocator = ctx.allocator, .steps = steps },
         };
         // The restore covers every block: nothing to encode.
-        if (blocks.len == 0) return;
-        errdefer self.end();
+        if (blocks.len == 0) return out;
+        errdefer out.end();
         const allocator = ctx.allocator;
-        self.pix = try allocator.alloc(VisionImagePixels, self.images.len);
-        for (self.images, self.pix) |img, *p| p.* = .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .grid_h = img.grid_h, .grid_w = img.grid_w, .undecoded = img.undecoded };
-        self.vids = try allocator.alloc(VisionVideoPixels, self.videos.len);
-        for (self.videos, self.vids) |vid, *v| v.* = .{ .pixels = vid.pixels, .grid_t = vid.grid_t, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
-        self.order = try allocator.alloc(chat_mod.MediaPart.Kind, blocks.len);
-        for (blocks, self.order) |b, *k| k.* = b.kind;
+        out.pix = try allocator.alloc(VisionImagePixels, out.images.len);
+        for (out.images, out.pix) |img, *p| p.* = .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .grid_h = img.grid_h, .grid_w = img.grid_w, .undecoded = img.undecoded };
+        out.vids = try allocator.alloc(VisionVideoPixels, out.videos.len);
+        for (out.videos, out.vids) |vid, *v| v.* = .{ .pixels = vid.pixels, .grid_t = vid.grid_t, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
+        out.order = try allocator.alloc(chat_mod.MediaPart.Kind, blocks.len);
+        for (blocks, out.order) |b, *k| k.* = b.kind;
         const cfg = target.config.?;
-        self.req.images = self.pix;
-        self.req.videos = self.vids;
-        self.req.order = self.order;
-        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| media_state.VisionHooks.callEncodeBill(bill, cfg, self.images, self.videos, rows) else 0;
-        self.run = EncodeRun.begin(ctx, &self.req);
+        out.req.images = out.pix;
+        out.req.videos = out.vids;
+        out.req.order = out.order;
+        out.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (ctx.vision.encode_bill) |bill| media_state.VisionHooks.callEncodeBill(bill, cfg, out.images, out.videos, rows) else 0;
+        out.run = EncodeRun.begin(ctx, &out.req);
+        return out;
     }
 
     /// Steps the encode has left: its images and its videos' frame groups.
@@ -102,7 +103,7 @@ pub const MediaEncode = struct {
         const run = if (self.run) |*r| r else return .done;
         const sw = io_util.Stopwatch.init(self.ctx.io);
         defer self.encode_ns +|= sw.read();
-        return run.step();
+        return run.step(&self.req);
     }
 
     /// What the encode made, once `step` said `.done`. `embeddings` is null when the restore covers every block; its
@@ -174,7 +175,7 @@ pub const MediaEncode = struct {
         defer turn.end();
         if (self.run) |*r| {
             if (!self.logged) self.logFailed();
-            r.end();
+            r.end(&self.req);
         }
         self.run = null;
         if (self.req.result) |arr| freeVisionArray(arr);
@@ -194,7 +195,7 @@ pub const MediaEncode = struct {
 pub fn createMediaEncode(ctx: EncodeContext, target: EncodeTarget, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) anyerror!*mt.MediaEncodeHandle {
     const impl = try ctx.allocator.create(MediaEncode);
     errdefer ctx.allocator.destroy(impl);
-    try impl.begin(ctx, target, d, consumed_rows, steps);
+    impl.* = try MediaEncode.begin(ctx, target, d, consumed_rows, steps);
     return @ptrCast(impl);
 }
 
@@ -222,8 +223,7 @@ pub fn destroyMediaEncode(handle: *mt.MediaEncodeHandle) void {
 
 /// `MediaEncode` in one piece.
 pub fn encodeMediaAfterRestore(sch: anytype, model: anytype, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps, refusal: *?MediaRefusal) !EncodedMedia {
-    var encode: MediaEncode = undefined;
-    try encode.begin(sch, model, d, consumed_rows, steps);
+    var encode = try MediaEncode.begin(sch, model, d, consumed_rows, steps);
     defer encode.end();
     while (encode.step() == .more) {}
     return encode.finish(refusal);
@@ -475,11 +475,11 @@ fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) 
     return vision_enc.forwardVideoPatches(pixel_arr, 1, group.grid_h, group.grid_w);
 }
 
-/// One vision encode as a cursor on the inference thread: each `step` encodes one image or one temporal-patch group of
-/// a video inside the encode's bill phase, and the step that says `.done` has set `req.result` or `req.error_name`.
+/// One vision encode as a cursor on the inference thread: each `step(req)` encodes one image or one temporal-patch
+/// group of a video inside the encode's bill phase, and the step that says `.done` has set `req.result` or
+/// `req.error_name`. Holds no pointer back to `req`, so enclosing structs (`MediaEncode`) are trivially relocatable.
 pub const EncodeRun = struct {
     ctx: EncodeContext,
-    req: *VisionEncodeRequest,
     /// Soft tokens so far: images and videos in prompt `order`, so the single splice channel scatters them in the
     /// order of the placeholder rows.
     emb_parts: std.ArrayList(mlx.mlx_array) = .empty,
@@ -490,8 +490,8 @@ pub const EncodeRun = struct {
     uses_media: bool = false,
     total_media_rows: usize = 0,
     media_row: usize = 0,
-    /// True while this `EncodeRun` holds a refcounted dynamic-attach lease on `vision_enc`.
-    holds_tower_lease: bool = false,
+    /// Active RAII dynamic-attach lease held while this `EncodeRun` uses `vision_enc`.
+    tower_lease: ?vision_mod.TowerLease = null,
     /// Effective bill persisted across steps (`req.bill_bytes` plus `vision_attach_bytes` when dynamic).
     effective_bill: u64 = 0,
     n_vision: usize = 0,
@@ -505,7 +505,7 @@ pub const EncodeRun = struct {
 
     pub const Step = EncodeStep;
 
-    pub fn begin(sch: anytype, req: *VisionEncodeRequest) EncodeRun {
+    pub fn begin(sch: anytype, req: *const VisionEncodeRequest) EncodeRun {
         const ctx = EncodeContext.from(sch);
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
@@ -513,34 +513,35 @@ pub const EncodeRun = struct {
             if (req.model.vision_encoder) |ve| &@as(*const VisionEncoder, @ptrCast(@alignCast(ve))).emb_cache else null
         else
             null;
-        return .{ .ctx = ctx, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = ctx.vision.image_decode, .images = req.images, .emb_cache = emb_cache } };
+        return .{ .ctx = ctx, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = ctx.vision.image_decode, .images = req.images, .emb_cache = emb_cache } };
     }
 
     fn releaseTowerLease(self: *EncodeRun) void {
-        if (!self.holds_tower_lease) return;
-        self.holds_tower_lease = false;
-        if (self.req.model.vision_encoder) |ve_raw| {
-            const vision_enc: *VisionEncoder = @ptrCast(@alignCast(ve_raw));
-            vision_enc.releaseLease();
+        if (self.tower_lease) |*lease| {
+            lease.release();
+            self.tower_lease = null;
         }
     }
 
-    /// Ensures the vision tower is attached for this `EncodeRun` (acquiring a refcounted dynamic lease once).
-    /// Idempotent across steps; guarantees `vision_enc.tower != null` unless running under a unit-test hook.
+    /// Ensures the vision tower is attached for this `EncodeRun` (acquiring an RAII `TowerLease` once).
+    /// Idempotent across steps; guarantees `vision_enc.activeTower() != null` unless running under a unit-test hook.
     fn ensureTowerAttached(self: *EncodeRun, vision_enc: *VisionEncoder, hooked: bool) !void {
         const allow_dyn = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
-        if (allow_dyn and vision_enc.isDynamic() and !self.holds_tower_lease) {
-            try vision_enc.acquireLease();
-            self.holds_tower_lease = true;
+        if (self.tower_lease == null) {
+            if (allow_dyn and vision_enc.isDynamic()) {
+                self.tower_lease = try vision_enc.acquireTower();
+            } else if (!hooked) {
+                self.tower_lease = try vision_enc.acquireTower();
+            }
         }
-        if (!hooked and vision_enc.tower == null) return error.VisionEncoderNotLoaded;
+        if (!hooked and vision_enc.activeTower() == null) return error.VisionEncoderNotLoaded;
     }
 
-    pub fn end(self: *EncodeRun) void {
-        const turn = arch_serve.turnFor(self.req.model.handle, self.req.model.config);
+    pub fn end(self: *EncodeRun, req: *VisionEncodeRequest) void {
+        const turn = arch_serve.turnFor(req.model.handle, req.model.config);
         defer turn.end();
         for (self.emb_parts.items) |e| freeVisionArray(e);
-        self.emb_parts.deinit(self.req.allocator);
+        self.emb_parts.deinit(req.allocator);
         self.emb_parts = .empty;
         if (self.media) |md| freeVisionArray(md);
         self.media = null;
@@ -549,30 +550,29 @@ pub const EncodeRun = struct {
         self.state = .over;
     }
 
-    fn fail(self: *EncodeRun, name: []const u8) Step {
+    fn fail(self: *EncodeRun, req: *VisionEncodeRequest, name: []const u8) Step {
         for (self.emb_parts.items) |e| freeVisionArray(e);
         self.emb_parts.clearRetainingCapacity();
         if (self.media) |md| freeVisionArray(md);
         self.media = null;
         self.window.deinit();
         self.releaseTowerLease();
-        finishVisionRequest(self.ctx, self.req, name);
+        finishVisionRequest(self.ctx, req, name);
         self.state = .over;
         return .done;
     }
 
-    pub fn step(self: *EncodeRun) Step {
-        const req = self.req;
+    pub fn step(self: *EncodeRun, req: *VisionEncodeRequest) Step {
         if (self.state == .over) return .done;
         const turn = arch_serve.turnFor(req.model.handle, req.model.config);
         defer turn.end();
-        if (req.steps.cancel) |c| if (c.load(.acquire)) return self.fail(encode_cancelled_error);
-        const vision_enc_raw = req.model.vision_encoder orelse return self.fail("VisionEncoderNotLoaded");
+        if (req.steps.cancel) |c| if (c.load(.acquire)) return self.fail(req, encode_cancelled_error);
+        const vision_enc_raw = req.model.vision_encoder orelse return self.fail(req, "VisionEncoderNotLoaded");
         const vision_enc: *VisionEncoder = @ptrCast(@alignCast(vision_enc_raw));
         // A test's hook stands in for the encoder, whose handle it never reads.
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         if (self.state == .opening) {
-            if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
+            if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail(req, "EmptyImages");
             // When the dynamic tower is already attached (interleaved multi-slot encode), live GPU headroom
             // (`available_fn`) already deducts it; only charge `vision_attach_bytes` when detached.
             const allow_dyn_check = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
@@ -586,19 +586,19 @@ pub const EncodeRun = struct {
                 const available = available_fn(cfg);
                 if (self.effective_bill > available) {
                     req.available_bytes = available;
-                    return self.fail(vision_headroom_error);
+                    return self.fail(req, vision_headroom_error);
                 }
             };
-            if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) return self.fail("MediaOrderMismatch");
+            if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) return self.fail(req, "MediaOrderMismatch");
         }
         if (req.model.config) |cfg| arch_serve.enterVision(self.effective_bill, cfg);
         defer if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
         if (self.state == .opening) {
             self.state = .stepping;
             if (!hooked and vision_enc.writesMedia()) {
-                const cfg = req.model.config orelse return self.fail("VisionEncoderNotLoaded");
-                if (req.model.handle == null) return self.fail("VisionEncoderNotLoaded");
-                if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return self.fail("NoVideoEncoder");
+                const cfg = req.model.config orelse return self.fail(req, "VisionEncoderNotLoaded");
+                if (req.model.handle == null) return self.fail(req, "VisionEncoderNotLoaded");
+                if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return self.fail(req, "NoVideoEncoder");
                 const merge = arch_media.preproc(cfg).merge;
                 var rows: usize = 0;
                 for (req.images) |img| rows += arch_media.imageRows(cfg, merge, img.grid_h, img.grid_w);
@@ -608,19 +608,19 @@ pub const EncodeRun = struct {
                 // Resident towers allocate `media` up front; dynamic towers allocate lazily on first cache hit
                 // (from cached dtype/out_dim with 0 attach) or on first cache miss (after `ensureTowerAttached`).
                 if (!vision_enc.isDynamic()) {
-                    const tw = if (vision_enc.tower) |*t| t else return self.fail("VisionEncoderNotLoaded");
-                    self.media = tw.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+                    const tw = vision_enc.activeTower() orelse return self.fail(req, "VisionEncoderNotLoaded");
+                    self.media = tw.makeMedia(rows) catch |err| return self.fail(req, mlx.settledErrorName(err));
                 }
             }
         }
         const block = self.next_image + self.next_video;
         if (block < req.images.len + req.videos.len) {
             const is_image = if (req.order.len > 0) req.order[block] == .image else block < req.images.len;
-            if ((is_image and self.next_image == req.images.len) or (!is_image and self.next_video == req.videos.len)) return self.fail("MediaOrderMismatch");
+            if ((is_image and self.next_image == req.images.len) or (!is_image and self.next_video == req.videos.len)) return self.fail(req, "MediaOrderMismatch");
             // A step is an image, or one temporal-patch group of a video.
             const n_groups: u32 = if (is_image) 1 else req.videos[self.next_video].grid_t;
             if (self.group < n_groups) {
-                if (self.encodeStep(vision_enc, is_image)) |name| return self.fail(name);
+                if (self.encodeStep(req, vision_enc, is_image)) |name| return self.fail(req, name);
                 self.group += 1;
             }
             if (self.group >= n_groups) {
@@ -633,10 +633,10 @@ pub const EncodeRun = struct {
         self.releaseTowerLease();
         if (self.media) |md| {
             self.media = null;
-            self.finishWith(md);
+            self.finishWith(req, md);
             return .done;
         }
-        if (self.emb_parts.items.len == 0) return self.fail("EmptyImages");
+        if (self.emb_parts.items.len == 0) return self.fail(req, "EmptyImages");
 
         // Single modality/clip: pass through. Multiple: concatenate along token dim.
         var combined: mlx.mlx_array = undefined;
@@ -652,12 +652,12 @@ pub const EncodeRun = struct {
             if (mlx.mlx_concatenate_axis(&combined, cat_vec, 1, vision_enc.s) != 0) {
                 _ = mlx.mlx_array_free(combined);
                 const settled = mlx.settledErrorName(error.TensorError);
-                return self.fail(if (std.mem.eql(u8, settled, "TensorError")) "ConcatenateFailed" else settled);
+                return self.fail(req, if (std.mem.eql(u8, settled, "TensorError")) "ConcatenateFailed" else settled);
             }
             for (self.emb_parts.items) |e| freeVisionArray(e);
             self.emb_parts.clearRetainingCapacity();
         }
-        self.finishWith(combined);
+        self.finishWith(req, combined);
         return .done;
     }
 
@@ -755,7 +755,7 @@ pub const EncodeRun = struct {
         if (ptr) |p| cachePutCopy(cache, config, key, rows_u32, out_dim_u32, @intCast(@backingInt(dt)), p[0..len]);
     }
 
-    fn applyCachedImage(self: *EncodeRun, vision_enc: *VisionEncoder, hit: vision_emb_cache.CachedImage, expected_rows: ?usize) !bool {
+    fn applyCachedImage(self: *EncodeRun, req: *VisionEncodeRequest, vision_enc: *VisionEncoder, hit: vision_emb_cache.CachedImage, expected_rows: ?usize) !bool {
         if (self.uses_media) {
             const rows = expected_rows orelse return false;
             if (hit.rows != rows) return false;
@@ -786,7 +786,7 @@ pub const EncodeRun = struct {
             defer host.end();
             break :blk try mlx.newData(hit.bytes.ptr, &shape, dt);
         };
-        self.emb_parts.append(self.req.allocator, emb) catch |err| {
+        self.emb_parts.append(req.allocator, emb) catch |err| {
             freeVisionArray(emb);
             return err;
         };
@@ -796,8 +796,7 @@ pub const EncodeRun = struct {
     }
 
     /// Encodes the image or frame group at the cursor; the failure's name, or null.
-    fn encodeStep(self: *EncodeRun, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
-        const req = self.req;
+    fn encodeStep(self: *EncodeRun, req: *VisionEncodeRequest, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
         const hooked = @import("build_options").test_seams and (vision_block_test_hook != null or video_group_test_hook != null);
         const allow_cache = !hooked or (@import("build_options").test_seams and vision_cache_test_allow);
         var image_cache_key: ?vision_emb_cache.Key = null;
@@ -813,7 +812,7 @@ pub const EncodeRun = struct {
                 else
                     null;
                 if (vision_enc.emb_cache.get(rk)) |hit| {
-                    const applied = self.applyCachedImage(vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
+                    const applied = self.applyCachedImage(req, vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
                     if (applied) {
                         self.window.release(self.next_image);
                         return null;
@@ -836,14 +835,14 @@ pub const EncodeRun = struct {
                     else
                         null;
                     if (vision_enc.emb_cache.get(key)) |hit| {
-                        const applied = self.applyCachedImage(vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
+                        const applied = self.applyCachedImage(req, vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
                         if (applied) return null;
                     }
                 }
             }
             self.ensureTowerAttached(vision_enc, hooked) catch |err| return mlx.settledErrorName(err);
             if (self.uses_media) {
-                const tw = if (vision_enc.tower) |*t| t else return "VisionEncoderNotLoaded";
+                const tw = vision_enc.activeTower() orelse return "VisionEncoderNotLoaded";
                 if (self.media == null) {
                     self.media = tw.makeMedia(self.total_media_rows) catch |err| return mlx.settledErrorName(err);
                 }
@@ -869,7 +868,7 @@ pub const EncodeRun = struct {
             const vid = req.videos[self.next_video];
             self.ensureTowerAttached(vision_enc, hooked) catch |err| return mlx.settledErrorName(err);
             if (self.uses_media) {
-                const tw = if (vision_enc.tower) |*t| t else return "VisionEncoderNotLoaded";
+                const tw = vision_enc.activeTower() orelse return "VisionEncoderNotLoaded";
                 if (self.media == null) {
                     self.media = tw.makeMedia(self.total_media_rows) catch |err| return mlx.settledErrorName(err);
                 }
@@ -903,8 +902,7 @@ pub const EncodeRun = struct {
         return null;
     }
 
-    fn finishWith(self: *EncodeRun, result: mlx.mlx_array) void {
-        const req = self.req;
+    fn finishWith(self: *EncodeRun, req: *VisionEncodeRequest, result: mlx.mlx_array) void {
         req.done_mu.lockUncancelable(self.ctx.io);
         defer req.done_mu.unlock(self.ctx.io);
         req.result = result;
@@ -919,8 +917,8 @@ pub const EncodeRun = struct {
 /// Encode one or more images on the inference thread into `req.result`, in one piece. On error, sets `req.error_name`.
 pub fn runVisionEncode(sch: anytype, req: *VisionEncodeRequest) void {
     var run = EncodeRun.begin(sch, req);
-    defer run.end();
-    while (run.step() == .more) {}
+    defer run.end(req);
+    while (run.step(req) == .more) {}
 }
 
 fn finishVisionRequest(ctx: EncodeContext, req: *VisionEncodeRequest, err_name: []const u8) void {
@@ -1137,8 +1135,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     const blocks1 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
     const media1 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs1, .videos = &.{}, .blocks = &blocks1 };
     var refusal: ?MediaRefusal = null;
-    var enc1: MediaEncode = undefined;
-    try enc1.begin(&sch, &model, &media1, 0, .{});
+    var enc1 = try MediaEncode.begin(&sch, &model, &media1, 0, .{});
     defer enc1.end();
     while (enc1.step() == .more) {}
     const res1 = try enc1.finish(&refusal);
@@ -1156,8 +1153,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     const vids2 = [_]chat_mod.VideoData{.{ .pixels = std.mem.sliceAsBytes(&frames), .grid_t = 1, .grid_h = 1, .grid_w = 2 }};
     const blocks2 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .video, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
     const media2 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs2, .videos = &vids2, .blocks = &blocks2 };
-    var enc2: MediaEncode = undefined;
-    try enc2.begin(&sch, &model, &media2, 0, .{});
+    var enc2 = try MediaEncode.begin(&sch, &model, &media2, 0, .{});
     defer enc2.end();
     while (enc2.step() == .more) {}
     const res2 = try enc2.finish(&refusal);
@@ -1174,8 +1170,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
 
     // Turn 3: cancellation right after a cache hit releases all parts cleanly with no error latch.
     var cancel = std.atomic.Value(bool).init(false);
-    var enc3: MediaEncode = undefined;
-    try enc3.begin(&sch, &model, &media2, 0, .{ .cancel = &cancel });
+    var enc3 = try MediaEncode.begin(&sch, &model, &media2, 0, .{ .cancel = &cancel });
     defer enc3.end();
     try testing.expectEqual(EncodeRun.Step.more, enc3.step());
     cancel.store(true, .release);
@@ -1291,8 +1286,7 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
     const media_race = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_race, .videos = &.{}, .blocks = &blocks2 };
     var refusal: ?MediaRefusal = null;
     {
-        var enc: MediaEncode = undefined;
-        try enc.begin(&sch, &model, &media_race, 0, .{});
+        var enc = try MediaEncode.begin(&sch, &model, &media_race, 0, .{});
         defer enc.end();
 
         // Step 1: image A hits cache -> 0 attaches, still detached.
@@ -1333,11 +1327,9 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
     const media_c = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_c, .videos = &.{}, .blocks = &blocks2 };
     const media_d = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_d, .videos = &.{}, .blocks = &blocks2 };
     {
-        var enc_c: MediaEncode = undefined;
-        try enc_c.begin(&sch, &model, &media_c, 0, .{});
+        var enc_c = try MediaEncode.begin(&sch, &model, &media_c, 0, .{});
         defer enc_c.end();
-        var enc_d: MediaEncode = undefined;
-        try enc_d.begin(&sch, &model, &media_d, 0, .{});
+        var enc_d = try MediaEncode.begin(&sch, &model, &media_d, 0, .{});
         defer enc_d.end();
 
         // Slot C step 1 attaches once (off-ledger bill includes B_attach when detached).
@@ -1375,8 +1367,7 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
     };
     const media_hit = DeferredMedia{ .allocator = testing.allocator, .images = &imgs_hit, .videos = &.{}, .blocks = &blocks2 };
     {
-        var enc_hit: MediaEncode = undefined;
-        try enc_hit.begin(&sch, &model, &media_hit, 0, .{});
+        var enc_hit = try MediaEncode.begin(&sch, &model, &media_hit, 0, .{});
         defer enc_hit.end();
         while (enc_hit.step() == .more) {}
         const rhit = try enc_hit.finish(&refusal);
@@ -1386,4 +1377,67 @@ test "EncodeRun dynamic vision: Step-2+ cache-eviction race, interleaved multi-s
         try testing.expect(!encoder.isAttached());
         try testing.expectEqual(@as(usize, 2), enc_hit.req.cached_images);
     }
+}
+
+test "vision_queue: MediaEncode.begin is move-safe (no EncodeRun.req self-pointer) and TowerLease RAII releases idempotently" {
+    // 1. Move-safety: construct MediaEncode in a helper stack frame, move it into another stack slot,
+    // clobber the original slot, then step/finish/end without UB or leaks.
+    const MoveHelper = struct {
+        fn make(ctx: EncodeContext, target: EncodeTarget, d: *const DeferredMedia) !MediaEncode {
+            return MediaEncode.begin(ctx, target, d, 0, .{});
+        }
+    };
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    const ctx: EncodeContext = .{ .allocator = testing.allocator, .io = testing.io };
+    const target: EncodeTarget = .{ .config = &cfg, .handle = null, .vision_encoder = null };
+    const imgs = [_]chat_mod.ImageData{.{ .pixels = "\x01", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 }};
+    const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 1 }};
+    const media = DeferredMedia{ .allocator = testing.allocator, .images = &imgs, .videos = &.{}, .blocks = &blocks };
+
+    var moved_from = try MoveHelper.make(ctx, target, &media);
+    var moved_to = moved_from;
+    // Poison the original stack slot to prove `moved_to` holds zero pointers into `moved_from`.
+    @memset(std.mem.asBytes(&moved_from), 0xaa);
+    defer moved_to.end();
+
+    try testing.expectEqual(@as(u32, 1), moved_to.stepsLeft());
+    try testing.expectEqual(EncodeRun.Step.done, moved_to.step());
+    var refusal: ?MediaRefusal = null;
+    try @import("test_expect.zig").expectError(error.MediaRefused, moved_to.finish(&refusal));
+    try testing.expect(refusal != null);
+    try testing.expect(std.mem.indexOf(u8, refusal.?.text(), "VisionEncoderNotLoaded") != null);
+
+    // 2. VisionEncoder.Mode + TowerLease RAII: unloaded returns VisionEncoderNotLoaded;
+    // dynamic acquires/releases refcounted leases idempotently and detaches cleanly at zero.
+    var unloaded: VisionEncoder = .{ .allocator = testing.allocator, .s = .{ .ctx = null } };
+    try testing.expect(!unloaded.isDynamic());
+    try testing.expect(!unloaded.isAttached());
+    try testing.expect(unloaded.activeTower() == null);
+    try @import("test_expect.zig").expectError(error.VisionEncoderNotLoaded, unloaded.acquireTower());
+
+    var hooks: vision_mod.DynamicTestHooks = .{};
+    vision_mod.dynamic_test_hooks = &hooks;
+    defer vision_mod.dynamic_test_hooks = null;
+
+    const dyn_cfg = ModelConfig{ .has_vision = true, .vision_dynamic = true, .vision_attach_bytes = 64 << 20 };
+    var dyn_enc = try VisionEncoder.initDynamic(testing.io, testing.allocator, "/virtual/lease-test", dyn_cfg, dyn_cfg.vision_attach_bytes);
+    defer dyn_enc.deinit();
+
+    var lease_a = try dyn_enc.acquireTower();
+    defer lease_a.release();
+    var lease_b = try dyn_enc.acquireTower();
+    defer lease_b.release();
+    try testing.expectEqual(@as(usize, 1), hooks.attach_calls);
+    try testing.expectEqual(@as(usize, 0), hooks.detach_calls);
+    try testing.expect(dyn_enc.isAttached());
+
+    // Double-release on lease_a must be idempotent and MUST NOT drop lease_b's refcount.
+    lease_a.release();
+    lease_a.release();
+    try testing.expectEqual(@as(usize, 0), hooks.detach_calls);
+    try testing.expect(dyn_enc.isAttached());
+
+    lease_b.release();
+    try testing.expectEqual(@as(usize, 1), hooks.detach_calls);
+    try testing.expect(!dyn_enc.isAttached());
 }

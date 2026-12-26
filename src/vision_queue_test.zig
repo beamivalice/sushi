@@ -827,8 +827,7 @@ test "a media encode runs one image or frame group a step, and a cancel between 
 
     // The caller has the thread back after every step, so another request never waits out the whole video.
     StepProbe.reset();
-    var encode: MediaEncode = undefined;
-    try encode.begin(&sch, &model, &media, 0, .{});
+    var encode = try MediaEncode.begin(&sch, &model, &media, 0, .{});
     defer encode.end();
     try testing.expectEqual(@as(u32, 4), encode.stepsLeft());
     while (encode.step() == .more) StepProbe.note('y');
@@ -845,8 +844,7 @@ test "a media encode runs one image or frame group a step, and a cancel between 
 
     // The client leaves after the second step: the frame groups after it are never encoded.
     StepProbe.reset();
-    var left: MediaEncode = undefined;
-    try left.begin(&sch, &model, &media, 0, .{ .cancel = &StepProbe.cancel });
+    var left = try MediaEncode.begin(&sch, &model, &media, 0, .{ .cancel = &StepProbe.cancel });
     defer left.end();
     try testing.expectEqual(EncodeRun.Step.more, left.step());
     try testing.expectEqual(EncodeRun.Step.more, left.step());
@@ -894,7 +892,7 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     };
     Probe.available_calls = 0;
     var run = EncodeRun.begin(&sch, &req);
-    defer run.end();
+    defer run.end(&req);
     defer if (req.error_name) |e| testing.allocator.free(e);
     // Simulate a live decoded image slot and media buffer held on the cursor before fail().
     run.window.slots[0] = .{ .pixels = try testing.allocator.alloc(u8, 4), .width = 1, .height = 1 };
@@ -911,7 +909,7 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     defer mt.setSlotVisionFreeTestHook(null);
     run.media = .{ .ctx = @ptrFromInt(1) };
 
-    try testing.expectEqual(EncodeRun.Step.done, run.step());
+    try testing.expectEqual(EncodeRun.Step.done, run.step(&req));
     try testing.expectEqualStrings(encode_cancelled_error, req.error_name orelse return error.TestExpectedCancelled);
     try testing.expectEqual(@as(usize, 0), Probe.available_calls);
     // fail() must release media and decode window immediately without waiting for end().
@@ -920,4 +918,3 @@ test "EncodeRun.step checks cancellation before opening headroom gate and frees 
     try testing.expectEqual(@as(usize, 0), run.window.len);
     try testing.expect(run.window.slots[0] == null);
 }
-

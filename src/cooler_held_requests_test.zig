@@ -1423,12 +1423,12 @@ test "cooler contract: a prefill unit that fails leaves the request before its f
             }
             _ = sch.pending.orderedRemove(0);
             try testing.expectEqual(scheduler.PrefillStep.more, try scheduler.prefillUnit(sch, slot));
-            try testing.expect(slot.prefillDriver().?.job != null and slot.prefillDriver().?.phase == .chunks);
+            try testing.expect(slot.prefillDriver().?.state == .chunks);
             // The client leaves between two chunks: the next unit fails, and nothing of the job is left for a retry
             // to resume over a cache it no longer matches.
             slot.cancelled.store(true, .release);
             try expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
-            try testing.expect(slot.prefillDriver().?.job == null and slot.prefillDriver().?.phase == .restore);
+            try testing.expect(slot.prefillDriver().?.state == .restore and slot.prefillDriver().?.state.restore == null);
             try testing.expectEqual(@as(u32, 0), slot.prefillDriver().?.hot_matched);
         }
     }.run);

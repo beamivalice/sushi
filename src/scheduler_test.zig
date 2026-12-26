@@ -1743,7 +1743,7 @@ test "prefill pick: the loop runs the request with the fewest units left, one it
     try testing.expectEqual(slots[0], pickPrefillSlot(&sch).?);
     for (slots) |slot| {
         slot.setPrefillPassed(0);
-        (try slotPrefillOf(&sch, slot)).phase = .plan;
+        (try slotPrefillOf(&sch, slot)).state = .plan;
     }
     try testing.expectEqual(slots[1], pickPrefillSlot(&sch).?);
     try testing.expectEqualSlices(u32, &.{ 1, 0, 1 }, &.{ slots[0].prefillPassed(), slots[1].prefillPassed(), slots[2].prefillPassed() });
@@ -1760,7 +1760,7 @@ test "prefill pick: the loop runs the request with the fewest units left, one it
     // One not started yet runs before any that has, whatever they have left: admission waits on it.
     closePrefill(slots[2]);
     try testing.expectEqual(slots[2], pickPrefillSlot(&sch).?);
-    (try slotPrefillOf(&sch, slots[2])).phase = .plan;
+    (try slotPrefillOf(&sch, slots[2])).state = .plan;
     for (slots) |slot| slot.setPrefillPassed(0);
     // The client of the four-unit one leaves: its connection waits on this pass, so it runs next.
     slots[2].cancelled.store(true, .release);
@@ -1809,20 +1809,20 @@ test "prefillPhases aborts immediately on cancel in encode, plan, and retried re
     slot.cancelled.store(true, .release);
 
     // Cancelled in .encode must return error.Cancelled immediately without starting MediaEncode (which would fail VisionEncoderNotLoaded).
-    sp.phase = .encode;
+    sp.state = .{ .encode = null };
     try expectError(error.Cancelled, sp.phases(&host, &sv));
-    try testing.expect(sp.media == null);
+    try testing.expect(sp.state == .encode and sp.state.encode == null);
 
     // Cancelled in .plan must return error.Cancelled immediately without touching model.handle or hot cache.
-    sp.phase = .plan;
+    sp.state = .plan;
     try expectError(error.Cancelled, sp.phases(&host, &sv));
 
     // Cancelled in .restore (e.g. after QSA-gap retry) must return error.Cancelled immediately.
-    sp.phase = .restore;
+    sp.state = .{ .restore = null };
     try expectError(error.Cancelled, sp.phases(&host, &sv));
 }
 
-test "prefillPhases initializes MediaEncode before begin() when entering encode" {
+test "prefillPhases begins MediaEncode by value when entering encode" {
     const allocator = testing.allocator;
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     var model: LoadedModel = undefined;
@@ -1861,18 +1861,17 @@ test "prefillPhases initializes MediaEncode before begin() when entering encode"
     const sv = sched_hooks.slotPrefillView(slot);
     const sp = try SlotPrefill.of(&host, &sv);
 
-    // Without `sp.media = .{}`, entering `.encode` calls `MediaEncode.begin()` on an undefined
-    // handle: `SIGSEGV` reproduces in `ReleaseFast` inside `sushi_media_mediaEncode_end`, while
-    // the `prefill_driver` sentinel test catches the regression deterministically in `Debug`.
-    sp.phase = .encode;
+    // `MediaEncode.begin()` now returns by value into `sp.state.encode`, so entering `.encode` can
+    // never call `end()` on an uninitialized handle even under `ReleaseFast`.
+    sp.state = .{ .encode = null };
     try expectError(error.MediaRefused, sp.phases(&host, &sv));
     const refusal = slot.media_refusal orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, refusal.text(), "VisionEncoderNotLoaded") != null);
     sp.reset(&sv, host.hooks);
-    try testing.expect(sp.media == null);
+    try testing.expect(sp.state == .restore and sp.state.restore == null);
 }
 
-test "MediaEncode.begin releases live handle when called twice on initialized wrapper" {
+test "MediaEncode.begin returns initialized handle by value and end releases cleanly" {
     const allocator = testing.allocator;
     var cfg = ModelConfig{ .num_hidden_layers = 0 };
     const ctx: vision_queue.EncodeContext = .{
@@ -1893,13 +1892,13 @@ test "MediaEncode.begin releases live handle when called twice on initialized wr
         .blocks = &blocks,
     };
 
-    var media: vision_queue.MediaEncode = .{};
+    var media = try vision_queue.MediaEncode.begin(ctx, target, &dm, 0, .{});
     defer media.end();
-    try media.begin(ctx, target, &dm, 0, .{});
     try testing.expect(media.handle != null);
-    // Calling begin() a second time on the live wrapper must end the first handle without leaking
-    // its heap struct or pix/vids/order slices under testing.allocator.
-    try media.begin(ctx, target, &dm, 0, .{});
+    media.end();
+    try testing.expect(media.handle == null);
+    // Starting a second handle after end() allocates and releases cleanly under testing.allocator.
+    media = try vision_queue.MediaEncode.begin(ctx, target, &dm, 0, .{});
     try testing.expect(media.handle != null);
     media.end();
     try testing.expect(media.handle == null);
@@ -1965,6 +1964,8 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
             j.prompt_ids = sl.full_prompt;
             j.ids_i32 = &.{};
             j.prompt_owned = null;
+            j.prediction_owned = &.{};
+            j.packed_row = null;
             j.loop_end = 1;
             j.pos = 0;
             j.reprice_due = false;
@@ -1977,11 +1978,9 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
         }
     }.init;
     const sp_a = try slotPrefillOf(&sch, slot_a);
-    sp_a.phase = .chunks;
-    sp_a.job = makeCancelledJob(allocator, slot_a);
+    sp_a.state = .{ .chunks = makeCancelledJob(allocator, slot_a) };
     const sp_b = try slotPrefillOf(&sch, slot_b);
-    sp_b.phase = .chunks;
-    sp_b.job = makeCancelledJob(allocator, slot_b);
+    sp_b.state = .{ .chunks = makeCancelledJob(allocator, slot_b) };
 
     loop.share.prefillRan(200 * std.time.ns_per_ms);
     loop.paid_for = slot_a;
@@ -2028,7 +2027,7 @@ test "pickPrefillSlot finds cancelled and unstarted slots past the candidate sli
         _ = admitForPrefillLocked(&sch, slot.*);
         _ = sch.pending.orderedRemove(0);
         sch.queue_mu.unlock(sch.io);
-        (try slotPrefillOf(&sch, slot.*)).phase = .plan;
+        (try slotPrefillOf(&sch, slot.*)).state = .plan;
     }
     defer for (slots) |slot| {
         endPrefillPass(&sch, slot);
@@ -2067,7 +2066,7 @@ test "pickBurstPrefillSlot scans past 64 slots and defers to cancelled slots or 
         _ = admitForPrefillLocked(&sch, slot.*);
         _ = sch.pending.orderedRemove(0);
         sch.queue_mu.unlock(sch.io);
-        (try slotPrefillOf(&sch, slot.*)).phase = .plan;
+        (try slotPrefillOf(&sch, slot.*)).state = .plan;
     }
     defer for (slots) |slot| {
         endPrefillPass(&sch, slot);
@@ -2127,9 +2126,9 @@ test "prefillUnitsLeft does not add a phantom media unit in plan phase" {
     }
     _ = sch.pending.orderedRemove(0);
     const sp = try slotPrefillOf(&sch, slot);
-    sp.phase = .encode;
+    sp.state = .{ .encode = null };
     try testing.expectEqual(@as(u32, 2), prefillUnitsLeft(slot));
-    sp.phase = .plan;
+    sp.state = .plan;
     try testing.expectEqual(@as(u32, 1), prefillUnitsLeft(slot));
 }
 
@@ -3934,13 +3933,14 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     }
 
     const sp = try slotPrefillOf(&sch, slot);
-    sp.phase = .chunks;
     var j: prefill_job.PrefillJob = undefined;
     j.allocator = allocator;
     j.phase = .prefix_done;
     j.prompt_ids = slot.full_prompt;
     j.ids_i32 = &.{};
     j.prompt_owned = null;
+    j.prediction_owned = &.{};
+    j.packed_row = null;
     j.loop_end = 3;
     j.pos = 3;
     j.cur_chunk = 2;
@@ -3950,18 +3950,18 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     j.ssm_checkpoints = .empty;
     j.mtp_cache = null;
     j.options = .{ .cancel_flag = &slot.cancelled, .cancelled_checkpoint_sink = slot.cancelledPrefillSink() };
-    sp.job = j;
+    sp.state = .{ .chunks = j };
 
     // A yielded prefill waiting on its `finish()` unit reports 1 unit left to pickPrefill.
     try testing.expectEqual(@as(u32, 1), prefillUnitsLeft(slot));
     // Uncancelled step in `.prefix_done` advances straight to `.done` without touching `pos`.
-    try testing.expectEqual(prefill_job.PrefillJob.Step.done, try sp.job.?.step(0));
-    try testing.expectEqual(@as(usize, 3), sp.job.?.pos);
+    try testing.expectEqual(prefill_job.PrefillJob.Step.done, try sp.activeJob().?.step(0));
+    try testing.expectEqual(@as(usize, 3), sp.activeJob().?.pos);
 
     // If cancelled while yielded between last chunk and finish(), step() aborts with Cancelled
     // and salvages forwarded progress instead of running `finish()`.
     slot.cancelled.store(true, .release);
-    try expectError(error.Cancelled, sp.job.?.step(0));
+    try expectError(error.Cancelled, sp.activeJob().?.step(0));
     try testing.expectEqual(@as(usize, 3), slot.cancelledPrefillSalvage().?.forwarded);
 }
 

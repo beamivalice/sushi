@@ -3919,8 +3919,8 @@ test "qwen vision: a video the scheduler encodes a frame group a step gives forw
     const videos = [_]vision_queue.VisionVideoPixels{.{ .pixels = std.mem.sliceAsBytes(px), .grid_t = grid_t, .grid_h = 4, .grid_w = 4 }};
     var req = vision_queue.VisionEncodeRequest{ .model = vision_queue.EncodeTarget.from(&model), .images = &.{}, .videos = &videos, .allocator = a };
     var run = vision_queue.EncodeRun.begin(&sch, &req);
-    defer run.end();
-    while (run.step() == .more) steps += 1;
+    defer run.end(&req);
+    while (run.step(&req) == .more) steps += 1;
     if (req.error_name) |name| {
         defer a.free(name);
         std.debug.print("qwen vision: the stepped encode failed: {s}\n", .{name});

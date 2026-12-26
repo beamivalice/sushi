@@ -470,7 +470,7 @@ const PrefillBridge = struct {
         const m: *vision_queue.MediaEncode = @ptrCast(@alignCast(media));
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
-        try m.begin(sch, model, d, consumed, .{ .cancel = cancel });
+        m.* = try vision_queue.MediaEncode.begin(sch, model, d, consumed, .{ .cancel = cancel });
     }
     fn admitStaticLedger(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque) anyerror!void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));

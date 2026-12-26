@@ -34,7 +34,10 @@ pub fn loadedViewWith(entry: *model_registry.LoadedModel, sync_parked_fn: ?*cons
 
 pub fn slotViewConstWith(slot: anytype, sync_parked_fn: ?*const fn (*anyopaque) callconv(.c) void) SlotConstView {
     const pref_driver_started = switch (slot.exec_phase) {
-        .prefilling => |p| if (p.driver) |sp| (sp.lookup != null or sp.job != null) else false,
+        .prefilling => |p| if (p.driver) |sp| blk: {
+            const D = @TypeOf(sp.*);
+            break :blk if (@hasDecl(D, "hasStartedWork")) sp.hasStartedWork() else (sp.lookup != null or sp.job != null);
+        } else false,
         else => false,
     };
     const pref_hot_matched = switch (slot.exec_phase) {
