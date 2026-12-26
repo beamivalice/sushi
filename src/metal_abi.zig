@@ -7,8 +7,9 @@
 //!   of allowed elements, enums) or `extern struct`s explicitly tagged `pub const metal_abi: ParamsTag`
 //!   that pass `validateStruct(T)`.
 //! - `mslStruct(T, name)` comptime-generates the exact Metal C++ `struct <name> { ... };` plus
-//!   `static_assert(sizeof(<name>) == ...)` and per-field `static_assert(__builtin_offsetof(...))`
-//!   checks verified by Apple's `metal` compiler when building `.metallib` or runtime shaders.
+//!   `static_assert(sizeof(<name>) == ...)`, `static_assert(alignof(<name>) == ...)`, and
+//!   per-field `static_assert(__builtin_offsetof(...))` checks verified by Apple's `metal` compiler
+//!   when building `.metallib` or runtime shaders.
 const std = @import("std");
 
 /// Apple Metal `setBytes` / constant staging buffer limit (4 KiB).
@@ -108,9 +109,17 @@ pub fn structValidationError(comptime T: type) ?[]const u8 {
         }
 
         var cursor: usize = 0;
-        for (s.field_names, s.field_types) |fname, ftype| {
+        for (s.field_names, s.field_types, s.field_attrs) |fname, ftype, fattr| {
             if (fieldValidationError(ftype, @typeName(T) ++ "." ++ fname)) |err_msg| {
                 return err_msg;
+            }
+            if (fattr.@"align") |explicit_align| {
+                if (explicit_align != @alignOf(ftype)) {
+                    return std.fmt.comptimePrint(
+                        "metal_abi: `{s}.{s}` uses non-natural alignment {d} (natural is {d}); Metal MSL fields use natural alignment",
+                        .{ @typeName(T), fname, explicit_align, @alignOf(ftype) },
+                    );
+                }
             }
             const off = @offsetOf(T, fname);
             if (off != cursor) {
@@ -158,7 +167,20 @@ pub fn constantTypeError(comptime T: type) ?[]const u8 {
                 }
                 return structValidationError(T);
             },
-            .int, .float, .bool, .@"enum" => return null,
+            .int => |it| {
+                if (it.bits != 8 and it.bits != 16 and it.bits != 32 and it.bits != 64) {
+                    return "metal.Pass.constant: disallowed integer width `" ++ @typeName(T) ++ "` (Metal supports 8/16/32/64-bit integers)";
+                }
+                return null;
+            },
+            .float => |fl| {
+                if (fl.bits != 16 and fl.bits != 32) {
+                    return "metal.Pass.constant: disallowed float width `" ++ @typeName(T) ++ "` (Metal supports only `f16` and `f32`)";
+                }
+                return null;
+            },
+            .bool => return null,
+            .@"enum" => |e| return constantTypeError(e.tag_type),
             .array => |a| {
                 if (a.sentinel_ptr != null) {
                     return "metal.Pass.constant: sentinel-terminated array `" ++ @typeName(T) ++ "` is not allowed";
@@ -195,8 +217,9 @@ fn mslArraySuffix(comptime T: type) []const u8 {
     };
 }
 
-/// Comptime-generates the exact Metal C++ struct declaration plus `static_assert(sizeof(...))`
-/// and per-field `static_assert(__builtin_offsetof(...))` checks verified by Apple's `metal` compiler.
+/// Comptime-generates the exact Metal C++ struct declaration plus `static_assert(sizeof(...))`,
+/// `static_assert(alignof(...))`, and per-field `static_assert(__builtin_offsetof(...))` checks
+/// verified by Apple's `metal` compiler.
 pub fn mslStruct(comptime T: type, comptime msl_name: []const u8) []const u8 {
     comptime {
         validateStruct(T);
@@ -210,6 +233,10 @@ pub fn mslStruct(comptime T: type, comptime msl_name: []const u8) []const u8 {
         out = out ++ std.fmt.comptimePrint(
             "static_assert(sizeof({s}) == {d}, \"{s} size mismatch with Zig\");\n",
             .{ msl_name, @sizeOf(T), msl_name },
+        );
+        out = out ++ std.fmt.comptimePrint(
+            "static_assert(alignof({s}) == {d}, \"{s} alignment mismatch with Zig\");\n",
+            .{ msl_name, @alignOf(T), msl_name },
         );
         for (s.field_names) |fname| {
             out = out ++ std.fmt.comptimePrint(
@@ -263,6 +290,7 @@ test "metal_abi: validateStruct and mslStruct cover scalars, enums, arrays, and 
         \\    short z;
         \\};
         \\static_assert(sizeof(Inner) == 8, "Inner size mismatch with Zig");
+        \\static_assert(alignof(Inner) == 4, "Inner alignment mismatch with Zig");
         \\static_assert(__builtin_offsetof(Inner, x) == 0, "Inner.x offset mismatch with Zig");
         \\static_assert(__builtin_offsetof(Inner, y) == 4, "Inner.y offset mismatch with Zig");
         \\static_assert(__builtin_offsetof(Inner, z) == 6, "Inner.z offset mismatch with Zig");
@@ -284,6 +312,7 @@ test "metal_abi: validateStruct and mslStruct cover scalars, enums, arrays, and 
     try t.expect(std.mem.indexOf(u8, msl_outer, "    float mat[2][3];\n") != null);
     try t.expect(std.mem.indexOf(u8, msl_outer, "    Inner inner[2];\n") != null);
     try t.expect(std.mem.indexOf(u8, msl_outer, "static_assert(sizeof(Outer) == 88, \"Outer size mismatch with Zig\");\n") != null);
+    try t.expect(std.mem.indexOf(u8, msl_outer, "static_assert(alignof(Outer) == 8, \"Outer alignment mismatch with Zig\");\n") != null);
     try t.expect(std.mem.indexOf(u8, msl_outer, "static_assert(__builtin_offsetof(Outer, inner) == 72, \"Outer.inner offset mismatch with Zig\");\n") != null);
 
     // Custom `metal_abi_name` overrides the nested struct name emitted in parent structs.
@@ -381,9 +410,33 @@ test "metal_abi: rejects implicit internal/trailing padding, disallowed types, n
         a: c_int,
         b: f32,
     };
+    const OverAligned = extern struct {
+        pub const metal_abi: ParamsTag = .generated;
+        a: u32 align(16),
+        p1: u32 = 0,
+        p2: u32 = 0,
+        p3: u32 = 0,
+    };
+    const UnderAligned = extern struct {
+        pub const metal_abi: ParamsTag = .generated;
+        a: u64 align(1),
+    };
+    const NaturalAligned = extern struct {
+        pub const metal_abi: ParamsTag = .generated;
+        a: u32 align(4),
+        b: u32,
+    };
+    const WeirdEnum = enum(u3) { a = 0, b = 1 };
+    const OkEnum = enum(u32) { a = 0, b = 1 };
 
     try t.expect(std.mem.indexOf(u8, comptime structValidationError(InternalPad).?, "implicit internal padding") != null);
     try t.expect(std.mem.indexOf(u8, comptime structValidationError(TrailingPad).?, "implicit trailing padding") != null);
+    try t.expect(std.mem.indexOf(u8, comptime structValidationError(OverAligned).?, "non-natural alignment") != null);
+    try t.expect(std.mem.indexOf(u8, comptime structValidationError(UnderAligned).?, "non-natural alignment") != null);
+    try t.expect(comptime structValidationError(NaturalAligned) == null);
+    try t.expect(comptime isAllowedConstantType(NaturalAligned));
+    try t.expect(!comptime isAllowedConstantType(OverAligned));
+    try t.expect(!comptime isAllowedConstantType(UnderAligned));
     try t.expect(std.mem.indexOf(u8, comptime structValidationError(HasBool).?, "bool") != null);
     try t.expect(std.mem.indexOf(u8, comptime structValidationError(HasUsize).?, "usize") != null);
     try t.expect(std.mem.indexOf(u8, comptime structValidationError(HasIsize).?, "isize") != null);
@@ -407,6 +460,11 @@ test "metal_abi: rejects implicit internal/trailing padding, disallowed types, n
     try t.expect(!comptime isAllowedConstantType(*const u32));
     try t.expect(!comptime isAllowedConstantType([]const u8));
     try t.expect(!comptime isAllowedConstantType(?u32));
+    try t.expect(!comptime isAllowedConstantType(f64));
+    try t.expect(!comptime isAllowedConstantType(u128));
+    try t.expect(!comptime isAllowedConstantType(i128));
+    try t.expect(!comptime isAllowedConstantType(u24));
+    try t.expect(!comptime isAllowedConstantType(WeirdEnum));
 
     // Scalars, enums, fixed scalar arrays, and tagged valid structs are allowed by `Pass.constant`.
     try t.expect(comptime isAllowedConstantType(u32));
@@ -414,8 +472,10 @@ test "metal_abi: rejects implicit internal/trailing padding, disallowed types, n
     try t.expect(comptime isAllowedConstantType(c_int));
     try t.expect(comptime isAllowedConstantType(u64));
     try t.expect(comptime isAllowedConstantType(usize));
+    try t.expect(comptime isAllowedConstantType(f16));
     try t.expect(comptime isAllowedConstantType(f32));
     try t.expect(comptime isAllowedConstantType(bool));
+    try t.expect(comptime isAllowedConstantType(OkEnum));
     try t.expect(comptime isAllowedConstantType([2]u32));
     try t.expect(comptime isAllowedConstantType(HandVerified));
     try t.expect(comptime isAllowedConstantType([4]HandVerified));
