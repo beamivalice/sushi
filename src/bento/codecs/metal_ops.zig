@@ -251,6 +251,7 @@ pub const ExpertSyrkMeta = types.metal_ops.ExpertSyrkMeta;
 pub const ExpertGemmMeta = types.metal_ops.ExpertGemmMeta;
 
 const SyrkIndexedBatchedParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     src_rows: u32,
     n: u32,
     nb: u32,
@@ -260,6 +261,7 @@ const SyrkIndexedBatchedParams = extern struct {
 };
 
 const SyrkBatchedParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u32,
     nb: u32,
     nv: u32,
@@ -267,6 +269,7 @@ const SyrkBatchedParams = extern struct {
 };
 
 const GemmBatchedGuParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u32,
     k: u32,
     nb_n: u32,
@@ -274,6 +277,7 @@ const GemmBatchedGuParams = extern struct {
 };
 
 const GatherParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32,
     cols: u32,
     src_rows: u32,
@@ -281,12 +285,14 @@ const GatherParams = extern struct {
 };
 
 const SwigluParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     rows: u32,
     cols: u32,
     limit: f32,
 };
 
 const SyrkParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32,
     n: u32,
     nb: u32,
@@ -296,6 +302,7 @@ const SyrkParams = extern struct {
 };
 
 const SyrkGroupedParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32,
     groups: u32,
     n: u32,
@@ -307,6 +314,7 @@ const SyrkGroupedParams = extern struct {
 };
 
 const GemmParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32,
     n: u32,
     k: u32,
@@ -316,11 +324,13 @@ const GemmParams = extern struct {
 };
 
 const SubParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     rows: u32,
     cols: u32,
 };
 
 const DotParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     count: u64,
 };
 
@@ -899,12 +909,7 @@ const ops_msl: [:0]const u8 =
     \\#include <metal_simdgroup_matrix>
     \\using namespace metal;
     \\
-    \\struct GatherParams {
-    \\    uint m;
-    \\    uint cols;
-    \\    uint src_rows;
-    \\    uint is_bf16;
-    \\};
+++ metal.abi.mslStruct(GatherParams, "GatherParams") ++
     \\
     \\kernel void gather_cast_f32(
     \\    const device uchar* src_raw [[buffer(0)]],
@@ -946,11 +951,7 @@ const ops_msl: [:0]const u8 =
     \\    dst[dst_off] = src[src_off];
     \\}
     \\
-    \\struct SwigluParams {
-    \\    uint rows;
-    \\    uint cols;
-    \\    float limit;
-    \\};
+++ metal.abi.mslStruct(SwigluParams, "SwigluParams") ++
     \\
     \\kernel void fused_swiglu_clamp_f32(
     \\    const device float* g [[buffer(0)]],
@@ -968,14 +969,7 @@ const ops_msl: [:0]const u8 =
     \\    out[off] = sv * uc;
     \\}
     \\
-    \\struct SyrkParams {
-    \\    uint m;
-    \\    uint n;
-    \\    uint nb;
-    \\    uint is_bf16;
-    \\    float scale;
-    \\    float beta;
-    \\};
+++ metal.abi.mslStruct(SyrkParams, "SyrkParams") ++
     \\
     \\// Upper-triangle blocked simdgroup_float8x8 SYRK:
     \\// C[n, n] = scale * (A^T @ A) + beta * C, where A is [m, n] (f32 or bf16).
@@ -1122,16 +1116,7 @@ const ops_msl: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\struct SyrkGroupedParams {
-    \\    uint m;
-    \\    uint groups;
-    \\    uint n;
-    \\    uint nb;
-    \\    uint is_bf16;
-    \\    uint _pad;
-    \\    float scale;
-    \\    float beta;
-    \\};
+++ metal.abi.mslStruct(SyrkGroupedParams, "SyrkGroupedParams") ++
     \\
     \\// Grouped upper-triangle blocked simdgroup_float8x8 SYRK:
     \\// C[g, n, n] = scale * (A[:, g, :]^T @ A[:, g, :]) + beta * C[g, n, n],
@@ -1291,14 +1276,7 @@ const ops_msl: [:0]const u8 =
     \\    float scale;
     \\};
     \\
-    \\struct SyrkIndexedBatchedParams {
-    \\    uint src_rows;
-    \\    uint n;
-    \\    uint nb;
-    \\    uint is_bf16;
-    \\    uint nv;
-    \\    uint _pad;
-    \\};
+++ metal.abi.mslStruct(SyrkIndexedBatchedParams, "SyrkIndexedBatchedParams") ++
     \\
     \\// Fused multi-expert indexed upper-triangle SYRK (zero gather buffer, 1 dispatch for all experts):
     \\// C[meta[e].out_idx, n, n] = meta[e].scale * (X[idx[row_off..row_off+m]]^T @ X[idx[row_off..row_off+m]]).
@@ -1465,12 +1443,7 @@ const ops_msl: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\struct SyrkBatchedParams {
-    \\    uint n;
-    \\    uint nb;
-    \\    uint nv;
-    \\    uint _pad;
-    \\};
+++ metal.abi.mslStruct(SyrkBatchedParams, "SyrkBatchedParams") ++
     \\
     \\// Batched ragged-M upper-triangle SYRK over contiguous FP32 activation buffer:
     \\// C[meta[e].out_idx, n, n] = meta[e].scale * (A[row_off..row_off+m]^T @ A[row_off..row_off+m]).
@@ -1594,14 +1567,7 @@ const ops_msl: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\struct GemmParams {
-    \\    uint m;
-    \\    uint n;
-    \\    uint k;
-    \\    uint _pad;
-    \\    float alpha;
-    \\    float beta;
-    \\};
+++ metal.abi.mslStruct(GemmParams, "GemmParams") ++
     \\
     \\// Exact FP32 GEMM NN: C[m, n] = alpha * A[m, k] @ B[k, n] + beta * C[m, n]
     \\kernel void gemm_f32_nn(
@@ -1738,12 +1704,7 @@ const ops_msl: [:0]const u8 =
     \\    uint _pad;
     \\};
     \\
-    \\struct GemmBatchedGuParams {
-    \\    uint n;
-    \\    uint k;
-    \\    uint nb_n;
-    \\    uint nv;
-    \\};
+++ metal.abi.mslStruct(GemmBatchedGuParams, "GemmBatchedGuParams") ++
     \\
     \\// Fused batched ragged-M FP32 gate+up GEMM:
     \\// G[row_off..row_off+m, n] = A[row_off..row_off+m, k] @ W[2*w_idx + 0, k, n]
@@ -2335,10 +2296,7 @@ const ops_msl: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\struct SubParams {
-    \\    uint rows;
-    \\    uint cols;
-    \\};
+++ metal.abi.mslStruct(SubParams, "SubParams") ++
     \\
     \\kernel void sub_f32(
     \\    const device float* A [[buffer(0)]],
@@ -2351,9 +2309,7 @@ const ops_msl: [:0]const u8 =
     \\    Out[off] = A[off] - B[off];
     \\}
     \\
-    \\struct DotParams {
-    \\    ulong count;
-    \\};
+++ metal.abi.mslStruct(DotParams, "DotParams") ++
     \\
     \\kernel void dot_partial_f32(
     \\    const device float* A [[buffer(0)]],
@@ -2379,28 +2335,15 @@ const ops_msl: [:0]const u8 =
     \\}
 ;
 
-const bf16_params =
-    \\struct GemmParams {
-    \\    uint m;
-    \\    uint n;
-    \\    uint k;
-    \\    uint _pad;
-    \\    float alpha;
-    \\    float beta;
-    \\};
+const bf16_params = metal.abi.mslStruct(GemmParams, "GemmParams") ++
     \\struct ExpertGemmMeta {
     \\    uint row_off;
     \\    uint m;
     \\    uint w_idx;
     \\    uint _pad;
     \\};
-    \\struct GemmBatchedGuParams {
-    \\    uint n;
-    \\    uint k;
-    \\    uint nb_n;
-    \\    uint nv;
-    \\};
-;
+    \\
+++ metal.abi.mslStruct(GemmBatchedGuParams, "GemmBatchedGuParams");
 
 // MPP requires unqualified bfloat tensor elements even for read-only inputs.
 // Packed inline tensors use the contiguous dimension first and retain the expert's bounds.

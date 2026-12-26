@@ -39,11 +39,13 @@ const simd_width = 32;
 const min_threads = 256;
 
 const FullParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u32,
     threads: u32,
 };
 
 const PanelParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u32,
     j0: u32,
     nb: u32,
@@ -51,6 +53,7 @@ const PanelParams = extern struct {
 };
 
 const SyrkParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u32,
     j_next: u32,
     nb: u32,
@@ -63,24 +66,9 @@ const ldl_msl_source: [:0]const u8 =
     \\#include <metal_simdgroup_matrix>
     \\using namespace metal;
     \\
-    \\struct FullParams {
-    \\    uint n;
-    \\    uint threads;
-    \\};
-    \\
-    \\struct PanelParams {
-    \\    uint n;
-    \\    uint j0;
-    \\    uint nb;
-    \\    uint threads;
-    \\};
-    \\
-    \\struct SyrkParams {
-    \\    uint n;
-    \\    uint j_next;
-    \\    uint nb;
-    \\    uint _pad;
-    \\};
+++ metal.abi.mslStruct(FullParams, "FullParams") ++
+    metal.abi.mslStruct(PanelParams, "PanelParams") ++
+    metal.abi.mslStruct(SyrkParams, "SyrkParams") ++
     \\
     \\inline bool chol_inverse16(threadgroup float* t, threadgroup float* inv) {
     \\    bool ok = true;

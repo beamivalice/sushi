@@ -955,6 +955,7 @@ pub const Tile = struct { bm: usize, bn: usize, bk: usize, wm: usize, wn: usize 
 
 /// `GEMMParams` of mlx/backend/metal/kernels/steel/gemm/params.h.
 pub const GemmParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .hand_verified;
     m: c_int,
     n: c_int,
     k: c_int,
@@ -969,10 +970,12 @@ pub const GemmParams = extern struct {
     swizzle_log: c_int,
     gemm_k_iterations_aligned: c_int,
     batch_ndim: c_int,
+    _pad: c_int = 0,
 };
 
 /// `GEMMSpiltKParams` of the same header.
 const SplitKParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .hand_verified;
     m: c_int,
     n: c_int,
     k: c_int,
