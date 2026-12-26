@@ -239,6 +239,59 @@ pub const metal_ops = struct {
         }
     };
 
+    pub const GpuSlice = struct {
+        buf: metal.Buffer,
+        offset: usize = 0,
+
+        pub inline fn at(buf: metal.Buffer, offset: usize) GpuSlice {
+            return .{ .buf = buf, .offset = offset };
+        }
+
+        pub inline fn whole(buf: metal.Buffer) GpuSlice {
+            return .{ .buf = buf, .offset = 0 };
+        }
+
+        pub inline fn advance(self: GpuSlice, byte_delta: usize) GpuSlice {
+            return .{ .buf = self.buf, .offset = self.offset + byte_delta };
+        }
+
+        pub inline fn bind(self: GpuSlice, pass: metal.Pass, slot: usize) void {
+            pass.buffer(self.buf, self.offset, slot);
+        }
+    };
+
+    pub const MatrixBuf = struct {
+        data: GpuSlice,
+        rows: u32,
+        cols: u32,
+
+        pub inline fn init(data: GpuSlice, rows: usize, cols: usize) MatrixBuf {
+            return .{ .data = data, .rows = @intCast(rows), .cols = @intCast(cols) };
+        }
+
+        pub inline fn whole(buf: metal.Buffer, rows: usize, cols: usize) MatrixBuf {
+            return .{ .data = GpuSlice.whole(buf), .rows = @intCast(rows), .cols = @intCast(cols) };
+        }
+
+        pub inline fn numel(self: MatrixBuf) usize {
+            return @as(usize, self.rows) * @as(usize, self.cols);
+        }
+
+        pub inline fn byteLen(self: MatrixBuf, dtype: DType) usize {
+            return self.numel() * dtype.itemsize();
+        }
+
+        pub inline fn toView(self: MatrixBuf, dtype: DType) MatrixView {
+            return .{
+                .buf = self.data.buf,
+                .byte_offset = self.data.offset,
+                .rows = self.rows,
+                .cols = self.cols,
+                .dtype = dtype,
+            };
+        }
+    };
+
     pub const MatrixView = struct {
         buf: metal.Buffer,
         byte_offset: usize = 0,
@@ -248,6 +301,14 @@ pub const metal_ops = struct {
 
         pub fn byteLen(self: MatrixView) usize {
             return self.rows * self.cols * self.dtype.itemsize();
+        }
+
+        pub inline fn gpuSlice(self: MatrixView) GpuSlice {
+            return .{ .buf = self.buf, .offset = self.byte_offset };
+        }
+
+        pub inline fn matrixBuf(self: MatrixView) MatrixBuf {
+            return MatrixBuf.init(self.gpuSlice(), self.rows, self.cols);
         }
     };
 
@@ -266,6 +327,14 @@ pub const metal_ops = struct {
                 .cols = self.cols,
                 .dtype = self.dtype,
             };
+        }
+
+        pub inline fn gpuSlice(self: OwnedMatrix) GpuSlice {
+            return GpuSlice.whole(self.entry.buf);
+        }
+
+        pub inline fn matrixBuf(self: OwnedMatrix) MatrixBuf {
+            return MatrixBuf.whole(self.entry.buf, self.rows, self.cols);
         }
 
         pub fn slice(self: OwnedMatrix, comptime T: type) []T {
@@ -296,6 +365,14 @@ pub const metal_ops = struct {
                 .cols = self.cols,
                 .dtype = self.dtype,
             };
+        }
+
+        pub inline fn gpuSlice(self: MappedMatrix) GpuSlice {
+            return GpuSlice.whole(self.buf);
+        }
+
+        pub inline fn matrixBuf(self: MappedMatrix) MatrixBuf {
+            return MatrixBuf.whole(self.buf, self.rows, self.cols);
         }
 
         pub fn deinit(self: *MappedMatrix) void {

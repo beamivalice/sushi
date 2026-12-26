@@ -217,6 +217,8 @@ pub const metal_ops = struct {
     pub const metal = types.metal;
     pub const Error = types.metal_ops.Error;
     pub const DType = types.metal_ops.DType;
+    pub const GpuSlice = types.metal_ops.GpuSlice;
+    pub const MatrixBuf = types.metal_ops.MatrixBuf;
     pub const MatrixView = types.metal_ops.MatrixView;
     pub const OwnedMatrix = types.metal_ops.OwnedMatrix;
     pub const MappedMatrix = types.metal_ops.MappedMatrix;
@@ -255,52 +257,52 @@ pub const metal_ops = struct {
         return call("metal_ops_prefetchedIntoMapped", .{ self, ctx });
     }
 
-    pub fn encodeGatherF32(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx_buf: metal.Buffer, idx_offset: usize, dst_buf: metal.Buffer, dst_offset: usize, m: usize) void {
-        call("metal_ops_encodeGatherF32", .{ pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m });
+    pub fn encodeGatherF32(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx: GpuSlice, dst: GpuSlice, m: usize) void {
+        call("metal_ops_encodeGatherF32", .{ pass, pipes, src, idx, dst, m });
     }
 
-    pub fn encodeGatherBf16(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx_buf: metal.Buffer, idx_offset: usize, dst_buf: metal.Buffer, dst_offset: usize, m: usize) void {
-        call("metal_ops_encodeGatherBf16", .{ pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m });
+    pub fn encodeGatherBf16(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx: GpuSlice, dst: GpuSlice, m: usize) void {
+        call("metal_ops_encodeGatherBf16", .{ pass, pipes, src, idx, dst, m });
     }
 
-    pub fn encodeSwiglu(pass: metal.Pass, pipes: Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32) void {
-        call("metal_ops_encodeSwiglu", .{ pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit });
+    pub fn encodeSwiglu(pass: metal.Pass, pipes: Pipelines, g: GpuSlice, u: GpuSlice, out: GpuSlice, rows: usize, cols: usize, limit: f32) void {
+        call("metal_ops_encodeSwiglu", .{ pass, pipes, g, u, out, rows, cols, limit });
     }
 
-    pub fn encodeSyrkAta(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: DType, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, scale: f32, beta: f32) void {
-        call("metal_ops_encodeSyrkAta", .{ pass, pipes, a_buf, a_offset, a_dtype, c_buf, c_offset, m, n, scale, beta });
+    pub fn encodeSyrkAta(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, a_dtype: DType, c: GpuSlice, m: usize, n: usize, scale: f32, beta: f32) void {
+        call("metal_ops_encodeSyrkAta", .{ pass, pipes, a, a_dtype, c, m, n, scale, beta });
     }
 
-    pub fn encodeSyrkGroupedAta(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: DType, c_buf: metal.Buffer, c_offset: usize, m: usize, groups: usize, n: usize, scale: f32, beta: f32) void {
-        call("metal_ops_encodeSyrkGroupedAta", .{ pass, pipes, a_buf, a_offset, a_dtype, c_buf, c_offset, m, groups, n, scale, beta });
+    pub fn encodeSyrkGroupedAta(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, a_dtype: DType, c: GpuSlice, m: usize, groups: usize, n: usize, scale: f32, beta: f32) void {
+        call("metal_ops_encodeSyrkGroupedAta", .{ pass, pipes, a, a_dtype, c, m, groups, n, scale, beta });
     }
 
-    pub fn encodeSyrkIndexedBatched(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx_buf: metal.Buffer, idx_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, c_buf: metal.Buffer, c_offset: usize, nv: usize) void {
-        call("metal_ops_encodeSyrkIndexedBatched", .{ pass, pipes, src, idx_buf, idx_offset, meta_buf, meta_offset, c_buf, c_offset, nv });
+    pub fn encodeSyrkIndexedBatched(pass: metal.Pass, pipes: Pipelines, src: MatrixView, idx: GpuSlice, meta: GpuSlice, c: GpuSlice, nv: usize) void {
+        call("metal_ops_encodeSyrkIndexedBatched", .{ pass, pipes, src, idx, meta, c, nv });
     }
 
-    pub fn encodeSyrkBatchedAta(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, c_buf: metal.Buffer, c_offset: usize, n: usize, nv: usize) void {
-        call("metal_ops_encodeSyrkBatchedAta", .{ pass, pipes, a_buf, a_offset, meta_buf, meta_offset, c_buf, c_offset, n, nv });
+    pub fn encodeSyrkBatchedAta(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, meta: GpuSlice, c: GpuSlice, n: usize, nv: usize) void {
+        call("metal_ops_encodeSyrkBatchedAta", .{ pass, pipes, a, meta, c, n, nv });
     }
 
-    pub fn encodeGemmF32(pass: metal.Pass, pipes: Pipelines, trans: Trans, a_buf: metal.Buffer, a_offset: usize, b_buf: metal.Buffer, b_offset: usize, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) void {
-        call("metal_ops_encodeGemmF32", .{ pass, pipes, trans, a_buf, a_offset, b_buf, b_offset, c_buf, c_offset, m, n, k, alpha, beta });
+    pub fn encodeGemmF32(pass: metal.Pass, pipes: Pipelines, trans: Trans, a: GpuSlice, b: GpuSlice, c: GpuSlice, m: usize, n: usize, k: usize, alpha: f32, beta: f32) void {
+        call("metal_ops_encodeGemmF32", .{ pass, pipes, trans, a, b, c, m, n, k, alpha, beta });
     }
 
-    pub fn encodeGemmBf16ToF32(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, b_buf: metal.Buffer, b_offset: usize, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, k: usize) void {
-        call("metal_ops_encodeGemmBf16ToF32", .{ pass, pipes, a_buf, a_offset, b_buf, b_offset, c_buf, c_offset, m, n, k });
+    pub fn encodeGemmBf16ToF32(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, b: GpuSlice, c: GpuSlice, m: usize, n: usize, k: usize) void {
+        call("metal_ops_encodeGemmBf16ToF32", .{ pass, pipes, a, b, c, m, n, k });
     }
 
-    pub fn encodeGemmF32BatchedGu(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, w_buf: metal.Buffer, w_offset: usize, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, max_m: usize, n: usize, k: usize, nv: usize) void {
-        call("metal_ops_encodeGemmF32BatchedGu", .{ pass, pipes, a_buf, a_offset, w_buf, w_offset, g_buf, g_offset, u_buf, u_offset, meta_buf, meta_offset, max_m, n, k, nv });
+    pub fn encodeGemmF32BatchedGu(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, w: GpuSlice, g: GpuSlice, u: GpuSlice, meta: GpuSlice, max_m: usize, n: usize, k: usize, nv: usize) void {
+        call("metal_ops_encodeGemmF32BatchedGu", .{ pass, pipes, a, w, g, u, meta, max_m, n, k, nv });
     }
 
-    pub fn encodeGemmBf16ToF32BatchedGu(pass: metal.Pass, pipes: Pipelines, a_buf: metal.Buffer, a_offset: usize, w_buf: metal.Buffer, w_offset: usize, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, max_m: usize, n: usize, k: usize, nv: usize) void {
-        call("metal_ops_encodeGemmBf16ToF32BatchedGu", .{ pass, pipes, a_buf, a_offset, w_buf, w_offset, g_buf, g_offset, u_buf, u_offset, meta_buf, meta_offset, max_m, n, k, nv });
+    pub fn encodeGemmBf16ToF32BatchedGu(pass: metal.Pass, pipes: Pipelines, a: GpuSlice, w: GpuSlice, g: GpuSlice, u: GpuSlice, meta: GpuSlice, max_m: usize, n: usize, k: usize, nv: usize) void {
+        call("metal_ops_encodeGemmBf16ToF32BatchedGu", .{ pass, pipes, a, w, g, u, meta, max_m, n, k, nv });
     }
 
-    pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h_buf: metal.Buffer, h_offset: usize) Error!f64 {
-        return call("metal_ops_relErr", .{ ctx, deq, w, out, in, h_buf, h_offset });
+    pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h: GpuSlice) Error!f64 {
+        return call("metal_ops_relErr", .{ ctx, deq, w, out, in, h });
     }
 };
 

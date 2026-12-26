@@ -237,7 +237,7 @@ pub fn syrkIntoPool(
             dst_entry.* = null;
         };
         const pass = try ctx.beginSecondary();
-        metal_ops.encodeSyrkGroupedAta(pass, pipes, mat.entry.buf, 0, mat.dtype, dst_entry.*.?.buf, 0, m, groups, n, 1.0, beta);
+        metal_ops.encodeSyrkGroupedAta(pass, pipes, mat.gpuSlice(), mat.dtype, .whole(dst_entry.*.?.buf), m, groups, n, 1.0, beta);
         try pass.commit().wait();
         return .{ .rows = m, .dims = .{ groups, n, n }, .ndim = 3 };
     } else {
@@ -256,7 +256,7 @@ pub fn syrkIntoPool(
             dst_entry.* = null;
         };
         const pass = try ctx.beginSecondary();
-        metal_ops.encodeSyrkAta(pass, pipes, mat.entry.buf, 0, mat.dtype, dst_entry.*.?.buf, 0, m, n, 1.0, beta);
+        metal_ops.encodeSyrkAta(pass, pipes, mat.gpuSlice(), mat.dtype, .whole(dst_entry.*.?.buf), m, n, 1.0, beta);
         try pass.commit().wait();
         return .{ .rows = m, .dims = .{ n, n, 0 }, .ndim = 2 };
     }
