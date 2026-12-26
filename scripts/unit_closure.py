@@ -72,6 +72,11 @@ COMMON_LEAVES = (
     "src/tensor_types.zig",
     "src/metal_types.zig",
     "src/kv_offload/types.zig",
+    "src/expert_bias/preset.zig",
+    "src/expert_bias/math.zig",
+    "src/expert_bias/contract.zig",
+    "src/expert_bias/bias_auto.zig",
+    "src/expert_bias/controller.zig",
 )
 
 ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5", "hy4flash")

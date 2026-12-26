@@ -185,6 +185,7 @@ pub const shared_subdirs = [_][]const u8{
     "billing",
     "trellis",
     "trellis_ubench",
+    "expert_bias",
     "expert_stream",
     "fixtures",
     "kernels",

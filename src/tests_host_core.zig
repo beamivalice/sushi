@@ -120,4 +120,9 @@ test {
     _ = @import("tp/loopback_pair_test.zig");
     _ = @import("tp/rpc.zig");
     _ = @import("arch/tp_kit.zig");
+    _ = @import("expert_bias/preset.zig");
+    _ = @import("expert_bias/math.zig");
+    _ = @import("expert_bias/contract.zig");
+    _ = @import("expert_bias/bias_auto.zig");
+    _ = @import("expert_bias/controller.zig");
 }
