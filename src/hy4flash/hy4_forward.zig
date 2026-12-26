@@ -2031,22 +2031,31 @@ fn singleLatent(o: *Ops, ql: Arr, qp: Arr, keys: hy4_chain.DirectKeys, keep: ?Ar
 
 /// A logical range (p0_mod = -1) ends at the absolute position n. Physical ranges keep the steel chain.
 pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys, keep_mask: ?Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const split = in.q_raw != null and api.getShape(q)[2] == g.rope;
     if (keys.mode == .range and keys.p0_mod == -1) {
-        const split = in.q_raw != null and api.getShape(q)[2] == g.rope;
         const q32 = if (split) q else try o.contiguous(try o.cast(q, .float32));
         const ql = try absorbQueryRows(o, in.q_raw orelse q32, w, g);
         const qp = if (split) q else try o.contiguous(try o.transpose(try o.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 }));
         const u = try singleLatent(o, ql, qp, keys, keep_mask, w.sinks);
         return gatedOut(o, in.gate, u, null, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
     }
-    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
-    const s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
+    var s: Arr = undefined;
+    var w_v: ?Arr = null;
+    if (split) {
+        // Split KV8 queries already hold row-major rotated `q` [T, H, rope] and unrotated `q_raw` [H, T, qk].
+        const ql = try absorbQueryRows(o, in.q_raw.?, w, g);
+        s = try o.own(try hy4_chain.steelDirectScores(o.s, ql, q, keys, false));
+    } else {
+        const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+        s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
+        w_v = ab.w_v;
+    }
     const p = if (keep_mask) |km|
         try o.own(try hy4_chain.sinkSoftmaxMaskSingle(o.s, s, km, w.sinks, scaleOf(g), false))
     else
         try o.own(try hy4_chain.sinkSoftmaxCausalSingle(o.s, s, w.sinks, scaleOf(g), keys.n - 1, 0, false));
     const u_lat = try o.own(try hy4_chain.steelDirectValues(o.s, p, keys, g.latent, true));
-    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+    return gatedOut(o, in.gate, u_lat, w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
 }
 
 /// Whether `hy4_attn` serves a span of `rows` rows of a layer with `w` and `g`: a wide span only, so a decode row and a
