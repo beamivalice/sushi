@@ -1280,16 +1280,31 @@ pub const hc = struct {
         \\if (tiled) {
         \\  if (tid < 768u) {
         \\    const uint c0 = tid * 4u;
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < 4; ++r) {
-        \\      const size_t base_a = size_t(first_row + r) * 3072u + c0;
-        \\      const float4 v4 = HY4HC_RD4(a, base_a, TA_DT);
-        \\      float acc = v4.x * v4.x;
-        \\      acc += v4.y * v4.y;
-        \\      acc += v4.z * v4.z;
-        \\      acc += v4.w * v4.w;
-        \\      acc = simd_sum(acc);
-        \\      if (lane == 0u) t_d[r][sg] = acc;
+        \\    if (HY4HC_ALIGNED4(a, TA_DT)) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < 4; ++r) {
+        \\        const size_t base_a = size_t(first_row + r) * 3072u + c0;
+        \\        const float4 v4 = HY4HC_RD4(a, base_a, TA_DT);
+        \\        float acc = v4.x * v4.x;
+        \\        acc += v4.y * v4.y;
+        \\        acc += v4.z * v4.z;
+        \\        acc += v4.w * v4.w;
+        \\        acc = simd_sum(acc);
+        \\        if (lane == 0u) t_d[r][sg] = acc;
+        \\      }
+        \\    } else {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < 4; ++r) {
+        \\        float acc = 0.0f;
+        \\        const size_t base_a = size_t(first_row + r) * 3072u + c0;
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint i = 0u; i < 4u; ++i) {
+        \\          const float v = HY4HC_RD(a, base_a + i, TA_DT);
+        \\          acc += v * v;
+        \\        }
+        \\        acc = simd_sum(acc);
+        \\        if (lane == 0u) t_d[r][sg] = acc;
+        \\      }
         \\    }
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -1355,7 +1370,9 @@ pub const hc = struct {
         \\  float4 wn4 = float4(0.0f);
         \\  if (tid < 768u) {
         \\    const uint c0 = tid * 4u;
-        \\    wn4 = HY4HC_RD4(wn, c0, TW_DT);
+        \\    wn4 = HY4HC_ALIGNED4(wn, TW_DT)
+        \\      ? HY4HC_RD4(wn, c0, TW_DT)
+        \\      : float4(HY4HC_RD(wn, c0 + 0u, TW_DT), HY4HC_RD(wn, c0 + 1u, TW_DT), HY4HC_RD(wn, c0 + 2u, TW_DT), HY4HC_RD(wn, c0 + 3u, TW_DT));
         \\  }
         \\  #pragma clang loop unroll(full)
         \\  for (int r = 0; r < 4; ++r) {
