@@ -226,7 +226,7 @@ pub const Grams = struct {
             a_ptr.* = null;
         };
         const pass = try self.ctx.beginSecondary();
-        metal_ops.encodeSyrkAta(pass, pipes, x.buf, x.byte_offset, x.dtype, a_ptr.*.?.entry.buf, 0, x.rows, x.cols, 1.0, beta);
+        metal_ops.encodeSyrkAta(pass, pipes, x.gpuSlice(), x.dtype, .whole(a_ptr.*.?.entry.buf), x.rows, x.cols, 1.0, beta);
         try pass.commit().wait();
         self.rows.set(g, self.rows.get(g) + @as(u64, x.rows));
     }
@@ -660,7 +660,7 @@ pub const Rounding = struct {
         defer a.free(deq);
         for (deq, dense) |*o, d| o.* = @bitCast(@as(u32, d) << 16);
         const h_buf = grams.buffer(t.group) orelse return error.TrunkGramEmpty;
-        t.rel_err = try metal_ops.relErr(grams.ctx, deq, self.w[i], t.out, t.in, h_buf, 0);
+        t.rel_err = try metal_ops.relErr(grams.ctx, deq, self.w[i], t.out, t.in, .whole(h_buf));
     }
 
     pub fn start(self: *Rounding) !void {
@@ -679,7 +679,7 @@ pub const Rounding = struct {
             }
             const r = &(self.out[i] orelse continue);
             const h_buf = grams.buffer(t.group) orelse return error.TrunkGramEmpty;
-            t.rel_err = try metal_ops.relErr(grams.ctx, r.deq, self.w[i], t.out, t.in, h_buf, 0);
+            t.rel_err = try metal_ops.relErr(grams.ctx, r.deq, self.w[i], t.out, t.in, .whole(h_buf));
             const words = try gptq.roundedPacked32(r, a, t.grid.bits);
             errdefer a.free(words);
             const scales = try a.dupe(u16, r.scales);

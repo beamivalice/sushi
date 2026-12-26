@@ -208,52 +208,52 @@ pub const fns = struct {
         return metal_ops.prefetchedIntoMapped(self, ctx);
     }
 
-    pub fn metal_ops_encodeGatherF32(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx_buf: metal.Buffer, idx_offset: usize, dst_buf: metal.Buffer, dst_offset: usize, m: usize) void {
-        metal_ops.encodeGatherF32(pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m);
+    pub fn metal_ops_encodeGatherF32(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx: mo.GpuSlice, dst: mo.GpuSlice, m: usize) void {
+        metal_ops.encodeGatherF32(pass, pipes, src, idx, dst, m);
     }
 
-    pub fn metal_ops_encodeGatherBf16(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx_buf: metal.Buffer, idx_offset: usize, dst_buf: metal.Buffer, dst_offset: usize, m: usize) void {
-        metal_ops.encodeGatherBf16(pass, pipes, src, idx_buf, idx_offset, dst_buf, dst_offset, m);
+    pub fn metal_ops_encodeGatherBf16(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx: mo.GpuSlice, dst: mo.GpuSlice, m: usize) void {
+        metal_ops.encodeGatherBf16(pass, pipes, src, idx, dst, m);
     }
 
-    pub fn metal_ops_encodeSwiglu(pass: metal.Pass, pipes: mo.Pipelines, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, out_buf: metal.Buffer, out_offset: usize, rows: usize, cols: usize, limit: f32) void {
-        metal_ops.encodeSwiglu(pass, pipes, g_buf, g_offset, u_buf, u_offset, out_buf, out_offset, rows, cols, limit);
+    pub fn metal_ops_encodeSwiglu(pass: metal.Pass, pipes: mo.Pipelines, g: mo.GpuSlice, u: mo.GpuSlice, out: mo.GpuSlice, rows: usize, cols: usize, limit: f32) void {
+        metal_ops.encodeSwiglu(pass, pipes, g, u, out, rows, cols, limit);
     }
 
-    pub fn metal_ops_encodeSyrkAta(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: mo.DType, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, scale: f32, beta: f32) void {
-        metal_ops.encodeSyrkAta(pass, pipes, a_buf, a_offset, a_dtype, c_buf, c_offset, m, n, scale, beta);
+    pub fn metal_ops_encodeSyrkAta(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, a_dtype: mo.DType, c: mo.GpuSlice, m: usize, n: usize, scale: f32, beta: f32) void {
+        metal_ops.encodeSyrkAta(pass, pipes, a, a_dtype, c, m, n, scale, beta);
     }
 
-    pub fn metal_ops_encodeSyrkGroupedAta(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, a_dtype: mo.DType, c_buf: metal.Buffer, c_offset: usize, m: usize, groups: usize, n: usize, scale: f32, beta: f32) void {
-        metal_ops.encodeSyrkGroupedAta(pass, pipes, a_buf, a_offset, a_dtype, c_buf, c_offset, m, groups, n, scale, beta);
+    pub fn metal_ops_encodeSyrkGroupedAta(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, a_dtype: mo.DType, c: mo.GpuSlice, m: usize, groups: usize, n: usize, scale: f32, beta: f32) void {
+        metal_ops.encodeSyrkGroupedAta(pass, pipes, a, a_dtype, c, m, groups, n, scale, beta);
     }
 
-    pub fn metal_ops_encodeSyrkIndexedBatched(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx_buf: metal.Buffer, idx_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, c_buf: metal.Buffer, c_offset: usize, nv: usize) void {
-        metal_ops.encodeSyrkIndexedBatched(pass, pipes, src, idx_buf, idx_offset, meta_buf, meta_offset, c_buf, c_offset, nv);
+    pub fn metal_ops_encodeSyrkIndexedBatched(pass: metal.Pass, pipes: mo.Pipelines, src: mo.MatrixView, idx: mo.GpuSlice, meta: mo.GpuSlice, c: mo.GpuSlice, nv: usize) void {
+        metal_ops.encodeSyrkIndexedBatched(pass, pipes, src, idx, meta, c, nv);
     }
 
-    pub fn metal_ops_encodeSyrkBatchedAta(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, c_buf: metal.Buffer, c_offset: usize, n: usize, nv: usize) void {
-        metal_ops.encodeSyrkBatchedAta(pass, pipes, a_buf, a_offset, meta_buf, meta_offset, c_buf, c_offset, n, nv);
+    pub fn metal_ops_encodeSyrkBatchedAta(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, meta: mo.GpuSlice, c: mo.GpuSlice, n: usize, nv: usize) void {
+        metal_ops.encodeSyrkBatchedAta(pass, pipes, a, meta, c, n, nv);
     }
 
-    pub fn metal_ops_encodeGemmF32(pass: metal.Pass, pipes: mo.Pipelines, trans: mo.Trans, a_buf: metal.Buffer, a_offset: usize, b_buf: metal.Buffer, b_offset: usize, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) void {
-        metal_ops.encodeGemmF32(pass, pipes, trans, a_buf, a_offset, b_buf, b_offset, c_buf, c_offset, m, n, k, alpha, beta);
+    pub fn metal_ops_encodeGemmF32(pass: metal.Pass, pipes: mo.Pipelines, trans: mo.Trans, a: mo.GpuSlice, b: mo.GpuSlice, c: mo.GpuSlice, m: usize, n: usize, k: usize, alpha: f32, beta: f32) void {
+        metal_ops.encodeGemmF32(pass, pipes, trans, a, b, c, m, n, k, alpha, beta);
     }
 
-    pub fn metal_ops_encodeGemmBf16ToF32(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, b_buf: metal.Buffer, b_offset: usize, c_buf: metal.Buffer, c_offset: usize, m: usize, n: usize, k: usize) void {
-        metal_ops.encodeGemmBf16ToF32(pass, pipes, a_buf, a_offset, b_buf, b_offset, c_buf, c_offset, m, n, k);
+    pub fn metal_ops_encodeGemmBf16ToF32(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, b: mo.GpuSlice, c: mo.GpuSlice, m: usize, n: usize, k: usize) void {
+        metal_ops.encodeGemmBf16ToF32(pass, pipes, a, b, c, m, n, k);
     }
 
-    pub fn metal_ops_encodeGemmF32BatchedGu(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, w_buf: metal.Buffer, w_offset: usize, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, max_m: usize, n: usize, k: usize, nv: usize) void {
-        metal_ops.encodeGemmF32BatchedGu(pass, pipes, a_buf, a_offset, w_buf, w_offset, g_buf, g_offset, u_buf, u_offset, meta_buf, meta_offset, max_m, n, k, nv);
+    pub fn metal_ops_encodeGemmF32BatchedGu(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, w: mo.GpuSlice, g: mo.GpuSlice, u: mo.GpuSlice, meta: mo.GpuSlice, max_m: usize, n: usize, k: usize, nv: usize) void {
+        metal_ops.encodeGemmF32BatchedGu(pass, pipes, a, w, g, u, meta, max_m, n, k, nv);
     }
 
-    pub fn metal_ops_encodeGemmBf16ToF32BatchedGu(pass: metal.Pass, pipes: mo.Pipelines, a_buf: metal.Buffer, a_offset: usize, w_buf: metal.Buffer, w_offset: usize, g_buf: metal.Buffer, g_offset: usize, u_buf: metal.Buffer, u_offset: usize, meta_buf: metal.Buffer, meta_offset: usize, max_m: usize, n: usize, k: usize, nv: usize) void {
-        metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, a_buf, a_offset, w_buf, w_offset, g_buf, g_offset, u_buf, u_offset, meta_buf, meta_offset, max_m, n, k, nv);
+    pub fn metal_ops_encodeGemmBf16ToF32BatchedGu(pass: metal.Pass, pipes: mo.Pipelines, a: mo.GpuSlice, w: mo.GpuSlice, g: mo.GpuSlice, u: mo.GpuSlice, meta: mo.GpuSlice, max_m: usize, n: usize, k: usize, nv: usize) void {
+        metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, a, w, g, u, meta, max_m, n, k, nv);
     }
 
-    pub fn metal_ops_relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h_buf: metal.Buffer, h_offset: usize) mo.Error!f64 {
-        return metal_ops.relErr(ctx, deq, w, out, in, h_buf, h_offset);
+    pub fn metal_ops_relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h: mo.GpuSlice) mo.Error!f64 {
+        return metal_ops.relErr(ctx, deq, w, out, in, h);
     }
 
     // ── STQ Tensor ───────────────────────────────────────────────────────────────────────────────────

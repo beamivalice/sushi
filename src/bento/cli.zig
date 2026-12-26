@@ -74,14 +74,7 @@ pub const Subcommand = enum {
     tune,
 };
 
-pub const Options = struct {
-    tune: tune_types.TuneConfig = .{},
-    help: bool = false,
-    subcommand: Subcommand = .pack,
-    m5: mistral5.Options = .{},
-    probe: mistral5.ProbeOptions = .{},
-    m5_rates: mistral5.PlanOptions = .{},
-    m5_layer_range: ?mistral5.LayerRange = null,
+pub const PackOptions = struct {
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -110,9 +103,8 @@ pub const Options = struct {
     calib: []const u8 = "",
     calib_tokens: u32 = 65536,
     calib_ids: []const u8 = "",
-    /// A DeepSeek-V4.1 calibration capture's `calib/` directory.
+    /// A DeepSeek-V4.1 or Hy4.1-Flash calibration capture's `calib/` directory.
     capture: []const u8 = "",
-    prompts: []const u8 = "",
     calib_windows: []const u8 = "",
     rate_plan: []const u8 = "",
     trunk_from: []const u8 = "",
@@ -136,23 +128,113 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
-    /// `bento fold loop` options.
-    fold_loop: dsv41.LoopFoldOptions = .{ .pack_dir = "" },
-    fold_loop_max_tokens_given: bool = false,
-    fold_loop_expert_cache_given: bool = false,
+};
+
+pub const QuantOptions = struct {
+    stq: stq_tensor.Options = .{ .mode = .quantize },
+    pair1_i8_aware: pair_search.Pair1I8Aware = .blend,
+    include_buf: [16][]const u8 = undefined,
+    include_len: usize = 0,
+    exclude_buf: [16][]const u8 = undefined,
+    exclude_len: usize = 0,
+    rules_buf: [32]stq_tensor.Rule = undefined,
+    rules_len: usize = 0,
+};
+
+pub const DequantOptions = struct {
+    stq: stq_tensor.Options = .{ .mode = .dequantize },
+};
+
+pub const VerifyOptions = struct {
+    stq: stq_tensor.Options = .{ .mode = .verify },
+};
+
+pub const FoldLoopOptions = struct {
+    dsv41: dsv41.LoopFoldOptions = .{ .pack_dir = "" },
     /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `bento fold loop` (auto-detected from
     /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
-    qwen4_fold_loop: qwen4.LoopFoldOptions = .{ .pack_dir = "" },
-    /// `bento fold dspark` options.
-    fold_dspark: dsv41.DsparkFoldOptions = .{ .pack_dir = "", .adapter_dir = "" },
-    /// `bento quant` / `dequant` / `verify` options; include/exclude globs and CLI rules live in the fixed buffers below.
-    stq: stq_tensor.Options = .{},
-    stq_include_buf: [16][]const u8 = undefined,
-    stq_include_len: usize = 0,
-    stq_exclude_buf: [16][]const u8 = undefined,
-    stq_exclude_len: usize = 0,
-    stq_rules_buf: [32]stq_tensor.Rule = undefined,
-    stq_rules_len: usize = 0,
+    qwen4: qwen4.LoopFoldOptions = .{ .pack_dir = "" },
+    max_tokens_given: bool = false,
+    expert_cache_given: bool = false,
+};
+
+pub const FoldDsparkOptions = struct {
+    dsv41: dsv41.DsparkFoldOptions = .{ .pack_dir = "", .adapter_dir = "" },
+};
+
+pub const PackMistral5Options = struct {
+    model: []const u8 = "",
+    out: []const u8 = "",
+    m5: mistral5.Options = .{},
+};
+
+pub const PackMistral5StqOptions = struct {
+    model: []const u8 = "",
+    out: []const u8 = "",
+    capture: []const u8 = "",
+    resuming: bool = false,
+    m5: mistral5.Options = .{ .embed_codec = .fast6_g1, .output_codec = .fast6_g1 },
+    rates: mistral5.PlanOptions = .{},
+    layer_range: ?mistral5.LayerRange = null,
+    pair1_i8_aware: pair_search.Pair1I8Aware = .blend,
+};
+
+pub const BackfillMistral5TokensOptions = struct {
+    model: []const u8 = "",
+    prompts: []const u8 = "",
+    capture: []const u8 = "",
+};
+
+pub const VisionMistral5Options = struct {
+    model: []const u8 = "",
+    workers: usize = (mistral5.Options{}).workers,
+};
+
+pub const Command = union(enum) {
+    help: Subcommand,
+    pack: PackOptions,
+    quant: QuantOptions,
+    dequant: DequantOptions,
+    verify: VerifyOptions,
+    fold_loop: FoldLoopOptions,
+    fold_dspark: FoldDsparkOptions,
+    pack_mistral5: PackMistral5Options,
+    pack_mistral5_stq: PackMistral5StqOptions,
+    backfill_mistral5_tokens: BackfillMistral5TokensOptions,
+    probe_mistral5_stq: mistral5.ProbeOptions,
+    vision_mistral5: VisionMistral5Options,
+    tune: tune_types.TuneConfig,
+
+    pub fn subcommand(self: Command) Subcommand {
+        return switch (self) {
+            .help => |sub| sub,
+            .pack => .pack,
+            .quant => .quant,
+            .dequant => .dequant,
+            .verify => .verify,
+            .fold_loop => .fold_loop,
+            .fold_dspark => .fold_dspark,
+            .pack_mistral5 => .pack_mistral5,
+            .pack_mistral5_stq => .pack_mistral5_stq,
+            .backfill_mistral5_tokens => .backfill_mistral5_tokens,
+            .probe_mistral5_stq => .probe_mistral5_stq,
+            .vision_mistral5 => .vision_mistral5,
+            .tune => .tune,
+        };
+    }
+
+    pub fn isHelp(self: Command) bool {
+        return self == .help;
+    }
+
+    pub fn pair1I8Aware(self: Command) pair_search.Pair1I8Aware {
+        return switch (self) {
+            .pack => |p| p.pair1_i8_aware,
+            .quant => |q| q.pair1_i8_aware,
+            .pack_mistral5_stq => |m| m.pair1_i8_aware,
+            else => .blend,
+        };
+    }
 };
 
 pub const Target = enum { none, compensated };
@@ -589,7 +671,7 @@ fn parseTable(text: []const u8) ?*const codebook_tables.Table {
 const trunk_codec = format.Codebook.spec1;
 const trunk_table_name = "spec1-w15";
 
-fn trunkDecode(o: Options) ArgError!format.Decode {
+fn trunkDecode(o: PackOptions) ArgError!format.Decode {
     const given = o.trunk_codebook != null or o.trunk_codebook_table != null;
     if (given and o.trunk != .stq) return error.TrunkCodebookNeedsStq;
     const cb = o.trunk_codebook orelse trunk_codec;
@@ -651,16 +733,14 @@ fn tuneValue(comptime T: type, value: []const u8) ArgError!T {
     };
 }
 
-fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .tune;
-    var opts = Options{ .subcommand = .tune };
-    const cfg = &opts.tune;
+    var cfg = tune_types.TuneConfig{};
     var i: usize = 0;
     flags: while (i < args.len) : (i += 1) {
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
-            opts.help = true;
-            return opts;
+            return .{ .help = .tune };
         }
         if (std.mem.eql(u8, flag, "--eigen-swa")) {
             cfg.eigen_swa = true;
@@ -707,7 +787,7 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             .{ "--probe-window", "probe_window", false },
         }) |spec| {
             if (std.mem.eql(u8, flag, spec[0])) {
-                const dst = &@field(cfg, spec[1]);
+                const dst = &@field(&cfg, spec[1]);
                 dst.* = try tuneValue(@TypeOf(dst.*), try nextValue(args, &i, flag, diag));
                 if (spec[2] and dst.* == 0) return error.BadFlagValue;
                 if (comptime std.mem.eql(u8, spec[1], "dp_master")) _ = @import("tune/tune_dp.zig").masterSeparator(cfg.dp_master) catch return error.BadFlagValue;
@@ -731,18 +811,17 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (cfg.mode != .write and cfg.source_dir.len == 0) return error.MissingTuneSource;
     if (cfg.mode != .write and cfg.plan_dir.len == 0) return error.MissingTunePlan;
     if ((cfg.mode == .write or cfg.mode == .run) and cfg.work_dir.len == 0) return error.MissingTuneWork;
-    return opts;
+    return .{ .tune = cfg };
 }
 
-fn parseProbe(args: []const []const u8, diag: ?*Diag) ArgError!Options {
-    var o = Options{ .subcommand = .probe_mistral5_stq };
-    if (diag) |d| d.subcommand = o.subcommand;
-    const p = &o.probe;
+fn parseProbe(args: []const []const u8, diag: ?*Diag) ArgError!Command {
+    if (diag) |d| d.subcommand = .probe_mistral5_stq;
+    var p = mistral5.ProbeOptions{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const f = args[i];
         if (diag) |d| d.flag = f;
-        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .{ .subcommand = o.subcommand, .help = true };
+        if (std.mem.eql(u8, f, "--help") or std.mem.eql(u8, f, "-h")) return .{ .help = .probe_mistral5_stq };
         if (std.mem.eql(u8, f, "--keep-tmp")) {
             p.keep = true;
         } else if (std.mem.eql(u8, f, "--ctx-size")) {
@@ -767,41 +846,47 @@ fn parseProbe(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     }
     if (diag) |d| d.flag = "";
     if (p.partial.len == 0 or p.base_dir.len == 0 or p.ref.len == 0) return error.MissingProbeInputs;
-    return o;
+    return .{ .probe_mistral5_stq = p };
 }
 
-fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgError!Options {
+fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgError!Command {
     if (diag) |d| d.subcommand = sub;
-    var o = Options{ .subcommand = sub };
+    var model: []const u8 = "";
+    var out: []const u8 = "";
+    var capture: []const u8 = "";
+    var prompts: []const u8 = "";
+    var resuming = false;
+    var m5 = mistral5.Options{};
+    var rates = mistral5.PlanOptions{};
+    var layer_range: ?mistral5.LayerRange = null;
     const backfill = sub == .backfill_mistral5_tokens;
     const stq = sub == .pack_mistral5_stq;
     if (stq) {
-        o.m5.embed_codec = .fast6_g1;
-        o.m5.output_codec = .fast6_g1;
-        o.pair1_i8_aware = .blend;
+        m5.embed_codec = .fast6_g1;
+        m5.output_codec = .fast6_g1;
     }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const flag = args[i];
-        if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) return .{ .help = true, .subcommand = sub };
+        if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) return .{ .help = sub };
         if (diag) |d| d.flag = flag;
         if (std.mem.eql(u8, flag, "--model")) {
-            o.model = try nextValue(args, &i, flag, diag);
+            model = try nextValue(args, &i, flag, diag);
         } else if (backfill) {
             if (std.mem.eql(u8, flag, "--prompts")) {
-                o.prompts = try nextValue(args, &i, flag, diag);
+                prompts = try nextValue(args, &i, flag, diag);
             } else if (std.mem.eql(u8, flag, "--capture")) {
-                o.capture = try nextValue(args, &i, flag, diag);
+                capture = try nextValue(args, &i, flag, diag);
             } else return error.UnknownFlag;
         } else if (std.mem.eql(u8, flag, "--workers")) {
-            o.m5.workers = std.fmt.parseInt(usize, try nextValue(args, &i, flag, diag), 10) catch return error.BadFlagValue;
-            if (o.m5.workers == 0 or o.m5.workers > 128) return error.BadFlagValue;
+            m5.workers = std.fmt.parseInt(usize, try nextValue(args, &i, flag, diag), 10) catch return error.BadFlagValue;
+            if (m5.workers == 0 or m5.workers > 128) return error.BadFlagValue;
         } else if (sub == .vision_mistral5) return error.UnknownFlag else if (stq and std.mem.eql(u8, flag, "--resume")) {
-            o.resuming = true;
+            resuming = true;
         } else if (stq and std.mem.eql(u8, flag, "--target-bpw")) {
             const target = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
-            o.m5_rates.target_tenths = @round(target * 100) / 10;
+            rates.target_tenths = @round(target * 100) / 10;
         } else if (stq and std.mem.eql(u8, flag, "--rates")) {
             const raw = try nextValue(args, &i, flag, diag);
             const plan_mod = @import("arch/mistral5_stq_plan.zig");
@@ -815,75 +900,94 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
                 buf[n_rates] = @intFromFloat(@round(bpw * 16));
                 n_rates += 1;
             }
-            o.m5_rates.setRates(buf[0..n_rates]) catch return error.BadFlagValue;
+            rates.setRates(buf[0..n_rates]) catch return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--floor-max-frac")) {
             const frac = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!std.math.isFinite(frac) or std.math.signbit(frac) or frac < 0 or frac > 1) return error.BadFlagValue;
-            o.m5_rates.floor_max_frac = frac;
+            rates.floor_max_frac = frac;
         } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
-            o.m5_rates.scrub_floor = std.meta.stringToEnum(mistral5.ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            rates.scrub_floor = std.meta.stringToEnum(mistral5.ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
             const bonus = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(bonus >= 0 and bonus <= 2.5) or @round(bonus * 4) != bonus * 4) return error.BadFlagValue;
-            o.m5_rates.w1_bonus_n = @intFromFloat(bonus * 16);
+            rates.w1_bonus_n = @intFromFloat(bonus * 16);
         } else if (stq and std.mem.eql(u8, flag, "--capture")) {
-            o.capture = try nextValue(args, &i, flag, diag);
+            capture = try nextValue(args, &i, flag, diag);
         } else if (stq and std.mem.eql(u8, flag, "--layer-range")) {
             const raw = try nextValue(args, &i, flag, diag);
             if (std.mem.indexOf(u8, raw, "..")) |dot| {
                 const lo = std.fmt.parseInt(usize, raw[0..dot], 10) catch return error.BadFlagValue;
                 const hi = std.fmt.parseInt(usize, raw[dot + 2 ..], 10) catch return error.BadFlagValue;
                 if (lo == 0 or lo > hi) return error.BadFlagValue;
-                o.m5_layer_range = .{ .start = lo, .end = hi };
+                layer_range = .{ .start = lo, .end = hi };
             } else {
                 const one = std.fmt.parseInt(usize, raw, 10) catch return error.BadFlagValue;
                 if (one == 0) return error.BadFlagValue;
-                o.m5_layer_range = .{ .start = one, .end = one };
+                layer_range = .{ .start = one, .end = one };
             }
         } else if (std.mem.eql(u8, flag, "--embed-codec")) {
-            o.m5.embed_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            m5.embed_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (std.mem.eql(u8, flag, "--out")) {
-            o.out = try nextValue(args, &i, flag, diag);
+            out = try nextValue(args, &i, flag, diag);
         } else if (std.mem.eql(u8, flag, "--trunk-codec")) {
-            o.m5.trunk_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            m5.trunk_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (std.mem.eql(u8, flag, "--vision-codec") or std.mem.eql(u8, flag, "--output-codec")) {
             const codec = std.meta.stringToEnum(mistral5.OutputCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
             if (std.mem.eql(u8, flag, "--vision-codec")) {
                 if (codec == .fast6_g1) return error.BadFlagValue;
-                o.m5.vision_codec = codec;
-            } else o.m5.output_codec = codec;
+                m5.vision_codec = codec;
+            } else m5.output_codec = codec;
         } else return error.UnknownFlag;
         if (diag) |d| d.flag = "";
     }
-    if (o.model.len == 0) return error.MissingModel;
-    if (backfill) {
-        if (o.prompts.len == 0) return error.MissingM5Prompts;
-        if (o.capture.len == 0) return error.MissingM5Capture;
-        return o;
-    }
-    if (sub != .vision_mistral5 and o.out.len == 0) return error.MissingOut;
-    if (stq and o.capture.len == 0) return error.MissingM5Capture;
-    if (stq and (o.m5.embed_codec != .fast6_g1 or o.m5.output_codec != .fast6_g1 or o.m5.trunk_codec != .fast6_g1 or o.m5.vision_codec != .fast8)) return error.BadFlagValue;
-    if (stq and o.m5_rates.rates_len > 0) {
-        const cfg = o.m5_rates.config(false);
-        const r = cfg.rateList();
-        const target_units: u64 = @intFromFloat(@round(cfg.target_tenths * 10) * 16);
-        const max_units = @as(u64, r[r.len - 1]) * 100;
-        const eff_min = if (cfg.floor_max_frac == 0) r[1] else r[0];
-        const min_units = @as(u64, eff_min) * 100;
-        if (target_units > max_units or target_units < min_units or (target_units == @as(u64, r[0]) * 100 and cfg.floor_max_frac < 1.0)) {
-            if (diag) |d| d.flag = "--rates";
-            return error.BadFlagValue;
-        }
-    }
-    return o;
+    if (model.len == 0) return error.MissingModel;
+    return switch (sub) {
+        .backfill_mistral5_tokens => blk: {
+            if (prompts.len == 0) return error.MissingM5Prompts;
+            if (capture.len == 0) return error.MissingM5Capture;
+            break :blk .{ .backfill_mistral5_tokens = .{ .model = model, .prompts = prompts, .capture = capture } };
+        },
+        .vision_mistral5 => .{ .vision_mistral5 = .{ .model = model, .workers = m5.workers } },
+        .pack_mistral5 => blk: {
+            if (out.len == 0) return error.MissingOut;
+            break :blk .{ .pack_mistral5 = .{ .model = model, .out = out, .m5 = m5 } };
+        },
+        .pack_mistral5_stq => blk: {
+            if (out.len == 0) return error.MissingOut;
+            if (capture.len == 0) return error.MissingM5Capture;
+            if (m5.embed_codec != .fast6_g1 or m5.output_codec != .fast6_g1 or m5.trunk_codec != .fast6_g1 or m5.vision_codec != .fast8) return error.BadFlagValue;
+            if (rates.rates_len > 0) {
+                const cfg = rates.config(false);
+                const r = cfg.rateList();
+                const target_units: u64 = @intFromFloat(@round(cfg.target_tenths * 10) * 16);
+                const max_units = @as(u64, r[r.len - 1]) * 100;
+                const eff_min = if (cfg.floor_max_frac == 0) r[1] else r[0];
+                const min_units = @as(u64, eff_min) * 100;
+                if (target_units > max_units or target_units < min_units or (target_units == @as(u64, r[0]) * 100 and cfg.floor_max_frac < 1.0)) {
+                    if (diag) |d| d.flag = "--rates";
+                    return error.BadFlagValue;
+                }
+            }
+            break :blk .{ .pack_mistral5_stq = .{
+                .model = model,
+                .out = out,
+                .capture = capture,
+                .resuming = resuming,
+                .m5 = m5,
+                .rates = rates,
+                .layer_range = layer_range,
+                .pair1_i8_aware = .blend,
+            } };
+        },
+        else => unreachable,
+    };
 }
 
 /// `bento fold <loop|dspark> ...`
-fn parseFoldArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseFoldArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .fold;
     if (args.len == 0) return error.MissingSubcommand;
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = true, .subcommand = .fold };
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = .fold };
     if (std.mem.eql(u8, args[0], "loop")) return parseFoldLoopArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "dspark")) return parseFoldDsparkArgs(args[1..], diag);
     return error.UnknownSubcommand;
@@ -910,14 +1014,14 @@ fn nextValue(args: []const []const u8, i: *usize, flag: []const u8, diag: ?*Diag
 }
 
 /// `bento fold loop --pack <dir> [--loop <dir>] [--base-model <src-dir>] [--calib <path>] [--out <path>] [--rate <n>] [--max-tokens <N>] [--pin-pass <A>]`
-fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .fold_loop;
-    var o = Options{ .subcommand = .fold_loop };
+    var o = FoldLoopOptions{};
     var pack_given = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .fold_loop };
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .fold_loop };
         if (a.len == 0) {
             if (diag) |d| d.flag = a;
             return error.BadFlagValue;
@@ -927,8 +1031,8 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.UnknownFlag;
             }
-            o.fold_loop.pack_dir = a;
-            o.qwen4_fold_loop.pack_dir = a;
+            o.dsv41.pack_dir = a;
+            o.qwen4.pack_dir = a;
             pack_given = true;
             continue;
         }
@@ -938,23 +1042,23 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 return error.UnknownFlag;
             }
             const v = try nextValue(args, &i, a, diag);
-            o.fold_loop.pack_dir = v;
-            o.qwen4_fold_loop.pack_dir = v;
+            o.dsv41.pack_dir = v;
+            o.qwen4.pack_dir = v;
             pack_given = true;
         } else if (std.mem.eql(u8, a, "--loop")) {
             const v = try nextValue(args, &i, a, diag);
-            o.fold_loop.loop_dir = v;
-            o.qwen4_fold_loop.loop_dir = v;
+            o.dsv41.loop_dir = v;
+            o.qwen4.loop_dir = v;
         } else if (std.mem.eql(u8, a, "--base-model")) {
-            o.fold_loop.base_model_dir = try nextValue(args, &i, a, diag);
+            o.dsv41.base_model_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--calib")) {
             const v = try nextValue(args, &i, a, diag);
-            o.fold_loop.calib_path = v;
-            o.qwen4_fold_loop.calib_path = v;
+            o.dsv41.calib_path = v;
+            o.qwen4.calib_path = v;
         } else if (std.mem.eql(u8, a, "--out")) {
             const v = try nextValue(args, &i, a, diag);
-            o.fold_loop.out_path = v;
-            o.qwen4_fold_loop.out_path = v;
+            o.dsv41.out_path = v;
+            o.qwen4.out_path = v;
         } else if (std.mem.eql(u8, a, "--rate")) {
             const v = try nextValue(args, &i, a, diag);
             const rn = std.fmt.parseInt(u32, v, 10) catch {
@@ -965,8 +1069,8 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_loop.rate = .{ .n = rn };
-            o.qwen4_fold_loop.rate = .{ .n = rn };
+            o.dsv41.rate = .{ .n = rn };
+            o.qwen4.rate = .{ .n = rn };
         } else if (std.mem.eql(u8, a, "--max-tokens")) {
             const v = try nextValue(args, &i, a, diag);
             const mt = std.fmt.parseInt(u32, v, 10) catch {
@@ -977,8 +1081,8 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_loop.max_tokens = mt;
-            o.fold_loop_max_tokens_given = true;
+            o.dsv41.max_tokens = mt;
+            o.max_tokens_given = true;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
             const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
@@ -989,8 +1093,8 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_loop.pin_pass = pp;
-            o.qwen4_fold_loop.pin_pass = pp;
+            o.dsv41.pin_pass = pp;
+            o.qwen4.pin_pass = pp;
         } else if (std.mem.eql(u8, a, "--expert-cache-gb")) {
             const v = try nextValue(args, &i, a, diag);
             const gb = std.fmt.parseInt(u64, v, 10) catch {
@@ -1001,26 +1105,26 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_loop.expert_cache_bytes = gb << 30;
-            o.fold_loop_expert_cache_given = true;
+            o.dsv41.expert_cache_bytes = gb << 30;
+            o.expert_cache_given = true;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
         }
     }
-    if (o.fold_loop.pack_dir.len == 0) return error.MissingModel;
-    return o;
+    if (o.dsv41.pack_dir.len == 0) return error.MissingModel;
+    return .{ .fold_loop = o };
 }
 
 /// `bento fold dspark --pack <dir> --adapter <adapter-dir> [--loop <dir>] [--base-model <src-dir>] [--grams <grams.safetensors>] [--out <path>] [--rate <n>] [--block-size <B>] [--pin-pass <A>]`
-fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .fold_dspark;
-    var o = Options{ .subcommand = .fold_dspark };
+    var o = FoldDsparkOptions{};
     var pack_given = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .fold_dspark };
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .fold_dspark };
         if (a.len == 0) {
             if (diag) |d| d.flag = a;
             return error.BadFlagValue;
@@ -1030,7 +1134,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.UnknownFlag;
             }
-            o.fold_dspark.pack_dir = a;
+            o.dsv41.pack_dir = a;
             pack_given = true;
             continue;
         }
@@ -1039,18 +1143,18 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.UnknownFlag;
             }
-            o.fold_dspark.pack_dir = try nextValue(args, &i, a, diag);
+            o.dsv41.pack_dir = try nextValue(args, &i, a, diag);
             pack_given = true;
         } else if (std.mem.eql(u8, a, "--adapter")) {
-            o.fold_dspark.adapter_dir = try nextValue(args, &i, a, diag);
+            o.dsv41.adapter_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--loop")) {
-            o.fold_dspark.loop_dir = try nextValue(args, &i, a, diag);
+            o.dsv41.loop_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--base-model")) {
-            o.fold_dspark.base_model_dir = try nextValue(args, &i, a, diag);
+            o.dsv41.base_model_dir = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--grams")) {
-            o.fold_dspark.grams_path = try nextValue(args, &i, a, diag);
+            o.dsv41.grams_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--out")) {
-            o.fold_dspark.out_path = try nextValue(args, &i, a, diag);
+            o.dsv41.out_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--rate")) {
             const v = try nextValue(args, &i, a, diag);
             const rn = std.fmt.parseInt(u32, v, 10) catch {
@@ -1061,7 +1165,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_dspark.rate = .{ .n = rn };
+            o.dsv41.rate = .{ .n = rn };
         } else if (std.mem.eql(u8, a, "--block-size")) {
             const v = try nextValue(args, &i, a, diag);
             const bs = std.fmt.parseInt(u32, v, 10) catch {
@@ -1072,7 +1176,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_dspark.block_size = bs;
+            o.dsv41.block_size = bs;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
             const v = try nextValue(args, &i, a, diag);
             const pp = std.fmt.parseInt(u32, v, 10) catch {
@@ -1083,34 +1187,34 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.fold_dspark.pin_pass = pp;
+            o.dsv41.pin_pass = pp;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
         }
     }
-    if (o.fold_dspark.pack_dir.len == 0) return error.MissingModel;
-    if (o.fold_dspark.adapter_dir.len == 0) return error.MissingAdapter;
-    return o;
+    if (o.dsv41.pack_dir.len == 0) return error.MissingModel;
+    if (o.dsv41.adapter_dir.len == 0) return error.MissingAdapter;
+    return .{ .fold_dspark = o };
 }
 
-fn parsePairModeEq(a: []const u8, diag: ?*Diag, o: *Options) ArgError!bool {
+fn parsePairModeEq(a: []const u8, diag: ?*Diag, dst: *pair_search.Pair1I8Aware) ArgError!bool {
     const flag = "--pair1-i8-aware";
     if (!std.mem.startsWith(u8, a, flag ++ "=")) return false;
-    o.pair1_i8_aware = std.meta.stringToEnum(pair_search.Pair1I8Aware, a[flag.len + 1 ..]) orelse {
+    dst.* = std.meta.stringToEnum(pair_search.Pair1I8Aware, a[flag.len + 1 ..]) orelse {
         if (diag) |d| d.flag = flag;
         return error.BadFlagValue;
     };
     return true;
 }
 
-fn parsePairMode(args: []const []const u8, i: *usize, diag: ?*Diag, o: *Options) ArgError!bool {
+fn parsePairMode(args: []const []const u8, i: *usize, diag: ?*Diag, dst: *pair_search.Pair1I8Aware) ArgError!bool {
     const flag = "--pair1-i8-aware";
     const a = args[i.*];
-    if (try parsePairModeEq(a, diag, o)) return true;
+    if (try parsePairModeEq(a, diag, dst)) return true;
     if (!std.mem.eql(u8, a, flag)) return false;
     const v = try nextValue(args, i, a, diag);
-    o.pair1_i8_aware = std.meta.stringToEnum(pair_search.Pair1I8Aware, v) orelse {
+    dst.* = std.meta.stringToEnum(pair_search.Pair1I8Aware, v) orelse {
         if (diag) |d| d.flag = flag;
         return error.BadFlagValue;
     };
@@ -1126,10 +1230,9 @@ fn parseWindow(flag: []const u8, value: []const u8) ?format.Window {
     return format.Window.fromBits(w);
 }
 
-fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .quant;
-    var o = Options{ .subcommand = .quant };
-    o.stq.mode = .quantize;
+    var o = QuantOptions{};
     var cb: format.Codebook = .spec1;
     var table: ?*const codebook_tables.Table = null;
     var win: format.Window = .w16;
@@ -1140,8 +1243,8 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (try parsePairMode(args, &i, diag, &o)) continue;
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .quant };
+        if (try parsePairMode(args, &i, diag, &o.pair1_i8_aware)) continue;
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .quant };
         if (std.mem.eql(u8, a, "--no-transpose")) {
             o.stq.transpose = false;
             continue;
@@ -1156,15 +1259,15 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.stq.recipe_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--k-rule")) {
             const v = try nextValue(args, &i, a, diag);
-            if (o.stq_rules_len >= o.stq_rules_buf.len) {
+            if (o.rules_len >= o.rules_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.stq_rules_buf[o.stq_rules_len] = stq_tensor.parseRuleSpec(v) catch {
+            o.rules_buf[o.rules_len] = stq_tensor.parseRuleSpec(v) catch {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
-            o.stq_rules_len += 1;
+            o.rules_len += 1;
         } else if (std.mem.eql(u8, a, "--k")) {
             const v = try nextValue(args, &i, a, diag);
             n = parseExpertsN(v) orelse {
@@ -1226,20 +1329,20 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             };
         } else if (std.mem.eql(u8, a, "--include")) {
             const v = try nextValue(args, &i, a, diag);
-            if (o.stq_include_len >= o.stq_include_buf.len) {
+            if (o.include_len >= o.include_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.stq_include_buf[o.stq_include_len] = v;
-            o.stq_include_len += 1;
+            o.include_buf[o.include_len] = v;
+            o.include_len += 1;
         } else if (std.mem.eql(u8, a, "--exclude")) {
             const v = try nextValue(args, &i, a, diag);
-            if (o.stq_exclude_len >= o.stq_exclude_buf.len) {
+            if (o.exclude_len >= o.exclude_buf.len) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
-            o.stq_exclude_buf[o.stq_exclude_len] = v;
-            o.stq_exclude_len += 1;
+            o.exclude_buf[o.exclude_len] = v;
+            o.exclude_len += 1;
         } else {
             if (diag) |d| d.flag = a;
             return error.UnknownFlag;
@@ -1268,7 +1371,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     o.stq.rate = .{ .n = n };
     o.stq.dec = .{ .codebook = cb, .window = win, .table = if (table) |tb| codebook_tables.index(tb) else null };
     if (!encode.searchable(o.stq.dec, o.stq.rate)) return error.BadFlagValue;
-    for (o.stq_rules_buf[0..o.stq_rules_len]) |r| {
+    for (o.rules_buf[0..o.rules_len]) |r| {
         if (r.skip) continue;
         _ = stq_tensor.resolveRuleSpec(r, o.stq.rate, o.stq.dec) catch |err| {
             if (diag) |d| d.flag = "--k-rule";
@@ -1280,18 +1383,17 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             };
         };
     }
-    return o;
+    return .{ .quant = o };
 }
 
 /// `bento dequant`: reconstruct STQ tensors back to BF16/F16/F32.
-fn parseDequantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseDequantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .dequant;
-    var o = Options{ .subcommand = .dequant };
-    o.stq.mode = .dequantize;
+    var o = DequantOptions{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .dequant };
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .dequant };
         if (std.mem.eql(u8, a, "--in")) {
             o.stq.in_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--out")) {
@@ -1309,18 +1411,17 @@ fn parseDequantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     }
     if (o.stq.in_path.len == 0) return error.MissingIn;
     if (o.stq.out_path.len == 0) return error.MissingOut;
-    return o;
+    return .{ .dequant = o };
 }
 
 /// `bento verify`: measure per-tensor and weighted NMSE of STQ tensors against source.
-fn parseVerifyArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+fn parseVerifyArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .verify;
-    var o = Options{ .subcommand = .verify };
-    o.stq.mode = .verify;
+    var o = VerifyOptions{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .verify };
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .verify };
         if (std.mem.eql(u8, a, "--in")) {
             o.stq.in_path = try nextValue(args, &i, a, diag);
         } else if (std.mem.eql(u8, a, "--stq")) {
@@ -1332,13 +1433,13 @@ fn parseVerifyArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     }
     if (o.stq.in_path.len == 0) return error.MissingIn;
     if (o.stq.stq_path.len == 0) return error.MissingStq;
-    return o;
+    return .{ .verify = o };
 }
 
-pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (diag) |d| d.subcommand = .top;
     if (args.len == 0) return error.MissingSubcommand;
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = true, .subcommand = .top };
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) return .{ .help = .top };
     if (std.mem.eql(u8, args[0], "tune")) return parseTuneArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "quant")) return parseQuantArgs(args[1..], diag);
     if (std.mem.eql(u8, args[0], "dequant")) return parseDequantArgs(args[1..], diag);
@@ -1350,14 +1451,14 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     }
     if (!std.mem.eql(u8, args[0], "pack")) return error.UnknownSubcommand;
     if (diag) |d| d.subcommand = .pack;
-    var o = Options{ .subcommand = .pack };
+    var o = PackOptions{};
     var pair_flag = false;
     var fisher_tuning = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (try parsePairModeEq(a, diag, &o)) continue;
-        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .pack };
+        if (try parsePairModeEq(a, diag, &o.pair1_i8_aware)) continue;
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = .pack };
         if (std.mem.eql(u8, a, "--resume")) {
             o.resuming = true;
             continue;
@@ -1586,7 +1687,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     if (o.target == .none and o.target_boundaries.len != 0) return error.TargetNoneWithBoundaries;
     if ((o.calib_ids.len == 0) != (o.calib_windows.len == 0)) return error.CalibWindowsMissing;
     if (o.calib_ids.len != 0 and o.calib.len != 0) return error.CalibSourceConflict;
-    return o;
+    return .{ .pack = o };
 }
 
 fn writeStdout(bytes: []const u8) void {
@@ -1611,7 +1712,7 @@ fn progress(_: ?*anyopaque, line: []const u8) void {
 
 const MissingFile = struct { err: ArgError, path: []const u8 };
 
-fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: Options) ?MissingFile {
+fn missingFile(io: std.Io, cwd: std.Io.Dir, opts: PackOptions) ?MissingFile {
     for ([_]MissingFile{
         .{ .err = error.CalibFileMissing, .path = opts.calib },
         .{ .err = error.CalibFileMissing, .path = opts.calib_ids },
@@ -1675,9 +1776,12 @@ fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
 /// Returns true when `args` request CPU-only conversion, host-only tune modes, help or fail parsing,
 /// so `bento` can exit cleanly without initializing Metal.
 pub fn skipsMetalBoot(args: []const []const u8) bool {
-    const opts = parseArgs(args, null) catch return true;
-    return opts.help or opts.subcommand == .backfill_mistral5_tokens or opts.subcommand == .probe_mistral5_stq or opts.subcommand == .pack_mistral5 or opts.subcommand == .vision_mistral5 or
-        (opts.subcommand == .tune and (opts.tune.mode == .preflight or opts.tune.mode == .write));
+    const cmd = parseArgs(args, null) catch return true;
+    return switch (cmd) {
+        .help, .backfill_mistral5_tokens, .probe_mistral5_stq, .pack_mistral5, .vision_mistral5 => true,
+        .tune => |cfg| cfg.mode == .preflight or cfg.mode == .write,
+        .pack, .quant, .dequant, .verify, .fold_loop, .fold_dspark, .pack_mistral5_stq => false,
+    };
 }
 
 pub const RemoteBackends = struct {
@@ -1708,7 +1812,7 @@ pub const RemoteBackends = struct {
 
 pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var diag = Diag{};
-    const opts = parseArgs(args, &diag) catch |err| {
+    const cmd = parseArgs(args, &diag) catch |err| {
         const label = subcommandLabel(diag.subcommand);
         const msg = argMessageFor(err, diag.subcommand);
         if (diag.subcommand == .top or diag.subcommand == .fold) {
@@ -1725,53 +1829,71 @@ pub fn cmdConvertWith(comptime Backends: type, allocator: std.mem.Allocator, io:
         std.process.exit(1);
     };
     const previous = pair_search.getI8Aware();
-    pair_search.setI8Aware(opts.pair1_i8_aware);
+    pair_search.setI8Aware(cmd.pair1I8Aware());
     defer pair_search.setI8Aware(previous);
-    if (opts.help) {
-        printOut("{s}", .{usageFor(opts.subcommand)});
-        return;
-    }
-    if (opts.subcommand == .backfill_mistral5_tokens) {
-        const dir = try std.Io.Dir.cwd().openDir(io, opts.capture, .{});
-        defer dir.close(io);
-        return Backends.mistral5.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
-    }
-    if (opts.subcommand == .probe_mistral5_stq) return Backends.mistral5.probeRun(allocator, io, opts.probe);
-    if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
-        const root = std.Io.Dir.cwd();
-        const model = try root.openDir(io, opts.model, .{});
-        defer model.close(io);
-        if (opts.subcommand == .vision_mistral5) {
-            const s = try Backends.mistral5.repackVisionFast8(allocator, io, model, opts.m5.workers);
+    const opts = switch (cmd) {
+        .help => |sub| {
+            printOut("{s}", .{usageFor(sub)});
+            return;
+        },
+        .backfill_mistral5_tokens => |bf| {
+            const dir = try std.Io.Dir.cwd().openDir(io, bf.capture, .{});
+            defer dir.close(io);
+            return Backends.mistral5.backfillTokens(allocator, io, bf.model, bf.prompts, dir);
+        },
+        .probe_mistral5_stq => |probe| return Backends.mistral5.probeRun(allocator, io, probe),
+        .vision_mistral5 => |vis| {
+            const root = std.Io.Dir.cwd();
+            const model = try root.openDir(io, vis.model, .{});
+            defer model.close(io);
+            const s = try Backends.mistral5.repackVisionFast8(allocator, io, model, vis.workers);
             const saved = (@as(f64, @floatFromInt(s.bytes_before)) - @as(f64, @floatFromInt(s.bytes_after))) / 1e9;
             printOut("{d} shards rewritten, {d} vision matrices quantized, {d} -> {d} bytes ({d:.3} GB saved)\n", .{ s.shards_rewritten, s.vision_matrices_quantized, s.bytes_before, s.bytes_after, saved });
             return;
-        }
-        const out = try root.createDirPathOpen(io, opts.out, .{ .open_options = .{ .iterate = true } });
-        defer out.close(io);
-        var it = out.iterate();
-        if (!opts.resuming and try it.next(io) != null) return error.OutputNotEmpty;
-        const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
-            const cap = try root.openDir(io, opts.capture, .{});
+        },
+        .pack_mistral5 => |pm| {
+            const root = std.Io.Dir.cwd();
+            const model = try root.openDir(io, pm.model, .{});
+            defer model.close(io);
+            const out = try root.createDirPathOpen(io, pm.out, .{ .open_options = .{ .iterate = true } });
+            defer out.close(io);
+            var it = out.iterate();
+            if (try it.next(io) != null) return error.OutputNotEmpty;
+            const s = try Backends.mistral5.convert(allocator, io, model, out, pm.m5);
+            printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
+            return;
+        },
+        .pack_mistral5_stq => |ps| {
+            const root = std.Io.Dir.cwd();
+            const model = try root.openDir(io, ps.model, .{});
+            defer model.close(io);
+            const out = try root.createDirPathOpen(io, ps.out, .{ .open_options = .{ .iterate = true } });
+            defer out.close(io);
+            var it = out.iterate();
+            if (!ps.resuming and try it.next(io) != null) return error.OutputNotEmpty;
+            const cap = try root.openDir(io, ps.capture, .{});
             defer cap.close(io);
-            break :blk try Backends.mistral5.packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
-        } else try Backends.mistral5.convert(allocator, io, model, out, opts.m5);
-        printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
-        return;
-    }
-    if (opts.subcommand == .tune) {
-        Backends.runTune(allocator, io, &opts.tune) catch |err| {
-            if (err == error.TunePaused) {
-                host.log.info("[tune] paused with state saved. Remove PAUSE or free memory and rerun to resume.\n", .{});
-                std.process.exit(75);
-            }
-            return err;
-        };
-        return;
-    }
-    if (opts.subcommand == .quant or opts.subcommand == .dequant or opts.subcommand == .verify) return convertStq(allocator, io, opts);
-    if (opts.subcommand == .fold_loop) return convertFoldLoop(Backends, allocator, io, opts);
-    if (opts.subcommand == .fold_dspark) return convertFoldDspark(Backends, allocator, io, opts);
+            const s = try Backends.mistral5.packRange(allocator, io, model, cap, out, ps.m5.workers, ps.resuming, ps.rates, ps.layer_range);
+            printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
+            return;
+        },
+        .tune => |cfg| {
+            Backends.runTune(allocator, io, &cfg) catch |err| {
+                if (err == error.TunePaused) {
+                    host.log.info("[tune] paused with state saved. Remove PAUSE or free memory and rerun to resume.\n", .{});
+                    std.process.exit(75);
+                }
+                return err;
+            };
+            return;
+        },
+        .quant => |q| return convertQuant(allocator, io, q),
+        .dequant => |d| return runStq(allocator, io, .dequant, d.stq),
+        .verify => |v| return runStq(allocator, io, .verify, v.stq),
+        .fold_loop => |fl| return convertFoldLoop(Backends, allocator, io, fl),
+        .fold_dspark => |fd| return convertFoldDspark(Backends, allocator, io, fd),
+        .pack => |p| p,
+    };
     const cwd = std.Io.Dir.cwd();
     if (missingFile(io, cwd, opts)) |missing| {
         printOut("bento pack: {s}: {s}\n", .{ missing.path, argMessage(missing.err) });
@@ -1895,7 +2017,7 @@ fn printConvertError(err: anyerror, context: []const u8) void {
 /// `--trunk stq`: the trunk of the `--trunk-from` pack rounded onto the trellis, its experts kept.
 /// The refusal of a flag the source's arch does not honor, or null: every flag a convert takes is either used by
 /// that arch's writer or refused by name before anything runs.
-fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
+fn archRefusal(opts: PackOptions, arch: source.Arch) ?[]const u8 {
     if (opts.drafter_rate != null and arch != .deepseek_v41 and arch != .hy_v4_flash)
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of DeepSeek-V4.1 or Hy4.1-Flash)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
@@ -1922,7 +2044,7 @@ const DriverFlag = struct { name: []const u8, given: bool };
 
 /// The refusal of a flag only the generic driver reads, given to a writer that never calls it; `--calib*` is built
 /// for Qwen alone, and `--capture` is read by the DeepSeek-V4.1 and Hy4.1-Flash writers.
-fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
+fn unhonoredFlag(opts: PackOptions, arch: source.Arch) ?[]const u8 {
     const own_writer = arch == .deepseek_v41 or arch == .hy_v4_flash;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
@@ -1937,7 +2059,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
     const calib_flags = [_]DriverFlag{
         .{ .name = "--calib", .given = opts.calib.len != 0 },
-        .{ .name = "--calib-tokens", .given = opts.calib_tokens != (Options{}).calib_tokens },
+        .{ .name = "--calib-tokens", .given = opts.calib_tokens != (PackOptions{}).calib_tokens },
         .{ .name = "--calib-ids", .given = opts.calib_ids.len != 0 },
         .{ .name = "--calib-windows", .given = opts.calib_windows.len != 0 },
     };
@@ -1952,9 +2074,9 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
             .{ .name = "--trunk-group", .given = opts.trunk_group != null },
             .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
             .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 },
-            .{ .name = "--batch", .given = opts.batch != (Options{}).batch },
+            .{ .name = "--batch", .given = opts.batch != (PackOptions{}).batch },
             .{ .name = "--calib", .given = opts.calib.len != 0 },
-            .{ .name = "--calib-tokens", .given = opts.calib_tokens != (Options{}).calib_tokens },
+            .{ .name = "--calib-tokens", .given = opts.calib_tokens != (PackOptions{}).calib_tokens },
         };
         for (stq_unhonored) |f| if (f.given) return driverFlagRefusal(f.name);
     }
@@ -1969,14 +2091,14 @@ fn driverFlagRefusal(flag: []const u8) []const u8 {
     unreachable;
 }
 
-fn foldLoopQwen4Refusal(opts: Options) ?[]const u8 {
-    if (opts.fold_loop.base_model_dir != null) return driverFlagRefusal("--base-model");
-    if (opts.fold_loop_max_tokens_given) return driverFlagRefusal("--max-tokens");
-    if (opts.fold_loop_expert_cache_given) return driverFlagRefusal("--expert-cache-gb");
+fn foldLoopQwen4Refusal(opts: FoldLoopOptions) ?[]const u8 {
+    if (opts.dsv41.base_model_dir != null) return driverFlagRefusal("--base-model");
+    if (opts.max_tokens_given) return driverFlagRefusal("--max-tokens");
+    if (opts.expert_cache_given) return driverFlagRefusal("--expert-cache-gb");
     return null;
 }
 
-fn convertStqTrunk(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
+fn convertStqTrunk(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: PackOptions, model_abs: []const u8, arch: source.Arch, trunk_abs: ?[]const u8) !void {
     const fail = struct {
         fn with(err: anyerror, why: []const u8) anyerror {
             printConvertError(err, why);
@@ -2027,15 +2149,15 @@ fn isQwen4Pack(io: std.Io, allocator: std.mem.Allocator, pack_dir: []const u8) b
         std.mem.eql(u8, mt.string, "qwen4_moe") or std.mem.eql(u8, mt.string, "qwen4_moe_text");
 }
 
-fn convertFoldLoop(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+fn convertFoldLoop(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: FoldLoopOptions) !void {
     // Auto-detect: Qwen4 packs (`qwen4_exp`/`qwen4_moe` in config.json) fold via the
     // Qwen4 encoder; everything else runs the proven DeepSeek-V4.1 fold.
-    if (isQwen4Pack(io, allocator, opts.fold_loop.pack_dir)) {
+    if (isQwen4Pack(io, allocator, opts.dsv41.pack_dir)) {
         if (foldLoopQwen4Refusal(opts)) |text| {
             printOut("bento fold loop (qwen4): {s}\n", .{text});
             std.process.exit(1);
         }
-        var q_opts = opts.qwen4_fold_loop;
+        var q_opts = opts.qwen4;
         q_opts.version = version;
         const s = Backends.qwen4.runLoopFold(allocator, io, q_opts, .{ .write = progress }) catch |err| {
             printOut("bento fold loop (qwen4): {s}\n", .{formatErrName(err)});
@@ -2053,7 +2175,7 @@ fn convertFoldLoop(comptime Backends: type, allocator: std.mem.Allocator, io: st
         });
         return;
     }
-    var fl_opts = opts.fold_loop;
+    var fl_opts = opts.dsv41;
     fl_opts.version = version;
     const s = Backends.dsv41.runLoopFold(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold loop: {s}\n", .{formatErrName(err)});
@@ -2069,8 +2191,8 @@ fn convertFoldLoop(comptime Backends: type, allocator: std.mem.Allocator, io: st
     });
 }
 
-fn convertFoldDspark(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
-    var fd_opts = opts.fold_dspark;
+fn convertFoldDspark(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: FoldDsparkOptions) !void {
+    var fd_opts = opts.dsv41;
     fd_opts.version = version;
     const s = Backends.dsv41.runDsparkFold(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold dspark: {s}\n", .{formatErrName(err)});
@@ -2089,11 +2211,16 @@ fn convertFoldDspark(comptime Backends: type, allocator: std.mem.Allocator, io: 
     });
 }
 
-fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+fn convertQuant(allocator: std.mem.Allocator, io: std.Io, opts: QuantOptions) !void {
     var stq_opts = opts.stq;
-    stq_opts.include = opts.stq_include_buf[0..opts.stq_include_len];
-    stq_opts.exclude = opts.stq_exclude_buf[0..opts.stq_exclude_len];
-    stq_opts.rules = opts.stq_rules_buf[0..opts.stq_rules_len];
+    stq_opts.include = opts.include_buf[0..opts.include_len];
+    stq_opts.exclude = opts.exclude_buf[0..opts.exclude_len];
+    stq_opts.rules = opts.rules_buf[0..opts.rules_len];
+    return runStq(allocator, io, .quant, stq_opts);
+}
+
+fn runStq(allocator: std.mem.Allocator, io: std.Io, sub: Subcommand, stq_in: stq_tensor.Options) !void {
+    var stq_opts = stq_in;
     stq_opts.version = version;
     const rep = struct {
         fn print(_: ?*anyopaque, line: []const u8) void {
@@ -2101,7 +2228,7 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         }
     }.print;
     const s = stq_tensor.run(allocator, io, stq_opts, rep, null) catch |err| {
-        printOut("bento {s}: {s}\n", .{ subcommandLabel(opts.subcommand), formatErrName(err) });
+        printOut("bento {s}: {s}\n", .{ subcommandLabel(sub), formatErrName(err) });
         return err;
     };
     const ratio = @as(f64, @floatFromInt(s.bytes_before)) / @as(f64, @floatFromInt(@max(s.bytes_after, 1)));
@@ -2121,7 +2248,7 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 const Dsv41Rates = struct { trunk: format.Rate, drafter: ?format.Rate, drafter_experts: format.Rate };
 
 /// What the rate flags give a DeepSeek-V4.1 run; the converter's own rates where a flag is unset.
-fn dsv41Rates(opts: Options) Dsv41Rates {
+fn dsv41Rates(opts: PackOptions) Dsv41Rates {
     return .{
         .trunk = if (opts.trunk_k_given) opts.trunk_rate else dsv41.default_trunk_rate,
         .drafter = opts.drafter_rate,
@@ -2129,7 +2256,7 @@ fn dsv41Rates(opts: Options) Dsv41Rates {
     };
 }
 
-fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: PackOptions, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
     if (opts.capture.len == 0) {
         printOut("bento pack: CaptureMissing (a deepseek_v41 checkpoint converts from --capture <calib dir>)\n", .{});
         return error.CaptureMissing;
@@ -2183,12 +2310,12 @@ fn convertDsv41(comptime Backends: type, allocator: std.mem.Allocator, io: std.I
     printOut("converted {d} layers ({d} reused) and {d} DSpark stages into {s}; identity Hessians: gate/up {d}, down {d}, trunk {d}\n", .{ summary.layers_written, summary.layers_reused, summary.stages_written, opts.out, summary.gate_up_identity, summary.down_identity, summary.trunk_identity });
 }
 
-fn validateHy4Capture(opts: Options) !void {
+fn validateHy4Capture(opts: PackOptions) !void {
     if (opts.capture.len == 0 and !opts.identity_hessian) return error.CaptureMissing;
     if (opts.capture.len != 0 and opts.identity_hessian) return error.CaptureConflict;
 }
 
-fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
+fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io, opts: PackOptions, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
     validateHy4Capture(opts) catch |err| {
         printOut("bento pack: {s} (Hy4.1-Flash requires --capture <dir> or --identity-hessian, exclusively)\n", .{@errorName(err)});
         return err;
@@ -2259,14 +2386,22 @@ fn convertHy4(comptime Backends: type, allocator: std.mem.Allocator, io: std.Io,
     });
 }
 
-fn expectParse(args: []const []const u8) !Options {
+fn expectParse(args: []const []const u8) !Command {
     return parseArgs(args, null);
+}
+
+fn expectPack(args: []const []const u8) !PackOptions {
+    return switch (try parseArgs(args, null)) {
+        .pack => |p| p,
+        else => error.TestUnexpectedResult,
+    };
 }
 
 test "convert cli: defaults and every flag parse" {
     const t = std.testing;
-    const o = try expectParse(&.{ "pack", "--model", "m", "--out", "o" });
-    try t.expectEqual(Subcommand.pack, o.subcommand);
+    const cmd = try expectParse(&.{ "pack", "--model", "m", "--out", "o" });
+    try t.expectEqual(Subcommand.pack, cmd.subcommand());
+    const o = cmd.pack;
     try t.expectEqual(@as(u32, 40), o.experts_n);
     try t.expectEqual(format.Codebook.pair1, o.expert_codebook);
     try t.expectEqual(format.Window.w16, o.window);
@@ -2274,18 +2409,18 @@ test "convert cli: defaults and every flag parse" {
     try t.expectEqual(@as(u32, 65536), o.calib_tokens);
     try t.expect(!o.resuming);
     try t.expect(o.double_buffer);
-    try t.expect(!(try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--single-buffer" })).double_buffer);
+    try t.expect(!(try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--single-buffer" })).double_buffer);
     try t.expect(o.trunk_bits == null and o.trunk_group == null);
     try t.expectEqual(driver.TrunkMode.gptq, o.trunk);
-    try t.expectEqual(driver.TrunkMode.stored, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "stored" })).trunk);
-    try t.expectEqual(driver.TrunkMode.rtn, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "rtn" })).trunk);
+    try t.expectEqual(driver.TrunkMode.stored, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "stored" })).trunk);
+    try t.expectEqual(driver.TrunkMode.rtn, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "rtn" })).trunk);
     try expectError(error.BadFlagValue, expectParse(&.{ "pack", "--model", "m", "--out", "o", "--trunk", "served" }));
     try t.expectEqual(@as(u32, 16), o.batch);
     try t.expectEqual(gpu_factor.Precision.f64, o.factor_precision);
     try t.expectEqual(@as(u32, 64), o.pin_pass);
-    try t.expectEqual(@as(u32, 128), (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--pin-pass", "128" })).pin_pass);
+    try t.expectEqual(@as(u32, 128), (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--pin-pass", "128" })).pin_pass);
 
-    const all = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--experts-k", "1.5", "--expert-codebook", "spec1", "--window", "12", "--calib", "c.txt", "--calib-tokens", "4096", "--trunk-bits", "6", "--trunk-group", "128", "--batch", "4", "--factor-precision", "32", "--pin-pass", "96", "--resume" });
+    const all = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--experts-k", "1.5", "--expert-codebook", "spec1", "--window", "12", "--calib", "c.txt", "--calib-tokens", "4096", "--trunk-bits", "6", "--trunk-group", "128", "--batch", "4", "--factor-precision", "32", "--pin-pass", "96", "--resume" });
     try t.expectEqual(@as(u32, 24), all.experts_n);
     try t.expectEqual(format.Codebook.spec1, all.expert_codebook);
     try t.expectEqual(format.Window.w12, all.window);
@@ -2298,13 +2433,13 @@ test "convert cli: defaults and every flag parse" {
     try t.expectEqual(@as(u32, 4), all.batch);
     try t.expectEqual(gpu_factor.Precision.f32, all.factor_precision);
     try t.expectEqual(@as(u32, 96), all.pin_pass);
-    try t.expectEqual(@as(u32, 16), (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--pin-pass", "16" })).pin_pass);
-    try t.expectEqual(gpu_factor.Precision.f64, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--factor-precision", "64" })).factor_precision);
-    try t.expectEqual(@as(u32, 128), (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--experts-k", "8" })).experts_n);
-    try t.expectEqual(@as(u32, 42), (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--experts-k", "2.625" })).experts_n);
-    try t.expectEqual(format.Window.w16, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--window", "16" })).window);
+    try t.expectEqual(@as(u32, 16), (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--pin-pass", "16" })).pin_pass);
+    try t.expectEqual(gpu_factor.Precision.f64, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--factor-precision", "64" })).factor_precision);
+    try t.expectEqual(@as(u32, 128), (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "spec1", "--experts-k", "8" })).experts_n);
+    try t.expectEqual(@as(u32, 42), (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--experts-k", "2.625" })).experts_n);
+    try t.expectEqual(format.Window.w16, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--window", "16" })).window);
 
-    const spec = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook-table", "spec1-w15", "--expert-codebook", "spec1", "--rate-plan", "p.json", "--trunk-from", "served", "--fisher-dir", "fd", "--target-boundaries", "tb", "--calib-ids", "t.u32", "--calib-windows", "w.json" });
+    const spec = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook-table", "spec1-w15", "--expert-codebook", "spec1", "--rate-plan", "p.json", "--trunk-from", "served", "--fisher-dir", "fd", "--target-boundaries", "tb", "--calib-ids", "t.u32", "--calib-windows", "w.json" });
     try t.expectEqual(format.Codebook.spec1, spec.expert_codebook);
     try t.expectEqual(format.Window.w15, spec.window);
     try t.expectEqualStrings("spec1-w15", spec.expert_codebook_table.?.name);
@@ -2313,7 +2448,7 @@ test "convert cli: defaults and every flag parse" {
     try t.expectEqualStrings("fd", spec.fisher_dir);
     try t.expectEqualStrings("tb", spec.target_boundaries);
     try t.expect(spec.target == null);
-    try t.expectEqual(Target.compensated, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--target", "compensated" })).target);
+    try t.expectEqual(Target.compensated, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--target", "compensated" })).target);
     try t.expectEqualStrings("t.u32", spec.calib_ids);
     try t.expectEqualStrings("w.json", spec.calib_windows);
 }
@@ -2357,12 +2492,12 @@ test "convert cli: a bad value, an unknown flag or a missing piece is refused be
 test "convert cli: pair1 runs at window 16 under pair1-w16-v1, and refuses another window or rate by name" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1" };
-    const o = try expectParse(&(base ++ [_][]const u8{ "--experts-k", "1.75" }));
+    const o = try expectPack(&(base ++ [_][]const u8{ "--experts-k", "1.75" }));
     try t.expectEqual(format.Codebook.pair1, o.expert_codebook);
     try t.expectEqual(format.Window.w16, o.window);
     try t.expectEqualStrings("pair1-w16-v1", o.expert_codebook_table.?.name);
     try t.expectEqual(@as(u32, 28), o.experts_n);
-    _ = try expectParse(&(base ++ [_][]const u8{ "--window", "16", "--expert-codebook-table", "pair1-w16-v1", "--experts-k", "4" }));
+    _ = try expectPack(&(base ++ [_][]const u8{ "--window", "16", "--expert-codebook-table", "pair1-w16-v1", "--experts-k", "4" }));
     try expectError(error.Pair1WindowNot16, parseArgs(&(base ++ [_][]const u8{ "--window", "15" }), null));
     try expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "4.5" }), null));
     try expectError(error.Pair1RateUnsupported, parseArgs(&(base ++ [_][]const u8{ "--experts-k", "8" }), null));
@@ -2373,18 +2508,18 @@ test "convert cli: pair1 runs at window 16 under pair1-w16-v1, and refuses anoth
 test "convert cli: accepts bare and stq-prefixed pair1/spec1 and refuses retired codebooks" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const spec_bare = try expectParse(&(base ++ [_][]const u8{ "--expert-codebook", "spec1" }));
+    const spec_bare = try expectPack(&(base ++ [_][]const u8{ "--expert-codebook", "spec1" }));
     try t.expectEqual(format.Codebook.spec1, spec_bare.expert_codebook);
     try t.expectEqual(format.Window.w16, spec_bare.window);
     try t.expectEqualStrings("spec1-w16", spec_bare.expert_codebook_table.?.name);
 
-    const spec_pref = try expectParse(&(base ++ [_][]const u8{ "--expert-codebook", "stq-spec1", "--expert-codebook-table", "spec1-w15" }));
+    const spec_pref = try expectPack(&(base ++ [_][]const u8{ "--expert-codebook", "stq-spec1", "--expert-codebook-table", "spec1-w15" }));
     try t.expectEqual(format.Codebook.spec1, spec_pref.expert_codebook);
     try t.expectEqual(format.Window.w15, spec_pref.window);
     try t.expectEqualStrings("spec1-w15", spec_pref.expert_codebook_table.?.name);
 
-    try t.expectEqual(format.Codebook.pair1, (try expectParse(&(base ++ [_][]const u8{ "--expert-codebook", "pair1" }))).expert_codebook);
-    try t.expectEqual(format.Codebook.pair1, (try expectParse(&(base ++ [_][]const u8{ "--expert-codebook", "stq-pair1" }))).expert_codebook);
+    try t.expectEqual(format.Codebook.pair1, (try expectPack(&(base ++ [_][]const u8{ "--expert-codebook", "pair1" }))).expert_codebook);
+    try t.expectEqual(format.Codebook.pair1, (try expectPack(&(base ++ [_][]const u8{ "--expert-codebook", "stq-pair1" }))).expert_codebook);
 
     for ([_][]const u8{ "mcg", "mul1", "std1", "alpha", "exl3-mcg", "exl3-mul1", "stq-std1", "stq-mcg", "stq-mul1", "exl3-std1", "exl3-spec1", "exl3-pair1", "exl3-alpha", "stq-alpha", "exl3-", "stq-" }) |bad| {
         var diag = Diag{};
@@ -2403,11 +2538,11 @@ test "convert cli: accepts bare and stq-prefixed pair1/spec1 and refuses retired
 test "convert cli: the trunk codec defaults to spec1 spec1-w15, needs --trunk stq, and refuses what the trunk cannot serve" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const d = try expectParse(&base);
+    const d = try expectPack(&base);
     try t.expectEqual(format.Codebook.spec1, d.trunk_decode.codebook);
     try t.expectEqualStrings("spec1-w15", codebook_tables.tables[d.trunk_decode.table.?].name);
     const stq = base ++ [_][]const u8{ "--trunk", "stq" };
-    const given = try expectParse(&(stq ++ [_][]const u8{ "--trunk-codebook", "spec1", "--trunk-codebook-table", "spec1-w15", "--expert-codebook", "pair1", "--experts-k", "2" }));
+    const given = try expectPack(&(stq ++ [_][]const u8{ "--trunk-codebook", "spec1", "--trunk-codebook-table", "spec1-w15", "--expert-codebook", "pair1", "--experts-k", "2" }));
     try t.expectEqual(format.Codebook.spec1, given.trunk_decode.codebook);
     try t.expectEqual(format.Codebook.pair1, given.expert_codebook);
     try t.expectEqual(format.Window.w15, given.trunk_decode.window);
@@ -2427,10 +2562,10 @@ test "convert cli: --trunk-k picks the STQ trunk's rate, 4 by default, and needs
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
     const stq = base ++ [_][]const u8{ "--trunk", "stq" };
-    try t.expectEqual(@as(u32, 64), (try expectParse(&stq)).trunk_rate.n);
-    try t.expectEqual(@as(u32, 64), (try expectParse(&(stq ++ [_][]const u8{ "--trunk-k", "4" }))).trunk_rate.n);
-    try t.expectEqual(@as(u32, 80), (try expectParse(&(stq ++ [_][]const u8{ "--trunk-k", "5" }))).trunk_rate.n);
-    try t.expectEqual(@as(u32, 96), (try expectParse(&(stq ++ [_][]const u8{ "--trunk-k", "6" }))).trunk_rate.n);
+    try t.expectEqual(@as(u32, 64), (try expectPack(&stq)).trunk_rate.n);
+    try t.expectEqual(@as(u32, 64), (try expectPack(&(stq ++ [_][]const u8{ "--trunk-k", "4" }))).trunk_rate.n);
+    try t.expectEqual(@as(u32, 80), (try expectPack(&(stq ++ [_][]const u8{ "--trunk-k", "5" }))).trunk_rate.n);
+    try t.expectEqual(@as(u32, 96), (try expectPack(&(stq ++ [_][]const u8{ "--trunk-k", "6" }))).trunk_rate.n);
     for ([_][]const u8{ "3", "7", "8", "6.0", "x" }) |bad| {
         var diag = Diag{};
         try expectError(error.BadFlagValue, parseArgs(&(stq ++ [_][]const u8{ "--trunk-k", bad }), &diag));
@@ -2443,10 +2578,10 @@ test "convert cli: --trunk-k picks the STQ trunk's rate, 4 by default, and needs
 test "convert cli: --drafter-k picks the drafter's bank rate, 4, 5 or 6, unset by default" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    try t.expect((try expectParse(&base)).drafter_rate == null);
-    try t.expectEqual(@as(u32, 64), (try expectParse(&(base ++ [_][]const u8{ "--drafter-k", "4" }))).drafter_rate.?.n);
-    try t.expectEqual(@as(u32, 80), (try expectParse(&(base ++ [_][]const u8{ "--drafter-k", "5" }))).drafter_rate.?.n);
-    try t.expectEqual(@as(u32, 96), (try expectParse(&(base ++ [_][]const u8{ "--drafter-k", "6" }))).drafter_rate.?.n);
+    try t.expect((try expectPack(&base)).drafter_rate == null);
+    try t.expectEqual(@as(u32, 64), (try expectPack(&(base ++ [_][]const u8{ "--drafter-k", "4" }))).drafter_rate.?.n);
+    try t.expectEqual(@as(u32, 80), (try expectPack(&(base ++ [_][]const u8{ "--drafter-k", "5" }))).drafter_rate.?.n);
+    try t.expectEqual(@as(u32, 96), (try expectPack(&(base ++ [_][]const u8{ "--drafter-k", "6" }))).drafter_rate.?.n);
     for ([_][]const u8{ "3", "7", "x" }) |bad| {
         var diag = Diag{};
         try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-k", bad }), &diag));
@@ -2457,9 +2592,9 @@ test "convert cli: --drafter-k picks the drafter's bank rate, 4, 5 or 6, unset b
 test "convert cli: --drafter-experts-k picks the drafter's routed-expert rate on the PAIR1 grid, unset by default" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    try t.expect((try expectParse(&base)).drafter_experts_n == null);
-    try t.expectEqual(@as(u32, 40), (try expectParse(&(base ++ [_][]const u8{ "--drafter-experts-k", "2.5" }))).drafter_experts_n.?);
-    try t.expectEqual(@as(u32, 32), (try expectParse(&(base ++ [_][]const u8{ "--drafter-experts-k", "2" }))).drafter_experts_n.?);
+    try t.expect((try expectPack(&base)).drafter_experts_n == null);
+    try t.expectEqual(@as(u32, 40), (try expectPack(&(base ++ [_][]const u8{ "--drafter-experts-k", "2.5" }))).drafter_experts_n.?);
+    try t.expectEqual(@as(u32, 32), (try expectPack(&(base ++ [_][]const u8{ "--drafter-experts-k", "2" }))).drafter_experts_n.?);
     for ([_][]const u8{ "1.25", "2.51", "x" }) |bad| {
         var diag = Diag{};
         try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--drafter-experts-k", bad }), &diag));
@@ -2471,11 +2606,11 @@ test "convert cli: --drafter-experts-k picks the drafter's routed-expert rate on
 test "convert cli: the rate flags become the recipe's rates, and the recipe's own where unset" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--trunk", "stq" };
-    const unset = dsv41Rates(try expectParse(&base));
+    const unset = dsv41Rates(try expectPack(&base));
     try t.expectEqual(dsv41.default_trunk_rate.n, unset.trunk.n);
     try t.expect(unset.drafter == null);
     try t.expectEqual(dsv41.default_stage_rate.n, unset.drafter_experts.n);
-    const set = dsv41Rates(try expectParse(&(base ++ [_][]const u8{ "--trunk-k", "5", "--drafter-k", "6", "--drafter-experts-k", "2.5" })));
+    const set = dsv41Rates(try expectPack(&(base ++ [_][]const u8{ "--trunk-k", "5", "--drafter-k", "6", "--drafter-experts-k", "2.5" })));
     try t.expectEqual(@as(u32, 80), set.trunk.n);
     try t.expectEqual(@as(u32, 96), set.drafter.?.n);
     try t.expectEqual(@as(u32, 40), set.drafter_experts.n);
@@ -2484,17 +2619,17 @@ test "convert cli: the rate flags become the recipe's rates, and the recipe's ow
 test "convert cli: per-command --help routes cleanly, lists every pack flag, and skips Metal boot" {
     const t = std.testing;
     const top_h = try expectParse(&.{"--help"});
-    try t.expect(top_h.help and top_h.subcommand == .top);
+    try t.expect(top_h.isHelp() and top_h.subcommand() == .top);
     const pack_h = try expectParse(&.{ "pack", "--help" });
-    try t.expect(pack_h.help and pack_h.subcommand == .pack);
+    try t.expect(pack_h.isHelp() and pack_h.subcommand() == .pack);
     const pack_mid_h = try expectParse(&.{ "pack", "--model", "m", "-h" });
-    try t.expect(pack_mid_h.help and pack_mid_h.subcommand == .pack);
-    try t.expectEqual(Subcommand.quant, (try expectParse(&.{ "quant", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.dequant, (try expectParse(&.{ "dequant", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.verify, (try expectParse(&.{ "verify", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.fold, (try expectParse(&.{ "fold", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.fold_loop, (try expectParse(&.{ "fold", "loop", "--help" })).subcommand);
-    try t.expectEqual(Subcommand.fold_dspark, (try expectParse(&.{ "fold", "dspark", "--help" })).subcommand);
+    try t.expect(pack_mid_h.isHelp() and pack_mid_h.subcommand() == .pack);
+    try t.expectEqual(Subcommand.quant, (try expectParse(&.{ "quant", "--help" })).subcommand());
+    try t.expectEqual(Subcommand.dequant, (try expectParse(&.{ "dequant", "--help" })).subcommand());
+    try t.expectEqual(Subcommand.verify, (try expectParse(&.{ "verify", "--help" })).subcommand());
+    try t.expectEqual(Subcommand.fold, (try expectParse(&.{ "fold", "--help" })).subcommand());
+    try t.expectEqual(Subcommand.fold_loop, (try expectParse(&.{ "fold", "loop", "--help" })).subcommand());
+    try t.expectEqual(Subcommand.fold_dspark, (try expectParse(&.{ "fold", "dspark", "--help" })).subcommand());
 
     for (value_flags) |row| try t.expect(std.mem.indexOf(u8, USAGE_PACK, row[0]) != null);
     for (switch_flags) |name| try t.expect(std.mem.indexOf(u8, USAGE_PACK, name) != null);
@@ -2511,12 +2646,12 @@ test "convert cli: per-command --help routes cleanly, lists every pack flag, and
 test "convert cli: --layer-cooldown and --cpu-threads default to off and parse whole positive counts" {
     const t = std.testing;
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const d = try expectParse(&base);
+    const d = try expectPack(&base);
     try t.expectEqual(@as(u32, 0), d.layer_cooldown);
     try t.expect(d.cpu_threads == null);
-    try t.expectEqual(@as(u32, 15), (try expectParse(&(base ++ [_][]const u8{ "--layer-cooldown", "15" }))).layer_cooldown);
-    try t.expectEqual(@as(u32, 0), (try expectParse(&(base ++ [_][]const u8{ "--layer-cooldown", "0" }))).layer_cooldown);
-    try t.expectEqual(@as(?u32, 6), (try expectParse(&(base ++ [_][]const u8{ "--cpu-threads", "6" }))).cpu_threads);
+    try t.expectEqual(@as(u32, 15), (try expectPack(&(base ++ [_][]const u8{ "--layer-cooldown", "15" }))).layer_cooldown);
+    try t.expectEqual(@as(u32, 0), (try expectPack(&(base ++ [_][]const u8{ "--layer-cooldown", "0" }))).layer_cooldown);
+    try t.expectEqual(@as(?u32, 6), (try expectPack(&(base ++ [_][]const u8{ "--cpu-threads", "6" }))).cpu_threads);
     const bad_values = [_][2][]const u8{
         .{ "--layer-cooldown", "-1" }, .{ "--layer-cooldown", "x" }, .{ "--layer-cooldown", "1.5" }, .{ "--layer-cooldown", "" },
         .{ "--cpu-threads", "0" },     .{ "--cpu-threads", "-2" },   .{ "--cpu-threads", "x" },      .{ "--cpu-threads", "2.5" },
@@ -2533,9 +2668,9 @@ test "convert cli: stored boundaries beside an explicit --target none are refuse
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--target-boundaries", "tb" };
     try expectError(error.TargetNoneWithBoundaries, parseArgs(&(base ++ [_][]const u8{ "--target", "none" }), null));
     try expectError(error.TargetNoneWithBoundaries, parseArgs(&.{ "pack", "--target", "none", "--model", "m", "--out", "o", "--target-boundaries", "tb" }, null));
-    try t.expect((try expectParse(&base)).target == null);
-    try t.expectEqual(Target.compensated, (try expectParse(&(base ++ [_][]const u8{ "--target", "compensated" }))).target.?);
-    try t.expectEqual(Target.none, (try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--target", "none" })).target.?);
+    try t.expect((try expectPack(&base)).target == null);
+    try t.expectEqual(Target.compensated, (try expectPack(&(base ++ [_][]const u8{ "--target", "compensated" }))).target.?);
+    try t.expectEqual(Target.none, (try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--target", "none" })).target.?);
 }
 
 test "convert cli: a missing rate plan file is named as one, not as a calibration file" {
@@ -2551,7 +2686,7 @@ test "convert cli: a missing rate plan file is named as one, not as a calibratio
     const plan_path = try std.fmt.allocPrint(t.allocator, "{s}/plan.json", .{dir});
     defer t.allocator.free(plan_path);
     const cwd = std.Io.Dir.cwd();
-    var opts = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--calib", calib_path, "--rate-plan", plan_path });
+    var opts = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--calib", calib_path, "--rate-plan", plan_path });
     const missing = missingFile(io, cwd, opts).?;
     try t.expectEqual(@as(ArgError, error.RatePlanFileMissing), missing.err);
     try t.expectEqualStrings(plan_path, missing.path);
@@ -2564,8 +2699,9 @@ test "convert cli: a missing rate plan file is named as one, not as a calibratio
 
 test "convert cli: quant, dequant, and verify parse their clean verbs and defaults" {
     const t = std.testing;
-    const q = try expectParse(&.{ "quant", "--in", "w.safetensors", "--out", "w.stq.safetensors" });
-    try t.expectEqual(Subcommand.quant, q.subcommand);
+    const q_cmd = try expectParse(&.{ "quant", "--in", "w.safetensors", "--out", "w.stq.safetensors" });
+    try t.expectEqual(Subcommand.quant, q_cmd.subcommand());
+    const q = q_cmd.quant;
     try t.expectEqual(stq_tensor.Mode.quantize, q.stq.mode);
     try t.expectEqual(format.Codebook.spec1, q.stq.dec.codebook);
     try t.expectEqual(format.TileOrder.pair_major, q.stq.tile_order);
@@ -2574,40 +2710,40 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q.stq.dec.table.?].name);
     try t.expect(q.stq.transpose);
 
-    const q15 = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--window", "15" });
+    const q15 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--window", "15" })).quant;
     try t.expectEqual(format.Window.w15, q15.stq.dec.window);
     try t.expectEqualStrings("spec1-w15", codebook_tables.tables[q15.stq.dec.table.?].name);
 
-    const qt15 = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook-table", "spec1-w15" });
+    const qt15 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook-table", "spec1-w15" })).quant;
     try t.expectEqual(format.Window.w15, qt15.stq.dec.window);
     try t.expectEqualStrings("spec1-w15", codebook_tables.tables[qt15.stq.dec.table.?].name);
 
-    const q6 = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--k", "6" });
+    const q6 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--k", "6" })).quant;
     try t.expectEqual(@as(u32, 96), q6.stq.rate.n);
     try t.expectEqual(format.Window.w16, q6.stq.dec.window);
     try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q6.stq.dec.table.?].name);
 
-    const q8 = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--k", "8" });
+    const q8 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--k", "8" })).quant;
     try t.expectEqual(@as(u32, 128), q8.stq.rate.n);
     try t.expectEqual(format.Window.w16, q8.stq.dec.window);
     try t.expectEqualStrings("spec1-w16", codebook_tables.tables[q8.stq.dec.table.?].name);
 
-    const p1 = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--tile-order", "pack", "--no-transpose", "--include", "*.weight", "--exclude", "*norm*" });
+    const p1 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--tile-order", "pack", "--no-transpose", "--include", "*.weight", "--exclude", "*norm*" })).quant;
     try t.expectEqual(format.Codebook.pair1, p1.stq.dec.codebook);
     try t.expectEqual(format.Window.w16, p1.stq.dec.window);
     try t.expectEqual(format.TileOrder.pack, p1.stq.tile_order);
     try t.expect(!p1.stq.transpose);
-    try t.expectEqual(@as(usize, 1), p1.stq_include_len);
-    try t.expectEqual(@as(usize, 1), p1.stq_exclude_len);
+    try t.expectEqual(@as(usize, 1), p1.include_len);
+    try t.expectEqual(@as(usize, 1), p1.exclude_len);
 
-    const dq = try expectParse(&.{ "dequant", "--in", "a", "--out", "b", "--dtype", "f16" });
-    try t.expectEqual(Subcommand.dequant, dq.subcommand);
-    try t.expectEqual(stq_tensor.Mode.dequantize, dq.stq.mode);
-    try t.expectEqual(stq_tensor.OutDtype.f16, dq.stq.out_dtype);
+    const dq_cmd = try expectParse(&.{ "dequant", "--in", "a", "--out", "b", "--dtype", "f16" });
+    try t.expectEqual(Subcommand.dequant, dq_cmd.subcommand());
+    try t.expectEqual(stq_tensor.Mode.dequantize, dq_cmd.dequant.stq.mode);
+    try t.expectEqual(stq_tensor.OutDtype.f16, dq_cmd.dequant.stq.out_dtype);
 
-    const ver = try expectParse(&.{ "verify", "--in", "a", "--stq", "b" });
-    try t.expectEqual(Subcommand.verify, ver.subcommand);
-    try t.expectEqual(stq_tensor.Mode.verify, ver.stq.mode);
+    const ver_cmd = try expectParse(&.{ "verify", "--in", "a", "--stq", "b" });
+    try t.expectEqual(Subcommand.verify, ver_cmd.subcommand());
+    try t.expectEqual(stq_tensor.Mode.verify, ver_cmd.verify.stq.mode);
 
     try expectError(error.MissingIn, parseArgs(&.{ "quant", "--out", "b" }, null));
     try expectError(error.MissingOut, parseArgs(&.{ "quant", "--in", "a" }, null));
@@ -2630,15 +2766,15 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
 
     // Mixed-precision --k-rule and --recipe flags.
-    const mix = try expectParse(&.{
+    const mix = (try expectParse(&.{
         "quant",    "--in",   "a",        "--out",             "b",        "--codebook",                    "pair1",    "--k",           "3",
         "--recipe", "r.json", "--k-rule", "*lm_head*=6:spec1", "--k-rule", "*self_attn*=5:spec1:spec1-w15", "--k-rule", "*router*=skip",
-    });
+    })).quant;
     try t.expectEqualStrings("r.json", mix.stq.recipe_path);
-    try t.expectEqual(@as(usize, 3), mix.stq_rules_len);
-    try t.expectEqual(@as(u32, 96), mix.stq_rules_buf[0].rate.?.n);
-    try t.expectEqual(format.Codebook.spec1, mix.stq_rules_buf[0].codebook.?);
-    try t.expect(mix.stq_rules_buf[2].skip);
+    try t.expectEqual(@as(usize, 3), mix.rules_len);
+    try t.expectEqual(@as(u32, 96), mix.rules_buf[0].rate.?.n);
+    try t.expectEqual(format.Codebook.spec1, mix.rules_buf[0].codebook.?);
+    try t.expect(mix.rules_buf[2].skip);
 
     try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3", "--k-rule", "*lm_head*=6" }, null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--k-rule", "badspec" }, null));
@@ -2650,7 +2786,7 @@ test "convert cli: --drafter-experts-k outside PAIR1's grid is refused even when
 
 test "convert cli: a flag the source's arch does not honor, --trunk-from among them, is refused by name before anything runs" {
     const t = std.testing;
-    var o: Options = .{};
+    var o: PackOptions = .{};
     o.trunk_from = "served";
     try t.expect(std.mem.startsWith(u8, archRefusal(o, .deepseek_v41).?, "TrunkFromUnsupported"));
     try t.expect(archRefusal(o, .qwen4_exp) == null);
@@ -2664,44 +2800,44 @@ test "convert cli: a flag the source's arch does not honor, --trunk-from among t
 test "convert cli: a flag only the generic driver reads is refused on the DeepSeek-V4.1 writer" {
     const t = std.testing;
     const set = struct {
-        fn cooldown(o: *Options) void {
+        fn cooldown(o: *PackOptions) void {
             o.layer_cooldown = 30;
         }
-        fn calibFile(o: *Options) void {
+        fn calibFile(o: *PackOptions) void {
             o.calib = "c.txt";
         }
-        fn calibTokens(o: *Options) void {
+        fn calibTokens(o: *PackOptions) void {
             o.calib_tokens = 4096;
         }
-        fn calibIds(o: *Options) void {
+        fn calibIds(o: *PackOptions) void {
             o.calib_ids = "t.u32";
             o.calib_windows = "w.json";
         }
-        fn fisher(o: *Options) void {
+        fn fisher(o: *PackOptions) void {
             o.fisher_dir = "f";
         }
-        fn boundaries(o: *Options) void {
+        fn boundaries(o: *PackOptions) void {
             o.target_boundaries = "b";
         }
-        fn target(o: *Options) void {
+        fn target(o: *PackOptions) void {
             o.target = .compensated;
         }
-        fn trunkMode(o: *Options) void {
+        fn trunkMode(o: *PackOptions) void {
             o.trunk = .rtn;
         }
-        fn bits(o: *Options) void {
+        fn bits(o: *PackOptions) void {
             o.trunk_bits = 6;
         }
-        fn group(o: *Options) void {
+        fn group(o: *PackOptions) void {
             o.trunk_group = 128;
         }
-        fn precision(o: *Options) void {
+        fn precision(o: *PackOptions) void {
             o.factor_precision = .f32;
         }
     };
-    const setters = [_]*const fn (*Options) void{ set.cooldown, set.calibFile, set.calibTokens, set.calibIds, set.fisher, set.boundaries, set.target, set.trunkMode, set.bits, set.group, set.precision };
+    const setters = [_]*const fn (*PackOptions) void{ set.cooldown, set.calibFile, set.calibTokens, set.calibIds, set.fisher, set.boundaries, set.target, set.trunkMode, set.bits, set.group, set.precision };
     for ([_]source.Arch{.deepseek_v41}) |arch| for (setters) |apply| {
-        var o: Options = .{};
+        var o: PackOptions = .{};
         apply(&o);
         if (apply == set.precision or apply == set.fisher) {
             try t.expect(archRefusal(o, arch) == null);
@@ -2711,7 +2847,7 @@ test "convert cli: a flag only the generic driver reads is refused on the DeepSe
     };
     // The generic driver reads them on a Qwen source.
     for (setters) |apply| {
-        var o: Options = .{};
+        var o: PackOptions = .{};
         apply(&o);
         try t.expect(archRefusal(o, .qwen4_exp) == null);
     }
@@ -2719,7 +2855,7 @@ test "convert cli: a flag only the generic driver reads is refused on the DeepSe
 
 test "convert cli: --capture is refused on a source whose writer does not read it, and a calibration text where only Qwen builds one" {
     const t = std.testing;
-    var o: Options = .{};
+    var o: PackOptions = .{};
     o.capture = "calib";
     for ([_]source.Arch{ .qwen4_exp, .mistral5 }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
@@ -2750,7 +2886,7 @@ test "convert cli: ResumeNothingToResume and ResumePackComplete carry actionable
 
 test "convert cli: fold loop parses pack, loop, base-model, calib, out, rate, and max-tokens" {
     const t = std.testing;
-    const o = try parseArgs(&.{
+    const cmd = try parseArgs(&.{
         "fold",           "loop",     "--pack",
         "/tmp/pack",      "--loop",   "/tmp/loop",
         "--base-model",   "/tmp/src", "--calib",
@@ -2758,18 +2894,19 @@ test "convert cli: fold loop parses pack, loop, base-model, calib, out, rate, an
         "--rate",         "80",       "--max-tokens",
         "2048",
     }, null);
-    try t.expectEqual(Subcommand.fold_loop, o.subcommand);
-    try t.expectEqualStrings("/tmp/pack", o.fold_loop.pack_dir);
-    try t.expectEqualStrings("/tmp/loop", o.fold_loop.loop_dir.?);
-    try t.expectEqualStrings("/tmp/src", o.fold_loop.base_model_dir.?);
-    try t.expectEqualStrings("/tmp/calib.txt", o.fold_loop.calib_path.?);
-    try t.expectEqualStrings("/tmp/f.st", o.fold_loop.out_path.?);
-    try t.expectEqual(@as(u32, 80), o.fold_loop.rate.n);
-    try t.expectEqual(@as(u32, 2048), o.fold_loop.max_tokens);
+    try t.expectEqual(Subcommand.fold_loop, cmd.subcommand());
+    const o = cmd.fold_loop;
+    try t.expectEqualStrings("/tmp/pack", o.dsv41.pack_dir);
+    try t.expectEqualStrings("/tmp/loop", o.dsv41.loop_dir.?);
+    try t.expectEqualStrings("/tmp/src", o.dsv41.base_model_dir.?);
+    try t.expectEqualStrings("/tmp/calib.txt", o.dsv41.calib_path.?);
+    try t.expectEqualStrings("/tmp/f.st", o.dsv41.out_path.?);
+    try t.expectEqual(@as(u32, 80), o.dsv41.rate.n);
+    try t.expectEqual(@as(u32, 2048), o.dsv41.max_tokens);
 
     // Positional pack_dir still accepted.
-    const pos = try parseArgs(&.{ "fold", "loop", "/tmp/pack" }, null);
-    try t.expectEqualStrings("/tmp/pack", pos.fold_loop.pack_dir);
+    const pos = (try parseArgs(&.{ "fold", "loop", "/tmp/pack" }, null)).fold_loop;
+    try t.expectEqualStrings("/tmp/pack", pos.dsv41.pack_dir);
 
     try expectError(error.MissingSubcommand, parseArgs(&.{"fold"}, null));
     try expectError(error.UnknownSubcommand, parseArgs(&.{ "fold", "nope" }, null));
@@ -2782,15 +2919,15 @@ test "convert cli: fold loop parses pack, loop, base-model, calib, out, rate, an
     try expectError(error.UnknownFlag, parseArgs(&.{ "fold", "loop", "/tmp/pack", "extra" }, null));
     try expectError(error.MissingFlagValue, parseArgs(&.{ "fold", "loop", "/tmp/pack", "--rate" }, null));
     // Qwen4 arm mirrors the same pack/loop/out/rate args for auto-dispatch.
-    try t.expectEqualStrings("/tmp/pack", o.qwen4_fold_loop.pack_dir);
-    try t.expectEqualStrings("/tmp/loop", o.qwen4_fold_loop.loop_dir.?);
-    try t.expectEqualStrings("/tmp/f.st", o.qwen4_fold_loop.out_path.?);
-    try t.expectEqual(@as(u32, 80), o.qwen4_fold_loop.rate.n);
+    try t.expectEqualStrings("/tmp/pack", o.qwen4.pack_dir);
+    try t.expectEqualStrings("/tmp/loop", o.qwen4.loop_dir.?);
+    try t.expectEqualStrings("/tmp/f.st", o.qwen4.out_path.?);
+    try t.expectEqual(@as(u32, 80), o.qwen4.rate.n);
 }
 
 test "convert cli: fold dspark parses pack, adapter, loop, base-model, grams, out, and rate" {
     const t = std.testing;
-    const o = try parseArgs(&.{
+    const cmd = try parseArgs(&.{
         "fold",       "dspark",       "--pack",
         "/tmp/pack",  "--adapter",    "/tmp/ad",
         "--loop",     "/tmp/loop",    "--base-model",
@@ -2799,31 +2936,33 @@ test "convert cli: fold dspark parses pack, adapter, loop, base-model, grams, ou
         "80",         "--block-size", "15",
         "--pin-pass", "64",
     }, null);
-    try t.expectEqual(Subcommand.fold_dspark, o.subcommand);
-    try t.expectEqualStrings("/tmp/pack", o.fold_dspark.pack_dir);
-    try t.expectEqualStrings("/tmp/ad", o.fold_dspark.adapter_dir);
-    try t.expectEqualStrings("/tmp/loop", o.fold_dspark.loop_dir.?);
-    try t.expectEqualStrings("/tmp/src", o.fold_dspark.base_model_dir.?);
-    try t.expectEqualStrings("/tmp/g.st", o.fold_dspark.grams_path.?);
-    try t.expectEqualStrings("/tmp/fd.st", o.fold_dspark.out_path.?);
-    try t.expectEqual(@as(u32, 80), o.fold_dspark.rate.n);
-    try t.expectEqual(@as(u32, 15), o.fold_dspark.block_size);
-    try t.expectEqual(@as(u32, 64), o.fold_dspark.pin_pass);
+    try t.expectEqual(Subcommand.fold_dspark, cmd.subcommand());
+    const o = cmd.fold_dspark;
+    try t.expectEqualStrings("/tmp/pack", o.dsv41.pack_dir);
+    try t.expectEqualStrings("/tmp/ad", o.dsv41.adapter_dir);
+    try t.expectEqualStrings("/tmp/loop", o.dsv41.loop_dir.?);
+    try t.expectEqualStrings("/tmp/src", o.dsv41.base_model_dir.?);
+    try t.expectEqualStrings("/tmp/g.st", o.dsv41.grams_path.?);
+    try t.expectEqualStrings("/tmp/fd.st", o.dsv41.out_path.?);
+    try t.expectEqual(@as(u32, 80), o.dsv41.rate.n);
+    try t.expectEqual(@as(u32, 15), o.dsv41.block_size);
+    try t.expectEqual(@as(u32, 64), o.dsv41.pin_pass);
 
     // Defaults: rate_n = 80, block_size = 0 (inherit base pack), optional flags null.
-    const def = try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad" }, null);
-    try t.expectEqual(Subcommand.fold_dspark, def.subcommand);
-    try t.expectEqual(@as(u32, 80), def.fold_dspark.rate.n);
-    try t.expectEqual(@as(u32, 0), def.fold_dspark.block_size);
-    try t.expect(def.fold_dspark.loop_dir == null);
-    try t.expect(def.fold_dspark.base_model_dir == null);
-    try t.expect(def.fold_dspark.grams_path == null);
-    try t.expect(def.fold_dspark.out_path == null);
+    const def_cmd = try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad" }, null);
+    try t.expectEqual(Subcommand.fold_dspark, def_cmd.subcommand());
+    const def = def_cmd.fold_dspark;
+    try t.expectEqual(@as(u32, 80), def.dsv41.rate.n);
+    try t.expectEqual(@as(u32, 0), def.dsv41.block_size);
+    try t.expect(def.dsv41.loop_dir == null);
+    try t.expect(def.dsv41.base_model_dir == null);
+    try t.expect(def.dsv41.grams_path == null);
+    try t.expect(def.dsv41.out_path == null);
 
-    const b0 = try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "0" }, null);
-    try t.expectEqual(@as(u32, 0), b0.fold_dspark.block_size);
-    const b12 = try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "12" }, null);
-    try t.expectEqual(@as(u32, 12), b12.fold_dspark.block_size);
+    const b0 = (try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "0" }, null)).fold_dspark;
+    try t.expectEqual(@as(u32, 0), b0.dsv41.block_size);
+    const b12 = (try parseArgs(&.{ "fold", "dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "12" }, null)).fold_dspark;
+    try t.expectEqual(@as(u32, 12), b12.dsv41.block_size);
 
     // Refusals: missing pack, missing adapter, bad rate, bad block-size, unknown flag.
     try expectError(error.MissingModel, parseArgs(&.{ "fold", "dspark" }, null));
@@ -2911,7 +3050,7 @@ test "convert cli: missing flag value followed by another flag returns MissingFl
 test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, explicit --trunk gptq, driver flags on qwen4 --trunk stq, and dsv41-only fold loop flags on qwen4" {
     const t = std.testing;
     // 1. `--trunk stq --trunk-k 6 --calib-ids ... --calib-windows ...` must be refused on deepseek_v41.
-    const stq_calib = try expectParse(&.{
+    const stq_calib = try expectPack(&.{
         "pack",     "--model", "m",         "--out", "o",           "--capture", "cap",
         "--trunk",  "stq",     "--trunk-k", "6",     "--calib-ids", "ids.u32",   "--calib-windows",
         "win.json",
@@ -2922,14 +3061,14 @@ test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, 
     }
 
     // 2. Explicit `--trunk gptq` must be refused on own-writer archs (they always write STQ trunks, never GPTQ affine).
-    const explicit_gptq = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--capture", "cap", "--trunk", "gptq" });
+    const explicit_gptq = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--capture", "cap", "--trunk", "gptq" });
     for ([_]source.Arch{.deepseek_v41}) |arch| {
         const why = archRefusal(explicit_gptq, arch) orelse return error.TestUnexpectedResult;
         try t.expect(std.mem.startsWith(u8, why, "FlagUnsupported"));
     }
 
     // 3. On qwen4_exp `--trunk stq`, flags that `convertStqTrunk` never passes to `trunk_stq.run` must be refused.
-    const qwen_stq_ignored = try expectParse(&.{
+    const qwen_stq_ignored = try expectPack(&.{
         "pack",        "--model", "m",               "--out",    "o",           "--trunk", "stq", "--trunk-from", "base",
         "--calib-ids", "ids.u32", "--calib-windows", "win.json", "--rate-plan", "p.json",
     });
@@ -2937,11 +3076,11 @@ test "convert cli: unhonoredFlag refuses calib-ids/windows on own-writer archs, 
     try t.expect(std.mem.startsWith(u8, why_qwen, "FlagUnsupported"));
 
     // 4. `fold loop` targeting Qwen4 refuses `--base-model` and `--max-tokens`.
-    const fl_base = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--base-model", "/tmp/src" });
+    const fl_base = (try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--base-model", "/tmp/src" })).fold_loop;
     try t.expect(std.mem.startsWith(u8, foldLoopQwen4Refusal(fl_base) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
-    const fl_toks = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--max-tokens", "1024" });
+    const fl_toks = (try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p", "--max-tokens", "1024" })).fold_loop;
     try t.expect(std.mem.startsWith(u8, foldLoopQwen4Refusal(fl_toks) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
-    const fl_ok = try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p" });
+    const fl_ok = (try expectParse(&.{ "fold", "loop", "--pack", "/tmp/p" })).fold_loop;
     try t.expect(foldLoopQwen4Refusal(fl_ok) == null);
 }
 
@@ -2974,13 +3113,13 @@ test "bento pair1 i8 awareness for quant and pack" {
     const t = std.testing;
     const base_q = [_][]const u8{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1" };
     const base_p = [_][]const u8{ "pack", "--model", "a", "--out", "b" };
-    try t.expectEqual(.blend, (try parseArgs(&base_q, null)).pair1_i8_aware);
-    try t.expectEqual(.blend, (try parseArgs(&base_p, null)).pair1_i8_aware);
+    try t.expectEqual(.blend, (try parseArgs(&base_q, null)).pair1I8Aware());
+    try t.expectEqual(.blend, (try parseArgs(&base_p, null)).pair1I8Aware());
     inline for (.{ .off, .pure, .blend }) |mode| {
-        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).pair1_i8_aware);
-        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pair1_i8_aware);
-        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).pair1_i8_aware);
-        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).quant.pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_q ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).quant.pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{ "--pair1-i8-aware", @tagName(mode) }), null)).pack.pair1_i8_aware);
+        try t.expectEqual(mode, (try parseArgs(&(base_p ++ .{"--pair1-i8-aware=" ++ @tagName(mode)}), null)).pack.pair1_i8_aware);
     }
     var diag = Diag{};
     try expectError(error.BadFlagValue, parseArgs(&(base_q ++ .{"--pair1-i8-aware=no"}), &diag));
@@ -2998,10 +3137,10 @@ test "bento pair1 i8 awareness for quant and pack" {
 
 test "pair1 window 18 CLI rate and codec limits" {
     const args = [_][]const u8{ "quant", "--in", "a", "--out", "b", "--pair1-window", "18" };
-    const q = try expectParse(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.75" }));
+    const q = (try expectParse(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.75" }))).quant;
     try std.testing.expectEqual(format.Window.w18, q.stq.dec.window);
     try std.testing.expectEqual(.blend, q.pair1_i8_aware);
-    const pure = try expectParse(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.75", "--pair1-i8-aware=pure" }));
+    const pure = (try expectParse(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.75", "--pair1-i8-aware=pure" }))).quant;
     try std.testing.expectEqual(.pure, pure.pair1_i8_aware);
     try std.testing.expectEqual(format.Window.w18, pure.stq.dec.window);
     try expectError(error.Pair1RateUnsupported, parseArgs(&(args ++ [_][]const u8{ "--codebook", "pair1", "--k", "2.625" }), null));
@@ -3009,16 +3148,16 @@ test "pair1 window 18 CLI rate and codec limits" {
     try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2.75", "--window", "18" }, null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--experts-k", "2.75", "--window", "18" }, null));
     try expectError(error.Pair1DrafterRateUnsupported, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" }, null));
-    _ = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "16+18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" });
+    _ = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", "16+18", "--experts-k", "2.75", "--drafter-experts-k", "2.5" });
 }
 
 test "pair1 window auto and 16+18 on either side of K3" {
     const t = std.testing;
     for ([_][]const u8{ "16+18", "auto" }) |value| {
         for ([_][]const u8{ "2.75", "3" }) |k| {
-            const q = try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--pair1-window", value, "--k", k });
+            const q = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--pair1-window", value, "--k", k })).quant;
             try t.expectEqual(format.Window.w16_18, q.stq.dec.window);
-            const p = try expectParse(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", value, "--experts-k", k });
+            const p = try expectPack(&.{ "pack", "--model", "m", "--out", "o", "--expert-codebook", "pair1", "--pair1-window", value, "--experts-k", k });
             try t.expectEqual(format.Window.w16_18, p.window);
         }
         try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "spec1", "--pair1-window", value }, null));
@@ -3028,11 +3167,11 @@ test "pair1 window auto and 16+18 on either side of K3" {
 
 test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const offline = try expectParse(&(base ++ [_][]const u8{ "--fisher-dir", "fish" }));
+    const offline = try expectPack(&(base ++ [_][]const u8{ "--fisher-dir", "fish" }));
     try std.testing.expectEqualStrings("fish", offline.fisher_dir);
     try std.testing.expect(archRefusal(offline, .deepseek_v41) == null);
     try std.testing.expect(archRefusal(offline, .qwen4_exp) == null);
-    const local = try expectParse(&(base ++ [_][]const u8{"--fisher-swiglu"}));
+    const local = try expectPack(&(base ++ [_][]const u8{"--fisher-swiglu"}));
     try std.testing.expect(local.fisher_swiglu and !offline.fisher_swiglu);
     try std.testing.expect(archRefusal(local, .deepseek_v41) == null);
     for ([_]source.Arch{ .qwen4_exp, .mistral5 }) |arch| {
@@ -3045,11 +3184,11 @@ test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only"
 
 test "cli dsv41 fisher scale options validate sources and numeric boundaries" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const offline = try expectParse(&(base ++ [_][]const u8{ "--fisher-dir", "f", "--fisher-power", "0.5", "--fisher-max-ratio", "1.5", "--fisher-down-only" }));
+    const offline = try expectPack(&(base ++ [_][]const u8{ "--fisher-dir", "f", "--fisher-power", "0.5", "--fisher-max-ratio", "1.5", "--fisher-down-only" }));
     try std.testing.expectEqual(@as(f64, 0.5), offline.fisher_config.power);
     try std.testing.expectEqual(@as(f64, 1.5), offline.fisher_config.max_ratio);
     try std.testing.expect(offline.fisher_config.down_only);
-    const local = try expectParse(&(base ++ [_][]const u8{ "--fisher-max-ratio", "1", "--fisher-swiglu" }));
+    const local = try expectPack(&(base ++ [_][]const u8{ "--fisher-max-ratio", "1", "--fisher-swiglu" }));
     try std.testing.expectEqual(@as(f64, 1), local.fisher_config.max_ratio);
     for ([_][]const u8{ "0", "-1", "0.501", "nan", "inf" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-power", bad }), null));
@@ -3061,7 +3200,7 @@ test "cli dsv41 fisher scale options validate sources and numeric boundaries" {
 
 test "cli dsv41 fisher combo accepts disjoint sources" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    const opts = try expectParse(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish", "--fisher-down-only", "--fisher-max-ratio", "1.5" }));
+    const opts = try expectPack(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish", "--fisher-down-only", "--fisher-max-ratio", "1.5" }));
     try std.testing.expect(opts.fisher_swiglu and opts.fisher_config.down_only);
     try std.testing.expectEqualStrings("fish", opts.fisher_dir);
     try std.testing.expectEqual(1.5, opts.fisher_config.max_ratio);
@@ -3071,7 +3210,7 @@ test "cli dsv41 fisher combo accepts disjoint sources" {
 test "cli dsv41 embed-bits accepts only 4 or 8 on DeepSeek" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o", "--embed-bits" };
     for ([_][]const u8{ "4", "8" }) |v| {
-        const opts = try expectParse(&(base ++ [_][]const u8{v}));
+        const opts = try expectPack(&(base ++ [_][]const u8{v}));
         try std.testing.expectEqual(@as(u32, v[0] - '0'), opts.embed_bits.?);
         try std.testing.expect(archRefusal(opts, .deepseek_v41) == null);
         try std.testing.expect(archRefusal(opts, .qwen4_exp) != null);
@@ -3082,22 +3221,22 @@ test "cli dsv41 embed-bits accepts only 4 or 8 on DeepSeek" {
 
 test "convert cli: Mistral 5 codecs and in-place worker bounds" {
     const t = std.testing;
-    const o = try expectParse(&.{ "pack-mistral5", "--model", "m", "--out", "o", "--vision-codec", "bf16", "--trunk-codec", "fast8", "--output-codec", "bf16" });
+    const o = (try expectParse(&.{ "pack-mistral5", "--model", "m", "--out", "o", "--vision-codec", "bf16", "--trunk-codec", "fast8", "--output-codec", "bf16" })).pack_mistral5;
     try t.expect(o.m5.vision_codec == .bf16 and o.m5.trunk_codec == .fast8 and o.m5.output_codec == .bf16);
-    try t.expectEqual(2, (try expectParse(&.{ "vision-mistral5", "--model", "m", "--workers", "2" })).m5.workers);
+    try t.expectEqual(2, (try expectParse(&.{ "vision-mistral5", "--model", "m", "--workers", "2" })).vision_mistral5.workers);
     try expectError(error.BadFlagValue, parseArgs(&.{ "vision-mistral5", "--model", "m", "--workers", "0" }, null));
     try expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--out", "o" }, null));
     try expectError(error.MissingOut, parseArgs(&.{ "pack-mistral5", "--model", "m" }, null));
 }
 
 test "M5 PAIR1 CLI locks dense codecs and requires capture" {
-    const o = try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--resume", "--embed-codec", "fast6_g1", "--output-codec", "fast6_g1" });
+    const o = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--resume", "--embed-codec", "fast6_g1", "--output-codec", "fast6_g1" })).pack_mistral5_stq;
     try std.testing.expect(o.resuming and o.m5.embed_codec == .fast6_g1 and o.m5.output_codec == .fast6_g1);
-    try std.testing.expectEqual(null, o.m5_layer_range);
-    const r = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "19..37" })).m5_layer_range.?;
+    try std.testing.expectEqual(null, o.layer_range);
+    const r = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "19..37" })).pack_mistral5_stq.layer_range.?;
     try std.testing.expectEqual(@as(usize, 19), r.start);
     try std.testing.expectEqual(@as(usize, 37), r.end);
-    const single = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "35" })).m5_layer_range.?;
+    const single = (try expectParse(&.{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c", "--layer-range", "35" })).pack_mistral5_stq.layer_range.?;
     try std.testing.expectEqual(@as(usize, 35), single.start);
     try std.testing.expectEqual(@as(usize, 35), single.end);
     for ([_][]const u8{ "0", "0..5", "10..5", "5..", "..5", "abc" }) |bad|
@@ -3107,14 +3246,14 @@ test "M5 PAIR1 CLI locks dense codecs and requires capture" {
 
 test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     const args = [_][]const u8{ "pack-mistral5-stq", "--model", "m", "--out", "o", "--capture", "c" };
-    const defaults = (try expectParse(&args)).m5_rates;
+    const defaults = (try expectParse(&args)).pack_mistral5_stq.rates;
     try std.testing.expectEqual(20, defaults.target_tenths);
     try std.testing.expectEqual(8, defaults.w1_bonus_n);
     const flash = args ++ [_][]const u8{ "--target-bpw", "2.4", "--scrub-floor" };
-    try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).m5_rates.config(true).scrub_floor);
-    try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).m5_rates.config(true).scrub_floor);
+    try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).pack_mistral5_stq.rates.config(true).scrub_floor);
+    try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).pack_mistral5_stq.rates.config(true).scrub_floor);
     try expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
-    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.75", "--w1-bonus", "0.25", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0.25" }))).m5_rates;
+    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.75", "--w1-bonus", "0.25", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0.25" }))).pack_mistral5_stq.rates;
     try std.testing.expectEqual(27.5, set.target_tenths);
     try std.testing.expectEqual(4, set.w1_bonus_n);
     try std.testing.expectEqualSlices(u8, &.{ 36, 40, 48, 56 }, set.config(false).rateList());
@@ -3135,9 +3274,9 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
 
 test "M5 hybrid probe CLI skips Metal and validates inputs" {
     const args = [_][]const u8{ "probe-mistral5-stq", "--partial", "p", "--base", "b", "--ref", "r", "--keep-tmp" };
-    const o = try expectParse(&args);
-    try std.testing.expect(skipsMetalBoot(&args) and o.probe.keep);
-    try std.testing.expectEqual(2048, o.probe.ctx);
+    const o = (try expectParse(&args)).probe_mistral5_stq;
+    try std.testing.expect(skipsMetalBoot(&args) and o.keep);
+    try std.testing.expectEqual(2048, o.ctx);
     try expectError(error.MissingProbeInputs, parseArgs(args[0..5], null));
     try expectError(error.BadFlagValue, parseArgs(&.{ "probe-mistral5-stq", "--baseline-kld", "nan" }, null));
 }
@@ -3147,7 +3286,7 @@ const tune_base = [_][]const u8{ "tune", "--pack", "p", "--source", "s", "--plan
 test "tune_cli: modes, help and Metal boot" {
     const t = std.testing;
     try t.expect(skipsMetalBoot(&.{ "tune", "--help" }));
-    try t.expect((try expectParse(&.{ "tune", "--help" })).help);
+    try t.expect((try expectParse(&.{ "tune", "--help" })).isHelp());
     try t.expect(!skipsMetalBoot(&tune_base));
     try t.expect(!skipsMetalBoot(&.{ "tune", "--pack", "p", "--source", "s", "--plan", "c", "--mode", "probe" }));
     try t.expect(skipsMetalBoot(&(tune_base ++ .{ "--mode", "preflight" })));
@@ -3171,7 +3310,7 @@ test "tune_cli: all training and distributed options" {
         "--probe-window",    "4",   "--dp-world",         "2",           "--dp-rank",      "1",        "--dp-master",         "host:1234", "--dp-timeout",        "90",
         "--json-out",        "j",   "--out",              "o",
     }));
-    try t.expectEqual(.tune, o.subcommand);
+    try t.expectEqual(.tune, o.subcommand());
     try t.expectEqualDeep(tune_types.TuneConfig{
         .pack_dir = "p",
         .source_dir = "s",
@@ -3230,7 +3369,7 @@ test "tune_cli: refuse invalid policy and rank before boot" {
 
 test "tune_cli: CPU-only Mistral 5 token backfill requires all paths" {
     const args = [_][]const u8{ "backfill-mistral5-tokens", "--model", "m", "--prompts", "p", "--capture", "c" };
-    const opts = try parseArgs(&args, null);
+    const opts = (try parseArgs(&args, null)).backfill_mistral5_tokens;
     try std.testing.expect(skipsMetalBoot(&args));
     try std.testing.expectEqualStrings("m", opts.model);
     try std.testing.expectEqualStrings("p", opts.prompts);
@@ -3254,7 +3393,7 @@ test "tune_cli: 3-studio TB5 DP flags for Mistral 5" {
         const o = try expectParse(&(tune_base ++ .{
             "--dp-world", "3", "--dp-rank", rank_str, "--dp-master", "192.168.2.1:29500", "--dp-timeout", "180",
         }));
-        try t.expectEqual(.tune, o.subcommand);
+        try t.expectEqual(.tune, o.subcommand());
         try t.expectEqual(@as(u32, 3), o.tune.dp_world);
         try t.expectEqual(@as(u32, @intCast(rank)), o.tune.dp_rank);
         try t.expectEqualStrings("192.168.2.1:29500", o.tune.dp_master);
@@ -3282,11 +3421,11 @@ test "tune_cli: --eigen-swa and --which eigen-swa" {
 
 test "convert cli: Hy4 distributed capture" {
     const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
-    try expectError(error.CaptureMissing, validateHy4Capture(try expectParse(&base)));
-    try validateHy4Capture(try expectParse(&(base ++ [_][]const u8{"--identity-hessian"})));
-    try expectError(error.CaptureConflict, validateHy4Capture(try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--identity-hessian" }))));
+    try expectError(error.CaptureMissing, validateHy4Capture(try expectPack(&base)));
+    try validateHy4Capture(try expectPack(&(base ++ [_][]const u8{"--identity-hessian"})));
+    try expectError(error.CaptureConflict, validateHy4Capture(try expectPack(&(base ++ [_][]const u8{ "--capture", "c", "--identity-hessian" }))));
     for ([_][]const u8{ "0-13", "14..27", "28-41" }, 0..) |range, i| {
-        const opts = try expectParse(&(base ++ [_][]const u8{ "--capture", "c", "--layer-range", range }));
+        const opts = try expectPack(&(base ++ [_][]const u8{ "--capture", "c", "--layer-range", range }));
         try validateHy4Capture(opts);
         try std.testing.expect(opts.hy4_range.?.lo == i * 14 and opts.hy4_range.?.hi == i * 14 + 13);
         try std.testing.expect(archRefusal(opts, .deepseek_v41) != null);
@@ -3297,12 +3436,51 @@ test "convert cli: Hy4 distributed capture" {
 
 test "convert cli: fold loop refuses DSv4.1-only --expert-cache-gb on Qwen4 packs" {
     const t = std.testing;
-    const plain = try expectParse(&.{ "fold", "loop", "--pack", "p" });
+    const plain = (try expectParse(&.{ "fold", "loop", "--pack", "p" })).fold_loop;
     try t.expectEqual(@as(?[]const u8, null), foldLoopQwen4Refusal(plain));
-    const with_cache = try expectParse(&.{ "fold", "loop", "--pack", "p", "--expert-cache-gb", "64" });
-    try t.expect(with_cache.fold_loop_expert_cache_given);
+    const with_cache = (try expectParse(&.{ "fold", "loop", "--pack", "p", "--expert-cache-gb", "64" })).fold_loop;
+    try t.expect(with_cache.expert_cache_given);
     const refusal = foldLoopQwen4Refusal(with_cache) orelse return error.TestExpectedRefusal;
     try t.expect(std.mem.indexOf(u8, refusal, "--expert-cache-gb") != null);
+}
+
+test "convert cli: bento Command tagged union isolates subcommand payloads" {
+    const t = std.testing;
+    comptime {
+        std.debug.assert(@typeInfo(Command) == .@"union");
+        std.debug.assert(@typeInfo(Command).@"union".field_names.len == 13);
+        // Verify compile-time field isolation: unrelated verb flags do not exist on other payloads.
+        std.debug.assert(!@hasField(PackOptions, "tune"));
+        std.debug.assert(!@hasField(PackOptions, "stq"));
+        std.debug.assert(!@hasField(DequantOptions, "include_buf"));
+        std.debug.assert(!@hasField(VerifyOptions, "pair1_i8_aware"));
+        std.debug.assert(!@hasField(VisionMistral5Options, "out"));
+        std.debug.assert(!@hasField(BackfillMistral5TokensOptions, "workers"));
+    }
+
+    const help_cmd = try expectParse(&.{ "pack", "--help" });
+    try t.expect(help_cmd.isHelp());
+    try t.expectEqual(Subcommand.pack, help_cmd.help);
+
+    const vis = try expectParse(&.{ "vision-mistral5", "--model", "m", "--workers", "8" });
+    try t.expect(vis == .vision_mistral5);
+    try t.expectEqualStrings("m", vis.vision_mistral5.model);
+    try t.expectEqual(@as(usize, 8), vis.vision_mistral5.workers);
+
+    const bf = try expectParse(&.{ "backfill-mistral5-tokens", "--model", "m", "--prompts", "p", "--capture", "c" });
+    try t.expect(bf == .backfill_mistral5_tokens);
+    try t.expectEqualStrings("p", bf.backfill_mistral5_tokens.prompts);
+
+    const ver = try expectParse(&.{ "verify", "--in", "src.st", "--stq", "q.st" });
+    try t.expect(ver == .verify);
+    try t.expectEqual(stq_tensor.Mode.verify, ver.verify.stq.mode);
+    try t.expectEqualStrings("q.st", ver.verify.stq.stq_path);
+
+    // Cross-verb flags are refused at parse time and unrepresentable in the resulting variant.
+    try expectError(error.UnknownFlag, parseArgs(&.{ "dequant", "--in", "a", "--out", "b", "--experts-k", "2" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--dtype", "f16" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "vision-mistral5", "--model", "m", "--capture", "c" }, null));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "pack", "--model", "m", "--out", "o", "--adapter", "a" }, null));
 }
 
 test "convert cli: encode.searchable rejects spec1 with narrow windows w8..w11 and invalid rates" {

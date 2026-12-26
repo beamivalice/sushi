@@ -1307,7 +1307,7 @@ const Batch = struct {
             const pass = try mctx.beginSecondary();
             for (pass_slices, 0..) |sl, k| {
                 const beta: f32 = if (sl.first_slice) 0.0 else 1.0;
-                ops.encodeSyrkAta(pass, pipes, xm, x_offs[k], .f32, gm, k * g_stride_bytes, sl.row_count, width, 1.0, beta);
+                ops.encodeSyrkAta(pass, pipes, .at(xm, x_offs[k]), .f32, .at(gm, k * g_stride_bytes), sl.row_count, width, 1.0, beta);
             }
             try pass.commit().wait();
 

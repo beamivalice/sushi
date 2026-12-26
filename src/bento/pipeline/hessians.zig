@@ -511,13 +511,13 @@ pub const RowsHessians = struct {
         defer self.ctx.releasePooled(cw_entry);
 
         const pass = try self.ctx.beginSecondary();
-        metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, 0, xq_entry.buf, 0, eff);
-        metal_ops.encodeGatherF32(pass, pipes, self.xf.?, idx_entry.buf, 0, xf_entry.buf, 0, eff);
+        metal_ops.encodeGatherF32(pass, pipes, self.x, .whole(idx_entry.buf), .whole(xq_entry.buf), eff);
+        metal_ops.encodeGatherF32(pass, pipes, self.xf.?, .whole(idx_entry.buf), .whole(xf_entry.buf), eff);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSyrkAta(pass, pipes, xq_entry.buf, 0, .f32, h_entry.buf, 0, eff, hid, 1.0, 0.0);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, xf_entry.buf, 0, w_entry.buf, 0, p_entry.buf, 0, eff, 2 * i, hid, 1.0, 0.0);
+        metal_ops.encodeSyrkAta(pass, pipes, .whole(xq_entry.buf), .f32, .whole(h_entry.buf), eff, hid, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(xf_entry.buf), .whole(w_entry.buf), .whole(p_entry.buf), eff, 2 * i, hid, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeGemmF32(pass, pipes, .tn, xq_entry.buf, 0, p_entry.buf, 0, cw_entry.buf, 0, hid, 2 * i, eff, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .tn, .whole(xq_entry.buf), .whole(p_entry.buf), .whole(cw_entry.buf), hid, 2 * i, eff, 1.0, 0.0);
         try waitPass(pass);
 
         const h_got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, h_entry.buf.bytes()[0 .. h.len * @sizeOf(f32)]));
@@ -580,26 +580,26 @@ pub const RowsHessians = struct {
 
         const pass = try self.ctx.beginSecondary();
         // Quantized path: xq -> (gq, uq) -> act_q -> H = act_q^T act_q
-        metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, 0, x_entry.buf, 0, eff);
+        metal_ops.encodeGatherF32(pass, pipes, self.x, .whole(idx_entry.buf), .whole(x_entry.buf), eff);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, gq_w.buf, 0, g_entry.buf, 0, eff, i, hid, 1.0, 0.0);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, uq_w.buf, 0, u_entry.buf, 0, eff, i, hid, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(x_entry.buf), .whole(gq_w.buf), .whole(g_entry.buf), eff, i, hid, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(x_entry.buf), .whole(uq_w.buf), .whole(u_entry.buf), eff, i, hid, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_q_entry.buf, 0, eff, i, self.limit);
+        metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_q_entry.buf), eff, i, self.limit);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSyrkAta(pass, pipes, act_q_entry.buf, 0, .f32, h_entry.buf, 0, eff, i, 1.0, 0.0);
+        metal_ops.encodeSyrkAta(pass, pipes, .whole(act_q_entry.buf), .f32, .whole(h_entry.buf), eff, i, 1.0, 0.0);
 
         // BF16 teacher path: xf -> (gf, uf) -> act_f -> p = act_f @ wd (reuses x_entry) -> cw = act_q^T @ p
-        metal_ops.encodeGatherF32(pass, pipes, self.xf.?, idx_entry.buf, 0, x_entry.buf, 0, eff);
+        metal_ops.encodeGatherF32(pass, pipes, self.xf.?, .whole(idx_entry.buf), .whole(x_entry.buf), eff);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, gf_w.buf, 0, g_entry.buf, 0, eff, i, hid, 1.0, 0.0);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, x_entry.buf, 0, uf_w.buf, 0, u_entry.buf, 0, eff, i, hid, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(x_entry.buf), .whole(gf_w.buf), .whole(g_entry.buf), eff, i, hid, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(x_entry.buf), .whole(uf_w.buf), .whole(u_entry.buf), eff, i, hid, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_f_entry.buf, 0, eff, i, self.limit);
+        metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_f_entry.buf), eff, i, self.limit);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeGemmF32(pass, pipes, .nn, act_f_entry.buf, 0, wd_w.buf, 0, x_entry.buf, 0, eff, hid, i, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(act_f_entry.buf), .whole(wd_w.buf), .whole(x_entry.buf), eff, hid, i, 1.0, 0.0);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeGemmF32(pass, pipes, .tn, act_q_entry.buf, 0, x_entry.buf, 0, cw_entry.buf, 0, i, hid, eff, 1.0, 0.0);
+        metal_ops.encodeGemmF32(pass, pipes, .tn, .whole(act_q_entry.buf), .whole(x_entry.buf), .whole(cw_entry.buf), i, hid, eff, 1.0, 0.0);
         try waitPass(pass);
 
         const h_got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, h_entry.buf.bytes()[0 .. h.len * @sizeOf(f32)]));
@@ -630,9 +630,9 @@ pub const RowsHessians = struct {
         defer self.ctx.releasePooled(gram_entry);
 
         const pass = try self.ctx.beginSecondary();
-        metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, 0, rows_entry.buf, 0, eff);
+        metal_ops.encodeGatherF32(pass, pipes, self.x, .whole(idx_entry.buf), .whole(rows_entry.buf), eff);
         metal_ops.barrierIfM3(pass);
-        metal_ops.encodeSyrkAta(pass, pipes, rows_entry.buf, 0, .f32, gram_entry.buf, 0, eff, hid, self.gramScale(m_total), 0.0);
+        metal_ops.encodeSyrkAta(pass, pipes, .whole(rows_entry.buf), .f32, .whole(gram_entry.buf), eff, hid, self.gramScale(m_total), 0.0);
         try waitPass(pass);
 
         const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, gram_entry.buf.bytes()[0 .. out.len * @sizeOf(f32)]));
@@ -677,14 +677,14 @@ pub const RowsHessians = struct {
             defer self.ctx.releasePooled(rows_entry);
 
             const pass = try self.ctx.beginSecondary();
-            metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, 0, rows_entry.buf, 0, eff);
+            metal_ops.encodeGatherBf16(pass, pipes, self.x, .whole(idx_entry.buf), .whole(rows_entry.buf), eff);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, eff, i_dim, h_dim);
-            metal_ops.encodeGemmBf16ToF32(pass, pipes, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(u16), u_entry.buf, 0, eff, i_dim, h_dim);
+            metal_ops.encodeGemmBf16ToF32(pass, pipes, .whole(rows_entry.buf), .whole(w_entry.buf), .whole(g_entry.buf), eff, i_dim, h_dim);
+            metal_ops.encodeGemmBf16ToF32(pass, pipes, .whole(rows_entry.buf), .at(w_entry.buf, h_dim * i_dim * @sizeOf(u16)), .whole(u_entry.buf), eff, i_dim, h_dim);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit);
+            metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_entry.buf), eff, i_dim, self.limit);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, gram_entry.buf, 0, eff, i_dim, self.gramScale(m_total), 0.0);
+            metal_ops.encodeSyrkAta(pass, pipes, .whole(act_entry.buf), .f32, .whole(gram_entry.buf), eff, i_dim, self.gramScale(m_total), 0.0);
             try waitPass(pass);
         } else {
             const w_bytes = 2 * h_dim * i_dim * @sizeOf(f32);
@@ -698,14 +698,14 @@ pub const RowsHessians = struct {
             defer self.ctx.releasePooled(rows_entry);
 
             const pass = try self.ctx.beginSecondary();
-            metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, 0, rows_entry.buf, 0, eff);
+            metal_ops.encodeGatherF32(pass, pipes, self.x, .whole(idx_entry.buf), .whole(rows_entry.buf), eff);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
-            metal_ops.encodeGemmF32(pass, pipes, .nn, rows_entry.buf, 0, w_entry.buf, h_dim * i_dim * @sizeOf(f32), u_entry.buf, 0, eff, i_dim, h_dim, 1.0, 0.0);
+            metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(rows_entry.buf), .whole(w_entry.buf), .whole(g_entry.buf), eff, i_dim, h_dim, 1.0, 0.0);
+            metal_ops.encodeGemmF32(pass, pipes, .nn, .whole(rows_entry.buf), .at(w_entry.buf, h_dim * i_dim * @sizeOf(f32)), .whole(u_entry.buf), eff, i_dim, h_dim, 1.0, 0.0);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, eff, i_dim, self.limit);
+            metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_entry.buf), eff, i_dim, self.limit);
             metal_ops.barrierIfM3(pass);
-            metal_ops.encodeSyrkAta(pass, pipes, act_entry.buf, 0, .f32, gram_entry.buf, 0, eff, i_dim, self.gramScale(m_total), 0.0);
+            metal_ops.encodeSyrkAta(pass, pipes, .whole(act_entry.buf), .f32, .whole(gram_entry.buf), eff, i_dim, self.gramScale(m_total), 0.0);
             try waitPass(pass);
         }
 
@@ -829,7 +829,7 @@ pub const RowsHessians = struct {
 
         // Single fused indexed SYRK dispatch across all active experts (zero gather buffer, zero barriers).
         const pass = try self.ctx.beginSecondary();
-        metal_ops.encodeSyrkIndexedBatched(pass, pipes, self.x, idx_entry.buf, 0, meta_entry.buf, 0, out_entry.buf, 0, nv);
+        metal_ops.encodeSyrkIndexedBatched(pass, pipes, self.x, .whole(idx_entry.buf), .whole(meta_entry.buf), .whole(out_entry.buf), nv);
         try waitPass(pass);
 
         const src_all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out_entry.buf.bytes()[0 .. nv * stride * @sizeOf(f32)]));
@@ -994,13 +994,13 @@ pub const RowsHessians = struct {
                 }
                 const c_nv = k1 - k0;
                 const pass = try self.ctx.beginSecondary();
-                metal_ops.encodeGatherBf16(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, c_rows);
+                metal_ops.encodeGatherBf16(pass, pipes, self.x, .at(idx_entry.buf, cur_idx * @sizeOf(i32)), .whole(rows_entry.buf), c_rows);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
+                metal_ops.encodeGemmBf16ToF32BatchedGu(pass, pipes, .whole(rows_entry.buf), .whole(w_entry.buf), .whole(g_entry.buf), .whole(u_entry.buf), .whole(gemm_meta_entry.buf), c_max_m, i_dim, h_dim, c_nv);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit);
+                metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_entry.buf), c_rows, i_dim, self.limit);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
+                metal_ops.encodeSyrkBatchedAta(pass, pipes, .whole(act_entry.buf), .whole(syrk_meta_entry.buf), .whole(out_entry.buf), i_dim, c_nv);
                 try waitPass(pass);
                 cur_idx += c_rows;
                 k0 = k1;
@@ -1036,13 +1036,13 @@ pub const RowsHessians = struct {
                 }
                 const c_nv = k1 - k0;
                 const pass = try self.ctx.beginSecondary();
-                metal_ops.encodeGatherF32(pass, pipes, self.x, idx_entry.buf, cur_idx * @sizeOf(i32), rows_entry.buf, 0, c_rows);
+                metal_ops.encodeGatherF32(pass, pipes, self.x, .at(idx_entry.buf, cur_idx * @sizeOf(i32)), .whole(rows_entry.buf), c_rows);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeGemmF32BatchedGu(pass, pipes, rows_entry.buf, 0, w_entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, c_max_m, i_dim, h_dim, c_nv);
+                metal_ops.encodeGemmF32BatchedGu(pass, pipes, .whole(rows_entry.buf), .whole(w_entry.buf), .whole(g_entry.buf), .whole(u_entry.buf), .whole(gemm_meta_entry.buf), c_max_m, i_dim, h_dim, c_nv);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSwiglu(pass, pipes, g_entry.buf, 0, u_entry.buf, 0, act_entry.buf, 0, c_rows, i_dim, self.limit);
+                metal_ops.encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(u_entry.buf), .whole(act_entry.buf), c_rows, i_dim, self.limit);
                 metal_ops.barrierIfM3(pass);
-                metal_ops.encodeSyrkBatchedAta(pass, pipes, act_entry.buf, 0, syrk_meta_entry.buf, 0, out_entry.buf, 0, i_dim, c_nv);
+                metal_ops.encodeSyrkBatchedAta(pass, pipes, .whole(act_entry.buf), .whole(syrk_meta_entry.buf), .whole(out_entry.buf), i_dim, c_nv);
                 try waitPass(pass);
                 cur_idx += c_rows;
                 k0 = k1;

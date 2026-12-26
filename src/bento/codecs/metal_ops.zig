@@ -14,6 +14,8 @@ pub const metal = metal_ctx.metal;
 
 pub const Error = types.metal_ops.Error;
 pub const DType = types.metal_ops.DType;
+pub const GpuSlice = types.metal_ops.GpuSlice;
+pub const MatrixBuf = types.metal_ops.MatrixBuf;
 pub const MatrixView = types.metal_ops.MatrixView;
 pub const OwnedMatrix = types.metal_ops.OwnedMatrix;
 pub const MappedMatrix = types.metal_ops.MappedMatrix;
@@ -331,10 +333,8 @@ pub fn encodeGatherF32(
     pass: metal.Pass,
     pipes: Pipelines,
     src: MatrixView,
-    idx_buf: metal.Buffer,
-    idx_offset: usize,
-    dst_buf: metal.Buffer,
-    dst_offset: usize,
+    idx: GpuSlice,
+    dst: GpuSlice,
     m: usize,
 ) void {
     if (m == 0 or src.cols == 0) return;
@@ -345,9 +345,9 @@ pub fn encodeGatherF32(
         .is_bf16 = @intFromBool(src.dtype == .bf16),
     };
     pass.pipeline(pipes.gather_cast_f32);
-    pass.buffer(src.buf, src.byte_offset, 0);
-    pass.buffer(idx_buf, idx_offset, 1);
-    pass.buffer(dst_buf, dst_offset, 2);
+    src.gpuSlice().bind(pass, 0);
+    idx.bind(pass, 1);
+    dst.bind(pass, 2);
     pass.constant(p, 3);
     const tx: usize = @min(src.cols, 256);
     pass.dispatch(.{ .x = src.cols, .y = m }, .{ .x = tx, .y = 1 });
@@ -357,10 +357,8 @@ pub fn encodeGatherBf16(
     pass: metal.Pass,
     pipes: Pipelines,
     src: MatrixView,
-    idx_buf: metal.Buffer,
-    idx_offset: usize,
-    dst_buf: metal.Buffer,
-    dst_offset: usize,
+    idx: GpuSlice,
+    dst: GpuSlice,
     m: usize,
 ) void {
     if (m == 0 or src.cols == 0) return;
@@ -372,9 +370,9 @@ pub fn encodeGatherBf16(
         .is_bf16 = 1,
     };
     pass.pipeline(pipes.gather_bf16);
-    pass.buffer(src.buf, src.byte_offset, 0);
-    pass.buffer(idx_buf, idx_offset, 1);
-    pass.buffer(dst_buf, dst_offset, 2);
+    src.gpuSlice().bind(pass, 0);
+    idx.bind(pass, 1);
+    dst.bind(pass, 2);
     pass.constant(p, 3);
     const tx: usize = @min(src.cols, 256);
     pass.dispatch(.{ .x = src.cols, .y = m }, .{ .x = tx, .y = 1 });
@@ -383,12 +381,9 @@ pub fn encodeGatherBf16(
 pub fn encodeSwiglu(
     pass: metal.Pass,
     pipes: Pipelines,
-    g_buf: metal.Buffer,
-    g_offset: usize,
-    u_buf: metal.Buffer,
-    u_offset: usize,
-    out_buf: metal.Buffer,
-    out_offset: usize,
+    g: GpuSlice,
+    u: GpuSlice,
+    out: GpuSlice,
     rows: usize,
     cols: usize,
     limit: f32,
@@ -400,9 +395,9 @@ pub fn encodeSwiglu(
         .limit = limit,
     };
     pass.pipeline(pipes.fused_swiglu_clamp_f32);
-    pass.buffer(g_buf, g_offset, 0);
-    pass.buffer(u_buf, u_offset, 1);
-    pass.buffer(out_buf, out_offset, 2);
+    g.bind(pass, 0);
+    u.bind(pass, 1);
+    out.bind(pass, 2);
     pass.constant(p, 3);
     const tx: usize = @min(cols, 256);
     pass.dispatch(.{ .x = cols, .y = rows }, .{ .x = tx, .y = 1 });
@@ -413,11 +408,9 @@ pub fn encodeSwiglu(
 pub fn encodeSyrkAta(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
+    a: GpuSlice,
     a_dtype: DType,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    c: GpuSlice,
     m: usize,
     n: usize,
     scale: f32,
@@ -435,8 +428,8 @@ pub fn encodeSyrkAta(
         .beta = beta,
     };
     pass.pipeline(pipes.syrk_ata_f32);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(c_buf, c_offset, 1);
+    a.bind(pass, 0);
+    c.bind(pass, 1);
     pass.constant(p, 2);
     pass.dispatchGroups(.{ .x = n_tri }, .{ .x = 128 });
 }
@@ -447,11 +440,9 @@ pub fn encodeSyrkAta(
 pub fn encodeSyrkGroupedAta(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
+    a: GpuSlice,
     a_dtype: DType,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    c: GpuSlice,
     m: usize,
     groups: usize,
     n: usize,
@@ -471,8 +462,8 @@ pub fn encodeSyrkGroupedAta(
         .beta = beta,
     };
     pass.pipeline(pipes.syrk_grouped_ata_f32);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(c_buf, c_offset, 1);
+    a.bind(pass, 0);
+    c.bind(pass, 1);
     pass.constant(p, 2);
     pass.dispatchGroups(.{ .x = n_tri, .y = groups }, .{ .x = 128 });
 }
@@ -482,12 +473,9 @@ pub fn encodeGemmF32(
     pass: metal.Pass,
     pipes: Pipelines,
     trans: Trans,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    b_buf: metal.Buffer,
-    b_offset: usize,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    a: GpuSlice,
+    b: GpuSlice,
+    c: GpuSlice,
     m: usize,
     n: usize,
     k: usize,
@@ -508,9 +496,9 @@ pub fn encodeGemmF32(
         .nt => pipes.gemm_f32_nt,
     };
     pass.pipeline(pipe);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(b_buf, b_offset, 1);
-    pass.buffer(c_buf, c_offset, 2);
+    a.bind(pass, 0);
+    b.bind(pass, 1);
+    c.bind(pass, 2);
     pass.constant(p, 3);
     pass.dispatchGroups(.{ .x = (n + 63) / 64, .y = (m + 63) / 64 }, .{ .x = 128 });
 }
@@ -519,12 +507,9 @@ pub fn encodeGemmF32(
 pub fn encodeGemmBf16ToF32(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    b_buf: metal.Buffer,
-    b_offset: usize,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    a: GpuSlice,
+    b: GpuSlice,
+    c: GpuSlice,
     m: usize,
     n: usize,
     k: usize,
@@ -538,9 +523,9 @@ pub fn encodeGemmBf16ToF32(
         .beta = 0.0,
     };
     pass.pipeline(pipes.gemm_bf16_to_f32_nn);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(b_buf, b_offset, 1);
-    pass.buffer(c_buf, c_offset, 2);
+    a.bind(pass, 0);
+    b.bind(pass, 1);
+    c.bind(pass, 2);
     pass.constant(p, 3);
     pass.dispatchGroups(.{ .x = (n + 63) / 64, .y = (m + 63) / 64 }, .{ .x = 128 });
 }
@@ -548,21 +533,18 @@ pub fn encodeGemmBf16ToF32(
 pub fn encodeSubF32(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    b_buf: metal.Buffer,
-    b_offset: usize,
-    out_buf: metal.Buffer,
-    out_offset: usize,
+    a: GpuSlice,
+    b: GpuSlice,
+    out: GpuSlice,
     rows: usize,
     cols: usize,
 ) void {
     if (rows == 0 or cols == 0) return;
     const p = SubParams{ .rows = @intCast(rows), .cols = @intCast(cols) };
     pass.pipeline(pipes.sub_f32);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(b_buf, b_offset, 1);
-    pass.buffer(out_buf, out_offset, 2);
+    a.bind(pass, 0);
+    b.bind(pass, 1);
+    out.bind(pass, 2);
     pass.constant(p, 3);
     const tx: usize = @min(cols, 256);
     pass.dispatch(.{ .x = cols, .y = rows }, .{ .x = tx, .y = 1 });
@@ -573,21 +555,18 @@ const dot_max_tgs: usize = 256;
 pub fn encodeDotPartialF32(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    b_buf: metal.Buffer,
-    b_offset: usize,
-    partials_buf: metal.Buffer,
-    partials_offset: usize,
+    a: GpuSlice,
+    b: GpuSlice,
+    partials: GpuSlice,
     count: usize,
 ) usize {
     if (count == 0) return 0;
     const n_tgs: usize = @min(dot_max_tgs, (count + 255) / 256);
     const p = DotParams{ .count = @intCast(count) };
     pass.pipeline(pipes.dot_partial_f32);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(b_buf, b_offset, 1);
-    pass.buffer(partials_buf, partials_offset, 2);
+    a.bind(pass, 0);
+    b.bind(pass, 1);
+    partials.bind(pass, 2);
     pass.constant(p, 3);
     pass.dispatchGroups(.{ .x = n_tgs }, .{ .x = 256 });
     return n_tgs;
@@ -597,12 +576,9 @@ pub fn encodeSyrkIndexedBatched(
     pass: metal.Pass,
     pipes: Pipelines,
     src: MatrixView,
-    idx_buf: metal.Buffer,
-    idx_offset: usize,
-    meta_buf: metal.Buffer,
-    meta_offset: usize,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    idx: GpuSlice,
+    meta: GpuSlice,
+    c: GpuSlice,
     nv: usize,
 ) void {
     if (nv == 0 or src.cols == 0) return;
@@ -616,10 +592,10 @@ pub fn encodeSyrkIndexedBatched(
         .nv = @intCast(nv),
     };
     pass.pipeline(pipes.syrk_indexed_batched_f32);
-    pass.buffer(src.buf, src.byte_offset, 0);
-    pass.buffer(idx_buf, idx_offset, 1);
-    pass.buffer(meta_buf, meta_offset, 2);
-    pass.buffer(c_buf, c_offset, 3);
+    src.gpuSlice().bind(pass, 0);
+    idx.bind(pass, 1);
+    meta.bind(pass, 2);
+    c.bind(pass, 3);
     pass.constant(p, 4);
     pass.dispatchGroups(.{ .x = n_tri, .y = nv }, .{ .x = 128 });
 }
@@ -627,12 +603,9 @@ pub fn encodeSyrkIndexedBatched(
 pub fn encodeSyrkBatchedAta(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    meta_buf: metal.Buffer,
-    meta_offset: usize,
-    c_buf: metal.Buffer,
-    c_offset: usize,
+    a: GpuSlice,
+    meta: GpuSlice,
+    c: GpuSlice,
     n: usize,
     nv: usize,
 ) void {
@@ -645,9 +618,9 @@ pub fn encodeSyrkBatchedAta(
         .nv = @intCast(nv),
     };
     pass.pipeline(pipes.syrk_batched_ata_f32);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(meta_buf, meta_offset, 1);
-    pass.buffer(c_buf, c_offset, 2);
+    a.bind(pass, 0);
+    meta.bind(pass, 1);
+    c.bind(pass, 2);
     pass.constant(p, 3);
     pass.dispatchGroups(.{ .x = n_tri, .y = nv }, .{ .x = 128 });
 }
@@ -655,16 +628,11 @@ pub fn encodeSyrkBatchedAta(
 pub fn encodeGemmF32BatchedGu(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    w_buf: metal.Buffer,
-    w_offset: usize,
-    g_buf: metal.Buffer,
-    g_offset: usize,
-    u_buf: metal.Buffer,
-    u_offset: usize,
-    meta_buf: metal.Buffer,
-    meta_offset: usize,
+    a: GpuSlice,
+    w: GpuSlice,
+    g: GpuSlice,
+    u: GpuSlice,
+    meta: GpuSlice,
     max_m: usize,
     n: usize,
     k: usize,
@@ -679,11 +647,11 @@ pub fn encodeGemmF32BatchedGu(
         .nv = @intCast(nv),
     };
     pass.pipeline(pipes.gemm_f32_nn_batched_gu);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(w_buf, w_offset, 1);
-    pass.buffer(g_buf, g_offset, 2);
-    pass.buffer(u_buf, u_offset, 3);
-    pass.buffer(meta_buf, meta_offset, 4);
+    a.bind(pass, 0);
+    w.bind(pass, 1);
+    g.bind(pass, 2);
+    u.bind(pass, 3);
+    meta.bind(pass, 4);
     pass.constant(p, 5);
     pass.dispatchGroups(.{ .x = 2 * nb_n, .y = (max_m + 63) / 64, .z = nv }, .{ .x = 128 });
 }
@@ -691,16 +659,11 @@ pub fn encodeGemmF32BatchedGu(
 pub fn encodeGemmBf16ToF32BatchedGu(
     pass: metal.Pass,
     pipes: Pipelines,
-    a_buf: metal.Buffer,
-    a_offset: usize,
-    w_buf: metal.Buffer,
-    w_offset: usize,
-    g_buf: metal.Buffer,
-    g_offset: usize,
-    u_buf: metal.Buffer,
-    u_offset: usize,
-    meta_buf: metal.Buffer,
-    meta_offset: usize,
+    a: GpuSlice,
+    w: GpuSlice,
+    g: GpuSlice,
+    u: GpuSlice,
+    meta: GpuSlice,
     max_m: usize,
     n: usize,
     k: usize,
@@ -715,11 +678,11 @@ pub fn encodeGemmBf16ToF32BatchedGu(
         .nv = @intCast(nv),
     };
     pass.pipeline(pipes.gemm_bf16_to_f32_nn_batched_gu);
-    pass.buffer(a_buf, a_offset, 0);
-    pass.buffer(w_buf, w_offset, 1);
-    pass.buffer(g_buf, g_offset, 2);
-    pass.buffer(u_buf, u_offset, 3);
-    pass.buffer(meta_buf, meta_offset, 4);
+    a.bind(pass, 0);
+    w.bind(pass, 1);
+    g.bind(pass, 2);
+    u.bind(pass, 3);
+    meta.bind(pass, 4);
     pass.constant(p, 5);
     pass.dispatchGroups(.{ .x = 2 * nb_n, .y = (max_m + 63) / 64, .z = nv }, .{ .x = 128 });
 }
@@ -778,7 +741,7 @@ fn fillChunkWAndDiff(dst_w: []f32, dst_e: []f32, src_w: []const f32, src_deq: []
 /// When `out >= in` and `in <= 4096` (e.g. `lm_head` `248,320 x 2048`), uses the exact identity
 /// `tr(A H A^T) = <A^T A, H>_F` via double-buffered upper-triangle SYRK (2x fewer FLOPs, zero
 /// `A @ H` intermediate, CPU-overlapped staging). Otherwise runs chunked `E @ H` / `W @ H`.
-pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h_buf: metal.Buffer, h_offset: usize) Error!f64 {
+pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize, in: usize, h: GpuSlice) Error!f64 {
     if (deq.len != out * in or w.len != out * in) return error.OpsBadShape;
     if (out == 0 or in == 0) return 0;
     const pipes = try pipelines(ctx);
@@ -837,8 +800,8 @@ pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize,
             }
             const beta: f32 = if (chunk_idx == 0) 0.0 else 1.0;
             const pass = try ctx.beginSecondary();
-            encodeSyrkAta(pass, pipes, e_slots[s].?.buf, 0, .f32, ge_entry.buf, 0, chunk, in, 1.0, beta);
-            encodeSyrkAta(pass, pipes, w_slots[s].?.buf, 0, .f32, gw_entry.buf, 0, chunk, in, 1.0, beta);
+            encodeSyrkAta(pass, pipes, .whole(e_slots[s].?.buf), .f32, .whole(ge_entry.buf), chunk, in, 1.0, beta);
+            encodeSyrkAta(pass, pipes, .whole(w_slots[s].?.buf), .f32, .whole(gw_entry.buf), chunk, in, 1.0, beta);
             prev_cb = pass.commit();
         }
         if (prev_cb) |c| {
@@ -847,8 +810,8 @@ pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize,
         }
 
         const dot_pass = try ctx.beginSecondary();
-        const n_tgs = encodeDotPartialF32(dot_pass, pipes, ge_entry.buf, 0, h_buf, h_offset, part_entry.buf, 0, in * in);
-        _ = encodeDotPartialF32(dot_pass, pipes, gw_entry.buf, 0, h_buf, h_offset, part_entry.buf, dot_max_tgs * @sizeOf(f32), in * in);
+        const n_tgs = encodeDotPartialF32(dot_pass, pipes, .whole(ge_entry.buf), h, .whole(part_entry.buf), in * in);
+        _ = encodeDotPartialF32(dot_pass, pipes, .whole(gw_entry.buf), h, .at(part_entry.buf, dot_max_tgs * @sizeOf(f32)), in * in);
         try dot_pass.commit().wait();
 
         const parts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, part_entry.buf.bytes()[0 .. 2 * dot_max_tgs * @sizeOf(f32)]));
@@ -886,16 +849,16 @@ pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize,
 
         const pass = try ctx.beginSecondary();
         // 1. AH = E @ H
-        encodeGemmF32(pass, pipes, .nn, e_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, chunk, in, in, 1.0, 0.0);
+        encodeGemmF32(pass, pipes, .nn, .whole(e_entry.buf), h, .whole(ah_entry.buf), chunk, in, in, 1.0, 0.0);
         barrierIfM3(pass);
         // 2. num_partials = dot(AH, E)
-        const n_tgs = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, e_entry.buf, 0, part_entry.buf, 0, elem_count);
+        const n_tgs = encodeDotPartialF32(pass, pipes, .whole(ah_entry.buf), .whole(e_entry.buf), .whole(part_entry.buf), elem_count);
         barrierIfM3(pass);
         // 3. AH = W @ H (reuses ah_entry)
-        encodeGemmF32(pass, pipes, .nn, w_entry.buf, 0, h_buf, h_offset, ah_entry.buf, 0, chunk, in, in, 1.0, 0.0);
+        encodeGemmF32(pass, pipes, .nn, .whole(w_entry.buf), h, .whole(ah_entry.buf), chunk, in, in, 1.0, 0.0);
         barrierIfM3(pass);
         // 4. den_partials = dot(AH, W)
-        _ = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, w_entry.buf, 0, part_entry.buf, dot_max_tgs * @sizeOf(f32), elem_count);
+        _ = encodeDotPartialF32(pass, pipes, .whole(ah_entry.buf), .whole(w_entry.buf), .at(part_entry.buf, dot_max_tgs * @sizeOf(f32)), elem_count);
         try pass.commit().wait();
 
         const parts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, part_entry.buf.bytes()[0 .. 2 * dot_max_tgs * @sizeOf(f32)]));
@@ -908,7 +871,7 @@ pub fn relErr(ctx: *metal_ctx.Ctx, deq: []const f32, w: []const f32, out: usize,
 }
 
 /// Computes `tr(A H A^T)` on the secondary Metal queue for `A[rows, cols]` (`f32`) and `H[cols, cols]` (`f32`).
-pub fn quadForm(ctx: *metal_ctx.Ctx, a_buf: metal.Buffer, a_offset: usize, h_buf: metal.Buffer, h_offset: usize, rows: usize, cols: usize) Error!f64 {
+pub fn quadForm(ctx: *metal_ctx.Ctx, a: GpuSlice, h: GpuSlice, rows: usize, cols: usize) Error!f64 {
     if (rows == 0 or cols == 0) return 0;
     const pipes = try pipelines(ctx);
     const elem_bytes = rows * cols * @sizeOf(f32);
@@ -918,9 +881,9 @@ pub fn quadForm(ctx: *metal_ctx.Ctx, a_buf: metal.Buffer, a_offset: usize, h_buf
     defer ctx.releasePooled(part_entry);
 
     const pass = try ctx.beginSecondary();
-    encodeGemmF32(pass, pipes, .nn, a_buf, a_offset, h_buf, h_offset, ah_entry.buf, 0, rows, cols, cols, 1.0, 0.0);
+    encodeGemmF32(pass, pipes, .nn, a, h, .whole(ah_entry.buf), rows, cols, cols, 1.0, 0.0);
     barrierIfM3(pass);
-    const n_tgs = encodeDotPartialF32(pass, pipes, ah_entry.buf, 0, a_buf, a_offset, part_entry.buf, 0, rows * cols);
+    const n_tgs = encodeDotPartialF32(pass, pipes, .whole(ah_entry.buf), a, .whole(part_entry.buf), rows * cols);
     try pass.commit().wait();
 
     const parts: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, part_entry.buf.bytes()[0 .. dot_max_tgs * @sizeOf(f32)]));
@@ -2795,7 +2758,7 @@ test "metal_ops: exact FP32 GEMM (NN, TN, NT) resists TF32 truncation and matche
         const c_entry = try ctx.acquirePooled(n * n * @sizeOf(f32));
         defer ctx.releasePooled(c_entry);
         const pass = try ctx.beginSecondary();
-        encodeGemmF32(pass, pipes, .nn, ma.entry.buf, 0, ma.entry.buf, 0, c_entry.buf, 0, n, n, n, 1.0, 0.0);
+        encodeGemmF32(pass, pipes, .nn, ma.gpuSlice(), ma.gpuSlice(), .whole(c_entry.buf), n, n, n, 1.0, 0.0);
         try pass.commit().wait();
         const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. n * n * @sizeOf(f32)]));
         const want_val: f64 = @as(f64, n) * (1.0 + 1.0 / 4096.0) * (1.0 + 1.0 / 4096.0);
@@ -2833,7 +2796,7 @@ test "metal_ops: exact FP32 GEMM (NN, TN, NT) resists TF32 truncation and matche
         const alpha: f32 = 1.25;
         const beta: f32 = 0.5;
         const pass = try ctx.beginSecondary();
-        encodeGemmF32(pass, pipes, trans, ma.entry.buf, 0, mb.entry.buf, 0, mc.entry.buf, 0, M, N, K, alpha, beta);
+        encodeGemmF32(pass, pipes, trans, ma.gpuSlice(), mb.gpuSlice(), mc.gpuSlice(), M, N, K, alpha, beta);
         try pass.commit().wait();
 
         const got = mc.slice(f32);
@@ -2884,9 +2847,9 @@ test "metal_ops: upper-triangle SYRK (F32 & BF16 inputs, scale & beta accum) mat
     defer ctx.releasePooled(c_entry);
     {
         const pass = try ctx.beginSecondary();
-        encodeSyrkAta(pass, pipes, ma.entry.buf, 0, .f32, c_entry.buf, 0, M, N, 1.5, 0.0);
+        encodeSyrkAta(pass, pipes, ma.gpuSlice(), .f32, .whole(c_entry.buf), M, N, 1.5, 0.0);
         barrierIfM3(pass);
-        encodeSyrkAta(pass, pipes, ma.entry.buf, 0, .f32, c_entry.buf, 0, M, N, 0.5, 1.0);
+        encodeSyrkAta(pass, pipes, ma.gpuSlice(), .f32, .whole(c_entry.buf), M, N, 0.5, 1.0);
         try pass.commit().wait();
     }
     const got_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. N * N * @sizeOf(f32)]));
@@ -2905,7 +2868,7 @@ test "metal_ops: upper-triangle SYRK (F32 & BF16 inputs, scale & beta accum) mat
     defer mb.deinit();
     {
         const pass = try ctx.beginSecondary();
-        encodeSyrkAta(pass, pipes, mb.entry.buf, 0, .bf16, c_entry.buf, 0, M, N, 1.0, 0.0);
+        encodeSyrkAta(pass, pipes, mb.gpuSlice(), .bf16, .whole(c_entry.buf), M, N, 1.0, 0.0);
         try pass.commit().wait();
     }
     const got_bf: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. N * N * @sizeOf(f32)]));
@@ -2946,7 +2909,7 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         defer ctx.releasePooled(c_entry);
 
         const pass = try ctx.beginSecondary();
-        encodeGemmBf16ToF32(pass, pipes, ma.entry.buf, 0, mb.entry.buf, 0, c_entry.buf, 0, M, N, K);
+        encodeGemmBf16ToF32(pass, pipes, ma.gpuSlice(), mb.gpuSlice(), .whole(c_entry.buf), M, N, K);
         try pass.commit().wait();
 
         const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. M * N * @sizeOf(f32)]));
@@ -2990,9 +2953,9 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         defer ctx.releasePooled(out_pre);
 
         const pass = try ctx.beginSecondary();
-        encodeGatherF32(pass, pipes, mapped.view(), idx_entry.buf, 0, g_entry.buf, 0, idx_vals.len);
+        encodeGatherF32(pass, pipes, mapped.view(), .whole(idx_entry.buf), .whole(g_entry.buf), idx_vals.len);
         barrierIfM3(pass);
-        encodeSwiglu(pass, pipes, g_entry.buf, 0, g_entry.buf, 0, out_pre.buf, 0, idx_vals.len, cols, 7.0);
+        encodeSwiglu(pass, pipes, .whole(g_entry.buf), .whole(g_entry.buf), .whole(out_pre.buf), idx_vals.len, cols, 7.0);
         try pass.commit().wait();
 
         const got_g: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, g_entry.buf.bytes()[0 .. idx_vals.len * cols * @sizeOf(f32)]));
@@ -3017,7 +2980,7 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         const nan_out = try ctx.acquirePooled(2 * @sizeOf(f32));
         defer ctx.releasePooled(nan_out);
         const npass = try ctx.beginSecondary();
-        encodeSwiglu(npass, pipes, mg.entry.buf, 0, mu.entry.buf, 0, nan_out.buf, 0, 1, 2, 7.0);
+        encodeSwiglu(npass, pipes, mg.gpuSlice(), mu.gpuSlice(), .whole(nan_out.buf), 1, 2, 7.0);
         try npass.commit().wait();
         const got_nan: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, nan_out.buf.bytes()[0 .. 2 * @sizeOf(f32)]));
         try testing.expect(std.math.isNan(got_nan[0]));
@@ -3050,7 +3013,7 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         };
         var mh = try uploadF32(ctx, h, in_d, in_d);
         defer mh.deinit();
-        const got = try relErr(ctx, deq, w, out_d, in_d, mh.entry.buf, 0);
+        const got = try relErr(ctx, deq, w, out_d, in_d, mh.gpuSlice());
         var num: f64 = 0;
         var den: f64 = 0;
         for (0..out_d) |r| {
@@ -3081,9 +3044,9 @@ test "metal_ops: BF16->FP32 GEMM, gather_cast_f32, fused_swiglu_clamp_f32, relEr
         const c_entry = try ctx.acquirePooled(G * N * N * @sizeOf(f32));
         defer ctx.releasePooled(c_entry);
         const pass = try ctx.beginSecondary();
-        encodeSyrkGroupedAta(pass, pipes, ma.entry.buf, 0, .bf16, c_entry.buf, 0, M, G, N, 1.0, 0.0);
+        encodeSyrkGroupedAta(pass, pipes, ma.gpuSlice(), .bf16, .whole(c_entry.buf), M, G, N, 1.0, 0.0);
         barrierIfM3(pass);
-        encodeSyrkGroupedAta(pass, pipes, ma.entry.buf, 0, .bf16, c_entry.buf, 0, M, G, N, 0.5, 1.0);
+        encodeSyrkGroupedAta(pass, pipes, ma.gpuSlice(), .bf16, .whole(c_entry.buf), M, G, N, 0.5, 1.0);
         try pass.commit().wait();
         const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_entry.buf.bytes()[0 .. G * N * N * @sizeOf(f32)]));
         for (0..G) |g| {
@@ -3135,7 +3098,7 @@ test "metal_ops: relErr SYRK (out>=in) and GEMM (out<in) paths plus batched Hess
         };
         var mh = try uploadF32(ctx, h, in_d, in_d);
         defer mh.deinit();
-        const got = try relErr(ctx, deq, w, out_d, in_d, mh.entry.buf, 0);
+        const got = try relErr(ctx, deq, w, out_d, in_d, mh.gpuSlice());
         var num: f64 = 0;
         var den: f64 = 0;
         for (0..out_d) |r| {
@@ -3205,7 +3168,7 @@ test "metal_ops: relErr SYRK (out>=in) and GEMM (out<in) paths plus batched Hess
     defer ctx.releasePooled(c_idx_entry);
     {
         const pass = try ctx.beginSecondary();
-        encodeSyrkIndexedBatched(pass, pipes, mx_b.view(), idx_entry.buf, 0, syrk_meta_entry.buf, 0, c_idx_entry.buf, 0, nv);
+        encodeSyrkIndexedBatched(pass, pipes, mx_b.view(), .whole(idx_entry.buf), .whole(syrk_meta_entry.buf), .whole(c_idx_entry.buf), nv);
         try pass.commit().wait();
     }
     const got_idx: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c_idx_entry.buf.bytes()[0 .. nv * K * K * @sizeOf(f32)]));
@@ -3238,11 +3201,11 @@ test "metal_ops: relErr SYRK (out>=in) and GEMM (out<in) paths plus batched Hess
     defer ctx.releasePooled(c_dn_entry);
     {
         const pass = try ctx.beginSecondary();
-        encodeGatherF32(pass, pipes, mx_f.view(), idx_entry.buf, 0, gathered_entry.buf, 0, total_m);
+        encodeGatherF32(pass, pipes, mx_f.view(), .whole(idx_entry.buf), .whole(gathered_entry.buf), total_m);
         barrierIfM3(pass);
-        encodeGemmF32BatchedGu(pass, pipes, gathered_entry.buf, 0, mw_f.entry.buf, 0, g_entry.buf, 0, u_entry.buf, 0, gemm_meta_entry.buf, 0, max_m, N, K, nv);
+        encodeGemmF32BatchedGu(pass, pipes, .whole(gathered_entry.buf), mw_f.gpuSlice(), .whole(g_entry.buf), .whole(u_entry.buf), .whole(gemm_meta_entry.buf), max_m, N, K, nv);
         barrierIfM3(pass);
-        encodeSyrkBatchedAta(pass, pipes, g_entry.buf, 0, syrk_meta_entry.buf, 0, c_dn_entry.buf, 0, N, nv);
+        encodeSyrkBatchedAta(pass, pipes, .whole(g_entry.buf), .whole(syrk_meta_entry.buf), .whole(c_dn_entry.buf), N, nv);
         try pass.commit().wait();
     }
     const got_g: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, g_entry.buf.bytes()[0 .. total_m * N * @sizeOf(f32)]));
@@ -3291,10 +3254,11 @@ test "metal_search_cpu: BF16 GEMM records ragged grids and wide byte offsets wit
     pipes.gemm_bf16_to_f32_nn_batched_gu = .{ .raw = null, .max_threads = 128, .pso_id = 2 };
     const buf: metal.Buffer = .{ .raw = null };
     const off = (1 << 32) + 16;
+    const sl = GpuSlice.at(buf, off);
     for ([_]usize{ 1, 7, 15, 31, 63, 64, 65 }) |m| {
         rec.clear();
-        encodeGemmBf16ToF32(pass, pipes, buf, off, buf, off, buf, off, m, 65, 33);
-        encodeGemmBf16ToF32BatchedGu(pass, pipes, buf, off, buf, off, buf, off, buf, off, buf, off, m, 128, 64, 3);
+        encodeGemmBf16ToF32(pass, pipes, sl, sl, sl, m, 65, 33);
+        encodeGemmBf16ToF32BatchedGu(pass, pipes, sl, sl, sl, sl, sl, m, 128, 64, 3);
         try testing.expectEqual(2, rec.cmds.items.len);
         for (rec.cmds.items, 0..) |cmd, i| {
             try testing.expect(cmd.groups and cmd.group.x == 128);
@@ -3305,4 +3269,40 @@ test "metal_search_cpu: BF16 GEMM records ragged grids and wide byte offsets wit
         }
         for (rec.binds.items) |bind| try testing.expectEqual(off, bind.offset);
     }
+}
+
+test "metal_search_cpu: bento GpuSlice and MatrixBuf layout, offset arithmetic, and MatrixView conversion" {
+    comptime {
+        std.debug.assert(@sizeOf(GpuSlice) >= @sizeOf(metal.Buffer) + @sizeOf(usize));
+        std.debug.assert(@sizeOf(MatrixBuf) >= @sizeOf(GpuSlice) + 2 * @sizeOf(u32));
+        std.debug.assert(@alignOf(GpuSlice) == @max(@alignOf(metal.Buffer), @alignOf(usize)));
+    }
+    const buf: metal.Buffer = .{ .raw = null, .gpu_addr = 0x1000_0000 };
+    const base = GpuSlice.whole(buf);
+    try testing.expectEqual(@as(usize, 0), base.offset);
+    try testing.expectEqual(@as(u64, 0x1000_0000), base.buf.gpu_addr);
+
+    const shifted = base.advance(256).advance(64);
+    try testing.expectEqual(@as(usize, 320), shifted.offset);
+    try testing.expectEqual(buf.gpu_addr, shifted.buf.gpu_addr);
+
+    const mb = MatrixBuf.init(shifted, 128, 64);
+    try testing.expectEqual(@as(u32, 128), mb.rows);
+    try testing.expectEqual(@as(u32, 64), mb.cols);
+    try testing.expectEqual(@as(usize, 128 * 64), mb.numel());
+    try testing.expectEqual(@as(usize, 128 * 64 * 4), mb.byteLen(.f32));
+    try testing.expectEqual(@as(usize, 128 * 64 * 2), mb.byteLen(.bf16));
+
+    const view = mb.toView(.bf16);
+    try testing.expectEqual(@as(usize, 320), view.byte_offset);
+    try testing.expectEqual(@as(usize, 128), view.rows);
+    try testing.expectEqual(@as(usize, 64), view.cols);
+    try testing.expectEqual(DType.bf16, view.dtype);
+    try testing.expectEqual(mb.byteLen(.bf16), view.byteLen());
+
+    const roundtrip = view.matrixBuf();
+    try testing.expectEqual(mb.rows, roundtrip.rows);
+    try testing.expectEqual(mb.cols, roundtrip.cols);
+    try testing.expectEqual(mb.data.offset, roundtrip.data.offset);
+    try testing.expectEqual(mb.data.buf.gpu_addr, roundtrip.data.buf.gpu_addr);
 }
