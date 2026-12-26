@@ -191,8 +191,8 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
     l.setBudget(budgetWithin(room, config));
     config.static_ledger = l;
     const held = b.heldSince();
-    l.open_mount_room = room -| held;
-    l.open_sole_arena = b.held.arena == 0;
+    l.setOpenMountRoom(room -| held);
+    l.setOpenSoleArena(b.held.arena == 0);
     if (l.budget() < room)
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else
@@ -353,10 +353,11 @@ pub fn kvRefusalImpl(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuant
 /// admission, the connection thread's check, the scheduler's hold, a refusal's figures) reads this.
 pub const Reservation = ledger.Reservation;
 
-/// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`) and the media it brings.
-pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
+/// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`), the media it brings,
+/// and whether the request carries an explicit ablation workspace.
+pub fn reservationWithAblation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, ablated: bool) Reservation {
     var r: Reservation = .{ .reach = config.static_ledger.?.terms.?.at(@as(u64, prompt_len) +| max_tokens) };
-    if (bills_policy.isPricingAblation()) r.projection = (if (bills_policy.billingOf(config).ablation_workspace) |f| f(config, prompt_len, max_tokens) else null) orelse std.math.maxInt(u64);
+    if (ablated) r.projection = (if (bills_policy.billingOf(config).ablation_workspace) |f| f(config, prompt_len, max_tokens) else null) orelse std.math.maxInt(u64);
     if (media) |d| {
         const in = request_media.mediaInputs(config, d.images, d.videos);
         var rows: usize = 0;
@@ -366,6 +367,11 @@ pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u3
         if (config.vision_dynamic) r.vision_attach = config.vision_attach_bytes;
     }
     return r;
+}
+
+/// Non-ablated request reservation convenience wrapper.
+pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
+    return reservationWithAblation(config, prompt_len, max_tokens, media, false);
 }
 
 pub const Check = billing_types.StaticCheck;
@@ -383,14 +389,18 @@ pub fn offLedgerMediaFaultImpl(config: *const ModelConfig, media: *const vision_
     return request_media.towerFitFault(config, media.images, media.videos, rows, bills.visionEncodeAvailable(config));
 }
 
-pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
-    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillCheck(config, prompt_len, max_tokens, media);
-    return checkImpl(config, prompt_len, max_tokens, media);
+pub fn checkWithAblation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, ablated: bool) Check {
+    if (comptime split.call_model_load_billing_extern) return engine_call.staticBillCheck(config, prompt_len, max_tokens, media, ablated);
+    return checkImpl(config, prompt_len, max_tokens, media, ablated);
 }
 
-pub fn checkImpl(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
+pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {
+    return checkWithAblation(config, prompt_len, max_tokens, media, false);
+}
+
+pub fn checkImpl(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, ablated: bool) Check {
     const l = config.static_ledger.?;
-    const r = reservation(config, prompt_len, max_tokens, media);
+    const r = reservationWithAblation(config, prompt_len, max_tokens, media, ablated);
     const s = l.snapshot();
     if (ledger.decide(s, r.total()) != .refuse) return .proceed;
     const room = s.roomAfter(.running);
@@ -428,6 +438,18 @@ pub fn protectedParkedBytes(entry: *const model_registry.LoadedModel, protect_id
 /// The scheduler's hold of a pending request on a load on the ledger: its reservation against the room `ledger.decide`
 /// admits it in once evictable parked state is released, excluding parked hot-cache entries currently protected by live
 /// slots (`protect_ids`). Null for a load off the ledger.
+pub fn holdBillProtectingWithAblation(
+    config: *const ModelConfig,
+    model: ?*const model_registry.LoadedModel,
+    prompt_len: usize,
+    max_tokens: u32,
+    media: ?*const vision_queue.DeferredMedia,
+    protect_ids: []const u64,
+    ablated: bool,
+) ?services_mod.MemoryBill {
+    return holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids, ablated);
+}
+
 pub fn holdBillProtecting(
     config: *const ModelConfig,
     model: ?*const model_registry.LoadedModel,
@@ -436,7 +458,7 @@ pub fn holdBillProtecting(
     media: ?*const vision_queue.DeferredMedia,
     protect_ids: []const u64,
 ) ?services_mod.MemoryBill {
-    return holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids);
+    return holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids, false);
 }
 
 pub fn holdBillProtectingImpl(
@@ -446,9 +468,10 @@ pub fn holdBillProtectingImpl(
     max_tokens: u32,
     media: ?*const vision_queue.DeferredMedia,
     protect_ids: []const u64,
+    ablated: bool,
 ) ?services_mod.MemoryBill {
     const l = config.static_ledger orelse return null;
-    const r = reservation(config, prompt_len, max_tokens, media);
+    const r = reservationWithAblation(config, prompt_len, max_tokens, media, ablated);
     const snap = l.snapshot();
     const need = r.additionalNeed(snap);
     const protected = if (model) |m| protectedParkedBytes(m, protect_ids) else 0;
@@ -500,6 +523,7 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
         .media_limits = ask.media_limits,
         .kv = ask.kv,
         .protect_ids = ask.protect_ids,
+        .ablated = ask.ablated,
     });
     left = ask.bytes -| (before -| parkedBytes(entry));
     if (left == 0) return;
@@ -624,9 +648,8 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
     // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
     if (slot.ledger) |held| held.give(l);
     slot.ledger = null;
-    const pricing = bills_policy.priceAblation(@import("../arch/handle.zig").requestAblated(&slot.request));
-    defer bills_policy.setPricingAblation(pricing);
-    const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
+    const ablated = @import("../arch/handle.zig").requestAblated(&slot.request);
+    const r = reservationWithAblation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media, ablated);
     // The parked line as held now: a release is sized from it, so one that lags would leave the request short.
     syncParked(slot.model);
     const s = l.snapshot();
@@ -648,6 +671,7 @@ pub fn admitProtecting(slot: anytype, protect_ids: []const u64) error{PrefillDoe
                 .media_limits = media_rule.limits(),
                 .kv = slot.cache.config,
                 .protect_ids = protect_ids,
+                .ablated = ablated,
             });
             syncParked(slot.model);
             const after = l.snapshot();

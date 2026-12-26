@@ -25,6 +25,7 @@ pub const CheckpointPlan = struct {
     keep: u32 = 0,
     released: bool = false,
     thought: bool = false,
+    ablated: bool = false,
 };
 
 /// Prefill memory accounting figures reported by admission pricing hooks.
@@ -67,6 +68,7 @@ pub const AdmissionNumbersFn = *const fn (
     kv_cfg: *const trunk.KVQuantConfig,
     unchunked_prefill: bool,
     enable_mtp: bool,
+    ablated: bool,
     out: *MemoryBill,
 ) callconv(.c) void;
 
@@ -170,10 +172,16 @@ pub const AdmissionHooks = struct {
         }.call;
     }
 
-    pub fn wrapNumbers(comptime f: fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, bool) MemoryBill) AdmissionNumbersFn {
+    pub fn wrapNumbers(comptime f: anytype) AdmissionNumbersFn {
+        const param_count = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+        comptime std.debug.assert(param_count == 6 or param_count == 7);
         return struct {
-            fn call(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: *const trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool, out: *MemoryBill) callconv(.c) void {
-                out.* = f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, enable_mtp);
+            fn call(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: *const trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool, ablated: bool, out: *MemoryBill) callconv(.c) void {
+                if (comptime param_count == 7) {
+                    out.* = f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, enable_mtp, ablated);
+                } else {
+                    out.* = f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, enable_mtp);
+                }
             }
         }.call;
     }
@@ -522,9 +530,9 @@ test "services withDefaults preserves overrides and backfills nulls" {
     const dense = trunk.KVQuantConfig.dense;
     const empty_cp: CheckpointPlan = .{};
     try std.testing.expect(!merged.admission.fits.?(&cfg, 1, 64, &dense, false, 0, 0, false, false, &empty_cp));
-    try std.testing.expectEqual(@as(u32, 512), merged.admission.request_chunk.?(&cfg, 1, 64, &dense, false, 0, 0, false, false));
+    try std.testing.expectEqual(@as(u32, 512), merged.admission.request_chunk.?(&cfg, 1, 64, &dense, false, 0, 0, false, false, false));
     var bill: MemoryBill = undefined;
-    merged.admission.numbers.?(&cfg, 1, 64, &dense, false, false, &bill);
+    merged.admission.numbers.?(&cfg, 1, 64, &dense, false, false, false, &bill);
     try std.testing.expectEqual(@as(u64, 100), bill.needed);
     try std.testing.expect(merged.shutdownRequested());
     default_shutdown.store(false, .release);

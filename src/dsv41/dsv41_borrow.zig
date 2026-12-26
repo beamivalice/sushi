@@ -24,15 +24,18 @@ const Headroom = @import("../billing/policy.zig").Headroom;
 pub var forward_need: u64 = 0;
 
 const forward_bill = @import("dsv41_bill.zig");
-const policy = @import("../billing/policy.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 /// The widest verify block: up to it a forward is a decode forward, whose cap admission always reserves.
 pub const verify_rows = cfg_mod.verify_rows;
 
 /// What a prefill-width forward must find free before it runs: the most it may allocate on Sushi Cooler.
+pub fn prefillNeedWith(c: *const Config, rows: u64, seq: u64, ablated: bool) u64 {
+    return forward_bill.forwardCapWith(c, rows, seq, ablated);
+}
+
 pub fn prefillNeed(c: *const Config, rows: u64, seq: u64) u64 {
-    return forward_bill.forwardCapWith(c, rows, seq, policy.isPricingAblation());
+    return prefillNeedWith(c, rows, seq, false);
 }
 
 /// The RAM-wide pool cap, installed by the server. Unset (tests, `sushi kld`), vision encode caps are not moved.
@@ -67,28 +70,44 @@ pub fn keepsScales(config: *const ModelConfig) bool {
 }
 
 /// What the engine of our own may hold during a decode-width forward at `seq`.
+pub fn ownCapWith(c: *const Config, seq: u64, ablated: bool) u64 {
+    return forward_bill.forwardCapWith(c, verify_rows, seq, ablated);
+}
+
 pub fn ownCap(c: *const Config, seq: u64) u64 {
-    return forward_bill.forwardCapWith(c, verify_rows, seq, policy.isPricingAblation());
+    return ownCapWith(c, seq, false);
 }
 
 /// Installs the Cooler engine pool budget for a forward of `rows` ending at `seq`.
-pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+pub fn enterForwardWith(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
     if (!arch_config.isOf(config, "dsv41")) return;
-    ops.set_own(ownBudget(forwardCapFor(rows, seq, c)));
+    ops.set_own(ownBudget(forwardCapForWith(rows, seq, c, ablated)));
+}
+
+pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterForwardWith(rows, seq, config, c, ops, false);
 }
 
 /// `enterForward` of a joined decode forward, a row per request at `seqs`: its cap is `Config.joinedCap`.
-pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+pub fn enterRowsWith(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
     if (!arch_config.isOf(config, "dsv41")) return;
-    const cap = forward_bill.joinedCapWith(c, seqs, policy.isPricingAblation());
+    const cap = forward_bill.joinedCapWith(c, seqs, ablated);
     ops.set_own(ownBudget(cap));
 }
 
+pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterRowsWith(seqs, config, c, ops, false);
+}
+
 /// `enterRows` for a joined multi-row verify/decode forward where request `i` runs `rows[i]` tokens ending at `seqs[i]`.
-pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+pub fn enterGroupRowsWith(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
     if (!arch_config.isOf(config, "dsv41")) return;
-    const cap = forward_bill.joinedGroupsCapWith(c, rows, seqs, policy.isPricingAblation());
+    const cap = forward_bill.joinedGroupsCapWith(c, rows, seqs, ablated);
     ops.set_own(ownBudget(cap));
+}
+
+pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterGroupRowsWith(rows, seqs, config, c, ops, false);
 }
 
 /// Released pools are a lease of the request whose prefill-width forwards run over them (`Model.lessee`): only its own
@@ -130,26 +149,24 @@ pub const Lease = struct {
 
 /// `beforeForward` of a joined decode forward (`enterRows`).
 pub fn beforeRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, seqs: []const u64, lease: Lease) !void {
-    const previous = policy.priceAblation(lease.ablated());
-    defer policy.setPricingAblation(previous);
+    const ablated = lease.ablated();
     try engine.healReleased();
-    enterRows(seqs, config, c, cooler_ops);
+    enterRowsWith(seqs, config, c, cooler_ops, ablated);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, forward_bill.joinedCapWith(c, seqs, policy.isPricingAblation()));
+    return restore(engine, config, headroom, forward_bill.joinedCapWith(c, seqs, ablated));
 }
 
 /// `beforeRowsForward` for a joined multi-row verify/decode forward (`enterGroupRows`).
 pub fn beforeGroupRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: []const u64, seqs: []const u64, lease: Lease) !void {
-    const previous = policy.priceAblation(lease.ablated());
-    defer policy.setPricingAblation(previous);
+    const ablated = lease.ablated();
     try engine.healReleased();
-    enterGroupRows(rows, seqs, config, c, cooler_ops);
+    enterGroupRowsWith(rows, seqs, config, c, cooler_ops, ablated);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, forward_bill.joinedGroupsCapWith(c, rows, seqs, policy.isPricingAblation()));
+    return restore(engine, config, headroom, forward_bill.joinedGroupsCapWith(c, rows, seqs, ablated));
 }
 
 /// The engine's budget of a forward that bills `bytes`; the warm's, which `endWarm` lifts, while it runs.
@@ -199,8 +216,12 @@ pub fn endWarm() void {
 }
 
 /// A wide chunk on the engine takes the whole cap its bill reserves; decode-width takes `ownCap`.
+fn forwardCapForWith(rows: u64, seq: u64, c: *const Config, ablated: bool) u64 {
+    return if (rows > verify_rows) prefillNeedWith(c, rows, seq, ablated) else ownCapWith(c, seq, ablated);
+}
+
 fn forwardCapFor(rows: u64, seq: u64, c: *const Config) u64 {
-    return if (rows > verify_rows) prefillNeed(c, rows, seq) else ownCap(c, seq);
+    return forwardCapForWith(rows, seq, c, false);
 }
 
 /// Whether an image encode on the engine runs under its bill (`enterVision`).
@@ -280,18 +301,17 @@ pub fn releaseCount(pools: []const u64, need: u64, headroom: u64) ?usize {
 /// working set, the pools' lessee's alone (`Lease`).
 /// `rest`: the prompt tokens the prefill runs after this forward (`ForwardCtx.prefill_rest`), 0 past it.
 pub fn beforeForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: u64, seq: u64, rest: u64, lease: Lease) !void {
-    const previous = policy.priceAblation(lease.ablated());
-    defer policy.setPricingAblation(previous);
+    const ablated = lease.ablated();
     try engine.healReleased();
-    enterForward(rows, seq, config, c, cooler_ops);
+    enterForwardWith(rows, seq, config, c, cooler_ops, ablated);
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (rows <= verify_rows) {
         if (!lease.readsBack()) return;
-        return restore(engine, config, headroom, prefillNeed(c, rows, seq));
+        return restore(engine, config, headroom, prefillNeedWith(c, rows, seq, ablated));
     }
     defer lease.take(engine);
-    const need = prefillNeed(c, rows, seq);
+    const need = prefillNeedWith(c, rows, seq, ablated);
     forward_need = need;
     if (headroom(config).forNeed(need) >= need) return;
     _ = mlx.mlx_clear_cache();

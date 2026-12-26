@@ -768,13 +768,75 @@ test "Ledger isolates read-mostly sealed admission terms from mutable seqlock co
     const mut_base = @offsetOf(Ledger, "mut");
     const sealed_line = @offsetOf(Ledger, "terms") / cl;
     // All read-mostly sealed fields stay compactly packed on a single cache line.
-    inline for (.{ "terms", "context", "model_bill_bytes", "served_context", "window", "floor" }) |sealed_field| {
+    inline for (.{ "terms", "context", "phase" }) |sealed_field| {
         try t.expectEqual(sealed_line, @offsetOf(Ledger, sealed_field) / cl);
     }
+    try t.expect(@sizeOf(Ledger) - @offsetOf(Ledger, "terms") <= cl);
     // No mutable seqlock field shares that cache line.
     inline for (.{ "seq", "limit", "total", "high", "by_line", "seen", "live_seen", "unseen", "held_whole" }) |mut_field| {
         try t.expect(sealed_line != (mut_base + @offsetOf(Ledger.Mutable, mut_field)) / cl);
     }
+}
+
+test "Ledger open/sealed phase union enforces unsealed non-cedability and RequestLease idempotent release" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    defer l.letGo();
+
+    const terms: RequestTerms = .{ .per_token = 10, .fixed = 500 };
+    l.terms = terms;
+    l.setBudget(100_000);
+    l.setOpenRoom(40_000);
+    l.setOpenMountRoom(45_000);
+    l.setOpenSoleArena(true);
+
+    // Open phase: open rooms visible, sealed queries zero/maxInt, cede refuses.
+    try t.expect(!l.isSealed());
+    try t.expectEqual(@as(?u64, 40_000), l.openRoom());
+    try t.expectEqual(@as(?u64, 45_000), l.openMountRoom());
+    try t.expect(l.openSoleArena());
+    try t.expectEqual(@as(u64, 0), l.modelBillBytes());
+    try t.expectEqual(@as(u32, 0), l.servedContext());
+    try t.expectEqual(@as(u64, std.math.maxInt(u64)), l.floorBytes());
+    try t.expectEqual(@as(u64, 0), l.cedableNow());
+    try t.expectEqual(@as(u64, 0), l.cede(10_000));
+
+    // RequestLease: over-budget leaves 0 held, active release returns bytes once, repeat release is an idempotent no-op.
+    var why: Refusal = undefined;
+    try expectError(error.OverBudget, ledger.RequestLease.acquire(&l, .state, 200_000, &why));
+    try t.expectEqual(@as(u64, 0), l.of(.state));
+
+    var lease = try ledger.RequestLease.acquire(&l, .state, 20_000, &why);
+    try t.expect(lease.isActive());
+    try t.expectEqual(@as(u64, 20_000), l.of(.state));
+    lease.release(&l);
+    try t.expect(!lease.isActive());
+    try t.expectEqual(@as(u64, 0), l.of(.state));
+    // Double-release must not underflow or decrement again.
+    lease.release(&l);
+    try t.expectEqual(@as(u64, 0), l.releaseUnderflows());
+
+    // Seal transitions open -> sealed: open rooms disappear, sole_arena preserved, floor/cede active.
+    try l.reserve(.weights, 40_000, null);
+    l.context.store(5_950, .release);
+    l.sealFloor(40_000, 2_000, 10_000, 60_500);
+    try t.expect(l.isSealed());
+    try t.expectEqual(@as(?u64, null), l.openRoom());
+    try t.expectEqual(@as(?u64, null), l.openMountRoom());
+    try t.expect(l.openSoleArena());
+    try t.expectEqual(@as(u64, 40_000), l.modelBillBytes());
+    try t.expectEqual(@as(u32, 2_000), l.servedContext());
+    try t.expectEqual(@as(u32, 10_000), l.windowTokens());
+    try t.expectEqual(@as(u64, 60_500), l.floorBytes());
+    try t.expectEqual(@as(u64, 10_000), l.cede(10_000));
+    try t.expectEqual(@as(u64, 90_000), l.budget());
+
+    // letGo resets atomically back to .open.
+    l.letGo();
+    try t.expect(!l.isSealed());
+    try t.expectEqual(@as(u64, 0), l.modelBillBytes());
+    try t.expectEqual(@as(u32, 0), l.servedContext());
+    try t.expectEqual(@as(u64, std.math.maxInt(u64)), l.floorBytes());
 }
 
 // Splithunt Round-2 RED test attacking #1094 (`Ledger.decide` vs `Ledger.reserveMany` parity):

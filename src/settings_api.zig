@@ -1208,7 +1208,7 @@ fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?Strea
     if (!c.expert_streaming) return null;
     if (c.static_ledger) |l| {
         const snap = l.snapshot();
-        const aliased_credit = if (c.tail_alias_wide_arena and bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
+        const aliased_credit = if (c.tail_alias_wide_arena and bills_ledger.tailAliasesWideArena(c) and l.openSoleArena()) c.expert_cache_bytes -| snap.of(.slots) else 0;
         const total_budget_bytes = snap.budget;
         const weights_cache_bytes = @min(total_budget_bytes, snap.of(.weights) +| snap.of(.slots) +| aliased_credit);
         return .{
@@ -2043,7 +2043,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 x.config.pinned_context = c.pinned_context;
             }
             if (c.static_ledger) |l| if (l.terms) |terms| {
-                const model_bill = l.model_bill_bytes.load(.acquire);
+                const model_bill = l.modelBillBytes();
                 const budget = l.budget();
                 const sc = static_bill.sealContext(c, budget -| model_bill, terms);
                 if (sc.ctx.tokens > 0 and sc.ctx.tokens <= sc.fits) {
@@ -2062,7 +2062,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 const old_reach = bills_ledger.recordReach(c);
                 var probe = c.snapshot();
                 probe.overrides.ctx = new_ctx;
-                const model_bill = l.model_bill_bytes.load(.acquire);
+                const model_bill = l.modelBillBytes();
                 const budget = l.budget();
                 const sc = static_bill.sealContext(&probe, budget -| model_bill, terms);
                 if (sc.ctx.tokens == 0 or sc.ctx.tokens > sc.fits or sc.ctx.tokens > old_reach) continue;
@@ -2517,10 +2517,10 @@ pub fn applyModelEditsOnEntryWithResolver(
                 hc.session_floor = if (c.static_ledger != null) new_conc else 1;
             }
             if (c.static_ledger) |l| if (l.terms) |terms| {
-                const model_bill = l.model_bill_bytes.load(.acquire);
-                const served = l.served_context.load(.acquire);
+                const model_bill = l.modelBillBytes();
+                const served = l.servedContext();
                 const floor = static_bill.sealFloorBytes(c, l.budget(), model_bill, terms, served);
-                l.sealFloor(model_bill, served, l.window.load(.acquire), floor);
+                l.sealFloor(model_bill, served, l.windowTokens(), floor);
             };
             out.applied += 1;
         } else if (eql(u8, e.key, "loop_depth")) {
@@ -4705,7 +4705,7 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         var led: ledger_mod.Ledger = .{};
         led.setBudget(60 * GiB);
         try led.reserveMany(&.{ .{ .weights, 20 * GiB }, .{ .slots, 10 * GiB } }, null);
-        led.open_sole_arena = true;
+        led.setOpenSoleArena(true);
 
         var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
         cfg.num_hidden_layers = 4;
@@ -4735,7 +4735,7 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         try testing.expectEqual(30 * GiB, sp_unaliased.serving_bytes);
         cfg.tail_alias_wide_arena = true;
 
-        led.open_sole_arena = false;
+        led.setOpenSoleArena(false);
         const sp_shared = streamingPlanFor(&cfg, 30 * GiB).?;
         // No aliased_credit when open_sole_arena == false: weights (20 GiB) + slots (10 GiB) = 30 GiB
         try testing.expectEqual(30 * GiB, sp_shared.weights_cache_bytes);
@@ -5968,7 +5968,7 @@ test "settings api: writeSpec emits reaches_load=false for non-load keys and app
     try testing.expectEqual(@as(?u32, 4096), cfg.overrides.max_tokens);
     try testing.expectEqual(@as(u64, 32768), cfg.max_kv_tokens);
     try testing.expectEqual(@as(u32, 16384), cfg.overrides.ctx);
-    try testing.expectEqual(@as(u32, 16384), ledger.served_context.load(.acquire));
+    try testing.expectEqual(@as(u32, 16384), ledger.servedContext());
     try testing.expectEqual(@as(?u32, 4096), cfg.overrides.prefill_chunk_max);
     try testing.expectEqual(@as(?u32, 15), cfg.overrides.prefix_cache_mem_tenths);
     try testing.expectEqual(@as(u64, 15 * (1 << 30) / 10), entry.prefix_cache.?.max_kv_bytes);

@@ -1233,7 +1233,7 @@ pub fn releaseParked(entry: LoadedView, ask: sched.ParkedAsk) void {
     const m = dsv41_state.modelOf(xfm) orelse return;
     if (m.serves_rows) {
         const hc = entry.prefix_cache orelse return;
-        const freed = if (@import("../billing/policy.zig").isPricingAblation())
+        const freed = if (ask.ablated)
             dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
         else
             dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);

@@ -705,3 +705,67 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
     l.restoreCeded(cede.given);
 }
+
+test "billing: explicit ablated bool replaces pricing_ablation_tls and BillingEnv evaluates purely" {
+    const bills_policy = @import("policy.zig");
+    const runtime_cells = @import("../runtime_cells.zig");
+    const trunk = @import("../trunk.zig");
+    comptime {
+        std.debug.assert(!@hasDecl(runtime_cells, "pricing_ablation_tls"));
+        std.debug.assert(!@hasDecl(bills_policy, "priceAblation"));
+        std.debug.assert(!@hasDecl(bills_policy, "setPricingAblation"));
+        std.debug.assert(!@hasDecl(bills_policy, "isPricingAblation"));
+    }
+
+    // 1. Explicit `ablated` parameter in `static_bill.reservationWithAblation` / `checkWithAblation` /
+    //    `holdBillProtectingWithAblation` bills the ablation workspace strictly when `ablated == true`.
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(200 * mb);
+    try l.reserve(.weights, 80 * mb, null);
+    l.terms = .{ .per_token = 1 * mb, .fixed = 10 * mb, .ablation_workspace = 50 * mb };
+    l.context.store(120, .release);
+
+    var cfg = ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 65536 };
+    cfg.static_ledger = &l;
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.prefix_cache = null;
+    lm.vision_encoder = null;
+
+    // 60 tokens -> normal bill = 10M + 60M = 70M (fits 120M room); ablated = 70M + 50M = 120M (exact fit);
+    // 65 tokens -> normal bill = 75M (fits), ablated = 125M (refuses 120M room!).
+    try testing.expectEqual(@as(?u64, 75 * mb), static_bill.reservationWithAblation(&cfg, 65, 0, null, false));
+    try testing.expectEqual(@as(?u64, 125 * mb), static_bill.reservationWithAblation(&cfg, 65, 0, null, true));
+    try testing.expect(static_bill.checkWithAblation(&cfg, 65, 0, null, false) == null);
+    try testing.expect(static_bill.checkWithAblation(&cfg, 65, 0, null, true) != null);
+
+    const normal_hold = static_bill.holdBillProtectingWithAblation(&cfg, &lm, 65, 0, null, &.{}, false).?;
+    const ablated_hold = static_bill.holdBillProtectingWithAblation(&cfg, &lm, 65, 0, null, &.{}, true).?;
+    try testing.expectEqual(@as(u64, 75 * mb), normal_hold.needed);
+    try testing.expectEqual(@as(u64, 125 * mb), ablated_hold.needed);
+    try testing.expectEqual(normal_hold.available, ablated_hold.available);
+
+    // 2. Pure `BillingEnv` evaluation ignores ambient process globals.
+    const env: bills_policy.BillingEnv = .{
+        .ctx_size = 16384,
+        .kv_quant_flag = trunk.KVQuantConfig.affine(4),
+        .mtp_flag = false,
+        .margin_bytes = 256 * mb,
+        .resolve_env = .{
+            .prefill_chunk_max = 2048,
+            .prefill_chunk_min = 512,
+            .total_mem_bytes = 64 * (@as(u64, 1) << 30),
+        },
+    };
+    var dense_cfg = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 65536 };
+    try testing.expectEqual(@as(u32, 16384), bills_policy.manualContextEnv(&dense_cfg, env));
+    try testing.expectEqual(@as(u64, 4), bills_policy.defaultKvBitsEnv(&dense_cfg, env));
+    try testing.expect(!bills_policy.mtpHeadDefaultOnEnv(&dense_cfg, env));
+    var bbuf: [256]u8 = undefined;
+    const b = bills_ledger.prefillChunkBoundsEnv(&bbuf, &dense_cfg, env).bounds;
+    try testing.expectEqual(@as(u32, 512), b.min);
+    try testing.expectEqual(@as(u32, 2048), b.max);
+    const expected_beside = 256 * mb + bills_policy.heldPointsBill(&dense_cfg) + bills_policy.hostOverheadBytes(&dense_cfg) + 128 * mb;
+    try testing.expectEqual(expected_beside, bills_ledger.ledgerBesideLoadBytesForEnv(&dense_cfg, 128 * mb, env));
+}

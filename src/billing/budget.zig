@@ -110,13 +110,23 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
 /// off-ledger; 0 when dynamic vision is off. Enforced as `@max(serving_floor, vision_transient_floor)` so normal
 /// serving budgets convert 100% of freed tower GB into extra expert cache slots while tight boxes hold back the shortfall.
 pub fn visionTransientFloorBytes(config: *const model_mod.ModelConfig) u64 {
+    return visionTransientFloorBytesImpl(config, null);
+}
+
+/// Pure `BillingEnv` variant of `visionTransientFloorBytes`.
+pub fn visionTransientFloorBytesEnv(config: *const model_mod.ModelConfig, env: bills_policy.BillingEnv) u64 {
+    return visionTransientFloorBytesImpl(config, env);
+}
+
+fn visionTransientFloorBytesImpl(config: *const model_mod.ModelConfig, env_opt: ?bills_policy.BillingEnv) u64 {
     if (!config.vision_dynamic or config.vision_attach_bytes == 0) return 0;
     const min_img_tokens: u64 = @max(@as(u64, 512), @as(u64, arch_media.maxImageRows(arch_media.preproc(config))) +| 256);
-    const min_img_state: u64 = if (bills_ledger.ledgerRequestBeforeLoad(config, min_img_tokens)) |bill|
+    const min_img_state: u64 = if (if (env_opt) |env| bills_ledger.ledgerRequestBeforeLoadEnv(config, min_img_tokens, env) else bills_ledger.ledgerRequestBeforeLoad(config, min_img_tokens)) |bill|
         bill
     else blk: {
-        const kv_bits = bills_policy.defaultKvBits(config);
-        break :blk bills_policy.sessionBytesPerToken(config, kv_bits) *| min_img_tokens +| bills_policy.slotRingBytes(config, kv_bits);
+        const kv_bits = if (env_opt) |env| bills_policy.defaultKvBitsEnv(config, env) else bills_policy.defaultKvBits(config);
+        const sess = if (env_opt) |env| bills_policy.sessionBytesPerTokenEnv(config, kv_bits, env) else bills_policy.sessionBytesPerToken(config, kv_bits);
+        break :blk sess *| min_img_tokens +| bills_policy.slotRingBytes(config, kv_bits);
     };
     if (bills_ledger.ledgerArch(config)) {
         return config.vision_attach_bytes +| min_img_state;
@@ -137,11 +147,23 @@ fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
     return @max(base_serving, visionTransientFloorBytes(config)) +| config.kv_offload_slab_bytes;
 }
 
+fn expertStreamingBesideLoadBytesEnv(config: *const model_mod.ModelConfig, env: bills_policy.BillingEnv) u64 {
+    const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_policy.warmFloorChunkBytesEnv(config, env);
+    const base_serving = @max(@max(bills_ledger.expertStreamingServingBytesEnv(config, env), warm), config.expert_vision_encode_bytes);
+    return @max(base_serving, visionTransientFloorBytesEnv(config, env)) +| config.kv_offload_slab_bytes;
+}
+
 /// What a streamed load holds beside its ssd budget: the planned KV, its largest image encode under `--vision`,
 /// any dynamic-vision transient floor, and the static KV-offload slab pool (`kv_offload_slab_bytes`) when active.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
     const base_serving = bills_ledger.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
     return @max(base_serving, visionTransientFloorBytes(config)) +| config.kv_offload_slab_bytes;
+}
+
+/// Pure `BillingEnv` variant of `expertStreamingBesideBudgetBytes`.
+pub fn expertStreamingBesideBudgetBytesEnv(config: *const model_mod.ModelConfig, env: bills_policy.BillingEnv) u64 {
+    const base_serving = bills_ledger.expertStreamingPlannedKvBytesEnv(config, env) +| config.expert_vision_encode_bytes;
+    return @max(base_serving, visionTransientFloorBytesEnv(config, env)) +| config.kv_offload_slab_bytes;
 }
 
 pub const ExpertCacheRefusal = struct {
@@ -208,6 +230,12 @@ pub fn expertCacheFitForLoad(config: *const model_mod.ModelConfig, resident_byte
 pub fn expertStreamingFitNeed(config: *const model_mod.ModelConfig, active_mem: u64, resident_bytes: u64) u64 {
     return active_mem +| resident_bytes +| config.expert_cache_bytes +| config.expert_bounce_bytes +|
         bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytes(config);
+}
+
+/// Pure `BillingEnv` variant of `expertStreamingFitNeed`.
+pub fn expertStreamingFitNeedEnv(config: *const model_mod.ModelConfig, active_mem: u64, resident_bytes: u64, env: bills_policy.BillingEnv) u64 {
+    return active_mem +| resident_bytes +| config.expert_cache_bytes +| config.expert_bounce_bytes +|
+        bills_policy.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytesEnv(config, env);
 }
 
 pub fn expertStreamingConfigFits(config: *const model_mod.ModelConfig, ceiling: u64, active_mem: u64, resident_bytes: u64) bool {
@@ -361,6 +389,8 @@ pub const SsdBudgetChoice = struct {
 pub const SolveConstraints = struct {
     max_weights_bytes: ?u64 = null,
     machine_room_bytes: ?u64 = null,
+    /// Optional explicit billing environment (null = snapshot live process globals).
+    env: ?bills_policy.BillingEnv = null,
 };
 
 /// Resolve composable total-memory (`M`) and weight-cap (`W`) budgets across CLI flags and model-settings.json.
@@ -1262,22 +1292,23 @@ pub fn evaluateWeightsBudgetWith(
     const led = plan.resolved.ledger orelse return null;
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan, weights_budget_bytes);
+    const env = constraints.env orelse bills_policy.BillingEnv.fromProcess();
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     const weights = resident +| beside_drafter;
-    const budget_need = weights_budget_bytes +| expertStreamingBesideBudgetBytes(&planned);
-    const fit_need = expertStreamingFitNeed(&planned, 0, resident);
-    const preflight_need = bills_ledger.loadRequirementBytes(&planned, weights, mtp_on, 0);
+    const budget_need = weights_budget_bytes +| expertStreamingBesideBudgetBytesEnv(&planned, env);
+    const fit_need = expertStreamingFitNeedEnv(&planned, 0, resident, env);
+    const preflight_need = bills_ledger.loadRequirementBytesEnv(&planned, weights, mtp_on, 0, env);
     const is_ledger = bills_ledger.ledgerArch(&planned);
-    const reserved_c: u32 = if (is_ledger) bills_ledger.streamedLedgerArenaChunk(&planned) else 0;
+    const reserved_c: u32 = if (is_ledger) bills_ledger.streamedLedgerArenaChunkEnv(&planned, env) else 0;
     var reserved_arena_bytes: u64 = 0;
     const cooler: u64 = if (is_ledger) blk: {
-        var arena_bytes = bills_ledger.ledgerArenaFloorBytesForChunk(&planned, reserved_c);
+        var arena_bytes = bills_ledger.ledgerArenaFloorBytesForChunkEnv(&planned, reserved_c, env);
         if (constraints.machine_room_bytes) |room| {
             if (bills_ledger.canTailAliasNow(&planned)) {
-                const kv = bills_policy.defaultKvBits(&planned);
+                const kv = bills_policy.defaultKvBitsEnv(&planned, env);
                 // Guard the reserved chunk rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min`
                 // asks higher) against tail-alias mount-room inversions as M approaches `room`.
-                const unaliased_arena = bills_policy.warmChunkPeakBytes(&planned, kv, reserved_c);
+                const unaliased_arena = bills_policy.warmChunkPeakBytesEnv(&planned, kv, reserved_c, env);
                 const est_open_mount_room = room -| weights_budget_bytes -| planned.kv_offload_slab_bytes;
                 if (unaliased_arena > est_open_mount_room) {
                     arena_bytes = @max(arena_bytes, unaliased_arena);
@@ -1285,21 +1316,21 @@ pub fn evaluateWeightsBudgetWith(
             }
         }
         reserved_arena_bytes = arena_bytes;
-        break :blk bills_ledger.ledgerBesideLoadBytesFor(&planned, arena_bytes);
+        break :blk bills_ledger.ledgerBesideLoadBytesForEnv(&planned, arena_bytes, env);
     } else 0;
     const off_ledger_chunk: u32 = if (!is_ledger and planned.expert_streaming)
-        bills_ledger.streamedOffLedgerArenaChunk(&planned)
+        bills_ledger.streamedOffLedgerArenaChunkEnv(&planned, env)
     else
         0;
     const off_ledger_delta: u64 = if (off_ledger_chunk > 0) blk: {
         var bbuf: [256]u8 = undefined;
-        const billed_base: u32 = switch (bills_ledger.prefillChunkBounds(&bbuf, &planned)) {
-            .bounds => |b| bills_ledger.perRequestFloorWidth(&planned) orelse (if (b.max_given) b.max else b.min),
+        const billed_base: u32 = switch (bills_ledger.prefillChunkBoundsEnv(&bbuf, &planned, env)) {
+            .bounds => |b| bills_ledger.perRequestFloorWidthEnv(&planned, env) orelse (if (b.max_given) b.max else b.min),
             .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
         };
         if (off_ledger_chunk <= billed_base) break :blk 0;
-        const kv = bills_policy.defaultKvBits(&planned);
-        break :blk bills_policy.warmChunkPeakBytes(&planned, kv, off_ledger_chunk) -| bills_policy.warmChunkPeakBytes(&planned, kv, billed_base);
+        const kv = bills_policy.defaultKvBitsEnv(&planned, env);
+        break :blk bills_policy.warmChunkPeakBytesEnv(&planned, kv, off_ledger_chunk, env) -| bills_policy.warmChunkPeakBytesEnv(&planned, kv, billed_base, env);
     } else 0;
     const reserved_chunk: u32 = if (is_ledger)
         reserved_c
@@ -1351,13 +1382,16 @@ fn fitResidentKvSlabForBudget(
     mtp_on: bool,
     constraints: SolveConstraints,
 ) ?TotalMemoryEval {
-    const floor = arch_kv_offload.minSlabPool(&pack.streamed, @intCast(bills_policy.defaultKvBits(&pack.streamed))) orelse return null;
+    const env = constraints.env orelse bills_policy.BillingEnv.fromProcess();
+    var pinned_constraints = constraints;
+    pinned_constraints.env = env;
+    const floor = arch_kv_offload.minSlabPool(&pack.streamed, @intCast(bills_policy.defaultKvBitsEnv(&pack.streamed, env))) orelse return null;
     const planned_slab = pack.streamed.kv_offload_slab_bytes;
     if (planned_slab <= floor.min_bytes) return null;
 
     var probe = pack.*;
     probe.streamed.kv_offload_slab_bytes = floor.min_bytes;
-    const min_ev = evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, constraints) orelse return null;
+    const min_ev = evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, pinned_constraints) orelse return null;
     if (min_ev.breakdown.total_need_bytes > total_budget_bytes) return null;
 
     var lo: u64 = floor.min_bytes / floor.page_bytes;
@@ -1366,7 +1400,7 @@ fn fitResidentKvSlabForBudget(
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
         probe.streamed.kv_offload_slab_bytes = mid * floor.page_bytes;
-        if (evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, constraints)) |ev| {
+        if (evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, pinned_constraints)) |ev| {
             if (ev.breakdown.total_need_bytes <= total_budget_bytes) {
                 lo = mid;
                 best = ev;
@@ -1378,7 +1412,7 @@ fn fitResidentKvSlabForBudget(
     const target_slab = cappedResidentKvSlab(lo * floor.page_bytes, floor.min_bytes, floor.page_bytes);
     if (target_slab < lo * floor.page_bytes) {
         probe.streamed.kv_offload_slab_bytes = target_slab;
-        if (evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, constraints)) |ev| {
+        if (evaluateWeightsBudgetWith(&probe, w_resident, vision, beside_drafter, mtp_on, pinned_constraints)) |ev| {
             if (ev.breakdown.total_need_bytes <= total_budget_bytes) return ev;
         }
     }
@@ -1395,8 +1429,11 @@ pub fn solveMemoryBudgetForPackWith(
     vision: bool,
     beside_drafter: u64,
     mtp_on: bool,
-    constraints: SolveConstraints,
+    constraints_in: SolveConstraints,
 ) !TotalMemorySolve {
+    const env = constraints_in.env orelse bills_policy.BillingEnv.fromProcess();
+    var constraints = constraints_in;
+    constraints.env = env;
     const layers = std.math.cast(u16, pack.streamed.expertLayerCount()) orelse return error.InvalidExpertGeometry;
     const experts = std.math.cast(u16, pack.streamed.keptExperts()) orelse return error.InvalidExpertGeometry;
     const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
@@ -1501,7 +1538,7 @@ pub fn solveMemoryBudgetForPackWith(
                 }
             }
             if (!best.breakdown.resident and bills_ledger.ledgerArch(&best.config)) {
-                const floor_min: u32 = switch (settings_resolve.chunkBounds(&best.config)) {
+                const floor_min: u32 = switch (settings_resolve.chunkBoundsWith(&best.config, env.resolve_env)) {
                     .bounds => |b| b.min,
                     .refused => bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
                 };
@@ -1509,7 +1546,7 @@ pub fn solveMemoryBudgetForPackWith(
                     var s_floor: u64 = best.breakdown.slots_per_layer;
                     while (s_floor < max_slots) : (s_floor += 1) {
                         const probe_ev = evaluateWeightsBudgetWith(pack, fixed +| ladder.bytes(s_floor + 1), vision, beside_drafter, mtp_on, constraints) orelse break;
-                        const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_policy.warmFloorChunkBytes(&probe_ev.config));
+                        const floor_cooler = bills_ledger.ledgerBesideLoadBytesForEnv(&probe_ev.config, bills_policy.warmFloorChunkBytesEnv(&probe_ev.config, env), env);
                         const bare_dearest = @max(probe_ev.breakdown.budget_need_bytes, @max(probe_ev.breakdown.fit_need_bytes, probe_ev.breakdown.preflight_need_bytes));
                         if (bare_dearest +| floor_cooler > total_budget_bytes) break;
                     }

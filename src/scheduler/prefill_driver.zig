@@ -948,15 +948,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
         pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
-            const split_mod = @import("../unit_split.zig");
-            const previous_ablation = if (comptime split_mod.call_model_load_billing_extern)
-                @import("../billing/engine_call.zig").billingPriceAblation(slot.ablated)
-            else
-                @import("module_root").model_load_billing_backend.billing_policy.priceAblation(slot.ablated);
-            defer if (comptime split_mod.call_model_load_billing_extern)
-                @import("../billing/engine_call.zig").billingSetPricingAblation(previous_ablation)
-            else
-                @import("module_root").model_load_billing_backend.billing_policy.setPricingAblation(previous_ablation);
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
@@ -1295,6 +1286,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                             .keep = if (slot.facts.bills_checkpoints and cp_stride > 0) cp_max else 0,
                             .released = checkpointsRelease(slot, slot.full_prompt.len - hot_matched),
                             .thought = thoughtPointWanted(slot, cp_stride > 0),
+                            .ablated = slot.ablated,
                         },
                         .fits = fits_fn,
                     };
@@ -1315,7 +1307,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     };
                     if (!fits) {
                         if (host.admission.request_chunk) |pick_pre| {
-                            admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, &slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                            admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, &slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, slot.ablated);
                         }
                         var protect: std.ArrayList(u64) = .empty;
                         defer protect.deinit(host.allocator);
@@ -1374,6 +1366,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     slot.cache.residentCapacityTokens(),
                     hot_checked_out,
                     slot.enable_mtp,
+                    slot.ablated,
                 );
                 const decision = host.hooks.post_eviction_prefill_chunk(admitted_prefill_chunk, reasked);
                 const kv_bits: u64 = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits;

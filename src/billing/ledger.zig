@@ -61,6 +61,31 @@ pub fn close(config: anytype) void {
 /// What `reserve` refused: the ask against what was committed under what budget.
 pub const Refusal = struct { line: Line, asked: u64, committed: u64, budget: u64 };
 
+/// Scoped idempotent lease representing a single reserved `(line, bytes)` hold on a `Ledger`.
+/// Calling `release(l)` more than once is a guaranteed no-op (`self.bytes = 0`), eliminating
+/// double-release `release_underflows` by construction.
+pub const RequestLease = struct {
+    line: Line,
+    bytes: u64 = 0,
+
+    pub fn acquire(l: *Ledger, line: Line, bytes: u64, refused: ?*Refusal) error{OverBudget}!RequestLease {
+        if (bytes == 0) return .{ .line = line, .bytes = 0 };
+        try l.reserve(line, bytes, refused);
+        return .{ .line = line, .bytes = bytes };
+    }
+
+    pub fn isActive(self: RequestLease) bool {
+        return self.bytes > 0;
+    }
+
+    pub fn release(self: *RequestLease, l: *Ledger) void {
+        const n = self.bytes;
+        if (n == 0) return;
+        self.bytes = 0;
+        l.release(self.line, n);
+    }
+};
+
 pub const Reservation = struct {
     /// The load's terms at the request's reach (prompt and max_tokens), device.
     reach: u64,
@@ -182,6 +207,40 @@ pub const Ledger = struct {
         vision_attach_holders: std.atomic.Value(u32) = .init(0),
     };
 
+    /// Open-phase state held from `static_bill.open` until `static_bill.seal` commits the model bill.
+    /// Open-only rooms (`mount_room`, `room`) are physically absent once sealed.
+    pub const OpenState = struct {
+        /// Machine GPU room (`budgetFor(before) -| held`) recorded at `static_bill.open` for transient wide-arena mount
+        /// safety before `ArenaHost.mount` frees replaced tail-aliased decoder slabs; null when unset (pure unit tests).
+        mount_room: ?u64 = null,
+        /// Ledger room (`budget - held - margin - host`) recorded at `openLedger` before `planRecord` so budget-bounded
+        /// `planReachForRoom` can cap dry-probe reach to coarse buckets that fit `room`; null when unset.
+        room: ?u64 = null,
+        /// True when no prior Cooler model owned the shared wide arena at `static_bill.open` (`before.held.arena == 0`),
+        /// matching `ArenaHost.mount`'s `allow_alias = (self.wide_baseline == null)` gate.
+        sole_arena: bool = true,
+    };
+
+    /// Sealed-phase state committed atomically by `sealFloor` (and reset atomically to `.open` by `letGo`).
+    /// Unsealed ledgers cannot hold a floor or cede budget.
+    pub const SealedState = struct {
+        /// Model bill committed at the seal (`bill.sum()`, including `bill.host = modelHostBill`).
+        model_bill_bytes: u64,
+        /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
+        floor: u64,
+        /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
+        served_context: u32,
+        /// Context ceiling (`bills.ledgerWindow(config)`) used by `contextFor` when recomputing `context`.
+        window: u32,
+        /// Preserved sole-arena ownership flag from `OpenState` (read post-seal by `settings_api.streamingPlanFor`).
+        sole_arena: bool = true,
+    };
+
+    pub const Phase = union(enum) {
+        open: OpenState,
+        sealed: SealedState,
+    };
+
     mut: Mutable align(2 * std.atomic.cache_line) = .{},
 
     // Read-mostly sealed admission fields packed together on a single separate cache line.
@@ -191,24 +250,8 @@ pub const Ledger = struct {
     /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal and
     /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
     context: std.atomic.Value(u32) = .init(0),
-    /// Model bill committed at the seal (`bill.sum()`, including `bill.host = modelHostBill`).
-    model_bill_bytes: std.atomic.Value(u64) = .init(0),
-    /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
-    served_context: std.atomic.Value(u32) = .init(0),
-    /// Context ceiling (`bills.ledgerWindow(config)`) used by `contextFor` when recomputing `context`.
-    window: std.atomic.Value(u32) = .init(0),
-    /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
-    /// Defaults to `maxInt(u64)` before `sealFloor`, so an unsealed ledger never cedes.
-    floor: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
-    /// Machine GPU room (`budgetFor(before) -| held`) recorded at `static_bill.open` for transient wide-arena mount
-    /// safety before `ArenaHost.mount` frees replaced tail-aliased decoder slabs; null when unset (pure unit tests).
-    open_mount_room: ?u64 = null,
-    /// Ledger room (`budget - held - margin - host`) recorded at `openLedger` before `planRecord` so budget-bounded
-    /// `planReachForRoom` can cap dry-probe reach to coarse buckets that fit `room`; null when unset.
-    open_room: ?u64 = null,
-    /// True when no prior Cooler model owned the shared wide arena at `static_bill.open` (`before.held.arena == 0`),
-    /// matching `ArenaHost.mount`'s `allow_alias = (self.wide_baseline == null)` gate.
-    open_sole_arena: bool = true,
+    /// Lifecycle phase (`open` vs `sealed`), serialized by `writeLock` and read lock-free under the seqlock.
+    phase: Phase = .{ .open = .{} },
 
     fn writeLock(l: *Ledger) u64 {
         while (true) {
@@ -511,15 +554,112 @@ pub const Ledger = struct {
         if (dropped_state > 0) l.dropLiveSeenLocked(dropped_state, vals[@backingInt(Line.state)]);
     }
 
-    /// Fixes the non-cedable seal floor and recomputation inputs (D90 amendment). Must be called at `static_bill.seal`
-    /// once `terms` and the model bill are committed.
+    /// Atomically reads the current `Phase` under the seqlock.
+    pub fn readPhase(l: *const Ledger) Phase {
+        while (true) {
+            const before = l.mut.seq.load(.seq_cst);
+            if (before & 1 != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const p = l.phase;
+            if (l.mut.seq.load(.seq_cst) == before) return p;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn isSealed(l: *const Ledger) bool {
+        return l.readPhase() == .sealed;
+    }
+
+    /// Sets open-phase ledger room (no-op once sealed).
+    pub fn setOpenRoom(l: *Ledger, room_opt: ?u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        switch (l.phase) {
+            .open => |*o| o.room = room_opt,
+            .sealed => {},
+        }
+    }
+
+    /// Sets open-phase transient GPU mount room (no-op once sealed).
+    pub fn setOpenMountRoom(l: *Ledger, mount_room_opt: ?u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        switch (l.phase) {
+            .open => |*o| o.mount_room = mount_room_opt,
+            .sealed => {},
+        }
+    }
+
+    /// Records whether this load owned the shared wide arena exclusively at open.
+    pub fn setOpenSoleArena(l: *Ledger, sole: bool) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        switch (l.phase) {
+            .open => |*o| o.sole_arena = sole,
+            .sealed => |*s| s.sole_arena = sole,
+        }
+    }
+
+    pub fn openRoom(l: *const Ledger) ?u64 {
+        return switch (l.readPhase()) {
+            .open => |o| o.room,
+            .sealed => null,
+        };
+    }
+
+    pub fn openMountRoom(l: *const Ledger) ?u64 {
+        return switch (l.readPhase()) {
+            .open => |o| o.mount_room,
+            .sealed => null,
+        };
+    }
+
+    pub fn openSoleArena(l: *const Ledger) bool {
+        return switch (l.readPhase()) {
+            .open => |o| o.sole_arena,
+            .sealed => |s| s.sole_arena,
+        };
+    }
+
+    pub fn modelBillBytes(l: *const Ledger) u64 {
+        return switch (l.readPhase()) {
+            .open => 0,
+            .sealed => |s| s.model_bill_bytes,
+        };
+    }
+
+    pub fn servedContext(l: *const Ledger) u32 {
+        return switch (l.readPhase()) {
+            .open => 0,
+            .sealed => |s| s.served_context,
+        };
+    }
+
+    pub fn windowTokens(l: *const Ledger) u32 {
+        return switch (l.readPhase()) {
+            .open => 0,
+            .sealed => |s| s.window,
+        };
+    }
+
+    /// Transitions `phase` to `.sealed` and fixes the non-cedable seal floor and recomputation inputs (D90 amendment).
+    /// Must be called at `static_bill.seal` once `terms` and the model bill are committed.
     pub fn sealFloor(l: *Ledger, model_bill_bytes: u64, served_context: u32, window: u32, floor: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.model_bill_bytes.store(model_bill_bytes, .seq_cst);
-        l.served_context.store(served_context, .seq_cst);
-        l.window.store(window, .seq_cst);
-        l.floor.store(@min(l.mut.limit.load(.monotonic), floor), .seq_cst);
+        const sole = switch (l.phase) {
+            .open => |o| o.sole_arena,
+            .sealed => |s| s.sole_arena,
+        };
+        l.phase = .{ .sealed = .{
+            .model_bill_bytes = model_bill_bytes,
+            .floor = @min(l.mut.limit.load(.monotonic), floor),
+            .served_context = served_context,
+            .window = window,
+            .sole_arena = sole,
+        } };
     }
 
     const CedeState = struct {
@@ -538,11 +678,15 @@ pub const Ledger = struct {
                 std.atomic.spinLoopHint();
                 continue;
             }
+            const floor: u64 = switch (l.phase) {
+                .open => std.math.maxInt(u64),
+                .sealed => |s| s.floor,
+            };
             const st: CedeState = .{
                 .limit = l.mut.limit.load(.seq_cst),
                 .total = l.mut.total.load(.seq_cst),
                 .parked = l.mut.by_line[@backingInt(Line.parked)].load(.seq_cst),
-                .floor = l.floor.load(.seq_cst),
+                .floor = floor,
                 .seen = l.mut.seen.load(.seq_cst),
                 .held_whole = l.mut.held_whole.load(.seq_cst),
             };
@@ -617,12 +761,14 @@ pub const Ledger = struct {
     /// Caller holds `writeLock`.
     fn updateContextLocked(l: *Ledger, next_limit: u64) void {
         const terms = l.terms orelse return;
-        const window = l.window.load(.monotonic);
-        if (window == 0) return;
-        const served_context = l.served_context.load(.monotonic);
-        const next_ctx = contextFor(next_limit -| l.model_bill_bytes.load(.monotonic), terms, window);
-        std.debug.assert(next_ctx >= served_context);
-        l.context.store(@max(next_ctx, served_context), .release);
+        const s = switch (l.phase) {
+            .open => return,
+            .sealed => |sealed| sealed,
+        };
+        if (s.window == 0) return;
+        const next_ctx = contextFor(next_limit -| s.model_bill_bytes, terms, s.window);
+        std.debug.assert(next_ctx >= s.served_context);
+        l.context.store(@max(next_ctx, s.served_context), .release);
     }
 
     /// Atomically cedes up to `want` bytes above `@max(floor, committed)` under the seqlock (D90 amendment).
@@ -632,9 +778,13 @@ pub const Ledger = struct {
         if (want == 0) return 0;
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
+        const s = switch (l.phase) {
+            .open => return 0,
+            .sealed => |sealed| sealed,
+        };
         const limit = l.mut.limit.load(.monotonic);
         const total = l.mut.total.load(.monotonic);
-        const avail = limit -| @max(l.floor.load(.monotonic), total);
+        const avail = limit -| @max(s.floor, total);
         const given = @min(want, avail);
         if (given == 0) return 0;
         const next_limit = limit - given;
@@ -711,7 +861,7 @@ pub const Ledger = struct {
         defer l.writeUnlock(odd);
         l.mut.held_whole.store(false, .seq_cst);
         l.mut.live_seen.store(0, .seq_cst);
-        l.floor.store(std.math.maxInt(u64), .seq_cst);
+        l.phase = .{ .open = .{} };
         l.setHeldBudgetLocked(0);
         l.setUnseenLocked(0);
     }

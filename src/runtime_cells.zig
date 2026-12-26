@@ -29,9 +29,6 @@ pub const ArchHandleState = struct {
 };
 pub const arch_handle_state_cell = shared_cell.SharedOwned(.shared_cells, ArchHandleState, "arch_handle_state", .{});
 
-// ── billing/policy.zig ──
-pub const billing_policy_pricing_ablation_tls = shared_cell.SharedThreadLocalOwned(.shared_cells, bool, "billing_policy_pricing_ablation", false);
-
 // ── billing/machine.zig ──
 pub const BillingMachineState = struct {
     transfer_bytes: std.atomic.Value(u64) = .init(0),
@@ -526,7 +523,6 @@ pub const lookup_spec_state_cell = shared_cell.SharedOwned(.shared_cells, Lookup
 pub const cells = .{
     arch_flags_refusal_bufs_tls,
     arch_handle_state_cell,
-    billing_policy_pricing_ablation_tls,
     billing_machine_state_cell,
     billing_ledger_plan_state_cell,
     mtp_depth_bounds_state_cell,

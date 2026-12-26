@@ -333,7 +333,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const slots = @min(config.max_concurrent, @import("dsv41_store.zig").joinedSlotsCap(), row_cap);
     if (slots < 2) return peak;
     // Plain peers bring no extra pool reservation and may already be near the load's context limit.
-    const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;
+    const context = if (config.static_ledger) |l| l.servedContext() else 0;
     const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
     var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
     seqs[0] = end;

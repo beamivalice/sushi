@@ -1039,9 +1039,9 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_policy.effectiveSsmCheckpointStride(256, false, 4 * fixtures.pin_gib));
     got.add(bills_policy.effectiveSsmCheckpointStride(256, false, 0));
     try fixtures.pinEq("machineLimits", &.{
-        32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
-        0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  8589934592,
-        2147483648,  102400,       96,           80,          256,        0,
+        32212254720, 107374182400, 124755378176, 95563022336, 0,         107374182400, 118111600640, 1,
+        0,           92160,        1073741824,   1480589312,  650117120, 32212254720,  96636764160,  8589934592,
+        2147483648,  102400,       96,           80,          256,       0,
     }, got.slice());
 }
 
@@ -1603,8 +1603,8 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
 
     var l1: ledger_mod.Ledger = .{};
     l1.setBudget(50 * GiB);
-    l1.open_sole_arena = true;
-    l1.open_mount_room = 10 * GiB;
+    l1.setOpenSoleArena(true);
+    l1.setOpenMountRoom(10 * GiB);
     defer l1.letGo();
     alias_cfg.static_ledger = &l1;
     defer alias_cfg.static_ledger = null;
@@ -1631,19 +1631,19 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     try testing.expect(!p_unaliased_8k.tail_alias);
 
     // Tight `open_mount_room` (3 GiB < 3748 MiB) -> steps down to 2048 (2109 MiB <= 3 GiB).
-    l1.open_mount_room = 3 * GiB;
+    l1.setOpenMountRoom(3 * GiB);
     const p_mount = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
     try testing.expect(p_mount.choice == .chunk);
     try testing.expectEqual(@as(u32, 2048), p_mount.choice.chunk);
-    l1.open_mount_room = 10 * GiB;
+    l1.setOpenMountRoom(10 * GiB);
 
     // `open_sole_arena = false` -> disables tail-aliasing credit, drops below 4096.
-    l1.open_sole_arena = false;
+    l1.setOpenSoleArena(false);
     const p_shared = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
     try testing.expect(p_shared.choice == .chunk);
     try testing.expect(p_shared.choice.chunk < 4096);
     try testing.expect(!p_shared.tail_alias);
-    l1.open_sole_arena = true;
+    l1.setOpenSoleArena(true);
 
     // Second live ledger (`unseenBeside(&l1) > 0`) -> disables tail-aliasing credit, drops below 4096.
     var l2: ledger_mod.Ledger = .{};
@@ -1669,10 +1669,10 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     try testing.expect(p_min8k.choice == .chunk);
     try testing.expectEqual(@as(u32, 8192), p_min8k.choice.chunk);
     try testing.expect(p_min8k.tail_alias);
-    l1.open_mount_room = 5 * GiB; // < 7200 MiB transient mount ceiling -> refused cleanly
+    l1.setOpenMountRoom(5 * GiB); // < 7200 MiB transient mount ceiling -> refused cleanly
     const p_min8k_mount = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, bounds_min8k, .{ .room = room_min8k, .arena = MockArena.iface });
     try testing.expect(p_min8k_mount.choice == .refused);
-    l1.open_mount_room = 10 * GiB;
+    l1.setOpenMountRoom(10 * GiB);
 }
 
 test "resident-expert priority shrinks auto kv_offload_slab_bytes before spilling experts to SSD" {
@@ -1853,14 +1853,14 @@ test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds"
 
     var l1: ledger_mod.Ledger = .{};
     l1.setBudget(budget);
-    l1.open_sole_arena = true;
-    l1.open_mount_room = 10 * GiB;
+    l1.setOpenSoleArena(true);
+    l1.setOpenMountRoom(10 * GiB);
     defer l1.letGo();
     cfg.static_ledger = &l1;
     defer cfg.static_ledger = null;
 
     try t.expectEqual(@as(?u32, 4096), try bills_ledger.chunkHoldingContext(&cfg, bounds, 8192, 65_536, held, budget, MockArena.iface));
-    l1.open_sole_arena = false;
+    l1.setOpenSoleArena(false);
     try t.expect((try bills_ledger.chunkHoldingContext(&cfg, bounds, 8192, 65_536, held, budget, MockArena.iface)) != @as(?u32, 4096));
 }
 
@@ -1953,7 +1953,7 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
     };
     var l1: ledger_mod.Ledger = .{};
     l1.setBudget(40 * GiB);
-    l1.open_sole_arena = true;
+    l1.setOpenSoleArena(true);
     defer l1.letGo();
     cfg.static_ledger = &l1;
     defer cfg.static_ledger = null;

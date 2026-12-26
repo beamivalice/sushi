@@ -2,7 +2,6 @@
 //! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
 //! and `refusal.zig` (never `ledger_plan.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
-const runtime_cells = @import("../runtime_cells.zig");
 const arch_config = @import("../arch/config.zig");
 const arch_traits = @import("../arch/traits.zig");
 const arch_vtable = @import("../arch/vtable.zig");
@@ -25,6 +24,39 @@ const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
 const ledger_mod = @import("ledger.zig");
 
+/// Explicit per-evaluation billing environment eliminating process-global mutation
+/// (`ScopedGlobals`) in offline evaluators (`memory_bill`, `recommend`, host tests).
+pub const BillingEnv = struct {
+    ctx_size: u32 = 0,
+    kv_quant_flag: ?trunk.KVQuantConfig = null,
+    mtp_flag: ?bool = null,
+    mtp_head_kv_quant: bool = false,
+    vision_bf16: bool = false,
+    margin_bytes: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES,
+    resolve_env: settings_resolve.ResolveEnv = .{},
+
+    /// Snapshot the current live process/launch globals into an explicit `BillingEnv`.
+    pub fn fromProcess() BillingEnv {
+        const launch_mtp: ?bool = if (launch_state.liveSchedulerLaunch()) |sch|
+            sch.mtp
+        else
+            launch_state.shared().configured_mtp orelse (if (launch_state.shared().server_config.default_force_mtp) @as(?bool, true) else null);
+        const launch_kv: ?trunk.KVQuantConfig = if (launch_state.liveSchedulerLaunch()) |sch|
+            sch.kv_quant
+        else
+            launch_state.shared().configured_kv_quant;
+        return .{
+            .ctx_size = launch_state.shared().server_config.max_context_size,
+            .kv_quant_flag = launch_kv,
+            .mtp_flag = launch_mtp,
+            .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
+            .vision_bf16 = @import("../vision_common_types.zig").shared().vision_bf16,
+            .margin_bytes = bills_machine.billMarginBytes(),
+            .resolve_env = settings_resolve.ResolveEnv.fromProcess(),
+        };
+    }
+};
+
 /// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
 pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits {
     return arch_config.billingFor(config);
@@ -34,6 +66,14 @@ pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits
 pub fn headKvBitsOrDefault(config: *const model_mod.ModelConfig) u64 {
     if (billingOf(config).head_kv_bits) |f| if (f(config)) |bits| return bits;
     return defaultKvBits(config);
+}
+
+/// Pure `BillingEnv` variant of `headKvBitsOrDefault`.
+pub fn headKvBitsOrDefaultEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    if (billingOf(config).head_kv_bits != null) {
+        return if (env.mtp_head_kv_quant) defaultKvBitsEnv(config, env) else 16;
+    }
+    return defaultKvBitsEnv(config, env);
 }
 
 /// GPU memory the built archs' own mapped tables hold outside any bill, whichever model asks.
@@ -50,11 +90,24 @@ pub fn forceMtpFor(config: *const model_mod.ModelConfig) bool {
     return mtpChoiceFor(config).forced();
 }
 
+/// Pure `BillingEnv` variant of `forceMtpFor`.
+pub fn forceMtpForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) bool {
+    return mtpChoiceForEnv(config, env).forced();
+}
+
 /// Will a request that omits `enable_mtp` run the head on this model? The load-time bills
 /// (`sessionBytesPerToken`) price its KV whenever it does, the request-time bill per request.
 pub fn mtpHeadDefaultOn(config: *const model_mod.ModelConfig) bool {
     if (arch_config.fact(config, "no_mtp_head")) return false;
     const choice = mtpChoiceFor(config);
+    if (choice.forced()) return true;
+    return choice.on and model_mod.isServedArch(config.model_type) and (!config.expert_streaming or config.stream_mtp_head);
+}
+
+/// Pure `BillingEnv` variant of `mtpHeadDefaultOn`.
+pub fn mtpHeadDefaultOnEnv(config: *const model_mod.ModelConfig, env: BillingEnv) bool {
+    if (arch_config.fact(config, "no_mtp_head")) return false;
+    const choice = mtpChoiceForEnv(config, env);
     if (choice.forced()) return true;
     return choice.on and model_mod.isServedArch(config.model_type) and (!config.expert_streaming or config.stream_mtp_head);
 }
@@ -66,10 +119,20 @@ pub fn mtpChoiceFor(config: *const model_mod.ModelConfig) model_settings.MtpChoi
     return model_settings.MtpChoice.resolve(flag, config.overrides.mtp, model_settings.default_mtp);
 }
 
+/// Pure `BillingEnv` variant of `mtpChoiceFor`.
+pub fn mtpChoiceForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) model_settings.MtpChoice {
+    return model_settings.MtpChoice.resolve(env.mtp_flag, config.overrides.mtp, model_settings.default_mtp);
+}
+
 /// THIS model's KV scheme and its source, the one answer the load log, `/props` and every bill read.
 pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
     if (launch_state.liveSchedulerLaunch()) |sch| return kvCacheForLaunch(config, sch.kv_quant);
     return kvCacheForLaunch(config, launch_state.shared().configured_kv_quant);
+}
+
+/// Pure `BillingEnv` variant of `kvCacheFor`.
+pub fn kvCacheForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) trunk.KvCacheChoice {
+    return kvCacheForLaunch(config, env.kv_quant_flag);
 }
 
 /// `kvCacheFor` under a given launch choice. An arch with its own storage opts in only on an explicit choice.
@@ -82,10 +145,20 @@ pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) trunk.KVQuantC
     return kvCacheFor(config).config;
 }
 
+/// Pure `BillingEnv` variant of `configuredKvQuantFor`.
+pub fn configuredKvQuantForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) trunk.KVQuantConfig {
+    return kvCacheForEnv(config, env).config;
+}
+
 /// The explicit context for THIS model: `--ctx-size`, else its `model-settings.json` `ctx_size`.
 /// 0 = auto. Every reader of the manual context goes through here, never `server_config.max_context_size`.
 pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
     return model_settings.contextPick(launch_state.shared().server_config.max_context_size, config.overrides.ctx).value;
+}
+
+/// Pure `BillingEnv` variant of `manualContext`.
+pub fn manualContextEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u32 {
+    return model_settings.contextPick(env.ctx_size, config.overrides.ctx).value;
 }
 
 pub const DiskAsk = prefix_policy.DiskCacheAsk;
@@ -107,10 +180,20 @@ pub fn diskAskFor(config: *const model_mod.ModelConfig) DiskAsk {
     return if (config.prefix_cache.stamped) config.prefix_cache.diskAsk() else settings_resolve.diskCacheAsk(config);
 }
 
+/// Pure `BillingEnv` variant of `diskAskFor`.
+pub fn diskAskForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) DiskAsk {
+    return if (config.prefix_cache.stamped) config.prefix_cache.diskAsk() else settings_resolve.diskCacheAskWith(config, env.resolve_env);
+}
+
 /// THIS model's resolved RAM prefix-cache ask: once stamped onto `config.prefix_cache` at load it
 /// stays isolated from later server-wide edits; an unstamped test config resolves live.
 pub fn ramAskFor(config: *const model_mod.ModelConfig) RamAsk {
     return if (config.prefix_cache.stamped) config.prefix_cache.plan.ram else settings_resolve.ramCacheAsk(config);
+}
+
+/// Pure `BillingEnv` variant of `ramAskFor`.
+pub fn ramAskForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) RamAsk {
+    return if (config.prefix_cache.stamped) config.prefix_cache.plan.ram else settings_resolve.ramCacheAskWith(config, env.resolve_env);
 }
 
 /// Does THIS model run with an SSD tier? The model's plan asked for one and its load did not
@@ -119,14 +202,30 @@ pub fn diskTierOn(config: *const model_mod.ModelConfig) bool {
     return diskAskFor(config).enabled() and !config.prefix_cache.diskDeclined();
 }
 
+/// Pure `BillingEnv` variant of `diskTierOn`.
+pub fn diskTierOnEnv(config: *const model_mod.ModelConfig, env: BillingEnv) bool {
+    return diskAskForEnv(config, env).enabled() and !config.prefix_cache.diskDeclined();
+}
+
 /// Does THIS model enable the RAM prefix-cache tier?
 pub fn ramTierOn(config: *const model_mod.ModelConfig) bool {
     return ramAskFor(config).enabled;
 }
 
+/// Pure `BillingEnv` variant of `ramTierOn`.
+pub fn ramTierOnEnv(config: *const model_mod.ModelConfig, env: BillingEnv) bool {
+    return ramAskForEnv(config, env).enabled;
+}
+
 /// Requested RAM prefix-cache byte budget for THIS model (0 when RAM tier is off).
 pub fn ramAskBytesFor(config: *const model_mod.ModelConfig) u64 {
     const ask = ramAskFor(config);
+    return if (ask.enabled) ask.bytes else 0;
+}
+
+/// Pure `BillingEnv` variant of `ramAskBytesFor`.
+pub fn ramAskBytesForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    const ask = ramAskForEnv(config, env);
     return if (ask.enabled) ask.bytes else 0;
 }
 
@@ -349,6 +448,12 @@ pub fn defaultKvBits(config: *const model_mod.ModelConfig) u64 {
     return if (cfg.scheme == .off) 16 else cfg.bits;
 }
 
+/// Pure `BillingEnv` variant of `defaultKvBits`.
+pub fn defaultKvBitsEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    const cfg: trunk.KVQuantConfig = configuredKvQuantForEnv(config, env);
+    return if (cfg.scheme == .off) 16 else cfg.bits;
+}
+
 /// Widths `resolvePrefillChunk` will step down through. Descending, floored at
 /// `prefill_plan.PREFILL_CHUNK_FLOOR` — below that the score-budget path refuses to
 /// go either, and a 256-token forward stops amortizing the per-chunk sweeps.
@@ -467,6 +572,15 @@ pub fn legacyPrefixCacheAsk(config: *const model_mod.ModelConfig) u64 {
     return ramAskBytesFor(config); // legacy_ask_read
 }
 
+/// Pure `BillingEnv` variant of `legacyPrefixCacheAsk`.
+pub fn legacyPrefixCacheAskEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    if (!ramTierOnEnv(config, env)) return 0;
+    const disk_bytes = if (diskTierOnEnv(config, env)) diskAskForEnv(config, env).bytes else 0;
+    const stride = effectiveSsmCheckpointStride(launch_state.shared().ssm_checkpoint_stride, true, disk_bytes);
+    if (!shouldUseHotPrefix(config, stride > 0)) return 0;
+    return ramAskBytesForEnv(config, env);
+}
+
 /// An arch whose auto context is the largest one its request bill admits, and that has none pinned yet.
 /// Flash-Next's advertised context from the largest one its bill admits: within the measured range the bill
 /// (at least 1.1x the live peak) is the one reserve, so no margin goes on top; past it the margin stays.
@@ -553,6 +667,13 @@ pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
     if (billingOf(config).cache_reserve) |f| if (f(config)) |reserve| return reserve;
     if (!ramTierOn(config)) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk(config);
+}
+
+/// Pure `BillingEnv` variant of `ctxSizingCacheReserve`.
+pub fn ctxSizingCacheReserveEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    if (billingOf(config).cache_reserve) |f| if (f(config)) |reserve| return reserve;
+    if (!ramTierOnEnv(config, env)) return 0;
+    return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAskEnv(config, env);
 }
 
 /// Pure memory model behind checkAttentionMemory. All quantities in bytes,
@@ -685,6 +806,13 @@ pub fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
 pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (billingOf(config).session_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const head: u64 = if (mtpHeadDefaultOn(config)) mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config) else 0;
+    return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config) +| head;
+}
+
+/// Pure `BillingEnv` variant of `sessionBytesPerToken`.
+pub fn sessionBytesPerTokenEnv(config: *const model_mod.ModelConfig, kv_bits: u64, env: BillingEnv) u64 {
+    if (billingOf(config).session_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
+    const head: u64 = if (mtpHeadDefaultOnEnv(config, env)) mtpHeadKvBytesPerToken(config) +| mtpHeadStateBytesPerToken(config) else 0;
     return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config) +| head;
 }
 
@@ -976,25 +1104,6 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
         }
     }
     return bytes;
-}
-
-pub const pricing_ablation_tls = runtime_cells.billing_policy_pricing_ablation_tls;
-
-pub fn isPricingAblation() bool {
-    return pricing_ablation_tls.get().*;
-}
-
-pub fn setPricingAblation(active: bool) void {
-    pricing_ablation_tls.get().* = active;
-}
-
-/// Admission hooks run synchronously for one slot. Restore the previous selection
-/// after sibling pricing or a nested inference tick.
-pub fn priceAblation(active: bool) bool {
-    const p = pricing_ablation_tls.get();
-    const previous = p.*;
-    p.* = active;
-    return previous;
 }
 
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
@@ -1410,6 +1519,11 @@ pub fn contextBudget(config: *const model_mod.ModelConfig, ceiling: u64, active:
     return admissionAvailableFor(config, ceiling, active, 0) -| ctxCacheShare(ceiling, active, ctxSizingCacheReserve(config));
 }
 
+/// Pure `BillingEnv` variant of `contextBudget`.
+pub fn contextBudgetEnv(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, env: BillingEnv) u64 {
+    return admissionAvailableFor(config, ceiling, active, 0) -| ctxCacheShare(ceiling, active, ctxSizingCacheReserveEnv(config, env));
+}
+
 // ── Prefill / Forward Transient Scratch, Envelope, and Warm Peak Policy ──
 
 /// The chunk-independent floor every prefill pays: runtime scratch, KV capacity growth
@@ -1662,9 +1776,9 @@ pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim:
         ) + extra.both,
     };
     if (log.enabled(.debug)) log.debug("[bill] prefill seq={d} fwd={d} kv={d} reserved={d} state={d} ckpt={d} coexist={d} regrow={d} trim={d} ring={d} mtpkv={d} scores={d} dequant={d} envelope={d} dq={d} floor={d} shared={d} extra={d}/{d}+{d} | prefill phase={d} decode phase={d} won={s}\n", .{
-        seq,                    fwd,                     kv_bytes,              req.reserved_kv_bytes, req.state_bytes,       req.checkpoint_bytes,
-        req.grow_coexist_bytes, req.decode_regrow_bytes, req.commit_trim_bytes, req.qsa_ring_bytes,    req.mtp_head_kv_bytes, scores,
-        dequant,                envelope,                dq_weights,            runtime_floor,         req.shared_resident_bytes, extra.prefill,
+        seq,                    fwd,                     kv_bytes,              req.reserved_kv_bytes, req.state_bytes,                                  req.checkpoint_bytes,
+        req.grow_coexist_bytes, req.decode_regrow_bytes, req.commit_trim_bytes, req.qsa_ring_bytes,    req.mtp_head_kv_bytes,                            scores,
+        dequant,                envelope,                dq_weights,            runtime_floor,         req.shared_resident_bytes,                        extra.prefill,
         extra.decode,           extra.both,              phases.prefill,        phases.decode,         if (phases.decodeWins()) "decode" else "prefill",
     });
     return phases;
@@ -1744,12 +1858,40 @@ pub fn prefillTransientReserve(config: *const model_mod.ModelConfig, kv_bits: u6
     return if (below > 0) @max(base, prefillTransientReserveAtKv(config, kv_bits, below, chunk)) else base;
 }
 
+/// Pure `BillingEnv` variant of `prefillTransientReserve`.
+pub fn prefillTransientReserveEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, env: BillingEnv) u64 {
+    const base = prefillTransientReserveAtKvEnv(config, kv_bits, chunk, chunk, env);
+    const below = routedInt8GateBelow(config, chunk);
+    return if (below > 0) @max(base, prefillTransientReserveAtKvEnv(config, kv_bits, below, chunk, env)) else base;
+}
+
 /// `prefillTransientReserve` with the KV length made explicit.
 pub fn prefillTransientReserveAtKv(
     config: *const model_mod.ModelConfig,
     kv_bits: u64,
     chunk: u64,
     kv_len: u64,
+) u64 {
+    return prefillTransientReserveAtKvWithMtp(config, kv_bits, chunk, kv_len, mtpHeadDefaultOn(config));
+}
+
+/// Pure `BillingEnv` variant of `prefillTransientReserveAtKv`.
+pub fn prefillTransientReserveAtKvEnv(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+    kv_len: u64,
+    env: BillingEnv,
+) u64 {
+    return prefillTransientReserveAtKvWithMtp(config, kv_bits, chunk, kv_len, mtpHeadDefaultOnEnv(config, env));
+}
+
+fn prefillTransientReserveAtKvWithMtp(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+    kv_len: u64,
+    mtp_default_on: bool,
 ) u64 {
     const seq: u64 = @max(kv_len, chunk);
     if (billingOf(config).transient_reserve) |f| if (f(config, kv_bits, chunk, seq)) |reserve| return reserve;
@@ -1770,7 +1912,7 @@ pub fn prefillTransientReserveAtKv(
         prefillStreamBytesPerToken(config, fwd),
         prefillDequantWeightBytes(config),
         .{
-            .state_bytes = if (mtpHeadDefaultOn(config)) mtpHeadRingBytes(config) else 0,
+            .state_bytes = if (mtp_default_on) mtpHeadRingBytes(config) else 0,
             .qsa_ring_bytes = slotRingBytes(config, kv_bits),
             .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(chunk, seq)),
             .uplift_16ths = billUplift16ths(config, seq),
@@ -1817,6 +1959,13 @@ fn chunkCostLending(config: *const model_mod.ModelConfig, kv_bits: u64, width: u
     return (transient -| lent) +| chunkGrowthBytes(config, kv_bits, width, kv_len, room);
 }
 
+fn chunkCostLendingEnv(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room, lent: u64, env: BillingEnv) u64 {
+    const base = (if (billingOf(config).chunk_transient_at) |f| f(config, kv_bits, width, kv_len) else null) orelse prefillTransientReserveAtKvEnv(config, kv_bits, width, kv_len, env);
+    const floor = if (billingOf(config).chunk_transient_floor) |f| (f(config) orelse 0) else 0;
+    const transient = @max(base, floor);
+    return (transient -| lent) +| chunkGrowthBytes(config, kv_bits, width, kv_len, room);
+}
+
 /// The widest ladder width, at most `top`, whose first chunk fits `headroom` with no decoder pool borrowed.
 pub fn widestChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top: u64, headroom: u64) u32 {
     for (PREFILL_CHUNK_LADDER) |w| {
@@ -1834,6 +1983,21 @@ pub fn warmChunkPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ch
         var room: trunk.Room = .{};
         while (walk.next()) |f| {
             peak = @max(peak, chunkCostLending(config, kv_bits, f.end - f.pos, f.pos, room, 0));
+            room = roomAfter(config, f.end - f.pos, f.pos, room);
+        }
+    }
+    return peak;
+}
+
+/// Pure `BillingEnv` variant of `warmChunkPeakBytes`.
+pub fn warmChunkPeakBytesEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, env: BillingEnv) u64 {
+    const prefix_len: usize = @intCast(warmLongestPrompt(config, chunk) - 1);
+    var peak: u64 = 0;
+    for ([_]usize{ 0, launch_state.shared().ssm_checkpoint_stride }) |stride| {
+        var walk = prefill_plan.ForwardWalk.init(prefix_len, @intCast(chunk), stride, false);
+        var room: trunk.Room = .{};
+        while (walk.next()) |f| {
+            peak = @max(peak, chunkCostLendingEnv(config, kv_bits, f.end - f.pos, f.pos, room, 0, env));
             room = roomAfter(config, f.end - f.pos, f.pos, room);
         }
     }
@@ -1859,6 +2023,15 @@ pub fn warmFloorChunkBytes(config: *const model_mod.ModelConfig) u64 {
         .refused => PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1],
     };
     return warmChunkPeakBytes(config, defaultKvBits(config), min_chunk);
+}
+
+/// Pure `BillingEnv` variant of `warmFloorChunkBytes`.
+pub fn warmFloorChunkBytesEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    const min_chunk: u64 = switch (settings_resolve.chunkBoundsWith(config, env.resolve_env)) {
+        .bounds => |b| b.min,
+        .refused => PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1],
+    };
+    return warmChunkPeakBytesEnv(config, defaultKvBitsEnv(config, env), min_chunk, env);
 }
 
 /// `prefillChunkCost` of the forward a chunk of `width` at `kv_len` runs, including any tail absorbed

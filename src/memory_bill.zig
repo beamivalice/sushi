@@ -13,9 +13,12 @@ const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
-const gpu_mem = @import("gpu_mem.zig");
 const streaming_budget = @import("billing/budget.zig");
 const ledger = @import("billing/ledger.zig");
+
+/// Explicit per-evaluation billing environment threaded into pure billing evaluators
+/// (replaces the old global-mutating `ScopedGlobals` pattern).
+pub const BillingEnv = bills_policy.BillingEnv;
 const expert_store = @import("expert_store_types.zig");
 const expert_plan = @import("expert_plan_types.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -36,8 +39,6 @@ const load_settings = @import("model_load/settings.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("runtime_state.zig");
-const trunk_mod = @import("trunk.zig");
-const vision_common = @import("vision_common_types.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const plan_region = @import("tensor/plan/plan_region.zig");
 const pool_class = @import("tensor/pool_class.zig");
@@ -614,77 +615,6 @@ fn tryLoadCachedEnvelope(
 
 // ── Core Dry-Load Bill Computation Helpers ──
 
-/// Saves and restores billing-module overrides read by external helpers (`bills_*`,
-/// `streaming_budget`, `status`, `gpu_mem`). Arch dry-load options and owned setting resolvers
-/// run purely through `arch_memory_bill.BillEnv` and `settings_resolve.ResolveEnv` with zero
-/// arch global mutation.
-const ScopedGlobals = struct {
-    ctx: u32,
-    max_conc: ?u32,
-    kv: ?kv_quant.KVQuantConfig,
-    mtp: ?bool,
-    chunk_max: ?u32,
-    chunk_min: ?u32,
-    mtp_kv: bool,
-    vision_bf16: bool,
-    margin: ?u64,
-    static_ceil: ?u64,
-    wired_mb: ?u64,
-    wired_logged: bool,
-    total_mem: ?u64,
-    gpu_active: ?u64,
-    gpu_cache: ?u64,
-    log_level: log.Level,
-
-    fn enter(machine: MachineProfile) ScopedGlobals {
-        const saved: ScopedGlobals = .{
-            .ctx = server_state.shared().server_config.max_context_size,
-            .max_conc = server_state.shared().max_concurrent_flag,
-            .kv = server_state.shared().configured_kv_quant,
-            .mtp = server_state.shared().configured_mtp,
-            .chunk_max = settings_resolve.shared().launch.prefill_chunk_max,
-            .chunk_min = settings_resolve.shared().launch.prefill_chunk_min,
-            .mtp_kv = trunk_mod.Trunk.mtpHeadKvQuantFlag().*,
-            .vision_bf16 = vision_common.shared().vision_bf16,
-            .margin = bills_machine.billMarginOverride().*,
-            .static_ceil = bills_machine.staticCeilingOverride().*,
-            .wired_mb = bills_machine.wiredLimitMbOverride().*,
-            .wired_logged = bills_machine.wired_floor_logged.load(.monotonic),
-            .total_mem = status.shared().total_mem_override,
-            .gpu_active = gpu_mem.shared().active_bytes_override,
-            .gpu_cache = gpu_mem.shared().cache_bytes_override,
-            .log_level = log.getLevel(),
-        };
-        log.setLevel(.err);
-        bills_machine.staticCeilingOverride().* = machine.working_set_bytes;
-        bills_machine.wiredLimitMbOverride().* = if (machine.wired_limit_declared_bytes) |w| w >> 20 else 0;
-        bills_machine.wired_floor_logged.store(true, .monotonic);
-        if (machine.total_ram_bytes > 0) status.shared().total_mem_override = machine.total_ram_bytes;
-        gpu_mem.shared().active_bytes_override = 0;
-        gpu_mem.shared().cache_bytes_override = 0;
-        return saved;
-    }
-
-    fn restore(self: ScopedGlobals) void {
-        server_state.shared().server_config.max_context_size = self.ctx;
-        server_state.shared().max_concurrent_flag = self.max_conc;
-        server_state.shared().configured_kv_quant = self.kv;
-        server_state.shared().configured_mtp = self.mtp;
-        settings_resolve.shared().launch.prefill_chunk_max = self.chunk_max;
-        settings_resolve.shared().launch.prefill_chunk_min = self.chunk_min;
-        trunk_mod.Trunk.mtpHeadKvQuantFlag().* = self.mtp_kv;
-        vision_common.shared().vision_bf16 = self.vision_bf16;
-        bills_machine.billMarginOverride().* = self.margin;
-        bills_machine.staticCeilingOverride().* = self.static_ceil;
-        bills_machine.wiredLimitMbOverride().* = self.wired_mb;
-        bills_machine.wired_floor_logged.store(self.wired_logged, .monotonic);
-        status.shared().total_mem_override = self.total_mem;
-        gpu_mem.shared().active_bytes_override = self.gpu_active;
-        gpu_mem.shared().cache_bytes_override = self.gpu_cache;
-        log.setLevel(self.log_level);
-    }
-};
-
 fn resolveEnvFor(opts: Options, machine: MachineProfile) settings_resolve.ResolveEnv {
     return .{
         .max_concurrent_flag = opts.max_concurrent,
@@ -700,27 +630,34 @@ fn resolveEnvFor(opts: Options, machine: MachineProfile) settings_resolve.Resolv
     };
 }
 
+/// Builds an explicit `BillingEnv` from dry-load options and host profile with zero global state reads/writes.
+pub fn billingEnvFor(opts: Options, machine: MachineProfile, resolve_env: settings_resolve.ResolveEnv) BillingEnv {
+    return .{
+        .ctx_size = opts.ctx_size,
+        .kv_quant_flag = opts.kv_quant_flag,
+        .mtp_flag = opts.mtp_flag,
+        .mtp_head_kv_quant = opts.mtp_head_kv_quant,
+        .vision_bf16 = opts.vision_bf16,
+        .margin_bytes = machine.margin.bytes,
+        .resolve_env = resolve_env,
+    };
+}
+
 fn applyBillOptions(
     config: *ModelConfig,
     opts: Options,
-    machine: MachineProfile,
     bill_env: arch_memory_bill.BillEnv,
     resolve_env: settings_resolve.ResolveEnv,
 ) void {
     bill_env.applyToConfig(config);
-    vision_common.shared().vision_bf16 = opts.vision_bf16;
     config.max_concurrent = opts.max_concurrent;
     config.drop_expert = opts.drop_expert;
-
-    server_state.shared().server_config.max_context_size = opts.ctx_size;
-    server_state.shared().max_concurrent_flag = opts.max_concurrent;
-    server_state.shared().configured_kv_quant = opts.kv_quant_flag;
+    if (opts.ctx_size > 0) config.overrides.ctx = opts.ctx_size;
+    config.overrides.kv_quant = opts.kv_quant_flag;
+    config.overrides.mtp = opts.mtp_flag;
+    config.overrides.prefill_chunk_max = opts.prefill_chunk_max;
+    config.overrides.prefill_chunk_min = opts.prefill_chunk_min;
     arch_flags.configureKv(config, opts.kv_quant_flag);
-    server_state.shared().configured_mtp = opts.mtp_flag;
-    settings_resolve.shared().launch.prefill_chunk_max = opts.prefill_chunk_max;
-    settings_resolve.shared().launch.prefill_chunk_min = opts.prefill_chunk_min;
-    trunk_mod.Trunk.mtpHeadKvQuantFlag().* = opts.mtp_head_kv_quant;
-    bills_machine.billMarginOverride().* = machine.margin.bytes;
     settings_resolve.resolvePrefixCacheWith(config, resolve_env);
 }
 
@@ -775,6 +712,7 @@ fn handleStreamedMtpFallback(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *ModelConfig,
+    billing_env: *BillingEnv,
     mtp_choice: model_settings.MtpChoice,
     early_refusal: *?[]u8,
 ) !void {
@@ -786,7 +724,8 @@ fn handleStreamedMtpFallback(
         },
         .drop_default, .drop_settings, .off => {
             report.mtp_on = false;
-            server_state.shared().configured_mtp = false;
+            billing_env.mtp_flag = false;
+            config.overrides.mtp = false;
             config.stream_mtp_head = false;
             arch_memory_bill.disableDrafter(config);
         },
@@ -799,6 +738,7 @@ fn planSsdBudgetStreaming(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *ModelConfig,
+    billing_env: *BillingEnv,
     pack: *const streaming_budget.StreamingPack,
     pack_res: ?*const streaming_budget.StreamingPack,
     raw_split: model_weights.ResidentSplit,
@@ -842,7 +782,7 @@ fn planSsdBudgetStreaming(
     if (kept_resident_mtp) config.stream_mtp_head = true;
     streaming_budget.applyStreamingPlan(config, p, weight_cap_bytes);
     if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!p.cache.resident or needs_resident_mtp_probe)) {
-        try handleStreamedMtpFallback(allocator, report, config, mtp_choice, early_refusal);
+        try handleStreamedMtpFallback(allocator, report, config, billing_env, mtp_choice, early_refusal);
     }
     report.resident_experts = p.cache.resident;
     report.weights_trunk_bytes = raw_split.trunk;
@@ -870,6 +810,7 @@ fn planMemoryBudgetStreaming(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *ModelConfig,
+    billing_env: *BillingEnv,
     pack: *const streaming_budget.StreamingPack,
     pack_res: ?*const streaming_budget.StreamingPack,
     raw_split: model_weights.ResidentSplit,
@@ -886,6 +827,7 @@ fn planMemoryBudgetStreaming(
     const constraints: streaming_budget.SolveConstraints = .{
         .max_weights_bytes = if (report.weight_budget_cap_bytes > 0) report.weight_budget_cap_bytes else null,
         .machine_room_bytes = if (report.planning_ceiling_bytes > 0) report.planning_ceiling_bytes else null,
+        .env = billing_env.*,
     };
     var chosen_eval: ?streaming_budget.TotalMemoryEval = null;
     var kept_resident_mtp = false;
@@ -909,7 +851,7 @@ fn planMemoryBudgetStreaming(
             // Re-apply pure dry-load arch overrides after config copy from `solveMemoryBudgetForPack`.
             bill_env.reapplyAfterSolve(config);
             if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!ev.breakdown.resident or needs_resident_mtp_probe)) {
-                try handleStreamedMtpFallback(allocator, report, config, mtp_choice, early_refusal);
+                try handleStreamedMtpFallback(allocator, report, config, billing_env, mtp_choice, early_refusal);
             }
             report.resident_experts = ev.breakdown.resident;
             report.weights_trunk_bytes = raw_split.trunk;
@@ -935,7 +877,8 @@ fn planMemoryBudgetStreaming(
             report.expert_stream_scratch_bytes = ts.floor.scratch_bytes;
             if (mtp_on and !streamed_mtp_supported and mtp_choice.source == .default) {
                 report.mtp_on = false;
-                server_state.shared().configured_mtp = false;
+                billing_env.mtp_flag = false;
+                config.overrides.mtp = false;
             }
             if (early_refusal.* == null) {
                 var min_buf: [16]u8 = undefined;
@@ -970,6 +913,7 @@ fn planWeightsAndExperts(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *ModelConfig,
+    billing_env: *BillingEnv,
     catalog: *const CheckpointCatalog,
     streaming_layout: ?expert_quant.Layout,
     opts: Options,
@@ -1041,6 +985,7 @@ fn planWeightsAndExperts(
                 allocator,
                 report,
                 config,
+                billing_env,
                 &pack,
                 pack_res_ptr,
                 raw_split,
@@ -1057,6 +1002,7 @@ fn planWeightsAndExperts(
                 allocator,
                 report,
                 config,
+                billing_env,
                 &pack,
                 pack_res_ptr,
                 raw_split,
@@ -1110,13 +1056,13 @@ const ArenaChoice = struct {
     cached: bool,
 };
 
-fn arenaBytesForChunk(env: ?*const CachedEnvelope, cfg: *const ModelConfig, kv_bits: u64, vision_on: bool, rows: u32) ArenaChoice {
+fn arenaBytesForChunk(env: ?*const CachedEnvelope, cfg: *const ModelConfig, kv_bits: u64, vision_on: bool, rows: u32, billing_env: BillingEnv) ArenaChoice {
     if (env) |e| {
         if (e.wideBytesForChunk(rows, vision_on)) |w| {
             return .{ .narrow = e.narrowBytes(), .wide = w, .cached = true };
         }
     }
-    return .{ .narrow = 0, .wide = bills_policy.warmChunkPeakBytes(cfg, kv_bits, rows), .cached = false };
+    return .{ .narrow = 0, .wide = bills_policy.warmChunkPeakBytesEnv(cfg, kv_bits, rows, billing_env), .cached = false };
 }
 
 /// Static-bill Cooler admission: closed-form ledger terms + D97 cached envelope or pre-load analytical arena bound.
@@ -1124,6 +1070,7 @@ fn sizeLedgerAdmission(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *const ModelConfig,
+    billing_env: BillingEnv,
     opts: Options,
     kv_bits: u64,
     effective_budget: u64,
@@ -1145,9 +1092,9 @@ fn sizeLedgerAdmission(
         null;
     const ladder_min: u32 = settings_resolve.static_chunk_rungs[settings_resolve.static_chunk_rungs.len - 1];
     const base_chunk: u32 = @min(chunk_bounds.min, ladder_min);
-    const base_arena = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, base_chunk);
+    const base_arena = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, base_chunk, billing_env);
     const base_arena_total = base_arena.narrow +| base_arena.wide;
-    const min_arena = if (chunk_bounds.min == base_chunk) base_arena else arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, chunk_bounds.min);
+    const min_arena = if (chunk_bounds.min == base_chunk) base_arena else arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, chunk_bounds.min, billing_env);
     const min_arena_raw = min_arena.narrow +| min_arena.wide;
     const min_arena_total = if (tail_alias and (mount_room == null or min_arena_raw <= mount_room.?))
         (if (min_arena.cached)
@@ -1179,7 +1126,7 @@ fn sizeLedgerAdmission(
 
     if (!budget_too_small_refusal and early_refusal.* == null and (if (opts.ctx_size > 0) target_ctx > 0 else fallback_auto > 0)) {
         for (cands) |rows| {
-            const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows);
+            const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows, billing_env);
             const a_raw = a.narrow +| a.wide;
             const t = bills_ledger.ledgerTermsAt(config, kv_bits, rows).?;
             const req_need: u64 = if (opts.ctx_size > 0)
@@ -1295,6 +1242,7 @@ fn sizeOffLedgerAdmission(
     allocator: std.mem.Allocator,
     report: *Report,
     config: *const ModelConfig,
+    billing_env: BillingEnv,
     opts: Options,
     kv_bits: u64,
     effective_budget: u64,
@@ -1303,21 +1251,22 @@ fn sizeOffLedgerAdmission(
 ) !void {
     const conc: u64 = @max(1, report.max_concurrent);
     report.arena_source = .mlx_transient_reserve;
-    const per_tok = bills_policy.sessionBytesPerToken(config, kv_bits);
+    const per_tok = bills_policy.sessionBytesPerTokenEnv(config, kv_bits, billing_env);
     const fixed_req = bills_policy.slotRingBytes(config, kv_bits);
     report.kv_bytes_per_token = per_tok;
     report.request_fixed_bytes = fixed_req;
     report.request_points_bytes = 0;
 
     const base_weights = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes;
-    const sizer_chunk: u32 = bills_ledger.billedPrefillChunk(
+    const sizer_chunk: u32 = bills_ledger.billedPrefillChunkEnv(
         config,
         kv_bits,
         effective_budget,
         base_weights,
-        bills_ledger.sizerCtxKvBytes(config, kv_bits),
+        bills_ledger.sizerCtxKvBytesEnv(config, kv_bits, billing_env),
         0,
         0,
+        billing_env,
     );
     const pick = bills_ledger.loadChunkWithin(chunk_bounds, sizer_chunk);
     var chosen_chunk: u32 = switch (pick) {
@@ -1325,12 +1274,12 @@ fn sizeOffLedgerAdmission(
         .refused => 0,
     };
     const eval_chunk: u32 = if (chosen_chunk > 0) chosen_chunk else chunk_bounds.min;
-    const transient = bills_policy.prefillTransientReserve(config, kv_bits, eval_chunk);
+    const transient = bills_policy.prefillTransientReserveEnv(config, kv_bits, eval_chunk, billing_env);
     report.wide_arena_bytes = transient;
     report.arena_total_bytes = transient;
     report.model_bill_bytes = base_weights +| transient;
 
-    const max_fits_raw = bills_ledger.memoryContextAtChunk(config, kv_bits, effective_budget, base_weights, eval_chunk);
+    const max_fits_raw = bills_ledger.memoryContextAtChunkEnv(config, kv_bits, effective_budget, base_weights, eval_chunk, billing_env);
     const room_for_kv = effective_budget -| report.model_bill_bytes;
     const max_fits_exact: u32 = if (per_tok == 0)
         report.window_tokens
@@ -1397,7 +1346,7 @@ fn sizeOffLedgerAdmission(
 // ── Core Dry-Load Bill Computation ──
 
 /// Computes the complete dry-load memory bill for `pack_dir` under `opts` and `machine`.
-/// Never opens Metal command queues, allocates GPU weight buffers, or calls MLX.
+/// Never opens Metal command queues, allocates GPU weight buffers, calls MLX, or mutates process globals.
 pub fn compute(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1405,9 +1354,6 @@ pub fn compute(
     opts: Options,
     machine: MachineProfile,
 ) !Report {
-    const saved = ScopedGlobals.enter(machine);
-    defer saved.restore();
-
     var abs_dir_owned: ?[]u8 = try resolvePackDir(allocator, io, pack_dir);
     errdefer if (abs_dir_owned) |d| allocator.free(d);
     const abs_dir = abs_dir_owned.?;
@@ -1419,7 +1365,8 @@ pub fn compute(
         .dir = opts.kv_offload_dir,
     });
     const resolve_env = resolveEnvFor(opts, machine);
-    applyBillOptions(&config, opts, machine, bill_env, resolve_env);
+    var billing_env = billingEnvFor(opts, machine, resolve_env);
+    applyBillOptions(&config, opts, bill_env, resolve_env);
     load_settings.applyTableCacheSettings(&config, opts.table_cache, model_settings.overrideFor(allocator, io, abs_dir));
 
     // Open checkpoint headers in a single pass (zero weight I/O).
@@ -1454,7 +1401,10 @@ pub fn compute(
     const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
     const streamed_mtp_supported = if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false;
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
-    if (!mtp_on) server_state.shared().configured_mtp = false;
+    if (!mtp_on) {
+        billing_env.mtp_flag = false;
+        config.overrides.mtp = false;
+    }
 
     const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)
@@ -1528,11 +1478,11 @@ pub fn compute(
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
     const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
     if (arch_flags.archFlagRefusal(&config, bill_env.flag_use) == null) {
-        bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
+        bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBitsEnv(&config, billing_env)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
     }
 
-    const kv_cfg = bills_policy.configuredKvQuantFor(&config);
-    const kv_bits = bills_policy.defaultKvBits(&config);
+    const kv_cfg = bills_policy.configuredKvQuantForEnv(&config, billing_env);
+    const kv_bits = bills_policy.defaultKvBitsEnv(&config, billing_env);
     const kv_name = arch_flags.kvFormat(&config) orelse if (arch_config.fact(&config, "own_kv_state")) "own" else kv_cfg.wireName();
 
     var model_type_owned: ?[]u8 = try allocator.dupe(u8, config.model_type);
@@ -1589,6 +1539,7 @@ pub fn compute(
         allocator,
         &report,
         &config,
+        &billing_env,
         &catalog,
         streaming_layout,
         opts,
@@ -1609,7 +1560,7 @@ pub fn compute(
         load_settings.streamedHeldBytes(&config, report.weights_resident_total_bytes),
         report.weights_and_slots_total_bytes,
     );
-    const kv_bits_u8: u8 = @intCast(bills_policy.defaultKvBits(&config));
+    const kv_bits_u8: u8 = @intCast(bills_policy.defaultKvBitsEnv(&config, billing_env));
     bill_env.planKvOffload(&config, kv_bits_u8, effective_budget -| held);
     const min_slab: u64 = if (arch_kv_offload.minSlabPool(&config, kv_bits_u8)) |m| m.min_bytes else 0;
     const cap_slab = @max(reserved_slab, min_slab);
@@ -1625,7 +1576,7 @@ pub fn compute(
 
     // Resolve chunk bounds (`--prefill-chunk-min` / `--prefill-chunk-max` or arch defaults).
     var bounds_buf: [256]u8 = undefined;
-    const chunk_bounds: settings_resolve.ChunkBounds = switch (bills_ledger.prefillChunkBounds(&bounds_buf, &config)) {
+    const chunk_bounds: settings_resolve.ChunkBounds = switch (bills_ledger.prefillChunkBoundsEnv(&bounds_buf, &config, billing_env)) {
         .bounds => |b| b,
         .refused => |msg| blk: {
             if (early_refusal == null) early_refusal = try allocator.dupe(u8, msg);
@@ -1650,6 +1601,7 @@ pub fn compute(
             allocator,
             &report,
             &config,
+            billing_env,
             opts,
             kv_bits,
             effective_budget,
@@ -1664,6 +1616,7 @@ pub fn compute(
             allocator,
             &report,
             &config,
+            billing_env,
             opts,
             kv_bits,
             effective_budget,
@@ -2009,6 +1962,10 @@ pub fn cmdMemoryBill(allocator: std.mem.Allocator, io: std.Io, args: []const []c
         },
     };
 
+    const saved_level = log.getLevel();
+    log.setLevel(.err);
+    defer log.setLevel(saved_level);
+
     const machine = MachineProfile.detectHost();
     var report = compute(allocator, io, opts.pack, opts, machine) catch |err| {
         switch (err) {
@@ -2276,7 +2233,7 @@ test "memory-bill: sizeOffLedgerAdmission includes kv_offload_slab_bytes in mode
     defer report.deinit(a);
     var early: ?[]u8 = null;
     defer if (early) |e| a.free(e);
-    try sizeOffLedgerAdmission(a, &report, &cfg, .{ .ctx_size = 1024 }, 16, 32 * GiB, .{ .min = 512, .max = 512 }, &early);
+    try sizeOffLedgerAdmission(a, &report, &cfg, .{ .ctx_size = 1024 }, .{ .ctx_size = 1024 }, 16, 32 * GiB, .{ .min = 512, .max = 512 }, &early);
     try testing.expectEqual(9 * GiB + report.wide_arena_bytes, report.model_bill_bytes);
     try testing.expectEqual(report.model_bill_bytes + report.kv_total_bytes, report.total_need_bytes);
 }
@@ -2304,4 +2261,117 @@ test "memory-bill: compute rejects empty pack directory with error.NoWeightFiles
     const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const mac = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
     try expectError(error.NoWeightFiles, compute(a, io, dir_path, .{ .pack = dir_path }, mac));
+}
+
+test "memory-bill: BillingEnv eliminates ScopedGlobals and leaves all process globals untouched" {
+    comptime {
+        std.debug.assert(!@hasDecl(@This(), "ScopedGlobals"));
+    }
+    const gpu_mem = @import("gpu_mem.zig");
+    const trunk_mod = @import("trunk.zig");
+    const vision_common = @import("vision_common_types.zig");
+
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createDenseFixture(a, io, tmp.dir);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const mac = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    const opts: Options = .{
+        .pack = dir_path,
+        .ctx_size = 4096,
+        .kv_quant_flag = kv_quant.KVQuantConfig.affine(8),
+        .mtp_flag = false,
+        .prefill_chunk_max = 2048,
+        .prefill_chunk_min = 512,
+        .max_concurrent = 2,
+    };
+
+    // Baseline with clean globals.
+    var clean = try compute(a, io, dir_path, opts, mac);
+    defer clean.deinit(a);
+
+    // Save and poison every global that ScopedGlobals previously mutated.
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    const saved_conc = server_state.shared().max_concurrent_flag;
+    const saved_kv = server_state.shared().configured_kv_quant;
+    const saved_mtp = server_state.shared().configured_mtp;
+    const saved_cmax = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_cmin = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_mtp_kv = trunk_mod.Trunk.mtpHeadKvQuantFlag().*;
+    const saved_vbf16 = vision_common.shared().vision_bf16;
+    const saved_margin = bills_machine.billMarginOverride().*;
+    const saved_static_ceil = bills_machine.staticCeilingOverride().*;
+    const saved_wired_mb = bills_machine.wiredLimitMbOverride().*;
+    const saved_total_mem = status.shared().total_mem_override;
+    const saved_gpu_active = gpu_mem.shared().active_bytes_override;
+    const saved_gpu_cache = gpu_mem.shared().cache_bytes_override;
+    const saved_log = log.getLevel();
+    defer {
+        server_state.shared().server_config.max_context_size = saved_ctx;
+        server_state.shared().max_concurrent_flag = saved_conc;
+        server_state.shared().configured_kv_quant = saved_kv;
+        server_state.shared().configured_mtp = saved_mtp;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_cmax;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_cmin;
+        trunk_mod.Trunk.mtpHeadKvQuantFlag().* = saved_mtp_kv;
+        vision_common.shared().vision_bf16 = saved_vbf16;
+        bills_machine.billMarginOverride().* = saved_margin;
+        bills_machine.staticCeilingOverride().* = saved_static_ceil;
+        bills_machine.wiredLimitMbOverride().* = saved_wired_mb;
+        status.shared().total_mem_override = saved_total_mem;
+        gpu_mem.shared().active_bytes_override = saved_gpu_active;
+        gpu_mem.shared().cache_bytes_override = saved_gpu_cache;
+        log.setLevel(saved_log);
+    }
+
+    const sentinel_kv = kv_quant.KVQuantConfig.affine(4);
+    server_state.shared().server_config.max_context_size = 7777;
+    server_state.shared().max_concurrent_flag = 9;
+    server_state.shared().configured_kv_quant = sentinel_kv;
+    server_state.shared().configured_mtp = true;
+    settings_resolve.shared().launch.prefill_chunk_max = 1024;
+    settings_resolve.shared().launch.prefill_chunk_min = 1024;
+    trunk_mod.Trunk.mtpHeadKvQuantFlag().* = true;
+    vision_common.shared().vision_bf16 = true;
+    bills_machine.billMarginOverride().* = 123456;
+    bills_machine.staticCeilingOverride().* = 234567;
+    bills_machine.wiredLimitMbOverride().* = 345678;
+    status.shared().total_mem_override = 456789;
+    gpu_mem.shared().active_bytes_override = 567890;
+    gpu_mem.shared().cache_bytes_override = 678901;
+    log.setLevel(.warn);
+
+    var dirty = try compute(a, io, dir_path, opts, mac);
+    defer dirty.deinit(a);
+
+    // 1. Report matches clean baseline bit-for-bit (zero ambient global leakage).
+    try testing.expectEqual(clean.fits, dirty.fits);
+    try testing.expectEqual(clean.kv_bits, dirty.kv_bits);
+    try testing.expectEqual(clean.max_concurrent, dirty.max_concurrent);
+    try testing.expectEqual(clean.admitted_chunk_rows, dirty.admitted_chunk_rows);
+    try testing.expectEqual(clean.effective_context_tokens, dirty.effective_context_tokens);
+    try testing.expectEqual(clean.model_bill_bytes, dirty.model_bill_bytes);
+    try testing.expectEqual(clean.kv_total_bytes, dirty.kv_total_bytes);
+    try testing.expectEqual(clean.total_need_bytes, dirty.total_need_bytes);
+
+    // 2. Every process global retains its exact sentinel value.
+    try testing.expectEqual(@as(u32, 7777), server_state.shared().server_config.max_context_size);
+    try testing.expectEqual(@as(?u32, 9), server_state.shared().max_concurrent_flag);
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, sentinel_kv), server_state.shared().configured_kv_quant);
+    try testing.expectEqual(@as(?bool, true), server_state.shared().configured_mtp);
+    try testing.expectEqual(@as(?u32, 1024), settings_resolve.shared().launch.prefill_chunk_max);
+    try testing.expectEqual(@as(?u32, 1024), settings_resolve.shared().launch.prefill_chunk_min);
+    try testing.expectEqual(true, trunk_mod.Trunk.mtpHeadKvQuantFlag().*);
+    try testing.expectEqual(true, vision_common.shared().vision_bf16);
+    try testing.expectEqual(@as(?u64, 123456), bills_machine.billMarginOverride().*);
+    try testing.expectEqual(@as(?u64, 234567), bills_machine.staticCeilingOverride().*);
+    try testing.expectEqual(@as(?u64, 345678), bills_machine.wiredLimitMbOverride().*);
+    try testing.expectEqual(@as(?u64, 456789), status.shared().total_mem_override);
+    try testing.expectEqual(@as(?u64, 567890), gpu_mem.shared().active_bytes_override);
+    try testing.expectEqual(@as(?u64, 678901), gpu_mem.shared().cache_bytes_override);
+    try testing.expectEqual(log.Level.warn, log.getLevel());
 }
