@@ -1416,8 +1416,9 @@ test "queue_ops: syncParked keeps VisionEmbCache bytes on the ledger (parked_hos
     };
 
     // The cache's bytes are billed on `Line.parked_host`; `flushDeferredAndSync` (every `admitPending` flush) must
-    // keep them there, not wipe them with a sync that omits the cache.
-    _ = l.setLine(.parked_host, cached_bytes);
+    // move them there from a stale `.parked` and not wipe them with a sync that omits the cache.
+    _ = l.setLine(.parked, cached_bytes);
+    _ = l.setLine(.parked_host, 0);
     syncParked(&model);
     try testing.expectEqual(@as(u64, cached_bytes), l.of(.parked_host));
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
