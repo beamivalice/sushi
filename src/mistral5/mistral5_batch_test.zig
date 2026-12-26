@@ -747,6 +747,7 @@ test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fi
     const t = std.testing;
     const a = t.allocator;
     const stream_mod = @import("mistral5_stream.zig");
+    const moe_mod = @import("mistral5_moe.zig");
     const bias_auto = @import("../expert_bias/bias_auto.zig");
     const ctrl_mod = @import("../expert_bias/controller.zig");
     const math = @import("../expert_bias/math.zig");
@@ -864,4 +865,31 @@ test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fi
     // Critical delta gap for Flash equals exact (top1_key - top2_key) in logit+bias space.
     const flash_gap = math.criticalDeltaGap(&flash_logits, &flash_bias, 0.0, .signed_logit_with_bias).?;
     try t.expectApproxEqAbs(@as(f32, (-17.80 + 0.20) - (-18.10 - 0.08)), flash_gap, 1e-5);
+
+    // 5. Non-multiple-of-4 Nano scalar-tail parity (`E = 13`) matching m5_route_row_impl<16, false>.
+    const n_tail = 13;
+    var tail_bias: [n_tail]f32 = undefined;
+    var tail_scores: [n_tail]f32 = undefined;
+    var tail_cached: [n_tail]i32 = @splat(-1);
+    for (0..n_tail) |i| {
+        tail_bias[i] = if (i == 12) -std.math.inf(f32) else -0.06 + 0.012 * @as(f32, @floatFromInt(i));
+        tail_scores[i] = 1.0 / (1.0 + @exp(-(-0.8 + 0.2 * @as(f32, @floatFromInt(i)))));
+    }
+    tail_cached[2] = 0;
+    tail_cached[9] = 1;
+    var tail_scratch: [n_tail]f32 = undefined;
+    const tail_b0 = math.biasAnchorQ05(&tail_bias, &tail_scratch);
+    var tail_packed: [2 * n_tail]f32 = undefined;
+    math.fillPackedBias(&tail_cached, &tail_bias, tail_b0, preset.CacheBiasScale.unified.high, &tail_packed);
+    try t.expect(moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, true));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{2 * n_tail}, n_tail, false));
+    for (0..n_tail) |e| {
+        const from_packed = @mulAdd(f32, tail_scores[e], tail_packed[n_tail + e], tail_packed[e]);
+        const from_apply = math.applyScoreBias(tail_scores[e], tail_bias[e], tail_b0, tail_cached[e] >= 0, preset.CacheBiasScale.unified.high, .positive_score_with_bias);
+        if (std.math.isFinite(tail_bias[e])) {
+            try t.expectApproxEqAbs(from_apply, from_packed, 1e-6);
+        } else {
+            try t.expect(std.math.isNegativeInf(from_packed));
+        }
+    }
 }

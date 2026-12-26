@@ -96,8 +96,9 @@ pub const fns = struct {
     pub fn modelShard(op: *const ModelOpaque) types.ShardInfo {
         return asModelConst(op).shard;
     }
-    pub fn modelConfigureStream(op: *ModelOpaque, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
+    pub fn modelConfigureStream(op: *ModelOpaque, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, allow_env_locked: bool) bool {
         const engine = asModel(op).stream orelse return true;
+        if (allow_env_locked and engine.isBiasEnvLocked()) return true;
         return engine.configureCacheBias(bias, label, auto, adaptive);
     }
     pub fn modelStreamWarmState(op: *ModelOpaque, on: bool) bool {

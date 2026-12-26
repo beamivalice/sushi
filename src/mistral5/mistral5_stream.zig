@@ -429,6 +429,9 @@ const LayerCache = struct {
     spec_ready: usize = 0,
     pinned: bool = false,
     router_bias_src_ctx: ?*anyopaque = null,
+    router_bias_src_gen: u32 = 0,
+    router_bias_src_store: ?*const anyopaque = null,
+    router_bias_src_offset: usize = 0,
     router_bias_host: ?[]f32 = null,
     router_bias_b0: f32 = 0.0,
 
@@ -1028,10 +1031,16 @@ pub const StreamEngine = struct {
         self.bias_ctrl.setWarmup(on);
     }
 
+    /// Whether `SUSHI_BIAS_PROFILE` locked the per-layer profile from load time.
+    pub fn isBiasEnvLocked(self: *const StreamEngine) bool {
+        return self.bias_ctrl.isEnvLocked();
+    }
+
     /// Configures load-time or hot-swapped cache bias on Mistral 5 via `BiasController.reconfigure`.
     /// Switching between auto-calibrated presets (`verylow|low|medium|high|max|auto`) reuses `per_layer`
     /// in-place when sizes match. The `auto` preset arms `Adaptive.initForScale(CacheBiasScale.unified)`
-    /// strictly inside `[verylow, high]`. Returns false without mutating engine state on OOM.
+    /// strictly inside `[verylow, high]`. Returns false without mutating engine state on OOM or when
+    /// `SUSHI_BIAS_PROFILE` locks the profile (callers at load time check `isBiasEnvLocked()`).
     pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
         const can_auto = self.slots_per_layer < self.num_experts and expert_plan.shared().pick_tolerance == 0;
         const had_ratios = self.bias_ctrl.ratios != null;
@@ -1045,8 +1054,7 @@ pub const StreamEngine = struct {
             .allow_adaptive = can_auto,
             .use_disk_cache = true,
         }) catch |err| switch (err) {
-            error.EnvProfileLocked => return true,
-            error.OutOfMemory => return false,
+            error.EnvProfileLocked, error.OutOfMemory => return false,
         };
         if (!had_ratios and self.bias_ctrl.ratios != null and self.bias_ctrl.per_layer != null) {
             log.info("[mistral5-stream] cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{
@@ -1084,11 +1092,25 @@ pub const StreamEngine = struct {
 
     fn ensureRouterBiasHost(self: *StreamEngine, lc: *LayerCache, bias: Arr) ![]const f32 {
         const n: usize = self.num_experts;
-        if (!std.mem.eql(c_int, api.getShape(bias), &.{self.num_experts}) or api.dtype(bias) != .float32) {
+        if (n > 512 or !std.mem.eql(c_int, api.getShape(bias), &.{self.num_experts}) or api.dtype(bias) != .float32) {
             return error.TensorShape;
         }
-        if (lc.router_bias_host) |cached| {
-            if (lc.router_bias_src_ctx == bias.ctx and cached.len == n) return cached;
+        const is_ours = api.core_mod.isOurs(bias);
+        const bt = if (is_ours) api.core_mod.of(bias) else null;
+        const src_gen: u32 = if (bt) |t| t.gen else 0;
+        const src_store: ?*const anyopaque = if (bt) |t| @ptrCast(t.store) else null;
+        const src_offset: usize = if (bt) |t| t.offset else 0;
+        if (is_ours) {
+            if (lc.router_bias_host) |cached| {
+                if (lc.router_bias_src_ctx == bias.ctx and
+                    lc.router_bias_src_gen == src_gen and
+                    lc.router_bias_src_store == src_store and
+                    lc.router_bias_src_offset == src_offset and
+                    cached.len == n)
+                {
+                    return cached;
+                }
+            }
         }
         try api.engine.waitWritten(bias);
         const bvals = try api.data(f32, bias);
@@ -1103,7 +1125,17 @@ pub const StreamEngine = struct {
         var scratch: [512]f32 = undefined;
         lc.router_bias_host = host;
         lc.router_bias_b0 = expert_bias_math.biasAnchorQ05(host, scratch[0..n]);
-        lc.router_bias_src_ctx = bias.ctx;
+        if (is_ours) {
+            lc.router_bias_src_ctx = bias.ctx;
+            lc.router_bias_src_gen = src_gen;
+            lc.router_bias_src_store = src_store;
+            lc.router_bias_src_offset = src_offset;
+        } else {
+            lc.router_bias_src_ctx = null;
+            lc.router_bias_src_gen = 0;
+            lc.router_bias_src_store = null;
+            lc.router_bias_src_offset = 0;
+        }
         return host;
     }
 
@@ -1126,6 +1158,9 @@ pub const StreamEngine = struct {
     /// Flash (`bias_on_score == false`): raw `logits` + cached `bias_host` (`.signed_logit_with_bias`).
     fn sampleRouterGaps(self: *StreamEngine, moe_idx: usize, lc: *LayerCache, logits: Arr, bias: Arr, opts: moe_mod.RouteOpts) void {
         if (api.core_mod.dryOn()) return;
+        if (expert_plan.shared().pick_tolerance > 0) return;
+        const want_kind: expert_bias_math.RouterScoreKind = if (opts.bias_on_score) .positive_score_with_bias else .signed_logit_with_bias;
+        if (self.bias_ctrl.score_kind != want_kind) return;
         const layer_full = lc.slots >= self.num_experts;
         if (!self.bias_ctrl.shouldSample(moe_idx, layer_full)) return;
         const had = api.engine.errorPending();
@@ -1160,6 +1195,9 @@ pub const StreamEngine = struct {
                 self.allocator.free(bh);
                 lc.router_bias_host = null;
                 lc.router_bias_src_ctx = null;
+                lc.router_bias_src_gen = 0;
+                lc.router_bias_src_store = null;
+                lc.router_bias_src_offset = 0;
             }
             lc.deinitViews();
             api.freeExternalSlabNoSync(lc.slab);
@@ -3273,6 +3311,21 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     // Leaving the preset disarms the controller.
     try t.expect(eng.configureCacheBias(0.70, "medium", true, false));
     try t.expect(eng.bias_ctrl.adaptive == null);
+
+    // Env-locked (`SUSHI_BIAS_PROFILE`) refuses live `configureCacheBias` without mutating state,
+    // while `isBiasEnvLocked()` lets load-time boot keep the locked profile and `effectiveTargetDelta()` stays > 0.
+    const locked_prof = try a.dupe(f32, &.{ 0.25, 0.50, 0.75, 1.00 });
+    if (eng.bias_ctrl.per_layer) |old| a.free(old);
+    eng.bias_ctrl.per_layer = locked_prof;
+    eng.bias_ctrl.env_profile_locked = true;
+    eng.bias_ctrl.target_delta = 0;
+    try t.expect(eng.isBiasEnvLocked());
+    try t.expect(!eng.configureCacheBias(0.40, "low", true, false));
+    try t.expectEqual(@as(?[]f32, locked_prof), eng.bias_ctrl.per_layer);
+    try t.expectApproxEqAbs(@as(f32, 1.00), eng.effectiveTargetDelta(), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 0.25), eng.layerBiasForRows(0, decode_bias_max_rows), 1e-6);
+    try t.expectEqual(@as(f32, 0.0), eng.layerBiasForRows(0, decode_bias_max_rows + 1));
+    eng.bias_ctrl.env_profile_locked = false;
 }
 
 test "Slabs bins layers by 256 bytes and matches Layer.slabBytes" {

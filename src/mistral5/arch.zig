@@ -409,6 +409,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
         if (st.cache_bias) cfg.expertCacheBiasSetting().presetName() else null,
         st.cache_bias_auto and cfg.expertCacheBiasAuto(),
         want_adaptive and !tp_on,
+        true,
     )) return error.OutOfMemory;
     native.of(&shell).* = .{ .model = m, .weights = fwd_call.modelStorage(m) };
     host.finishCoolerBoot(&cfg);
@@ -429,7 +430,7 @@ pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, ada
         const old_key = xfm.config.expertCacheBiasLayoutKey();
         if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(layout_key))) return false;
     }
-    return fwd_call.modelConfigureStream(m, bias, label, auto, adaptive and !@import("../tp_types.zig").on());
+    return fwd_call.modelConfigureStream(m, bias, label, auto, adaptive and !@import("../tp_types.zig").on(), false);
 }
 
 pub fn deinit(xfm: Model) void {
