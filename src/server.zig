@@ -13,6 +13,7 @@ const runtime_state = @import("runtime_state.zig");
 const adaptive = @import("adaptive_serving.zig");
 const internal = @import("internal_mode.zig");
 const http = @import("http.zig");
+const board_routes = @import("board_routes.zig");
 const json_text = @import("text/json_text.zig");
 const request_model = @import("request_model.zig");
 const request_parse = @import("request_parse.zig");
@@ -995,7 +996,7 @@ pub fn handleConnection(
     // HEAD is the GET without its body.
     const is_head = std.mem.eql(u8, wire_method, "HEAD");
     const method = if (is_head) "GET" else wire_method;
-    stream.head_only = is_head;
+    stream.setHeadOnly(is_head);
     const raw_path = line.target;
     // Strip query string for route matching (e.g. /v1/messages?beta=true -> /v1/messages)
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
@@ -1272,52 +1273,13 @@ pub fn handleConnection(
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
             };
-            if (r.id == .board_workers_external_item) {
-                if (http_routes.boardWorkerExternalHeartbeatId(path) != null) {
-                    if (!std.mem.eql(u8, method, "POST")) {
-                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "POST");
-                        return;
-                    }
-                } else {
-                    if (!std.mem.eql(u8, method, "DELETE")) {
-                        try http_conn.sendMethodNotAllowed(allocator, stream, path, "DELETE");
-                        return;
-                    }
-                }
+            const matched = board_routes.matchApiBoardPath(path) orelse unreachable;
+            if (r.id == .board_workers_external_item and !matched.spec.mcp_method.matches(method)) {
+                try http_conn.sendMethodNotAllowed(allocator, stream, path, matched.spec.mcp_method.name());
+                return;
             }
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
-            var sub_id: []const u8 = "";
-            const board_route: mcp_types.BoardRoute = switch (r.id) {
-                .board_messages => .messages,
-                .board_wait => .wait,
-                .board_post => .post,
-                .board_clear => .clear,
-                .board_namer_suggest => .namer_suggest,
-                .board_workers => .workers,
-                .board_workers_spawn => .workers_spawn,
-                .board_workers_compact => .workers_compact,
-                .board_workers_pause => .workers_pause,
-                .board_workers_resume => .workers_resume,
-                .board_workers_abort => .workers_abort,
-                .board_workers_abort_all => .workers_abort_all,
-                .board_workers_delete => .workers_delete,
-                .board_workers_max_turns => .workers_max_turns,
-                .board_worker_log => blk: {
-                    sub_id = http_routes.boardWorkerLogId(path) orelse "";
-                    break :blk .worker_log;
-                },
-                .board_workers_external_register => .workers_external_register,
-                .board_workers_external_item => blk: {
-                    if (http_routes.boardWorkerExternalHeartbeatId(path)) |eid| {
-                        sub_id = eid;
-                        break :blk .workers_external_heartbeat;
-                    }
-                    sub_id = http_routes.boardWorkerExternalId(path) orelse "";
-                    break :blk .workers_external_delete;
-                },
-                else => unreachable,
-            };
-            const res = mcp_call.httpHandleBoardRoute(ms, allocator, board_route, query, request_body, sub_id, stream.stream.socket.handle);
+            const res = mcp_call.httpHandleBoardRoute(ms, allocator, matched.route, query, request_body, matched.sub_id, stream.stream.socket.handle);
             defer res.deinit(allocator);
             try http_conn.sendResponseQuietWithHeaders(stream, res.status_line, "application/json", res.body, "Cache-Control: no-store\r\n");
             return;

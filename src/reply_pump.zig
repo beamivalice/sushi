@@ -211,7 +211,7 @@ pub fn run(
             break;
         }
 
-        if (cfg.keepalive_style != .none and stream.ws_mode == null and rs.gatedStream() and stream.keepaliveDue()) {
+        if (cfg.keepalive_style != .none and !stream.isWs() and rs.gatedStream() and stream.keepaliveDue()) {
             const beat_evs = try rs.onKeepalive(allocator, stream.io, cfg.tok);
             if (beat_evs.len > 0) {
                 if (try emitOrDisconnect(sink, beat_evs, ts, cfg.request_id, "keepalive write failed (client disconnected)")) {

@@ -2441,7 +2441,7 @@ test "mcp_native_worker: updateTurnBudget live non-interrupting delta, max_turns
     try std.testing.expectEqual(@as(u64, 48), r1.turn_budget);
     try std.testing.expectEqual(@as(u64, 48), r1.max_turns);
     try std.testing.expect(!r1.resumed);
-    try std.testing.expect(!nw.abort_requested);
+    try std.testing.expect(!nw.isAbortRequested());
     try std.testing.expect(!nw.turn_cancel.isCancelled(io));
     try std.testing.expectEqual(@as(usize, 0), nw.steer_queue.len);
     try std.testing.expectEqual(@as(usize, 0), nw.follow_up_queue.len);
@@ -4739,4 +4739,41 @@ test "mcp_native_worker: resuming after tool_call_cut clears last_error while un
         try t.expectEqual(WorkerState.exited, tel2.state);
         try t.expectEqualStrings("tool call cut before completion: read_file", tel2.last_error.?);
     }
+}
+
+test "NativeWorker.ControlState tagged union preserves compaction and dominates terminal states" {
+    const t = std.testing;
+    var cs: NativeWorker.ControlState = .{ .running = .{} };
+    try t.expect(!cs.isTerminating());
+    try t.expect(!cs.cancelsInflight());
+    try t.expect(!cs.compactPending());
+
+    cs.setCompactPending(true);
+    try t.expect(cs.compactPending());
+    cs = .{ .pausing = .{ .compact_pending = cs.compactPending() } };
+    try t.expect(cs.isPauseRequested());
+    try t.expect(cs.isPausedOrPausing());
+    try t.expect(cs.cancelsInflight());
+    try t.expect(cs.consumeCompactPending());
+    try t.expect(!cs.compactPending());
+
+    cs = .{ .resuming = .{ .compact_pending = true } };
+    try t.expect(!cs.cancelsInflight());
+    cs.clearResuming();
+    try t.expect(cs == .running);
+    try t.expect(cs.compactPending());
+
+    cs = .aborting;
+    try t.expect(cs.isAborting());
+    try t.expect(cs.isAbortedOrTerminating());
+    try t.expect(cs.cancelsInflight());
+    cs.setCompactPending(true);
+    try t.expect(!cs.compactPending());
+
+    cs = .terminating;
+    try t.expect(cs.isTerminating());
+    try t.expect(cs.isAbortedOrTerminating());
+    try t.expect(cs.cancelsInflight());
+    cs.setCompactPending(true);
+    try t.expect(!cs.compactPending());
 }

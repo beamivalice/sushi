@@ -59,6 +59,53 @@ pub const LaunchServe = struct {
 };
 
 /// All parsed CLI launch flags for serve, run, bench, and offline single-prompt modes.
+/// Typed CLI tri-state + conflict latch for paired `--foo` / `--no-foo` flags.
+/// Replaces disconnected `foo: bool`, `no_foo: bool`, `foo_flag: ?bool` bags so
+/// contradicting flags are latched once at parse time and resolved exhaustively in
+/// `tryValidateAndFinalize`.
+pub fn FlagOverride(comptime T: type) type {
+    return union(enum) {
+        unset,
+        set: T,
+        conflict,
+
+        const Self = @This();
+
+        pub fn apply(self: *Self, value: T) void {
+            switch (self.*) {
+                .unset => self.* = .{ .set = value },
+                .set => |cur| {
+                    if (!std.meta.eql(cur, value)) self.* = .conflict;
+                },
+                .conflict => {},
+            }
+        }
+
+        pub fn resolve(self: Self) error{Conflict}!?T {
+            return switch (self) {
+                .unset => null,
+                .set => |v| v,
+                .conflict => error.Conflict,
+            };
+        }
+
+        pub fn toOptional(self: Self) ?T {
+            return switch (self) {
+                .unset, .conflict => null,
+                .set => |v| v,
+            };
+        }
+    };
+}
+
+/// Resolved CLI vision policy across `--vision` / `--no-vision` and
+/// `--vision-dynamic` / `--no-vision-dynamic`.
+pub const VisionCliMode = enum {
+    off,
+    resident,
+    dynamic,
+};
+
 pub const LaunchArgs = struct {
     model_dir: []const u8 = DEFAULT_MODEL_DIR,
     alias_flag: ?[]const u8 = null,
@@ -100,16 +147,11 @@ pub const LaunchArgs = struct {
     top_k_flag: ?u32 = null,
     ctx_size: u32 = 0, // 0 = use model default
     timeout: u32 = 300, // seconds, 0 = no timeout
-    no_vision: bool = false,
-    vision: bool = false,
-    vision_dynamic: bool = false,
-    no_vision_dynamic: bool = false,
-    vision_dynamic_flag: ?bool = null,
-    // `--mtp` / `--no-mtp`, the last one given. `--mtp` also forces the head on where requests do not default to
+    vision_override: FlagOverride(bool) = .unset,
+    vision_dynamic_override: FlagOverride(bool) = .unset,
+    // `--mtp` / `--no-mtp`. `--mtp` also forces the head on where requests do not default to
     // it: an SSD-streamed pack and inherited MoE arches (server.defaultEnableMtp).
-    mtp_flag: ?bool = null,
-    mtp_on: bool = false,
-    no_mtp: bool = false,
+    mtp_override: FlagOverride(bool) = .unset,
     kv_quant_flag: ?trunk.KVQuantConfig = null,
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running small models". Override via the
@@ -149,6 +191,36 @@ pub const LaunchArgs = struct {
 
     pub fn temperature(self: *const LaunchArgs) f32 {
         return self.temp_flag orelse 0.0;
+    }
+
+    pub fn visionFlag(self: *const LaunchArgs) ?bool {
+        return self.vision_override.toOptional();
+    }
+
+    pub fn visionDisabled(self: *const LaunchArgs) bool {
+        return self.visionFlag() == false;
+    }
+
+    pub fn visionDynamicFlag(self: *const LaunchArgs) ?bool {
+        return self.vision_dynamic_override.toOptional();
+    }
+
+    pub fn visionMode(self: *const LaunchArgs) ?VisionCliMode {
+        if (self.visionFlag() == false) return .off;
+        if (self.visionDynamicFlag() == true) return .dynamic;
+        if (self.visionFlag() == true or self.visionDynamicFlag() == false) return .resident;
+        return null;
+    }
+
+    pub fn visionBootLabel(self: *const LaunchArgs) []const u8 {
+        return if (self.visionFlag()) |on|
+            (if (on) "--vision" else "--no-vision")
+        else
+            "default";
+    }
+
+    pub fn mtpFlag(self: *const LaunchArgs) ?bool {
+        return self.mtp_override.toOptional();
     }
 };
 
@@ -362,16 +434,10 @@ pub fn tryParseLaunchArgs(
                     i += 1;
                     out.timeout = flagIntOrDiag(u32, "--timeout", args[i], 0, &diag) orelse return .{ .refused = diag };
                 },
-                .no_vision => out.no_vision = true,
-                .vision => out.vision = true,
-                .vision_dynamic => {
-                    out.vision_dynamic = true;
-                    out.vision_dynamic_flag = true;
-                },
-                .no_vision_dynamic => {
-                    out.no_vision_dynamic = true;
-                    out.vision_dynamic_flag = false;
-                },
+                .no_vision => out.vision_override.apply(false),
+                .vision => out.vision_override.apply(true),
+                .vision_dynamic => out.vision_dynamic_override.apply(true),
+                .no_vision_dynamic => out.vision_dynamic_override.apply(false),
                 .vision_bf16 => @import("vision_common_types.zig").shared().vision_bf16 = true,
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
@@ -414,8 +480,8 @@ pub fn tryParseLaunchArgs(
                     i += 1;
                     server_state.shared().g_admin_key = requireEnvKeyOrDiag(allocator, "--admin-key-env", "admin routes", args[i], &diag) orelse return .{ .refused = diag };
                 },
-                .no_mtp => out.no_mtp = true,
-                .mtp => out.mtp_on = true,
+                .no_mtp => out.mtp_override.apply(false),
+                .mtp => out.mtp_override.apply(true),
                 .mtp_min_depth, .mtp_max_depth => {
                     const is_min = flag == .mtp_min_depth;
                     i += 1;
@@ -761,21 +827,20 @@ pub fn tryValidateAndFinalize(
     if (apiKeyStrictRefusal(server_state.shared().g_api_key_strict, server_state.shared().g_api_key orelse server_state.shared().g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
-    parsed.mtp_flag = model_settings_mod.onOffFlagFrom(parsed.mtp_on, parsed.no_mtp) catch {
+    const mtp_flag = parsed.mtp_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp and --no-mtp conflict; pass one", .{}) };
     };
-    model_settings_mod.shared().vision_flag = model_settings_mod.onOffFlagFrom(parsed.vision, parsed.no_vision) catch {
+    const vision_flag = parsed.vision_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision and --no-vision conflict; pass one", .{}) };
     };
-    const vd_on = parsed.vision_dynamic or (parsed.vision_dynamic_flag == true);
-    const vd_off = parsed.no_vision_dynamic or (parsed.vision_dynamic_flag == false);
-    parsed.vision_dynamic_flag = model_settings_mod.onOffFlagFrom(vd_on, vd_off) catch {
+    model_settings_mod.shared().vision_flag = vision_flag;
+    const vision_dynamic_flag = parsed.vision_dynamic_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--vision-dynamic and --no-vision-dynamic conflict; pass one", .{}) };
     };
-    if (parsed.no_vision and vd_on) {
+    if (vision_flag == false and vision_dynamic_flag == true) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--no-vision and --vision-dynamic conflict; pass one", .{}) };
     }
-    model_settings_mod.shared().vision_dynamic_flag = parsed.vision_dynamic_flag;
+    model_settings_mod.shared().vision_dynamic_flag = vision_dynamic_flag;
     if (settings_resolve.shared().launch.prefill_chunk_min) |lo| if (settings_resolve.shared().launch.prefill_chunk_max) |hi| if (lo > hi) {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--prefill-chunk-min {d} is above --prefill-chunk-max {d}", .{ lo, hi }) };
     };
@@ -846,9 +911,9 @@ pub fn tryValidateAndFinalize(
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
-        .mtp = parsed.mtp_flag,
-        .vision = if (parsed.vision) true else if (parsed.no_vision) false else null,
-        .vision_dynamic = parsed.vision_dynamic_flag,
+        .mtp = mtp_flag,
+        .vision = vision_flag,
+        .vision_dynamic = vision_dynamic_flag,
         .models_dir = parsed.models_root,
         .no_update_check = parsed.no_update_check,
         .skip_mem_preflight = parsed.skip_mem_preflight,
@@ -2013,7 +2078,8 @@ test "launch flags: --vision-dynamic and --no-vision-dynamic parse, reject confl
     {
         model_settings_mod.shared().launch_locks = .{};
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve" }, 1).ok;
-        try std.testing.expectEqual(@as(?bool, null), p.vision_dynamic_flag);
+        try std.testing.expectEqual(@as(?bool, null), p.visionDynamicFlag());
+        try std.testing.expectEqual(@as(?VisionCliMode, null), p.visionMode());
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
         try std.testing.expectEqual(@as(?bool, null), model_settings_mod.shared().vision_dynamic_flag);
         try std.testing.expect(!model_settings_mod.shared().launch_locks.vision_dynamic.set);
@@ -2024,7 +2090,8 @@ test "launch flags: --vision-dynamic and --no-vision-dynamic parse, reject confl
     {
         model_settings_mod.shared().launch_locks = .{};
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--vision-dynamic" }, 1).ok;
-        try std.testing.expectEqual(@as(?bool, true), p.vision_dynamic_flag);
+        try std.testing.expectEqual(@as(?bool, true), p.visionDynamicFlag());
+        try std.testing.expectEqual(@as(?VisionCliMode, .dynamic), p.visionMode());
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
         try std.testing.expectEqual(@as(?bool, true), model_settings_mod.shared().vision_dynamic_flag);
         try std.testing.expectEqual(@as(?bool, null), model_settings_mod.shared().vision_flag);
@@ -2036,7 +2103,8 @@ test "launch flags: --vision-dynamic and --no-vision-dynamic parse, reject confl
     {
         model_settings_mod.shared().launch_locks = .{};
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--no-vision-dynamic" }, 1).ok;
-        try std.testing.expectEqual(@as(?bool, false), p.vision_dynamic_flag);
+        try std.testing.expectEqual(@as(?bool, false), p.visionDynamicFlag());
+        try std.testing.expectEqual(@as(?VisionCliMode, .resident), p.visionMode());
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
         try std.testing.expectEqual(@as(?bool, false), model_settings_mod.shared().vision_dynamic_flag);
         try std.testing.expectEqualStrings("off", model_settings_mod.shared().launch_locks.vision_dynamic.text());
@@ -2113,4 +2181,33 @@ test "--tp-reconnect-ms parses 0 and positive ms, rejects invalid values, and ou
         try std.testing.expect(r == .refused);
         try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r.refused.kind);
     }
+}
+
+test "FlagOverride latches conflicts and LaunchArgs.visionMode resolves all legal combinations" {
+    const t = std.testing;
+    var f: FlagOverride(bool) = .unset;
+    try t.expectEqual(@as(?bool, null), try f.resolve());
+    f.apply(true);
+    f.apply(true); // idempotent repeat
+    try t.expectEqual(@as(?bool, true), try f.resolve());
+    f.apply(false); // opposite latches conflict
+    if (f.resolve()) |_| return error.TestUnexpectedResult else |err| try t.expectEqual(error.Conflict, err);
+    try t.expectEqual(@as(?bool, null), f.toOptional());
+    f.apply(true); // conflict stays latched
+    if (f.resolve()) |_| return error.TestUnexpectedResult else |err| try t.expectEqual(error.Conflict, err);
+
+    var args: LaunchArgs = .{};
+    try t.expectEqual(@as(?VisionCliMode, null), args.visionMode());
+    try t.expectEqualStrings("default", args.visionBootLabel());
+    args.vision_override.apply(true);
+    try t.expectEqual(@as(?VisionCliMode, .resident), args.visionMode());
+    try t.expectEqualStrings("--vision", args.visionBootLabel());
+    args.vision_dynamic_override.apply(true);
+    try t.expectEqual(@as(?VisionCliMode, .dynamic), args.visionMode());
+
+    var off: LaunchArgs = .{};
+    off.vision_override.apply(false);
+    try t.expectEqual(@as(?VisionCliMode, .off), off.visionMode());
+    try t.expect(off.visionDisabled());
+    try t.expectEqualStrings("--no-vision", off.visionBootLabel());
 }

@@ -77,7 +77,7 @@ pub fn noteRequestLine(stream: *Conn, head: []const u8) void {
     const line = http_head.requestLine(head);
     const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
     stream.api = http.apiOfPath(path);
-    stream.head_only = std.mem.eql(u8, line.method, "HEAD");
+    stream.setHeadOnly(std.mem.eql(u8, line.method, "HEAD"));
     stream.cors_restricted = http_routes.restrictsCorsPath(path);
 }
 
@@ -91,7 +91,7 @@ pub const WsSendTextCAbiFn = *const fn (
 ) callconv(.c) bool;
 
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
-/// transport instead of HTTP/SSE. When `Conn.ws_mode` is set, `sendResponse`
+/// transport instead of HTTP/SSE. When `Conn.wire_mode` is `.ws`, `sendResponse`
 /// and `sendAnthropicEvent` send the JSON payload as a single WS text frame
 /// instead of an HTTP body or SSE event line.
 pub const WsBridge = struct {
@@ -214,25 +214,73 @@ inline fn activeSendLimitMs() i64 {
     return if (comptime build_options.test_seams) sendLimitMsPtr().* else SEND_LIMIT_MS;
 }
 
-/// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then
+/// Write error latched on a `SocketWriter`, pairing the compile-unit-local `anyerror`
+/// with its static `@errorName` string, and detaching the unit-local `u16` error ID at
+/// `-Dunits=true` cross-unit boundaries (`LocalIoGuard.restore`) so a foreign compile unit
+/// never interprets another unit's `anyerror` tag.
+pub const LatchedError = union(enum) {
+    none,
+    local: struct {
+        err: anyerror,
+        name: []const u8,
+    },
+    /// Cross-unit detached error: the static `@errorName` string outlives the originating
+    /// compile unit without exposing its unit-local `u16` error ID.
+    detached_name: []const u8,
+
+    pub fn fromError(e: anyerror) LatchedError {
+        return .{ .local = .{ .err = e, .name = @errorName(e) } };
+    }
+
+    pub fn isSet(self: LatchedError) bool {
+        return self != .none;
+    }
+
+    pub fn rawError(self: LatchedError) ?anyerror {
+        return switch (self) {
+            .local => |l| l.err,
+            .none, .detached_name => null,
+        };
+    }
+
+    pub fn errorName(self: LatchedError) ?[]const u8 {
+        return switch (self) {
+            .none => null,
+            .local => |l| l.name,
+            .detached_name => |n| n,
+        };
+    }
+
+    pub fn detachUnitId(self: *LatchedError) void {
+        switch (self.*) {
+            .local => |l| self.* = .{ .detached_name = l.name },
+            .none, .detached_name => {},
+        }
+    }
+};
+
+/// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`latched` is then
 /// `error.SendTimedOut`), which the kernel's `SO_SNDTIMEO` enforces.
 pub const SocketWriter = struct {
     interface: std.Io.Writer,
     fd: std.posix.fd_t,
     io: std.Io,
-    err: ?anyerror = null,
-    /// Static `@errorName` captured in the unit that latched the write error so cross-unit
-    /// callers (`host.o` <-> `server_api.o`) never interpret a foreign `u16` error ID.
-    err_name: ?[]const u8 = null,
+    latched: LatchedError = .none,
+
+    pub fn latchError(w: *SocketWriter, e: anyerror) void {
+        w.latched = LatchedError.fromError(e);
+    }
 
     pub fn hasError(w: *const SocketWriter) bool {
-        return w.err != null or w.err_name != null;
+        return w.latched.isSet();
+    }
+
+    pub fn rawError(w: *const SocketWriter) ?anyerror {
+        return w.latched.rawError();
     }
 
     pub fn errorName(w: *const SocketWriter) ?[]const u8 {
-        if (w.err_name) |name| return name;
-        if (w.err) |e| return @errorName(e);
-        return null;
+        return w.latched.errorName();
     }
 
     pub fn localVTable() *const std.Io.Writer.VTable {
@@ -272,8 +320,7 @@ pub const SocketWriter = struct {
         };
         if (n == 0) return io_w.consume(0);
         const sent = w.sendWithin(iov[0..n]) catch |e| {
-            w.err = e;
-            w.err_name = @errorName(e);
+            w.latchError(e);
             return error.WriteFailed;
         };
         return io_w.consume(sent);
@@ -343,20 +390,10 @@ pub const Conn = struct {
     /// path flushes before returning, so a stamp can't outrun the socket by
     /// more than one event.)
     heartbeat: StreamHeartbeat = .{},
-    /// Non-null when this connection is bridged onto a WebSocket. Output that
-    /// would otherwise be HTTP/SSE is reshaped into WS text frames at the
-    /// `sendResponse` / `sendAnthropicEvent` chokepoints.
-    ws_mode: ?*WsBridge = null,
+    /// Mutually exclusive framing/transport mode (`uncommitted` until a request/response commits one).
+    wire_mode: WireMode = .uncommitted,
     /// The API this request speaks, from its route: `sendErrorResponse` shapes every error by it.
     api: http.Api = .openai,
-    /// True once this connection has written a `text/event-stream` head: past it a generation
-    /// failure can only be an SSE `error` event. Set only in `sendSseHeaders`.
-    sse_headers_sent: bool = false,
-    /// True once this connection has written a `Transfer-Encoding: chunked` JSON array head
-    /// (Gemini `:streamGenerateContent` without `?alt=sse`). Set only in `sendChunkedJsonHeaders`.
-    chunked_json_stream: bool = false,
-    /// True once at least one JSON array element has been written on a `chunked_json_stream`.
-    chunked_json_has_items: bool = false,
     /// True once a true peer disconnect (`RST`, `EPIPE`, `POLLNVAL`, `TCPS_CLOSED`, or `AF_UNIX`
     /// peer detach) has been observed. Latched because `SO_ERROR` clears on read.
     peer_gone: bool = false,
@@ -368,15 +405,8 @@ pub const Conn = struct {
     /// back-to-back probes while avoiding permanent blindness after a half-close or slow RST.
     fin_probe_next_ms: i64 = 0,
     fin_probe_backoff_ms: i64 = FIN_PROBE_INITIAL_MS,
-    /// Whether `peerClosed` may emit a `":\n\n"` SSE comment probe on `FIN`.
-    /// Disabled on Gemini `?alt=sse` because Google's `genai` SDK rejects SSE `:` comment lines.
-    sse_comments_ok: bool = true,
     /// Bytes the request reader took past its request (a WebSocket frame sent with the upgrade): read before the socket.
     early: []const u8 = &.{},
-    /// The request was HEAD: a response sends its head and never its body.
-    head_only: bool = false,
-    /// A Content-Length response ends by length and can release its socket immediately.
-    length_framed: bool = false,
     /// True on origin-restricted routes (`/v1/responses/{id}`, `/v1/responses/compact`, `/v1/tools`,
     /// state-mutating endpoints): omits wildcard `Access-Control-Allow-Origin: *` headers.
     cors_restricted: bool = false,
@@ -390,13 +420,37 @@ pub const Conn = struct {
     /// Served model id for this request (`X-Sushi-Model`), borrowed for the request lifetime.
     served_model: ?[]const u8 = null,
 
+    /// Mutually exclusive response framing / transport mode for this connection.
+    /// Replaces 7 independent framing booleans/optionals so illegal combinations
+    /// (e.g. SSE + chunked JSON, HEAD + SSE, WS + chunked JSON) are unrepresentable.
+    pub const WireMode = union(enum) {
+        /// No response framing committed yet.
+        uncommitted,
+        /// The request was HEAD: a response sends its head and never its body.
+        head_only,
+        /// A Content-Length (or finalized chunked / WS handshake) response ends by length
+        /// and lingers briefly (`linger_ms`) so the peer can close cleanly without RST.
+        length_framed,
+        /// A `text/event-stream` head has been written: past it a generation failure can only
+        /// be an SSE `error` event. `comments_ok` controls whether `peerClosed` may emit
+        /// `":\n\n"` probes on FIN (disabled on Gemini `?alt=sse`, where Go `genai` rejects `:`).
+        sse: struct { comments_ok: bool = true },
+        /// A `Transfer-Encoding: chunked` JSON array head has been written (Gemini
+        /// `:streamGenerateContent` without `?alt=sse`). `has_items` tracks whether at least
+        /// one JSON array element has already been written.
+        chunked_json: struct { has_items: bool = false },
+        /// Connection is bridged onto a WebSocket: `sendResponse` / `sendAnthropicEvent`
+        /// reshape output into WS text frames instead of HTTP/SSE.
+        ws: *WsBridge,
+    };
+
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
         c.io = io;
         c.write_state = SocketWriter.init(stream.socket.handle, io, &c.write_buf);
         c.read_state = stream.reader(io, &c.read_buf);
         c.read_err_name = null;
-        c.ws_mode = null;
+        c.wire_mode = .uncommitted;
         c.early = &.{};
         c.api = .openai;
         c.ablation_key = null;
@@ -404,22 +458,67 @@ pub const Conn = struct {
         c.ablation = null;
         c.ablation_selected = null;
         c.session_tag = @splat(0);
-        c.sse_headers_sent = false;
-        c.chunked_json_stream = false;
-        c.chunked_json_has_items = false;
         c.peer_gone = false;
         c.fin_probed = false;
         c.fin_probe_next_ms = 0;
         c.fin_probe_backoff_ms = FIN_PROBE_INITIAL_MS;
-        c.sse_comments_ok = true;
-        c.head_only = false;
-        c.length_framed = false;
         c.cors_restricted = false;
         c.effort_notice = null;
         c.effort_notice_json = null;
         c.max_tokens_cut_len = 0;
         c.served_model = null;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
+    }
+
+    pub fn wsBridge(c: *const Conn) ?*WsBridge {
+        return switch (c.wire_mode) {
+            .ws => |bridge| bridge,
+            else => null,
+        };
+    }
+
+    pub fn isWs(c: *const Conn) bool {
+        return c.wire_mode == .ws;
+    }
+
+    pub fn enterWsMode(c: *Conn, bridge: *WsBridge) WireMode {
+        const prev = c.wire_mode;
+        c.wire_mode = .{ .ws = bridge };
+        return prev;
+    }
+
+    pub fn restoreWireMode(c: *Conn, prev: WireMode) void {
+        c.wire_mode = prev;
+    }
+
+    pub fn isSse(c: *const Conn) bool {
+        return c.wire_mode == .sse;
+    }
+
+    pub fn sseCommentsOk(c: *const Conn) bool {
+        return switch (c.wire_mode) {
+            .sse => |s| s.comments_ok,
+            else => false,
+        };
+    }
+
+    pub fn isHeadOnly(c: *const Conn) bool {
+        return c.wire_mode == .head_only;
+    }
+
+    pub fn setHeadOnly(c: *Conn, head_only: bool) void {
+        if (head_only) {
+            c.wire_mode = .head_only;
+        } else if (c.wire_mode == .head_only) {
+            c.wire_mode = .uncommitted;
+        }
+    }
+
+    pub fn noteChunkedJsonItem(c: *Conn) void {
+        switch (c.wire_mode) {
+            .chunked_json => |*cj| cj.has_items = true,
+            else => {},
+        }
     }
 
     /// Name of any latched read error, safe across compile units.
@@ -454,10 +553,7 @@ pub const Conn = struct {
                 }
             }
             if (self.orig_write_err_was_null) {
-                if (c.write_state.err) |we| {
-                    if (c.write_state.err_name == null) c.write_state.err_name = @errorName(we);
-                    c.write_state.err = null;
-                }
+                c.write_state.latched.detachUnitId();
             }
             c.io = self.orig_io;
             c.read_state.io = self.orig_read_io;
@@ -497,7 +593,7 @@ pub const Conn = struct {
             .orig_read_err_was_null = c.read_state.err == null,
             .orig_write_io = orig_write_io,
             .orig_write_vtable = orig_write_vtable,
-            .orig_write_err_was_null = c.write_state.err == null,
+            .orig_write_err_was_null = c.write_state.rawError() == null,
             .active = true,
         };
     }
@@ -647,12 +743,11 @@ pub const Conn = struct {
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
         const wait_ms: i64 = if (c.write_state.hasError() or c.peer_gone)
             0
-        else if (c.sse_headers_sent and !c.length_framed)
-            CLOSE_WAIT_MS
-        else if (c.length_framed or c.ws_mode != null)
-            linger_ms
-        else
-            0;
+        else switch (c.wire_mode) {
+            .sse => CLOSE_WAIT_MS,
+            .length_framed, .ws => linger_ms,
+            .uncommitted, .head_only, .chunked_json => 0,
+        };
         if (wait_ms > 0) {
             const deadline = nowMsMonotonic(c.io) + wait_ms;
             const wake = server_state.shutdownWakeReadFd();
@@ -736,10 +831,11 @@ pub const Conn = struct {
     }
 
     fn finProbePayload(c: *const Conn) ?[]const u8 {
-        if (c.ws_mode != null) return null;
-        if (c.sse_headers_sent and c.sse_comments_ok) return ":\n\n";
-        if (c.chunked_json_stream) return "1\r\n \r\n";
-        return null;
+        return switch (c.wire_mode) {
+            .sse => |s| if (s.comments_ok) ":\n\n" else null,
+            .chunked_json => "1\r\n \r\n",
+            .uncommitted, .head_only, .length_framed, .ws => null,
+        };
     }
 
     pub fn peerClosed(c: *Conn) bool {
@@ -862,18 +958,19 @@ pub fn sendResponseQuietWithHeaders(stream: *Conn, status: []const u8, content_t
 }
 
 fn sendResponseWithHeadersInner(stream: *Conn, status: []const u8, content_type: []const u8, body: []const u8, extra_headers: []const u8) !void {
-    if (stream.ws_mode) |bridge| {
+    if (stream.wsBridge()) |bridge| {
         if (body.len > 0) try bridge.sendText(body);
         return;
     }
+    const omit_body = stream.isHeadOnly();
     const cors = if (stream.cors_restricted) "" else CORS_WILDCARD_HEADERS;
     var hdr_buf: [1024]u8 = undefined;
     const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}Connection: close\r\n{s}\r\n", .{
         status, content_type, body.len, extra_headers, cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
-    stream.length_framed = true;
-    if (body.len > 0 and !stream.head_only) try stream.writeAll(body) else try stream.flush();
+    stream.wire_mode = .length_framed;
+    if (body.len > 0 and !omit_body) try stream.writeAll(body) else try stream.flush();
 }
 
 /// A known path asked with a method it does not answer: 405 with the `Allow` list.
@@ -895,7 +992,7 @@ fn sendHeadOnly(stream: *Conn, status: []const u8, content_type: []const u8, bod
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
-    stream.length_framed = true;
+    stream.wire_mode = .length_framed;
     try stream.flush();
 }
 
@@ -953,8 +1050,8 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     const extra = stream.effort_notice_json orelse "";
     const splice = if (isJsonContentType(content_type)) planEffortNoticeSplice(body, extra) else null;
     const out_len = body.len + if (splice) |s| s.extra.len else 0;
-    if (stream.head_only) return sendHeadOnly(stream, status, content_type, out_len);
-    if (stream.ws_mode) |bridge| {
+    if (stream.isHeadOnly()) return sendHeadOnly(stream, status, content_type, out_len);
+    if (stream.wsBridge()) |bridge| {
         if (body.len > 0) try bridge.sendText(body);
         return;
     }
@@ -978,7 +1075,7 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
-    stream.length_framed = true;
+    stream.wire_mode = .length_framed;
     if (splice) |s| {
         try stream.writeAllNoFlush(body[0..s.insert_at]);
         try stream.writeAllNoFlush(s.extra);
@@ -1001,7 +1098,7 @@ pub fn sendErrorResponseWithHeaders(allocator: std.mem.Allocator, stream: *Conn,
 /// turn's terminal frame; otherwise the request's API (`Conn.api`) shapes the body.
 pub fn sendError(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, types: http.ErrorTypes, message: []const u8, code: ?u32, extra_headers: []const u8) !void {
     const envelope = http.ErrorEnvelope.of(status, types, message, code);
-    if (stream.ws_mode) |bridge| {
+    if (stream.wsBridge()) |bridge| {
         const frame = try envelope.wsFrame(allocator);
         defer allocator.free(frame);
         http.logHttpResponse(status, "application/json", frame);
@@ -1020,7 +1117,7 @@ pub fn sendAnthropicError(allocator: std.mem.Allocator, stream: *Conn, err_type:
 }
 
 pub fn sendAnthropicEvent(stream: *Conn, event_name: []const u8, data: []const u8) !void {
-    if (stream.ws_mode) |bridge| {
+    if (stream.wsBridge()) |bridge| {
         // WS transport: emit only the JSON payload as a text frame; the
         // event name lives inside the JSON as `"type": "..."`. (Anthropic
         // events are not currently WS-bridged — only Responses.)
@@ -1770,6 +1867,12 @@ pub const isTextGenRoute = http_routes.isTextGenRoute;
 /// The one place a `text/event-stream` response head is written. Past this call a generation
 /// failure is an SSE `error` event; before it the stream answers like its non-streaming twin.
 pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8) !void {
+    return sendSseHeadersWithComments(stream, kind, allow_headers, true);
+}
+
+/// Like `sendSseHeaders`, specifying whether `peerClosed` may emit `":\n\n"` SSE comment probes
+/// on FIN (`false` for Gemini `?alt=sse`, where Go `genai` rejects comment lines).
+pub fn sendSseHeadersWithComments(stream: *Conn, kind: []const u8, allow_headers: []const u8, comments_ok: bool) !void {
     try stream.writeAllNoFlush("HTTP/1.1 200 OK\r\n" ++
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
@@ -1789,7 +1892,7 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
-    stream.sse_headers_sent = true;
+    stream.wire_mode = .{ .sse = .{ .comments_ok = comments_ok } };
     logHttpStreamStart(kind);
 }
 
@@ -1816,7 +1919,7 @@ pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
-    stream.chunked_json_stream = true;
+    stream.wire_mode = .{ .chunked_json = .{} };
     if (log.isDebug()) log.debug("[http] <- 200 OK application/json chunked ({s})\n", .{kind});
 }
 
@@ -1844,7 +1947,7 @@ pub fn writeHttpChunk2(stream: *Conn, prefix: []const u8, data: []const u8) !voi
 
 /// Terminate an HTTP/1.1 chunked-transfer body (`0\r\n\r\n`).
 pub fn finishHttpChunked(stream: *Conn) !void {
-    stream.length_framed = true;
+    stream.wire_mode = .length_framed;
     try stream.writeAll("0\r\n\r\n");
 }
 
