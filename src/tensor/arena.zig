@@ -17,7 +17,9 @@ const pass_mod = @import("pass.zig");
 
 const ArenaHandle = storage.ArenaHandle;
 const Error = storage.Error;
+const PassSeq = storage.PassSeq;
 const Range = storage.Range;
+const RdmaSeq = storage.RdmaSeq;
 const Refusal = storage.Refusal;
 const Stats = storage.Stats;
 const Store = storage.Store;
@@ -27,6 +29,99 @@ const ExecEnv = pass_mod.ExecEnv;
 const RdmaState = pass_mod.RdmaState;
 const RdmaSync = pass_mod.RdmaSync;
 const Scheduler = pass_mod.Scheduler;
+
+/// GPU lease tracking over the mapped tail past `Layout.keep`.
+pub const TailLease = struct {
+    leased: bool = false,
+    /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
+    end_seq: PassSeq = .none,
+};
+
+/// Active borrower state (`arenaBindTail` succeeded); `borrowTailBuffer` may increment `borrows`.
+pub const BoundTail = struct {
+    borrows: u32 = 0,
+    lease: TailLease = .{},
+};
+
+/// Borrower unbound (`arenaUnbindTail`); once `borrows == 0 and !lease.leased`, `layout.keep` clears to `null`.
+pub const DrainingTail = struct {
+    borrows: u32 = 0,
+    lease: TailLease = .{},
+};
+
+/// Mutually exclusive lifecycle of the mapped tail past `Layout.keep`, replacing the 5-field
+/// `(tail_bound, tail_unbound, tail_borrows, tail_leased, tail_end_seq)` bag and 4× `layout.keep = null` checks.
+pub const TailState = union(enum) {
+    none: TailLease,
+    bound: BoundTail,
+    draining: DrainingTail,
+
+    pub const empty: TailState = .{ .none = .{} };
+
+    pub fn leaseConst(self: *const TailState) *const TailLease {
+        return switch (self.*) {
+            .none => |*l| l,
+            .bound => |*b| &b.lease,
+            .draining => |*d| &d.lease,
+        };
+    }
+
+    pub fn leaseMut(self: *TailState) *TailLease {
+        return switch (self.*) {
+            .none => |*l| l,
+            .bound => |*b| &b.lease,
+            .draining => |*d| &d.lease,
+        };
+    }
+
+    pub fn isBound(self: TailState) bool {
+        return self == .bound;
+    }
+
+    pub fn isLeased(self: TailState) bool {
+        return self.leaseConst().leased;
+    }
+
+    pub fn borrowCount(self: TailState) u32 {
+        return switch (self) {
+            .none => 0,
+            .bound => |b| b.borrows,
+            .draining => |d| d.borrows,
+        };
+    }
+
+    pub fn noteEndSeq(self: *TailState, seq: PassSeq) void {
+        const l = self.leaseMut();
+        l.end_seq = l.end_seq.max(seq);
+    }
+
+    /// Transitions `.none` (or drained) into `.bound`, preserving any existing standalone GPU lease metadata.
+    pub fn bind(self: *TailState) void {
+        const lease = self.leaseConst().*;
+        self.* = .{ .bound = .{ .borrows = 0, .lease = lease } };
+    }
+
+    /// Transitions into `.draining` and immediately clears `layout.keep` if neither borrows nor a GPU lease remain.
+    pub fn beginDrain(self: *TailState, layout: *plan_region.Layout) void {
+        const borrows = self.borrowCount();
+        const lease = self.leaseConst().*;
+        self.* = .{ .draining = .{ .borrows = borrows, .lease = lease } };
+        self.finishDrainIfIdle(layout);
+    }
+
+    /// Single clear-keep transition helper: clears `layout.keep` and resets to `.none` once a
+    /// draining tail has zero live borrows and no active GPU lease.
+    pub fn finishDrainIfIdle(self: *TailState, layout: *plan_region.Layout) void {
+        switch (self.*) {
+            .draining => |d| if (d.borrows == 0 and !d.lease.leased) {
+                const end_seq = d.lease.end_seq;
+                layout.keep = null;
+                self.* = .{ .none = .{ .leased = false, .end_seq = end_seq } };
+            },
+            .none, .bound => {},
+        }
+    }
+};
 
 /// The host ring's replicas: narrow executions bump persistently within the active replica and flip to the next
 /// replica on overflow (wide executions flip per execution), so host writes wait only when wrapping onto a replica
@@ -47,10 +142,10 @@ pub const Arena = struct {
     base: [*]u8,
     layout: plan_region.Layout,
     /// Per replica of the host ring, the last pass of the execution that filled it last.
-    ring_seq: [ring_replicas]u64 = @splat(0),
+    ring_seq: [ring_replicas]PassSeq = @splat(.none),
     rdma: storage.RdmaFences(struct {
-        ring: [ring_replicas]u64 = @splat(0),
-        scratch: u64 = 0,
+        ring: [ring_replicas]RdmaSeq = @splat(.none),
+        scratch: RdmaSeq = .none,
     }) = .{},
     /// Scratch freed while an RDMA collective may still read it: a reuse waits for that collective, never the latest.
     rdma_freed: storage.RdmaFences(RdmaFreed) = .{},
@@ -71,17 +166,8 @@ pub const Arena = struct {
     /// `mlock` pin state and byte length of `base[0..pin_len]` (unlocked before buffer release/munmap).
     pin_state: wired_pin.PinState = .none,
     pin_len: usize = 0,
-    /// True while a borrower (e.g. `expert_stream.Engine`) has aliased slabs over the tail past `layout.keep`.
-    tail_bound: bool = false,
-    /// True once `arenaUnbindTail` has released the borrower's claim; clears `layout.keep` once both `tail_leased`
-    /// and `tail_borrows` reach 0 so unbind/return-lease/retired-drain order can never strand `layout.keep`.
-    tail_unbound: bool = false,
-    /// Live `.mapped` stores borrowing `buffer` over the bound tail past `layout.keep`: the arena may not drop while non-zero.
-    tail_borrows: u32 = 0,
-    /// True while the tail past `layout.keep` is leased from its borrower for GPU use.
-    tail_leased: bool = false,
-    /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
-    tail_end_seq: u64 = 0,
+    /// Lifecycle of the mapped tail past `layout.keep` (binding, borrowed mapped stores, GPU lease, drain).
+    tail: TailState = .empty,
     /// High-water marks reached inside scratch and host-ring regions of this arena (for `arena_hwm` telemetry).
     scratch_hwm: u64 = 0,
     host_hwm: u64 = 0,
@@ -99,19 +185,19 @@ pub const Arena = struct {
 /// oldest entry into `floor`, which every reuse then waits for.
 pub const RdmaFreed = struct {
     pub const cap = 32;
-    pub const Freed = struct { lo: u64 = 0, hi: u64 = 0, seq: u64 = 0 };
+    pub const Freed = struct { lo: u64 = 0, hi: u64 = 0, seq: RdmaSeq = .none };
 
     ranges: [cap]Freed = @splat(.{}),
     n: u32 = 0,
-    floor: u64 = 0,
+    floor: RdmaSeq = .none,
 
-    pub fn note(self: *RdmaFreed, lo: u64, hi: u64, seq: u64) void {
+    pub fn note(self: *RdmaFreed, lo: u64, hi: u64, seq: RdmaSeq) void {
         if (self.n == cap) {
             var oldest: usize = 0;
-            for (self.ranges[1..self.n], 1..) |r, i| if (r.seq < self.ranges[oldest].seq) {
+            for (self.ranges[1..self.n], 1..) |r, i| if (r.seq.lt(self.ranges[oldest].seq)) {
                 oldest = i;
             };
-            self.floor = @max(self.floor, self.ranges[oldest].seq);
+            self.floor = self.floor.max(self.ranges[oldest].seq);
             self.n -= 1;
             self.ranges[oldest] = self.ranges[self.n];
         }
@@ -120,26 +206,26 @@ pub const RdmaFreed = struct {
     }
 
     /// Drops ranges the RDMA worker finished with and returns the highest collective still reading `[lo, hi)`.
-    pub fn pendingOver(self: *RdmaFreed, lo: u64, hi: u64, done: u64) u64 {
-        if (self.floor <= done) self.floor = 0;
+    pub fn pendingOver(self: *RdmaFreed, lo: u64, hi: u64, done: RdmaSeq) RdmaSeq {
+        if (self.floor.le(done)) self.floor = .none;
         var need = self.floor;
         var i: u32 = 0;
         while (i < self.n) {
             const r = self.ranges[i];
-            if (r.seq <= done) {
+            if (r.seq.le(done)) {
                 self.n -= 1;
                 self.ranges[i] = self.ranges[self.n];
                 continue;
             }
-            if (r.lo < hi and lo < r.hi) need = @max(need, r.seq);
+            if (r.lo < hi and lo < r.hi) need = need.max(r.seq);
             i += 1;
         }
         return need;
     }
 
-    pub fn highest(self: *const RdmaFreed) u64 {
+    pub fn highest(self: *const RdmaFreed) RdmaSeq {
         var hi = self.floor;
-        for (self.ranges[0..self.n]) |r| hi = @max(hi, r.seq);
+        for (self.ranges[0..self.n]) |r| hi = hi.max(r.seq);
         return hi;
     }
 };
@@ -147,7 +233,7 @@ pub const RdmaFreed = struct {
 /// Scratch bytes an execution on `ar` may place, aligned down to `Layout.alignment` so band mirroring and capacity
 /// checks agree identically: up to `Layout.keep` unless the tail past it is leased.
 fn scratchCap(ar: *const Arena) u64 {
-    const raw = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
+    const raw = if (ar.tail.isLeased()) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
     return std.mem.alignBackward(u64, raw, ar.layout.alignment);
 }
 
@@ -179,9 +265,9 @@ pub const SavedArena = struct {
     active_arena: *Arena,
 };
 
-/// Updates `tail_end_seq` when a pass binds an arena tensor reaching into the mapped tail past `Layout.keep`,
+/// Updates `tail.end_seq` when a pass binds an arena tensor reaching into the mapped tail past `Layout.keep`,
 /// and returns its host address range for `pass_mapped` fill-mark checking when the arena is mmap-backed.
-pub fn noteBindTail(t: *const Tensor, seq: u64) ?Range {
+pub fn noteBindTail(t: *const Tensor, seq: PassSeq) ?Range {
     if (t.store.origin != .arena) return null;
     const ar = Arena.fromHandle(t.store.origin.arena.owner);
     if (ar.layout.keep) |keep| {
@@ -189,7 +275,7 @@ pub fn noteBindTail(t: *const Tensor, seq: u64) ?Range {
         const start = t.store.at + t.offset;
         const end = start + t.reach();
         if (end > tail_off) {
-            ar.tail_end_seq = @max(ar.tail_end_seq, seq);
+            ar.tail.noteEndSeq(seq);
             if (ar.mapped != null) return .{ .ptr = @intFromPtr(t.store.ptr) + t.offset, .len = t.reach() };
         }
     }
@@ -222,10 +308,10 @@ pub const GuardCheck = struct {
         const hi = lo + place_bytes;
         // An op may ask for scratch with its pass open: only passes already handed over are waited for, never that one,
         // so a place whose last tenant ran in the open pass goes unpoisoned. A mark at level 0 names no dispatch at all.
-        const ran = after >> 32 < sched.seq or @as(u32, @truncate(after)) == 0;
-        if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq - 1, env);
-        const pending_rdma = @max(@max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch), ar.rdma_freed.get().highest());
-        if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| {
+        const ran = after >> 32 < sched.seq.raw() or @as(u32, @truncate(after)) == 0;
+        if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq.prev(), env);
+        const pending_rdma = sched.rdma.rdma_pending_src_rdma_seq.max(ar.rdma.get().scratch).max(ar.rdma_freed.get().highest());
+        if (ran and pending_rdma.isSome()) if (env.rdma_cfg) |rs| {
             try sched.commitOpenRdmaPass(env);
             try rs.wait(pending_rdma);
         };
@@ -506,15 +592,15 @@ pub const Manager = struct {
     fn arenaDroppable(self: *const Manager, ar: *const Arena, arena_active: bool, refusal: Refusal) Error!void {
         if (self.suspended_depth > 0) return refusal.refusing("the arena dropped while an execution is suspended", error.TensorUnsupported);
         if (arena_active and self.active_arena == ar) return refusal.refusing("the arena dropped inside an execution", error.TensorUnsupported);
-        if (ar.tail_bound) return refusal.refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
-        if (ar.tail_borrows > 0) return refusal.refusing("the arena dropped while its tail buffer is borrowed by a mapped store", error.TensorUnsupported);
-        if (ar.tail_leased) return refusal.refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
+        if (ar.tail.isBound()) return refusal.refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
+        if (ar.tail.borrowCount() > 0) return refusal.refusing("the arena dropped while its tail buffer is borrowed by a mapped store", error.TensorUnsupported);
+        if (ar.tail.isLeased()) return refusal.refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
         if (ar.live.items.len > 0 or ar.escaped > 0) return refusal.refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
     }
 
     fn arenaDrop(self: *Manager, sched: *Scheduler, env: ExecEnv, guards: *GuardCheck) void {
         const ar = &self.arena.?;
-        std.debug.assert(ar.tail_borrows == 0);
+        std.debug.assert(ar.tail.borrowCount() == 0);
         // The passes that bind it run before it goes; a pass that failed still ran.
         sched.syncState(env) catch {};
         if (comptime build_options.test_seams) guards.purge(ar);
@@ -544,18 +630,17 @@ pub const Manager = struct {
     pub fn arenaBindTail(self: *Manager, refusal: Refusal) Error![]align(std.heap.page_size_max) u8 {
         if (self.suspended_depth > 0) return refusal.refusing("arena tail bound while an execution is suspended", error.TensorUnsupported);
         const ar = &(self.arena orelse return refusal.refusing("no arena held to bind its tail", error.TensorUnsupported));
-        if (ar.tail_bound) return refusal.refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
-        if (ar.tail_borrows > 0) return refusal.refusing("the arena tail still has borrowed mapped stores alive", error.TensorUnsupported);
+        if (ar.tail.isBound()) return refusal.refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
+        if (ar.tail.borrowCount() > 0) return refusal.refusing("the arena tail still has borrowed mapped stores alive", error.TensorUnsupported);
         const tail = self.arenaTail() orelse return refusal.refusing("the arena has no mapped tail to bind", error.TensorUnsupported);
-        ar.tail_bound = true;
-        ar.tail_unbound = false;
+        ar.tail.bind();
         return tail;
     }
 
     /// True while any `.mapped` store is borrowing the shared wide arena's `metal.Buffer` over its tail.
     pub fn hasTailBorrows(self: *const Manager) bool {
         const ar = &(self.arena orelse return false);
-        return ar.tail_borrows > 0;
+        return ar.tail.borrowCount() > 0;
     }
 
     /// Borrows the shared wide arena's `metal.Buffer` at the matching byte offset when `[ptr .. ptr + len)`
@@ -564,7 +649,10 @@ pub const Manager = struct {
     pub fn borrowTailBuffer(self: *Manager, ptr: [*]u8, len: usize) ?storage.TailBorrow {
         if (len == 0) return null;
         const ar = &(self.arena orelse return null);
-        if (!ar.tail_bound) return null;
+        const bound = switch (ar.tail) {
+            .bound => |*b| b,
+            .none, .draining => return null,
+        };
         const keep = ar.layout.keep orelse return null;
         const mapped = ar.mapped orelse return null;
         const base_addr = @intFromPtr(mapped.ptr);
@@ -576,7 +664,7 @@ pub const Manager = struct {
         const req_end = std.math.add(usize, req_start, len) catch return null;
         if (req_start < tail_start or req_end > tail_end) return null;
         std.debug.assert(@intFromPtr(ar.base) == base_addr);
-        ar.tail_borrows += 1;
+        bound.borrows += 1;
         return .{
             .buffer = ar.buffer,
             .at = req_start - base_addr,
@@ -587,24 +675,31 @@ pub const Manager = struct {
     /// Releases one borrowed-tail reference when a `.mapped` store backed by the arena tail is destroyed.
     pub fn releaseTailBorrow(_: *Manager, owner: *ArenaHandle) void {
         const ar = Arena.fromHandle(owner);
-        std.debug.assert(ar.tail_borrows > 0);
-        ar.tail_borrows -= 1;
-        if (ar.tail_unbound and !ar.tail_bound and !ar.tail_leased and ar.tail_borrows == 0) ar.layout.keep = null;
+        switch (ar.tail) {
+            .bound => |*b| {
+                std.debug.assert(b.borrows > 0);
+                b.borrows -= 1;
+            },
+            .draining => |*d| {
+                std.debug.assert(d.borrows > 0);
+                d.borrows -= 1;
+                ar.tail.finishDrainIfIdle(&ar.layout);
+            },
+            .none => unreachable,
+        }
     }
 
     /// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
     pub fn arenaUnbindTail(self: *Manager) void {
         std.debug.assert(self.suspended_depth == 0);
         const ar = &(self.arena orelse return);
-        ar.tail_bound = false;
-        ar.tail_unbound = true;
-        if (!ar.tail_leased and ar.tail_borrows == 0) ar.layout.keep = null;
+        ar.tail.beginDrain(&ar.layout);
     }
 
     /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
     pub fn arenaLeaseHeld(self: *const Manager) bool {
         const ar = &(self.arena orelse return false);
-        return ar.tail_leased;
+        return ar.tail.isLeased();
     }
 
     /// Leases the arena's tail past `Layout.keep` to the GPU after its borrower drains its aliased slabs.
@@ -615,19 +710,19 @@ pub const Manager = struct {
             return refusal.refusing("a tail lease on an arena without Layout.keep", error.TensorUnsupported);
         if (arena_active)
             return refusal.refusing("a tail lease taken inside an execution", error.TensorUnsupported);
-        if (ar.tail_leased) return;
+        if (ar.tail.isLeased()) return;
         if (self.arenaTail()) |tail| {
             if (fill_marks.liveCount() != 0 and fill_marks.snapshot().met(@intFromPtr(tail.ptr), tail.len) != null)
                 return error.ReadsFillingSlab;
         }
-        ar.tail_leased = true;
+        ar.tail.leaseMut().leased = true;
     }
 
     /// Waits for any pass touching the arena's tail to complete and returns the tail lease to the borrower.
     pub fn arenaReturnLease(self: *Manager, arena_active: bool, sched: *Scheduler, env: ExecEnv, refusal: Refusal) Error!void {
         if (self.suspended_depth > 0) return refusal.refusing("a tail lease returned while an execution is suspended", error.TensorUnsupported);
         const ar = &(self.arena orelse return);
-        if (!ar.tail_leased) return;
+        if (!ar.tail.isLeased()) return;
         if (arena_active)
             return refusal.refusing("a tail lease returned inside an execution", error.TensorUnsupported);
         const tail_off = ar.layout.h * ar.layout.replicas + (ar.layout.keep orelse ar.layout.g);
@@ -635,16 +730,17 @@ pub const Manager = struct {
             if (store.at + store.len > tail_off)
                 return refusal.refusing("a tail lease returned while a store in the tail is alive", error.TensorUnsupported);
         }
-        if (sched.pass != null and ar.tail_end_seq >= sched.seq) try sched.submit(env);
-        if (ar.tail_end_seq > sched.done) sched.waitFor(ar.tail_end_seq, env) catch |e| {
-            if (ar.tail_end_seq <= sched.done) {
-                ar.tail_leased = false;
-                if (ar.tail_unbound and !ar.tail_bound and ar.tail_borrows == 0) ar.layout.keep = null;
+        const end_seq = ar.tail.leaseConst().end_seq;
+        if (sched.pass != null and end_seq.ge(sched.seq)) try sched.submit(env);
+        if (end_seq.gt(sched.done)) sched.waitFor(end_seq, env) catch |e| {
+            if (end_seq.le(sched.done)) {
+                ar.tail.leaseMut().leased = false;
+                ar.tail.finishDrainIfIdle(&ar.layout);
             }
             return e;
         };
-        ar.tail_leased = false;
-        if (ar.tail_unbound and !ar.tail_bound and ar.tail_borrows == 0) ar.layout.keep = null;
+        ar.tail.leaseMut().leased = false;
+        ar.tail.finishDrainIfIdle(&ar.layout);
     }
 
     /// Swaps out live region state for execution suspension (preconditions already verified by caller).
@@ -706,17 +802,17 @@ pub const Manager = struct {
         self.region.host_replicas_used = 0;
         ar.executions += 1;
         const marks = ar.rdma.get();
-        if (marks.scratch > sched.rdma.gpu_waited_rdma) {
-            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, marks.scratch);
+        if (marks.scratch.gt(sched.rdma.gpu_waited_rdma)) {
+            sched.rdma.pass_wait_rdma = sched.rdma.pass_wait_rdma.max(marks.scratch);
         }
-        if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
-            sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);
+        if (sched.rdma.rdma_pending_src_rdma_seq.gt(sched.rdma.gpu_waited_rdma)) {
+            sched.rdma.pass_wait_rdma = sched.rdma.pass_wait_rdma.max(sched.rdma.rdma_pending_src_rdma_seq);
         }
         if (ar.escaped == 0 and ar.host_top > 0) {
             if (kind == .wide) {
                 ar.host_replica = (ar.host_replica + 1) % ar.layout.replicas;
                 ar.host_top = 0;
-            } else if (ar.ring_seq[ar.host_replica] <= sched.done and (marks.ring[ar.host_replica] == 0 or rdma_cfg == null or marks.ring[ar.host_replica] <= RdmaState.doneCached(rdma_cfg))) {
+            } else if (ar.ring_seq[ar.host_replica].le(sched.done) and (marks.ring[ar.host_replica].isNone() or rdma_cfg == null or marks.ring[ar.host_replica].le(RdmaState.doneCachedSeq(rdma_cfg)))) {
                 ar.host_top = 0;
             }
         }
@@ -777,19 +873,19 @@ pub const Manager = struct {
         }
         const marks = ar.rdma.update();
         if (self.region.host_replicas_used != 0) {
-            const end_seq = if (sched.pass != null) sched.seq else sched.seq - 1;
+            const end_seq = if (sched.pass != null) sched.seq else sched.seq.prev();
             for (0..ar.layout.replicas) |rep| {
                 if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(rep))) != 0) {
-                    ar.ring_seq[rep] = @max(ar.ring_seq[rep], end_seq);
-                    marks.ring[rep] = @max(marks.ring[rep], sched.rdma.rdma_seq_submitted);
+                    ar.ring_seq[rep] = ar.ring_seq[rep].max(end_seq);
+                    marks.ring[rep] = marks.ring[rep].max(sched.rdma.rdma_seq_submitted);
                 }
             }
         }
-        if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
-            marks.scratch = @max(marks.scratch, sched.rdma.rdma_pending_src_rdma_seq);
+        if (sched.rdma.rdma_pending_src_rdma_seq.gt(sched.rdma.gpu_waited_rdma)) {
+            marks.scratch = marks.scratch.max(sched.rdma.rdma_pending_src_rdma_seq);
         }
         const freed = ar.rdma_freed.update();
-        if (freed.highest() > sched.rdma.gpu_waited_rdma) marks.scratch = @max(marks.scratch, freed.highest());
+        if (freed.highest().gt(sched.rdma.gpu_waited_rdma)) marks.scratch = marks.scratch.max(freed.highest());
         freed.* = .{};
         for (ar.live.items) |store| store.escaped = true;
         ar.escaped += @intCast(ar.live.items.len);
@@ -825,9 +921,9 @@ pub const Manager = struct {
             if (ar.host_top + place_len > ar.layout.h) {
                 const cur_rep = ar.host_replica;
                 if ((self.region.host_replicas_used & (@as(u8, 1) << @intCast(cur_rep))) != 0) {
-                    ar.ring_seq[cur_rep] = @max(ar.ring_seq[cur_rep], if (sched.pass != null) sched.seq else sched.seq - 1);
+                    ar.ring_seq[cur_rep] = ar.ring_seq[cur_rep].max(if (sched.pass != null) sched.seq else sched.seq.prev());
                     const marks = ar.rdma.update();
-                    marks.ring[cur_rep] = @max(marks.ring[cur_rep], sched.rdma.rdma_seq_submitted);
+                    marks.ring[cur_rep] = marks.ring[cur_rep].max(sched.rdma.rdma_seq_submitted);
                 }
                 const next_rep: u32 = (cur_rep + 1) % ar.layout.replicas;
                 const next_base = next_rep * ar.layout.h;
@@ -843,16 +939,16 @@ pub const Manager = struct {
                     return refusal.refusing("an execution's host asks past the region the load holds", error.WideFull);
                 }
                 const seq = ar.ring_seq[next_rep];
-                if (seq > sched.done) try sched.waitFor(seq, env);
+                if (seq.gt(sched.done)) try sched.waitFor(seq, env);
                 const rseq = ar.rdma.get().ring[next_rep];
-                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait(rseq);
+                if (rseq.isSome()) if (env.rdma_cfg) |rs| try rs.wait(rseq);
                 ar.host_replica = next_rep;
                 ar.host_top = next_top;
             } else if (ar.host_top == 0 and (self.region.host_replicas_used & (@as(u8, 1) << @intCast(ar.host_replica))) == 0) {
                 const seq = ar.ring_seq[ar.host_replica];
-                if (seq > sched.done) try sched.waitFor(seq, env);
+                if (seq.gt(sched.done)) try sched.waitFor(seq, env);
                 const rseq = ar.rdma.get().ring[ar.host_replica];
-                if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait(rseq);
+                if (rseq.isSome()) if (env.rdma_cfg) |rs| try rs.wait(rseq);
             }
             at = ar.host_replica * ar.layout.h + ar.host_top;
         } else {
@@ -864,12 +960,12 @@ pub const Manager = struct {
             const got = if (narrow_mode) blk: {
                 const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
                 const small_limit = @min(@as(u64, 4 << 20), band_limit);
-                break :blk fit.takePreferColdBand(gpa, place_len, (sched.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory;
+                break :blk fit.takePreferColdBand(gpa, place_len, (sched.seq.raw() << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory;
             } else split.take(place_len);
             const reach = if (narrow_mode) fit.narrowHigh() else split.high();
             if (reach > cap) {
                 fit.untake(gpa, got.at, place_len, got.mark, prev);
-                if (!ar.tail_leased and ar.layout.keep != null and reach <= std.mem.alignBackward(u64, ar.layout.g, ar.layout.alignment))
+                if (!ar.tail.isLeased() and ar.layout.keep != null and reach <= std.mem.alignBackward(u64, ar.layout.g, ar.layout.alignment))
                     return refusal.refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
                 if (refused_wide.* == null) refused_wide.* = .{ .asked = reach, .room = cap, .host = false, .narrow = narrow_mode };
                 return refusal.refusing("an execution's scratch past the region the load holds", error.WideFull);
@@ -882,7 +978,7 @@ pub const Manager = struct {
         errdefer if (!for_host) self.giveScratch(ar, at, place_len, gap_mark);
         try ar.live.ensureUnusedCapacity(gpa, 1);
         const popped = ar.spare.pop();
-        const prev_bind_seq: u64 = if (popped) |s| s.bind_seq else 0;
+        const prev_bind_seq: PassSeq = if (popped) |s| s.bind_seq else .none;
         const prev_gen: u32 = if (popped) |s| s.gen else 0;
         const next_gen: u32 = if (prev_gen +% 1 == 0) 1 else prev_gen +% 1;
         const store = popped orelse (gpa.create(Store) catch return error.OutOfMemory);
@@ -897,11 +993,11 @@ pub const Manager = struct {
             .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } },
             // Seed with the prior tenant's gap mark so dropping an undispatched store never regresses the gap's
             // ordering edge (or RDMA mark) back to 0.
-            .level_seq = gap_mark >> 32,
+            .level_seq = PassSeq.from(gap_mark >> 32),
             .level_hi = @truncate(gap_mark),
         };
         const floor: u32 = @truncate(after);
-        if (after >> 32 == sched.seq and floor > 0) {
+        if (after >> 32 == sched.seq.raw() and floor > 0) {
             store.lev_seq = sched.seq;
             store.lev_read = floor;
             store.lev_write = floor;
@@ -910,13 +1006,13 @@ pub const Manager = struct {
         }
         if (!for_host) {
             const scratch_rdma = ar.rdma.get().scratch;
-            if (scratch_rdma > sched.rdma.gpu_waited_rdma) {
-                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, scratch_rdma);
+            if (scratch_rdma.gt(sched.rdma.gpu_waited_rdma)) {
+                sched.rdma.pass_wait_rdma = sched.rdma.pass_wait_rdma.max(scratch_rdma);
             }
             const freed = ar.rdma_freed.update();
-            if (freed.n > 0 or freed.floor > 0) {
-                const reader = freed.pendingOver(at, at + place_len, RdmaState.doneCached(env.rdma_cfg));
-                if (reader > sched.rdma.gpu_waited_rdma) sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, reader);
+            if (freed.n > 0 or freed.floor.isSome()) {
+                const reader = freed.pendingOver(at, at + place_len, RdmaState.doneCachedSeq(env.rdma_cfg));
+                if (reader.gt(sched.rdma.gpu_waited_rdma)) sched.rdma.pass_wait_rdma = sched.rdma.pass_wait_rdma.max(reader);
             }
         }
         if (comptime build_options.test_seams) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
@@ -960,7 +1056,7 @@ pub const Manager = struct {
             std.debug.assert(self.active_arena == ar);
             if (!host) {
                 const reader = store.rdma.get().last();
-                if (reader > RdmaState.doneCached(env.rdma_cfg)) ar.rdma_freed.update().note(at, at + len, reader);
+                if (reader.gt(RdmaState.doneCachedSeq(env.rdma_cfg))) ar.rdma_freed.update().note(at, at + len, reader);
                 self.giveScratch(ar, at, len, pass_mod.markOf(store));
             }
             const last = ar.live.pop().?;
@@ -970,8 +1066,8 @@ pub const Manager = struct {
             }
         }
         ar.spare.append(gpa, store) catch {
-            if (store.seq > sched.done or store.bind_seq == sched.seq) {
-                sched.waitFor(@max(store.seq, store.bind_seq), env) catch {};
+            if (store.seq.gt(sched.done) or store.bind_seq == sched.seq) {
+                sched.waitFor(store.seq.max(store.bind_seq), env) catch {};
             }
             _ = sched.writers.remove(store);
             gpa.destroy(store);
@@ -1163,7 +1259,7 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
         .mapped_counters = &mapped_counters,
     };
     var sched: Scheduler = .{};
-    sched.seq = 5;
+    sched.seq = .from(5);
     var guards: GuardCheck = .{};
     var guard_hits: u64 = 0;
     var guard_skipped: u64 = 0;
@@ -1196,14 +1292,14 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
     // 1. Store A occupies [0, 256), gets dispatched at (seq=5, lev=7), then frees.
     const a = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(usize, 0), a.at);
-    pass_mod.noteArenaLevel(a, 5, 7);
+    pass_mod.noteArenaLevel(a, .from(5), 7);
     const a_orig = a.origin.arena;
     mgr.dropArenaStore(a, a_orig.owner, a_orig.at, a_orig.len, a_orig.host, &sched, env, &guards);
 
     // 2. Store B reuses [0, 256), inherits floor lev=7, and is dropped WITHOUT ever being dispatched.
     const b = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(usize, 0), b.at);
-    try t.expectEqual(@as(u64, 5), b.lev_seq);
+    try t.expectEqual(PassSeq.from(5), b.lev_seq);
     try t.expectEqual(@as(u32, 7), b.lev_read);
     try t.expectEqual(@as(u32, 7), b.lev_write);
     try t.expectEqual(@as(u32, 7), b.lev_whole);
@@ -1213,7 +1309,7 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
     // 3. Store C reuses [0, 256) and MUST still inherit A's floor (seq=5, lev=7), never regressed to 0.
     const c = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(usize, 0), c.at);
-    try t.expectEqual(@as(u64, 5), c.lev_seq);
+    try t.expectEqual(PassSeq.from(5), c.lev_seq);
     try t.expectEqual(@as(u32, 7), c.lev_read);
     try t.expectEqual(@as(u32, 7), c.lev_write);
     try t.expectEqual(@as(u32, 7), c.lev_whole);
@@ -1280,7 +1376,7 @@ test "arena: scratch reuse waits only for the RDMA collective that read those by
         .mapped_counters = &mapped_counters,
     };
     var sched: Scheduler = .{};
-    sched.seq = 5;
+    sched.seq = .from(5);
     var guards: GuardCheck = .{};
     var guard_hits: u64 = 0;
     var guard_skipped: u64 = 0;
@@ -1324,33 +1420,33 @@ test "arena: scratch reuse waits only for the RDMA collective that read those by
     // `src` [0, 256) feeds RDMA collective 1 from pass 5; `other` [256, 512) is unrelated scratch of the same pass.
     const src = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
     const other = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
-    pass_mod.noteArenaLevel(src, 5, 1);
-    pass_mod.noteArenaLevel(other, 5, 1);
-    src.rdma.update().read_seq = 1;
-    sched.rdma.rdma_pending_src_seq = 5;
-    sched.rdma.rdma_pending_src_rdma_seq = 1;
-    sched.seq = 6;
+    pass_mod.noteArenaLevel(src, .from(5), 1);
+    pass_mod.noteArenaLevel(other, .from(5), 1);
+    src.rdma.update().read_seq = .from(1);
+    sched.rdma.rdma_pending_src_seq = .from(5);
+    sched.rdma.rdma_pending_src_rdma_seq = .from(1);
+    sched.seq = .from(6);
 
     // 1. Reusing unrelated bytes while collective 1 is in flight arms no GPU wait.
     drop(&mgr, &sched, env, &guards, other);
     const reuse_other = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(u64, 256), reuse_other.at);
-    try t.expectEqual(@as(u64, 0), sched.rdma.pass_wait_rdma);
+    try t.expectEqual(RdmaSeq.none, sched.rdma.pass_wait_rdma);
 
     // 2. Reusing the source's bytes before collective 1 is done waits for exactly collective 1.
     drop(&mgr, &sched, env, &guards, src);
     const reuse_src = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(u64, 0), reuse_src.at);
-    try t.expectEqual(@as(u64, 1), sched.rdma.pass_wait_rdma);
+    try t.expectEqual(RdmaSeq.from(1), sched.rdma.pass_wait_rdma);
 
     // 3. Once the worker finished collective 1, the same bytes reuse freely.
-    sched.rdma.pass_wait_rdma = 0;
-    reuse_src.rdma.update().read_seq = 0;
+    sched.rdma.pass_wait_rdma = .none;
+    reuse_src.rdma.update().read_seq = .none;
     drop(&mgr, &sched, env, &guards, reuse_src);
     rdma_tail.store(1, .release);
     const after_done = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
     try t.expectEqual(@as(u64, 0), after_done.at);
-    try t.expectEqual(@as(u64, 0), sched.rdma.pass_wait_rdma);
+    try t.expectEqual(RdmaSeq.none, sched.rdma.pass_wait_rdma);
     drop(&mgr, &sched, env, &guards, after_done);
     drop(&mgr, &sched, env, &guards, reuse_other);
 }
@@ -1358,13 +1454,13 @@ test "arena: scratch reuse waits only for the RDMA collective that read those by
 test "arena: RdmaFreed overflow folds the oldest reader into the floor" {
     const t = std.testing;
     var f: RdmaFreed = .{};
-    for (0..RdmaFreed.cap) |i| f.note(i * 256, i * 256 + 256, i + 10);
-    f.note(9000, 9256, 99);
-    try t.expectEqual(@as(u64, 10), f.floor);
-    try t.expectEqual(@as(u64, 99), f.pendingOver(9000, 9256, 0));
-    try t.expectEqual(@as(u64, 10), f.pendingOver(100_000, 100_256, 0));
-    try t.expectEqual(@as(u64, 0), f.pendingOver(100_000, 100_256, 10));
-    try t.expectEqual(@as(u64, 99), f.highest());
+    for (0..RdmaFreed.cap) |i| f.note(i * 256, i * 256 + 256, .from(i + 10));
+    f.note(9000, 9256, .from(99));
+    try t.expectEqual(RdmaSeq.from(10), f.floor);
+    try t.expectEqual(RdmaSeq.from(99), f.pendingOver(9000, 9256, .none));
+    try t.expectEqual(RdmaSeq.from(10), f.pendingOver(100_000, 100_256, .none));
+    try t.expectEqual(RdmaSeq.none, f.pendingOver(100_000, 100_256, .from(10)));
+    try t.expectEqual(RdmaSeq.from(99), f.highest());
 }
 
 test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rdma_pending_src_rdma_seq" {
@@ -1420,8 +1516,8 @@ test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rd
         .mapped_counters = &mapped_counters,
     };
     var sched: Scheduler = .{};
-    sched.seq = 5;
-    sched.done = 5;
+    sched.seq = .from(5);
+    sched.done = .from(5);
     var guards: GuardCheck = .{};
     defer guards.guards.deinit(gpa);
     var guard_hits: u64 = 0;
@@ -1454,16 +1550,16 @@ test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rd
     // 1. Allocate `src` [0, 256) in pass 5, mark it as RDMA source seq 1, then simulate `flushWait`
     //    having cleared `rdma_pending_src_rdma_seq` on an open pass while the RDMA worker still reads `src`.
     const src = try mgr.arenaStore(256, false, false, &sched, env, &guards, null, &guard_hits, &guard_skipped, &refused_wide, ref);
-    pass_mod.noteArenaLevel(src, 5, 1);
-    src.rdma.update().read_seq = 1;
-    sched.rdma.gpu_waited_rdma = 1;
-    sched.rdma.rdma_pending_src_rdma_seq = 0;
-    sched.seq = 6;
+    pass_mod.noteArenaLevel(src, .from(5), 1);
+    src.rdma.update().read_seq = .from(1);
+    sched.rdma.gpu_waited_rdma = .from(1);
+    sched.rdma.rdma_pending_src_rdma_seq = .none;
+    sched.seq = .from(6);
 
     // 2. Drop `src` while `rdma_tail == 0`: `ar.rdma_freed` holds [0, 256) @ seq 1.
     const o = src.origin.arena;
     mgr.dropArenaStore(src, o.owner, o.at, o.len, o.host, &sched, env, &guards);
-    try t.expectEqual(@as(u64, 1), mgr.arena.?.rdma_freed.get().highest());
+    try t.expectEqual(RdmaSeq.from(1), mgr.arena.?.rdma_freed.get().highest());
 
     // 3. Reusing [0, 256) with `guard_byte = 0xCC` must drain RDMA seq 1 BEFORE CPU-poisoning backing memory.
     const reused = try mgr.arenaStore(256, false, false, &sched, env, &guards, 0xCC, &guard_hits, &guard_skipped, &refused_wide, ref);

@@ -105,6 +105,106 @@ pub const Range = struct { ptr: usize, len: usize };
 /// Gives back a mapping the engine wrapped. Called once, on the inference thread.
 pub const MappedRelease = *const fn (?*anyopaque) callconv(.c) void;
 
+/// Monotonic Metal pass sequence number (distinct from `RdmaSeq` at compile time).
+pub const PassSeq = enum(u64) {
+    none = 0,
+    _,
+
+    pub inline fn from(v: u64) PassSeq {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: PassSeq) u64 {
+        return @backingInt(self);
+    }
+
+    pub inline fn isNone(self: PassSeq) bool {
+        return self == .none;
+    }
+
+    pub inline fn isSome(self: PassSeq) bool {
+        return self != .none;
+    }
+
+    pub inline fn lt(self: PassSeq, other: PassSeq) bool {
+        return self.raw() < other.raw();
+    }
+
+    pub inline fn le(self: PassSeq, other: PassSeq) bool {
+        return self.raw() <= other.raw();
+    }
+
+    pub inline fn gt(self: PassSeq, other: PassSeq) bool {
+        return self.raw() > other.raw();
+    }
+
+    pub inline fn ge(self: PassSeq, other: PassSeq) bool {
+        return self.raw() >= other.raw();
+    }
+
+    pub inline fn max(self: PassSeq, other: PassSeq) PassSeq {
+        return from(@max(self.raw(), other.raw()));
+    }
+
+    pub inline fn min(self: PassSeq, other: PassSeq) PassSeq {
+        return from(@min(self.raw(), other.raw()));
+    }
+
+    pub inline fn next(self: PassSeq) PassSeq {
+        return from(self.raw() + 1);
+    }
+
+    pub inline fn prev(self: PassSeq) PassSeq {
+        return from(self.raw() - 1);
+    }
+
+    pub inline fn prevSat(self: PassSeq) PassSeq {
+        return from(self.raw() -| 1);
+    }
+};
+
+/// Monotonic RDMA collective sequence number (distinct from `PassSeq` at compile time).
+pub const RdmaSeq = enum(u64) {
+    none = 0,
+    _,
+
+    pub inline fn from(v: u64) RdmaSeq {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: RdmaSeq) u64 {
+        return @backingInt(self);
+    }
+
+    pub inline fn isNone(self: RdmaSeq) bool {
+        return self == .none;
+    }
+
+    pub inline fn isSome(self: RdmaSeq) bool {
+        return self != .none;
+    }
+
+    pub inline fn lt(self: RdmaSeq, other: RdmaSeq) bool {
+        return self.raw() < other.raw();
+    }
+
+    pub inline fn le(self: RdmaSeq, other: RdmaSeq) bool {
+        return self.raw() <= other.raw();
+    }
+
+    pub inline fn gt(self: RdmaSeq, other: RdmaSeq) bool {
+        return self.raw() > other.raw();
+    }
+
+    pub inline fn ge(self: RdmaSeq, other: RdmaSeq) bool {
+        return self.raw() >= other.raw();
+    }
+
+    pub inline fn max(self: RdmaSeq, other: RdmaSeq) RdmaSeq {
+        return from(@max(self.raw(), other.raw()));
+    }
+};
+
 /// A shared page-aligned mapping wrapped ONCE as a single `metal.Buffer`, backing many sub-allocated
 /// weight tensors (`wrapMappedSlice` / `moveToMappedSlice`) without per-tensor `MTLBuffer` creation.
 /// Created with `refs = 1` for the builder; each sub-allocated `Store` retains one reference until
@@ -117,7 +217,7 @@ pub const MappedSlab = struct {
     release_fn: MappedRelease,
     refs: std.atomic.Value(usize) = .init(1),
     gen: u32 = 0,
-    last_seq: u64 = 0,
+    last_seq: PassSeq = .none,
 };
 
 /// Queue-local watermarks on storage that may outlive a TP group. The engine thread owns
@@ -145,13 +245,27 @@ pub fn RdmaFences(comptime Marks: type) type {
 }
 
 pub const StoreFences = RdmaFences(struct {
-    write_seq: u64 = 0,
-    read_seq: u64 = 0,
+    write_seq: RdmaSeq = .none,
+    read_seq: RdmaSeq = .none,
 
-    pub fn last(marks: @This()) u64 {
-        return @max(marks.write_seq, marks.read_seq);
+    pub fn last(marks: @This()) RdmaSeq {
+        return marks.write_seq.max(marks.read_seq);
     }
 });
+
+/// Backing ownership mode for a `.mapped` store (mutually exclusive by construction).
+pub const MappedBacking = union(enum) {
+    /// Standalone `metal.Buffer` wrapping host pages directly; accounted in `mapped_bytes`.
+    standalone,
+    /// Sub-allocation inside a shared `MappedSlab`; `buffer` is released when the slab's last ref dies.
+    slab: *MappedSlab,
+    /// Borrowed slice of the shared wide arena's `metal.Buffer` over its tail past `Layout.keep`
+    /// (zero duplicate `MTLBuffer`); decrements the arena's borrow count on destruction without releasing `buffer`.
+    arena_tail: *ArenaHandle,
+    /// Standalone aliased `metal.Buffer` (`wrapMappedAliased` outside the arena tail); payload is
+    /// `buffer.allocatedSize()` tracked in `aliased_mapped_bytes` instead of `mapped_bytes`.
+    aliased: u64,
+};
 
 /// The bytes a tensor's data lives in. A view shares its base's store.
 pub const Store = struct {
@@ -162,10 +276,10 @@ pub const Store = struct {
     len: usize,
     refs: u32 = 1,
     /// The last pass that binds it. The host touches the bytes only once that pass has run.
-    seq: u64 = 0,
+    seq: PassSeq = .none,
     /// Pass sequence watermark tracking membership in `Scheduler.pass_binds` (preserved across
     /// `ar.spare` store-struct reuse so recycled arena `*Store` pointers are never appended twice).
-    bind_seq: u64 = 0,
+    bind_seq: PassSeq = .none,
     origin: Origin,
     /// The recording that asked for it (`Recording.gen`, 0 for none) and its ask there.
     plan_gen: u32 = 0,
@@ -178,9 +292,9 @@ pub const Store = struct {
     /// An arena store: the pass and the highest level of its last dispatches (`markOf`), which the next tenant of its
     /// bytes goes above; its index in `Arena.live`; and whether its execution ended with it alive (`escaped`): its
     /// bytes are another execution's from then, and a bind or a host read of it is refused.
-    level_seq: u64 = 0,
+    level_seq: PassSeq = .none,
     level_hi: u32 = 0,
-    lev_seq: u64 = 0,
+    lev_seq: PassSeq = .none,
     lev_read: u32 = 0,
     lev_write: u32 = 0,
     lev_whole: u32 = 0,
@@ -210,20 +324,11 @@ pub const Store = struct {
         pool: u16,
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
-        /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
-        /// When `tail_owner` is non-null, `buffer` is borrowed from the shared wide arena's `metal.Buffer` at byte
-        /// offset `Store.at` (zero duplicate `MTLBuffer` allocation); `tail_owner`'s borrow count is decremented on
-        /// store destruction without releasing `buffer`.
-        /// When `aliased_metal` is non-null (standalone `wrapMappedAliased` outside the arena tail), the pages are
-        /// already owned under another Metal buffer; `aliased_metal` holds `buffer.allocatedSize()` so
-        /// `aliasedMappedTotal()` tracks Metal's duplicate allocation without adding it to `mapped_bytes`.
         mapped: struct {
             payload: ?*anyopaque,
             release: MappedRelease,
             owned: bool = false,
-            slab: ?*MappedSlab = null,
-            tail_owner: ?*ArenaHandle = null,
-            aliased_metal: ?u64 = null,
+            backing: MappedBacking = .standalone,
         },
         /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
         held,
@@ -648,14 +753,14 @@ pub const GuardSlabDetach = enum { abort, keep, freed };
 /// non-zero refcount), decrements `slab.refs` via CAS, checks `gpu_async_uaf`, and removes `slab` from
 /// `guard_live_slabs` iff this thread won the `1 -> 0` last-reference transition.
 /// Eliminates TOCTOU races between multi-ref releases and never holds `guard_slab_mu` while logging faults.
-pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?u64, pc: usize) GuardSlabDetach {
+pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?PassSeq, pc: usize) GuardSlabDetach {
     const key = @intFromPtr(slab);
     const Fault = struct {
         reason: []const u8,
         gen: u32 = 0,
         ptr: u64 = 0,
         len: u64 = 0,
-        last_seq: u64 = 0,
+        last_seq: PassSeq = .none,
     };
     var fault: ?Fault = null;
     var res: GuardSlabDetach = .keep;
@@ -680,7 +785,7 @@ pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?u64, pc: usize) Gua
                     }
                     if (cur == 1) {
                         if (sched_done) |done| {
-                            if (slab.last_seq > done) {
+                            if (slab.last_seq.gt(done)) {
                                 fault = .{ .reason = "gpu_async_uaf", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
                             }
                         }
@@ -698,14 +803,14 @@ pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?u64, pc: usize) Gua
         }
     }
     if (fault) |f| {
-        timeline.recordGuardFault(f.reason, "mapped_slab", key, f.gen, f.ptr, f.len, pc, sched_done orelse 0, f.last_seq);
+        timeline.recordGuardFault(f.reason, "mapped_slab", key, f.gen, f.ptr, f.len, pc, if (sched_done) |d| d.raw() else 0, f.last_seq.raw());
     }
     return res;
 }
 
 /// Checks `SUSHI_MEM_GUARD=1` invariants and decrements `slab.refs` when guard is enabled.
 /// Returns `false` if a double-free was caught (caller must abort release without dereferencing `slab`).
-pub fn checkGuardSlabRelease(slab: *MappedSlab, sched_done: ?u64, pc: usize) bool {
+pub fn checkGuardSlabRelease(slab: *MappedSlab, sched_done: ?PassSeq, pc: usize) bool {
     if (timeline.memGuardEnabled()) {
         @branchHint(.unlikely);
         return guardDetachMappedSlab(slab, sched_done, pc) != .abort;
@@ -723,7 +828,7 @@ pub fn checkGuardSlabLive(slab: *const MappedSlab, pc: usize) bool {
             break :blk guard_live_slabs.get(key);
         };
         if (live_gen == null or live_gen.? != slab.gen) {
-            timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq);
+            timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq.raw());
             return false;
         }
     }
@@ -767,7 +872,7 @@ pub const MappedStorage = struct {
                     .origin = .{ .mapped = .{
                         .payload = payload,
                         .release = release_fn,
-                        .tail_owner = borrowed.owner,
+                        .backing = .{ .arena_tail = borrowed.owner },
                     } },
                 };
                 t.store = store;
@@ -775,19 +880,23 @@ pub const MappedStorage = struct {
             }
         }
         const buffer = try (try metal.device()).wrap(ptr, len);
-        const aliased_metal: ?u64 = if (aliased) @as(u64, @intCast(buffer.allocatedSize())) else null;
+        const backing: MappedBacking = if (aliased) .{ .aliased = @as(u64, @intCast(buffer.allocatedSize())) } else .standalone;
         store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .fillable = fillable, .origin = .{ .mapped = .{
             .payload = payload,
             .release = release_fn,
-            .aliased_metal = aliased_metal,
+            .backing = backing,
         } } };
         t.store = store;
-        if (aliased_metal) |aliased_bytes| {
-            stats.aliased_mapped_bytes += aliased_bytes;
-            counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
-        } else {
-            stats.mapped_bytes += len;
-            counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+        switch (backing) {
+            .aliased => |aliased_bytes| {
+                stats.aliased_mapped_bytes += aliased_bytes;
+                counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
+            },
+            .standalone => {
+                stats.mapped_bytes += len;
+                counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+            },
+            .slab, .arena_tail => unreachable,
         }
         if (timeline.memTraceEnabled()) {
             @branchHint(.unlikely);
@@ -914,7 +1023,7 @@ pub const MappedStorage = struct {
 
     /// Decrements `slab`'s refcount; when the last reference dies, releases its `metal.Buffer`, subtracts
     /// `mapped_bytes`, destroys `slab`, and returns the deferred unmap callback to invoke AFTER `metal.commitResident()`.
-    fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64, pc: usize) ?PendingUnmap {
+    fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?PassSeq, pc: usize) ?PendingUnmap {
         if (timeline.memGuardEnabled()) {
             @branchHint(.unlikely);
             switch (guardDetachMappedSlab(slab, sched_done, pc)) {
@@ -943,8 +1052,8 @@ pub const MappedStorage = struct {
             .guard_gen = slab_gen,
             .guard_ptr = slab_ptr,
             .guard_bytes = slab_len,
-            .sched_done = sched_done orelse 0,
-            .last_use_seq = slab_seq,
+            .sched_done = if (sched_done) |d| d.raw() else 0,
+            .last_use_seq = slab_seq.raw(),
             .emit_unmap = true,
         };
         gpa.destroy(slab);
@@ -958,7 +1067,7 @@ pub const MappedStorage = struct {
         releaseMappedSlabWithSeq(slab, counters, stats_opt, null);
     }
 
-    pub fn releaseMappedSlabWithSeq(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64) void {
+    pub fn releaseMappedSlabWithSeq(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?PassSeq) void {
         const pending = detachMappedSlab(slab, counters, stats_opt, sched_done, @returnAddress()) orelse return;
         metal.commitResident();
         pending.invoke(@returnAddress());
@@ -990,7 +1099,7 @@ pub const MappedStorage = struct {
             .at = offset,
             .ptr = slab.ptr + offset,
             .len = len,
-            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .backing = .{ .slab = slab } } },
         };
         t.store = store;
         return t;
@@ -1014,7 +1123,7 @@ pub const MappedStorage = struct {
         if (t.pending != null)
             return refusal.refusing("a move into a mapping of a tensor with a write pending", error.TensorUnsupported);
         if (len < store.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
-        if (!already_synced or store.seq > hooks.done()) try hooks.sync();
+        if (!already_synced or store.seq.gt(hooks.done())) try hooks.sync();
         @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
         const buffer = try (try metal.device()).wrap(ptr, len);
         const old = gpa.create(Store) catch {
@@ -1033,7 +1142,7 @@ pub const MappedStorage = struct {
             @branchHint(.unlikely);
             new_mapped_gen = nextSlabGen();
             const pc = @returnAddress();
-            const done_seq = hooks.done();
+            const done_seq = hooks.done().raw();
             timeline.recordMemLife(.{
                 .op = "free",
                 .id = @intFromPtr(store),
@@ -1043,7 +1152,7 @@ pub const MappedStorage = struct {
                 .tag = "pool",
                 .pc = pc,
                 .sched_done_seq = done_seq,
-                .last_use_seq = store.seq,
+                .last_use_seq = store.seq.raw(),
             });
             // Preserve `old.gen = store.gen` so `hooks.dropStore(old)` verifies `old`'s
             // trailing redzone against the exact generation that stamped it.
@@ -1091,7 +1200,7 @@ pub const MappedStorage = struct {
         const end = std.math.add(usize, offset, store.len) catch
             return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
         if (end > slab.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
-        if (!already_synced or store.seq > hooks.done()) try hooks.sync();
+        if (!already_synced or store.seq.gt(hooks.done())) try hooks.sync();
         const dst = slab.ptr + offset;
         @memcpy(dst[0..store.len], store.ptr[0..store.len]);
         const old = gpa.create(Store) catch return error.OutOfMemory;
@@ -1102,7 +1211,7 @@ pub const MappedStorage = struct {
         if (timeline.memTraceEnabled()) {
             @branchHint(.unlikely);
             const pc = @returnAddress();
-            const done_seq = hooks.done();
+            const done_seq = hooks.done().raw();
             const old_pool_bytes = pool_class.classBytes(old.origin.pool);
             timeline.recordMemLife(.{
                 .op = "free",
@@ -1113,7 +1222,7 @@ pub const MappedStorage = struct {
                 .tag = "pool",
                 .pc = pc,
                 .sched_done_seq = done_seq,
-                .last_use_seq = store.seq,
+                .last_use_seq = store.seq.raw(),
             });
             // Preserve `old.gen = store.gen` so `hooks.dropStore(old)` verifies `old`'s
             // trailing redzone against the exact generation that stamped it.
@@ -1137,7 +1246,7 @@ pub const MappedStorage = struct {
             .ptr = dst,
             .len = store.len,
             .refs = store.refs,
-            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+            .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .backing = .{ .slab = slab } } },
         };
         hooks.dropStore(old);
     }
@@ -1151,27 +1260,29 @@ pub const MappedStorage = struct {
         store: *Store,
         hooks: anytype,
     ) DetachedAlias {
-        const sched_done: ?u64 = if (@hasDecl(@TypeOf(hooks), "schedDone")) hooks.schedDone() else null;
+        const sched_done: ?PassSeq = if (@hasDecl(@TypeOf(hooks), "schedDone")) hooks.schedDone() else null;
         hooks.removeWriter(store);
         var out: DetachedAlias = .{};
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
-            .mapped => |m| {
-                if (m.slab) |slab| {
-                    slab.last_seq = @max(slab.last_seq, store.seq);
+            .mapped => |m| switch (m.backing) {
+                .slab => |slab| {
+                    slab.last_seq = slab.last_seq.max(store.seq);
                     if (detachMappedSlab(slab, counters, stats, sched_done, @returnAddress())) |pending| {
                         out.unmap = pending;
                         out.released_buffer = true;
                     }
-                } else if (m.tail_owner) |owner| {
+                },
+                .arena_tail => |owner| {
                     hooks.releaseTailBorrow(owner);
                     out.unmap = .{ .release = m.release, .payload = m.payload };
-                } else {
+                },
+                .standalone, .aliased => {
                     if (timeline.memGuardEnabled()) {
                         @branchHint(.unlikely);
                         if (sched_done) |done| {
-                            if (store.seq > done) {
-                                timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), store.len, @returnAddress(), done, store.seq);
+                            if (store.seq.gt(done)) {
+                                timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), store.len, @returnAddress(), done.raw(), store.seq.raw());
                             }
                         }
                     }
@@ -1182,12 +1293,16 @@ pub const MappedStorage = struct {
                     const store_len = store.len;
                     const store_seq = store.seq;
                     store.buffer.release();
-                    if (m.aliased_metal) |aliased_bytes| {
-                        stats.aliased_mapped_bytes -= aliased_bytes;
-                        counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
-                    } else {
-                        stats.mapped_bytes -= store.len;
-                        counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+                    switch (m.backing) {
+                        .aliased => |aliased_bytes| {
+                            stats.aliased_mapped_bytes -= aliased_bytes;
+                            counters.aliased_mapped_total.store(stats.aliased_mapped_bytes, .monotonic);
+                        },
+                        .standalone => {
+                            stats.mapped_bytes -= store.len;
+                            counters.mapped_total.store(stats.mapped_bytes, .monotonic);
+                        },
+                        .slab, .arena_tail => unreachable,
                     }
                     out.unmap = .{
                         .release = m.release,
@@ -1197,12 +1312,12 @@ pub const MappedStorage = struct {
                         .guard_gen = store_gen,
                         .guard_ptr = store_ptr,
                         .guard_bytes = store_len,
-                        .sched_done = sched_done orelse 0,
-                        .last_use_seq = store_seq,
+                        .sched_done = if (sched_done) |d| d.raw() else 0,
+                        .last_use_seq = store_seq.raw(),
                         .emit_unmap = true,
                     };
                     out.released_buffer = true;
-                }
+                },
             },
         }
         gpa.destroy(store);

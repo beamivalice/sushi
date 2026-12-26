@@ -20,6 +20,8 @@ const classes = pool_class.classes;
 const classOf = pool_class.classOf;
 const classBytes = pool_class.classBytes;
 const Error = storage.Error;
+const PassSeq = storage.PassSeq;
+const RdmaSeq = storage.RdmaSeq;
 const Stats = storage.Stats;
 const Store = storage.Store;
 const gpa = storage.gpa;
@@ -272,13 +274,13 @@ pub const Pool = struct {
         bytes: usize,
     ) Error!void {
         const b = byte orelse return;
-        if (store.seq > sched.done and store.seq < sched.seq) try sched.waitFor(store.seq, env);
+        if (store.seq.gt(sched.done) and store.seq.lt(sched.seq)) try sched.waitFor(store.seq, env);
         const rseq = store.rdma.get().last();
-        if (rseq > 0) if (env.rdma_cfg) |rs| {
+        if (rseq.isSome()) if (env.rdma_cfg) |rs| {
             try sched.commitOpenRdmaPass(env);
             try rs.wait(rseq);
         };
-        if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
+        if (store.seq.le(sched.done)) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
 
     pub const guard_redzone_bytes: usize = 64;
@@ -309,9 +311,9 @@ pub const Pool = struct {
 
     /// Verifies the trailing 64-byte redzone canary once GPU execution is complete (`store.seq <= sched_done`).
     /// Returns `true` when intact (or not armed/not yet complete), `false` on corruption (`redzone_corrupt`).
-    pub fn verifyRedzone(store: *Store, class_bytes: usize, sched_done: u64, pc: usize) bool {
+    pub fn verifyRedzone(store: *Store, class_bytes: usize, sched_done: PassSeq, pc: usize) bool {
         if (!store.guard_redzone) return true;
-        if (store.seq > sched_done) return true;
+        if (store.seq.gt(sched_done)) return true;
         store.guard_redzone = false;
         if (store.len > class_bytes or class_bytes - store.len < guard_redzone_bytes) return true;
         const base = @intFromPtr(store.ptr);
@@ -327,8 +329,8 @@ pub const Pool = struct {
                     .ptr = base,
                     .bytes = store.len,
                     .pc = pc,
-                    .sched_done_seq = sched_done,
-                    .last_use_seq = store.seq,
+                    .sched_done_seq = sched_done.raw(),
+                    .last_use_seq = store.seq.raw(),
                     .offset = store.len + i,
                     .expected = exp,
                     .actual = act,
@@ -348,8 +350,8 @@ pub const Pool = struct {
 
     /// Scribbles deterministic NaN-tagged poison (`0x7FC0DEAD`) into up to the first 4 KiB + last 4 KiB
     /// of a retired GPU-complete pool buffer (`SUSHI_MEM_GUARD=2`).
-    pub fn poisonWaf(store: *Store, class_bytes: usize, sched_done: u64) void {
-        if (store.seq > sched_done or class_bytes < 4) return;
+    pub fn poisonWaf(store: *Store, class_bytes: usize, sched_done: PassSeq) void {
+        if (store.seq.gt(sched_done) or class_bytes < 4) return;
         const head_end = @min(class_bytes, guard_waf_window_bytes) & ~@as(usize, 3);
         writePoisonWords(store.ptr, 0, head_end);
         if (class_bytes > guard_waf_window_bytes) {
@@ -362,9 +364,9 @@ pub const Pool = struct {
 
     /// Verifies WAF poison words in head + tail 4 KiB windows are untouched right before reuse/eviction.
     /// Returns `true` when intact (or not poisoned), `false` on GPU write-after-free (`waf_gpu`).
-    pub fn verifyWafPoison(store: *Store, class_bytes: usize, sched_done: u64, pc: usize) bool {
+    pub fn verifyWafPoison(store: *Store, class_bytes: usize, sched_done: PassSeq, pc: usize) bool {
         if (!store.guard_poisoned) return true;
-        if (store.seq > sched_done) return true;
+        if (store.seq.gt(sched_done)) return true;
         store.guard_poisoned = false;
         if (class_bytes < 4) return true;
         const head_end = @min(class_bytes, guard_waf_window_bytes) & ~@as(usize, 3);
@@ -380,8 +382,8 @@ pub const Pool = struct {
                     .ptr = @intFromPtr(store.ptr),
                     .bytes = class_bytes,
                     .pc = pc,
-                    .sched_done_seq = sched_done,
-                    .last_use_seq = store.seq,
+                    .sched_done_seq = sched_done.raw(),
+                    .last_use_seq = store.seq.raw(),
                     .offset = off,
                     .expected = guard_waf_poison_word,
                     .actual = act,
@@ -404,8 +406,8 @@ pub const Pool = struct {
                         .ptr = @intFromPtr(store.ptr),
                         .bytes = class_bytes,
                         .pc = pc,
-                        .sched_done_seq = sched_done,
-                        .last_use_seq = store.seq,
+                        .sched_done_seq = sched_done.raw(),
+                        .last_use_seq = store.seq.raw(),
                         .offset = off,
                         .expected = guard_waf_poison_word,
                         .actual = act,
@@ -423,7 +425,7 @@ pub const Pool = struct {
     pub fn checkPoolReuseGuard(store: *const Store, for_host: bool, sched: *const Scheduler, pc: usize) bool {
         if (timeline.memGuardEnabled()) {
             @branchHint(.unlikely);
-            if ((for_host and store.seq > sched.done) or (store.seq == sched.seq and sched.pass != null)) {
+            if ((for_host and store.seq.gt(sched.done)) or (store.seq == sched.seq and sched.pass != null)) {
                 timeline.recordGuardFault(
                     "gpu_async_uaf",
                     "pool",
@@ -432,8 +434,8 @@ pub const Pool = struct {
                     @intFromPtr(store.ptr),
                     store.len,
                     pc,
-                    sched.done,
-                    store.seq,
+                    sched.done.raw(),
+                    store.seq.raw(),
                 );
                 return false;
             }
@@ -478,8 +480,8 @@ pub const Pool = struct {
                 at -= 1;
                 const store = list.items[at];
                 const rseq = store.rdma.get().last();
-                if ((for_host or guard_deep or sched.timeout_done_cap != null) and store.seq > sched.done) continue;
-                if ((for_host or guard_deep) and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
+                if ((for_host or guard_deep or sched.timeout_done_cap != null) and store.seq.gt(sched.done)) continue;
+                if ((for_host or guard_deep) and rseq.isSome() and rseq.gt(RdmaState.doneCachedSeq(env.rdma_cfg))) continue;
                 // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
                 if (store.seq == sched.seq and sched.pass != null) continue;
                 break :find at;
@@ -519,8 +521,8 @@ pub const Pool = struct {
                 peaks.publishPool(env.stats);
                 return e;
             };
-            if (!for_host and rseq > sched.rdma.gpu_waited_rdma and rseq > RdmaState.doneCached(env.rdma_cfg)) {
-                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, rseq);
+            if (!for_host and rseq.gt(sched.rdma.gpu_waited_rdma) and rseq.gt(RdmaState.doneCachedSeq(env.rdma_cfg))) {
+                sched.rdma.pass_wait_rdma = sched.rdma.pass_wait_rdma.max(rseq);
             }
             store.refs = 1;
             store.len = len;
@@ -548,10 +550,10 @@ pub const Pool = struct {
                     .bytes = bytes,
                     .tag = "pool",
                     .pc = @returnAddress(),
-                    .sched_done_seq = sched.done,
-                    .last_use_seq = store.seq,
+                    .sched_done_seq = sched.done.raw(),
+                    .last_use_seq = store.seq.raw(),
                     .for_host = for_host,
-                    .open_seq = if (sched.pass != null) sched.seq else 0,
+                    .open_seq = if (sched.pass != null) sched.seq.raw() else 0,
                 });
             }
             if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
@@ -584,7 +586,7 @@ pub const Pool = struct {
                 .bytes = bytes,
                 .tag = "pool",
                 .pc = @returnAddress(),
-                .sched_done_seq = sched.done,
+                .sched_done_seq = sched.done.raw(),
                 .last_use_seq = 0,
             });
         }
@@ -606,7 +608,7 @@ pub const Pool = struct {
         if (env.stats.pool_bytes <= bytes) return true;
         if (self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse)) return true;
         // Only the passes that free enough: the ones after them keep the GPU busy while the host goes on.
-        try sched.waitFor(try self.pendingFrees(bytes, sched, env.stats) orelse sched.seq - 1, env);
+        try sched.waitFor(try self.pendingFrees(bytes, sched, env.stats) orelse sched.seq.prev(), env);
         if (self.evictFor(bytes, sched, env.rdma_cfg, env.stats, peaks, reuse)) return true;
         if (sched.pass != null and sched.next_in.count() == 0 and sched.next_out.count() == 0) {
             try sched.waitFor(sched.seq, env);
@@ -625,29 +627,29 @@ pub const Pool = struct {
     }
 
     /// The committed pass whose end lets `evict` bring the pool to `bytes`, from the free buffers passes still bind.
-    fn pendingFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, stats: *const Stats) Error!?u64 {
+    fn pendingFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, stats: *const Stats) Error!?PassSeq {
         var pending: std.ArrayList([2]u64) = .empty;
         defer pending.deinit(gpa);
         for (self.free, 0..) |list, class| for (list.items) |store| {
-            if (store.seq > sched.done and store.seq < sched.seq)
-                pending.append(gpa, .{ store.seq, classBytes(class) }) catch return error.OutOfMemory;
+            if (store.seq.gt(sched.done) and store.seq.lt(sched.seq))
+                pending.append(gpa, .{ store.seq.raw(), classBytes(class) }) catch return error.OutOfMemory;
         };
-        return passFreeing(pending.items, stats.pool_bytes, bytes);
+        return if (passFreeing(pending.items, stats.pool_bytes, bytes)) |s| PassSeq.from(s) else null;
     }
 
     /// The oldest in-flight RDMA op whose completion lets `evict` bring the pool to `bytes`, from free buffers
     /// whose GPU pass has already ended (`store.seq <= sched.done`) and whose RDMA op is still running.
-    fn pendingRdmaFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, rdma_cfg: ?RdmaSync, stats: *const Stats) Error!?u64 {
-        const rdma_done = RdmaState.doneCached(rdma_cfg);
+    fn pendingRdmaFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, rdma_cfg: ?RdmaSync, stats: *const Stats) Error!?RdmaSeq {
+        const rdma_done = RdmaState.doneCachedSeq(rdma_cfg);
         var pending: std.ArrayList([2]u64) = .empty;
         defer pending.deinit(gpa);
         for (self.free, 0..) |list, class| for (list.items) |store| {
-            if (store.seq > sched.done) continue;
+            if (store.seq.gt(sched.done)) continue;
             const rseq = store.rdma.get().last();
-            if (rseq > 0 and rseq > rdma_done)
-                pending.append(gpa, .{ rseq, classBytes(class) }) catch return error.OutOfMemory;
+            if (rseq.isSome() and rseq.gt(rdma_done))
+                pending.append(gpa, .{ rseq.raw(), classBytes(class) }) catch return error.OutOfMemory;
         };
-        return passFreeing(pending.items, stats.pool_bytes, bytes);
+        return if (passFreeing(pending.items, stats.pool_bytes, bytes)) |s| RdmaSeq.from(s) else null;
     }
 
     /// Of free buffers `pending` (the last pass that binds each, its bytes), the oldest pass after whose end releasing
@@ -680,9 +682,9 @@ pub const Pool = struct {
             while (at > 0 and stats.pool_bytes > bytes) {
                 at -= 1;
                 const store = list.items[at];
-                if (store.seq > sched.done) continue;
+                if (store.seq.gt(sched.done)) continue;
                 const rseq = store.rdma.get().last();
-                if (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg)) continue;
+                if (rseq.isSome() and rseq.gt(RdmaState.doneCachedSeq(rdma_cfg))) continue;
                 // A budget wait can make the very buffer we need idle. Keep it in
                 // place for poolStore's normal checkout instead of replacing it.
                 // The target already reserves one allocation of this class.
@@ -694,9 +696,9 @@ pub const Pool = struct {
                 }
                 _ = list.swapRemove(at);
                 _ = sched.writers.remove(store);
-                if (timeline.memGuardEnabled() and store.seq > sched.done) {
+                if (timeline.memGuardEnabled() and store.seq.gt(sched.done)) {
                     @branchHint(.unlikely);
-                    timeline.recordGuardFault("gpu_async_uaf", "pool", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), classBytes(class), @returnAddress(), sched.done, store.seq);
+                    timeline.recordGuardFault("gpu_async_uaf", "pool", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), classBytes(class), @returnAddress(), sched.done.raw(), store.seq.raw());
                 }
                 if (timeline.memGuardDeepEnabled()) {
                     @branchHint(.unlikely);
@@ -713,8 +715,8 @@ pub const Pool = struct {
                         .bytes = classBytes(class),
                         .tag = "pool",
                         .pc = @returnAddress(),
-                        .sched_done_seq = sched.done,
-                        .last_use_seq = store.seq,
+                        .sched_done_seq = sched.done.raw(),
+                        .last_use_seq = store.seq.raw(),
                     });
                 }
                 store.buffer.release();
@@ -733,7 +735,7 @@ pub const Pool = struct {
     /// (an uncompleted GPU pass or RDMA operation still binds it, e.g. under a Metal 4 timeout).
     pub fn storeStillBound(store: *const Store, sched: *const Scheduler, rdma_cfg: ?RdmaSync) bool {
         const rseq = store.rdma.get().last();
-        return store.seq > sched.done or (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg));
+        return store.seq.gt(sched.done) or (rseq.isSome() and rseq.gt(RdmaState.doneCachedSeq(rdma_cfg)));
     }
 
     pub fn dropPoolStore(
@@ -767,8 +769,8 @@ pub const Pool = struct {
                     .bytes = classBytes(class),
                     .tag = "pool",
                     .pc = @returnAddress(),
-                    .sched_done_seq = sched.done,
-                    .last_use_seq = store.seq,
+                    .sched_done_seq = sched.done.raw(),
+                    .last_use_seq = store.seq.raw(),
                 });
             }
             if (store.seq == sched.seq and sched.pass != null) sched.pass_freed += classBytes(class);
@@ -777,9 +779,9 @@ pub const Pool = struct {
             };
         } else |_| {
             // No room to keep it: it goes once the passes that bind it have run.
-            if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
+            if (store.seq.gt(sched.done)) sched.waitFor(store.seq, env) catch {};
             const rseq = store.rdma.get().last();
-            if (rseq > 0) if (env.rdma_cfg) |rs| {
+            if (rseq.isSome()) if (env.rdma_cfg) |rs| {
                 sched.commitOpenRdmaPass(env) catch {};
                 rs.wait(rseq) catch {};
             };
@@ -804,8 +806,8 @@ pub const Pool = struct {
                     .bytes = classBytes(class),
                     .tag = "pool",
                     .pc = @returnAddress(),
-                    .sched_done_seq = sched.done,
-                    .last_use_seq = store.seq,
+                    .sched_done_seq = sched.done.raw(),
+                    .last_use_seq = store.seq.raw(),
                 });
             }
             store.buffer.release();
@@ -931,15 +933,15 @@ test "tensor budget eviction reuses only a completed matching store" {
     const bytes = classBytes(0);
     var pool: Pool = .{ .pool_limit = bytes };
     defer pool.free[0].deinit(gpa);
-    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = 1, .refs = 0 };
+    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = .from(1), .refs = 0 };
     try pool.free[0].append(gpa, &store);
-    var sched: Scheduler = .{ .seq = 2 };
+    var sched: Scheduler = .{ .seq = .from(2) };
     var stats: Stats = .{ .pool_bytes = bytes, .pool_free = bytes };
     var peaks: PeakTracker = .{};
     var reuse: Pool.Reuse = .{ .class = 0 };
     try std.testing.expect(!pool.evictFor(0, &sched, null, &stats, &peaks, &reuse));
     try std.testing.expect(reuse.index == null);
-    sched.done = 1;
+    sched.done = .from(1);
     try std.testing.expect(pool.evictFor(0, &sched, null, &stats, &peaks, &reuse));
     try std.testing.expect(pool.free[0].items[reuse.index.?] == &store);
     try std.testing.expectEqual(bytes, stats.pool_bytes);
@@ -948,13 +950,13 @@ test "tensor budget eviction reuses only a completed matching store" {
 }
 
 test "Pool.storeStillBound guards uncompleted timed-out passes" {
-    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = 5, .refs = 0 };
-    var sched: Scheduler = .{ .seq = 8, .done = 3, .timeout_done_cap = 3 };
+    var store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 1, .origin = .{ .pool = 0 }, .seq = .from(5), .refs = 0 };
+    var sched: Scheduler = .{ .seq = .from(8), .done = .from(3), .timeout_done_cap = .from(3) };
     try std.testing.expect(Pool.storeStillBound(&store, &sched, null));
-    sched.done = 5;
+    sched.done = .from(5);
     sched.timeout_done_cap = null;
     try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
-    store.seq = 0;
+    store.seq = .none;
     try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
 }
 
@@ -981,7 +983,7 @@ test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm smal
     const b_big = classBytes(c_big);
 
     const makeStore = struct {
-        fn make(class: usize, seq: u64) !*Store {
+        fn make(class: usize, seq: PassSeq) !*Store {
             const st = try gpa.create(Store);
             st.* = .{
                 .buffer = .{ .raw = null, .gpu_addr = 0 },
@@ -1001,10 +1003,10 @@ test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm smal
         for (list.items) |st| gpa.destroy(st);
         list.deinit(gpa);
     };
-    const s_small = try makeStore(c_small, 1);
-    const s_med = try makeStore(c_med, 1);
-    const s_big_done = try makeStore(c_big, 1);
-    const s_big_flying = try makeStore(c_big, 5);
+    const s_small = try makeStore(c_small, .from(1));
+    const s_med = try makeStore(c_med, .from(1));
+    const s_big_done = try makeStore(c_big, .from(1));
+    const s_big_flying = try makeStore(c_big, .from(5));
     try pool.free[c_small].append(gpa, s_small);
     try pool.free[c_med].append(gpa, s_med);
     try pool.free[c_big].append(gpa, s_big_done);
@@ -1012,7 +1014,7 @@ test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm smal
 
     const in_use: u64 = 1 << 20;
     const free0: u64 = b_small + b_med + 2 * b_big;
-    var sched: Scheduler = .{ .seq = 6, .done = 2 };
+    var sched: Scheduler = .{ .seq = .from(6), .done = .from(2) };
     var stats: Stats = .{ .pool_bytes = in_use + free0, .pool_free = free0 };
     var peaks: PeakTracker = .{};
 
@@ -1044,7 +1046,7 @@ test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm smal
     try t.expectEqual(@as(usize, 1), pool.free[c_big].items.len);
 
     // Once the GPU completes pass 5, cap = 0 evicts the last buffer cleanly.
-    sched.done = 5;
+    sched.done = .from(5);
     pool.trimFreeAbove(0, &sched, null, &stats, &peaks);
     try t.expectEqual(@as(u64, 0), stats.pool_free);
     try t.expectEqual(in_use, stats.pool_bytes);
