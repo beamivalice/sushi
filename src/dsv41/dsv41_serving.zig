@@ -1634,6 +1634,151 @@ fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal:
     st.tp_sync_needed = false;
 }
 
+fn wireWordCount(comptime T: type) comptime_int {
+    comptime {
+        std.debug.assert(@sizeOf(T) % @sizeOf(u32) == 0);
+        std.debug.assert(@alignOf(T) <= @alignOf(u32));
+    }
+    return @divExact(@sizeOf(T), @sizeOf(u32));
+}
+
+fn writeWireFrame(comptime T: type, dst: []u32, frame: T) void {
+    const words = wireWordCount(T);
+    const bytes = std.mem.asBytes(&frame);
+    @memcpy(std.mem.sliceAsBytes(dst[0..words]), bytes);
+}
+
+fn readWireFrame(comptime T: type, src: []const u32) !T {
+    const words = wireWordCount(T);
+    if (src.len < words) return error.Dsv41InvalidTpPayload;
+    return std.mem.bytesToValue(T, std.mem.sliceAsBytes(src[0..words])[0..@sizeOf(T)]);
+}
+
+const RestoreStateFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    total_lo: u32,
+    total_hi: u32,
+
+    const words = wireWordCount(@This());
+
+    fn init(req_id: u64, total_bytes: u64) RestoreStateFrame {
+        return .{
+            .rid_lo = @truncate(req_id),
+            .rid_hi = @truncate(req_id >> 32),
+            .total_lo = @truncate(total_bytes),
+            .total_hi = @truncate(total_bytes >> 32),
+        };
+    }
+
+    fn rid(self: RestoreStateFrame) u64 {
+        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+    }
+
+    fn totalBytes(self: RestoreStateFrame) u64 {
+        return @as(u64, self.total_lo) | (@as(u64, self.total_hi) << 32);
+    }
+};
+
+const ForwardFlags = packed struct(u32) {
+    reset_needed: bool = false,
+    lazy_logits: bool = false,
+    holds_point: bool = false,
+    want_logprobs: bool = false,
+    greedy_head: bool = false,
+    use_suppress: bool = false,
+    _pad: u26 = 0,
+};
+
+const ForwardFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    goal: u32,
+    ahead_min_rows: u32,
+    n_ids: u32,
+    n_ahead: u32,
+    flags: ForwardFlags,
+
+    const words = wireWordCount(@This());
+
+    fn init(req_id: u64, goal: usize, ahead_min_rows: usize, n_ids: usize, n_ahead: usize, flags: ForwardFlags) ForwardFrame {
+        return .{
+            .rid_lo = @truncate(req_id),
+            .rid_hi = @truncate(req_id >> 32),
+            .goal = @intCast(goal),
+            .ahead_min_rows = @intCast(ahead_min_rows),
+            .n_ids = @intCast(n_ids),
+            .n_ahead = @intCast(n_ahead),
+            .flags = flags,
+        };
+    }
+
+    fn rid(self: ForwardFrame) u64 {
+        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+    }
+};
+
+const ForwardRowsHeader = extern struct {
+    count: u32,
+    lazy_head: u32,
+    views_mode: u32,
+
+    const words = wireWordCount(@This());
+
+    fn init(count: usize, lazy_head: bool, views_mode: bool) ForwardRowsHeader {
+        return .{
+            .count = @intCast(count),
+            .lazy_head = @intFromBool(lazy_head),
+            .views_mode = @intFromBool(views_mode),
+        };
+    }
+};
+
+const DraftBatchEntryFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    t1: u32,
+    width: u32,
+    flags: u32,
+    strength_bits: u32,
+    profile_idx: u32,
+
+    const words = wireWordCount(@This());
+
+    fn rid(self: DraftBatchEntryFrame) u64 {
+        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+    }
+};
+
+const FinishGroupEntryFrame = extern struct {
+    rid_lo: u32,
+    rid_hi: u32,
+    accepted: u32,
+
+    const words = wireWordCount(@This());
+
+    fn init(req_id: u64, accepted: usize) FinishGroupEntryFrame {
+        return .{
+            .rid_lo = @truncate(req_id),
+            .rid_hi = @truncate(req_id >> 32),
+            .accepted = @intCast(accepted),
+        };
+    }
+
+    fn rid(self: FinishGroupEntryFrame) u64 {
+        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RestoreStateFrame) == 4 * @sizeOf(u32));
+    std.debug.assert(@sizeOf(ForwardFlags) == @sizeOf(u32));
+    std.debug.assert(@sizeOf(ForwardFrame) == 7 * @sizeOf(u32));
+    std.debug.assert(@sizeOf(ForwardRowsHeader) == 3 * @sizeOf(u32));
+    std.debug.assert(@sizeOf(DraftBatchEntryFrame) == 7 * @sizeOf(u32));
+    std.debug.assert(@sizeOf(FinishGroupEntryFrame) == 3 * @sizeOf(u32));
+}
+
 fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *const dsv41_store.State, goal: usize) !void {
     if (req) |r| r.tp_led = true;
     const rid = reqIdOf(req);
@@ -1642,14 +1787,11 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     const total_u64: u64 = bytes.len;
     const hist = st.hist.items;
     const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
-    const meta_words: usize = if (step.flags == 0) 4 else 5;
+    const meta_words: usize = RestoreStateFrame.words + @as(usize, @intFromBool(step.flags != 0));
     const body = try m.gpa.alloc(u32, meta_words + hist.len);
     defer m.gpa.free(body);
-    body[0] = @truncate(rid);
-    body[1] = @truncate(rid >> 32);
-    body[2] = @truncate(total_u64);
-    body[3] = @truncate(total_u64 >> 32);
-    if (step.flags != 0) body[4] = step.profile_idx;
+    writeWireFrame(RestoreStateFrame, body, RestoreStateFrame.init(rid, total_u64));
+    if (step.flags != 0) body[RestoreStateFrame.words] = step.profile_idx;
     @memcpy(body[meta_words..], hist);
     try tp.lead(.restore_state, .{
         .pos = @intCast(st.n),
@@ -1705,7 +1847,7 @@ fn leadForward(
         }
     }
     const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
-    const meta_words: usize = if (step.flags == 0) 7 else 8;
+    const meta_words: usize = ForwardFrame.words + @as(usize, @intFromBool(step.flags != 0));
     const total = meta_words + ids.len + ahead.len + vis_words;
     var stack_buf: [64]u32 = undefined;
     var heap_buf: ?[]u32 = null;
@@ -1715,14 +1857,15 @@ fn leadForward(
         heap_buf = h;
         break :blk h;
     };
-    body[0] = @truncate(rid);
-    body[1] = @truncate(rid >> 32);
-    body[2] = @intCast(goal);
-    body[3] = @intCast(ahead_min_rows);
-    body[4] = @intCast(ids.len);
-    body[5] = @intCast(ahead.len);
-    body[6] = (@as(u32, @intFromBool(reset_needed)) << 0) | (@as(u32, @intFromBool(lazy_logits)) << 1) | (@as(u32, @intFromBool(holds_point)) << 2) | (@as(u32, @intFromBool(want_logprobs)) << 3) | (@as(u32, @intFromBool(greedy_head)) << 4) | (@as(u32, @intFromBool(use_suppress)) << 5);
-    if (step.flags != 0) body[7] = step.profile_idx;
+    writeWireFrame(ForwardFrame, body, ForwardFrame.init(rid, goal, ahead_min_rows, ids.len, ahead.len, .{
+        .reset_needed = reset_needed,
+        .lazy_logits = lazy_logits,
+        .holds_point = holds_point,
+        .want_logprobs = want_logprobs,
+        .greedy_head = greedy_head,
+        .use_suppress = use_suppress,
+    }));
+    if (step.flags != 0) body[ForwardFrame.words] = step.profile_idx;
     @memcpy(body[meta_words..][0..ids.len], ids);
     @memcpy(body[meta_words + ids.len ..][0..ahead.len], ahead);
     if (vis_words > 0) {
@@ -1744,14 +1887,12 @@ fn leadForward(
 const Row = @import("dsv41_tp_row.zig");
 
 fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy_head: bool, views_mode: bool) !void {
-    var total_words: usize = 3;
+    var total_words: usize = ForwardRowsHeader.words;
     for (segs) |sg| total_words += Row.header_words + sg.ids.len;
     const body = try gpa.alloc(u32, total_words);
     defer gpa.free(body);
-    body[0] = @intCast(segs.len);
-    body[1] = @intFromBool(lazy_head);
-    body[2] = @intFromBool(views_mode);
-    var at: usize = 3;
+    writeWireFrame(ForwardRowsHeader, body, ForwardRowsHeader.init(segs.len, lazy_head, views_mode));
+    var at: usize = ForwardRowsHeader.words;
     for (segs) |sg| {
         sg.request.tp_led = true;
         const rid: u64 = @intFromPtr(sg.request);
@@ -1760,10 +1901,19 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
     try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
 }
 
-const draft_batch_entry_words: usize = 7;
+const draft_batch_entry_words: usize = DraftBatchEntryFrame.words;
 /// `.verify` header flags: bit 0 = `greedy_head`, bit 1 = `use_suppress`, bits 8..15 = `verify_mask_exact_rows` (0 = off).
-const verify_flag_mask_shift: u5 = 8;
-const verify_flag_mask_bits: u32 = 0xFF;
+const VerifyFlagsPacked = packed struct(u32) {
+    greedy_head: bool = false,
+    use_suppress: bool = false,
+    _reserved: u6 = 0,
+    verify_mask_exact_rows: u8 = 0,
+    _pad: u16 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(VerifyFlagsPacked) == @sizeOf(u32));
+}
 
 pub const VerifyWireFlags = struct {
     greedy_head: bool = false,
@@ -1776,20 +1926,23 @@ pub fn normalizeVerifyMask(rows: usize, exact_rows: usize) usize {
 }
 
 pub fn encodeVerifyFlags(greedy_head: bool, use_suppress: bool, verify_mask_exact_rows: usize) u32 {
-    const mask_byte: u32 = if (verify_mask_exact_rows <= dsv41_config.ring_slack and verify_mask_exact_rows <= verify_flag_mask_bits)
+    const mask_byte: u8 = if (verify_mask_exact_rows <= dsv41_config.ring_slack and verify_mask_exact_rows <= std.math.maxInt(u8))
         @intCast(verify_mask_exact_rows)
     else
         0;
-    return (@as(u32, @intFromBool(greedy_head)) << 0) |
-        (@as(u32, @intFromBool(use_suppress)) << 1) |
-        (mask_byte << verify_flag_mask_shift);
+    return @bitCast(VerifyFlagsPacked{
+        .greedy_head = greedy_head,
+        .use_suppress = use_suppress,
+        .verify_mask_exact_rows = mask_byte,
+    });
 }
 
 pub fn decodeVerifyFlags(flags: u32) VerifyWireFlags {
+    const packed_flags: VerifyFlagsPacked = @bitCast(flags);
     return .{
-        .greedy_head = (flags & 1) != 0,
-        .use_suppress = (flags & 2) != 0,
-        .verify_mask_exact_rows = @intCast((flags >> verify_flag_mask_shift) & verify_flag_mask_bits),
+        .greedy_head = packed_flags.greedy_head,
+        .use_suppress = packed_flags.use_suppress,
+        .verify_mask_exact_rows = packed_flags.verify_mask_exact_rows,
     };
 }
 
@@ -1830,35 +1983,36 @@ fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const
 
 fn encodeDraftBatchEntry(dst: []u32, rid: u64, t1: u32, width: u32, active: ?ablation.Active) void {
     const step = ablation.tpStepPayload(active);
-    dst[0..draft_batch_entry_words].* = .{
-        @truncate(rid),
-        @truncate(rid >> 32),
-        t1,
-        width,
-        step.flags,
-        step.strength_bits,
-        step.profile_idx,
-    };
+    writeWireFrame(DraftBatchEntryFrame, dst, .{
+        .rid_lo = @truncate(rid),
+        .rid_hi = @truncate(rid >> 32),
+        .t1 = t1,
+        .width = width,
+        .flags = step.flags,
+        .strength_bits = step.strength_bits,
+        .profile_idx = step.profile_idx,
+    });
 }
 
 fn decodeDraftBatchEntry(m: *const dsv41_model.Model, src: []const u32) !struct { rid: u64, t1: u32, width: u32, active: ?ablation.Active } {
-    if (src.len < draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
+    const frame = try readWireFrame(DraftBatchEntryFrame, src);
     return .{
-        .rid = @as(u64, src[0]) | (@as(u64, src[1]) << 32),
-        .t1 = src[2],
-        .width = src[3],
-        .active = try activeFromStep(m, src[4], src[5], src[6]),
+        .rid = frame.rid(),
+        .t1 = frame.t1,
+        .width = frame.width,
+        .active = try activeFromStep(m, frame.flags, frame.strength_bits, frame.profile_idx),
     };
 }
 
 fn decodeRestoreStateWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, total_bytes: usize, hist: []const u32, active: ?ablation.Active } {
-    const meta_words: usize = if (hdr.hasAblate()) 5 else 4;
+    const meta_words: usize = RestoreStateFrame.words + @as(usize, @intFromBool(hdr.hasAblate()));
     if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
-    const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
-    const total_u64: u64 = @as(u64, payload[2]) | (@as(u64, payload[3]) << 32);
+    const frame = try readWireFrame(RestoreStateFrame, payload);
+    const rid = frame.rid();
+    const total_u64 = frame.totalBytes();
     const hist_len: usize = hdr.rows;
     if (payload.len - meta_words < hist_len) return error.Dsv41InvalidTpPayload;
-    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[4] else 0);
+    const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[RestoreStateFrame.words] else 0);
     if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
     return .{
         .rid = rid,
@@ -1882,17 +2036,14 @@ fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1
 }
 
 fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
-    const body = try gpa.alloc(u32, 1 + reqs.len * 3);
+    const body = try gpa.alloc(u32, 1 + reqs.len * FinishGroupEntryFrame.words);
     defer gpa.free(body);
     body[0] = @intCast(reqs.len);
     var at: usize = 1;
     for (reqs, accepteds) |r, acc| {
         r.tp_led = true;
-        const rid: u64 = @intFromPtr(r);
-        body[at] = @truncate(rid);
-        body[at + 1] = @truncate(rid >> 32);
-        body[at + 2] = @intCast(acc);
-        at += 3;
+        writeWireFrame(FinishGroupEntryFrame, body[at..], FinishGroupEntryFrame.init(@intFromPtr(r), acc));
+        at += FinishGroupEntryFrame.words;
     }
     try tp.lead(.finish_group, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
 }
@@ -1988,21 +2139,21 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 try self.resetTrunk();
             },
             .prefill => {
-                const meta_words: usize = if (hdr.hasAblate()) 8 else 7;
+                const meta_words: usize = ForwardFrame.words + @as(usize, @intFromBool(hdr.hasAblate()));
                 if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
-                const goal: usize = payload[2];
-                const ahead_min_rows: usize = payload[3];
-                const n_ids: usize = payload[4];
-                const n_ahead: usize = payload[5];
-                const flags = payload[6];
+                const frame = try readWireFrame(ForwardFrame, payload);
+                const rid = frame.rid();
+                const goal: usize = frame.goal;
+                const ahead_min_rows: usize = frame.ahead_min_rows;
+                const n_ids: usize = frame.n_ids;
+                const n_ahead: usize = frame.n_ahead;
                 if (payload.len - meta_words < n_ids or payload.len - meta_words - n_ids < n_ahead) return error.Dsv41InvalidTpPayload;
-                const reset_needed = (flags & 1) != 0;
-                const lazy_logits = (flags & 2) != 0;
-                const holds_point = (flags & 4) != 0;
-                const want_logprobs = (flags & 8) != 0;
-                const greedy_head = (flags & 16) != 0;
-                const use_suppress = (flags & 32) != 0;
+                const reset_needed = frame.flags.reset_needed;
+                const lazy_logits = frame.flags.lazy_logits;
+                const holds_point = frame.flags.holds_point;
+                const want_logprobs = frame.flags.want_logprobs;
+                const greedy_head = frame.flags.greedy_head;
+                const use_suppress = frame.flags.use_suppress;
                 const ids = payload[meta_words..][0..n_ids];
                 const ahead_u32 = payload[meta_words + n_ids ..][0..n_ahead];
                 const ahead_i32 = try gpa.alloc(i32, n_ahead);
@@ -2031,7 +2182,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 }
 
                 const req = try resolveFollowerReq(gpa, m, &req_map, rid);
-                const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[7] else 0);
+                const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[ForwardFrame.words] else 0);
                 if (req) |r| r.ablation = active else if (active != null) return error.Dsv41InvalidTpPayload;
                 const scope = try dsv41_model.enterForward(m, req);
                 defer scope.endForward();
@@ -2139,15 +2290,15 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 if (payload.len < 1) return error.Dsv41InvalidTpPayload;
                 const count: usize = payload[0];
                 if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
-                if (payload.len < 1 + count * 3) return error.Dsv41InvalidTpPayload;
+                if (payload.len < 1 + count * FinishGroupEntryFrame.words) return error.Dsv41InvalidTpPayload;
                 var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
                 var acc_buf: [dsv41_store.max_joined_slots]usize = undefined;
                 var at: usize = 1;
                 for (0..count) |i| {
-                    const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
-                    reqs_buf[i] = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                    acc_buf[i] = payload[at + 2];
-                    at += 3;
+                    const entry = try readWireFrame(FinishGroupEntryFrame, payload[at..]);
+                    reqs_buf[i] = (try resolveFollowerReq(gpa, m, &req_map, entry.rid())) orelse return error.Dsv41NoRequest;
+                    acc_buf[i] = entry.accepted;
+                    at += FinishGroupEntryFrame.words;
                 }
                 try dsv41FinishGroupVerify(self, reqs_buf[0..count], acc_buf[0..count], hdr.flags != 0);
                 for (reqs_buf[0..count]) |r| if (r.ablation != null) {
@@ -2156,14 +2307,14 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 };
             },
             .forward_rows => {
-                if (payload.len < 3) return error.Dsv41InvalidTpPayload;
-                const count: usize = payload[0];
+                const fr = try readWireFrame(ForwardRowsHeader, payload);
+                const count: usize = fr.count;
                 if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
-                const lazy_head = payload[1] != 0;
-                const views_mode = payload[2] != 0;
+                const lazy_head = fr.lazy_head != 0;
+                const views_mode = fr.views_mode != 0;
                 var segs_buf: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
                 var has_ablation = false;
-                var at: usize = 3;
+                var at: usize = ForwardRowsHeader.words;
                 for (0..count) |i| {
                     const row = try Row.decode(payload[at..]);
                     const req = (try resolveFollowerReq(gpa, m, &req_map, row.rid)) orelse return error.Dsv41NoRequest;
@@ -3546,6 +3697,83 @@ test "dsv41 serving: syncReqStateIfNeeded handles unbound dec_state and draft/dr
     try t.expectEqual(@as(usize, 16), rw.total_bytes);
     try t.expectEqualSlices(u32, &.{ 7, 8 }, rw.hist);
     try t.expectApproxEqAbs(@as(f32, 0.75), rw.active.?.strength, 1e-6);
+}
+
+test "dsv41 TP wire frames preserve exact little-endian u32 word layout and reject truncation" {
+    const t = std.testing;
+    const rid: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    const total: u64 = 0x0123_4567_89AB_CDEF;
+
+    // RestoreStateFrame (4 words)
+    var r_words: [RestoreStateFrame.words]u32 = undefined;
+    writeWireFrame(RestoreStateFrame, &r_words, RestoreStateFrame.init(rid, total));
+    try t.expectEqualSlices(u32, &.{
+        @truncate(rid),
+        @truncate(rid >> 32),
+        @truncate(total),
+        @truncate(total >> 32),
+    }, &r_words);
+    const r_dec = try readWireFrame(RestoreStateFrame, &r_words);
+    try t.expectEqual(rid, r_dec.rid());
+    try t.expectEqual(total, r_dec.totalBytes());
+    try expectError(error.Dsv41InvalidTpPayload, readWireFrame(RestoreStateFrame, r_words[0 .. RestoreStateFrame.words - 1]));
+
+    // ForwardFrame (7 words) + ForwardFlags bit positions (0..5)
+    const flags: ForwardFlags = .{
+        .reset_needed = true,
+        .lazy_logits = false,
+        .holds_point = true,
+        .want_logprobs = false,
+        .greedy_head = true,
+        .use_suppress = true,
+    };
+    const expected_flags: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 5);
+    try t.expectEqual(expected_flags, @as(u32, @bitCast(flags)));
+    var f_words: [ForwardFrame.words]u32 = undefined;
+    writeWireFrame(ForwardFrame, &f_words, ForwardFrame.init(rid, 4096, 8, 128, 16, flags));
+    try t.expectEqualSlices(u32, &.{
+        @truncate(rid),
+        @truncate(rid >> 32),
+        4096,
+        8,
+        128,
+        16,
+        expected_flags,
+    }, &f_words);
+    const f_dec = try readWireFrame(ForwardFrame, &f_words);
+    try t.expectEqual(rid, f_dec.rid());
+    try t.expectEqual(@as(u32, 4096), f_dec.goal);
+    try t.expectEqual(@as(u32, 8), f_dec.ahead_min_rows);
+    try t.expectEqual(@as(u32, 128), f_dec.n_ids);
+    try t.expectEqual(@as(u32, 16), f_dec.n_ahead);
+    try t.expect(f_dec.flags.reset_needed and !f_dec.flags.lazy_logits and f_dec.flags.holds_point and !f_dec.flags.want_logprobs and f_dec.flags.greedy_head and f_dec.flags.use_suppress);
+    try expectError(error.Dsv41InvalidTpPayload, readWireFrame(ForwardFrame, f_words[0 .. ForwardFrame.words - 1]));
+
+    // ForwardRowsHeader (3 words)
+    var fr_words: [ForwardRowsHeader.words]u32 = undefined;
+    writeWireFrame(ForwardRowsHeader, &fr_words, ForwardRowsHeader.init(4, true, false));
+    try t.expectEqualSlices(u32, &.{ 4, 1, 0 }, &fr_words);
+    const fr_dec = try readWireFrame(ForwardRowsHeader, &fr_words);
+    try t.expectEqual(@as(u32, 4), fr_dec.count);
+    try t.expectEqual(@as(u32, 1), fr_dec.lazy_head);
+    try t.expectEqual(@as(u32, 0), fr_dec.views_mode);
+    try expectError(error.Dsv41InvalidTpPayload, readWireFrame(ForwardRowsHeader, fr_words[0 .. ForwardRowsHeader.words - 1]));
+
+    // FinishGroupEntryFrame (3 words)
+    var fg_words: [FinishGroupEntryFrame.words]u32 = undefined;
+    writeWireFrame(FinishGroupEntryFrame, &fg_words, FinishGroupEntryFrame.init(rid, 3));
+    try t.expectEqualSlices(u32, &.{ @truncate(rid), @truncate(rid >> 32), 3 }, &fg_words);
+    const fg_dec = try readWireFrame(FinishGroupEntryFrame, &fg_words);
+    try t.expectEqual(rid, fg_dec.rid());
+    try t.expectEqual(@as(u32, 3), fg_dec.accepted);
+    try expectError(error.Dsv41InvalidTpPayload, readWireFrame(FinishGroupEntryFrame, fg_words[0 .. FinishGroupEntryFrame.words - 1]));
+
+    // VerifyFlagsPacked exact bit layout (bit 0 = greedy_head, bit 1 = use_suppress, bits 8..15 = mask)
+    const vf_bits = encodeVerifyFlags(true, true, 5);
+    try t.expectEqual(@as(u32, 1 | 2 | (5 << 8)), vf_bits);
+    const vf = decodeVerifyFlags(vf_bits);
+    try t.expect(vf.greedy_head and vf.use_suppress);
+    try t.expectEqual(@as(usize, 5), vf.verify_mask_exact_rows);
 }
 
 test "dsv41 boot refuses more seats than the offload slab pool admits" {
