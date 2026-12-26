@@ -14,6 +14,7 @@
 //!   and hashed per-arch on top of `common`, so editing `src/qwen4/` never invalidates `dsv41`.
 const std = @import("std");
 const deps = @import("deps_check.zig");
+const units_manifest = @import("units.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -190,14 +191,28 @@ pub const excluded_top_files = [_][]const u8{
 };
 
 /// Explicitly audited offline-only files under `src/<arch>/` that are never executed in
-/// serving warm or plan paths (analogous to `kld*.zig` / `ubench_*.zig` in `excluded_top_files`).
-pub const excluded_rel_files = [_][]const u8{
-    "hy4flash/aux_exports.zig",
-    "hy4flash/aux_unit.zig",
-    "hy4flash/hy4_kld_capture.zig",
-    "hy4flash/hy4_layer_major.zig",
-    "hy4flash/ubench.zig",
-};
+/// serving warm or plan paths (single source of truth in `build/units.zig`).
+pub const excluded_rel_files = units_manifest.arch_excluded_rel_files;
+
+comptime {
+    @setEvalBranchQuota(20000);
+    // Lockstep check: every non-engine unit root and `bento_unit_host_*.zig` declared in
+    // `build/units.zig` must stay in `excluded_top_files` so adding a unit never breaks digest isolation.
+    for (units_manifest.units) |u| {
+        if (u.digest_excluded_root) {
+            const rel = u.root["src/".len..];
+            if (!isExcludedTopFile(rel)) {
+                @compileError("build/engine_digest.zig: digest-excluded unit root missing from excluded_top_files: " ++ rel);
+            }
+        }
+        if (u.bento_host) |bh| {
+            const rel = bh["src/".len..];
+            if (!isExcludedTopFile(rel)) {
+                @compileError("build/engine_digest.zig: bento_host missing from excluded_top_files: " ++ rel);
+            }
+        }
+    }
+}
 
 pub const BuildKnobs = struct {
     host_tier: bool = false,

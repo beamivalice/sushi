@@ -926,8 +926,16 @@ test "arch: hy4_plan.groupWidthTemplates reaches DFly2.1 width 8 without truncat
     const planner = @import("../spec/planner.zig");
     var templates: [hy4_plan.max_group_templates][planner.max_rows]u16 = undefined;
     const n_tpl = hy4_plan.groupWidthTemplates(7, 16, 2, &templates);
-    const hi = [_]f32{ 0.99, 0.99, 0.99, 0.99, 0.99, 0.99, 0.99 };
-    const none = [_]f32{};
+    const hi = [_]planner.UnitProb{
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+        planner.UnitProb.clamp(0.99),
+    };
+    const none = [_]planner.UnitProb{};
     var perm = [_]usize{ 0, 1 };
     const picked = planner.pickPlannedTemplate(
         2,

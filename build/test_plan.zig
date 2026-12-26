@@ -7,6 +7,7 @@
 //! in `scripts/test_runner.zig`.
 const std = @import("std");
 const deps = @import("deps_check.zig");
+const units_manifest = @import("units.zig");
 
 /// Resource concurrency lane for `scripts/test_runner.zig`'s POSIX `flock` slot pool:
 /// `.cpu` runs unthrottled (zero Metal/GPU usage), `.gpu` takes one GPU slot, and `.pso`
@@ -136,8 +137,8 @@ pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 2, .run_gib = 2 },
     .{ .name = "test-host-mcp", .root = "src/tests_host_mcp.zig", .needs_engine_deps = false, .compile_gib = 2 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = false, .compile_gib = 3 },
-    .{ .name = "test-host-bills-dsv41", .root = "src/tests_host_bills_dsv41.zig", .has_arch_bills = true, .arch_bills_only = &.{"dsv41"}, .compile_gib = 4 },
-    .{ .name = "test-host-bills-arch", .root = "src/tests_host_bills_arch.zig", .has_arch_bills = true, .arch_bills_exclude = &.{"dsv41"}, .compile_gib = 5 },
+    .{ .name = "test-host-bills-dsv41", .root = "src/tests_host_bills_dsv41.zig", .has_arch_bills = true, .arch_bills_only = units_manifest.dedicated_host_bills_archs, .compile_gib = 4 },
+    .{ .name = "test-host-bills-arch", .root = "src/tests_host_bills_arch.zig", .has_arch_bills = true, .arch_bills_exclude = units_manifest.dedicated_host_bills_archs, .compile_gib = 5 },
     .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
     .{ .name = "test-host-net", .root = "src/tests_host_net.zig", .needs_version = true, .compile_gib = 3 },
 };
@@ -292,6 +293,48 @@ pub const test_domains = [_]TestDomain{
     .{ .name = "server-cli", .root = "src/tests_server_cli.zig", .alias_group = "test-server", .compile_gib = 3, .run_gib = 3, .weight = 16, .needs_version = true, .needs_webui = true },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .compile_gib = 3, .run_gib = 2, .weight = 24 },
 };
+
+comptime {
+    @setEvalBranchQuota(20000);
+    // Single-source-of-truth contract against `build/units.zig`:
+    // 1. Every registered arch must have a `TestModel` enum tag and at least one scoped `TestDomain`.
+    for (units_manifest.archs) |a| {
+        if (!@hasField(TestModel, a.name)) {
+            @compileError("build/test_plan.zig: TestModel missing registered arch from build/units.zig: " ++ a.name);
+        }
+        var found_domain = false;
+        for (test_domains) |d| {
+            if (d.scoped_arch) |sa| {
+                if (std.mem.eql(u8, sa, a.name)) found_domain = true;
+            }
+        }
+        if (!found_domain) {
+            @compileError("build/test_plan.zig: test_domains missing scoped_arch domain for arch in build/units.zig: " ++ a.name);
+        }
+    }
+    // 2. Every `scoped_arch` and host-bill arch filter must name a registered arch in `build/units.zig`.
+    for (test_domains) |d| {
+        if (d.scoped_arch) |sa| {
+            if (!units_manifest.isKnownArch(sa)) {
+                @compileError("build/test_plan.zig: unknown scoped_arch not in build/units.zig: " ++ sa);
+            }
+        }
+    }
+    for (host_buckets) |hb| {
+        if (hb.arch_bills_only) |only| {
+            for (only) |an| {
+                if (!units_manifest.isKnownArch(an)) {
+                    @compileError("build/test_plan.zig: unknown arch in host_buckets.arch_bills_only: " ++ an);
+                }
+            }
+        }
+        for (hb.arch_bills_exclude) |an| {
+            if (!units_manifest.isKnownArch(an)) {
+                @compileError("build/test_plan.zig: unknown arch in host_buckets.arch_bills_exclude: " ++ an);
+            }
+        }
+    }
+}
 
 pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-qwen-tinies", .domain = "cooler", .holds_cut = false, .run_gib = 2, .weight = 46, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },

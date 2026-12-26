@@ -910,6 +910,35 @@ pub fn expectedTemplateRate(
     return exp_tok / @max(exp_ms, 1e-3);
 }
 
+/// Evaluates expected batch tokens/ms for candidate descending width `tpl` mapped onto `perm[0..n]`,
+/// accepting calibrated `UnitProb` slices directly without raw-`f32` ambiguity.
+pub fn expectedTemplateRateProbs(
+    n: usize,
+    tpl: []const u16,
+    perm: []const usize,
+    probs: []const []const UnitProb,
+    base_ms: f64,
+    row_ms: f64,
+) f64 {
+    if (!std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return 0.0;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0;
+    for (0..n) |k| {
+        const w = VerifyRows.fromUsize(tpl[k]);
+        total_rows += w.asUsize();
+        exp_tok += 1.0;
+        const orig = perm[k];
+        var surv: f64 = 1.0;
+        for (0..w.drafts().asUsize()) |j| {
+            const pj: f64 = if (j < probs[orig].len) probs[orig][j].asF64() else 0.0;
+            surv *= pj;
+            exp_tok += surv;
+        }
+    }
+    const exp_ms = base_ms + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    return exp_tok / @max(exp_ms, 1e-3);
+}
+
 pub fn pickPlannedTemplate(
     n: usize,
     templates: []const [max_rows]u16,
@@ -917,7 +946,7 @@ pub fn pickPlannedTemplate(
     perm: []const usize,
     min_rows: []const usize,
     max_rows_slot: []const usize,
-    probs: []const []const f32,
+    probs: []const []const UnitProb,
     base_ms: f64,
     row_ms: f64,
     allow_plain: bool,
@@ -944,7 +973,7 @@ pub fn pickPlannedTemplate(
                 }
             }
             if (!fits) continue;
-            const rate = expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
+            const rate = expectedTemplateRateProbs(n, tpl[0..n], perm, probs, base_ms, row_ms);
             if (rate > best_rate) {
                 best_rate = rate;
                 best = ti;
@@ -2545,6 +2574,17 @@ test "planner: branded ConfLogit/UnitProb and DraftCount/VerifyRows enforce doma
     const choice = chooseRows(&up, &costs);
     try t.expect(choice.rows.n >= 1 and choice.rows.n <= up.len + 1);
     try t.expectEqual(choice.rows.drafts().verifyRows(), choice.rows);
+
+    // 6. Branded pickPlannedTemplate([]const []const UnitProb) matches expectedTemplateRateProbs.
+    var tpls: [2][max_rows]u16 = std.mem.zeroes([2][max_rows]u16);
+    tpls[0][0] = 4;
+    tpls[0][1] = 1;
+    tpls[1][0] = 2;
+    tpls[1][1] = 1;
+    const empty_up = [_]UnitProb{};
+    const perm = [_]usize{ 0, 1 };
+    const picked = pickPlannedTemplate(2, &tpls, null, &perm, &.{ 1, 1 }, &.{ 5, 1 }, &.{ &up, &empty_up }, 12.0, 1.0, true);
+    try t.expectEqual(@as(?usize, 0), picked);
 }
 
 test "spec cost_model planner: Wave-2 TP2 c=8 plain_gain trajectory, downward cliff_ms convergence, and TP1/streamed invariance" {

@@ -4,6 +4,7 @@ const deps = @import("build/deps_check.zig");
 const engine_digest = @import("build/engine_digest.zig");
 const metallib = @import("build/metallib.zig");
 const tp = @import("build/test_plan.zig");
+const units_manifest = @import("build/units.zig");
 const webui_gen = @import("build/webui_gen.zig");
 
 comptime {
@@ -118,7 +119,7 @@ pub fn build(b: *std.Build) void {
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
     const tp_shim_mod = native_shims.tp.mod;
 
-    const bento_has_folders = hasFolder(folders, "qwen4") and hasFolder(folders, "dsv41");
+    const bento_has_folders = hasAllFolders(folders, units_manifest.bento_required_archs);
     const shared_units_cfg: SharedUnitsCfg = .{
         .target = target,
         .optimize = optimize,
@@ -253,37 +254,18 @@ pub fn build(b: *std.Build) void {
         });
         attachEngineDeps(b, link_mod, webp_obj, native_shims, target, macos_sdk_frameworks);
         const su = shared_units.?;
-        // Longest-pole-first (LPT) unit registration so Zig schedules the 6 heaviest poles onto
-        // Apple Silicon's 6 Super cores immediately.
-        addSelectedArchObject(link_mod, su.dsv41_forward, archs, "dsv41");
-        addSelectedArchObject(link_mod, su.dsv41_kld_aux, archs, "dsv41");
-        addSelectedArchObject(link_mod, su.dsv41, archs, "dsv41");
-        link_mod.addObject(su.host_http);
-        addSelectedArchObject(link_mod, su.qwen4_forward, archs, "qwen4");
-        addSelectedArchObject(link_mod, su.qwen4_attn, archs, "qwen4");
-        addSelectedArchObject(link_mod, su.qwen4, archs, "qwen4");
-        link_mod.addObject(su.server_api_infer);
-        link_mod.addObject(su.server_api_admin);
-        addSelectedArchObject(link_mod, su.mistral5_forward, archs, "mistral5");
-        addSelectedArchObject(link_mod, su.mistral5, archs, "mistral5");
-        addSelectedArchObject(link_mod, su.hy4flash_forward, archs, "hy4flash");
-        addSelectedArchObject(link_mod, su.hy4flash_aux, archs, "hy4flash");
-        addSelectedArchObject(link_mod, su.hy4flash, archs, "hy4flash");
-        link_mod.addObject(su.model_load_billing);
-        link_mod.addObject(su.scheduler);
-        link_mod.addObject(su.host_cli_ops);
-        link_mod.addObject(su.host_net_tls);
-        link_mod.addObject(su.trunk_kld);
-        link_mod.addObject(su.text_chat);
-        link_mod.addObject(su.mcp);
-        link_mod.addObject(su.cooler);
-        link_mod.addObject(su.trellis);
-        link_mod.addObject(su.kv_cache_io);
-        link_mod.addObject(su.expert_io_tp);
-        link_mod.addObject(su.engram);
-        link_mod.addObject(su.media);
-        link_mod.addObject(su.shared_cells);
-        link_mod.addObject(metallib_resolve_obj.?);
+        // Longest-pole-first (LPT) unit registration driven by `build/units.zig`.
+        inline for (units_manifest.units) |u| {
+            if (comptime u.in_sushi) {
+                if (comptime u.kind == .metallib_resolve) {
+                    link_mod.addObject(metallib_resolve_obj.?);
+                } else if (comptime u.arch) |arch_name| {
+                    addSelectedArchObject(link_mod, @field(su, u.name), archs, arch_name);
+                } else {
+                    link_mod.addObject(@field(su, u.name));
+                }
+            }
+        }
         break :blk link_mod;
     } else blk: {
         const m = b.createModule(.{
@@ -379,30 +361,17 @@ pub fn build(b: *std.Build) void {
                 .imports = dylib_imports,
             });
             attachEngineDeps(b, m, webp_obj, native_shims, target, macos_sdk_frameworks);
-            addSelectedArchObject(m, su.dsv41_forward, archs, "dsv41");
-            addSelectedArchObject(m, su.dsv41_kld_aux, archs, "dsv41");
-            addSelectedArchObject(m, su.dsv41, archs, "dsv41");
-            m.addObject(su.host_http);
-            addSelectedArchObject(m, su.qwen4_forward, archs, "qwen4");
-            addSelectedArchObject(m, su.qwen4_attn, archs, "qwen4");
-            addSelectedArchObject(m, su.qwen4, archs, "qwen4");
-            addSelectedArchObject(m, su.mistral5_forward, archs, "mistral5");
-            addSelectedArchObject(m, su.mistral5, archs, "mistral5");
-            addSelectedArchObject(m, su.hy4flash_forward, archs, "hy4flash");
-            addSelectedArchObject(m, su.hy4flash_aux, archs, "hy4flash");
-            addSelectedArchObject(m, su.hy4flash, archs, "hy4flash");
-            m.addObject(su.scheduler);
-            m.addObject(su.model_load_billing);
-            m.addObject(su.trunk_kld);
-            m.addObject(su.text_chat);
-            m.addObject(su.cooler);
-            m.addObject(su.trellis);
-            m.addObject(su.kv_cache_io);
-            m.addObject(su.expert_io_tp);
-            m.addObject(su.engram);
-            m.addObject(su.media);
-            m.addObject(su.shared_cells);
-            m.addObject(metallib_resolve_obj.?);
+            inline for (units_manifest.units) |u| {
+                if (comptime u.in_engine_dylib) {
+                    if (comptime u.kind == .metallib_resolve) {
+                        m.addObject(metallib_resolve_obj.?);
+                    } else if (comptime u.arch) |arch_name| {
+                        addSelectedArchObject(m, @field(su, u.name), archs, arch_name);
+                    } else {
+                        m.addObject(@field(su, u.name));
+                    }
+                }
+            }
             break :blk m;
         } else blk: {
             const m = b.createModule(.{ .root_source_file = b.path("src/engine_dylib_mono.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
@@ -427,12 +396,12 @@ pub fn build(b: *std.Build) void {
     } else if (!bento_archs_ok) {
         bento_step.dependOn(&b.addFail("bento requires -Darchs to be unset or include qwen4 and dsv41 (sushi.metallib must include their kernels)").step);
     } else {
-        // Scope `bento`'s engine digest to the cooler pipeline arches it actually links (`qwen4`,
-        // `dsv41`) so edits to unlinked arches (e.g. `hy4flash`, `mistral5`) do not rebuild `bento`.
+        // Scope `bento`'s engine digest to the cooler pipeline arches it actually links
+        // (`build/units.zig` `bento_required_archs`) so edits to unlinked arches do not rebuild `bento`.
         const bento_engine_digest_mod = engine_digest.addOptionsModuleForArches(b, &engine_tree, .{
             .host_tier = false,
             .include_test_kernels = false,
-        }, strip, &.{ "qwen4", "dsv41" });
+        }, strip, units_manifest.bento_required_archs);
         const bento_res = addBento(
             b,
             opts_cfg,
@@ -856,6 +825,44 @@ pub fn build(b: *std.Build) void {
                 const mxfp8_count = countGuard(b, count_guard, mxfp8_tests);
                 test_host_step.dependOn(mxfp8_count);
                 count_guards.append(b.allocator, mxfp8_count) catch @panic("OOM");
+            }
+        }
+    }
+
+    // Single build manifest (`build/units.zig`) consistency unit tests: pure-Zig, run in `test-host` and `test`.
+    runs.registerKnown("test-host-build-manifest", .{ "test-host", null, null });
+    const run_manifest = if (test_filter) |u| tp.fileHasMatchingTest(b, "build/units.zig", "units.", "", u) else true;
+    if (run_manifest) {
+        const manifest_test_mod = b.createModule(.{
+            .root_source_file = b.path("build/units.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        });
+        const manifest_tests = b.addTest(.{
+            .name = "test-host-build-manifest",
+            .root_module = manifest_test_mod,
+            .filters = &.{"units.test."},
+            .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
+        });
+        check_step.dependOn(&b.addTest(.{
+            .name = "test-host-build-manifest",
+            .root_module = manifest_test_mod,
+            .filters = &.{"units.test."},
+            .test_runner = testRunner(b),
+        }).step);
+        const run_manifest_opt = runs.add(manifest_tests, manifest_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null });
+        if (run_manifest_opt != null or runs.only.len == 0) {
+            test_build_items.append(b.allocator, .{ .step = &b.addInstallArtifact(manifest_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step, .priority = 5 }) catch @panic("OOM");
+        }
+        if (run_manifest_opt) |run_manifest_tests| {
+            test_host_step.dependOn(&run_manifest_tests.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_manifest_tests, .weight = 1 }) catch @panic("OOM");
+            if (test_filter == null) {
+                const manifest_count = countGuard(b, count_guard, manifest_tests);
+                test_host_step.dependOn(manifest_count);
+                count_guards.append(b.allocator, manifest_count) catch @panic("OOM");
             }
         }
     }
@@ -1501,128 +1508,50 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     _ = addTrellisClientModule(b, expert_io_tp_unit_mod, cfg.device_mod, cfg.trellis_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const expert_io_tp_obj = b.addObject(.{ .name = "expert_io_tp", .root_module = expert_io_tp_unit_mod });
 
-    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
-        addArchUnit(b, "qwen4", "src/qwen4_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
-        addArchUnit(b, "qwen4_forward", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(cfg.archs, "qwen4"))
-        addArchUnit(b, "qwen4_attn", "src/qwen4_attn_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
-        addArchUnit(b, "dsv41", "src/dsv41_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
-        addArchUnit(b, "dsv41_forward", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(cfg.archs, "dsv41"))
-        addArchUnit(b, "dsv41_kld_aux", "src/dsv41_kld_aux_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
-        addArchUnit(b, "mistral5", "src/mistral5_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
-        addArchUnit(b, "mistral5_forward", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
-        addArchUnit(b, "hy4flash", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
-        addArchUnit(b, "hy4flash_forward", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
-        addArchUnit(b, "hy4flash_aux", "src/hy4flash_aux_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
+    const makeBentoObj = struct {
+        fn f(
+            bld: *std.Build,
+            obj_name: []const u8,
+            root_file: []const u8,
+            host_file: []const u8,
+            u_opts: *std.Build.Module,
+            scfg: SharedUnitsCfg,
+        ) *std.Build.Step.Compile {
+            const h_mod = bld.createModule(.{
+                .root_source_file = bld.path(host_file),
+                .target = scfg.target,
+                .optimize = scfg.optimize,
+                .strip = scfg.strip,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "build_options", .module = u_opts },
+                    .{ .name = "sushi_device", .module = scfg.device_mod },
+                    .{ .name = "sushi_trellis_spec", .module = scfg.trellis_spec_mod },
+                    .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
+                },
+            });
+            h_mod.addImport("module_root", h_mod);
+            const h_trellis = addTrellisClientModule(bld, h_mod, scfg.device_mod, scfg.trellis_spec_mod, scfg.target, scfg.optimize, scfg.strip);
+            const m = bld.createModule(.{
+                .root_source_file = bld.path(root_file),
+                .target = scfg.target,
+                .optimize = scfg.optimize,
+                .strip = scfg.strip,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "tensor_host", .module = h_mod },
+                    .{ .name = "sushi_trellis", .module = h_trellis },
+                    .{ .name = "sushi_device", .module = scfg.device_mod },
+                    .{ .name = "sushi_trellis_spec", .module = scfg.trellis_spec_mod },
+                    .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
+                    .{ .name = "build_options", .module = u_opts },
+                },
+            });
+            return bld.addObject(.{ .name = obj_name, .root_module = m });
+        }
+    }.f;
 
-    const bento_objs: struct {
-        bento: ?*std.Build.Step.Compile,
-        bento_tune: ?*std.Build.Step.Compile,
-        bento_codecs: ?*std.Build.Step.Compile,
-        bento_qwen4: ?*std.Build.Step.Compile,
-        bento_dsv41: ?*std.Build.Step.Compile,
-        bento_mistral5: ?*std.Build.Step.Compile,
-        bento_hy4: ?*std.Build.Step.Compile,
-    } = if (cfg.build_bento and bentoArchsSelected(cfg.archs)) blk: {
-        const makeBentoObj = struct {
-            fn f(
-                bld: *std.Build,
-                obj_name: []const u8,
-                root_file: []const u8,
-                host_file: []const u8,
-                u_opts: *std.Build.Module,
-                scfg: SharedUnitsCfg,
-            ) *std.Build.Step.Compile {
-                const h_mod = bld.createModule(.{
-                    .root_source_file = bld.path(host_file),
-                    .target = scfg.target,
-                    .optimize = scfg.optimize,
-                    .strip = scfg.strip,
-                    .link_libc = true,
-                    .imports = &.{
-                        .{ .name = "build_options", .module = u_opts },
-                        .{ .name = "sushi_device", .module = scfg.device_mod },
-                        .{ .name = "sushi_trellis_spec", .module = scfg.trellis_spec_mod },
-                        .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
-                    },
-                });
-                h_mod.addImport("module_root", h_mod);
-                const h_trellis = addTrellisClientModule(bld, h_mod, scfg.device_mod, scfg.trellis_spec_mod, scfg.target, scfg.optimize, scfg.strip);
-                const m = bld.createModule(.{
-                    .root_source_file = bld.path(root_file),
-                    .target = scfg.target,
-                    .optimize = scfg.optimize,
-                    .strip = scfg.strip,
-                    .link_libc = true,
-                    .imports = &.{
-                        .{ .name = "tensor_host", .module = h_mod },
-                        .{ .name = "sushi_trellis", .module = h_trellis },
-                        .{ .name = "sushi_device", .module = scfg.device_mod },
-                        .{ .name = "sushi_trellis_spec", .module = scfg.trellis_spec_mod },
-                        .{ .name = "sushi_mxfp8", .module = scfg.mxfp8_mod },
-                        .{ .name = "build_options", .module = u_opts },
-                    },
-                });
-                return bld.addObject(.{ .name = obj_name, .root_module = m });
-            }
-        }.f;
-        break :blk .{
-            .bento = makeBentoObj(b, "bento", "src/bento/unit.zig", "src/bento_unit_host_cli.zig", unit_opts_mod, cfg),
-            .bento_tune = makeBentoObj(b, "bento_tune", "src/bento/tune_unit.zig", "src/bento_unit_host_tune.zig", unit_opts_mod, cfg),
-            .bento_codecs = makeBentoObj(b, "bento_codecs", "src/bento/codecs_unit.zig", "src/bento_unit_host_core.zig", unit_opts_mod, cfg),
-            .bento_qwen4 = makeBentoObj(b, "bento_qwen4", "src/bento/arch_qwen4_unit.zig", "src/bento_unit_host_qwen4.zig", unit_opts_mod, cfg),
-            .bento_dsv41 = makeBentoObj(b, "bento_dsv41", "src/bento/arch_dsv41_unit.zig", "src/bento_unit_host_dsv41.zig", unit_opts_mod, cfg),
-            .bento_mistral5 = if (hasFolder(cfg.folders, "mistral5") and archSelected(cfg.archs, "mistral5"))
-                makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", "src/bento_unit_host_mistral5.zig", unit_opts_mod, cfg)
-            else
-                null,
-            .bento_hy4 = if (hasFolder(cfg.folders, "hy4flash") and archSelected(cfg.archs, "hy4flash"))
-                makeBentoObj(b, "bento_hy4", "src/bento/arch_hy4_unit.zig", "src/bento_unit_host_hy4.zig", unit_opts_mod, cfg)
-            else
-                null,
-        };
-    } else .{
-        .bento = null,
-        .bento_tune = null,
-        .bento_codecs = null,
-        .bento_qwen4 = null,
-        .bento_dsv41 = null,
-        .bento_mistral5 = null,
-        .bento_hy4 = null,
-    };
-
-    return .{
+    var res: SharedUnits = .{
         .unit_opts_mod = unit_opts_mod,
         .shared_cells = shared_cells_obj,
         .host_http = host_http_obj,
@@ -1641,25 +1570,45 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .expert_io_tp = expert_io_tp_obj,
         .cooler = cooler_obj,
         .trellis = trellis_obj,
-        .qwen4 = qwen4_obj,
-        .qwen4_forward = qwen4_forward_obj,
-        .qwen4_attn = qwen4_attn_obj,
-        .dsv41 = dsv41_obj,
-        .dsv41_forward = dsv41_forward_obj,
-        .dsv41_kld_aux = dsv41_kld_aux_obj,
-        .mistral5 = mistral5_obj,
-        .mistral5_forward = mistral5_forward_obj,
-        .hy4flash = hy4flash_obj,
-        .hy4flash_forward = hy4flash_forward_obj,
-        .hy4flash_aux = hy4flash_aux_obj,
-        .bento = bento_objs.bento,
-        .bento_tune = bento_objs.bento_tune,
-        .bento_codecs = bento_objs.bento_codecs,
-        .bento_qwen4 = bento_objs.bento_qwen4,
-        .bento_dsv41 = bento_objs.bento_dsv41,
-        .bento_mistral5 = bento_objs.bento_mistral5,
-        .bento_hy4 = bento_objs.bento_hy4,
+        .qwen4 = null,
+        .qwen4_forward = null,
+        .qwen4_attn = null,
+        .dsv41 = null,
+        .dsv41_forward = null,
+        .dsv41_kld_aux = null,
+        .mistral5 = null,
+        .mistral5_forward = null,
+        .hy4flash = null,
+        .hy4flash_forward = null,
+        .hy4flash_aux = null,
+        .bento = null,
+        .bento_tune = null,
+        .bento_codecs = null,
+        .bento_qwen4 = null,
+        .bento_dsv41 = null,
+        .bento_mistral5 = null,
+        .bento_hy4 = null,
     };
+
+    inline for (units_manifest.arch_units) |u| {
+        const arch_name = u.arch.?;
+        if (hasFolder(cfg.folders, arch_name) and archSelected(cfg.archs, arch_name)) {
+            @field(res, u.name) = addArchUnit(b, u.name, u.root, unit_opts_mod, cfg);
+        }
+    }
+    if (cfg.build_bento and bentoArchsSelected(cfg.archs)) {
+        inline for (units_manifest.bento_units) |u| {
+            const active = if (u.arch) |arch_name|
+                hasFolder(cfg.folders, arch_name) and archSelected(cfg.archs, arch_name)
+            else
+                true;
+            if (active) {
+                @field(res, u.name) = makeBentoObj(b, u.name, u.root, u.bento_host.?, unit_opts_mod, cfg);
+            }
+        }
+    }
+
+    return res;
 }
 
 /// Shared `*_test.o` compilation unit set built ONCE with `test_seams = true`,
@@ -2017,51 +1966,6 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         break :blk b.addObject(.{ .name = "bento_codecs_test", .root_module = m });
     };
 
-    const qwen4_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
-        addArchUnit(b, "qwen4_test", "src/qwen4_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const qwen4_forward_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
-        addArchUnit(b, "qwen4_forward_test", "src/qwen4_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const qwen4_attn_obj = if (hasFolder(cfg.folders, "qwen4") and archSelected(archs, "qwen4"))
-        addArchUnit(b, "qwen4_attn_test", "src/qwen4_attn_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
-        addArchUnit(b, "dsv41_test", "src/dsv41_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_forward_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
-        addArchUnit(b, "dsv41_forward_test", "src/dsv41_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const dsv41_kld_aux_obj = if (hasFolder(cfg.folders, "dsv41") and archSelected(archs, "dsv41"))
-        addArchUnit(b, "dsv41_kld_aux_test", "src/dsv41_kld_aux_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const mistral5_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(archs, "mistral5"))
-        addArchUnit(b, "mistral5_test", "src/mistral5_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const mistral5_forward_obj = if (hasFolder(cfg.folders, "mistral5") and archSelected(archs, "mistral5"))
-        addArchUnit(b, "mistral5_forward_test", "src/mistral5_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
-        addArchUnit(b, "hy4flash_test", "src/hy4flash_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_forward_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
-        addArchUnit(b, "hy4flash_forward_test", "src/hy4flash_forward_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-    const hy4flash_aux_obj = if (hasFolder(cfg.folders, "hy4flash") and archSelected(archs, "hy4flash"))
-        addArchUnit(b, "hy4flash_aux_test", "src/hy4flash_aux_unit.zig", unit_opts_mod, cfg)
-    else
-        null;
-
     const mr_test_mod = b.createModule(.{
         .root_source_file = b.path("src/metallib_resolve_unit.zig"),
         .target = cfg.target,
@@ -2076,7 +1980,7 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
     });
     const metallib_resolve_obj = b.addObject(.{ .name = "metallib_resolve_test", .root_module = mr_test_mod });
 
-    return .{
+    var res: TestSharedUnits = .{
         .unit_opts_mod = unit_opts_mod,
         .shared_cells = shared_cells_obj,
         .text_chat = text_chat_obj,
@@ -2095,19 +1999,28 @@ fn addTestSharedUnits(b: *std.Build, cfg: SharedUnitsCfg, archs: []const []const
         .server_api_infer = server_api_infer_obj,
         .server_api_admin = server_api_admin_obj,
         .bento_codecs = bento_codecs_obj,
-        .qwen4_forward = qwen4_forward_obj,
-        .qwen4_attn = qwen4_attn_obj,
-        .qwen4 = qwen4_obj,
-        .dsv41_forward = dsv41_forward_obj,
-        .dsv41_kld_aux = dsv41_kld_aux_obj,
-        .dsv41 = dsv41_obj,
-        .mistral5_forward = mistral5_forward_obj,
-        .mistral5 = mistral5_obj,
-        .hy4flash_forward = hy4flash_forward_obj,
-        .hy4flash_aux = hy4flash_aux_obj,
-        .hy4flash = hy4flash_obj,
+        .qwen4_forward = null,
+        .qwen4_attn = null,
+        .qwen4 = null,
+        .dsv41_forward = null,
+        .dsv41_kld_aux = null,
+        .dsv41 = null,
+        .mistral5_forward = null,
+        .mistral5 = null,
+        .hy4flash_forward = null,
+        .hy4flash_aux = null,
+        .hy4flash = null,
         .metallib_resolve = metallib_resolve_obj,
     };
+
+    inline for (units_manifest.arch_units) |u| {
+        const arch_name = u.arch.?;
+        if (hasFolder(cfg.folders, arch_name) and archSelected(archs, arch_name)) {
+            @field(res, u.name) = addArchUnit(b, u.name ++ "_test", u.root, unit_opts_mod, cfg);
+        }
+    }
+
+    return res;
 }
 
 fn addSelectedArchObject(
@@ -2122,81 +2035,55 @@ fn addSelectedArchObject(
 }
 
 fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
-    // Longest-pole-first (LPT) order.
-    if (su.dsv41_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41_forward.o").step);
-    if (su.dsv41_kld_aux) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41_kld_aux.o").step);
-    if (su.dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/dsv41.o").step);
-    step.dependOn(&b.addInstallFile(su.host_http.getEmittedBin(), "units/host_http.o").step);
-    if (su.qwen4_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4_forward.o").step);
-    if (su.qwen4_attn) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4_attn.o").step);
-    if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
-    step.dependOn(&b.addInstallFile(su.server_api_infer.getEmittedBin(), "units/server_api_infer.o").step);
-    step.dependOn(&b.addInstallFile(su.server_api_admin.getEmittedBin(), "units/server_api_admin.o").step);
-    if (su.mistral5_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5_forward.o").step);
-    if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
-    if (su.hy4flash_forward) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/hy4flash_forward.o").step);
-    if (su.hy4flash_aux) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/hy4flash_aux.o").step);
-    if (su.hy4flash) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/hy4flash.o").step);
-    step.dependOn(&b.addInstallFile(su.model_load_billing.getEmittedBin(), "units/model_load_billing.o").step);
-    step.dependOn(&b.addInstallFile(su.scheduler.getEmittedBin(), "units/scheduler.o").step);
-    step.dependOn(&b.addInstallFile(su.host_cli_ops.getEmittedBin(), "units/host_cli_ops.o").step);
-    step.dependOn(&b.addInstallFile(su.host_net_tls.getEmittedBin(), "units/host_net_tls.o").step);
-    step.dependOn(&b.addInstallFile(su.trunk_kld.getEmittedBin(), "units/trunk_kld.o").step);
-    step.dependOn(&b.addInstallFile(su.text_chat.getEmittedBin(), "units/text_chat.o").step);
-    step.dependOn(&b.addInstallFile(su.mcp.getEmittedBin(), "units/mcp.o").step);
-    if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
-    if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
-    if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
-    if (su.bento_dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_dsv41.o").step);
-    if (su.bento_qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_qwen4.o").step);
-    if (su.bento_mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_mistral5.o").step);
-    if (su.bento_hy4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_hy4.o").step);
-    step.dependOn(&b.addInstallFile(su.cooler.getEmittedBin(), "units/cooler.o").step);
-    step.dependOn(&b.addInstallFile(su.trellis.getEmittedBin(), "units/trellis.o").step);
-    step.dependOn(&b.addInstallFile(su.kv_cache_io.getEmittedBin(), "units/kv_cache_io.o").step);
-    step.dependOn(&b.addInstallFile(su.expert_io_tp.getEmittedBin(), "units/expert_io_tp.o").step);
-    step.dependOn(&b.addInstallFile(su.engram.getEmittedBin(), "units/engram.o").step);
-    step.dependOn(&b.addInstallFile(su.media.getEmittedBin(), "units/media.o").step);
-    step.dependOn(&b.addInstallFile(su.shared_cells.getEmittedBin(), "units/shared_cells.o").step);
+    // Longest-pole-first (LPT) order driven by `build/units.zig`.
+    inline for (units_manifest.units) |u| {
+        if (comptime u.in_shared_units) {
+            const field = @field(su, u.name);
+            const rel_out = comptime "units/" ++ u.name ++ ".o";
+            if (@typeInfo(@TypeOf(field)) == .optional) {
+                if (field) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), rel_out).step);
+            } else {
+                step.dependOn(&b.addInstallFile(field.getEmittedBin(), rel_out).step);
+            }
+        }
+    }
 }
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
-    // Longest-pole-first (LPT) order.
-    if (su.dsv41_forward) |o| step.dependOn(&b.addObject(.{ .name = "dsv41_forward", .root_module = o.root_module }).step);
-    if (su.dsv41_kld_aux) |o| step.dependOn(&b.addObject(.{ .name = "dsv41_kld_aux", .root_module = o.root_module }).step);
-    if (su.dsv41) |o| step.dependOn(&b.addObject(.{ .name = "dsv41", .root_module = o.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "host_http", .root_module = su.host_http.root_module }).step);
-    if (su.qwen4_forward) |o| step.dependOn(&b.addObject(.{ .name = "qwen4_forward", .root_module = o.root_module }).step);
-    if (su.qwen4_attn) |o| step.dependOn(&b.addObject(.{ .name = "qwen4_attn", .root_module = o.root_module }).step);
-    if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "server_api_infer", .root_module = su.server_api_infer.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "server_api_admin", .root_module = su.server_api_admin.root_module }).step);
-    if (su.mistral5_forward) |o| step.dependOn(&b.addObject(.{ .name = "mistral5_forward", .root_module = o.root_module }).step);
-    if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
-    if (su.hy4flash_forward) |o| step.dependOn(&b.addObject(.{ .name = "hy4flash_forward", .root_module = o.root_module }).step);
-    if (su.hy4flash_aux) |o| step.dependOn(&b.addObject(.{ .name = "hy4flash_aux", .root_module = o.root_module }).step);
-    if (su.hy4flash) |o| step.dependOn(&b.addObject(.{ .name = "hy4flash", .root_module = o.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "model_load_billing", .root_module = su.model_load_billing.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "scheduler", .root_module = su.scheduler.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "host_cli_ops", .root_module = su.host_cli_ops.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "host_net_tls", .root_module = su.host_net_tls.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "trunk_kld", .root_module = su.trunk_kld.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "text_chat", .root_module = su.text_chat.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "mcp", .root_module = su.mcp.root_module }).step);
-    if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
-    if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
-    if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
-    if (su.bento_dsv41) |o| step.dependOn(&b.addObject(.{ .name = "bento_dsv41", .root_module = o.root_module }).step);
-    if (su.bento_qwen4) |o| step.dependOn(&b.addObject(.{ .name = "bento_qwen4", .root_module = o.root_module }).step);
-    if (su.bento_mistral5) |o| step.dependOn(&b.addObject(.{ .name = "bento_mistral5", .root_module = o.root_module }).step);
-    if (su.bento_hy4) |o| step.dependOn(&b.addObject(.{ .name = "bento_hy4", .root_module = o.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "cooler", .root_module = su.cooler.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "trellis", .root_module = su.trellis.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "kv_cache_io", .root_module = su.kv_cache_io.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "expert_io_tp", .root_module = su.expert_io_tp.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "engram", .root_module = su.engram.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
-    step.dependOn(&b.addObject(.{ .name = "shared_cells", .root_module = su.shared_cells.root_module }).step);
+    // Longest-pole-first (LPT) order driven by `build/units.zig`.
+    inline for (units_manifest.units) |u| {
+        if (comptime u.in_shared_units) {
+            const field = @field(su, u.name);
+            if (@typeInfo(@TypeOf(field)) == .optional) {
+                if (field) |o| step.dependOn(&b.addObject(.{ .name = u.name, .root_module = o.root_module }).step);
+            } else {
+                step.dependOn(&b.addObject(.{ .name = u.name, .root_module = field.root_module }).step);
+            }
+        }
+    }
+}
+
+comptime {
+    @setEvalBranchQuota(20000);
+    // Lockstep check: every `SharedUnits` and `TestSharedUnits` object field must match `build/units.zig` 1:1.
+    var expected_shared: usize = 0;
+    var expected_test: usize = 0;
+    for (units_manifest.units) |u| {
+        if (u.in_shared_units) {
+            if (!@hasField(SharedUnits, u.name)) @compileError("build.zig: SharedUnits missing unit from build/units.zig: " ++ u.name);
+            expected_shared += 1;
+        }
+        if (u.in_test_units) {
+            if (!@hasField(TestSharedUnits, u.name)) @compileError("build.zig: TestSharedUnits missing test unit from build/units.zig: " ++ u.name);
+            expected_test += 1;
+        }
+    }
+    if (@typeInfo(SharedUnits).@"struct".field_names.len != expected_shared + 1) {
+        @compileError("build.zig: SharedUnits has a field not registered in build/units.zig");
+    }
+    if (@typeInfo(TestSharedUnits).@"struct".field_names.len != expected_test + 1) {
+        @compileError("build.zig: TestSharedUnits has a field not registered in build/units.zig");
+    }
 }
 
 fn addTrellisSourcesModule(
@@ -2235,16 +2122,20 @@ fn hasFolder(folders: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+fn hasAllFolders(folders: []const []const u8, required: []const []const u8) bool {
+    for (required) |req| {
+        if (!hasFolder(folders, req)) return false;
+    }
+    return true;
+}
+
 fn archSelected(archs: []const []const u8, name: []const u8) bool {
     return archs.len == 0 or hasFolder(archs, name);
 }
 
 fn bentoArchsSelected(archs: []const []const u8) bool {
     if (archs.len == 0) return true;
-    for ([_][]const u8{ "qwen4", "dsv41" }) |req| {
-        if (!hasFolder(archs, req)) return false;
-    }
-    return true;
+    return hasAllFolders(archs, units_manifest.bento_required_archs);
 }
 
 const BentoBuild = struct {
@@ -2327,34 +2218,28 @@ fn addBento(
         linkApple(bento_mod, macos_sdk_frameworks);
         if (target.result.os.tag == .macos) bento_mod.linkFramework("Accelerate", .{});
         attachTpShim(bento_mod, native_shims.tp);
-        bento_mod.addObject(su.dsv41_forward.?);
-        bento_mod.addObject(su.dsv41_kld_aux.?);
-        bento_mod.addObject(su.dsv41.?);
-        bento_mod.addObject(su.qwen4_forward.?);
-        bento_mod.addObject(su.qwen4_attn.?);
-        bento_mod.addObject(su.qwen4.?);
-        bento_mod.addObject(su.bento.?);
-        bento_mod.addObject(su.bento_tune.?);
-        bento_mod.addObject(su.bento_codecs.?);
-        bento_mod.addObject(su.bento_dsv41.?);
-        bento_mod.addObject(su.bento_qwen4.?);
-        if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
-        if (link_bento_hy4) bento_mod.addObject(su.bento_hy4.?);
-        bento_mod.addObject(su.cooler);
-        bento_mod.addObject(su.trellis);
-        bento_mod.addObject(su.trunk_kld);
-        bento_mod.addObject(su.text_chat);
-        bento_mod.addObject(su.kv_cache_io);
-        bento_mod.addObject(su.expert_io_tp);
-        bento_mod.addObject(su.engram);
-        bento_mod.addObject(su.shared_cells);
-        bento_mod.addObject(metallib_resolve_obj.?);
+        inline for (units_manifest.units) |u| {
+            if (comptime u.in_bento) {
+                if (comptime u.kind == .metallib_resolve) {
+                    bento_mod.addObject(metallib_resolve_obj.?);
+                } else if (comptime u.arch) |arch_name| {
+                    addSelectedArchObject(bento_mod, @field(su, u.name), archs, arch_name);
+                } else {
+                    const field = @field(su, u.name);
+                    if (@typeInfo(@TypeOf(field)) == .optional) {
+                        if (field) |o| bento_mod.addObject(o);
+                    } else {
+                        bento_mod.addObject(field);
+                    }
+                }
+            }
+        }
         const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
         exe.stack_size = 32 * 1024 * 1024;
         return .{ .exe = exe, .check_mod = check_mod };
     }
 
-    const bento_archs: []const []const u8 = &.{ "qwen4", "dsv41" };
+    const bento_archs: []const []const u8 = units_manifest.bento_required_archs;
     const bento_opts_mod = addBuildOptions(b, opts_cfg, bento_archs, false, false, false).createModule();
     bento_opts_mod.strip = strip;
 
@@ -2413,7 +2298,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "shared_cells,sushibar,gen-metallib,cooler,trellis,text_chat,kv_cache_io,expert_io_tp,qwen4,qwen4_forward,qwen4_attn,dsv41,dsv41_forward,dsv41_kld_aux,mistral5,mistral5_forward,hy4flash,hy4flash_forward,hy4flash_aux,bento,bento_tune,bento_codecs,bento_qwen4,bento_dsv41,bento_mistral5,bento_hy4,engram,media,server_api_infer,server_api_admin,scheduler,model_load_billing,trunk_kld,host_http,host_net_tls,host_cli_ops,mcp" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", units_manifest.closure_enforce_csv });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -2481,42 +2366,18 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     };
 
     const globals_run = b.addSystemCommand(&.{ "python3", "scripts/unit_globals.py", "--verbose" });
-    if (su.dsv41_forward) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.dsv41_kld_aux) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
-    globals_run.addFileArg(su.host_http.getEmittedBin());
-    if (su.qwen4_forward) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.qwen4_attn) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
-    globals_run.addFileArg(su.server_api_infer.getEmittedBin());
-    globals_run.addFileArg(su.server_api_admin.getEmittedBin());
-    if (su.mistral5_forward) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.hy4flash_forward) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.hy4flash_aux) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.hy4flash) |o| globals_run.addFileArg(o.getEmittedBin());
-    globals_run.addFileArg(su.model_load_billing.getEmittedBin());
-    globals_run.addFileArg(su.scheduler.getEmittedBin());
-    globals_run.addFileArg(su.host_cli_ops.getEmittedBin());
-    globals_run.addFileArg(su.host_net_tls.getEmittedBin());
-    globals_run.addFileArg(su.trunk_kld.getEmittedBin());
-    globals_run.addFileArg(su.text_chat.getEmittedBin());
-    globals_run.addFileArg(su.mcp.getEmittedBin());
-    if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
-    if (su.bento_hy4) |o| globals_run.addFileArg(o.getEmittedBin());
-    globals_run.addFileArg(su.cooler.getEmittedBin());
-    globals_run.addFileArg(su.trellis.getEmittedBin());
-    globals_run.addFileArg(su.kv_cache_io.getEmittedBin());
-    globals_run.addFileArg(su.expert_io_tp.getEmittedBin());
-    globals_run.addFileArg(su.engram.getEmittedBin());
-    globals_run.addFileArg(su.media.getEmittedBin());
-    globals_run.addFileArg(su.shared_cells.getEmittedBin());
-    globals_run.addFileArg(dbg_mr.getEmittedBin());
+    inline for (units_manifest.units) |u| {
+        if (comptime u.kind == .metallib_resolve) {
+            globals_run.addFileArg(dbg_mr.getEmittedBin());
+        } else {
+            const field = @field(su, u.name);
+            if (@typeInfo(@TypeOf(field)) == .optional) {
+                if (field) |o| globals_run.addFileArg(o.getEmittedBin());
+            } else {
+                globals_run.addFileArg(field.getEmittedBin());
+            }
+        }
+    }
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;
     units_check_step.dependOn(&globals_run.step);
@@ -2555,37 +2416,18 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
             "scripts/unit_globals.py",
             "--verbose",
             "--owners",
-            "shared_cells_test,text_chat_test,cooler_test,trellis_test,engram_test,media_test,kv_cache_io_test,expert_io_tp_test,scheduler_test,model_load_billing_test,trunk_kld_test,host_net_tls_test,host_cli_ops_test,mcp_test,server_api_infer_test,server_api_admin_test,bento_codecs_test,qwen4_forward_test,qwen4_attn_test,qwen4_test,dsv41_forward_test,dsv41_kld_aux_test,dsv41_test,mistral5_forward_test,mistral5_test,hy4flash_forward_test,hy4flash_aux_test,hy4flash_test,metallib_resolve_test",
+            units_manifest.test_globals_owners_csv,
         });
-        if (tsu.dsv41_forward) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.dsv41_kld_aux) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.dsv41) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.qwen4_forward) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.qwen4_attn) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.qwen4) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.mistral5_forward) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.mistral5) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.hy4flash_forward) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.hy4flash_aux) |o| t_globals.addFileArg(o.getEmittedBin());
-        if (tsu.hy4flash) |o| t_globals.addFileArg(o.getEmittedBin());
-        t_globals.addFileArg(tsu.model_load_billing.getEmittedBin());
-        t_globals.addFileArg(tsu.scheduler.getEmittedBin());
-        t_globals.addFileArg(tsu.trunk_kld.getEmittedBin());
-        t_globals.addFileArg(tsu.host_net_tls.getEmittedBin());
-        t_globals.addFileArg(tsu.host_cli_ops.getEmittedBin());
-        t_globals.addFileArg(tsu.mcp.getEmittedBin());
-        t_globals.addFileArg(tsu.server_api_infer.getEmittedBin());
-        t_globals.addFileArg(tsu.server_api_admin.getEmittedBin());
-        t_globals.addFileArg(tsu.text_chat.getEmittedBin());
-        if (tsu.bento_codecs) |o| t_globals.addFileArg(o.getEmittedBin());
-        t_globals.addFileArg(tsu.cooler.getEmittedBin());
-        t_globals.addFileArg(tsu.trellis.getEmittedBin());
-        t_globals.addFileArg(tsu.kv_cache_io.getEmittedBin());
-        t_globals.addFileArg(tsu.expert_io_tp.getEmittedBin());
-        t_globals.addFileArg(tsu.engram.getEmittedBin());
-        t_globals.addFileArg(tsu.media.getEmittedBin());
-        t_globals.addFileArg(tsu.shared_cells.getEmittedBin());
-        t_globals.addFileArg(tsu.metallib_resolve.getEmittedBin());
+        inline for (units_manifest.units) |u| {
+            if (comptime u.in_test_units) {
+                const field = @field(tsu, u.name);
+                if (@typeInfo(@TypeOf(field)) == .optional) {
+                    if (field) |o| t_globals.addFileArg(o.getEmittedBin());
+                } else {
+                    t_globals.addFileArg(field.getEmittedBin());
+                }
+            }
+        }
         t_globals.setCwd(b.path("."));
         t_globals.has_side_effects = true;
         test_units_check_step.dependOn(&t_globals.step);
@@ -2968,17 +2810,11 @@ fn makeTestModule(
     if (env.test_shared_units) |tsu| {
         // Longest-pole-first (LPT) object registration so shared `*_test.o` heavy poles launch first.
         if (local.link_archs) {
-            if (!local.dsv41_forward) addSelectedArchObject(m, tsu.dsv41_forward, mod_archs, "dsv41");
-            if (!local.dsv41_kld_aux) addSelectedArchObject(m, tsu.dsv41_kld_aux, mod_archs, "dsv41");
-            if (!local.dsv41) addSelectedArchObject(m, tsu.dsv41, mod_archs, "dsv41");
-            if (!local.qwen4_forward) addSelectedArchObject(m, tsu.qwen4_forward, mod_archs, "qwen4");
-            if (!local.qwen4_attn) addSelectedArchObject(m, tsu.qwen4_attn, mod_archs, "qwen4");
-            if (!local.qwen4) addSelectedArchObject(m, tsu.qwen4, mod_archs, "qwen4");
-            if (!local.mistral5_forward) addSelectedArchObject(m, tsu.mistral5_forward, mod_archs, "mistral5");
-            if (!local.mistral5) addSelectedArchObject(m, tsu.mistral5, mod_archs, "mistral5");
-            if (!local.hy4flash_forward) addSelectedArchObject(m, tsu.hy4flash_forward, mod_archs, "hy4flash");
-            if (!local.hy4flash_aux) addSelectedArchObject(m, tsu.hy4flash_aux, mod_archs, "hy4flash");
-            if (!local.hy4flash) addSelectedArchObject(m, tsu.hy4flash, mod_archs, "hy4flash");
+            inline for (units_manifest.arch_units) |u| {
+                if (!@field(local, u.name)) {
+                    addSelectedArchObject(m, @field(tsu, u.name), mod_archs, u.arch.?);
+                }
+            }
         }
         if (local.link_text_chat and !local.text_chat) m.addObject(tsu.text_chat);
         if (local.link_kv_cache_io and !local.kv_cache_io) m.addObject(tsu.kv_cache_io);
