@@ -2123,15 +2123,22 @@ pub const G1_TGNAX_SOURCE: [:0]const u8 =
     \\const int N = w_shape[0];
     \\const int K_words = w_shape[1];
     \\const uint G = uint(K >> 7);
-    \\const uint n0 = uint(threadgroup_position_in_grid.x) * 64u;
+    \\const int raw_x = int(threadgroup_position_in_grid.x);
+    \\const int raw_y = int(threadgroup_position_in_grid.y);
+    \\const int n_tiles = int(threadgroups_per_grid.x);
+    \\const int m_tiles = int(threadgroups_per_grid.y);
+    \\constexpr int SWZ = 8;
+    \\const int strip = raw_y / SWZ;
+    \\const int strip_h = min(SWZ, m_tiles - strip * SWZ);
+    \\const int local_id = (raw_y - strip * SWZ) * n_tiles + raw_x;
+    \\const int tile_n = local_id / strip_h;
+    \\const int tile_m = strip * SWZ + (local_id - tile_n * strip_h);
+    \\const uint n0 = uint(tile_n) * 64u;
     \\const uint sg_id = simdgroup_index_in_threadgroup;
     \\const uint tid = thread_index_in_threadgroup;
-    \\const uint m0 = uint(threadgroup_position_in_grid.y) * uint(BM_TILE) + sg_id * 16u;
+    \\const uint m0 = uint(tile_m) * uint(BM_TILE) + sg_id * 16u;
     \\const uint b_idx = uint(threadgroup_position_in_grid.z);
-    \\constexpr uint BKP = 48u;
     \\constexpr int NSG = BM_TILE / 16;
-    \\threadgroup uint4 ws_tg_raw[2u * 64u * (BKP / 16u)];
-    \\threadgroup int8_t* ws_tg = (threadgroup int8_t*)ws_tg_raw;
     \\
     \\constexpr auto desc = matmul2d_descriptor(
     \\    16, 64, 32, false, true, false,
@@ -2143,59 +2150,195 @@ pub const G1_TGNAX_SOURCE: [:0]const u8 =
     \\using bt_t = tensor<threadgroup int8_t, ext_b, tensor_inline>;
     \\auto c = op.template get_destination_cooperative_tensor<at_t, bt_t, int32_t>();
     \\
-    \\const uint w_row = (NSG == 4) ? (tid >> 1u) : (tid >> 2u);
-    \\const uint w_col = (NSG == 4) ? ((tid & 1u) << 4u) : ((tid & 3u) << 3u);
-    \\const uint safe_n = min(n0 + w_row, uint(N - 1));
-    \\const device uint* w_row_ptr = (const device uint*)(w + int64_t(safe_n) * K_words);
-    \\const device ushort* meta_ptr = (const device ushort*)(w_row_ptr + int64_t(G) * 24);
-    \\device int8_t* xq_base = const_cast<device int8_t*>(xq) + (int64_t(b_idx) * RPAD + int64_t(m0)) * K;
-    \\
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < 32; ++i) c[i] = 0;
     \\
-    \\for (uint g = 0u; g < G; ++g) {
-    \\  const uint meta_u16 = uint(meta_ptr[g]);
-    \\  const constant char* row_lut = FAST6_G1_BOOK_I8 + ((meta_u16 & 15u) << 7u);
-    \\  const device uint* blk = w_row_ptr + int64_t(g) * 24;
+    \\device int8_t* xq_base = const_cast<device int8_t*>(xq) + (int64_t(b_idx) * RPAD + int64_t(m0)) * K;
+    \\
+    \\if constexpr (NSG == 8) {
+    \\  // BM_TILE=128 (256 threads): BK=64 single-buffered (5,120 B) + 2 KiB LUT + 288 B mask = 7,456 B <= 8 KiB.
+    \\  constexpr uint BKP = 80u;
+    \\  threadgroup uint4 ws_tg_raw[64u * (BKP / 16u)];
+    \\  threadgroup uint4 tg_book_u4[128];
+    \\  alignas(16) threadgroup ushort tg_g1_high[128];
+    \\  alignas(16) threadgroup ushort tg_g1_low[16];
+    \\  threadgroup int8_t* ws_tg = (threadgroup int8_t*)ws_tg_raw;
+    \\  const threadgroup char* tg_book = (const threadgroup char*)tg_book_u4;
+    \\  if (tid < 128u) {
+    \\    tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_I8)[tid];
+    \\    tg_g1_high[tid] = g1_high[tid];
+    \\  }
+    \\  if (tid < 16u) tg_g1_low[tid] = g1_low[tid];
+    \\  const uint w_row = tid >> 2u;
+    \\  const uint w_sub = tid & 3u;
+    \\  const uint safe_n = min(n0 + w_row, uint(N - 1));
+    \\  const device uint* w_row_ptr = (const device uint*)(w + int64_t(safe_n) * K_words);
+    \\  const device uint* meta_u32 = w_row_ptr + int64_t(G) * 24;
+    \\  const uint total_steps = G << 1u;
+    \\  // Overlap step 0 global weight load with initial TG LUT setup barrier.
+    \\  uint cur_meta = meta_u32[0] & 0xFFFFu;
+    \\  uint2 cur_h2 = ((const device uint2*)w_row_ptr)[w_sub];
+    \\  uint cur_l4 = w_row_ptr[16u + w_sub];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  {
+    \\    const threadgroup char* row_lut = tg_book + ((cur_meta & 15u) << 7u);
+    \\    const uint inv = popcount((cur_meta >> 8u) & (8u | w_sub)) & 1u;
+    \\    const uint mask16 = uint(tg_g1_high[(cur_meta >> 12u) * 8u + w_sub]) ^ uint(tg_g1_low[(cur_meta >> 4u) & 15u]) ^ (0u - inv);
+    \\    const char4 q0 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.x & 0xFFFFu), uchar( cur_l4         & 0xFFu),  mask16         & 15u);
+    \\    const char4 q1 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.x >> 16u),    uchar((cur_l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\    const char4 q2 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.y & 0xFFFFu), uchar((cur_l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\    const char4 q3 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.y >> 16u),    uchar((cur_l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\    *(threadgroup uint4*)(ws_tg + w_row * BKP + w_sub * 16u) = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    \\  }
+    \\  // Prefetch step 1 (g=0, half=1) before barrier + back-to-back NAX MMAs.
+    \\  uint next_meta = cur_meta;
+    \\  uint2 next_h2 = ((const device uint2*)w_row_ptr)[4u + w_sub];
+    \\  uint next_l4 = w_row_ptr[20u + w_sub];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  #pragma clang loop unroll(disable)
-    \\  for (uint t = 0u; t < 4u; ++t) {
-    \\    threadgroup int8_t* dst_buf = ws_tg + (t & 1u) * (64u * BKP);
-    \\    const uint sub16 = (t << 1u) + (w_col >> 4u);
-    \\    if constexpr (NSG == 4) {
-    \\      const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
-    \\      const uint2 h2 = ((const device uint2*)blk)[sub16];
-    \\      const uint l4 = blk[16u + sub16];
-    \\      const char4 q0 = fast6_g1_decode4(row_lut, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
-    \\      const char4 q1 = fast6_g1_decode4(row_lut, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
-    \\      const char4 q2 = fast6_g1_decode4(row_lut, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
-    \\      const char4 q3 = fast6_g1_decode4(row_lut, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
-    \\      *(threadgroup uint4*)(dst_buf + w_row * BKP + w_col) = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
-    \\    } else {
-    \\      const uint half8 = (w_col >> 3u) & 1u;
-    \\      const uint idx8 = t * 4u + (w_col >> 3u);
-    \\      const uint h1 = blk[idx8];
-    \\      const ushort l2 = ((const device ushort*)(blk + 16u))[idx8];
-    \\      const uint m8 = (fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16) >> (half8 * 8u)) & 0xFFu;
-    \\      const char4 q0 = fast6_g1_decode4(row_lut, ushort(h1 & 0xFFFFu), uchar(l2 & 0xFFu), m8 & 15u);
-    \\      const char4 q1 = fast6_g1_decode4(row_lut, ushort(h1 >> 16u),    uchar(l2 >> 8u),   m8 >> 4u);
-    \\      *(threadgroup uint2*)(dst_buf + w_row * BKP + w_col) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    \\  for (uint step = 0u; step < total_steps; ++step) {
+    \\    const uint k_base = step << 6u;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (uint sk = 0u; sk < 2u; ++sk) {
+    \\      at_t a_blk(xq_base + k_base + (sk << 5u), ext_a(), array<int, 2>{1, K});
+    \\      bt_t b_blk(ws_tg + (sk << 5u), ext_b(), array<int, 2>{1, int(BKP)});
+    \\      op.run(a_blk, b_blk, c);
     \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    at_t a_blk(xq_base + g * 128u + t * 32u, ext_a(), array<int, 2>{1, K});
-    \\    bt_t b_blk(dst_buf, ext_b(), array<int, 2>{1, int(BKP)});
+    \\    const uint s_next = step + 1u;
+    \\    if (s_next < total_steps) {
+    \\      const uint sub16 = ((s_next & 1u) << 2u) | w_sub;
+    \\      const threadgroup char* row_lut = tg_book + ((next_meta & 15u) << 7u);
+    \\      const uint inv = popcount((next_meta >> 8u) & (8u | sub16)) & 1u;
+    \\      const uint mask16 = uint(tg_g1_high[(next_meta >> 12u) * 8u + sub16]) ^ uint(tg_g1_low[(next_meta >> 4u) & 15u]) ^ (0u - inv);
+    \\      const char4 q0 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.x & 0xFFFFu), uchar( next_l4         & 0xFFu),  mask16         & 15u);
+    \\      const char4 q1 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.x >> 16u),    uchar((next_l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\      const char4 q2 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.y & 0xFFFFu), uchar((next_l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\      const char4 q3 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.y >> 16u),    uchar((next_l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\      const uint4 q_pack = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      *(threadgroup uint4*)(ws_tg + w_row * BKP + w_sub * 16u) = q_pack;
+    \\      const uint s_pref = step + 2u;
+    \\      if (s_pref < total_steps) {
+    \\        const uint g_p = s_pref >> 1u;
+    \\        const uint sub_p = ((s_pref & 1u) << 2u) | w_sub;
+    \\        const device uint* blk_p = w_row_ptr + int64_t(g_p) * 24;
+    \\        const uint mw = meta_u32[g_p >> 1u];
+    \\        next_meta = (mw >> ((g_p & 1u) << 4u)) & 0xFFFFu;
+    \\        next_h2 = ((const device uint2*)blk_p)[sub_p];
+    \\        next_l4 = blk_p[16u + sub_p];
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\  }
+    \\} else {
+    \\  // BM_TILE=64 (128 threads): BK=32 double-buffered (6,144 B) + 2 KiB LUT = 8,192 B <= 8 KiB.
+    \\  constexpr uint BKP = 48u;
+    \\  threadgroup uint4 ws_tg_raw[2u * 64u * (BKP / 16u)];
+    \\  threadgroup uint4 tg_book_u4[128];
+    \\  threadgroup int8_t* ws_tg = (threadgroup int8_t*)ws_tg_raw;
+    \\  const threadgroup char* tg_book = (const threadgroup char*)tg_book_u4;
+    \\  tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_I8)[tid];
+    \\  const uint w_row = tid >> 1u;
+    \\  const uint w_sub = tid & 1u;
+    \\  const uint safe_n = min(n0 + w_row, uint(N - 1));
+    \\  const device uint* w_row_ptr = (const device uint*)(w + int64_t(safe_n) * K_words);
+    \\  const device uint* meta_u32 = w_row_ptr + int64_t(G) * 24;
+    \\  const uint total_steps = G << 2u;
+    \\  uint cur_meta = meta_u32[0] & 0xFFFFu;
+    \\  uint2 cur_h2 = ((const device uint2*)w_row_ptr)[w_sub];
+    \\  uint cur_l4 = w_row_ptr[16u + w_sub];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  {
+    \\    const threadgroup char* row_lut = tg_book + ((cur_meta & 15u) << 7u);
+    \\    const uint mask16 = fast6_g1_ebch12_sub16_mask(cur_meta >> 4u, w_sub);
+    \\    const char4 q0 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.x & 0xFFFFu), uchar( cur_l4         & 0xFFu),  mask16         & 15u);
+    \\    const char4 q1 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.x >> 16u),    uchar((cur_l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\    const char4 q2 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.y & 0xFFFFu), uchar((cur_l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\    const char4 q3 = fast6_g1_decode4_tg(row_lut, ushort(cur_h2.y >> 16u),    uchar((cur_l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\    *(threadgroup uint4*)(ws_tg + w_row * BKP + w_sub * 16u) = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    \\  }
+    \\  uint next_meta = cur_meta;
+    \\  uint2 next_h2 = ((const device uint2*)w_row_ptr)[2u + w_sub];
+    \\  uint next_l4 = w_row_ptr[18u + w_sub];
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  #pragma clang loop unroll(disable)
+    \\  for (uint step = 0u; step < total_steps; ++step) {
+    \\    threadgroup int8_t* cur_buf = ws_tg + (step & 1u) * (64u * BKP);
+    \\    at_t a_blk(xq_base + (step << 5u), ext_a(), array<int, 2>{1, K});
+    \\    bt_t b_blk(cur_buf, ext_b(), array<int, 2>{1, int(BKP)});
     \\    op.run(a_blk, b_blk, c);
+    \\    const uint s_next = step + 1u;
+    \\    if (s_next < total_steps) {
+    \\      const uint sub16 = ((s_next & 3u) << 1u) | w_sub;
+    \\      const threadgroup char* row_lut = tg_book + ((next_meta & 15u) << 7u);
+    \\      const uint mask16 = fast6_g1_ebch12_sub16_mask(next_meta >> 4u, sub16);
+    \\      const char4 q0 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.x & 0xFFFFu), uchar( next_l4         & 0xFFu),  mask16         & 15u);
+    \\      const char4 q1 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.x >> 16u),    uchar((next_l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\      const char4 q2 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.y & 0xFFFFu), uchar((next_l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\      const char4 q3 = fast6_g1_decode4_tg(row_lut, ushort(next_h2.y >> 16u),    uchar((next_l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\      threadgroup int8_t* dst_buf = ws_tg + (s_next & 1u) * (64u * BKP);
+    \\      *(threadgroup uint4*)(dst_buf + w_row * BKP + w_sub * 16u) = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    \\      const uint s_pref = step + 2u;
+    \\      if (s_pref < total_steps) {
+    \\        const uint g_p = s_pref >> 2u;
+    \\        const uint sub_p = ((s_pref & 3u) << 1u) | w_sub;
+    \\        const device uint* blk_p = w_row_ptr + int64_t(g_p) * 24;
+    \\        const uint mw = meta_u32[g_p >> 1u];
+    \\        next_meta = (mw >> ((g_p & 1u) << 4u)) & 0xFFFFu;
+    \\        next_h2 = ((const device uint2*)blk_p)[sub_p];
+    \\        next_l4 = blk_p[16u + sub_p];
+    \\      }
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
     \\  }
     \\}
     \\
-    \\const device float* xs_b = xs + int64_t(b_idx) * RPAD;
-    \\device T* y_b = y + int64_t(b_idx) * M * N;
-    \\#pragma clang loop unroll(full)
-    \\for (int i = 0; i < 32; ++i) {
-    \\  auto z = c.get_multidimensional_index(short(i));
-    \\  const uint n = n0 + uint(z[0]);
-    \\  const uint m = m0 + uint(z[1]);
-    \\  if (int(m) < M && int(n) < N) {
-    \\    y_b[int64_t(m) * N + int64_t(n)] = static_cast<T>(float(c[i]) * (xs_b[m] * sc[n]));
+    \\const int rows = min(16, M - int(m0));
+    \\if (rows <= 0 || int(n0) >= N) return;
+    \\const int cols = min(64, N - int(n0));
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint qid = lane >> 2u;
+    \\const uint fm = (qid & 4u) | ((lane >> 1u) & 3u);
+    \\const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    \\const device float* xs_b = xs + int64_t(b_idx) * RPAD + m0;
+    \\device T* y_out = y + (int64_t(b_idx) * M + int64_t(m0)) * N + n0;
+    \\const device float* sc_n = sc + n0;
+    \\if (rows == 16 && cols == 64 && (N & 3) == 0) {
+    \\  const float xs0 = xs_b[fm];
+    \\  const float xs1 = xs_b[fm + 8u];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short nb = 0; nb < 4; ++nb) {
+    \\    const uint c0 = uint(nb) * 16u + fn;
+    \\    const float4 sw = *(const device float4*)(sc_n + c0);
+    \\    const float4 v0 = float4(float(c[nb * 8 + 0]), float(c[nb * 8 + 1]), float(c[nb * 8 + 2]), float(c[nb * 8 + 3])) * (xs0 * sw);
+    \\    const float4 v1 = float4(float(c[nb * 8 + 4]), float(c[nb * 8 + 5]), float(c[nb * 8 + 6]), float(c[nb * 8 + 7])) * (xs1 * sw);
+    \\    *(device vec<T, 4>*)(y_out + int64_t(fm) * N + c0) = vec<T, 4>(
+    \\        static_cast<T>(v0.x), static_cast<T>(v0.y), static_cast<T>(v0.z), static_cast<T>(v0.w));
+    \\    *(device vec<T, 4>*)(y_out + int64_t(fm + 8u) * N + c0) = vec<T, 4>(
+    \\        static_cast<T>(v1.x), static_cast<T>(v1.y), static_cast<T>(v1.z), static_cast<T>(v1.w));
+    \\  }
+    \\} else {
+    \\  const float xs0 = (int(fm) < rows) ? xs_b[fm] : 0.0f;
+    \\  const float xs1 = (int(fm + 8u) < rows) ? xs_b[fm + 8u] : 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (short nb = 0; nb < 4; ++nb) {
+    \\    const uint c0 = uint(nb) * 16u + fn;
+    \\    if (int(fm) < rows) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (short j = 0; j < 4; ++j) {
+    \\        if (int(c0 + uint(j)) < cols) {
+    \\          y_out[int64_t(fm) * N + c0 + uint(j)] = static_cast<T>(float(c[nb * 8 + j]) * (xs0 * sc_n[c0 + uint(j)]));
+    \\        }
+    \\      }
+    \\    }
+    \\    if (int(fm + 8u) < rows) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (short j = 0; j < 4; ++j) {
+    \\        if (int(c0 + uint(j)) < cols) {
+    \\          y_out[int64_t(fm + 8u) * N + c0 + uint(j)] = static_cast<T>(float(c[nb * 8 + 4 + j]) * (xs1 * sc_n[c0 + uint(j)]));
+    \\        }
+    \\      }
+    \\    }
     \\  }
     \\}
 ;
@@ -2496,7 +2639,7 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
     .{
         .name = "sushi_fast6_g1_tgnax",
         .nax = true,
-        .header = if (custom.is_codegen) G1_NAX_HEADER else "",
+        .header = if (custom.is_codegen) g1_regnax_header else "",
         .source = if (custom.is_codegen) G1_TGNAX_SOURCE else "",
         .inputs = &(quant_inputs ++ [_]custom.InputSlot{ row_scale, m_size }),
         .outputs = &y_out,

@@ -1027,13 +1027,20 @@ const smat = sorted_gemm ++
     \\
 ++ byRate("((const device half*)x,tiles,order,y,x_tg4,first,stop,pitch,outPitch,K,W,col,lane,simdgroup_index_in_threadgroup,DOWN)");
 
-// Zero-shuffle 21-rate PAIR1 INT8 NAX engine (0 user outlined calls, 0 B alloca):
+// Zero-shuffle 21-rate PAIR1 INT8 NAX engine (0 user outlined calls, 0 B alloca, EstRegs < 64 LOW):
 //   - Prefill (`rows > single_int8_rows`, WIN=64): 4-SG BM=64 BN=32 cooperative 8 KiB uint4 TG
-//     weight cache (`bT_tg[2][4][2][32]`, 1 barrier/K=128, `grid_yx=1`).
+//     weight cache (`bT_tg[2][4][2][32]`, 1 barrier/K=128, `grid_yx=1`, EstRegs ~53 LOW).
 //   - Small-batch (`rows <= single_int8_rows`, WIN=16): K-parallel register-direct BM=16 BN=32
-//     (`KPAR=4` up / `KPAR=8` down, <= 8 KiB TG reduction, single-pass `parts=1`).
-// Folded-4096 bias (`0.375h = 1536.h / 4096.h`) avoids per-tile `*4096.h` with 0-ULP parity.
+//     (`KPAR=4` up / `KPAR=8` down, <= 8 KiB TG reduction, single-pass `parts=1`, EstRegs ~61 LOW).
+// Simdgroup-uniform codebook + branchless 32-bit funnel shifts + per-sub op_mul keep live GPRs
+// below Apple10's 64-GPR occupancy cliff. Folded-4096 bias (`0.375h = 1536.h / 4096.h`) avoids
+// per-tile `*4096.h` with 0-ULP weight-quantization parity.
 const nax_header = codebooks() ++
+    \\struct M5NaxBook { uint mult,rot,m0,m1; half2 inv2; };
+    \\inline __attribute__((always_inline)) static M5NaxBook m5_nax_load_book(uint W) {
+    \\    constant uint* book=m5_books[W-12u];
+    \\    return { book[0],book[1],book[2],book[3],half2(as_type<half>(ushort(book[4]))) };
+    \\}
     \\inline __attribute__((always_inline)) static uint2 m5_nax_pack_meta(uint W,uint lane) {
     \\    const uint N=2u*W;
     \\    const uint b=(lane>>3u)&1u;
@@ -1049,31 +1056,33 @@ const nax_header = codebooks() ++
     \\    const uint small=((s+W)<32u)?1u:0u;
     \\    const uint d=end-e2;
     \\    return uint2(
-    \\        off_last|(off_prev<<5u)|(off_prev2<<10u)|((W-12u)<<15u),
+    \\        off_last|(off_prev<<5u)|(off_prev2<<10u),
     \\        s|(s2<<5u)|(d<<10u)|(small<<15u));
     \\}
-    \\inline __attribute__((always_inline)) static half2 m5_nax_dec(uint cw16,constant uint* book) {
-    \\    const uint p=(cw16&0xFFFFu)*book[0];
-    \\    const half4 h=as_type<half4>(uint2(p&book[2],rotate(p,book[1])&book[3]));
+    \\inline __attribute__((always_inline)) static half2 m5_nax_dec(uint cw16,M5NaxBook bk) {
+    \\    const uint p=(cw16&0xFFFFu)*bk.mult;
+    \\    const half4 h=as_type<half4>(uint2(p&bk.m0,rotate(p,bk.rot)&bk.m1));
     \\    return h.xz+h.yw;
     \\}
-    \\inline __attribute__((always_inline)) static uint2 m5_nax_read_i8(const device uint* w,uint2 meta) {
+    \\inline __attribute__((always_inline)) static uint2 m5_nax_read_i8(const device uint* w,uint2 meta,M5NaxBook bk) {
     \\    const uint o=meta.x,sh=meta.y;
     \\    const uint wl=w[o&31u];
     \\    const uint wp=w[(o>>5u)&31u];
-    \\    const uint lo=uint(((ulong(wp)<<32u)|ulong(wl))>>(sh&31u));
+    \\    const uint w2=w[(o>>10u)&31u];
+    \\    const uint s=sh&31u;
+    \\    const uint lo=(wl>>s)|((wp<<(31u-s))<<1u);
     \\    const bool small=(sh&0x8000u)!=0u;
-    \\    const uint w2=small?0u:w[(o>>10u)&31u];
-    \\    const uint hi=uint(((ulong(small?wp:w2)<<32u)|ulong(small?wl:wp))>>((sh>>5u)&31u));
+    \\    const uint h0=small?wl:wp;
+    \\    const uint h1=small?wp:w2;
+    \\    const uint s2=(sh>>5u)&31u;
+    \\    const uint hi=(h0>>s2)|((h1<<(31u-s2))<<1u);
     \\    const uint d=(sh>>10u)&31u;
-    \\    constant uint* book=m5_books[o>>15u];
-    \\    const half2 inv2=half2(as_type<half>(ushort(book[4])));
     \\    const half2 bias=half2(0.375h);
-    \\    const uchar4 c0=as_type<uchar4>(fma(m5_nax_dec(hi>>d,book),inv2,bias));
-    \\    const uchar4 c2=as_type<uchar4>(fma(m5_nax_dec(lo>>d,book),inv2,bias));
+    \\    const uchar4 c0=as_type<uchar4>(fma(m5_nax_dec(hi>>d,bk),bk.inv2,bias));
+    \\    const uchar4 c2=as_type<uchar4>(fma(m5_nax_dec(lo>>d,bk),bk.inv2,bias));
     \\    const uint rx=as_type<uint>(uchar4(c0.x,c0.z,c2.x,c2.z));
-    \\    const uchar4 c1=as_type<uchar4>(fma(m5_nax_dec(hi,book),inv2,bias));
-    \\    const uchar4 c3=as_type<uchar4>(fma(m5_nax_dec(lo,book),inv2,bias));
+    \\    const uchar4 c1=as_type<uchar4>(fma(m5_nax_dec(hi,bk),bk.inv2,bias));
+    \\    const uchar4 c3=as_type<uchar4>(fma(m5_nax_dec(lo,bk),bk.inv2,bias));
     \\    const uint ry=as_type<uint>(uchar4(c1.x,c1.z,c3.x,c3.z));
     \\    return uint2(rx,ry);
     \\}
@@ -1088,12 +1097,15 @@ const nax_tg_source =
     \\const uint count=windows[3u*win+2u];
     \\if(!count) return;
     \\const uint first=windows[3u*win+1u];
-    \\const uint H=desc[4u*first],x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.y*32u;
+    \\const uint H=desc[4u*first];
+    \\if(H==0u) return;
+    \\const uint x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.y*32u;
     \\const uint K=DOWN?H:x_pitch,Ndim=DOWN?outPitch:H;
     \\if(col_tile*32u>=Ndim) return;
     \\const uint packed=desc[4u*first+(DOWN?3u:2u)],W=(packed&31u)+1u;
     \\const uint KB=K>>7u,xs_stride=x_pitch>>7u;
     \\const device uint* tiles=(const device uint*)trellis+size_t(packed&~31u)+size_t(col_tile)*(K>>4u)*(2u*W);
+    \\const M5NaxBook bk=m5_nax_load_book(W);
     \\const uint2 meta=m5_nax_pack_meta(W,lane);
     \\const uint fm0=((lane>>2u)&4u)+((lane>>1u)&3u);
     \\const uint stop0=first+count;
@@ -1108,14 +1120,13 @@ const nax_tg_source =
     \\#pragma clang loop unroll(disable)
     \\for(uint kb=0u;kb<KB;++kb) {
     \\    const uint buf=kb&1u;
-    \\    const uint w_u=(meta.x>>15u)+12u;
-    \\    const device uint* blk=tiles+size_t(kb)*16u*w_u;
+    \\    const device uint* blk=tiles+size_t(kb)*16u*W;
     \\    threadgroup uint2* dst_tg=(threadgroup uint2*)&bT_tg[buf][0][0][0];
     \\    #pragma clang loop unroll(disable)
     \\    for(uint i=0u;i<4u;++i) {
     \\        const uint t=sg+4u*(i>>1u);
     \\        const uint half_t=i&1u;
-    \\        dst_tg[(t*32u+lane)*2u+half_t]=m5_nax_read_i8(blk+(2u*t+half_t)*w_u,meta);
+    \\        dst_tg[(t*32u+lane)*2u+half_t]=m5_nax_read_i8(blk+(2u*t+half_t)*W,meta,bk);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(act0) {
@@ -1155,7 +1166,7 @@ const nax_tg_source =
     \\    const uint e_stop=e_first+windows[3u*win+2u];
     \\    const uint e_col=col_tile*32u+(((lane>>2u)&2u)+(lane&1u))*4u;
     \\    const uint e_fm=((lane>>2u)&4u)+((lane>>1u)&3u);
-    \\    const float sw=1.f/float(as_type<half>(ushort(m5_books[meta.x>>15u][4])));
+    \\    const float sw=1.f/float(as_type<half>(ushort(m5_books[W-12u][4])));
     \\    const uint rr0=e_first+sg*16u+e_fm;
     \\    if(rr0<e_stop) {
     \\        device float* dst0=y+size_t(DOWN?order[rr0]:rr0)*outPitch+e_col;
@@ -1181,56 +1192,61 @@ fn naxKpar(comptime kpar: u32) []const u8 {
         \\const uint count=windows[3u*win+2u];
         \\if(!count) return;
         \\const uint first=windows[3u*win+1u];
-        \\const uint H=desc[4u*first],x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.x*32u;
+        \\const uint H=desc[4u*first];
+        \\if(H==0u) return;
+        \\const uint x_pitch=uint(x_shape[1]),outPitch=threadgroups_per_grid.x*32u;
         \\const uint K=DOWN?H:x_pitch,Ndim=DOWN?outPitch:H;
         \\if(col_tile*32u>=Ndim) return;
         \\const uint packed=desc[4u*first+(DOWN?3u:2u)],W=(packed&31u)+1u;
         \\const uint KB=K>>7u,xs_stride=x_pitch>>7u;
         \\const device uint* tiles=(const device uint*)trellis+size_t(packed&~31u)+size_t(col_tile)*(K>>4u)*(2u*W);
+        \\const M5NaxBook bk=m5_nax_load_book(W);
         \\const uint2 meta=m5_nax_pack_meta(W,lane);
         \\const uint fm0=((lane>>2u)&4u)+((lane>>1u)&3u);
+        \\const uint k_lane=(((lane>>2u)&2u)+(lane&1u))*4u;
         \\const uint stop0=first+count;
         \\const uint r0=min(first+fm0,stop0-1u);
         \\const uint r1=min(first+fm0+8u,stop0-1u);
         \\constexpr auto mul=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
-        \\constexpr auto mac=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);
         \\matmul2d<mul,execution_simdgroup> op_mul;
-        \\matmul2d<mac,execution_simdgroup> op_acc;
         \\float4 a0=0.f,a1=0.f,a2=0.f,a3=0.f;
         \\#pragma clang loop unroll(disable)
         \\for(uint kb=sg;kb<KB;kb+=KPAR) {
-        \\    const uint w_u=(meta.x>>15u)+12u;
-        \\    auto a=op_mul.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
-        \\    auto b=op_mul.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
-        \\    auto c=op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
-        \\    thread uint* ap=(thread uint*)&a;
-        \\    thread uint* bp=(thread uint*)&b;
-        \\    const device uint* blk=tiles+size_t(kb)*16u*w_u;
+        \\    const device uint* wt=tiles+size_t(kb)*16u*W;
+        \\    const uint kb_off=kb<<7u;
+        \\    const float s0=xs[size_t(r0)*xs_stride+kb];
+        \\    const float k0=s0<0.f?-s0:s0,p0=s0<0.f?0x1p-64f:1.f;
+        \\    const float s1=xs[size_t(r1)*xs_stride+kb];
+        \\    const float k1=s1<0.f?-s1:s1,p1=s1<0.f?0x1p-64f:1.f;
         \\    #pragma clang loop unroll(disable)
-        \\    for(uint sub=0u;sub<4u;++sub) {
-        \\        const device uint* wt=blk+sub*(4u*w_u);
+        \\    for(uint sub=0u;sub<4u;++sub,wt+=4u*W) {
+        \\        auto b=op_mul.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
+        \\        thread uint* bp=(thread uint*)&b;
         \\        #pragma clang loop unroll(full)
         \\        for(uint t=0u;t<4u;++t) {
-        \\            const uint2 v=m5_nax_read_i8(wt+t*w_u,meta);
+        \\            const uint2 v=m5_nax_read_i8(wt+t*W,meta,bk);
         \\            bp[2u*t]=v.x; bp[2u*t+1u]=v.y;
         \\        }
-        \\        const uint kbase=(kb<<7u)+(sub<<5u)+(((lane>>2u)&2u)+(lane&1u))*4u;
+        \\        auto a=op_mul.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
+        \\        thread uint* ap=(thread uint*)&a;
+        \\        const uint kbase=kb_off+(sub<<5u)+k_lane;
         \\        const device int8_t* x0=x+size_t(r0)*x_pitch+kbase;
         \\        const device int8_t* x1=x+size_t(r1)*x_pitch+kbase;
         \\        ap[0]=*(const device uint*)(x0);
         \\        ap[1]=*(const device uint*)(x1);
         \\        ap[2]=*(const device uint*)(x0+16u);
         \\        ap[3]=*(const device uint*)(x1+16u);
-        \\        if(sub==0u) op_mul.run(a,b,c); else op_acc.run(a,b,c);
+        \\        auto c=op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
+        \\        op_mul.run(a,b,c);
+        \\        a0.x=fma(float(c[0])*k0,p0,a0.x); a0.y=fma(float(c[1])*k0,p0,a0.y);
+        \\        a0.z=fma(float(c[2])*k0,p0,a0.z); a0.w=fma(float(c[3])*k0,p0,a0.w);
+        \\        a2.x=fma(float(c[8])*k0,p0,a2.x); a2.y=fma(float(c[9])*k0,p0,a2.y);
+        \\        a2.z=fma(float(c[10])*k0,p0,a2.z); a2.w=fma(float(c[11])*k0,p0,a2.w);
+        \\        a1.x=fma(float(c[4])*k1,p1,a1.x); a1.y=fma(float(c[5])*k1,p1,a1.y);
+        \\        a1.z=fma(float(c[6])*k1,p1,a1.z); a1.w=fma(float(c[7])*k1,p1,a1.w);
+        \\        a3.x=fma(float(c[12])*k1,p1,a3.x); a3.y=fma(float(c[13])*k1,p1,a3.y);
+        \\        a3.z=fma(float(c[14])*k1,p1,a3.z); a3.w=fma(float(c[15])*k1,p1,a3.w);
         \\    }
-        \\    const float s0=xs[size_t(r0)*xs_stride+kb];
-        \\    const float k0=s0<0.f?-s0:s0,p0=s0<0.f?0x1p-64f:1.f;
-        \\    a0=fma(float4(c[0],c[1],c[2],c[3])*k0,float4(p0),a0);
-        \\    a2=fma(float4(c[8],c[9],c[10],c[11])*k0,float4(p0),a2);
-        \\    const float s1=xs[size_t(r1)*xs_stride+kb];
-        \\    const float k1=s1<0.f?-s1:s1,p1=s1<0.f?0x1p-64f:1.f;
-        \\    a1=fma(float4(c[4],c[5],c[6],c[7])*k1,float4(p1),a1);
-        \\    a3=fma(float4(c[12],c[13],c[14],c[15])*k1,float4(p1),a3);
         \\}
         \\if(sg>=HALF) {
         \\    const uint idx=sg-HALF;
@@ -1251,7 +1267,7 @@ fn naxKpar(comptime kpar: u32) []const u8 {
         \\    const uint e_stop=e_first+windows[3u*win+2u];
         \\    const uint e_col=col_tile*32u+(((lane>>2u)&2u)+(lane&1u))*4u;
         \\    const uint e_fm=((lane>>2u)&4u)+((lane>>1u)&3u);
-        \\    const float sw=1.f/float(as_type<half>(ushort(m5_books[meta.x>>15u][4])));
+        \\    const float sw=1.f/float(as_type<half>(ushort(m5_books[W-12u][4])));
         \\    const uint rr0=e_first+e_fm;
         \\    if(rr0<e_stop) {
         \\        device float* dst0=y+size_t(DOWN?order[rr0]:rr0)*outPitch+e_col;
