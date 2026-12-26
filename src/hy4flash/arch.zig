@@ -66,7 +66,7 @@ pub const discovery_types = model_types;
 pub const samplingDefaults = @import("hy4_config.zig").samplingDefaults;
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "model", .head = .none, .streams_groups = true };
 pub const config_facts: arch_config.Facts = .{
-    .interleave_chunk = 2048,
+    .interleave_chunk = 512,
     .thinks_by_default = true,
     .streams_experts = true,
     .vision_on_streamed = true,
@@ -151,7 +151,19 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .tp_shard = if (tp_shard) |sh| sh.toForwardShard() else null,
     });
     shell.config.engram_host_bytes = st.model.?.engram_host_bytes;
-    try st.model.?.setSeats(config.max_concurrent);
+    const seat_count: usize = blk: {
+        if (tp_shard != null or config.max_concurrent <= 1) break :blk config.max_concurrent;
+        const max_seats = @import("../arch/prefix_controller.zig").max;
+        const want: usize = if (std.c.getenv("SUSHI_PREFIX_CACHE_SEATS")) |p|
+            std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.sliceTo(p, 0), " \t"), 10) catch 16
+        else
+            16;
+        break :blk @min(max_seats, @max(config.max_concurrent, want));
+    };
+    try st.model.?.setSeats(seat_count);
+    if (seat_count > config.max_concurrent) {
+        @import("../log.zig").info("[hy4-prefix] LRU seat pool: {d} hot seats decoupled from max_concurrent={d} (capped by --prefix-cache-mem)\n", .{ seat_count, config.max_concurrent });
+    }
     if (!is_follower and drafterOn(&config)) {
         st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     } else if (is_follower and drafterOn(&config)) {
