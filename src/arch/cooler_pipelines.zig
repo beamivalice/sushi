@@ -19,41 +19,68 @@ const ModelConfig = @import("../model.zig").ModelConfig;
 const cache = mlx.engine.pipeline_cache;
 const registry = mlx.engine.pipeline_registry;
 
-const RecipeEnv = struct {
+pub const RecipeEnv = struct {
     canonical: [*:0]const u8,
     legacy: ?[*:0]const u8 = null,
 };
 
-/// Variables of the shared kernels that select which ones the engine makes or what their source says.
-/// Canonical and legacy aliases resolve with canonical precedence and hash under the canonical key so
-/// either name invalidates Cooler manifests identically.
-const recipe_env = [_]RecipeEnv{
-    .{ .canonical = "SUSHI_TRELLIS_GEMM_WIN", .legacy = "SUSHI_EXL3_GEMM_WIN" },
-    .{ .canonical = "SUSHI_TRELLIS_WIN_ALIGN", .legacy = "SUSHI_EXL3_WIN_ALIGN" },
-    .{ .canonical = "SUSHI_TRELLIS_MOE_SHAPE_GRID", .legacy = "SUSHI_EXL3_MOE_SHAPE_GRID" },
-    .{ .canonical = "SUSHI_TRELLIS_SWIGLU_MAXABS", .legacy = "SUSHI_EXL3_SWIGLU_MAXABS" },
-    .{ .canonical = "SUSHI_TRELLIS_INT8_MOE", .legacy = "SUSHI_EXL3_INT8_MOE" },
-    .{ .canonical = "SUSHI_TRELLIS_ROUTED_NAX_OFF", .legacy = "SUSHI_EXL3_ROUTED_NAX_OFF" },
-    .{ .canonical = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16" },
-    .{ .canonical = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG" },
-    .{ .canonical = "SUSHI_TRELLIS_DOWN_NSG", .legacy = "SUSHI_EXL3_DOWN_NSG" },
-    .{ .canonical = "SUSHI_TRELLIS_PAIR_NSPLIT", .legacy = "SUSHI_EXL3_PAIR_NSPLIT" },
-    .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
-    .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
-    .{ .canonical = "SUSHI_M5U_KERNEL_OPT" },
-    .{ .canonical = "SUSHI_TRELLIS_M5U_K6_TRUNK" },
-    .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
-    .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
-    .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
-    .{ .canonical = "METAL_XRAY_PICK_CACHE" },
+/// Shared-kernel environment switches that select which Metal kernels the engine makes or what their source says.
+/// Canonical and legacy aliases resolve with canonical precedence and hash under the canonical key so either name
+/// invalidates Cooler manifests identically.
+pub const KernelEnv = enum {
+    trellis_gemm_win,
+    trellis_win_align,
+    trellis_moe_shape_grid,
+    trellis_swiglu_maxabs,
+    trellis_int8_moe,
+    trellis_routed_nax_off,
+    trellis_m16_f16,
+    trellis_pair_nsg,
+    trellis_down_nsg,
+    trellis_pair_nsplit,
+    trellis_smat_min_rows,
+    trellis_shared_smat_min_rows,
+    m5u_kernel_opt,
+    trellis_m5u_k6_trunk,
+    force_gpu_family_fallback,
+    router_pf_nax,
+    enable_tf32,
+    metal_xray_pick_cache,
 };
+
+pub const recipe_env = std.EnumArray(KernelEnv, RecipeEnv).init(.{
+    .trellis_gemm_win = .{ .canonical = "SUSHI_TRELLIS_GEMM_WIN", .legacy = "SUSHI_EXL3_GEMM_WIN" },
+    .trellis_win_align = .{ .canonical = "SUSHI_TRELLIS_WIN_ALIGN", .legacy = "SUSHI_EXL3_WIN_ALIGN" },
+    .trellis_moe_shape_grid = .{ .canonical = "SUSHI_TRELLIS_MOE_SHAPE_GRID", .legacy = "SUSHI_EXL3_MOE_SHAPE_GRID" },
+    .trellis_swiglu_maxabs = .{ .canonical = "SUSHI_TRELLIS_SWIGLU_MAXABS", .legacy = "SUSHI_EXL3_SWIGLU_MAXABS" },
+    .trellis_int8_moe = .{ .canonical = "SUSHI_TRELLIS_INT8_MOE", .legacy = "SUSHI_EXL3_INT8_MOE" },
+    .trellis_routed_nax_off = .{ .canonical = "SUSHI_TRELLIS_ROUTED_NAX_OFF", .legacy = "SUSHI_EXL3_ROUTED_NAX_OFF" },
+    .trellis_m16_f16 = .{ .canonical = "SUSHI_TRELLIS_M16_F16", .legacy = "SUSHI_EXL3_M16_F16" },
+    .trellis_pair_nsg = .{ .canonical = "SUSHI_TRELLIS_PAIR_NSG", .legacy = "SUSHI_EXL3_PAIR_NSG" },
+    .trellis_down_nsg = .{ .canonical = "SUSHI_TRELLIS_DOWN_NSG", .legacy = "SUSHI_EXL3_DOWN_NSG" },
+    .trellis_pair_nsplit = .{ .canonical = "SUSHI_TRELLIS_PAIR_NSPLIT", .legacy = "SUSHI_EXL3_PAIR_NSPLIT" },
+    .trellis_smat_min_rows = .{ .canonical = "SUSHI_TRELLIS_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SMAT_MIN_ROWS" },
+    .trellis_shared_smat_min_rows = .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
+    .m5u_kernel_opt = .{ .canonical = "SUSHI_M5U_KERNEL_OPT" },
+    .trellis_m5u_k6_trunk = .{ .canonical = "SUSHI_TRELLIS_M5U_K6_TRUNK" },
+    .force_gpu_family_fallback = .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
+    .router_pf_nax = .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
+    .enable_tf32 = .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
+    .metal_xray_pick_cache = .{ .canonical = "METAL_XRAY_PICK_CACHE" },
+});
+
+/// Reads a manifest-tracked kernel environment switch with canonical-over-legacy precedence.
+pub fn getEnv(comptime k: KernelEnv) ?[:0]const u8 {
+    const entry = comptime recipe_env.get(k);
+    const val = std.c.getenv(entry.canonical) orelse if (entry.legacy) |leg| std.c.getenv(leg) else null;
+    return if (val) |v| std.mem.span(v) else null;
+}
 
 const gpu_arch_digest_key = "SUSHI_METAL_GPU_ARCH";
 
 pub fn addRecipeEnv(d: *manifest.Digest) void {
-    for (recipe_env) |entry| {
-        const val = std.c.getenv(entry.canonical) orelse if (entry.legacy) |leg| std.c.getenv(leg) else null;
-        if (val) |v| d.add(std.mem.span(entry.canonical), std.mem.span(v));
+    inline for (std.enums.values(KernelEnv)) |k| {
+        if (getEnv(k)) |v| d.add(std.mem.span(comptime recipe_env.get(k).canonical), v);
     }
     if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
     d.addInt("int8_prefill", @intFromBool(@import("sushi_trellis").kernels.int8PrefillActive()));
@@ -2403,4 +2430,48 @@ test "cooler_pipelines: process-scoped warmed_vision_keys persists across modelU
     modelUnloaded();
     try t.expect(hasWarmedVisionKey(key));
     try t.expect(takeVisionWarmMarker(key));
+}
+
+test "cooler_pipelines: KernelEnv EnumArray and getEnv resolve canonical-over-legacy" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    try t.expectEqual(@as(usize, 18), std.enums.values(KernelEnv).len);
+    inline for (std.enums.values(KernelEnv)) |k| {
+        try t.expect(std.mem.span(recipe_env.get(k).canonical).len > 0);
+    }
+
+    const entry = recipe_env.get(.trellis_gemm_win);
+    const saved_canon = if (std.c.getenv(entry.canonical)) |v| try t.allocator.dupeZ(u8, std.mem.span(v)) else null;
+    defer {
+        if (saved_canon) |s| {
+            _ = env.setenv(entry.canonical, s.ptr, 1);
+            t.allocator.free(s);
+        } else {
+            _ = env.unsetenv(entry.canonical);
+        }
+    }
+    const leg = entry.legacy.?;
+    const saved_leg = if (std.c.getenv(leg)) |v| try t.allocator.dupeZ(u8, std.mem.span(v)) else null;
+    defer {
+        if (saved_leg) |s| {
+            _ = env.setenv(leg, s.ptr, 1);
+            t.allocator.free(s);
+        } else {
+            _ = env.unsetenv(leg);
+        }
+    }
+
+    _ = env.unsetenv(entry.canonical);
+    _ = env.unsetenv(leg);
+    try t.expectEqual(@as(?[:0]const u8, null), getEnv(.trellis_gemm_win));
+
+    try t.expectEqual(@as(c_int, 0), env.setenv(leg, "32", 1));
+    try t.expectEqualStrings("32", getEnv(.trellis_gemm_win).?);
+
+    try t.expectEqual(@as(c_int, 0), env.setenv(entry.canonical, "64", 1));
+    try t.expectEqualStrings("64", getEnv(.trellis_gemm_win).?);
 }

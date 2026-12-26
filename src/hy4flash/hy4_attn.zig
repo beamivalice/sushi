@@ -396,31 +396,30 @@ const Host = struct {
         std.debug.assert(lu <= 512 and ru <= 64 and lu % 4 == 0 and ru % 4 == 0);
         @setRuntimeSafety(false);
 
-        var qf: [4][512]f64 align(32) = undefined;
-        var qpf: [4][64]f64 align(32) = undefined;
-        var o_blk: [4][512]f64 align(32) = undefined;
+        var qf: [4][128]V4d = undefined;
+        var qpf: [4][16]V4d = undefined;
+        var o_blk: [4][128]V4d = undefined;
 
         const ks = keys[l];
+        const zero_v: V4d = @splat(0);
         var m: [4]f64 = undefined;
         for (0..hb_n) |b| {
             const ql_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.ql[((hh + b) * x.t + l) * lu ..].ptr);
-            const q_dst: [*]V4d = @ptrCast(@alignCast(&qf[b]));
-            for (0..l4) |di| q_dst[di] = ql_src[di];
+            for (0..l4) |di| qf[b][di] = ql_src[di];
             const qp_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.qp[((hh + b) * x.t + l) * ru ..].ptr);
-            const qp_dst: [*]V4d = @ptrCast(@alignCast(&qpf[b]));
-            for (0..r4) |di| qp_dst[di] = qp_src[di];
+            for (0..r4) |di| qpf[b][di] = qp_src[di];
             m[b] = x.sinks[hh + b];
-            @memset(o_blk[b][0..lu], 0);
+            @memset(o_blk[b][0..l4], zero_v);
         }
         if (hb_n == 4) {
-            const q0: [*]const V4d = @ptrCast(@alignCast(&qf[0]));
-            const q1: [*]const V4d = @ptrCast(@alignCast(&qf[1]));
-            const q2: [*]const V4d = @ptrCast(@alignCast(&qf[2]));
-            const q3: [*]const V4d = @ptrCast(@alignCast(&qf[3]));
-            const qp0: [*]const V4d = @ptrCast(@alignCast(&qpf[0]));
-            const qp1: [*]const V4d = @ptrCast(@alignCast(&qpf[1]));
-            const qp2: [*]const V4d = @ptrCast(@alignCast(&qpf[2]));
-            const qp3: [*]const V4d = @ptrCast(@alignCast(&qpf[3]));
+            const q0 = &qf[0];
+            const q1 = &qf[1];
+            const q2 = &qf[2];
+            const q3 = &qf[3];
+            const qp0 = &qpf[0];
+            const qp1 = &qpf[1];
+            const qp2 = &qpf[2];
+            const qp3 = &qpf[3];
             const s0 = score_buf[0 * max_k ..][0..ks.len];
             const s1 = score_buf[1 * max_k ..][0..ks.len];
             const s2 = score_buf[2 * max_k ..][0..ks.len];
@@ -485,10 +484,10 @@ const Host = struct {
                 @exp(@as(f64, x.sinks[hh + 2]) - m[2]),
                 @exp(@as(f64, x.sinks[hh + 3]) - m[3]),
             };
-            const o0: [*]V4d = @ptrCast(@alignCast(&o_blk[0]));
-            const o1: [*]V4d = @ptrCast(@alignCast(&o_blk[1]));
-            const o2: [*]V4d = @ptrCast(@alignCast(&o_blk[2]));
-            const o3: [*]V4d = @ptrCast(@alignCast(&o_blk[3]));
+            const o0 = &o_blk[0];
+            const o1 = &o_blk[1];
+            const o2 = &o_blk[2];
+            const o3 = &o_blk[3];
             for (ks, 0..) |j, ji| {
                 const d0 = s0[ji] - m[0];
                 const d1 = s1[ji] - m[1];
@@ -542,20 +541,17 @@ const Host = struct {
             }
             for (0..4) |b| {
                 const od: [*]align(@alignOf(f64)) V4d = @ptrCast(out[((hh + b) * x.t + l) * lu ..].ptr);
-                const os: [*]const V4d = @ptrCast(@alignCast(&o_blk[b]));
                 const iv: V4d = @splat(1.0 / den[b]);
-                for (0..l4) |di| od[di] = os[di] * iv;
+                for (0..l4) |di| od[di] = o_blk[b][di] * iv;
             }
         } else {
             for (ks, 0..) |j, ji| {
                 const kv_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kc[j * lu ..].ptr);
                 const kr_src: [*]align(@alignOf(f32)) const V4f = @ptrCast(x.kp[j * ru ..].ptr);
                 for (0..hb_n) |b| {
-                    const q_ptr: [*]const V4d = @ptrCast(@alignCast(&qf[b]));
-                    const qp_ptr: [*]const V4d = @ptrCast(@alignCast(&qpf[b]));
                     var acc: V4d = @splat(0);
-                    for (0..l4) |di| acc = @mulAdd(V4d, q_ptr[di], @as(V4d, kv_src[di]), acc);
-                    for (0..r4) |di| acc = @mulAdd(V4d, qp_ptr[di], @as(V4d, kr_src[di]), acc);
+                    for (0..l4) |di| acc = @mulAdd(V4d, qf[b][di], @as(V4d, kv_src[di]), acc);
+                    for (0..r4) |di| acc = @mulAdd(V4d, qpf[b][di], @as(V4d, kr_src[di]), acc);
                     const sv = @reduce(.Add, acc) * scale;
                     score_buf[b * max_k + ji] = sv;
                     m[b] = @max(m[b], sv);
@@ -579,15 +575,13 @@ const Host = struct {
                 for (0..hb_n) |b| {
                     if (ps[b] == 0) continue;
                     const pv: V4d = @splat(ps[b]);
-                    const o_ptr: [*]V4d = @ptrCast(@alignCast(&o_blk[b]));
-                    for (0..l4) |di| o_ptr[di] = @mulAdd(V4d, pv, @as(V4d, kv_src[di]), o_ptr[di]);
+                    for (0..l4) |di| o_blk[b][di] = @mulAdd(V4d, pv, @as(V4d, kv_src[di]), o_blk[b][di]);
                 }
             }
             for (0..hb_n) |b| {
                 const od: [*]align(@alignOf(f64)) V4d = @ptrCast(out[((hh + b) * x.t + l) * lu ..].ptr);
-                const os: [*]const V4d = @ptrCast(@alignCast(&o_blk[b]));
                 const iv: V4d = @splat(1.0 / den[b]);
-                for (0..l4) |di| od[di] = os[di] * iv;
+                for (0..l4) |di| od[di] = o_blk[b][di] * iv;
             }
         }
     }

@@ -43,20 +43,86 @@ pub const max_groups = group_layout.max_groups;
 /// offsets into the ragged trellis in u32 words, and the expert's index inside its group.
 pub const META_WORDS: usize = 8;
 
+/// Trellis flat-array offset/length in `u16` elements (the unit of `Ragged.trellis` storage and `align_words`).
+pub const U16Elems = enum(u64) {
+    _,
+
+    pub inline fn of(v: u64) U16Elems {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: U16Elems) u64 {
+        return @backingInt(self);
+    }
+
+    pub inline fn add(self: U16Elems, rhs: U16Elems) error{ResidentBytesOverflow}!U16Elems {
+        return of(std.math.add(u64, self.raw(), rhs.raw()) catch return error.ResidentBytesOverflow);
+    }
+
+    pub inline fn alignUp(self: U16Elems, alignment: U16Elems) U16Elems {
+        return of(std.mem.alignForward(u64, self.raw(), alignment.raw()));
+    }
+
+    /// Converts an even `u16` element count into `u32` words (2 `u16` elements = 1 `u32` word).
+    pub inline fn toU32Words(self: U16Elems) error{BadTrellisShape}!U32Words {
+        const v = self.raw();
+        if ((v & 1) != 0) return error.BadTrellisShape;
+        return U32Words.of(v / 2);
+    }
+
+    /// Converts a pool alignment in `u16` elements (`1` or an even positive integer) into a `u32`-word alignment.
+    pub inline fn toAlignU32Words(self: U16Elems) error{TrellisGroupMissing}!U32Words {
+        const v = self.raw();
+        if (v == 0 or (v > 1 and (v & 1) != 0)) return error.TrellisGroupMissing;
+        return U32Words.of(@max(1, v / 2));
+    }
+};
+
+/// Trellis offset/length in `u32` words (the unit of `Ragged.meta[4..7]` and Metal decode kernels).
+pub const U32Words = enum(u64) {
+    _,
+
+    pub inline fn of(v: u64) U32Words {
+        return @fromBackingInt(@intCast(v));
+    }
+
+    pub inline fn raw(self: U32Words) u64 {
+        return @backingInt(self);
+    }
+
+    pub inline fn add(self: U32Words, rhs: U32Words) error{ResidentBytesOverflow}!U32Words {
+        return of(std.math.add(u64, self.raw(), rhs.raw()) catch return error.ResidentBytesOverflow);
+    }
+
+    pub inline fn alignUp(self: U32Words, alignment: U32Words) U32Words {
+        return of(std.mem.alignForward(u64, self.raw(), alignment.raw()));
+    }
+
+    pub inline fn toU32(self: U32Words) error{ResidentBytesOverflow}!u32 {
+        return std.math.cast(u32, self.raw()) orelse error.ResidentBytesOverflow;
+    }
+};
+
+/// Explicit conversion from even `u16` elements to `u32` words (zero runtime overhead).
+pub inline fn toU32Words(e: U16Elems) error{BadTrellisShape}!U32Words {
+    return e.toU32Words();
+}
+
 /// Patch a TP1 metadata copy in place. Trellis offsets here count uint32
-/// words while the checkpoint's n counts uint16 elements per tile.
+/// words (`U32Words`) while the checkpoint's n counts uint16 elements per tile (`U16Elems`).
 pub fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_tile_lo: u32) !void {
     if (meta.len % META_WORDS != 0 or inter_tile_lo % 8 != 0) return error.BadTrellisShape;
+    const tiles = @as(u64, hidden_tiles) * inter_tile_lo;
     for (0..meta.len / META_WORDS) |eid| {
         const row = meta[eid * META_WORDS ..][0..META_WORDS];
         for (0..3) |pi| {
             if (pair_major == (pi == 2)) continue;
-            const tiles = @as(u64, hidden_tiles) * inter_tile_lo;
             const rate = row[pi];
             if (exl3.kFromPackedDim(rate) == null) return error.BadTrellisShape;
-            const delta = std.math.mul(u64, tiles, rate / 2) catch return error.ResidentBytesOverflow;
-            const offset = std.math.cast(u32, delta) orelse return error.ResidentBytesOverflow;
-            row[4 + pi] = std.math.add(u32, row[4 + pi], offset) catch return error.ResidentBytesOverflow;
+            const elems = U16Elems.of(std.math.mul(u64, tiles, rate) catch return error.ResidentBytesOverflow);
+            const delta = try toU32Words(elems);
+            const next = try U32Words.of(row[4 + pi]).add(delta);
+            row[4 + pi] = try next.toU32();
         }
     }
 }
@@ -103,6 +169,11 @@ pub const Ragged = struct {
     /// Model-level expert count for dispatch-policy thresholds (`model_experts` when set, else `experts`).
     pub fn policyExperts(self: *const Ragged) u32 {
         return if (self.model_experts != 0) self.model_experts else self.experts;
+    }
+
+    /// Pool alignment in branded `u16` elements (`align_words` keeps raw `u64` layout for `types.Ragged` ABI).
+    pub inline fn alignElems(self: *const Ragged) U16Elems {
+        return U16Elems.of(self.align_words);
     }
 
     pub fn shardMeta(self: *const Ragged, s: mlx.mlx_stream, inter_lo: u32) anyerror!mlx.mlx_array {
@@ -196,20 +267,23 @@ pub const Ragged = struct {
         errdefer self.deinit();
         var meta: std.ArrayList(u32) = .empty;
         defer meta.deinit(std.heap.page_allocator);
-        var words: [3]u64 = @splat(0);
+        var words: [3]U32Words = @splat(U32Words.of(0));
         const tiles: u64 = @as(u64, @intCast(@divExact(self.hidden, 16))) * @as(u64, @intCast(@divExact(self.inter, 16)));
         for (0..banks.len) |g| {
             const e: usize = self.experts_of[g];
             for (0..e) |local| {
                 try meta.appendSlice(std.heap.page_allocator, &.{ self.rates[g][0], self.rates[g][1], self.rates[g][2], @intCast(g) });
                 for (0..3) |pi| {
-                    const at = words[pi] + local * tiles * self.rates[g][pi] / 2;
-                    if (at > std.math.maxInt(u32)) return error.ResidentBytesOverflow;
-                    try meta.append(std.heap.page_allocator, @intCast(at));
+                    const local_words = try toU32Words(U16Elems.of(local * tiles * self.rates[g][pi]));
+                    const at = try words[pi].add(local_words);
+                    try meta.append(std.heap.page_allocator, try at.toU32());
                 }
                 try meta.append(std.heap.page_allocator, @intCast(local));
             }
-            for (0..3) |pi| words[pi] += @as(u64, e) * tiles * self.rates[g][pi] / 2;
+            for (0..3) |pi| {
+                const group_words = try toU32Words(U16Elems.of(@as(u64, e) * tiles * self.rates[g][pi]));
+                words[pi] = try words[pi].add(group_words);
+            }
         }
         for (0..3) |pi| {
             var flat: [max_groups]mlx.mlx_array = undefined;
@@ -233,7 +307,7 @@ pub const Ragged = struct {
             self.svh[pi] = try concat(s, dv[0..banks.len]);
         }
         self.meta = try metaTable(s, meta.items);
-        var at: [3]u64 = @splat(0);
+        var at: [3]U16Elems = @splat(U16Elems.of(0));
         for (banks, 0..) |bank, g| {
             const view = self.openView(g);
             const slots: c_int = @intCast(self.experts_of[g]);
@@ -241,14 +315,15 @@ pub const Ragged = struct {
                 const p = projOf(bank, pi);
                 const in_dim: c_int = if (pi == 2) self.inter else self.hidden;
                 const out_dim: c_int = if (pi == 2) self.hidden else self.inter;
-                const len: u64 = mlx.mlx_array_size(p.trellis);
-                const lo = std.math.cast(c_int, at[pi]) orelse return error.ResidentBytesOverflow;
-                const hi = std.math.cast(c_int, at[pi] + len) orelse return error.ResidentBytesOverflow;
+                const len = U16Elems.of(mlx.mlx_array_size(p.trellis));
+                const next = try at[pi].add(len);
+                const lo = std.math.cast(c_int, at[pi].raw()) orelse return error.ResidentBytesOverflow;
+                const hi = std.math.cast(c_int, next.raw()) orelse return error.ResidentBytesOverflow;
                 const dst = projPtr(view, pi);
                 dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, &[_]c_int{ slots, @divExact(in_dim, 16), @divExact(out_dim, 16), @intCast(self.rates[g][pi]) });
                 dst.suh = try rowsView(s, self.suh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.suh));
                 dst.svh = try rowsView(s, self.svh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), mlx.getShape(p.svh));
-                at[pi] += len;
+                at[pi] = next;
             }
         }
         return self;
@@ -265,8 +340,10 @@ pub const Ragged = struct {
     /// `initPools` with every pool's trellis starting at a multiple of `align_words` u16 elements, so a pool's first slot
     /// can take a page-aligned read.
     pub fn initPoolsAligned(s: mlx.mlx_stream, hidden: u32, inter: u32, pools: []const Pool, align_words: u64, trellis: [3]mlx.mlx_array, suh: [3]mlx.mlx_array, svh: [3]mlx.mlx_array) anyerror!Ragged {
-        if (pools.len == 0 or pools.len > max_groups or align_words == 0 or (align_words > 1 and (align_words & 1) != 0)) return error.TrellisGroupMissing;
-        var self: Ragged = .{ .align_words = align_words };
+        const align_elems = U16Elems.of(align_words);
+        const align_u32 = try align_elems.toAlignU32Words();
+        if (pools.len == 0 or pools.len > max_groups) return error.TrellisGroupMissing;
+        var self: Ragged = .{ .align_words = align_elems.raw() };
         errdefer self.deinit();
         self.hidden = @intCast(hidden);
         self.inter = @intCast(inter);
@@ -282,23 +359,26 @@ pub const Ragged = struct {
         const tiles: u64 = @as(u64, hidden / 16) * (inter / 16);
         var meta: std.ArrayList(u32) = .empty;
         defer meta.deinit(std.heap.page_allocator);
-        var words: [3]u64 = @splat(0);
+        var words: [3]U32Words = @splat(U32Words.of(0));
         for (pools, 0..) |pool, g| {
             self.rates[g] = pool.rates;
             self.base[g] = self.experts;
             self.experts_of[g] = pool.slots;
-            // The meta table counts u32 words; the flat trellis array, u16 elements.
-            for (&words) |*w| w.* = std.mem.alignForward(u64, w.*, @max(1, align_words / 2));
+            // The meta table counts u32 words (`U32Words`); the flat trellis array, u16 elements (`U16Elems`).
+            for (&words) |*w| w.* = w.alignUp(align_u32);
             for (0..pool.slots) |local| {
                 try meta.appendSlice(std.heap.page_allocator, &.{ pool.rates[0], pool.rates[1], pool.rates[2], @intCast(g) });
                 for (0..3) |pi| {
-                    const at = words[pi] + local * tiles * pool.rates[pi] / 2;
-                    if (at > std.math.maxInt(u32)) return error.ResidentBytesOverflow;
-                    try meta.append(std.heap.page_allocator, @intCast(at));
+                    const local_words = try toU32Words(U16Elems.of(local * tiles * pool.rates[pi]));
+                    const at = try words[pi].add(local_words);
+                    try meta.append(std.heap.page_allocator, try at.toU32());
                 }
                 try meta.append(std.heap.page_allocator, @intCast(local));
             }
-            for (0..3) |pi| words[pi] += @as(u64, pool.slots) * tiles * pool.rates[pi] / 2;
+            for (0..3) |pi| {
+                const group_words = try toU32Words(U16Elems.of(@as(u64, pool.slots) * tiles * pool.rates[pi]));
+                words[pi] = try words[pi].add(group_words);
+            }
             self.experts += pool.slots;
         }
         self.meta = try metaTable(s, meta.items);
@@ -317,23 +397,25 @@ pub const Ragged = struct {
 
     /// Each pool's bank over the flat storage, as a view: the prefill GEMMs read these.
     fn poolViews(self: *Ragged, s: mlx.mlx_stream) !void {
-        var at: [3]u64 = @splat(0);
+        const align_elems = self.alignElems();
+        var at: [3]U16Elems = @splat(U16Elems.of(0));
         for (0..self.count) |g| {
             const view = self.openView(g);
             const slots: c_int = @intCast(self.experts_of[g]);
-            for (&at) |*a| a.* = std.mem.alignForward(u64, a.*, self.align_words);
+            for (&at) |*a| a.* = a.alignUp(align_elems);
             for (0..3) |pi| {
                 const in_dim: c_int = if (pi == 2) self.inter else self.hidden;
                 const out_dim: c_int = if (pi == 2) self.hidden else self.inter;
                 const n: u64 = self.rates[g][pi];
-                const len: u64 = @as(u64, self.experts_of[g]) * @as(u64, @intCast(@divExact(in_dim, 16))) * @as(u64, @intCast(@divExact(out_dim, 16))) * n;
-                const lo = std.math.cast(c_int, at[pi]) orelse return error.ResidentBytesOverflow;
-                const hi = std.math.cast(c_int, at[pi] + len) orelse return error.ResidentBytesOverflow;
+                const len = U16Elems.of(@as(u64, self.experts_of[g]) * @as(u64, @intCast(@divExact(in_dim, 16))) * @as(u64, @intCast(@divExact(out_dim, 16))) * n);
+                const next = try at[pi].add(len);
+                const lo = std.math.cast(c_int, at[pi].raw()) orelse return error.ResidentBytesOverflow;
+                const hi = std.math.cast(c_int, next.raw()) orelse return error.ResidentBytesOverflow;
                 const dst = projPtr(view, pi);
                 dst.trellis = try rowsView(s, self.trellis[pi], lo, hi, &[_]c_int{ slots, @divExact(in_dim, 16), @divExact(out_dim, 16), @intCast(n) });
                 dst.suh = try rowsView(s, self.suh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), &[_]c_int{ slots, in_dim });
                 dst.svh = try rowsView(s, self.svh[pi], @intCast(self.base[g]), @intCast(self.base[g] + self.experts_of[g]), &[_]c_int{ slots, out_dim });
-                at[pi] += len;
+                at[pi] = next;
             }
         }
     }
@@ -467,15 +549,17 @@ pub fn tileMajorCopy(s: mlx.mlx_stream, src: *const Ragged) anyerror!Ragged {
         const to = try std.heap.page_allocator.alloc(u16, from.len);
         defer std.heap.page_allocator.free(to);
         @memset(to, 0);
-        var at: usize = 0;
+        const align_elems = src.alignElems();
+        var at = U16Elems.of(0);
         for (0..src.count) |g| {
-            at = std.mem.alignForward(usize, at, @intCast(src.align_words));
+            at = at.alignUp(align_elems);
             const n: usize = src.rates[g][pi];
             for (0..src.experts_of[g]) |_| {
                 const len = it * ot * n;
-                if (at + len > from.len) return error.ResidentBytesOverflow;
-                group_layout.tileMajor(u16, to[at..][0..len], from[at..][0..len], it, ot, n);
-                at += len;
+                const off = std.math.cast(usize, at.raw()) orelse return error.ResidentBytesOverflow;
+                if (off + len > from.len) return error.ResidentBytesOverflow;
+                group_layout.tileMajor(u16, to[off..][0..len], from[off..][0..len], it, ot, n);
+                at = try at.add(U16Elems.of(len));
             }
         }
         const total = std.math.cast(c_int, to.len) orelse return error.ResidentBytesOverflow;
@@ -4026,4 +4110,35 @@ test "exl3 rate groups: Ragged.parseInitBanks accepts 5-D pair_major banks and r
     };
     try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{ b0, b_pack }));
     try expectError(error.BadTrellisShape, Ragged.parseInitBanks(&.{b_bad}));
+}
+
+test "rate_groups: branded U16Elems and U32Words enforce explicit unit conversion in shiftExpertMeta and align_words" {
+    const t = std.testing;
+    const expectError = sources.test_expect.expectError;
+
+    // Distinct zero-cost branded types (u64 representation).
+    comptime {
+        std.debug.assert(U16Elems != U32Words);
+        std.debug.assert(@sizeOf(U16Elems) == @sizeOf(u64));
+        std.debug.assert(@sizeOf(U32Words) == @sizeOf(u64));
+    }
+
+    try t.expectEqual(U32Words.of(128), try toU32Words(U16Elems.of(256)));
+    try expectError(error.BadTrellisShape, toU32Words(U16Elems.of(255)));
+
+    try t.expectEqual(U32Words.of(1), try U16Elems.of(1).toAlignU32Words());
+    try t.expectEqual(U32Words.of(128), try U16Elems.of(256).toAlignU32Words());
+    try expectError(error.TrellisGroupMissing, U16Elems.of(0).toAlignU32Words());
+    try expectError(error.TrellisGroupMissing, U16Elems.of(3).toAlignU32Words());
+
+    // shiftExpertMeta converts tile * rate (U16Elems) -> U32Words cleanly and rejects bad rates/overflows.
+    var pm = [_]u32{ 32, 48, 64, 0, 100, 200, 300, 0 };
+    try shiftExpertMeta(&pm, true, 16, 8);
+    try t.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 2148, 3272, 300, 0 }, &pm);
+
+    var bad_rate = [_]u32{ 33, 48, 64, 0, 100, 200, 300, 0 };
+    try expectError(error.BadTrellisShape, shiftExpertMeta(&bad_rate, true, 16, 8));
+
+    var overflow_meta = [_]u32{ 64, 48, 64, 0, std.math.maxInt(u32), 200, 300, 0 };
+    try expectError(error.ResidentBytesOverflow, shiftExpertMeta(&overflow_meta, true, 16, 8));
 }
