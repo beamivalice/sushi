@@ -712,7 +712,7 @@ pub const k = struct {
         \\dst[3] = dec8(pk.w, sb3);
     ;
     pub const Fp4Scratch = struct {
-        pub const correction = 7 * 16 * 32;
+        pub const correction = 8 * 16 * 32;
         // RoPE uses two 256-float banks. Late SIMD groups can still be reading correction.
         pub const normalization = 512;
     };
@@ -721,48 +721,24 @@ pub const k = struct {
     pub const ATTN_NAX_FP4_U16_SOFTMAX_MACROS =
         \\#define DSV41_U16_UNROLL _Pragma("clang loop unroll(full)")
         \\#define DSV41_U16_SOFTMAX_2B18K(S_CT, VALID_MASK, SCALE_EXPR) do { \
-        \\  { \
-        \\    const int p0 = int(nr0) >> 1, s0 = p0 ^ int(sg); \
-        \\    const int off_lo = (int(nr0) & 1) * 32 + (int(nc0) ^ sw(int(nr0))); \
-        \\    if (s0 != 0) *(threadgroup float4*)(sp + ((s0 - 1) * NSG + p0) * 64 + off_lo) = \
-        \\      float4((S_CT)[0], (S_CT)[1], (S_CT)[2], (S_CT)[3]); \
-        \\    const int p1 = p0 + 4, s1 = p1 ^ int(sg); \
-        \\    if (s1 != 0) *(threadgroup float4*)(sp + ((s1 - 1) * NSG + p1) * 64 + off_lo) = \
-        \\      float4((S_CT)[4], (S_CT)[5], (S_CT)[6], (S_CT)[7]); \
-        \\  } \
-        \\  const float own0 = metal::simd_shuffle( \
-        \\    (sg & 4u) ? float4((S_CT)[4], (S_CT)[5], (S_CT)[6], (S_CT)[7]) \
-        \\              : float4((S_CT)[0], (S_CT)[1], (S_CT)[2], (S_CT)[3]), \
-        \\    ushort(((int(sg) & 2) << 3) | (sub & 8) | ((int(sg) & 1) << 2) | ((hh & 1) << 1) | ((sub >> 2) & 1)))[sub & 3]; \
-        \\  { \
-        \\    const int p0 = int(nr0) >> 1, s0 = p0 ^ int(sg); \
-        \\    const int off_hi = (int(nr0) & 1) * 32 + ((16 + int(nc0)) ^ sw(int(nr0))); \
-        \\    if (s0 != 0) *(threadgroup float4*)(sp + ((s0 - 1) * NSG + p0) * 64 + off_hi) = \
-        \\      float4((S_CT)[8], (S_CT)[9], (S_CT)[10], (S_CT)[11]); \
-        \\    const int p1 = p0 + 4, s1 = p1 ^ int(sg); \
-        \\    if (s1 != 0) *(threadgroup float4*)(sp + ((s1 - 1) * NSG + p1) * 64 + off_hi) = \
-        \\      float4((S_CT)[12], (S_CT)[13], (S_CT)[14], (S_CT)[15]); \
-        \\  } \
-        \\  const float own1 = metal::simd_shuffle( \
-        \\    (sg & 4u) ? float4((S_CT)[12], (S_CT)[13], (S_CT)[14], (S_CT)[15]) \
-        \\              : float4((S_CT)[8], (S_CT)[9], (S_CT)[10], (S_CT)[11]), \
-        \\    ushort(((int(sg) & 2) << 3) | (sub & 8) | ((int(sg) & 1) << 2) | ((hh & 1) << 1) | ((sub >> 2) & 1)))[sub & 3]; \
+        \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0)) * 32 + (int(nc0) ^ sw(int(nr0)))) = \
+        \\    float4((S_CT)[0], (S_CT)[1], (S_CT)[2], (S_CT)[3]); \
+        \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0) + 8) * 32 + (int(nc0) ^ sw(int(nr0)))) = \
+        \\    float4((S_CT)[4], (S_CT)[5], (S_CT)[6], (S_CT)[7]); \
+        \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0)) * 32 + ((16 + int(nc0)) ^ sw(int(nr0)))) = \
+        \\    float4((S_CT)[8], (S_CT)[9], (S_CT)[10], (S_CT)[11]); \
+        \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0) + 8) * 32 + ((16 + int(nc0)) ^ sw(int(nr0)))) = \
+        \\    float4((S_CT)[12], (S_CT)[13], (S_CT)[14], (S_CT)[15]); \
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup); \
-        \\  const int sp_hb = int(sg) * 64 + (hh & 1) * 32; \
         \\  float sv[2], tmax = -INFINITY; \
         \\  DSV41_U16_UNROLL \
         \\  for (int jj = 0; jj < 2; ++jj) { \
         \\    const int j = sub + jj * TPH; \
         \\    float v = -INFINITY; \
         \\    if ((((VALID_MASK) >> j) & 1u) != 0u) { \
-        \\      const int j_off = sp_hb + (j ^ sw(hh)); \
-        \\      const float own_v = (jj == 0) ? own0 : own1; \
         \\      float a_sum = 0.0f; \
         \\      DSV41_U16_UNROLL \
-        \\      for (int g = 0; g < NSG; ++g) { \
-        \\        const int slot = g ^ int(sg); \
-        \\        a_sum += (slot == 0) ? own_v : sp[(slot - 1) * (NSG * 64) + j_off]; \
-        \\      } \
+        \\      for (int g = 0; g < NSG; ++g) a_sum += sp[(g * HB + hh) * 32 + (j ^ sw(hh))]; \
         \\      v = a_sum * (SCALE_EXPR); \
         \\      if (!metal::isfinite(v)) v = -INFINITY; \
         \\    } \
@@ -777,7 +753,7 @@ pub const k = struct {
         \\    const int j = sub + jj * TPH; \
         \\    const float p = (sv[jj] > -INFINITY) ? metal::exp2(sv[jj] - mn) : 0.0f; \
         \\    psum += p; \
-        \\    pf_h[hh * 32 + (j ^ sw_pf(hh))] = half(p * DSV41_V_SHIFT); \
+        \\    pf_h[hh * 32 + (j ^ sw(hh))] = half(p * DSV41_V_SHIFT); \
         \\  } \
         \\  for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off)); \
         \\  lsum = lsum * corr + psum; \
@@ -795,11 +771,10 @@ pub const k = struct {
         \\      } \
         \\    } \
         \\  } \
-        \\  const int pf_sw = sw_pf(int(nr0)); \
-        \\  const half4 h00 = *(const threadgroup half4*)(pf_h + int(nr0) * 32 + (int(nc0) ^ pf_sw)); \
-        \\  const half4 h01 = *(const threadgroup half4*)(pf_h + (int(nr0) + 8) * 32 + (int(nc0) ^ pf_sw)); \
-        \\  const half4 h10 = *(const threadgroup half4*)(pf_h + int(nr0) * 32 + ((16 + int(nc0)) ^ pf_sw)); \
-        \\  const half4 h11 = *(const threadgroup half4*)(pf_h + (int(nr0) + 8) * 32 + ((16 + int(nc0)) ^ pf_sw)); \
+        \\  const half4 h00 = *(const threadgroup half4*)(pf_h + int(nr0) * 32 + (int(nc0) ^ sw(int(nr0)))); \
+        \\  const half4 h01 = *(const threadgroup half4*)(pf_h + (int(nr0) + 8) * 32 + (int(nc0) ^ sw(int(nr0)))); \
+        \\  const half4 h10 = *(const threadgroup half4*)(pf_h + int(nr0) * 32 + ((16 + int(nc0)) ^ sw(int(nr0)))); \
+        \\  const half4 h11 = *(const threadgroup half4*)(pf_h + (int(nr0) + 8) * 32 + ((16 + int(nc0)) ^ sw(int(nr0)))); \
         \\  DSV41_U16_UNROLL \
         \\  for (int j = 0; j < 4; ++j) { \
         \\    pa[j] = h00[j]; pa[4 + j] = h01[j]; pa[8 + j] = h10[j]; pa[12 + j] = h11[j]; \
@@ -809,7 +784,7 @@ pub const k = struct {
     ;
     /// `unpack_f16` `MODE == 2` (`NVFP4 E2M1 x E4M3 -> half` bit-exact) 1-pass `half x half` NAX `KT=32` body.
     /// Zero `alloca` (macro softmax/epilogue), `QSAFE` prologue rescale (`|Q| > 16384 -> 16384`),
-    /// `KSAFE` window-tile power-of-2 rescale (`|u| > 32768 -> <=16384`), XOR-slot `(NSG-1)` `sp` (`15,424 B` TG).
+    /// `KSAFE` window-tile power-of-2 rescale (`|u| > 32768 -> <=16384`), `17,472 B` TG.
     pub fn attnNaxFp4U16Source(comptime is_decode: bool, comptime split_k: bool, comptime use_fc: bool, comptime is_span: bool) [:0]const u8 {
         return "if (MODE == 2) {\n" ++ ATTN_NAX_FP4_U16_SOFTMAX_MACROS ++
             \\  const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
@@ -823,11 +798,10 @@ pub const k = struct {
             \\  const short nr0 = sushi_nax_r(lane, 0), nc0 = sushi_nax_c(lane, 0);
             \\  const short fcol = short(nc0 * 2);
             \\  auto sw = [](int r) { return (r & 1) << 4; };
-            \\  auto sw_pf = [](int r) { return (r & 2) << 3; };
             \\  constexpr int correction_offset =
         ++ std.fmt.comptimePrint("{d}", .{Fp4Scratch.correction}) ++
             \\;
-            \\  static_assert(correction_offset == (NSG - 1) * HB * 32 && NSG == 8 && HB == 16, "unexpected FP4 tile");
+            \\  static_assert(correction_offset == NSG * HB * 32, "unexpected FP4 tile");
             \\  threadgroup float sp[correction_offset + HB];
             \\  threadgroup float* cr = sp + correction_offset;
             \\  threadgroup half pf_h[HB * 32];
@@ -994,6 +968,7 @@ pub const k = struct {
             \\        ks1 = k_ov1 ? metal::exp2(e1) : 1.0f;
             \\        inv_ks1 = k_ov1 ? metal::exp2(-e1) : 1.0f;
             \\      }
+            \\      threadgroup float* sv_sp = sp + int(sg) * 512 + int(lane) * 16;
             \\      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
             \\      #pragma clang loop unroll(full)
             \\      for (int i = 0; i < 16; ++i) s_ct[i] = 0.0f;
@@ -1019,10 +994,11 @@ pub const k = struct {
             \\        }
             \\        if (k_ov1) {
             \\          #pragma clang loop unroll(full)
-            \\          for (int i = 0; i < 16; ++i) s_ct[i] *= ks1;
+            \\          for (int i = 0; i < 16; ++i) { sv_sp[i] = s_ct[i]; s_ct[i] = 0.0f; }
             \\          qk_op.run(qa1, kb, s_ct);
             \\          #pragma clang loop unroll(full)
-            \\          for (int i = 0; i < 16; ++i) s_ct[i] *= inv_ks1;
+            \\          for (int i = 0; i < 16; ++i) s_ct[i] = sv_sp[i] + s_ct[i] * inv_ks1;
+            \\          metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\        } else {
             \\          qk_op.run(qa1, kb, s_ct);
             \\        }
@@ -1037,10 +1013,11 @@ pub const k = struct {
             \\      }
             \\      if (k_ov0) {
             \\        #pragma clang loop unroll(full)
-            \\        for (int i = 0; i < 16; ++i) of0[i] *= ks0;
+            \\        for (int i = 0; i < 16; ++i) { sv_sp[i] = of0[i]; of0[i] = 0.0f; }
             \\        pv_op.run(pa, vb, of0);
             \\        #pragma clang loop unroll(full)
-            \\        for (int i = 0; i < 16; ++i) of0[i] *= inv_ks0;
+            \\        for (int i = 0; i < 16; ++i) of0[i] = sv_sp[i] + of0[i] * inv_ks0;
+            \\        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\      } else {
             \\        pv_op.run(pa, vb, of0);
             \\      }
@@ -1054,10 +1031,11 @@ pub const k = struct {
             \\        }
             \\        if (k_ov1) {
             \\          #pragma clang loop unroll(full)
-            \\          for (int i = 0; i < 16; ++i) of1[i] *= ks1;
+            \\          for (int i = 0; i < 16; ++i) { sv_sp[i] = of1[i]; of1[i] = 0.0f; }
             \\          pv_op.run(pa, vb, of1);
             \\          #pragma clang loop unroll(full)
-            \\          for (int i = 0; i < 16; ++i) of1[i] *= inv_ks1;
+            \\          for (int i = 0; i < 16; ++i) of1[i] = sv_sp[i] + of1[i] * inv_ks1;
+            \\          metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             \\        } else {
             \\          pv_op.run(pa, vb, of1);
             \\        }
