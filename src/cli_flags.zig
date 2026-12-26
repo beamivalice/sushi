@@ -590,7 +590,7 @@ pub fn tryParseLaunchArgs(
                 .expert_cache_bias => {
                     i += 1;
                     model_settings_mod.shared().expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, auto, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, verylow, low, medium, high, max, auto, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
                     };
                 },
                 .prefill_decode_share => {
@@ -777,6 +777,9 @@ pub fn apiKeyStrictRefusal(strict: bool, key: ?[]const u8) ?[]const u8 {
 
 /// Validates cross-flag constraints, resolves host/port binding, pins settings-API launch locks,
 /// and validates draft-depth and wired-margin bounds. Exits 1 on validation refusal.
+pub const expert_pick_tolerance_deprecated_msg =
+    "warning: --expert-pick-tolerance is deprecated; prefer --expert-cache-bias <off|verylow|low|medium|high|max|auto|0..2>";
+
 pub fn validateAndFinalize(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -784,7 +787,11 @@ pub fn validateAndFinalize(
     ctx: ValidationContext,
 ) !void {
     switch (tryValidateAndFinalize(allocator, io, parsed, ctx)) {
-        .ok => {},
+        .ok => {
+            if (expert_plan.shared().pick_tolerance > 0) {
+                log.warnYellow(expert_pick_tolerance_deprecated_msg);
+            }
+        },
         .prompt_mode_conflict => |diag| {
             log.err("{s}\n", .{diag.message()});
             return error.PromptModeConflict;

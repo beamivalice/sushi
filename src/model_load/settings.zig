@@ -82,14 +82,9 @@ pub fn applyWithKv(config: *ModelConfig, o: model_settings.Override, flag: ?KVQu
     config.overrides.expert_cache_bias = o.expert_cache_bias;
     if (o.expert_cache_bias) |b| if (b == .preset and b.preset == .auto) {
         const traits = admission.expertStream(config);
-        if (!traits.cache_bias_auto) {
-            if (traits.cache_bias) {
-                config.overrides.expert_cache_bias = .{ .preset = .medium };
-                log.warn("[model-settings] expert_cache_bias auto fell back to medium: this model has no per-layer auto calibration\n", .{});
-            } else {
-                config.overrides.expert_cache_bias = null;
-                log.warn("[model-settings] expert_cache_bias auto ignored: this model has no cache-favoring pick\n", .{});
-            }
+        if (!traits.cache_bias) {
+            config.overrides.expert_cache_bias = null;
+            log.warn("[model-settings] expert_cache_bias auto ignored: this model has no cache-favoring pick\n", .{});
         }
     };
     config.overrides.prefill_chunk_max = o.prefill_chunk_max;
@@ -751,13 +746,13 @@ test "a model-settings kv_quant an arch cannot store is dropped at stamping, nev
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
 }
 
-test "a saved expert_cache_bias auto on a model without cache_bias_auto falls back to medium (or null without cache_bias)" {
+test "a saved expert_cache_bias auto or verylow stays active on cache_bias models and clears when cache_bias is false" {
     if (@import("../arch/meta.zig").ofModelType("hy_v4_flash") != null) {
         var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
         applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .auto } });
-        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), hy.overrides.expert_cache_bias);
-        applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .low } });
-        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .low }), hy.overrides.expert_cache_bias);
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .auto }), hy.overrides.expert_cache_bias);
+        applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .verylow } });
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .verylow }), hy.overrides.expert_cache_bias);
         var hy_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
         applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
         try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
@@ -1439,7 +1434,7 @@ test "model_settings.publishEffortTables skips unregistered arch families withou
     }
 
     // Drop qwen4 from runtime chat_vtable while leaving mistral5 registered.
-    tbl.entries[@intFromEnum(@field(arch_meta.Tag, "qwen4"))] = null;
+    tbl.entries[@backingInt(@field(arch_meta.Tag, "qwen4"))] = null;
     var n: usize = 0;
     for (tbl.entries) |opt| {
         if (opt) |vt| {
@@ -1479,7 +1474,7 @@ test "model_parse does not infer omitted model_type when owning arch is not runt
                 tbl.ordered = saved_ordered;
                 tbl.count = saved_count;
             }
-            tbl.entries[@intFromEnum(@field(arch_meta.Tag, rule.arch))] = null;
+            tbl.entries[@backingInt(@field(arch_meta.Tag, rule.arch))] = null;
             var n: usize = 0;
             for (tbl.entries) |opt| {
                 if (opt) |vt| {
