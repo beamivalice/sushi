@@ -2705,8 +2705,8 @@ pub fn close() void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_close", @TypeOf(close), .{});
     const s = &(state orelse return);
     s.sched.syncState(execEnv(s)) catch {};
-    metal.commitResident();
     s.sched.readGpuSpans(&s.stats, &profiler, 0);
+    metal.commitResident();
 }
 
 /// No pass is open and none is running.

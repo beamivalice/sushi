@@ -99,7 +99,13 @@ const CounterChunk = struct {
 
 const m4_param_align: usize = 16;
 const m4_param_init_cap: usize = 64 * 1024;
-const m4_max_cached_slots: usize = 8;
+/// Cached free Metal 4 command slots per queue (`M-07` cap). Must comfortably cover TP2/TP4/TP8
+/// per-layer RDMA pass concurrency (DS4.1 ~81 passes, Mistral-5 ~105+ passes, plus up to 64
+/// `untimed` passes under GPU tracing) so steady-state decode/verify steps never thrash
+/// `createSlot()` / `slot.destroy()` / `-[MTLResidencySet commit]`. Slots are allocated lazily
+/// on demand (TP1 stays at 2..8 slots), and `shrinkOversized()` caps steady-state `param_buf`
+/// at `64 KiB` (`256 * 64 KiB = 16 MiB` ceiling).
+const m4_max_cached_slots: usize = 256;
 const m4_small_pass_shrink_streak: u8 = 8;
 const m4_param_shrink_threshold: usize = 1024 * 1024;
 const m4_dispatches_shrink_cap: usize = 4096;
@@ -1980,8 +1986,11 @@ const M4State = struct {
             }
         }
         if (destroy_excess) {
+            // `slot.destroy()` marks `sets[0]` dirty via `removeInternalBuffer`; leave residency
+            // commit batched to the caller (`Scheduler.waitUpto`'s single `metal.commitResident()`,
+            // the next `Pass.commit*`, or `M4State.destroy()`) so releasing a burst of excess
+            // slots never storms `-[MTLResidencySet commit]` once per slot.
             slot.destroy();
-            commitSets();
         }
     }
 
@@ -6147,6 +6156,10 @@ test "Recorder dispatch gate records exact threadgroups, flags non-divisible/ove
 
 test "metal: M4Slot small-pass hysteresis streak resets on large passes and triggers after 8 small passes" {
     const t = std.testing;
+    // TP2/TP4/TP8 concurrency ceiling (DS4.1 ~81, Mistral-5 ~105, plus traced `untimed` <= 64)
+    // with bounded steady-state `param_buf` memory (`<= 32 MiB`).
+    try t.expect(m4_max_cached_slots >= 256);
+    try t.expect(m4_max_cached_slots * m4_param_init_cap <= 32 * 1024 * 1024);
     var streak: u8 = 0;
     for (0..7) |i| {
         const step = M4Slot.updateSmallPassStreak(streak, true);
@@ -6273,8 +6286,12 @@ test "metal: SharedEventWaitBox zero-ABA notify dedup table tracks, deduplicates
     try t.expectEqual(@as(usize, 0), box.armedCount());
 }
 
-test "metal: M4Slot caps free_slots at 8 and shrinks oversized param_buf and vectors after 8 small passes" {
+test "metal: M4Slot caches TP-depth bursts without residency-commit storms, caps free_slots, and shrinks oversized buffers" {
     const t = std.testing;
+    // Pure-host invariant check: cached slot ceiling must comfortably exceed TP2/TP4/TP8
+    // in-flight RDMA pass depth (DS4.1 ~81, Mistral-5 ~105, plus traced `untimed` lag <= 64).
+    comptime std.debug.assert(m4_max_cached_slots >= 256);
+
     const live = device() catch return error.SkipZigTest;
     const state = probeMetal4(live.raw) orelse return error.SkipZigTest;
     defer {
@@ -6282,19 +6299,57 @@ test "metal: M4Slot caps free_slots at 8 and shrinks oversized param_buf and vec
         reapRetired();
     }
 
-    // 1. Spawn 12 concurrent slots, recycle all 12 -> excess 4 destroyed, all_slots <= 8.
-    var slots: [12]*M4Slot = undefined;
-    for (&slots) |*entry| {
+    const CommitCounter = struct {
+        var calls: usize = 0;
+        fn onCommit() void {
+            calls += 1;
+        }
+    };
+
+    // 1. A TP2-depth burst (128 concurrent slots) recycles completely into `free_slots` with
+    //    zero slot destructions and zero `commitSets()` calls (regression test for #1512 5ms stall).
+    var tp_slots: [128]*M4Slot = undefined;
+    for (&tp_slots) |*entry| {
         const s = state.acquireSlot();
         send(void, s.cmd, "endCommandBuffer", .{});
         entry.* = s;
     }
-    try t.expectEqual(@as(usize, 12), state.all_slots.items.len);
-    for (slots) |s| state.recycleSlot(s);
+    try t.expectEqual(@as(usize, tp_slots.len), state.all_slots.items.len);
+    {
+        CommitCounter.calls = 0;
+        const prev_hook = if (comptime build_options.test_seams) setCommitResidentHookForTest(CommitCounter.onCommit) else null;
+        defer if (comptime build_options.test_seams) {
+            _ = setCommitResidentHookForTest(prev_hook);
+        };
+        for (tp_slots) |s| state.recycleSlot(s);
+        if (comptime build_options.test_seams) try t.expectEqual(@as(usize, 0), CommitCounter.calls);
+    }
+    try t.expectEqual(@as(usize, tp_slots.len), state.free_slots_count);
+    try t.expectEqual(@as(usize, tp_slots.len), state.all_slots.items.len);
+
+    // 2. Exceeding `m4_max_cached_slots` (`+4`) destroys only the 4 excess slots on recycle without
+    //    storming `commitSets()` per slot; `all_slots` and `free_slots_count` stay capped.
+    var over_slots: [m4_max_cached_slots + 4]*M4Slot = undefined;
+    for (&over_slots) |*entry| {
+        const s = state.acquireSlot();
+        send(void, s.cmd, "endCommandBuffer", .{});
+        entry.* = s;
+    }
+    try t.expectEqual(@as(usize, m4_max_cached_slots + 4), state.all_slots.items.len);
+    {
+        CommitCounter.calls = 0;
+        const prev_hook = if (comptime build_options.test_seams) setCommitResidentHookForTest(CommitCounter.onCommit) else null;
+        defer if (comptime build_options.test_seams) {
+            _ = setCommitResidentHookForTest(prev_hook);
+        };
+        for (over_slots) |s| state.recycleSlot(s);
+        if (comptime build_options.test_seams) try t.expectEqual(@as(usize, 0), CommitCounter.calls);
+    }
     try t.expectEqual(@as(usize, m4_max_cached_slots), state.free_slots_count);
     try t.expectEqual(@as(usize, m4_max_cached_slots), state.all_slots.items.len);
+    commitResident();
 
-    // 2. Grow a single slot's param_buf > 2 MiB and host vectors past thresholds,
+    // 3. Grow a single slot's param_buf > 2 MiB and host vectors past thresholds,
     // then run 8 consecutive small passes -> param_cap shrinks back to 64 KiB and vectors shrink.
     const big = state.acquireSlot();
     big.ensureParamRoom(2 * 1024 * 1024 + 16);
