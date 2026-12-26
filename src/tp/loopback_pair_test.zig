@@ -748,3 +748,56 @@ test "loopback pair: sink.lead failure during beginGroupVerify / beginGroupVerif
     try t.expectEqual(@as(usize, 1), rec.finish_group_n);
     try t.expectEqual(r2.toU64(), rec.last_fg_rids[0]);
 }
+
+test "loopback pair: LeaderGateway.prefill round-trips reserve_tokens to CoolerFollower.prefill_tokens across chunked prefill" {
+    const t = std.testing;
+    const Call = struct { rid: u64, pos: u32, rows: usize, reserve_tokens: u32 };
+    const MockCooler = struct {
+        calls: [4]Call = undefined,
+        call_n: usize = 0,
+        run_tokens_n: usize = 0,
+
+        fn warmup(_: *anyopaque) !void {}
+        fn reset(_: *anyopaque) !void {}
+        fn runTokens(raw: *anyopaque, _: u64, ids: []const u32, _: u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.run_tokens_n += ids.len;
+        }
+        fn prefillTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32, reserve_tokens: u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls[self.call_n] = .{ .rid = rid, .pos = pos, .rows = ids.len, .reserve_tokens = reserve_tokens };
+            self.call_n += 1;
+        }
+        fn dropReq(_: *anyopaque, _: u64) void {}
+    };
+
+    var pipe = LoopbackPipe.init(t.allocator);
+    defer pipe.deinit();
+    var leader = LeaderGateway.init(pipe.leadSink());
+
+    const r1 = TpReqId.fromU64(0xCAFE_1001);
+    const r2 = TpReqId.fromU64(0xCAFE_1002);
+
+    // Chunk 0 & Chunk 1 of 16k prefill carry reserve_tokens=16384; r2 omits reserve_tokens (defaults to 0).
+    try leader.prefill(.{ .rid = r1, .rows = 4, .flags = rpc_types.prefill_flag_reset, .reserve_tokens = 16384 }, &.{ 1, 2, 3, 4 });
+    try leader.prefill(.{ .rid = r1, .rows = 4, .flags = 0, .reserve_tokens = 16384 }, &.{ 5, 6, 7, 8 });
+    try leader.prefill(.{ .rid = r2, .rows = 2, .flags = rpc_types.prefill_flag_reset }, &.{ 9, 10 });
+    try leader.verify(r1, &.{ 11, 12 }, 0);
+    try leader.shutdown();
+
+    var mock: MockCooler = .{};
+    try pipe.runCoolerFollower(@ptrCast(&mock), .{
+        .warmup = MockCooler.warmup,
+        .reset_cache = MockCooler.reset,
+        .run_tokens = MockCooler.runTokens,
+        .prefill_tokens = MockCooler.prefillTokens,
+        .drop_req = MockCooler.dropReq,
+    }, false);
+
+    try t.expectEqual(@as(usize, 3), mock.call_n);
+    try t.expectEqual(Call{ .rid = r1.toU64(), .pos = 0, .rows = 4, .reserve_tokens = 16384 }, mock.calls[0]);
+    try t.expectEqual(Call{ .rid = r1.toU64(), .pos = 4, .rows = 4, .reserve_tokens = 16384 }, mock.calls[1]);
+    try t.expectEqual(Call{ .rid = r2.toU64(), .pos = 0, .rows = 2, .reserve_tokens = 0 }, mock.calls[2]);
+    // Verify still routes through run_tokens (2 tokens) without touching prefill_tokens.
+    try t.expectEqual(@as(usize, 2), mock.run_tokens_n);
+}

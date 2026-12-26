@@ -879,3 +879,56 @@ test "hy4 CoolerFollower batched run_rows and single-slot verify begin_group/fin
     try t.expectEqual(@as(u32, 2), mock.last_accepted);
     try t.expectEqual(@as(?u32, 4), follower.active_reqs.get(101)); // mark_pos(1) + 1 + accepted(2) == 4
 }
+
+test "hy4 CoolerFollower forwards prefill reserve_tokens across chunked prefills and resets cleanly" {
+    const t = std.testing;
+    const Rec = struct { rid: u64, pos: u32, rows: usize, reserve_tokens: u32 };
+    const Mock = struct {
+        prefills: [4]Rec = undefined,
+        prefill_n: usize = 0,
+        run_tokens_n: usize = 0,
+
+        fn warmup(_: *anyopaque) !void {}
+        fn reset(_: *anyopaque) !void {}
+        fn runTokens(raw: *anyopaque, _: u64, ids: []const u32, _: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.run_tokens_n += ids.len;
+        }
+        fn prefillTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32, reserve_tokens: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.prefills[m.prefill_n] = .{ .rid = rid, .pos = pos, .rows = ids.len, .reserve_tokens = reserve_tokens };
+            m.prefill_n += 1;
+        }
+        fn dropReq(_: *anyopaque, _: u64) void {}
+    };
+
+    var mock: Mock = .{};
+    var follower: Hy4Follower = .{
+        .gpa = t.allocator,
+        .ctx = @ptrCast(&mock),
+        .ops = .{
+            .warmup = Mock.warmup,
+            .reset_cache = Mock.reset,
+            .run_tokens = Mock.runTokens,
+            .prefill_tokens = Mock.prefillTokens,
+            .drop_req = Mock.dropReq,
+        },
+    };
+    defer follower.deinit();
+
+    const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    const h0 = (tp.Header{ .rows = 4, .flags = tp.rpc.prefill_flag_reset }).withReqId(55).withPrefillReserveTokens(16384);
+    try fc.on_prefill(fc.ctx, h0, &.{ 1, 2, 3, 4 }, null);
+    const h1 = (tp.Header{ .rows = 4, .flags = 0 }).withReqId(55).withPrefillReserveTokens(16384);
+    try fc.on_prefill(fc.ctx, h1, &.{ 5, 6, 7, 8 }, null);
+    // Cold reset on same rid restarts pos at 0 with new reserve_tokens.
+    const h2 = (tp.Header{ .rows = 2, .flags = tp.rpc.prefill_flag_reset }).withReqId(55).withPrefillReserveTokens(4096);
+    try fc.on_prefill(fc.ctx, h2, &.{ 9, 10 }, null);
+
+    try t.expectEqual(@as(usize, 3), mock.prefill_n);
+    try t.expectEqual(@as(usize, 0), mock.run_tokens_n);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 0, .rows = 4, .reserve_tokens = 16384 }, mock.prefills[0]);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 4, .rows = 4, .reserve_tokens = 16384 }, mock.prefills[1]);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 0, .rows = 2, .reserve_tokens = 4096 }, mock.prefills[2]);
+    try t.expectEqual(@as(?u32, 2), follower.active_reqs.get(55));
+}

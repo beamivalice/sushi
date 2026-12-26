@@ -321,6 +321,18 @@ fn warmupLocal(xfm: Model) !void {
     cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
 }
 
+/// Computes the KV reserve goal for a Hy4.1-Flash TP follower token chunk, honoring any explicit
+/// `reserve_tokens` hint broadcast on `.prefill` so chunked prefills allocate once on chunk 0 in
+/// parallel with Rank 0 rather than reallocating on every subsequent chunk. Returns 0 when existing
+/// capacity already satisfies the request.
+pub fn followerReserveTarget(has_plans: bool, current_pos: usize, current_reach: usize, rows: usize, reserve_tokens: u32) usize {
+    const need = @max(@as(usize, reserve_tokens), current_pos + rows);
+    if ((reserve_tokens > 0 or has_plans) and need > current_reach) {
+        return need;
+    }
+    return 0;
+}
+
 fn hy4FollowerOps() hy4_tp.RuntimeOps {
     const hy4_model = @import("hy4_model.zig");
     const hy4_plan = @import("hy4_plan.zig");
@@ -355,9 +367,12 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
             return resetCache(xfm) catch |err| logFollowerErr("onResetCache", err);
         }
         fn onRunTokens(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
-            return onRunTokensInner(raw, rid, ids_u32, pos) catch |err| logFollowerErr("onRunTokens", err);
+            return onRunTokensInner(raw, rid, ids_u32, pos, 0) catch |err| logFollowerErr("onRunTokens", err);
         }
-        fn onRunTokensInner(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+        fn onPrefillTokens(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32, reserve_tokens: u32) anyerror!void {
+            return onRunTokensInner(raw, rid, ids_u32, pos, reserve_tokens) catch |err| logFollowerErr("onPrefillTokens", err);
+        }
+        fn onRunTokensInner(raw: *anyopaque, rid: u64, ids_u32: []const u32, pos: u32, reserve_tokens: u32) anyerror!void {
             const xfm = selfOf(raw);
             const st = hy4_state.of(xfm);
             const m = st.model orelse return error.Hy4ModelMissing;
@@ -369,8 +384,9 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
                 fr.verify_ids.clearRetainingCapacity();
                 m.reset();
             }
-            if (m.plans != null and fr.req.pos + ids_u32.len > fr.req.reach) {
-                try m.reserveFor(@max(fr.req.reach, fr.req.pos + ids_u32.len));
+            const reserve_target = followerReserveTarget(m.plans != null, fr.req.pos, fr.req.reach, ids_u32.len, reserve_tokens);
+            if (reserve_target > 0) {
+                try m.reserveFor(reserve_target);
             }
             if (fr.mark != null and fr.verify_ids.items.len == 0) {
                 try fr.verify_ids.appendSlice(xfm.allocator, ids_u32);
@@ -401,7 +417,7 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
             if (segs.len == 1) {
                 const rid = segs[0].rid.toU64();
                 const fr = try getOrCreateReq(xfm, st, rid);
-                return onRunTokensInner(raw, rid, segs[0].ids, @intCast(fr.req.pos));
+                return onRunTokensInner(raw, rid, segs[0].ids, @intCast(fr.req.pos), 0);
             }
             const max_g: usize = @intCast(@import("sushi_trellis").project_rows.NAX_ROWS_MAX);
             if (segs.len > max_g) return error.Hy4RowsWidth;
@@ -537,6 +553,7 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
         .warmup = OpsImpl.onWarmup,
         .reset_cache = OpsImpl.onResetCache,
         .run_tokens = OpsImpl.onRunTokens,
+        .prefill_tokens = OpsImpl.onPrefillTokens,
         .verify_tokens = OpsImpl.onVerifyTokens,
         .run_rows = OpsImpl.onRunRows,
         .drop_req = OpsImpl.onDropReq,
@@ -1679,4 +1696,83 @@ test "hy4 arch: soloAttnRoute routes solo KV8 past window/thr to steelDirect AMX
     // 4. When direct_fits is false (e.g. non-GPU/unsupported shape), kv8 falls back to fused_short if fused_fits else fallback.
     try testing.expectEqual(hy4_model.SoloAttnRoute.fused_short, hy4_model.soloAttnRoute(kv8, true, 1, 4096, 4097, win_w, thr_d, false, true));
     try testing.expectEqual(hy4_model.SoloAttnRoute.fallback, hy4_model.soloAttnRoute(kv8, true, 1, 4096, 4097, win_w, thr_d, false, false));
+}
+
+test "hy4 arch: followerReserveTarget reserves full prompt once on chunk 0 and avoids chunked reallocations" {
+    const testing = std.testing;
+    // Chunk 0 of a 16k prefill (4k chunk, reserve_tokens=16384): reserves full 16384 once.
+    try testing.expectEqual(@as(usize, 16384), followerReserveTarget(true, 0, 0, 4096, 16384));
+    // Unplanned load with explicit reserve_tokens hint also reserves 16384 once (matching Rank 0).
+    try testing.expectEqual(@as(usize, 16384), followerReserveTarget(false, 0, 0, 4096, 16384));
+    // Chunks 1..3 (pos=4096/8192/12288, reach=16384): zero reallocation.
+    try testing.expectEqual(@as(usize, 0), followerReserveTarget(true, 4096, 16384, 4096, 16384));
+    try testing.expectEqual(@as(usize, 0), followerReserveTarget(true, 12288, 16384, 4096, 16384));
+    // Decode past initial reserve (pos=16384, rows=1, reserve_tokens=0): grows to 16385.
+    try testing.expectEqual(@as(usize, 16385), followerReserveTarget(true, 16384, 16384, 1, 0));
+    // Fallback without reserve_tokens hint: planned reserves pos+rows, unplanned skips.
+    try testing.expectEqual(@as(usize, 4096), followerReserveTarget(true, 0, 0, 4096, 0));
+    try testing.expectEqual(@as(usize, 0), followerReserveTarget(false, 0, 0, 4096, 0));
+}
+
+test "hy4 arch: PlanHost parallel reserve leads prefill before reserveFor and marks TP lost on post-lead error" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const cooler_kit = @import("../arch/cooler_kit.zig");
+    const Event = enum { lead, reserve, run, mark_lost };
+    const MockState = struct {
+        can_lead: bool = true,
+        fail_reserve: bool = false,
+        fail_run: bool = false,
+        seen_reserve_u32: u32 = 0,
+        lost_err: ?anyerror = null,
+        events: [8]Event = undefined,
+        n_events: usize = 0,
+        fn push(self: *@This(), ev: Event) void {
+            self.events[self.n_events] = ev;
+            self.n_events += 1;
+        }
+    };
+    const Hooks = struct {
+        pub const Out = u32;
+        st: *MockState,
+        pub fn canLead(self: @This()) bool {
+            return self.st.can_lead;
+        }
+        pub fn leadPrefill(self: @This(), reserve_u32: u32) !void {
+            self.st.seen_reserve_u32 = reserve_u32;
+            self.st.push(.lead);
+        }
+        pub fn reserve(self: @This(), _: usize) !void {
+            self.st.push(.reserve);
+            if (self.st.fail_reserve) return error.OutOfMemory;
+        }
+        pub fn markLost(self: @This(), err: anyerror) void {
+            self.st.lost_err = err;
+            self.st.push(.mark_lost);
+        }
+        pub fn run(self: @This()) !u32 {
+            self.st.push(.run);
+            if (self.st.fail_run) return error.WideFull;
+            return 7;
+        }
+    };
+
+    // Lead happens BEFORE reserveFor on TP2 so Rank 0 & Rank 1 allocate KV caches in parallel.
+    var ok: MockState = .{};
+    try testing.expectEqual(@as(u32, 7), try cooler_kit.runPrefillWithParallelReserve(Hooks, .{ .st = &ok }, 16384));
+    try testing.expectEqual(@as(u32, 16384), ok.seen_reserve_u32);
+    try testing.expect(ok.lost_err == null);
+    try testing.expectEqualSlices(Event, &.{ .lead, .reserve, .run }, ok.events[0..ok.n_events]);
+
+    // Rank 0 reserveFor OOM after waking followers MUST call markLost to prevent follower collective hang.
+    var oom: MockState = .{ .fail_reserve = true };
+    try expectError(error.OutOfMemory, cooler_kit.runPrefillWithParallelReserve(Hooks, .{ .st = &oom }, 16384));
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), oom.lost_err);
+    try testing.expectEqualSlices(Event, &.{ .lead, .reserve, .mark_lost }, oom.events[0..oom.n_events]);
+
+    // Non-lead (TP1) OOM skips leadPrefill and does not mark TP lost.
+    var tp1: MockState = .{ .can_lead = false, .fail_reserve = true };
+    try expectError(error.OutOfMemory, cooler_kit.runPrefillWithParallelReserve(Hooks, .{ .st = &tp1 }, 16384));
+    try testing.expect(tp1.lost_err == null);
+    try testing.expectEqualSlices(Event, &.{.reserve}, tp1.events[0..tp1.n_events]);
 }
