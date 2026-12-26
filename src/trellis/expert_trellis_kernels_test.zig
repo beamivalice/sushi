@@ -15,6 +15,14 @@ const src_f16 = sources.kernels_source_f16;
 const src_fused = sources.kernels_source_fused;
 const expectError = sources.test_expect.expectError;
 
+test "exl3 simdmat window rows: 64-row windows keep a 64 kernel and small widths stay 16" {
+    const t = std.testing;
+    try t.expectEqual(@as(c_int, 16), kernels.simdmatWindowRows(2048, 16));
+    try t.expectEqual(@as(c_int, 16), kernels.simdmatWindowRows(16, 64));
+    try t.expectEqual(@as(c_int, 32), kernels.simdmatWindowRows(2048, 32));
+    try t.expectEqual(@as(c_int, 64), kernels.simdmatWindowRows(2048, 64));
+}
+
 test "exl3 packedRate reads n from the last dim and refuses outside K1..K8" {
     const t = std.testing;
     try t.expectEqual(@as(u32, 32), (try kernels.packedRate(32)).n);

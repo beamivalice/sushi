@@ -1056,7 +1056,7 @@ const static_simd_specs_base = [_]KernelSpec{
     },
 };
 
-const gemm_smat_p = common.nhwParams(&.{ .{ .name = "WIN", .kind = .ct_int, .ints = &.{ 16, 32 } }, common.fcInt("IDIM"), common.fcInt("ODIM") });
+const gemm_smat_p = common.nhwParams(&.{ .{ .name = "WIN", .kind = .ct_int, .ints = &.{ 16, 32, 64 } }, common.fcInt("IDIM"), common.fcInt("ODIM") });
 
 const gemv_idx_p = common.nhwParams(&.{ common.fcInt("IDIM"), common.fcInt("ODIM") });
 
