@@ -838,30 +838,53 @@ pub const hc = struct {
         \\{
         \\  const uint axis_size = uint(D);
         \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
-        \\  if (sg == 0) t_ls[lane] = 0;
-        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\  if (RR <= 2) {
-        \\    float thread_x[2][4];
-        \\    #pragma clang loop unroll(full)
-        \\    for (int r = 0; r < 2; ++r) {
-        \\      if (r >= RR) break;
-        \\      const uint vt = tid + uint(r * TG);
-        \\      if (vt < uint(RG)) {
-        \\        float acc = 0;
-        \\        for (int i = 0; i < 4; i++) {
-        \\          uint c = vt * 4 + i;
-        \\          float v = 0;
-        \\          if (c < axis_size) {
-        \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
-        \\
+        \\  const bool ab_al4 = ((axis_size & 3u) == 0u) && HY4HC_ALIGNED4(a, TA_DT)
+        ++ (if (add) " && HY4HC_ALIGNED4(b, TB_DT)" else "") ++
+            \\;
+            \\  const bool wn_al4 = ((axis_size & 3u) == 0u) && HY4HC_ALIGNED4(wn, TW_DT);
+            \\  if (sg == 0) t_ls[lane] = 0;
+            \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\  if (RR <= 2) {
+            \\    float thread_x[2][4];
+            \\    #pragma clang loop unroll(full)
+            \\    for (int r = 0; r < 2; ++r) {
+            \\      if (r >= RR) break;
+            \\      const uint vt = tid + uint(r * TG);
+            \\      if (vt < uint(RG)) {
+            \\        float acc = 0;
+            \\        const uint c0 = vt * 4u;
+            \\        if (ab_al4) {
+            \\          float4 v4 = float4(0.0f);
+            \\          if (c0 < axis_size) {
+            \\            const size_t base_ab = size_t(l) * D + c0;
+            \\            v4 = HY4HC_RD4(a, base_ab, TA_DT);
+            \\
         ++ (if (add)
-            \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
+            \\            v4 = v4 + HY4HC_RD4(b, base_ab, TB_DT);
             \\
         else
             "") ++
             \\          }
-            \\          thread_x[r][i] = v;
-            \\          acc += thread_x[r][i] * thread_x[r][i];
+            \\          thread_x[r][0] = v4.x; acc += v4.x * v4.x;
+            \\          thread_x[r][1] = v4.y; acc += v4.y * v4.y;
+            \\          thread_x[r][2] = v4.z; acc += v4.z * v4.z;
+            \\          thread_x[r][3] = v4.w; acc += v4.w * v4.w;
+            \\        } else {
+            \\          for (int i = 0; i < 4; i++) {
+            \\            uint c = c0 + uint(i);
+            \\            float v = 0;
+            \\            if (c < axis_size) {
+            \\              v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
+            \\
+        ++ (if (add)
+            \\              v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
+            \\
+        else
+            "") ++
+            \\            }
+            \\            thread_x[r][i] = v;
+            \\            acc += thread_x[r][i] * thread_x[r][i];
+            \\          }
             \\        }
             \\        acc = simd_sum(acc);
             \\        if (lane == 0) t_ls[vt / 32] = acc;
@@ -873,22 +896,24 @@ pub const hc = struct {
             \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
             \\    }
             \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            \\    const float inv = t_inv[0];
             \\    #pragma clang loop unroll(full)
             \\    for (int r = 0; r < 2; ++r) {
             \\      if (r >= RR) break;
             \\      const uint vt = tid + uint(r * TG);
             \\      if (vt < uint(RG)) {
             \\        const uint c0 = vt * 4u;
-            \\        if (c0 + 4u <= axis_size) {
+            \\        if (wn_al4 && c0 + 4u <= axis_size) {
+            \\          const float4 w4 = HY4HC_RD4(wn, c0, TW_DT);
             \\          *((threadgroup float4*)(t_y + c0)) = float4(
-            \\            HY4HC_RD(wn, c0 + 0u, TW_DT) * static_cast<float>(thread_x[r][0] * t_inv[0]),
-            \\            HY4HC_RD(wn, c0 + 1u, TW_DT) * static_cast<float>(thread_x[r][1] * t_inv[0]),
-            \\            HY4HC_RD(wn, c0 + 2u, TW_DT) * static_cast<float>(thread_x[r][2] * t_inv[0]),
-            \\            HY4HC_RD(wn, c0 + 3u, TW_DT) * static_cast<float>(thread_x[r][3] * t_inv[0]));
+            \\            w4.x * static_cast<float>(thread_x[r][0] * inv),
+            \\            w4.y * static_cast<float>(thread_x[r][1] * inv),
+            \\            w4.z * static_cast<float>(thread_x[r][2] * inv),
+            \\            w4.w * static_cast<float>(thread_x[r][3] * inv));
             \\        } else {
             \\          for (uint i = 0; i < 4u; ++i) {
             \\            const uint c = c0 + i;
-            \\            if (c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
+            \\            if (c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * inv);
             \\          }
             \\        }
             \\      }
@@ -898,20 +923,39 @@ pub const hc = struct {
             \\      const uint vt = tid + uint(r * TG);
             \\      if (vt < uint(RG)) {
             \\        float acc = 0;
-            \\        for (int i = 0; i < 4; i++) {
-            \\          uint c = vt * 4 + i;
-            \\          float v = 0;
-            \\          if (c < axis_size) {
-            \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
+            \\        const uint c0 = vt * 4u;
+            \\        if (ab_al4) {
+            \\          if (c0 < axis_size) {
+            \\            const size_t base_ab = size_t(l) * D + c0;
+            \\            float4 v4 = HY4HC_RD4(a, base_ab, TA_DT);
             \\
         ++ (if (add)
-            \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
+            \\            v4 = v4 + HY4HC_RD4(b, base_ab, TB_DT);
             \\
         else
             "") ++
-            \\            t_y[c] = v;
+            \\            *((threadgroup float4*)(t_y + c0)) = v4;
+            \\            acc += v4.x * v4.x;
+            \\            acc += v4.y * v4.y;
+            \\            acc += v4.z * v4.z;
+            \\            acc += v4.w * v4.w;
             \\          }
-            \\          acc += v * v;
+            \\        } else {
+            \\          for (int i = 0; i < 4; i++) {
+            \\            uint c = c0 + uint(i);
+            \\            float v = 0;
+            \\            if (c < axis_size) {
+            \\              v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
+            \\
+        ++ (if (add)
+            \\              v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
+            \\
+        else
+            "") ++
+            \\              t_y[c] = v;
+            \\            }
+            \\            acc += v * v;
+            \\          }
             \\        }
             \\        acc = simd_sum(acc);
             \\        if (lane == 0) t_ls[vt / 32] = acc;
@@ -923,11 +967,28 @@ pub const hc = struct {
             \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
             \\    }
             \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-            \\    for (int r = 0; r < RR; ++r) {
-            \\      const uint vt = tid + uint(r * TG);
-            \\      for (int i = 0; i < 4; i++) {
-            \\        uint c = vt * 4 + i;
-            \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
+            \\    const float inv = t_inv[0];
+            \\    if (wn_al4) {
+            \\      for (int r = 0; r < RR; ++r) {
+            \\        const uint vt = tid + uint(r * TG);
+            \\        const uint c0 = vt * 4u;
+            \\        if (vt < uint(RG) && c0 < axis_size) {
+            \\          const float4 w4 = HY4HC_RD4(wn, c0, TW_DT);
+            \\          const float4 tv = *((const threadgroup float4*)(t_y + c0));
+            \\          *((threadgroup float4*)(t_y + c0)) = float4(
+            \\            w4.x * static_cast<float>(tv.x * inv),
+            \\            w4.y * static_cast<float>(tv.y * inv),
+            \\            w4.z * static_cast<float>(tv.z * inv),
+            \\            w4.w * static_cast<float>(tv.w * inv));
+            \\        }
+            \\      }
+            \\    } else {
+            \\      for (int r = 0; r < RR; ++r) {
+            \\        const uint vt = tid + uint(r * TG);
+            \\        for (int i = 0; i < 4; i++) {
+            \\          uint c = vt * 4 + i;
+            \\          if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * inv);
+            \\        }
             \\      }
             \\    }
             \\  }
@@ -958,6 +1019,7 @@ pub const hc = struct {
         \\{
         \\  const uint axis_size = uint(D);
         \\  const int RG = 32 * ((((D + 3) / 4) + 31) / 32), RR = (RG + TG - 1) / TG;
+        \\  const bool wn_al4 = ((axis_size & 3u) == 0u) && HY4HC_ALIGNED4(wn, TW_DT);
         \\  if (sg == 0) t_ls[lane] = 0;
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  if (RR <= 2) {
@@ -993,22 +1055,24 @@ pub const hc = struct {
         \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
         \\    }
         \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\    const float inv = t_inv[0];
         \\    #pragma clang loop unroll(full)
         \\    for (int r = 0; r < 2; ++r) {
         \\      if (r >= RR) break;
         \\      const uint vt = tid + uint(r * TG);
         \\      if (vt < uint(RG)) {
         \\        const uint c0 = vt * 4u;
-        \\        if (c0 + 4u <= axis_size) {
+        \\        if (wn_al4 && c0 + 4u <= axis_size) {
+        \\          const float4 w4 = HY4HC_RD4(wn, c0, TW_DT);
         \\          *((threadgroup float4*)(t_y + c0)) = float4(
-        \\            HY4HC_RD(wn, c0 + 0u, TW_DT) * static_cast<float>(thread_x[r][0] * t_inv[0]),
-        \\            HY4HC_RD(wn, c0 + 1u, TW_DT) * static_cast<float>(thread_x[r][1] * t_inv[0]),
-        \\            HY4HC_RD(wn, c0 + 2u, TW_DT) * static_cast<float>(thread_x[r][2] * t_inv[0]),
-        \\            HY4HC_RD(wn, c0 + 3u, TW_DT) * static_cast<float>(thread_x[r][3] * t_inv[0]));
+        \\            w4.x * static_cast<float>(thread_x[r][0] * inv),
+        \\            w4.y * static_cast<float>(thread_x[r][1] * inv),
+        \\            w4.z * static_cast<float>(thread_x[r][2] * inv),
+        \\            w4.w * static_cast<float>(thread_x[r][3] * inv));
         \\        } else {
         \\          for (uint i = 0; i < 4u; ++i) {
         \\            const uint c = c0 + i;
-        \\            if (c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
+        \\            if (c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * inv);
         \\          }
         \\        }
         \\      }
@@ -1033,11 +1097,28 @@ pub const hc = struct {
         \\      if (lane == 0) t_inv[0] = metal::precise::rsqrt(acc / axis_size + as_type<float>(EPS));
         \\    }
         \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-        \\    for (int r = 0; r < RR; ++r) {
-        \\      const uint vt = tid + uint(r * TG);
-        \\      for (int i = 0; i < 4; i++) {
-        \\        uint c = vt * 4 + i;
-        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
+        \\    const float inv = t_inv[0];
+        \\    if (wn_al4) {
+        \\      for (int r = 0; r < RR; ++r) {
+        \\        const uint vt = tid + uint(r * TG);
+        \\        const uint c0 = vt * 4u;
+        \\        if (vt < uint(RG) && c0 < axis_size) {
+        \\          const float4 w4 = HY4HC_RD4(wn, c0, TW_DT);
+        \\          const float4 tv = *((const threadgroup float4*)(t_y + c0));
+        \\          *((threadgroup float4*)(t_y + c0)) = float4(
+        \\            w4.x * static_cast<float>(tv.x * inv),
+        \\            w4.y * static_cast<float>(tv.y * inv),
+        \\            w4.z * static_cast<float>(tv.z * inv),
+        \\            w4.w * static_cast<float>(tv.w * inv));
+        \\        }
+        \\      }
+        \\    } else {
+        \\      for (int r = 0; r < RR; ++r) {
+        \\        const uint vt = tid + uint(r * TG);
+        \\        for (int i = 0; i < 4; i++) {
+        \\          uint c = vt * 4 + i;
+        \\          if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * inv);
+        \\        }
         \\      }
         \\    }
         \\  }
@@ -1201,13 +1282,12 @@ pub const hc = struct {
         \\    const uint c0 = tid * 4u;
         \\    #pragma clang loop unroll(full)
         \\    for (int r = 0; r < 4; ++r) {
-        \\      float acc = 0.0f;
         \\      const size_t base_a = size_t(first_row + r) * 3072u + c0;
-        \\      #pragma clang loop unroll(full)
-        \\      for (uint i = 0u; i < 4u; ++i) {
-        \\        const float v = HY4HC_RD(a, base_a + i, TA_DT);
-        \\        acc += v * v;
-        \\      }
+        \\      const float4 v4 = HY4HC_RD4(a, base_a, TA_DT);
+        \\      float acc = v4.x * v4.x;
+        \\      acc += v4.y * v4.y;
+        \\      acc += v4.z * v4.z;
+        \\      acc += v4.w * v4.w;
         \\      acc = simd_sum(acc);
         \\      if (lane == 0u) t_d[r][sg] = acc;
         \\    }
@@ -1275,7 +1355,7 @@ pub const hc = struct {
         \\  float4 wn4 = float4(0.0f);
         \\  if (tid < 768u) {
         \\    const uint c0 = tid * 4u;
-        \\    wn4 = float4(HY4HC_RD(wn, c0 + 0u, TW_DT), HY4HC_RD(wn, c0 + 1u, TW_DT), HY4HC_RD(wn, c0 + 2u, TW_DT), HY4HC_RD(wn, c0 + 3u, TW_DT));
+        \\    wn4 = HY4HC_RD4(wn, c0, TW_DT);
         \\  }
         \\  #pragma clang loop unroll(full)
         \\  for (int r = 0; r < 4; ++r) {
@@ -1426,8 +1506,12 @@ pub const hc = struct {
         return
         \\#ifdef SUSHI_METALLIB
         \\#define HY4HC_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
+        \\#define HY4HC_RD4(p, i, dt) sushi_fc_ld4((p), (i), (dt))
+        \\#define HY4HC_ALIGNED4(p, dt) ((reinterpret_cast<size_t>(p) & ((dt) == SUSHI_DT_F32 ? 15u : 7u)) == 0u)
         \\#else
         \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
+        \\#define HY4HC_RD4(p, i, dt) float4(float((p)[(i)]), float((p)[(i) + 1u]), float((p)[(i) + 2u]), float((p)[(i) + 3u]))
+        \\#define HY4HC_ALIGNED4(p, dt) true
         \\#endif
         \\
         ++ stream ++ prefix ++ gate ++ first ++ "\n{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
