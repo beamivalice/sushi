@@ -269,6 +269,7 @@ pub fn adoptPlan(config: *model.ModelConfig) void {
 }
 
 pub fn adoptLoaded(config: *model.ModelConfig, loaded: *const model.ModelConfig) void {
+    if (loaded.engram_host_bytes) |bytes| config.engram_host_bytes = bytes;
     const tag = tagOf(config) orelse return;
     if (vtable.get(tag).config.adopt_loaded) |f| f(config, loaded);
 }
@@ -364,6 +365,12 @@ fn bitsPerWeight(a: Alias) f64 {
 pub fn residentExtra(config: *const model.ModelConfig) u64 {
     const tag = tagOf(config) orelse return 0;
     if (vtable.get(tag).config.resident_extra) |f| return f(config);
+    return 0;
+}
+
+/// Pure CPU host-RAM bytes planned for Engram/N-gram tables (excluding GPU loop adapter weights).
+pub fn engramHostBytes(config: *const model.ModelConfig) u64 {
+    if (billingFor(config).engram_host_bytes) |f| return f(config);
     return 0;
 }
 

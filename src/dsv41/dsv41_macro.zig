@@ -505,10 +505,18 @@ pub fn engramHostBytes(m: *const Model) u64 {
     return total;
 }
 
-/// Deducts unbilled Engram host RAM from `static_ledger` headroom only; `headroomNow` already
-/// reflects faulted `RowCache` and `ScaleBuf` pages via `os_free`.
-pub fn macroAvailFor(live_avail: u64, ledger_room: ?u64, engram_host_bytes: u64) u64 {
-    return if (ledger_room) |r| @min(live_avail, r -| engram_host_bytes) else live_avail;
+/// Live Engram host RAM (`RowCache` + packed resident `ScaleBuf`) not yet covered by `Line.host`.
+pub fn unbilledEngramHostBytes(live_engram_bytes: u64, billed_host_line: u64, stamped_engram_bytes: ?u64) u64 {
+    if (billed_host_line == 0) return live_engram_bytes;
+    const billed = @min(billed_host_line, stamped_engram_bytes orelse 0);
+    return live_engram_bytes -| billed;
+}
+
+/// Deducts any unbilled Engram host RAM from `static_ledger` headroom only; `headroomNow` already
+/// reflects faulted `RowCache` and `ScaleBuf` pages via `os_free`, and `Line.host` already bills
+/// `engram_host_bytes` on sealed static-ledger loads.
+pub fn macroAvailFor(live_avail: u64, ledger_room: ?u64, unbilled_engram_bytes: u64) u64 {
+    return if (ledger_room) |r| @min(live_avail, r -| unbilled_engram_bytes) else live_avail;
 }
 
 /// Returns the widened macro prefill chunk size for `xfm` when layer-major macro-streamed prefill is eligible,
@@ -537,14 +545,16 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     var ceiling = bills_machine.ceilingNow().working_set;
     const live_avail = bills_policy.headroomNow(&xfm.config, 0).bound();
     var ledger_room: ?u64 = null;
+    var billed_host: u64 = 0;
     if (xfm.config.static_ledger) |l| {
         const snap = l.snapshot();
         if (snap.budget > 0) {
             ledger_room = snap.budget -| snap.committed;
+            billed_host = snap.of(.host);
             if (ceiling == 0) ceiling = snap.budget;
         }
     }
-    const avail = macroAvailFor(live_avail, ledger_room, engramHostBytes(m));
+    const avail = macroAvailFor(live_avail, ledger_room, unbilledEngramHostBytes(engramHostBytes(m), billed_host, xfm.config.engram_host_bytes));
     const spec: ScratchSpec = .{
         .dim = m.cfg.dim,
         .hc = m.cfg.hc_mult,
@@ -1600,6 +1610,14 @@ test "dsv41 macro: macroAvailFor deducts Engram host RAM only from static_ledger
     try t.expectEqual(@as(u64, 2560 * mib), live_bound);
     try t.expect(capSubBatchesForHeadroom(8, spec, ceiling, live_bound) >= 4);
     try t.expectEqual(@as(u64, 0), macroAvailFor(4096 * mib, 256 * mib, 545 * mib));
+
+    // Sealed static_ledger with Line.host billing Engram must NOT double-subtract Engram from ledger_room.
+    const engram_bytes: u64 = 1995 * mib;
+    const host_line: u64 = engram_bytes + 512 * mib;
+    try t.expectEqual(@as(u64, 0), unbilledEngramHostBytes(engram_bytes, host_line, engram_bytes));
+    try t.expectEqual(engram_bytes, unbilledEngramHostBytes(engram_bytes, 0, engram_bytes));
+    try t.expectEqual(engram_bytes, unbilledEngramHostBytes(engram_bytes, host_line, null));
+    try t.expectEqual(@as(u64, 2560 * mib), macroAvailFor(4096 * mib, 2560 * mib, unbilledEngramHostBytes(engram_bytes, host_line, engram_bytes)));
 }
 
 test "dsv41 macro: canRun rejects rem <= window (17..128 for window=128) and enforces DSpark target bounds" {

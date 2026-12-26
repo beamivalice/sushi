@@ -661,12 +661,72 @@ pub const EncodeRun = struct {
         return .done;
     }
 
-    fn cacheMlxArray(cache: *vision_emb_cache.VisionEmbCache, key: vision_emb_cache.Key, emb: mlx.mlx_array, rows: usize) !void {
-        if (cache.max_bytes == 0 or rows == 0) return;
+    fn embCacheInsertCap(cache: *const vision_emb_cache.VisionEmbCache, config: ?*const ModelConfig) u64 {
+        if (config) |cfg| {
+            if (cfg.static_ledger) |l| return @min(cache.max_bytes, cache.total_bytes +| l.room());
+        }
+        return cache.max_bytes;
+    }
+
+    fn syncLedgerParkedDelta(config: ?*const ModelConfig, before_bytes: u64, after_bytes: u64) void {
+        if (after_bytes == before_bytes) return;
+        const cfg = config orelse return;
+        const l = cfg.static_ledger orelse return;
+        const prev_parked = l.of(.parked);
+        const next_parked = if (after_bytes >= before_bytes)
+            prev_parked +| (after_bytes - before_bytes)
+        else
+            prev_parked -| (before_bytes - after_bytes);
+        if (l.setLine(.parked, next_parked)) l.publish();
+    }
+
+    fn cachePutOwned(
+        cache: *vision_emb_cache.VisionEmbCache,
+        config: ?*const ModelConfig,
+        key: vision_emb_cache.Key,
+        rows: u32,
+        out_dim: u32,
+        dtype_raw: u32,
+        owned_bytes: []u8,
+    ) void {
+        const before = cache.total_bytes;
+        if (config) |cfg| {
+            if (cfg.static_ledger) |l| {
+                cache.putOwnedWithinRoom(key, rows, out_dim, dtype_raw, owned_bytes, l.room());
+                syncLedgerParkedDelta(config, before, cache.total_bytes);
+                return;
+            }
+        }
+        cache.putOwned(key, rows, out_dim, dtype_raw, owned_bytes);
+    }
+
+    fn cachePutCopy(
+        cache: *vision_emb_cache.VisionEmbCache,
+        config: ?*const ModelConfig,
+        key: vision_emb_cache.Key,
+        rows: u32,
+        out_dim: u32,
+        dtype_raw: u32,
+        src_bytes: []const u8,
+    ) void {
+        const before = cache.total_bytes;
+        if (config) |cfg| {
+            if (cfg.static_ledger) |l| {
+                cache.putCopyWithinRoom(key, rows, out_dim, dtype_raw, src_bytes, l.room());
+                syncLedgerParkedDelta(config, before, cache.total_bytes);
+                return;
+            }
+        }
+        cache.putCopy(key, rows, out_dim, dtype_raw, src_bytes);
+    }
+
+    fn cacheMlxArray(cache: *vision_emb_cache.VisionEmbCache, config: ?*const ModelConfig, key: vision_emb_cache.Key, emb: mlx.mlx_array, rows: usize) !void {
+        const max_insert = embCacheInsertCap(cache, config);
+        if (max_insert == 0 or rows == 0) return;
         const rows_u32 = std.math.cast(u32, rows) orelse return;
         if (mlx.engine.isOurs(emb)) {
-            if (try encode_media.readRowsBytes(cache.allocator, emb, 0, rows, cache.max_bytes)) |r| {
-                cache.putOwned(key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+            if (try encode_media.readRowsBytes(cache.allocator, emb, 0, rows, max_insert)) |r| {
+                cachePutOwned(cache, config, key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
             }
             return;
         }
@@ -682,7 +742,7 @@ pub const EncodeRun = struct {
         };
         const n_elems = std.math.mul(usize, rows, out_dim) catch return;
         const len = std.math.mul(usize, n_elems, eb) catch return;
-        if (len == 0 or len > cache.max_bytes) return;
+        if (len == 0 or len > max_insert) return;
         if (mlx.mlx_array_eval(emb) != 0) return error.TensorError;
         const st = mlx.mlx_array_strides(emb);
         if (st[2] != 1 or (rows > 1 and st[1] != out_dim)) return;
@@ -692,7 +752,7 @@ pub const EncodeRun = struct {
             .float16 => if (mlx.mlx_array_data_float16(emb)) |p| @ptrCast(p) else null,
             else => null,
         };
-        if (ptr) |p| cache.putCopy(key, rows_u32, out_dim_u32, @intCast(@backingInt(dt)), p[0..len]);
+        if (ptr) |p| cachePutCopy(cache, config, key, rows_u32, out_dim_u32, @intCast(@backingInt(dt)), p[0..len]);
     }
 
     fn applyCachedImage(self: *EncodeRun, vision_enc: *VisionEncoder, hit: vision_emb_cache.CachedImage, expected_rows: ?usize) !bool {
@@ -792,8 +852,11 @@ pub const EncodeRun = struct {
                 tw.encodeInto(arch_serve.trunk(req.model.handle.?), md, self.media_row, px.pixels, px.grid_h, px.grid_w) catch |err| return mlx.settledErrorName(err);
                 if (image_cache_key) |key| {
                     if (std.math.cast(u32, rows)) |rows_u32| {
-                        if (encode_media.readRowsBytes(vision_enc.emb_cache.allocator, md.*, self.media_row, rows, vision_enc.emb_cache.max_bytes) catch |err| return mlx.settledErrorName(err)) |r| {
-                            vision_enc.emb_cache.putOwned(key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+                        const max_insert = embCacheInsertCap(&vision_enc.emb_cache, req.model.config);
+                        if (max_insert > 0) {
+                            if (encode_media.readRowsBytes(vision_enc.emb_cache.allocator, md.*, self.media_row, rows, max_insert) catch |err| return mlx.settledErrorName(err)) |r| {
+                                cachePutOwned(&vision_enc.emb_cache, req.model.config, key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+                            }
                         }
                     }
                 }
@@ -824,7 +887,7 @@ pub const EncodeRun = struct {
         const rows: usize = @intCast(mlx.getShape(emb)[1]);
         if (is_image) {
             if (image_cache_key) |key| {
-                cacheMlxArray(&vision_enc.emb_cache, key, emb, rows) catch |err| {
+                cacheMlxArray(&vision_enc.emb_cache, req.model.config, key, emb, rows) catch |err| {
                     freeVisionArray(emb);
                     return mlx.settledErrorName(err);
                 };

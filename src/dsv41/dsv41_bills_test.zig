@@ -1123,7 +1123,8 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         const kv = bills_policy.defaultKvBits(&ev3.config);
         const terms = dsv41_bill.ledgerTerms(&ev3.config, kv, 512).?;
         const arena_res = bills_ledger.ledgerArenaFloorBytes(&ev3.config);
-        const model_bill_res = ev3.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_res;
+        const host_oh = bills_policy.hostOverheadBytes(&ev3.config);
+        const model_bill_res = ev3.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| host_oh +| arena_res;
         try t.expect(ev3.breakdown.reserved_chunk >= 2048);
         try t.expect(model_bill_res +| 3 *| terms.at(1_000_000) <= B);
         try t.expectEqual(
@@ -1146,7 +1147,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         };
         var aa = AnalyticalArena{ .cfg_ptr = &ev3.config, .kv_bits = kv };
         const arena_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
-        const open_room = B -| ev3.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
+        const open_room = B -| ev3.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes() -| host_oh;
         const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
         const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev3.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
         try t.expectEqual(@as(u32, 2048), chosen);
@@ -1538,7 +1539,8 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     const kv = bills_policy.defaultKvBits(&ev.config);
     const terms = dsv41_bill.ledgerTerms(&ev.config, kv, 512).?;
     const arena_res = bills_ledger.ledgerArenaFloorBytes(&ev.config);
-    const model_bill_res = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_res;
+    const host_oh = bills_policy.hostOverheadBytes(&ev.config);
+    const model_bill_res = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| host_oh +| arena_res;
     try t.expect(ev.breakdown.reserved_chunk >= 2048);
     try t.expect(model_bill_res +| 3 *| terms.at(1_048_576) <= budget);
     try t.expectEqual(
@@ -1556,7 +1558,7 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     };
     var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
     const arena_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
-    const open_room = budget -| ev.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
+    const open_room = budget -| ev.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes() -| host_oh;
     const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
     const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
     try t.expectEqual(@as(u32, 2048), chosen);
@@ -2507,9 +2509,10 @@ test "issue #1156: tight-budget per_slot sawtooth, layer_floor_bytes floor invar
     const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
     const margin = bills_machine.billMarginBytes();
 
-    // 1. Tight budgets (26 GiB, slots 3..6) where `delta(1024) <= per_slot`: shrinking weights must NEVER
+    // 1. Tight budgets (26 GiB + host overhead, slots 3..6) where `delta(1024) <= per_slot`: shrinking weights must NEVER
     //    sawtooth `1024 -> 512` across slot boundaries under the analytical arena.
-    const budget_26 = 26 * GiB;
+    const host_oh_26 = bills_policy.hostOverheadBytes(&cfg);
+    const budget_26 = 26 * GiB + host_oh_26;
     var prev_chunk: u32 = 0;
     var prev_res: u32 = 0;
     var w_mib: u64 = 11_400;
@@ -2523,7 +2526,7 @@ test "issue #1156: tight-budget per_slot sawtooth, layer_floor_bytes floor invar
         try t.expect(ev.breakdown.reserved_chunk >= prev_res);
         prev_res = ev.breakdown.reserved_chunk;
 
-        const open_room = budget_26 -| ev.breakdown.weights_budget_bytes -| margin;
+        const open_room = budget_26 -| ev.breakdown.weights_budget_bytes -| margin -| bills_policy.hostOverheadBytes(&ev.config);
         var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
         const aa_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
         const pick = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = aa_iface });

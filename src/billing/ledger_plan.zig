@@ -789,9 +789,14 @@ pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds,
 }
 
 /// Pure static-bill ledger beside-load commitment given a pre-computed `arena_floor_bytes`
-/// lower bound: bill margin + fixed held-restore-points host line + arena floor; 0 off the ledger.
+/// lower bound: bill margin + fixed held-restore-points host line + deterministic host runtime overhead +
+/// arena floor; 0 off the ledger. Engram host RAM is already included in `W` (`packFromGeometry` via
+/// `admission.residentExtra`) so it is NOT added again here.
 pub fn ledgerBesideLoadBytesFor(config: *const model_mod.ModelConfig, arena_floor_bytes: u64) u64 {
-    return if (ledgerArch(config)) bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(config) +| arena_floor_bytes else 0;
+    return if (ledgerArch(config))
+        bills_machine.billMarginBytes() +| bills_policy.heldPointsBill(config) +| bills_policy.hostOverheadBytes(config) +| arena_floor_bytes
+    else
+        0;
 }
 
 /// Pure static-bill desired budget for an unbudgeted ledger load opening beside ready ledger donors,

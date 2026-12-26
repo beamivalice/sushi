@@ -1250,8 +1250,19 @@ test "VisionEncoder dynamic lease refcounting shares one attach and detaches cle
     var enc_late = try vision.VisionEncoder.initDynamic(std.testing.io, std.testing.allocator, "/tmp/fake-model", cfg_late, 512 << 20);
     defer enc_late.deinit();
     enc_late.setStaticLedger(&l);
+    try std.testing.expectEqual(@as(u64, 64 << 20), enc_late.emb_cache.max_bytes);
     try enc_late.acquireLease();
     try std.testing.expectEqual(@as(u64, 512 << 20), l.of(.vision_attach));
     enc_late.releaseLease();
     try std.testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+
+    // Resident VisionEncoder (`dynamic == null`) also clamps `emb_cache.max_bytes` on `setStaticLedger`.
+    var enc_res: vision.VisionEncoder = .{
+        .allocator = std.testing.allocator,
+        .s = .{ .ctx = null },
+        .emb_cache = @import("vision_emb_cache.zig").VisionEmbCache.init(std.testing.allocator, 512 << 20),
+    };
+    defer enc_res.emb_cache.deinit();
+    enc_res.setStaticLedger(&l);
+    try std.testing.expectEqual(@as(u64, 64 << 20), enc_res.emb_cache.max_bytes);
 }

@@ -308,6 +308,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
     config.kv_offload_active = loaded.kv_offload_active;
     config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
+    if (loaded.engram_host_bytes) |bytes| config.engram_host_bytes = bytes;
 }
 
 pub fn kvOffloadEffective(config: *const Config) bool {
@@ -359,6 +360,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.arch_state.clear();
         xfm.deinitTrunk();
     }
+    xfm.config.engram_host_bytes = if (qwen4_state.ofConst(&xfm).model) |qs_m| qs_m.table.hostBytes() else 0;
     if (qwen4_state.ofConst(&xfm).mtp != null and mlx.streamIsGpu(s) and !@import("../tensor/core.zig").planActive()) {
         xfm.mtp_chain_buffers = try @import("../mtp_gate.zig").ChainBuffers.init();
     }
@@ -796,6 +798,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .commit_bytes = bill.commitBytes,
     .cooler_pipeline_scope = coolerPipelineScope,
     .dense_rebuild_rows = bill.denseRebuildRows,
+    .engram_host_bytes = qwen4_exp.ngramRowCacheBytes,
     .fp8_scratch = bill.fp8Scratch,
     .gathered_mask_bytes = bill.gatheredMaskBytes,
     .head_kv_bits = bill.headKvBits,

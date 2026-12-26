@@ -892,7 +892,7 @@ test "cooler contract: held Qwen restore points are the load's own budget: a com
             var wider = config.*;
             wider.max_concurrent = 2 * @max(1, config.max_concurrent);
             try testing.expectEqual(2 * disk.held_cap, bills_policy.heldPointsBudget(&wider));
-            if (config.static_ledger) |l| try testing.expectEqual(bills_policy.heldPointsBill(config), l.of(.host));
+            if (config.static_ledger) |l| try testing.expectEqual(bills_policy.modelHostBill(config), l.of(.host));
             var p0 = try heldPrompt(a, ids, 600, 11);
             defer p0.deinit(a);
             var p1 = try heldPrompt(a, ids, 600, 12);

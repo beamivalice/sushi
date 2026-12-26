@@ -54,10 +54,27 @@ pub const VisionEncoder = struct {
         ledger_reserved: bool = false,
     };
 
+    fn embCacheBudget(config: *const ModelConfig) u64 {
+        if (!config.visionEnabled()) return 0;
+        const total_ram = @import("status.zig").getTotalMemBytes();
+        const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
+            config.expert_memory_budget_tenths
+        else
+            config.overrides.memory_budget_tenths;
+        var model_budget: u64 = if (tenths > 0) (@as(u64, tenths) * (1 << 30)) / 10 else 0;
+        if (config.static_ledger) |l| {
+            const lb = l.budget();
+            if (lb > 0 and lb < std.math.maxInt(u64)) {
+                model_budget = if (model_budget > 0) @min(model_budget, lb) else lb;
+            }
+        }
+        return vision_emb_cache.budgetBytesFor(total_ram, true, model_budget);
+    }
+
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !VisionEncoder {
         const tower = try arch_media.Tower.init(allocator, config, weights);
         const s = tower.ownStream() orelse mlx.engine.stream();
-        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        const budget = embCacheBudget(&config);
         return .{
             .allocator = allocator,
             .s = s,
@@ -87,7 +104,7 @@ pub const VisionEncoder = struct {
             .config = config,
             .attach_bytes = attach_bytes,
         };
-        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        const budget = embCacheBudget(&config);
         return .{
             .allocator = allocator,
             .s = mlx.engine.stream(),
@@ -127,9 +144,24 @@ pub const VisionEncoder = struct {
         return 0;
     }
 
-    /// Updates `Dynamic.config.static_ledger` once `openLedger` installs the live ledger so
-    /// `attachTowerLocked` / `detachTowerLocked` also maintain `Line.vision_attach` refcounts directly.
+    /// Binds `ledger_ptr` once `openLedger` installs the live static ledger:
+    /// - clamps `emb_cache.max_bytes` against `l.budget()` for both resident and dynamic encoders
+    ///   (since `loadVisionEncoder` runs before `openLedger`, when `config.static_ledger == null`);
+    /// - updates `Dynamic.config.static_ledger` so `attachTowerLocked` / `detachTowerLocked`
+    ///   maintain `Line.vision_attach` refcounts directly.
     pub fn setStaticLedger(self: *VisionEncoder, ledger_ptr: ?*@import("billing/ledger.zig").Ledger) void {
+        if (ledger_ptr) |l| {
+            const lb = l.budget();
+            if (lb > 0 and lb < std.math.maxInt(u64) and self.emb_cache.max_bytes > 0) {
+                const capped = vision_emb_cache.budgetBytesFor(@import("status.zig").getTotalMemBytes(), true, lb);
+                if (capped < self.emb_cache.max_bytes) {
+                    self.emb_cache.max_bytes = capped;
+                    if (self.emb_cache.total_bytes > capped) {
+                        _ = self.emb_cache.evictBytes(self.emb_cache.total_bytes - capped);
+                    }
+                }
+            }
+        }
         const dyn = self.dynamic orelse return;
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);

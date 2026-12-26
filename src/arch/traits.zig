@@ -96,6 +96,7 @@ pub const BillingTraits = struct {
     decode_rows: ?*const fn (*const ModelConfig) ?u64 = null,
     dense_rebuild_rows: ?*const fn (*const ModelConfig, u64) ?u64 = null,
     disk_token_bytes: ?*const fn (*const ModelConfig, u64) ?u64 = null,
+    engram_host_bytes: ?*const fn (*const ModelConfig) u64 = null,
     fp8_scratch: ?*const fn (*const ModelConfig, u64) ?u64 = null,
     gathered_mask_bytes: ?*const fn (*const ModelConfig, u64, u64) ?u64 = null,
     head_kv_bits: ?*const fn (*const ModelConfig) ?u64 = null,

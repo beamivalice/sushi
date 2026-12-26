@@ -52,10 +52,10 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | `static` | Pool buffers kept past the warm (`h.pool -| b.held.pool`: tables, maps, kernel config arrays, pre-filled caches) | Seal (`ModelBill`) |
 | `pipelines` | Metal driver remainder (`Before.pipelinesSince`: `MTLDevice.currentAllocatedSize` delta minus counted engine and aliased buffers, crediting pre-load free buffers trimmed during warm) | Seal (`ModelBill`) |
 | `arena` | Exact Metal arena delta (`h.arena -| b.held.arena`: own `NarrowArena` + any shared wide arena growth) | Seal (`ModelBill`) |
-| `host` | Load-scoped host memory: Qwen4 SSD-first held restore points (`policy.heldPointsBill`); `0` on `dsv41` | Seal (`ModelBill`) |
+| `host` | Load-scoped host memory (`policy.modelHostBill`): SSD-first held restore points (`heldPointsBill`) + CPU Engram/N-gram host tables (`actualOrPlannedEngramHostBytes`, `0` when mmap-only) + deterministic host overhead (`hostOverheadBytes`: `256 MiB` base + `256 MiB` if `expert_streaming`) | Seal (`ModelBill`) |
 | `margin` | Per-GPU S6 Metal driver/command-buffer margin (`machine.billMarginBytes()`: `128 MiB` on `applegpu_g17s`/`applegpu_g17d` with `> 32 GiB` RAM; `256 MiB` conservative default on `<= 32 GiB` or unmeasured GPUs) | Seal (`ModelBill`) |
 | `state` | Running requests' reserved conversation state + vision encode `Media` rows (+ ablation workspace if active) | Admission |
-| `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries; evictable on admission or donor cede | Request end / sync |
+| `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries + live `VisionEmbCache.total_bytes`; evictable on admission or donor cede | Request end / sync |
 | `media` | Running requests' decoded f32 image/video pixels (host) | Admission |
 
 ```text

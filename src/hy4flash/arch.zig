@@ -124,6 +124,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .engram_cache_rows = bill.engramCacheRows(&config),
         .engram_source = config.engramOptions().rows_source,
     });
+    shell.config.engram_host_bytes = st.model.?.engram_host_bytes;
     try st.model.?.setSeats(config.max_concurrent);
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {
@@ -514,6 +515,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .checkpoints_required = prefix.checkpointsRequired,
     .chunk_transient_floor = bill.chunkTransientFloor,
     .cooler_pipeline_scope = coolerPipelineScope,
+    .engram_host_bytes = bill.engramCacheBytes,
     .ledger_terms = bill.ledgerTerms,
     .load_ships_head = load.shipsHead,
 });

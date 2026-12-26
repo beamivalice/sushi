@@ -226,6 +226,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     if (tp_plan != null and !tp_resident_spec) mdl.route_spec = false;
     ds.model = mdl;
     ds.loader_weights = weights;
+    shell.config.engram_host_bytes = mdl.engram_host_bytes;
     dsv41_model.logMemory(mdl);
     log.info("[dsv41] decode forwards (one row, DSpark draft and verify rows): on Sushi Cooler, the engine of our own\n", .{});
     log.info("{s}\n", .{dsv41_borrow.prefill_line});

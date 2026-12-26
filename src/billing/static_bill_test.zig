@@ -453,3 +453,255 @@ test "static_bill: Line.vision_attach is excluded from modelBill, single-charged
     const floor_dyn = sealFloorBytes(&cfg_dyn, budget, weights, terms, 1024);
     try testing.expect(floor_dyn >= floor_off + attach);
 }
+
+test "M-01: modelHostBill, ledgerBesideLoadBytesFor, open, and seal match 1:1 with zero Engram double-count" {
+    const arch_config = @import("../arch/config.zig");
+    const bills_machine = @import("machine.zig");
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+
+    // 1. Deterministic hostOverheadBytes: 256 MiB resident, 512 MiB streamed.
+    var res_cfg = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = false };
+    var str_cfg = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
+    try testing.expectEqual(@as(u64, 256 * mib), bills_policy.hostOverheadBytes(&res_cfg));
+    try testing.expectEqual(@as(u64, 512 * mib), bills_policy.hostOverheadBytes(&str_cfg));
+
+    // 2. Across DSv4.1, Hy4.1, and Qwen4: engramHostBytes is pure CPU host RAM (excludes GPU loop bytes),
+    //    residentExtra = engramHostBytes + gpu_loop_bytes, and ledgerBesideLoadBytesFor does NOT double-count Engram.
+    const margin = bills_machine.billMarginBytes();
+    const arena_floor: u64 = 2 * gib;
+    const serving: u64 = 4 * gib;
+
+    // 2a. DeepSeek-V4.1 with active loop (GPU loop_bytes excluded from engramHostBytes).
+    if (try arch_config.releaseOwnBox("dsv41")) |box| {
+        var cfg = ModelConfig{
+            .model_type = "deepseek_v41",
+            .own_cfg = box,
+            .expert_streaming = true,
+            .loop = .{ .active = true, .planned_active = true, .probed = true, .depth = 2, .resident_bytes = 300 * mib },
+        };
+        const engram_planned = arch_config.engramHostBytes(&cfg);
+        const extra = arch_config.residentExtra(&cfg);
+        try testing.expect(extra > engram_planned); // GPU loop_bytes included in residentExtra only
+        try testing.expectEqual(engram_planned, bills_policy.actualOrPlannedEngramHostBytes(&cfg));
+
+        // Algebraic 1:1 identity between pre-load budget solver (W includes residentExtra) and static_bill.open/seal:
+        const gpu_held: u64 = 80 * gib + (extra - engram_planned);
+        const w_budget: u64 = gpu_held + engram_planned;
+        const beside = bills_ledger.ledgerBesideLoadBytesFor(&cfg, arena_floor);
+        try testing.expectEqual(
+            margin +| bills_policy.heldPointsBill(&cfg) +| bills_policy.hostOverheadBytes(&cfg) +| arena_floor,
+            beside,
+        );
+        const solved_budget: u64 = w_budget + beside + serving;
+        // Post-load open sees GPU-only `gpu_held` and subtracts `margin + modelHostBill(&cfg)`:
+        const open_room = solved_budget -| gpu_held -| margin -| bills_policy.modelHostBill(&cfg);
+        try testing.expectEqual(arena_floor + serving, open_room);
+
+        // Stamped actual Engram host bytes (`0` when mmap-only) overrides planned estimate and propagates via adoptLoaded.
+        var loaded = cfg;
+        loaded.engram_host_bytes = 0;
+        arch_config.adoptLoaded(&cfg, &loaded);
+        try testing.expectEqual(@as(?u64, 0), cfg.engram_host_bytes);
+        try testing.expectEqual(@as(u64, 0), bills_policy.actualOrPlannedEngramHostBytes(&cfg));
+        try testing.expectEqual(
+            bills_policy.heldPointsBill(&cfg) +| bills_policy.hostOverheadBytes(&cfg),
+            bills_policy.modelHostBill(&cfg),
+        );
+    }
+
+    // 2b. Hy4.1-Flash: adoptLoaded propagates stamped engram_host_bytes even without arch-specific adoptLoaded hook.
+    if (try arch_config.releaseOwnBox("hy4flash")) |box| {
+        var cfg = ModelConfig{
+            .model_type = "hy_v4_flash",
+            .own_cfg = box,
+            .expert_streaming = true,
+        };
+        const engram_planned = arch_config.engramHostBytes(&cfg);
+        try testing.expectEqual(engram_planned, arch_config.residentExtra(&cfg));
+        const gpu_held: u64 = 40 * gib;
+        const w_budget: u64 = gpu_held + engram_planned;
+        const solved_budget = w_budget + bills_ledger.ledgerBesideLoadBytesFor(&cfg, arena_floor) + serving;
+        const open_room = solved_budget -| gpu_held -| margin -| bills_policy.modelHostBill(&cfg);
+        try testing.expectEqual(arena_floor + serving, open_room);
+
+        var loaded = cfg;
+        loaded.engram_host_bytes = 447 * mib;
+        arch_config.adoptLoaded(&cfg, &loaded);
+        try testing.expectEqual(@as(?u64, 447 * mib), cfg.engram_host_bytes);
+        try testing.expectEqual(@as(u64, 447 * mib), bills_policy.actualOrPlannedEngramHostBytes(&cfg));
+    }
+
+    // 2c. Qwen4: engramHostBytes excludes GPU loop bytes and stamped 0 (mmap+page_cache) avoids over-billing.
+    if (arch_config.tagOfType("qwen4_exp") != null) {
+        var cfg = ModelConfig{
+            .model_type = "qwen4_exp",
+            .ple_layer_idx = 0,
+            .vocab_size = 151_936,
+            .hidden_size = 2560,
+            .ple_embed_dim = 2560,
+            .ngram_size = 3,
+            .heads_per_ngram = 8,
+            .ngram_vocab_base = 151_936,
+            .ngram_vocab_divisor = 4,
+            .ngram_row_bytes = 320,
+            .expert_streaming = false,
+            .loop = .{ .active = true, .planned_active = true, .probed = true, .depth = 2, .resident_bytes = 200 * mib },
+        };
+        const engram_planned = arch_config.engramHostBytes(&cfg);
+        try testing.expectEqual(engram_planned + 200 * mib, arch_config.residentExtra(&cfg));
+        const gpu_held: u64 = 8 * gib + 200 * mib;
+        const w_budget: u64 = gpu_held + engram_planned;
+        const solved_budget = w_budget + bills_ledger.ledgerBesideLoadBytesFor(&cfg, arena_floor) + serving;
+        const open_room = solved_budget -| gpu_held -| margin -| bills_policy.modelHostBill(&cfg);
+        try testing.expectEqual(arena_floor + serving, open_room);
+
+        cfg.engram_host_bytes = 0; // mmap+page_cache arm
+        try testing.expectEqual(@as(u64, 0), bills_policy.actualOrPlannedEngramHostBytes(&cfg));
+    }
+}
+
+test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, evicts on admission/donor cede, and triggers 0 over-park alarms" {
+    const vision_emb_cache = @import("../vision_emb_cache.zig");
+    const media_types = @import("../media_types.zig");
+    const a = testing.allocator;
+
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    const budget: u64 = 200 * mb;
+    const weights: u64 = 100 * mb;
+    const terms: ledger.RequestTerms = .{ .per_token = 1 * mb, .fixed = 0 };
+    l.terms = terms;
+    l.setBudget(budget);
+    try l.reserve(.weights, weights, null);
+    l.context.store(100, .release);
+    const floor: u64 = 120 * mb;
+    l.sealFloor(weights, 20, 100, floor);
+    l.holdWhole(weights);
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .has_vision = true,
+        .keeps_tower = true,
+        .max_position_embeddings = 100,
+    };
+    cfg.static_ledger = &l;
+
+    var ve = media_types.VisionEncoder{
+        .allocator = a,
+        .s = .{ .ctx = null },
+        .emb_cache = vision_emb_cache.VisionEmbCache.init(a, 64 * mb),
+    };
+    defer ve.emb_cache.deinit();
+
+    var lm: model_registry.LoadedModel = undefined;
+    lm.id = "m02-test";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.prefix_cache = null;
+    lm.vision_encoder = &ve;
+
+    // 1. Text-only / empty cache: 0 bytes on Line.parked.
+    try testing.expectEqual(@as(u64, 0), static_bill.parkedBytes(&lm));
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+
+    // 2. Populating 3 x 20 MiB = 60 MiB in VisionEmbCache bills 60 MiB on Line.parked (committed = 160 MiB).
+    const payload = try a.alloc(u8, 20 * mb);
+    defer a.free(payload);
+    @memset(payload, 0xab);
+    const k1 = vision_emb_cache.keyEncoded(4, 4, "img-1");
+    const k2 = vision_emb_cache.keyEncoded(4, 4, "img-2");
+    const k3 = vision_emb_cache.keyEncoded(4, 4, "img-3");
+    ve.emb_cache.putCopyWithinRoom(k1, 4, 4, 1, payload, l.room());
+    static_bill.syncParked(&lm);
+    ve.emb_cache.putCopyWithinRoom(k2, 4, 4, 1, payload, l.room());
+    static_bill.syncParked(&lm);
+    ve.emb_cache.putCopyWithinRoom(k3, 4, 4, 1, payload, l.room());
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 60 * mb), static_bill.parkedBytes(&lm));
+    try testing.expectEqual(@as(u64, 60 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 160 * mb), l.committed());
+
+    // 3. Admission needing 70 MiB sees 40 MiB free + 60 MiB parked -> evicts >= 30 MiB (2 entries = 40 MiB) from VisionEmbCache!
+    const trunk = @import("../trunk.zig");
+    const generate = @import("../generate.zig");
+    const prefix_policy = @import("../prefix_policy.zig");
+    const sampler_types = @import("../sampler_types.zig");
+    const kv_disk_client = @import("../kv_disk_client.zig");
+    const DummySlot = struct {
+        model: *model_registry.LoadedModel,
+        ledger: ?static_bill.Reservation = null,
+        request: ?@import("../arch/handle.zig").SlotRequest = null,
+        ctx: trunk.ForwardCtx = undefined,
+        legacy_gen: ?generate.Generator = null,
+        full_prompt: []const u32,
+        sampling: sampler_types.SamplingParams = .{},
+        max_tokens: u32,
+        completion_tokens: usize = 0,
+        deferred_media: ?*const media_types.DeferredMedia = null,
+        vision_embeddings: ?*anyopaque = null,
+        vision_key: u64 = 0,
+        cache_key: u64 = 0,
+        media_start: ?usize = null,
+        media_chain: []const prefix_policy.MediaSpan = &.{},
+        mrope: struct { pos: ?[]const i32 = null } = .{},
+        has_tools: bool = false,
+        enable_thinking: bool = false,
+        enable_mtp: bool = false,
+        mtp: ?*anyopaque = null,
+        cache: trunk.KVCache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        moe_seq_offset: usize = 0,
+        ssm_entries: ?[]const trunk.SSMCacheEntry = null,
+        exec_phase: union(enum) {
+            idle,
+            prefilling: struct { driver: ?*const struct { lookup: ?*const anyopaque = null, job: ?*const anyopaque = null, hot_matched: usize = 0 } = null },
+        } = .idle,
+        restored_disk: ?kv_disk_client.RestoredRows = null,
+        top_logprobs: ?u32 = null,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        state: enum { idle, decoding } = .idle,
+        finished: bool = false,
+        cached_tokens: usize = 0,
+        request_id: u64 = 1,
+    };
+    const prompt: [70]u32 = @splat(1);
+    var slot = DummySlot{ .model = &lm, .full_prompt = &prompt, .max_tokens = 0 };
+    try static_bill.admit(&slot);
+    try testing.expectEqual(@as(u64, 20 * mb), ve.emb_cache.total_bytes);
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 190 * mb), l.committed());
+    try testing.expect(l.committed() <= l.budget());
+
+    // 4. Mid-request VisionEmbCache insert with only 10 MiB ledger room remaining:
+    //    inserting a 20 MiB image evicts the existing 20 MiB entry (k3) so committed stays <= budget!
+    const k4 = vision_emb_cache.keyEncoded(4, 4, "img-4");
+    const before_insert = ve.emb_cache.total_bytes;
+    ve.emb_cache.putCopyWithinRoom(k4, 4, 4, 1, payload, l.room());
+    try testing.expectEqual(before_insert, ve.emb_cache.total_bytes);
+    try testing.expect(ve.emb_cache.contains(k4));
+    try testing.expect(!ve.emb_cache.contains(k3));
+    static_bill.syncParked(&lm);
+    try testing.expect(l.committed() <= l.budget());
+
+    // 5. requestEnded sees synced `was == 20 MiB` -> zero `over_park_alarms_for_test`!
+    const alarms_before = static_bill.over_park_alarms_for_test;
+    static_bill.requestEnded(&slot);
+    try testing.expectEqual(alarms_before, static_bill.over_park_alarms_for_test);
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 120 * mb), l.committed());
+
+    // 6. Donor ceding (`cedeFromDonor`) flushes VisionEmbCache above floor when idle room alone is insufficient.
+    //    budget=200M, floor=120M, weights=100M, parked=20M -> cedableNow=80M. Add 20M more parked so committed=140M,
+    //    cedableNow=60M, cedableAfterParked=80M, then ask for 75M -> flushes >=15M (1 entry = 20M) from VisionEmbCache.
+    const k5 = vision_emb_cache.keyEncoded(4, 4, "img-5");
+    ve.emb_cache.putCopyWithinRoom(k5, 4, 4, 1, payload, l.room());
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 40 * mb), l.of(.parked));
+    const cede = static_bill.cedeFromDonor(&lm, 75 * mb, &.{});
+    try testing.expect(cede.flushed);
+    try testing.expectEqual(@as(u64, 75 * mb), cede.given);
+    try testing.expectEqual(@as(u64, 20 * mb), ve.emb_cache.total_bytes);
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    l.restoreCeded(cede.given);
+}

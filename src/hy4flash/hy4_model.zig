@@ -355,6 +355,7 @@ pub const Model = struct {
     token_map: []u32 = &.{},
     engram_store: []EngramW = &.{},
     engram_pool: ?*engram_mod.ReadPool = null,
+    engram_host_bytes: u64 = 0,
     own: Request = .{},
     bound: ?*Request = null,
     own_lent: bool = false,
@@ -672,6 +673,7 @@ pub const Model = struct {
             .engram_pool = &m.engram_pool,
             .engram_cache_rows = src.engram_cache_rows,
             .engram_source = src.engram_source,
+            .engram_host_bytes = &m.engram_host_bytes,
         }, weights, src.dir);
         if (api.streamIsGpu(s)) {
             try @import("hy4_forward_call.zig").hc.probeIdentity(s, config.hc_mult, config.dim);

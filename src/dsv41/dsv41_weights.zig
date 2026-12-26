@@ -1595,6 +1595,7 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
     lc.hash.* = hash;
     lc.engram_pool.* = engram_pool;
     lc.engrams.* = engrams;
+    if (lc.engram_host_bytes) |out| out.* = row_cache_bytes +| scales_resident_bytes;
 }
 
 pub fn closeEngram(e: *EngramLayer) void {
