@@ -213,7 +213,7 @@ test "the width the scheduler runs a request at is the one its admission bill wa
     try core.sync();
     for ([_]usize{ 4096, 65_536, 262_144 }) |prompt| {
         const bill = bills.prefillAdmissionBill(&cfg, null, prompt, 4096, trunk.KVQuantConfig.affine(8), false, null, .{});
-        const width = bills.requestPrefillChunkNow(&cfg, prompt, 4096, trunk.KVQuantConfig.affine(8), false, 0, 0, false, false);
+        const width = bills.requestPrefillChunkNow(&cfg, prompt, 4096, trunk.KVQuantConfig.affine(8), false, 0, 0, false, false, false);
         try testing.expectEqual(bills.admissionAvailableNow(&cfg), bill.available);
         try testing.expectEqual(bills_ledger.requestPrefillPick(&cfg, prompt, 4096, 8, bill.available, false, .{}), width);
     }
@@ -675,7 +675,7 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     const seq: usize = 40_000;
     const bill = bills.prefillAdmissionBill(&cfg, null, seq, 4096, kv8, false, null, .{});
     try testing.expect(bill.chunk < @import("../settings_resolve.zig").chunk_rung_top);
-    const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
+    const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false, false);
     try testing.expectEqual(bills_ledger.admissionCommitBytes(&cfg, seq, 4096, 8, bill.chunk, .{}), nums.commit);
 }
 
@@ -870,11 +870,11 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
     var before: u64 = 2 << 30;
     while (before <= 24 << 30) : (before += 1 << 30) {
         const at_admit = (Machine{ .total = 64 << 30, .wired_mb = 0, .margin = 1 << 30, .avail = before, .gpu_floor = 0 }).pin();
-        const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
-        const admitted = bills.requestPrefillChunkNow(&cfg, seq, 4096, kv8, false, 0, 0, false, false);
+        const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false, false);
+        const admitted = bills.requestPrefillChunkNow(&cfg, seq, 4096, kv8, false, 0, 0, false, false, false);
         _ = at_admit.pin();
         const after_pin = (Machine{ .total = 64 << 30, .wired_mb = 0, .margin = 1 << 30, .avail = before + (8 << 30), .gpu_floor = 0 }).pin();
-        const reasked = bills.requestPrefillChunkNow(&cfg, seq, 4096, kv8, false, 0, 0, false, false);
+        const reasked = bills.requestPrefillChunkNow(&cfg, seq, 4096, kv8, false, 0, 0, false, false, false);
         _ = after_pin.pin();
         if (reasked <= admitted) continue;
         widened += 1;
