@@ -234,6 +234,9 @@ pub fn swapTake(
         // Generator may still hold a pending logits view until cleanup/deinit.
         std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
         std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+        if (comptime @hasField(Request, "tp_led")) {
+            std.mem.swap(bool, &r.tp_led, &seat.req.tp_led);
+        }
     }
     seat.req.seat = @intCast(i);
     seat.req.model = null;
@@ -274,6 +277,9 @@ pub fn swapPark(
         std.mem.swap(Request, r, &seat.req);
         std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
         std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
+        if (comptime @hasField(Request, "tp_led")) {
+            std.mem.swap(bool, &r.tp_led, &seat.req.tp_led);
+        }
     }
     seat.req.seat = seat_idx;
     seat.req.model = null;

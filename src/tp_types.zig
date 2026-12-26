@@ -40,6 +40,12 @@ pub const validateGrainDivisible = slice_plan.validateGrainDivisible;
 pub const Op = rpc.Op;
 pub const Book = rpc.Book;
 pub const Header = rpc.Header;
+pub const TpReqId = rpc.TpReqId;
+pub const GroupSlot = rpc.GroupSlot;
+pub const GroupRoundStamp = rpc.GroupRoundStamp;
+pub const ForwardRowSeg = rpc.ForwardRowSeg;
+pub const PrefillOpts = rpc.PrefillOpts;
+pub const RestoreStateOpts = rpc.RestoreStateOpts;
 pub const MediaMeta = rpc.MediaMeta;
 pub const FinishGroupEntry = rpc.FinishGroupEntry;
 pub const RestoreSub = rpc.RestoreSub;
@@ -47,6 +53,8 @@ pub const SnapRestoreMsg = rpc.SnapRestoreMsg;
 pub const TpRpcMsg = rpc.TpRpcMsg;
 pub const GroupVerifyGuard = rpc.GroupVerifyGuard;
 pub const FollowerContract = rpc.FollowerContract;
+pub const CoolerFollowerOps = rpc.CoolerFollowerOps;
+pub const CoolerFollower = rpc.CoolerFollower;
 pub const packU64 = rpc.packU64;
 pub const unpackU64 = rpc.unpackU64;
 pub const OnLostFn = cells.OnLostFn;
@@ -501,6 +509,159 @@ pub fn abortWarm() void {
 pub fn runFollower(allocator: std.mem.Allocator, fc: FollowerContract, stop_on_warm: bool) !void {
     return call_mod.call("tp_runFollower", .{ allocator, &fc, stop_on_warm });
 }
+
+/// Shared Cooler TP follower gateway executed inside `expert_io_tp.o` (`Hy4Follower` / `Qwen4Follower`).
+pub fn runCoolerFollower(allocator: std.mem.Allocator, ctx: *anyopaque, ops: CoolerFollowerOps, stop_on_warm: bool) !void {
+    return call_mod.call("tp_runCoolerFollower", .{ allocator, ctx, &ops, stop_on_warm });
+}
+
+/// Mandatory single typed Leader RPC Gateway (all heavy wire execution lives in `expert_io_tp.o`).
+/// Enforced across all arch folders (`src/{dsv41,mistral5,qwen4,hy4flash}/*`) via `scripts/unit_closure.py`.
+pub const leader = struct {
+    fn guardDropCb(_: ?*anyopaque, rid: TpReqId, is_batch: bool) void {
+        if (is_batch) {
+            call_mod.call("tp_leaderDropOpenRound", .{});
+        } else {
+            dropGroup(rid) catch {};
+        }
+    }
+
+    fn guardFinishCb(
+        _: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        entries: []const FinishGroupEntry,
+        flags: u32,
+        stamp: GroupRoundStamp,
+    ) anyerror!void {
+        return call_mod.call("tp_leaderFinishGroupWithStamp", .{ allocator, entries, flags, stamp });
+    }
+
+    pub fn prefill(opts: PrefillOpts, payload: []const u32) !void {
+        return call_mod.call("tp_leaderPrefill", .{ &opts, payload });
+    }
+
+    pub fn verify(rid: TpReqId, ids: []const u32, flags: u32) !void {
+        return call_mod.call("tp_leaderVerify", .{ rid, ids, flags });
+    }
+
+    pub fn forwardRows(count: u32, flags: u32, payload: []const u32) !void {
+        return call_mod.call("tp_leaderForwardRows", .{ count, flags, payload });
+    }
+
+    pub fn forwardRowsSegs(allocator: std.mem.Allocator, segs: []const ForwardRowSeg, flags: u32) !void {
+        return call_mod.call("tp_leaderForwardRowsSegs", .{ allocator, segs, flags });
+    }
+
+    pub fn beginGroupVerify(rid: TpReqId, rows: u32, payload: []const u32) !GroupVerifyGuard {
+        const stamp = try call_mod.call("tp_leaderBeginGroup", .{ rid, rows, payload });
+        return GroupVerifyGuard.armedLeader(stamp, rid, false, null, guardDropCb, null, guardFinishCb);
+    }
+
+    pub fn beginGroupVerifyBatch(slots: []const GroupSlot, payloads: ?[]const []const u32) !GroupVerifyGuard {
+        if (slots.len == 0 or slots.len > rpc.max_group_slots) return error.SushiTpInvalidPayload;
+        if (payloads) |ps| if (ps.len != slots.len) return error.SushiTpInvalidPayload;
+        var opened: usize = 0;
+        errdefer {
+            var i: usize = opened;
+            while (i > 0) {
+                i -= 1;
+                dropGroup(slots[i].rid) catch {};
+            }
+        }
+        var last_stamp: GroupRoundStamp = .none;
+        for (slots, 0..) |s, i| {
+            const p: []const u32 = if (payloads) |ps| ps[i] else &.{};
+            last_stamp = try call_mod.call("tp_leaderBeginGroup", .{ s.rid, s.width, p });
+            opened = i + 1;
+        }
+        return GroupVerifyGuard.armedLeader(last_stamp, slots[0].rid, true, null, guardDropCb, null, guardFinishCb);
+    }
+
+    pub fn dropGroup(rid: TpReqId) !void {
+        return call_mod.call("tp_leaderDropGroup", .{rid});
+    }
+
+    pub fn finishGroup(allocator: std.mem.Allocator, entries: []const FinishGroupEntry, flags: u32) !void {
+        return call_mod.call("tp_leaderFinishGroup", .{ allocator, entries, flags });
+    }
+
+    pub fn dropReq(rid: TpReqId) void {
+        if (!rid.isValid() or !canLeadLive()) return;
+        call_mod.call("tp_leaderDropReq", .{rid});
+    }
+
+    pub fn reserveReq(rid: TpReqId, pos: u32, goal: u32, payload: []const u32) !void {
+        return call_mod.call("tp_leaderReserveReq", .{ rid, pos, goal, payload });
+    }
+
+    pub fn restoreState(opts: RestoreStateOpts, payload: []const u32) !void {
+        return call_mod.call("tp_leaderRestoreState", .{ &opts, payload });
+    }
+
+    pub fn end(rid: TpReqId, accepted: u32) !void {
+        return call_mod.call("tp_leaderEnd", .{ rid, accepted });
+    }
+
+    pub fn warm(arg: u32) !void {
+        return call_mod.call("tp_leaderWarm", .{arg});
+    }
+
+    pub fn resetCache() !void {
+        return call_mod.call("tp_leaderResetCache", .{});
+    }
+
+    pub fn shutdown() !void {
+        return call_mod.call("tp_leaderShutdown", .{});
+    }
+
+    pub fn snapRestore(rid: TpReqId, cp_snap: EpochedSnapId, rows_snap: EpochedSnapId) !void {
+        return call_mod.call("tp_leaderSnapRestore", .{ rid, cp_snap, rows_snap });
+    }
+
+    pub fn snapLean(snap: EpochedSnapId) !void {
+        return call_mod.call("tp_leaderSnapLean", .{snap});
+    }
+
+    pub fn snapFree(snap: EpochedSnapId) !void {
+        return call_mod.call("tp_leaderSnapFree", .{snap});
+    }
+
+    /// Returns true iff `Spec` declares `pub const drafter_locality = .tp_sharded`.
+    pub fn allowsShardedDrafter(comptime Spec: type) bool {
+        if (!@hasDecl(Spec, "drafter_locality")) return false;
+        if (@TypeOf(Spec.drafter_locality) != Locality) return false;
+        return Spec.drafter_locality == .tp_sharded;
+    }
+
+    /// Zero-size comptime-gated drafter RPC handle. Calling `shardedDrafter(Spec)` on any model with
+    /// `Spec.drafter_locality != .tp_sharded` (`mistral5`, `hy4flash`, `qwen4`) is a hard `@compileError`.
+    pub fn ShardedDrafter(comptime Spec: type) type {
+        comptime {
+            if (!@hasDecl(Spec, "drafter_locality")) {
+                @compileError("TP LeaderGateway: " ++ @typeName(Spec) ++ " missing `pub const drafter_locality: Locality`");
+            }
+            if (@TypeOf(Spec.drafter_locality) != Locality) {
+                @compileError("TP LeaderGateway: " ++ @typeName(Spec) ++ ".drafter_locality must have type `tp.Locality`");
+            }
+            if (Spec.drafter_locality != .tp_sharded) {
+                @compileError("TP LeaderGateway: " ++ @typeName(Spec) ++ " has `drafter_locality = ." ++ @tagName(Spec.drafter_locality) ++ "` — `.draft`/`.draft_batch` RPCs are forbidden for rank-0-local drafters");
+            }
+        }
+        return struct {
+            pub fn draft(_: @This(), rid: TpReqId, rows: u32, flags: u32, strength_bits: u32, payload: []const u32) !void {
+                return call_mod.call("tp_leaderDraft", .{ rid, rows, flags, strength_bits, payload });
+            }
+
+            pub fn draftBatch(_: @This(), count: u32, flags: u32, payload: []const u32) !void {
+                return call_mod.call("tp_leaderDraftBatch", .{ count, flags, payload });
+            }
+        };
+    }
+
+    pub inline fn shardedDrafter(comptime Spec: type) ShardedDrafter(Spec) {
+        return .{};
+    }
+};
 
 pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Header {
     return call_mod.call("tp_follow", .{ allocator, out_body });

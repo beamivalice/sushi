@@ -1062,6 +1062,7 @@ test "mistral5 requestBill excludes max_tokens from prefill width and prefillScr
 
 test "mistral5 TpModelSpec wireGeometry validates Nano/Flash against 16 KiB Bucket 0 and tpConfigDigest hashes drafterOn + SUSHI_M5 envs" {
     const t = std.testing;
+    try t.expect(!(comptime tp.leader.allowsShardedDrafter(TpModelSpec)));
     const c_env = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;

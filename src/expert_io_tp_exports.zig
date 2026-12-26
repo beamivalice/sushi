@@ -261,6 +261,94 @@ pub const Impl = struct {
         return tp.runFollower(allocator, fc.*, stop_on_warm);
     }
 
+    pub fn tp_runCoolerFollower(allocator: std.mem.Allocator, ctx: *anyopaque, ops: *const rpc_types.CoolerFollowerOps, stop_on_warm: bool) anyerror!void {
+        return tp.runCoolerFollower(allocator, ctx, ops.*, stop_on_warm);
+    }
+
+    pub fn tp_leaderPrefill(opts: *const rpc_types.PrefillOpts, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().prefill(opts.*, payload);
+    }
+
+    pub fn tp_leaderVerify(rid: rpc_types.TpReqId, ids: []const u32, flags: u32) anyerror!void {
+        return tp.leader_gateway.live().verify(rid, ids, flags);
+    }
+
+    pub fn tp_leaderForwardRows(count: u32, flags: u32, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().forwardRows(count, flags, payload);
+    }
+
+    pub fn tp_leaderForwardRowsSegs(allocator: std.mem.Allocator, segs: []const rpc_types.ForwardRowSeg, flags: u32) anyerror!void {
+        return tp.leader_gateway.live().forwardRowsSegs(allocator, segs, flags);
+    }
+
+    pub fn tp_leaderBeginGroup(rid: rpc_types.TpReqId, rows: u32, payload: []const u32) anyerror!rpc_types.GroupRoundStamp {
+        return tp.leader_gateway.live().beginGroupVerifyRaw(rid, rows, payload);
+    }
+
+    pub fn tp_leaderDropGroup(rid: rpc_types.TpReqId) anyerror!void {
+        return tp.leader_gateway.live().dropGroup(rid);
+    }
+
+    pub fn tp_leaderDropOpenRound() void {
+        tp.leader_gateway.live().dropOpenRound();
+    }
+
+    pub fn tp_leaderFinishGroup(allocator: std.mem.Allocator, entries: []const rpc_types.FinishGroupEntry, flags: u32) anyerror!void {
+        return tp.leader_gateway.live().finishGroup(allocator, entries, flags);
+    }
+
+    pub fn tp_leaderFinishGroupWithStamp(allocator: std.mem.Allocator, entries: []const rpc_types.FinishGroupEntry, flags: u32, stamp: rpc_types.GroupRoundStamp) anyerror!void {
+        return tp.leader_gateway.live().finishGroupWithStamp(allocator, entries, flags, stamp);
+    }
+
+    pub fn tp_leaderDropReq(rid: rpc_types.TpReqId) void {
+        tp.leader_gateway.live().dropReq(rid);
+    }
+
+    pub fn tp_leaderReserveReq(rid: rpc_types.TpReqId, pos: u32, goal: u32, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().reserveReq(rid, pos, goal, payload);
+    }
+
+    pub fn tp_leaderRestoreState(opts: *const rpc_types.RestoreStateOpts, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().restoreState(opts.*, payload);
+    }
+
+    pub fn tp_leaderEnd(rid: rpc_types.TpReqId, accepted: u32) anyerror!void {
+        return tp.leader_gateway.live().end(rid, accepted);
+    }
+
+    pub fn tp_leaderWarm(arg: u32) anyerror!void {
+        return tp.leader_gateway.live().warm(arg);
+    }
+
+    pub fn tp_leaderResetCache() anyerror!void {
+        return tp.leader_gateway.live().resetCache();
+    }
+
+    pub fn tp_leaderShutdown() anyerror!void {
+        return tp.leader_gateway.live().shutdown();
+    }
+
+    pub fn tp_leaderSnapRestore(rid: rpc_types.TpReqId, cp_snap: rpc_types.EpochedSnapId, rows_snap: rpc_types.EpochedSnapId) anyerror!void {
+        return tp.leader_gateway.live().snapRestore(rid, cp_snap, rows_snap);
+    }
+
+    pub fn tp_leaderSnapLean(snap: rpc_types.EpochedSnapId) anyerror!void {
+        return tp.leader_gateway.live().snapLean(snap);
+    }
+
+    pub fn tp_leaderSnapFree(snap: rpc_types.EpochedSnapId) anyerror!void {
+        return tp.leader_gateway.live().snapFree(snap);
+    }
+
+    pub fn tp_leaderDraft(rid: rpc_types.TpReqId, rows: u32, flags: u32, strength_bits: u32, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().draftUnchecked(rid, rows, flags, strength_bits, payload);
+    }
+
+    pub fn tp_leaderDraftBatch(count: u32, flags: u32, payload: []const u32) anyerror!void {
+        return tp.leader_gateway.live().draftBatchUnchecked(count, flags, payload);
+    }
+
     // ── Expert I/O ─────────────────────────────────────────────────────────
     pub fn eio_applyReadHints(fd: std.c.fd_t, nocache: bool, readahead_off: bool) void {
         expert_io.applyReadHints(fd, .{ .nocache = nocache, .readahead_off = readahead_off });

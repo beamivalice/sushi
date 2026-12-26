@@ -153,7 +153,7 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) void {
         if (self.tp_led and !self.is_own) {
-            tp.leadDropReq(@intFromPtr(self));
+            tp.leader.dropReq(tp.TpReqId.fromPtr(self));
             self.tp_led = false;
         }
         self.reset();

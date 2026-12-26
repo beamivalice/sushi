@@ -23,6 +23,7 @@ pub const contract = @import("tp/contract.zig");
 pub const snap_mirror = @import("tp/snap_mirror.zig");
 pub const rpc = @import("tp/rpc.zig");
 pub const follower_gateway = @import("tp/follower_gateway.zig");
+pub const leader_gateway = @import("tp/leader_gateway.zig");
 pub const codec_slice = @import("tp/codec_slice.zig");
 
 pub const TpWorld = contract.TpWorld;
@@ -45,7 +46,15 @@ pub const GatheredBytes = jaccl.GatheredBytes;
 pub const Op = rpc.Op;
 pub const Book = rpc.Book;
 pub const Header = rpc.Header;
+pub const TpReqId = rpc.TpReqId;
+pub const GroupSlot = rpc.GroupSlot;
+pub const GroupRoundStamp = rpc.GroupRoundStamp;
+pub const ForwardRowSeg = rpc.ForwardRowSeg;
+pub const PrefillOpts = rpc.PrefillOpts;
+pub const RestoreStateOpts = rpc.RestoreStateOpts;
 pub const FollowerContract = rpc.FollowerContract;
+pub const CoolerFollowerOps = rpc.CoolerFollowerOps;
+pub const CoolerFollower = rpc.CoolerFollower;
 pub const FinishGroupEntry = rpc.FinishGroupEntry;
 pub const GroupVerifyGuard = rpc.GroupVerifyGuard;
 pub const TpRpcMsg = rpc.TpRpcMsg;
@@ -878,6 +887,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     @atomicStore(u32, &shared().size, rs.size, .release);
     shared().planned_size = rs.size;
     shared().lead_tid = std.Thread.getCurrentId();
+    leader_gateway.resetLiveRoundState();
     _ = bumpSessionEpoch();
     transitionPhaseUnlessLeaving(switch (mode) {
         .cold_boot => .active,
@@ -1010,6 +1020,7 @@ fn takeDown() void {
     rt().stream_state.book.deinit(std.heap.c_allocator);
     rt().stream_state.book = .empty;
     rt().stream_state.seq = 0;
+    leader_gateway.resetLiveRoundState();
     resetLostState();
     _ = bumpSessionEpoch();
     shared().rank = 0;
@@ -1898,6 +1909,7 @@ pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
         rt().rdma_queue.wait_timeout_ns.store(cur, .release);
         if (rt().grp) |*g| g.setCollectiveTimeoutNs(@intCast(cur));
     };
+    if (op == .reset_cache or op == .shutdown) leader_gateway.resetLiveRoundState();
     try waitWorkerIdle();
     var hdr = hdr_in;
     hdr.op = @backingInt(op);
@@ -1939,6 +1951,11 @@ pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Head
 /// Mandatory single TP follower event loop entry point (owned by `expert_io_tp.o`).
 pub fn runFollower(allocator: std.mem.Allocator, fc: FollowerContract, stop_on_warm: bool) !void {
     return follower_gateway.runFollower(allocator, fc, stop_on_warm);
+}
+
+/// Shared Cooler TP follower event loop (owned by `expert_io_tp.o`).
+pub fn runCoolerFollower(allocator: std.mem.Allocator, ctx: *anyopaque, ops: CoolerFollowerOps, stop_on_warm: bool) !void {
+    return follower_gateway.runCoolerFollower(allocator, ctx, ops, stop_on_warm);
 }
 
 test "tp: dryOn sum and allGather record host asks and split passes without hardware" {

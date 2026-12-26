@@ -20,12 +20,109 @@ const expectError = @import("../test_expect.zig").expectError;
 pub const Op = rpc_types.Op;
 pub const Book = rpc_types.Book;
 pub const Header = rpc_types.Header;
+pub const TpReqId = rpc_types.TpReqId;
+pub const GroupSlot = rpc_types.GroupSlot;
+pub const GroupRoundStamp = rpc_types.GroupRoundStamp;
 pub const MediaMeta = rpc_types.MediaMeta;
 pub const FinishGroupEntry = rpc_types.FinishGroupEntry;
 pub const RestoreSub = rpc_types.RestoreSub;
 pub const FollowerContract = rpc_types.FollowerContract;
+pub const CoolerFollowerOps = rpc_types.CoolerFollowerOps;
+pub const CoolerFollower = rpc_types.CoolerFollower;
 pub const TpSessionEpoch = contract.TpSessionEpoch;
 pub const EpochedSnapId = contract.EpochedSnapId;
+
+/// Follower-side lockstep tracker for grouped verification rounds (`.begin_group` -> `.finish_group`).
+/// Validates `(round_seq, slots_hash)` and slot membership/width bounds before invoking `on_finish_group`,
+/// returning `error.SushiTpRoundMismatch` immediately if leader and follower drifted by even 1 slot or 1 token.
+pub const OpenGroupTracker = struct {
+    active: bool = false,
+    round_seq: u32 = 0,
+    actual_slots_hash: u32 = 0,
+    slots: [rpc_types.max_group_slots]GroupSlot = undefined,
+    slots_len: usize = 0,
+
+    pub fn reset(self: *OpenGroupTracker) void {
+        self.active = false;
+        self.round_seq = 0;
+        self.actual_slots_hash = 0;
+        self.slots_len = 0;
+    }
+
+    pub fn onBeginGroup(
+        self: *OpenGroupTracker,
+        stamp: GroupRoundStamp,
+        rid: TpReqId,
+        width: u32,
+    ) error{ SushiTpInvalidPayload, SushiTpRoundMismatch }!void {
+        if (width == 0) return error.SushiTpInvalidPayload;
+        if (self.slots_len >= self.slots.len) return error.SushiTpRoundMismatch;
+        for (self.slots[0..self.slots_len]) |s| {
+            if (s.rid == rid) return error.SushiTpRoundMismatch;
+        }
+        if (stamp.isStamped()) {
+            if (self.active) {
+                if (self.round_seq != stamp.round_seq) return error.SushiTpRoundMismatch;
+            } else {
+                if (self.slots_len != 0) return error.SushiTpRoundMismatch;
+                self.active = true;
+                self.round_seq = stamp.round_seq;
+            }
+        } else if (self.active) {
+            return error.SushiTpRoundMismatch;
+        }
+        self.slots[self.slots_len] = .{ .rid = rid, .width = width };
+        self.slots_len += 1;
+        self.actual_slots_hash +%= rpc_types.hashGroupSlot(rid, width);
+        if (stamp.isStamped() and self.actual_slots_hash != stamp.slots_hash) {
+            self.onDropGroup(rid);
+            return error.SushiTpRoundMismatch;
+        }
+    }
+
+    pub fn onDropGroup(self: *OpenGroupTracker, rid: TpReqId) void {
+        for (self.slots[0..self.slots_len], 0..) |s, i| {
+            if (s.rid == rid) {
+                self.actual_slots_hash -%= rpc_types.hashGroupSlot(s.rid, s.width);
+                self.slots_len -= 1;
+                if (i < self.slots_len) self.slots[i] = self.slots[self.slots_len];
+                if (self.slots_len == 0) self.reset();
+                return;
+            }
+        }
+    }
+
+    pub fn validateAndConsumeFinish(
+        self: *OpenGroupTracker,
+        fin_stamp: GroupRoundStamp,
+        entries: []const FinishGroupEntry,
+    ) error{SushiTpRoundMismatch}!void {
+        if (fin_stamp.isStamped()) {
+            if (!self.active) return error.SushiTpRoundMismatch;
+            if (self.round_seq != fin_stamp.round_seq) return error.SushiTpRoundMismatch;
+            if (self.actual_slots_hash != fin_stamp.slots_hash) return error.SushiTpRoundMismatch;
+            if (entries.len != self.slots_len) return error.SushiTpRoundMismatch;
+            var matched: [rpc_types.max_group_slots]bool = @splat(false);
+            for (entries) |e| {
+                const erid = e.reqHandle();
+                var found = false;
+                for (self.slots[0..self.slots_len], 0..) |s, i| {
+                    if (s.rid == erid) {
+                        if (matched[i] or e.accepted >= s.width) return error.SushiTpRoundMismatch;
+                        matched[i] = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return error.SushiTpRoundMismatch;
+            }
+            self.reset();
+            return;
+        }
+        if (self.active) return error.SushiTpRoundMismatch;
+        self.reset();
+    }
+};
 
 /// RAII guard that forces `tp.setSuppressLead(true)` for the duration of a follower loop
 /// and unconditionally restores the previous suppression state on exit or error.
@@ -72,6 +169,27 @@ pub fn runFollower(gpa: std.mem.Allocator, fc: FollowerContract, stop_on_warm: b
     }, fc, stop_on_warm);
 }
 
+/// Runs the shared `CoolerFollower` loop inside `expert_io_tp.o` against live `tp.follow`
+/// (shared by `Hy4Follower`, `Qwen4Follower`, and any future `CoolerArchKit` model).
+pub fn runCoolerFollower(gpa: std.mem.Allocator, ctx: *anyopaque, ops: CoolerFollowerOps, stop_on_warm: bool) !void {
+    var follower: CoolerFollower = .{ .gpa = gpa, .ctx = ctx, .ops = ops };
+    defer follower.deinit();
+    try runFollower(gpa, FollowerContract.from(CoolerFollower, &follower), stop_on_warm);
+}
+
+/// Transport-injectable `CoolerFollower` loop for loopback and pure-host tests.
+pub fn runCoolerFollowerWith(
+    gpa: std.mem.Allocator,
+    src: FollowSource,
+    ctx: *anyopaque,
+    ops: CoolerFollowerOps,
+    stop_on_warm: bool,
+) !void {
+    var follower: CoolerFollower = .{ .gpa = gpa, .ctx = ctx, .ops = ops };
+    defer follower.deinit();
+    try runFollowerWith(gpa, src, FollowerContract.from(CoolerFollower, &follower), stop_on_warm);
+}
+
 /// Transport-injectable core of the mandatory follower gateway (used by `runFollower` and host tests).
 pub fn runFollowerWith(
     gpa: std.mem.Allocator,
@@ -88,6 +206,8 @@ pub fn runFollowerWith(
     var fg_stack: [64]FinishGroupEntry = undefined;
     var fg_heap: std.ArrayList(FinishGroupEntry) = .empty;
     defer fg_heap.deinit(gpa);
+
+    var open_group: OpenGroupTracker = .{};
 
     while (true) {
         const hdr = try src.next(src.ctx, gpa, &body);
@@ -139,6 +259,7 @@ pub fn runFollowerWith(
                 if (stop_on_warm) return;
             },
             .reset_cache => {
+                open_group.reset();
                 try fc.on_reset_cache(fc.ctx);
             },
             .prefill => {
@@ -153,6 +274,7 @@ pub fn runFollowerWith(
                 try fc.on_forward_rows(fc.ctx, hdr, payload);
             },
             .drop_req => {
+                open_group.onDropGroup(hdr.reqHandle());
                 fc.on_drop_req(fc.ctx, hdr.reqId());
             },
             .end => {
@@ -161,10 +283,13 @@ pub fn runFollowerWith(
             },
             .begin_group => {
                 const cb = fc.on_begin_group orelse return error.SushiTpUnsupportedOp;
+                try open_group.onBeginGroup(hdr.groupRound(), hdr.reqHandle(), hdr.rows);
+                errdefer open_group.onDropGroup(hdr.reqHandle());
                 try cb(fc.ctx, hdr, hdr.reqId(), payload);
             },
             .drop_group => {
                 const cb = fc.on_drop_group orelse return error.SushiTpUnsupportedOp;
+                open_group.onDropGroup(hdr.reqHandle());
                 cb(fc.ctx, hdr.reqId());
             },
             .finish_group => {
@@ -180,6 +305,7 @@ pub fn runFollowerWith(
                     break :blk fg_heap.items;
                 };
                 _ = try rpc_types.decodeFinishGroup(payload, entries);
+                try open_group.validateAndConsumeFinish(hdr.groupRound(), entries);
                 try cb(fc.ctx, entries, hdr.flags);
             },
             .draft => {

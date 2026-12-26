@@ -366,6 +366,7 @@ EXPERT_IO_TP_IMPL_FILES = (
     "src/tp.zig",
     "src/tp/rpc.zig",
     "src/tp/follower_gateway.zig",
+    "src/tp/leader_gateway.zig",
     "src/tp/jaccl.zig",
     "src/tp/jaccl/common.zig",
     "src/tp/jaccl/mesh.zig",
@@ -1755,52 +1756,30 @@ def check_bento_dag():
 
 
 RAW_TP_FOLLOW_RE = re.compile(r"\b[A-Za-z0-9_]*tp[A-Za-z0-9_]*\.follow\s*\(")
+RAW_TP_LEAD_RE = re.compile(r"\b[A-Za-z0-9_]*tp[A-Za-z0-9_]*\.(?:lead|leadMsg|leadFinishGroup|leadDropReq)\s*\(")
 
 
-def find_raw_tp_follow_calls(src):
-    """Return 1-based line numbers of real `tp.follow(` calls outside comments and string/char literals."""
+def _find_regex_calls(src, pattern):
+    """Return 1-based line numbers of real code matches outside comments and string/char literals."""
     cleaned = strip_line_comments(src)
     hits = []
     for line_no, line in enumerate(cleaned.splitlines(), 1):
         # Zig multiline string literals (`\\...`) cannot contain code calls.
         if line.lstrip().startswith("\\\\"):
             continue
-        # Mask string/char literal contents with spaces so literal text cannot trigger false positives.
-        buf = []
-        in_str = False
-        in_char = False
-        esc = False
-        for ch in line:
-            if esc:
-                esc = False
-                buf.append(" ")
-                continue
-            if ch == "\\" and (in_str or in_char):
-                esc = True
-                buf.append(" ")
-                continue
-            if in_char:
-                if ch == "'":
-                    in_char = False
-                buf.append(" ")
-                continue
-            if in_str:
-                if ch == '"':
-                    in_str = False
-                buf.append(" ")
-                continue
-            if ch == "'":
-                in_char = True
-                buf.append(" ")
-                continue
-            if ch == '"':
-                in_str = True
-                buf.append(" ")
-                continue
-            buf.append(ch)
-        if RAW_TP_FOLLOW_RE.search("".join(buf)):
+        if pattern.search(_mask_strings_and_chars(line)):
             hits.append(line_no)
     return hits
+
+
+def find_raw_tp_follow_calls(src):
+    """Return 1-based line numbers of real `tp.follow(` calls outside comments and string/char literals."""
+    return _find_regex_calls(src, RAW_TP_FOLLOW_RE)
+
+
+def find_raw_tp_lead_calls(src):
+    """Return 1-based line numbers of real `tp.lead(` / `tp.leadMsg(` calls outside comments and string/char literals."""
+    return _find_regex_calls(src, RAW_TP_LEAD_RE)
 
 
 SLICE_PLAN_FORBIDDEN_ARCH_TOKENS = (
@@ -1933,6 +1912,10 @@ def check_arch_tp_gateway():
                 violations.append(
                     f"{p}:{line_no}: forbidden direct `tp.follow(` in arch file — connect via `tp.runFollower(FollowerContract)`"
                 )
+            for line_no in find_raw_tp_lead_calls(raw):
+                violations.append(
+                    f"{p}:{line_no}: forbidden direct `tp.lead(` in arch file — broadcast exclusively via `tp.leader.*`"
+                )
         violations.extend(find_tp_arch_token_forgeries(p, raw))
 
     slice_plan_path = "src/tp/slice_plan.zig"
@@ -1966,10 +1949,16 @@ def run_self_test():
     assert extract_imports_from_source('const msg = "bad @import(\\"qwen4/arch.zig\\") and \'@import(\\"x.zig\\")\'";\n') == []
     # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
     assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
-    # 5. Raw `tp.follow(` detector catches real/aliased calls and ignores comments/strings/multiline/runFollower.
+    # 5. Raw `tp.follow(` and `tp.lead(` detectors catch real/aliased calls and ignore comments/strings/multiline/gateways.
     assert find_raw_tp_follow_calls('const h = try tp.follow(gpa, &body);\n') == [1]
     assert find_raw_tp_follow_calls('const h = try tp_types.follow(gpa, &body);\n') == [1]
     assert find_raw_tp_follow_calls('// try tp.follow(gpa, &body);\nconst s = "tp.follow(x)";\n    \\\\tp.follow(x)\ntry tp.runFollower(gpa, fc, false);\n') == []
+    assert find_raw_tp_lead_calls('try tp.lead(.prefill, .{}, body);\n') == [1]
+    assert find_raw_tp_lead_calls('try tp_types.lead(.verify, hdr, ids);\n') == [1]
+    assert find_raw_tp_lead_calls('try tp.leadMsg(gpa, msg);\n') == [1]
+    assert find_raw_tp_lead_calls('try tp.leadFinishGroup(gpa, entries, 0);\n') == [1]
+    assert find_raw_tp_lead_calls('tp.leadDropReq(rid);\n') == [1]
+    assert find_raw_tp_lead_calls('// try tp.lead(.end, .{}, &.{});\nconst s = "tp.lead(x)";\n    \\\\tp.lead(x)\ntry tp.leader.prefill(.{}, body);\ntry m5_tp.leadVerify(m, r, ids);\n') == []
     # 5b. slice_plan.zig must contain zero hardcoded DS4.1 tensor names.
     assert find_slice_plan_arch_leaks('if (eql(name, "layers.0.attn.wq_b.trellis")) return null;\n') == [(1, "wq_b")]
     assert find_slice_plan_arch_leaks('const m = "mlp.switch_mlp.";\n') == [(1, "switch_mlp")]
