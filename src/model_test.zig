@@ -2449,6 +2449,15 @@ test "ModelConfig.expertCacheBias: unified delta scale, typed BiasLayoutKey -cbi
             try t.expect(cfg.expertCacheBiasAuto());
             try t.expectEqual(pv.p == .auto, cfg.expertCacheBiasAdaptive());
         }
+        // Negative-zero `-0.0` normalizes cleanly to `.off` (never emits `-cbias3-r80000000`).
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = -0.0 };
+        try t.expect(cfg.expertCacheBiasKey().eql(.off));
+        try t.expectEqual(@as(f32, 0), cfg.expertCacheBiasLayoutKey());
+        // `SUSHI_BIAS_PROFILE` digest isolates env-profiled boots from exact, raw, presets, auto, and other profiles.
+        const env_h1 = ModelConfig.envBiasProfileHash(&.{ 0.70, 1.20 }).?;
+        const env_h2 = ModelConfig.envBiasProfileHash(&.{ 0.70, 0.20 }).?;
+        try t.expect(env_h1 != env_h2);
+        try t.expectEqual(@as(?u64, null), ModelConfig.envBiasProfileHash(&.{ 0.0, -0.0 }));
         // Typed BiasLayoutKey + `-cbias3-` suffix injectivity across off, all 5 presets, auto, and same-value raw.
         model_settings_mod.shared().expert_cache_bias_flag = .off;
         try t.expect(cfg.expertCacheBiasKey().eql(.off));
@@ -2549,6 +2558,31 @@ test "ModelConfig.expertCacheBias: unified delta scale, typed BiasLayoutKey -cbi
         // pick_tolerance > 0 suppresses Mistral 5 cache bias key.
         @import("expert_plan.zig").shared().pick_tolerance = 0.25;
         try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
+        @import("expert_plan.zig").shared().pick_tolerance = 0;
+        // `SUSHI_BIAS_PROFILE` with `--expert-cache-bias off` isolates Mistral 5 (and Hy4 via prefix_controller)
+        // into `-cbias3-env<hex16>` instead of poisoning exact lossless prefix caches.
+        var env_tmp = t.tmpDir(.{});
+        defer env_tmp.cleanup();
+        try env_tmp.dir.writeFile(t.io, .{ .sub_path = "bias_prof.txt", .data = "0.25 0.75\n" });
+        var env_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const env_dir = env_dir_buf[0..try env_tmp.dir.realPath(t.io, &env_dir_buf)];
+        var env_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const env_path = try std.fmt.bufPrintZ(&env_path_buf, "{s}/bias_prof.txt", .{env_dir});
+        const c_env = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        try t.expectEqual(@as(c_int, 0), c_env.setenv("SUSHI_BIAS_PROFILE", env_path.ptr, 1));
+        defer _ = c_env.unsetenv("SUSHI_BIAS_PROFILE");
+        model_settings_mod.shared().expert_cache_bias_flag = .off;
+        const m5_env = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
+        defer t.allocator.free(m5_env);
+        try t.expect(std.mem.startsWith(u8, m5_env, "mistral5-gdp-dsa-v3-cbias3-env"));
+        // Even with `--expert-cache-bias medium`, `SUSHI_BIAS_PROFILE` dominates and produces the identical env key.
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
+        const m5_env_med = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
+        defer t.allocator.free(m5_env_med);
+        try t.expectEqualStrings(m5_env, m5_env_med);
     }
 }
 

@@ -1262,7 +1262,7 @@ pub const EnvelopeStreaming = struct {
     /// (`isEnvLocked()` with a positive per-layer delta).
     pub fn engineBiasActive(engine: ?*const @import("../expert_stream_types.zig").Engine) bool {
         const e = engine orelse return false;
-        if (e.cache_bias > 0) return true;
+        if (e.cache_bias > 0 or e.bias_ctrl.target_delta > 0) return true;
         if (e.bias_ctrl.isEnvLocked()) {
             if (e.cache_bias_per_layer) |pl| {
                 for (pl) |v| if (v > 0) return true;
@@ -2171,6 +2171,21 @@ test "pipelines: stqDecodeCode, beginEnvelopeDigest, and hashStruct distinguish 
         var zero_prof = [_]f32{ 0.0, 0.0 };
         eng.cache_bias_per_layer = &zero_prof;
         try t.expectEqual(EnvelopeStreaming.bias_mode_off, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        // `-0.0` normalizes to off, and `bias_ctrl.target_delta > 0` activates even with `cache_bias == 0`.
+        eng.bias_ctrl.env_profile_locked = false;
+        eng.cache_bias_per_layer = null;
+        eng.cache_bias = -0.0;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_off, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        eng.bias_ctrl.target_delta = 0.20;
+        try t.expectEqual(EnvelopeStreaming.bias_mode_unified_norm_v1, EnvelopeStreaming.fromEngine(true, &eng).cache_bias_mode);
+        // Padding-byte invariance: pre-filling backing storage with 0x00 vs 0xFF must hash identically.
+        var raw0: [@sizeOf(SampleInput)]u8 align(@alignOf(SampleInput)) = @splat(0x00);
+        var raw1: [@sizeOf(SampleInput)]u8 align(@alignOf(SampleInput)) = @splat(0xFF);
+        const p0: *SampleInput = @ptrCast(&raw0);
+        const p1: *SampleInput = @ptrCast(&raw1);
+        p0.* = base;
+        p1.* = base;
+        try t.expectEqualSlices(u8, &digestOf(key, p0.*), &digestOf(key, p1.*));
     }
 
     var s_kv = base;

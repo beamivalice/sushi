@@ -3208,6 +3208,13 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.cache_bias = 0;
+    eng.cache_bias_per_layer = null;
+    eng.bias_ctrl = .{
+        .allocator = t.allocator,
+        .layers = 2,
+        .experts = 64,
+        .score_kind = .pre_softmax_logit,
+    };
     eng.borrow_from = std.math.maxInt(u16);
     xfm.expert_stream = &eng;
     const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('3') };
@@ -3219,6 +3226,19 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
+    // All positive deltas (`verylow`..`max`) share `cache_bias_mode = 1` (zero reseal).
+    eng.cache_bias = 0.20;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    eng.cache_bias = 2.00;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    // Locked `SUSHI_BIAS_PROFILE` with `cache_bias == 0` maps to `k_bias` too.
+    eng.cache_bias = 0;
+    var env_prof = [_]f32{ 0.3, 0.8 };
+    eng.bias_ctrl.env_profile_locked = true;
+    eng.cache_bias_per_layer = &env_prof;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    eng.bias_ctrl.env_profile_locked = false;
+    eng.cache_bias_per_layer = null;
 
     eng.cache_bias = 0;
     expert_plan.shared().pick_tolerance = 0.1;

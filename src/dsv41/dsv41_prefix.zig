@@ -806,7 +806,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const base_key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasKey(), tp_world_size, loop_key, m.kv_offload != null or offloadActiveFor(config, &m.cfg));
+    const base_key = try layoutKeyFull(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan_types.zig").shared().pick_tolerance, m.hc_mix_nax, config.expertCacheBiasKey(), config.activeEnvBiasProfileHash(allocator), tp_world_size, loop_key, m.kv_offload != null or offloadActiveFor(config, &m.cfg));
     const key = if (m.cfg.comp_i8) blk: {
         defer allocator.free(base_key);
         const qat_suffix: []const u8 = if (m.cfg.comp_i8_keep_fp4_qat) "-qat" else "";
@@ -838,6 +838,10 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
 /// `layoutKeyWithLoop` salted with KV-offload state: an offloaded boot's compact rows live in slabs, so its
 /// prefix entries never collide with an all-RAM boot's (`-kvoff2`: `.kvp` sidecars, comp divisor 0).
 pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: BiasLayoutKey, tp_world_size: u32, loop_key: LoopKey, kv_offload_on: bool) ![]u8 {
+    return layoutKeyFull(allocator, dspark, attn_nax, fused, dspark_exact, drop, pick_tolerance, hc_mix_nax, cache_bias, null, tp_world_size, loop_key, kv_offload_on);
+}
+
+fn layoutKeyFull(allocator: std.mem.Allocator, dspark: bool, attn_nax: bool, fused: bool, dspark_exact: bool, drop: ?*const expert_usage.Drop, pick_tolerance: f32, hc_mix_nax: bool, cache_bias: BiasLayoutKey, env_bias_hash: ?u64, tp_world_size: u32, loop_key: LoopKey, kv_offload_on: bool) ![]u8 {
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
@@ -847,9 +851,13 @@ pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn
     if (dspark and !dspark_exact) try key.appendSlice(allocator, "-dsparkinexact");
     if (drop) |d| try key.print(allocator, "-drop{d}-{x:0>16}", .{ d.n, d.digest() });
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
-    var bias_buf: [48]u8 = undefined;
-    const bias_suffix = try cache_bias.formatSuffix(&bias_buf);
-    if (bias_suffix.len > 0) try key.appendSlice(allocator, bias_suffix);
+    if (env_bias_hash) |eh| {
+        try key.print(allocator, "-cbias3-env{x:0>16}", .{eh});
+    } else {
+        var bias_buf: [48]u8 = undefined;
+        const bias_suffix = try cache_bias.formatSuffix(&bias_buf);
+        if (bias_suffix.len > 0) try key.appendSlice(allocator, bias_suffix);
+    }
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
     if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     if (loop_key.active()) {
@@ -1868,7 +1876,10 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     const k_auto = try layoutKey(a, false, true, true, true, null, 0, true, .{ .auto = @bitCast(@as(f32, 0.70)) }, 1);
     defer a.free(k_auto);
     try testing.expect(std.mem.indexOf(u8, k_auto, "-cbias3-a") != null);
-    const bias_keys = [_][]const u8{ full, k_raw, k_verylow, k_med, k_auto };
+    const k_env = try layoutKeyFull(a, false, true, true, true, null, 0, true, .off, @import("../model.zig").ModelConfig.envBiasProfileHash(&.{ 0.70, 1.20 }), 1, .{}, false);
+    defer a.free(k_env);
+    try testing.expect(std.mem.indexOf(u8, k_env, "-cbias3-env") != null);
+    const bias_keys = [_][]const u8{ full, k_raw, k_verylow, k_med, k_auto, k_env };
     for (bias_keys, 0..) |x, i| for (bias_keys[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 }
 

@@ -1193,6 +1193,35 @@ pub const ModelConfig = struct {
         return BiasLayoutKey.fromConfig(self);
     }
 
+    /// Deterministic non-zero 64-bit digest of a locked `SUSHI_BIAS_PROFILE` per-layer vector, or `null` when
+    /// no positive finite entry is present. Isolates env-profiled loads (`-cbias3-env<hex16>`) from exact
+    /// lossless caches, named presets, `auto`, raw scalars, and other env profiles.
+    pub fn envBiasProfileHash(values: []const f32) ?u64 {
+        var any_pos = false;
+        var h = std.hash.Wyhash.init(0x656e_7662_6961_7333); // "envbias3"
+        const len_u64: u64 = values.len;
+        h.update(std.mem.asBytes(&len_u64));
+        for (values) |v| {
+            const pos = std.math.isFinite(v) and v > 0.0;
+            if (pos) any_pos = true;
+            const norm: f32 = if (pos) v else 0.0;
+            const bits: u32 = @bitCast(norm);
+            h.update(std.mem.asBytes(&bits));
+        }
+        if (!any_pos) return null;
+        const out = h.final();
+        return if (out == 0) 1 else out;
+    }
+
+    /// Active `SUSHI_BIAS_PROFILE` digest for `self` when `traits.cache_bias == true` (1ns fast return when unset).
+    pub fn activeEnvBiasProfileHash(self: *const ModelConfig, allocator: std.mem.Allocator) ?u64 {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias) return null;
+        if (std.c.getenv("SUSHI_BIAS_PROFILE") == null) return null;
+        const prof = @import("expert_bias/controller.zig").parseEnvProfileFromEnv(allocator) orelse return null;
+        defer allocator.free(prof);
+        return envBiasProfileHash(prof);
+    }
+
     /// Legacy scalar discriminator retained for `settings_api.zig` / `mistral5/arch.zig` live-edit guards:
     /// 0 when bias is off or unsupported, `-bias` for named presets (`verylow|low|medium|high|max`),
     /// `-(bias + 4)` for `auto`, and `+bias` for raw float overrides.
