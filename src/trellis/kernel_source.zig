@@ -982,6 +982,44 @@ fn hostWeight(cw: u16, dec: exl3.Decode) u16 {
     return if (dec.hashMask(.{ .n = 40 })) |hm| exl3.decodeHashMask(cw, hm) else exl3.decodeCodeword(cw, dec.codebook);
 }
 
+test "exl3 PAIR1 ordered W18 GEMV matches circular bits at K2 and K4.125 through K5" {
+    try mlx.requireGpu();
+    // One dispatch covers all rates. Each SIMD group reads one independent tile.
+    const source = "#include <metal_stdlib>\nusing namespace metal;\n" ++ sources.kernel_helpers.ORDERED_W18_HELPERS ++
+        \\kernel void ordered_w18(const device uint *words [[buffer(0)]],
+        \\                        device uint2 *out [[buffer(1)]],
+        \\                        uint2 id [[thread_position_in_grid]]) {
+        \\  const uint N = id.y == 0u ? 32u : 64u + 2u * id.y;
+        \\  const uint tile = id.x / 32u;
+        \\  out[id.y * 512u + id.x] = trellis_ordered_w18(N, words + tile * (N / 2u), id.x % 32u).xy;
+        \\}
+    ;
+    const mk = try TestMetalKernel.compile(source, "ordered_w18", false);
+    defer mk.deinit();
+    var words: [16 * 40]u32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4655);
+    prng.random().bytes(std.mem.sliceAsBytes(&words));
+    var got: [9][16][32]u64 = undefined;
+    try mk.run(&.{std.mem.sliceAsBytes(&words)}, &.{std.mem.sliceAsBytes(&got)}, .{ 512, 9, 1 }, .{ 32, 1, 1 });
+    for (&got, 0..) |*tiles, r| {
+        const step: usize = if (r == 0) 16 else 32 + r;
+        const bits = 32 * step;
+        const width: usize = if (r == 0) 32 else 64;
+        for (tiles, 0..) |*lanes, tile| {
+            for (lanes, 0..) |actual, lane| {
+                const end = (lane + 1) * step;
+                var expected: u64 = 0;
+                for (0..width) |i| {
+                    const pos = (bits + end - width + i) % bits;
+                    const word = words[tile * step + pos / 32];
+                    expected = (expected << 1) | ((word >> @intCast(31 - pos % 32)) & 1);
+                }
+                try std.testing.expectEqual(expected, actual);
+            }
+        }
+    }
+}
+
 test "exl3 n40 NAX codewords and decoded weights are exact" {
     const specs = [_]MultiReaderSpec{
         .{ .n = 40, .reader = .nax, .cb = .mcg, .win = .w12, .raw = true },

@@ -11,6 +11,30 @@ pub const WINDOW_MACROS =
     \\
 ;
 
+/// Shared by the single-rate Metal reader and the GPU bit-exactness test.
+/// Every lane must read the same circular tile in physical SIMD lane order.
+pub const ORDERED_W18_HELPERS =
+    \\__attribute__((always_inline)) static inline uint trellis_fc_funnel(uint late, uint early, uint s) {
+    \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
+    \\}
+    \\__attribute__((always_inline)) static inline uint3 trellis_ordered_w18(uint N, const device uint *words, uint lane) {
+    \\  if (N == 32u) {
+    \\    // Two 16-bit advances per word. Odd lanes end on a word boundary.
+    \\    const uint a = words[lane >> 1u];
+    \\    const uint b = simd_shuffle_rotate_up(a, 1u);
+    \\    return uint3((lane & 1u) ? a : ((b << 16u) | (a >> 16u)), 0u, 0u);
+    \\  }
+    \\  // Each lane advances 33..40 bits. Its last word advances by two when the extra
+    \\  // W-32 bits exceed the space left in this word. Send the next lane its third word.
+    \\  const uint W = N >> 1u, end = W * (lane + 1u), s = (0u - end) & 31u;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  const uint2 ab = uint2(*(const device packed_uint2 *)(words + last - 1u));
+    \\  const uint c = simd_shuffle_rotate_up(s < W - 32u ? ab.y : ab.x, 1u);
+    \\  return uint3(trellis_fc_funnel(ab.y, ab.x, s), trellis_fc_funnel(ab.x, c, s), 0u);
+    \\}
+    \\
+;
+
 /// Reusable PAIR1 4-group (`G1..G4`) M=1 loader, decoder, and MAC helpers (`N = 24..64` step 2, w16).
 /// `fc = false`: template `<uint N>` for JIT (`HELPERS_TAIL`) and AOT `mixed_rate`.
 /// `fc = true`: function-constant `(uint N, ...)` for AOT single-rate `fc_nhw` (`metallib_trellis_common.zig`).

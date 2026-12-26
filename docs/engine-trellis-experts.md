@@ -98,6 +98,11 @@ Key policy constants and rules:
     `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`trellis_use_p2` cutoff `<= 44`), `n = 46..62`
     2-scalar + `rotate_up` + unmasked `c0`, and `n = 64` zero-shuffle 2-scalar, with constant-offset `extract_bits`,
     4-load-first hoisting, single-`if` tails, and a bank-free coalesced `PLANE` epilogue (`SGS > 4` uses `block2`).
+  - *Single-rate PAIR1 W18 GEMV:* The [synthetic benchmark](process-ubench.md) uses the ordered lane reader at
+    K2 and K4.125 through K5. At K2 two lanes load the same 32-bit word. The even lane gets the preceding halfword
+    from its neighbour. Above K4 each lane loads two adjacent words and sends the word its successor needs via
+    `simd_shuffle_rotate_up`. Lane 31 supplies lane 0. Permuted dense readers and mixed rates keep their own paths.
+    These rates fall outside the v1 W18 pack range. Only the benchmark resolver admits the extra rows.
   - *simdgroup-matrix group:* 1–2 32-bit funnels split at the widest weight whose first codeword still fits.
   - *NAX fragment:* 1 funnel per weight quad (`> n50` reads 64 bits from 3 words; `nax_win2` uses two 32-bit funnels
     below `n64`; `n80` builds 4 pairs from 4 adjacent words via `nax_k5_frag`). PAIR1 at every 4-multiple rate
