@@ -204,7 +204,7 @@ pub const SpanIn = struct {
     tp_reduce: bool = true,
 };
 
-pub const OLeft = union(enum) { normed, parts: c_int, rows };
+pub const OLeft = union(enum) { normed, parts: c_int, rows, unnormed };
 
 pub const MaskSpec = union(enum) {
     array: Arr,

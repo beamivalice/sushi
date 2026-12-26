@@ -122,6 +122,9 @@ pub const fns = struct {
     pub fn fwdExpandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: types.OLeft, attn_w: types.Attn, o_eps: f32, w: types.Mix, hc_n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Expanded {
         return hy4_forward.expandWhole(o, h, post, y, o_left, attn_w, o_eps, w, hc_n, magnitude, eps, norm_eps, norm_w);
     }
+    pub fn fwdFinishSingleBack(o: *Ops, combined: Arr, norm_w: Arr, norm_eps: f32, back: ?types.Back) anyerror!types.Fin {
+        return hy4_forward.finishSingleBack(o, combined, norm_w, norm_eps, back);
+    }
     pub fn fwdHead(o: *Ops, h: Arr, w: types.Mix, n: c_int, eps: f32, norm_eps: f32) anyerror!Arr {
         return hy4_forward.head(o, h, w, n, eps, norm_eps);
     }
@@ -145,6 +148,9 @@ pub const fns = struct {
     }
     pub fn fwdMixNorm(o: *Ops, h: Arr, w: types.Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Mixed {
         return hy4_forward.mixNorm(o, h, w, n, magnitude, eps, norm_eps, norm_w);
+    }
+    pub fn fwdMoeStqLocalBf16(o: *Ops, x: Arr, m: types.Moe, g: types.MoeGeometry, dec: trellis.format.Decode, rb: *const trellis.Ragged, slot_map: ?Arr, routed_nax: bool) anyerror!Arr {
+        return hy4_forward.moeStqLocalBf16(o, x, m, g, dec, rb, slot_map, routed_nax);
     }
     pub fn fwdNorm(o: *Ops, x: Arr, w: Arr, eps: f32) anyerror!Arr {
         return hy4_forward.norm(o, x, w, eps);
@@ -193,6 +199,9 @@ pub const fns = struct {
     }
     pub fn fwdSwiglu(o: *Ops, x: Arr, w: types.Swiglu, at: ?types.At) anyerror!Arr {
         return hy4_forward.swiglu(o, x, w, at);
+    }
+    pub fn fwdSwigluLocalBf16(o: *Ops, x: Arr, w: types.Swiglu) anyerror!Arr {
+        return hy4_forward.swigluLocalBf16(o, x, w);
     }
     pub fn fwdTokenKeys(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.tokenKeys(o, x, w, g);

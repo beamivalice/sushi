@@ -32,6 +32,59 @@ const hy4_kv = @import("hy4_kv.zig");
 const hy4_moe = @import("hy4_forward_call.zig").moe;
 const trellis = @import("sushi_trellis");
 const tp_mod = @import("../tp_types.zig");
+const tp_kit = @import("../arch/tp_kit.zig");
+
+const Flight = tp_mod.flight.AsyncFlight(Ops);
+
+const PendingFfnMeta = struct {
+    mid: Arr = api.none,
+    post: Arr = api.none,
+    norm_w: Arr = api.none,
+    norm_eps: f32 = 0,
+    next: ?fwd.NextMix = null,
+
+    pub fn deinit(self: *PendingFfnMeta) void {
+        if (self.mid.ctx != null) {
+            api.free(self.mid);
+            self.mid = api.none;
+        }
+        if (self.post.ctx != null) {
+            api.free(self.post);
+            self.post = api.none;
+        }
+    }
+};
+
+const PendingFfn = tp_mod.flight.PendingFlight(Ops, PendingFfnMeta);
+
+/// Constant TP wide-prefill host-ring reclaim interval in layers.
+/// Strictly monotonic in `rows` (zero sawtooth across sub-chunk widths, so `hy4_plan.regionAt`
+/// always bounds every `r <= chunk` without `WideFull`), dividing 42 layers into 6 balanced
+/// 7-layer segments (5 reclaims instead of 20; ~336 MiB/replica at T=4096, ~378 MiB at T=4616).
+pub const tp_reclaim_stride: usize = 7;
+
+/// Computes reusable off-arena Metal free-pool keep cap for wide Hy4.1-Flash prefill via
+/// `tp_kit.poolKeepForPrefill` so dead one-shot buffers are evicted without thrashing layer scratch.
+pub fn prefillPoolKeepBytesFor(
+    base_keep: u64,
+    total_rows: usize,
+    c: hy4_config.Config,
+    two_mb: bool,
+    pool_limit: ?u64,
+) u64 {
+    const row_bytes: u64 = @as(u64, c.dim) * 24 +
+        @as(u64, c.top_k) * (@as(u64, c.kv_lora) * 12 + @as(u64, c.moe_inter) * 4);
+    const max_keep: u64 = if (two_mb) (4096 << 20) else (3072 << 20);
+    return tp_kit.poolKeepForPrefill(.{
+        .base_keep = base_keep,
+        .total_rows = total_rows,
+        .row_bytes = row_bytes,
+        .extra_bytes = 64 << 20,
+        .max_keep = max_keep,
+        .two_mb = two_mb,
+        .pool_limit = pool_limit,
+    });
+}
 
 const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
@@ -994,16 +1047,35 @@ pub const Model = struct {
         if (!self.keep_hidden) self.dropHidden();
         // Streamed MoE submits around slot reads. Only split live resident passes, leaving dry recording intact.
         const kick = t <= fwd.verify_rows_max and !self.streamed and api.streamIsGpu(self.s) and !api.engine.dryOn();
-        // Under TP wide prefill, each layer's 2x `tp.sum` allocates `[T, D]` BF16 in the wide host ring; reclaim every 2 layers
-        // (matching `core.evalPoint` in both dry planning and live arena execution) so 42 layers stay ~192 MiB instead of ~4 GiB.
+        if (self.canTwoMicrobatchPrefill(ids.len)) {
+            return self.forwardTwoMicrobatch(ids, &hs, rows, engram_pf, readout);
+        }
+        // Under TP wide prefill, each layer's 2x `tp.sum` allocates `[T, D]` BF16 in the wide host ring; reclaim every
+        // `tp_reclaim_stride` layers (matching `core.evalPoint` in both dry planning and live arena execution) so
+        // host-ring usage stays strictly monotonic and bounded while eliminating ~75% of GPU-idle sync bubbles.
         const tp_reclaim = self.tp_shard != null and t > @as(c_int, @intCast(trellis.kernels.DECODE_ROWS_MAX));
+        const trim_off_arena = t >= 64 and !api.engine.arenaActive() and !api.engine.dryOn();
+        const keep_cap = if (trim_off_arena) prefillPoolKeepBytesFor(
+            api.engine.offledgerPoolKeepBytes(),
+            ids.len,
+            self.config,
+            false,
+            api.core_mod.poolLimit(),
+        ) else 0;
         for (0..self.config.layers) |l| {
             const next = try self.passLayerAhead(l, hs, ahead, rows, t, p0 + t, p0, engram_pf);
             hy4_kv.freeMixed(ahead);
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
-            if (tp_reclaim and (l + 1) % 2 == 0 and l + 1 < self.config.layers) try api.evalAll(&.{hs});
+            if (tp_reclaim and (l + 1) % tp_reclaim_stride == 0 and l + 1 < self.config.layers) {
+                if (ahead) |a| {
+                    try api.evalAll(&.{ hs, a.post, a.x });
+                } else {
+                    try api.evalAll(&.{hs});
+                }
+            }
+            if (trim_off_arena) api.engine.trimFreeAbove(keep_cap);
             if (kick and residentKick(l, self.config.layers, t)) try api.engine.submit();
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
@@ -1021,6 +1093,327 @@ pub const Model = struct {
         hs = api.none;
         try hy4_kv.appendHistory(self.kvEnv(), req_.kvMut(), ids);
         req_.pos += ids.len;
+        return logits;
+    }
+
+    /// True when a wide TP prefill can run 2-microbatch GPU||RDMA ping-pong (`T >= 256`, resident STQ MoE,
+    /// no calibration tap, no verify block). Evaluates identically in dry recording and live execution.
+    pub fn canTwoMicrobatchPrefill(self: *const Model, total_rows: usize) bool {
+        if (self.tp_shard == null or !tp_mod.on()) return false;
+        if (self.tap != null or self.reqConst().verify != null) return false;
+        if (!api.streamIsGpu(self.s) or !api.isStream(self.s)) return false;
+        if (!tp_mod.flight.shouldTwoMicrobatch(total_rows, tp_mod.flight.default_two_microbatch_min_rows)) return false;
+        for (0..self.config.layers) |l| {
+            if (self.layers[l].ffn == .moe) {
+                if (self.quant.expert == null) return false;
+                if (self.stq_experts[l] == null) {
+                    const eng = self.experts orelse return false;
+                    if (eng.residentRoute(@intCast(l)) == null) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn nextMixFor(self: *const Model, l: usize, has_rows: bool) ?fwd.NextMix {
+        const ahead = l + 1 < self.config.layers and (self.layers[l + 1].engram == null or !has_rows);
+        if (!ahead) return null;
+        const c = self.config;
+        return .{
+            .mix = self.layers[l + 1].mix_attn,
+            .n = @intCast(c.hc_mult),
+            .magnitude = c.hc_magnitude,
+            .eps = c.hc_eps,
+            .norm_eps = c.eps,
+            .norm_w = self.layers[l + 1].input_norm,
+        };
+    }
+
+    fn landPendingFfn(self: *Model, pend: *PendingFfn, hs_out: *Arr, ahead_out: *?fwd.Mixed) !void {
+        if (!pend.isActive()) return;
+        const exact = api.engine.exactF32();
+        defer exact.end();
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const landed = try pend.land(&o);
+        var meta = landed.meta;
+        defer meta.deinit();
+        const fin = try fwd.finishSingleBack(&o, landed.arr, meta.norm_w, meta.norm_eps, .{
+            .h = meta.mid,
+            .post = meta.post,
+            .next = meta.next,
+        });
+        const new_hs = if (fin.expanded)
+            try o.result(try o.contiguous(fin.y))
+        else
+            try o.result(try fwd.expand(&o, meta.mid, meta.post, fin.y));
+        errdefer api.free(new_hs);
+        const new_ahead: ?fwd.Mixed = if (fin.next) |nx| blk: {
+            const post = try o.result(nx.post);
+            errdefer api.free(post);
+            break :blk .{ .post = post, .x = try o.result(nx.x) };
+        } else null;
+        if (hs_out.ctx != null) api.free(hs_out.*);
+        hs_out.* = new_hs;
+        hy4_kv.freeMixed(ahead_out.*);
+        ahead_out.* = new_ahead;
+    }
+
+    fn ffnLocalBf16(self: *Model, l: usize, o: *Ops, fx: Arr) !Arr {
+        const c = self.config;
+        const g: fwd.MoeGeometry = .{
+            .top_k = @intCast(c.top_k),
+            .inter = @intCast(c.moe_inter),
+            .scale = c.route_scale,
+            .swiglu_limit = c.swiglu_limit,
+            .eps = c.eps,
+        };
+        return switch (self.layers[l].ffn) {
+            .dense => |d| fwd.swigluLocalBf16(o, fx, d.sw),
+            .moe => |m| blk: {
+                if (self.stq_experts[l]) |*rb| {
+                    break :blk fwd.moeStqLocalBf16(o, fx, m, g, self.quant.expert.?, rb, self.tp_expert_map, true);
+                }
+                const rr = self.experts.?.residentRoute(@intCast(l)).?;
+                break :blk fwd.moeStqLocalBf16(o, fx, m, g, self.quant.expert.?, rr.bank, rr.map, true);
+            },
+        };
+    }
+
+    /// 2-microbatch GPU||RDMA ping-pong for wide single-request TP prefill (`T >= 256`).
+    /// Splits `[0..t_a)` and `[t_a..T)` via `twoMicrobatchSplit`, overlapping 83/84 Attention and
+    /// FFN AllReduces behind the peer microbatch's GPU compute while preserving exact sequential
+    /// sparse/sliding KV writes, RoPE positions, Engram slices, and fused `expandNormMixNorm` ahead.
+    fn forwardTwoMicrobatch(
+        self: *Model,
+        ids: []const u32,
+        hs_in: *Arr,
+        rows: ?EngramRows,
+        engram_pf: ?*engram_mod.Prefetch,
+        readout: Readout,
+    ) !Arr {
+        const req_ = self.req();
+        const c = self.config;
+        const hc: c_int = @intCast(c.hc_mult);
+        const t: c_int = @intCast(ids.len);
+        const p0: c_int = @intCast(req_.pos);
+        const t_a_u = tp_mod.flight.twoMicrobatchSplit(ids.len);
+        const t_a: c_int = @intCast(t_a_u);
+        const t_b: c_int = t - t_a;
+        const p0_a: c_int = p0;
+        const p0_b: c_int = p0 + t_a;
+
+        // Slice `hs_in.*` into zero-copy row-contiguous microbatches and release the parent handle
+        // via `hs_in.* = api.none` so `forwardSpliced`'s `errdefer` never double-frees on error.
+        var hs_a: Arr = api.none;
+        var hs_b: Arr = api.none;
+        defer if (hs_a.ctx != null) api.free(hs_a);
+        defer if (hs_b.ctx != null) api.free(hs_b);
+        {
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            hs_a = try o.result(try o.contiguous(try o.slice(hs_in.*, 0, 0, t_a)));
+            hs_b = try o.result(try o.contiguous(try o.slice(hs_in.*, 0, t_a, t)));
+        }
+        api.free(hs_in.*);
+        hs_in.* = api.none;
+
+        var ahead_a: ?fwd.Mixed = null;
+        defer hy4_kv.freeMixed(ahead_a);
+        var ahead_b: ?fwd.Mixed = null;
+        defer hy4_kv.freeMixed(ahead_b);
+        var pend_ffn_a: PendingFfn = .{};
+        defer pend_ffn_a.deinit();
+        var pend_ffn_b: PendingFfn = .{};
+        defer pend_ffn_b.deinit();
+
+        const trim_off_arena = !api.engine.arenaActive() and !api.engine.dryOn();
+        const keep_cap = if (trim_off_arena) prefillPoolKeepBytesFor(
+            api.engine.offledgerPoolKeepBytes(),
+            ids.len,
+            c,
+            true,
+            api.core_mod.poolLimit(),
+        ) else 0;
+        const has_rows = rows != null;
+
+        for (0..c.layers) |l| {
+            const L = &self.layers[l];
+            const ffn_norm_w: Arr = switch (L.ffn) {
+                .dense => |d| d.post_norm,
+                .moe => |m| m.combine,
+            };
+            const next_mix = self.nextMixFor(l, has_rows);
+
+            // Gather full chunk Engram table once per Engram layer so `engram_pf` is consumed intact
+            // (runs while `pend_ffn_b` from layer l-1 is in flight on RDMA).
+            var engram_table: Arr = api.none;
+            defer if (engram_table.ctx != null) api.free(engram_table);
+            if (L.engram) |e| if (rows) |r| {
+                var oe: Ops = .{ .s = self.s };
+                defer oe.deinit();
+                const cols: c_int = @intCast(self.hash.?.cols());
+                const n_ids: usize = @intCast(t * cols);
+                const mine = r.ids[e.module * n_ids ..][0..n_ids];
+                const gathered = if (e.disk) |*d|
+                    try oe.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+                else
+                    try oe.take(e.table, try oe.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
+                engram_table = try oe.result(try oe.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) }));
+            };
+
+            // 1. Microbatch A: land prev FFN_A -> run Attention A local (overlaps with prev FFN_B) -> launch attn_ar_a.
+            try self.landPendingFfn(&pend_ffn_a, &hs_a, &ahead_a);
+            var attn_a: AttnLocal = blk: {
+                var oe: Ops = .{ .s = self.s };
+                defer oe.deinit();
+                const eslice: ?EngramSlice = if (engram_table.ctx != null) .{
+                    .table_rows = try oe.slice(engram_table, 0, 0, t_a),
+                    .live = rows.?.live[0..t_a_u],
+                } else null;
+                break :blk try self.layerAttnPhase(l, hs_a, ahead_a, null, t_a, p0_a + t_a, p0_a, null, null, .async_tp_local, eslice, false);
+            };
+            defer attn_a.deinit();
+            hy4_kv.freeMixed(ahead_a);
+            ahead_a = null;
+            api.free(hs_a);
+            hs_a = api.none;
+            var attn_ar_a: ?Flight = try Flight.startSum(.{ .s = self.s }, attn_a.y);
+            defer if (attn_ar_a) |*f| f.deinit();
+            api.free(attn_a.y);
+            attn_a.y = api.none;
+
+            // 2. Microbatch B: land prev FFN_B -> run Attention B local (overlaps with attn_ar_a) -> launch attn_ar_b.
+            try self.landPendingFfn(&pend_ffn_b, &hs_b, &ahead_b);
+            var attn_b: AttnLocal = blk: {
+                var oe: Ops = .{ .s = self.s };
+                defer oe.deinit();
+                const eslice: ?EngramSlice = if (engram_table.ctx != null) .{
+                    .table_rows = try oe.slice(engram_table, 0, t_a, t),
+                    .live = rows.?.live[t_a_u..ids.len],
+                } else null;
+                break :blk try self.layerAttnPhase(l, hs_b, ahead_b, null, t_b, p0_b + t_b, p0_b, null, null, .async_tp_local, eslice, true);
+            };
+            defer attn_b.deinit();
+            hy4_kv.freeMixed(ahead_b);
+            ahead_b = null;
+            api.free(hs_b);
+            hs_b = api.none;
+            if (engram_table.ctx != null) {
+                api.free(engram_table);
+                engram_table = api.none;
+            }
+            var attn_ar_b: ?Flight = try Flight.startSum(.{ .s = self.s }, attn_b.y);
+            defer if (attn_ar_b) |*f| f.deinit();
+            api.free(attn_b.y);
+            attn_b.y = api.none;
+
+            // 3. Microbatch A: land attn_ar_a -> Phase 3 + FFN A local (overlaps with attn_ar_b) -> launch pend_ffn_a.
+            {
+                const exact = api.engine.exactF32();
+                defer exact.end();
+                var oa: Ops = .{ .s = self.s };
+                defer oa.deinit();
+                const y_attn_a = try attn_ar_a.?.land(&oa);
+                attn_ar_a = null;
+                const em_a = try fwd.expandNormMixNorm(&oa, attn_a.h, attn_a.post_a, y_attn_a, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+                attn_a.deinit();
+                const ffn_a = try self.ffnLocalBf16(l, &oa, em_a.mixed.x);
+                var meta_a: PendingFfnMeta = .{
+                    .mid = try oa.result(em_a.m),
+                    .norm_w = ffn_norm_w,
+                    .norm_eps = c.eps,
+                    .next = next_mix,
+                };
+                {
+                    errdefer meta_a.deinit();
+                    meta_a.post = try oa.result(em_a.mixed.post);
+                }
+                // `PendingFfn.start` owns `meta_a` and invokes `meta_a.deinit()` on error.
+                pend_ffn_a = try PendingFfn.start(.{ .s = self.s }, ffn_a, meta_a);
+            }
+
+            // 4. Microbatch B: land attn_ar_b -> Phase 3 + FFN B local (overlaps with pend_ffn_a) -> launch pend_ffn_b.
+            {
+                const exact = api.engine.exactF32();
+                defer exact.end();
+                var ob: Ops = .{ .s = self.s };
+                defer ob.deinit();
+                const y_attn_b = try attn_ar_b.?.land(&ob);
+                attn_ar_b = null;
+                const em_b = try fwd.expandNormMixNorm(&ob, attn_b.h, attn_b.post_a, y_attn_b, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+                attn_b.deinit();
+                const ffn_b = try self.ffnLocalBf16(l, &ob, em_b.mixed.x);
+                var meta_b: PendingFfnMeta = .{
+                    .mid = try ob.result(em_b.m),
+                    .norm_w = ffn_norm_w,
+                    .norm_eps = c.eps,
+                    .next = next_mix,
+                };
+                {
+                    errdefer meta_b.deinit();
+                    meta_b.post = try ob.result(em_b.mixed.post);
+                }
+                // `PendingFfn.start` owns `meta_b` and invokes `meta_b.deinit()` on error.
+                pend_ffn_b = try PendingFfn.start(.{ .s = self.s }, ffn_b, meta_b);
+            }
+
+            // Periodic host-ring reclaim every `tp_reclaim_stride` layers: drain both in-flight FFN
+            // collectives first so ZERO host-ring buffers remain live when `evalAll` resets `host_top`.
+            if ((l + 1) % tp_reclaim_stride == 0 and l + 1 < c.layers) {
+                try self.landPendingFfn(&pend_ffn_a, &hs_a, &ahead_a);
+                try self.landPendingFfn(&pend_ffn_b, &hs_b, &ahead_b);
+                var eval_buf: [6]Arr = undefined;
+                var en: usize = 0;
+                eval_buf[en] = hs_a;
+                en += 1;
+                eval_buf[en] = hs_b;
+                en += 1;
+                if (ahead_a) |a| {
+                    eval_buf[en] = a.post;
+                    en += 1;
+                    eval_buf[en] = a.x;
+                    en += 1;
+                }
+                if (ahead_b) |b| {
+                    eval_buf[en] = b.post;
+                    en += 1;
+                    eval_buf[en] = b.x;
+                    en += 1;
+                }
+                try api.evalAll(eval_buf[0..en]);
+            }
+            if (trim_off_arena) api.engine.trimFreeAbove(keep_cap);
+        }
+
+        // Drain final layer's in-flight FFN collectives before readout.
+        try self.landPendingFfn(&pend_ffn_a, &hs_a, &ahead_a);
+        try self.landPendingFfn(&pend_ffn_b, &hs_b, &ahead_b);
+
+        if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs_b);
+        fixed_ring.freeOne(&self.last_moe_acc);
+        if (readout == .none and !api.engine.dryOn()) if (self.experts) |eng| if (eng.pendingReaders() > 0) {
+            try api.eval(hs_b);
+            eng.drainPendingReaders();
+        };
+
+        const logits = if (readout == .all) blk: {
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const hs_full = try o.concat(&.{ hs_a, hs_b }, 0);
+            break :blk try self.readoutStreams(hs_full, .all);
+        } else try self.readoutStreams(hs_b, readout);
+        errdefer if (logits.ctx != null) {
+            api.free(logits);
+        };
+        try self.submitState(if (logits.ctx != null) logits else hs_b);
+        api.free(hs_a);
+        hs_a = api.none;
+        api.free(hs_b);
+        hs_b = api.none;
+        try hy4_kv.appendHistory(self.kvEnv(), req_.kvMut(), ids);
+        req_.pos += ids.len;
+        if (!api.engine.dryOn()) tp_mod.logOverlapStats(ids.len);
         return logits;
     }
 
@@ -1684,8 +2077,82 @@ pub const Model = struct {
         gated: ?*Arr = null,
     };
 
+    const AttnMode = enum { sync, async_tp_local };
+
+    const EngramSlice = struct {
+        table_rows: Arr,
+        live: []const f32,
+    };
+
+    const AttnLocal = struct {
+        h: Arr = api.none,
+        post_a: Arr = api.none,
+        y: Arr = api.none,
+        fuse_o_norm: bool = false,
+        o_left: fwd.OLeft = .normed,
+        joined_done: bool = false,
+
+        fn deinit(self: *AttnLocal) void {
+            if (self.h.ctx != null) {
+                api.free(self.h);
+                self.h = api.none;
+            }
+            if (self.post_a.ctx != null) {
+                api.free(self.post_a);
+                self.post_a = api.none;
+            }
+            if (self.y.ctx != null) {
+                api.free(self.y);
+                self.y = api.none;
+            }
+        }
+    };
+
     /// `layerFront` with `pre`, the attention mix and norm of `hs` the layer before ran (no Engram delta between).
     pub fn layerFrontWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch) !Front {
+        var attn = try self.layerAttnPhase(l, hs, pre, rows, t, n, p0, joined, engram_pf, .sync, null, true);
+        defer attn.deinit();
+        if (attn.joined_done) return .{ .mid = none, .post = none, .x = none };
+        const exact = api.engine.exactF32();
+        defer exact.end();
+        const at: ?fwd.At = if (self.tap) |tp| .{ .tap = tp, .layer = l } else null;
+        const c = self.config;
+        const L = &self.layers[l];
+        const hc: c_int = @intCast(c.hc_mult);
+        // Phase 3: the attention write-back, the FFN mix and norm.
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        const em = if (attn.fuse_o_norm)
+            try fwd.expandNormMixNorm(&o, attn.h, attn.post_a, attn.y, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm)
+        else
+            try fwd.expandWhole(&o, attn.h, attn.post_a, attn.y, attn.o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+        try fwd.At.input(at, .ffn_in, em.mixed.x);
+        var front: Front = .{ .mid = api.none, .post = api.none, .x = api.none };
+        errdefer front.deinit();
+        try api.set(&front.mid, em.m);
+        try api.set(&front.post, em.mixed.post);
+        try api.set(&front.x, em.mixed.x);
+        return front;
+    }
+
+    fn layerAttnPhase(
+        self: *Model,
+        l: usize,
+        hs: Arr,
+        pre: ?fwd.Mixed,
+        rows: ?EngramRows,
+        t: c_int,
+        n: c_int,
+        p0: c_int,
+        joined: ?FrontIn,
+        engram_pf: ?*engram_mod.Prefetch,
+        mode: AttnMode,
+        engram_slice: ?EngramSlice,
+        save_picks: bool,
+    ) !AttnLocal {
+        const keep_was = self.keep_hidden;
+        if (!save_picks) self.keep_hidden = false;
+        defer self.keep_hidden = keep_was;
         // The head, the router, the mixes, the indexer, Engram and the attention's f32 products are held to f32.
         const exact = api.engine.exactF32();
         defer exact.end();
@@ -1718,19 +2185,26 @@ pub const Model = struct {
         var ring_written = false;
         // Phase 0: Engram's delta into the streams, in a scope of its own.
         var with_engram = hs;
-        if (joined == null) if (L.engram) |e| if (rows) |r| {
-            var o: Ops = .{ .s = self.s };
-            defer o.deinit();
-            const cols: c_int = @intCast(self.hash.?.cols());
-            const n_ids: usize = @intCast(t * cols);
-            const mine = r.ids[e.module * n_ids ..][0..n_ids];
-            const gathered = if (e.disk) |*d|
-                try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
-            else
-                try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
-            const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
-            const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
-            with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
+        if (joined == null) if (L.engram) |e| {
+            if (engram_slice) |es| {
+                var o: Ops = .{ .s = self.s };
+                defer o.deinit();
+                const live = try o.own(try api.newData(es.live.ptr, &.{t}, .float32));
+                with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, es.table_rows, live, e.tensors, at)));
+            } else if (rows) |r| {
+                var o: Ops = .{ .s = self.s };
+                defer o.deinit();
+                const cols: c_int = @intCast(self.hash.?.cols());
+                const n_ids: usize = @intCast(t * cols);
+                const mine = r.ids[e.module * n_ids ..][0..n_ids];
+                const gathered = if (e.disk) |*d|
+                    try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+                else
+                    try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
+                const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
+                const live = try o.own(try api.newData(r.live.ptr, &.{t}, .float32));
+                with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
+            }
         };
         {
             var o: Ops = .{ .s = self.s };
@@ -1927,7 +2401,7 @@ pub const Model = struct {
             defer o.deinit();
             in.gate = if (joined) |j| j.gate else try attn_held.own(try o.result(try fwd.linearSpans(&o, x_bf orelse x, L.attn.gate, span)));
             in.kv_b32 = if (t > 1 and !fwd.absorbServes(self.s, L.attn.kv_b, L.geometry, t) and !((core_keys != null or direct_layer) and fwd.coreAbsorbServes(self.s, L.attn.kv_b, L.geometry, t))) try attn_held.own(try o.result(try o.cast(L.attn.kv_b, .float32))) else null;
-            in.whole = t <= span;
+            in.whole = mode == .sync and t <= span;
             in.index = null;
             in.hold = if (joined) |j| j.gated else null;
             if (L.indexer) |iw| if (pooled) |all| if (!in.whole) {
@@ -1948,17 +2422,22 @@ pub const Model = struct {
         // W_o's rows (or its partials) go to the iHC mix's launch, which norms them (no tap reads the attention's output).
         var o_left: fwd.OLeft = .normed;
         in.o_left = null;
-        if (!tp_mod.on() and at == null and in.whole) {
+        if (at == null and in.whole) {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
-            if (fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) in.o_left = &o_left;
+            if (tp_mod.on()) {
+                if (api.streamIsGpu(self.s)) in.o_left = &o_left;
+            } else if (fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) {
+                in.o_left = &o_left;
+            }
         }
         var spans: [max_spans]Arr = undefined;
         var count: usize = 0;
         // On the engine, a chunk of several spans writes each span's gated rows into one block of the chunk's rows at
         // their offset, made before the spans: nothing holds every span's rows and their join at once (D76). MLX's
         // stream joins them, where a write would copy the block.
-        const placed = !in.whole and api.isStream(self.s);
+        const multi_span = t > span;
+        const placed = multi_span and api.isStream(self.s);
         const fuse_o_norm = api.streamIsGpu(self.s) and !in.whole and at == null;
         // INT8 preparation needs raw BF16 gated rows. Span-side rotation would bypass INT8 dispatch.
         const rem_o = @rem(t, span);
@@ -2044,7 +2523,7 @@ pub const Model = struct {
             try api.set(slot, spans[0]);
             held.deinit();
             held.count = 0;
-            return .{ .mid = none, .post = none, .x = none };
+            return .{ .joined_done = true };
         };
         // W_o and its norm once over the chunk's gated rows, each row as its span's own launch gives it.
         var y: Arr = undefined;
@@ -2053,14 +2532,16 @@ pub const Model = struct {
             defer o.deinit();
             // The chunk's only span ran W_o and its norm itself (`SpanIn.whole`).
             y = if (in.whole) try keep.own(try o.result(spans[0])) else blk: {
-                const gated = if (rows_block) |b| b else try o.concat(spans[0..count], 0);
+                const gated = if (rows_block) |b| b else if (count == 1) spans[0] else try o.concat(spans[0..count], 0);
                 var raw_y = if (prep_o)
                     try hy4_stq.applyPreparedStored(&o, gated, L.attn.o.stq.?)
                 else if (fuse_o_norm)
                     try fwd.linearSpans(&o, gated, L.attn.o, span)
                 else
                     try fwd.output(&o, gated, L.attn, L.geometry, span);
-                if (tp_mod.on() and fuse_o_norm) {
+                if (mode == .async_tp_local) {
+                    raw_y = try o.cast(raw_y, .bfloat16);
+                } else if (tp_mod.on() and fuse_o_norm) {
                     raw_y = try tp_mod.sum(&o, try o.cast(raw_y, .bfloat16));
                 }
                 break :blk try keep.own(try o.result(raw_y));
@@ -2070,30 +2551,12 @@ pub const Model = struct {
         held.count = 0;
         if (rows_block) |b| api.free(b);
         rows_block = null;
-        // Phase 3: the attention write-back, the FFN mix and norm.
-        var mid: Arr = undefined;
-        var post_f: Arr = undefined;
-        var fx: Arr = undefined;
-        {
-            var o: Ops = .{ .s = self.s };
-            defer o.deinit();
-            const em = if (fuse_o_norm)
-                try fwd.expandNormMixNorm(&o, h, post_a, y, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm)
-            else
-                try fwd.expandWhole(&o, h, post_a, y, o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
-            const m = em.m;
-            const f = em.mixed;
-            mid = try keep.own(try o.result(m));
-            post_f = try keep.own(try o.result(f.post));
-            fx = try keep.own(try o.result(f.x));
-            try fwd.At.input(at, .ffn_in, fx);
-        }
-        var front: Front = .{ .mid = api.none, .post = api.none, .x = api.none };
-        errdefer front.deinit();
-        try api.set(&front.mid, mid);
-        try api.set(&front.post, post_f);
-        try api.set(&front.x, fx);
-        return front;
+        var out: AttnLocal = .{ .fuse_o_norm = fuse_o_norm, .o_left = o_left };
+        errdefer out.deinit();
+        try api.set(&out.h, h);
+        try api.set(&out.post_a, post_a);
+        try api.set(&out.y, y);
+        return out;
     }
 
     /// Phase 4: layer `l`'s FFN over the FFN input `x` of one piece. The caller frees the result.
@@ -2198,7 +2661,9 @@ fn residentKick(layer: usize, layers: usize, rows: c_int) bool {
 comptime {
     if (soloCacheFits(.dense) or !soloCacheFits(.engine_default))
         @compileError("solo online attention requires the default KV8 cache and must preserve BF16 reductions");
+    var reclaims: usize = 0;
     for (0..42) |l| {
+        if ((l + 1) % tp_reclaim_stride == 0 and l + 1 < 42) reclaims += 1;
         const expected = switch (l) {
             3, 21 => true,
             else => false,
@@ -2207,4 +2672,16 @@ comptime {
         if (residentKick(l, 42, 2) != expected) @compileError("unexpected resident submission boundary");
         if (residentKick(l, l + 1, 1) or residentKick(l, l + 1, 2)) @compileError("resident readout must share the final layer submission");
     }
+    if (reclaims != 5) @compileError("tp_reclaim_stride must yield 5 balanced reclaims on 42 layers");
+    const host_4k: u64 = tp_reclaim_stride * 4096 * 3072 * 4;
+    if (host_4k != (336 << 20)) @compileError("tp_reclaim_stride host-ring estimate mismatch at T=4096");
+    var cfg: hy4_config.Config = undefined;
+    cfg.dim = 3072;
+    cfg.top_k = 16;
+    cfg.kv_lora = 512;
+    cfg.moe_inter = 2048;
+    if (prefillPoolKeepBytesFor(0, 4616, cfg, true, 180 << 30) != 0)
+        @compileError("prefillPoolKeepBytesFor must honor base_keep == 0 opt-out");
+    if (prefillPoolKeepBytesFor(256 << 20, 4616, cfg, true, 1536 << 20) != (512 << 20))
+        @compileError("prefillPoolKeepBytesFor must clamp auto-scaling to pool_limit / 3");
 }
