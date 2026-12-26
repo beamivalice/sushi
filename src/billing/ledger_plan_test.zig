@@ -574,3 +574,79 @@ test "issue #1156: chooseLedgerPrefillChunk streamed auto-ctx prefers preferred 
     floor_streamed_cfg.expert_shape.layer_floor_bytes = (42 * 626 * MiB) / 32; // requires >= 42 slots/layer
     try testing.expect((try ledger_plan.streamedWiderChunkHint(&floor_streamed_cfg, bounds, 1024, .{ .room = short_room, .arena = arena })) == null);
 }
+
+test "M-06: planReachForRoom bounds tight budgets into coarse buckets with zero WideFull and leaves 1M/manual/pinned unchanged" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const ledger_mod = @import("ledger.zig");
+    const bills_policy = @import("policy.zig");
+    const hy4_config = @import("../hy4flash/hy4_config.zig");
+
+    const saved_ctx = launch_state.shared().server_config.max_context_size;
+    defer launch_state.shared().server_config.max_context_size = saved_ctx;
+    launch_state.shared().server_config.max_context_size = 0;
+
+    const own = try hy4_config.parseText(hy4_config.release_config);
+    var cfg = model_mod.ModelConfig{
+        .model_type = "hy_v4_flash",
+        .max_position_embeddings = own.max_pos,
+        .vocab_size = own.vocab,
+        .expert_streaming = true,
+        .stream_mtp_head = true,
+    };
+    hy4_config.set(&cfg, own);
+
+    // 1. room == null or openLedgerRoom == null leaves planReach unchanged (1M).
+    try testing.expectEqual(@as(?u64, null), ledger_plan.openLedgerRoom(&cfg));
+    try testing.expectEqual(@as(u32, 1_048_576), ledger_plan.planReachForRoom(&cfg, null));
+
+    // 2. openLedgerRoom reads l.open_room from static_ledger.
+    var l: ledger_mod.Ledger = .{ .open_room = 2 << 30 };
+    cfg.static_ledger = &l;
+    defer cfg.static_ledger = null;
+    try testing.expectEqual(@as(?u64, 2 << 30), ledger_plan.openLedgerRoom(&cfg));
+
+    // 3. Roomy 256 GB box (64 GiB room): 1M stays 100% unchanged.
+    try testing.expectEqual(@as(u32, 1_048_576), ledger_plan.planReachForRoom(&cfg, 64 << 30));
+
+    // 4. Coarse bucketing across tight budgets + mathematical zero-WideFull proof:
+    //    for every room and every arena <= room, sealed fits <= planReachForRoom(cfg, room).
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const b = ledger_plan.chunkBoundsOf(&cfg);
+    const t_min = ledger_plan.ledgerTermsAt(&cfg, kv, b.min).?;
+    const t_max = ledger_plan.ledgerTermsAt(&cfg, kv, ledger_plan.effectiveLedgerChunkMax(&cfg, b)).?;
+    const window = ledger_plan.ledgerWindow(&cfg);
+    const MiB: u64 = 1 << 20;
+    const target_ctxs = [_]struct { ctx: u32, want_bucket: u32 }{
+        .{ .ctx = 30_000, .want_bucket = 64 << 10 },
+        .{ .ctx = 65_536, .want_bucket = 64 << 10 },
+        .{ .ctx = 100_000, .want_bucket = 128 << 10 },
+        .{ .ctx = 184_000, .want_bucket = 256 << 10 },
+        .{ .ctx = 400_000, .want_bucket = 512 << 10 },
+        .{ .ctx = 700_000, .want_bucket = 1 << 20 },
+    };
+    for (target_ctxs) |tc| {
+        const room = t_min.at(tc.ctx);
+        const reach = ledger_plan.planReachForRoom(&cfg, room);
+        try testing.expectEqual(tc.want_bucket, reach);
+        for ([_]u64{ 0, 512 * MiB, 1536 * MiB }) |arena_bytes| {
+            const fits_min = ledger_mod.contextFor(room -| arena_bytes, t_min, window);
+            const fits_max = ledger_mod.contextFor(room -| arena_bytes, t_max, window);
+            try testing.expect(fits_min <= reach);
+            try testing.expect(fits_max <= reach);
+        }
+    }
+
+    // 5. Manual --ctx-size and pinned_context bypass budget bucketing completely.
+    const tight_room = t_min.at(30_000);
+    cfg.pinned_context = 500_000;
+    try testing.expectEqual(ledger_plan.planReach(&cfg), ledger_plan.planReachForRoom(&cfg, tight_room));
+    cfg.pinned_context = 0;
+
+    launch_state.shared().server_config.max_context_size = 500_000;
+    try testing.expectEqual(ledger_plan.planReach(&cfg), ledger_plan.planReachForRoom(&cfg, tight_room));
+    launch_state.shared().server_config.max_context_size = 0;
+
+    // 6. Small serve_defaults.context window (e.g. 1_000_000 on DSv4.1) stays exact when room fits it.
+    cfg.serve_defaults.context = 1_000_000;
+    try testing.expectEqual(@as(u32, 1_000_000), ledger_plan.planReachForRoom(&cfg, 64 << 30));
+}

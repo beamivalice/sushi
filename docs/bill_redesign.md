@@ -14,7 +14,7 @@ Verified against `src/arch/registry.zig`, `src/arch/config.zig`, and `src/billin
 | `dsv41` (`deepseek_v41`) | Cooler only | Yes | `dsv41_plan.zig` (`dsv41-halves-v4`) | `512..16384` (2048; widens to 8192 via `ledgerWideChunkMax`) | `dsv41_bill.zig`; tail-aliases wide arena on streamed STQ/CED; supports `--kv-offload` |
 | `qwen4` (`qwen4_exp`, `qwen4_moe`) | Cooler only | Yes (STQ/EXL3 & BF16) | `qwen4_plan.zig` (`qwen4-v6`) | `512..16384` (4096) | `qwen4_bill.zig`; `qwen4_cooler.coolerGap` refuses unsupported pack formats at load; supports `--kv-offload` |
 | `mistral5` (`mistral5`, `mistral_large5`) | Cooler only | **No** (off-ledger) | None yet | Dynamic (`prefillChunkCap`) | `mistral5_bill.zig` defines `ledgerTerms` internally, but `mistral5/arch.zig` routes via `request_bill` / `transient_reserve` on Cooler's pool (per-model `M` ceiling via `policy.effectiveCeilingForConfig` + `ModelRegistry.off_ledger_resident_bytes`); supports `--kv-offload` |
-| `hy4flash` (`hy_v4_flash`) | Cooler only | Yes | `hy4_plan.zig` (`hy4flash-v5`) | `512..16384` (8192) | `hy4_ledger.zig`; `sym_i8_gs16` (`704 B/tok/L`) / BF16 latent cache, DFly2.1 verify reservations, FAST8/BF16 vision encode arena |
+| `hy4flash` (`hy_v4_flash`) | Cooler only | Yes | `hy4_plan.zig` (`hy4flash-v6`) | `512..16384` (8192) | `hy4_ledger.zig`; `sym_i8_gs16` (`704 B/tok/L`) / BF16 latent cache, DFly2.1 verify reservations, chunked FAST8/BF16 vision encode arena, 128 MiB tiled indexer score sheet |
 
 <a id="contract"></a>
 ## 1. Contract (C1–C5)

@@ -589,3 +589,93 @@ test "hy4.1 dynamic vision: visionEncodeArenaFloor and M-RoPE billing/positions 
     try testing.expectEqual(mrope_res.delta, mrope_dyn.delta);
     try testing.expectEqualSlices(i32, mrope_res.pos.?, mrope_dyn.pos.?);
 }
+
+test "M-06: hy4_plan wideInteriorProbeDepths brackets score-sheet and spanWidth sawtooth peaks and bumps envelope version" {
+    const hy4_plan = @import("hy4_plan.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    // 1. Envelope version bumped past hy4flash-v5 and keys differentiate mlp_rows and index_score_sheet_bytes.
+    try testing.expectEqualStrings("hy4flash-v6", hy4_plan.envelope_arch);
+    const mk: manifest.Key = .{ .scope = @splat('a'), .build = @splat('1') };
+    const base_in: hy4_plan.EnvelopeKeyInput = .{
+        .manifest_key = mk,
+        .reach = 1_048_576,
+        .joined = 16,
+        .kv = kv_quant.KVQuantConfig.symI8(),
+        .encode = .{ .max_patches = 16384, .attn_rows = hy4_config.vision_attn_query_rows, .mlp_rows = hy4_config.vision_mlp_rows, .codec = 1, .vision = c.vision.? },
+    };
+    const k0 = hy4_plan.envelopeKey(base_in);
+    var alt_mlp = base_in;
+    alt_mlp.encode.?.mlp_rows = 4096;
+    try testing.expect(!std.mem.eql(u8, &k0, &hy4_plan.envelopeKey(alt_mlp)));
+    var alt_sheet = base_in;
+    alt_sheet.index_score_sheet_bytes = 256 << 20;
+    try testing.expect(!std.mem.eql(u8, &k0, &hy4_plan.envelopeKey(alt_sheet)));
+
+    // 2. Interior sawtooth probe depths at 1M context cover both score-sheet peaks and spanWidth halving ceilings.
+    var buf: [8]usize = undefined;
+    const depths = hy4_plan.wideInteriorProbeDepths(&c, 1_048_576, 4096, &buf);
+    try testing.expect(depths.len >= 5);
+    var saw_span256 = false;
+    var saw_span128 = false;
+    var saw_span64 = false;
+    var saw_unsplit = false;
+    for (depths) |n| {
+        try testing.expect(n > 0 and n < 1_048_576 - 4096);
+        if (n == 131_072 - 4096) saw_span256 = true;
+        if (n == 262_144 - 4096) saw_span128 = true;
+        if (n == 524_288 - 4096) saw_span64 = true;
+        if (n == 32_768 - 4096) saw_unsplit = true;
+    }
+    try testing.expect(saw_span256 and saw_span128 and saw_span64 and saw_unsplit);
+
+    // 3. Narrow reach below sparse floor emits zero interior probes.
+    try testing.expectEqual(@as(usize, 0), hy4_plan.wideInteriorProbeDepths(&c, 2048, 512, &buf).len);
+}
+
+test "M-06: hy4 ViT encode chunking bounds 4.19MP arena and score-sheet tiling brackets every sawtooth peak" {
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const v = c.vision.?;
+
+    // 1. ViT encode chunking constants & closed-form 4.19MP arena bound (< 1.2 GiB, down from ~2.8+ GiB).
+    try testing.expectEqual(@as(u32, 128), hy4_config.vision_attn_query_rows);
+    try testing.expectEqual(@as(u32, 2048), hy4_config.vision_mlp_rows);
+    const max_patches: u64 = hy4_config.vision_max_pixels / (v.patch * v.patch);
+    const max_bf16 = hy4_ledger.encodeArenaBytesFor(&c, v, max_patches, .bf16);
+    const max_fast8 = hy4_ledger.encodeArenaBytesFor(&c, v, max_patches, .fast8);
+    try testing.expect(max_bf16 > 0 and max_bf16 < (1200 << 20));
+    try testing.expect(max_fast8 > 0 and max_fast8 < (1200 << 20));
+    // Small grids still differentiate BF16 vs FAST8 linear scratch.
+    try testing.expect(hy4_ledger.encodeArenaBytesFor(&c, v, 64, .bf16) != hy4_ledger.encodeArenaBytesFor(&c, v, 64, .fast8));
+
+    // 2. Score-sheet tiling caps every tile to <= 128 MiB and indexScorePeakGroups brackets all peaks.
+    try testing.expectEqual(@as(u64, 32), hy4_config.indexScoreRowsPerTile(32, 262_144));
+    try testing.expectEqual(@as(u64, 4096), hy4_config.indexScoreRowsPerTile(4096, 8192));
+    try testing.expectEqual(@as(u64, 128), hy4_config.indexScoreRowsPerTile(4096, 262_144));
+    for ([_]struct { rows: u64, max_g: u64 }{
+        .{ .rows = 240, .max_g = 160_000 },
+        .{ .rows = 256, .max_g = 262_144 },
+        .{ .rows = 300, .max_g = 196_608 },
+        .{ .rows = 512, .max_g = 262_144 },
+        .{ .rows = 2048, .max_g = 196_608 },
+        .{ .rows = 3000, .max_g = 20_000 },
+        .{ .rows = 4096, .max_g = 262_144 },
+    }) |tc| {
+        var peak_buf: [5]u64 = undefined;
+        const peaks = hy4_config.indexScorePeakGroups(tc.rows, tc.max_g, &peak_buf);
+        try testing.expect(peaks.len > 0);
+        var probed_max: u64 = hy4_config.indexScoreRowsPerTile(tc.rows, tc.max_g) * tc.max_g * 4;
+        for (peaks) |pg| {
+            try testing.expect(pg > 0 and pg < tc.max_g);
+            probed_max = @max(probed_max, hy4_config.indexScoreRowsPerTile(tc.rows, pg) * pg * 4);
+        }
+        var g: u64 = 1;
+        while (g <= tc.max_g) : (g += 1) {
+            const sheet = hy4_config.indexScoreRowsPerTile(tc.rows, g) * g * 4;
+            try testing.expect(sheet <= hy4_config.index_score_sheet_bytes);
+            try testing.expect(sheet <= probed_max);
+        }
+    }
+}

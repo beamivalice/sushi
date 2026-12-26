@@ -20,6 +20,7 @@ const Arr = api.Arr;
 
 const eps: f32 = 1e-5;
 pub const attn_query_rows: u32 = hy4_config.vision_attn_query_rows;
+pub const mlp_chunk_rows: u32 = hy4_config.vision_mlp_rows;
 
 fn mulU64(a: u64, b: u64) !u64 {
     return std.math.mul(u64, a, b);
@@ -54,51 +55,84 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
     const out: u64 = v.out_hidden;
     const nd = try mulU64(n, d);
     const nd4 = try mulU64(4, nd);
-    const nd8 = try mulU64(8, nd);
-    const nd16 = try mulU64(16, nd);
+    const pos_rows = @min(@as(u64, mlp_chunk_rows), n);
+    const mlp_rows = @min(@as(u64, mlp_chunk_rows), n);
+    const merger_rows = @max(@as(u64, 1), @min(@as(u64, mlp_chunk_rows), cells));
     var r: Replay = .{};
-    // Embedding: patch linear, four position taps, their sum; stream x stays.
+    // Embedding: scoped patch linear, chunked position taps, their sum; stream x stays.
     var e = r.mark();
-    try r.affine(n, feat, d);
-    try r.make(try mulU64(16, n), 2);
-    try r.make(nd8, 1);
-    try r.make(nd16, 2);
-    try r.make(nd4, 1);
+    try r.affineScoped(n, feat, d);
+    {
+        var p = r.mark();
+        const pfull = n / pos_rows;
+        const prem = n % pos_rows;
+        const pchunks = pfull + @intFromBool(prem > 0);
+        if (pfull > 0) {
+            const pfull_u32 = std.math.cast(u32, pfull) orelse return error.Overflow;
+            try r.repeatPosChunk(pos_rows, d, pfull_u32);
+        }
+        if (prem > 0) try r.repeatPosChunk(prem, d, 1);
+        if (pchunks > 1) try r.make(nd4, 1);
+        r.release(&p);
+    }
     try r.make(nd4, 1);
     r.release(&e);
-    // Block: everything stays until its scope ends except each attention chunk's score sheets.
-    var b = r.mark();
-    try r.make(try mulU64(4, d), 2);
-    try r.make(nd4, 1);
-    for (0..3) |_| try r.affine(n, d, d);
-    try r.make(4, 1);
-    const rows = @min(attn_rows, n);
-    const full = n / rows;
-    const rem = n % rows;
-    const chunks = full + @intFromBool(rem > 0);
-    if (full > 0) {
-        const full_u32 = std.math.cast(u32, full) orelse return error.Overflow;
-        try r.repeatScratchAndKeep(try mul4(4, h, rows, n), 3, try mul4(4, h, rows, hd), full_u32);
+    // Block attention phase: norm1 dropped right after q/k/v; q/k/v/outs dropped before o_proj;
+    // attention scope dropped completely before MLP.
+    var ba = r.mark();
+    {
+        var qkv = r.mark();
+        try r.make(try mulU64(4, d), 2);
+        try r.make(nd4, 1);
+        for (0..3) |_| try r.affineScoped(n, d, d);
+        r.releaseLastN(&qkv, 3);
+        try r.make(4, 1);
+        const rows = @min(attn_rows, n);
+        const full = n / rows;
+        const rem = n % rows;
+        const chunks = full + @intFromBool(rem > 0);
+        if (full > 0) {
+            const full_u32 = std.math.cast(u32, full) orelse return error.Overflow;
+            try r.repeatScratchAndKeep(try mul4(4, h, rows, n), 2, try mul4(4, h, rows, hd), full_u32);
+        }
+        if (rem > 0) try r.repeatScratchAndKeep(try mul4(4, h, rem, n), 2, try mul4(4, h, rem, hd), 1);
+        if (chunks > 1) try r.make(nd4, 1);
+        try r.make(nd4, 1);
+        r.release(&qkv);
     }
-    if (rem > 0) try r.repeatScratchAndKeep(try mul4(4, h, rem, n), 3, try mul4(4, h, rem, hd), 1);
-    if (chunks > 1) try r.make(nd4, 1);
+    try r.affineScoped(n, d, d);
     try r.make(nd4, 1);
-    try r.affine(n, d, d);
-    try r.make(nd4, 1);
-    try r.make(try mulU64(4, d), 2);
-    try r.make(nd4, 1);
-    try r.affine(n, d, i);
-    try r.gelu(try mulU64(n, i));
-    try r.affine(n, i, d);
-    try r.make(nd4, 1);
-    r.release(&b);
+    r.release(&ba);
     try r.drop(nd4);
-    // Merger, in the forward's scope beside x.
+    // Block MLP phase: row-chunked over mlp_rows, token-independent.
+    var bm = r.mark();
+    const mfull = n / mlp_rows;
+    const mrem = n % mlp_rows;
+    const mchunks = mfull + @intFromBool(mrem > 0);
+    if (mfull > 0) {
+        const mfull_u32 = std.math.cast(u32, mfull) orelse return error.Overflow;
+        try r.repeatMlpChunk(mlp_rows, d, i, mfull_u32);
+    }
+    if (mrem > 0) try r.repeatMlpChunk(mrem, d, i, 1);
+    if (mchunks > 1) try r.make(nd4, 1);
+    r.release(&bm);
+    try r.drop(nd4);
+    // Merger, in the forward's scope beside x, row-chunked over merger_rows.
     try r.make(try mulU64(4, d), 1);
     try r.make(nd4, 2);
-    try r.affine(cells, dm, dm);
-    try r.gelu(try mulU64(cells, dm));
-    try r.affine(cells, dm, out);
+    if (cells > 0) {
+        var mo = r.mark();
+        const cfull = cells / merger_rows;
+        const crem = cells % merger_rows;
+        const cchunks = cfull + @intFromBool(crem > 0);
+        if (cfull > 0) {
+            const cfull_u32 = std.math.cast(u32, cfull) orelse return error.Overflow;
+            try r.repeatMergerChunk(merger_rows, dm, out, cfull_u32);
+        }
+        if (crem > 0) try r.repeatMergerChunk(crem, dm, out, 1);
+        if (cchunks > 1) try r.make(try mul3(4, cells, out), 1);
+        r.release(&mo);
+    }
     try r.make(try mulU64(4, out), 1);
     const merged_cols = try addU64(grid_w / v.merge, 1);
     try r.make(try mul4(4, grid_h / v.merge, merged_cols, out), 1);
@@ -107,9 +141,10 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
 
 /// Pool buffer high-water mark replay by size class across an encode.
 const Replay = struct {
+    const Made = struct { bytes: u64, k: u32 };
     now: [pool_class.classes]u32 = @splat(0),
     most: [pool_class.classes]u32 = @splat(0),
-    made: [64]struct { bytes: u64, k: u32 } = undefined,
+    made: [64]Made = undefined,
     count: usize = 0,
 
     fn classOfChecked(bytes: u64) !usize {
@@ -166,6 +201,72 @@ const Replay = struct {
         r.now[c] += last.k;
         r.made[r.count] = last;
         r.count += 1;
+    }
+
+    fn releaseLastN(r: *Replay, at: *usize, keep_n: usize) void {
+        var kept: [4]Made = undefined;
+        std.debug.assert(keep_n <= kept.len and r.count >= at.* + keep_n);
+        for (0..keep_n) |ki| kept[ki] = r.made[r.count - keep_n + ki];
+        while (r.count > at.*) {
+            const m = r.made[r.count - 1];
+            r.free(m.bytes, m.k);
+        }
+        for (kept[0..keep_n]) |m| {
+            const c = pool_class.classOf(@intCast(m.bytes));
+            std.debug.assert(c < pool_class.classes);
+            r.now[c] += m.k;
+            r.made[r.count] = m;
+            r.count += 1;
+        }
+    }
+
+    fn affineScoped(r: *Replay, rows: u64, in: u64, out: u64) !void {
+        var m = r.mark();
+        try r.affine(rows, in, out);
+        r.release(&m);
+    }
+
+    fn geluScoped(r: *Replay, len: u64) !void {
+        var m = r.mark();
+        try r.gelu(len);
+        r.release(&m);
+    }
+
+    fn repeatPosChunk(r: *Replay, rows: u64, d: u64, count: u32) !void {
+        if (count == 0) return;
+        const keep = try mul3(4, rows, d);
+        if (count > 1) try r.make(keep, count - 1);
+        var m = r.mark();
+        try r.make(try mulU64(16, rows), 2);
+        try r.make(try mul3(8, rows, d), 1);
+        try r.make(try mul3(16, rows, d), 2);
+        try r.make(keep, 1);
+        r.release(&m);
+    }
+
+    fn repeatMlpChunk(r: *Replay, rows: u64, d: u64, inter: u64, count: u32) !void {
+        if (count == 0) return;
+        const keep = try mul3(4, rows, d);
+        if (count > 1) try r.make(keep, count - 1);
+        var m = r.mark();
+        try r.make(try mulU64(4, d), 2);
+        try r.make(keep, 1);
+        try r.affineScoped(rows, d, inter);
+        try r.geluScoped(try mulU64(rows, inter));
+        try r.affineScoped(rows, inter, d);
+        try r.make(keep, 1);
+        r.release(&m);
+    }
+
+    fn repeatMergerChunk(r: *Replay, rows: u64, dm: u64, out: u64, count: u32) !void {
+        if (count == 0) return;
+        const keep = try mul3(4, rows, out);
+        if (count > 1) try r.make(keep, count - 1);
+        var m = r.mark();
+        try r.affineScoped(rows, dm, dm);
+        try r.geluScoped(try mulU64(rows, dm));
+        try r.affineScoped(rows, dm, out);
+        r.release(&m);
     }
 
     fn affine(r: *Replay, rows: u64, in: u64, out: u64) !void {
@@ -265,38 +366,80 @@ pub fn towerForward(self: *const Tower, o: *Ops, patches: Arr, grid_h: u32, grid
     var x = blk: {
         var eo: Ops = .{ .s = o.s };
         defer eo.deinit();
-        const e = try eo.binary(.add, try linear(&eo, patches, .{ .w = self.patch }), try eo.cast(self.patch_b, .float32));
-        break :blk try eo.result(try eo.binary(.add, e, try towerPositions(self, &eo, grid_h, grid_w)));
+        const e = try affineScoped(&eo, patches, .{ .w = self.patch }, self.patch_b);
+        const pos = try towerPositions(self, &eo, grid_h, grid_w);
+        break :blk try eo.result(try eo.binary(.add, e, pos));
     };
-    {
-        errdefer api.free(x);
-        try api.eval(x);
-        try handOver();
-        if (stages) |st| st.embed = try api.retain(x);
-    }
+    var x_owned = true;
+    errdefer if (x_owned) api.free(x);
+    try api.eval(x);
+    try handOver();
+    if (stages) |st| st.embed = try api.retain(x);
     for (self.blocks, 0..) |*b, i| {
-        const next = blk: {
-            errdefer api.free(x);
-            var bo: Ops = .{ .s = o.s };
-            defer bo.deinit();
-            const a = try bo.layerNorm(x, try bo.cast(b.norm1_w, .float32), try bo.cast(b.norm1_b, .float32), eps);
-            const y = try bo.binary(.add, x, try towerAttention(self, &bo, a, b, n));
-            const m = try bo.layerNorm(y, try bo.cast(b.norm2_w, .float32), try bo.cast(b.norm2_b, .float32), eps);
-            const h = try geluTanh(&bo, try affine(&bo, m, b.fc1, b.fc1_b));
-            const out = try bo.result(try bo.binary(.add, y, try affine(&bo, h, b.fc2, b.fc2_b)));
+        // Phase 1: attention + residual add. Scope-drops norm1 and q/k/v/outs before MLP.
+        const y = blk_attn: {
+            var ao: Ops = .{ .s = o.s };
+            defer ao.deinit();
+            const attn_out = try towerAttention(self, &ao, x, b, n);
+            const out = try ao.result(try ao.binary(.add, x, attn_out));
             errdefer api.free(out);
             try api.eval(out);
-            break :blk out;
+            break :blk_attn out;
         };
         api.free(x);
+        x = y;
+        try handOver();
+        // Phase 2: row-chunked ViT block MLP (token-independent, bit-exact).
+        const next = try towerBlockMlp(self, o.s, x, b, n);
+        api.free(x);
         x = next;
-        errdefer api.free(x);
         try handOver();
         if (stages) |st| if (i < st.blocks.len) {
             st.blocks[i] = try api.retain(x);
         };
     }
+    x_owned = false;
     return towerMerger(self, o, try o.own(x), grid_h, grid_w);
+}
+
+fn towerBlockMlp(self: *const Tower, s: api.Stream, x: Arr, b: *const Block, n: c_int) !Arr {
+    const chunk_rows: c_int = @intCast(@min(mlp_chunk_rows, @as(u32, @intCast(n))));
+    const chunks: usize = @intCast(@divFloor(n + chunk_rows - 1, chunk_rows));
+    if (chunks == 1) {
+        var mo: Ops = .{ .s = s };
+        defer mo.deinit();
+        const m = try mo.layerNorm(x, try mo.cast(b.norm2_w, .float32), try mo.cast(b.norm2_b, .float32), eps);
+        const h = try geluTanhScoped(&mo, try affineScoped(&mo, m, b.fc1, b.fc1_b));
+        const out = try mo.result(try mo.binary(.add, x, try affineScoped(&mo, h, b.fc2, b.fc2_b)));
+        errdefer api.free(out);
+        try api.eval(out);
+        return out;
+    }
+    const outs = try self.gpa.alloc(Arr, chunks);
+    defer self.gpa.free(outs);
+    var made: usize = 0;
+    errdefer for (outs[0..made]) |a_out| api.free(a_out);
+    for (outs, 0..) |*out, ci| {
+        const r0: c_int = @as(c_int, @intCast(ci)) * chunk_rows;
+        const r1: c_int = @min(n, r0 + chunk_rows);
+        var co: Ops = .{ .s = s };
+        defer co.deinit();
+        const xc = try co.slice(x, 0, r0, r1);
+        const m = try co.layerNorm(xc, try co.cast(b.norm2_w, .float32), try co.cast(b.norm2_b, .float32), eps);
+        const h = try geluTanhScoped(&co, try affineScoped(&co, m, b.fc1, b.fc1_b));
+        out.* = try co.result(try co.binary(.add, xc, try affineScoped(&co, h, b.fc2, b.fc2_b)));
+        made += 1;
+        try api.eval(out.*);
+        try handOver();
+    }
+    var jo: Ops = .{ .s = s };
+    defer jo.deinit();
+    const out = try jo.result(try jo.concat(outs, 0));
+    errdefer api.free(out);
+    try api.eval(out);
+    for (outs) |a_out| api.free(a_out);
+    made = 0;
+    return out;
 }
 
 pub fn towerEncodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: u32, grid_w: u32) !Arr {
@@ -320,29 +463,51 @@ pub fn towerEncodeHost(self: *const Tower, o: *Ops, pixels: []const u8, grid_h: 
 fn towerAttention(self: *const Tower, o: *Ops, x: Arr, b: *const Block, n: c_int) !Arr {
     const heads: c_int = @intCast(self.v.heads);
     const hd: c_int = @intCast(self.v.hidden / self.v.heads);
-    const q = try splitHeads(o, try affine(o, x, b.q, b.q_b), n, heads, hd);
-    const k = try splitHeads(o, try affine(o, x, b.k, b.k_b), n, heads, hd);
-    const vv = try splitHeads(o, try affine(o, x, b.v, b.v_b), n, heads, hd);
-    const scale = try o.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
-    const kt = try o.transpose(k, &.{ 0, 2, 1 });
-    const rows: c_int = @intCast(@min(self.attn_rows, @as(u32, @intCast(n))));
-    const chunks: usize = @intCast(@divFloor(n + rows - 1, rows));
-    const outs = try self.gpa.alloc(Arr, chunks);
-    defer self.gpa.free(outs);
-    for (outs, 0..) |*out, ci| {
-        const r0: c_int = @as(c_int, @intCast(ci)) * rows;
-        var co: Ops = .{ .s = o.s };
-        defer co.deinit();
-        out.* = try o.own(try co.result(try chunkContext(&co, q, kt, vv, scale, r0, @min(n, r0 + rows))));
-        try api.eval(out.*);
-        try handOver();
-    }
-    const ctx = if (chunks == 1) outs[0] else try o.concat(outs, 1);
-    const flat = try o.reshape(try o.transpose(ctx, &.{ 1, 0, 2 }), &.{ n, heads * hd });
-    return affine(o, flat, b.o, b.o_b);
+    const flat = blk: {
+        var ao: Ops = .{ .s = o.s };
+        defer ao.deinit();
+        const q_arr, const k_arr, const v_arr = blk_qkv: {
+            var qo: Ops = .{ .s = o.s };
+            defer qo.deinit();
+            const a = try qo.layerNorm(x, try qo.cast(b.norm1_w, .float32), try qo.cast(b.norm1_b, .float32), eps);
+            const q_res = try qo.result(try splitHeads(&qo, try affineScoped(&qo, a, b.q, b.q_b), n, heads, hd));
+            errdefer api.free(q_res);
+            const k_res = try qo.result(try splitHeads(&qo, try affineScoped(&qo, a, b.k, b.k_b), n, heads, hd));
+            errdefer api.free(k_res);
+            const v_res = try qo.result(try splitHeads(&qo, try affineScoped(&qo, a, b.v, b.v_b), n, heads, hd));
+            break :blk_qkv .{ q_res, k_res, v_res };
+        };
+        const q = ao.own(q_arr) catch |e| {
+            api.free(k_arr);
+            api.free(v_arr);
+            return e;
+        };
+        const k = ao.own(k_arr) catch |e| {
+            api.free(v_arr);
+            return e;
+        };
+        const vv = try ao.own(v_arr);
+        const scale = try ao.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
+        const kt = try ao.transpose(k, &.{ 0, 2, 1 });
+        const rows: c_int = @intCast(@min(self.attn_rows, @as(u32, @intCast(n))));
+        const chunks: usize = @intCast(@divFloor(n + rows - 1, rows));
+        const outs = try self.gpa.alloc(Arr, chunks);
+        defer self.gpa.free(outs);
+        for (outs, 0..) |*out, ci| {
+            const r0: c_int = @as(c_int, @intCast(ci)) * rows;
+            var co: Ops = .{ .s = o.s };
+            defer co.deinit();
+            out.* = try ao.own(try co.result(try chunkContext(&co, q, kt, vv, scale, r0, @min(n, r0 + rows))));
+            try api.eval(out.*);
+            try handOver();
+        }
+        const ctx = if (chunks == 1) outs[0] else try ao.concat(outs, 1);
+        break :blk try o.own(try ao.result(try ao.reshape(try ao.transpose(ctx, &.{ 1, 0, 2 }), &.{ n, heads * hd })));
+    };
+    return affineScoped(o, flat, b.o, b.o_b);
 }
 
-const warm_patches = [_]u32{ 4, 16, 60, 64, 256, 1020, 1024 };
+const warm_patches = [_]u32{ 4, 16, 60, 64, 256, 1020, 1024, mlp_chunk_rows + 4 };
 const context_keys: u32 = 8192;
 
 pub fn towerCodecTag(self: *const Tower) []const u8 {
@@ -381,8 +546,8 @@ fn towerWarmEngineImpl(self: *const Tower, dry: bool, record_in_manifest: bool) 
     if (self.blocks.len == 0) return;
     const v = self.v;
     var key_buf: [128]u8 = undefined;
-    const key = std.fmt.bufPrint(&key_buf, "hy4/{s}/{d}.{d}.{d}.{d}.{d}.{d}/w3", .{
-        towerCodecTag(self), v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows,
+    const key = std.fmt.bufPrint(&key_buf, "hy4/{s}/{d}.{d}.{d}.{d}.{d}.{d}.{d}/w4", .{
+        towerCodecTag(self), v.hidden, v.heads, v.inter, v.merge, v.out_hidden, self.attn_rows, mlp_chunk_rows,
     }) catch return error.Hy4VisionKey;
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     if (cooler_pipelines.takeVisionWarmMarker(key)) return;
@@ -523,11 +688,47 @@ fn towerPositions(self: *const Tower, o: *Ops, grid_h: u32, grid_w: u32) !Arr {
     const xs = try axis(a, grid_w, self.edge);
     defer a.free(xs);
     try fillPositionsGrid(a, self.edge, ys, xs, idx, wts);
-    const ni: c_int = @intCast(n);
-    const ids = try o.own(try api.newData(idx.ptr, &.{4 * ni}, .uint32));
-    const ws = try o.own(try api.newData(wts.ptr, &.{ 4, ni, 1 }, .float32));
-    const rows = try o.reshape(try o.cast(try o.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
-    return o.reduce(try o.binary(.mul, rows, ws), 0, false, false);
+    const chunk_rows: usize = @min(@as(usize, mlp_chunk_rows), n);
+    const chunks: usize = (n + chunk_rows - 1) / chunk_rows;
+    if (chunks == 1) {
+        const ni: c_int = @intCast(n);
+        var po: Ops = .{ .s = o.s };
+        defer po.deinit();
+        const ids = try po.own(try api.newData(idx.ptr, &.{4 * ni}, .uint32));
+        const ws = try po.own(try api.newData(wts.ptr, &.{ 4, ni, 1 }, .float32));
+        const rows = try po.reshape(try po.cast(try po.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
+        return o.own(try po.result(try po.reduce(try po.binary(.mul, rows, ws), 0, false, false)));
+    }
+    const outs = try a.alloc(Arr, chunks);
+    defer a.free(outs);
+    const chunk_idx = try a.alloc(u32, 4 * chunk_rows);
+    defer a.free(chunk_idx);
+    const chunk_wts = try a.alloc(f32, 4 * chunk_rows);
+    defer a.free(chunk_wts);
+    var po: Ops = .{ .s = o.s };
+    defer po.deinit();
+    for (outs, 0..) |*out, ci| {
+        const r0 = ci * chunk_rows;
+        const r1 = @min(n, r0 + chunk_rows);
+        const len = r1 - r0;
+        for (0..4) |k| {
+            @memcpy(chunk_idx[k * len ..][0..len], idx[k * n + r0 ..][0..len]);
+            @memcpy(chunk_wts[k * len ..][0..len], wts[k * n + r0 ..][0..len]);
+        }
+        const ni: c_int = @intCast(len);
+        // Close `co` before `api.eval` so host-ring `ids`/`ws` asks are dead at the wait and reclaimed per chunk.
+        out.* = blk_pos: {
+            var co: Ops = .{ .s = o.s };
+            defer co.deinit();
+            const ids = try co.own(try api.newData(chunk_idx.ptr, &.{4 * ni}, .uint32));
+            const ws = try co.own(try api.newData(chunk_wts.ptr, &.{ 4, ni, 1 }, .float32));
+            const rows = try co.reshape(try co.cast(try co.take(self.pos, ids, 0), .float32), &.{ 4, ni, @intCast(self.v.hidden) });
+            break :blk_pos try po.own(try co.result(try co.reduce(try co.binary(.mul, rows, ws), 0, false, false)));
+        };
+        try api.eval(out.*);
+        try handOver();
+    }
+    return o.own(try po.result(try po.concat(outs, 0)));
 }
 
 fn towerMerger(self: *const Tower, o: *Ops, x: Arr, grid_h: u32, grid_w: u32) !Arr {
@@ -536,11 +737,35 @@ fn towerMerger(self: *const Tower, o: *Ops, x: Arr, grid_h: u32, grid_w: u32) !A
     const hb: c_int = @intCast(grid_h / self.v.merge);
     const wb: c_int = @intCast(grid_w / self.v.merge);
     const out: c_int = @intCast(self.v.out_hidden);
+    const total_cells: c_int = hb * wb;
     const normed = try o.rms(x, try o.cast(self.merge_norm, .float32), eps);
     const grid = try o.reshape(normed, &.{ hb, m, wb, m, c });
-    const cells = try o.reshape(try o.transpose(grid, &.{ 0, 2, 4, 1, 3 }), &.{ hb * wb, c * m * m });
-    const conv = try affine(o, cells, .{ .w = self.merge }, self.merge_b);
-    const proj = try affine(o, try geluTanh(o, conv), .{ .w = self.out }, self.out_b);
+    const cells = try o.reshape(try o.transpose(grid, &.{ 0, 2, 4, 1, 3 }), &.{ total_cells, c * m * m });
+    const chunk_rows: c_int = @intCast(@min(mlp_chunk_rows, @as(u32, @intCast(total_cells))));
+    const chunks: usize = @intCast(@divFloor(total_cells + chunk_rows - 1, chunk_rows));
+    const proj = if (chunks == 1) blk: {
+        var co: Ops = .{ .s = o.s };
+        defer co.deinit();
+        const conv = try affineScoped(&co, cells, .{ .w = self.merge }, self.merge_b);
+        break :blk try o.own(try co.result(try affineScoped(&co, try geluTanhScoped(&co, conv), .{ .w = self.out }, self.out_b)));
+    } else blk: {
+        const outs = try self.gpa.alloc(Arr, chunks);
+        defer self.gpa.free(outs);
+        var mo: Ops = .{ .s = o.s };
+        defer mo.deinit();
+        for (outs, 0..) |*part, ci| {
+            const r0: c_int = @as(c_int, @intCast(ci)) * chunk_rows;
+            const r1: c_int = @min(total_cells, r0 + chunk_rows);
+            var co: Ops = .{ .s = o.s };
+            defer co.deinit();
+            const cc = try co.slice(cells, 0, r0, r1);
+            const conv = try affineScoped(&co, cc, .{ .w = self.merge }, self.merge_b);
+            part.* = try mo.own(try co.result(try affineScoped(&co, try geluTanhScoped(&co, conv), .{ .w = self.out }, self.out_b)));
+            try api.eval(part.*);
+            try handOver();
+        }
+        break :blk try o.own(try mo.result(try mo.concat(outs, 0)));
+    };
     const nl = try o.broadcast(try o.reshape(try o.cast(self.newline, .float32), &.{ 1, 1, out }), &.{ hb, 1, out });
     const rows = try o.concat(&.{ try o.reshape(proj, &.{ hb, wb, out }), nl }, 1);
     return o.reshape(rows, &.{ hb * (wb + 1), out });
@@ -552,7 +777,12 @@ fn splitHeads(o: *Ops, t: Arr, n: c_int, heads: c_int, hd: c_int) !Arr {
 
 fn chunkContext(o: *Ops, q: Arr, kt: Arr, vv: Arr, scale: Arr, r0: c_int, r1: c_int) !Arr {
     const qc = try o.slice(q, 1, r0, r1);
-    const scores = try o.binary(.mul, try o.binary(.mm, qc, kt), scale);
+    // Drop the unscaled matmul buffer before softmax allocates its output (bit-exact, 2x vs 3x sheet).
+    const scores = blk: {
+        var so: Ops = .{ .s = o.s };
+        defer so.deinit();
+        break :blk try o.own(try so.result(try so.binary(.mul, try so.binary(.mm, qc, kt), scale)));
+    };
     return o.binary(.mm, try o.softmax(scores, 2), vv);
 }
 
@@ -693,11 +923,23 @@ fn affine(o: *Ops, x: Arr, proj: Proj, b: Arr) !Arr {
     return o.binary(.add, try linear(o, x, proj), try o.cast(b, .float32));
 }
 
+fn affineScoped(o: *Ops, x: Arr, proj: Proj, b: Arr) !Arr {
+    var po: Ops = .{ .s = o.s };
+    defer po.deinit();
+    return o.own(try po.result(try affine(&po, x, proj, b)));
+}
+
 fn geluTanh(o: *Ops, x: Arr) !Arr {
     const x3 = try o.binary(.mul, try o.binary(.mul, x, x), x);
     const inner = try o.binary(.add, x, try o.binary(.mul, x3, try o.scalar(0.044715, .float32)));
     const z = try o.binary(.mul, inner, try o.scalar(2.0 * @sqrt(2.0 / std.math.pi), .float32));
     return o.binary(.mul, x, try o.unary(.sigmoid, z));
+}
+
+fn geluTanhScoped(o: *Ops, x: Arr) !Arr {
+    var go: Ops = .{ .s = o.s };
+    defer go.deinit();
+    return o.own(try go.result(try geluTanh(&go, x)));
 }
 
 fn getProj(w: *const model_weights.Weights, comptime prefix: []const u8, args: anytype) !Proj {

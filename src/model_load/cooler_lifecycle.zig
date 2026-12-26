@@ -85,6 +85,12 @@ pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before,
     var measured: PlanArena = .{ .xfm = xfm };
     if (room) |r| {
         try bills.refuseStaticChunkBeforePlans(config, r);
+        const prev_ledger = xfm.config.static_ledger;
+        if (config.static_ledger) |l| {
+            l.open_room = r;
+            xfm.config.static_ledger = l;
+        }
+        defer xfm.config.static_ledger = prev_ledger;
         try arch_cooler.planRecord(xfm, tower);
     }
     const chunk = try bills.fixStaticPrefillChunk(config, if (room) |r| .{ .room = r, .arena = measured.arena() } else null);
