@@ -1266,3 +1266,34 @@ test "VisionEncoder dynamic lease refcounting shares one attach and detaches cle
     enc_res.setStaticLedger(&l);
     try std.testing.expectEqual(@as(u64, 64 << 20), enc_res.emb_cache.max_bytes);
 }
+
+test "kv_disk_client.isCompatibleFieldType and kv_cache_io_call typed opaque handles" {
+    const kv_disk_client = @import("kv_disk_client.zig");
+    const kv_call = @import("kv_cache_io_call.zig");
+
+    comptime kv_disk_client.verifyCompatibilityPredicates();
+
+    const handles = [_]type{
+        kv_call.PrefixStoreHandle,
+        kv_call.KvoRingHandle,
+        kv_call.KvoPoolHandle,
+        kv_call.KvoStoreHandle,
+        kv_call.KvoBaseHandle,
+        kv_call.KvoDeltaHandle,
+        kv_call.KvoMgrHandle,
+        kv_call.DiskWriterHandle,
+        kv_call.DiskFsHandle,
+        kv_call.PointJobHandle,
+        kv_call.DiskTierHandle,
+        kv_call.HotPrefixCacheHandle,
+    };
+    comptime {
+        for (handles, 0..) |h, i| {
+            std.debug.assert(@typeInfo(h) == .@"opaque");
+            for (handles[i + 1 ..]) |other| {
+                std.debug.assert(h != other);
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 12), handles.len);
+}

@@ -29,13 +29,13 @@ pub const StoreClient = opaque {
     }
 
     pub fn close(self: *StoreClient) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_close", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_close", .{@as(*kv_call.PrefixStoreHandle, @ptrCast(self))});
         const impl: *local().Store = @ptrCast(@alignCast(self));
         impl.close();
     }
 
     pub fn iterate(self: *StoreClient, allocator: std.mem.Allocator, ns: []const u8) anyerror![]DirEntry {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_list", .{ @as(*anyopaque, @ptrCast(self)), allocator, ns });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_list", .{ @as(*kv_call.PrefixStoreHandle, @ptrCast(self)), allocator, ns });
         const impl: *local().Store = @ptrCast(@alignCast(self));
         return @ptrCast(try impl.iterate(allocator, ns));
     }
@@ -47,19 +47,19 @@ pub const StoreClient = opaque {
     }
 
     pub fn physicalBytes(self: *StoreClient) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_physicalBytes", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_physicalBytes", .{@as(*kv_call.PrefixStoreHandle, @ptrCast(self))});
         const impl: *local().Store = @ptrCast(@alignCast(self));
         return impl.physicalBytes();
     }
 
     pub fn bytesBeyondEmpty(self: *StoreClient) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_bytesBeyondEmpty", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_bytesBeyondEmpty", .{@as(*kv_call.PrefixStoreHandle, @ptrCast(self))});
         const impl: *local().Store = @ptrCast(@alignCast(self));
         return impl.bytesBeyondEmpty();
     }
 
     pub fn stat(self: *StoreClient, path: []const u8) ?Stat {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_stat", .{ @as(*anyopaque, @ptrCast(self)), path });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("ps_stat", .{ @as(*kv_call.PrefixStoreHandle, @ptrCast(self)), path });
         const impl: *local().Store = @ptrCast(@alignCast(self));
         const st = impl.stat(path) orelse return null;
         return .{ .size = st.size, .nlink = st.nlink, .ino = st.ino, .mtime_ns = st.mtime_ns, .is_dir = st.is_dir };

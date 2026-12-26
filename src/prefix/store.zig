@@ -39,10 +39,10 @@ pub const UNTAGGED: u32 = std.math.maxInt(u32);
 pub const BYTE_BLOCK: usize = 16 * 1024;
 
 const MAX_NAME = 255;
-const FRAME_HEAD = 12;
+pub const FRAME_HEAD = 12;
 /// Snapshot footer record size (tag, sequence, next blob id, last mtime, last sequence).
 /// An empty compacted store keeps only this record in `snapshot`.
-pub const state_record_bytes: u64 = FRAME_HEAD + 1 + 8 + 3 * 8;
+pub const state_record_bytes: u64 = FRAME_HEAD + wireSize(.state);
 /// `F_PUNCHHOLE` frees whole filesystem blocks only: APFS's are 4 KiB.
 const HOLE_ALIGN: u64 = 4096;
 /// Bounded pack descriptor cache size (active writer pack included).
@@ -315,7 +315,15 @@ const Pending = struct { id: u64, arena: std.heap.ArenaAllocator, rec: Rec, prep
 
 // ---------------------------------------------------------------- journal codec (v2)
 
-const Tag = enum(u8) {
+const REC_HEAD_BYTES: usize = @sizeOf(u8) + @sizeOf(u64);
+const REF_WIRE_BYTES: usize = @sizeOf(u64) * 2 + @sizeOf(u32) * 5 + @sizeOf(u8);
+
+comptime {
+    std.debug.assert(REF_WIRE_BYTES == 37);
+    std.debug.assert(state_record_bytes == 45);
+}
+
+pub const Tag = enum(u8) {
     create_ns = 1,
     put = 2,
     share = 3,
@@ -325,7 +333,7 @@ const Tag = enum(u8) {
     state = 7,
 };
 
-const Rec = union(enum) {
+pub const Rec = union(Tag) {
     create_ns: []const u8,
     put: struct { ns: []const u8, key: []const u8, blob_id: u64, mtime: i64, kind: Kind, keep: u32, refs: []const Ref },
     share: struct { from_ns: []const u8, from_key: []const u8, to_ns: []const u8, to_key: []const u8 },
@@ -335,7 +343,33 @@ const Rec = union(enum) {
     state: struct { next_id: u64, last_mtime: i64, last_seq: u64 },
 };
 
-const Enc = struct {
+/// Fixed (minimum) WAL record payload wire size in bytes for `t` (excluding `FRAME_HEAD` and
+/// variable string/ref payload bytes). Exhaustively keyed on `Tag` so codec/tag drift fails at comptime.
+pub fn wireSize(comptime t: Tag) usize {
+    return REC_HEAD_BYTES + switch (t) {
+        .create_ns => @sizeOf(u16),
+        .put => 2 * @sizeOf(u16) + @sizeOf(u64) + @sizeOf(i64) + @sizeOf(u8) + 2 * @sizeOf(u32),
+        .share => 4 * @sizeOf(u16),
+        .delete => 2 * @sizeOf(u16),
+        .delete_ns => @sizeOf(u16),
+        .touch => 2 * @sizeOf(u16) + @sizeOf(i64),
+        .state => @sizeOf(u64) + @sizeOf(i64) + @sizeOf(u64),
+    };
+}
+
+pub fn payloadWireSize(rec: Rec) usize {
+    return switch (rec) {
+        .create_ns => |ns| wireSize(.create_ns) + ns.len,
+        .put => |p| wireSize(.put) + p.ns.len + p.key.len + p.refs.len * REF_WIRE_BYTES,
+        .share => |s| wireSize(.share) + s.from_ns.len + s.from_key.len + s.to_ns.len + s.to_key.len,
+        .delete => |d| wireSize(.delete) + d.ns.len + d.key.len,
+        .delete_ns => |ns| wireSize(.delete_ns) + ns.len,
+        .touch => |t| wireSize(.touch) + t.ns.len + t.key.len,
+        .state => wireSize(.state),
+    };
+}
+
+pub const Enc = struct {
     list: std.ArrayList(u8) = .empty,
     a: Allocator,
 
@@ -398,19 +432,17 @@ const Dec = struct {
     fn refs(self: *Dec, a: Allocator) !struct { keep: u32, refs: []Ref } {
         const keep = try self.int(u32);
         const n = try self.int(u32);
-        if (n > (self.buf.len - self.pos) / 37) return error.VfsCorrupt;
+        if (n > (self.buf.len - self.pos) / REF_WIRE_BYTES) return error.VfsCorrupt;
         const out = try a.alloc(Ref, n);
         for (out) |*r| r.* = try self.ref();
         return .{ .keep = keep, .refs = out };
     }
 };
 
-fn encodeRec(e: *Enc, seq: u64, rec: Rec) !void {
+pub fn encodeRec(e: *Enc, seq: u64, rec: Rec) !void {
     const start = e.list.items.len;
     try e.list.appendNTimes(e.a, 0, FRAME_HEAD);
-    const tag: Tag = switch (rec) {
-        inline else => |_, t| @field(Tag, @tagName(t)),
-    };
+    const tag: Tag = rec;
     try e.int(u8, @backingInt(tag));
     try e.int(u64, seq);
     switch (rec) {
@@ -446,15 +478,20 @@ fn encodeRec(e: *Enc, seq: u64, rec: Rec) !void {
         },
     }
     const payload = e.list.items[start + FRAME_HEAD ..];
+    std.debug.assert(payload.len == payloadWireSize(rec));
     std.mem.writeInt(u32, e.list.items[start..][0..4], @intCast(payload.len), .little);
     std.mem.writeInt(u64, e.list.items[start + 4 ..][0..8], xxh3.hash(payload), .little);
 }
 
-const Decoded = struct { seq: u64, rec: Rec };
+pub const Decoded = struct { seq: u64, rec: Rec };
 
-fn decodeRec(a: Allocator, payload: []const u8) !Decoded {
+pub fn decodeRec(a: Allocator, payload: []const u8) !Decoded {
     var d: Dec = .{ .buf = payload };
     const tag = std.enums.fromInt(Tag, try d.int(u8)) orelse return error.VfsCorrupt;
+    const min_bytes: usize = switch (tag) {
+        inline else => |t| wireSize(t),
+    };
+    if (payload.len < min_bytes) return error.VfsCorrupt;
     const seq = try d.int(u64);
     const rec: Rec = switch (tag) {
         .create_ns => .{ .create_ns = try d.str() },
@@ -478,7 +515,7 @@ fn decodeRec(a: Allocator, payload: []const u8) !Decoded {
         .touch => .{ .touch = .{ .ns = try d.str(), .key = try d.str(), .mtime = try d.int(i64) } },
         .state => .{ .state = .{ .next_id = try d.int(u64), .last_mtime = try d.int(i64), .last_seq = try d.int(u64) } },
     };
-    if (d.pos != payload.len) return error.VfsCorrupt;
+    if (d.pos != payload.len or d.pos != payloadWireSize(rec)) return error.VfsCorrupt;
     return .{ .seq = seq, .rec = rec };
 }
 

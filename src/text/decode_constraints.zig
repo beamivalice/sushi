@@ -57,16 +57,19 @@ pub fn payloadRouted(constraint: ?*const Constraint) bool {
 pub const forcedBoundaryCanContinue = abi.forcedBoundaryCanContinue;
 
 /// RAII bundle for grammar-constrained sampling. Owns the parsed schema,
-/// grammar state machine, and per-step mask buffer. The embedded `Constraint`
-/// holds pointers/slices into the surrounding struct, so this struct must NOT
-/// be moved after `initFromValue`. Construct via `var sc: SchemaConstraint =
-/// undefined; try sc.initFromValue(...);` and pass `&sc.constraint` to
-/// `SamplingParams`.
+/// grammar state machine, and per-step mask buffer, plus non-self-referential
+/// protocol routing metadata. Construct via `var sc: SchemaConstraint =
+/// undefined; try sc.initFromValue(...);` (pinned while `grammar.schema`
+/// borrows `&self.schema`) and derive a `Constraint` on demand via `sc.view()`.
 pub const SchemaConstraint = struct {
     schema: json_schema.Schema,
     grammar: json_grammar.Grammar,
     mask_buf: []bool,
-    constraint: Constraint,
+    token_bytes: *const token_mask.TokenBytes,
+    proto: ?*const rp_mod.Protocol = null,
+    pstate: rp_mod.State = .{},
+    pending_span: ?rp_mod.ConstraintSpan = null,
+    row_masks: bool = false,
     allocator: std.mem.Allocator,
 
     /// Initialize in-place from a JSON schema value. On failure, any partial
@@ -105,11 +108,11 @@ pub const SchemaConstraint = struct {
             @memset(self.mask_buf[token_bytes.bytes.len..], false);
         }
 
-        self.constraint = .{
-            .grammar = &self.grammar,
-            .token_bytes = token_bytes,
-            .mask_buf = self.mask_buf,
-        };
+        self.token_bytes = token_bytes;
+        self.proto = null;
+        self.pstate = .{};
+        self.pending_span = null;
+        self.row_masks = false;
     }
 
     pub fn deinit(self: *SchemaConstraint) void {
@@ -122,9 +125,22 @@ pub const SchemaConstraint = struct {
     /// called before generation starts; the protocol is a per-request value
     /// the caller keeps alive (the Constraint borrows it).
     pub fn deferWithProtocol(self: *SchemaConstraint, proto: *const rp_mod.Protocol) void {
-        self.constraint.proto = proto;
-        self.constraint.pstate = proto.startState();
-        if (self.constraint.pstate.phase == .json_body) self.constraint.pending_span = .{ .token_index = 0, .byte_offset = 0 };
+        self.proto = proto;
+        self.pstate = proto.startState();
+        if (self.pstate.phase == .json_body) self.pending_span = .{ .token_index = 0, .byte_offset = 0 };
+    }
+
+    /// Borrows a `Constraint` view pointing into this pinned `SchemaConstraint`.
+    pub fn view(self: *SchemaConstraint) Constraint {
+        return .{
+            .grammar = &self.grammar,
+            .token_bytes = self.token_bytes,
+            .mask_buf = self.mask_buf,
+            .proto = self.proto,
+            .pstate = self.pstate,
+            .pending_span = self.pending_span,
+            .row_masks = self.row_masks,
+        };
     }
 };
 
@@ -352,7 +368,8 @@ test "ThinkBound: counts only tokens inside the think block and fires at the bud
     try testing.expect(!po.due());
 }
 
-test "SchemaConstraint: initFromValue wires self-referential Constraint and deferWithProtocol routes payload" {
+test "SchemaConstraint: initFromValue + view() wires Constraint without self-ref field and deferWithProtocol routes payload" {
+    comptime std.debug.assert(!@hasField(SchemaConstraint, "constraint"));
     const a = testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"]}", .{});
     defer parsed.deinit();
@@ -366,23 +383,25 @@ test "SchemaConstraint: initFromValue wires self-referential Constraint and defe
     try sc.initFromValue(a, parsed.value, &tb);
     defer sc.deinit();
 
+    const c0 = sc.view();
     try testing.expectEqual(@as(usize, bytes.len), sc.mask_buf.len);
-    try testing.expectEqual(&sc.grammar, sc.constraint.grammar);
-    try testing.expectEqual(&tb, sc.constraint.token_bytes);
+    try testing.expectEqual(&sc.grammar, c0.grammar);
+    try testing.expectEqual(&tb, c0.token_bytes);
     try testing.expect(!payloadRouted(null));
-    try testing.expect(!payloadRouted(&sc.constraint));
-    try testing.expect(!sc.constraint.rowsDraftable());
+    try testing.expect(!payloadRouted(&c0));
+    try testing.expect(!c0.rowsDraftable());
 
-    sc.constraint.row_masks = true;
-    try testing.expect(sc.constraint.rowsDraftable());
+    sc.row_masks = true;
+    try testing.expect(sc.view().rowsDraftable());
 
     const proto = rp_mod.Protocol.jsonOnly();
     sc.deferWithProtocol(&proto);
-    try testing.expect(payloadRouted(&sc.constraint));
-    try testing.expectEqual(&proto, sc.constraint.proto.?);
-    try testing.expectEqual(rp_mod.Phase.json_body, sc.constraint.pstate.phase);
-    try testing.expectEqual(@as(usize, 0), sc.constraint.pending_span.?.token_index);
-    try testing.expect(sc.constraint.rowsDraftable());
+    const c1 = sc.view();
+    try testing.expect(payloadRouted(&c1));
+    try testing.expectEqual(&proto, c1.proto.?);
+    try testing.expectEqual(rp_mod.Phase.json_body, c1.pstate.phase);
+    try testing.expectEqual(@as(usize, 0), c1.pending_span.?.token_index);
+    try testing.expect(c1.rowsDraftable());
 }
 
 test "SchemaConstraint: initFromValueWithVocab pre-zeros padding tail and buildMask preserves it" {
@@ -400,11 +419,12 @@ test "SchemaConstraint: initFromValueWithVocab pre-zeros padding tail and buildM
     try sc.initFromValueWithVocab(a, parsed.value, &tb, padded_vocab);
     defer sc.deinit();
 
+    const c = sc.view();
     try testing.expectEqual(padded_vocab, sc.mask_buf.len);
-    try testing.expectEqual(bytes.len, sc.constraint.activeMask().len);
+    try testing.expectEqual(bytes.len, c.activeMask().len);
     for (sc.mask_buf[bytes.len..]) |b| try testing.expect(!b);
 
-    const res = token_mask.buildMask(sc.constraint.grammar, sc.constraint.token_bytes, sc.constraint.mask_buf);
+    const res = token_mask.buildMask(c.grammar, c.token_bytes, c.mask_buf);
     try testing.expectEqual(@as(u32, 1), res.allowed);
     try testing.expect(sc.mask_buf[0]); // "{"
     for (sc.mask_buf[bytes.len..]) |b| try testing.expect(!b);

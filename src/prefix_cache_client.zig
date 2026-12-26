@@ -236,7 +236,7 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn deinit(self: *HotPrefixCacheClient) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_deinit", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_deinit", .{@as(*kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.deinit();
     }
@@ -295,7 +295,7 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn clearRamEntries(self: *HotPrefixCacheClient, reason: []const u8) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_clearRamEntries", .{ @as(*anyopaque, @ptrCast(self)), reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_clearRamEntries", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.clearRamEntries(reason);
     }
@@ -303,7 +303,7 @@ pub const HotPrefixCacheClient = struct {
     pub fn detachDisk(self: *HotPrefixCacheClient) ?kv_disk_client.DiskTier {
         if (comptime split.call_kv_cache_io_extern) {
             var out: kv_disk_client.DiskTier = undefined;
-            if (!kv_call.call("hc_detachDiskOut", .{ @as(*anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(&out)) })) return null;
+            if (!kv_call.call("hc_detachDiskOut", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), @as(*kv_call.DiskTierHandle, @ptrCast(&out)) })) return null;
             return out;
         }
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
@@ -312,7 +312,7 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn invalidateAll(self: *HotPrefixCacheClient, reason: []const u8) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_invalidateAll", .{ @as(*anyopaque, @ptrCast(self)), reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_invalidateAll", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.invalidateAll(reason);
     }
@@ -358,7 +358,7 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn clearDisk(self: *HotPrefixCacheClient) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_clearDisk", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_clearDisk", .{@as(*kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.clearDisk();
     }
@@ -368,13 +368,13 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn takeCommitMeta(self: *HotPrefixCacheClient) CommitMeta {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_takeCommitMeta", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_takeCommitMeta", .{@as(*kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.takeCommitMeta();
     }
 
     pub fn poisonUnreadable(d: *kv_disk_client.DiskTier, idx: usize, err: anyerror, refusals_before: u64) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_poisonUnreadable", .{ @as(*anyopaque, @ptrCast(d)), idx, err_name.format(err), refusals_before });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_poisonUnreadable", .{ @as(*kv_call.DiskTierHandle, @ptrCast(d)), idx, err_name.format(err), refusals_before });
         const dimpl: *@import("module_root").kv_cache_io_backend.kv_disk_cache.DiskTier = @ptrCast(@alignCast(d));
         local().HotPrefixCache.poisonUnreadable(dimpl, idx, err, refusals_before);
     }
@@ -397,7 +397,7 @@ pub const HotPrefixCacheClient = struct {
         disk_arm: DiskArm,
     ) anyerror!LookupResult {
         if (comptime split.call_kv_cache_io_extern) {
-            return kv_call.call("hc_lookupImpl", .{ @as(*anyopaque, @ptrCast(self)), target_cache, target_moe_seq_offset, rec, caller_stream, prompt_ids, has_tools, vision_key, media_start, media_chain, mtp_target, slot_id, skip, live_shared_ids, disk_arm });
+            return kv_call.call("hc_lookupImpl", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), target_cache, target_moe_seq_offset, rec, caller_stream, prompt_ids, has_tools, vision_key, media_start, media_chain, mtp_target, slot_id, skip, live_shared_ids, disk_arm });
         }
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.lookupImpl(target_cache, target_moe_seq_offset, rec, caller_stream, prompt_ids, has_tools, vision_key, media_start, media_chain, mtp_target, slot_id, skip, live_shared_ids, disk_arm);
@@ -416,25 +416,25 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn restoreEntry(self: *const HotPrefixCacheClient, prompt: []const u32, key: prefix_cache_types.RestoreKey) prefix_cache_types.RestoreMatch {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_restoreEntry", .{ @as(*const anyopaque, @ptrCast(self)), prompt, key });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_restoreEntry", .{ @as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self)), prompt, key });
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.restoreEntry(prompt, key);
     }
 
     pub fn reclaimableBytes(self: *const HotPrefixCacheClient) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_reclaimableBytes", .{@as(*const anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_reclaimableBytes", .{@as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.reclaimableBytes();
     }
 
     pub fn digestsAlloc(self: *const HotPrefixCacheClient, allocator: std.mem.Allocator) anyerror![]EntryDigest {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_digestsAlloc", .{ @as(*const anyopaque, @ptrCast(self)), allocator });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_digestsAlloc", .{ @as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self)), allocator });
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.digestsAlloc(allocator);
     }
 
     pub fn recordsStamp(self: *const HotPrefixCacheClient) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_recordsStamp", .{@as(*const anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_recordsStamp", .{@as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.recordsStamp();
     }
@@ -459,92 +459,92 @@ pub const HotPrefixCacheClient = struct {
                 .decode = Wrap.decode,
                 .extra_specials = sp.extra_specials,
             };
-            return kv_call.call("hc_respelledPromptWithMedia", .{ @as(*const anyopaque, @ptrCast(self)), a, prompt, has_tools, quant, media, abi_sp });
+            return kv_call.call("hc_respelledPromptWithMedia", .{ @as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self)), a, prompt, has_tools, quant, media, abi_sp });
         }
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.respelledPromptWithMedia(a, prompt, has_tools, quant, media, sp);
     }
 
     pub fn checkoutRestored(self: *HotPrefixCacheClient, slot_id: usize, partial_ok: bool, live_shared_ids: []const u64) bool {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_checkoutRestored", .{ @as(*anyopaque, @ptrCast(self)), slot_id, partial_ok, live_shared_ids });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_checkoutRestored", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), slot_id, partial_ok, live_shared_ids });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.checkoutRestored(slot_id, partial_ok, live_shared_ids);
     }
 
     pub fn donateCheckout(self: *HotPrefixCacheClient, slot_id: usize) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_donateCheckout", .{ @as(*anyopaque, @ptrCast(self)), slot_id });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_donateCheckout", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), slot_id });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.donateCheckout(slot_id);
     }
 
     pub fn donatedBytes(self: *const HotPrefixCacheClient, slot_id: usize) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_donatedBytes", .{ @as(*const anyopaque, @ptrCast(self)), slot_id });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_donatedBytes", .{ @as(*const kv_call.HotPrefixCacheHandle, @ptrCast(self)), slot_id });
         const impl: *const local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.donatedBytes(slot_id);
     }
 
     pub fn releaseCheckout(self: *HotPrefixCacheClient, slot_id: usize, reason: []const u8) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseCheckout", .{ @as(*anyopaque, @ptrCast(self)), slot_id, reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseCheckout", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), slot_id, reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.releaseCheckout(slot_id, reason);
     }
 
     pub fn releaseCheckoutMoved(self: *HotPrefixCacheClient, slot_id: usize, reason: []const u8) bool {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseCheckoutMoved", .{ @as(*anyopaque, @ptrCast(self)), slot_id, reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseCheckoutMoved", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), slot_id, reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.releaseCheckoutMoved(slot_id, reason);
     }
 
     pub fn retainNewEntry(self: *HotPrefixCacheClient, entry: Entry) anyerror!bool {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_retainNewEntry", .{ @as(*anyopaque, @ptrCast(self)), entry });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_retainNewEntry", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), entry });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.retainNewEntry(entry);
     }
 
     pub fn setBudget(self: *HotPrefixCacheClient, max_kv_bytes: u64) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_setBudget", .{ @as(*anyopaque, @ptrCast(self)), max_kv_bytes });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_setBudget", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), max_kv_bytes });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.setBudget(max_kv_bytes);
     }
 
     pub fn setMaxEntries(self: *HotPrefixCacheClient, max_entries: u32) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_setMaxEntries", .{ @as(*anyopaque, @ptrCast(self)), max_entries });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_setMaxEntries", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), max_entries });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.setMaxEntries(max_entries);
     }
 
     pub fn releaseSessions(self: *HotPrefixCacheClient, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_client.MediaLimits, kv: ?kv_quant.KVQuantConfig, protect_ids: []const u64, reason: []const u8) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseSessions", .{ @as(*anyopaque, @ptrCast(self)), want, prompt, has_tools, media_limits, kv, protect_ids, reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_releaseSessions", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), want, prompt, has_tools, media_limits, kv, protect_ids, reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.releaseSessions(want, prompt, has_tools, media_limits, kv, protect_ids, reason);
     }
 
     pub fn dropLastRestored(self: *HotPrefixCacheClient) bool {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_dropLastRestored", .{@as(*anyopaque, @ptrCast(self))});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_dropLastRestored", .{@as(*kv_call.HotPrefixCacheHandle, @ptrCast(self))});
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.dropLastRestored();
     }
 
     pub fn dropQsaGapEntry(slot_cache: ?*HotPrefixCacheClient) bool {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_dropQsaGapEntry", .{if (slot_cache) |p| @as(?*anyopaque, @ptrCast(p)) else null});
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_dropQsaGapEntry", .{if (slot_cache) |p| @as(?*kv_call.HotPrefixCacheHandle, @ptrCast(p)) else null});
         const impl: ?*local().HotPrefixCache = if (slot_cache) |p| @ptrCast(@alignCast(p)) else null;
         return local().HotPrefixCache.dropQsaGapEntry(impl);
     }
 
     pub fn evictOldestForTokensDeferringSpill(self: *HotPrefixCacheClient, tokens: u64, protect: []const u64) u64 {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictOldestForTokensDeferringSpill", .{ @as(*anyopaque, @ptrCast(self)), tokens, protect });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictOldestForTokensDeferringSpill", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), tokens, protect });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.evictOldestForTokensDeferringSpill(tokens, protect);
     }
 
     pub fn flushDeferredEvicts(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushDeferredEvicts", .{ @as(*anyopaque, @ptrCast(self)), caller_stream });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushDeferredEvicts", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), caller_stream });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.flushDeferredEvicts(caller_stream);
     }
 
     pub fn evictLruToAdmitProtecting(self: *HotPrefixCacheClient, seq_tokens: u64, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) callconv(.c) bool, protect_ids: []const u64) EvictionReport {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictLruToAdmitProtecting", .{ @as(*anyopaque, @ptrCast(self)), seq_tokens, ctx, fits, protect_ids });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictLruToAdmitProtecting", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), seq_tokens, ctx, fits, protect_ids });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.evictLruToAdmitProtecting(seq_tokens, ctx, fits, protect_ids);
     }
@@ -567,38 +567,38 @@ pub const HotPrefixCacheClient = struct {
 
     pub fn commitWithRing(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps) anyerror!CommitStatus {
         if (comptime split.call_kv_cache_io_extern) {
-            return kv_call.call("hc_commitWithRing", .{ @as(*anyopaque, @ptrCast(self)), source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps });
+            return kv_call.call("hc_commitWithRing", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps });
         }
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         return impl.commitWithRing(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps);
     }
 
     pub fn spillIdleEntries(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_spillIdleEntries", .{ @as(*anyopaque, @ptrCast(self)), caller_stream });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_spillIdleEntries", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), caller_stream });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.spillIdleEntries(caller_stream);
     }
 
     pub fn writeThroughHybrid(self: *HotPrefixCacheClient, kv_entries: []const kv_cache.KVCacheEntry, config: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media: MediaStamp, restored: ?kv_disk_client.RestoredRows, cps: []ssm_cache.SSMCheckpoint, live_ssm: []const ssm_cache.SSMCacheEntry, flush_bound: u64, s: mlx.mlx_stream) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_writeThroughHybrid", .{ @as(*anyopaque, @ptrCast(self)), kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_writeThroughHybrid", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.writeThroughHybrid(kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s);
     }
 
     pub fn flushPendingDisk(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushPendingDisk", .{ @as(*anyopaque, @ptrCast(self)), caller_stream });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushPendingDisk", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), caller_stream });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.flushPendingDisk(caller_stream);
     }
 
     pub fn flushDirtyEntries(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream, why: []const u8) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushDirtyEntries", .{ @as(*anyopaque, @ptrCast(self)), caller_stream, why });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_flushDirtyEntries", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), caller_stream, why });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.flushDirtyEntries(caller_stream, why);
     }
 
     pub fn evictAtNoSpill(self: *HotPrefixCacheClient, lru_idx: usize, reason: []const u8) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictAtNoSpill", .{ @as(*anyopaque, @ptrCast(self)), lru_idx, reason });
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_evictAtNoSpill", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), lru_idx, reason });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
         impl.evictAtNoSpill(lru_idx, reason);
     }
