@@ -10,7 +10,7 @@ const N_CB = exl3.Codebook.count;
 
 const N_WIN = exl3.Window.count;
 
-const N_TABLES = codebook_tables.tables.len;
+const N_TABLES = codebook_tables.pack_table_count;
 
 const TABLED_ROW0 = 2 * N_CB;
 

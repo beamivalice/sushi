@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- `bento quant --codebook pair1` now covers K1 to K5 and selects W18 from K3, while `verify` and `dequant` still read v1 tensors.
 - **STQ routed MoE prefill on M5 Max (`#1481`, `@Cuteshy`)**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
 
 ## v2.0.0-preview2 — Hy4.1-Flash STQ, B=8 DSpark & SLRU Expert Streaming (2026-12-25)

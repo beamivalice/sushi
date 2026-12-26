@@ -462,11 +462,11 @@ pub const USAGE_QUANT =
     \\options:
     \\  --in <file|dir>         source .safetensors file or directory
     \\  --out <file|dir>        output .safetensors file or directory
-    \\  --k <K>                 bits per weight, 1.5 to 8 in 0.125 steps (default 4)
+    \\  --k <K>                 bits per weight in 0.125 steps (default 4), spec1 1.5 to 8, pair1 1 to 5
     \\  --codebook <name>       spec1 (default) or pair1 (stq- prefix accepted)
-    \\  --codebook-table <name> table name (default: spec1-w16, spec1-w15, or pair1-w16-v1)
+    \\  --codebook-table <name> spec1-w16, spec1-w15, pair1-v2 (PAIR1 default), or pair1-w16-v1
     \\  --window <12..16>       trellis window (default 16)
-    \\  --pair1-window <16|18|16+18|auto>   18 requires pair1 at K2.75–4
+    \\  --pair1-window <16|18|16+18|auto>   v2 defaults to auto (W18 from K3), W18 starts at K2.75
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pair1-i8-aware <mode> PAIR1 search objective: blend (default), pure, or off
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
@@ -652,19 +652,13 @@ fn parseCodec(text: []const u8) ?format.Codebook {
 }
 
 fn parseExpertsN(text: []const u8) ?u32 {
-    const k = std.fmt.parseFloat(f64, text) catch return null;
-    if (!std.math.isFinite(k) or k < 1.5 or k > 8.0) return null;
-    const n = k * 16.0;
-    const rounded = @round(n);
-    if (@abs(n - rounded) > 1e-6) return null;
-    const as_int: u32 = @intFromFloat(rounded);
-    if (as_int % 2 != 0) return null;
-    return as_int;
+    const rate = stq_tensor.parseRateText(text) orelse return null;
+    return if (encode.runnableRate(rate)) rate.n else null;
 }
 
-fn parseTable(text: []const u8) ?*const codebook_tables.Table {
+fn parseTable(text: []const u8, standalone: bool) ?*const codebook_tables.Table {
     const t = codebook_tables.lookup(text) orelse return null;
-    return if (encode.tableSearchableAny(t)) t else null;
+    return if (encode.tableSearchableAny(t) and (standalone or t.decodable())) t else null;
 }
 
 /// What `--trunk stq` can round and the engine serves: SPEC1 `spec1-w15`, the only table with a row at the head's K6.
@@ -1270,7 +1264,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
             o.rules_len += 1;
         } else if (std.mem.eql(u8, a, "--k")) {
             const v = try nextValue(args, &i, a, diag);
-            n = parseExpertsN(v) orelse {
+            n = if (stq_tensor.parseRateText(v)) |rate| rate.n else {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
@@ -1282,7 +1276,7 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
             };
         } else if (std.mem.eql(u8, a, "--codebook-table")) {
             const v = try nextValue(args, &i, a, diag);
-            table = parseTable(v) orelse {
+            table = parseTable(v, true) orelse {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
@@ -1353,27 +1347,18 @@ fn parseQuantArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
     if (o.stq.out_path.len == 0) return error.MissingOut;
 
     if (pair_flag and cb != .pair1) return error.BadFlagValue;
-    if (cb == .pair1) {
-        if (win_given and win != .w16 and win != .w18 and win != .w16_18) return error.Pair1WindowNot16;
-        if (win == .w18 and n < 44) return error.Pair1RateUnsupported;
-        if (format.pair1Pair(.{ .n = n }) == null) return error.Pair1RateUnsupported;
-        if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
-    } else if (cb == .spec1) {
-        if (!win_given) win = if (table) |tb| tb.window else .w16;
-        if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
-    } else {
-        return error.BadFlagValue;
-    }
-    if (table) |tb| {
-        if (tb.codebook != cb) return error.CodebookTableMismatch;
-    } else if (encode.needsTable(cb)) return error.CodebookTableMismatch;
-
     o.stq.rate = .{ .n = n };
-    o.stq.dec = .{ .codebook = cb, .window = win, .table = if (table) |tb| codebook_tables.index(tb) else null };
-    if (!encode.searchable(o.stq.dec, o.stq.rate)) return error.BadFlagValue;
+    o.stq.implicit_pair_table = cb == .pair1 and table == null;
+    o.stq.implicit_pair_window = cb == .pair1 and !win_given;
+    o.stq.dec = stq_tensor.resolveDecodeSpec(o.stq.rate, cb, if (table) |tb| tb.name else "", if (win_given) win else null) catch |err| return switch (err) {
+        error.Pair1WindowNot16 => error.Pair1WindowNot16,
+        error.Pair1RateUnsupported => error.Pair1RateUnsupported,
+        error.CodebookTableMismatch => error.CodebookTableMismatch,
+        else => error.BadFlagValue,
+    };
     for (o.rules_buf[0..o.rules_len]) |r| {
         if (r.skip) continue;
-        _ = stq_tensor.resolveRuleSpec(r, o.stq.rate, o.stq.dec) catch |err| {
+        _ = stq_tensor.resolveRuleSpec(r, o.stq.rate, o.stq.ruleBase(r)) catch |err| {
             if (diag) |d| d.flag = "--k-rule";
             return switch (err) {
                 error.Pair1WindowNot16 => error.Pair1WindowNot16,
@@ -1506,7 +1491,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
                 break :blk false;
             },
             .expert_codebook_table => blk: {
-                o.expert_codebook_table = parseTable(v) orelse break :blk true;
+                o.expert_codebook_table = parseTable(v, false) orelse break :blk true;
                 break :blk false;
             },
             .trunk_codebook => blk: {
@@ -1514,7 +1499,7 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Command {
                 break :blk false;
             },
             .trunk_codebook_table => blk: {
-                o.trunk_codebook_table = parseTable(v) orelse break :blk true;
+                o.trunk_codebook_table = parseTable(v, false) orelse break :blk true;
                 break :blk false;
             },
             .trunk_k => blk: {
@@ -1765,7 +1750,7 @@ fn argMessage(err: ArgError) []const u8 {
 fn argMessageFor(err: ArgError, sub: Subcommand) []const u8 {
     if (err == error.Pair1RateUnsupported) {
         return switch (sub) {
-            .quant => "PAIR1 has no table row at this --k (valid range: 1.5..4 in 0.125 steps)",
+            .quant => "PAIR1 has no row for this --k and window (v2 K1..5 with auto, v1 K1.5..4)",
             .pack => "PAIR1 has no table row at this --experts-k (valid range: 1.5..4 in 0.125 steps)",
             else => argMessage(err),
         };
@@ -2730,7 +2715,7 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
 
     const p1 = (try expectParse(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--tile-order", "pack", "--no-transpose", "--include", "*.weight", "--exclude", "*norm*" })).quant;
     try t.expectEqual(format.Codebook.pair1, p1.stq.dec.codebook);
-    try t.expectEqual(format.Window.w16, p1.stq.dec.window);
+    try t.expectEqual(format.Window.w16, p1.stq.dec.window.effectiveForRate(p1.stq.rate));
     try t.expectEqual(format.TileOrder.pack, p1.stq.tile_order);
     try t.expect(!p1.stq.transpose);
     try t.expectEqual(@as(usize, 1), p1.include_len);
@@ -2763,7 +2748,7 @@ test "convert cli: quant, dequant, and verify parse their clean verbs and defaul
     try expectError(error.UnknownFlag, parseArgs(&.{ "verify", "--in", "a", "--stq", "b", "--bogus" }, null));
     try expectError(error.MissingFlagValue, parseArgs(&.{ "verify", "--in", "a", "--stq" }, null));
     try expectError(error.Pair1WindowNot16, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
-    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5.125" }, null));
 
     // Mixed-precision --k-rule and --recipe flags.
     const mix = (try expectParse(&.{
@@ -3102,7 +3087,7 @@ test "convert cli: bento quant Pair1RateUnsupported error names --k rather than 
     const t = std.testing;
     try expectError(error.UnknownFlag, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--experts-k", "2" }, null));
     var diag = Diag{};
-    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, &diag));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5.125" }, &diag));
     try t.expect(std.mem.indexOf(u8, argMessage(error.Pair1RateUnsupported), "--experts-k") == null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--k") != null);
     try t.expect(std.mem.indexOf(u8, argMessageFor(error.Pair1RateUnsupported, .quant), "--experts-k") == null);
@@ -3501,4 +3486,22 @@ test "convert cli: encode.searchable rejects spec1 with narrow windows w8..w11 a
     try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w18, .table = spec1_tbl }, .{ .n = 32 }));
     try t.expect(!encode.searchable(.{ .codebook = .spec1, .window = .w16_18, .table = spec1_tbl }, .{ .n = 32 }));
     try t.expect(encode.searchable(.{ .codebook = .pair1, .window = .w16, .table = null }, .{ .n = 40 }));
+}
+
+test "convert cli: pair1-v2 defaults for standalone tensors and mixed-rate rules" {
+    const t = std.testing;
+    const args = [_][]const u8{ "quant", "--in", "a", "--out", "b", "--codebook", "pair1" };
+    const v2 = args ++ [_][]const u8{ "--codebook-table", "pair1-v2" };
+    const q = (try expectParse(&(args ++ [_][]const u8{ "--k", "1", "--k-rule", "mid=1.125", "--k-rule", "high=5" }))).quant;
+    try t.expectEqual(@as(u32, 16), q.stq.rate.n);
+    try t.expectEqual(format.Window.w16_18, q.stq.dec.window);
+    try t.expectEqualStrings("pair1-v2", codebook_tables.tables[q.stq.dec.table.?].name);
+    _ = try expectParse(&(args ++ [_][]const u8{ "--codebook-table", "pair1-w16-v1", "--k", "2", "--k-rule", "high=5:pair1:pair1-v2" }));
+    const w16 = (try expectParse(&(args ++ [_][]const u8{ "--pair1-window", "16", "--k", "3", "--k-rule", "low=1" }))).quant;
+    try t.expectEqualStrings("pair1-w16-v1", codebook_tables.tables[w16.stq.dec.table.?].name);
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(args ++ [_][]const u8{ "--codebook-table", "pair1-w16-v1", "--k", "1" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(v2 ++ [_][]const u8{ "--k", "5", "--pair1-window", "16" }), null));
+    try expectError(error.Pair1RateUnsupported, parseArgs(&(v2 ++ [_][]const u8{ "--k", "2.625", "--pair1-window", "18" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "quant", "--in", "a", "--out", "b", "--k", "1.125" }, null));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "pack", "--model", "a", "--out", "b", "--expert-codebook", "pair1", "--expert-codebook-table", "pair1-v2" }, null));
 }

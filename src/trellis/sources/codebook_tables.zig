@@ -13,6 +13,7 @@ pub const Refusal = impl.Refusal;
 pub const Row = impl.Row;
 pub const Table = impl.Table;
 pub const tables = impl.tables;
+pub const pack_table_count = impl.pack_table_count;
 pub const indexOf = impl.indexOf;
 pub const index = impl.index;
 pub const tableAt = impl.tableAt;
@@ -34,9 +35,9 @@ test "the canonical digest is pinned by the same vector as sashimi's" {
 
 test "every table keeps its pinned digest, and the tables from before K8 one row per even n from 24 to 64" {
     const t = std.testing;
-    for (&tables) |*table| {
+    for (&tables, 0..) |*table, i| {
         try t.expectEqualStrings(table.digest, &digestOfTable(table));
-        try t.expect(table.decodable());
+        try t.expectEqual(i < pack_table_count, table.decodable());
     }
     for ([_][]const u8{ "pair1-w16-v1", "std1" }) |name| {
         try t.expectEqual(@as(usize, 21), lookup(name).?.rows.len);

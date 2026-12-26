@@ -211,9 +211,28 @@ pub const Window = enum(u8) {
 pub const Decode = struct {
     codebook: Codebook,
     window: Window = .w16,
-    /// The pack's codebook table: an index into `codebook_tables.tables`, one row per rate. STD1 and SPEC1 always have
-    /// one, a decode without it has no pair; PAIR1's is informational, every other codebook has none.
+    /// STD1 and SPEC1 require a named table. An omitted PAIR1 table always means the original v1 rows.
     table: ?u8 = null,
+
+    pub fn isPair1V2(self: Decode) bool {
+        return self.codebook == .pair1 and self.table == codebook_tables.indexOf("pair1-v2");
+    }
+
+    /// Beam, WAVA and fast scale use the original rows. Keep those paths where the constants match.
+    pub fn needsDensePair(self: Decode, rate: Rate) bool {
+        return self.isPair1V2() and !std.meta.eql(self.pairForRate(rate), pair1Pair(rate));
+    }
+
+    pub fn pairForRate(self: Decode, rate: Rate) ?Pair {
+        if (self.codebook != .pair1) return null;
+        const win = self.window.effectiveForRate(rate);
+        if (win == .w18 and rate.n < 44) return null;
+        const tid = self.table orelse return pair1Pair(rate);
+        const t = codebook_tables.tableAt(tid, .pair1) orelse return null;
+        if (self.isPair1V2() and win != .w18 and (win != .w16 or rate.n >= 48)) return null;
+        const r = t.row(rate) orelse return null;
+        return .{ .mult = r[0], .rot = @intCast(r[1]), .mask0 = r[2], .mask1 = r[3] };
+    }
 
     pub fn effectiveForRate(self: Decode, rate: Rate) Decode {
         var dec = self;
@@ -236,6 +255,7 @@ pub const Decode = struct {
 
     /// A table-keyed codebook (STD1, SPEC1) has no pair without a valid table for its codebook; a dispatch refuses it by name.
     pub fn requireTable(self: Decode) error{TrellisCodebookTableUnknown}!void {
+        if (self.isPair1V2()) return error.TrellisCodebookTableUnknown;
         if (self.codebook.tabledHashMask()) {
             const t = self.table orelse return error.TrellisCodebookTableUnknown;
             if (codebook_tables.tableAt(t, self.codebook) == null) return error.TrellisCodebookTableUnknown;
@@ -355,7 +375,6 @@ pub const codebook_tables = struct {
     pub const k4_lo: u32 = 24;
     pub const k4_count = (64 - k4_lo) / 2 + 1;
     /// The range of the tables from before K8 (n = 24..64), which PAIR1's compiled rows still cover.
-
     pub const Refusal = error{
         TrellisCodebookTableUnknown,
         TrellisCodebookTableDigestMismatch,
@@ -402,8 +421,8 @@ pub const codebook_tables = struct {
 
         /// Whether a pack at `window` may name this table: STD1 and SPEC1 use 8..16. Only PAIR1 admits 18.
         pub fn admits(self: *const Table, window: Window) bool {
-            if (window == .w18 or window == .w16_18) return self.codebook == .pair1;
-            return self.codebook.tabledHashMask() or self.window == window;
+            if (self.codebook == .pair1) return window == .w16 or window == .w18 or window == .w16_18;
+            return window != .w18 and window != .w16_18 and (self.codebook.tabledHashMask() or self.window == window);
         }
 
         /// Whether the kernels decode this table's rows: STD1's and SPEC1's are data, PAIR1's are the ones compiled in.
@@ -580,7 +599,37 @@ pub const codebook_tables = struct {
         return out;
     }
 
-    pub const tables = shipped;
+    // Standalone tensor tables follow the pack tables. Keep the inference kernel slots unchanged.
+    pub const pack_table_count = shipped.len;
+    pub const tables = shipped ++ [_]Table{
+        .{ .name = "pair1-v2", .codebook = .pair1, .window = .w16_18, .digest = "8ce0c41f", .fields = 4, .n_lo = 16, .rows = &pair1_v2 },
+    };
+
+    const pair1_v2 = [_]Row{
+        .{ 0x58F61A13, 3, 0x8E358B23, 0x8EFA8913 }, // n16
+        .{ 0x58F61BF3, 3, 0x8E318A23, 0x8EFE8803 }, // n18
+        .{ 0x58F61BF3, 3, 0x8E318A23, 0x8EFE8803 }, // n20
+        .{ 0x58F41C0B, 3, 0x8E6D8AA8, 0x8EFA8917 }, // n22
+        .{ 0xD9141C2B, 3, 0x8E1E8C11, 0x8F508999 }, // n24
+    } ++ compiledRows(.pair1)[1..12].* ++ [_]Row{
+        .{ 0xCA214107, 19, 0x8F908ECE, 0x8E2F8FFE }, // n48
+        .{ 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9 }, // n50
+        .{ 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9 }, // n52
+        .{ 0xA28A40F1, 19, 0x8F408FA0, 0x8F118FC9 }, // n54
+        .{ 0xE6CE3F17, 19, 0x8F6E8F58, 0x8EAF8FBC }, // n56
+        .{ 0x866395E5, 19, 0x8F538FA0, 0x8F068FC9 }, // n58
+        .{ 0xEA457C6D, 19, 0x8F408FA0, 0x8F118FC9 }, // n60
+        .{ 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1 }, // n62
+        .{ 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1 }, // n64
+        .{ 0x9BDE15B9, 19, 0x8F508FAA, 0x8F018FC3 }, // n66
+        .{ 0x9BDE15B9, 19, 0x8F408FA8, 0x8F118FC1 }, // n68
+        .{ 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89 }, // n70
+        .{ 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89 }, // n72
+        .{ 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89 }, // n74
+        .{ 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89 }, // n76
+        .{ 0xE4C7CE0D, 19, 0x8F408FB2, 0x8F918F89 }, // n78
+        .{ 0xE2C7CE0D, 19, 0x8F428FB0, 0x8F118FE1 }, // n80
+    };
 
     pub fn indexOf(comptime name: []const u8) u8 {
         return comptime for (tables, 0..) |t, i| {

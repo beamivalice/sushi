@@ -307,6 +307,8 @@ pub const metal_ops = struct {
 };
 
 pub const stq_tensor = struct {
+    pub const parseRateText = types.stq_tensor.parseRateText;
+    pub const resolveDecodeSpec = types.stq_tensor.resolveDecodeSpec;
     pub const Mode = types.stq_tensor.Mode;
     pub const OutDtype = types.stq_tensor.OutDtype;
     pub const Rule = types.stq_tensor.Rule;

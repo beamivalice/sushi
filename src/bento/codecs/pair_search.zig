@@ -11,6 +11,9 @@ pub const pairs: usize = tile_len / 2;
 /// Pass 0 over the whole tile: `pin_pass` pairs on each side of the wrap.
 pub const full_pin_pass: u32 = pairs / 2;
 const h_inf: f32 = 65504.0;
+/// Keep 256 squared errors below the f16 path sentinel even for an entire tile of spikes.
+/// The largest PAIR1 weight is below four in magnitude.
+pub const dense_target_limit: f32 = 11;
 
 /// Fresh bits of pair step j at rate n, repeating every 8 pairs: floor((j+1)n/8) - floor(jn/8).
 pub fn ksteps(rate: format.Rate) [8]u8 {
@@ -36,9 +39,13 @@ pub const Objective = struct {
     }
 
     pub fn initWindow(rate: format.Rate, window: format.Window, mode: Pair1I8Aware) Objective {
+        return initDecode(rate, .{ .codebook = .pair1, .window = window }, mode);
+    }
+
+    pub fn initDecode(rate: format.Rate, dec: format.Decode, mode: Pair1I8Aware) Objective {
         return .{
             .mode = mode,
-            .scale = if (mode == .off) .{ .inv_sw_h_bits = 0, .sw_f32 = 0 } else format.int8WeightScale(.{ .codebook = .pair1, .window = window }, rate).?,
+            .scale = if (mode == .off) .{ .inv_sw_h_bits = 0, .sw_f32 = 0 } else format.int8WeightScale(dec, rate).?,
         };
     }
 
@@ -69,18 +76,24 @@ pub const Search = struct {
     w1: []f32,
     ks: [8]u8,
     costs: [2][]f16,
-    back: []u8,
+    // Up to ten fresh bits per pair at K5.
+    back: []u16,
     stride: usize,
     width: u5,
+    bound_targets: bool,
 
     pub fn init(allocator: std.mem.Allocator, rate: format.Rate) !Search {
         return initWindow(allocator, rate, .w16);
     }
 
     pub fn initWindow(allocator: std.mem.Allocator, rate: format.Rate, window: format.Window) !Search {
-        const width: u5 = @intCast(window.effectiveForRate(rate).bits());
-        if (width != 16 and !(width == 18 and rate.n >= 44)) return error.RateUnsupported;
-        const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
+        return initDecode(allocator, rate, .{ .codebook = .pair1, .window = window });
+    }
+
+    pub fn initDecode(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode) !Search {
+        if (!types.encode.pairSearchable(dec, rate)) return error.RateUnsupported;
+        const width: u5 = @intCast(dec.window.effectiveForRate(rate).bits());
+        const p = dec.pairForRate(rate).?;
         const ks = ksteps(rate);
         const kmin = std.mem.min(u8, &ks);
         const stride = @as(usize, 1) << @intCast(width - kmin);
@@ -88,7 +101,7 @@ pub const Search = struct {
         errdefer allocator.free(w0);
         const w1 = try allocator.alloc(f32, @as(usize, 1) << width);
         errdefer allocator.free(w1);
-        const objective = Objective.initWindow(rate, window, i8_aware);
+        const objective = Objective.initDecode(rate, dec, i8_aware);
         for (0..w0.len) |cw| {
             const v = objective.weights(format.decodePair(@intCast(cw), p));
             w0[cw] = format.f16BitsToF32(v[0]);
@@ -98,8 +111,8 @@ pub const Search = struct {
         errdefer allocator.free(c0);
         const c1 = try allocator.alloc(f16, stride);
         errdefer allocator.free(c1);
-        const back = try allocator.alloc(u8, pairs * stride);
-        return .{ .w0 = w0, .w1 = w1, .ks = ks, .costs = .{ c0, c1 }, .back = back, .stride = stride, .width = width };
+        const back = try allocator.alloc(u16, pairs * stride);
+        return .{ .w0 = w0, .w1 = w1, .ks = ks, .costs = .{ c0, c1 }, .back = back, .stride = stride, .width = width, .bound_targets = dec.needsDensePair(rate) };
     }
 
     pub fn deinit(self: *Search, allocator: std.mem.Allocator) void {
@@ -108,6 +121,11 @@ pub const Search = struct {
         allocator.free(self.costs[0]);
         allocator.free(self.costs[1]);
         allocator.free(self.back);
+    }
+
+    fn target(self: *const Search, x: f32) f32 {
+        if (!self.bound_targets) return x;
+        return if (std.math.isNan(x)) 0 else std.math.clamp(x, -dense_target_limit, dense_target_limit);
     }
 
     /// Low 16 bits for expandScalar. Only the fresh bits are serialized.
@@ -131,8 +149,8 @@ pub const Search = struct {
                 const kc: u5 = @intCast(self.ks[pi & 7]);
                 const kn: u5 = @intCast(self.ks[(pi + 1) & 7]);
                 const sb: u5 = self.width - kn;
-                const t0 = x[2 * pi];
-                const t1 = x[2 * pi + 1];
+                const t0 = self.target(x[2 * pi]);
+                const t1 = self.target(x[2 * pi + 1]);
                 const edges = @as(usize, 1) << sb;
                 const kk = @as(usize, 1) << kn;
                 const row = self.back[pi * self.stride ..][0..edges];
@@ -175,7 +193,7 @@ pub const Search = struct {
 const PairShiftKind = enum { k0, k1, k2, k3plus };
 const PairVec = @Vector(8, f32);
 const PairHalf = @Vector(8, f16);
-const PairU8 = @Vector(8, u8);
+const PairU16 = @Vector(8, u16);
 const PairU32 = @Vector(8, u32);
 const PairShift = @Vector(8, u5);
 
@@ -183,7 +201,7 @@ fn pairStep0Vec(
     w0: []const f32,
     w1: []const f32,
     curr: []f16,
-    row: []u8,
+    row: []u16,
     sb: u5,
     kk: usize,
     kc: u5,
@@ -202,7 +220,7 @@ fn pairStep0Vec(
     var e: usize = 0;
     while (e + 8 <= edges) : (e += 8) {
         var best: PairVec = h_inf_v;
-        var bf: PairU8 = @splat(0);
+        var bf: PairU16 = @splat(0);
         for (0..kk) |a| {
             const base = (a << sb) | e;
             const d0 = @as(PairVec, w0[base..][0..8].*) - t0_v;
@@ -215,14 +233,14 @@ fn pairStep0Vec(
             }
             const lt = err < best;
             best = @select(f32, lt, err, best);
-            bf = @select(u8, lt, @as(PairU8, @splat(@intCast(a))), bf);
+            bf = @select(u16, lt, @as(PairU16, @splat(@intCast(a))), bf);
         }
         curr[e..][0..8].* = @as(PairHalf, @floatCast(best));
         row[e..][0..8].* = bf;
     }
     while (e < edges) : (e += 1) {
         var best: f32 = h_inf;
-        var bf: u8 = 0;
+        var bf: u16 = 0;
         for (0..kk) |a| {
             const cw = (a << sb) | e;
             const d0 = w0[cw] - t0;
@@ -244,7 +262,7 @@ fn pairStepNextVec(
     w1: []const f32,
     prev: []const f16,
     curr: []f16,
-    row: []u8,
+    row: []u16,
     sb: u5,
     kk: usize,
     kc: u5,
@@ -258,7 +276,7 @@ fn pairStepNextVec(
     var e: usize = 0;
     while (e + 8 <= edges) : (e += 8) {
         var best: PairVec = h_inf_v;
-        var bf: PairU8 = @splat(0);
+        var bf: PairU16 = @splat(0);
         for (0..kk) |a| {
             const base = (a << sb) | e;
             const p0 = base >> kc;
@@ -280,14 +298,14 @@ fn pairStepNextVec(
             const err = @mulAdd(PairVec, d1, d1, @mulAdd(PairVec, d0, d0, pv));
             const lt = err < best;
             best = @select(f32, lt, err, best);
-            bf = @select(u8, lt, @as(PairU8, @splat(@intCast(a))), bf);
+            bf = @select(u16, lt, @as(PairU16, @splat(@intCast(a))), bf);
         }
         curr[e..][0..8].* = @as(PairHalf, @floatCast(best));
         row[e..][0..8].* = bf;
     }
     while (e < edges) : (e += 1) {
         var best: f32 = h_inf;
-        var bf: u8 = 0;
+        var bf: u16 = 0;
         for (0..kk) |a| {
             const cw = (a << sb) | e;
             const d0 = w0[cw] - t0;
@@ -492,16 +510,16 @@ test "pair_search: vectorized pair DP steps match scalar bit for bit across all 
             defer alloc.free(want_c);
             const got_c = try alloc.alloc(f16, len);
             defer alloc.free(got_c);
-            const want_b = try alloc.alloc(u8, len);
+            const want_b = try alloc.alloc(u16, len);
             defer alloc.free(want_b);
-            const got_b = try alloc.alloc(u8, len);
+            const got_b = try alloc.alloc(u16, len);
             defer alloc.free(got_b);
 
             for ([_]bool{ false, true }) |pinned| {
                 const pin: usize = 2;
                 for (0..len) |e| {
                     var best: f32 = h_inf;
-                    var bf: u8 = 0;
+                    var bf: u16 = 0;
                     for (0..kk) |a| {
                         const cw = (a << sb) | e;
                         const d0 = w0[cw] - t0;
@@ -517,12 +535,12 @@ test "pair_search: vectorized pair DP steps match scalar bit for bit across all 
                 }
                 pairStep0Vec(w0, w1, got_c, got_b, sb, kk, kc, t0, t1, pinned, pin);
                 try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
-                try t.expectEqualSlices(u8, want_b, got_b);
+                try t.expectEqualSlices(u16, want_b, got_b);
             }
 
             for (0..len) |e| {
                 var best: f32 = h_inf;
-                var bf: u8 = 0;
+                var bf: u16 = 0;
                 for (0..kk) |a| {
                     const cw = (a << sb) | e;
                     const d0 = w0[cw] - t0;
@@ -543,7 +561,7 @@ test "pair_search: vectorized pair DP steps match scalar bit for bit across all 
                 else => pairStepNextVec(.k3plus, w0, w1, prev, got_c, got_b, sb, kk, kc, t0, t1),
             }
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(want_c), std.mem.sliceAsBytes(got_c));
-            try t.expectEqualSlices(u8, want_b, got_b);
+            try t.expectEqualSlices(u16, want_b, got_b);
         }
     }
 }
@@ -625,4 +643,31 @@ test "pair_search: arbitrary non-multiple-of-8 pin_pass produces valid tail-biti
     w.run();
     for (threads[0..spawned]) |th| th.join();
     if (w.err) |e| return e;
+}
+
+test "pair_search: a spike in a new PAIR1 row preserves the ordinary weights" {
+    const t = std.testing;
+    const rate = format.Rate{ .n = 24 };
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-v2") };
+    var s = try Search.initDecode(t.allocator, rate, dec);
+    defer s.deinit(t.allocator);
+    var rng = std.Random.DefaultPrng.init(0x4d19b5);
+    var tile: [tile_len]f32 = undefined;
+    for (&tile) |*x| x.* = rng.random().floatNorm(f32);
+    tile[0] = 270;
+    tile[1] = -std.math.inf(f32);
+    tile[2] = std.math.nan(f32);
+    tile[3] = 400;
+    var path: [pairs]u32 = undefined;
+    s.runWide(&tile, 32, &path);
+    var sse: f32 = 0;
+    var signal: f32 = 0;
+    for (path[2..], 2..) |cw, j| {
+        for ([_]f32{ s.w0[cw], s.w1[cw] }, 0..) |v, h| {
+            const x = tile[2 * j + h];
+            sse += (x - v) * (x - v);
+            signal += x * x;
+        }
+    }
+    try t.expect(sse < 0.3 * signal);
 }

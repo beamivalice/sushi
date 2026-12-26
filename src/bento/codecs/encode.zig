@@ -218,7 +218,7 @@ pub const Encoder = struct {
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
         const search = try allocator.create(pair_search.Search);
         errdefer allocator.destroy(search);
-        search.* = pair_search.Search.initWindow(allocator, rate, dec.window) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+        search.* = pair_search.Search.initDecode(allocator, rate, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
         var self: Encoder = undefined;
         self.allocator = allocator;
         self.rate = rate;
@@ -1300,6 +1300,28 @@ test "pair1 window 16+18 mixed search packs exactly the reconstructed tile" {
         _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
         var got: [tile_len]u16 = undefined;
         format.decodeTile(packed_words[0..n], rate, dec, &got);
+        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    }
+}
+
+test "encode: pair1-v2 recovers the scored codewords at both widths and with 10-bit parents" {
+    const t = std.testing;
+    const table = codebook_tables.lookup("pair1-v2") orelse return error.TestUnexpectedResult;
+    const policy: format.Decode = .{ .codebook = .pair1, .window = .w16_18, .table = codebook_tables.index(table) };
+    var rng = std.Random.DefaultPrng.init(838);
+    var tile: [tile_len]f32 = undefined;
+    testTile(&rng, &tile);
+    for ([_]u32{ 16, 24, 48, 78, 80 }, [_]u16{ 0x527f, 0x523c, 0x506b, 0x5034, 0x5040 }) |n, inv| {
+        const rate: format.Rate = .{ .n = n };
+        try t.expectEqual(inv, format.int8WeightScale(policy, rate).?.inv_sw_h_bits);
+        var enc = try Encoder.initPinned(t.allocator, rate, policy, 16);
+        defer enc.deinit();
+        var words: [80]u16 = undefined;
+        var recon: [tile_len]f32 = undefined;
+        const sse = try enc.encodeTile(&tile, words[0..n], &recon);
+        try t.expect(sse < if (n >= 48) @as(f64, 14) else 150);
+        var got: [tile_len]u16 = undefined;
+        format.decodeTile(words[0..n], rate, policy, &got);
         for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
     }
 }

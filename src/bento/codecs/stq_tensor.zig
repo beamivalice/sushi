@@ -47,21 +47,8 @@ pub const Summary = types.stq_tensor.Summary;
 pub const Error = types.stq_tensor.Error;
 pub const ReportFn = types.stq_tensor.ReportFn;
 
-/// Parses a bit rate `K` in `1.5..8.0` (0.125 steps) into a `format.Rate` (`n = 16 * K`, even).
-pub fn parseRateFloat(k: f64) ?format.Rate {
-    if (!std.math.isFinite(k) or k < 1.5 or k > 8.0) return null;
-    const n = k * 16.0;
-    const rounded = @round(n);
-    if (@abs(n - rounded) > 1e-6) return null;
-    const as_int: u32 = @intFromFloat(rounded);
-    if (as_int % 2 != 0 or as_int < format.Rate.min_n or as_int > format.Rate.max_n) return null;
-    return .{ .n = as_int };
-}
-
-pub fn parseRateText(text: []const u8) ?format.Rate {
-    const k = std.fmt.parseFloat(f64, text) catch return null;
-    return parseRateFloat(k);
-}
+pub const parseRateFloat = types.stq_tensor.parseRateFloat;
+pub const parseRateText = types.stq_tensor.parseRateText;
 
 /// Accepts bare (`spec1`, `pair1`) and `stq-`-prefixed (`stq-spec1`, `stq-pair1`) codebook names only.
 pub fn parseCodebookName(text: []const u8) ?format.Codebook {
@@ -73,39 +60,7 @@ pub fn parseCodebookName(text: []const u8) ?format.Codebook {
     };
 }
 
-/// Validates and fills defaults for a `(rate, codebook, table, window)` tuple (`pair1` or `spec1` only).
-pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []const u8, window_opt: ?format.Window) !format.Decode {
-    if (cb != .pair1 and cb != .spec1) return error.CodebookUnsupported;
-    var table: ?*const codebook_tables.Table = null;
-    if (table_name.len > 0) {
-        table = codebook_tables.lookup(table_name) orelse return error.TrellisCodebookTableUnknown;
-    }
-    var win: format.Window = window_opt orelse .w16;
-    if (cb == .pair1) {
-        if (window_opt) |w| if (w != .w16 and w != .w18 and w != .w16_18) return error.Pair1WindowNot16;
-        if (win == .w18 and rate.n < 44) return error.Pair1RateUnsupported;
-        if (format.pair1Pair(rate) == null) return error.Pair1RateUnsupported;
-        if (table == null) table = codebook_tables.lookup("pair1-w16-v1");
-    } else {
-        if (window_opt == null) win = if (table) |tb| tb.window else .w16;
-        if (table == null) table = codebook_tables.lookup(if (win == .w16) "spec1-w16" else "spec1-w15");
-    }
-    if (cb != .pair1 and (win == .w16_18 or win.bits() < 12 or win.bits() > 16)) return error.WindowUnsupported;
-    if (table) |tb| {
-        if (tb.codebook != cb) return error.CodebookTableMismatch;
-        if (!tb.admits(win)) return error.WindowUnsupported;
-        if (tb.row(rate) == null) return error.RateUnsupported;
-    } else if (encode.needsTable(cb)) {
-        return error.CodebookTableMismatch;
-    }
-    const dec: format.Decode = .{
-        .codebook = cb,
-        .window = win,
-        .table = if (table) |tb| codebook_tables.index(tb) else null,
-    };
-    if (!encode.searchable(dec, rate)) return error.RateUnsupported;
-    return dec;
-}
+pub const resolveDecodeSpec = types.stq_tensor.resolveDecodeSpec;
 
 /// Parses a CLI `--k-rule` spec: `<glob>=skip` or `<glob>=<K>[:<codebook>[:<table>]]`.
 pub fn parseRuleSpec(spec: []const u8) Error!Rule {
@@ -217,7 +172,7 @@ pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Deco
         "";
     const table_name: []const u8 = if (rule.table_name.len > 0)
         rule.table_name
-    else if (same_cb and rule.window == null)
+    else if (same_cb and (rule.window == null or cb == .pair1))
         base_table
     else
         "";
@@ -229,21 +184,19 @@ pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Deco
 /// Scans `recipe_rules` then `cli_rules`; last matching rule wins.
 pub fn resolveTensorSpec(
     name: []const u8,
-    base_rate: format.Rate,
-    base_dec: format.Decode,
+    opts: *const Options,
     recipe_rules: []const Rule,
-    cli_rules: []const Rule,
 ) !?ResolvedSpec {
     var matched: ?Rule = null;
     for (recipe_rules) |r| if (globMatch(r.pattern, name)) {
         matched = r;
     };
-    for (cli_rules) |r| if (globMatch(r.pattern, name)) {
+    for (opts.rules) |r| if (globMatch(r.pattern, name)) {
         matched = r;
     };
-    const m = matched orelse return .{ .rate = base_rate, .dec = base_dec };
+    const m = matched orelse return .{ .rate = opts.rate, .dec = opts.dec };
     if (m.skip) return null;
-    return try resolveRuleSpec(m, base_rate, base_dec);
+    return try resolveRuleSpec(m, opts.rate, opts.ruleBase(m));
 }
 
 /// Simple glob matcher supporting `*` (any run) and `?` (one byte).
@@ -453,6 +406,22 @@ const OpenedFile = struct {
     }
 };
 
+const ShardStamp = struct {
+    codebook: ?[]const u8 = null,
+    window: ?[]const u8 = null,
+    table: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
+
+    fn from(file: *const OpenedFile) ShardStamp {
+        return .{
+            .codebook = file.metadataString("codebook"),
+            .window = file.metadataString("window"),
+            .table = file.metadataString("codebook_table"),
+            .digest = file.metadataString("codebook_digest"),
+        };
+    }
+};
+
 const StqTensorMeta = struct {
     orig_shape: [3]usize = @splat(0),
     orig_rank: usize = 2,
@@ -461,11 +430,12 @@ const StqTensorMeta = struct {
     n: u32 = 0,
     codebook: format.Codebook = .spec1,
     table_name: []const u8 = "",
+    digest: ?[]const u8 = null,
     window: format.Window = .w16,
     tile_order: format.TileOrder = .pair_major,
     transposed: bool = true,
 
-    fn decodeSpec(self: *const StqTensorMeta) !format.Decode {
+    fn decodeSpec(self: *const StqTensorMeta, shard: ShardStamp) !format.Decode {
         if (self.codebook != .spec1 and self.codebook != .pair1) return error.CodebookUnsupported;
         if (self.codebook == .pair1 and self.window != .w16 and !(self.window == .w18 and self.n >= 44)) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
@@ -483,9 +453,24 @@ const StqTensorMeta = struct {
                 if (dec.hashMask(rate) == null) return error.TrellisCodebookTableRateMissing;
             },
             .pair1 => {
-                if (self.codebook.pair(rate) == null) return error.TrellisCodebookTableRateMissing;
+                if (dec.pairForRate(rate) == null) return error.TrellisCodebookTableRateMissing;
             },
             .std1, .mcg, .mul1, .alpha => unreachable,
+        }
+        const v2 = &codebook_tables.tables[codebook_tables.indexOf("pair1-v2")];
+        if (dec.isPair1V2()) {
+            if (shard.codebook) |cb| if (!std.mem.eql(u8, cb, "pair1") and !std.mem.eql(u8, cb, "mixed")) return error.CodebookTableMismatch;
+            if (shard.window) |win| {
+                const mixed = std.mem.eql(u8, win, "16+18");
+                if (mixed and self.window != format.Window.w16_18.effectiveForRate(rate)) return error.TrellisCodebookTableWindowMismatch;
+                if (!mixed and !std.mem.eql(u8, win, self.window.text())) return error.TrellisCodebookTableWindowMismatch;
+            }
+            if (shard.table) |name| if (!std.mem.eql(u8, name, v2.name)) return error.CodebookTableMismatch;
+            if (shard.digest) |d| if (!std.mem.eql(u8, d, v2.digest)) return error.TrellisCodebookTableDigestMismatch;
+            if (self.digest) |d| if (!std.mem.eql(u8, d, v2.digest)) return error.TrellisCodebookTableDigestMismatch;
+            if (self.digest == null and shard.digest == null) return error.TrellisCodebookTableDigestMismatch;
+        } else if (std.mem.eql(u8, shard.table orelse "", v2.name) or std.mem.eql(u8, shard.digest orelse "", v2.digest) or std.mem.eql(u8, self.digest orelse "", v2.digest)) {
+            return error.CodebookTableMismatch;
         }
         return dec;
     }
@@ -522,6 +507,10 @@ const StqTensorMeta = struct {
             if (tv != .string) return error.BadStqMetadata;
             table_name = tv.string;
         }
+        const digest = if (obj.get("codebook_digest")) |dv| blk: {
+            if (dv != .string) return error.BadStqMetadata;
+            break :blk dv.string;
+        } else null;
         var m = StqTensorMeta{
             .orig_rank = sh.array.items.len,
             .padded_in = padded_in,
@@ -529,6 +518,7 @@ const StqTensorMeta = struct {
             .n = n,
             .codebook = cb,
             .table_name = table_name,
+            .digest = digest,
             .window = win,
             .tile_order = to,
             .transposed = trv.bool,
@@ -1111,7 +1101,7 @@ fn quantizeOneFile(
             continue;
         }
 
-        const spec = (try resolveTensorSpec(en.name, opts.rate, opts.dec, recipe_rules, opts.rules)) orelse {
+        const spec = (try resolveTensorSpec(en.name, &opts, recipe_rules)) orelse {
             try writer.add(en.name, en.dtype, en.dims(), raw, false);
             summary.passthrough += 1;
             summary.bytes_after += raw.len;
@@ -1252,6 +1242,7 @@ fn quantizeOneFile(
         for (en.dims(), 0..) |d, di| try stq_meta.print(allocator, "{s}{d}", .{ if (di == 0) "" else ",", d });
         try stq_meta.print(allocator, "],\"padded_in\":{d},\"padded_out\":{d},\"n\":{d},\"codebook\":\"{s}\"", .{ pad_in, pad_out, n, @tagName(spec.dec.codebook) });
         if (table_name.len > 0) try stq_meta.print(allocator, ",\"table\":\"{s}\"", .{table_name});
+        if (spec.dec.isPair1V2()) try stq_meta.print(allocator, ",\"codebook_digest\":\"{s}\"", .{codebook_tables.tables[spec.dec.table.?].digest});
         try stq_meta.print(allocator, ",\"window\":{d},\"tile_order\":\"{s}\",\"transposed\":{s}}}", .{
             spec.dec.window.effectiveForRate(spec.rate).bits(),
             if (pm) "pair_major" else "pack",
@@ -1363,11 +1354,12 @@ fn dequantizeOneFile(
     var writer = StqShardWriter.init(allocator, out_name, false);
     defer writer.deinit();
 
+    const stamp = ShardStamp.from(&src);
     var mit = parsed_meta.value.object.iterator();
     while (mit.next()) |kv| {
         const name = kv.key_ptr.*;
         const meta = try StqTensorMeta.parse(kv.value_ptr.*);
-        const dec = try meta.decodeSpec();
+        const dec = try meta.decodeSpec(stamp);
 
         const t_suffix = if (meta.tile_order == .pair_major) ".trellis_pm" else ".trellis";
         const t_key = try std.fmt.allocPrint(allocator, "{s}{s}", .{ name, t_suffix });
@@ -1486,11 +1478,12 @@ fn verifyOneFile(
     defer parsed_meta.deinit();
     if (parsed_meta.value != .object) return error.BadStqMetadata;
 
+    const stamp = ShardStamp.from(&stq);
     var mit = parsed_meta.value.object.iterator();
     while (mit.next()) |kv| {
         const name = kv.key_ptr.*;
         const meta = try StqTensorMeta.parse(kv.value_ptr.*);
-        const dec = try meta.decodeSpec();
+        const dec = try meta.decodeSpec(stamp);
 
         const src_val = src.root.get(name) orelse return error.MissingStqTensor;
         const src_en = try TensorEntry.parse(name, src_val);
@@ -1618,10 +1611,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, report: ?Rep
     const recipe_rules: []const Rule = if (recipe_storage) |rec| rec.rules else &.{};
     if (opts.mode == .quantize) {
         for (recipe_rules) |r| if (!r.skip) {
-            _ = try resolveRuleSpec(r, opts.rate, opts.dec);
+            _ = try resolveRuleSpec(r, opts.rate, opts.ruleBase(r));
         };
         for (opts.rules) |r| if (!r.skip) {
-            _ = try resolveRuleSpec(r, opts.rate, opts.dec);
+            _ = try resolveRuleSpec(r, opts.rate, opts.ruleBase(r));
         };
     }
 
@@ -1930,7 +1923,7 @@ test "R2L-07: StqTensorMeta.parse and decodeSpec reject invalid codebook, table,
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
         defer parsed.deinit();
         const meta = try StqTensorMeta.parse(parsed.value);
-        try t.expect(if (meta.decodeSpec()) |_| false else |_| true);
+        try t.expect(if (meta.decodeSpec(.{})) |_| false else |_| true);
     }
 
     // Overflowing `n` (> maxInt(u32)) must return error.BadStqMetadata instead of @intCast panic.
@@ -1992,29 +1985,30 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
         try parseRuleSpec("layers.0.self_attn.q_proj.weight=skip"),
     };
 
-    const up2 = (try resolveTensorSpec("layers.2.experts.up_proj", base_rate, base_dec, recipe.rules, &cli_rules)).?;
+    const opts: Options = .{ .rate = base_rate, .dec = base_dec, .rules = &cli_rules };
+    const up2 = (try resolveTensorSpec("layers.2.experts.up_proj", &opts, recipe.rules)).?;
     try t.expectEqual(@as(u32, 48), up2.rate.n);
     try t.expectEqual(format.Codebook.pair1, up2.dec.codebook);
-    try t.expectEqual(format.Window.w16, up2.dec.window);
+    try t.expectEqual(format.Window.w18, up2.dec.window.effectiveForRate(up2.rate));
 
     // CLI override wins over recipe's layer-1 override.
-    const up1 = (try resolveTensorSpec("layers.1.experts.up_proj", base_rate, base_dec, recipe.rules, &cli_rules)).?;
+    const up1 = (try resolveTensorSpec("layers.1.experts.up_proj", &opts, recipe.rules)).?;
     try t.expectEqual(@as(u32, 40), up1.rate.n);
     try t.expectEqual(format.Codebook.pair1, up1.dec.codebook);
 
     // Window override on spec1 selects spec1-w15 automatically.
-    const attn1 = (try resolveTensorSpec("layers.1.self_attn.q_proj.weight", base_rate, base_dec, recipe.rules, &cli_rules)).?;
+    const attn1 = (try resolveTensorSpec("layers.1.self_attn.q_proj.weight", &opts, recipe.rules)).?;
     try t.expectEqual(@as(u32, 80), attn1.rate.n);
     try t.expectEqual(format.Codebook.spec1, attn1.dec.codebook);
     try t.expectEqual(format.Window.w15, attn1.dec.window);
     try t.expectEqualStrings("spec1-w15", codebook_tables.tables[attn1.dec.table.?].name);
 
     // Skip rules from both recipe and CLI return null.
-    try t.expect((try resolveTensorSpec("layers.0.gate_kernel", base_rate, base_dec, recipe.rules, &cli_rules)) == null);
-    try t.expect((try resolveTensorSpec("layers.0.self_attn.q_proj.weight", base_rate, base_dec, recipe.rules, &cli_rules)) == null);
+    try t.expect((try resolveTensorSpec("layers.0.gate_kernel", &opts, recipe.rules)) == null);
+    try t.expect((try resolveTensorSpec("layers.0.self_attn.q_proj.weight", &opts, recipe.rules)) == null);
 
     // Unmatched tensor keeps base rate/codebook.
-    const other = (try resolveTensorSpec("layers.0.mlp.down_proj.weight", base_rate, base_dec, recipe.rules, &cli_rules)).?;
+    const other = (try resolveTensorSpec("layers.0.mlp.down_proj.weight", &opts, recipe.rules)).?;
     try t.expectEqual(@as(u32, 64), other.rate.n);
     try t.expectEqual(format.Codebook.spec1, other.dec.codebook);
 
@@ -2576,7 +2570,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
         defer parsed.deinit();
         const meta = try StqTensorMeta.parse(parsed.value);
-        try expectError(error.Pair1WindowNot16, meta.decodeSpec());
+        try expectError(error.Pair1WindowNot16, meta.decodeSpec(.{}));
     }
 
     // 1b. Retired std1 at n=96 (outside std1 table range) still refuses as CodebookUnsupported first.
@@ -2587,7 +2581,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
         defer parsed.deinit();
         const meta = try StqTensorMeta.parse(parsed.value);
-        try expectError(error.CodebookUnsupported, meta.decodeSpec());
+        try expectError(error.CodebookUnsupported, meta.decodeSpec(.{}));
     }
 
     // 2. End-to-end bento dequant on an existing retired std1 / mcg / mul1 STQ file refuses cleanly with CodebookUnsupported.
@@ -2688,4 +2682,30 @@ test "stq_tensor: CabiSink adapter/bridge uses callconv(.c) and round-trips repo
     const local = bridge.bind(cabi).?;
     local.write(local.ctx, "quantized 16 tensors");
     try t.expectEqualStrings("quantized 16 tensors", rec.buf[0..rec.len]);
+}
+
+test "stq_tensor: pair1-v2 verifies standalone and mixed table stamps and preserves implicit v1 reads" {
+    const t = std.testing;
+    const rate = format.Rate{ .n = 24 };
+    var meta = StqTensorMeta{ .codebook = .pair1, .n = rate.n };
+    try t.expectEqual(format.pair1Pair(rate), (try meta.decodeSpec(.{})).pairForRate(rate));
+    meta.table_name = "pair1-v2";
+    try expectError(error.TrellisCodebookTableDigestMismatch, meta.decodeSpec(.{}));
+    try t.expect((try meta.decodeSpec(.{ .table = "pair1-v2", .digest = "8ce0c41f" })).isPair1V2());
+    meta.digest = "8ce0c41f";
+    try t.expect((try meta.decodeSpec(.{})).isPair1V2());
+    try expectError(error.TrellisCodebookTableDigestMismatch, meta.decodeSpec(.{ .table = "pair1-v2", .digest = "c089b4eb" }));
+    try expectError(error.CodebookTableMismatch, meta.decodeSpec(.{ .table = "pair1-w16-v1", .digest = "c089b4eb" }));
+    meta.digest = "deadbeef";
+    try expectError(error.TrellisCodebookTableDigestMismatch, meta.decodeSpec(.{ .table = "pair1-v2", .digest = "8ce0c41f" }));
+    meta.digest = "8ce0c41f";
+    meta.n = 48;
+    try expectError(error.TrellisCodebookTableRateMissing, meta.decodeSpec(.{}));
+    meta.window = .w18;
+    try t.expect((try meta.decodeSpec(.{ .codebook = "mixed" })).isPair1V2());
+    try t.expect((try meta.decodeSpec(.{ .window = "16+18" })).isPair1V2());
+    try expectError(error.CodebookTableMismatch, meta.decodeSpec(.{ .codebook = "spec1" }));
+    try expectError(error.TrellisCodebookTableWindowMismatch, meta.decodeSpec(.{ .window = "16" }));
+    meta.n = 44;
+    try expectError(error.TrellisCodebookTableWindowMismatch, meta.decodeSpec(.{ .window = "16+18" }));
 }

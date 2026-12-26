@@ -10,8 +10,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [encoder](encoder.md), [pa
 # SPEC1 K=4, window 16, pair-major 16 KiB aligned (defaults)
 bento quant --in weights.safetensors --out weights.stq.safetensors
 
-# PAIR1 at 2 bpw (fastest Metal decode)
-bento quant --in weights.safetensors --out weights.pair1.safetensors --codebook pair1 --k 2
+# PAIR1 at K1.25 (W16) with the head at K5 (W18)
+bento quant --in weights.safetensors --out weights.pair1.safetensors --codebook pair1 --k 1.25 --k-rule '*lm_head*=5'
 
 # Sharded directory (rebuilds model.safetensors.index.json when >1 shard or source had one)
 bento quant --in model-bf16/ --out model-stq/ --codebook spec1 --k 4
@@ -30,11 +30,22 @@ bento dequant --in weights.stq.safetensors --out recon.safetensors --dtype bf16
 | Codebook | `--k` (bpw, `0.125` steps) | Window | Best For |
 |---|---|---|---|
 | `spec1` *(default)* | `1.5`–`8.0` | `--window 12`–`16` *(default `16`)* | Highest accuracy at every rate (dense linears, embeddings, `lm_head`) |
-| `pair1` | `1.5`–`4.0` | `--pair1-window 16` *(default)*, `18` (K2.75–4.0 only), `16+18` (`auto`) | Fastest Metal decode (2 weights per codeword; low-bit routed experts) |
+| `pair1` | `1.0` to `5.0` | `--pair1-window auto` (default), `16`, `18` or `16+18` | Two weights per codeword, including low-bit routed experts |
 
 - Aliases `stq-spec1` and `stq-pair1` are accepted. Retired codebooks (`mcg`, `mul1`, `alpha`, `std1`) and the `std1` table are refused by `bento` (existing packs continue to serve in `sushi`).
-- **Tables:** `spec1` defaults to `spec1-w16` at window 16 and `spec1-w15` at windows 12–15; passing `--codebook-table` without `--window` adopts that table's window. `pair1` uses `pair1-w16-v1`. Mismatched codebook/table pairs are refused.
-- **Windows:** `--window` accepts `12`–`16` for `spec1` and only `16` for `pair1`. `--pair1-window` is `pair1`-only; `16+18` (alias `auto`) picks W16 for K ≤ 2.875 and W18 for K ≥ 3.0 per tensor. Packed byte size is identical across windows.
+- `spec1` defaults to `spec1-w16` at window 16 and `spec1-w15` at windows 12 to 15. `pair1` defaults to `pair1-v2` (`8ce0c41f`). Passing `--codebook-table` alone selects the table’s default window. Bento refuses mismatched codebook and table pairs.
+- For `pair1`, `auto` and `16+18` choose W16 below K3 and W18 from K3 per tensor. The window changes which weights decode from the same bytes. It leaves the tensor size unchanged.
+
+### PAIR1 tables
+
+| Table | W16 | W18 |
+|---|---|---|
+| `pair1-v2` | K1 to K2.875 | K2.75 to K5 |
+| `pair1-w16-v1` | K1.5 to K4 | K2.75 to K4 |
+
+The new table uses separate W16 rows at K1 through K1.5 and W18 rows at K3 through K5. It keeps the old rows in between. If you force W16 and leave the table unspecified, Bento uses v1 at K3 through K4. To reproduce a v1 conversion, pass `--codebook-table pair1-w16-v1` and the original window (W16 by default).
+
+`bento verify` and `bento dequant` read the table stored with each tensor. Older PAIR1 tensors without a table still decode as v1. Model packs and Sushi inference use v1.
 
 ### Decode Cost (Heaviest → Lightest)
 
@@ -72,7 +83,7 @@ MSRE = $\|W - \hat{W}\|_F^2 / \|W\|_F^2$ (lower is better), measured at each cod
 
 #### `SPEC1` Window 15 (`spec1-w15`)
 
-The table includes a K1.0 row; `bento quant` accepts K ≥ 1.5.
+The table includes a K1.0 row. `bento quant` accepts K ≥ 1.5 for SPEC1.
 
 | K | EXL3 MCG | EXL3 MUL1 | STQ SPEC1 | vs MCG | vs MUL1 |
 |---:|---:|---:|---:|---:|---:|
@@ -131,7 +142,7 @@ Per-tensor rate, codebook, table, and window are stored independently in `stq_te
 
 - **`--k-rule <glob>=<spec>`** (repeatable, up to 32): `<spec>` is `skip` or `<K>[:<codebook>[:<table>]]`.
 - **`--recipe <file.json>`:** `{"rules": [...]}` where each entry has `"match"` and either `"skip": true` or at least one of `"k"`, `"codebook"`, `"codebook_table"`, `"window"` (`12`–`16` for `spec1`; `16`, `18`, or `"16+18"` for `pair1`). Unknown keys are refused.
-- Recipe rules apply before `--k-rule`; last match wins. Unspecified fields inherit CLI defaults, except switching codebooks re-derives that codebook's default table and window.
+- Recipe rules apply before `--k-rule` and the last match wins. Explicit CLI settings apply to rules using the same codebook. When a rule selects another PAIR1 table and the CLI leaves the window unspecified, the rule uses that table’s default window.
 
 ```bash
 bento quant --in model-bf16/ --out model-stq/ --hessians grams/ \
@@ -147,7 +158,7 @@ Each quantized tensor `<name>` becomes three tensors: `<name>.trellis_pm` (or `.
 Shard `__metadata__` keys (non-STQ source string keys are preserved except stale `codebook_table`/`codebook_digest`/`window`):
 - `format` (`stq`), `stq_version` (`1`), `codebook` (`spec1`, `pair1`, or `mixed`), `k` (widest K in shard), `tile_order` (`pair_major` or `pack`), `encoder` (`sushi-encoder-1`).
 - `codebook_table`, `codebook_digest`, `window` (omitted when `codebook` is `mixed`; `window` may be `16+18`).
-- `stq_tensors`: JSON map from original tensor name to `orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window` (resolved bits: `16` or `18` under `16+18`), `tile_order`, `transposed`.
+- `stq_tensors` records the `codebook_digest` for each v2 tensor, including in mixed shards. The map also stores `orig_shape`, `padded_in`, `padded_out`, `n`, `codebook`, `table`, `window` (resolved bits: `16` or `18` under `16+18`), `tile_order`, `transposed`.
 
 `bento dequant` restores each tensor to `orig_shape` and original orientation, strips `__pad__.` tensors, copies non-STQ tensors unchanged, and writes `{"dequantized_from": "stq"}` in `__metadata__`.
 
@@ -178,11 +189,11 @@ bento pack --model model/ --capture calib/ --out pack-combo/ \
 | `--in <file\|dir>` | all | required | Source `.safetensors` file/dir (STQ input for `dequant`) |
 | `--out <file\|dir>` | `quant`, `dequant` | required | New output file or new/empty directory (must differ from `--in`) |
 | `--stq <file\|dir>` | `verify` | required | STQ file/dir to compare against `--in` |
-| `--k <K>` | `quant` | `4` | Bits per weight: `1.5`–`8.0` in `0.125` steps (`1.5`–`4.0` for `pair1`) |
+| `--k <K>` | `quant` | `4` | Bits per weight in `0.125` steps, `1.5` to `8` for SPEC1 and `1` to `5` for PAIR1 |
 | `--codebook <name>` | `quant` | `spec1` | `spec1` or `pair1` (`stq-` prefix accepted) |
-| `--codebook-table <name>` | `quant` | auto | `spec1-w16`, `spec1-w15`, or `pair1-w16-v1` |
+| `--codebook-table <name>` | `quant` | auto | `spec1-w16`, `spec1-w15`, `pair1-v2`, or `pair1-w16-v1` |
 | `--window <12..16>` | `quant` | `16` | `spec1` trellis window (`pair1` accepts `16` only) |
-| `--pair1-window <16\|18\|16+18\|auto>` | `quant` | `16` | `pair1`-only window (`18` requires K2.75–4.0; `16+18`/`auto` uses W16 ≤ K2.875, W18 ≥ K3.0) |
+| `--pair1-window <16\|18\|16+18\|auto>` | `quant` | `auto` for v2, `16` for v1 | `18` starts at K2.75. `auto` selects W18 from K3. |
 | `--tile-order <order>` | `quant` | `pair-major` | `pair-major`/`pair_major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pair1-i8-aware <mode>` | `quant` | `blend` | PAIR1 search objective (`=` form also accepted): `blend`, `pure`, or `off` (format/decoder unchanged) |
 | `--pin-pass <16..128>` | `quant` | `64` | Tail-biting pass-0 width per side of wrap (multiple of 16; `128` = full; `pair1` counts pairs) |
