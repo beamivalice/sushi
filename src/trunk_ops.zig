@@ -1034,7 +1034,7 @@ pub fn padAndStackBatchedKV(
     }
 
     for (views, 0..) |dv, i| {
-        const view = if (key_not_value) dv.k else dv.v;
+        const view = if (key_not_value) dv.kArr() else dv.vArr();
         const vshape = mlx.getShape(view);
         const klen: c_int = vshape[2];
         const high_pad: c_int = kv_max - klen;

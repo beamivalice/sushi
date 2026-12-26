@@ -1430,19 +1430,19 @@ test "causal verify attention rows are bit-identical to decode at Qwen3.8 geomet
                 defer _ = mlx.mlx_array_free(q);
                 var verify = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(verify);
-                if (try splitCausalSdpa(s, q, view.k, view.v, 1.0 / 16.0)) |out| {
+                if (try splitCausalSdpa(s, q, view.kArr(), view.vArr(), 1.0 / 16.0)) |out| {
                     _ = mlx.mlx_array_free(verify);
                     verify = out;
                 } else {
-                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&verify, q, view.k, view.v, 1.0 / 16.0, "causal", .{ .ctx = null }, .{ .ctx = null }, false, s));
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&verify, q, view.kArr(), view.vArr(), 1.0 / 16.0, "causal", .{ .ctx = null }, .{ .ctx = null }, false, s));
                 }
                 for (0..wi) |ri| {
                     const row: c_int = @intCast(ri);
                     const qr = try sliceAttentionSeq(s, q, row, row + 1);
                     defer _ = mlx.mlx_array_free(qr);
-                    const kr = try sliceAttentionSeq(s, view.k, 0, prefix + row + 1);
+                    const kr = try sliceAttentionSeq(s, view.kArr(), 0, prefix + row + 1);
                     defer _ = mlx.mlx_array_free(kr);
-                    const vr = try sliceAttentionSeq(s, view.v, 0, prefix + row + 1);
+                    const vr = try sliceAttentionSeq(s, view.vArr(), 0, prefix + row + 1);
                     defer _ = mlx.mlx_array_free(vr);
                     var tick = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(tick);

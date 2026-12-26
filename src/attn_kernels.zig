@@ -370,18 +370,22 @@ pub fn fusedSdpaPrefillKv(
     window: c_int,
     sinks: mlx.mlx_array,
 ) !?mlx.mlx_array {
-    if (window > 0 or !view.has_quant_triple or view.bits == 0 or view.group_size == 0) {
+    const triples = view.quantTriples() orelse {
         if (!fusedPrefillArmOn(q, window)) return null;
-        return fusedSdpaPrefillImpl(s, q, view.k, view.v, scale, window, null, null, sinks);
+        return fusedSdpaPrefillImpl(s, q, view.kArr(), view.vArr(), scale, window, null, null, sinks);
+    };
+    if (window > 0 or view.bits == 0 or view.group_size == 0) {
+        if (!fusedPrefillArmOn(q, window)) return null;
+        return fusedSdpaPrefillImpl(s, q, view.kArr(), view.vArr(), scale, window, null, null, sinks);
     }
     if (fused256CausalMode() == .off) return null;
-    return fusedSdpaPrefillImpl(s, q, view.k, view.v, scale, 0, null, .{
-        .k_q = view.k_triple_q,
-        .k_scales = view.k_triple_scales,
-        .k_biases = view.k_triple_biases,
-        .v_q = view.v_triple_q,
-        .v_scales = view.v_triple_scales,
-        .v_biases = view.v_triple_biases,
+    return fusedSdpaPrefillImpl(s, q, view.kArr(), view.vArr(), scale, 0, null, .{
+        .k_q = triples.k_q,
+        .k_scales = triples.k_scales,
+        .k_biases = triples.k_biases,
+        .v_q = triples.v_q,
+        .v_scales = triples.v_scales,
+        .v_biases = triples.v_biases,
         .scheme = view.scheme,
         .bits = view.bits,
         .group_size = view.group_size,
@@ -418,7 +422,7 @@ pub fn slidingPrefillAttn(
     const out = try fusedSdpaPrefillKv(s, q, view, scale, @intCast(cfg.sliding_window), sinks);
     if (out != null and !sliding_prefill_engaged_logged) {
         sliding_prefill_engaged_logged = true;
-        log.info("[attn-pd] sliding band engaged: {s} window={d} sinks={} qL={d} kL={d}\n", .{ attnPdKernelName(attn_pd_last_arm), cfg.sliding_window, sinks.ctx != null, q_len, mlx.getShape(view.k)[2] });
+        log.info("[attn-pd] sliding band engaged: {s} window={d} sinks={} qL={d} kL={d}\n", .{ attnPdKernelName(attn_pd_last_arm), cfg.sliding_window, sinks.ctx != null, q_len, mlx.getShape(view.kArr())[2] });
     }
     return out;
 }
@@ -2067,11 +2071,11 @@ fn swaSinkParityWalk(kv_cfg: KVQuantConfig, seed: u64, schedule: []const c_int) 
         var view = try cache.update(0, k_c, v_c, s, slidingViewFor(&cfg, pos + ql, ql).span);
         defer view.deinit();
 
-        const mask = try swaBandMask(ql, mlx.getShape(view.k)[2]);
+        const mask = try swaBandMask(ql, mlx.getShape(view.kArr())[2]);
         defer _ = mlx.mlx_array_free(mask);
         var composed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(composed);
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&composed, q_c, view.k, view.v, scale, "array", mask, sinks, false, s));
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&composed, q_c, view.kArr(), view.vArr(), scale, "array", mask, sinks, false, s));
 
         const q_ch = try swaHostF32(alloc, q_c, s);
         defer alloc.free(q_ch);
@@ -2133,15 +2137,15 @@ fn attnPdGlobalCase(seed: u64, hq: c_int, hkv: c_int, q_len: c_int, kv_len: c_in
     const scale: f32 = 1.0 / @sqrt(192.0);
     var qv: ?TestQuantView = if (kv8) try TestQuantView.init(s, k, v, 8, 64) else null;
     defer if (qv) |*x| x.deinit();
-    const dense = DenseKVView{ .k = k, .v = v, .owned = false };
+    const dense = DenseKVView.borrowed(k, v);
     const view: *const DenseKVView = if (qv) |*x| &x.view else &dense;
 
     const g = SwaGeom{ .hq = @intCast(hq), .hk = @intCast(hkv), .qk = 192, .vd = 128, .t = @intCast(kv_len) };
     const q_h = try swaHostF32(alloc, q, s);
     defer alloc.free(q_h);
-    const k_h = try swaHostF32(alloc, view.k, s);
+    const k_h = try swaHostF32(alloc, view.kArr(), s);
     defer alloc.free(k_h);
-    const v_h = try swaHostF32(alloc, view.v, s);
+    const v_h = try swaHostF32(alloc, view.vArr(), s);
     defer alloc.free(v_h);
     const truth = try attnPdCausalTruth(alloc, g, q_h, k_h, v_h, @intCast(q_len), scale);
     defer alloc.free(truth);
@@ -2149,7 +2153,7 @@ fn attnPdGlobalCase(seed: u64, hq: c_int, hkv: c_int, q_len: c_int, kv_len: c_in
     for (truth) |x| scale_of = @max(scale_of, @abs(x));
     try std.testing.expect(std.math.isFinite(scale_of) and scale_of > 0);
 
-    const composed = try attn256Reference(q, view.k, view.v, scale, "causal", .{ .ctx = null }, s);
+    const composed = try attn256Reference(q, view.kArr(), view.vArr(), scale, "causal", .{ .ctx = null }, s);
     defer _ = mlx.mlx_array_free(composed);
     const composed_h = try swaHostF32(alloc, composed, s);
     defer alloc.free(composed_h);
@@ -2323,15 +2327,15 @@ test "fusedSdpaPrefillKv: a quantized cache is read per dispatch, never rebuilt 
     // The dense arm over the SAME dequantized values, in one dispatch: the
     // fp32 carry makes the sliced chain exact, so this is byte equality.
     fused256_budget_override = 0;
-    const whole = (try fusedSdpaPrefill(s, q, qv.view.k, qv.view.v, scale, 0)) orelse return error.FusedDeclined;
+    const whole = (try fusedSdpaPrefill(s, q, qv.view.kArr(), qv.view.vArr(), scale, 0)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(whole);
     try std.testing.expectEqual(@as(u32, 1), fused256_last_dispatch_count);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(sliced, whole, s));
 
     // And no worse than the composed path against fp32 truth.
-    const truth = try attnPdTruthF32(q, qv.view.k, qv.view.v, scale, s);
+    const truth = try attnPdTruthF32(q, qv.view.kArr(), qv.view.vArr(), scale, s);
     defer _ = mlx.mlx_array_free(truth);
-    const ref = try attn256Reference(q, qv.view.k, qv.view.v, scale, "causal", .{ .ctx = null }, s);
+    const ref = try attn256Reference(q, qv.view.kArr(), qv.view.vArr(), scale, "causal", .{ .ctx = null }, s);
     defer _ = mlx.mlx_array_free(ref);
     const scale_of = try attn256MaxAbs(truth, s);
     try std.testing.expect(std.math.isFinite(scale_of) and scale_of > 0);
@@ -2365,7 +2369,7 @@ test "fusedSdpaPrefillKv: a kv6 cache is read per dispatch and matches the dense
     defer _ = mlx.mlx_array_free(sliced);
     try std.testing.expect(fused256_last_dispatch_count > 1);
     fused256_budget_override = 0;
-    const whole = (try fusedSdpaPrefill(s, q, qv.view.k, qv.view.v, scale, 0)) orelse return error.FusedDeclined;
+    const whole = (try fusedSdpaPrefill(s, q, qv.view.kArr(), qv.view.vArr(), scale, 0)) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(whole);
     try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(sliced, whole, s));
 }
@@ -2386,7 +2390,7 @@ test "fusedSdpaPrefillKv: an unquantized cache view takes the dense arm unchange
     const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 512, 128 }, s);
     defer _ = mlx.mlx_array_free(v);
     const scale: f32 = 1.0 / @sqrt(192.0);
-    const off = DenseKVView{ .k = k, .v = v, .owned = false };
+    const off = DenseKVView.borrowed(k, v);
     const via_view = (try fusedSdpaPrefillKv(s, q, &off, scale, 0, .{ .ctx = null })) orelse return error.FusedDeclined;
     defer _ = mlx.mlx_array_free(via_view);
     const direct = (try fusedSdpaPrefill(s, q, k, v, scale, 0)) orelse return error.FusedDeclined;
@@ -2446,11 +2450,11 @@ test "sushi_attn_pd every arm: a chunked dispatch chain is bit-identical to one 
         attn_pd_nax_override = arm == .nax;
         defer attn_pd_nax_override = null;
         fused256_budget_override = 0;
-        const whole = (try fusedSdpaPrefill(s, q, qv.view.k, qv.view.v, scale, 0)) orelse return error.FusedDeclined;
+        const whole = (try fusedSdpaPrefill(s, q, qv.view.kArr(), qv.view.vArr(), scale, 0)) orelse return error.FusedDeclined;
         defer _ = mlx.mlx_array_free(whole);
         try std.testing.expectEqual(@as(u32, 1), fused256_last_dispatch_count);
         fused256_budget_override = 16 * 70 * 256;
-        const chunked = (try fusedSdpaPrefill(s, q, qv.view.k, qv.view.v, scale, 0)) orelse return error.FusedDeclined;
+        const chunked = (try fusedSdpaPrefill(s, q, qv.view.kArr(), qv.view.vArr(), scale, 0)) orelse return error.FusedDeclined;
         defer _ = mlx.mlx_array_free(chunked);
         try std.testing.expect(fused256_last_dispatch_count > 1);
         const sliced = (try fusedSdpaPrefillKv(s, q, &qv.view, scale, 0, .{ .ctx = null })) orelse return error.FusedDeclined;
@@ -2574,7 +2578,7 @@ test "the sliding arm engages exactly where slidingPrefillFused says it does" {
             defer _ = mlx.mlx_array_free(k);
             const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 1, ql + 127, 128 }, s);
             defer _ = mlx.mlx_array_free(v);
-            const view = DenseKVView{ .k = k, .v = v, .owned = false };
+            const view = DenseKVView.borrowed(k, v);
             const out = try slidingPrefillAttn(s, &cfg, q, &view, 1.0 / @sqrt(192.0), sinks);
             defer if (out) |o| {
                 _ = mlx.mlx_array_free(o);
@@ -3291,7 +3295,7 @@ fn checkDenseQuantSlots(s: mlx.mlx_stream, bits: u8, gs: u32) !void {
                 defer _ = mlx.mlx_array_free(qi);
                 try mlx.check(mlx.mlx_slice(&qi, q, &.{ j, 0, 0, 0 }, 4, &.{ j + 1, h, ql, 256 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
                 solos[i] = (try splitKAttnDispatch(s, qi, .{}, arrays[i], scale, key)) orelse return error.SplitKDeclined;
-                const ref = try attn256Reference(qi, pair.view.k, pair.view.v, scale, "causal", .{}, s);
+                const ref = try attn256Reference(qi, pair.view.kArr(), pair.view.vArr(), scale, "causal", .{}, s);
                 defer _ = mlx.mlx_array_free(ref);
                 try std.testing.expect((try attn256MaxDiff(solos[i], ref, s)) < 1e-2);
             }

@@ -787,10 +787,11 @@ fn gatherQsa256SymI8(
 ) !?mlx.mlx_array {
     if (!qsaGatherEnabled() or !mlx.streamIsGpu(s)) return null;
     if (view.bits != 8 or view.group_size != 16) return null;
-    const k = view.k_triple_q;
-    const v = view.v_triple_q;
-    const ksc = view.k_triple_scales;
-    const vsc = view.v_triple_scales;
+    const t = view.quantTriples() orelse return null;
+    const k = t.k_q;
+    const v = t.v_q;
+    const ksc = t.k_scales;
+    const vsc = t.v_scales;
     if (blocks.ctx == null or mlx.mlx_array_ndim(blocks) != 3 or mlx.mlx_array_dtype(blocks) != .int32) return null;
     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(v) != 4) return null;
     if (ksc.ctx == null or vsc.ctx == null or mlx.mlx_array_ndim(ksc) != 4 or mlx.mlx_array_ndim(vsc) != 4) return null;
@@ -960,13 +961,13 @@ pub fn gatherQsa256(
     blocks: mlx.mlx_array,
     ratio: c_int,
 ) !?mlx.mlx_array {
-    return gatherQsa256Impl(s, q, .{ .k = k, .v = v, .owned = false }, scale, blocks, ratio);
+    return gatherQsa256Impl(s, q, DenseKVView.borrowed(k, v), scale, blocks, ratio);
 }
 
-/// `gatherQsa256` straight off a PACKED cache (`view.has_quant_triple`): the kernel stages only
+/// `gatherQsa256` straight off a PACKED cache (`view.hasQuantTriple()`): the kernel stages only
 /// the rows each query gathers, so no layer attends a dense rebuild of the whole cache.
 pub fn gatherQsa256Packed(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVView, scale: f32, blocks: mlx.mlx_array, ratio: c_int) !?mlx.mlx_array {
-    if (!view.has_quant_triple or !qsaAttnKernelEnabled()) return null;
+    if (!view.hasQuantTriple() or !qsaAttnKernelEnabled()) return null;
     if (view.scheme == .sym_i8) return gatherQsa256SymI8(s, q, view.*, scale, blocks, ratio);
     return gatherQsa256Impl(s, q, view.*, scale, blocks, ratio);
 }
@@ -997,20 +998,21 @@ fn gatherQsa256Impl(
 ) !?mlx.mlx_array {
     if (!qsaGatherEnabled()) return null;
     if (!mlx.streamIsGpu(s)) return null;
-    const is_packed = view.has_quant_triple;
-    const k = if (is_packed) view.k_triple_q else view.k;
-    const v = if (is_packed) view.v_triple_q else view.v;
+    const triples = view.quantTriples();
+    const is_packed = triples != null;
+    const k = if (triples) |t| t.k_q else view.kArr();
+    const v = if (triples) |t| t.v_q else view.vArr();
     if (blocks.ctx == null or mlx.mlx_array_ndim(blocks) != 3 or mlx.mlx_array_dtype(blocks) != .int32) return null;
     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(v) != 4) return null;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const vs = mlx.getShape(v);
     const bs = mlx.getShape(blocks);
-    if (is_packed) {
+    if (triples) |t| {
         if (!KVQuantConfig.supportedBits(view.bits)) return null;
         if (view.group_size == 0 or 256 % view.group_size != 0 or view.group_size % 8 != 0) return null;
         const g: c_int = @intCast(256 / view.group_size);
-        for ([_]mlx.mlx_array{ view.k_triple_scales, view.k_triple_biases, view.v_triple_scales, view.v_triple_biases }) |a| {
+        for ([_]mlx.mlx_array{ t.k_scales, t.k_biases, t.v_scales, t.v_biases }) |a| {
             if (a.ctx == null or mlx.mlx_array_ndim(a) != 4 or mlx.mlx_array_dtype(a) != .bfloat16) return null;
             const sh = mlx.getShape(a);
             if (sh[0] != ks[0] or sh[1] != ks[1] or sh[2] != ks[2] or sh[3] != g or mlx.mlx_array_strides(a)[3] != 1) return null;
@@ -1119,14 +1121,15 @@ fn gatherQsa256Impl(
     var tile_union: ?QsaTileUnionResult = if (use_tiled) try qsaTileUnion(s, blocks, ks[2], ratio) else null;
     defer if (tile_union) |*tu| tu.deinit();
 
+    const t_in = triples orelse DenseKVView.QuantTriples{};
     const dense_in = [_]mlx.mlx_array{ q, k, v, scl, blocks };
-    const packed_in = [_]mlx.mlx_array{ q, k, v, scl, blocks, view.k_triple_scales, view.k_triple_biases, view.v_triple_scales, view.v_triple_biases };
+    const packed_in = [_]mlx.mlx_array{ q, k, v, scl, blocks, t_in.k_scales, t_in.k_biases, t_in.v_scales, t_in.v_biases };
     const tiled_dense_in = if (tile_union) |tu|
         [_]mlx.mlx_array{ q, k, v, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts }
     else
         [_]mlx.mlx_array{ .{}, .{}, .{}, .{}, .{}, .{}, .{} };
     const tiled_packed_in = if (tile_union) |tu|
-        [_]mlx.mlx_array{ q, k, v, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts, view.k_triple_scales, view.k_triple_biases, view.v_triple_scales, view.v_triple_biases }
+        [_]mlx.mlx_array{ q, k, v, scl, tu.unique_blocks, tu.row_mask, tu.tile_counts, t_in.k_scales, t_in.k_biases, t_in.v_scales, t_in.v_biases }
     else
         [_]mlx.mlx_array{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
     const inputs: []const mlx.mlx_array = if (use_tiled)
@@ -2516,17 +2519,15 @@ test "gatherQsa256SymI8 arms and probes after reset, latching off on mismatch wi
     const blocks = try mlx.newData(&blk, &[_]c_int{ 1, 16, 4 }, .int32);
     defer _ = mlx.mlx_array_free(blocks);
     const view = DenseKVView{
-        .k = .{},
-        .v = .{},
-        .owned = false,
-        .has_quant_triple = true,
+        .storage = .{ .deferred_affine = .{ .triples = .{
+            .k_q = qk.q,
+            .k_scales = qk.scales,
+            .v_q = qv.q,
+            .v_scales = qv.scales,
+        } } },
         .scheme = .sym_i8,
         .bits = 8,
         .group_size = 16,
-        .k_triple_q = qk.q,
-        .k_triple_scales = qk.scales,
-        .v_triple_q = qv.q,
-        .v_triple_scales = qv.scales,
     };
     const out = (try gatherQsa256SymI8(s, q, view, 1.0 / 16.0, blocks, 4)) orelse return error.TestUnexpectedNull;
     defer _ = mlx.mlx_array_free(out);
@@ -2823,16 +2824,19 @@ test "gatherQsa256 NAX: qwen4_moe gqa=8 (16/2) engages dense and packed NAX with
     const vd = try kv_quant.dequantizeAffine(s, vp.q, vp.scales, vp.biases, 64, 8);
     defer _ = mlx.mlx_array_free(vd);
     const view: DenseKVView = .{
-        .k = kd,
-        .v = vd,
-        .owned = false,
-        .has_quant_triple = true,
-        .k_triple_q = kp.q,
-        .k_triple_scales = kp.scales,
-        .k_triple_biases = kp.biases,
-        .v_triple_q = vp.q,
-        .v_triple_scales = vp.scales,
-        .v_triple_biases = vp.biases,
+        .storage = .{ .deferred_affine = .{
+            .triples = .{
+                .k_q = kp.q,
+                .k_scales = kp.scales,
+                .k_biases = kp.biases,
+                .v_q = vp.q,
+                .v_scales = vp.scales,
+                .v_biases = vp.biases,
+            },
+            .dense = .{ .k = kd, .v = vd },
+            .owns_dense = false,
+        } },
+        .scheme = .affine,
         .bits = 8,
         .group_size = 64,
     };
@@ -3101,16 +3105,19 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
             try mlx.check(mlx.mlx_array_eval(arr));
 
         const view: DenseKVView = .{
-            .k = kd,
-            .v = vd,
-            .owned = false,
-            .has_quant_triple = true,
-            .k_triple_q = kp.q,
-            .k_triple_scales = kp.scales,
-            .k_triple_biases = kp.biases,
-            .v_triple_q = vp.q,
-            .v_triple_scales = vp.scales,
-            .v_triple_biases = vp.biases,
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = kp.q,
+                    .k_scales = kp.scales,
+                    .k_biases = kp.biases,
+                    .v_q = vp.q,
+                    .v_scales = vp.scales,
+                    .v_biases = vp.biases,
+                },
+                .dense = .{ .k = kd, .v = vd },
+                .owns_dense = false,
+            } },
+            .scheme = .affine,
             .bits = pc.bits,
             .group_size = pc.gs,
         };
@@ -3186,16 +3193,19 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
     inline for (.{ q_late, k_sub, v_sub, kp8.q, kp8.scales, kp8.biases, vp8.q, vp8.scales, vp8.biases, fx_late.blocks }) |arr|
         try mlx.check(mlx.mlx_array_eval(arr));
     const view8: DenseKVView = .{
-        .k = k_sub,
-        .v = v_sub,
-        .owned = false,
-        .has_quant_triple = true,
-        .k_triple_q = kp8.q,
-        .k_triple_scales = kp8.scales,
-        .k_triple_biases = kp8.biases,
-        .v_triple_q = vp8.q,
-        .v_triple_scales = vp8.scales,
-        .v_triple_biases = vp8.biases,
+        .storage = .{ .deferred_affine = .{
+            .triples = .{
+                .k_q = kp8.q,
+                .k_scales = kp8.scales,
+                .k_biases = kp8.biases,
+                .v_q = vp8.q,
+                .v_scales = vp8.scales,
+                .v_biases = vp8.biases,
+            },
+            .dense = .{ .k = k_sub, .v = v_sub },
+            .owns_dense = false,
+        } },
+        .scheme = .affine,
         .bits = 8,
         .group_size = 64,
     };
@@ -3251,16 +3261,19 @@ test "gatherQsa256Packed declines strided blocks and non-unit q strides and gate
         try mlx.check(mlx.mlx_array_eval(arr));
 
     const view: DenseKVView = .{
-        .k = kd,
-        .v = vd,
-        .owned = false,
-        .has_quant_triple = true,
-        .k_triple_q = kp.q,
-        .k_triple_scales = kp.scales,
-        .k_triple_biases = kp.biases,
-        .v_triple_q = vp.q,
-        .v_triple_scales = vp.scales,
-        .v_triple_biases = vp.biases,
+        .storage = .{ .deferred_affine = .{
+            .triples = .{
+                .k_q = kp.q,
+                .k_scales = kp.scales,
+                .k_biases = kp.biases,
+                .v_q = vp.q,
+                .v_scales = vp.scales,
+                .v_biases = vp.biases,
+            },
+            .dense = .{ .k = kd, .v = vd },
+            .owns_dense = false,
+        } },
+        .scheme = .affine,
         .bits = 8,
         .group_size = 64,
     };

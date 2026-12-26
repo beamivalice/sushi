@@ -102,8 +102,8 @@ pub fn expectRingContinuesCold(restored: *KVCache, s: mlx.mlx_stream, n_layers: 
         defer rv.deinit();
         var sv = try ringWriteLayer(restored, s, li, to, 1, window);
         defer sv.deinit();
-        try testing.expectEqual(@as(f32, 0), try trunk_helpers_test.maxAbsDiffF32(rv.k, sv.k, s));
-        try testing.expectEqual(@as(f32, 0), try trunk_helpers_test.maxAbsDiffF32(rv.v, sv.v, s));
+        try testing.expectEqual(@as(f32, 0), try trunk_helpers_test.maxAbsDiffF32(rv.kArr(), sv.kArr(), s));
+        try testing.expectEqual(@as(f32, 0), try trunk_helpers_test.maxAbsDiffF32(rv.vArr(), sv.vArr(), s));
         try testing.expectEqual(ref.absSeqLen(li), restored.absSeqLen(li));
     }
 }
