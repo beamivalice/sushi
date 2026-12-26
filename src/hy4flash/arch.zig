@@ -1298,11 +1298,13 @@ test "arch: V3-15/V3-31 vision encodeHeldBytes and media imageRows/scratchBytes 
     const mc = try testReleaseModelConfig(config_file.release_config);
     const v = config_file.ofPtr(&mc).?.vision.?;
 
-    // V3-15: oversized patch grids (pool class >= 352) and overflows return error.Overflow / maxInt(u64) without panic.
-    try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, 16_777_220 / v.merge, v.merge));
+    // V3-15: oversized patch grids (pool class >= 352, >512 GiB attention score sheet at attn_query_rows=128)
+    // and overflows return error.Overflow / maxInt(u64) without panic.
+    const overflow_patches: u64 = 67_108_868;
+    try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, overflow_patches / v.merge, v.merge));
     try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, hy4_vision.attn_query_rows, std.math.maxInt(u32), std.math.maxInt(u32)));
     try expectError(error.Overflow, hy4_vision.encodeHeldBytes(v, 0, 32, 32));
-    try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, 16_777_220));
+    try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, overflow_patches));
     try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, std.math.maxInt(u32)));
     try testing.expectEqual(std.math.maxInt(u64), media.scratchBytes(&mc, std.math.maxInt(u64)));
 

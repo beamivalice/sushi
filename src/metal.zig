@@ -835,6 +835,20 @@ fn functionOf(lib: Library, function: [:0]const u8, flags: []const Flag, ints: [
         // pre-upgrade manifest `.stock` recipe) return error.MetalCompile instead of aborting.
         const fc_dict = send(id, entry, "functionConstantsDictionary", .{});
         if (fc_dict == null or send(usize, fc_dict, "count", .{}) == 0) return entry;
+        // Reject missing required function constants (`fc.required == YES`) explicitly:
+        // macOS Metal's `newFunctionWithName:constantValues:error:` can silently zero-fill
+        // missing required scalar constants instead of returning an error, which would let a
+        // stale 0-constant `.stock` recipe compile a mis-specialized kernel instead of failing.
+        const fc_vals = send(id, fc_dict, "allValues", .{});
+        const fc_count = send(usize, fc_vals, "count", .{});
+        for (0..fc_count) |i| {
+            const fc = send(id, fc_vals, "objectAtIndex:", .{i});
+            if (send(u8, fc, "required", .{}) != 0) {
+                send(void, entry, "release", .{});
+                noteError(null, function);
+                return error.MetalCompile;
+            }
+        }
         send(void, entry, "release", .{});
     }
     const values = send(id, send(id, objc_getClass("MTLFunctionConstantValues"), "alloc", .{}), "init", .{});
@@ -6436,7 +6450,8 @@ test "metal: pipelineOf rejects unspecialized function_constant kernel with erro
     defer lib.release();
 
     // Unspecialized lookup (stale `.stock` manifest recipe with 0 flags / 0 ints) must return
-    // error.MetalCompile cleanly rather than crashing in Metal compute pipeline validation.
+    // error.MetalCompile cleanly rather than crashing in Metal compute pipeline validation or
+    // silently zero-filling required function constants.
     try expectError(error.MetalCompile, dev.pipelineOf(lib, "fc_req_probe"));
 
     // Explicit specialization succeeds cleanly.
