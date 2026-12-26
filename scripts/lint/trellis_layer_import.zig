@@ -134,6 +134,7 @@ const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_trellis
 
 const allowed_metallib_common = [_][]const u8{
     "src/metal_abi.zig",
+    "src/metal_compose.zig",
     "src/tensor/metallib_custom.zig",
     "src/tensor/metallib_spec.zig",
 };
