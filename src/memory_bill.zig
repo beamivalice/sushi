@@ -391,6 +391,7 @@ pub const Report = struct {
     vision_encode_bytes: u64 = 0,
     vision_encode_covered_by_arena: bool = false,
     host_restore_points_bytes: u64 = 0,
+    host_overhead_bytes: u64 = 0,
 
     margin_bytes: u64 = 0,
     margin_source: bills_machine.BillMarginSource = .conservative_unmeasured,
@@ -1133,7 +1134,7 @@ fn sizeLedgerAdmission(
     early_refusal: *?[]u8,
 ) !void {
     const conc: u64 = @max(1, report.max_concurrent);
-    const fixed_before_arena = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes +| report.host_restore_points_bytes +| report.margin_bytes;
+    const fixed_before_arena = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes +| report.host_restore_points_bytes +| report.host_overhead_bytes +| report.margin_bytes;
     const room_before_arena = effective_budget -| fixed_before_arena;
 
     const narrow_terms = bills_ledger.ledgerTermsAt(config, kv_bits, chunk_bounds.min).?;
@@ -1619,6 +1620,7 @@ pub fn compute(
     report.kv_offload_active = config.kv_offload_active;
     report.kv_offload_slab_bytes = config.kv_offload_slab_bytes;
     report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
+    report.host_overhead_bytes = if (is_ledger) bills_policy.hostOverheadBytes(&config) else 0;
     report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
 
     // Resolve chunk bounds (`--prefill-chunk-min` / `--prefill-chunk-max` or arch defaults).
@@ -1802,6 +1804,9 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
     if (r.host_restore_points_bytes > 0) {
         try w.print("  host restore points:  {s:>10}\n", .{fmtSize(&b1, r.host_restore_points_bytes)});
     }
+    if (r.host_overhead_bytes > 0) {
+        try w.print("  host overhead:        {s:>10}\n", .{fmtSize(&b1, r.host_overhead_bytes)});
+    }
     if (r.vision_dynamic and r.vision_attach_bytes > 0) {
         try w.print("  vision attach peak:   {s:>10}  (dynamic; 0 B resident at rest, loaded on demand)\n", .{
             fmtSize(&b1, r.vision_attach_bytes),
@@ -1933,6 +1938,7 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
     try jw.fieldInt("arena_total_bytes", r.arena_total_bytes);
     try jw.fieldInt("vision_encode_bytes", r.vision_encode_bytes);
     try jw.fieldInt("host_restore_points_bytes", r.host_restore_points_bytes);
+    try jw.fieldInt("host_overhead_bytes", r.host_overhead_bytes);
     try jw.fieldInt("margin_bytes", r.margin_bytes);
     try jw.fieldStr("margin_source", r.margin_source.label());
     try jw.fieldInt("request_fixed_bytes", r.request_fixed_bytes);

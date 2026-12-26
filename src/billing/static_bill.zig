@@ -505,6 +505,7 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
     if (left == 0) return;
     if (entry.vision_encoder) |ve| {
         const freed = ve.emb_cache.evictBytes(left);
+        if (freed > 0) releaseHostMallocMagazines();
         left -|= freed;
         if (left == 0) return;
     }

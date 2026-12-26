@@ -964,7 +964,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
             streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
         else
-            bills_ledger.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
+            bills_ledger.ledgerDesiredBudget(params.config, txn.engine_before.heldSince() +| bills_policy.actualOrPlannedEngramHostBytes(params.config));
         const shortfall = static_bill.budgetShortfall(txn.engine_before, target);
         if (shortfall > 0) _ = cooler_lifecycle.cedeDonorsIdleOnly(sch.registry, params.entry.id, &txn, shortfall);
     }

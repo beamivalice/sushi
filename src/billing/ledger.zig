@@ -150,7 +150,7 @@ pub const Ledger = struct {
     /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal and
     /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
     context: std.atomic.Value(u32) = .init(0),
-    /// Model bill committed at the seal (`bill.sum()`, including `bill.host = heldPointsBill`).
+    /// Model bill committed at the seal (`bill.sum()`, including `bill.host = modelHostBill`).
     model_bill_bytes: std.atomic.Value(u64) = .init(0),
     /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
     served_context: std.atomic.Value(u32) = .init(0),
