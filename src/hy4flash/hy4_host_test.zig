@@ -843,3 +843,73 @@ test "hy4 kernel_contracts: Chain, Absorb, and HcMixNorm fits agree 1:1 with met
         }
     }
 }
+
+test "hy4 kernel_contracts: Chain.steelValuesFits agrees 1:1 with sushi_hy4_steel_values_groups and sushi_hy4_steel_values metallib fcFilter" {
+    const kc = @import("kernel_contracts.zig");
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = undefined;
+
+    const sv_ins = [_]catalog.RuntimeInput{
+        .{ .name = "pp", .dtype = .float32 },
+        .{ .name = "c", .dtype = .float32 },
+    };
+
+    // Valid N=16, W=512: steelValuesFits(64, 16, 512) == true (steelPlan(64, 512, 16) = {parts:1, pk:16}),
+    // matching hy4_chain.steelValuesGroups's exact RuntimeTargs, yet metallib fcFilterFor(.steel_values_groups)
+    // wrongly enforces `n >= 32` and rejects it (causing late runtime JIT compilation).
+    try testing.expect(kc.Chain.steelValuesFits(64, 16, 512));
+    const plan16 = kc.Chain.steelPlan(64, 512, 16).?;
+    const grp_n16_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "W", .value = .{ .int = 512 } },
+        .{ .name = "N", .value = .{ .int = 16 } },
+        .{ .name = "H", .value = .{ .int = 64 } },
+        .{ .name = "U", .value = .{ .int = 2 } },
+        .{ .name = "NPART", .value = .{ .int = plan16.parts } },
+        .{ .name = "PK", .value = .{ .int = plan16.pk } },
+    };
+    try testing.expect(catalog.resolve("sushi_hy4_steel_values_groups", &sv_ins, &.{.float32}, &grp_n16_targs, &res));
+
+    // Invalid W in {8, 16, 24} (< 32): steelValuesFits is false, and both fcFilters must reject them.
+    for ([_]i32{ 8, 16, 24 }) |bad_w| {
+        try testing.expect(!kc.Chain.steelValuesFits(64, 32, bad_w));
+        const g_t = [_]catalog.RuntimeTarg{
+            .{ .name = "W", .value = .{ .int = bad_w } },
+            .{ .name = "N", .value = .{ .int = 32 } },
+            .{ .name = "H", .value = .{ .int = 64 } },
+            .{ .name = "U", .value = .{ .int = 4 } },
+            .{ .name = "NPART", .value = .{ .int = 1 } },
+            .{ .name = "PK", .value = .{ .int = 32 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_hy4_steel_values_groups", &sv_ins, &.{.float32}, &g_t, &res));
+        const s_t = [_]catalog.RuntimeTarg{
+            .{ .name = "W", .value = .{ .int = bad_w } },
+            .{ .name = "PA", .value = .{ .int = 0 } },
+            .{ .name = "CA", .value = .{ .int = 0 } },
+            .{ .name = "H", .value = .{ .int = 64 } },
+            .{ .name = "U", .value = .{ .int = 4 } },
+            .{ .name = "NPART", .value = .{ .int = 1 } },
+            .{ .name = "PK", .value = .{ .int = 32 } },
+        };
+        try testing.expect(!catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &s_t, &res));
+    }
+    const grp_w16_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "W", .value = .{ .int = 16 } },
+        .{ .name = "N", .value = .{ .int = 32 } },
+        .{ .name = "H", .value = .{ .int = 64 } },
+        .{ .name = "U", .value = .{ .int = 4 } },
+        .{ .name = "NPART", .value = .{ .int = 1 } },
+        .{ .name = "PK", .value = .{ .int = 32 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_hy4_steel_values_groups", &sv_ins, &.{.float32}, &grp_w16_targs, &res));
+
+    const solo_w16_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "W", .value = .{ .int = 16 } },
+        .{ .name = "PA", .value = .{ .int = 0 } },
+        .{ .name = "CA", .value = .{ .int = 0 } },
+        .{ .name = "H", .value = .{ .int = 64 } },
+        .{ .name = "U", .value = .{ .int = 4 } },
+        .{ .name = "NPART", .value = .{ .int = 1 } },
+        .{ .name = "PK", .value = .{ .int = 32 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &solo_w16_targs, &res));
+}

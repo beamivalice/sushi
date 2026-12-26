@@ -339,7 +339,7 @@ pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3
     if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
     if (cb == .pair1 or l.groups < 1 or rowsFolds(g) or l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return false;
     if (g.nsplit <= 0 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return false;
-    if (g.chunk <= 0 or @rem(g.chunk, 32) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
+    if (g.chunk < 128 or @rem(g.chunk, 128) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
     if (g.nax) {
         if (g.tgrp != 4 or g.unr != 2 or (g.kph != 1 and g.kph != 2 and g.kph != 4)) return false;
     } else if (g.smat) {

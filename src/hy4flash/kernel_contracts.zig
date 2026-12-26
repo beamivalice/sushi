@@ -155,7 +155,7 @@ pub const Chain = struct {
                 const npart = findIntTarg(Targ, targs, "NPART") orelse return false;
                 const pa = findIntTarg(Targ, targs, "PA") orelse return false;
                 const ca = findIntTarg(Targ, targs, "CA") orelse return false;
-                return steelHeadOk(h) and w > 0 and @rem(w, 8) == 0 and
+                return steelHeadOk(h) and w >= 32 and @rem(w, 8) == 0 and
                     npart >= 1 and npart <= 32 and (pa == 0 or pa == 1) and (ca == 0 or ca == 1);
             },
             .steel_scores_groups => {
@@ -173,8 +173,8 @@ pub const Chain = struct {
                 const n = findIntTarg(Targ, targs, "N") orelse return false;
                 const npart = findIntTarg(Targ, targs, "NPART") orelse return false;
                 const pk = findIntTarg(Targ, targs, "PK") orelse return false;
-                return steelHeadOk(h) and w > 0 and @rem(w, 8) == 0 and
-                    n >= 32 and @rem(n, 16) == 0 and steelPartitionOk(npart, pk);
+                return steelHeadOk(h) and w >= 32 and @rem(w, 8) == 0 and
+                    n >= 16 and @rem(n, 16) == 0 and steelPartitionOk(npart, pk);
             },
             .swiglu_finish_prepare_i8 => {
                 const dim = findIntTarg(Targ, targs, "DIM") orelse return false;
