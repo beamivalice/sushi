@@ -124,8 +124,8 @@ pub const INDEXED_PAIR_COOP_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ indexedCo
 
 /// Comptime generator for fused mid-activation + down GEMV (`DOWN_FUSED_SOURCE`).
 /// When `clamp_policy` is non-null (e.g. `"SwigluClampPolicy"`), emits zero-overhead
-/// `<Policy>::pre_silu(...)` and `<Policy>::post_silu(...)` hook calls instead of
-/// post-hoc `replaceOnceAlloc` string surgery.
+/// `<Policy>::pre_enabled`/`post_enabled`/`post_limit`/`clamp_gate`/`clamp_up` hook calls
+/// instead of post-hoc `replaceOnceAlloc` string surgery.
 pub fn downFusedSource(comptime clamp_policy: ?[]const u8) [:0]const u8 {
     @setEvalBranchQuota(200000);
     const qual = if (clamp_policy != null) "float" else "const float";

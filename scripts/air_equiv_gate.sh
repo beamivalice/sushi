@@ -18,22 +18,30 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-INSIGHT_BIN="${INSIGHT_BIN:-/Users/beam/llm/.wt/insight-air-equiv/zig-out/bin/insight}"
-BASE_METALLIB="${BASE_METALLIB:-/Users/beam/llm/sushi/zig-out/lib/sushi.metallib}"
+if [[ -z "${INSIGHT_BIN:-}" ]]; then
+  INSIGHT_BIN="$(command -v insight 2>/dev/null || true)"
+fi
+BASE_METALLIB="${BASE_METALLIB:-$ROOT_DIR/zig-out/lib/sushi.metallib.base}"
 CAND_METALLIB="${CAND_METALLIB:-$ROOT_DIR/zig-out/lib/sushi.metallib}"
 CAND_MANIFEST="${CAND_MANIFEST:-$ROOT_DIR/zig-out/lib/sushi.metallib.manifest.json}"
 GEN_METALLIB="${GEN_METALLIB:-}"
 
-if [[ ! -x "$INSIGHT_BIN" ]]; then
-  echo "error: INSIGHT_BIN not executable: $INSIGHT_BIN" >&2
+if [[ -z "$INSIGHT_BIN" || ! -x "$INSIGHT_BIN" ]]; then
+  echo "error: INSIGHT_BIN not found/executable (set INSIGHT_BIN=/path/to/insight or put insight on PATH)" >&2
   exit 2
 fi
 if [[ ! -f "$BASE_METALLIB" ]]; then
-  echo "error: BASE_METALLIB not found: $BASE_METALLIB" >&2
+  echo "error: BASE_METALLIB not found: $BASE_METALLIB (pass BASE_METALLIB=/path/to/pre-refactor/sushi.metallib)" >&2
   exit 2
 fi
 if [[ ! -f "$CAND_METALLIB" ]]; then
-  echo "error: CAND_METALLIB not found: $CAND_METALLIB" >&2
+  echo "error: CAND_METALLIB not found: $CAND_METALLIB (run zig build -Doptimize=ReleaseFast first)" >&2
+  exit 2
+fi
+BASE_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$BASE_METALLIB")"
+CAND_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CAND_METALLIB")"
+if [[ "$BASE_REAL" == "$CAND_REAL" && "${ALLOW_SAME_METALLIB:-0}" != "1" ]]; then
+  echo "error: BASE_METALLIB and CAND_METALLIB resolve to the same file ($BASE_REAL); refusing vacuous self-comparison" >&2
   exit 2
 fi
 
@@ -52,7 +60,7 @@ TMPDIR_GATE="$(mktemp -d "${TMPDIR:-/tmp}/sushi_air_equiv_gate.XXXXXX")"
 trap 'rm -rf "$TMPDIR_GATE"' EXIT
 
 echo "=== AIR Equivalence Gate ==="
-echo "  insight:      $INSIGHT_BIN ($("$INSIGHT_BIN" --version 2>/dev/null || echo unknown))"
+echo "  insight:      $INSIGHT_BIN ($("$INSIGHT_BIN" version 2>/dev/null || echo unknown))"
 echo "  base:         $BASE_METALLIB"
 echo "  candidate:    $CAND_METALLIB"
 echo "  gen-metallib: $GEN_METALLIB"
@@ -201,7 +209,7 @@ tg_a = a.get("tg_bytes", -1)
 tg_b = b.get("tg_bytes", -1)
 sp_a = a.get("alloca_bytes", 0)
 sp_b = b.get("alloca_bytes", 0)
-if verdict != "EQUIV" or equiv is not True or gate_pass is not True or not sha_a or sha_a != sha_b or inst_a != inst_b or tg_a != tg_b or sp_b > sp_a:
+if verdict != "EQUIV" or equiv is not True or gate_pass is not True or not sha_a or sha_a != sha_b or inst_a <= 0 or inst_a != inst_b or tg_a != tg_b or sp_b > sp_a:
     sys.stderr.write(f"FAIL Stage 1 ({fn}): {json.dumps(r)}\n")
     sys.exit(1)
 short_fn = fn.split("__", 1)[0].removeprefix("sushi_k_")
@@ -227,24 +235,48 @@ import json, sys
 tag, base_p, cand_p = sys.argv[1:4]
 b = json.load(open(base_p))
 c = json.load(open(cand_p))
+METRICS = (
+    "i32_offset_overflows",
+    "narrow_scalar_loop_loads",
+    "misaligned_vec_dev_accesses",
+    "tg_raw_hazards",
+    "redundant_dev_loads",
+    "dead_tg_globals",
+    "dead_tg_bytes",
+)
 def by_kernel(doc):
     out = {}
     for k in doc.get("kernels", []):
         name = k.get("kernel") or k.get("name") or ""
-        findings = k.get("findings") or k.get("defects") or []
-        out[name] = len(findings)
+        if not name:
+            continue
+        findings = k.get("findings") or []
+        rec = {m: int(k.get(m, 0)) for m in METRICS}
+        rec["findings"] = len(findings)
+        out[name] = rec
     return out
 bk = by_kernel(b)
 ck = by_kernel(c)
-new_defects = 0
-for name, cnt in sorted(ck.items()):
-    prev = bk.get(name, 0)
-    if cnt > prev:
-        sys.stderr.write(f"FAIL Stage 2 ({tag}): {name} defects increased {prev} -> {cnt}\n")
-        new_defects += (cnt - prev)
-if new_defects > 0:
+if not ck or not bk:
+    sys.stderr.write(f"FAIL Stage 2 ({tag}): empty mem-audit match (base={len(bk)}, cand={len(ck)})\n")
     sys.exit(1)
-print(f"  [PASS] mem-audit({tag}): {len(ck)} kernels checked, base_defects={sum(bk.values())}, cand_defects={sum(ck.values())}, new_defects=0")
+if set(bk.keys()) != set(ck.keys()):
+    missing = sorted(set(bk.keys()) - set(ck.keys()))
+    extra = sorted(set(ck.keys()) - set(bk.keys()))
+    sys.stderr.write(f"FAIL Stage 2 ({tag}): kernel set mismatch (missing={missing}, extra={extra})\n")
+    sys.exit(1)
+regressions = 0
+for name, cur in sorted(ck.items()):
+    prev = bk[name]
+    for key in (*METRICS, "findings"):
+        if cur[key] > prev[key]:
+            sys.stderr.write(f"FAIL Stage 2 ({tag}): {name} {key} increased {prev[key]} -> {cur[key]}\n")
+            regressions += (cur[key] - prev[key])
+if regressions > 0:
+    sys.exit(1)
+base_tot = sum(v["findings"] for v in bk.values())
+cand_tot = sum(v["findings"] for v in ck.values())
+print(f"  [PASS] mem-audit({tag}): {len(ck)} kernels checked, base_findings={base_tot}, cand_findings={cand_tot}, regressions=0")
 PY
 }
 
