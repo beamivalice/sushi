@@ -1026,3 +1026,56 @@ test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E
         for (gap_row) |v| try testing.expectEqual(@as(f32, 0.0), v);
     }
 }
+
+test "hy4.1 ledger: TP2-aware Engram RowCache scales to 4M/8M on high-RAM hosts while preserving TP1 and explicit overrides" {
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const flag_value = @import("../flag_value.zig");
+    const gib: u64 = 1 << 30;
+    const c_bf16 = try hy4_config.parseText(hy4_config.release_config);
+    const c_i8 = try parseEdited("\"dtype\": \"bfloat16\",", "\"dtype\": \"bfloat16\", \"engram_tables\": \"sym_i8_row\",");
+
+    // Pure cap function: TP1 invariant (1M >=48 GiB), TP2 scales 1M -> 4M (>=128 GiB) -> 8M (>=192 GiB).
+    try testing.expectEqual(@as(u64, 0), hy4_config.engramCacheRowsCapForTpWithEnv(47 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(0, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(96 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(128 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(191 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(192 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 1, .{}));
+    try testing.expectEqual(@as(u64, 512 << 10), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 2, .{ .cache_rows = 512 << 10 }));
+
+    // Ledger integration: TP1 stays 1M; TP2 on 256 GiB (uncapped or 192 GiB ram_budget) gets 8M;
+    // TP2 with 128 GiB budget gets 4M; explicit --engram-cache-rows always overrides.
+    var cfg: model.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .host_total_mem_bytes = 256 * gib,
+    };
+    hy4_config.set(&cfg, c_bf16);
+
+    cfg.tp = .{ .rank = 0, .size = 1 };
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c_bf16.engram, 1 << 20), hy4_ledger.engramCacheBytes(&cfg));
+
+    cfg.tp = .{ .rank = 0, .size = 2 };
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c_bf16.engram, 8 << 20), hy4_ledger.engramCacheBytes(&cfg));
+
+    // 192 GiB ram_budget on a 256 GiB studio keeps the 8M TP2 tier.
+    cfg.expert_memory_budget_tenths = 1920;
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_ledger.engramCacheRows(&cfg));
+
+    // Tighter 128 GiB budget steps down to 4M; 40 GiB budget disables cache cleanly.
+    cfg.expert_memory_budget_tenths = 1280;
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_ledger.engramCacheRows(&cfg));
+    cfg.expert_memory_budget_tenths = 400;
+    try testing.expectEqual(@as(u64, 0), hy4_ledger.engramCacheRows(&cfg));
+
+    // Explicit --engram-cache-rows overrides TP2 auto tier, and sym_i8_row bills 98 B/row accurately at 8M.
+    cfg.expert_memory_budget_tenths = 0;
+    hy4_config.set(&cfg, c_i8);
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(8 << 20, 98, 0), hy4_ledger.engramCacheBytes(&cfg));
+    cfg.overrides.engram_cache_rows = flag_value.EngramRows.parse("256K").?;
+    try testing.expectEqual(@as(u64, 256 << 10), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(256 << 10, 98, 0), hy4_ledger.engramCacheBytes(&cfg));
+}

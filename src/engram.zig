@@ -1395,6 +1395,15 @@ pub const Table = struct {
         return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.mapped, self.page_cache, .{}, ids, only, w, sc);
     }
 
+    const IMMINENT_NARROW_THREADS: usize = 32;
+
+    /// Parallel reader count for a narrow imminent batch (`n` unique misses): gives each miss its own
+    /// worker up to `IMMINENT_NARROW_THREADS` (32, matching M5 Ultra's 32 CPU cores) while never dropping
+    /// below `readPartsFor(n, disk_scales)` when `n > 192` (e.g. `c=4/8` verify).
+    fn imminentPartsFor(n: usize, disk_scales: bool) usize {
+        return @max(@min(engram_store.imminentReadParts(n), IMMINENT_NARROW_THREADS), readPartsFor(n, disk_scales));
+    }
+
     fn readIntoSnap(
         fd: c_int,
         rows: u64,
@@ -1453,10 +1462,10 @@ pub const Table = struct {
         // A narrow imminent forward (c=1 plain, c=1/grouped verify) has only layer 0 to hide its
         // first span. Cap narrow imminent reads at 32 workers (matching M5 Ultra's 32 CPU cores)
         // to avoid 64-thread oversubscription/wakeup latency while dynamic work-stealing removes
-        // straggler tail stalls.
-        const IMMINENT_NARROW_THREADS: usize = 32;
+        // straggler tail stalls; for wide narrow batches (n > 192 misses, e.g. c=4/8 verify),
+        // floor at `readPartsFor` so imminent reads never use fewer workers than non-imminent ones.
         const parts = if (ctx.imminent)
-            @min(engram_store.imminentReadParts(n), IMMINENT_NARROW_THREADS)
+            imminentPartsFor(n, disk_scales)
         else
             readPartsFor(n, disk_scales);
         return job.readRange(0, n, parts);
@@ -1540,6 +1549,40 @@ pub const Table = struct {
         }
     }
 
+    fn dequantSymI8RowParallel(comptime target_dt: mlx.mlx_dtype, raw_w: []const u8, n: usize, d: usize, w_row: usize, out: []u8) void {
+        const parts = hostParts(n);
+        if (parts <= 1) {
+            dequantSymI8RowInto(target_dt, raw_w, n, d, w_row, out);
+            return;
+        }
+        const elem_bytes: usize = if (target_dt == .float32) 4 else 2;
+        const out_row = d * elem_bytes;
+        const Ctx = struct {
+            raw_w: []const u8,
+            out: []u8,
+            n: usize,
+            d: usize,
+            w_row: usize,
+            out_row: usize,
+
+            fn run(c: *const @This(), part: usize, nparts: usize) void {
+                const b = partBounds(0, c.n, part, nparts);
+                const count = b.hi - b.lo;
+                if (count == 0) return;
+                dequantSymI8RowInto(
+                    target_dt,
+                    c.raw_w[b.lo * c.w_row ..][0 .. count * c.w_row],
+                    count,
+                    c.d,
+                    c.w_row,
+                    c.out[b.lo * c.out_row ..][0 .. count * c.out_row],
+                );
+            }
+        };
+        const ctx: Ctx = .{ .raw_w = raw_w, .out = out, .n = n, .d = d, .w_row = w_row, .out_row = out_row };
+        fanOut(parts, &ctx, Ctx.run);
+    }
+
     fn dequantSymI8RowAs(self: *const Table, raw_w: []const u8, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
         const d: usize = self.head_dim;
         const w_row: usize = self.w_row;
@@ -1553,17 +1596,17 @@ pub const Table = struct {
         };
         const elem_bytes: usize = if (direct_dt == .float32) 4 else 2;
         const total_bytes = std.math.mul(usize, std.math.mul(usize, n, d) catch return error.EngramRead, elem_bytes) catch return error.EngramRead;
-        var stack_buf: [16 * 1024]u8 align(4) = undefined;
+        var stack_buf: [64 * 1024]u8 align(4) = undefined;
         const heap_buf: ?[]align(4) u8 = if (total_bytes > stack_buf.len)
-            try std.heap.page_allocator.alignedAlloc(u8, .@"4", total_bytes)
+            try std.heap.c_allocator.alignedAlloc(u8, .@"4", total_bytes)
         else
             null;
-        defer if (heap_buf) |hb| std.heap.page_allocator.free(hb);
+        defer if (heap_buf) |hb| std.heap.c_allocator.free(hb);
         const out = heap_buf orelse stack_buf[0..total_bytes];
         if (n > 0) switch (direct_dt) {
-            .float32 => dequantSymI8RowInto(.float32, raw_w, n, d, w_row, out),
-            .bfloat16 => dequantSymI8RowInto(.bfloat16, raw_w, n, d, w_row, out),
-            .float16 => dequantSymI8RowInto(.float16, raw_w, n, d, w_row, out),
+            .float32 => dequantSymI8RowParallel(.float32, raw_w, n, d, w_row, out),
+            .bfloat16 => dequantSymI8RowParallel(.bfloat16, raw_w, n, d, w_row, out),
+            .float16 => dequantSymI8RowParallel(.float16, raw_w, n, d, w_row, out),
             else => unreachable,
         };
         const va = try mlx.newData(out.ptr, &[_]c_int{ rows, cols }, direct_dt);
@@ -2313,13 +2356,18 @@ pub const Prefetch = struct {
         const heap = sharded or count > stack.len;
         const mine = if (heap) try self.gpa.alloc(u32, count) else stack[0..count];
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
+        // Narrow single-span decode/verify prefetches (e.g. Hy4.1 layers 1/11/21/31 or DSv4.1 layers 1/14)
+        // must fan out immediately across parallel pool workers instead of running 6 serial random NVMe
+        // preads/thread (~2.2–2.6 ms), which stalls Layer 1 (0.3 ms after Layer 0) and risks cumulative
+        // stalls on later Engram layers while holding `PoolCore.part_busy` 5x longer.
+        const narrow_single_span = self.grids.len == 1 and g.len <= self.span and count < WIDE_READ_ROWS;
         const ctx: Table.ReadCtx = .{
             .core = core,
             .stop = &self.stop,
             .table_mu = &self.table_mu,
             .diag = &self.diag,
             .layer = layer,
-            .imminent = core != null and self.pf_node.priority and layer == 0 and (self.layer_major or k == 0),
+            .imminent = core != null and ((self.pf_node.priority and layer == 0 and (self.layer_major or k == 0)) or narrow_single_span),
         };
         if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
         defer if (heap) self.gpa.free(mine);
@@ -6647,5 +6695,86 @@ test "engram: narrow imminent Prefetch caps threads at 32 and uses 1-row work-st
         try testing.expectEqualSlices(u8, ref0.s, got0.s);
         try testing.expectEqualSlices(u8, ref1.w, got1.w);
         try testing.expectEqualSlices(u8, ref1.s, got1.s);
+    }
+}
+
+test "engram: narrow single-span startWithPool fans out imminent reads and scales past 32 when n > 192" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const saved_par = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved_par;
+
+    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
+    // Narrow imminent reads wake 1 worker per miss up to 32, and floor at readPartsFor above 192.
+    try testing.expectEqual(@as(usize, 1), Table.imminentPartsFor(1, false));
+    try testing.expectEqual(@as(usize, 16), Table.imminentPartsFor(16, false));
+    try testing.expectEqual(@as(usize, 32), Table.imminentPartsFor(32, false));
+    try testing.expectEqual(@as(usize, 32), Table.imminentPartsFor(64, false));
+    try testing.expectEqual(@as(usize, 32), Table.imminentPartsFor(128, false));
+    try testing.expectEqual(@as(usize, 32), Table.imminentPartsFor(192, false));
+    try testing.expectEqual(@as(usize, 43), Table.imminentPartsFor(256, false));
+    try testing.expectEqual(@as(usize, 64), Table.imminentPartsFor(384, false));
+    try testing.expectEqual(@as(usize, 43), Table.imminentPartsFor(128, true));
+    engram_store.par_threads_override = 16;
+    try testing.expectEqual(@as(usize, 16), Table.imminentPartsFor(384, false));
+
+    // Live 4-table Hy4.1 c=1 decode shape (`nc = 16`, `total = 1`) via `startWithPool`:
+    // must fan out to 16 parts (15 pool workers + caller), not `readPartsFor(16, false) = 3`.
+    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u32 = 256;
+    try writePatternShard(io, td.dir, rows);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t0 = try Table.open(a, dir, layer1, rows, 64);
+    defer t0.close();
+    try t0.loadResidentScales(a);
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    t0.pool = pool;
+
+    const nc: usize = 16;
+    const mods: usize = 4;
+    const tables = [_]*const Table{ &t0, &t0, &t0, &t0 };
+    var all_ids: [mods * nc]u32 = undefined;
+    for (0..mods) |m| for (0..nc) |c| {
+        all_ids[m * nc + c] = @intCast((m * 31 + c) % rows);
+    };
+    const pf = try Prefetch.startWithPool(pool, a, &tables, &.{.{ .at = 0, .len = 1, .ids = &all_ids }}, nc, 1);
+    defer pf.finish();
+    for (0..mods) |m| {
+        const got = try pf.take(0, m, 0);
+        defer got.deinit(a);
+        try expectPatternRows(got, all_ids[m * nc ..][0..nc]);
+    }
+    try testing.expect(pool.core.?.n_workers >= nc - 1);
+}
+
+test "engram: sym_i8_row parallel dequant matches serial bit-for-bit across wide prefill batches" {
+    const a = testing.allocator;
+    const n: usize = engram_store.HOST_PART_ROWS * 2 + 17;
+    const d: usize = 96;
+    const w_row: usize = d + 2;
+    const raw_w = try a.alloc(u8, n * w_row);
+    defer a.free(raw_w);
+    var prng = std.Random.DefaultPrng.init(0x4879_3431);
+    const rnd = prng.random();
+    for (0..n) |r| {
+        const row = raw_w[r * w_row ..][0..w_row];
+        for (0..d) |c| row[c] = rnd.int(u8);
+        const sc: f16 = if (r % 97 == 0) 0.0 else @floatCast((@as(f32, @floatFromInt((r % 19) + 1)) - 10.0) * 0.0625);
+        std.mem.writeInt(u16, row[d..][0..2], @bitCast(sc), .little);
+    }
+    inline for (.{ mlx.mlx_dtype.float32, mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float16 }) |dt| {
+        const elem_bytes: usize = if (dt == .float32) 4 else 2;
+        const serial = try a.alloc(u8, n * d * elem_bytes);
+        defer a.free(serial);
+        const parallel = try a.alloc(u8, n * d * elem_bytes);
+        defer a.free(parallel);
+        Table.dequantSymI8RowInto(dt, raw_w, n, d, w_row, serial);
+        Table.dequantSymI8RowParallel(dt, raw_w, n, d, w_row, parallel);
+        try testing.expectEqualSlices(u8, serial, parallel);
     }
 }
