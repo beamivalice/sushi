@@ -702,6 +702,61 @@ pub const Reader = struct {
         return meta;
     }
 
+    const MAX_PARALLEL_READERS: usize = 8;
+    const MAX_PARALLEL_RUN_BYTES: u64 = 8 << 20;
+    const WORKER_DST_CAP: usize = 256;
+
+    const PlannedRun = struct {
+        pack: u32,
+        off: u64,
+        start: usize,
+        end: usize,
+        bytes: u64,
+    };
+
+    fn restoreWorkerCount() usize {
+        if (std.c.getenv("SUSHI_RESTORE_WORKERS")) |p| {
+            const s = std.mem.trim(u8, std.mem.sliceTo(p, 0), " \t");
+            if (std.fmt.parseInt(usize, s, 10)) |v| return @max(@as(usize, 1), @min(v, 32)) else |_| {}
+        }
+        return MAX_PARALLEL_READERS;
+    }
+
+    fn executeRunRange(vfs: *Vfs, items: []const Item, run: PlannedRun, bad_out: *usize) !void {
+        var stack_dsts: [WORKER_DST_CAP][]u8 = undefined;
+        var heap_dsts: ?[][]u8 = null;
+        defer if (heap_dsts) |hd| std.heap.c_allocator.free(hd);
+
+        var n_dsts: usize = 0;
+        for (items[run.start..run.end]) |it| n_dsts += it.outer;
+        const dsts: [][]u8 = if (n_dsts <= stack_dsts.len)
+            stack_dsts[0..n_dsts]
+        else blk: {
+            heap_dsts = try std.heap.c_allocator.alloc([]u8, n_dsts);
+            break :blk heap_dsts.?;
+        };
+
+        var di: usize = 0;
+        for (items[run.start..run.end]) |it| {
+            for (0..it.outer) |o| {
+                dsts[di] = (it.base + o * it.stride)[0..it.run];
+                di += 1;
+            }
+        }
+        bad_out.* = run.start;
+        try vfs.readRun(run.pack, run.off, dsts);
+        for (items[run.start..run.end], run.start..) |it, i| {
+            const checked = it.checked orelse continue;
+            var h: xxh3.Stream = .{};
+            for (0..it.outer) |o| h.update((it.base + o * it.stride)[0..it.run]);
+            if (h.final() != it.xxh) {
+                bad_out.* = i;
+                return error.VfsCorrupt;
+            }
+            checked.* = true;
+        }
+    }
+
     /// Reads the next blocks in pack order: one whatever its size, then those that fit in `max_bytes`. False once
     /// every queued block is read. A block that fails its hash raises `error.TensorError`.
     pub fn step(self: *Reader, max_bytes: u64) !bool {
@@ -714,23 +769,139 @@ pub const Reader = struct {
             std.mem.sortUnstable(Item, items, {}, Item.before);
             self.sorted = true;
         }
+        const max_workers = restoreWorkerCount();
+        // When single-threaded or only a tiny slice remains, keep the zero-spawn sequential path.
+        if (max_workers <= 1 or self.at + 1 >= items.len) {
+            var budget = max_bytes;
+            var took = false;
+            while (self.at < items.len) {
+                if (took and items[self.at].bytes() > budget) break;
+                var bad: usize = self.at;
+                const end = readRunOf(self.vfs, &self.dsts, items, self.at, budget, &bad) catch |e| {
+                    self.failed = items[bad].src.path;
+                    return e;
+                };
+                self.runs += 1;
+                var read: u64 = 0;
+                for (items[self.at..end]) |it| read += it.bytes();
+                self.at = end;
+                self.left -= read;
+                budget -|= read;
+                took = true;
+            }
+            return self.at < items.len;
+        }
+
+        // Plan contiguous pack runs inside `max_bytes`, capped at `MAX_PARALLEL_RUN_BYTES` and `WORKER_DST_CAP`
+        // slices each so even a single giant contiguous restore fans out cleanly across NVMe queues.
+        var runs: std.ArrayList(PlannedRun) = .empty;
+        defer runs.deinit(self.vfs.allocator);
         var budget = max_bytes;
+        var scan = self.at;
+        var total_bytes: u64 = 0;
         var took = false;
-        while (self.at < items.len) {
-            if (took and items[self.at].bytes() > budget) break;
-            var bad: usize = self.at;
-            const end = readRunOf(self.vfs, &self.dsts, items, self.at, budget, &bad) catch |e| {
-                self.failed = items[bad].src.path;
-                return e;
-            };
-            self.runs += 1;
-            var read: u64 = 0;
-            for (items[self.at..end]) |it| read += it.bytes();
-            self.at = end;
-            self.left -= read;
-            budget -|= read;
+        while (scan < items.len) {
+            if (took and items[scan].bytes() > budget) break;
+            const first = items[scan];
+            var end_off = first.off;
+            var run_bytes: u64 = 0;
+            var run_dsts: usize = 0;
+            var j = scan;
+            while (j < items.len) : (j += 1) {
+                const it = items[j];
+                if (it.pack != first.pack or it.off != end_off) break;
+                const ib = it.bytes();
+                if (j > scan) {
+                    if (ib > budget -| run_bytes) break;
+                    if (run_bytes + ib > MAX_PARALLEL_RUN_BYTES) break;
+                    if (run_dsts + it.outer > WORKER_DST_CAP) break;
+                }
+                end_off = std.math.add(u64, end_off, ib) catch {
+                    self.failed = items[j].src.path;
+                    return error.VfsCorrupt;
+                };
+                run_bytes += ib;
+                run_dsts += it.outer;
+            }
+            try runs.append(self.vfs.allocator, .{
+                .pack = first.pack,
+                .off = first.off,
+                .start = scan,
+                .end = j,
+                .bytes = run_bytes,
+            });
+            scan = j;
+            total_bytes += run_bytes;
+            budget -|= run_bytes;
             took = true;
         }
+
+        if (runs.items.len <= 1) {
+            if (runs.items.len == 1) {
+                var bad: usize = runs.items[0].start;
+                executeRunRange(self.vfs, items, runs.items[0], &bad) catch |e| {
+                    self.failed = items[bad].src.path;
+                    return e;
+                };
+                self.runs += 1;
+                self.at = scan;
+                self.left -= total_bytes;
+            }
+            return self.at < items.len;
+        }
+
+        const n_workers = @min(runs.items.len, @min(max_workers, 32));
+        const Ctx = struct {
+            vfs: *Vfs,
+            items: []const Item,
+            runs: []const PlannedRun,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+            err_mutex: std.atomic.Value(bool) = .init(false),
+            first_err: ?anyerror = null,
+            first_bad: usize = 0,
+
+            fn recordError(c: *@This(), bad: usize, err: anyerror) void {
+                c.failed.store(true, .release);
+                while (c.err_mutex.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+                defer c.err_mutex.store(false, .release);
+                if (c.first_err == null) {
+                    c.first_err = err;
+                    c.first_bad = bad;
+                }
+            }
+
+            fn worker(c: *@This()) void {
+                while (!c.failed.load(.acquire)) {
+                    const idx = c.next.fetchAdd(1, .monotonic);
+                    if (idx >= c.runs.len) break;
+                    var bad: usize = c.runs[idx].start;
+                    executeRunRange(c.vfs, c.items, c.runs[idx], &bad) catch |e| {
+                        c.recordError(bad, e);
+                        return;
+                    };
+                }
+            }
+        };
+
+        var ctx: Ctx = .{ .vfs = self.vfs, .items = items, .runs = runs.items };
+        var threads: [31]std.Thread = undefined;
+        var spawned: usize = 0;
+        {
+            defer for (threads[0..spawned]) |t| t.join();
+            for (0..n_workers - 1) |_| {
+                threads[spawned] = std.Thread.spawn(.{}, Ctx.worker, .{&ctx}) catch break;
+                spawned += 1;
+            }
+            ctx.worker();
+        }
+        if (ctx.first_err) |e| {
+            self.failed = items[ctx.first_bad].src.path;
+            return e;
+        }
+        self.runs += runs.items.len;
+        self.at = scan;
+        self.left -= total_bytes;
         return self.at < items.len;
     }
 };
