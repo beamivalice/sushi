@@ -123,13 +123,14 @@ noinline fn attendLatentSingleRow(
         const ig = self.indexerGeometry();
         const keys_i = try row.slice(keys_joined.?, 0, ri, ri + 1);
         try hy4_kv.poolClosed(&row, st, keys_i, iw, ig, null);
-        var keys = hy4_kv.sparseKeys(kv, st);
+        const keys = hy4_kv.sparseKeys(kv, st);
+        const sp = &st.sparse;
         const n_pos = p0_i + 1;
         const thr = ig.group_topk * ig.ratio;
-        if (n_pos <= thr or st.pooled == null) {
+        if (n_pos <= thr or sp.pooled == null) {
             break :blk try fwd.causalLatent(&row, ql_i, qp_i, try hy4_kv.latentRange(kv, &row, &keys, 0, n_pos), try row.slice(keys.k_pe.?, 0, 0, n_pos), L.attn, L.geometry, .{ .causal = .{ .p0 = p0_i, .window = 0 } });
         }
-        const all = try row.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
+        const all = try row.slice(sp.pooled.?.buf(0), 0, 0, @intCast(sp.pooled.?.used));
         const idx_q_i = try row.slice(idx_q_joined.?, 0, ri, ri + 1);
         const idx_hw_i = try row.slice(idx_hw_joined.?, 0, ri, ri + 1);
         const sel = try fwd.recalledFromProjected(&row, idx_q_i, idx_hw_i, all, ig, p0_i, n_pos);
@@ -146,10 +147,11 @@ noinline fn attendLatentSingleRow(
             const fresh = try hy4_kv.freshRows(kv, &row, &row, c_bf, pe_bf);
             try hy4_kv.writeRing(self.s, self.config.window, st, &fresh, p0_i, 1);
         }
+        const sl = &st.sliding;
         const n_pos = p0_i + 1;
         const k = @min(n_pos, w);
-        const keys_c = try hy4_kv.latentRange(kv, &row, st, 0, k);
-        const keys_pe = try row.slice(st.k_pe.?, 0, 0, k);
+        const keys_c = try hy4_kv.latentRange(kv, &row, sl, 0, k);
+        const keys_pe = try row.slice(sl.k_pe.?, 0, 0, k);
         break :blk try fwd.causalLatent(&row, ql_i, qp_i, keys_c, keys_pe, L.attn, L.geometry, .{ .causal = .{ .p0 = k - 1, .window = 0, .steel = n_pos > w } });
     };
     return o.own(try row.result(try row.reshape(try row.contiguous(u), &.{ 1, L.geometry.heads, L.geometry.latent })));
@@ -259,8 +261,9 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                             const pe_bf = try row.cast(try row.slice(proj.k_pe, 0, ri, ri + 1), .bfloat16);
                             sg.request.version += 1;
                             try hy4_kv.writeRingLatent(self.s, c.window, sg.request.kv, st, c_bf, pe_bf, p0[i], 1);
-                            cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, st, 0, win_w));
-                            pes[i] = try Ops.share(try row.slice(st.k_pe.?, 0, 0, win_w));
+                            const sl = &st.sliding;
+                            cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, sl, 0, win_w));
+                            pes[i] = try Ops.share(try row.slice(sl.k_pe.?, 0, 0, win_w));
                         }
                         const u_all = try fwd.attendJoinedLatent(self.gpa, &o, q_lat_rows, proj.q_pe_rows.?, cs[0..n], pes[0..n], L.attn, L.geometry);
                         for (0..n) |i| {
@@ -315,11 +318,12 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                         const pe_bf = try row.cast(try row.slice(proj.k_pe, 0, ri, ri + 1), .bfloat16);
                         sg.request.version += 1;
                         try hy4_kv.writeRingLatent(self.s, c.window, sg.request.kv, st, c_bf, pe_bf, p0[i], 1);
+                        const sl = &st.sliding;
                         qs[i] = try o.slice(q_full, 1, ri, ri + 1);
                         raws[i] = if (proj.q_raw) |qr| try o.slice(qr, 1, ri, ri + 1) else null;
                         gts[i] = try Ops.share(try row.slice(gate_joined, 0, ri, ri + 1));
-                        cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, st, 0, win_w));
-                        pes[i] = try Ops.share(try row.slice(st.k_pe.?, 0, 0, win_w));
+                        cs[i] = try Ops.share(try hy4_kv.latentRange(sg.request.kv, &row, sl, 0, win_w));
+                        pes[i] = try Ops.share(try row.slice(sl.k_pe.?, 0, 0, win_w));
                     }
                     @memset(gated[0..n], none);
                     gated_made = n;
@@ -434,12 +438,13 @@ noinline fn attendLatentGroup(
         const ig = self.indexerGeometry();
         const keys_g = try row.slice(keys_joined.?, 0, r0, r1);
         try hy4_kv.poolClosed(&row, st, keys_g, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
-        var keys = hy4_kv.sparseKeys(kv, st);
+        const keys = hy4_kv.sparseKeys(kv, st);
+        const sp = &st.sparse;
         const thr = ig.group_topk * ig.ratio;
-        if (n_pos <= thr or st.pooled == null) {
+        if (n_pos <= thr or sp.pooled == null) {
             break :blk try fwd.causalLatent(&row, ql_g, qp_g, try hy4_kv.latentRange(kv, &row, &keys, 0, n_pos), try row.slice(keys.k_pe.?, 0, 0, n_pos), L.attn, L.geometry, .{ .causal = .{ .p0 = p0_i, .window = 0 } });
         }
-        const all = try row.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
+        const all = try row.slice(sp.pooled.?.buf(0), 0, 0, @intCast(sp.pooled.?.used));
         if (p0_i < thr) {
             const cut = thr - p0_i;
             const idx_q_s = try row.slice(idx_q_joined.?, 0, r0 + cut, r1);
@@ -595,18 +600,20 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                             g.request.version += 1;
                             if (t == 1) {
                                 try hy4_kv.writeRingLatent(self.s, c.window, g.request.kv, st, c_bf, pe_bf, p0[i], 1);
-                                c_parts[i] = try Ops.share(try row.reshape(try hy4_kv.latentRange(g.request.kv, &row, st, 0, win_w), &.{ 1, win_w, L.geometry.latent }));
-                                pe_parts[i] = try Ops.share(try row.reshape(try row.slice(st.k_pe.?, 0, 0, win_w), &.{ 1, win_w, L.geometry.rope }));
+                                const sl = &st.sliding;
+                                c_parts[i] = try Ops.share(try row.reshape(try hy4_kv.latentRange(g.request.kv, &row, sl, 0, win_w), &.{ 1, win_w, L.geometry.latent }));
+                                pe_parts[i] = try Ops.share(try row.reshape(try row.slice(sl.k_pe.?, 0, 0, win_w), &.{ 1, win_w, L.geometry.rope }));
                             } else {
+                                const sl = &st.sliding;
                                 var idx_vals: [fwd.verify_rows_max]u32 = undefined;
                                 const n_save: usize = @intCast(t - 1);
                                 for (0..n_save) |k| idx_vals[k] = @intCast(@mod(p0[i] + 1 + @as(c_int, @intCast(k)), win_w));
                                 const idx_arr = try row.own(try api.newData(&idx_vals, &[_]c_int{@intCast(n_save)}, .uint32));
-                                const saved_c = try hy4_kv.latentAt(g.request.kv, &row, st, idx_arr);
-                                const saved_pe = try row.take(st.k_pe.?, idx_arr, 0);
+                                const saved_c = try hy4_kv.latentAt(g.request.kv, &row, sl, idx_arr);
+                                const saved_pe = try row.take(sl.k_pe.?, idx_arr, 0);
                                 try hy4_kv.writeRingLatent(self.s, c.window, g.request.kv, st, c_bf, pe_bf, p0[i], t);
                                 // 2-plane `sym_i8_gs16`: `c` (uint8) + `c_scales` (f16), zero `c_biases`.
-                                const built = try hy4_latent.ringWindows(row.s, st.c.?, st.c_scales.?, st.k_pe.?, saved_c, saved_pe, p0[i], t, win_w, kv.group_size);
+                                const built = try hy4_latent.ringWindows(row.s, sl.c.?, sl.c_scales.?, sl.k_pe.?, saved_c, saved_pe, p0[i], t, win_w, kv.group_size);
                                 c_parts[i] = built.c;
                                 pe_parts[i] = built.pe;
                             }
@@ -735,8 +742,8 @@ const Planes = struct {
     scales: ?Arr,
     pe: Arr,
 
-    fn from(st: *const hy4_kv.LayerState) Planes {
-        return .{ .c = st.c.?, .scales = st.c_scales, .pe = st.k_pe.? };
+    fn from(ring: *const hy4_kv.SlidingRing) Planes {
+        return .{ .c = ring.c.?, .scales = ring.c_scales, .pe = ring.k_pe.? };
     }
 };
 
@@ -781,11 +788,12 @@ const Wave = struct {
         try hy4_kv.appendLatent(req.kv, &o, st, try o.slice(proj.c, 0, slot.start, end), try o.slice(proj.k_pe, 0, slot.start, end));
         try hy4_kv.poolClosed(&o, st, try o.slice(keys, 0, slot.start, end), self.layers[l].indexer.?, ig, if (journal) &req.key_journal[l] else null);
         w.caches[i] = Planes.from(&hy4_kv.sparseKeys(req.kv, st));
+        const sp = &st.sparse;
         const thr = ig.group_topk * ig.ratio;
-        const cut = if (st.pooled == null) slot.t else std.math.clamp(thr - slot.p0, 0, slot.t);
+        const cut = if (sp.pooled == null) slot.t else std.math.clamp(thr - slot.p0, 0, slot.t);
         var width: c_int = 0;
         if (cut < slot.t) {
-            const pool = try o.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
+            const pool = try o.slice(sp.pooled.?.buf(0), 0, 0, @intCast(sp.pooled.?.used));
             const sel = try fwd.recalledFromProjected(&o, try o.slice(iq, 0, slot.start + cut, end), try o.slice(hw, 0, slot.start + cut, end), pool, ig, slot.p0 + cut, n);
             if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req.kvMut(), &o, l, sel.rows, sel.keep, cut, journal);
             width = fwd.selectedWidth(sel.rows);
@@ -910,13 +918,13 @@ noinline fn fusedAttention(self: *Model, o: *Ops, bindings: *WaveBindings, l: us
             const rows = wave.meta.rows[count..][0..@intCast(slot.t)];
             if (fresh) |*f| {
                 const st = &slot.req.state[l];
-                wave.caches[i] = if (slot.p0 == 0) Planes.from(f) else Planes.from(st);
+                wave.caches[i] = if (slot.p0 == 0) Planes.from(f) else Planes.from(&st.sliding);
                 for (rows, 0..) |*r, j| r.* = joined_msl.Row.window(@intCast(i), slot.start, slot.p0, @intCast(j), window);
             } else if (committed) {
                 const st = &slot.req.state[l];
                 const end = slot.start + 1;
                 try hy4_kv.writeRingLatent(self.s, self.config.window, kv, st, try hold.slice(proj.c, 0, slot.start, end), try hold.slice(proj.k_pe, 0, slot.start, end), slot.p0, 1);
-                wave.caches[i] = Planes.from(st);
+                wave.caches[i] = Planes.from(&st.sliding);
                 rows[0] = joined_msl.Row.committed(@intCast(i), slot.p0, window);
             } else try wave.prepareSparse(self, &hold, l, slot, i, rows, proj, keys.?, iq.?, hw.?);
             count += rows.len;
@@ -941,21 +949,22 @@ noinline fn fusedAttention(self: *Model, o: *Ops, bindings: *WaveBindings, l: us
 
 var copy_ring_kernel: ?api.Kernel = null;
 
-fn storeWave(self: *Model, l: usize, run: []const JoinedSlot, f: hy4_kv.LayerState, meta: Arr, count: c_int, window: c_int) !void {
+fn storeWave(self: *Model, l: usize, run: []const JoinedSlot, f: hy4_kv.SlidingRing, meta: Arr, count: c_int, window: c_int) !void {
     if (f.c_scales != null and for (run) |slot| {
-        if (slot.t > window or slot.req.state[l].c == null) break false;
+        const sl = slot.req.state[l].asSlidingConst() orelse break false;
+        if (slot.t > window or sl.c == null) break false;
     } else true) {
         if (copy_ring_kernel == null) copy_ring_kernel = try api.createKernel(joined_msl.copy_name, joined_msl.copy_inputs, joined_msl.copy_outputs, joined_msl.copy_source, "", true, false);
         var cfg: api.KernelConfig = .{ .grid = .{ 128, count, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addTemplate("W", .{ .int = window });
         var dsts: [joined_msl.copy_outputs.len]Arr = undefined;
         for (0..joined_msl.ring_wave) |i| {
-            const st = &run[@min(i, run.len - 1)].req.state[l];
-            dsts[3 * i ..][0..3].* = .{ st.c.?, st.c_scales.?, st.k_pe.? };
+            const sl = &run[@min(i, run.len - 1)].req.state[l].sliding;
+            dsts[3 * i ..][0..3].* = .{ sl.c.?, sl.c_scales.?, sl.k_pe.? };
         }
         for (dsts) |dst| try cfg.addOutput(api.getShape(dst), api.dtype(dst));
         try api.launchInPlace(copy_ring_kernel.?, &.{ f.c.?, f.c_scales.?, f.k_pe.?, meta }, &cfg, &dsts);
-        for (run) |slot| slot.req.state[l].ring = slot.p0 + slot.t;
+        for (run) |slot| slot.req.state[l].sliding.ring = slot.p0 + slot.t;
         return;
     }
     for (run) |slot| {
@@ -963,11 +972,13 @@ fn storeWave(self: *Model, l: usize, run: []const JoinedSlot, f: hy4_kv.LayerSta
         defer row.deinit();
         const end = slot.start + slot.t;
         const st = &slot.req.state[l];
-        if (f.c_scales != null and st.c != null and slot.t <= window) {
-            try hy4_latent.copyRing(self.s, .{ f.c.?, f.c_scales.?, f.k_pe.? }, .{ st.c.?, st.c_scales.?, st.k_pe.? }, slot.t, slot.start, slot.p0, 0, window);
-            st.ring = slot.p0 + slot.t;
+        const can_copy = f.c_scales != null and slot.t <= window and if (st.asSlidingConst()) |sl| sl.c != null else false;
+        if (can_copy) {
+            const sl = &st.sliding;
+            try hy4_latent.copyRing(self.s, .{ f.c.?, f.c_scales.?, f.k_pe.? }, .{ sl.c.?, sl.c_scales.?, sl.k_pe.? }, slot.t, slot.start, slot.p0, 0, window);
+            sl.ring = slot.p0 + slot.t;
         } else {
-            var part: hy4_kv.LayerState = .{};
+            var part: hy4_kv.SlidingRing = .{};
             inline for (.{ "c", "c_scales", "k_pe" }) |field| {
                 if (@field(f, field)) |a| @field(part, field) = try row.slice(a, 0, slot.start, end);
             }

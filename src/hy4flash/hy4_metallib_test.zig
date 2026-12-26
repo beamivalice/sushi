@@ -1010,7 +1010,7 @@ test "hy4 kv: restoreDest rejects null sparse rows without panicking" {
         .keep_hidden = false,
         .token_map = &.{},
     };
-    var state: [hy4_config.max_layers]hy4_kv.LayerState = @splat(.{});
+    var state: [hy4_config.max_layers]hy4_kv.LayerState = @splat(.empty);
     var history: std.ArrayList(u32) = .empty;
     var pos: usize = 0;
     var kv = kv_quant.KVQuantConfig.symI8();

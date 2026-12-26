@@ -38,6 +38,7 @@ const none: Arr = .{ .ctx = null };
 const Layer = hy4_weights.Layer;
 const EngramW = hy4_weights.EngramW;
 const LayerState = hy4_kv.LayerState;
+const SlidingRing = hy4_kv.SlidingRing;
 const Picks = hy4_kv.Picks;
 const Point = hy4_kv.Point;
 const Mark = hy4_kv.Mark;
@@ -58,7 +59,7 @@ pub const Verify = struct { mark: ?Mark = null, ids: [16]u32, n: usize };
 pub const Request = struct {
     gpa: ?std.mem.Allocator = null,
     model: ?*Model = null,
-    state: [max_layers]LayerState = @splat(.{}),
+    state: [max_layers]LayerState = @splat(.empty),
     history: std.ArrayList(u32) = .empty,
     pos: usize = 0,
     /// Borrowed from the slot, not the KV state: survives cold reset and stays with the slot across seat swaps.
@@ -786,8 +787,9 @@ pub const Model = struct {
         const req_ = self.req();
         if (self.layers[l].indexer == null) return error.Hy4DflyTargetNotSparse;
         const n: c_int = @intCast(req_.pos);
-        if (n == 0 or req_.state[l].rows == null) return error.Hy4DflyNoContext;
-        var keys = hy4_kv.sparseKeys(req_.kv, &req_.state[l]);
+        const sp = req_.state[l].asSparseConst() orelse return error.Hy4DflyNoContext;
+        if (n == 0 or sp.rows == null) return error.Hy4DflyNoContext;
+        const keys = hy4_kv.sparseKeys(req_.kv, &req_.state[l]);
         if (req_.last_picks[l]) |pk| return .{ .c = try hy4_kv.latentAt(req_.kv, o, &keys, pk.rows), .k_pe = try o.cast(try o.take(keys.k_pe.?, pk.rows, 0), .float32), .keep = pk.keep };
         return .{ .c = try hy4_kv.latentRange(req_.kv, o, &keys, 0, n), .k_pe = try o.cast(try o.slice(keys.k_pe.?, 0, 0, n), .float32), .keep = null };
     }
@@ -1132,7 +1134,7 @@ pub const Model = struct {
     /// Rows `r0..r1` of the chunk's gated attention (`fwd.attendGated`), over the keys they read: a sliding row its
     /// window, a sparse row every key up to the selection threshold and its recalled groups' rows past it (`pooled` is
     /// then the layer's pooled keys). `in` holds the chunk's gate rows.
-    fn attendSpan(self: *Model, o: *Ops, l: usize, x: Arr, p: fwd.Projected, in: fwd.SpanIn, pooled: ?Arr, win: *LayerState, fresh: *const LayerState, fused: bool, direct_layer: bool, core_keys: ?hy4_attn.Keys, r0: c_int, r1: c_int, n: c_int, p0: c_int, tap: ?fwd.At) !Arr {
+    fn attendSpan(self: *Model, o: *Ops, l: usize, x: Arr, p: fwd.Projected, in: fwd.SpanIn, pooled: ?Arr, win: *const SlidingRing, fresh: *const SlidingRing, fused: bool, direct_layer: bool, core_keys: ?hy4_attn.Keys, r0: c_int, r1: c_int, n: c_int, p0: c_int, tap: ?fwd.At) !Arr {
         const L = &self.layers[l];
         const req_ = self.req();
         const st = &req_.state[l];
@@ -1291,12 +1293,13 @@ pub const Model = struct {
         const g = self.config.indexer.group;
         for (req_.state[0..self.config.layers], 0..) |*st, l| {
             if (self.layers[l].indexer == null) {
-                st.ring = @intCast(n);
+                st.ensureSliding().ring = @intCast(n);
                 continue;
             }
-            st.rows.?.used = n;
-            if (st.pooled) |*p| p.used = n / g;
-            if (n % g > 0) st.open = try hy4_kv.headRows(st.open_buf.?, n % g, self.s);
+            const sp = st.ensureSparse();
+            sp.rows.?.used = n;
+            if (sp.pooled) |*p| p.used = n / g;
+            if (n % g > 0) sp.open = try hy4_kv.headRows(sp.open_buf.?, n % g, self.s);
         }
         try req_.history.appendNTimes(req_.gpa orelse self.gpa, self.historyId(0), n);
         req_.pos = n;
@@ -1615,7 +1618,7 @@ pub const Model = struct {
         var p: fwd.Projected = undefined;
         var pooled: ?Arr = null;
         // A sliding layer's new rows at the stored width, written to its ring once the spans have read the window.
-        var fresh: LayerState = .{};
+        var fresh: SlidingRing = .{};
         var ring_c: ?Arr = null;
         var ring_pe: ?Arr = null;
         var ring_written = false;
@@ -1665,44 +1668,48 @@ pub const Model = struct {
                 if (at == null and api.isStream(self.s)) {
                     if (kv.scheme == .off) {
                         if (L.indexer != null) {
-                            if (st.rows == null) st.rows = row_store.Store.init(&.{
+                            const sp = st.ensureSparse();
+                            if (sp.rows == null) sp.rows = row_store.Store.init(&.{
                                 .{ .cols = @intCast(L.geometry.latent), .dtype = .bfloat16 },
                                 .{ .cols = @intCast(L.geometry.rope), .dtype = .bfloat16 },
                             }, hy4_kv.rows_grow_div);
-                            const r = &st.rows.?;
+                            const r = &sp.rows.?;
                             try r.reserveAppend(@intCast(t), o.s);
                             into_dst = .{ .c_dst = r.buf(0), .k_dst = r.buf(1), .start_row = @intCast(r.used), .ring_len = 0 };
                         } else if (t == 1) {
+                            const sl = st.ensureSliding();
                             const w_len: c_int = @intCast(c.window);
-                            if ((st.c == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                            if ((sl.c == null or sl.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
                                 api.engine.setRefusal("hy4_model: lazy ring buffer allocation refused during an active arena execution");
                                 return error.FixedBlocksHeld;
                             }
-                            if (st.c == null) st.c = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.latent }, .bfloat16, self.s)).array;
-                            if (st.k_pe == null) st.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
-                            into_dst = .{ .c_dst = st.c.?, .k_dst = st.k_pe.?, .start_row = p0, .ring_len = w_len };
+                            if (sl.c == null) sl.c = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.latent }, .bfloat16, self.s)).array;
+                            if (sl.k_pe == null) sl.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
+                            into_dst = .{ .c_dst = sl.c.?, .k_dst = sl.k_pe.?, .start_row = p0, .ring_len = w_len };
                         }
                     } else if (kv.scheme == .sym_i8 and kv.group_size == 16 and @rem(L.geometry.latent, 16) == 0) {
                         const groups = @divExact(L.geometry.latent, @as(c_int, @intCast(kv.group_size)));
                         if (L.indexer != null) {
-                            if (st.rows == null) st.rows = row_store.Store.init(&.{
+                            const sp = st.ensureSparse();
+                            if (sp.rows == null) sp.rows = row_store.Store.init(&.{
                                 .{ .cols = @intCast(L.geometry.latent), .dtype = .uint8 },
                                 .{ .cols = @intCast(groups), .dtype = .float16 },
                                 .{ .cols = @intCast(L.geometry.rope), .dtype = .bfloat16 },
                             }, hy4_kv.rows_grow_div);
-                            const r = &st.rows.?;
+                            const r = &sp.rows.?;
                             try r.reserveAppend(@intCast(t), o.s);
                             into_dst = .{ .c_dst = r.buf(0), .s_dst = r.buf(1), .k_dst = r.buf(2), .start_row = @intCast(r.used), .ring_len = 0 };
                         } else if (t == 1) {
+                            const sl = st.ensureSliding();
                             const w_len: c_int = @intCast(c.window);
-                            if ((st.c == null or st.c_scales == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                            if ((sl.c == null or sl.c_scales == null or sl.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
                                 api.engine.setRefusal("hy4_model: lazy sym_i8_gs16 ring buffer allocation refused during an active arena execution");
                                 return error.FixedBlocksHeld;
                             }
-                            if (st.c == null) st.c = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.latent }, .uint8, self.s)).array;
-                            if (st.c_scales == null) st.c_scales = (try tensor_pages.ringBuffer(&.{ w_len, groups }, .float16, self.s)).array;
-                            if (st.k_pe == null) st.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
-                            into_dst = .{ .c_dst = st.c.?, .s_dst = st.c_scales.?, .k_dst = st.k_pe.?, .start_row = p0, .ring_len = w_len };
+                            if (sl.c == null) sl.c = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.latent }, .uint8, self.s)).array;
+                            if (sl.c_scales == null) sl.c_scales = (try tensor_pages.ringBuffer(&.{ w_len, groups }, .float16, self.s)).array;
+                            if (sl.k_pe == null) sl.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
+                            into_dst = .{ .c_dst = sl.c.?, .s_dst = sl.c_scales.?, .k_dst = sl.k_pe.?, .start_row = p0, .ring_len = w_len };
                         } else if (t <= hy4_latent.append_rows_max) {
                             const fc = try attn_held.slot();
                             const fs = try attn_held.slot();
@@ -1726,13 +1733,13 @@ pub const Model = struct {
             if (!pp.stored_into) try fwd.At.input(at, .kv_latent, pp.c);
             if (L.indexer != null) {
                 if (pp.stored_into) {
-                    st.rows.?.used += @intCast(t);
+                    st.sparse.rows.?.used += @intCast(t);
                 } else {
                     try hy4_kv.appendLatent(kv, &o, st, pp.c, pp.k_pe);
                 }
             } else if (pp.stored_into) {
                 if (t == 1) {
-                    st.ring = p0 + t;
+                    st.sliding.ring = p0 + t;
                     ring_written = true;
                 }
             } else {
@@ -1754,7 +1761,7 @@ pub const Model = struct {
                 const ig = self.indexerGeometry();
                 const keys = keys_row orelse try fwd.tokenKeys(&o, xx, iw, ig);
                 try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
-                if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.pooled.?.buf(0), 0, 0, @intCast(st.pooled.?.used));
+                if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.sparse.pooled.?.buf(0), 0, 0, @intCast(st.sparse.pooled.?.used));
             }
             if (joined) |j| {
                 h = j.h;
@@ -1798,14 +1805,14 @@ pub const Model = struct {
         // stands; a fused or direct verify block reads `st` + `fresh` in place without `windowKeys`; otherwise a
         // chunk reads the ring's last `window - 1` rows in position order before its own rows, and writes its last
         // `window` rows after the spans.
-        var win: LayerState = .{};
+        var win: SlidingRing = .{};
         if (L.indexer == null) {
             if (t == 1) {
                 if (!ring_written) try hy4_kv.writeRing(self.s, c.window, st, &fresh, p0, t);
-                win = st.*;
+                win = st.sliding;
                 win.unordered = true;
             } else if (fused or direct_sliding) {
-                win = st.*;
+                win = if (st.asSlidingConst()) |sl| sl.* else .{};
                 win.unordered = true;
             } else win = try hy4_kv.windowKeys(self.s, c.window, &attn_held, st, &fresh, p0);
         }
@@ -1910,28 +1917,29 @@ pub const Model = struct {
             } else if (fresh.c != null and fresh.c_scales != null and fresh.k_pe != null and
                 hy4_latent.copyRingApplies(self.s, fresh.c.?, fresh.c_scales.?, fresh.k_pe.?, @min(t, @as(c_int, @intCast(c.window)))))
             {
+                const sl = st.ensureSliding();
                 const w_len: c_int = @intCast(c.window);
                 const k = @min(t, w_len);
                 const s0 = t - k;
                 const d0 = @mod(p0 + s0, w_len);
-                if ((st.c == null or st.c_scales == null or st.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
+                if ((sl.c == null or sl.c_scales == null or sl.k_pe == null) and api.isStream(self.s) and api.engine.arenaActive()) {
                     api.engine.setRefusal("hy4_model: lazy copyRing buffer allocation refused during an active arena execution");
                     return error.FixedBlocksHeld;
                 }
-                if (st.c == null) st.c = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c.?)[1] }, .uint8, self.s)).array;
-                if (st.c_scales == null) st.c_scales = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_scales.?)[1] }, .float16, self.s)).array;
-                if (st.k_pe == null) st.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.k_pe.?)[1] }, .bfloat16, self.s)).array;
+                if (sl.c == null) sl.c = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c.?)[1] }, .uint8, self.s)).array;
+                if (sl.c_scales == null) sl.c_scales = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.c_scales.?)[1] }, .float16, self.s)).array;
+                if (sl.k_pe == null) sl.k_pe = (try tensor_pages.ringBuffer(&.{ w_len, api.getShape(fresh.k_pe.?)[1] }, .bfloat16, self.s)).array;
                 try hy4_latent.copyRing(
                     self.s,
                     .{ fresh.c.?, fresh.c_scales.?, fresh.k_pe.? },
-                    .{ st.c.?, st.c_scales.?, st.k_pe.? },
+                    .{ sl.c.?, sl.c_scales.?, sl.k_pe.? },
                     k,
                     s0,
                     d0,
                     0,
                     w_len,
                 );
-                st.ring = p0 + t;
+                sl.ring = p0 + t;
             } else {
                 try hy4_kv.writeRing(self.s, c.window, st, &fresh, p0, t);
             }

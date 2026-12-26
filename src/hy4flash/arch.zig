@@ -1218,10 +1218,7 @@ test "arch: V3-05 hy4_kv.restoreEnd is atomic on layer mismatch or OOM and check
     defer testing.allocator.destroy(req);
     req.* = .{ .gpa = testing.allocator, .kv = kv_quant.KVQuantConfig.symI8() };
     defer req.history.deinit(testing.allocator);
-    req.state[0].c = sentinel;
-    req.state[0].k_pe = sentinel;
-    req.state[0].c_scales = sentinel;
-    req.state[0].ring = 0;
+    req.state[0] = .{ .sliding = .{ .c = sentinel, .k_pe = sentinel, .c_scales = sentinel, .ring = 0 } };
 
     var sparse_rows = row_store.Store.init(&.{}, hy4_kv.rows_grow_div);
     sparse_rows.cap = 16;
@@ -1229,8 +1226,7 @@ test "arch: V3-05 hy4_kv.restoreEnd is atomic on layer mismatch or OOM and check
     var sparse_pooled = row_store.Store.init(&.{}, hy4_kv.rows_grow_div);
     sparse_pooled.cap = 8;
     sparse_pooled.used = 0;
-    req.state[1].rows = sparse_rows;
-    req.state[1].pooled = sparse_pooled;
+    req.state[1] = .{ .sparse = .{ .rows = sparse_rows, .pooled = sparse_pooled } };
 
     const ids = [_]u32{ 1, 2, 3, 4 };
 
@@ -1240,7 +1236,7 @@ test "arch: V3-05 hy4_kv.restoreEnd is atomic on layer mismatch or OOM and check
         .{ 99, 4, 4, 1, 0 },
     };
     try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &bad_layer1));
-    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
+    try testing.expectEqual(@as(c_int, 0), req.state[0].sliding.ring);
     try testing.expectEqual(@as(usize, 0), req.pos);
     try testing.expectEqual(@as(usize, 0), req.history.items.len);
 
@@ -1249,38 +1245,38 @@ test "arch: V3-05 hy4_kv.restoreEnd is atomic on layer mismatch or OOM and check
         .{ 8, 8, 8, 0, 0 },
         .{ 4, 4, 4, 1, 0 },
     };
-    req.state[0].c = null;
+    req.state[0].sliding.c = null;
     try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
-    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
-    try testing.expectEqual(@as(usize, 0), req.state[1].rows.?.used);
-    req.state[0].c = sentinel;
+    try testing.expectEqual(@as(c_int, 0), req.state[0].sliding.ring);
+    try testing.expectEqual(@as(usize, 0), req.state[1].sparse.rows.?.used);
+    req.state[0].sliding.c = sentinel;
 
-    req.state[0].k_pe = null;
+    req.state[0].sliding.k_pe = null;
     try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
-    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
-    req.state[0].k_pe = sentinel;
+    try testing.expectEqual(@as(c_int, 0), req.state[0].sliding.ring);
+    req.state[0].sliding.k_pe = sentinel;
 
-    req.state[0].c_scales = null;
+    req.state[0].sliding.c_scales = null;
     try expectError(error.Hy4PointMismatch, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
-    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
-    req.state[0].c_scales = sentinel;
+    try testing.expectEqual(@as(c_int, 0), req.state[0].sliding.ring);
+    req.state[0].sliding.c_scales = sentinel;
 
     // 3. OOM during history reservation must NOT mutate any layer or `pos`.
     var fail_state = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     req.gpa = fail_state.allocator();
     try expectError(error.OutOfMemory, hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows));
-    try testing.expectEqual(@as(c_int, 0), req.state[0].ring);
-    try testing.expectEqual(@as(usize, 0), req.state[1].rows.?.used);
-    try testing.expectEqual(@as(usize, 0), req.state[1].pooled.?.used);
+    try testing.expectEqual(@as(c_int, 0), req.state[0].sliding.ring);
+    try testing.expectEqual(@as(usize, 0), req.state[1].sparse.rows.?.used);
+    try testing.expectEqual(@as(usize, 0), req.state[1].sparse.pooled.?.used);
     try testing.expectEqual(@as(usize, 0), req.pos);
     try testing.expectEqual(@as(usize, 0), req.history.items.len);
 
     // 4. Valid call commits all layers, `pos`, and `history`.
     req.gpa = testing.allocator;
     try hy4_kv.restoreEnd(env, req.kvMut(), 4, &ids, &good_rows);
-    try testing.expectEqual(@as(c_int, 4), req.state[0].ring);
-    try testing.expectEqual(@as(usize, 4), req.state[1].rows.?.used);
-    try testing.expectEqual(@as(usize, 1), req.state[1].pooled.?.used);
+    try testing.expectEqual(@as(c_int, 4), req.state[0].sliding.ring);
+    try testing.expectEqual(@as(usize, 4), req.state[1].sparse.rows.?.used);
+    try testing.expectEqual(@as(usize, 1), req.state[1].sparse.pooled.?.used);
     try testing.expectEqual(@as(usize, 4), req.pos);
     try testing.expectEqualSlices(u32, &ids, req.history.items);
 }
