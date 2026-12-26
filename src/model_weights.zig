@@ -2228,6 +2228,7 @@ test "mem guard deep: SUSHI_MEM_GUARD=2 catches redzone_corrupt, waf_gpu, mem.bi
     defer testing.allocator.free(data);
 
     var has_redzone = false;
+    var has_move_redzone = false;
     var has_waf = false;
     var has_bind = false;
     var has_res_add = false;
@@ -2261,8 +2262,14 @@ test "mem guard deep: SUSHI_MEM_GUARD=2 catches redzone_corrupt, waf_gpu, mem.bi
                 const reason = meta.get("reason").?.string;
                 const tag = meta.get("tag").?.string;
                 if (std.mem.eql(u8, reason, "redzone_corrupt")) {
-                    has_redzone = true;
-                    try testing.expectEqual(@as(i64, 269), meta.get("offset").?.integer);
+                    const off = meta.get("offset").?.integer;
+                    if (off == 269) {
+                        has_redzone = true;
+                    } else if (off == 263) {
+                        has_move_redzone = true;
+                    } else {
+                        return error.TestUnexpectedResult;
+                    }
                     try testing.expect(meta.get("expected") != null);
                     try testing.expect(meta.get("actual") != null);
                 } else if (std.mem.eql(u8, reason, "waf_gpu")) {
@@ -2278,6 +2285,7 @@ test "mem guard deep: SUSHI_MEM_GUARD=2 catches redzone_corrupt, waf_gpu, mem.bi
         }
     }
     try testing.expect(has_redzone);
+    try testing.expect(has_move_redzone);
     try testing.expect(has_waf);
     try testing.expect(has_bind);
     try testing.expect(has_res_add);

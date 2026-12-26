@@ -2988,5 +2988,101 @@ pub fn runMemGuardDeepSelfTest() u32 {
     timeline.setMemGuardLevelForTest(0);
     if (metal.isBufferResidentOrUncommitted(fake_buf)) return 27;
 
+    // 6. Regression: `moveToMappedSlice` under `SUSHI_TIMELINE_MEM=1` + `SUSHI_MEM_GUARD=2`
+    // must preserve `old.gen` so clean moves emit 0 `redzone_corrupt` faults while real OOB writes still fire!
+    timeline.setMemGuardLevelForTest(2);
+    const prev_mem_trace = timeline.memTraceEnabled();
+    timeline.setMemTraceForTest(true);
+    defer timeline.setMemTraceForTest(prev_mem_trace);
+    {
+        const noop = struct {
+            fn f(_: ?*anyopaque) callconv(.c) void {}
+        }.f;
+        var slab_mem: [4096]u8 = @splat(0);
+        var fake_slab: MappedSlab = .{
+            .buffer = .{ .raw = null },
+            .ptr = &slab_mem,
+            .len = slab_mem.len,
+            .payload = null,
+            .release_fn = noop,
+            .refs = .init(1),
+        };
+        var why: ?[]const u8 = null;
+        const move_refusal: storage.Refusal = .{ .why = &why };
+        const MoveTestHooks = struct {
+            checked: *bool,
+            ok: *bool,
+            pub fn done(_: @This()) u64 {
+                return 20;
+            }
+            pub fn sync(_: @This()) Error!void {}
+            pub fn untrackPeak(_: @This(), _: *Store) void {}
+            pub fn dropStore(self: @This(), old: *Store) void {
+                self.checked.* = true;
+                self.ok.* = pool_mod.Pool.verifyRedzone(old, class_bytes, 20, @returnAddress());
+                gpa.destroy(old);
+            }
+        };
+
+        // 6a. Clean move: redzone stays intact across `old.* = store.*` -> 0 new faults.
+        @memset(raw_mem, 0);
+        var move_store: Store = .{
+            .buffer = .{ .raw = null },
+            .at = 0,
+            .ptr = raw_mem.ptr,
+            .len = 256,
+            .seq = 18,
+            .gen = 11,
+            .origin = .{ .pool = 0 },
+        };
+        pool_mod.Pool.stampRedzone(&move_store, class_bytes);
+        var move_tensor: Tensor = .{
+            .store = &move_store,
+            .offset = 0,
+            .dtype = .float32,
+            .ndim = 1,
+            .shape = .{ 64, 0, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+            .live = true,
+            .gen = 1,
+        };
+        var checked = false;
+        var ok = false;
+        const faults_before = timeline.guardFaultCount();
+        storage.MappedStorage.moveToMappedSlice(&move_tensor, move_refusal, &fake_slab, 0, true, MoveTestHooks{ .checked = &checked, .ok = &ok }) catch return 34;
+        if (!checked or !ok or timeline.guardFaultCount() != faults_before) return 35;
+
+        // 6b. Real OOB byte written into trailing redzone before move -> MUST still fire `redzone_corrupt`!
+        @memset(raw_mem, 0);
+        var oob_store: Store = .{
+            .buffer = .{ .raw = null },
+            .at = 0,
+            .ptr = raw_mem.ptr,
+            .len = 256,
+            .seq = 18,
+            .gen = 12,
+            .origin = .{ .pool = 0 },
+        };
+        pool_mod.Pool.stampRedzone(&oob_store, class_bytes);
+        raw_mem[256 + 7] ^= 0x3C;
+        var oob_tensor: Tensor = .{
+            .store = &oob_store,
+            .offset = 0,
+            .dtype = .float32,
+            .ndim = 1,
+            .shape = .{ 64, 0, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+            .live = true,
+            .gen = 2,
+        };
+        checked = false;
+        ok = true;
+        storage.MappedStorage.moveToMappedSlice(&oob_tensor, move_refusal, &fake_slab, 256, true, MoveTestHooks{ .checked = &checked, .ok = &ok }) catch return 36;
+        if (!checked or ok or timeline.guardFaultCount() != faults_before + 1) return 37;
+    }
+
+    // 7. Regression: `Recorder` stale-slot suppression & `M4Slot.recordSerialBinds` per-dispatch levels.
+    if (metal.runBindTelemetrySelfTest() != 0) return 38;
+
     return 0;
 }
