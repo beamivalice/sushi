@@ -984,7 +984,8 @@ test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E
         }
     }
 
-    // 4. packDeltaGapRow feeds exact criticalDeltaGap(..., .positive_score_with_bias) into bias_auto.Calibrator.
+    // 4. packDeltaGapRow feeds exact criticalDeltaGap(..., .positive_score_with_bias) into bias_auto.Calibrator
+    //    and sanitizes zero/negative/non-finite inputs cleanly to 0.0 (no NaN/Inf leak).
     const delta_gap = eb_math.criticalDeltaGap(&scores, &base_bias, b0, .positive_score_with_bias).?;
     try testing.expect(delta_gap > 0.0 and delta_gap <= eb_math.max_critical_delta);
     var gap_row: [n_exp]f32 = undefined;
@@ -994,4 +995,8 @@ test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E
     cal.addGaps(1, &gap_row, n_exp);
     try testing.expectEqual(@as(u16, 1), cal.counts[1]);
     try testing.expectApproxEqAbs(delta_gap, cal.samples[1 * eb_auto.samples_per_layer], 1e-6);
+    for ([_]f32{ 0.0, -0.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |edge| {
+        hy4_types.packDeltaGapRow(edge, &gap_row);
+        for (gap_row) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    }
 }

@@ -314,8 +314,21 @@ fn packedBiasRouter(
     joined_max: usize,
     dry: bool,
 ) !fwd.Router {
-    if (rows_in == 0 or rows_in > joined_max or !(engine.cache_bias > 0.0)) return router;
+    if (rows_in == 0 or rows_in > joined_max) return router;
+    const delta_pre = engine.layerBias(l);
+    if (!(delta_pre > 0.0)) return router;
     const experts: usize = @intCast(api.getShape(router.weight)[0]);
+    if (dry) {
+        const expert_plan = @import("../expert_plan_types.zig");
+        if (engine.plan.resident or expert_plan.shared().pick_tolerance > 0 or l >= engine.layers.len) return router;
+        const st = &engine.layers[l];
+        if (!st.active or st.borrowed or st.resident_map.ctx != null) return router;
+        const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
+        @memset(packed_buf[0..experts], 0.0);
+        @memset(packed_buf[experts .. 2 * experts], 1.0);
+        const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
+        return .{ .weight = router.weight, .bias = packed_arr };
+    }
     const pen_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.penalty, ctx.gpa, experts);
     if (!try engine.cachePenaltyHost(@intCast(l), pen_buf)) return router;
     const delta = engine.layerBias(l);
@@ -329,13 +342,6 @@ fn packedBiasRouter(
             const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
             return .{ .weight = router.weight, .bias = packed_arr };
         }
-    }
-    if (dry) {
-        const packed_buf = try StreamScratch.ensure(f32, &ctx.stream_scratch.packed_bias, ctx.gpa, 2 * experts);
-        @memset(packed_buf[0..experts], 0.0);
-        @memset(packed_buf[experts .. 2 * experts], 1.0);
-        const packed_arr = try o.own(try api.newData(packed_buf.ptr, &[_]c_int{@intCast(2 * experts)}, .float32));
-        return .{ .weight = router.weight, .bias = packed_arr };
     }
     const pen_arr = try o.own(try api.newData(pen_buf.ptr, &[_]c_int{@intCast(experts)}, .float32));
     return fwd.cacheBiased(o, router, pen_arr);
@@ -398,7 +404,7 @@ fn moeStqStreamed(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Moe
     };
     if (api.isStream(o.s) and !dry and rows_in <= joined_max and engine.layerBias(l) > 0.0 and ctx.prefetch_lead_rows > 0 and engine.prefetchPending(@intCast(l))) try api.engine.submit();
     const biased_router = try packedBiasRouter(ctx, o, engine, l, m.router, rows_in, joined_max, dry);
-    const sample_gaps = !dry and at == null and rows_in > 0 and rows_in <= joined_max and !engine.warming and engine.biasAutoActive(l);
+    const sample_gaps = !dry and at == null and rows_in > 0 and rows_in <= joined_max and !engine.warming and ctx.router_bias_host[l] != null and engine.biasAutoActive(l);
     var gap_logits: ?Arr = null;
     const r = if (sample_gaps) blk: {
         const logits = try o.contiguous(try fwd.linearF32(o, x, m.router.weight));
