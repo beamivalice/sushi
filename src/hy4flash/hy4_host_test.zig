@@ -679,3 +679,167 @@ test "M-06: hy4 ViT encode chunking bounds 4.19MP arena and score-sheet tiling b
         }
     }
 }
+
+test "hy4 kernel_contracts: Chain, Absorb, and HcMixNorm fits agree 1:1 with metallib fcFilter" {
+    const kc = @import("kernel_contracts.zig");
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = undefined;
+
+    // 1. Chain: direct steel scores/values + swiglu_finish_prepare_i8 + gated_prepared_into.
+    const sc_dir_ins = [_]catalog.RuntimeInput{
+        .{ .name = "ql", .dtype = .float32 },
+        .{ .name = "qp", .dtype = .float32 },
+        .{ .name = "c", .dtype = .bfloat16 },
+        .{ .name = "pe", .dtype = .bfloat16 },
+        .{ .name = "cf", .dtype = .bfloat16 },
+        .{ .name = "pef", .dtype = .bfloat16 },
+        .{ .name = "rows", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    const sv_dir_ins = [_]catalog.RuntimeInput{
+        .{ .name = "pp", .dtype = .float32 },
+        .{ .name = "c", .dtype = .bfloat16 },
+        .{ .name = "cf", .dtype = .bfloat16 },
+        .{ .name = "rows", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .int32 },
+    };
+    for ([_]i32{ 16, 32, 64, 96 }) |h| {
+        for ([_]i32{ 16, 32, 128, 512 }) |n| {
+            for ([_]i32{ 32, 64, 512 }) |lat| {
+                for ([_]i32{ 0, 32, 64, 96 }) |rope| {
+                    const fits = kc.Chain.fits(.{ .h = h, .n = n, .lat = lat, .rope = rope });
+                    if (fits) {
+                        const sp = kc.Chain.steelPlan(h, n, lat).?;
+                        const vp = kc.Chain.steelPlan(h, lat, n).?;
+                        const sc_targs = [_]catalog.RuntimeTarg{
+                            .{ .name = "N", .value = .{ .int = n } },
+                            .{ .name = "R", .value = .{ .int = rope } },
+                            .{ .name = "MODE", .value = .{ .int = 0 } },
+                            .{ .name = "H", .value = .{ .int = h } },
+                            .{ .name = "NPART", .value = .{ .int = sp.parts } },
+                            .{ .name = "PK", .value = .{ .int = sp.pk } },
+                        };
+                        const sv_targs = [_]catalog.RuntimeTarg{
+                            .{ .name = "W", .value = .{ .int = lat } },
+                            .{ .name = "MODE", .value = .{ .int = 0 } },
+                            .{ .name = "KSG", .value = .{ .int = 1 } },
+                            .{ .name = "H", .value = .{ .int = h } },
+                            .{ .name = "NPART", .value = .{ .int = vp.parts } },
+                            .{ .name = "PK", .value = .{ .int = vp.pk } },
+                        };
+                        try testing.expect(catalog.resolve("sushi_hy4_steel_scores_direct", &sc_dir_ins, &.{.float32}, &sc_targs, &res));
+                        try testing.expect(catalog.resolve("sushi_hy4_steel_values_direct", &sv_dir_ins, &.{.float32}, &sv_targs, &res));
+                    }
+                }
+            }
+        }
+    }
+    // Out-of-contract Chain FCs are rejected by metallib.
+    const bad_sc_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "N", .value = .{ .int = 24 } },
+        .{ .name = "R", .value = .{ .int = 64 } },
+        .{ .name = "MODE", .value = .{ .int = 0 } },
+        .{ .name = "H", .value = .{ .int = 32 } },
+        .{ .name = "NPART", .value = .{ .int = 1 } },
+        .{ .name = "PK", .value = .{ .int = 512 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_hy4_steel_scores_direct", &sc_dir_ins, &.{.float32}, &bad_sc_targs, &res));
+
+    // 2. Absorb: GEMV, wide SG, and NAX (q, v, gated, prepared) runtime-accepted configs resolve in metallib.
+    const abs_q_ins = [_]catalog.RuntimeInput{ .{ .name = "kvb", .dtype = .bfloat16 }, .{ .name = "q", .dtype = .float32 } };
+    const abs_v_ins = [_]catalog.RuntimeInput{ .{ .name = "kvb", .dtype = .bfloat16 }, .{ .name = "u", .dtype = .float32 } };
+    const abs_prep_ins = [_]catalog.RuntimeInput{
+        .{ .name = "kvb", .dtype = .bfloat16 },
+        .{ .name = "u", .dtype = .float32 },
+        .{ .name = "gate", .dtype = .bfloat16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "row0", .dtype = .int32 },
+    };
+    for ([_]struct { heads: i32, nope: i32, v: i32, lat: i32 }{
+        .{ .heads = 32, .nope = 192, .v = 256, .lat = 512 },
+        .{ .heads = 64, .nope = 192, .v = 256, .lat = 512 },
+        .{ .heads = 32, .nope = 128, .v = 128, .lat = 256 },
+        .{ .heads = 32, .nope = 16, .v = 64, .lat = 64 },
+    }) |g| {
+        const gemv_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .rows = 4, .mode = .gemv });
+        const q_gemv_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "TW", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "RT", .value = .{ .int = 4 } },
+            .{ .name = "NSG", .value = .{ .int = kc.Absorb.gemvTSimdgroups(g.lat) } },
+            .{ .name = "HEADS", .value = .{ .int = g.heads } },
+            .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+            .{ .name = "NOPE", .value = .{ .int = g.nope } },
+            .{ .name = "VDIM", .value = .{ .int = g.v } },
+            .{ .name = "LAT", .value = .{ .int = g.lat } },
+            .{ .name = "QS", .value = .{ .int = g.nope } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "ROW_MAJOR", .value = .{ .boolean = false } },
+        };
+        try testing.expectEqual(gemv_ok, catalog.resolve("sushi_hy4_absorb_q", &abs_q_ins, &.{.float32}, &q_gemv_targs, &res));
+        try testing.expectEqual(gemv_ok, catalog.resolve("sushi_hy4_absorb_v", &abs_v_ins, &.{.float32}, &q_gemv_targs, &res));
+
+        const sg_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .rows = 32, .mode = .wide_sg });
+        const nax_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .mode = .nax });
+        const prep_sg_ok = kc.Absorb.fits(.{ .heads = g.heads, .nope = g.nope, .v = g.v, .latent = g.lat, .rows = 32, .mode = .wide_sg, .prepared_into = true });
+        const sg_v_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+            .{ .name = "NOPE", .value = .{ .int = g.nope } },
+            .{ .name = "VDIM", .value = .{ .int = g.v } },
+            .{ .name = "LAT", .value = .{ .int = g.lat } },
+        };
+        try testing.expectEqual(sg_ok, catalog.resolve("sushi_hy4_absorb_v_sg", &abs_v_ins, &.{.float32}, &sg_v_targs, &res));
+        try testing.expectEqual(nax_ok, catalog.resolve("sushi_hy4_absorb_v_nax", &abs_v_ins, &.{.float32}, &sg_v_targs, &res));
+        const prep_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "HEADS", .value = .{ .int = g.heads } },
+            .{ .name = "ROWS", .value = .{ .int = g.nope + g.v } },
+            .{ .name = "NOPE", .value = .{ .int = g.nope } },
+            .{ .name = "VDIM", .value = .{ .int = g.v } },
+            .{ .name = "LAT", .value = .{ .int = g.lat } },
+        };
+        try testing.expectEqual(prep_sg_ok, catalog.resolve("sushi_hy4_absorb_v_sg_prepared_into", &abs_prep_ins, &.{.float16}, &prep_targs, &res));
+    }
+
+    // 3. HcMixNorm: all 7 narrow/wide forms + hc_ident_mix_expand parity.
+    const hc_plain_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "fn", .dtype = .float32 },
+        .{ .name = "scale", .dtype = .float32 },
+        .{ .name = "base", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+    };
+    const hc_parts_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "op", .dtype = .float32 },
+        .{ .name = "osvh", .dtype = .float16 },
+        .{ .name = "ow", .dtype = .bfloat16 },
+        .{ .name = "pin", .dtype = .float32 },
+        .{ .name = "fn", .dtype = .float32 },
+        .{ .name = "scale", .dtype = .float32 },
+        .{ .name = "base", .dtype = .float32 },
+        .{ .name = "eps", .dtype = .float32 },
+        .{ .name = "w", .dtype = .bfloat16 },
+    };
+    for ([_]i32{ 16, 256, 512, 1024, 1536 }) |tg| {
+        for ([_]i32{ 0, 64, 3072, 3200 }) |d| {
+            const plain_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "TG", .value = .{ .int = tg } },
+                .{ .name = "HC", .value = .{ .int = 4 } },
+                .{ .name = "MIXN", .value = .{ .int = 8 } },
+                .{ .name = "D", .value = .{ .int = d } },
+            };
+            try testing.expectEqual(
+                kc.HcMixNorm.fits(.{ .tg = tg, .d = d, .form = .plain }),
+                catalog.resolve("sushi_hy4_hc_mix_norm", &hc_plain_ins, &.{ .float32, .float32 }, &plain_targs, &res),
+            );
+            const parts_targs = plain_targs ++ [_]catalog.RuntimeTarg{
+                .{ .name = "OSPLIT", .value = .{ .int = 8 } },
+                .{ .name = "OEPS", .value = .{ .int = 0 } },
+            };
+            try testing.expectEqual(
+                kc.HcMixNorm.fits(.{ .tg = tg, .d = d, .form = .expand_parts, .osplit = 8 }),
+                catalog.resolve("sushi_hy4_hc_expand_parts_mix_norm", &hc_parts_ins, &.{ .float32, .float32, .float32 }, &parts_targs, &res),
+            );
+        }
+    }
+}

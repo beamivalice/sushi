@@ -4,6 +4,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const kcfg = @import("hy4_row.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 /// MLX's `Sigmoid` functor (`unary_ops.h`, the engine's `sushi_sigmoid`) on a float, plus the `sym_i8_gs16` unpacker
@@ -192,7 +193,7 @@ pub fn swigluFinishPrepare(s: api.Stream, g_inner: Arr, g_svh: Arr, u_inner: Arr
 
 pub fn swigluFinishPrepareI8(s: api.Stream, g_inner: Arr, g_svh: Arr, u_inner: Arr, u_svh: Arr, d_suh: Arr) ![2]Arr {
     const sh = api.getShape(g_inner);
-    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @rem(sh[1], 128) != 0) return error.InvalidShape;
+    if (sh.len != 2 or sh[0] <= 0 or !kernel_contracts.Chain.swigluFinishPrepareI8DimFits(sh[1])) return error.InvalidShape;
     const k = try getKernelOuts(&swiglu_finish_prepare_i8_kernel, "sushi_hy4_swiglu_finish_prepare_i8", &.{ "g_inner", "g_svh", "u_inner", "u_svh", "d_suh" }, &.{ "out", "out_s" }, swiglu_finish_prepare_i8_source);
     const cfg = try cfgs.get(.{ .kind = .swiglu_finish_prepare_i8, .a = sh[0], .b = sh[1] }, build);
     var out: [2]Arr = undefined;
@@ -250,7 +251,8 @@ pub fn gatedApplies(s: api.Stream, u: Arr, gate: Arr) bool {
     const gs = api.getShape(gate);
     const gd = api.dtype(gate);
     return api.streamIsGpu(s) and us.len == 3 and gs.len == 2 and api.dtype(u) == .float32 and
-        (gd == .bfloat16 or gd == .float32) and gs[0] == us[1] and gs[1] == us[0] * us[2];
+        (gd == .bfloat16 or gd == .float32) and gs[0] == us[1] and gs[1] == us[0] * us[2] and
+        kernel_contracts.Chain.gatedVFits(us[2]);
 }
 
 /// `u ⊙ σ(gate)` as [T, H·v] f32. The caller frees the result.
@@ -300,8 +302,8 @@ pub fn gatedPreparedIntoApplies(s: api.Stream, u: Arr, gate: Arr, suh: Arr, dst:
     if (!api.isStream(s) or !gatedApplies(s, u, gate)) return false;
     const gs = api.getShape(gate);
     const ds = api.getShape(dst);
-    return ds.len == 2 and ds[1] == gs[1] and @rem(gs[1], 128) == 0 and api.dtype(dst) == .float16 and
-        api.dtype(suh) == .float16 and api.size(suh) == @as(usize, @intCast(gs[1]));
+    return ds.len == 2 and ds[1] == gs[1] and kernel_contracts.Chain.gatedPreparedIntoFits(api.getShape(u)[2], gs[1]) and
+        api.dtype(dst) == .float16 and api.dtype(suh) == .float16 and api.size(suh) == @as(usize, @intCast(gs[1]));
 }
 
 /// `gatedInto` with `W_o`'s input preparation in the launch: the span's gated rows written to `dst` from row `r0` as
@@ -467,27 +469,13 @@ pub fn ringKeysAs(s: api.Stream, c: Arr, k_pe: Arr, t: c_int, p0: c_int, window:
 /// A decode row's two score products: over the latent keys (`s1`) and over the rope keys (`s2`), f32.
 pub const Scores = struct { s1: Arr, s2: Arr };
 
-const SteelPlan = struct { parts: c_int, pk: c_int };
-
-fn ceilDiv(a: c_int, b: c_int) c_int {
-    return @divTrunc(a + b - 1, b);
-}
+const SteelPlan = kernel_contracts.Chain.SteelPlan;
 
 /// MLX's choice for an f32 `[m, k] x [k, n]` product at these shapes (`steel_matmul` in the pinned mlx's
 /// `matmul.cpp`): split-k into `parts` partitions of `pk` each, added in order, or one fused chain (`parts` 1); null where
 /// MLX takes another kernel. The steel launches' bytes are MLX's only while this mirrors it: an mlx bump re-proves it.
 fn steelPlan(m: c_int, n: c_int, k: c_int) ?SteelPlan {
-    if (m < 32 or @rem(m, 32) != 0 or n < 32 or @rem(n, 8) != 0 or @rem(k, 16) != 0) return null;
-    const tm16 = ceilDiv(m, 16);
-    const tn16 = ceilDiv(n, 16);
-    const tk = @divTrunc(k, 16);
-    if (tm16 * tn16 > 1024) return null;
-    if (!(tk >= 8 and k >= @max(m, n))) return .{ .parts = 1, .pk = k };
-    const per = @divTrunc(tk, ceilDiv(m, 32) * ceilDiv(n, 32));
-    var parts: c_int = 2;
-    while (parts < per and parts < 32) parts *= 2;
-    if (@rem(tk, parts) != 0) return null;
-    return .{ .parts = parts, .pk = @divTrunc(tk, parts) * 16 };
+    return kernel_contracts.Chain.steelPlan(m, n, k);
 }
 
 var steel_scores_kernel: ?api.Kernel = null;
@@ -561,10 +549,7 @@ pub fn steelScoresApplies(s: api.Stream, q_lat: Arr, q_pe: Arr, c: Arr, k_pe: Ar
     const lat = colsOf(c);
     const rope = colsOf(k_pe);
     if (rowsOf(q_pe) != h or rowsOf(k_pe) != n or colsOf(q_lat) != lat or colsOf(q_pe) != rope) return false;
-    if (h != 32 and h != 64) return false;
-    if (@rem(rope, 8) != 0 or rope > 128 or @rem(lat, 16) != 0) return false;
-    if (steelPlan(h, n, rope) == null or steelPlan(h, n, rope).?.parts != 1) return false;
-    return steelPlan(h, n, lat) != null and @rem(n, 8) == 0;
+    return kernel_contracts.Chain.steelScoresFits(h, n, lat, rope);
 }
 
 /// A decode row's score products over its keys in one launch, each element summed in MLX's order (`steelPlan`), so the
@@ -593,8 +578,8 @@ pub fn steelValuesApplies(s: api.Stream, p: Arr, c: Arr) bool {
     const h = rowsOf(p);
     const n = rowsOf(c);
     const lat = colsOf(c);
-    if (colsOf(p) != n or (h != 32 and h != 64) or @rem(lat, 8) != 0) return false;
-    return steelPlan(h, lat, n) != null and @rem(n, 16) == 0;
+    if (colsOf(p) != n) return false;
+    return kernel_contracts.Chain.steelValuesFits(h, n, lat);
 }
 
 /// A decode row's value product `p · c` in one launch, summed in MLX's order, so the bytes are the op chain's.
@@ -644,16 +629,11 @@ fn steelGroupsBuild(k: SteelGroupsKey) !kcfg.Config {
 }
 
 pub fn steelScoresGroupsFits(h: c_int, n: c_int, lat: c_int, rope: c_int) bool {
-    if (h != 32 and h != 64) return false;
-    if (@rem(rope, 8) != 0 or rope > 128 or @rem(lat, 16) != 0) return false;
-    const rp = steelPlan(h, n, rope) orelse return false;
-    if (rp.parts != 1) return false;
-    return steelPlan(h, n, lat) != null and @rem(n, 8) == 0;
+    return kernel_contracts.Chain.steelScoresFits(h, n, lat, rope);
 }
 
 pub fn steelValuesGroupsFits(h: c_int, n: c_int, lat: c_int) bool {
-    if ((h != 32 and h != 64) or @rem(lat, 8) != 0) return false;
-    return steelPlan(h, lat, n) != null and @rem(n, 16) == 0;
+    return kernel_contracts.Chain.steelValuesFits(h, n, lat);
 }
 
 pub fn steelScoresGroupsApplies(s: api.Stream, groups: c_int, ql: Arr, qp: Arr, c: Arr, pe: Arr) bool {
@@ -748,13 +728,7 @@ fn steelDirectBuild(k: DirectKey) !kcfg.Config {
 }
 
 pub fn steelDirectFits(h: c_int, n: c_int, lat: c_int, rope: c_int) bool {
-    if (h != 32 and h != 64) return false;
-    if (rope <= 0 or rope > 64 or @rem(rope, 8) != 0) return false;
-    if (lat <= 0 or @rem(lat, 64) != 0) return false;
-    if (n < 32 or @rem(n, 16) != 0) return false;
-    const rp = steelPlan(h, n, rope) orelse return false;
-    if (rp.parts != 1) return false;
-    return steelPlan(h, n, lat) != null and steelPlan(h, lat, n) != null;
+    return kernel_contracts.Chain.fits(.{ .h = h, .n = n, .lat = lat, .rope = rope });
 }
 
 /// Wide spans used a flattened H*T product. Only substitute direct steel if all three reduction orders agree.

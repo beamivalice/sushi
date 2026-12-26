@@ -42,10 +42,58 @@ pub fn enabled() bool {
     return shared().override orelse true;
 }
 
+/// Single shared dispatch & metallib contract for all 6 parameterized `sushi_affine_*`
+/// kernels (`T in {bf16, f16}`, `GS in {64, 128}`, `BITS in {4, 5, 6, 8}`, `K > 0 and K % GS == 0`).
+pub const Contract = struct {
+    pub const supported_dtypes = [_]mlx.mlx_dtype{ .bfloat16, .float16 };
+    pub const supported_group_sizes = [_]u32{ 64, 128 };
+    pub const supported_bits = [_]u32{ 4, 5, 6, 8 };
+
+    pub const QuantParams = struct {
+        dtype: mlx.mlx_dtype,
+        group_size: u32,
+        k: c_int,
+    };
+
+    pub const Params = struct {
+        dtype: mlx.mlx_dtype,
+        bits: u32,
+        group_size: u32,
+        k: c_int,
+    };
+
+    pub fn dtypeFits(dt: mlx.mlx_dtype) bool {
+        return dt == .bfloat16 or dt == .float16;
+    }
+
+    pub fn groupSizeFits(group_size: u32) bool {
+        return group_size == 64 or group_size == 128;
+    }
+
+    pub fn bitsFits(bits: u32) bool {
+        return bits == 4 or bits == 5 or bits == 6 or bits == 8;
+    }
+
+    pub fn covers(bits: u32, group_size: u32) bool {
+        return groupSizeFits(group_size) and bitsFits(bits);
+    }
+
+    pub fn widthFits(k: c_int, group_size: u32) bool {
+        return groupSizeFits(group_size) and k > 0 and @mod(k, @as(c_int, @intCast(group_size))) == 0;
+    }
+
+    pub fn quantFits(p: QuantParams) bool {
+        return dtypeFits(p.dtype) and widthFits(p.k, p.group_size);
+    }
+
+    pub fn fits(p: Params) bool {
+        return dtypeFits(p.dtype) and bitsFits(p.bits) and widthFits(p.k, p.group_size);
+    }
+};
+
 /// Whether `(bits, group_size)` is supported by zero-copy INT8 NAX (`gs in {64, 128}`, `bits in {4, 5, 6, 8}`).
 pub fn covers(bits: u32, group_size: u32) bool {
-    return (group_size == 64 or group_size == 128) and
-        (bits == 4 or bits == 5 or bits == 6 or bits == 8);
+    return Contract.covers(bits, group_size);
 }
 
 /// Alias matching `covers`: shared projections support all covered `(bits, group_size)`.
@@ -224,15 +272,13 @@ fn applyKernel(k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_conf
 /// When `grouped_pad` is true, pads `rpad` past `M + 16` for unaligned expert group tiles.
 pub fn quantizeRows(s: mlx.mlx_stream, x: mlx.mlx_array, group_size: u32, grouped_pad: bool) !?QuantizedActivation {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
-    if (group_size != 64 and group_size != 128) return null;
     if (x.ctx == null) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float16) return null;
     const xsh = mlx.getShape(x);
     if (xsh.len < 2) return null;
     const k = xsh[xsh.len - 1];
+    if (!Contract.quantFits(.{ .dtype = dt, .group_size = group_size, .k = k })) return null;
     const gs_c: c_int = @intCast(group_size);
-    if (k <= 0 or @mod(k, gs_c) != 0) return null;
     const rows_usize = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows_usize == 0) return null;
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return null;
@@ -328,19 +374,18 @@ pub fn quantizeSwigluRows(
     clamp_limit: ?f32,
 ) !?QuantizedActivation {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
-    if (group_size != 64 and group_size != 128) return null;
     if (gate.ctx == null or up.ctx == null) return null;
     if (clamp_limit) |lim| {
         if (!(lim > 0.0) or !std.math.isFinite(lim)) return null;
     }
     const dt = mlx.mlx_array_dtype(gate);
-    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(up) != dt) return null;
+    if (mlx.mlx_array_dtype(up) != dt) return null;
     const gsh = mlx.getShape(gate);
     const ush = mlx.getShape(up);
     if (gsh.len < 2 or !std.mem.eql(c_int, gsh, ush)) return null;
     const k = gsh[gsh.len - 1];
+    if (!Contract.quantFits(.{ .dtype = dt, .group_size = group_size, .k = k })) return null;
     const gs_c: c_int = @intCast(group_size);
-    if (k <= 0 or @mod(k, gs_c) != 0) return null;
     const rows_usize = mlx.mlx_array_size(gate) / @as(usize, @intCast(k));
     if (rows_usize == 0) return null;
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return null;
@@ -387,17 +432,16 @@ pub fn quantizeRmsNormRows(
     grouped_pad: bool,
 ) !?QuantizedActivation {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
-    if (group_size != 64 and group_size != 128) return null;
     if (x.ctx == null or w.ctx == null) return null;
     if (!std.math.isFinite(eps) or eps < 0.0) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(w) != dt) return null;
+    if (mlx.mlx_array_dtype(w) != dt) return null;
     const xsh = mlx.getShape(x);
     const wsh = mlx.getShape(w);
     if (xsh.len < 2 or wsh.len != 1) return null;
     const k = xsh[xsh.len - 1];
+    if (wsh[0] != k or !Contract.quantFits(.{ .dtype = dt, .group_size = group_size, .k = k })) return null;
     const gs_c: c_int = @intCast(group_size);
-    if (k <= 0 or wsh[0] != k or @mod(k, gs_c) != 0) return null;
     const rows_usize = mlx.mlx_array_size(x) / @as(usize, @intCast(k));
     if (rows_usize == 0) return null;
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return null;
@@ -440,18 +484,17 @@ pub fn quantizeAddRmsNormRows(
     grouped_pad: bool,
 ) !?AddRmsNormQuant {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
-    if (group_size != 64 and group_size != 128) return null;
     if (a.ctx == null or b.ctx == null or w.ctx == null) return null;
     if (!std.math.isFinite(eps) or eps < 0.0) return null;
     const dt = mlx.mlx_array_dtype(a);
-    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(b) != dt or mlx.mlx_array_dtype(w) != dt) return null;
+    if (mlx.mlx_array_dtype(b) != dt or mlx.mlx_array_dtype(w) != dt) return null;
     const ash = mlx.getShape(a);
     const bsh = mlx.getShape(b);
     const wsh = mlx.getShape(w);
     if (ash.len < 2 or ash.len > 8 or !std.mem.eql(c_int, ash, bsh) or wsh.len != 1) return null;
     const k = ash[ash.len - 1];
+    if (wsh[0] != k or !Contract.quantFits(.{ .dtype = dt, .group_size = group_size, .k = k })) return null;
     const gs_c: c_int = @intCast(group_size);
-    if (k <= 0 or wsh[0] != k or @mod(k, gs_c) != 0) return null;
     const rows_usize = mlx.mlx_array_size(a) / @as(usize, @intCast(k));
     if (rows_usize == 0) return null;
     const rows: c_int = std.math.cast(c_int, rows_usize) orelse return null;
@@ -501,14 +544,8 @@ pub fn quantizeAddRmsNormRows(
     };
 }
 
-fn validAffineWidthAndGroup(k: c_int, bits: u32, group_size: u32) bool {
-    if (group_size != 64 and group_size != 128) return false;
-    if (bits != 4 and bits != 5 and bits != 6 and bits != 8) return false;
-    return k > 0 and @mod(k, @as(c_int, @intCast(group_size))) == 0;
-}
-
 fn weightEligible(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, dt: mlx.mlx_dtype, bits: u32, group_size: u32, k: c_int, n: c_int) bool {
-    if (!validAffineWidthAndGroup(k, bits, group_size) or n <= 0) return false;
+    if (!Contract.fits(.{ .dtype = dt, .bits = bits, .group_size = group_size, .k = k }) or n <= 0) return false;
     if (w.ctx == null or sc.ctx == null or bi.ctx == null) return false;
     if (mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != dt or mlx.mlx_array_dtype(bi) != dt) return false;
     const wsh = mlx.getShape(w);
@@ -522,7 +559,7 @@ fn weightEligible(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, dt: ml
 }
 
 fn gatherWeightEligible(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, dt: mlx.mlx_dtype, bits: u32, group_size: u32, k: c_int, experts: c_int) bool {
-    if (!validAffineWidthAndGroup(k, bits, group_size) or experts <= 0) return false;
+    if (!Contract.fits(.{ .dtype = dt, .bits = bits, .group_size = group_size, .k = k }) or experts <= 0) return false;
     if (w.ctx == null or sc.ctx == null or bi.ctx == null) return false;
     if (mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != dt or mlx.mlx_array_dtype(bi) != dt) return false;
     const wsh = mlx.getShape(w);
@@ -547,7 +584,7 @@ pub fn weightEligibleFor(
     group_size: u32,
     k: c_int,
 ) bool {
-    if (dt != .bfloat16 and dt != .float16) return false;
+    if (!Contract.dtypeFits(dt)) return false;
     if (w.ctx == null) return false;
     const wsh = mlx.getShape(w);
     if (wsh.len != 2 or wsh[0] <= 0) return false;
@@ -586,7 +623,7 @@ pub fn canMatmulPreQuant(
     group_size: u32,
     is_shared: bool,
 ) bool {
-    if (x_dtype != .bfloat16 and x_dtype != .float16) return false;
+    if (!Contract.dtypeFits(x_dtype)) return false;
     if (w.ctx == null) return false;
     const wsh = mlx.getShape(w);
     if (wsh.len != 2 or wsh[0] <= 0) return false;
@@ -612,7 +649,7 @@ pub fn canGatherQuantized(
     group_size: u32,
     sorted: bool,
 ) bool {
-    if (experts <= 0 or (x_dtype != .bfloat16 and x_dtype != .float16)) return false;
+    if (experts <= 0 or !Contract.dtypeFits(x_dtype)) return false;
     if (!takesGather(total_rows, @intCast(experts), bits, group_size, sorted)) return false;
     return gatherWeightEligible(w, sc, bi, x_dtype, bits, group_size, k, experts);
 }
@@ -658,7 +695,7 @@ pub fn matmulQuantized(
 ) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
     if (qa.group_size != group_size) return null;
-    if (qa.xq.ctx == null or qa.xs.ctx == null or qa.rows <= 0 or qa.k <= 0 or @mod(qa.k, @as(c_int, @intCast(group_size))) != 0) return null;
+    if (qa.xq.ctx == null or qa.xs.ctx == null or qa.rows <= 0 or !Contract.fits(.{ .dtype = qa.dtype, .bits = bits, .group_size = group_size, .k = qa.k })) return null;
     if (x_shape.len < 2 or x_shape.len > 8) return null;
     if (x_shape[x_shape.len - 1] != qa.k) return null;
     var prod: i64 = 1;
@@ -732,7 +769,7 @@ pub fn matmulWithRows(
     if (!enabled() or !nax_gate.verifyQmmNaxAvailable()) return null;
     if (!mlx.streamIsGpu(s)) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float16) return null;
+    if (!Contract.dtypeFits(dt)) return null;
     if (w.ctx == null) return null;
     const wsh = mlx.getShape(w);
     if (wsh.len != 2 or wsh[0] <= 0) return null;
@@ -792,7 +829,7 @@ pub fn gatherMatmulQuantized(
 ) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
     if (qa.group_size != group_size) return null;
-    if (qa.xq.ctx == null or qa.xs.ctx == null or qa.rows <= 0 or qa.k <= 0 or @mod(qa.k, @as(c_int, @intCast(group_size))) != 0) return null;
+    if (qa.xq.ctx == null or qa.xs.ctx == null or qa.rows <= 0 or !Contract.fits(.{ .dtype = qa.dtype, .bits = bits, .group_size = group_size, .k = qa.k })) return null;
     if (@as(i64, qa.rpad) < @as(i64, qa.rows) + 16) return null;
     if (offsets.ctx == null or w.ctx == null) return null;
     const wsh = mlx.getShape(w);
@@ -852,7 +889,7 @@ pub fn gatherMatmul(
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return null;
     if (x.ctx == null or w.ctx == null) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float16) return null;
+    if (!Contract.dtypeFits(dt)) return null;
     const xsh = mlx.getShape(x);
     const wsh = mlx.getShape(w);
     if (xsh.len != 3 or xsh[1] != 1 or wsh.len != 3) return null;
@@ -896,7 +933,7 @@ pub fn gatherPairMatmul(
     if (!mlx.streamIsGpu(s) or !nax_gate.verifyQmmNaxAvailable()) return false;
     if (x.ctx == null or w0.ctx == null or w1.ctx == null) return false;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != .bfloat16 and dt != .float16) return false;
+    if (!Contract.dtypeFits(dt)) return false;
     const xsh = mlx.getShape(x);
     const w0sh = mlx.getShape(w0);
     const w1sh = mlx.getShape(w1);
@@ -2695,4 +2732,30 @@ test "affine_int8_nax: proof-anchored 8-bit XOR centering, affine correction, an
     try testing.expectEqual(@as(i64, 2_080_768), max_gs128_mixed);
     try testing.expect(max_gs128_mixed < (1 << 24));
     try testing.expect(max_gs128_mixed <= std.math.maxInt(i32));
+}
+
+test "affine_int8_nax: Contract enforces exact dtype, bits, group_size, and K alignment invariants" {
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32, .int8 }) |dt| {
+        const dt_ok = dt == .bfloat16 or dt == .float16;
+        try testing.expectEqual(dt_ok, Contract.dtypeFits(dt));
+        for ([_]u32{ 0, 32, 64, 96, 128, 256 }) |gs| {
+            const gs_ok = gs == 64 or gs == 128;
+            try testing.expectEqual(gs_ok, Contract.groupSizeFits(gs));
+            try testing.expectEqual(dt_ok and gs_ok, Contract.quantFits(.{ .dtype = dt, .group_size = gs, .k = 256 }));
+            try testing.expect(!Contract.quantFits(.{ .dtype = dt, .group_size = gs, .k = 0 }));
+            try testing.expect(!Contract.quantFits(.{ .dtype = dt, .group_size = gs, .k = 96 }));
+            for ([_]u32{ 0, 2, 3, 4, 5, 6, 7, 8, 16 }) |bits| {
+                const bits_ok = bits == 4 or bits == 5 or bits == 6 or bits == 8;
+                try testing.expectEqual(bits_ok, Contract.bitsFits(bits));
+                try testing.expectEqual(bits_ok and gs_ok, Contract.covers(bits, gs));
+                try testing.expectEqual(Contract.covers(bits, gs), covers(bits, gs));
+                try testing.expectEqual(dt_ok and bits_ok and gs_ok, Contract.fits(.{ .dtype = dt, .bits = bits, .group_size = gs, .k = 256 }));
+                try testing.expectEqual(dt_ok and bits_ok and gs == 64, Contract.fits(.{ .dtype = dt, .bits = bits, .group_size = gs, .k = 192 }));
+                try testing.expect(!Contract.fits(.{ .dtype = dt, .bits = bits, .group_size = gs, .k = 96 }));
+            }
+        }
+    }
+    try testing.expectEqualSlices(u32, &.{ 64, 128 }, &Contract.supported_group_sizes);
+    try testing.expectEqualSlices(u32, &.{ 4, 5, 6, 8 }, &Contract.supported_bits);
+    try testing.expectEqualSlices(mlx.mlx_dtype, &.{ .bfloat16, .float16 }, &Contract.supported_dtypes);
 }

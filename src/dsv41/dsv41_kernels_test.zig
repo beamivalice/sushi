@@ -5280,6 +5280,165 @@ test "dsv41_kernels: dequantCompFp4 contract enforces D in {256,512}, valid G, a
     try expectError(error.TensorShape, kernels.dequantCompFp4(&sc, sc_mod.none, sc_mod.none, 512, 16, .fp8_ue8m0, .bfloat16));
 }
 
+test "dsv41 kernel_contracts: AttnFused, AttnNax, AttnDecNax, and AttnSplit runtime fits agree 1:1 with metallib fcFilter" {
+    const catalog = @import("../metallib_catalog.zig");
+    var res: catalog.Resolved = undefined;
+
+    // 1. AttnFused + AttnNax (unpacked and packed) across D, EPI, RD, QAT, GIN, G.
+    const fused_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "keys", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    };
+    const fused_fp4_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "keys", .dtype = .bfloat16 },
+        .{ .name = "ccodes", .dtype = .uint8 },
+        .{ .name = "cscales", .dtype = .uint8 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    };
+    for ([_]usize{ 32, 64, 128, 256, 384, 512, 576 }) |d| {
+        try testing.expectEqual(kernel_contracts.AttnFused.headsFit(16, d), kernels.attnFusedFits(16, d));
+        try testing.expectEqual(kernel_contracts.AttnFused.headsFit(8, d), kernels.attnFusedFits(8, d));
+        for ([_]bool{ false, true }) |epi| {
+            for ([_]usize{ 0, 64, 65 }) |rd| {
+                for ([_]bool{ false, true }) |qat| {
+                    for ([_]usize{ 0, 2, 4, 256 }) |gin| {
+                        const base_targs = [_]catalog.RuntimeTarg{
+                            .{ .name = "D", .value = .{ .int = @intCast(d) } },
+                            .{ .name = "HB", .value = .{ .int = 16 } },
+                            .{ .name = "NSG", .value = .{ .int = 8 } },
+                            .{ .name = "KT", .value = .{ .int = 16 } },
+                            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+                            .{ .name = "EPI", .value = .{ .int = @intFromBool(epi) } },
+                            .{ .name = "RD", .value = .{ .int = @intCast(rd) } },
+                            .{ .name = "QAT", .value = .{ .int = @intFromBool(qat) } },
+                            .{ .name = "GIN", .value = .{ .int = @intCast(gin) } },
+                        };
+                        const p: kernel_contracts.AttnFused.Params = .{ .d = d, .epi = epi, .rd = rd, .qat = qat, .gin = gin };
+                        try testing.expectEqual(kernel_contracts.AttnFused.fits(p), catalog.resolve("dsv41_attn_fused", &fused_ins, &.{.bfloat16}, &base_targs, &res));
+                        try testing.expectEqual(kernel_contracts.AttnNax.fits(p), catalog.resolve("dsv41_attn_nax", &fused_ins, &.{.bfloat16}, &base_targs, &res));
+                        for ([_]usize{ 4, 8, 16, 24, 32 }) |g| {
+                            const fp4_targs = base_targs ++ [_]catalog.RuntimeTarg{
+                                .{ .name = "G", .value = .{ .int = @intCast(g) } },
+                                .{ .name = "MODE", .value = .{ .int = 2 } },
+                            };
+                            var gp = p;
+                            gp.group = g;
+                            try testing.expectEqual(kernel_contracts.AttnFused.fits(gp), catalog.resolve("dsv41_attn_fused_fp4", &fused_fp4_ins, &.{.bfloat16}, &fp4_targs, &res));
+                            try testing.expectEqual(kernel_contracts.AttnNax.fits(gp), catalog.resolve("dsv41_attn_nax_fp4", &fused_fp4_ins, &.{.bfloat16}, &fp4_targs, &res));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. AttnDecNax (unpacked, packed, ride) & AttnSplit (SIMD decode/split + NAX split).
+    const dec_nax_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    };
+    const dec_nax_pk_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "ccodes", .dtype = .uint8 },
+        .{ .name = "cscales", .dtype = .uint8 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+        .{ .name = "freqs", .dtype = .float32 },
+    };
+    const split_simd_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "comp", .dtype = .bfloat16 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "sink", .dtype = .bfloat16 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    };
+    const split_nax_pk_ins = [_]catalog.RuntimeInput{
+        .{ .name = "q", .dtype = .bfloat16 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+        .{ .name = "ccodes", .dtype = .uint8 },
+        .{ .name = "cscales", .dtype = .uint8 },
+        .{ .name = "topk", .dtype = .int32 },
+        .{ .name = "meta", .dtype = .int32 },
+        .{ .name = "scal", .dtype = .float32 },
+    };
+    for ([_]usize{ 16, 32, 64, 128, 256, 512, 576 }) |d| {
+        try testing.expectEqual(kernel_contracts.AttnSplit.simdHeadDimFits(d), kernels.attnDecodeFits(d));
+        const sp_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "D", .value = .{ .int = @intCast(d) } },
+            .{ .name = "NSG", .value = .{ .int = 8 } },
+            .{ .name = "KT", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expectEqual(kernel_contracts.AttnSplit.fits(.{ .kind = .simd, .d = d }), catalog.resolve("dsv41_attn_split", &split_simd_ins, &.{ .float32, .float32, .float32 }, &sp_targs, &res));
+
+        for ([_]usize{ 0, 64, 65 }) |rd| {
+            const dn_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "D", .value = .{ .int = @intCast(d) } },
+                .{ .name = "HB", .value = .{ .int = 16 } },
+                .{ .name = "NSG", .value = .{ .int = 8 } },
+                .{ .name = "KT", .value = .{ .int = 16 } },
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "RD", .value = .{ .int = @intCast(rd) } },
+                .{ .name = "QAT", .value = .{ .int = 0 } },
+                .{ .name = "OG", .value = .{ .int = 0 } },
+            };
+            try testing.expectEqual(
+                kernel_contracts.AttnDecNax.fits(.{ .d = d, .rd = rd, .og = 0 }),
+                catalog.resolve("dsv41_attn_dec_nax", &dec_nax_ins, &.{.bfloat16}, &dn_targs, &res),
+            );
+            for ([_]usize{ 2, 4, 8, 16, 24, 32 }) |g| {
+                try testing.expectEqual(kernel_contracts.AttnSplit.simdPackedGroupFits(d, g), kernels.attnDecodePackedFits(d, g));
+                const dn_pk_targs = dn_targs ++ [_]catalog.RuntimeTarg{
+                    .{ .name = "G", .value = .{ .int = @intCast(g) } },
+                    .{ .name = "MODE", .value = .{ .int = 2 } },
+                };
+                try testing.expectEqual(
+                    kernel_contracts.AttnDecNax.fits(.{ .d = d, .rd = rd, .og = 0, .group = g }),
+                    catalog.resolve("dsv41_attn_dec_nax_packed", &dec_nax_pk_ins, &.{.bfloat16}, &dn_pk_targs, &res),
+                );
+                if (rd == 0) {
+                    const sp_nax_targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "D", .value = .{ .int = @intCast(d) } },
+                        .{ .name = "HB", .value = .{ .int = 16 } },
+                        .{ .name = "NSG", .value = .{ .int = 8 } },
+                        .{ .name = "KT", .value = .{ .int = 16 } },
+                        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                        .{ .name = "G", .value = .{ .int = @intCast(g) } },
+                        .{ .name = "MODE", .value = .{ .int = 2 } },
+                    };
+                    try testing.expectEqual(
+                        kernel_contracts.AttnSplit.fits(.{ .kind = .nax, .d = d, .group = g }),
+                        catalog.resolve("dsv41_attn_split_nax_packed", &split_nax_pk_ins, &.{ .float32, .float32, .float32 }, &sp_nax_targs, &res),
+                    );
+                }
+            }
+        }
+    }
+}
+
 test "dsv41 indexNax wide & gather: matches indexScoresPackedNax/GatherNax scores and top-k picks across edge shapes" {
     try mlx.requireGpu();
     if (!kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128)) return error.SkipZigTest;
