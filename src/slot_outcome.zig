@@ -13,6 +13,7 @@ const io_util = @import("io_util.zig");
 const disk_placement = @import("disk_placement_client.zig");
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
+const timeline = @import("timeline_trace.zig");
 const restore_tape_emit = @import("restore_tape_emit.zig");
 const Generator = generate_mod.Generator;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -605,6 +606,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
         if (slot.model.prefix_cache) |*p| p else null;
     const stream_opt: ?mlx.mlx_stream =
         if (slot.model.handle) |h| arch_handle.stream(h) else null;
+    const model_cfg = slot.model.config;
+    const finished_slot_ptr: usize = @intFromPtr(slot);
     // Record per-request metrics while slot fields are still live (before markFinished broadcasts:
     // the conn thread may complete()+free the slot immediately after). real_ttft = first_token_ns
     // (queue+prefill, captured at prefill completion); recordRequest derives e2e = first_token_ns + decode_ns.
@@ -634,6 +637,32 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
         if (mlx.engine.isStream(s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
     } else {
         _ = mlx.mlx_clear_cache();
+    }
+    if (timeline.enabled()) {
+        const active_reqs: u32 = blk: {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            var n: u32 = 0;
+            for (sch.decoding.items) |s| {
+                if (@intFromPtr(s) != finished_slot_ptr and s.joinsTick()) n +|= 1;
+            }
+            for (sch.prefilling.items) |p| {
+                if (@intFromPtr(p) != finished_slot_ptr and !p.cancelled.load(.acquire)) n +|= 1;
+            }
+            break :blk n;
+        };
+        var extra: timeline.MemSnapshotExtra = .{ .active_reqs = active_reqs };
+        if (model_cfg) |cfg| {
+            if (cfg.static_ledger) |l| {
+                const snap = l.snapshot();
+                extra.ledger_committed = snap.committed;
+                extra.ledger_budget = snap.budget;
+                extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+                extra.parked_bytes = snap.of(.parked);
+                extra.vision_attach = snap.of(.vision_attach);
+            }
+        }
+        timeline.recordMemSnapshotFull("request_end", extra);
     }
 }
 

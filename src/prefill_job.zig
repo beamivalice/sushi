@@ -1194,7 +1194,21 @@ pub const PrefillJob = struct {
         const tail_rows: u16 = @intCast(@min(self.prompt_ids.len -| self.final_start, std.math.maxInt(u16)));
         const prev_tail_pp = mlx.engine.setPassPhase(.{ .kind = .prefill, .active_slots = 1, .total_rows = tail_rows });
         defer _ = mlx.engine.setPassPhase(prev_tail_pp);
-        defer timeline.recordMemSnapshot("prefill_done", metal.allocatedBytes(), 0, 0, 0);
+        defer if (timeline.enabled()) {
+            var extra: timeline.MemSnapshotExtra = .{
+                .metal_alloc = metal.allocatedBytes(),
+                .active_reqs = 1,
+            };
+            if (xfm.config.static_ledger) |l| {
+                const snap = l.snapshot();
+                extra.ledger_committed = snap.committed;
+                extra.ledger_budget = snap.budget;
+                extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+                extra.parked_bytes = snap.of(.parked);
+                extra.vision_attach = snap.of(.vision_attach);
+            }
+            timeline.recordMemSnapshotFull("prefill_done", extra);
+        };
         const raw_logits = if (tail_mtp_capture) blk: {
             has_captured_hidden = true;
             break :blk try xfm.forwardWithCaptureAll(ctx, last_input, &captured_hidden, &tail_hidden_all);

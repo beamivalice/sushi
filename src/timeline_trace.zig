@@ -9,6 +9,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
+const wired_pin = @import("wired_pin.zig");
+const log = @import("log.zig");
 
 extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
@@ -29,6 +31,22 @@ extern "c" fn thread_get_state(target_thread: mach_port_t, flavor: c_int, old_st
 extern "c" fn mach_vm_read_overwrite(target_task: mach_port_t, address: u64, size: u64, data: u64, outsize: *u64) kern_return_t;
 extern "c" fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) c_int;
 extern "c" fn setpriority(which: c_int, who: u32, prio: c_int) c_int;
+extern "c" fn getpid() c_int;
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
+extern "c" fn mach_port_names(
+    task: mach_port_t,
+    names: *?[*]u32,
+    names_cnt: *u32,
+    types: *?[*]u32,
+    types_cnt: *u32,
+) kern_return_t;
+extern "c" fn vm_deallocate(target_task: mach_port_t, address: usize, size: usize) kern_return_t;
+
+const PROC_PIDLISTFDS: c_int = 1;
+const ProcFdInfo = extern struct {
+    proc_fd: i32,
+    proc_fdtype: u32,
+};
 
 const QOS_CLASS_BACKGROUND: u32 = 0x09;
 const PRIO_DARWIN_THREAD: c_int = 3;
@@ -83,6 +101,11 @@ const CLOCK_UPTIME_RAW: c_int = 8;
 var state: std.atomic.Value(u8) = .init(0);
 /// 0 = uninitialized, 1 = disabled, 2 = relaxed (0), 3 = precise (1)
 var dispatch_state: std.atomic.Value(u8) = .init(0);
+/// 0 = uninitialized, 1 = disabled, 2 = active (`SUSHI_TIMELINE_MEM=1`, requires `SUSHI_TIMELINE_TRACE`)
+var mem_state: std.atomic.Value(u8) = .init(0);
+/// 0 = uninitialized, 1 = disabled, 2 = active (`SUSHI_MEM_GUARD=1`)
+var mem_guard_state: std.atomic.Value(u8) = .init(0);
+var guard_faults: std.atomic.Value(u64) = .init(0);
 var mu: std.c.pthread_mutex_t = .{};
 
 pub const DispatchFlag = struct {
@@ -137,6 +160,57 @@ pub inline fn dispatchGranularity() ?u8 {
 /// Fast-path check for per-dispatch Metal 4 GPU kernel tracing + live FC metadata capture.
 pub inline fn dispatchEnabled() bool {
     return dispatchGranularity() != null;
+}
+
+fn parseBoolEnv(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    const v = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (v.len == 0 or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false")) {
+        return false;
+    }
+    return true;
+}
+
+/// Fast-path check for opt-in `mem.life` lifecycle event streaming (`SUSHI_TIMELINE_MEM=1`).
+/// Requires `SUSHI_TIMELINE_TRACE` to be active; single atomic acquire load once initialized.
+pub inline fn memTraceEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memTraceEnabled", @TypeOf(memTraceEnabled), .{});
+    if (!enabled()) return false;
+    const m = mem_state.load(.acquire);
+    if (m != 0) return m == 2;
+    return initMemFromEnv();
+}
+
+fn initMemFromEnv() bool {
+    const on = parseBoolEnv("SUSHI_TIMELINE_MEM");
+    mem_state.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+/// Fast-path check for opt-in runtime memory safety guard (`SUSHI_MEM_GUARD=1`).
+/// Zero cost when unset: single atomic acquire load once initialized.
+pub inline fn memGuardEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memGuardEnabled", @TypeOf(memGuardEnabled), .{});
+    const g = mem_guard_state.load(.acquire);
+    if (g != 0) return g == 2;
+    return initMemGuardFromEnv();
+}
+
+fn initMemGuardFromEnv() bool {
+    const on = parseBoolEnv("SUSHI_MEM_GUARD");
+    mem_guard_state.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+/// Total runtime memory guard faults detected since process/test start (`SUSHI_MEM_GUARD=1`).
+pub fn guardFaultCount() u64 {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_guardFaultCount", @TypeOf(guardFaultCount), .{});
+    return guard_faults.load(.acquire);
+}
+
+pub fn noteGuardFault() void {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_noteGuardFault", @TypeOf(noteGuardFault), .{});
+    _ = guard_faults.fetchAdd(1, .acq_rel);
 }
 
 fn initDispatchFromEnv() ?u8 {
@@ -1183,9 +1257,15 @@ pub fn recordSsdSpan(event: []const u8, dur_ns: u64, layer: i32, bytes: u64) voi
     appendLine(line_buf[0..pos]);
 }
 
-/// Query process `phys_footprint` on macOS via Mach `TASK_VM_INFO`.
-pub fn processPhysFootprint() u64 {
-    if (builtin.os.tag != .macos) return 0;
+pub const ProcessVmStats = struct {
+    phys_footprint: u64 = 0,
+    rss_bytes: u64 = 0,
+    compressed_bytes: u64 = 0,
+};
+
+/// Query process `phys_footprint`, `rss_bytes`, and `compressed_bytes` on macOS via Mach `TASK_VM_INFO`.
+pub fn processVmStats() ProcessVmStats {
+    if (comptime builtin.os.tag != .macos) return .{};
     const TaskVmInfo = extern struct {
         virtual_size: u64,
         region_count: i32,
@@ -1211,9 +1291,84 @@ pub fn processPhysFootprint() u64 {
     };
     var info: TaskVmInfo = std.mem.zeroes(TaskVmInfo);
     var count: u32 = TASK_VM_INFO_COUNT;
-    if (task_info(std.c.mach_task_self(), TASK_VM_INFO, &info, &count) != 0) return 0;
-    return info.phys_footprint;
+    if (task_info(std.c.mach_task_self(), TASK_VM_INFO, &info, &count) != 0) return .{};
+    return .{
+        .phys_footprint = info.phys_footprint,
+        .rss_bytes = info.resident_size,
+        .compressed_bytes = info.compressed,
+    };
 }
+
+/// Query process `phys_footprint` on macOS via Mach `TASK_VM_INFO`.
+pub fn processPhysFootprint() u64 {
+    return processVmStats().phys_footprint;
+}
+
+/// Query live open file descriptor count on macOS via `proc_pidinfo(PROC_PIDLISTFDS)`.
+/// Intended strictly for `timeline_trace.enabled()` snapshot points.
+pub fn processOpenFds() u64 {
+    if (comptime builtin.os.tag != .macos) return 0;
+    const pid = getpid();
+    var stack_buf: [512]ProcFdInfo = undefined;
+    const stack_bytes: c_int = @intCast(@sizeOf(@TypeOf(stack_buf)));
+    const got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &stack_buf, stack_bytes);
+    if (got <= 0) return 0;
+    if (got < stack_bytes) return @intCast(@divTrunc(got, @as(c_int, @sizeOf(ProcFdInfo))));
+    const need = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, null, 0);
+    if (need <= 0) return @intCast(@divTrunc(got, @as(c_int, @sizeOf(ProcFdInfo))));
+    const alloc_len: usize = @intCast(need);
+    const heap_buf = std.heap.c_allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(ProcFdInfo)), alloc_len) catch
+        return @intCast(@divTrunc(got, @as(c_int, @sizeOf(ProcFdInfo))));
+    defer std.heap.c_allocator.free(heap_buf);
+    const got2 = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, heap_buf.ptr, @intCast(alloc_len));
+    if (got2 <= 0) return @intCast(@divTrunc(got, @as(c_int, @sizeOf(ProcFdInfo))));
+    return @intCast(@divTrunc(got2, @as(c_int, @sizeOf(ProcFdInfo))));
+}
+
+/// Query live Mach port count for this task via `mach_port_names` and immediately `vm_deallocate`
+/// both kernel-allocated out-of-line arrays so zero VM pages or Mach port rights leak.
+pub fn processMachPortCount() u64 {
+    if (comptime builtin.os.tag != .macos) return 0;
+    const task = std.c.mach_task_self();
+    var names: ?[*]u32 = null;
+    var names_cnt: u32 = 0;
+    var types: ?[*]u32 = null;
+    var types_cnt: u32 = 0;
+    if (mach_port_names(task, &names, &names_cnt, &types, &types_cnt) != 0) return 0;
+    if (names) |p| {
+        if (names_cnt > 0) _ = vm_deallocate(task, @intFromPtr(p), @as(usize, names_cnt) * @sizeOf(u32));
+    }
+    if (types) |p| {
+        if (types_cnt > 0) _ = vm_deallocate(task, @intFromPtr(p), @as(usize, types_cnt) * @sizeOf(u32));
+    }
+    return names_cnt;
+}
+
+/// Enriched memory snapshot payload for `recordMemSnapshotFull` (`insight mem` v0.15.0 schema).
+pub const MemSnapshotExtra = struct {
+    metal_alloc: u64 = 0,
+    ledger_committed: u64 = 0,
+    ledger_budget: u64 = 0,
+    tail_leased: u64 = 0,
+    kv_bytes: u64 = 0,
+    weights_pinned: u64 = 0,
+    weights_unpinned: u64 = 0,
+    pool_live: u64 = 0,
+    pool_free: u64 = 0,
+    pool_requested: u64 = 0,
+    pool_misses: u64 = 0,
+    pool_allocs: u64 = 0,
+    pool_trims: u64 = 0,
+    arena_cap: u64 = 0,
+    arena_hwm: u64 = 0,
+    mapped_total: u64 = 0,
+    mapped_retired: u64 = 0,
+    live_arrays: u64 = 0,
+    active_reqs: u32 = 0,
+    parked_bytes: u64 = 0,
+    vision_attach: u64 = 0,
+    wired_limit: u64 = 0,
+};
 
 /// Record a memory-subsystem snapshot (`lane: "mem"`, `event: "mem.snapshot"`) with live `phys_footprint`.
 pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u64, tail_leased: u64, kv_bytes: u64) void {
@@ -1245,6 +1400,239 @@ pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u6
         return;
     };
     appendLine(line_buf[0..pos]);
+}
+
+/// Optional Cooler-unit callback registered once by `tensor/core.st()` so `recordMemSnapshotFull`
+/// automatically fills Cooler pool/arena/mapped/array/Metal counters from any caller unit without
+/// pulling `tensor/core.zig` into leaf units (e.g. `gen-metallib`, `kv_disk_*`).
+pub const CoolerSnapshotProvider = *const fn (*MemSnapshotExtra) void;
+var cooler_snapshot_provider: ?CoolerSnapshotProvider = null;
+
+pub fn setCoolerSnapshotProvider(provider: ?CoolerSnapshotProvider) void {
+    if (comptime split.call_cooler_extern) return;
+    cooler_snapshot_provider = provider;
+}
+
+/// Record an enriched memory-subsystem snapshot (`lane: "mem"`, `event: "mem.snapshot"`) carrying
+/// all 28 forensic counters (`phys_footprint`, `rss_bytes`, `compressed_bytes`, `open_fds`, `mach_ports`,
+/// `wired_limit`, Cooler pool/arena/mapped/array counters, ledger, weights, KV, parked, vision, active_reqs).
+pub fn recordMemSnapshotFull(tag: []const u8, extra_in: MemSnapshotExtra) void {
+    if (!enabled()) return;
+    if (comptime split.call_cooler_extern) {
+        cooler_call.callTyped("tl_recordMemSnapshotFull", @TypeOf(recordMemSnapshotFull), .{ tag, extra_in });
+        return;
+    }
+    var extra = extra_in;
+    if (cooler_snapshot_provider) |fill| {
+        const caller_supplied_cooler = extra.pool_live != 0 or extra.pool_free != 0 or extra.pool_requested != 0 or
+            extra.arena_cap != 0 or extra.mapped_total != 0 or extra.live_arrays != 0;
+        if (!caller_supplied_cooler) fill(&extra);
+    }
+    if (extra.weights_pinned == 0 and extra.weights_unpinned == 0) {
+        extra.weights_pinned = wired_pin.weightsPinnedBytes();
+        extra.weights_unpinned = wired_pin.weightsUnpinnedBytes();
+    }
+    if (extra.wired_limit == 0) {
+        const wl = wired_pin.wireLimitsNow();
+        if (wl.iogpu_mb > 0) extra.wired_limit = wl.iogpu_mb << 20;
+    }
+    const ts_ns = nowNs();
+    const vm = processVmStats();
+    const open_fds = processOpenFds();
+    const mach_ports = processMachPortCount();
+    var line_buf: [1536]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.snapshot\",\"tid\":\"mem\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"tag\":\"",
+        .{ ts_ns, vm.phys_footprint },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, tag) catch {
+        noteDropped();
+        return;
+    };
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"phys_footprint\":{d},\"metal_alloc\":{d},\"ledger_committed\":{d},\"ledger_budget\":{d},\"tail_leased\":{d},\"kv_bytes\":{d},\"weights_pinned\":{d},\"weights_unpinned\":{d},\"pool_live\":{d},\"pool_free\":{d},\"pool_requested\":{d},\"pool_misses\":{d},\"pool_allocs\":{d},\"pool_trims\":{d},\"arena_cap\":{d},\"arena_hwm\":{d},\"mapped_total\":{d},\"mapped_retired\":{d},\"live_arrays\":{d},\"open_fds\":{d},\"mach_ports\":{d},\"active_reqs\":{d},\"parked_bytes\":{d},\"vision_attach\":{d},\"rss_bytes\":{d},\"compressed_bytes\":{d},\"wired_limit\":{d}}}}}\n",
+        .{
+            vm.phys_footprint,
+            extra.metal_alloc,
+            extra.ledger_committed,
+            extra.ledger_budget,
+            extra.tail_leased,
+            extra.kv_bytes,
+            extra.weights_pinned,
+            extra.weights_unpinned,
+            extra.pool_live,
+            extra.pool_free,
+            extra.pool_requested,
+            extra.pool_misses,
+            extra.pool_allocs,
+            extra.pool_trims,
+            extra.arena_cap,
+            extra.arena_hwm,
+            extra.mapped_total,
+            extra.mapped_retired,
+            extra.live_arrays,
+            open_fds,
+            mach_ports,
+            extra.active_reqs,
+            extra.parked_bytes,
+            extra.vision_attach,
+            vm.rss_bytes,
+            vm.compressed_bytes,
+            extra.wired_limit,
+        },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Compact lifecycle event payload for opt-in `SUSHI_TIMELINE_MEM=1` (`event: "mem.life"`).
+pub const MemLifeEvent = struct {
+    op: []const u8,
+    id: u64 = 0,
+    gen: u32 = 0,
+    ptr: u64 = 0,
+    bytes: u64 = 0,
+    tag: []const u8 = "",
+    pc: u64 = 0,
+    sched_done_seq: u64 = 0,
+    last_use_seq: u64 = 0,
+    reason: []const u8 = "",
+};
+
+fn emitMemLifeLine(ev: MemLifeEvent) void {
+    const ts_ns = nowNs();
+    var line_buf: [768]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.life\",\"tid\":\"mem\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"op\":\"",
+        .{ ts_ns, ev.bytes },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, ev.op) catch {
+        noteDropped();
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"id\":{d}", .{ev.id}) catch {
+        noteDropped();
+        return;
+    };
+    if (ev.gen != 0) {
+        appendFmt(&line_buf, &pos, ",\"gen\":{d}", .{ev.gen}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.ptr != 0) {
+        appendFmt(&line_buf, &pos, ",\"ptr\":{d}", .{ev.ptr}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.tag.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"tag\":\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, ev.tag) catch {
+            noteDropped();
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.pc != 0) {
+        appendFmt(&line_buf, &pos, ",\"pc\":{d}", .{ev.pc}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.sched_done_seq != 0 or ev.last_use_seq != 0) {
+        appendFmt(
+            &line_buf,
+            &pos,
+            ",\"sched_done_seq\":{d},\"last_use_seq\":{d}",
+            .{ ev.sched_done_seq, ev.last_use_seq },
+        ) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.reason.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"reason\":\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, ev.reason) catch {
+            noteDropped();
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
+        noteDropped();
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
+/// Record a lifecycle event (`lane: "mem"`, `event: "mem.life"`) when `SUSHI_TIMELINE_MEM=1` is active.
+pub fn recordMemLife(ev: MemLifeEvent) void {
+    if (!memTraceEnabled()) return;
+    emitMemLifeLine(ev);
+}
+
+/// Record a `SUSHI_MEM_GUARD=1` runtime memory safety fault (`op: "guard_fault"`).
+/// Increments `guardFaultCount()`, emits a `mem.life` record if timeline tracing is active,
+/// and logs a stderr warning with the caller PC and sequence state without corrupting memory.
+pub noinline fn recordGuardFault(
+    reason: []const u8,
+    tag: []const u8,
+    id: u64,
+    gen: u32,
+    ptr: u64,
+    bytes: u64,
+    pc: u64,
+    sched_done_seq: u64,
+    last_use_seq: u64,
+) void {
+    noteGuardFault();
+    if (enabled()) {
+        emitMemLifeLine(.{
+            .op = "guard_fault",
+            .id = id,
+            .gen = gen,
+            .ptr = ptr,
+            .bytes = bytes,
+            .tag = tag,
+            .pc = pc,
+            .sched_done_seq = sched_done_seq,
+            .last_use_seq = last_use_seq,
+            .reason = reason,
+        });
+    }
+    log.warn(
+        "[mem-guard] FAULT reason={s} tag={s} id=0x{x} gen={d} ptr=0x{x} bytes={d} pc=0x{x} sched_done={d} last_use={d}\n",
+        .{ reason, tag, id, gen, ptr, bytes, pc, sched_done_seq, last_use_seq },
+    );
 }
 
 // ── Opt-in in-process arm64 Mach CPU stack sampler (`SUSHI_TIMELINE_CPU_SAMPLE_US`) ──
@@ -1487,6 +1875,7 @@ pub fn closeForTest() void {
     }
     state.store(1, .release);
     dispatch_state.store(1, .release);
+    mem_state.store(1, .release);
 }
 
 pub fn setDispatchForTest(granularity: ?u8) void {
@@ -1498,6 +1887,36 @@ pub fn setDispatchForTest(granularity: ?u8) void {
     }
     const val: u8 = if (granularity) |g| (if (g == 0) 2 else 3) else 1;
     dispatch_state.store(val, .release);
+}
+
+pub fn setMemTraceForTest(on: bool) void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(setMemTraceForTest);
+        return uc.callTyped("sushi_cooler_test_tl_set_mem_trace_" ++ uc.abiSigHex(Fn), Fn, .{on});
+    }
+    mem_state.store(if (on) 2 else 1, .release);
+}
+
+pub fn setMemGuardForTest(on: bool) void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(setMemGuardForTest);
+        return uc.callTyped("sushi_cooler_test_tl_set_mem_guard_" ++ uc.abiSigHex(Fn), Fn, .{on});
+    }
+    mem_guard_state.store(if (on) 2 else 1, .release);
+}
+
+pub fn resetGuardFaultCountForTest() void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(resetGuardFaultCountForTest);
+        return uc.callTyped("sushi_cooler_test_tl_reset_guard_faults_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    guard_faults.store(0, .release);
 }
 
 test "timeline_trace emits valid sushi.timeline.v1 JSONL across gpu, cpu, and ssd lanes" {
@@ -1966,4 +2385,177 @@ test "timeline_trace bento encoder hooks emit valid sushi.timeline.v1 JSONL and 
         lines += 1;
     }
     try t.expectEqual(@as(usize, 6), lines);
+}
+
+test "timeline_trace enriched mem.snapshot and SUSHI_TIMELINE_MEM mem.life emit valid JSONL" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/mem_life.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    try openPathForTest(full);
+    defer {
+        setMemGuardForTest(false);
+        resetGuardFaultCountForTest();
+        closeForTest();
+    }
+
+    // With mem trace OFF, recordMemLife must be a strict no-op.
+    setMemTraceForTest(false);
+    try t.expect(!memTraceEnabled());
+    recordMemLife(.{ .op = "alloc", .id = 1, .bytes = 4096, .tag = "pool" });
+
+    // Enriched mem.snapshot with all 28 meta fields.
+    recordMemSnapshotFull("model_ready", .{
+        .metal_alloc = 1000,
+        .ledger_committed = 2000,
+        .ledger_budget = 8000,
+        .tail_leased = 512,
+        .kv_bytes = 256,
+        .weights_pinned = 4096,
+        .weights_unpinned = 1024,
+        .pool_live = 16384,
+        .pool_free = 8192,
+        .pool_requested = 12000,
+        .pool_misses = 3,
+        .pool_allocs = 7,
+        .pool_trims = 1,
+        .arena_cap = 65536,
+        .arena_hwm = 40000,
+        .mapped_total = 32768,
+        .mapped_retired = 4096,
+        .live_arrays = 12,
+        .active_reqs = 0,
+        .parked_bytes = 2048,
+        .vision_attach = 8192,
+        .wired_limit = 1 << 30,
+    });
+
+    // Enable SUSHI_TIMELINE_MEM and emit lifecycle events + guard fault.
+    setMemTraceForTest(true);
+    try t.expect(memTraceEnabled());
+    recordMemLife(.{
+        .op = "array_new",
+        .id = 0x1000,
+        .gen = 2,
+        .ptr = 0x2000,
+        .bytes = 1024,
+        .tag = "array",
+        .pc = @returnAddress(),
+        .sched_done_seq = 5,
+        .last_use_seq = 5,
+    });
+    recordMemLife(.{
+        .op = "array_free",
+        .id = 0x1000,
+        .gen = 2,
+        .ptr = 0x2000,
+        .bytes = 1024,
+        .tag = "array",
+        .pc = @returnAddress(),
+        .sched_done_seq = 5,
+        .last_use_seq = 5,
+    });
+    resetGuardFaultCountForTest();
+    setMemGuardForTest(true);
+    recordGuardFault("double_free", "array", 0x1000, 2, 0x2000, 1024, @returnAddress(), 5, 6);
+    try t.expectEqual(@as(u64, 1), guardFaultCount());
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "mem_life.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expectEqualStrings("mem", obj.get("lane").?.string);
+        const ev = obj.get("event").?.string;
+        const meta = obj.get("meta").?.object;
+        if (lines == 0) {
+            try t.expectEqualStrings("mem.snapshot", ev);
+            try t.expectEqualStrings("model_ready", meta.get("tag").?.string);
+            inline for (.{
+                "phys_footprint", "metal_alloc",      "ledger_committed", "ledger_budget",
+                "tail_leased",    "kv_bytes",         "weights_pinned",   "weights_unpinned",
+                "pool_live",      "pool_free",        "pool_requested",   "pool_misses",
+                "pool_allocs",    "pool_trims",       "arena_cap",        "arena_hwm",
+                "mapped_total",   "mapped_retired",   "live_arrays",      "open_fds",
+                "mach_ports",     "active_reqs",      "parked_bytes",     "vision_attach",
+                "rss_bytes",      "compressed_bytes", "wired_limit",
+            }) |field| {
+                try t.expect(meta.get(field) != null);
+            }
+            if (comptime builtin.os.tag == .macos) {
+                try t.expect(meta.get("phys_footprint").?.integer > 0);
+                try t.expect(meta.get("rss_bytes").?.integer > 0);
+                try t.expect(meta.get("open_fds").?.integer > 0);
+                try t.expect(meta.get("mach_ports").?.integer > 0);
+            }
+            try t.expectEqual(@as(i64, 16384), meta.get("pool_live").?.integer);
+            try t.expectEqual(@as(i64, 12000), meta.get("pool_requested").?.integer);
+            try t.expectEqual(@as(i64, 40000), meta.get("arena_hwm").?.integer);
+            try t.expectEqual(@as(i64, 4096), meta.get("mapped_retired").?.integer);
+            try t.expectEqual(@as(i64, 12), meta.get("live_arrays").?.integer);
+        } else if (lines == 1) {
+            try t.expectEqualStrings("mem.life", ev);
+            try t.expectEqualStrings("array_new", meta.get("op").?.string);
+            try t.expectEqualStrings("array", meta.get("tag").?.string);
+            try t.expectEqual(@as(i64, 2), meta.get("gen").?.integer);
+        } else if (lines == 2) {
+            try t.expectEqualStrings("mem.life", ev);
+            try t.expectEqualStrings("array_free", meta.get("op").?.string);
+        } else if (lines == 3) {
+            try t.expectEqualStrings("mem.life", ev);
+            try t.expectEqualStrings("guard_fault", meta.get("op").?.string);
+            try t.expectEqualStrings("double_free", meta.get("reason").?.string);
+            try t.expectEqual(@as(i64, 5), meta.get("sched_done_seq").?.integer);
+            try t.expectEqual(@as(i64, 6), meta.get("last_use_seq").?.integer);
+        }
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 4), lines);
+}
+
+test "timeline_trace processMachPortCount and processOpenFds have zero Mach port or VM leaks" {
+    if (comptime builtin.os.tag != .macos) return;
+    const t = std.testing;
+    // Warm up once so any first-call dyld/malloc lazily-initialized state settles.
+    const warm_ports = processMachPortCount();
+    const warm_fds = processOpenFds();
+    try t.expect(warm_ports > 0);
+    try t.expect(warm_fds > 0);
+
+    const before_ports = processMachPortCount();
+    const before_vm = processVmStats();
+    const before_fds = processOpenFds();
+
+    var i: usize = 0;
+    while (i < 128) : (i += 1) {
+        const p = processMachPortCount();
+        const f = processOpenFds();
+        try t.expect(p > 0);
+        try t.expect(f > 0);
+    }
+
+    const after_ports = processMachPortCount();
+    const after_vm = processVmStats();
+    const after_fds = processOpenFds();
+
+    // 128 calls must not leak 128 Mach ports, 128 FDs, or 128 VM pages (allow tiny +/-4 jitter from OS/runtime).
+    try t.expect(after_ports <= before_ports + 4);
+    try t.expect(after_fds <= before_fds + 2);
+    // 128 leaked VM arrays (each >= 1 page = 16 KiB) would add >= 2 MiB; verify footprint stays flat (< 512 KiB).
+    try t.expect(after_vm.phys_footprint <= before_vm.phys_footprint + (512 * 1024));
 }

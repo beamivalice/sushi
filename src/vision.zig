@@ -8,6 +8,7 @@ const arch_media = @import("arch/media.zig");
 const vision_emb_cache = @import("vision_emb_cache.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
+const timeline = @import("timeline_trace.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -172,6 +173,7 @@ pub const VisionEncoder = struct {
                 hooks.attach_calls += 1;
                 dyn.ledger_reserved = reserved_ledger;
                 dyn.attached.store(true, .release);
+                emitVisionMemEvents("vision_attach", "alloc", dyn, dyn.attach_bytes, @returnAddress());
                 return;
             }
         }
@@ -181,8 +183,33 @@ pub const VisionEncoder = struct {
         self.s = tower.ownStream() orelse mlx.engine.stream();
         dyn.ledger_reserved = reserved_ledger;
         dyn.attached.store(true, .release);
+        emitVisionMemEvents("vision_attach", "alloc", dyn, dyn.attach_bytes, @returnAddress());
         const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
         log.info("[vision] dynamic tower attached ({d} MB) in {d} ms\n", .{ dyn.attach_bytes >> 20, ms });
+    }
+
+    fn emitVisionMemEvents(snap_tag: []const u8, life_op: []const u8, dyn: *const Dynamic, vision_bytes: u64, pc: usize) void {
+        if (timeline.memTraceEnabled()) {
+            timeline.recordMemLife(.{
+                .op = life_op,
+                .id = @intFromPtr(dyn),
+                .bytes = dyn.attach_bytes,
+                .tag = "vision_tower",
+                .pc = pc,
+            });
+        }
+        if (timeline.enabled()) {
+            var extra: timeline.MemSnapshotExtra = .{ .vision_attach = vision_bytes };
+            if (dyn.config.static_ledger) |l| {
+                const snap = l.snapshot();
+                extra.ledger_committed = snap.committed;
+                extra.ledger_budget = snap.budget;
+                extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+                extra.parked_bytes = snap.of(.parked);
+                if (extra.vision_attach == 0) extra.vision_attach = snap.of(.vision_attach);
+            }
+            timeline.recordMemSnapshotFull(snap_tag, extra);
+        }
     }
 
     /// Deterministic zero-leak teardown of a dynamically attached tower:
@@ -213,6 +240,7 @@ pub const VisionEncoder = struct {
                         l.publish();
                     }
                 }
+                emitVisionMemEvents("vision_detach", "unmap", dyn, 0, @returnAddress());
                 return;
             }
         }
@@ -238,6 +266,7 @@ pub const VisionEncoder = struct {
             }
         }
         if (had_tower) {
+            emitVisionMemEvents("vision_detach", "unmap", dyn, 0, @returnAddress());
             log.info("[vision] dynamic tower detached ({d} MB freed)\n", .{dyn.attach_bytes >> 20});
         }
     }

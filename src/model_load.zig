@@ -39,6 +39,7 @@ const model_settings = @import("model_settings.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
+const timeline = @import("timeline_trace.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const disk_placement = @import("disk_placement_client.zig");
 const err_name = @import("err_name.zig");
@@ -1086,6 +1087,21 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         control_plane.publishHotCacheResidency(sch.residencyTarget());
     }
     load_clock.end();
+    if (timeline.enabled()) {
+        var extra: timeline.MemSnapshotExtra = .{
+            .metal_alloc = metal.allocatedBytes(),
+            .active_reqs = 0,
+        };
+        if (params.config.static_ledger) |l| {
+            const snap = l.snapshot();
+            extra.ledger_committed = snap.committed;
+            extra.ledger_budget = snap.budget;
+            extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+            extra.parked_bytes = snap.of(.parked);
+            extra.vision_attach = snap.of(.vision_attach);
+        }
+        timeline.recordMemSnapshotFull("model_ready", extra);
+    }
     {
         var line_buf: [512]u8 = undefined;
         log.info("{s}\n", .{load_clock.line(&line_buf, &load_clock.shared().load)});

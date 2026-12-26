@@ -11,6 +11,7 @@ const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
+const timeline = @import("../timeline_trace.zig");
 const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const pass_mod = @import("pass.zig");
@@ -110,6 +111,10 @@ pub const PeakTracker = struct {
     /// state it writes): stored where they change, a relaxed store each, so a launch takes no lock for them.
     pool_total: std.atomic.Value(u64) = .init(0),
     pool_unused: std.atomic.Value(u64) = .init(0),
+    pool_requested: std.atomic.Value(u64) = .init(0),
+    pool_misses: std.atomic.Value(u64) = .init(0),
+    pool_allocs: std.atomic.Value(u64) = .init(0),
+    pool_trims: std.atomic.Value(u64) = .init(0),
     pool_peaks: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
     held_peaks: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
     peak_trace_env: ?bool = null,
@@ -123,6 +128,22 @@ pub const PeakTracker = struct {
 
     pub fn poolFree(self: *const PeakTracker) u64 {
         return self.pool_unused.load(.monotonic);
+    }
+
+    pub fn poolRequested(self: *const PeakTracker) u64 {
+        return self.pool_requested.load(.monotonic);
+    }
+
+    pub fn poolMisses(self: *const PeakTracker) u64 {
+        return self.pool_misses.load(.monotonic);
+    }
+
+    pub fn poolAllocs(self: *const PeakTracker) u64 {
+        return self.pool_allocs.load(.monotonic);
+    }
+
+    pub fn poolTrims(self: *const PeakTracker) u64 {
+        return self.pool_trims.load(.monotonic);
     }
 
     pub fn poolPeak(self: *const PeakTracker, which: Peak) u64 {
@@ -147,6 +168,10 @@ pub const PeakTracker = struct {
     pub fn publishPool(self: *PeakTracker, stats: *const Stats) void {
         self.pool_total.store(stats.pool_bytes, .monotonic);
         self.pool_unused.store(stats.pool_free, .monotonic);
+        self.pool_requested.store(stats.pool_asked, .monotonic);
+        self.pool_misses.store(stats.pool_misses, .monotonic);
+        self.pool_allocs.store(stats.pool_allocs, .monotonic);
+        self.pool_trims.store(stats.pool_trims, .monotonic);
         const in_use = stats.pool_bytes - stats.pool_free;
         for (&self.pool_peaks) |*peak| if (in_use > peak.load(.monotonic)) peak.store(in_use, .monotonic);
         for (&self.held_peaks) |*peak| if (stats.pool_bytes > peak.load(.monotonic)) peak.store(stats.pool_bytes, .monotonic);
@@ -256,6 +281,28 @@ pub const Pool = struct {
         if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
 
+    /// Opt-in `SUSHI_MEM_GUARD=1` GPU async UAF check on pool buffer reuse.
+    /// Returns `true` when safe, `false` when a premature reuse (`for_host` while GPU still uses `store`,
+    /// or re-binding inside the same open pass) was detected and logged as a `guard_fault`.
+    pub fn checkPoolReuseGuard(store: *const Store, for_host: bool, sched: *const Scheduler, pc: usize) bool {
+        if (!timeline.memGuardEnabled()) return true;
+        if ((for_host and store.seq > sched.done) or (store.seq == sched.seq and sched.pass != null)) {
+            timeline.recordGuardFault(
+                "gpu_async_uaf",
+                "pool",
+                @intFromPtr(store),
+                store.gen,
+                @intFromPtr(store.ptr),
+                store.len,
+                pc,
+                sched.done,
+                store.seq,
+            );
+            return false;
+        }
+        return true;
+    }
+
     /// A store of at least `len` bytes from the pool, never one the open pass binds. `for_host` asks for one no
     /// submitted pass still binds either, since the host is about to write it. A new buffer stays inside the budget:
     /// free buffers go to make room, and with none left the op is refused.
@@ -330,8 +377,26 @@ pub const Pool = struct {
             store.refs = 1;
             store.len = len;
             store.known_zero = false;
+            store.guard_freed = false;
+            store.gen +%= 1;
+            if (store.gen == 0) store.gen = 1;
             store.rdma = .{};
+            _ = checkPoolReuseGuard(store, for_host, sched, @returnAddress());
+            env.stats.pool_allocs += 1;
             env.stats.pool_asked += len;
+            if (timeline.memTraceEnabled()) {
+                timeline.recordMemLife(.{
+                    .op = "reuse",
+                    .id = @intFromPtr(store),
+                    .gen = store.gen,
+                    .ptr = @intFromPtr(store.ptr),
+                    .bytes = bytes,
+                    .tag = "pool",
+                    .pc = @returnAddress(),
+                    .sched_done_seq = sched.done,
+                    .last_use_seq = if (for_host or (store.seq == sched.seq and sched.pass != null)) store.seq else 0,
+                });
+            }
             if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
             peaks.publishPool(env.stats);
             return store;
@@ -339,13 +404,28 @@ pub const Pool = struct {
         const buffer = try env.dev.alloc(bytes);
         errdefer buffer.release();
         const store = gpa.create(Store) catch return error.OutOfMemory;
-        store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) }, .known_zero = true };
+        store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) }, .known_zero = true, .gen = 1 };
         if (comptime build_options.test_seams) if (poison_byte) |b| {
             @memset(store.ptr[0..bytes], b);
             store.known_zero = false;
         };
         env.stats.pool_bytes += bytes;
+        env.stats.pool_misses += 1;
+        env.stats.pool_allocs += 1;
         env.stats.pool_asked += len;
+        if (timeline.memTraceEnabled()) {
+            timeline.recordMemLife(.{
+                .op = "alloc",
+                .id = @intFromPtr(store),
+                .gen = store.gen,
+                .ptr = @intFromPtr(store.ptr),
+                .bytes = bytes,
+                .tag = "pool",
+                .pc = @returnAddress(),
+                .sched_done_seq = sched.done,
+                .last_use_seq = 0,
+            });
+        }
         if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
         peaks.publishPool(env.stats);
         return store;
@@ -452,6 +532,22 @@ pub const Pool = struct {
                 }
                 _ = list.swapRemove(at);
                 _ = sched.writers.remove(store);
+                if (timeline.memGuardEnabled() and store.seq > sched.done) {
+                    timeline.recordGuardFault("gpu_async_uaf", "pool", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), classBytes(class), @returnAddress(), sched.done, store.seq);
+                }
+                if (timeline.memTraceEnabled()) {
+                    timeline.recordMemLife(.{
+                        .op = "free",
+                        .id = @intFromPtr(store),
+                        .gen = store.gen,
+                        .ptr = @intFromPtr(store.ptr),
+                        .bytes = classBytes(class),
+                        .tag = "pool",
+                        .pc = @returnAddress(),
+                        .sched_done_seq = sched.done,
+                        .last_use_seq = store.seq,
+                    });
+                }
                 store.buffer.release();
                 gpa.destroy(store);
                 stats.pool_bytes -= classBytes(class);
@@ -485,6 +581,19 @@ pub const Pool = struct {
         env.stats.pool_asked -= store.len;
         if (self.free[class].append(gpa, store)) |_| {
             env.stats.pool_free += classBytes(class);
+            if (timeline.memTraceEnabled()) {
+                timeline.recordMemLife(.{
+                    .op = "retire",
+                    .id = @intFromPtr(store),
+                    .gen = store.gen,
+                    .ptr = @intFromPtr(store.ptr),
+                    .bytes = classBytes(class),
+                    .tag = "pool",
+                    .pc = @returnAddress(),
+                    .sched_done_seq = sched.done,
+                    .last_use_seq = store.seq,
+                });
+            }
             if (store.seq == sched.seq and sched.pass != null) sched.pass_freed += classBytes(class);
             if (free_cap) |cap| if (env.stats.pool_free > cap) {
                 _ = self.evict(env.stats.pool_bytes - (env.stats.pool_free - cap), sched, env.rdma_cfg, env.stats, peaks);
@@ -504,6 +613,19 @@ pub const Pool = struct {
                 return;
             }
             _ = sched.writers.remove(store);
+            if (timeline.memTraceEnabled()) {
+                timeline.recordMemLife(.{
+                    .op = "free",
+                    .id = @intFromPtr(store),
+                    .gen = store.gen,
+                    .ptr = @intFromPtr(store.ptr),
+                    .bytes = classBytes(class),
+                    .tag = "pool",
+                    .pc = @returnAddress(),
+                    .sched_done_seq = sched.done,
+                    .last_use_seq = store.seq,
+                });
+            }
             store.buffer.release();
             env.stats.pool_bytes -= classBytes(class);
             gpa.destroy(store);
@@ -513,6 +635,7 @@ pub const Pool = struct {
 
     /// Releases every free buffer no pass still binds; the budget stays as it was.
     pub fn trim(self: *Pool, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) void {
+        stats.pool_trims += 1;
         const limit = self.pool_limit;
         _ = self.evict(0, sched, rdma_cfg, stats, peaks);
         self.pool_limit = limit;
@@ -521,6 +644,7 @@ pub const Pool = struct {
     /// Non-blocking: evicts already-finished idle pool buffers (largest size classes first) until `pool_free <= cap`.
     pub fn trimFreeAbove(self: *Pool, cap: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) void {
         if (stats.pool_free <= cap) return;
+        stats.pool_trims += 1;
         const excess = stats.pool_free - cap;
         _ = self.evict(stats.pool_bytes -| excess, sched, rdma_cfg, stats, peaks);
     }

@@ -18,6 +18,7 @@ const split = @import("../unit_split.zig");
 const billing_call = @import("../billing/engine_call.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
+const timeline = @import("../timeline_trace.zig");
 const metrics_mod = @import("../metrics.zig");
 const mlx = @import("../tensor.zig");
 const model_mod = @import("../model.zig");
@@ -818,10 +819,26 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     // Company still decoding (or prefilling) re-allocates the pool on its next tick: only the last finisher returns it.
     // Carry deferred return flags on `sch` so if a later finisher does not itself set `returns_pool` (multi-model,
     // cancelled/errored, or abandoned), the deferred return still runs when live work drains to zero.
-    deinitSlotsReturningPoolDeferred(slots, liveWorkCount(sch) > 0, &sch.deferred_mlx_pool_return, &sch.deferred_engine_pool_trim);
+    const active_after = liveWorkCount(sch);
+    deinitSlotsReturningPoolDeferred(slots, active_after > 0, &sch.deferred_mlx_pool_return, &sch.deferred_engine_pool_trim);
     for (models[0..n]) |c| arch_handle.rest(c);
     for (extra.items) |c| arch_handle.rest(c);
     if (overflow_rest_cfg) |c| arch_handle.rest(c);
+    if (active_after == 0 and timeline.enabled()) {
+        var extra_snap: timeline.MemSnapshotExtra = .{ .active_reqs = 0 };
+        const cfg_opt: ?*const ModelConfig = if (n > 0) models[0] else if (sch.current_model) |m| m.config else null;
+        if (cfg_opt) |cfg| {
+            if (cfg.static_ledger) |l| {
+                const snap = l.snapshot();
+                extra_snap.ledger_committed = snap.committed;
+                extra_snap.ledger_budget = snap.budget;
+                extra_snap.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
+                extra_snap.parked_bytes = snap.of(.parked);
+                extra_snap.vision_attach = snap.of(.vision_attach);
+            }
+        }
+        timeline.recordMemSnapshotFull("idle", extra_snap);
+    }
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     slot_admission.releaseHoldLocked(sch, freed);
@@ -1172,7 +1189,7 @@ pub fn pointRequestStamp(request_id: u64, r: anytype) ?u64 {
         mixU64(&h, if (r.seat) |st| @as(u64, st) + 1 else 0);
     }
     if (comptime @hasField(R, "kv")) {
-        mixU64(&h, @intFromEnum(r.kv.scheme));
+        mixU64(&h, @backingInt(r.kv.scheme));
         mixU64(&h, r.kv.bits);
         mixU64(&h, r.kv.group_size);
     }
