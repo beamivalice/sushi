@@ -1018,9 +1018,11 @@ pub const PrefillJob = struct {
             // Non-blocking: evict largest completed idle pool buckets (e.g. 112 MiB w16
             // pre-dequant buffers and 32 MiB growing DSA [tile, n] score buckets) past a
             // bounded free cap so wired GPU memory stays flat across 92K+ prefills.
-            // Wide off-ledger chunks (>=64 rows) already trim per layer to `layerPoolKeepBytes`.
+            // Wide off-ledger chunks (>=64 rows) on arches that trim per layer defer to
+            // `layerPoolKeepBytes`; all other off-ledger arches retain `offledgerPoolKeepBytes`.
             const keep_opt = prefill_plan.interChunkPoolTrimCap(
                 xfm.config.static_ledger != null,
+                arch_config.fact(&xfm.config, "trims_pool_per_layer_wide"),
                 mlx.engine.offledgerPoolKeepBytes(),
                 end - self.pos,
             );
