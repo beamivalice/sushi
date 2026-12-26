@@ -989,12 +989,22 @@ fn getGemmSimdmatKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_
     };
 }
 
+/// Widest window the simdmat sorted-GEMM body serves on non-NAX GPUs.
+pub const GEMM_SIMDMAT_WINDOW_MAX_ROWS: c_int = 64;
+
+/// Window rows for a prefill GEMM: on non-NAX an out_dim multiple of 64 takes the 64-row simdmat window.
+pub fn prefillGemmWindowRows(out_dim: c_int) c_int {
+    const base = gemmWindowRows();
+    if (gemmNaxOn() or base != GEMM_WINDOW_ROWS) return base;
+    if (gemm_simdmat_force) |f| if (!f) return base;
+    if (@rem(out_dim, 64) != 0) return base;
+    return GEMM_SIMDMAT_WINDOW_MAX_ROWS;
+}
+
 /// Maps a sorted-GEMM window limit and row count to the tightest precompiled
-/// `k4_gemm_simdmat` / `_tm` `WIN` variant (`16` or `32` in `metallib_trellis_moe.zig`).
-/// `GEMM_SIMDMAT_SOURCE` drops any window with `wnlive > WIN` and caps its switch at 32 rows,
-/// so `16` is safe iff `win <= 16` or `n <= 16` (cutting EstRegs ~325->~281 and O2 stack 432B->168B).
+/// `k4_gemm_simdmat` / `_tm` `WIN` variant (`16`, `32` or `64` in `metallib_trellis_moe.zig`).
 pub fn simdmatWindowRows(n: c_int, win: c_int) c_int {
-    return if (win <= 16 or n <= 16) 16 else 32;
+    return if (win <= 16 or n <= 16) 16 else if (win > 32) GEMM_SIMDMAT_WINDOW_MAX_ROWS else 32;
 }
 
 fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 64), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
@@ -1994,7 +2004,7 @@ fn gemmSortedInto(
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     if (xsh.len != 2 or tsh.len != 4) return error.BadTrellisShape;
-    if (win <= 0 or win > GEMM_WINDOW_MAX_ROWS) return error.BadTrellisShape;
+    if (win <= 0 or win > GEMM_SIMDMAT_WINDOW_MAX_ROWS) return error.BadTrellisShape;
     const n = xsh[0];
     const in_dim = xsh[1];
     const out_dim = tsh[2] * 16;
@@ -2006,7 +2016,7 @@ fn gemmSortedInto(
     logGemmSelector(win, aligned, tab.nwin, n);
     const dec = policy_dec.effectiveForRate(rate);
     const key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n };
-    if (gemmNaxOn() and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
+    if (gemmNaxOn() and win <= GEMM_WINDOW_MAX_ROWS and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
         // The fallback below answers a NAX build or dispatch that failed, so the
         // failure's latch is ours to drop: left standing it becomes the next
         // decode tick's `TensorFailure`.
@@ -2060,6 +2070,7 @@ fn gemmSortedInto(
         logFunnel(dec, funnelReads(rate.n), rate.n, .simdmat, mlx.mlx_array_dtype(x));
         return out;
     }
+    if (win > GEMM_WINDOW_MAX_ROWS) return error.BadTrellisShape;
     const cfg = try sortedGemmCfg(&gemm_sorted_cfgs, key);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_tiles * 128, tab.nwin, 1));
     return applySortedGemm(s, try getGemmSortedKernel(dec, order), cfg, x, trellis, eids, tab, into);
@@ -3298,7 +3309,7 @@ pub fn moePrefillWithFor(
     };
     try stageEval(prep0.?, "token_prepare");
     if (stageProfileOn()) try mlx.check(mlx.mlx_array_eval(prep1.?));
-    const win = gemmWindowRows();
+    const win = if (@rem(inter, 64) == 0 and @rem(hidden, 64) == 0) prefillGemmWindowRows(inter) else gemmWindowRows();
     const optimized = (window_meta orelse (engine_gpu_meta or sorted_windows.gpuWindowPrefillOn(hidden, inter, gt[0], topk))) and aligned;
     const metadata: ?sorted_windows.GpuWindowTable = if (optimized) try sorted_windows.buildGpuWindowTable(s, sorted_slots, order_i, nslots, win, gt[0]) else null;
     defer if (metadata) |m| {
