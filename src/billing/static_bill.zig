@@ -504,9 +504,15 @@ fn visionEmbCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
 /// While a request holds `.state > 0`, queries `sched.parkedBesideLive` so single-row models (`!serves_rows` /
 /// `!serves_requests`) never double-count their live request's sole state onto `.parked`.
 pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
+    return parkedEngineBytes(entry) +| visionEmbCacheParkedBytes(entry);
+}
+
+/// The engine-resident part of `parkedBytes` (`Line.parked`): what the arch parks and the RAM tier's idle sessions,
+/// both inside the engine's active bytes. The cached vision embeddings (host RAM) are `Line.parked_host`.
+fn parkedEngineBytes(entry: *model_registry.LoadedModel) u64 {
     const live = if (entry.config) |c| if (c.static_ledger) |l| l.of(.state) > 0 else false else false;
     const arch_parked = if (live) sched.parkedBesideLive(entry) else sched.parkedStateBytes(entry);
-    return arch_parked +| hotCacheParkedBytes(entry) +| visionEmbCacheParkedBytes(entry);
+    return arch_parked +| hotCacheParkedBytes(entry);
 }
 
 /// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then cached vision
@@ -628,9 +634,9 @@ pub fn syncParked(entry: *model_registry.LoadedModel) void {
 pub fn syncParkedImpl(entry: *model_registry.LoadedModel) void {
     const config = entry.config orelse return;
     const l = config.static_ledger orelse return;
-    const now = parkedBytes(entry);
-    if (!l.setLine(.parked, now)) return;
-    l.publish();
+    const engine_changed = l.setLine(.parked, parkedEngineBytes(entry));
+    const host_changed = l.setLine(.parked_host, visionEmbCacheParkedBytes(entry));
+    if (engine_changed or host_changed) l.publish();
 }
 
 /// The request in `slot` begins its prefill on a load on the ledger: its reservation is admitted on the ledger's lines
@@ -711,7 +717,7 @@ pub fn requestEnded(slot: anytype) void {
     const l = config.static_ledger orelse return;
     const r = slot.ledger orelse return;
     slot.ledger = null;
-    const was = l.of(.parked);
+    const was = l.of(.parked) +| l.of(.parked_host);
     const remaining_state = l.of(.state) -| r.state();
     // Single-row loads (`!serves_rows` / `!serves_requests`) still hold `.state = r.state()` until `replaceLine`
     // drops it atomically below, so when the last request ends (`remaining_state == 0`), fall back to
@@ -720,12 +726,15 @@ pub fn requestEnded(slot: anytype) void {
         sched.parkedBesideLive(slot.model)
     else
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
-    const held = arch_parked +| hotCacheParkedBytes(slot.model) +| visionEmbCacheParkedBytes(slot.model);
+    const held_host = visionEmbCacheParkedBytes(slot.model);
+    const held_engine = arch_parked +| hotCacheParkedBytes(slot.model);
+    const held = held_engine +| held_host;
     if (held > r.state() +| was) {
         if (@import("build_options").test_seams) over_park_alarms_for_test += 1;
         log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
     }
-    l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
+    l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held_engine);
+    _ = l.setLine(.parked_host, held_host);
     if (r.vision_attach > 0) l.releaseVisionAttach();
     const committed = l.snapshot().committed;
     l.publish();

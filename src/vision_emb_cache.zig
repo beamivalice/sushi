@@ -7,7 +7,7 @@
 //! thread inside `vision_queue.EncodeRun` and `VisionEncoder.deinit`.
 //!
 //! On Apple Silicon unified memory, cached host bytes count toward process footprint and are
-//! accounted dynamically on `Line.parked` (`static_bill.parkedBytes`) so text-only workloads pay
+//! accounted dynamically on `Line.parked_host` (`static_bill.parkedBytes`) so text-only workloads pay
 //! 0 bytes while vision workloads stay bounded and evictable under admission or donor pressure.
 
 const std = @import("std");

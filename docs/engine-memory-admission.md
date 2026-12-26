@@ -146,7 +146,7 @@ Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills
   - Fits after freeing `.parked + .state + .media` while `.state > 0` -> `.wait` (scheduler holds pending via `holdBillProtecting`).
   - Otherwise -> `.refuse` (connection-thread `static_bill.check` returns 400 naming `roomAfter(.running)`, maximum fitting context, and `fitting_max_tokens`).
 - **Inference-thread admission (`admitProtecting`)**: syncs `.parked`, evaluates `decide`, runs `releaseParked` + `postReleaseRefusal` if needed, reserves atomically (`reserveMany`), and checks `ledger.freeRamBelowNeed(free_ram, total)` as an **advisory warning only** (never refuses an in-budget request, since macOS compresses/swaps idle apps). Static-ledger loads never run the legacy evict-to-admit pass or unload other models during request admission.
-- **Request end (`requestEnded`)**: after `scheduler.releaseRequestState` frees GPU state and trims Cooler's pool (`restCap = 0`), `requestEnded` atomically drops `.state` + `.media` and updates `.parked` in one `Ledger.replaceLine` step, logging an error if parked bytes exceed `r.state() + previous_parked`.
+- **Request end (`requestEnded`)**: after `scheduler.releaseRequestState` frees GPU state and trims Cooler's pool (`restCap = 0`), `requestEnded` atomically drops `.state` + `.media` and updates `.parked` (and `.parked_host`) in one `Ledger.replaceLine` step, logging an error if parked bytes exceed `r.state() + previous_parked`.
 
 ### Multi-model residency & donor ceding (`src/billing/residency.zig`, `cooler_lifecycle.zig`)
 

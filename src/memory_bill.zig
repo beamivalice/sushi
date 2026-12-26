@@ -83,6 +83,8 @@ pub const Options = struct {
     arch: arch_memory_bill.Options = .{},
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
+    /// Raw `--ssm-checkpoint-stride` the offline bill prices restore points at (the serve default).
+    ssm_checkpoint_stride: u32 = server_state.SSM_CHECKPOINT_STRIDE_DEFAULT,
 };
 
 pub const ParseResult = union(enum) {
@@ -641,6 +643,7 @@ pub fn billingEnvFor(opts: Options, machine: MachineProfile, resolve_env: settin
         .vision_bf16 = opts.vision_bf16,
         .margin_bytes = machine.margin.bytes,
         .resolve_env = resolve_env,
+        .ssm_checkpoint_stride = opts.ssm_checkpoint_stride,
     };
 }
 
@@ -1564,7 +1567,7 @@ pub fn compute(
     report.max_concurrent = @max(1, config.max_concurrent);
     report.kv_offload_active = config.kv_offload_active;
     report.kv_offload_slab_bytes = config.kv_offload_slab_bytes;
-    report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBill(&config) else 0;
+    report.host_restore_points_bytes = if (is_ledger) bills_policy.heldPointsBillEnv(&config, billing_env) else 0;
     report.host_overhead_bytes = if (is_ledger) bills_policy.hostOverheadBytes(&config) else 0;
     report.vision_encode_bytes = if (vision_on) arch_media.largestImageEncodeBytes(&config) else 0;
 

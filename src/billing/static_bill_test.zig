@@ -561,7 +561,7 @@ test "M-01: modelHostBill, ledgerBesideLoadBytesFor, open, and seal match 1:1 wi
     }
 }
 
-test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, evicts on admission/donor cede, and triggers 0 over-park alarms" {
+test "M-02: VisionEmbCache accounts live bytes on Line.parked_host, clamps to room, evicts on admission/donor cede, and triggers 0 over-park alarms" {
     const vision_emb_cache = @import("../vision_emb_cache.zig");
     const media_types = @import("../media_types.zig");
     const a = testing.allocator;
@@ -604,9 +604,9 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     // 1. Text-only / empty cache: 0 bytes on Line.parked.
     try testing.expectEqual(@as(u64, 0), static_bill.parkedBytes(&lm));
     static_bill.syncParked(&lm);
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked_host));
 
-    // 2. Populating 3 x 20 MiB = 60 MiB in VisionEmbCache bills 60 MiB on Line.parked (committed = 160 MiB).
+    // 2. Populating 3 x 20 MiB = 60 MiB in VisionEmbCache bills 60 MiB on Line.parked_host (committed = 160 MiB).
     const payload = try a.alloc(u8, 20 * mb);
     defer a.free(payload);
     @memset(payload, 0xab);
@@ -620,7 +620,7 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     ve.emb_cache.putCopyWithinRoom(k3, 4, 4, 1, payload, l.room());
     static_bill.syncParked(&lm);
     try testing.expectEqual(@as(u64, 60 * mb), static_bill.parkedBytes(&lm));
-    try testing.expectEqual(@as(u64, 60 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 60 * mb), l.of(.parked_host));
     try testing.expectEqual(@as(u64, 160 * mb), l.committed());
 
     // 3. Admission needing 70 MiB sees 40 MiB free + 60 MiB parked -> evicts >= 30 MiB (2 entries = 40 MiB) from VisionEmbCache!
@@ -669,7 +669,7 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     var slot = DummySlot{ .model = &lm, .full_prompt = &prompt, .max_tokens = 0 };
     try static_bill.admit(&slot);
     try testing.expectEqual(@as(u64, 20 * mb), ve.emb_cache.total_bytes);
-    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked_host));
     try testing.expectEqual(@as(u64, 190 * mb), l.committed());
     try testing.expect(l.committed() <= l.budget());
 
@@ -688,7 +688,7 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     const alarms_before = static_bill.over_park_alarms_for_test;
     static_bill.requestEnded(&slot);
     try testing.expectEqual(alarms_before, static_bill.over_park_alarms_for_test);
-    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked_host));
     try testing.expectEqual(@as(u64, 120 * mb), l.committed());
 
     // 6. Donor ceding (`cedeFromDonor`) flushes VisionEmbCache above floor when idle room alone is insufficient.
@@ -697,12 +697,12 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     const k5 = vision_emb_cache.keyEncoded(4, 4, "img-5");
     ve.emb_cache.putCopyWithinRoom(k5, 4, 4, 1, payload, l.room());
     static_bill.syncParked(&lm);
-    try testing.expectEqual(@as(u64, 40 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 40 * mb), l.of(.parked_host));
     const cede = static_bill.cedeFromDonor(&lm, 75 * mb, &.{});
     try testing.expect(cede.flushed);
     try testing.expectEqual(@as(u64, 75 * mb), cede.given);
     try testing.expectEqual(@as(u64, 20 * mb), ve.emb_cache.total_bytes);
-    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
+    try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked_host));
     l.restoreCeded(cede.given);
 }
 
@@ -800,4 +800,38 @@ test "billing: explicit ablated bool replaces pricing_ablation_tls and BillingEn
     try testing.expectEqual(@as(u32, 2048), b.max);
     const expected_beside = 256 * mb + bills_policy.heldPointsBill(&dense_cfg) + bills_policy.hostOverheadBytes(&dense_cfg) + 128 * mb;
     try testing.expectEqual(expected_beside, bills_ledger.ledgerBesideLoadBytesForEnv(&dense_cfg, 128 * mb, env));
+}
+
+test "static bill: cached host vision embeddings sit on parked_host and never shrink the promised GPU reading" {
+    const cache = @import("../vision_emb_cache.zig");
+    const gpu = @import("../gpu_mem.zig");
+    const promised = @import("machine.zig").promisedActive;
+    const saved = gpu.shared().active_bytes_override;
+    defer gpu.shared().active_bytes_override = saved;
+    gpu.shared().active_bytes_override = 4096;
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(8192);
+    try l.reserve(.weights, 4096, null);
+    l.sealFloor(4096, 1, 32, 4097);
+    l.holdWhole(4096);
+    var cfg = ModelConfig{ .static_ledger = &l, .has_vision = true };
+    var ve = @import("../media_types.zig").VisionEncoder{
+        .allocator = testing.allocator,
+        .s = .{ .ctx = null },
+        .emb_cache = cache.VisionEmbCache.init(testing.allocator, 4096),
+    };
+    defer ve.emb_cache.deinit();
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.prefix_cache = null;
+    lm.vision_encoder = &ve;
+    const before = promised(4096, null);
+    ve.emb_cache.putCopyWithinRoom(cache.keyEncoded(4, 4, "img"), 4, 64, 1, &@as([1024]u8, @splat(0)), l.room());
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 1024), l.of(.parked_host));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 1024), l.snapshot().classBytes(.parked));
+    try testing.expectEqual(before, promised(4096, null));
 }

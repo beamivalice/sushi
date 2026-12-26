@@ -2550,3 +2550,57 @@ test "bill: Class.s rate-grouped prefill bills the routed INT8 gate at its actua
         try t.expect(bills_policy.prefillTransientReserve(&qwen35, 16, 1024) >= bills_policy.prefillTransientReserve(&qwen35, 16, 1023));
     }
 }
+
+test "bill env: held-points and legacy cache ask ignore ambient prefix_cache_disk_flag and ssm_checkpoint_stride" {
+    const t = testing;
+    const prefix_policy = @import("../prefix_policy.zig");
+    const saved_stride = launch_state.shared().ssm_checkpoint_stride;
+    const saved_disk = launch_state.shared().prefix_cache_disk_flag;
+    const saved_mem = launch_state.shared().prefix_cache_mem_flag;
+    defer {
+        launch_state.shared().ssm_checkpoint_stride = saved_stride;
+        launch_state.shared().prefix_cache_disk_flag = saved_disk;
+        launch_state.shared().prefix_cache_mem_flag = saved_mem;
+    }
+
+    // 1. `ledgerBesideLoadBytesForEnv` calls `heldPointsBill(config)` (reading live `prefix_cache_disk_flag` /
+    //    `ssm_checkpoint_stride`) instead of `env`, leaking live server flags into pure BillingEnv calls.
+    if (comptime @hasField(arch_registry.Tag, "qwen4")) {
+        var qcfg = fixtures.qwen4RequestTestConfig();
+        qcfg.max_concurrent = 4;
+        const env: bills_policy.BillingEnv = .{
+            .margin_bytes = 512 << 20,
+            .resolve_env = .{
+                .prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag },
+                .prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag },
+            },
+        };
+        launch_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+        launch_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+        launch_state.shared().ssm_checkpoint_stride = 8192;
+        const clean_beside = bills_ledger.ledgerBesideLoadBytesForEnv(&qcfg, 0, env);
+
+        // Poison ambient disk tier while `env` explicitly disables prefix cache disk.
+        launch_state.shared().prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+        const poisoned_beside = bills_ledger.ledgerBesideLoadBytesForEnv(&qcfg, 0, env);
+        try t.expectEqual(clean_beside, poisoned_beside);
+    }
+
+    // 2. `legacyPrefixCacheAskEnv` reads ambient `launch_state.shared().ssm_checkpoint_stride`:
+    //    when ambient stride is 0, it collapses to 0 even when `env` enables RAM prefix cache.
+    {
+        var cfg = fixtures.qwen4RequestTestConfig();
+        const env: bills_policy.BillingEnv = .{
+            .resolve_env = .{
+                .prefix_cache_mem_flag = prefix_policy.RamCacheAsk{ .enabled = true, .bytes = 4 << 30, .source = .flag },
+                .prefix_cache_disk_flag = prefix_policy.DiskCacheAsk{ .mode = .off, .bytes = 0, .source = .flag },
+            },
+        };
+        launch_state.shared().ssm_checkpoint_stride = 8192;
+        const clean_ask = bills_policy.legacyPrefixCacheAskEnv(&cfg, env);
+        try t.expect(clean_ask > 0);
+        launch_state.shared().ssm_checkpoint_stride = 0;
+        const poisoned_ask = bills_policy.legacyPrefixCacheAskEnv(&cfg, env);
+        try t.expectEqual(clean_ask, poisoned_ask);
+    }
+}

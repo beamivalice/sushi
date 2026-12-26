@@ -635,19 +635,13 @@ pub fn admitPendingLocked(sch: *Scheduler) usize {
     return admitPendingLockedInner(sch, true);
 }
 
+/// The one `.parked` / `.parked_host` sync (`static_bill.syncParked`): every parked byte the model holds, VisionEmbCache included.
 fn syncParked(m: *LoadedModel) void {
-    const config = m.config orelse return;
-    const l = config.static_ledger orelse return;
-    const live = l.of(.state) > 0;
-    const arch_parked = if (live) sched.parkedBesideLive(m) else sched.parkedStateBytes(m);
-    var hot_parked: u64 = 0;
-    if (m.prefix_cache) |*hc| {
-        for (hc.entries.items) |e| {
-            if (e.checkout == null) hot_parked +|= e.kv_bytes;
-        }
+    if (comptime split.call_model_load_billing_extern) {
+        billing_call.staticBillSyncParked(m);
+    } else {
+        @import("module_root").model_load_billing_backend.static_bill.syncParked(m);
     }
-    if (!l.setLine(.parked, arch_parked +| hot_parked)) return;
-    l.publish();
 }
 
 const CandSnap = struct {
@@ -836,7 +830,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
                 extra_snap.ledger_committed = snap.committed;
                 extra_snap.ledger_budget = snap.budget;
                 extra_snap.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
-                extra_snap.parked_bytes = snap.of(.parked);
+                extra_snap.parked_bytes = snap.classBytes(.parked);
                 extra_snap.vision_attach = snap.of(.vision_attach);
                 has_ledger = true;
             }
@@ -850,7 +844,8 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
                         if (e.checkout == null) hot_parked +|= e.kv_bytes;
                     }
                 }
-                extra_snap.parked_bytes = hot_parked +| sched.parkedStateBytes(m);
+                const vision_parked: u64 = if (m.vision_encoder) |v| v.emb_cache.total_bytes else 0;
+                extra_snap.parked_bytes = hot_parked +| sched.parkedStateBytes(m) +| vision_parked;
                 if (m.vision_encoder) |v| {
                     if (v.isAttached()) extra_snap.vision_attach = v.attachBytes();
                 }
@@ -1367,4 +1362,63 @@ pub fn publishLiveTokens(metrics: ?*metrics_mod.Metrics, slots: anytype) void {
 pub fn recordDrained(metrics: ?*metrics_mod.Metrics, drained: anytype) void {
     for (drained) |s| slot_outcome.recordSlotCleanup(metrics, s);
     publishLiveTokens(metrics, drained);
+}
+
+test "queue_ops: syncParked keeps VisionEmbCache bytes on the ledger (parked_host)" {
+    const testing = std.testing;
+    const vision_emb_cache = @import("../vision_emb_cache.zig");
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(4 << 30);
+    try l.reserve(.weights, 1 << 30, null);
+    l.sealFloor(1 << 30, 4096, 65536, 2 << 30);
+    l.holdWhole(1 << 30);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.static_ledger = &l;
+
+    var ve: vision_queue.VisionEncoder = .{
+        .allocator = testing.allocator,
+        .s = undefined,
+        .emb_cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 64 << 20),
+        .mode = .unloaded,
+    };
+    defer ve.emb_cache.deinit();
+
+    const cached_bytes: usize = 16 << 20;
+    const payload = try testing.allocator.alloc(u8, cached_bytes);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0x5a);
+    ve.emb_cache.putCopy(vision_emb_cache.keyEncoded(16, 16, "img-1"), 64, 4096, 1, payload);
+    try testing.expectEqual(@as(u64, cached_bytes), ve.emb_cache.total_bytes);
+
+    var model = LoadedModel{
+        .allocator = testing.allocator,
+        .id = "queue-ops-vision-parked",
+        .path = "/tmp/queue-ops-vision-parked",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = &ve,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+
+    // The cache's bytes are billed on `Line.parked_host`; `flushDeferredAndSync` (every `admitPending` flush) must
+    // keep them there, not wipe them with a sync that omits the cache.
+    _ = l.setLine(.parked_host, cached_bytes);
+    syncParked(&model);
+    try testing.expectEqual(@as(u64, cached_bytes), l.of(.parked_host));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 }

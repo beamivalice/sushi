@@ -42,7 +42,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 <a id="memory-map"></a>
 ## 3. Memory map: owners and the ledger
 
-`src/billing/ledger.zig` (pure std-only, host tier) tracks twelve `Line` owners (partitioned by `Line.class()` into `LineClass` `.model_fixed` / `.request_live` / `.parked`) under a single budget `B`, guarded by a seqlock (`Ledger.Mutable` cache-line-separated from `terms`/`context` and the atomic 32 B `PhaseSlot` encoding `Phase = union(enum) { open, sealed }`; `RequestLease` provides idempotent release):
+`src/billing/ledger.zig` (pure std-only, host tier) tracks thirteen `Line` owners (partitioned by `Line.class()` into `LineClass` `.model_fixed` / `.request_live` / `.parked`) under a single budget `B`, guarded by a seqlock (`Ledger.Mutable` cache-line-separated from `terms`/`context` and the atomic 32 B `PhaseSlot` encoding `Phase = union(enum) { open, sealed }`; `RequestLease` provides idempotent release):
 
 | Line | Owner | Committed |
 |---|---|---|
@@ -55,7 +55,8 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | `host` | Load-scoped host memory (`policy.modelHostBill`): SSD-first held restore points (`heldPointsBill`) + CPU Engram/N-gram host tables (`actualOrPlannedEngramHostBytes`, `0` when mmap-only) + deterministic host overhead (`hostOverheadBytes`: `256 MiB` base + `256 MiB` if `expert_streaming`) | Seal (`ModelBill`) |
 | `margin` | Per-GPU S6 Metal driver/command-buffer margin (`machine.billMarginBytes()`: `128 MiB` on `applegpu_g17s`/`applegpu_g17d` with `> 32 GiB` RAM; `256 MiB` conservative default on `<= 32 GiB` or unmeasured GPUs) | Seal (`ModelBill`) |
 | `state` | Running requests' reserved conversation state + vision encode `Media` rows (+ ablation workspace if active) | Admission |
-| `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries + live `VisionEmbCache.total_bytes`; evictable on admission or donor cede | Request end / sync |
+| `parked` | Finished conversations' retained state (`sched.parkedStateBytes` / `parkedBesideLive`) + non-checked-out RAM prefix-cache entries (engine-resident: subtracted from `unseen`); evictable on admission or donor cede | Request end / sync |
+| `parked_host` | Live `VisionEmbCache.total_bytes` (host RAM, `LineClass.parked`: evictable and cedable like `parked`, but not in the engine's active bytes so never subtracted from `unseen`); one shared sync (`static_bill.syncParked`, also behind the scheduler's `admitPending` flush) | Vision encode / sync |
 | `media` | Running requests' decoded f32 image/video pixels (host) | Admission |
 | `vision_attach` | Dynamic vision tower weights transiently attached during image/video encoding (single-charged, released on detach) | Encode attach |
 
@@ -70,7 +71,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 
 <a id="caches"></a>
 - **Pool closure & pre-filled caches.** At `warmEnded`, Cooler sets the model's turn gate to `.refuse` (`PoolClosed`). Dynamic miss-filling caches (`trellis/side_cache.zig`, `trellis/linear.zig` input ring) refuse dry fills (`CacheFillDry`); served wide forwards scope GEMM inputs inside `trellis.linear.GemmScope`, and persistent static arrays are built before the seal.
-- **Unseen & held-budget accounting (`unseenBeside`, `heldBudgetBeside`).** Once sealed (`Ledger.holdWhole`), a ledger publishes `unseen = limit -| seen -| parked -| min(live_seen, state)` into `unseen_total` and its full `held_budget` into `held_budget_total` (kept in sync on `setBudget`/`cede`/`restore`/`letGo`) so other models' preflights and off-ledger `policy.otherModelsPromised` count every sibling ledger's full budget `B` lock-free without double-counting already-resident allocations (`live_seen`).
+- **Unseen & held-budget accounting (`unseenBeside`, `heldBudgetBeside`).** Once sealed (`Ledger.holdWhole`), a ledger publishes `unseen = limit -| seen -| parked -| min(live_seen, state)` (`.parked` only, never `.parked_host`) into `unseen_total` and its full `held_budget` into `held_budget_total` (kept in sync on `setBudget`/`cede`/`restore`/`letGo`) so other models' preflights and off-ledger `policy.otherModelsPromised` count every sibling ledger's full budget `B` lock-free without double-counting already-resident allocations (`live_seen`).
 
 <a id="recorder"></a>
 ## 4. Unified D97 recording, probing, and envelope cache

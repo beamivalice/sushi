@@ -672,12 +672,13 @@ pub const EncodeRun = struct {
         if (after_bytes == before_bytes) return;
         const cfg = config orelse return;
         const l = cfg.static_ledger orelse return;
-        const prev_parked = l.of(.parked);
+        // Host RAM: `.parked_host`, never `.parked`, so the cache does not shrink the load's GPU `unseen`.
+        const prev_parked = l.of(.parked_host);
         const next_parked = if (after_bytes >= before_bytes)
             prev_parked +| (after_bytes - before_bytes)
         else
             prev_parked -| (before_bytes - after_bytes);
-        if (l.setLine(.parked, next_parked)) l.publish();
+        if (l.setLine(.parked_host, next_parked)) l.publish();
     }
 
     fn cachePutOwned(

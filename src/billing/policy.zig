@@ -34,12 +34,15 @@ pub const BillingEnv = struct {
     vision_bf16: bool = false,
     margin_bytes: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES,
     resolve_env: settings_resolve.ResolveEnv = .{},
+    /// The launch's raw `--ssm-checkpoint-stride` (before the tier gate, `launchCheckpointStrideEnv`).
+    ssm_checkpoint_stride: u32 = launch_state.SSM_CHECKPOINT_STRIDE_DEFAULT,
 
     pub fn termsEnv(self: BillingEnv) ledger_mod.TermsEnv {
         return .{
             .ctx_size = self.ctx_size,
             .mtp_flag = self.mtp_flag,
             .mtp_head_kv_quant = self.mtp_head_kv_quant,
+            .disk_writer_permit_bytes = prefix_policy.permitForRam(self.resolve_env.total_mem_bytes orelse 0),
         };
     }
 
@@ -61,6 +64,7 @@ pub const BillingEnv = struct {
             .vision_bf16 = @import("../vision_common_types.zig").shared().vision_bf16,
             .margin_bytes = bills_machine.billMarginBytes(),
             .resolve_env = settings_resolve.ResolveEnv.fromProcess(),
+            .ssm_checkpoint_stride = launch_state.shared().ssm_checkpoint_stride,
         };
     }
 };
@@ -292,6 +296,19 @@ pub fn heldPointsBill(config: *const model_mod.ModelConfig) u64 {
     return if (budget == 0) 0 else budget +| heldPointBytes(config);
 }
 
+/// Pure `BillingEnv` variant of `heldPointsBudget`.
+pub fn heldPointsBudgetEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    if (!billingOf(config).holds_off_grid_points or launchCheckpointStrideEnv(config, env) == 0) return 0;
+    if (!ssdFirstActive(config, diskTierOnEnv(config, env), ramTierOnEnv(config, env))) return 0;
+    return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
+}
+
+/// Pure `BillingEnv` variant of `heldPointsBill`.
+pub fn heldPointsBillEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    const budget = heldPointsBudgetEnv(config, env);
+    return if (budget == 0) 0 else budget +| heldPointBytes(config);
+}
+
 /// Deterministic baseline host-RAM overhead for a static-ledger model (plan envelopes, tokenizer/BPE tables,
 /// runtime metadata, ObjC/Metal host structs; plus expert-stream index/LRU host metadata when streaming).
 /// Priced identically in both pre-load (`ledgerBesideLoadBytesFor`) and post-load (`modelHostBill`) so
@@ -333,6 +350,11 @@ pub fn diskBytesFor(config: *const model_mod.ModelConfig) u64 {
     return if (diskTierOn(config)) diskAskFor(config).bytes else 0;
 }
 
+/// Pure `BillingEnv` variant of `diskBytesFor`.
+pub fn diskBytesForEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
+    return if (diskTierOnEnv(config, env)) diskAskForEnv(config, env).bytes else 0;
+}
+
 /// SSM checkpoints feed reusable prefix tiers; 0 when both tiers are off.
 pub fn effectiveSsmCheckpointStride(stride: u32, ram_enabled: bool, disk_bytes: u64) u32 {
     if (!ram_enabled and disk_bytes == 0) return 0;
@@ -344,6 +366,11 @@ pub fn effectiveSsmCheckpointStride(stride: u32, ram_enabled: bool, disk_bytes: 
 /// checkpoints only where the walk takes them.
 pub fn launchCheckpointStride(config: *const model_mod.ModelConfig) u32 {
     return effectiveSsmCheckpointStride(launch_state.shared().ssm_checkpoint_stride, ramTierOn(config), diskBytesFor(config));
+}
+
+/// Pure `BillingEnv` variant of `launchCheckpointStride`.
+pub fn launchCheckpointStrideEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u32 {
+    return effectiveSsmCheckpointStride(env.ssm_checkpoint_stride, ramTierOnEnv(config, env), diskBytesForEnv(config, env));
 }
 
 /// Percentage of the memory-derived ceiling we actually admit as context when
@@ -584,7 +611,7 @@ pub fn legacyPrefixCacheAsk(config: *const model_mod.ModelConfig) u64 {
 pub fn legacyPrefixCacheAskEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
     if (!ramTierOnEnv(config, env)) return 0;
     const disk_bytes = if (diskTierOnEnv(config, env)) diskAskForEnv(config, env).bytes else 0;
-    const stride = effectiveSsmCheckpointStride(launch_state.shared().ssm_checkpoint_stride, true, disk_bytes);
+    const stride = effectiveSsmCheckpointStride(env.ssm_checkpoint_stride, true, disk_bytes);
     if (!shouldUseHotPrefix(config, stride > 0)) return 0;
     return ramAskBytesForEnv(config, env);
 }
@@ -2027,7 +2054,7 @@ pub fn warmChunkPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ch
 pub fn warmChunkPeakBytesEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, env: BillingEnv) u64 {
     const prefix_len: usize = @intCast(warmLongestPrompt(config, chunk) - 1);
     var peak: u64 = 0;
-    for ([_]usize{ 0, launch_state.shared().ssm_checkpoint_stride }) |stride| {
+    for ([_]usize{ 0, env.ssm_checkpoint_stride }) |stride| {
         var walk = prefill_plan.ForwardWalk.init(prefix_len, @intCast(chunk), stride, false);
         var room: trunk.Room = .{};
         while (walk.next()) |f| {
