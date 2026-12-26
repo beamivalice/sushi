@@ -99,43 +99,46 @@ pub const Slot = slot_mod.Slot;
 pub const ExecPhase = slot_mod.ExecPhase;
 pub const freeVisionArray = vision_queue.freeVisionArray;
 
+const SlotOpaque = prefix_ops.SlotOpaque;
+const SchedOpaque = prefix_ops.SchedOpaque;
+
 fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
     const Callbacks = struct {
-        fn setRestoreTier(raw: *anyopaque, tier: ?@import("cache_stats.zig").Source) void {
+        fn setRestoreTier(raw: *SlotOpaque, tier: ?@import("cache_stats.zig").Source) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.setRestoreTier(tier);
         }
-        fn takeRestoreTier(raw: *anyopaque) ?@import("cache_stats.zig").Source {
+        fn takeRestoreTier(raw: *SlotOpaque) ?@import("cache_stats.zig").Source {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.takeRestoreTier();
         }
-        fn markError(raw: *anyopaque, name: []const u8) void {
+        fn markError(raw: *SlotOpaque, name: []const u8) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.markError(name);
         }
-        fn takeDeferredFinish(raw: *anyopaque) ?DeferredFinish {
+        fn takeDeferredFinish(raw: *SlotOpaque) ?DeferredFinish {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.takeDeferredFinish();
         }
-        fn enterTerminated(raw: *anyopaque) void {
+        fn enterTerminated(raw: *SlotOpaque) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             _ = s.enterTerminated();
         }
-        fn clearCancelledPrefill(raw: *anyopaque) void {
+        fn clearCancelledPrefill(raw: *SlotOpaque) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.clearCancelledPrefill();
         }
-        fn requestResidentBytes(raw: *anyopaque) u64 {
+        fn requestResidentBytes(raw: *SlotOpaque) u64 {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return if (s.request) |*r| r.residentBytes() else 0;
         }
-        fn hasLedger(raw: *anyopaque) bool {
+        fn hasLedger(raw: *SlotOpaque) bool {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.ledger != null;
         }
     };
     return .{
-        .raw = slot,
+        .raw = @ptrCast(slot),
         .allocator = slot.allocator,
         .model = slot.model,
         .cache = &slot.cache,
@@ -175,38 +178,43 @@ fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
     };
 }
 
-fn slotPrefixViewOpaque(raw: *anyopaque) prefix_ops.PrefixSlot {
+fn slotPrefixViewOpaque(raw: *SlotOpaque) prefix_ops.PrefixSlot {
+    const slot: *Slot = @ptrCast(@alignCast(raw));
+    return slotPrefixView(slot);
+}
+
+fn slotPrefixViewAnyopaque(raw: *anyopaque) prefix_ops.PrefixSlot {
     const slot: *Slot = @ptrCast(@alignCast(raw));
     return slotPrefixView(slot);
 }
 
 pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
     const Callbacks = struct {
-        fn getDriver(raw: *anyopaque) ?*anyopaque {
+        fn getDriver(raw: *SlotOpaque) ?*anyopaque {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.prefillDriver();
         }
-        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+        fn setDriver(raw: *SlotOpaque, drv: ?*anyopaque) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.setPrefillDriver(if (drv) |p| @ptrCast(@alignCast(p)) else null);
         }
-        fn skipPrefixCache(raw: *anyopaque) bool {
+        fn skipPrefixCache(raw: *SlotOpaque) bool {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.skipPrefixCache();
         }
-        fn setSkipPrefixCache(raw: *anyopaque, skip: bool) void {
+        fn setSkipPrefixCache(raw: *SlotOpaque, skip: bool) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.setSkipPrefixCache(skip);
         }
-        fn cancelledPrefillSink(raw: *anyopaque) ?*Generator.CancelledCheckpointSink {
+        fn cancelledPrefillSink(raw: *SlotOpaque) ?*Generator.CancelledCheckpointSink {
             const s: *Slot = @ptrCast(@alignCast(raw));
             return s.cancelledPrefillSink();
         }
-        fn notePrefillProgress(raw: *anyopaque) void {
+        fn notePrefillProgress(raw: *SlotOpaque) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.notePrefillProgress();
         }
-        fn releaseVisionAttach(raw: *anyopaque) void {
+        fn releaseVisionAttach(raw: *SlotOpaque) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             const r = &(s.ledger orelse return);
             if (r.vision_attach == 0) return;
@@ -216,17 +224,17 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
             l.releaseVisionAttach();
             l.publish();
         }
-        fn pushToken(raw: *anyopaque, tok: u32) void {
+        fn pushToken(raw: *SlotOpaque, tok: u32) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.pushToken(tok);
         }
-        fn markError(raw: *anyopaque, name: []const u8) void {
+        fn markError(raw: *SlotOpaque, name: []const u8) void {
             const s: *Slot = @ptrCast(@alignCast(raw));
             s.markError(name);
         }
     };
     return .{
-        .raw = slot,
+        .raw = @ptrCast(slot),
         .allocator = slot.allocator,
         .request_id = slot.request_id,
         .model = slot.model,
@@ -285,24 +293,24 @@ pub fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
 }
 
 const PrefixBridge = struct {
-    fn closePrefill(raw: *anyopaque) void {
+    fn closePrefill(raw: *SlotOpaque) void {
         self_mod.closePrefill(@ptrCast(@alignCast(raw)));
     }
-    fn prepareCommit(raw: *anyopaque) anyerror!void {
+    fn prepareCommit(raw: *SlotOpaque) anyerror!void {
         return sched.prepareCommit(@ptrCast(@alignCast(raw)));
     }
-    fn prepareCommitLabel(raw: *anyopaque) []const u8 {
+    fn prepareCommitLabel(raw: *SlotOpaque) []const u8 {
         return sched.prepareCommitLabel(@ptrCast(@alignCast(raw)));
     }
-    fn publishLive(sch_raw: *anyopaque, slot_raw: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
+    fn publishLive(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
         sched.publishLive(@ptrCast(@alignCast(sch_raw)), @ptrCast(@alignCast(slot_raw)), hc, total_tokens);
     }
-    fn takeDecodeEndPoint(slot_raw: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?@import("mtp_plan.zig").EndPoint {
+    fn takeDecodeEndPoint(slot_raw: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?@import("mtp_plan.zig").EndPoint {
         return sched.takeDecodeEndPoint(@ptrCast(@alignCast(slot_raw)), hc, gen);
     }
     fn commitOwn(
         hc: *prefix_cache_mod.HotPrefixCache,
-        slot_raw: *anyopaque,
+        slot_raw: *SlotOpaque,
         gen_opt: ?*Generator,
         total_tokens: []const u32,
         ssm_cps: ?[]trunk.SSMCheckpoint,
@@ -310,23 +318,23 @@ const PrefixBridge = struct {
     ) bool {
         return sched.commitOwn(hc, @ptrCast(@alignCast(slot_raw)), gen_opt, total_tokens, ssm_cps, prompt_len);
     }
-    fn mtpHeadCommit(slot_raw: *anyopaque, t: *trunk.Trunk, own_rows: bool) ?sched.HeadParts {
+    fn mtpHeadCommit(slot_raw: *SlotOpaque, t: *trunk.Trunk, own_rows: bool) ?sched.HeadParts {
         return sched.mtpHeadCommit(@ptrCast(@alignCast(slot_raw)), t, own_rows);
     }
-    fn handoffHistory(slot_raw: *anyopaque, cps: []trunk.SSMCheckpoint) void {
+    fn handoffHistory(slot_raw: *SlotOpaque, cps: []trunk.SSMCheckpoint) void {
         sched.handoffHistory(@ptrCast(@alignCast(slot_raw)), cps);
     }
-    fn cancelledNeedsCheckpoints(slot_raw: *anyopaque) bool {
+    fn cancelledNeedsCheckpoints(slot_raw: *SlotOpaque) bool {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.cancelledNeedsCheckpoints(s);
     }
-    fn cancelledEntryLabel(slot_raw: *anyopaque) []const u8 {
+    fn cancelledEntryLabel(slot_raw: *SlotOpaque) []const u8 {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.cancelledEntryLabel(s);
     }
     fn writeThrough(
         hc: *prefix_cache_mod.HotPrefixCache,
-        slot_raw: *anyopaque,
+        slot_raw: *SlotOpaque,
         entry_id: *?u64,
         tokens: []const u32,
         media: prefix_cache_mod.MediaStamp,
@@ -336,14 +344,14 @@ const PrefixBridge = struct {
     ) bool {
         return sched.writeThrough(hc, @ptrCast(@alignCast(slot_raw)), entry_id, tokens, media, cps, prompt_end, s);
     }
-    fn commitsAtCull(slot_raw: *anyopaque) bool {
+    fn commitsAtCull(slot_raw: *SlotOpaque) bool {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.commitsAtCull(s);
     }
-    fn releaseState(slot_raw: *anyopaque) void {
+    fn releaseState(slot_raw: *SlotOpaque) void {
         sched.releaseState(@ptrCast(@alignCast(slot_raw)));
     }
-    fn requestEnded(slot_raw: *anyopaque) void {
+    fn requestEnded(slot_raw: *SlotOpaque) void {
         const s: *Slot = @ptrCast(@alignCast(slot_raw));
         if (comptime split.call_model_load_billing_extern) {
             mlb_call.staticBillRequestEnded(s);
@@ -361,22 +369,22 @@ const PrefixBridge = struct {
     fn syncParkedC(model: *LoadedModel) callconv(.c) void {
         syncParked(model);
     }
-    fn publishHotCacheResidency(sch_raw: *anyopaque) void {
+    fn publishHotCacheResidency(sch_raw: *SchedOpaque) void {
         Scheduler_publishHotCacheResidency(@ptrCast(@alignCast(sch_raw)));
     }
-    fn publishLiveKvResidency(sch_raw: *anyopaque) void {
+    fn publishLiveKvResidency(sch_raw: *SchedOpaque) void {
         Scheduler_publishLiveKvResidency(@ptrCast(@alignCast(sch_raw)));
     }
-    fn ranOther(sch_raw: *anyopaque) void {
+    fn ranOther(sch_raw: *SchedOpaque) void {
         Scheduler_ranOther(@ptrCast(@alignCast(sch_raw)));
     }
-    fn finishSlot(sch_raw: *anyopaque, slot_raw: *anyopaque, reason: []const u8) void {
+    fn finishSlot(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque, reason: []const u8) void {
         slot_outcome.finishSlot(@ptrCast(@alignCast(sch_raw)), @ptrCast(@alignCast(slot_raw)), reason);
     }
-    fn finishSpec(slot_raw: *anyopaque, g: *Generator) void {
+    fn finishSpec(slot_raw: *SlotOpaque, g: *Generator) void {
         slot_outcome.finishSpec(@as(*Slot, @ptrCast(@alignCast(slot_raw))), g);
     }
-    fn finishSpecAtCleanup(slot_raw: *anyopaque) void {
+    fn finishSpecAtCleanup(slot_raw: *SlotOpaque) void {
         slot_outcome.finishSpecAtCleanup(@as(*Slot, @ptrCast(@alignCast(slot_raw))));
     }
     fn resetTables(xfm: *Trunk) void {
@@ -385,10 +393,10 @@ const PrefixBridge = struct {
     fn closeRequest(cfg: *const ModelConfig) void {
         sched.closeRequest(cfg);
     }
-    fn publishModelReserved(sch_raw: *anyopaque, model: *LoadedModel) void {
+    fn publishModelReserved(sch_raw: *SchedOpaque, model: *LoadedModel) void {
         slot_admission.publishModelReserved(@ptrCast(@alignCast(sch_raw)), model);
     }
-    fn markLiveUnflushed(sch_raw: *anyopaque) void {
+    fn markLiveUnflushed(sch_raw: *SchedOpaque) void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         sch.live_unflushed.store(true, .release);
     }
@@ -425,22 +433,22 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
 };
 
 const PrefillBridge = struct {
-    fn resetForRetry(slot_raw: *anyopaque, xfm: *Trunk) void {
+    fn resetForRetry(slot_raw: *SlotOpaque, xfm: *Trunk) void {
         sched.resetForRetry(@ptrCast(@alignCast(slot_raw)), xfm);
     }
-    fn restoreTarget(slot_raw: *anyopaque, xfm: *Trunk) ?sched.RestoreTarget {
+    fn restoreTarget(slot_raw: *SlotOpaque, xfm: *Trunk) ?sched.RestoreTarget {
         return sched.restoreTarget(@ptrCast(@alignCast(slot_raw)), xfm);
     }
-    fn restorePause(slot_raw: *anyopaque, xfm: *Trunk) void {
+    fn restorePause(slot_raw: *SlotOpaque, xfm: *Trunk) void {
         sched.restorePause(@ptrCast(@alignCast(slot_raw)), xfm);
     }
-    fn restoreResume(slot_raw: *anyopaque, xfm: *Trunk) void {
+    fn restoreResume(slot_raw: *SlotOpaque, xfm: *Trunk) void {
         sched.restoreResume(@ptrCast(@alignCast(slot_raw)), xfm);
     }
-    fn restoreEnd(slot_raw: *anyopaque, xfm: *Trunk) void {
+    fn restoreEnd(slot_raw: *SlotOpaque, xfm: *Trunk) void {
         sched.restoreEnd(@ptrCast(@alignCast(slot_raw)), xfm);
     }
-    fn publishDiskStats(sch_raw: *anyopaque) void {
+    fn publishDiskStats(sch_raw: *SchedOpaque) void {
         Scheduler_publishDiskStats(@ptrCast(@alignCast(sch_raw)));
     }
     fn skippedMediaAll(deferred_raw: *anyopaque, consumed: usize) ?usize {
@@ -453,7 +461,7 @@ const PrefillBridge = struct {
     }
     fn beginMediaEncode(
         media: *anyopaque,
-        sch_raw: *anyopaque,
+        sch_raw: *SchedOpaque,
         model: *LoadedModel,
         deferred_raw: *anyopaque,
         consumed: usize,
@@ -464,7 +472,7 @@ const PrefillBridge = struct {
         const d: *const vision_queue.DeferredMedia = @ptrCast(@alignCast(deferred_raw));
         try m.begin(sch, model, d, consumed, .{ .cancel = cancel });
     }
-    fn admitStaticLedger(sch_raw: *anyopaque, slot_raw: *anyopaque) anyerror!void {
+    fn admitStaticLedger(sch_raw: *SchedOpaque, slot_raw: *SlotOpaque) anyerror!void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         const slot: *Slot = @ptrCast(@alignCast(slot_raw));
         var protect: slot_admission.EntryIdSet = .{};
@@ -480,7 +488,7 @@ const PrefillBridge = struct {
             try @import("module_root").model_load_billing_backend.static_bill.admitProtecting(slot, protect.items());
         }
     }
-    fn bindMrope(slot_raw: *anyopaque) anyerror!void {
+    fn bindMrope(slot_raw: *SlotOpaque) anyerror!void {
         const slot: *Slot = @ptrCast(@alignCast(slot_raw));
         if (slot.mrope.pos == null) {
             if (slot.deferred_media) |d| if (slot.model.config) |cfg| {
@@ -498,7 +506,7 @@ const PrefillBridge = struct {
     fn releaseGroup(xfm: *Trunk, ctx: *ForwardCtx) anyerror!void {
         return arch_state.releaseGroup(xfm, ctx);
     }
-    fn addLiveShared(allocator: std.mem.Allocator, sch_raw: *anyopaque, model: usize, exclude_raw: *anyopaque, out: *std.ArrayList(u64)) anyerror!void {
+    fn addLiveShared(allocator: std.mem.Allocator, sch_raw: *SchedOpaque, model: usize, exclude_raw: *SlotOpaque, out: *std.ArrayList(u64)) anyerror!void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         const exclude: *const Slot = @ptrCast(@alignCast(exclude_raw));
         var set: slot_admission.EntryIdSet = .{};
@@ -508,7 +516,7 @@ const PrefillBridge = struct {
             if (std.mem.indexOfScalar(u64, out.items, id) == null) try out.append(allocator, id);
         }
     }
-    fn addLive(allocator: std.mem.Allocator, sch_raw: *anyopaque, model: usize, out: *std.ArrayList(u64)) anyerror!void {
+    fn addLive(allocator: std.mem.Allocator, sch_raw: *SchedOpaque, model: usize, out: *std.ArrayList(u64)) anyerror!void {
         const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
         var set: slot_admission.EntryIdSet = .{};
         defer set.deinit(allocator);
@@ -523,7 +531,7 @@ const PrefillBridge = struct {
     fn fewerCheckpointsToAdmit(cap: u32, ctx: ?*anyopaque, fits: *const fn (?*anyopaque, u32) bool) ?u32 {
         return slot_admission.fewerCheckpointsToAdmit(cap, ctx, fits);
     }
-    fn logCheckpointsKept(slot_raw: *anyopaque, kept: u32, cp_max: u32) void {
+    fn logCheckpointsKept(slot_raw: *SlotOpaque, kept: u32, cp_max: u32) void {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         sched.logCheckpointsKept(s, kept, cp_max);
     }
@@ -553,17 +561,17 @@ const PrefillBridge = struct {
     fn adaptiveChunkWidthFor(admission: services_mod.AdmissionHooks, cfg: ?*const ModelConfig) bool {
         return slot_admission.adaptiveChunkWidthFor(admission, cfg);
     }
-    fn hasActiveDecoders(sch_raw: *anyopaque) bool {
+    fn hasActiveDecoders(sch_raw: *SchedOpaque) bool {
         return Scheduler_hasActiveDecoders(@ptrCast(@alignCast(sch_raw)));
     }
-    fn thoughtGrid(slot_raw: *anyopaque, gen: *const Generator) ?u32 {
+    fn thoughtGrid(slot_raw: *SlotOpaque, gen: *const Generator) ?u32 {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.thoughtGrid(s, gen);
     }
-    fn armArchThoughtPoint(slot_raw: *anyopaque, gen: *Generator, checkpoints_on: bool) void {
+    fn armArchThoughtPoint(slot_raw: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void {
         sched.armThoughtPoint(@ptrCast(@alignCast(slot_raw)), gen, checkpoints_on);
     }
-    fn armArchDecodeEndPoint(slot_raw: *anyopaque, gen: *Generator, checkpoints_on: bool) void {
+    fn armArchDecodeEndPoint(slot_raw: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void {
         sched.armDecodeEndPoint(@ptrCast(@alignCast(slot_raw)), gen, checkpoints_on);
     }
 };
@@ -601,7 +609,7 @@ pub const prefill_hooks: prefill_driver.PrefillHooks = .{
 
 fn wrapCommitHook(commit: *const fn (*Scheduler, *Slot) void) prefix_ops.CommitHook {
     const Invoke = struct {
-        fn call(ctx: ?*const anyopaque, sch_raw: *anyopaque, slot_raw: *anyopaque) void {
+        fn call(ctx: ?*const anyopaque, sch_raw: *SchedOpaque, slot_raw: *SlotOpaque) void {
             const cb: *const fn (*Scheduler, *Slot) void = @ptrCast(@alignCast(ctx.?));
             cb(@ptrCast(@alignCast(sch_raw)), @ptrCast(@alignCast(slot_raw)));
         }
@@ -883,7 +891,7 @@ pub fn deinitImpl(self: *Scheduler) void {
 
 pub fn prefixHostImpl(self: *Scheduler) prefix_ops.PrefixHost {
     return .{
-        .raw = self,
+        .raw = @ptrCast(self),
         .allocator = self.allocator,
         .io = self.io,
         .queue_mu = &self.queue_mu,
@@ -893,7 +901,7 @@ pub fn prefixHostImpl(self: *Scheduler) prefix_ops.PrefixHost {
 
 pub fn cullTargetImpl(self: *Scheduler) prefix_ops.CullTarget {
     const CullBridge = struct {
-        fn collectDroppable(sch_raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
+        fn collectDroppable(sch_raw: *SchedOpaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
             const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -914,7 +922,7 @@ pub fn cullTargetImpl(self: *Scheduler) prefix_ops.CullTarget {
             if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
             publishLiveKvResidency(sch);
         }
-        fn leavePassBatch(sch_raw: *anyopaque, slots: []const *anyopaque) void {
+        fn leavePassBatch(sch_raw: *SchedOpaque, slots: []const *anyopaque) void {
             const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
             for (slots) |rs| sch.leavePass(@ptrCast(@alignCast(rs)));
         }
@@ -923,13 +931,13 @@ pub fn cullTargetImpl(self: *Scheduler) prefix_ops.CullTarget {
         .host = self.prefixHost(),
         .collect_droppable = CullBridge.collectDroppable,
         .leave_pass_batch = CullBridge.leavePassBatch,
-        .view_slot = slotPrefixViewOpaque,
+        .view_slot = slotPrefixViewAnyopaque,
     };
 }
 
 pub fn prefillHostImpl(self: *Scheduler) prefill_driver.PrefillHost {
     return .{
-        .raw = self,
+        .raw = @ptrCast(self),
         .allocator = self.allocator,
         .io = self.io,
         .queue_mu = &self.queue_mu,
