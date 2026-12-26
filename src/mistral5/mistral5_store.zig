@@ -5,7 +5,8 @@ const expert_io = @import("../expert_io_types.zig");
 const api = @import("../tensor/api.zig");
 const mw = @import("../model_weights.zig");
 const schema = @import("mistral5_weights.zig");
-const tp_m5 = @import("mistral5_tp.zig");
+const types = @import("mistral5_types.zig");
+const codec_slice = @import("../tp/codec_slice.zig");
 const Config = @import("mistral5_config.zig").Config;
 
 pub const SliceSpec = union(enum) {
@@ -425,10 +426,10 @@ pub const Plan = struct {
     }
 
     pub fn initWithOptions(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool) !Plan {
-        return initWithShard(src, config, load_vision, skip_trunk_experts, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+        return initWithShard(src, config, load_vision, skip_trunk_experts, try types.ShardInfo.fromConfig(config, 0, 1));
     }
 
-    pub fn initWithShard(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool, shard: tp_m5.ShardInfo) !Plan {
+    pub fn initWithShard(src: *Source, config: *const Config, load_vision: bool, skip_trunk_experts: bool, shard: types.ShardInfo) !Plan {
         var self = Plan{ .src = src, .skip_trunk_experts = skip_trunk_experts };
         const a = src.arena.allocator();
         const eff_vision = load_vision and !shard.isFollower();
@@ -490,56 +491,83 @@ pub const Plan = struct {
     }
 
     fn fillSliced(self: *const Plan, arena: *const mw.WeightArena, allocator: Allocator) !void {
-        for (self.outputs.items, 0..) |out, i| {
+        var has_sliced = false;
+        for (self.outputs.items) |out| {
+            if (out.slice != .none) {
+                has_sliced = true;
+                break;
+            }
+        }
+        if (!has_sliced) return;
+
+        // Share ONE IoPool across all sliced reads (avoids per-strip pthread spawn/join churn).
+        // Direct `.cols` tensors emit a SINGLE strided `ReadOp` (`outer = n_rows`) so `IoPool`
+        // coalesces rows into 2 MiB aligned `F_NOCACHE` bounces (zero 16 KiB read amplification).
+        var pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+        defer pool.deinit();
+
+        var raw_ops: std.ArrayList(ReadOp) = .empty;
+        defer raw_ops.deinit(allocator);
+        var scale_checks: std.ArrayList([]const u8) = .empty;
+        defer scale_checks.deinit(allocator);
+
+        // Pass 1: queue coalesced strided `.cols` reads and execute bounded 1 MiB strip reads
+        // for `.cols_fast6_g1` and `f32 -> e8m0` scale conversions.
+        for (self.outputs.items) |out| {
             if (out.slice == .none) continue;
             const part = out.parts[0];
             const dst = out.bytes(arena);
-            const tmp = try allocator.alignedAlloc(u8, .@"4", part.entry.nbytes);
-            defer allocator.free(tmp);
-            try readExact(part.fd, tmp, part.offset);
             switch (out.slice) {
                 .none, .rows => unreachable,
                 .cols_fast6_g1 => |g| {
                     const n_rows: usize = @intCast(out.full_shape[0]);
-                    try tp_m5.sliceColFast6G1(
-                        std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(dst))),
-                        std.mem.bytesAsSlice(u32, tmp),
-                        n_rows,
-                        g.full_k,
-                        g.g_lo,
-                        g.g_hi,
-                    );
+                    try readSlicedFast6G1(&pool, allocator, part, dst, n_rows, g.full_k, g.g_lo, g.g_hi);
                 },
                 .cols => |c| {
                     const n_rows: usize = @intCast(out.full_shape[0]);
                     const full_cols: usize = @intCast(out.full_shape[1]);
-                    const local_cols = c.hi - c.lo;
-                    if (out.kind == .scale) {
-                        if (part.entry.wire_dtype == .f32) {
-                            const f32_src = std.mem.bytesAsSlice(f32, tmp);
-                            for (0..n_rows) |r| {
-                                for (0..local_cols) |j| {
-                                    dst[r * local_cols + j] = try mxfp8.exponent(f32_src[r * full_cols + c.lo + j]);
-                                }
-                            }
-                        } else {
-                            try tp_m5.sliceColContig(dst, tmp, 1, n_rows, full_cols, c.lo, c.hi);
-                            for (dst) |e| if (e == 0 or e == 255) return error.InvalidScale;
-                        }
+                    if (out.kind == .scale and part.entry.wire_dtype == .f32) {
+                        try readSlicedF32Scales(&pool, allocator, part, dst, n_rows, full_cols, c.lo, c.hi);
                     } else if (out.kind == .fp8 and part.entry.wire_dtype == .bf16) {
-                        const bf_src = std.mem.bytesAsSlice(u16, tmp);
-                        const scales = self.outputs.items[i - 1].bytes(arena);
-                        const row_scales = local_cols / 32;
-                        for (0..n_rows) |r| {
-                            const row_bf = bf_src[r * full_cols + c.lo ..][0..local_cols];
-                            const row_sc = scales[r * row_scales ..][0..row_scales];
-                            try mxfp8.quantize(row_bf, row_sc, dst[r * local_cols ..][0..local_cols]);
-                        }
+                        // Deferred to Pass 2 so matching scale slot `i - 1` is guaranteed populated first.
                     } else {
-                        try tp_m5.sliceColContig(dst, tmp, part.entry.wire_dtype.itemSize(), n_rows, full_cols, c.lo, c.hi);
+                        if (n_rows == 0 or c.lo >= c.hi or c.hi > full_cols) return error.InvalidWeightShape;
+                        const elem_bytes = part.entry.wire_dtype.itemSize();
+                        const full_row_bytes = std.math.mul(usize, full_cols, elem_bytes) catch return error.InvalidWeightShape;
+                        const local_row_bytes = std.math.mul(usize, c.hi - c.lo, elem_bytes) catch return error.InvalidWeightShape;
+                        const col_off_bytes = std.math.mul(usize, c.lo, elem_bytes) catch return error.InvalidWeightShape;
+                        const expected_dst = std.math.mul(usize, n_rows, local_row_bytes) catch return error.InvalidWeightShape;
+                        if (dst.len != expected_dst) return error.InvalidWeightShape;
+                        const start_off = std.math.add(u64, part.offset, @as(u64, col_off_bytes)) catch return error.InvalidWeightShape;
+                        try raw_ops.append(allocator, .{
+                            .fd = part.fd,
+                            .offset = start_off,
+                            .dst = dst,
+                            .outer = n_rows,
+                            .run_bytes = @intCast(full_row_bytes),
+                            .piece_bytes = local_row_bytes,
+                        });
+                        if (out.kind == .scale) try scale_checks.append(allocator, dst);
                     }
                 },
             }
+        }
+
+        if (raw_ops.items.len > 0) try pool.readBatch(raw_ops.items);
+        for (scale_checks.items) |sc| {
+            for (sc) |e| if (e == 0 or e == 255) return error.InvalidScale;
+        }
+
+        // Pass 2: convert BF16 -> MXFP8 for `.cols` FP8 projections using bounded 1 MiB strip reads.
+        for (self.outputs.items, 0..) |out, i| {
+            if (out.slice != .cols) continue;
+            const part = out.parts[0];
+            if (!(out.kind == .fp8 and part.entry.wire_dtype == .bf16)) continue;
+            const c = out.slice.cols;
+            const n_rows: usize = @intCast(out.full_shape[0]);
+            const full_cols: usize = @intCast(out.full_shape[1]);
+            const scales = self.outputs.items[i - 1].bytes(arena);
+            try readSlicedBf16ToFp8(&pool, allocator, part, out.bytes(arena), scales, n_rows, full_cols, c.lo, c.hi);
         }
     }
 
@@ -593,6 +621,119 @@ pub const Plan = struct {
         return weights;
     }
 };
+
+fn readSlicedFast6G1(
+    pool: *expert_io.IoPool,
+    allocator: Allocator,
+    part: Piece,
+    dst: []u8,
+    n_rows: usize,
+    full_k: usize,
+    g_lo: usize,
+    g_hi: usize,
+) !void {
+    if (n_rows == 0 or full_k == 0 or full_k % 128 != 0 or g_lo >= g_hi or g_hi > full_k / 128)
+        return error.InvalidWeightShape;
+    const local_g = g_hi - g_lo;
+    const src_words = codec_slice.fast6WordsForK(full_k);
+    const dst_words = codec_slice.fast6WordsForK(local_g * 128);
+    const src_row_bytes = std.math.mul(usize, src_words, 4) catch return error.InvalidWeightShape;
+    const dst_row_bytes = std.math.mul(usize, dst_words, 4) catch return error.InvalidWeightShape;
+    const expected_dst = std.math.mul(usize, n_rows, dst_row_bytes) catch return error.InvalidWeightShape;
+    if (dst.len != expected_dst or @intFromPtr(dst.ptr) % @alignOf(u32) != 0) return error.InvalidWeightShape;
+
+    // Bounded 1 MiB contiguous source-row strip reads eliminate 2x-per-row F_NOCACHE 16 KiB
+    // read amplification while slicing blocks + zero-padded metadata tail directly into `dst`.
+    const chunk_rows = @max(@as(usize, 1), @min(n_rows, (1 << 20) / @max(src_row_bytes, 1)));
+    const scratch = try allocator.alloc(u32, chunk_rows * src_words);
+    defer allocator.free(scratch);
+    const dst_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, dst));
+
+    var r0: usize = 0;
+    while (r0 < n_rows) {
+        const take = @min(chunk_rows, n_rows - r0);
+        const src_off = std.math.add(u64, part.offset, @as(u64, r0) * @as(u64, src_row_bytes)) catch return error.InvalidWeightShape;
+        const src_strip = scratch[0 .. take * src_words];
+        try pool.readOne(part.fd, std.mem.sliceAsBytes(src_strip), src_off);
+        const dst_strip = dst_u32[r0 * dst_words ..][0 .. take * dst_words];
+        _ = try codec_slice.sliceColFast6G1(dst_strip, src_strip, take, full_k, g_lo, g_hi);
+        r0 += take;
+    }
+}
+
+fn readSlicedF32Scales(pool: *expert_io.IoPool, allocator: Allocator, part: Piece, dst: []u8, n_rows: usize, full_cols: usize, col_lo: usize, col_hi: usize) !void {
+    if (n_rows == 0 or col_lo >= col_hi or col_hi > full_cols) return error.InvalidWeightShape;
+    const local_cols = col_hi - col_lo;
+    const expected_dst = std.math.mul(usize, n_rows, local_cols) catch return error.InvalidWeightShape;
+    if (dst.len != expected_dst) return error.InvalidWeightShape;
+    const local_row_bytes = std.math.mul(usize, local_cols, 4) catch return error.InvalidWeightShape;
+    const full_row_bytes = std.math.mul(usize, full_cols, 4) catch return error.InvalidWeightShape;
+    const col_off_bytes = std.math.mul(usize, col_lo, 4) catch return error.InvalidWeightShape;
+    const chunk_rows = @max(@as(usize, 1), @min(n_rows, (1 << 20) / @max(local_row_bytes, 1)));
+    const scratch = try allocator.alloc(f32, chunk_rows * local_cols);
+    defer allocator.free(scratch);
+    const scratch_bytes = std.mem.sliceAsBytes(scratch);
+
+    var r0: usize = 0;
+    while (r0 < n_rows) {
+        const take = @min(chunk_rows, n_rows - r0);
+        const row_off = std.math.add(u64, part.offset, @as(u64, r0) * @as(u64, full_row_bytes) + @as(u64, col_off_bytes)) catch return error.InvalidWeightShape;
+        try pool.readBatch(&.{.{
+            .fd = part.fd,
+            .offset = row_off,
+            .dst = scratch_bytes[0 .. take * local_row_bytes],
+            .outer = take,
+            .run_bytes = @intCast(full_row_bytes),
+            .piece_bytes = local_row_bytes,
+        }});
+        for (0..take) |k| {
+            const r = r0 + k;
+            const row_f32 = scratch[k * local_cols ..][0..local_cols];
+            for (0..local_cols) |j| {
+                dst[r * local_cols + j] = try mxfp8.exponent(row_f32[j]);
+            }
+        }
+        r0 += take;
+    }
+}
+
+fn readSlicedBf16ToFp8(pool: *expert_io.IoPool, allocator: Allocator, part: Piece, dst: []u8, scales: []const u8, n_rows: usize, full_cols: usize, col_lo: usize, col_hi: usize) !void {
+    if (n_rows == 0 or col_lo >= col_hi or col_hi > full_cols) return error.InvalidWeightShape;
+    const local_cols = col_hi - col_lo;
+    if (local_cols % 32 != 0) return error.InvalidWeightShape;
+    const row_scales = local_cols / 32;
+    const expected_dst = std.math.mul(usize, n_rows, local_cols) catch return error.InvalidWeightShape;
+    const expected_scales = std.math.mul(usize, n_rows, row_scales) catch return error.InvalidWeightShape;
+    if (dst.len != expected_dst or scales.len != expected_scales) return error.InvalidWeightShape;
+    const local_row_bytes = std.math.mul(usize, local_cols, 2) catch return error.InvalidWeightShape;
+    const full_row_bytes = std.math.mul(usize, full_cols, 2) catch return error.InvalidWeightShape;
+    const col_off_bytes = std.math.mul(usize, col_lo, 2) catch return error.InvalidWeightShape;
+    const chunk_rows = @max(@as(usize, 1), @min(n_rows, (1 << 20) / @max(local_row_bytes, 1)));
+    const scratch = try allocator.alloc(u16, chunk_rows * local_cols);
+    defer allocator.free(scratch);
+    const scratch_bytes = std.mem.sliceAsBytes(scratch);
+
+    var r0: usize = 0;
+    while (r0 < n_rows) {
+        const take = @min(chunk_rows, n_rows - r0);
+        const row_off = std.math.add(u64, part.offset, @as(u64, r0) * @as(u64, full_row_bytes) + @as(u64, col_off_bytes)) catch return error.InvalidWeightShape;
+        try pool.readBatch(&.{.{
+            .fd = part.fd,
+            .offset = row_off,
+            .dst = scratch_bytes[0 .. take * local_row_bytes],
+            .outer = take,
+            .run_bytes = @intCast(full_row_bytes),
+            .piece_bytes = local_row_bytes,
+        }});
+        for (0..take) |k| {
+            const r = r0 + k;
+            const row_bf = scratch[k * local_cols ..][0..local_cols];
+            const row_sc = scales[r * row_scales ..][0..row_scales];
+            try mxfp8.quantize(row_bf, row_sc, dst[r * local_cols ..][0..local_cols]);
+        }
+        r0 += take;
+    }
+}
 
 const readExact = @import("../io_util.zig").readExact;
 fn readScales(part: Piece, dst: []u8, scratch: []u32) !void {
@@ -878,4 +1019,365 @@ fn planBankRange(plan: *Plan, p: []const u8, m: @import("mistral5_config.zig").M
     try b.vector("expert_h", local_heights);
     try one.finish(&b, "1", l);
     try two.finish(&b, "2", l);
+}
+
+test "mistral5_store: strided fillSliced matches legacy full-tensor slicing bit-for-bit across BF16, FAST6-G1, FAST8, and MXFP8" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var prng = std.Random.DefaultPrng.init(0x57A1_DED0);
+    const rng = prng.random();
+
+    // Build a synthetic binary file containing:
+    //  1) BF16 [5, 16] matrix -> col slice [6..14)
+    //  2) FAST6-G1 [4, wordsForK(1536)] u32 matrix -> K-slice groups [6..12) (odd % 4 == 2!)
+    //  3) F32 scales [4, 4] -> col slice [2..4) converted to E8M0
+    //  4) BF16 weights [4, 128] -> col slice [64..128) quantized to MXFP8 using (3)
+    const bf_rows: usize = 5;
+    const bf_cols: usize = 16;
+    var bf_full: [bf_rows * bf_cols]u16 = undefined;
+    for (&bf_full, 0..) |*v, i| v.* = @intCast(0x3C00 + i);
+
+    const f6_rows: usize = 4;
+    const f6_full_k: usize = 1536;
+    const f6_src_words = codec_slice.fast6WordsForK(f6_full_k);
+    const f6_dst_words = codec_slice.fast6WordsForK(768);
+    const f6_full = try alloc.alloc(u32, f6_rows * f6_src_words);
+    defer alloc.free(f6_full);
+    for (f6_full) |*w| w.* = rng.int(u32);
+
+    const fp_rows: usize = 4;
+    const fp_full_cols: usize = 128;
+    const fp_full_sc: usize = fp_full_cols / 32; // 4
+    var sc_f32_full: [fp_rows * fp_full_sc]f32 = undefined;
+    for (&sc_f32_full, 0..) |*v, i| v.* = @bitCast(@as(u32, @intCast(120 + (i % 16))) << 23);
+    var fp_bf_full: [fp_rows * fp_full_cols]u16 = undefined;
+    for (&fp_bf_full, 0..) |*v, i| {
+        const val: f32 = (@as(f32, @floatFromInt(i % 17)) - 8.0) * 0.1;
+        v.* = @truncate(@as(u32, @bitCast(val)) >> 16);
+    }
+
+    const f = try tmp_dir.dir.createFile(t.io, "sliced_fixture.bin", .{ .read = true });
+    defer f.close(t.io);
+    var file_buf: std.ArrayList(u8) = .empty;
+    defer file_buf.deinit(alloc);
+
+    const off_bf: u64 = file_buf.items.len;
+    try file_buf.appendSlice(alloc, std.mem.sliceAsBytes(&bf_full));
+    const off_f6: u64 = file_buf.items.len;
+    try file_buf.appendSlice(alloc, std.mem.sliceAsBytes(f6_full));
+    const off_sc: u64 = file_buf.items.len;
+    try file_buf.appendSlice(alloc, std.mem.sliceAsBytes(&sc_f32_full));
+    const off_fp: u64 = file_buf.items.len;
+    try file_buf.appendSlice(alloc, std.mem.sliceAsBytes(&fp_bf_full));
+    try f.writePositionalAll(t.io, file_buf.items, 0);
+
+    var src = Source{ .io = t.io, .arena = .init(alloc) };
+    defer src.deinit();
+    const a = src.arena.allocator();
+    var plan = Plan{ .src = &src };
+
+    const makePiece = struct {
+        fn call(al: Allocator, fd: std.c.fd_t, off: u64, nbytes: usize, dt: st.WireDtype, shape: []const c_int) !Piece {
+            return .{
+                .fd = fd,
+                .offset = off,
+                .entry = .{ .key = "t", .shape = try al.dupe(c_int, shape), .wire_dtype = dt, .dtype = dt.toTensor(), .offset = 0, .nbytes = nbytes },
+            };
+        }
+    }.call;
+
+    const p_bf = try a.alloc(Piece, 1);
+    p_bf[0] = try makePiece(a, f.handle, off_bf, std.mem.sliceAsBytes(&bf_full).len, .bf16, &.{ bf_rows, bf_cols });
+    try plan.outputs.append(a, .{
+        .name = "bf",
+        .shape = &.{ bf_rows, 8 },
+        .full_shape = &.{ bf_rows, bf_cols },
+        .kind = .bf16,
+        .slice = .{ .cols = .{ .lo = 6, .hi = 14 } },
+        .parts = p_bf,
+        .size = bf_rows * 8 * 2,
+    });
+
+    const p_f6 = try a.alloc(Piece, 1);
+    p_f6[0] = try makePiece(a, f.handle, off_f6, std.mem.sliceAsBytes(f6_full).len, .i32, &.{ f6_rows, @intCast(f6_src_words) });
+    try plan.outputs.append(a, .{
+        .name = "f6",
+        .shape = &.{ f6_rows, @intCast(f6_dst_words) },
+        .full_shape = &.{ f6_rows, @intCast(f6_src_words) },
+        .kind = .i32,
+        .slice = .{ .cols_fast6_g1 = .{ .full_k = f6_full_k, .g_lo = 6, .g_hi = 12 } },
+        .parts = p_f6,
+        .size = f6_rows * f6_dst_words * 4,
+    });
+
+    const p_sc = try a.alloc(Piece, 1);
+    p_sc[0] = try makePiece(a, f.handle, off_sc, std.mem.sliceAsBytes(&sc_f32_full).len, .f32, &.{ fp_rows, fp_full_sc });
+    try plan.outputs.append(a, .{
+        .name = "fp.qscale_weight",
+        .shape = &.{ fp_rows, 2 },
+        .full_shape = &.{ fp_rows, fp_full_sc },
+        .kind = .scale,
+        .slice = .{ .cols = .{ .lo = 2, .hi = 4 } },
+        .parts = p_sc,
+        .size = fp_rows * 2,
+    });
+
+    const p_fp = try a.alloc(Piece, 1);
+    p_fp[0] = try makePiece(a, f.handle, off_fp, std.mem.sliceAsBytes(&fp_bf_full).len, .bf16, &.{ fp_rows, fp_full_cols });
+    try plan.outputs.append(a, .{
+        .name = "fp.weight",
+        .shape = &.{ fp_rows, 64 },
+        .full_shape = &.{ fp_rows, fp_full_cols },
+        .kind = .fp8,
+        .slice = .{ .cols = .{ .lo = 64, .hi = 128 } },
+        .parts = p_fp,
+        .size = fp_rows * 64,
+    });
+
+    var arena = mw.WeightArena.init(alloc);
+    defer arena.deinit();
+    for (plan.outputs.items) |*out| out.slot = try arena.reserve(out.size);
+    try arena.allocateRegions();
+    try plan.fillSliced(&arena, alloc);
+
+    // 1. Verify BF16 matches legacy sliceColContig bit-for-bit.
+    var exp_bf: [bf_rows * 8]u16 = undefined;
+    try codec_slice.sliceColContig(std.mem.sliceAsBytes(&exp_bf), std.mem.sliceAsBytes(&bf_full), 2, bf_rows, bf_cols, 6, 14);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&exp_bf), plan.outputs.items[0].bytes(&arena));
+
+    // 2. Verify FAST6-G1 matches legacy sliceColFast6G1 bit-for-bit (including zeroed tail metadata!).
+    const exp_f6 = try alloc.alloc(u32, f6_rows * f6_dst_words);
+    defer alloc.free(exp_f6);
+    _ = try codec_slice.sliceColFast6G1(exp_f6, f6_full, f6_rows, f6_full_k, 6, 12);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(exp_f6), plan.outputs.items[1].bytes(&arena));
+
+    // 3. Verify f32 -> E8M0 scale slice matches legacy loop bit-for-bit.
+    var exp_sc: [fp_rows * 2]u8 = undefined;
+    for (0..fp_rows) |r| {
+        for (0..2) |j| exp_sc[r * 2 + j] = try mxfp8.exponent(sc_f32_full[r * fp_full_sc + 2 + j]);
+    }
+    try t.expectEqualSlices(u8, &exp_sc, plan.outputs.items[2].bytes(&arena));
+
+    // 4. Verify BF16 -> MXFP8 quantized slice matches legacy loop bit-for-bit.
+    var exp_fp: [fp_rows * 64]u8 = undefined;
+    for (0..fp_rows) |r| {
+        try mxfp8.quantize(fp_bf_full[r * fp_full_cols + 64 ..][0..64], exp_sc[r * 2 ..][0..2], exp_fp[r * 64 ..][0..64]);
+    }
+    try t.expectEqualSlices(u8, &exp_fp, plan.outputs.items[3].bytes(&arena));
+
+    // 5. Verify raw e8m0 scale slice rejects invalid 0/255 scale bytes.
+    var bad_sc = [_]u8{ 127, 127, 0, 127, 127, 127, 127, 127 };
+    const off_bad_sc: u64 = file_buf.items.len;
+    try file_buf.appendSlice(alloc, &bad_sc);
+    try f.writePositionalAll(t.io, file_buf.items, 0);
+
+    var bad_plan = Plan{ .src = &src };
+    const p_bad_sc = try a.alloc(Piece, 1);
+    p_bad_sc[0] = try makePiece(a, f.handle, off_bad_sc, bad_sc.len, .f8_e8m0, &.{ 2, 4 });
+    try bad_plan.outputs.append(a, .{
+        .name = "bad.qscale_weight",
+        .shape = &.{ 2, 2 },
+        .full_shape = &.{ 2, 4 },
+        .kind = .scale,
+        .slice = .{ .cols = .{ .lo = 2, .hi = 4 } },
+        .parts = p_bad_sc,
+        .size = 4,
+    });
+    var bad_arena = mw.WeightArena.init(alloc);
+    defer bad_arena.deinit();
+    bad_plan.outputs.items[0].slot = try bad_arena.reserve(4);
+    try bad_arena.allocateRegions();
+    try @import("../test_expect.zig").expectError(error.InvalidScale, bad_plan.fillSliced(&bad_arena, alloc));
+}
+
+test "mistral5 TP2 Plan.initWithShard and ModelWeights.initWithShard account for all tensors on rank 0 and rank 1" {
+    const t = std.testing;
+    const fixtures = @import("mistral5_fixtures.zig");
+    const cfg = @import("mistral5_config.zig");
+
+    const Headers = struct {
+        src: *Source,
+        pub fn skipTrunkExperts(_: *const @This()) bool {
+            return true;
+        }
+        pub fn get(self: *@This(), p: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+            const a = self.src.arena.allocator();
+            const wire: st.WireDtype = switch (kind) {
+                .bf16 => .bf16,
+                .i32 => .i32,
+                .f16 => .f16,
+                .i8 => .i8,
+                .fp8 => .f8_e4m3,
+                .scale => .f8_e8m0,
+                .widen, .f32 => .f32,
+                .u32 => .u32,
+                .u16 => .u16,
+                .u8, .experts => .u8,
+            };
+            if (kind == .experts) {
+                const count: usize = @intCast(shape[0]);
+                const tail = name["experts.".len..];
+                var elem_bytes: usize = wire.itemSize();
+                for (shape[1..]) |n| elem_bytes *= @intCast(n);
+                for (0..count) |id| {
+                    const key = try std.fmt.allocPrint(a, "{s}experts.{d}.{s}", .{ p, id, tail });
+                    try self.src.entries.put(a, key, .{
+                        .fd = -1,
+                        .offset = 0,
+                        .entry = .{ .key = key, .shape = try a.dupe(c_int, shape[1..]), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = elem_bytes },
+                    });
+                }
+                return api.none;
+            }
+            const key = try std.mem.concat(a, u8, &.{ p, name });
+            var nbytes: usize = wire.itemSize();
+            for (shape) |n| nbytes *= @intCast(n);
+            try self.src.entries.put(a, key, .{
+                .fd = -1,
+                .offset = 0,
+                .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = nbytes },
+            });
+            return api.none;
+        }
+    };
+
+    for ([_]struct { fp8: bool, pack: ?cfg.PackConfig }{
+        .{ .fp8 = false, .pack = null },
+        .{ .fp8 = true, .pack = null },
+        .{ .fp8 = false, .pack = .{ .trunk_codec = .fast8, .expert_format = .mxfp4 } },
+        .{ .fp8 = false, .pack = .{ .trunk_codec = .fast6_g1, .expert_format = .mxfp4 } },
+    }) |case| {
+        var src = Source{ .io = t.io, .arena = .init(t.allocator) };
+        defer src.deinit();
+        const a = src.arena.allocator();
+        var c = try cfg.Config.parseParamsJson(a, fixtures.config);
+        c.fp8_trunk = case.fp8;
+        c.pack = case.pack;
+        if (case.pack != null) c.mtp = null;
+        var headers = Headers{ .src = &src };
+        var dummy = try schema.describe(a, &c, &headers, true);
+        dummy.deinit(a);
+        try schema.describeVision(&c, &headers);
+        src.has_vision = true;
+
+        for ([_]u32{ 0, 1 }) |rk| {
+            const shard = try types.ShardInfo.fromConfig(&c, rk, 2);
+            const plan = try Plan.initWithShard(&src, &c, true, true, shard);
+            try t.expectEqual(src.entries.count(), plan.consumed);
+
+            var weights = mw.Weights.init(a);
+            for (plan.outputs.items) |out| {
+                const tens = try a.create(api.core_mod.Tensor);
+                tens.* = .{ .store = undefined, .offset = 0, .dtype = out.kind.dtype(), .ndim = @intCast(out.shape.len), .shape = undefined, .strides = undefined };
+                @memcpy(tens.shape[0..out.shape.len], out.shape);
+                try weights.map.putNoClobber(out.name, api.core_mod.handle(tens));
+            }
+            var bound = try schema.ModelWeights.initWithShard(a, &c, &weights, !shard.isFollower(), true, shard);
+            defer bound.deinit(a);
+
+            if (rk == 0) {
+                try t.expectEqual(c.mtp != null, bound.mtp != null);
+                try t.expect(bound.has_vision);
+                if (bound.mtp) |mt| {
+                    try t.expectEqual(@as(c_int, 4096), api.getShape(mt.attention.wo.weight)[1]);
+                    try t.expectEqual(@as(c_int, 4096), api.getShape(mt.moe.shared_experts.w1.weight)[0]);
+                }
+            } else {
+                try t.expect(bound.mtp == null);
+                try t.expect(!bound.has_vision);
+            }
+
+            const gdp_wo = bound.blocks[0].attention.gdp.wo;
+            const expected_gdp_k: c_int = if (case.pack != null and case.pack.?.trunk_codec == .fast6_g1)
+                schema.fast6Words(768)
+            else
+                768;
+            try t.expectEqual(expected_gdp_k, api.getShape(gdp_wo.weight)[1]);
+            try t.expectEqual(@as(c_int, 768), api.getShape(bound.blocks[0].attention.gdp.o_norm)[0]);
+            try t.expectEqual(@as(c_int, 12), api.getShape(bound.blocks[0].attention.gdp.A_log)[0]);
+            try t.expectEqual(@as(c_int, 6144), api.getShape(bound.blocks[0].ffn.dense.w1.weight)[0]);
+        }
+    }
+}
+
+test "mistral5 TP2 resident dense experts halve expert load bytes and account for all tensors" {
+    const t = std.testing;
+    const fixtures = @import("mistral5_fixtures.zig");
+    const cfg = @import("mistral5_config.zig");
+
+    const Headers = struct {
+        src: *Source,
+        pub fn skipTrunkExperts(_: *const @This()) bool {
+            return false;
+        }
+        pub fn get(self: *@This(), p: []const u8, name: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+            const a = self.src.arena.allocator();
+            const wire: st.WireDtype = switch (kind) {
+                .bf16 => .bf16,
+                .i32 => .i32,
+                .f16 => .f16,
+                .i8 => .i8,
+                .fp8 => .f8_e4m3,
+                .scale => .f8_e8m0,
+                .widen, .f32 => .f32,
+                .u32 => .u32,
+                .u16 => .u16,
+                .u8, .experts => .u8,
+            };
+            if (kind == .experts) {
+                const count: usize = @intCast(shape[0]);
+                const tail = name["experts.".len..];
+                var elem_bytes: usize = wire.itemSize();
+                for (shape[1..]) |n| elem_bytes *= @intCast(n);
+                for (0..count) |id| {
+                    const key = try std.fmt.allocPrint(a, "{s}experts.{d}.{s}", .{ p, id, tail });
+                    try self.src.entries.put(a, key, .{
+                        .fd = -1,
+                        .offset = 0,
+                        .entry = .{ .key = key, .shape = try a.dupe(c_int, shape[1..]), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = elem_bytes },
+                    });
+                }
+                return api.none;
+            }
+            const key = try std.mem.concat(a, u8, &.{ p, name });
+            var nbytes: usize = wire.itemSize();
+            for (shape) |n| nbytes *= @intCast(n);
+            try self.src.entries.put(a, key, .{
+                .fd = -1,
+                .offset = 0,
+                .entry = .{ .key = key, .shape = try a.dupe(c_int, shape), .wire_dtype = wire, .dtype = kind.dtype(), .offset = 0, .nbytes = nbytes },
+            });
+            return api.none;
+        }
+    };
+
+    var src = Source{ .io = t.io, .arena = .init(t.allocator) };
+    defer src.deinit();
+    const a = src.arena.allocator();
+    var c = try cfg.Config.parseParamsJson(a, fixtures.config);
+    c.mtp = null;
+    var headers = Headers{ .src = &src };
+    var dummy = try schema.describe(a, &c, &headers, false);
+    dummy.deinit(a);
+
+    const tp1_shard = try types.ShardInfo.fromConfig(&c, 0, 1);
+    const tp1_plan = try Plan.initWithShard(&src, &c, false, false, tp1_shard);
+    const tp2_r0 = try Plan.initWithShard(&src, &c, false, false, try types.ShardInfo.fromConfig(&c, 0, 2));
+    const tp2_r1 = try Plan.initWithShard(&src, &c, false, false, try types.ShardInfo.fromConfig(&c, 1, 2));
+
+    try t.expectEqual(src.entries.count(), tp1_plan.consumed);
+    try t.expectEqual(src.entries.count(), tp2_r0.consumed);
+    try t.expectEqual(src.entries.count(), tp2_r1.consumed);
+    var b_tp1: u64 = 0;
+    for (tp1_plan.outputs.items) |o| b_tp1 += o.size;
+    var b_r0: u64 = 0;
+    for (tp2_r0.outputs.items) |o| b_r0 += o.size;
+    var b_r1: u64 = 0;
+    for (tp2_r1.outputs.items) |o| b_r1 += o.size;
+    try t.expectEqual(b_r0, b_r1);
+    try t.expect(b_r0 * 100 < b_tp1 * 60);
+    try t.expect(b_r0 * 100 > b_tp1 * 45);
 }

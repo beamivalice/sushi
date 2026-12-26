@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const cfg = @import("mistral5_config.zig");
 const types = @import("mistral5_types.zig");
+const tp = @import("../tp_types.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -152,7 +153,7 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) void {
         if (self.tp_led and !self.is_own) {
-            types.callCore("tpLeadDropReq", .{@intFromPtr(self)});
+            tp.leadDropReq(@intFromPtr(self));
             self.tp_led = false;
         }
         self.reset();

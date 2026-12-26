@@ -4,7 +4,7 @@ const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
 const store_mod = @import("mistral5_store.zig");
-const tp_m5 = @import("mistral5_tp.zig");
+const types = @import("mistral5_types.zig");
 pub const KGrainOffset = @import("../tp/k_grain_offset.zig").KGrainOffset;
 const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
@@ -105,10 +105,10 @@ pub const ModelWeights = struct {
     }
 
     pub fn initOpt(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool, stream_experts: bool) !ModelWeights {
-        return initWithShard(allocator, config, weights, has_vision, stream_experts, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+        return initWithShard(allocator, config, weights, has_vision, stream_experts, try types.ShardInfo.fromConfig(config, 0, 1));
     }
 
-    pub fn initWithShard(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool, stream_experts: bool, shard: tp_m5.ShardInfo) !ModelWeights {
+    pub fn initWithShard(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool, stream_experts: bool, shard: types.ShardInfo) !ModelWeights {
         var reader = Reader{ .weights = weights, .stream_experts = stream_experts };
         return describeWithShard(allocator, config, &reader, has_vision, shard);
     }
@@ -257,10 +257,10 @@ fn divDim(n: c_int, d: c_int) !c_int {
 
 /// A single parameterized schema drives both preflight (Plan.get) and binding (Reader.get).
 pub fn describe(allocator: std.mem.Allocator, config: *const Config, r: anytype, has_vision: bool) !ModelWeights {
-    return describeWithShard(allocator, config, r, has_vision, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+    return describeWithShard(allocator, config, r, has_vision, try types.ShardInfo.fromConfig(config, 0, 1));
 }
 
-pub fn describeWithShard(allocator: std.mem.Allocator, config: *const Config, r: anytype, has_vision: bool, shard: tp_m5.ShardInfo) !ModelWeights {
+pub fn describeWithShard(allocator: std.mem.Allocator, config: *const Config, r: anytype, has_vision: bool, shard: types.ShardInfo) !ModelWeights {
     const layers = config.layerSlice();
     const sub_map = config.sublayerMap();
     const dim = try dimCast(config.dim);
@@ -315,7 +315,7 @@ pub fn describeWithShard(allocator: std.mem.Allocator, config: *const Config, r:
     if (config.mtp) |head| if (!shard.isFollower()) {
         const p = "mtp_layers.0.";
         const dim2 = try mulDim(config.dim, 2);
-        const full_shard = try tp_m5.ShardInfo.fromConfig(config, 0, 1);
+        const full_shard = try types.ShardInfo.fromConfig(config, 0, 1);
         result.mtp = .{
             .linear = try linear(r, "", "mtp_linear", dim, dim2, config.fp8_trunk, config.pack),
             .norm = try r.get("", "mtp_norm.weight", &.{dim}, .bf16),
@@ -549,10 +549,10 @@ fn fuseSliced(r: anytype, p: []const u8, comptime name: []const u8, names: []con
 const unused = DenseLin{ .weight = api.none };
 
 fn gdp(r: anytype, p: []const u8, config: *const Config) !GdpW {
-    return gdpSharded(r, p, config, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+    return gdpSharded(r, p, config, try types.ShardInfo.fromConfig(config, 0, 1));
 }
 
-fn gdpSharded(r: anytype, p: []const u8, config: *const Config, shard: tp_m5.ShardInfo) !GdpW {
+fn gdpSharded(r: anytype, p: []const u8, config: *const Config, shard: types.ShardInfo) !GdpW {
     const g = config.gdp;
     const dim = try dimCast(config.dim);
     const qk_dim = try mulDim(g.n_qk_heads, g.qk_head_dim);
@@ -598,10 +598,10 @@ fn gdpSharded(r: anytype, p: []const u8, config: *const Config, shard: tp_m5.Sha
     };
 }
 fn dsa(r: anytype, p: []const u8, config: *const Config, d: DsaConfig) !DsaW {
-    return dsaSharded(r, p, config, d, try tp_m5.ShardInfo.fromConfig(config, 0, 1));
+    return dsaSharded(r, p, config, d, try types.ShardInfo.fromConfig(config, 0, 1));
 }
 
-fn dsaSharded(r: anytype, p: []const u8, config: *const Config, d: DsaConfig, shard: tp_m5.ShardInfo) !DsaW {
+fn dsaSharded(r: anytype, p: []const u8, config: *const Config, d: DsaConfig, shard: types.ShardInfo) !DsaW {
     const dim = try dimCast(config.dim);
     const q_dim = try mulDim(config.n_heads, config.head_dim);
     const kv_dim = try mulDim(config.n_kv_heads, config.head_dim);
@@ -769,7 +769,7 @@ fn usesPair1(r: anytype, p: []const u8, pack: ?cfg.PackConfig) !bool {
     return error.MissingWeight;
 }
 
-fn moeSharded(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16, shard: tp_m5.ShardInfo) !LatentMoeW {
+fn moeSharded(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, is_mtp: bool, has_shortcut: bool, moe_idx: u16, shard: types.ShardInfo) !LatentMoeW {
     const m = config.moe;
     const dim = try dimCast(config.dim);
     const streams = try dimCast(config.wide_res.num_streams);
@@ -1060,7 +1060,7 @@ test "mistral5 describeWithShard sets exact KGrainOffset on K-sliced FAST6-G1 an
             .expert_format = .mxfp4,
         };
         for ([_]u32{ 0, 1 }) |rank| {
-            const shard = try tp_m5.ShardInfo.fromConfig(&c, rank, 2);
+            const shard = try types.ShardInfo.fromConfig(&c, rank, 2);
             var stub: Stub = .{};
             var mw = try describeWithShard(a, &c, &stub, false, shard);
             defer mw.deinit(a);

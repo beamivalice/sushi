@@ -10,7 +10,6 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const sampler = @import("../sampler.zig");
 const kld_abi = @import("../kld_abi.zig");
-const tp_contract = @import("../tp/contract.zig");
 const unit_call = @import("../unit_call.zig");
 
 const cfg_mod = @import("mistral5_config.zig");
@@ -22,11 +21,9 @@ const policy_exports = @import("forward_host_policy_exports.zig");
 const m5_model = @import("mistral5_model.zig");
 const m5_fwd = @import("mistral5_forward.zig");
 const m5_mtp = @import("mistral5_mtp.zig");
-const m5_vision = @import("mistral5_vision.zig");
 const m5_offload = @import("mistral5_offload.zig");
 const m5_load = @import("mistral5_load.zig");
 const m5_calib = @import("mistral5_calib_capture.zig");
-const m5_tp = @import("mistral5_tp.zig");
 const m5_mlp = @import("mistral5_mlp.zig");
 const metallib = @import("metallib.zig");
 
@@ -35,14 +32,12 @@ const ModelConfig = model_mod.ModelConfig;
 const Trunk = trunk.Trunk;
 const ForwardCtx = trunk.ForwardCtx;
 const ModelOpaque = types.ModelOpaque;
-const TowerOpaque = types.TowerOpaque;
 const OffloadRuntimeOpaque = types.OffloadRuntimeOpaque;
 const Request = state.Request;
 const GroupSpec = state.GroupSpec;
 const Group = state.Group;
 const RestoreBinding = state.RestoreBinding;
 const Draft = types.Draft;
-const VisionConfig = types.VisionConfig;
 const VisionRows = types.VisionRows;
 const Mode = types.Mode;
 
@@ -56,9 +51,6 @@ inline fn asOffload(op: *OffloadRuntimeOpaque) *m5_offload.Runtime {
     return @ptrCast(@alignCast(op));
 }
 inline fn asOffloadConst(op: *const OffloadRuntimeOpaque) *const m5_offload.Runtime {
-    return @ptrCast(@alignCast(op));
-}
-inline fn asTower(op: *TowerOpaque) *m5_vision.Tower {
     return @ptrCast(@alignCast(op));
 }
 
@@ -95,14 +87,17 @@ pub const fns = struct {
     pub fn offloadTruncateSlot(op: *OffloadRuntimeOpaque, slot: u8, pos: usize, mtp_pos: usize) anyerror!void {
         return asOffload(op).truncateSlot(slot, pos, mtp_pos);
     }
-    pub fn tpLeadDropReq(rid: u64) void {
-        m5_tp.leadDropReq(rid);
-    }
 
     // ── Model lifecycle & accessors ──
     pub fn modelInit(a: std.mem.Allocator, cfg: *const ModelConfig, w: *trunk.Weights, s: api.Stream) anyerror!*ModelOpaque {
         const m = try m5_model.Model.init(a, cfg, w, s);
         return @ptrCast(m);
+    }
+    pub fn modelAllocator(op: *const ModelOpaque) std.mem.Allocator {
+        return asModelConst(op).allocator;
+    }
+    pub fn modelShard(op: *const ModelOpaque) types.ShardInfo {
+        return asModelConst(op).shard;
     }
     pub fn modelConfigureStream(op: *ModelOpaque, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
         const engine = asModel(op).stream orelse return true;
@@ -126,6 +121,9 @@ pub const fns = struct {
     }
     pub fn modelOwn(op: *ModelOpaque) *Request {
         return &asModel(op).own;
+    }
+    pub fn modelOwnConst(op: *const ModelOpaque) *const Request {
+        return &asModelConst(op).own;
     }
     pub fn modelPlainKeepHiddenPtr(op: *ModelOpaque) *bool {
         return &asModel(op).plain_keep_hidden;
@@ -214,6 +212,9 @@ pub const fns = struct {
     pub fn modelForwardGroupsGreedy(op: *ModelOpaque, groups: []const GroupSpec, suppress: ?Arr) anyerror!Arr {
         return asModel(op).forwardGroupsGreedy(groups, suppress);
     }
+    pub fn modelJoinHidden(op: *ModelOpaque, groups: []const GroupSpec, keep_plain: bool) anyerror!Arr {
+        return asModel(op).joinHidden(groups, keep_plain);
+    }
     pub fn forwardGroupsRaw(op: *ModelOpaque, groups: []const Group, emb: Arr) anyerror!Arr {
         return m5_fwd.forwardGroups(asModel(op), groups, emb);
     }
@@ -233,32 +234,6 @@ pub const fns = struct {
     }
     pub fn mtpDraftBatch(op: *ModelOpaque, reqs: []const *Request, pendings: []const u32, limits: []const usize, drafts_out: []Draft) anyerror!void {
         return m5_mtp.draftBatch(asModel(op), reqs, pendings, limits, drafts_out);
-    }
-
-    // ── Vision tower ──
-    pub fn visionTowerInit(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
-        const t = try a.create(m5_vision.Tower);
-        errdefer a.destroy(t);
-        t.* = try m5_vision.Tower.init(a, v, w);
-        return @ptrCast(t);
-    }
-    pub fn visionTowerInitDynamic(a: std.mem.Allocator, v: VisionConfig, w: *model_weights.Weights) anyerror!*TowerOpaque {
-        const t = try a.create(m5_vision.Tower);
-        errdefer a.destroy(t);
-        t.* = try m5_vision.Tower.initDynamic(a, v, w);
-        return @ptrCast(t);
-    }
-    pub fn visionTowerWarmDry(a: std.mem.Allocator, v: VisionConfig, use_fast8: bool) anyerror!void {
-        return m5_vision.Tower.warmEngineDry(a, v, use_fast8);
-    }
-    pub fn visionTowerDeinit(op: *TowerOpaque) void {
-        const t = asTower(op);
-        const a = t.a;
-        t.deinit();
-        a.destroy(t);
-    }
-    pub fn visionTowerEncode(op: *TowerOpaque, patches: Arr, h: u32, w: u32) anyerror!Arr {
-        return asTower(op).encode(patches, h, w);
     }
 
     // ── Offload prefix sidecar ──
@@ -298,56 +273,6 @@ pub const fns = struct {
     }
     pub fn loadResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) anyerror!?u64 {
         return m5_load.residentLoadBytes(io_util.local(io), allocator, model_dir, config, load_vision, mtp_on);
-    }
-    pub fn loadFollowUntilWarmDone(xfm: *Trunk) anyerror!void {
-        return m5_load.followUntilWarmDone(xfm);
-    }
-
-    // ── TP leader/follower RPC ──
-    pub fn tpFollowLoop(xfm: *Trunk) anyerror!void {
-        return m5_tp.followLoop(xfm);
-    }
-    pub fn tpLeadVerifyPlain(op: *const ModelOpaque, r: *Request, id: u32) anyerror!void {
-        return m5_tp.leadVerifyPlain(asModelConst(op), r, id);
-    }
-    pub fn tpLeadVerify(op: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
-        return m5_tp.leadVerify(asModelConst(op), r, ids);
-    }
-    pub fn tpLeadFinishVerify(op: *const ModelOpaque, r: *Request, accepted: usize) anyerror!void {
-        return m5_tp.leadFinishVerify(asModelConst(op), r, accepted);
-    }
-    pub fn tpLeadAbortVerify(op: *const ModelOpaque, r: *Request) anyerror!void {
-        return m5_tp.leadAbortVerify(asModelConst(op), r);
-    }
-    pub fn tpLeadBeginGroupVerify(op: *const ModelOpaque, r: *Request, ids: []const u32) anyerror!void {
-        return m5_tp.leadBeginGroupVerify(asModelConst(op), r, ids);
-    }
-    pub fn tpLeadForwardPrefillGroups(op: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
-        return m5_tp.leadForwardPrefillGroups(asModelConst(op), groups, goals, resets, ids);
-    }
-    pub fn tpOnSnapLean(snap: tp_contract.EpochedSnapId) void {
-        m5_tp.onSnapLean(snap);
-    }
-    pub fn tpReqIdOf(op: *const ModelOpaque, r: *const Request) u64 {
-        return m5_tp.reqIdOf(asModelConst(op), r);
-    }
-    pub fn tpLeadSnapTakeWithPeerGdp(op: *const ModelOpaque, r: *Request, pos: usize, want_kv: bool, want_peer_gdp: bool) anyerror!types.SnapTakeResult {
-        return m5_tp.leadSnapTakeWithPeerGdp(asModelConst(op), r, pos, want_kv, want_peer_gdp);
-    }
-    pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
-        return &m5_tp.snap_hooks;
-    }
-    pub fn tpCanRestoreSnap(cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) bool {
-        return m5_tp.canRestoreSnap(cp_snap, rows_snap);
-    }
-    pub fn tpLeadSnapRestore(r: *Request, cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) anyerror!void {
-        return m5_tp.leadSnapRestore(r, cp_snap, rows_snap);
-    }
-    pub fn tpResetSnaps() void {
-        m5_tp.resetSnaps();
-    }
-    pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
-        return m5_tp.leadDiskRestore(r, pos, peer_gdp);
     }
 
     // ── Calibration / KLD ──

@@ -1,9 +1,7 @@
 const std = @import("std");
 const store = @import("mistral5_store.zig");
 const schema = @import("mistral5_weights.zig");
-const tp_m5 = @import("mistral5_tp.zig");
 const types = @import("mistral5_types.zig");
-const trunk_mod = @import("../trunk.zig");
 const fixtures = @import("mistral5_fixtures.zig");
 const safetensors = @import("../safetensors.zig");
 const expert_io = @import("../expert_io_types.zig");
@@ -33,7 +31,7 @@ fn selected(config: *const ModelConfig, mtp_on: bool) !Config {
 }
 
 pub fn weights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?Weights {
-    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const shard = try types.ShardInfo.fromModelConfig(config);
     const c = try selected(config, config.stream_mtp_head and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
@@ -42,17 +40,13 @@ pub fn weights(io: std.Io, allocator: Allocator, model_dir: []const u8, config: 
 }
 
 pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
-    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const shard = try types.ShardInfo.fromModelConfig(config);
     const c = try selected(config, mtp_on and !shard.isFollower());
     var src = try open(io, allocator, model_dir);
     defer src.deinit();
     const plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
     const draft_bytes: u64 = if (shard.isFollower()) 0 else weight_bill.draftTableBytes(&c);
     return (try plan.residentBytes()) +| draft_bytes;
-}
-
-pub fn followUntilWarmDone(xfm: *trunk_mod.Trunk) !void {
-    return tp_m5.followUntilWarmDone(xfm);
 }
 
 // ── Dynamic Vision Manifest & Unpinned F_NOCACHE Loader ──────────────────────────────────────────
@@ -449,7 +443,7 @@ pub fn visionWeights(io: std.Io, allocator: Allocator, model_dir: []const u8, co
 }
 
 fn visionWeightsInner(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !Weights {
-    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const shard = try types.ShardInfo.fromModelConfig(config);
     if (shard.isFollower()) return error.MissingVisionWeights;
     const c = Config.of(config) orelse return error.Mistral5ConfigMissing;
     if (c.vision == null) return error.MissingVisionWeights;
@@ -530,7 +524,7 @@ pub fn visionAttachBytes(catalog: *const CheckpointCatalog, config: *const Model
     if (!catalog.hasWeight("vision_encoder.patch_conv.weight")) return null;
     const c = Config.of(config) orelse return null;
     if (c.vision == null) return null;
-    const shard = tp_m5.ShardInfo.fromModelConfig(config) catch return null;
+    const shard = types.ShardInfo.fromModelConfig(config) catch return null;
     if (shard.isFollower()) return 0;
 
     if (catalog.dir_path.len > 0 and catalog.tensors.len > 0) {
@@ -699,7 +693,7 @@ const ArenaBill = struct {
         return .{ self.partial.items.len, self.full.items.len };
     }
 
-    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool, shard: tp_m5.ShardInfo) !ResidentSplit {
+    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool, shard: types.ShardInfo) !ResidentSplit {
         _ = try schema.describeWithShard(self.a, self.config, reader, false, shard);
         const end = self.lengths();
         if (vision and !shard.isFollower() and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
@@ -738,7 +732,7 @@ pub fn catalogResidentSplit(
     _: bool,
 ) !?ResidentSplit {
     var c = Config.of(config) orelse return null;
-    const shard = try tp_m5.ShardInfo.fromModelConfig(config);
+    const shard = try types.ShardInfo.fromModelConfig(config);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();

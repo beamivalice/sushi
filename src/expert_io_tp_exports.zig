@@ -257,6 +257,10 @@ pub const Impl = struct {
         return tp.follow(allocator, out_body);
     }
 
+    pub fn tp_runFollower(allocator: std.mem.Allocator, fc: *const rpc_types.FollowerContract, stop_on_warm: bool) anyerror!void {
+        return tp.runFollower(allocator, fc.*, stop_on_warm);
+    }
+
     // ── Expert I/O ─────────────────────────────────────────────────────────
     pub fn eio_applyReadHints(fd: std.c.fd_t, nocache: bool, readahead_off: bool) void {
         expert_io.applyReadHints(fd, .{ .nocache = nocache, .readahead_off = readahead_off });

@@ -22,7 +22,26 @@ pub const BookRecord = rpc_types.BookRecord;
 pub const Call = rpc_types.Call;
 pub const WordsFn = rpc_types.WordsFn;
 pub const GroupVerifyHooks = rpc_types.GroupVerifyHooks;
+pub const GroupVerifyGuard = rpc_types.GroupVerifyGuard;
 pub const beginGroupVerify = rpc_types.beginGroupVerify;
+pub const packU64 = rpc_types.packU64;
+pub const unpackU64 = rpc_types.unpackU64;
+pub const frameWords = rpc_types.frameWords;
+pub const frameToWords = rpc_types.frameToWords;
+pub const writeFrame = rpc_types.writeFrame;
+pub const readFrame = rpc_types.readFrame;
+pub const MediaMeta = rpc_types.MediaMeta;
+pub const FinishGroupEntry = rpc_types.FinishGroupEntry;
+pub const finishGroupWords = rpc_types.finishGroupWords;
+pub const encodeFinishGroup = rpc_types.encodeFinishGroup;
+pub const decodeFinishGroup = rpc_types.decodeFinishGroup;
+pub const RestoreSub = rpc_types.RestoreSub;
+pub const SnapRestoreFrame = rpc_types.SnapRestoreFrame;
+pub const SnapRestoreMsg = rpc_types.SnapRestoreMsg;
+pub const encodeSnapRestoreMsg = rpc_types.encodeSnapRestoreMsg;
+pub const decodeSnapRestoreMsg = rpc_types.decodeSnapRestoreMsg;
+pub const TpRpcMsg = rpc_types.TpRpcMsg;
+pub const FollowerContract = rpc_types.FollowerContract;
 
 pub const StreamState = struct {
     book: std.ArrayList(BookRecord) = .empty,
@@ -524,4 +543,157 @@ test "jaccl transport: WrId packed struct is bit-identical to legacy bit-shifts 
     try cn.applyWc(.{ .wr_id = (@as(u64, 1) << 24) | WrId.readyRecv().toU64(), .status = 0, .opcode = 0, .byte_len = 0, .qp_num = 0 }, null);
     try t.expectEqual(@as(usize, 0), cn.ready_received);
     try t.expectEqual(@as(usize, 0), cn.arrived_len);
+}
+
+test "rpc: GroupVerifyGuard sends single finish_group RPC and rolls back via abortIfUnfinished on error" {
+    const t = std.testing;
+    const Wire = struct {
+        var pkts: [4][packet_words]u32 = undefined;
+        var send_n: usize = 0;
+        var recv_n: usize = 0;
+        var fail_send: bool = false;
+
+        fn reset() void {
+            send_n = 0;
+            recv_n = 0;
+            fail_send = false;
+        }
+        fn send(words: []u32) !void {
+            if (fail_send) return error.TpLost;
+            @memcpy(pkts[send_n][0..words.len], words);
+            send_n += 1;
+        }
+        fn recv(words: []u32) !void {
+            @memcpy(words, pkts[recv_n][0..words.len]);
+            recv_n += 1;
+        }
+    };
+    const Harness = struct {
+        leader_rpc: *StreamState,
+        rid: u64,
+        open: bool = false,
+        aborts: usize = 0,
+        commits: usize = 0,
+        fail_commit: bool = false,
+
+        pub fn beginLocal(self: *@This(), _: usize) !void {
+            self.open = true;
+        }
+        pub fn dropLocal(self: *@This()) void {
+            if (self.open) self.aborts += 1;
+            self.open = false;
+        }
+        pub fn leadBeginGroup(self: *@This(), rows: usize) !void {
+            const msg: TpRpcMsg = .{ .begin_group = .{ .rid = self.rid, .rows = @intCast(rows) } };
+            try self.leader_rpc.leadWith(msg.toHeader(), &.{}, Wire.send);
+        }
+        fn leadFinish(raw: *anyopaque, entries: []const FinishGroupEntry, flags: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var buf: [1 + 4 * FinishGroupEntry.words]u32 = undefined;
+            const n_words = try finishGroupWords(entries.len);
+            encodeFinishGroup(entries, buf[0..n_words]);
+            const msg: TpRpcMsg = .{ .finish_group = .{ .entries = entries, .flags = flags } };
+            try self.leader_rpc.leadWith(msg.toHeader(), buf[0..n_words], Wire.send);
+        }
+        fn commitLocal(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail_commit) return error.SimulatedCommitFail;
+            self.commits += 1;
+            self.open = false;
+        }
+    };
+
+    var leader_rpc: StreamState = .{};
+    var follower_rpc: StreamState = .{};
+    defer {
+        leader_rpc.book.deinit(std.heap.c_allocator);
+        follower_rpc.book.deinit(std.heap.c_allocator);
+    }
+
+    // 1. Happy path: begin -> single finish_group RPC for 3 entries -> defer abortIfUnfinished is a no-op.
+    Wire.reset();
+    var h: Harness = .{ .leader_rpc = &leader_rpc, .rid = 0xCAFE_BABE_1234_5678 };
+    {
+        var guard = try GroupVerifyGuard.begin(GroupVerifyHooks.from(Harness, &h), 4);
+        defer guard.abortIfUnfinished();
+        const entries = [_]FinishGroupEntry{
+            try FinishGroupEntry.init(0x1001, 2),
+            try FinishGroupEntry.init(0x2002, 5),
+            try FinishGroupEntry.init(0x3003, 0),
+        };
+        try guard.finishGroup(&entries, 1, @ptrCast(&h), Harness.leadFinish, @ptrCast(&h), Harness.commitLocal);
+    }
+    try t.expectEqual(@as(usize, 0), h.aborts);
+    try t.expectEqual(@as(usize, 1), h.commits);
+    try t.expectEqual(@as(usize, 2), Wire.send_n); // 1 begin_group + 1 finish_group (NOT 3 serial .end!)
+
+    const c0 = try follower_rpc.followWith(Wire.recv);
+    defer std.heap.c_allocator.free(c0.body);
+    try t.expectEqual(Op.begin_group, try c0.h.decodeOp());
+    try t.expectEqual(h.rid, c0.h.reqId());
+
+    const c1 = try follower_rpc.followWith(Wire.recv);
+    defer std.heap.c_allocator.free(c1.body);
+    try t.expectEqual(Op.finish_group, try c1.h.decodeOp());
+    var decoded: [4]FinishGroupEntry = undefined;
+    const got = try decodeFinishGroup(c1.body, &decoded);
+    try t.expectEqual(@as(usize, 3), got.len);
+    try t.expectEqual(@as(u64, 0x1001), got[0].rid());
+    try t.expectEqual(@as(u32, 2), got[0].accepted);
+    try t.expectEqual(@as(u64, 0x2002), got[1].rid());
+    try t.expectEqual(@as(u32, 5), got[1].accepted);
+    try t.expectEqual(@as(u64, 0x3003), got[2].rid());
+    try t.expectEqual(@as(u32, 0), got[2].accepted);
+
+    // 2. Error between begin and finish triggers defer abortIfUnfinished rollback.
+    Wire.reset();
+    leader_rpc.seq = 0;
+    h = .{ .leader_rpc = &leader_rpc, .rid = 0x9999 };
+    const EarlyExit = struct {
+        fn run(hh: *Harness) !void {
+            var guard = try GroupVerifyGuard.begin(GroupVerifyHooks.from(Harness, hh), 2);
+            defer guard.abortIfUnfinished();
+            return error.MidVerifyFailure;
+        }
+    };
+    try expectError(error.MidVerifyFailure, EarlyExit.run(&h));
+    try t.expectEqual(@as(usize, 1), h.aborts);
+    try t.expect(!h.open);
+
+    // 3. Local commit error inside finishGroup still triggers defer abortIfUnfinished rollback.
+    Wire.reset();
+    leader_rpc.seq = 0;
+    h = .{ .leader_rpc = &leader_rpc, .rid = 0x8888, .fail_commit = true };
+    {
+        var guard = try GroupVerifyGuard.begin(GroupVerifyHooks.from(Harness, &h), 2);
+        defer guard.abortIfUnfinished();
+        const entries = [_]FinishGroupEntry{try FinishGroupEntry.init(0x8888, 1)};
+        try expectError(error.SimulatedCommitFail, guard.finishGroup(&entries, 0, @ptrCast(&h), Harness.leadFinish, @ptrCast(&h), Harness.commitLocal));
+    }
+    try t.expectEqual(@as(usize, 1), h.aborts);
+    try t.expect(!h.open);
+}
+
+test "rpc: packU64/unpackU64, TpRpcMsg, and SnapRestoreMsg EpochedSnapId round-trip" {
+    const t = std.testing;
+    const contract = @import("contract.zig");
+    const vals = [_]u64{ 0, 1, 0xFFFF_FFFF, 0x1_0000_0000, 0xDEAD_BEEF_CAFE_BABE, std.math.maxInt(u64) };
+    for (vals) |v| {
+        const w = packU64(v);
+        try t.expectEqual(v, unpackU64(w));
+        const h = (Header{}).withReqId(v);
+        try t.expectEqual(v, h.reqId());
+    }
+
+    const e1 = contract.TpSessionEpoch.invalid.next();
+    const raw = encodeSnapRestoreMsg(.{
+        .rid = 0x1234_5678_9ABC_DEF0,
+        .cp_snap = .{ .epoch = e1, .id = 11 },
+        .rows_snap = .{ .epoch = e1, .id = 22 },
+    });
+    const ok = try decodeSnapRestoreMsg(&raw, e1);
+    try t.expectEqual(@as(u64, 0x1234_5678_9ABC_DEF0), ok.rid);
+    try t.expect(ok.cp_snap.eql(.{ .epoch = e1, .id = 11 }));
+    try t.expect(ok.rows_snap.eql(.{ .epoch = e1, .id = 22 }));
+    try expectError(error.TpStaleSnapshot, decodeSnapRestoreMsg(&raw, .invalid));
 }

@@ -15,6 +15,8 @@ pub const k_grain_offset = @import("tp/k_grain_offset.zig");
 pub const contract = @import("tp/contract.zig");
 pub const snap_mirror = @import("tp/snap_mirror.zig");
 pub const rpc = @import("tp/rpc_types.zig");
+pub const codec_slice = @import("tp/codec_slice.zig");
+pub const flight = @import("tp/flight.zig");
 
 pub const KGrainOffset = k_grain_offset.KGrainOffset;
 pub const TpWorld = contract.TpWorld;
@@ -35,6 +37,15 @@ pub const validateGrain = slice_plan.validateGrain;
 pub const Op = rpc.Op;
 pub const Book = rpc.Book;
 pub const Header = rpc.Header;
+pub const MediaMeta = rpc.MediaMeta;
+pub const FinishGroupEntry = rpc.FinishGroupEntry;
+pub const RestoreSub = rpc.RestoreSub;
+pub const SnapRestoreMsg = rpc.SnapRestoreMsg;
+pub const TpRpcMsg = rpc.TpRpcMsg;
+pub const GroupVerifyGuard = rpc.GroupVerifyGuard;
+pub const FollowerContract = rpc.FollowerContract;
+pub const packU64 = rpc.packU64;
+pub const unpackU64 = rpc.unpackU64;
 pub const OnLostFn = cells.OnLostFn;
 pub const ErrorNameLatch = cells.ErrorNameLatch;
 pub const SharedState = cells.TpHotState;
@@ -438,8 +449,54 @@ pub fn lead(op: Op, hdr_in: Header, payload: []const u32) !void {
     return call_mod.call("tp_lead", .{ op, hdr_in, payload });
 }
 
+/// Broadcasts a single typed `.drop_req` RPC for `rid` when live leader.
+pub fn leadDropReq(rid: u64) void {
+    if (rid == 0 or !canLeadLive()) return;
+    lead(.drop_req, (Header{}).withReqId(rid), &.{}) catch {};
+}
+
+/// Broadcasts a single typed `.finish_group` RPC packing all `entries` in one wire frame.
+pub fn leadFinishGroup(allocator: std.mem.Allocator, entries: []const FinishGroupEntry, flags: u32) !void {
+    const n_words = try rpc.finishGroupWords(entries.len);
+    var stack_buf: [1 + 16 * FinishGroupEntry.words]u32 = undefined;
+    var heap_buf: ?[]u32 = null;
+    defer if (heap_buf) |h| allocator.free(h);
+    const body = if (n_words <= stack_buf.len) stack_buf[0..n_words] else blk: {
+        const h = try allocator.alloc(u32, n_words);
+        heap_buf = h;
+        break :blk h;
+    };
+    rpc.encodeFinishGroup(entries, body);
+    const msg: TpRpcMsg = .{ .finish_group = .{ .entries = entries, .flags = flags } };
+    try lead(.finish_group, msg.toHeader(), body);
+}
+
+/// Broadcasts a strongly-typed `TpRpcMsg` (validating `EpochedSnapId` on `.snap_restore`).
+pub fn leadMsg(allocator: std.mem.Allocator, msg: TpRpcMsg) !void {
+    switch (msg) {
+        .finish_group => |fg| return leadFinishGroup(allocator, fg.entries, fg.flags),
+        .snap_restore => |sr| {
+            const cur = sessionEpoch();
+            if (!sr.cp_snap.matches(cur) or !sr.rows_snap.matches(cur)) return error.TpStaleSnapshot;
+            const body = rpc.encodeSnapRestoreMsg(sr);
+            return lead(.restore_state, msg.toHeader(), &body);
+        },
+        .begin_group => |bg| return lead(.begin_group, msg.toHeader(), bg.payload),
+        .verify => |v| return lead(.verify, msg.toHeader(), v.ids),
+        .prefill => |p| return lead(.prefill, msg.toHeader(), p.body),
+        .forward_rows => |fr| return lead(.forward_rows, msg.toHeader(), fr.body),
+        else => return lead(msg.op(), msg.toHeader(), &.{}),
+    }
+}
+
 pub fn abortWarm() void {
     call_mod.call("tp_abortWarm", .{});
+}
+
+/// Mandatory single follower gateway: executes the TP follower event loop inside `expert_io_tp.o`
+/// with `SuppressLeadGuard`, bookkeeping validation, and typed `FollowerContract` dispatch.
+pub fn runFollower(allocator: std.mem.Allocator, fc: FollowerContract, stop_on_warm: bool) !void {
+    return call_mod.call("tp_runFollower", .{ allocator, &fc, stop_on_warm });
 }
 
 pub fn follow(allocator: std.mem.Allocator, out_body: *std.ArrayList(u32)) !Header {

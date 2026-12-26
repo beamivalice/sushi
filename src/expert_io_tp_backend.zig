@@ -41,6 +41,7 @@ pub const tp_queue = Impl.tp_queue;
 pub const tp_lead = Impl.tp_lead;
 pub const tp_abortWarm = Impl.tp_abortWarm;
 pub const tp_follow = Impl.tp_follow;
+pub const tp_runFollower = Impl.tp_runFollower;
 
 pub const eio_applyReadHints = Impl.eio_applyReadHints;
 pub const eio_openHinted = Impl.eio_openHinted;

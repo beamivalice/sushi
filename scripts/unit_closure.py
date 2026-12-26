@@ -365,6 +365,7 @@ EXPERT_IO_TP_IMPL_FILES = (
     "src/expert_stream/txn.zig",
     "src/tp.zig",
     "src/tp/rpc.zig",
+    "src/tp/follower_gateway.zig",
     "src/tp/jaccl.zig",
     "src/tp/jaccl/common.zig",
     "src/tp/jaccl/mesh.zig",
@@ -630,12 +631,10 @@ MISTRAL5_FORWARD_FILES = {
     "src/mistral5/mistral5_forward.zig",
     "src/mistral5/mistral5_shortlist.zig",
     "src/mistral5/mistral5_mtp.zig",
-    "src/mistral5/mistral5_vision.zig",
     "src/mistral5/mistral5_offload.zig",
     "src/mistral5/mistral5_model.zig",
     "src/mistral5/mistral5_load.zig",
     "src/mistral5/mistral5_calib_capture.zig",
-    "src/mistral5/mistral5_tp.zig",
     "src/mistral5_forward_unit.zig",
 }
 
@@ -645,10 +644,12 @@ MISTRAL5_UPPER_FILES = {
     "src/mistral5/mistral5_flags.zig",
     "src/mistral5/mistral5_chat.zig",
     "src/mistral5/mistral5_media.zig",
+    "src/mistral5/mistral5_vision.zig",
     "src/mistral5/mistral5_drafter.zig",
     "src/mistral5/mistral5_sched.zig",
     "src/mistral5/mistral5_prefix.zig",
     "src/mistral5/mistral5_contract.zig",
+    "src/mistral5/mistral5_tp.zig",
     "src/mistral5_unit.zig",
 }
 
@@ -1753,6 +1754,72 @@ def check_bento_dag():
     return bento_files, sccs, violations
 
 
+RAW_TP_FOLLOW_RE = re.compile(r"\b[A-Za-z0-9_]*tp[A-Za-z0-9_]*\.follow\s*\(")
+
+
+def find_raw_tp_follow_calls(src):
+    """Return 1-based line numbers of real `tp.follow(` calls outside comments and string/char literals."""
+    cleaned = strip_line_comments(src)
+    hits = []
+    for line_no, line in enumerate(cleaned.splitlines(), 1):
+        # Zig multiline string literals (`\\...`) cannot contain code calls.
+        if line.lstrip().startswith("\\\\"):
+            continue
+        # Mask string/char literal contents with spaces so literal text cannot trigger false positives.
+        buf = []
+        in_str = False
+        in_char = False
+        esc = False
+        for ch in line:
+            if esc:
+                esc = False
+                buf.append(" ")
+                continue
+            if ch == "\\" and (in_str or in_char):
+                esc = True
+                buf.append(" ")
+                continue
+            if in_char:
+                if ch == "'":
+                    in_char = False
+                buf.append(" ")
+                continue
+            if in_str:
+                if ch == '"':
+                    in_str = False
+                buf.append(" ")
+                continue
+            if ch == "'":
+                in_char = True
+                buf.append(" ")
+                continue
+            if ch == '"':
+                in_str = True
+                buf.append(" ")
+                continue
+            buf.append(ch)
+        if RAW_TP_FOLLOW_RE.search("".join(buf)):
+            hits.append(line_no)
+    return hits
+
+
+def check_arch_tp_gateway():
+    """Enforce that NO architecture file calls raw `tp.follow(` directly; all models must use `tp.runFollower`."""
+    violations = []
+    for p in all_src_zig_files():
+        if not p.startswith(ARCH_PREFIXES):
+            continue
+        try:
+            raw = open(p, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        for line_no in find_raw_tp_follow_calls(raw):
+            violations.append(
+                f"{p}:{line_no}: forbidden direct `tp.follow(` in arch file — connect via `tp.runFollower(FollowerContract)`"
+            )
+    return violations
+
+
 def run_self_test():
     # 1. Char literal '"' before // comment must not leave comment unstripped.
     assert extract_imports_from_source('const q = \'"\'; // @import("qwen4/arch.zig")\n') == []
@@ -1762,6 +1829,11 @@ def run_self_test():
     assert extract_imports_from_source('const msg = "bad @import(\\"qwen4/arch.zig\\") and \'@import(\\"x.zig\\")\'";\n') == []
     # 4. Multiline @import(\n "foo.zig" \n) is extracted with correct line number.
     assert extract_imports_from_source('const a = 1;\nconst x = @import(\n    "foo.zig"\n);\n') == [("foo.zig", 2)]
+    # 5. Raw `tp.follow(` detector catches real/aliased calls and ignores comments/strings/multiline/runFollower.
+    assert find_raw_tp_follow_calls('const h = try tp.follow(gpa, &body);\n') == [1]
+    assert find_raw_tp_follow_calls('const h = try tp_types.follow(gpa, &body);\n') == [1]
+    assert find_raw_tp_follow_calls('// try tp.follow(gpa, &body);\nconst s = "tp.follow(x)";\n    \\\\tp.follow(x)\ntry tp.runFollower(gpa, fc, false);\n') == []
+    assert check_arch_tp_gateway() == []
     # 5. Boundary predicates block text_chat_impl in bento_<arch> and arch/registry.zig in engine/host_http units.
     for u in ("bento_qwen4", "bento_dsv41", "bento_mistral5", "bento_hy4"):
         assert not UNITS[u]["allow"]("src/chat.zig"), f"{u} must forbid src/chat.zig"
@@ -1909,11 +1981,23 @@ def main(argv):
             if len(res["leaks"]) > args.max_leaks:
                 print(f"  ... (+{len(res['leaks']) - args.max_leaks} more)")
 
+    tp_gateway_violations = check_arch_tp_gateway()
+    if is_strict or enforced:
+        for v in tp_gateway_violations:
+            print(v, file=sys.stderr)
+
     if enforce_failures:
         for name, errs, leaks in enforce_failures:
             print(f"\nunit_closure: ENFORCED unit '{name}' failed: {', '.join(errs)}", file=sys.stderr)
             for p, line, t in leaks[: args.max_leaks]:
                 print(f"  {p}:{line} -> {t}", file=sys.stderr)
+        return 1
+
+    if (is_strict or enforced) and tp_gateway_violations:
+        print(
+            f"\nunit_closure: {len(tp_gateway_violations)} direct `tp.follow(` violation(s) in arch files.",
+            file=sys.stderr,
+        )
         return 1
 
     if is_strict and bad_units:

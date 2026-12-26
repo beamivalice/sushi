@@ -8,6 +8,7 @@ const traits = @import("../arch/traits.zig");
 const types = @import("mistral5_types.zig");
 const fwd_call = @import("mistral5_forward_call.zig");
 const native = @import("mistral5_state.zig");
+const m5_tp = @import("mistral5_tp.zig");
 const tp = @import("../tp_types.zig");
 const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
 pub const mistral5_config = @import("mistral5_config.zig");
@@ -24,7 +25,16 @@ pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
 pub const kv_offload = bill.kv_offload;
-pub const load = fwd_call.load;
+pub const load = struct {
+    pub const isStreamingActive = fwd_call.load.isStreamingActive;
+    pub const weights = fwd_call.load.weights;
+    pub const visionWeights = fwd_call.load.visionWeights;
+    pub const visionAttachBytes = fwd_call.load.visionAttachBytes;
+    pub const residentLoadBytes = fwd_call.load.residentLoadBytes;
+    pub const catalogResidentSplit = fwd_call.load.catalogResidentSplit;
+    pub const streamedSplit = fwd_call.load.streamedSplit;
+    pub const followUntilWarmDone = m5_tp.followUntilWarmDone;
+};
 pub const kld = @import("mistral5_kld_capture.zig");
 pub const cooler_contract = @import("mistral5_contract.zig");
 pub const model_types = @import("../arch/meta.zig").archs.mistral5.model_types;
@@ -415,7 +425,7 @@ pub fn resetCache(xfm: Model) !void {
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try tp.lead(.reset_cache, .{}, &.{});
-        fwd_call.tpResetSnaps();
+        m5_tp.resetSnaps();
     }
     const m = try fwd_call.of(xfm);
     const own = fwd_call.modelOwn(m);
@@ -442,7 +452,7 @@ pub fn warmup(xfm: Model) !void {
     try fwd_call.warmHeadRows();
 }
 pub fn followLoop(xfm: Model) !void {
-    return fwd_call.tpFollowLoop(xfm);
+    return m5_tp.followLoop(xfm);
 }
 pub const forward = fwd_call.forwardTrunk;
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
@@ -886,15 +896,12 @@ pub fn exportUpperHooks() void {
             pub fn unpinKvp(ctx: ?*anyopaque, entry_id: u64) void {
                 prefix.unpinKvp(ctx, entry_id);
             }
-            pub fn prefixLeanCheckpoint(cp: *types.CheckpointOpaque) bool {
-                return prefix.leanCheckpoint(@ptrCast(@alignCast(cp)));
+            pub fn tpLeadForward(m: *const types.ModelOpaque, r: *types.RequestOpaque, reset_needed: bool, goal: usize, ids: []const u32, vision: ?types.VisionRows) anyerror!void {
+                return m5_tp.leadForward(m, @ptrCast(@alignCast(r)), reset_needed, goal, ids, vision);
             }
-            pub fn prefixCaptureRequestWithKv(a: std.mem.Allocator, r: *types.RequestOpaque, pos: usize, s: api.Stream, want_kv: bool, out_cp: *types.CheckpointOpaque) anyerror!void {
-                const dst: *trunk.SSMCheckpoint = @ptrCast(@alignCast(out_cp));
-                dst.* = try prefix.captureRequestWithKv(a, @ptrCast(@alignCast(r)), pos, s, want_kv);
-            }
-            pub fn prefixInstall(r: *types.RequestOpaque, cp: *const types.CheckpointOpaque, rows_cp: *const types.CheckpointOpaque) anyerror!void {
-                return prefix.install(@ptrCast(@alignCast(r)), @ptrCast(@alignCast(cp)), @ptrCast(@alignCast(rows_cp)));
+            pub fn tpLeadForwardGroups(m: *const types.ModelOpaque, groups_ptr: *const anyopaque, count: usize) anyerror!void {
+                const groups: [*]const native.GroupSpec = @ptrCast(@alignCast(groups_ptr));
+                return m5_tp.leadForwardGroups(m, groups[0..count]);
             }
         };
         unit_call.verifySigs(types.UpperHookSigs, UpperHooks);

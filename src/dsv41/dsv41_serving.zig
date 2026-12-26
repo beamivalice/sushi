@@ -1385,7 +1385,7 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
             try syncReqStateIfNeeded(c.m, c.req, c.goal);
             c.req.tp_led = true;
             const rid: u64 = @intFromPtr(c.req);
-            try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(r) }, &.{});
+            try tp.lead(.begin_group, (tp.Header{ .rows = @intCast(r) }).withReqId(rid), &.{});
         }
     };
     var vctx = VerifyCtx{ .m = m, .req = req, .goal = st.n + rows + 64 };
@@ -1397,7 +1397,7 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
     const req = dsv41_state.requestOf(ctx) orelse return;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         const rid: u64 = @intFromPtr(req);
-        tp.lead(.drop_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32) }, &.{}) catch {};
+        tp.lead(.drop_group, (tp.Header{}).withReqId(rid), &.{}) catch {};
     }
     const m = dsv41_state.modelOf(self) orelse {
         dsv41_forward.dropVerifyReq(req);
@@ -1553,7 +1553,7 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
         if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         const vflags = encodeVerifyFlags(m.greedy_head, m.use_suppress, active_mask);
-        try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len), .flags = vflags }, ids);
+        try tp.lead(.verify, (tp.Header{ .rows = @intCast(ids.len), .flags = vflags }).withReqId(rid), ids);
     }
     const prev_borrowable = m.borrowable_pools;
     defer m.borrowable_pools = prev_borrowable;
@@ -1602,7 +1602,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.end, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .prev_accepted = @intCast(accepted) }, &.{});
+        try tp.lead(.end, (tp.Header{ .prev_accepted = @intCast(accepted) }).withReqId(rid), &.{});
     }
     m.s = self.s;
     {
@@ -1634,24 +1634,11 @@ fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal:
     st.tp_sync_needed = false;
 }
 
-fn wireWordCount(comptime T: type) comptime_int {
-    comptime {
-        std.debug.assert(@sizeOf(T) % @sizeOf(u32) == 0);
-        std.debug.assert(@alignOf(T) <= @alignOf(u32));
-    }
-    return @divExact(@sizeOf(T), @sizeOf(u32));
-}
-
-fn writeWireFrame(comptime T: type, dst: []u32, frame: T) void {
-    const words = wireWordCount(T);
-    const bytes = std.mem.asBytes(&frame);
-    @memcpy(std.mem.sliceAsBytes(dst[0..words]), bytes);
-}
+const wireWordCount = tp.rpc.frameWords;
+const writeWireFrame = tp.rpc.writeFrame;
 
 fn readWireFrame(comptime T: type, src: []const u32) !T {
-    const words = wireWordCount(T);
-    if (src.len < words) return error.Dsv41InvalidTpPayload;
-    return std.mem.bytesToValue(T, std.mem.sliceAsBytes(src[0..words])[0..@sizeOf(T)]);
+    return tp.rpc.readFrame(T, src) catch return error.Dsv41InvalidTpPayload;
 }
 
 const RestoreStateFrame = extern struct {
@@ -1663,20 +1650,22 @@ const RestoreStateFrame = extern struct {
     const words = wireWordCount(@This());
 
     fn init(req_id: u64, total_bytes: u64) RestoreStateFrame {
+        const rw = tp.packU64(req_id);
+        const tw = tp.packU64(total_bytes);
         return .{
-            .rid_lo = @truncate(req_id),
-            .rid_hi = @truncate(req_id >> 32),
-            .total_lo = @truncate(total_bytes),
-            .total_hi = @truncate(total_bytes >> 32),
+            .rid_lo = rw[0],
+            .rid_hi = rw[1],
+            .total_lo = tw[0],
+            .total_hi = tw[1],
         };
     }
 
     fn rid(self: RestoreStateFrame) u64 {
-        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+        return tp.unpackU64(.{ self.rid_lo, self.rid_hi });
     }
 
     fn totalBytes(self: RestoreStateFrame) u64 {
-        return @as(u64, self.total_lo) | (@as(u64, self.total_hi) << 32);
+        return tp.unpackU64(.{ self.total_lo, self.total_hi });
     }
 };
 
@@ -1702,9 +1691,10 @@ const ForwardFrame = extern struct {
     const words = wireWordCount(@This());
 
     fn init(req_id: u64, goal: usize, ahead_min_rows: usize, n_ids: usize, n_ahead: usize, flags: ForwardFlags) ForwardFrame {
+        const rw = tp.packU64(req_id);
         return .{
-            .rid_lo = @truncate(req_id),
-            .rid_hi = @truncate(req_id >> 32),
+            .rid_lo = rw[0],
+            .rid_hi = rw[1],
             .goal = @intCast(goal),
             .ahead_min_rows = @intCast(ahead_min_rows),
             .n_ids = @intCast(n_ids),
@@ -1714,7 +1704,7 @@ const ForwardFrame = extern struct {
     }
 
     fn rid(self: ForwardFrame) u64 {
-        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+        return tp.unpackU64(.{ self.rid_lo, self.rid_hi });
     }
 };
 
@@ -1746,29 +1736,11 @@ const DraftBatchEntryFrame = extern struct {
     const words = wireWordCount(@This());
 
     fn rid(self: DraftBatchEntryFrame) u64 {
-        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
+        return tp.unpackU64(.{ self.rid_lo, self.rid_hi });
     }
 };
 
-const FinishGroupEntryFrame = extern struct {
-    rid_lo: u32,
-    rid_hi: u32,
-    accepted: u32,
-
-    const words = wireWordCount(@This());
-
-    fn init(req_id: u64, accepted: usize) FinishGroupEntryFrame {
-        return .{
-            .rid_lo = @truncate(req_id),
-            .rid_hi = @truncate(req_id >> 32),
-            .accepted = @intCast(accepted),
-        };
-    }
-
-    fn rid(self: FinishGroupEntryFrame) u64 {
-        return @as(u64, self.rid_lo) | (@as(u64, self.rid_hi) << 32);
-    }
-};
+const FinishGroupEntryFrame = tp.FinishGroupEntry;
 
 comptime {
     std.debug.assert(@sizeOf(RestoreStateFrame) == 4 * @sizeOf(u32));
@@ -1954,13 +1926,11 @@ fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32, full_heads:
     const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
     const full_flag: u32 = if (full_heads) draft_flag_full_heads else 0;
     return .{
-        .hdr = .{
-            .pos = @truncate(rid),
-            .arg = @truncate(rid >> 32),
+        .hdr = (tp.Header{
             .rows = limit orelse 0,
             .flags = @as(u32, @intFromBool(limit != null)) | step.flags | full_flag,
             .strength_bits = step.strength_bits,
-        },
+        }).withReqId(rid),
         .body = .{ t1, step.profile_idx },
         .len = if (step.flags != 0) 2 else 1,
     };
@@ -1969,7 +1939,7 @@ fn encodeDraftWire(req: ?*dsv41_model.Request, t1: u32, limit: ?u32, full_heads:
 fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const u32) !struct { rid: u64, limit: ?u32, full_heads: bool, t1: u32, active: ?ablation.Active } {
     const min_words: usize = if (hdr.hasAblate()) 2 else 1;
     if (payload.len < min_words) return error.Dsv41InvalidTpPayload;
-    const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
+    const rid = hdr.reqId();
     const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[1] else 0);
     if (rid == 0 and active != null) return error.Dsv41InvalidTpPayload;
     return .{
@@ -1983,9 +1953,10 @@ fn decodeDraftWire(m: *const dsv41_model.Model, hdr: tp.Header, payload: []const
 
 fn encodeDraftBatchEntry(dst: []u32, rid: u64, t1: u32, width: u32, active: ?ablation.Active) void {
     const step = ablation.tpStepPayload(active);
+    const rw = tp.packU64(rid);
     writeWireFrame(DraftBatchEntryFrame, dst, .{
-        .rid_lo = @truncate(rid),
-        .rid_hi = @truncate(rid >> 32),
+        .rid_lo = rw[0],
+        .rid_hi = rw[1],
         .t1 = t1,
         .width = width,
         .flags = step.flags,
@@ -2036,16 +2007,13 @@ fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1
 }
 
 fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
-    const body = try gpa.alloc(u32, 1 + reqs.len * FinishGroupEntryFrame.words);
-    defer gpa.free(body);
-    body[0] = @intCast(reqs.len);
-    var at: usize = 1;
-    for (reqs, accepteds) |r, acc| {
+    var entries_stack: [dsv41_store.max_joined_slots]tp.FinishGroupEntry = undefined;
+    if (reqs.len > entries_stack.len) return error.Dsv41RowsWidth;
+    for (reqs, accepteds, 0..) |r, acc, i| {
         r.tp_led = true;
-        writeWireFrame(FinishGroupEntryFrame, body[at..], FinishGroupEntryFrame.init(@intFromPtr(r), acc));
-        at += FinishGroupEntryFrame.words;
+        entries_stack[i] = try tp.FinishGroupEntry.init(@intFromPtr(r), acc);
     }
-    try tp.lead(.finish_group, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
+    try tp.leadFinishGroup(gpa, entries_stack[0..reqs.len], @intFromBool(planned));
 }
 
 pub fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.mlx_dtype) !mlx.mlx_array {
@@ -2105,289 +2073,278 @@ fn decodeMediaDtype(raw: u32) error{Dsv41InvalidTpPayload}!struct { dt: mlx.mlx_
     return .{ .dt = dt, .elem_bytes = elem_bytes };
 }
 
-fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
-    const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
-    const gpa = m.gpa;
-    const was_suppressed = tp.leadSuppressed();
-    tp.setSuppressLead(true);
-    defer tp.setSuppressLead(was_suppressed);
-    var req_map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty;
-    defer {
-        var it = req_map.valueIterator();
+const Dsv41Follower = struct {
+    self: *Trunk,
+    m: *dsv41_model.Model,
+    gpa: std.mem.Allocator,
+    req_map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty,
+
+    fn deinit(f: *Dsv41Follower) void {
+        var it = f.req_map.valueIterator();
         while (it.next()) |rp| {
             rp.*.deinit();
-            gpa.destroy(rp.*);
+            f.gpa.destroy(rp.*);
         }
-        req_map.deinit(gpa);
+        f.req_map.deinit(f.gpa);
     }
-    var body: std.ArrayList(u32) = .empty;
-    defer body.deinit(gpa);
 
-    while (true) {
-        const hdr = try tp.follow(gpa, &body);
-        if (hdr.book_words > body.items.len) return error.Dsv41InvalidTpPayload;
-        const payload = body.items[@intCast(hdr.book_words)..];
-        const op = try hdr.decodeOp();
-        switch (op) {
-            .shutdown => return,
-            .warm => if (stop_on_warm) return,
-            .reset_cache => {
-                var it = req_map.valueIterator();
-                while (it.next()) |rp| {
-                    rp.*.deinit();
-                    gpa.destroy(rp.*);
-                }
-                req_map.clearRetainingCapacity();
-                if (m.kv_offload) |rt| rt.resetAllSlots();
-                dsv41_state.stateOf(self).?.reset();
-                try self.resetTrunk();
-            },
-            .prefill => {
-                const meta_words: usize = ForwardFrame.words + @as(usize, @intFromBool(hdr.hasAblate()));
-                if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
-                const frame = try readWireFrame(ForwardFrame, payload);
-                const rid = frame.rid();
-                const goal: usize = frame.goal;
-                const ahead_min_rows: usize = frame.ahead_min_rows;
-                const n_ids: usize = frame.n_ids;
-                const n_ahead: usize = frame.n_ahead;
-                if (payload.len - meta_words < n_ids or payload.len - meta_words - n_ids < n_ahead) return error.Dsv41InvalidTpPayload;
-                const reset_needed = frame.flags.reset_needed;
-                const lazy_logits = frame.flags.lazy_logits;
-                const holds_point = frame.flags.holds_point;
-                const want_logprobs = frame.flags.want_logprobs;
-                const greedy_head = frame.flags.greedy_head;
-                const use_suppress = frame.flags.use_suppress;
-                const ids = payload[meta_words..][0..n_ids];
-                const ahead_u32 = payload[meta_words + n_ids ..][0..n_ahead];
-                const ahead_i32 = try gpa.alloc(i32, n_ahead);
-                defer gpa.free(ahead_i32);
-                for (ahead_u32, ahead_i32) |v, *d| d.* = std.math.cast(i32, v) orelse return error.Dsv41InvalidTpPayload;
+    pub fn onWarm(_: *Dsv41Follower, _: bool) !void {}
 
-                var vis_arr = mlx.mlx_array_new();
-                defer if (vis_arr.ctx != null) {
-                    _ = mlx.mlx_array_free(vis_arr);
-                };
-                var splice_offset: usize = 0;
-                if (hdr.media_ndim > 0) {
-                    if (hdr.media_ndim > 3) return error.Dsv41InvalidTpPayload;
-                    const vis_bytes = std.mem.sliceAsBytes(payload[meta_words + n_ids + n_ahead ..]);
-                    const decoded_dt = try decodeMediaDtype(hdr.media_dtype);
-                    const dt = decoded_dt.dt;
-                    const dt_bytes = decoded_dt.elem_bytes;
-                    var elems: usize = 1;
-                    for (0..hdr.media_ndim) |i| {
-                        if (hdr.media_shape[i] == 0) return error.Dsv41InvalidTpPayload;
-                        elems = std.math.mul(usize, elems, @intCast(hdr.media_shape[i])) catch return error.Dsv41InvalidTpPayload;
-                    }
-                    const span = try Row.mediaSpan(vis_bytes, elems, m.cfg.dim, dt_bytes, hdr.media_offset, dsv41_model.imageRows(m, ids));
-                    splice_offset = span.offset;
-                    vis_arr = try followerMedia(m, span.bytes, span.rows, dt);
-                }
+    pub fn onResetCache(f: *Dsv41Follower) !void {
+        var it = f.req_map.valueIterator();
+        while (it.next()) |rp| {
+            rp.*.deinit();
+            f.gpa.destroy(rp.*);
+        }
+        f.req_map.clearRetainingCapacity();
+        if (f.m.kv_offload) |rt| rt.resetAllSlots();
+        dsv41_state.stateOf(f.self).?.reset();
+        try f.self.resetTrunk();
+    }
 
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
-                const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[ForwardFrame.words] else 0);
-                if (req) |r| r.ablation = active else if (active != null) return error.Dsv41InvalidTpPayload;
-                const scope = try dsv41_model.enterForward(m, req);
-                defer scope.endForward();
-                if (reset_needed) dsv41_model.resetState(m);
-                const st = try dsv41_model.ensureState(m);
-                var fake_cache = self.cache;
-                fake_cache.step = if (reset_needed) 0 else st.n;
-                fake_cache.end_tokens = goal;
-                var ctx = self.defaultCtx();
-                ctx.cache = &fake_cache;
-                dsv41_state.ctxOf(&ctx).request = req;
-                ctx.lazy_logits = lazy_logits;
-                ctx.want_logprobs = want_logprobs;
-                ctx.argmax_only = greedy_head;
-                ctx.allow_suppress = use_suppress;
-                ctx.ahead_ids = ahead_i32;
-                ctx.ahead_min_rows = ahead_min_rows;
-                ctx.holds_point = holds_point;
-                ctx.vision_embeddings = if (hdr.media_ndim > 0) vis_arr else null;
-                ctx.vision_splice_offset = splice_offset;
+    pub fn onPrefill(f: *Dsv41Follower, hdr: tp.Header, payload: []const u32, media: ?tp.MediaMeta) !void {
+        const meta_words: usize = ForwardFrame.words + @as(usize, @intFromBool(hdr.hasAblate()));
+        if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
+        const frame = try readWireFrame(ForwardFrame, payload);
+        const rid = frame.rid();
+        const goal: usize = frame.goal;
+        const ahead_min_rows: usize = frame.ahead_min_rows;
+        const n_ids: usize = frame.n_ids;
+        const n_ahead: usize = frame.n_ahead;
+        if (payload.len - meta_words < n_ids or payload.len - meta_words - n_ids < n_ahead) return error.Dsv41InvalidTpPayload;
+        const reset_needed = frame.flags.reset_needed;
+        const lazy_logits = frame.flags.lazy_logits;
+        const holds_point = frame.flags.holds_point;
+        const want_logprobs = frame.flags.want_logprobs;
+        const greedy_head = frame.flags.greedy_head;
+        const use_suppress = frame.flags.use_suppress;
+        const ids = payload[meta_words..][0..n_ids];
+        const ahead_u32 = payload[meta_words + n_ids ..][0..n_ahead];
+        const ahead_i32 = try f.gpa.alloc(i32, n_ahead);
+        defer f.gpa.free(ahead_i32);
+        for (ahead_u32, ahead_i32) |v, *d| d.* = std.math.cast(i32, v) orelse return error.Dsv41InvalidTpPayload;
 
-                m.s = self.s;
-                const out = if (m.plans != null)
-                    try forwardDsv41Host(self, &ctx, m, ids, reset_needed)
-                else blk: {
-                    const ids_ci = try gpa.alloc(i32, n_ids);
-                    defer gpa.free(ids_ci);
-                    for (ids, ids_ci) |v, *d| d.* = std.math.cast(i32, v) orelse return error.Dsv41InvalidTpPayload;
-                    const ids_mlx = try mlx.newData(ids_ci.ptr, &[_]c_int{ 1, @intCast(n_ids) }, .int32);
-                    defer _ = mlx.mlx_array_free(ids_mlx);
-                    break :blk try forwardDsv41With(self, &ctx, ids_mlx, m);
-                };
-                if (out.ctx != null) {
-                    defer _ = mlx.mlx_array_free(out);
-                    try mlx.check(mlx.mlx_array_eval(out));
-                }
-                if (active != null) mlx.engine.trim();
-            },
-            .draft => {
-                const dw = try decodeDraftWire(m, hdr, payload);
-                const req = try resolveFollowerReq(gpa, m, &req_map, dw.rid);
-                if (req) |r| r.ablation = dw.active;
-                var fake_cache = self.cache;
-                var ctx = self.defaultCtx();
-                ctx.cache = &fake_cache;
-                dsv41_state.ctxOf(&ctx).request = req;
-                var dr = try dsv41DraftMeasuredHeads(self, &ctx, dw.t1, if (dw.full_heads) .full else .conf, dw.limit, null);
-                dr.deinit();
-                if (dw.active != null) mlx.engine.trim();
-            },
-            .verify => {
-                if (payload.len < hdr.rows) return error.Dsv41InvalidTpPayload;
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
-                const scope = try dsv41_model.enterForward(m, req);
-                defer scope.endForward();
-                const st = try dsv41_model.ensureState(m);
-                var fake_cache = self.cache;
-                fake_cache.step = st.n;
-                var ctx = self.defaultCtx();
-                ctx.cache = &fake_cache;
-                dsv41_state.ctxOf(&ctx).request = req;
-                const vf = decodeVerifyFlags(hdr.flags);
-                ctx.argmax_only = vf.greedy_head;
-                ctx.allow_suppress = vf.use_suppress;
-                const prev_verify_mask = m.verify_mask_exact_rows;
-                m.verify_mask_exact_rows = normalizeVerifyMask(hdr.rows, vf.verify_mask_exact_rows);
-                defer m.verify_mask_exact_rows = prev_verify_mask;
-                {
-                    const out = try dsv41VerifyImpl(self, &ctx, payload[0..hdr.rows]);
-                    defer _ = mlx.mlx_array_free(out);
-                    try mlx.check(mlx.mlx_array_eval(out));
-                }
-                if (req != null and req.?.ablation != null) mlx.engine.trim();
-            },
-            .end => {
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                const req = try resolveFollowerReq(gpa, m, &req_map, rid);
-                const scope = try dsv41_model.enterForward(m, req);
-                defer scope.endForward();
-                const st = try dsv41_model.ensureState(m);
-                var fake_cache = self.cache;
-                fake_cache.step = st.n;
-                var ctx = self.defaultCtx();
-                ctx.cache = &fake_cache;
-                dsv41_state.ctxOf(&ctx).request = req;
-                try dsv41FinishImpl(self, &ctx, hdr.prev_accepted);
-                if (req != null and req.?.ablation != null) mlx.engine.trim();
-            },
-            .begin_group => {
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                const req = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                try dsv41_forward.beginVerifyReq(m, req, hdr.rows);
-            },
-            .drop_group => {
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                if (req_map.get(rid)) |req| {
-                    m.s = self.s;
-                    _ = dsv41_model.ownBegin(m);
-                    defer dsv41_model.ownEnd(m, self.s);
-                    dsv41_forward.abortVerifyReq(m, req);
-                }
-            },
-            .finish_group => {
-                if (payload.len < 1) return error.Dsv41InvalidTpPayload;
-                const count: usize = payload[0];
-                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
-                if (payload.len < 1 + count * FinishGroupEntryFrame.words) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
-                var acc_buf: [dsv41_store.max_joined_slots]usize = undefined;
-                var at: usize = 1;
-                for (0..count) |i| {
-                    const entry = try readWireFrame(FinishGroupEntryFrame, payload[at..]);
-                    reqs_buf[i] = (try resolveFollowerReq(gpa, m, &req_map, entry.rid())) orelse return error.Dsv41NoRequest;
-                    acc_buf[i] = entry.accepted;
-                    at += FinishGroupEntryFrame.words;
-                }
-                try dsv41FinishGroupVerify(self, reqs_buf[0..count], acc_buf[0..count], hdr.flags != 0);
-                for (reqs_buf[0..count]) |r| if (r.ablation != null) {
-                    mlx.engine.trim();
-                    break;
-                };
-            },
-            .forward_rows => {
-                const fr = try readWireFrame(ForwardRowsHeader, payload);
-                const count: usize = fr.count;
-                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
-                const lazy_head = fr.lazy_head != 0;
-                const views_mode = fr.views_mode != 0;
-                var segs_buf: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
-                var has_ablation = false;
-                var at: usize = ForwardRowsHeader.words;
-                for (0..count) |i| {
-                    const row = try Row.decode(payload[at..]);
-                    const req = (try resolveFollowerReq(gpa, m, &req_map, row.rid)) orelse return error.Dsv41NoRequest;
-                    req.ablation = try activeFromStep(m, row.step.flags, row.step.strength_bits, row.step.profile_idx);
-                    if (req.ablation != null) has_ablation = true;
-                    segs_buf[i] = .{ .request = req, .ids = row.ids };
-                    at += Row.header_words + row.ids.len;
-                }
-                if (at != payload.len) return error.Dsv41InvalidTpPayload;
-                if (views_mode) {
-                    var views: [dsv41_store.max_joined_slots]mlx.mlx_array = undefined;
-                    try forwardRowsViews(self, segs_buf[0..count], lazy_head, views[0..count]);
-                    defer for (views[0..count]) |v| {
-                        _ = mlx.mlx_array_free(v);
-                    };
-                    for (views[0..count]) |v| try mlx.check(mlx.mlx_array_eval(v));
-                } else {
-                    const out = try forwardRowsWith(self, segs_buf[0..count], lazy_head);
-                    defer _ = mlx.mlx_array_free(out);
-                    try mlx.check(mlx.mlx_array_eval(out));
-                }
-                if (has_ablation) mlx.engine.trim();
-            },
-            .draft_batch => {
-                if (payload.len < 1) return error.Dsv41InvalidTpPayload;
-                const count: usize = payload[0];
-                if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
-                if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
-                var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
-                var t1s_buf: [dsv41_store.max_joined_slots]u32 = undefined;
-                var widths_buf: [dsv41_store.max_joined_slots]u32 = undefined;
-                var drafts_buf: [dsv41_store.max_joined_slots]dsv41_forward.Draft = undefined;
-                var has_ablation = false;
-                var at: usize = 1;
-                for (0..count) |i| {
-                    const entry = try decodeDraftBatchEntry(m, payload[at..]);
-                    const req = (try resolveFollowerReq(gpa, m, &req_map, entry.rid)) orelse return error.Dsv41NoRequest;
-                    req.ablation = entry.active;
-                    if (entry.active != null) has_ablation = true;
-                    reqs_buf[i] = req;
-                    t1s_buf[i] = entry.t1;
-                    widths_buf[i] = entry.width;
-                    at += draft_batch_entry_words;
-                }
-                try dsv41DraftBatch(self, reqs_buf[0..count], t1s_buf[0..count], widths_buf[0..count], drafts_buf[0..count], hdr.flags != 0);
-                for (drafts_buf[0..count]) |*d| d.deinit();
-                if (has_ablation) mlx.engine.trim();
-            },
-            .drop_req => {
-                const rid: u64 = @as(u64, hdr.pos) | (@as(u64, hdr.arg) << 32);
-                if (req_map.fetchRemove(rid)) |kv| {
-                    kv.value.deinit();
-                    gpa.destroy(kv.value);
-                }
-            },
-            .reserve_req => {},
-            .restore_state => {
-                const rw = try decodeRestoreStateWire(m, hdr, payload);
-                const buf = try gpa.alloc(u8, rw.total_bytes);
-                defer gpa.free(buf);
-                try tp.bcastBytes(buf);
-                const req = try resolveFollowerReq(gpa, m, &req_map, rw.rid);
-                if (req) |r| r.ablation = rw.active;
-                const scope = try dsv41_model.enterForward(m, req);
-                defer scope.endForward();
-                try dsv41_snapshot.unpackRestoredState(m, hdr.pos, hdr.arg, rw.hist, buf);
-            },
+        var vis_arr = mlx.mlx_array_new();
+        defer if (vis_arr.ctx != null) {
+            _ = mlx.mlx_array_free(vis_arr);
+        };
+        var splice_offset: usize = 0;
+        if (media) |mm| {
+            const vis_bytes = std.mem.sliceAsBytes(payload[meta_words + n_ids + n_ahead ..]);
+            const decoded_dt = try decodeMediaDtype(mm.dtype);
+            const span = try Row.mediaSpan(vis_bytes, mm.elems, f.m.cfg.dim, decoded_dt.elem_bytes, mm.offset, dsv41_model.imageRows(f.m, ids));
+            splice_offset = span.offset;
+            vis_arr = try followerMedia(f.m, span.bytes, span.rows, decoded_dt.dt);
+        }
+
+        const req = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
+        const active = try activeFromStep(f.m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[ForwardFrame.words] else 0);
+        if (req) |r| r.ablation = active else if (active != null) return error.Dsv41InvalidTpPayload;
+        const scope = try dsv41_model.enterForward(f.m, req);
+        defer scope.endForward();
+        if (reset_needed) dsv41_model.resetState(f.m);
+        const st = try dsv41_model.ensureState(f.m);
+        var fake_cache = f.self.cache;
+        fake_cache.step = if (reset_needed) 0 else st.n;
+        fake_cache.end_tokens = goal;
+        var ctx = f.self.defaultCtx();
+        ctx.cache = &fake_cache;
+        dsv41_state.ctxOf(&ctx).request = req;
+        ctx.lazy_logits = lazy_logits;
+        ctx.want_logprobs = want_logprobs;
+        ctx.argmax_only = greedy_head;
+        ctx.allow_suppress = use_suppress;
+        ctx.ahead_ids = ahead_i32;
+        ctx.ahead_min_rows = ahead_min_rows;
+        ctx.holds_point = holds_point;
+        ctx.vision_embeddings = if (media != null) vis_arr else null;
+        ctx.vision_splice_offset = splice_offset;
+
+        f.m.s = f.self.s;
+        const out = if (f.m.plans != null)
+            try forwardDsv41Host(f.self, &ctx, f.m, ids, reset_needed)
+        else blk: {
+            const ids_ci = try f.gpa.alloc(i32, n_ids);
+            defer f.gpa.free(ids_ci);
+            for (ids, ids_ci) |v, *d| d.* = std.math.cast(i32, v) orelse return error.Dsv41InvalidTpPayload;
+            const ids_mlx = try mlx.newData(ids_ci.ptr, &[_]c_int{ 1, @intCast(n_ids) }, .int32);
+            defer _ = mlx.mlx_array_free(ids_mlx);
+            break :blk try forwardDsv41With(f.self, &ctx, ids_mlx, f.m);
+        };
+        if (out.ctx != null) {
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        if (active != null) mlx.engine.trim();
+    }
+
+    pub fn onDraft(f: *Dsv41Follower, hdr: tp.Header, payload: []const u32) !void {
+        const dw = try decodeDraftWire(f.m, hdr, payload);
+        const req = try resolveFollowerReq(f.gpa, f.m, &f.req_map, dw.rid);
+        if (req) |r| r.ablation = dw.active;
+        var fake_cache = f.self.cache;
+        var ctx = f.self.defaultCtx();
+        ctx.cache = &fake_cache;
+        dsv41_state.ctxOf(&ctx).request = req;
+        var dr = try dsv41DraftMeasuredHeads(f.self, &ctx, dw.t1, if (dw.full_heads) .full else .conf, dw.limit, null);
+        dr.deinit();
+        if (dw.active != null) mlx.engine.trim();
+    }
+
+    pub fn onVerify(f: *Dsv41Follower, hdr: tp.Header, rid: u64, ids: []const u32) !void {
+        const req = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
+        const scope = try dsv41_model.enterForward(f.m, req);
+        defer scope.endForward();
+        const st = try dsv41_model.ensureState(f.m);
+        var fake_cache = f.self.cache;
+        fake_cache.step = st.n;
+        var ctx = f.self.defaultCtx();
+        ctx.cache = &fake_cache;
+        dsv41_state.ctxOf(&ctx).request = req;
+        const vf = decodeVerifyFlags(hdr.flags);
+        ctx.argmax_only = vf.greedy_head;
+        ctx.allow_suppress = vf.use_suppress;
+        const prev_verify_mask = f.m.verify_mask_exact_rows;
+        f.m.verify_mask_exact_rows = normalizeVerifyMask(ids.len, vf.verify_mask_exact_rows);
+        defer f.m.verify_mask_exact_rows = prev_verify_mask;
+        {
+            const out = try dsv41VerifyImpl(f.self, &ctx, ids);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        if (req != null and req.?.ablation != null) mlx.engine.trim();
+    }
+
+    pub fn onEnd(f: *Dsv41Follower, rid: u64, accepted: u32) !void {
+        const req = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid);
+        const scope = try dsv41_model.enterForward(f.m, req);
+        defer scope.endForward();
+        const st = try dsv41_model.ensureState(f.m);
+        var fake_cache = f.self.cache;
+        fake_cache.step = st.n;
+        var ctx = f.self.defaultCtx();
+        ctx.cache = &fake_cache;
+        dsv41_state.ctxOf(&ctx).request = req;
+        try dsv41FinishImpl(f.self, &ctx, accepted);
+        if (req != null and req.?.ablation != null) mlx.engine.trim();
+    }
+
+    pub fn onBeginGroup(f: *Dsv41Follower, hdr: tp.Header, rid: u64, _: []const u32) !void {
+        const req = (try resolveFollowerReq(f.gpa, f.m, &f.req_map, rid)) orelse return error.Dsv41NoRequest;
+        try dsv41_forward.beginVerifyReq(f.m, req, hdr.rows);
+    }
+
+    pub fn onDropGroup(f: *Dsv41Follower, rid: u64) void {
+        if (f.req_map.get(rid)) |req| {
+            f.m.s = f.self.s;
+            _ = dsv41_model.ownBegin(f.m);
+            defer dsv41_model.ownEnd(f.m, f.self.s);
+            dsv41_forward.abortVerifyReq(f.m, req);
         }
     }
+
+    pub fn onFinishGroup(f: *Dsv41Follower, entries: []const tp.FinishGroupEntry, flags: u32) !void {
+        const count = entries.len;
+        if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
+        var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+        var acc_buf: [dsv41_store.max_joined_slots]usize = undefined;
+        for (entries, 0..) |entry, i| {
+            reqs_buf[i] = (try resolveFollowerReq(f.gpa, f.m, &f.req_map, entry.rid())) orelse return error.Dsv41NoRequest;
+            acc_buf[i] = entry.accepted;
+        }
+        try dsv41FinishGroupVerify(f.self, reqs_buf[0..count], acc_buf[0..count], flags != 0);
+        for (reqs_buf[0..count]) |r| if (r.ablation != null) {
+            mlx.engine.trim();
+            break;
+        };
+    }
+
+    pub fn onForwardRows(f: *Dsv41Follower, _: tp.Header, payload: []const u32) !void {
+        const fr = try readWireFrame(ForwardRowsHeader, payload);
+        const count: usize = fr.count;
+        if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
+        const lazy_head = fr.lazy_head != 0;
+        const views_mode = fr.views_mode != 0;
+        var segs_buf: [dsv41_store.max_joined_slots]dsv41_forward.Seg = undefined;
+        var has_ablation = false;
+        var at: usize = ForwardRowsHeader.words;
+        for (0..count) |i| {
+            const row = try Row.decode(payload[at..]);
+            const req = (try resolveFollowerReq(f.gpa, f.m, &f.req_map, row.rid)) orelse return error.Dsv41NoRequest;
+            req.ablation = try activeFromStep(f.m, row.step.flags, row.step.strength_bits, row.step.profile_idx);
+            if (req.ablation != null) has_ablation = true;
+            segs_buf[i] = .{ .request = req, .ids = row.ids };
+            at += Row.header_words + row.ids.len;
+        }
+        if (at != payload.len) return error.Dsv41InvalidTpPayload;
+        if (views_mode) {
+            var views: [dsv41_store.max_joined_slots]mlx.mlx_array = undefined;
+            try forwardRowsViews(f.self, segs_buf[0..count], lazy_head, views[0..count]);
+            defer for (views[0..count]) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (views[0..count]) |v| try mlx.check(mlx.mlx_array_eval(v));
+        } else {
+            const out = try forwardRowsWith(f.self, segs_buf[0..count], lazy_head);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        if (has_ablation) mlx.engine.trim();
+    }
+
+    pub fn onDraftBatch(f: *Dsv41Follower, hdr: tp.Header, payload: []const u32) !void {
+        if (payload.len < 1) return error.Dsv41InvalidTpPayload;
+        const count: usize = payload[0];
+        if (count > dsv41_store.max_joined_slots or count > dsv41_store.joinedSlotsCap()) return error.Dsv41RowsWidth;
+        if (payload.len - 1 != count * draft_batch_entry_words) return error.Dsv41InvalidTpPayload;
+        var reqs_buf: [dsv41_store.max_joined_slots]*dsv41_model.Request = undefined;
+        var t1s_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+        var widths_buf: [dsv41_store.max_joined_slots]u32 = undefined;
+        var drafts_buf: [dsv41_store.max_joined_slots]dsv41_forward.Draft = undefined;
+        var has_ablation = false;
+        var at: usize = 1;
+        for (0..count) |i| {
+            const entry = try decodeDraftBatchEntry(f.m, payload[at..]);
+            const req = (try resolveFollowerReq(f.gpa, f.m, &f.req_map, entry.rid)) orelse return error.Dsv41NoRequest;
+            req.ablation = entry.active;
+            if (entry.active != null) has_ablation = true;
+            reqs_buf[i] = req;
+            t1s_buf[i] = entry.t1;
+            widths_buf[i] = entry.width;
+            at += draft_batch_entry_words;
+        }
+        try dsv41DraftBatch(f.self, reqs_buf[0..count], t1s_buf[0..count], widths_buf[0..count], drafts_buf[0..count], hdr.flags != 0);
+        for (drafts_buf[0..count]) |*d| d.deinit();
+        if (has_ablation) mlx.engine.trim();
+    }
+
+    pub fn onDropReq(f: *Dsv41Follower, rid: u64) void {
+        if (f.req_map.fetchRemove(rid)) |kv| {
+            kv.value.deinit();
+            f.gpa.destroy(kv.value);
+        }
+    }
+
+    pub fn onReserveReq(_: *Dsv41Follower, _: tp.Header, _: []const u32) !void {}
+
+    pub fn onRestoreState(f: *Dsv41Follower, hdr: tp.Header, payload: []const u32) !void {
+        const rw = try decodeRestoreStateWire(f.m, hdr, payload);
+        const buf = try f.gpa.alloc(u8, rw.total_bytes);
+        defer f.gpa.free(buf);
+        try tp.bcastBytes(buf);
+        const req = try resolveFollowerReq(f.gpa, f.m, &f.req_map, rw.rid);
+        if (req) |r| r.ablation = rw.active;
+        const scope = try dsv41_model.enterForward(f.m, req);
+        defer scope.endForward();
+        try dsv41_snapshot.unpackRestoredState(f.m, hdr.pos, hdr.arg, rw.hist, buf);
+    }
+};
+
+fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
+    const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
+    var follower: Dsv41Follower = .{ .self = self, .m = m, .gpa = m.gpa };
+    defer follower.deinit();
+    try tp.runFollower(m.gpa, tp.FollowerContract.from(Dsv41Follower, &follower), stop_on_warm);
 }
 
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {
@@ -3765,7 +3722,7 @@ test "dsv41 TP wire frames preserve exact little-endian u32 word layout and reje
 
     // FinishGroupEntryFrame (3 words)
     var fg_words: [FinishGroupEntryFrame.words]u32 = undefined;
-    writeWireFrame(FinishGroupEntryFrame, &fg_words, FinishGroupEntryFrame.init(rid, 3));
+    writeWireFrame(FinishGroupEntryFrame, &fg_words, try FinishGroupEntryFrame.init(rid, 3));
     try t.expectEqualSlices(u32, &.{ @truncate(rid), @truncate(rid >> 32), 3 }, &fg_words);
     const fg_dec = try readWireFrame(FinishGroupEntryFrame, &fg_words);
     try t.expectEqual(rid, fg_dec.rid());

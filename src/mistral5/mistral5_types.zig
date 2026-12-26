@@ -16,7 +16,6 @@ const Arr = api.Arr;
 
 // ── Opaque handles for types owned by `mistral5_forward.o` ──
 pub const ModelOpaque = opaque {};
-pub const TowerOpaque = opaque {};
 pub const OffloadRuntimeOpaque = opaque {};
 pub const RequestOpaque = opaque {};
 pub const CheckpointOpaque = opaque {};
@@ -459,7 +458,6 @@ pub const CoreHookSigs = struct {
     pub const offloadFreeSlot = fn (*OffloadRuntimeOpaque, u8) void;
     pub const offloadClearRows = fn (*OffloadRuntimeOpaque, u8, u8, usize, usize) anyerror!void;
     pub const offloadTruncateSlot = fn (*OffloadRuntimeOpaque, u8, usize, usize) anyerror!void;
-    pub const tpLeadDropReq = fn (u64) void;
 };
 
 pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@field(CoreHookSigs, name))) @typeInfo(@field(CoreHookSigs, name)).@"fn".return_type.? {
@@ -469,9 +467,8 @@ pub inline fn callCore(comptime name: []const u8, args: std.meta.ArgsTuple(@fiel
 /// Upper hooks exported by `mistral5.o` (`arch.zig`) and invoked by `mistral5_forward.o`.
 pub const UpperHookSigs = struct {
     pub const unpinKvp = fn (?*anyopaque, u64) void;
-    pub const prefixLeanCheckpoint = fn (*CheckpointOpaque) bool;
-    pub const prefixCaptureRequestWithKv = fn (Allocator, *RequestOpaque, usize, api.Stream, bool, *CheckpointOpaque) anyerror!void;
-    pub const prefixInstall = fn (*RequestOpaque, *const CheckpointOpaque, *const CheckpointOpaque) anyerror!void;
+    pub const tpLeadForward = fn (*const ModelOpaque, *RequestOpaque, bool, usize, []const u32, ?VisionRows) anyerror!void;
+    pub const tpLeadForwardGroups = fn (*const ModelOpaque, *const anyopaque, usize) anyerror!void;
 };
 
 pub inline fn callUpper(comptime name: []const u8, args: std.meta.ArgsTuple(@field(UpperHookSigs, name))) @typeInfo(@field(UpperHookSigs, name)).@"fn".return_type.? {

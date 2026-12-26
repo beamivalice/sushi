@@ -13,7 +13,6 @@ const model = @import("mistral5_model.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload_mod = @import("mistral5_offload.zig");
 const tp = @import("../tp_types.zig");
-const tp_m5 = @import("mistral5_tp.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const core = api.core_mod;
 
@@ -112,39 +111,7 @@ fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
     }
 }
 
-const Flight = struct {
-    o: Ops,
-    h: tp.AsyncSum = .{},
-    live: bool = false,
-    open: bool = true,
-
-    fn start(s: api.Stream, x: Arr) !Flight {
-        var f: Flight = .{ .o = .{ .s = s } };
-        errdefer f.o.deinit();
-        const kept = try f.o.own(try Ops.share(x));
-        f.h = try tp.sumBegin(&f.o, kept);
-        f.live = true;
-        return f;
-    }
-
-    fn land(self: *Flight, dst: *Ops) !Arr {
-        const raw = try tp.sumAwait(&self.o, &self.h);
-        self.live = false;
-        const kept = try dst.own(try Ops.share(raw));
-        self.o.deinit();
-        self.open = false;
-        return kept;
-    }
-
-    fn deinit(self: *Flight) void {
-        if (self.live) self.h.deinit();
-        self.live = false;
-        if (self.open) {
-            self.o.deinit();
-            self.open = false;
-        }
-    }
-};
+const Flight = tp.flight.AsyncFlight(Ops);
 
 const PendingFfn = struct {
     flight: Flight,
@@ -213,7 +180,7 @@ const Block = struct {
     batch: ?[]const Group = null,
     c: *const cfg.Config,
     stream: ?*stream_mod.StreamEngine = null,
-    shard: tp_m5.ShardInfo = .{},
+    shard: types.ShardInfo = .{},
     streams: Arr,
     w: *const W.BlockW,
     slot: usize,
@@ -583,7 +550,7 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
                 if (ba.shortcut_rot) |sr| shortcut_rot_a = try Ops.share(sr);
             }
             const mix_a = try ba.mixLocal(false);
-            break :blk try Flight.start(m.s, mix_a);
+            break :blk try Flight.startSum(.{ .s = m.s }, mix_a);
         };
         errdefer mix_ar_a.deinit();
 
@@ -609,7 +576,7 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
                 if (bb.shortcut_rot) |sr| shortcut_rot_b = try Ops.share(sr);
             }
             const mix_b = try bb.mixLocal(false);
-            break :blk try Flight.start(m.s, mix_b);
+            break :blk try Flight.startSum(.{ .s = m.s }, mix_b);
         };
         errdefer mix_ar_b.deinit();
 
@@ -634,14 +601,14 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
                 .none => {},
                 .dense => {
                     const dp = try ba.denseLocal();
-                    pend_ffn_a = .{ .flight = try Flight.start(m.s, dp), .ffn_conn = weights.ffn_connection.? };
+                    pend_ffn_a = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
                 },
                 .moe => {
                     const mp = try ba.moeLocalPartial(shortcut_a, if (shortcut_rot_a.ctx != null) shortcut_rot_a else null);
                     const mw = try Ops.share(mp.weights);
                     errdefer api.free(mw);
                     pend_ffn_a = .{
-                        .flight = try Flight.start(m.s, mp.packed_ar),
+                        .flight = try Flight.startSum(.{ .s = m.s }, mp.packed_ar),
                         .ffn_conn = weights.ffn_connection.?,
                         .moe_w = weights.ffn.moe,
                         .moe_weights = mw,
@@ -672,14 +639,14 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
                 .none => {},
                 .dense => {
                     const dp = try bb.denseLocal();
-                    pend_ffn_b = .{ .flight = try Flight.start(m.s, dp), .ffn_conn = weights.ffn_connection.? };
+                    pend_ffn_b = .{ .flight = try Flight.startSum(.{ .s = m.s }, dp), .ffn_conn = weights.ffn_connection.? };
                 },
                 .moe => {
                     const mp = try bb.moeLocalPartial(shortcut_b, if (shortcut_rot_b.ctx != null) shortcut_rot_b else null);
                     const mw = try Ops.share(mp.weights);
                     errdefer api.free(mw);
                     pend_ffn_b = .{
-                        .flight = try Flight.start(m.s, mp.packed_ar),
+                        .flight = try Flight.startSum(.{ .s = m.s }, mp.packed_ar),
                         .ffn_conn = weights.ffn_connection.?,
                         .moe_w = weights.ffn.moe,
                         .moe_weights = mw,
@@ -1174,7 +1141,7 @@ fn expertsImpl(
     c: *const cfg.Config,
     stream: ?*stream_mod.StreamEngine,
     shared_rotated: bool,
-    tp_shard: ?tp_m5.ShardInfo,
+    tp_shard: ?types.ShardInfo,
 ) !moe_mod.Result {
     const route_opts: moe_mod.RouteOpts = .{
         .bias_on_score = c.moe.bias_on_score,
