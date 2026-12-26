@@ -11,6 +11,7 @@ const Ops = @import("../tensor_ops.zig").Ops;
 const metal_def = @import("../metal_def.zig");
 const model_weights = @import("../model_weights.zig");
 const fwd = @import("hy4_forward_call.zig").fwd;
+const hy4_weights = @import("hy4_forward_call.zig").weights;
 const hy4_kv = @import("hy4_kv.zig");
 const latent = @import("hy4_forward_call.zig").latent;
 const hy4_model = @import("hy4_model.zig");
@@ -491,28 +492,24 @@ fn mlpInputDtype(gpu: bool, rows: usize, has_shared: bool, gate_stq: bool, up_st
     return if (gpu and (has_shared or (row32Bf16Input(gpu, rows) and gate_stq and up_stq))) .bfloat16 else .float32;
 }
 
-fn attnInputDtype(gpu: bool, rows: usize, qa_stq: bool, gate_stq: bool) api.Dtype {
-    return if (row32Bf16Input(gpu, rows) and qa_stq and gate_stq) .bfloat16 else .float32;
+fn attnInputDtype(gpu: bool, rows: usize, qa_stq: bool, gate_stq: bool, kv_a_bf16: bool) api.Dtype {
+    return if (row32Bf16Input(gpu, rows) and qa_stq and gate_stq and kv_a_bf16) .bfloat16 else .float32;
 }
 
 fn linInputDtype(lin: fwd.Lin) api.Dtype {
     return if (lin.stq != null or (lin.w.ctx != null and api.dtype(lin.w) == .bfloat16)) .bfloat16 else .float32;
 }
 
-fn fusePair(m: *Model, a: *fwd.Lin, b: *fwd.Lin, min_rows_cap: c_int) !?trellis.trunk.Shared {
-    if (!api.streamIsGpu(m.s)) return null;
-    const ga = a.stq orelse return null;
-    const ub = b.stq orelse return null;
-    if (!std.meta.eql(ga.dec, ub.dec)) return null;
-    if (trellis.project_rows.rowsMax(.{ .exact = true, .wide = true }) < min_rows_cap) return null;
-    const wide = api.engine.widePhase();
-    defer wide.end();
-    var ta: trellis.trunk.Triple = .{ .w = ga.w, .s = ga.suh, .b = ga.svh };
-    var tb: trellis.trunk.Triple = .{ .w = ub.w, .s = ub.suh, .b = ub.svh };
-    const sh = (try trellis.trunk.fuse(&.{ &ta, &tb }, &m.stq_owned, m.gpa, m.s)) orelse return null;
-    a.stq = .{ .w = ta.w, .suh = ta.s, .svh = ta.b, .dec = ga.dec };
-    b.stq = .{ .w = tb.w, .suh = tb.s, .svh = tb.b, .dec = ub.dec };
-    return sh;
+fn fusePair(
+    m: *Model,
+    w: *model_weights.Weights,
+    a: *fwd.Lin,
+    b: *fwd.Lin,
+    base_a: []const u8,
+    base_b: []const u8,
+    min_rows_cap: c_int,
+) !?trellis.trunk.Shared {
+    return hy4_weights.fuseStqPair(m.gpa, m.s, &m.stq_owned, w, a, b, base_a, base_b, min_rows_cap);
 }
 
 fn sharedPair(o: *Ops, x: Arr, sh: trellis.trunk.Shared, dec: trellis.format.Decode) !?[2]Arr {
@@ -621,7 +618,11 @@ pub const Drafter = struct {
                 },
                 .target = target,
             };
-            ly.mlp_shared = try fusePair(m, &ly.mlp.gate, &ly.mlp.up, 64);
+            var g_buf: [160]u8 = undefined;
+            var u_buf: [160]u8 = undefined;
+            const g_base = try std.fmt.bufPrint(&g_buf, p ++ "{d}.mlp.gate_proj", .{i});
+            const u_base = try std.fmt.bufPrint(&u_buf, p ++ "{d}.mlp.up_proj", .{i});
+            ly.mlp_shared = try fusePair(m, w, &ly.mlp.gate, &ly.mlp.up, g_base, u_base, 64);
             if (ly.mlp_shared != null) any_mlp_shared = true;
         }
 
@@ -652,7 +653,7 @@ pub const Drafter = struct {
 
         var lc_gate = try m.lin(w, lc ++ "gate_proj", .{});
         var lc_up = try m.lin(w, lc ++ "up_proj", .{});
-        const lc_shared = try fusePair(m, &lc_gate, &lc_up, @intCast(max_batch_slots));
+        const lc_shared = try fusePair(m, w, &lc_gate, &lc_up, lc ++ "gate_proj", lc ++ "up_proj", @intCast(max_batch_slots));
 
         var swiglu_one: Arr = api.empty();
         errdefer if (swiglu_one.ctx != null) api.free(swiglu_one);
@@ -812,6 +813,8 @@ pub const Drafter = struct {
         return .{ .sum = sum_arr, .norm = if (norm_dt == .float32) n_out else try o.cast(n_out, norm_dt) };
     }
 
+    // Fused `mlp_shared` covers all 1..64 rows: its sliced `views` stay non-contiguous on axis 2, and on
+    // 1..3 rows `tryPinnedCountedBf16` + `lcSwigluScaleLaunch` (~23 us) also beats `linearPairCounted` (~40 us).
     fn applyMlp(self: *const Drafter, o: *Ops, ly: *const Layer, x: Arr, allow_stored_out: bool) !Arr {
         if (api.streamIsGpu(o.s) and self.swiglu_one.ctx != null) {
             if (ly.mlp_shared) |sh| if (ly.mlp.gate.stq) |gb| {
@@ -828,15 +831,17 @@ pub const Drafter = struct {
 
     fn lcPrep(self: *const Drafter, o: *Ops, h: Arr, prev_e: Arr, eps: f32, n: usize) !Arr {
         // Exact SGLang PR #61121 order: hidden_norm FIRST, embed_norm SECOND.
-        const out_dt = lcInputDtype(api.streamIsGpu(o.s), n, self.lc_shared != null and self.lc_gate.stq != null, self.lc_gate.stq != null, self.lc_up.stq != null);
+        const use_shared = self.lc_shared != null and self.lc_gate.stq != null and checkDt(api.dtype(self.lc_slot_scale));
+        const out_dt = lcInputDtype(api.streamIsGpu(o.s), n, use_shared, self.lc_gate.stq != null, self.lc_up.stq != null);
         return pairNormConcatAs(o, h, prev_e, self.lc_hidden_norm, self.lc_embed_norm, eps, out_dt);
     }
 
     fn lcLow(self: *const Drafter, o: *Ops, c_s: Arr, slot: usize, n: usize) !Arr {
         const gpu = api.streamIsGpu(o.s);
-        const project = if (gpu and checkDt(api.dtype(self.lc_slot_scale))) &fwd.linearStored else &fwd.linear;
+        const scale_ok = checkDt(api.dtype(self.lc_slot_scale));
+        const project = if (gpu and scale_ok) &fwd.linearStored else &fwd.linear;
         const pair: [2]Arr = blk: {
-            if (gpu) {
+            if (gpu and scale_ok) {
                 if (self.lc_shared) |sh| if (self.lc_gate.stq) |gb| {
                     if (try sharedPair(o, c_s, sh, gb.dec)) |gu| break :blk gu;
                 };
@@ -845,12 +850,14 @@ pub const Drafter = struct {
         };
         const g = pair[0];
         const u = pair[1];
-        if (gpu and checkDt(api.dtype(g)) and checkDt(api.dtype(u)) and checkDt(api.dtype(self.lc_slot_scale))) {
+        if (gpu and scale_ok and checkDt(api.dtype(g)) and checkDt(api.dtype(u))) {
             const act_dt = lcActDtype(gpu, n, self.lc_down.stq != null);
             const act = try o.own(try lcSwigluScaleLaunch(o.s, g, u, self.lc_slot_scale, slot, act_dt));
             return project(o, act, self.lc_down);
         }
-        const act = try o.binary(.mul, try o.silu(g), u);
+        const g_f32 = if (api.dtype(g) == .float32) g else try o.cast(g, .float32);
+        const u_f32 = if (api.dtype(u) == .float32) u else try o.cast(u, .float32);
+        const act = try o.binary(.mul, try o.silu(g_f32), u_f32);
         const down = try project(o, act, self.lc_down);
         const sc = try o.slice(try o.cast(self.lc_slot_scale, .float32), 0, @intCast(slot), @intCast(slot + 1));
         return o.binary(.mul, down, sc);
@@ -1114,7 +1121,7 @@ pub const Drafter = struct {
                 layer_in = api.empty();
                 break :blk owned;
             } else try fwd.norm(&ol, x, ly.input_norm, dfly_eps);
-            if (attnInputDtype(gpu, total, ly.attn.q_a.stq != null, ly.attn.gate.stq != null) == .bfloat16 and api.dtype(a) != .bfloat16) {
+            if (attnInputDtype(gpu, total, ly.attn.q_a.stq != null, ly.attn.gate.stq != null, linInputDtype(ly.attn.kv_a) == .bfloat16) == .bfloat16 and api.dtype(a) != .bfloat16) {
                 a = try ol.cast(a, .bfloat16);
             }
             const q_dt: api.Dtype = if (row32_in and ly.attn.q_b.stq != null) .bfloat16 else .float32;
@@ -1200,7 +1207,7 @@ pub const Drafter = struct {
             const ffn = try self.applyMlp(&ol, ly, post.norm, fuse_post);
             if (li + 1 < self.layers.len) {
                 const next_ly = &self.layers[li + 1];
-                const next_dt = attnInputDtype(gpu, total, next_ly.attn.q_a.stq != null, next_ly.attn.gate.stq != null);
+                const next_dt = attnInputDtype(gpu, total, next_ly.attn.q_a.stq != null, next_ly.attn.gate.stq != null, linInputDtype(next_ly.attn.kv_a) == .bfloat16);
                 const next = try addRms(&ol, post.sum, ffn, next_ly.input_norm, dfly_eps, true, 0, 0, next_dt);
                 const next_x = try ol.result(next.sum);
                 errdefer api.free(next_x);
@@ -2034,10 +2041,11 @@ test "hy4 dfly21: native BF16 dataflow thresholds preserve counted-thru arms and
     try std.testing.expectEqual(api.Dtype.bfloat16, mlpInputDtype(true, r32_min, false, true, true));
 
     // Attention input: FP32 for <= 16 rows (preserves fused rows_finish_rms_thru_f32 + gemv_thru), BF16 for row32.
-    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 7, true, true));
-    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 16, true, true));
-    try std.testing.expectEqual(api.Dtype.bfloat16, attnInputDtype(true, r32_min, true, true));
-    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, r32_min, true, false));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 7, true, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, 16, true, true, true));
+    try std.testing.expectEqual(api.Dtype.bfloat16, attnInputDtype(true, r32_min, true, true, true));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, r32_min, true, false, true));
+    try std.testing.expectEqual(api.Dtype.float32, attnInputDtype(true, r32_min, true, true, false));
 }
 
 test "hy4 dfly21 gpu: native BF16 add_rms and unit-scale SwiGLU match FP32 + cast bit-for-bit" {

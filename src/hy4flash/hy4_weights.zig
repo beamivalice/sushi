@@ -482,3 +482,98 @@ pub fn initPrefetchBias(
 pub fn freePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
     @import("../expert_stream_types.zig").freePrefetchBiases(gpa, router_bias_host);
 }
+
+fn disownStq(owned: *std.ArrayList(Arr), a: Arr) void {
+    for (owned.items, 0..) |held, i| if (held.ctx == a.ctx) {
+        api.free(owned.swapRemove(i));
+        return;
+    };
+}
+
+/// Stacks two one-bank STQ linears `(a, b)` sharing input width, rate, and codebook into an owned
+/// `trellis.trunk.Shared` bank (`owned_weights.stack` into `MappedRegion`s when `>= importFloor`,
+/// falling back to GPU concat only for small scale vectors), replaces `a.stq`/`b.stq` with slices
+/// of the stacked bank in `stq_owned`, and drops both source banks from `w` (`trunk_stq.drop`) so
+/// transient source pages unmap immediately with zero duplication.
+pub fn fuseStqPair(
+    gpa: std.mem.Allocator,
+    s: api.Stream,
+    stq_owned: *std.ArrayList(Arr),
+    w: *model_weights.Weights,
+    a: *fwd.Lin,
+    b: *fwd.Lin,
+    base_a: []const u8,
+    base_b: []const u8,
+    min_rows_cap: c_int,
+) !?trellis.trunk.Shared {
+    if (!api.streamIsGpu(s)) return null;
+    const ga = a.stq orelse return null;
+    const ub = b.stq orelse return null;
+    if (!std.meta.eql(ga.dec, ub.dec)) return null;
+    if (trellis.project_rows.rowsMax(.{ .exact = true, .wide = true }) < min_rows_cap) return null;
+    if (!trellis.trunk.isStq(ga.w) or !trellis.trunk.isStq(ub.w)) return null;
+    const t0_sh = api.getShape(ga.w);
+    const t1_sh = api.getShape(ub.w);
+    if (t0_sh.len != 4 or t1_sh.len != 4) return null;
+    const t0: [4]c_int = t0_sh[0..4].*;
+    const t1: [4]c_int = t1_sh[0..4].*;
+    if (t0[0] != 1 or t1[0] != 1 or t1[1] != t0[1] or t1[3] != t0[3]) return null;
+    if (@rem(t0[2] * 16, 128) != 0 or @rem(t1[2] * 16, 128) != 0) return null;
+
+    const cols = [trellis.linear.SHARED_MAX + 1]c_int{ 0, t0[2] * 16, (t0[2] + t1[2]) * 16, 0, 0 };
+    const bounds = [3]c_int{ cols[1], cols[2], cols[2] };
+    const parts = [3][2]Arr{
+        .{ ga.w, ub.w },
+        .{ ga.suh, ub.suh },
+        .{ ga.svh, ub.svh },
+    };
+    const kinds = [3]owned_weights.StackKind{ .trellis, .rows, .cols };
+    const axes = [3]c_int{ 2, 0, 1 };
+
+    const wide = api.engine.widePhase();
+    defer wide.end();
+
+    var cat: [3]Arr = @splat(none);
+    var made: usize = 0;
+    errdefer for (cat[0..made]) |arr| api.free(arr);
+    for (0..3) |k| {
+        if (try owned_weights.stack(&parts[k], kinds[k])) |stacked| {
+            cat[k] = stacked;
+            made += 1;
+            continue;
+        }
+        cat[k] = try api.concat(&parts[k], axes[k]);
+        made += 1;
+        try api.eval(cat[k]);
+    }
+
+    const geo = try trellis.linear.Geo.get(cat[0], bounds, .{ .exact = true });
+    var views: [2]trellis.trunk.Triple = undefined;
+    var viewed: usize = 0;
+    errdefer for (views[0..viewed]) |v| for ([_]Arr{ v.w, v.s, v.b }) |arr| if (arr.ctx != null) api.free(arr);
+    const in = t0[1] * 16;
+    for (0..2) |i| {
+        const c0 = cols[i];
+        const c1 = cols[i + 1];
+        views[i] = .{ .w = none, .s = none, .b = none };
+        viewed += 1;
+        views[i].w = try api.slice(cat[0], &.{ 0, 0, @divExact(c0, 16), 0 }, &.{ 1, t0[1], @divExact(c1, 16), t0[3] }, &.{ 1, 1, 1, 1 });
+        views[i].s = try api.slice(cat[1], &.{ @intCast(i), 0 }, &.{ @intCast(i + 1), in }, &.{ 1, 1 });
+        views[i].b = try api.slice(cat[2], &.{ 0, c0 }, &.{ 1, c1 }, &.{ 1, 1 });
+    }
+
+    try stq_owned.ensureUnusedCapacity(gpa, 9);
+    for ([_]Arr{ ga.w, ga.suh, ga.svh, ub.w, ub.suh, ub.svh }) |old| disownStq(stq_owned, old);
+    stq_owned.appendSliceAssumeCapacity(&.{ views[0].w, views[0].s, views[0].b, views[1].w, views[1].s, views[1].b });
+    stq_owned.appendSliceAssumeCapacity(&cat);
+    a.stq = .{ .w = views[0].w, .suh = views[0].s, .svh = views[0].b, .dec = ga.dec };
+    b.stq = .{ .w = views[1].w, .suh = views[1].s, .svh = views[1].b, .dec = ub.dec };
+    trunk_stq.drop(w, base_a);
+    trunk_stq.drop(w, base_b);
+    return .{
+        .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] },
+        .cols = cols,
+        .count = 2,
+        .geo = geo,
+    };
+}

@@ -169,6 +169,7 @@ pub const Sigs = struct {
     pub const weightsFreeEngram = fn (std.mem.Allocator, *?*engram_mod.ReadPool, *[]u32, *[]types.EngramW) void;
     pub const weightsInitPrefetchBias = fn (std.mem.Allocator, api.Stream, hy4_config.Config, *const [max_layers]types.Layer, *[max_layers]?[]f32) anyerror!void;
     pub const weightsFreePrefetchBias = fn (std.mem.Allocator, *[max_layers]?[]f32) void;
+    pub const weightsFuseStqPair = fn (std.mem.Allocator, api.Stream, *std.ArrayList(Arr), *model_weights.Weights, *types.Lin, *types.Lin, []const u8, []const u8, c_int) anyerror!?trellis.trunk.Shared;
 
     // hy4_moe
     pub const moeFfnOne = fn (types.MoeCtx, usize, Arr) anyerror!Arr;
@@ -649,6 +650,19 @@ pub const weights = struct {
     }
     pub fn freePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
         return call("weightsFreePrefetchBias", .{ gpa, router_bias_host });
+    }
+    pub fn fuseStqPair(
+        gpa: std.mem.Allocator,
+        s: api.Stream,
+        stq_owned: *std.ArrayList(Arr),
+        w: *model_weights.Weights,
+        a: *types.Lin,
+        b: *types.Lin,
+        base_a: []const u8,
+        base_b: []const u8,
+        min_rows_cap: c_int,
+    ) anyerror!?trellis.trunk.Shared {
+        return call("weightsFuseStqPair", .{ gpa, s, stq_owned, w, a, b, base_a, base_b, min_rows_cap });
     }
 };
 

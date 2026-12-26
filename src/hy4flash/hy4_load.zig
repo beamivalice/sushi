@@ -74,6 +74,32 @@ pub fn keptForConfig(config: *const ModelConfig, load_vision: bool, mtp: bool, k
     return Loader.keptWith(c, config.expert_streaming, load_vision and config.has_vision, mtp, key);
 }
 
+/// Matches DFly2.1 gate/up STQ bank leaves stacked into owned `MappedRegion`s during `Drafter.init`
+/// (`hy4_weights.fuseStqPair`) so their source shards load unpinned and unmap on `trunk_stq.drop`.
+fn isFusedDflyStqKey(name: []const u8, rows_max: c_int) bool {
+    if (!std.mem.startsWith(u8, name, "model.dfly_layers.")) return false;
+    const is_stq_leaf = std.mem.endsWith(u8, name, ".trellis") or
+        std.mem.endsWith(u8, name, ".suh") or
+        std.mem.endsWith(u8, name, ".svh");
+    if (!is_stq_leaf) return false;
+    const body = name["model.dfly_layers.".len..];
+    if (std.mem.startsWith(u8, body, "logit_correction.gate_proj.") or
+        std.mem.startsWith(u8, body, "logit_correction.up_proj."))
+    {
+        return rows_max >= @as(c_int, @intCast(@import("hy4_config.zig").max_concurrent_slots));
+    }
+    const dot = std.mem.indexOfScalar(u8, body, '.') orelse return false;
+    if (dot == 0) return false;
+    for (body[0..dot]) |ch| if (ch < '0' or ch > '9') return false;
+    const after = body[dot + 1 ..];
+    if (std.mem.startsWith(u8, after, "mlp.gate_proj.") or
+        std.mem.startsWith(u8, after, "mlp.up_proj."))
+    {
+        return rows_max >= 64;
+    }
+    return false;
+}
+
 const CatalogSpec = struct {
     pub const OwnConfig = @import("hy4_config.zig").Config;
     pub const log_name = "hy_v4_flash";
@@ -106,6 +132,10 @@ const CatalogSpec = struct {
     pub fn isTransientEntry(entry: *const catalog_mod.TensorEntry, config: *const ModelConfig) bool {
         if (decodedAtLoad(entry.name) != null) return true;
         if (!config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
+        if (!@import("../tensor/api.zig").noGpuBackend()) {
+            const rows_max = @import("sushi_trellis").project_rows.rowsMax(.{ .exact = true, .wide = true });
+            if (isFusedDflyStqKey(entry.name, rows_max)) return true;
+        }
         if (hy4_tp.resolvedRankSizeOrSingle(config).size > 1) {
             if (ownConfig(config)) |c| {
                 if (isTpShardedKey(c, entry.name)) return true;
@@ -797,4 +827,33 @@ test "hy4 load: TP follower skips lm_head, dfly2, and vision while identifying s
     try t.expect(isFollowerConfig(&mc_ibv));
     try t.expect(!(try keptForConfig(&mc_ibv, true, true, "lm_head.trellis")));
     try t.expect(!(try keptForConfig(&mc_ibv, true, true, "model.dfly_layers.0.self_attn.q_a_proj.trellis")));
+}
+
+test "hy4 load: fused DFly2.1 STQ gate/up entries classify as transient per rowsMax cap" {
+    const t = std.testing;
+    // NAX (rows_max=64): both MLP and logit_correction gate/up STQ leaves are transient.
+    for ([_][]const u8{
+        "model.dfly_layers.0.mlp.gate_proj.trellis",
+        "model.dfly_layers.4.mlp.up_proj.suh",
+        "model.dfly_layers.2.mlp.up_proj.svh",
+        "model.dfly_layers.logit_correction.gate_proj.trellis",
+        "model.dfly_layers.logit_correction.up_proj.suh",
+        "model.dfly_layers.logit_correction.up_proj.svh",
+    }) |k| try t.expect(isFusedDflyStqKey(k, 64));
+
+    // Non-NAX (rows_max=16): only logit_correction gate/up are fused/transient; MLP stays non-transient.
+    try t.expect(isFusedDflyStqKey("model.dfly_layers.logit_correction.gate_proj.trellis", 16));
+    try t.expect(!isFusedDflyStqKey("model.dfly_layers.0.mlp.gate_proj.trellis", 16));
+    try t.expect(!isFusedDflyStqKey("model.dfly_layers.logit_correction.gate_proj.trellis", 8));
+
+    // Dense BF16 weights and non-paired DFly2.1 projections remain non-transient.
+    for ([_][]const u8{
+        "model.dfly_layers.0.mlp.gate_proj.weight",
+        "model.dfly_layers.0.mlp.down_proj.trellis",
+        "model.dfly_layers.logit_correction.gate_proj.weight",
+        "model.dfly_layers.logit_correction.down_proj.trellis",
+        "model.dfly_layers.logit_correction.out_proj.trellis",
+        "model.dfly_layers.mtp_fusion.eh_proj.trellis",
+        "model.layers.0.mlp.gate_proj.trellis",
+    }) |k| try t.expect(!isFusedDflyStqKey(k, 64));
 }
