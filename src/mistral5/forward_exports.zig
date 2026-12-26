@@ -64,13 +64,10 @@ pub const fns = struct {
         asModel(op).deinit();
     }
     pub fn modelServedWarmBegin(op: *ModelOpaque) void {
-        if (asModel(op).stream) |st| st.served_warm = true;
+        if (asModel(op).stream) |st| st.setBiasWarmup(true);
     }
     pub fn modelServedWarmEnd(op: *ModelOpaque) void {
-        if (asModel(op).stream) |st| {
-            st.served_warm = false;
-            st.resetBiasAdaptive();
-        }
+        if (asModel(op).stream) |st| st.setBiasWarmup(false);
     }
     pub fn modelMtpEnabled(op: *const ModelOpaque) bool {
         return asModelConst(op).mtp_enabled;
@@ -105,9 +102,8 @@ pub const fns = struct {
     }
     pub fn modelStreamWarmState(op: *ModelOpaque, on: bool) bool {
         const st = asModel(op).stream orelse return false;
-        const prev = st.served_warm;
-        st.served_warm = on;
-        if (!on) st.resetBiasAdaptive();
+        const prev = st.bias_ctrl.warming;
+        st.setBiasWarmup(on);
         return prev;
     }
     pub fn modelStream(op: *const ModelOpaque) api.Stream {

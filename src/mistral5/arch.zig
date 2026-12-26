@@ -92,12 +92,29 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
-pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
-    .low = 0.05,
-    .medium = 0.15,
-    .high = 0.35,
-    .max = 1.0,
+const expert_bias_contract = @import("../expert_bias/contract.zig");
+const expert_bias_preset = @import("../expert_bias/preset.zig");
+
+pub const cache_bias_scale: expert_bias_preset.CacheBiasScale = expert_bias_preset.CacheBiasScale.unified;
+
+pub const ExpertBiasSpec = struct {
+    pub const descriptor: expert_bias_contract.BiasSpecDescriptor = .{
+        .arch = "mistral5",
+        .supports_auto = true,
+        .has_gap_sampler = true,
+        .has_warmup_guard = true,
+        .has_prefix_isolation = true,
+        .preset_scale = cache_bias_scale,
+    };
+
+    pub fn routerScoreKind(config: *const Config) ?expert_bias_contract.RouterScoreKind {
+        const c = OwnConfig.ofPtr(config) orelse return null;
+        if (c.hybridProbe()) return null;
+        return if (c.moe.bias_on_score) .positive_score_with_bias else .signed_logit_with_bias;
+    }
 };
+
+pub const expert_bias_token: expert_bias_contract.ExpertBiasToken = expert_bias_contract.bindModel(ExpertBiasSpec);
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
     if (OwnConfig.ofPtr(config)) |c| if (c.hybridProbe()) return .{ .resident_only = true };

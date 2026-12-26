@@ -98,14 +98,21 @@ test "mistral5 packed prefill honors streamed expert capacity and cache-dependen
     defer if (M5Config.ofMut(&xfm.config)) |mc| mc.deinit(std.testing.allocator);
     var m: model.Model = undefined;
     var stream: @import("mistral5_stream.zig").StreamEngine = undefined;
-    stream.cache_bias = 0;
+    stream.bias_ctrl = @import("../expert_bias/controller.zig").BiasController.init(std.testing.allocator, .{
+        .layers = 0,
+        .experts = 0,
+        .score_kind = .signed_logit_with_bias,
+        .load_env_profile = false,
+        .use_disk_cache = false,
+    });
+    defer stream.bias_ctrl.deinit();
     m.stream = &stream;
     mistral5_state.of(&xfm).model = @ptrCast(&m);
     try std.testing.expect(native.packedMaxTokens(&xfm) >= 2);
     try std.testing.expectEqual(native.coolerRows(&xfm.config).rows, native.packedMaxTokens(&xfm));
-    stream.cache_bias = 0.1;
+    stream.bias_ctrl.target_delta = 0.1;
     try std.testing.expectEqual(0, native.packedMaxTokens(&xfm));
-    stream.cache_bias = 0;
+    stream.bias_ctrl.target_delta = 0;
     xfm.config.expert_cache_slots = 2;
     try std.testing.expectEqual(0, native.packedMaxTokens(&xfm));
 }
@@ -679,4 +686,182 @@ test "mistral5 dynamic vision: hasVisionWeights, visionAttachBytes (FAST8 vs BF1
         try arch_mod.parseConfig(&mc, parsed.value.object, parsed.value.object);
         try expectError(error.MissingVisionWeights, load_mod.visionWeights(t.io, a, dir_path, &mc));
     }
+}
+
+test "mistral5 expert_bias: dual-router ExpertBiasSpec (Nano vs Flash vs hybridProbe), unified scale, and router bias shapes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const arch_mod = @import("arch.zig");
+    const M5Config = @import("mistral5_config.zig").Config;
+    const fixtures = @import("mistral5_fixtures.zig");
+    const moe_mod = @import("mistral5_moe.zig");
+    const contract = @import("../expert_bias/contract.zig");
+    const preset = @import("../expert_bias/preset.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
+
+    comptime contract.verifyBound(arch_mod.ExpertBiasSpec, arch_mod.expert_bias_token);
+    try t.expect(arch_mod.expert_bias_token.isValid());
+    try t.expectEqualStrings("mistral5", arch_mod.expert_bias_token.arch);
+    try t.expectEqual(preset.CacheBiasScale.unified, arch_mod.cache_bias_scale);
+    try t.expectEqual(preset.CacheBiasScale.unified, arch_mod.expert_bias_token.preset_scale);
+
+    // Unparsed config (no OwnConfig) yields null.
+    const bare_cfg: ModelConfig = .{ .model_type = "mistral5" };
+    try t.expectEqual(@as(?contract.RouterScoreKind, null), arch_mod.ExpertBiasSpec.routerScoreKind(&bare_cfg));
+
+    // Nano (`router_bias_space: "score"`) -> .positive_score_with_bias.
+    const nano_own = try M5Config.parseParamsJson(a, fixtures.config);
+    var nano_cfg: ModelConfig = .{ .model_type = "mistral5" };
+    M5Config.set(&nano_cfg, nano_own);
+    defer if (M5Config.ofMut(&nano_cfg)) |mc| mc.deinit(a);
+    try t.expect(M5Config.ofPtr(&nano_cfg).?.moe.bias_on_score);
+    try t.expectEqual(contract.RouterScoreKind.positive_score_with_bias, arch_mod.ExpertBiasSpec.routerScoreKind(&nano_cfg).?);
+
+    // Flash (`router_bias_space: "logit"`) -> .signed_logit_with_bias.
+    const flash_own = try M5Config.parseParamsJson(a, fixtures.flash_config);
+    var flash_cfg: ModelConfig = .{ .model_type = "mistral_large5" };
+    M5Config.set(&flash_cfg, flash_own);
+    defer if (M5Config.ofMut(&flash_cfg)) |mc| mc.deinit(a);
+    try t.expect(!M5Config.ofPtr(&flash_cfg).?.moe.bias_on_score);
+    try t.expectEqual(contract.RouterScoreKind.signed_logit_with_bias, arch_mod.ExpertBiasSpec.routerScoreKind(&flash_cfg).?);
+
+    // hybridProbe() -> null regardless of bias_on_score.
+    var probe_own = try M5Config.parseParamsJson(a, fixtures.config);
+    probe_own.pack = .{ .hybrid_probe = true };
+    var probe_cfg: ModelConfig = .{ .model_type = "mistral5" };
+    M5Config.set(&probe_cfg, probe_own);
+    defer if (M5Config.ofMut(&probe_cfg)) |mc| mc.deinit(a);
+    try t.expect(M5Config.ofPtr(&probe_cfg).?.hybridProbe());
+    try t.expectEqual(@as(?contract.RouterScoreKind, null), arch_mod.ExpertBiasSpec.routerScoreKind(&probe_cfg));
+
+    // Router bias shape validation: Nano accepts [E] and [2*E]; Flash accepts ONLY [E].
+    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, true));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{1024}, 512, true));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{1023}, 512, true));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{ 2, 512 }, 512, true));
+    try t.expect(moe_mod.routerBiasShapeFits(&.{512}, 512, false));
+    try t.expect(!moe_mod.routerBiasShapeFits(&.{1024}, 512, false));
+}
+
+test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fillPackedBias (Nano), and fillLogitShiftBias (Flash)" {
+    const t = std.testing;
+    const a = t.allocator;
+    const stream_mod = @import("mistral5_stream.zig");
+    const bias_auto = @import("../expert_bias/bias_auto.zig");
+    const ctrl_mod = @import("../expert_bias/controller.zig");
+    const math = @import("../expert_bias/math.zig");
+    const preset = @import("../expert_bias/preset.zig");
+
+    // 1. v4 key separation between Nano (.positive_score_with_bias) and Flash (.signed_logit_with_bias) + disk cross-rejection.
+    const k_nano = stream_mod.StreamEngine.biasAutoKey("/nonexistent/m5", .positive_score_with_bias, 36, 512, 4096);
+    const k_nano_slash = stream_mod.StreamEngine.biasAutoKey("/nonexistent/m5///", .positive_score_with_bias, 36, 512, 4096);
+    const k_flash = stream_mod.StreamEngine.biasAutoKey("/nonexistent/m5", .signed_logit_with_bias, 36, 512, 4096);
+    try t.expectEqual(k_nano, k_nano_slash);
+    try t.expect(k_nano != k_flash);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file_slice = try std.fmt.bufPrint(file_buf[0 .. file_buf.len - 1], "{s}/{x}.json", .{ dir_path, k_nano });
+    file_buf[file_slice.len] = 0;
+    const file_path: [:0]const u8 = file_buf[0..file_slice.len :0];
+    const ratios = [_]f32{ 0.75, 1.25 };
+    try bias_auto.saveProfileToV4(file_path, &ratios, 2, 128, .positive_score_with_bias);
+    const loaded_nano = bias_auto.loadProfileFromV4(a, file_path, 2, 128, .positive_score_with_bias).?;
+    defer a.free(loaded_nano);
+    try t.expectEqual(@as(usize, 2), loaded_nano.len);
+    // Loading a Nano profile as Flash (.signed_logit_with_bias) must be rejected.
+    try t.expectEqual(@as(?[]f32, null), bias_auto.loadProfileFromV4(a, file_path, 2, 128, .signed_logit_with_bias));
+
+    // 2. Nano BiasController: auto bounds strictly [verylow=0.20, high=1.20], never max=2.00; warmup suppresses Adaptive + sampling.
+    var nano_ctrl = ctrl_mod.BiasController.init(a, .{
+        .layers = 2,
+        .experts = 8,
+        .score_kind = .positive_score_with_bias,
+        .scale = preset.CacheBiasScale.unified,
+        .target_delta = preset.CacheBiasScale.unified.medium,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .load_env_profile = false,
+        .use_disk_cache = false,
+    });
+    defer nano_ctrl.deinit();
+    try t.expectEqual(@as(f32, 0.70), nano_ctrl.adaptive.?.target);
+    try t.expectEqual(@as(f32, 0.20), nano_ctrl.adaptive.?.floor);
+    try t.expectEqual(@as(f32, 1.20), nano_ctrl.adaptive.?.ceiling);
+    nano_ctrl.setWarmup(true);
+    try t.expect(!nano_ctrl.shouldSample(0, false));
+    try t.expectEqual(@as(?f32, null), nano_ctrl.onDecodeForward(1, 0, 10));
+    nano_ctrl.setWarmup(false);
+    for (0..bias_auto.Adaptive.adjust_every * 20) |_| {
+        _ = nano_ctrl.onDecodeForward(1, 0, 10);
+    }
+    try t.expect(nano_ctrl.target_delta <= preset.CacheBiasScale.unified.high);
+    try t.expect(nano_ctrl.target_delta < preset.CacheBiasScale.unified.max);
+
+    // 3. Nano fillPackedBias with realistic p95-p05=0.27 bias spread and -inf dropped expert.
+    const n_nano = 20;
+    var nano_bias: [n_nano]f32 = undefined;
+    var nano_scores: [n_nano]f32 = undefined;
+    var nano_cached: [n_nano]i32 = @splat(-1);
+    for (0..n_nano) |i| {
+        // Linear spread from -0.135 to +0.135 (p95 - p05 ~= 0.27), with e=19 dropped (-inf).
+        nano_bias[i] = if (i == n_nano - 1) -std.math.inf(f32) else -0.135 + 0.015 * @as(f32, @floatFromInt(i));
+        nano_scores[i] = 1.0 / (1.0 + @exp(-(-1.0 + 0.15 * @as(f32, @floatFromInt(i)))));
+    }
+    nano_cached[0] = 0;
+    nano_cached[5] = 1;
+    var scratch: [n_nano]f32 = undefined;
+    const b0 = math.biasAnchorQ05(&nano_bias, &scratch);
+    var packed_buf: [2 * n_nano]f32 = undefined;
+    const delta: f32 = preset.CacheBiasScale.unified.medium;
+    math.fillPackedBias(&nano_cached, &nano_bias, b0, delta, &packed_buf);
+    // Cached experts keep exact (bias, 1.0); -inf expert stays (-inf, 1.0) with zero NaN.
+    try t.expectEqual(nano_bias[0], packed_buf[0]);
+    try t.expectEqual(@as(f32, 1.0), packed_buf[n_nano + 0]);
+    try t.expectEqual(nano_bias[5], packed_buf[5]);
+    try t.expectEqual(@as(f32, 1.0), packed_buf[n_nano + 5]);
+    try t.expect(std.math.isNegativeInf(packed_buf[n_nano - 1]));
+    try t.expectEqual(@as(f32, 1.0), packed_buf[2 * n_nano - 1]);
+    // Every expert's packed fma(score, mult, eff_bias) matches applyScoreBias bit-accurately.
+    for (0..n_nano) |e| {
+        const from_packed = @mulAdd(f32, nano_scores[e], packed_buf[n_nano + e], packed_buf[e]);
+        const from_apply = math.applyScoreBias(nano_scores[e], nano_bias[e], b0, nano_cached[e] >= 0, delta, .positive_score_with_bias);
+        if (std.math.isFinite(nano_bias[e])) {
+            try t.expectApproxEqAbs(from_apply, from_packed, 1e-6);
+        } else {
+            try t.expect(std.math.isNegativeInf(from_packed));
+            try t.expect(std.math.isNegativeInf(from_apply));
+        }
+    }
+    // Critical delta gap for Nano is a finite positive inverse.
+    const nano_gap = math.criticalDeltaGap(&nano_scores, &nano_bias, b0, .positive_score_with_bias).?;
+    try t.expect(nano_gap > 0.0 and nano_gap <= math.max_critical_delta);
+
+    // 4. Flash fillLogitShiftBias on realistic deeply negative logits (-18.74) with cached/uncached/-inf experts.
+    const flash_logits = [_]f32{ -18.74, -18.10, -19.50, -17.80, -18.40 };
+    const flash_bias = [_]f32{ 0.12, -0.08, 0.05, 0.20, -std.math.inf(f32) };
+    const flash_cached = [_]i32{ 0, -1, -1, -1, -1 };
+    var flash_out: [flash_logits.len]f32 = undefined;
+    math.fillLogitShiftBias(&flash_cached, &flash_bias, delta, &flash_out);
+    // Cached expert 0 stays untouched; uncached finite experts shift by exactly -delta; -inf stays -inf.
+    try t.expectEqual(flash_bias[0], flash_out[0]);
+    try t.expectApproxEqAbs(flash_bias[1] - delta, flash_out[1], 1e-6);
+    try t.expectApproxEqAbs(flash_bias[3] - delta, flash_out[3], 1e-6);
+    try t.expect(std.math.isNegativeInf(flash_out[4]));
+    for (0..flash_logits.len) |e| {
+        const from_shifted = flash_logits[e] + flash_out[e];
+        const from_apply = math.applyScoreBias(flash_logits[e], flash_bias[e], 0.0, flash_cached[e] >= 0, delta, .signed_logit_with_bias);
+        if (std.math.isFinite(flash_bias[e])) {
+            try t.expectApproxEqAbs(from_apply, from_shifted, 1e-6);
+        } else {
+            try t.expect(std.math.isNegativeInf(from_shifted));
+        }
+    }
+    // Critical delta gap for Flash equals exact (top1_key - top2_key) in logit+bias space.
+    const flash_gap = math.criticalDeltaGap(&flash_logits, &flash_bias, 0.0, .signed_logit_with_bias).?;
+    try t.expectApproxEqAbs(@as(f32, (-17.80 + 0.20) - (-18.10 - 0.08)), flash_gap, 1e-5);
 }
