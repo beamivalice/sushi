@@ -67,10 +67,13 @@ pub const Lookup = struct {
     }
 };
 
+pub const SlotOpaque = prefix_ops.SlotOpaque;
+pub const SchedOpaque = prefix_ops.SchedOpaque;
+
 /// Concrete per-slot view consumed by `prefill_driver` without importing `scheduler.zig`.
 pub const PrefillSlot = struct {
     ablated: bool = false,
-    raw: *anyopaque,
+    raw: *SlotOpaque,
     allocator: std.mem.Allocator,
     request_id: u64 = 0,
     model: *LoadedModel,
@@ -114,17 +117,48 @@ pub const PrefillSlot = struct {
     top_logprobs: ?u32 = null,
     media_refusal: *?services_mod.MediaRefusal,
     memory_context_refusal: *?model_registry_mod.MemoryContextRefusal,
-    /// Slot phase/output callbacks.
-    get_driver: *const fn (*anyopaque) ?*anyopaque = noopGetDriver,
-    set_driver: *const fn (*anyopaque, ?*anyopaque) void = noopSetDriver,
-    skip_prefix_cache: *const fn (*anyopaque) bool = noopBool,
-    set_skip_prefix_cache: *const fn (*anyopaque, bool) void = noopSetBool,
-    cancelled_prefill_sink: *const fn (*anyopaque) ?*Generator.CancelledCheckpointSink = noopSink,
-    note_prefill_progress: *const fn (*anyopaque) void = noopUnary,
-    release_vision_attach: *const fn (*anyopaque) void = noopUnary,
-    push_token: *const fn (*anyopaque, u32) void = noopPushToken,
-    mark_error: *const fn (*anyopaque, []const u8) void = noopMarkError,
-    prefix_view: *const fn (*anyopaque) prefix_ops.PrefixSlot,
+    /// Slot phase/output callbacks (explicitly wired by every production caller).
+    get_driver: *const fn (*SlotOpaque) ?*anyopaque,
+    set_driver: *const fn (*SlotOpaque, ?*anyopaque) void,
+    skip_prefix_cache: *const fn (*SlotOpaque) bool,
+    set_skip_prefix_cache: *const fn (*SlotOpaque, bool) void,
+    cancelled_prefill_sink: *const fn (*SlotOpaque) ?*Generator.CancelledCheckpointSink,
+    note_prefill_progress: *const fn (*SlotOpaque) void,
+    release_vision_attach: *const fn (*SlotOpaque) void,
+    push_token: *const fn (*SlotOpaque, u32) void,
+    mark_error: *const fn (*SlotOpaque, []const u8) void,
+    prefix_view: *const fn (*SlotOpaque) prefix_ops.PrefixSlot,
+
+    pub fn forTest(overrides: anytype) PrefillSlot {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const Defaults = struct {
+            fn noopGetDriver(_: *SlotOpaque) ?*anyopaque {
+                return null;
+            }
+            fn noopSetDriver(_: *SlotOpaque, _: ?*anyopaque) void {}
+            fn noopBool(_: *SlotOpaque) bool {
+                return false;
+            }
+            fn noopSetBool(_: *SlotOpaque, _: bool) void {}
+            fn noopSink(_: *SlotOpaque) ?*Generator.CancelledCheckpointSink {
+                return null;
+            }
+            fn noopUnary(_: *SlotOpaque) void {}
+            fn noopPushToken(_: *SlotOpaque, _: u32) void {}
+            fn noopMarkError(_: *SlotOpaque, _: []const u8) void {}
+
+            pub const get_driver: *const fn (*SlotOpaque) ?*anyopaque = noopGetDriver;
+            pub const set_driver: *const fn (*SlotOpaque, ?*anyopaque) void = noopSetDriver;
+            pub const skip_prefix_cache: *const fn (*SlotOpaque) bool = noopBool;
+            pub const set_skip_prefix_cache: *const fn (*SlotOpaque, bool) void = noopSetBool;
+            pub const cancelled_prefill_sink: *const fn (*SlotOpaque) ?*Generator.CancelledCheckpointSink = noopSink;
+            pub const note_prefill_progress: *const fn (*SlotOpaque) void = noopUnary;
+            pub const release_vision_attach: *const fn (*SlotOpaque) void = noopUnary;
+            pub const push_token: *const fn (*SlotOpaque, u32) void = noopPushToken;
+            pub const mark_error: *const fn (*SlotOpaque, []const u8) void = noopMarkError;
+        };
+        return prefix_ops.buildForTest(PrefillSlot, Defaults, overrides);
+    }
 
     pub fn skipPrefixCache(self: *const PrefillSlot) bool {
         return self.skip_prefix_cache(self.raw);
@@ -149,103 +183,122 @@ pub const PrefillSlot = struct {
     pub fn prefixSlot(self: *const PrefillSlot) prefix_ops.PrefixSlot {
         return self.prefix_view(self.raw);
     }
-
-    fn noopGetDriver(_: *anyopaque) ?*anyopaque {
-        return null;
-    }
-    fn noopSetDriver(_: *anyopaque, _: ?*anyopaque) void {}
-    fn noopBool(_: *anyopaque) bool {
-        return false;
-    }
-    fn noopSetBool(_: *anyopaque, _: bool) void {}
-    fn noopSink(_: *anyopaque) ?*Generator.CancelledCheckpointSink {
-        return null;
-    }
-    fn noopUnary(_: *anyopaque) void {}
-    fn noopPushToken(_: *anyopaque, _: u32) void {}
-    fn noopMarkError(_: *anyopaque, _: []const u8) void {}
 };
 
 /// Concrete function-pointer hook table bridging `prefill_driver` to scheduler/arch/admission/vision.
+/// Zero default initializers: every production wiring site must explicitly supply every hook.
 pub const PrefillHooks = struct {
     prefix: *const prefix_ops.PrefixHooks,
-    reset_for_retry: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
-    restore_target: *const fn (slot: *anyopaque, xfm: *Trunk) ?RestoreTarget = noopRestoreTarget,
-    restore_pause: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
-    restore_resume: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
-    restore_end: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
-    publish_disk_stats: *const fn (sch: *anyopaque) void = noopSch,
-    publish_live_kv_residency: *const fn (sch: *anyopaque) void = noopSch,
-    publish_hot_cache_residency: *const fn (sch: *anyopaque) void = noopSch,
-    publish_model_reserved: *const fn (sch: *anyopaque, model: *LoadedModel) void = noopSchModel,
+    reset_for_retry: *const fn (slot: *SlotOpaque, xfm: *Trunk) void,
+    restore_target: *const fn (slot: *SlotOpaque, xfm: *Trunk) ?RestoreTarget,
+    restore_pause: *const fn (slot: *SlotOpaque, xfm: *Trunk) void,
+    restore_resume: *const fn (slot: *SlotOpaque, xfm: *Trunk) void,
+    restore_end: *const fn (slot: *SlotOpaque, xfm: *Trunk) void,
+    publish_disk_stats: *const fn (sch: *SchedOpaque) void,
+    publish_live_kv_residency: *const fn (sch: *SchedOpaque) void,
+    publish_hot_cache_residency: *const fn (sch: *SchedOpaque) void,
+    publish_model_reserved: *const fn (sch: *SchedOpaque, model: *LoadedModel) void,
     /// Returns skipped soft-token rows when every deferred media block lies inside the restored prefix; null if any block remains.
-    skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize = noopSkippedMedia,
-    free_vision_array: *const fn (ve: mlx.mlx_array) void = noopFreeVision,
+    skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize,
+    free_vision_array: *const fn (ve: mlx.mlx_array) void,
     /// `media` must already be initialized (e.g. `.{}`): `begin()` may call `end()` first to release a live handle.
-    begin_media_encode: *const fn (media: *anyopaque, sch: *anyopaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia,
-    admit_static_ledger: *const fn (sch: *anyopaque, slot: *anyopaque) anyerror!void = noopAdmitLedger,
-    bind_mrope: *const fn (slot: *anyopaque) anyerror!void = noopBindMrope,
-    release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup,
-    add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, exclude_slot: *anyopaque, out: *std.ArrayList(u64)) anyerror!void = noopAddLiveShared,
-    add_live: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, out: *std.ArrayList(u64)) anyerror!void = noopAddLive,
-    admission_pass_armed: *const fn (cfg: ?*const model_mod.ModelConfig) bool = noopAdmissionArmed,
-    fewer_checkpoints_to_admit: *const fn (cap: u32, ctx: ?*anyopaque, fits: *const fn (?*anyopaque, u32) bool) ?u32 = noopFewerCps,
-    log_checkpoints_kept: *const fn (slot: *anyopaque, kept: u32, cp_max: u32) void = noopLogCps,
-    post_eviction_prefill_chunk: *const fn (admitted: u32, reasked: u32) services_mod.PostEvictionWidth = defaultPostEviction,
-    growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64 = defaultGrowthCommit,
-    adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth,
-    has_active_decoders: *const fn (sch: *anyopaque) bool = noopBoolSch,
-    thought_grid: *const fn (slot: *anyopaque, gen: *const Generator) ?u32 = noopThoughtGrid,
-    arm_arch_thought_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint,
-    arm_arch_decode_end_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint,
+    begin_media_encode: *const fn (media: *anyopaque, sch: *SchedOpaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void,
+    admit_static_ledger: *const fn (sch: *SchedOpaque, slot: *SlotOpaque) anyerror!void,
+    bind_mrope: *const fn (slot: *SlotOpaque) anyerror!void,
+    release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void,
+    add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *SchedOpaque, model: usize, exclude_slot: *SlotOpaque, out: *std.ArrayList(u64)) anyerror!void,
+    add_live: *const fn (allocator: std.mem.Allocator, sch: *SchedOpaque, model: usize, out: *std.ArrayList(u64)) anyerror!void,
+    admission_pass_armed: *const fn (cfg: ?*const model_mod.ModelConfig) bool,
+    fewer_checkpoints_to_admit: *const fn (cap: u32, ctx: ?*anyopaque, fits: *const fn (?*anyopaque, u32) bool) ?u32,
+    log_checkpoints_kept: *const fn (slot: *SlotOpaque, kept: u32, cp_max: u32) void,
+    post_eviction_prefill_chunk: *const fn (admitted: u32, reasked: u32) services_mod.PostEvictionWidth,
+    growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64,
+    adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool,
+    has_active_decoders: *const fn (sch: *SchedOpaque) bool,
+    thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32,
+    arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
+    arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
 
-    fn noopSlotTrunk(_: *anyopaque, _: *Trunk) void {}
-    fn noopRestoreTarget(_: *anyopaque, _: *Trunk) ?RestoreTarget {
-        return null;
+    pub fn forTest(overrides: anytype) PrefillHooks {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const Defaults = struct {
+            const default_prefix_hooks = prefix_ops.PrefixHooks.forTest(.{});
+            fn noopSlotTrunk(_: *SlotOpaque, _: *Trunk) void {}
+            fn noopRestoreTarget(_: *SlotOpaque, _: *Trunk) ?RestoreTarget {
+                return null;
+            }
+            fn noopSch(_: *SchedOpaque) void {}
+            fn noopSchModel(_: *SchedOpaque, _: *LoadedModel) void {}
+            fn noopSkippedMedia(_: *anyopaque, _: usize) ?usize {
+                return null;
+            }
+            fn noopFreeVision(_: mlx.mlx_array) void {}
+            fn noopBeginMedia(_: *anyopaque, _: *SchedOpaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {}
+            fn noopAdmitLedger(_: *SchedOpaque, _: *SlotOpaque) anyerror!void {}
+            fn noopBindMrope(_: *SlotOpaque) anyerror!void {}
+            fn noopReleaseGroup(_: *Trunk, _: *model_handle.ForwardCtx) anyerror!void {}
+            fn noopAddLiveShared(_: std.mem.Allocator, _: *SchedOpaque, _: usize, _: *SlotOpaque, _: *std.ArrayList(u64)) anyerror!void {}
+            fn noopAddLive(_: std.mem.Allocator, _: *SchedOpaque, _: usize, _: *std.ArrayList(u64)) anyerror!void {}
+            fn noopAdmissionArmed(_: ?*const model_mod.ModelConfig) bool {
+                return false;
+            }
+            fn noopFewerCps(_: u32, _: ?*anyopaque, _: *const fn (?*anyopaque, u32) bool) ?u32 {
+                return null;
+            }
+            fn noopLogCps(_: *SlotOpaque, _: u32, _: u32) void {}
+            fn defaultPostEviction(_: u32, reasked: u32) services_mod.PostEvictionWidth {
+                return .{ .width = reasked, .widened = false, .moved = false };
+            }
+            fn defaultGrowthCommit(_: *const model_mod.ModelConfig, _: usize, _: u32, _: u64, admitted_commit: u64, _: services_mod.PostEvictionWidth, _: u32, _: u64, _: bool, _: bool) u64 {
+                return admitted_commit;
+            }
+            fn noopAdaptiveWidth(_: services_mod.AdmissionHooks, _: ?*const model_mod.ModelConfig) bool {
+                return false;
+            }
+            fn noopBoolSch(_: *SchedOpaque) bool {
+                return false;
+            }
+            fn noopThoughtGrid(_: *SlotOpaque, _: *const Generator) ?u32 {
+                return null;
+            }
+            fn noopArmPoint(_: *SlotOpaque, _: *Generator, _: bool) void {}
+
+            pub const prefix: *const prefix_ops.PrefixHooks = &default_prefix_hooks;
+            pub const reset_for_retry: *const fn (slot: *SlotOpaque, xfm: *Trunk) void = noopSlotTrunk;
+            pub const restore_target: *const fn (slot: *SlotOpaque, xfm: *Trunk) ?RestoreTarget = noopRestoreTarget;
+            pub const restore_pause: *const fn (slot: *SlotOpaque, xfm: *Trunk) void = noopSlotTrunk;
+            pub const restore_resume: *const fn (slot: *SlotOpaque, xfm: *Trunk) void = noopSlotTrunk;
+            pub const restore_end: *const fn (slot: *SlotOpaque, xfm: *Trunk) void = noopSlotTrunk;
+            pub const publish_disk_stats: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const publish_live_kv_residency: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const publish_hot_cache_residency: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const publish_model_reserved: *const fn (sch: *SchedOpaque, model: *LoadedModel) void = noopSchModel;
+            pub const skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize = noopSkippedMedia;
+            pub const free_vision_array: *const fn (ve: mlx.mlx_array) void = noopFreeVision;
+            pub const begin_media_encode: *const fn (media: *anyopaque, sch: *SchedOpaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia;
+            pub const admit_static_ledger: *const fn (sch: *SchedOpaque, slot: *SlotOpaque) anyerror!void = noopAdmitLedger;
+            pub const bind_mrope: *const fn (slot: *SlotOpaque) anyerror!void = noopBindMrope;
+            pub const release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup;
+            pub const add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *SchedOpaque, model: usize, exclude_slot: *SlotOpaque, out: *std.ArrayList(u64)) anyerror!void = noopAddLiveShared;
+            pub const add_live: *const fn (allocator: std.mem.Allocator, sch: *SchedOpaque, model: usize, out: *std.ArrayList(u64)) anyerror!void = noopAddLive;
+            pub const admission_pass_armed: *const fn (cfg: ?*const model_mod.ModelConfig) bool = noopAdmissionArmed;
+            pub const fewer_checkpoints_to_admit: *const fn (cap: u32, ctx: ?*anyopaque, fits: *const fn (?*anyopaque, u32) bool) ?u32 = noopFewerCps;
+            pub const log_checkpoints_kept: *const fn (slot: *SlotOpaque, kept: u32, cp_max: u32) void = noopLogCps;
+            pub const post_eviction_prefill_chunk: *const fn (admitted: u32, reasked: u32) services_mod.PostEvictionWidth = defaultPostEviction;
+            pub const growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64 = defaultGrowthCommit;
+            pub const adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth;
+            pub const has_active_decoders: *const fn (sch: *SchedOpaque) bool = noopBoolSch;
+            pub const thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32 = noopThoughtGrid;
+            pub const arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
+            pub const arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
+        };
+        return prefix_ops.buildForTest(PrefillHooks, Defaults, overrides);
     }
-    fn noopSch(_: *anyopaque) void {}
-    fn noopSchModel(_: *anyopaque, _: *LoadedModel) void {}
-    fn noopSkippedMedia(_: *anyopaque, _: usize) ?usize {
-        return null;
-    }
-    fn noopFreeVision(_: mlx.mlx_array) void {}
-    fn noopBeginMedia(_: *anyopaque, _: *anyopaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {}
-    fn noopAdmitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {}
-    fn noopBindMrope(_: *anyopaque) anyerror!void {}
-    fn noopReleaseGroup(_: *Trunk, _: *model_handle.ForwardCtx) anyerror!void {}
-    fn noopBoolSlot(_: *anyopaque) bool {
-        return false;
-    }
-    fn noopAddLiveShared(_: std.mem.Allocator, _: *anyopaque, _: usize, _: *anyopaque, _: *std.ArrayList(u64)) anyerror!void {}
-    fn noopAddLive(_: std.mem.Allocator, _: *anyopaque, _: usize, _: *std.ArrayList(u64)) anyerror!void {}
-    fn noopAdmissionArmed(_: ?*const model_mod.ModelConfig) bool {
-        return false;
-    }
-    fn noopFewerCps(_: u32, _: ?*anyopaque, _: *const fn (?*anyopaque, u32) bool) ?u32 {
-        return null;
-    }
-    fn noopLogCps(_: *anyopaque, _: u32, _: u32) void {}
-    fn defaultPostEviction(_: u32, reasked: u32) services_mod.PostEvictionWidth {
-        return .{ .width = reasked, .widened = false, .moved = false };
-    }
-    fn defaultGrowthCommit(_: *const model_mod.ModelConfig, _: usize, _: u32, _: u64, admitted_commit: u64, _: services_mod.PostEvictionWidth, _: u32, _: u64, _: bool, _: bool) u64 {
-        return admitted_commit;
-    }
-    fn noopAdaptiveWidth(_: services_mod.AdmissionHooks, _: ?*const model_mod.ModelConfig) bool {
-        return false;
-    }
-    fn noopBoolSch(_: *anyopaque) bool {
-        return false;
-    }
-    fn noopThoughtGrid(_: *anyopaque, _: *const Generator) ?u32 {
-        return null;
-    }
-    fn noopArmPoint(_: *anyopaque, _: *Generator, _: bool) void {}
 };
 
 /// Concrete scheduler view consumed by `prefill_driver`.
 pub const PrefillHost = struct {
-    raw: *anyopaque,
+    raw: *SchedOpaque,
     allocator: std.mem.Allocator,
     io: std.Io,
     queue_mu: *std.Io.Mutex,
@@ -616,8 +669,17 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         const Self = @This();
         pub const LookupState = Lookup;
 
+        const WakeCtx = struct {
+            slot: *SlotOpaque,
+            call: *const fn (*SlotOpaque) void,
+            fn invoke(raw: *anyopaque) void {
+                const w: *const WakeCtx = @ptrCast(@alignCast(raw));
+                w.call(w.slot);
+            }
+        };
+
         /// Opaque scheduler pointer forwarded only to `hooks.publish_disk_stats` on pending-restore abort.
-        sch_ctx: *anyopaque,
+        sch_ctx: *SchedOpaque,
         /// Scheduler in-flight prefill gauges updated by `publish` and unwound by `reset`.
         inflight_tokens: *std.atomic.Value(u64),
         inflight_expected: *std.atomic.Value(u64),
@@ -654,6 +716,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
         cp_stride: u32 = 0,
         write_through_on: bool = false,
         write_through: prefix_ops.WriteThroughCtx,
+        wake: WakeCtx,
         width: ChunkWidthCtx,
         job: ?prefill_job.PrefillJob = null,
 
@@ -673,6 +736,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .slot = slot.raw,
                     .view_slot = slot.prefix_view,
                     .hooks = host.hooks.prefix,
+                },
+                .wake = .{
+                    .slot = slot.raw,
+                    .call = slot.note_prefill_progress,
                 },
                 .width = .{
                     .adapt = host.admission.adapt,
@@ -718,6 +785,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 sp.restored,
                 sp.write_through.view_slot,
                 sp.write_through.hooks,
+                sp.wake.call,
             };
             sp.* = .{
                 .sch_ctx = kept[0],
@@ -730,6 +798,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .slot = slot.raw,
                     .view_slot = kept[9],
                     .hooks = kept[10],
+                },
+                .wake = .{
+                    .slot = slot.raw,
+                    .call = kept[11],
                 },
                 .width = kept[6],
                 .hosted_ns = kept[7],
@@ -1329,7 +1401,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                     .prefill_computed = slot.prefill_computed,
                     .prefill_progress_abs = if (watch_prefill) &slot.prefill_progress.processed else null,
                     .prefill_progress_ms = if (watch_prefill) &slot.prefill_progress.elapsed_ms else null,
-                    .prefill_wake = if (slot.return_progress) .{ .ctx = slot.raw, .call = slot.note_prefill_progress } else null,
+                    .prefill_wake = if (slot.return_progress) .{ .ctx = &sp.wake, .call = WakeCtx.invoke } else null,
                     .write_through_hook = if (write_through_on)
                         .{ .ctx = &sp.write_through, .call = prefix_ops.prefillWriteThroughCb }
                     else
@@ -1554,8 +1626,8 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     };
     const TestPrefill = SlotPrefillFor(StubMedia);
 
-    const stub_prefix_hooks: prefix_ops.PrefixHooks = .{};
-    const stub_prefill_hooks: PrefillHooks = .{ .prefix = &stub_prefix_hooks };
+    const stub_prefix_hooks = prefix_ops.PrefixHooks.forTest(.{});
+    const stub_prefill_hooks = PrefillHooks.forTest(.{ .prefix = &stub_prefix_hooks });
 
     const StubSlot = struct {
         allocator: std.mem.Allocator = testing.allocator,
@@ -1591,24 +1663,24 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         driver: ?*TestPrefill = null,
         tier: ?cache_stats.Source = null,
 
-        fn getDriver(raw: *anyopaque) ?*anyopaque {
+        fn getDriver(raw: *SlotOpaque) ?*anyopaque {
             const s: *@This() = @ptrCast(@alignCast(raw));
             return s.driver;
         }
-        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+        fn setDriver(raw: *SlotOpaque, drv: ?*anyopaque) void {
             const s: *@This() = @ptrCast(@alignCast(raw));
             s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
         }
 
-        fn setTier(raw: *anyopaque, tier: ?cache_stats.Source) void {
+        fn setTier(raw: *SlotOpaque, tier: ?cache_stats.Source) void {
             const s: *@This() = @ptrCast(@alignCast(raw));
             s.tier = tier;
         }
 
-        fn prefixView(raw: *anyopaque) prefix_ops.PrefixSlot {
+        fn prefixView(raw: *SlotOpaque) prefix_ops.PrefixSlot {
             const s: *@This() = @ptrCast(@alignCast(raw));
-            return .{
-                .raw = s,
+            return prefix_ops.PrefixSlot.forTest(.{
+                .raw = @as(*SlotOpaque, @ptrCast(s)),
                 .set_restore_tier = setTier,
                 .allocator = s.allocator,
                 .model = s.model,
@@ -1627,11 +1699,11 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
                 .state = &s.state,
                 .prefix_committed = &s.prefix_committed,
                 .state_released = &s.state_released,
-            };
+            });
         }
         fn view(self: *@This()) PrefillSlot {
-            return .{
-                .raw = self,
+            return PrefillSlot.forTest(.{
+                .raw = @as(*SlotOpaque, @ptrCast(self)),
                 .allocator = self.allocator,
                 .model = self.model,
                 .cache = &self.cache,
@@ -1660,7 +1732,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
                 .get_driver = getDriver,
                 .set_driver = setDriver,
                 .prefix_view = prefixView,
-            };
+            });
         }
     };
 
@@ -1675,7 +1747,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     var inflight_expected = std.atomic.Value(u64).init(0);
     var dummy_sch: u8 = 0;
     const host: PrefillHost = .{
-        .raw = &dummy_sch,
+        .raw = @ptrCast(&dummy_sch),
         .allocator = testing.allocator,
         .io = testing.io,
         .queue_mu = &queue_mu,
@@ -1762,23 +1834,23 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         var bind_calls: usize = 0;
         const pos = [_]i32{ 0, 1, 2 };
 
-        fn admitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {
+        fn admitLedger(_: *SchedOpaque, _: *SlotOpaque) anyerror!void {
             if (ledger_fail) return error.PrefillDoesNotFit;
         }
-        fn bindMrope(raw: *anyopaque) anyerror!void {
+        fn bindMrope(raw: *SlotOpaque) anyerror!void {
             bind_calls += 1;
             if (bind_oom) return error.OutOfMemory;
             const s: *StubSlot = @ptrCast(@alignCast(raw));
             if (s.mrope.pos == null) s.mrope = .{ .pos = &pos, .total = 1, .delta = 7 };
         }
     };
-    const admit_hooks: PrefillHooks = .{
+    const admit_hooks = PrefillHooks.forTest(.{
         .prefix = &stub_prefix_hooks,
         .admit_static_ledger = AdmitState.admitLedger,
         .bind_mrope = AdmitState.bindMrope,
-    };
+    });
     const admit_host: PrefillHost = .{
-        .raw = &dummy_sch,
+        .raw = @ptrCast(&dummy_sch),
         .allocator = testing.allocator,
         .io = testing.io,
         .queue_mu = &queue_mu,
@@ -1848,17 +1920,17 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
     const TestPrefill = SlotPrefillFor(StubMedia);
 
     const hooks_impl = struct {
-        fn beginMedia(raw_media: *anyopaque, _: *anyopaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
+        fn beginMedia(raw_media: *anyopaque, _: *SchedOpaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
             const m: *StubMedia = @ptrCast(@alignCast(raw_media));
             State.seen_sentinel = m.sentinel;
             if (State.begin_err) |e| return e;
         }
     };
-    const stub_prefix_hooks: prefix_ops.PrefixHooks = .{};
-    const stub_prefill_hooks: PrefillHooks = .{
+    const stub_prefix_hooks = prefix_ops.PrefixHooks.forTest(.{});
+    const stub_prefill_hooks = PrefillHooks.forTest(.{
         .prefix = &stub_prefix_hooks,
         .begin_media_encode = hooks_impl.beginMedia,
-    };
+    });
 
     const StubSlot = struct {
         allocator: std.mem.Allocator = testing.allocator,
@@ -1886,20 +1958,20 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
         memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
         driver: ?*TestPrefill = null,
 
-        fn getDriver(raw: *anyopaque) ?*anyopaque {
+        fn getDriver(raw: *SlotOpaque) ?*anyopaque {
             const s: *@This() = @ptrCast(@alignCast(raw));
             return s.driver;
         }
-        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+        fn setDriver(raw: *SlotOpaque, drv: ?*anyopaque) void {
             const s: *@This() = @ptrCast(@alignCast(raw));
             s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
         }
-        fn prefixView(_: *anyopaque) prefix_ops.PrefixSlot {
+        fn prefixView(_: *SlotOpaque) prefix_ops.PrefixSlot {
             unreachable;
         }
         fn view(self: *@This()) PrefillSlot {
-            return .{
-                .raw = self,
+            return PrefillSlot.forTest(.{
+                .raw = @as(*SlotOpaque, @ptrCast(self)),
                 .allocator = self.allocator,
                 .model = self.model,
                 .cache = &self.cache,
@@ -1926,7 +1998,7 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
                 .get_driver = getDriver,
                 .set_driver = setDriver,
                 .prefix_view = prefixView,
-            };
+            });
         }
     };
 
@@ -1943,7 +2015,7 @@ test "prefill_driver: encode initializes MediaEncode sentinel before begin and c
     var dummy_sch: u8 = 0;
     var dummy_media: u8 = 0;
     const host: PrefillHost = .{
-        .raw = &dummy_sch,
+        .raw = @ptrCast(&dummy_sch),
         .allocator = testing.allocator,
         .io = testing.io,
         .queue_mu = &queue_mu,
@@ -2062,7 +2134,7 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
 
     const State = struct {
         var fail_begin: bool = false;
-        fn beginMedia(raw_media: *anyopaque, _: *anyopaque, model: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
+        fn beginMedia(raw_media: *anyopaque, _: *SchedOpaque, model: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
             if (fail_begin) return error.MediaRefused;
             const m: *StubMedia = @ptrCast(@alignCast(raw_media));
             const l = model.config.?.static_ledger.?;
@@ -2101,15 +2173,15 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
         driver: ?*TestPrefill = null,
         ledger_hold: ?ledger.Reservation = null,
 
-        fn getDriver(raw: *anyopaque) ?*anyopaque {
+        fn getDriver(raw: *SlotOpaque) ?*anyopaque {
             const s: *@This() = @ptrCast(@alignCast(raw));
             return s.driver;
         }
-        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+        fn setDriver(raw: *SlotOpaque, drv: ?*anyopaque) void {
             const s: *@This() = @ptrCast(@alignCast(raw));
             s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
         }
-        fn releaseVisionAttach(raw: *anyopaque) void {
+        fn releaseVisionAttach(raw: *SlotOpaque) void {
             const s: *@This() = @ptrCast(@alignCast(raw));
             const r = &(s.ledger_hold orelse return);
             if (r.vision_attach == 0) return;
@@ -2128,12 +2200,12 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
             if (r.vision_attach > 0) l.releaseVisionAttach();
             l.publish();
         }
-        fn prefixView(_: *anyopaque) prefix_ops.PrefixSlot {
+        fn prefixView(_: *SlotOpaque) prefix_ops.PrefixSlot {
             unreachable;
         }
         fn view(self: *@This()) PrefillSlot {
-            return .{
-                .raw = self,
+            return PrefillSlot.forTest(.{
+                .raw = @as(*SlotOpaque, @ptrCast(self)),
                 .allocator = self.allocator,
                 .model = self.model,
                 .cache = &self.cache,
@@ -2162,7 +2234,7 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
                 .set_driver = setDriver,
                 .release_vision_attach = releaseVisionAttach,
                 .prefix_view = prefixView,
-            };
+            });
         }
     };
 
@@ -2183,13 +2255,13 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
     var inflight_expected = std.atomic.Value(u64).init(0);
     var dummy_sch: u8 = 0;
     var dummy_media: u8 = 0;
-    const stub_prefix_hooks: prefix_ops.PrefixHooks = .{};
-    const stub_prefill_hooks: PrefillHooks = .{
+    const stub_prefix_hooks = prefix_ops.PrefixHooks.forTest(.{});
+    const stub_prefill_hooks = PrefillHooks.forTest(.{
         .prefix = &stub_prefix_hooks,
         .begin_media_encode = State.beginMedia,
-    };
+    });
     const host: PrefillHost = .{
-        .raw = &dummy_sch,
+        .raw = @ptrCast(&dummy_sch),
         .allocator = testing.allocator,
         .io = testing.io,
         .queue_mu = &queue_mu,
@@ -2272,5 +2344,25 @@ test "prefill_driver: mid-encode cancel and begin_media_encode error release Lin
         try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
         try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
         try testing.expectEqual(weights, l.committed());
+    }
+}
+
+test "prefill_driver: hooks and slot callbacks have zero production defaults" {
+    comptime {
+        if (SlotOpaque == SchedOpaque) @compileError("SlotOpaque and SchedOpaque must be distinct types");
+        const h_info = @typeInfo(PrefillHooks).@"struct";
+        for (h_info.field_names, h_info.field_types, h_info.field_attrs) |fname, FType, fattrs| {
+            if (fattrs.defaultValue(FType) != null) {
+                @compileError("PrefillHooks." ++ fname ++ " must not have a production default");
+            }
+        }
+        const s_info = @typeInfo(PrefillSlot).@"struct";
+        for (s_info.field_names, s_info.field_types, s_info.field_attrs) |fname, FType, fattrs| {
+            if (@typeInfo(FType) == .pointer and @typeInfo(@typeInfo(FType).pointer.child) == .@"fn") {
+                if (fattrs.defaultValue(FType) != null) {
+                    @compileError("PrefillSlot." ++ fname ++ " callback must not have a production default");
+                }
+            }
+        }
     }
 }

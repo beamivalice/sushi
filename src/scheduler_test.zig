@@ -4950,7 +4950,7 @@ test "cullDecodingWith holds Slot.in_pass across finalization so complete() wait
             completer_done.store(true, .release);
         }
 
-        fn finishSlot(sch_raw: *anyopaque, slot_raw: *anyopaque, reason: []const u8) void {
+        fn finishSlot(sch_raw: *prefix_ops.SchedOpaque, slot_raw: *prefix_ops.SlotOpaque, reason: []const u8) void {
             const s: *Scheduler = @ptrCast(@alignCast(sch_raw));
             const sl: *Slot = @ptrCast(@alignCast(slot_raw));
             entered_finish.store(true, .release);
@@ -4966,7 +4966,7 @@ test "cullDecodingWith holds Slot.in_pass across finalization so complete() wait
             sched_hooks.prefix_hooks.finish_slot(sch_raw, slot_raw, reason);
         }
 
-        fn noopCommit(_: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {}
+        fn noopCommit(_: ?*const anyopaque, _: *prefix_ops.SchedOpaque, _: *prefix_ops.SlotOpaque) void {}
     };
 
     Harness.sch_ptr = &sch;
@@ -5335,11 +5335,11 @@ const SlotExitStubSlot = struct {
         self.state = .errored;
     }
 
-    fn markErrorCb(raw: *anyopaque, name: []const u8) void {
+    fn markErrorCb(raw: *prefix_ops.SlotOpaque, name: []const u8) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.markError(name);
     }
-    fn takeDeferredFinishCb(raw: *anyopaque) ?slot_mod.DeferredFinish {
+    fn takeDeferredFinishCb(raw: *prefix_ops.SlotOpaque) ?slot_mod.DeferredFinish {
         const s: *@This() = @ptrCast(@alignCast(raw));
         const reason = s.deferred_finish_reason orelse {
             if (s.deferred_finish_error) |err_name| {
@@ -5353,27 +5353,27 @@ const SlotExitStubSlot = struct {
         s.deferred_finish_error = null;
         return .{ .reason = reason, .error_name = err_name };
     }
-    fn enterTerminatedCb(raw: *anyopaque) void {
+    fn enterTerminatedCb(raw: *prefix_ops.SlotOpaque) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.terminated = true;
         SlotExitOpsState.pushEvent('Z');
     }
-    fn clearCancelledPrefillCb(raw: *anyopaque) void {
+    fn clearCancelledPrefillCb(raw: *prefix_ops.SlotOpaque) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.cancelled_prefill = .{};
     }
-    fn requestResidentBytesCb(raw: *anyopaque) u64 {
+    fn requestResidentBytesCb(raw: *prefix_ops.SlotOpaque) u64 {
         const s: *@This() = @ptrCast(@alignCast(raw));
         return s.request_bytes;
     }
-    fn hasLedgerCb(raw: *anyopaque) bool {
+    fn hasLedgerCb(raw: *prefix_ops.SlotOpaque) bool {
         const s: *@This() = @ptrCast(@alignCast(raw));
         return s.ledger != null;
     }
 
     fn view(self: *@This()) prefix_ops.PrefixSlot {
-        return .{
-            .raw = self,
+        return prefix_ops.PrefixSlot.forTest(.{
+            .raw = @as(*prefix_ops.SlotOpaque, @ptrCast(self)),
             .allocator = self.allocator,
             .model = self.model,
             .cache = &self.cache,
@@ -5408,7 +5408,7 @@ const SlotExitStubSlot = struct {
             .clear_cancelled_prefill = clearCancelledPrefillCb,
             .request_resident_bytes = requestResidentBytesCb,
             .has_ledger = hasLedgerCb,
-        };
+        });
     }
 
     fn viewOpaque(raw: *anyopaque) prefix_ops.PrefixSlot {
@@ -5454,16 +5454,16 @@ const SlotExitOpsState = struct {
 };
 
 const SlotExitStubOps = struct {
-    fn commitsAtCull(_: *anyopaque) bool {
+    fn commitsAtCull(_: *prefix_ops.SlotOpaque) bool {
         return SlotExitOpsState.commits_at_cull_val;
     }
-    fn releaseState(raw: *anyopaque) void {
+    fn releaseState(raw: *prefix_ops.SlotOpaque) void {
         const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
         SlotExitOpsState.release_state_calls += 1;
         SlotExitOpsState.pushEvent('R');
         slot.request_bytes = 0;
     }
-    fn requestEnded(raw: *anyopaque) void {
+    fn requestEnded(raw: *prefix_ops.SlotOpaque) void {
         const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
         SlotExitOpsState.request_ended_calls += 1;
         SlotExitOpsState.pushEvent('E');
@@ -5473,12 +5473,12 @@ const SlotExitStubOps = struct {
         SlotExitOpsState.sync_parked_calls += 1;
         SlotExitOpsState.pushEvent('S');
     }
-    fn finishSlot(_: *anyopaque, raw: *anyopaque, _: []const u8) void {
+    fn finishSlot(_: *prefix_ops.SchedOpaque, raw: *prefix_ops.SlotOpaque, _: []const u8) void {
         const slot: *SlotExitStubSlot = @ptrCast(@alignCast(raw));
         SlotExitOpsState.finish_slot_calls += 1;
         slot.finished = true;
     }
-    fn finishSpecAtCleanup(_: *anyopaque) void {
+    fn finishSpecAtCleanup(_: *prefix_ops.SlotOpaque) void {
         SlotExitOpsState.finish_spec_calls += 1;
         SlotExitOpsState.pushEvent('O');
     }
@@ -5490,13 +5490,13 @@ const SlotExitStubOps = struct {
         SlotExitOpsState.close_request_calls += 1;
         SlotExitOpsState.pushEvent('K');
     }
-    fn publishModelReserved(_: *anyopaque, _: *LoadedModel) void {
+    fn publishModelReserved(_: *prefix_ops.SchedOpaque, _: *LoadedModel) void {
         SlotExitOpsState.publish_reserved_calls += 1;
         SlotExitOpsState.pushEvent('P');
     }
 };
 
-const slot_exit_stub_hooks: prefix_ops.PrefixHooks = .{
+const slot_exit_stub_hooks: prefix_ops.PrefixHooks = prefix_ops.PrefixHooks.forTest(.{
     .commits_at_cull = SlotExitStubOps.commitsAtCull,
     .release_state = SlotExitStubOps.releaseState,
     .request_ended = SlotExitStubOps.requestEnded,
@@ -5506,9 +5506,9 @@ const slot_exit_stub_hooks: prefix_ops.PrefixHooks = .{
     .reset_tables = SlotExitStubOps.resetTables,
     .close_request = SlotExitStubOps.closeRequest,
     .publish_model_reserved = SlotExitStubOps.publishModelReserved,
-};
+});
 
-fn slotExitStubCommit(_: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {
+fn slotExitStubCommit(_: ?*const anyopaque, _: *prefix_ops.SchedOpaque, _: *prefix_ops.SlotOpaque) void {
     SlotExitOpsState.commits += 1;
     SlotExitOpsState.pushEvent('C');
 }
@@ -5525,7 +5525,7 @@ const SlotExitStubSch = struct {
 
     fn host(self: *@This()) prefix_ops.PrefixHost {
         return .{
-            .raw = self,
+            .raw = @ptrCast(self),
             .allocator = self.allocator,
             .io = self.io,
             .queue_mu = &self.queue_mu,
@@ -5542,7 +5542,7 @@ const SlotExitStubSch = struct {
         };
     }
 
-    fn collectDroppable(raw: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
+    fn collectDroppable(raw: *prefix_ops.SchedOpaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
@@ -5558,7 +5558,7 @@ const SlotExitStubSch = struct {
         if (self.decoding.items.len == 0) self.joined_resets += 1;
     }
 
-    fn leavePassBatch(raw: *anyopaque, slots: []const *anyopaque) void {
+    fn leavePassBatch(raw: *prefix_ops.SchedOpaque, slots: []const *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         for (slots) |rs| {
             const s: *SlotExitStubSlot = @ptrCast(@alignCast(rs));
@@ -5882,16 +5882,16 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
 
     var dummy_sch: u8 = 0;
     var queue_mu: std.Io.Mutex = .init;
-    const hooks: prefix_ops.PrefixHooks = .{}; // commits_at_cull returns false
+    const hooks = prefix_ops.PrefixHooks.forTest(.{}); // commits_at_cull returns false
     const host: prefix_ops.PrefixHost = .{
-        .raw = &dummy_sch,
+        .raw = @ptrCast(&dummy_sch),
         .allocator = a,
         .io = io,
         .queue_mu = &queue_mu,
         .hooks = &hooks,
     };
-    const sv: prefix_ops.PrefixSlot = .{
-        .raw = &kv2,
+    const sv = prefix_ops.PrefixSlot.forTest(.{
+        .raw = @as(*prefix_ops.SlotOpaque, @ptrCast(&kv2)),
         .allocator = a,
         .model = model,
         .cache = &kv2,
@@ -5912,12 +5912,12 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
         .prefix_committed = &prefix_committed,
         .state_released = &state_released,
         .was_pad_only = true,
-    };
+    });
 
     const CommitBridge = struct {
         host: prefix_ops.PrefixHost,
         slot: *const prefix_ops.PrefixSlot,
-        fn cb(ctx: ?*const anyopaque, _: *anyopaque, _: *anyopaque) void {
+        fn cb(ctx: ?*const anyopaque, _: *prefix_ops.SchedOpaque, _: *prefix_ops.SlotOpaque) void {
             const b: *const @This() = @ptrCast(@alignCast(ctx.?));
             prefix_ops.commitSlotIfApplicable(b.host, b.slot);
         }

@@ -35,12 +35,17 @@ pub const FinalizeMode = slot_mod.FinalizeMode;
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
 pub const HeadParts = @import("../arch/sched_types.zig").HeadParts;
 
+/// Type-erased handle to a concrete scheduler slot (`*Slot`), distinct from `*SchedOpaque`.
+pub const SlotOpaque = opaque {};
+/// Type-erased handle to a concrete scheduler (`*Scheduler`), distinct from `*SlotOpaque`.
+pub const SchedOpaque = opaque {};
+
 /// Custom commit callback passed by cull/cleanup callers (`ctx`, `sch.raw`, `slot.raw`).
 pub const CommitHook = struct {
     ctx: ?*const anyopaque = null,
-    call: *const fn (ctx: ?*const anyopaque, sch: *anyopaque, slot: *anyopaque) void,
+    call: *const fn (ctx: ?*const anyopaque, sch: *SchedOpaque, slot: *SlotOpaque) void,
 
-    pub fn invoke(self: CommitHook, sch: *anyopaque, slot: *anyopaque) void {
+    pub fn invoke(self: CommitHook, sch: *SchedOpaque, slot: *SlotOpaque) void {
         self.call(self.ctx, sch, slot);
     }
 };
@@ -48,7 +53,7 @@ pub const CommitHook = struct {
 /// Concrete per-slot view consumed by `prefix_ops` without importing `scheduler.zig`.
 pub const PrefixSlot = struct {
     /// Underlying `*Slot` pointer: checkout identity (`@intFromPtr(raw)`) and arch-hook handle.
-    raw: *anyopaque,
+    raw: *SlotOpaque,
     allocator: std.mem.Allocator,
     model: *LoadedModel,
     cache: *trunk.KVCache,
@@ -77,15 +82,46 @@ pub const PrefixSlot = struct {
     state_released: *bool,
     was_pad_only: bool = true,
     cancelled_salvage: ?*Generator.CancelledCheckpointSink = null,
-    /// Slot phase/state callbacks.
-    set_restore_tier: *const fn (*anyopaque, ?cache_stats.Source) void = noopSetRestoreTier,
-    take_restore_tier: *const fn (*anyopaque) ?cache_stats.Source = noopTakeRestoreTier,
-    mark_error: *const fn (*anyopaque, []const u8) void = noopMarkError,
-    take_deferred_finish: *const fn (*anyopaque) ?slot_mod.DeferredFinish = noopTakeDeferredFinish,
-    enter_terminated: *const fn (*anyopaque) void = noopUnary,
-    clear_cancelled_prefill: *const fn (*anyopaque) void = noopUnary,
-    request_resident_bytes: *const fn (*anyopaque) u64 = noopBytes,
-    has_ledger: *const fn (*anyopaque) bool = noopBool,
+    /// Slot phase/state callbacks (explicitly wired by every production caller).
+    set_restore_tier: *const fn (*SlotOpaque, ?cache_stats.Source) void,
+    take_restore_tier: *const fn (*SlotOpaque) ?cache_stats.Source,
+    mark_error: *const fn (*SlotOpaque, []const u8) void,
+    take_deferred_finish: *const fn (*SlotOpaque) ?slot_mod.DeferredFinish,
+    enter_terminated: *const fn (*SlotOpaque) void,
+    clear_cancelled_prefill: *const fn (*SlotOpaque) void,
+    request_resident_bytes: *const fn (*SlotOpaque) u64,
+    has_ledger: *const fn (*SlotOpaque) bool,
+
+    pub fn forTest(overrides: anytype) PrefixSlot {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const Defaults = struct {
+            fn noopUnary(_: *SlotOpaque) void {}
+            fn noopSetRestoreTier(_: *SlotOpaque, _: ?cache_stats.Source) void {}
+            fn noopTakeRestoreTier(_: *SlotOpaque) ?cache_stats.Source {
+                return null;
+            }
+            fn noopMarkError(_: *SlotOpaque, _: []const u8) void {}
+            fn noopTakeDeferredFinish(_: *SlotOpaque) ?slot_mod.DeferredFinish {
+                return null;
+            }
+            fn noopBytes(_: *SlotOpaque) u64 {
+                return 0;
+            }
+            fn noopBool(_: *SlotOpaque) bool {
+                return false;
+            }
+
+            pub const set_restore_tier: *const fn (*SlotOpaque, ?cache_stats.Source) void = noopSetRestoreTier;
+            pub const take_restore_tier: *const fn (*SlotOpaque) ?cache_stats.Source = noopTakeRestoreTier;
+            pub const mark_error: *const fn (*SlotOpaque, []const u8) void = noopMarkError;
+            pub const take_deferred_finish: *const fn (*SlotOpaque) ?slot_mod.DeferredFinish = noopTakeDeferredFinish;
+            pub const enter_terminated: *const fn (*SlotOpaque) void = noopUnary;
+            pub const clear_cancelled_prefill: *const fn (*SlotOpaque) void = noopUnary;
+            pub const request_resident_bytes: *const fn (*SlotOpaque) u64 = noopBytes;
+            pub const has_ledger: *const fn (*SlotOpaque) bool = noopBool;
+        };
+        return buildForTest(PrefixSlot, Defaults, overrides);
+    }
 
     pub fn isCancelled(self: *const PrefixSlot) bool {
         return self.cancelled.load(.acquire);
@@ -122,92 +158,140 @@ pub const PrefixSlot = struct {
     pub fn hasLedger(self: *const PrefixSlot) bool {
         return self.has_ledger(self.raw);
     }
-
-    fn noopUnary(_: *anyopaque) void {}
-    fn noopSetRestoreTier(_: *anyopaque, _: ?cache_stats.Source) void {}
-    fn noopTakeRestoreTier(_: *anyopaque) ?cache_stats.Source {
-        return null;
-    }
-    fn noopMarkError(_: *anyopaque, _: []const u8) void {}
-    fn noopTakeDeferredFinish(_: *anyopaque) ?slot_mod.DeferredFinish {
-        return null;
-    }
-    fn noopBytes(_: *anyopaque) u64 {
-        return 0;
-    }
-    fn noopBool(_: *anyopaque) bool {
-        return false;
-    }
 };
 
 /// Concrete function-pointer hook table bridging `prefix_ops` to scheduler/arch/bill operations.
+/// Zero default initializers: every production wiring site must explicitly supply every hook.
 pub const PrefixHooks = struct {
-    close_prefill: ?*const fn (slot: *anyopaque) void = null,
-    prepare_commit: *const fn (slot: *anyopaque) anyerror!void = noopPrepareCommit,
-    prepare_commit_label: *const fn (slot: *anyopaque) []const u8 = defaultLabel,
-    publish_live: *const fn (sch: *anyopaque, slot: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void = noopPublishLive,
-    take_decode_end_point: *const fn (slot: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?mtp_plan.EndPoint = noopTakeDecodeEndPoint,
-    commit_own: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *anyopaque, gen_opt: ?*Generator, total_tokens: []const u32, ssm_cps: ?[]trunk.SSMCheckpoint, prompt_len: usize) bool = noopCommitOwn,
-    mtp_head_commit: *const fn (slot: *anyopaque, t: *trunk.Trunk, own_rows: bool) ?HeadParts = noopMtpHeadCommit,
-    handoff_history: *const fn (slot: *anyopaque, cps: []trunk.SSMCheckpoint) void = noopHandoffHistory,
-    cancelled_needs_checkpoints: *const fn (slot: *anyopaque) bool = noopBoolSlot,
-    cancelled_entry_label: *const fn (slot: *anyopaque) []const u8 = defaultLabel,
-    write_through: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *anyopaque, entry_id: *?u64, tokens: []const u32, media: prefix_cache_mod.MediaStamp, cps: []trunk.SSMCheckpoint, prompt_end: bool, s: mlx.mlx_stream) bool = noopWriteThrough,
-    commits_at_cull: *const fn (slot: *anyopaque) bool = noopBoolSlot,
-    release_state: *const fn (slot: *anyopaque) void = noopSlot,
-    request_ended: *const fn (slot: *anyopaque) void = noopSlot,
-    sync_parked: *const fn (model: *LoadedModel) void = noopModel,
-    publish_hot_cache_residency: *const fn (sch: *anyopaque) void = noopSch,
-    publish_live_kv_residency: *const fn (sch: *anyopaque) void = noopSch,
-    ran_other: *const fn (sch: *anyopaque) void = noopSch,
-    finish_slot: *const fn (sch: *anyopaque, slot: *anyopaque, reason: []const u8) void = noopFinishSlot,
-    finish_spec: *const fn (slot: *anyopaque, g: *Generator) void = noopFinishSpec,
-    finish_spec_at_cleanup: *const fn (slot: *anyopaque) void = noopSlot,
-    reset_tables: *const fn (xfm: *trunk.Trunk) void = noopTrunk,
-    close_request: *const fn (cfg: *const model_mod.ModelConfig) void = noopConfig,
-    publish_model_reserved: *const fn (sch: *anyopaque, model: *LoadedModel) void = noopSchModel,
-    mark_live_unflushed: *const fn (sch: *anyopaque) void = noopSch,
-    commit_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, mtp_cache: ?*const trunk.KVCache, mtp_pos: usize, tier: *kv_disk_cache.DiskTier, entry_id: u64, limit_pos: usize, s: mlx.mlx_stream) void = noopCommitKvOffloadSidecar,
-    restore_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, ssm_entries: ?[]trunk.SSMCacheEntry, mtp_cache: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, entry_id: u64, restored_tokens: usize, mtp_tokens: usize, s: mlx.mlx_stream) anyerror!bool = noopRestoreKvOffloadSidecar,
+    close_prefill: ?*const fn (slot: *SlotOpaque) void,
+    prepare_commit: *const fn (slot: *SlotOpaque) anyerror!void,
+    prepare_commit_label: *const fn (slot: *SlotOpaque) []const u8,
+    publish_live: *const fn (sch: *SchedOpaque, slot: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void,
+    take_decode_end_point: *const fn (slot: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?mtp_plan.EndPoint,
+    commit_own: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *SlotOpaque, gen_opt: ?*Generator, total_tokens: []const u32, ssm_cps: ?[]trunk.SSMCheckpoint, prompt_len: usize) bool,
+    mtp_head_commit: *const fn (slot: *SlotOpaque, t: *trunk.Trunk, own_rows: bool) ?HeadParts,
+    handoff_history: *const fn (slot: *SlotOpaque, cps: []trunk.SSMCheckpoint) void,
+    cancelled_needs_checkpoints: *const fn (slot: *SlotOpaque) bool,
+    cancelled_entry_label: *const fn (slot: *SlotOpaque) []const u8,
+    write_through: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *SlotOpaque, entry_id: *?u64, tokens: []const u32, media: prefix_cache_mod.MediaStamp, cps: []trunk.SSMCheckpoint, prompt_end: bool, s: mlx.mlx_stream) bool,
+    commits_at_cull: *const fn (slot: *SlotOpaque) bool,
+    release_state: *const fn (slot: *SlotOpaque) void,
+    request_ended: *const fn (slot: *SlotOpaque) void,
+    sync_parked: *const fn (model: *LoadedModel) void,
+    publish_hot_cache_residency: *const fn (sch: *SchedOpaque) void,
+    publish_live_kv_residency: *const fn (sch: *SchedOpaque) void,
+    ran_other: *const fn (sch: *SchedOpaque) void,
+    finish_slot: *const fn (sch: *SchedOpaque, slot: *SlotOpaque, reason: []const u8) void,
+    finish_spec: *const fn (slot: *SlotOpaque, g: *Generator) void,
+    finish_spec_at_cleanup: *const fn (slot: *SlotOpaque) void,
+    reset_tables: *const fn (xfm: *trunk.Trunk) void,
+    close_request: *const fn (cfg: *const model_mod.ModelConfig) void,
+    publish_model_reserved: *const fn (sch: *SchedOpaque, model: *LoadedModel) void,
+    mark_live_unflushed: *const fn (sch: *SchedOpaque) void,
+    commit_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, mtp_cache: ?*const trunk.KVCache, mtp_pos: usize, tier: *kv_disk_cache.DiskTier, entry_id: u64, limit_pos: usize, s: mlx.mlx_stream) void,
+    restore_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, ssm_entries: ?[]trunk.SSMCacheEntry, mtp_cache: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, entry_id: u64, restored_tokens: usize, mtp_tokens: usize, s: mlx.mlx_stream) anyerror!bool,
 
-    fn noopPrepareCommit(_: *anyopaque) anyerror!void {}
-    fn defaultLabel(_: *anyopaque) []const u8 {
-        return "";
-    }
-    fn noopPublishLive(_: *anyopaque, _: *anyopaque, _: *prefix_cache_mod.HotPrefixCache, _: []const u32) void {}
-    fn noopTakeDecodeEndPoint(_: *anyopaque, _: *prefix_cache_mod.HotPrefixCache, _: *Generator) ?mtp_plan.EndPoint {
-        return null;
-    }
-    fn noopCommitOwn(_: *prefix_cache_mod.HotPrefixCache, _: *anyopaque, _: ?*Generator, _: []const u32, _: ?[]trunk.SSMCheckpoint, _: usize) bool {
-        return false;
-    }
-    fn noopMtpHeadCommit(_: *anyopaque, _: *trunk.Trunk, _: bool) ?HeadParts {
-        return null;
-    }
-    fn noopHandoffHistory(_: *anyopaque, _: []trunk.SSMCheckpoint) void {}
-    fn noopBoolSlot(_: *anyopaque) bool {
-        return false;
-    }
-    fn noopWriteThrough(_: *prefix_cache_mod.HotPrefixCache, _: *anyopaque, _: *?u64, _: []const u32, _: prefix_cache_mod.MediaStamp, _: []trunk.SSMCheckpoint, _: bool, _: mlx.mlx_stream) bool {
-        return false;
-    }
-    fn noopSlot(_: *anyopaque) void {}
-    fn noopModel(_: *LoadedModel) void {}
-    fn noopSch(_: *anyopaque) void {}
-    fn noopFinishSlot(_: *anyopaque, _: *anyopaque, _: []const u8) void {}
-    fn noopFinishSpec(_: *anyopaque, _: *Generator) void {}
-    fn noopTrunk(_: *trunk.Trunk) void {}
-    fn noopConfig(_: *const model_mod.ModelConfig) void {}
-    fn noopSchModel(_: *anyopaque, _: *LoadedModel) void {}
-    fn noopCommitKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?*const trunk.KVCache, _: usize, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: mlx.mlx_stream) void {}
-    fn noopRestoreKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: usize, _: mlx.mlx_stream) anyerror!bool {
-        return false;
+    pub fn forTest(overrides: anytype) PrefixHooks {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const Defaults = struct {
+            fn noopPrepareCommit(_: *SlotOpaque) anyerror!void {}
+            fn defaultLabel(_: *SlotOpaque) []const u8 {
+                return "";
+            }
+            fn noopPublishLive(_: *SchedOpaque, _: *SlotOpaque, _: *prefix_cache_mod.HotPrefixCache, _: []const u32) void {}
+            fn noopTakeDecodeEndPoint(_: *SlotOpaque, _: *prefix_cache_mod.HotPrefixCache, _: *Generator) ?mtp_plan.EndPoint {
+                return null;
+            }
+            fn noopCommitOwn(_: *prefix_cache_mod.HotPrefixCache, _: *SlotOpaque, _: ?*Generator, _: []const u32, _: ?[]trunk.SSMCheckpoint, _: usize) bool {
+                return false;
+            }
+            fn noopMtpHeadCommit(_: *SlotOpaque, _: *trunk.Trunk, _: bool) ?HeadParts {
+                return null;
+            }
+            fn noopHandoffHistory(_: *SlotOpaque, _: []trunk.SSMCheckpoint) void {}
+            fn noopBoolSlot(_: *SlotOpaque) bool {
+                return false;
+            }
+            fn noopWriteThrough(_: *prefix_cache_mod.HotPrefixCache, _: *SlotOpaque, _: *?u64, _: []const u32, _: prefix_cache_mod.MediaStamp, _: []trunk.SSMCheckpoint, _: bool, _: mlx.mlx_stream) bool {
+                return false;
+            }
+            fn noopSlot(_: *SlotOpaque) void {}
+            fn noopModel(_: *LoadedModel) void {}
+            fn noopSch(_: *SchedOpaque) void {}
+            fn noopFinishSlot(_: *SchedOpaque, _: *SlotOpaque, _: []const u8) void {}
+            fn noopFinishSpec(_: *SlotOpaque, _: *Generator) void {}
+            fn noopTrunk(_: *trunk.Trunk) void {}
+            fn noopConfig(_: *const model_mod.ModelConfig) void {}
+            fn noopSchModel(_: *SchedOpaque, _: *LoadedModel) void {}
+            fn noopCommitKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?*const trunk.KVCache, _: usize, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: mlx.mlx_stream) void {}
+            fn noopRestoreKvOffloadSidecar(_: arch_handle.Handle, _: *trunk.KVCache, _: ?[]trunk.SSMCacheEntry, _: ?*trunk.KVCache, _: *kv_disk_cache.DiskTier, _: u64, _: usize, _: usize, _: mlx.mlx_stream) anyerror!bool {
+                return false;
+            }
+
+            pub const close_prefill: ?*const fn (slot: *SlotOpaque) void = null;
+            pub const prepare_commit: *const fn (slot: *SlotOpaque) anyerror!void = noopPrepareCommit;
+            pub const prepare_commit_label: *const fn (slot: *SlotOpaque) []const u8 = defaultLabel;
+            pub const publish_live: *const fn (sch: *SchedOpaque, slot: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void = noopPublishLive;
+            pub const take_decode_end_point: *const fn (slot: *SlotOpaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?mtp_plan.EndPoint = noopTakeDecodeEndPoint;
+            pub const commit_own: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *SlotOpaque, gen_opt: ?*Generator, total_tokens: []const u32, ssm_cps: ?[]trunk.SSMCheckpoint, prompt_len: usize) bool = noopCommitOwn;
+            pub const mtp_head_commit: *const fn (slot: *SlotOpaque, t: *trunk.Trunk, own_rows: bool) ?HeadParts = noopMtpHeadCommit;
+            pub const handoff_history: *const fn (slot: *SlotOpaque, cps: []trunk.SSMCheckpoint) void = noopHandoffHistory;
+            pub const cancelled_needs_checkpoints: *const fn (slot: *SlotOpaque) bool = noopBoolSlot;
+            pub const cancelled_entry_label: *const fn (slot: *SlotOpaque) []const u8 = defaultLabel;
+            pub const write_through: *const fn (hc: *prefix_cache_mod.HotPrefixCache, slot: *SlotOpaque, entry_id: *?u64, tokens: []const u32, media: prefix_cache_mod.MediaStamp, cps: []trunk.SSMCheckpoint, prompt_end: bool, s: mlx.mlx_stream) bool = noopWriteThrough;
+            pub const commits_at_cull: *const fn (slot: *SlotOpaque) bool = noopBoolSlot;
+            pub const release_state: *const fn (slot: *SlotOpaque) void = noopSlot;
+            pub const request_ended: *const fn (slot: *SlotOpaque) void = noopSlot;
+            pub const sync_parked: *const fn (model: *LoadedModel) void = noopModel;
+            pub const publish_hot_cache_residency: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const publish_live_kv_residency: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const ran_other: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const finish_slot: *const fn (sch: *SchedOpaque, slot: *SlotOpaque, reason: []const u8) void = noopFinishSlot;
+            pub const finish_spec: *const fn (slot: *SlotOpaque, g: *Generator) void = noopFinishSpec;
+            pub const finish_spec_at_cleanup: *const fn (slot: *SlotOpaque) void = noopSlot;
+            pub const reset_tables: *const fn (xfm: *trunk.Trunk) void = noopTrunk;
+            pub const close_request: *const fn (cfg: *const model_mod.ModelConfig) void = noopConfig;
+            pub const publish_model_reserved: *const fn (sch: *SchedOpaque, model: *LoadedModel) void = noopSchModel;
+            pub const mark_live_unflushed: *const fn (sch: *SchedOpaque) void = noopSch;
+            pub const commit_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, mtp_cache: ?*const trunk.KVCache, mtp_pos: usize, tier: *kv_disk_cache.DiskTier, entry_id: u64, limit_pos: usize, s: mlx.mlx_stream) void = noopCommitKvOffloadSidecar;
+            pub const restore_kv_offload_sidecar: *const fn (h: arch_handle.Handle, cache: *trunk.KVCache, ssm_entries: ?[]trunk.SSMCacheEntry, mtp_cache: ?*trunk.KVCache, tier: *kv_disk_cache.DiskTier, entry_id: u64, restored_tokens: usize, mtp_tokens: usize, s: mlx.mlx_stream) anyerror!bool = noopRestoreKvOffloadSidecar;
+        };
+        return buildForTest(PrefixHooks, Defaults, overrides);
     }
 };
 
+/// Test-only helper constructing `Self` from `overrides`, falling back to `Defaults` declarations
+/// then struct field defaults. Rejected at comptime outside tests or on unknown/missing fields.
+pub fn buildForTest(comptime Self: type, comptime Defaults: type, overrides: anytype) Self {
+    comptime std.debug.assert(@import("builtin").is_test);
+    const O = @TypeOf(overrides);
+    comptime {
+        const o_info = @typeInfo(O).@"struct";
+        for (o_info.field_names) |fname| {
+            if (!@hasField(Self, fname)) {
+                @compileError(@typeName(Self) ++ ".forTest: unknown field '" ++ fname ++ "'");
+            }
+        }
+    }
+    const s_info = @typeInfo(Self).@"struct";
+    var out: Self = undefined;
+    inline for (s_info.field_names, s_info.field_types, s_info.field_attrs) |fname, FType, fattrs| {
+        if (comptime @hasField(O, fname)) {
+            @field(out, fname) = @field(overrides, fname);
+        } else if (comptime @hasDecl(Defaults, fname)) {
+            @field(out, fname) = @field(Defaults, fname);
+        } else if (comptime fattrs.defaultValue(FType)) |def| {
+            @field(out, fname) = def;
+        } else {
+            @compileError(@typeName(Self) ++ ".forTest: missing required field '" ++ fname ++ "'");
+        }
+    }
+    return out;
+}
+
 /// Concrete scheduler view consumed by `prefix_ops` commit/finalize/cleanup paths.
 pub const PrefixHost = struct {
-    raw: *anyopaque,
+    raw: *SchedOpaque,
     allocator: std.mem.Allocator,
     io: std.Io,
     queue_mu: *std.Io.Mutex,
@@ -220,16 +304,16 @@ pub const CullTarget = struct {
     /// Called outside `queue_mu`; locks `queue_mu`, removes non-joining decoding slots,
     /// increments each dropped slot's `in_pass`, resets joined gauge when empty, publishes live KV residency,
     /// and appends dropped slot pointers to `out`.
-    collect_droppable: *const fn (sch: *anyopaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void,
-    leave_pass_batch: *const fn (sch: *anyopaque, slots: []const *anyopaque) void,
+    collect_droppable: *const fn (sch: *SchedOpaque, out: *std.ArrayList(*anyopaque), allocator: std.mem.Allocator) void,
+    leave_pass_batch: *const fn (sch: *SchedOpaque, slots: []const *anyopaque) void,
     view_slot: *const fn (slot: *anyopaque) PrefixSlot,
 };
 
 /// Concrete write-through context stored inside `SlotPrefill` so `prefill_driver.zig`
 /// and `prefix_ops.zig` remain independent of the concrete `Slot` type.
 pub const WriteThroughCtx = struct {
-    slot: *anyopaque,
-    view_slot: *const fn (*anyopaque) PrefixSlot,
+    slot: *SlotOpaque,
+    view_slot: *const fn (*SlotOpaque) PrefixSlot,
     hooks: *const PrefixHooks,
     chunks: u32 = 0,
     /// The SSD entry this prefill is writing, for an arch whose entry grows across chunks.
@@ -646,21 +730,21 @@ const StubSlot = struct {
         self.state = .errored;
     }
 
-    fn setRestoreTierCb(raw: *anyopaque, tier: ?cache_stats.Source) void {
+    fn setRestoreTierCb(raw: *SlotOpaque, tier: ?cache_stats.Source) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.restore_tier = tier;
     }
-    fn takeRestoreTierCb(raw: *anyopaque) ?cache_stats.Source {
+    fn takeRestoreTierCb(raw: *SlotOpaque) ?cache_stats.Source {
         const s: *@This() = @ptrCast(@alignCast(raw));
         const t = s.restore_tier;
         s.restore_tier = null;
         return t;
     }
-    fn markErrorCb(raw: *anyopaque, name: []const u8) void {
+    fn markErrorCb(raw: *SlotOpaque, name: []const u8) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.markError(name);
     }
-    fn takeDeferredFinishCb(raw: *anyopaque) ?slot_mod.DeferredFinish {
+    fn takeDeferredFinishCb(raw: *SlotOpaque) ?slot_mod.DeferredFinish {
         const s: *@This() = @ptrCast(@alignCast(raw));
         const reason = s.deferred_finish_reason orelse {
             if (s.deferred_finish_error) |err_name| {
@@ -674,22 +758,22 @@ const StubSlot = struct {
         s.deferred_finish_error = null;
         return .{ .reason = reason, .error_name = err_name };
     }
-    fn clearCancelledPrefillCb(raw: *anyopaque) void {
+    fn clearCancelledPrefillCb(raw: *SlotOpaque) void {
         const s: *@This() = @ptrCast(@alignCast(raw));
         s.cancelled_prefill = .{};
     }
-    fn requestResidentBytesCb(raw: *anyopaque) u64 {
+    fn requestResidentBytesCb(raw: *SlotOpaque) u64 {
         const s: *@This() = @ptrCast(@alignCast(raw));
         return s.request_bytes;
     }
-    fn hasLedgerCb(raw: *anyopaque) bool {
+    fn hasLedgerCb(raw: *SlotOpaque) bool {
         const s: *@This() = @ptrCast(@alignCast(raw));
         return s.ledger != null;
     }
 
     fn view(self: *@This()) PrefixSlot {
-        return .{
-            .raw = self,
+        return PrefixSlot.forTest(.{
+            .raw = @as(*SlotOpaque, @ptrCast(self)),
             .allocator = self.allocator,
             .model = self.model,
             .cache = &self.cache,
@@ -725,10 +809,10 @@ const StubSlot = struct {
             .clear_cancelled_prefill = clearCancelledPrefillCb,
             .request_resident_bytes = requestResidentBytesCb,
             .has_ledger = hasLedgerCb,
-        };
+        });
     }
 
-    fn viewOpaque(raw: *anyopaque) PrefixSlot {
+    fn viewOpaque(raw: *SlotOpaque) PrefixSlot {
         const s: *@This() = @ptrCast(@alignCast(raw));
         return s.view();
     }
@@ -749,7 +833,7 @@ const StubOpsState = struct {
 const StubOps = struct {
     fn writeThrough(
         _: *prefix_cache_mod.HotPrefixCache,
-        _: *anyopaque,
+        _: *SlotOpaque,
         entry_id: *?u64,
         tokens: []const u32,
         _: prefix_cache_mod.MediaStamp,
@@ -764,9 +848,11 @@ const StubOps = struct {
     }
 };
 
-const stub_hooks: PrefixHooks = .{
-    .write_through = StubOps.writeThrough,
-};
+fn stubHooks() PrefixHooks {
+    return PrefixHooks.forTest(.{
+        .write_through = StubOps.writeThrough,
+    });
+}
 
 fn stubLoadedModel(reg: *model_registry_mod.ModelRegistry, id: []const u8, cfg: ?*model_mod.ModelConfig) !*LoadedModel {
     const m = try reg.registerStub(id, id, 1);
@@ -889,10 +975,11 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     }
     try testing.expect(!writeThroughArmed(&pv, 200));
     try testing.expect(writeThroughArmed(&pv, 256));
+    const hooks = stubHooks();
     var wt_ctx = WriteThroughCtx{
-        .slot = &pslot,
+        .slot = @ptrCast(&pslot),
         .view_slot = StubSlot.viewOpaque,
-        .hooks = &stub_hooks,
+        .hooks = &hooks,
     };
     StubOpsState.write_through_handled = true;
     prefillWriteThroughCb(&wt_ctx, 256, &.{}, false);
@@ -900,4 +987,24 @@ test "prefix_ops: writeThroughArmed and prefillWriteThroughCb gate and dispatch"
     try testing.expectEqual(@as(usize, 1), StubOpsState.write_through_calls);
     try testing.expectEqual(@as(usize, 256), StubOpsState.write_through_last_len);
     try testing.expectEqual(@as(?u64, 42), wt_ctx.entry_id);
+}
+
+test "prefix_ops: SlotOpaque and SchedOpaque are distinct and hooks have zero production defaults" {
+    comptime {
+        if (SlotOpaque == SchedOpaque) @compileError("SlotOpaque and SchedOpaque must be distinct types");
+        const h_info = @typeInfo(PrefixHooks).@"struct";
+        for (h_info.field_names, h_info.field_types, h_info.field_attrs) |fname, FType, fattrs| {
+            if (fattrs.defaultValue(FType) != null) {
+                @compileError("PrefixHooks." ++ fname ++ " must not have a production default");
+            }
+        }
+        const s_info = @typeInfo(PrefixSlot).@"struct";
+        for (s_info.field_names, s_info.field_types, s_info.field_attrs) |fname, FType, fattrs| {
+            if (@typeInfo(FType) == .pointer and @typeInfo(@typeInfo(FType).pointer.child) == .@"fn") {
+                if (fattrs.defaultValue(FType) != null) {
+                    @compileError("PrefixSlot." ++ fname ++ " callback must not have a production default");
+                }
+            }
+        }
+    }
 }
