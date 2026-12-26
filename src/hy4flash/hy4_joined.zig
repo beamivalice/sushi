@@ -90,7 +90,7 @@ const JoinedEngram = struct {
         }
         if (cached) return null;
         const spec = engram.Prefetch.Spec{ .at = 0, .len = total, .ids = mixed };
-        return engram.Prefetch.startWithPool(self.engram_pool, self.gpa, tables[0..self.engram_store.len], &.{spec}, cols, total) catch null;
+        return engram.Prefetch.startPriority(self.engram_pool, self.gpa, tables[0..self.engram_store.len], &.{spec}, cols, total) catch null;
     }
 };
 
@@ -181,14 +181,14 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
         ids_buf[i] = sg.id;
         sg.request.dropPicks();
     }
-    var hs = try self.embedStreams(ids_buf[0..n]);
-    defer api.free(hs);
-    var bindings: WaveBindings = .{};
-    defer bindings.deinit();
     var scratch: JoinedEngram = undefined;
     const engram_joined = scratch.prepare(self, segs, n);
     const engram_pf = scratch.pf;
     defer if (engram_pf) |pf| pf.finish();
+    var hs = try self.embedStreams(ids_buf[0..n]);
+    defer api.free(hs);
+    var bindings: WaveBindings = .{};
+    defer bindings.deinit();
     var ahead: ?fwd.Mixed = null;
     defer hy4_kv.freeMixed(ahead);
     const kv = segs[0].request.kv;
@@ -520,14 +520,14 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
         g.request.dropPicks();
     }
     start[n] = at;
-    var hs = try self.embedStreams(ids_buf[0..total]);
-    defer api.free(hs);
-    var bindings: WaveBindings = .{};
-    defer bindings.deinit();
     var scratch: JoinedEngram = undefined;
     const engram_joined = scratch.prepare(self, groups, total);
     const engram_pf = scratch.pf;
     defer if (engram_pf) |pf| pf.finish();
+    var hs = try self.embedStreams(ids_buf[0..total]);
+    defer api.free(hs);
+    var bindings: WaveBindings = .{};
+    defer bindings.deinit();
     var ahead: ?fwd.Mixed = null;
     defer hy4_kv.freeMixed(ahead);
     const kv = groups[0].request.kv;

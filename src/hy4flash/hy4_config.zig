@@ -210,14 +210,26 @@ pub const Engram = struct {
 pub const engram_cache_ways: u64 = engram_store.RowCache.WAYS;
 /// Minimum manual `--engram-cache-rows` / `engram_cache_rows` tier (256K rows/table).
 pub const engram_cache_rows_min: u64 = 256 << 10;
-/// Auto reserves ~0.84 GiB across the four release BF16 tables on >=48 GiB hosts.
+/// Auto reserves ~0.84 GiB across the four release BF16 tables on >=48 GiB hosts (TP1).
 pub const engram_cache_rows_auto: u64 = 1 << 20;
+/// TP2+ auto tier on >=128 GiB hosts/budgets (~1.66 GiB sym_i8_row / ~3.13 GiB BF16 across 4 tables).
+pub const engram_cache_rows_tp_mid: u64 = 4 << 20;
+/// TP2+ auto tier on >=192 GiB hosts/budgets (~3.33 GiB sym_i8_row / ~6.27 GiB BF16 across 4 tables).
+pub const engram_cache_rows_tp_large: u64 = 8 << 20;
 pub const engram_cache_rows_max: u64 = 8 << 20;
 
-pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
+pub fn engramCacheRowsCapForTpWithEnv(ram_bytes: u64, tp_size: u32, env: engram_store.EnvOverrides) u64 {
     if (env.cache_rows) |forced| return forced;
     if (ram_bytes != 0 and ram_bytes < 48 << 30) return 0;
+    if (tp_size >= 2) {
+        if (ram_bytes >= 192 << 30) return engram_cache_rows_tp_large;
+        if (ram_bytes >= 128 << 30) return engram_cache_rows_tp_mid;
+    }
     return engram_cache_rows_auto;
+}
+
+pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
+    return engramCacheRowsCapForTpWithEnv(ram_bytes, 1, env);
 }
 
 pub fn engramCacheRowsCap(ram_bytes: u64) u64 {
