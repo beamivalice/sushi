@@ -289,17 +289,11 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
         try cfg.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
         try cfg.addTemplate("TILE8", .{ .boolean = path == .fused_tile8 });
         const kf = try mlp.kernel(specs[4]);
-        var threads: c_int = 1024;
-        while (true) {
-            cfg.grid = .{ n_heads * threads, 1, 1 };
-            cfg.group = .{ threads, 1, 1 };
-            api.launchInPlace(kf, &.{ q, p.conv, cache.hist, cache.state, p.a_log, p.dt_bias, p.o_norm }, &cfg, &.{ out, saved.post, hist_seq, saved.post_hist, saved.z, saved.decay }) catch |err| {
-                if (err != error.ThreadGroupTooLarge or threads == 256) return err;
-                threads = @divExact(threads, 2);
-                continue;
-            };
-            break;
-        }
+        const inputs = [_]Arr{ q, p.conv, cache.hist, cache.state, p.a_log, p.dt_bias, p.o_norm };
+        const threads = gdp.stepThreads(try api.maxThreads(kf, &inputs, &cfg));
+        cfg.grid = .{ n_heads * threads, 1, 1 };
+        cfg.group = .{ threads, 1, 1 };
+        try api.launchInPlace(kf, &inputs, &cfg, &.{ out, saved.post, hist_seq, saved.post_hist, saved.z, saved.decay });
         out_hist_seq.* = hist_seq;
         hold.* = saved;
         return out;
@@ -756,4 +750,128 @@ test "mistral5 gdp trace flag-off fallback, separate trace, and batched trace su
         try std.testing.expectEqualSlices(f32, try api.data(f32, ref_hold.post_hist), try api.data(f32, holds[s].post_hist));
         try std.testing.expectEqualSlices(f32, try api.data(f32, ref_hold.post), try api.data(f32, holds[s].post));
     }
+}
+
+test "mistral5 gdp step1 and trace fused clamp to pipeline maxThreads without refusal" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const prev_tile8 = setTile8ForTest(true);
+    defer restoreTile8ForTest(prev_tile8);
+    const kp = api.kernel_mod.testPtrs();
+    defer {
+        kp.grant_cap.* = std.math.maxInt(usize);
+        kp.grant_cap_name.* = "";
+    }
+
+    const g = comptime gdp.Geometry.init(2);
+    const width: usize = g.projected + g.gate_dim;
+    var data: [5 * width]u16 = undefined;
+    for (&data, 0..) |*v, j| v.* = @intCast(0x3c80 + (j * 53 + 17) % 512 + (j % 5 % 2) * 32768);
+    const conv = try api.newData(&data, &.{ @intCast(g.channels), 4 }, .bfloat16);
+    defer api.free(conv);
+    const norm = try api.newData(&data, &.{@intCast(g.output_dim)}, .bfloat16);
+    defer api.free(norm);
+    const a_log_vals = [_]f32{ -0.25, 0.125 };
+    const dt_bias_vals = [_]f32{ 0.5, -0.75 };
+    const a_log = try api.newData(&a_log_vals, &.{@intCast(g.heads)}, .float32);
+    defer api.free(a_log);
+    const dt_bias = try api.newData(&dt_bias_vals, &.{@intCast(g.heads)}, .float32);
+    defer api.free(dt_bias);
+    const p: gdp.Params = .{ .conv = conv, .a_log = a_log, .dt_bias = dt_bias, .o_norm = norm };
+    const opts: gdp.Options = .{ .lower_bound = -20.0 };
+
+    const init_s: [g.heads * gdp.dv * gdp.dk]f32 = @splat(0.125);
+    const init_h: [3 * g.channels]f32 = @splat(-0.25);
+
+    const x1 = try api.newData(&data, &.{ 1, @intCast(width) }, .bfloat16);
+    defer api.free(x1);
+    const x2 = try api.newData(&data, &.{ 2, @intCast(width) }, .bfloat16);
+    defer api.free(x2);
+    const x5 = try api.newData(&data, &.{ 5, @intCast(width) }, .bfloat16);
+    defer api.free(x5);
+
+    var ref_c1 = gdp.Cache{ .cold = false };
+    defer ref_c1.deinit();
+    ref_c1.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+    ref_c1.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+    const ref_c1_slots = [_]*gdp.Cache{&ref_c1};
+    const ref_y1 = try gdp.applyPackedBatch(&ref_c1_slots, x1, p, opts);
+    defer api.free(ref_y1);
+
+    var ref_c2 = gdp.Cache{ .cold = false };
+    defer ref_c2.deinit();
+    ref_c2.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+    ref_c2.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+    var ref_h2: Replay = .{};
+    defer ref_h2.deinit();
+    var ref_hs2 = api.none;
+    defer api.free(ref_hs2);
+    const ref_y2 = try applyPackedTrace(&ref_c2, x2, p, opts, &ref_h2, &ref_hs2);
+    defer api.free(ref_y2);
+
+    var ref_c5 = gdp.Cache{ .cold = false };
+    defer ref_c5.deinit();
+    ref_c5.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+    ref_c5.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+    var ref_h5: Replay = .{};
+    defer ref_h5.deinit();
+    var ref_hs5 = api.none;
+    defer api.free(ref_hs5);
+    const ref_y5 = try applyPackedTrace(&ref_c5, x5, p, opts, &ref_h5, &ref_hs5);
+    defer api.free(ref_y5);
+
+    kp.grant_cap_name.* = "sushi_m5_gdp_step";
+    for ([_]usize{ 832, 384 }) |cap| {
+        kp.grant_cap.* = cap;
+        kp.refused_threads.* = 0;
+
+        var c1 = gdp.Cache{ .cold = false };
+        defer c1.deinit();
+        c1.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+        c1.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+        const y1 = try gdp.applyPacked(&c1, x1, p, opts);
+        defer api.free(y1);
+        try std.testing.expectEqual(@as(usize, 0), kp.refused_threads.*);
+        try std.testing.expectEqualSlices(u16, try api.data(u16, ref_y1), try api.data(u16, y1));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_c1.state), try api.data(f32, c1.state));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, ref_c1.hist), try api.data(f32, c1.hist));
+
+        for ([_]struct { x: Arr, ry: Arr, rh: *const Replay, rhs: Arr }{
+            .{ .x = x2, .ry = ref_y2, .rh = &ref_h2, .rhs = ref_hs2 },
+            .{ .x = x5, .ry = ref_y5, .rh = &ref_h5, .rhs = ref_hs5 },
+        }) |tc| {
+            var ct = gdp.Cache{ .cold = false };
+            defer ct.deinit();
+            ct.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+            ct.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+            var hold: Replay = .{};
+            defer hold.deinit();
+            var hs = api.none;
+            defer api.free(hs);
+            const yt = try applyPackedTrace(&ct, tc.x, p, opts, &hold, &hs);
+            defer api.free(yt);
+            try std.testing.expectEqual(@as(usize, 0), kp.refused_threads.*);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, tc.ry), try api.data(u16, yt));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, tc.rh.post), try api.data(f32, hold.post));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, tc.rh.post_hist), try api.data(f32, hold.post_hist));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, tc.rhs), try api.data(f32, hs));
+        }
+    }
+
+    kp.grant_cap.* = 128;
+    var c_low = gdp.Cache{ .cold = false };
+    defer c_low.deinit();
+    c_low.state = try api.newData(&init_s, &.{ @intCast(g.heads), gdp.dv, gdp.dk }, .float32);
+    c_low.hist = try api.newData(&init_h, &.{ 3, @intCast(g.channels) }, .float32);
+    try expectError(error.ThreadGroupTooLarge, gdp.applyPacked(&c_low, x1, p, opts));
+    var h_low: Replay = .{};
+    defer h_low.deinit();
+    var hs_low = api.none;
+    defer api.free(hs_low);
+    try expectError(error.ThreadGroupTooLarge, applyPackedTrace(&c_low, x2, p, opts, &h_low, &hs_low));
 }

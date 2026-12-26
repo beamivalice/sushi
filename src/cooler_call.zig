@@ -40,6 +40,7 @@ pub const symbol_names = struct {
     pub const api_launchInPlace = {};
     pub const api_launchInto = {};
     pub const api_maxAxis = {};
+    pub const api_maxThreads = {};
     pub const api_putAlongAxis = {};
     pub const api_quantizedMatmul = {};
     pub const api_reshape = {};
