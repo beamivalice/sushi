@@ -710,7 +710,7 @@ pub const NativeWorker = struct {
 
     /// Cancels any in-flight generation / active tool and transitions the worker to `.paused`,
     /// preserving full conversation history so callers can `@steer`, compact, or resume without
-    /// terminating the actor. Returns `false` if the worker has already exited or is terminating.
+    /// terminating the actor. Returns `false` if the worker has already exited, is aborting, or is terminating.
     pub fn pause(self: *NativeWorker) bool {
         var need_cancel = false;
         var emit_log = false;
@@ -718,7 +718,7 @@ pub const NativeWorker = struct {
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.control.isTerminating()) return false;
+            if (self.control.isAbortedOrTerminating()) return false; // `.aborting`/`.terminating` dominate pause/resume.
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
@@ -763,13 +763,13 @@ pub const NativeWorker = struct {
     }
 
     /// Resumes a `.paused` worker cleanly, preserving full conversation history and draining any
-    /// steers/follow-ups queued while paused. Returns `false` if the worker is not paused or exited.
+    /// steers/follow-ups queued while paused. Returns `false` if the worker is not paused, is aborting/terminating, or exited.
     pub fn resumePaused(self: *NativeWorker) bool {
         var turn_snap: u64 = 0;
         {
             self.mailbox_mu.lockUncancelable(self.io);
             defer self.mailbox_mu.unlock(self.io);
-            if (self.control.isTerminating()) return false;
+            if (self.control.isAbortedOrTerminating()) return false; // `.aborting`/`.terminating` dominate pause/resume.
 
             self.tel.mu.lockUncancelable(self.io);
             defer self.tel.mu.unlock(self.io);
@@ -916,12 +916,12 @@ pub const NativeWorker = struct {
         return self.control.consumeCompactPending();
     }
 
-    const CancelReason = enum { terminating, aborted, paused, resumed, watchdog };
+    pub const CancelReason = enum { terminating, aborted, paused, resumed, watchdog };
 
     /// Classifies why an in-flight SSE stream or compaction HTTP call was cancelled under a
     /// single atomic `mailbox_mu` lock so concurrent `pause()` -> `resumePaused()` transitions
     /// never clobber `.running` back to `.paused` or fall through to a spurious `settleAborted()`.
-    fn classifyCancel(self: *NativeWorker, watchdog_tripped: bool) CancelReason {
+    pub fn classifyCancel(self: *NativeWorker, watchdog_tripped: bool) CancelReason {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
         return switch (self.control) {
