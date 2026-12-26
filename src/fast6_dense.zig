@@ -2890,13 +2890,20 @@ test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain
         };
         const t_arg = custom.RuntimeTarg{ .name = "T", .value = .{ .dtype = dt } };
         try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_quant_a8", &ins, &.{ .int8, .float32 }, &.{t_arg}, &resolved));
+        try testing.expectEqual(@as(usize, 2), resolved.intSlice().len);
+        try testing.expectEqual(@as(i32, 0), resolved.intSlice()[0].value);
+        try testing.expectEqual(@as(i32, 0), resolved.intSlice()[1].value);
         for ([_]u32{ 0, 768, 2048, 6144 }) |k_lo| {
             const k_off = try KGrainOffset.checkedFromElements(k_lo);
+            const k_fc = try k_off.fcInt();
             try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_quant_a8", &ins, &.{ .int8, .float32 }, &.{
                 t_arg,
                 .{ .name = "ROTATED", .value = .{ .int = 0 } },
-                .{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } },
+                .{ .name = "K_OFFSET", .value = .{ .int = k_fc } },
             }, &resolved));
+            try testing.expectEqual(@as(usize, 2), resolved.intSlice().len);
+            try testing.expectEqual(@as(i32, 0), resolved.intSlice()[0].value);
+            try testing.expectEqual(k_fc, resolved.intSlice()[1].value);
         }
     }
 }

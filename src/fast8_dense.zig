@@ -2894,36 +2894,53 @@ test "fast8_dense: K_OFFSET metallib bindings resolve omitted and explicit grain
     var out: custom.Resolved = undefined;
     for ([_]custom.Dtype{ .bfloat16, .float16, .float32 }) |dt| {
         const t_arg = custom.RuntimeTarg{ .name = "T", .value = .{ .dtype = dt } };
-        // Omitted K_OFFSET defaults to 0.
+        // Omitted K_OFFSET defaults to 0 and must still bind an explicit FC int (never 0-FC `.stock`).
         try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_rotate_a16", &.{.{ .name = "x", .dtype = dt }}, &.{dt}, &.{t_arg}, &out));
+        try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+        try testing.expectEqual(@as(i32, 0), out.intSlice()[0].value);
         try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8", &.{.{ .name = "x", .dtype = dt }}, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+        try testing.expectEqual(@as(i32, 0), out.intSlice()[0].value);
         try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8_g1", &.{
             .{ .name = "x", .dtype = dt },
             .{ .name = "M_size", .dtype = .int32, .scalar = true },
             .{ .name = "RPAD_size", .dtype = .int32, .scalar = true },
         }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+        try testing.expectEqual(@as(i32, 0), out.intSlice()[0].value);
         try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_swiglu_quant_a8", &.{
             .{ .name = "gate", .dtype = dt },
             .{ .name = "up", .dtype = dt },
             .{ .name = "clamp_limit", .dtype = .float32, .scalar = true },
         }, &.{ .int8, .float32 }, &.{t_arg}, &out));
+        try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+        try testing.expectEqual(@as(i32, 0), out.intSlice()[0].value);
 
         // Explicit K_OFFSET for 0, 768, 2048, 6144 elements (0, 6, 16, 48 grains).
         for ([_]u32{ 0, 768, 2048, 6144 }) |k_lo| {
             const k_off = try KGrainOffset.checkedFromElements(k_lo);
-            const k_arg = custom.RuntimeTarg{ .name = "K_OFFSET", .value = .{ .int = try k_off.fcInt() } };
+            const k_fc = try k_off.fcInt();
+            const k_arg = custom.RuntimeTarg{ .name = "K_OFFSET", .value = .{ .int = k_fc } };
             try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_rotate_a16", &.{.{ .name = "x", .dtype = dt }}, &.{dt}, &.{ t_arg, k_arg }, &out));
+            try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+            try testing.expectEqual(k_fc, out.intSlice()[0].value);
             try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8", &.{.{ .name = "x", .dtype = dt }}, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+            try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+            try testing.expectEqual(k_fc, out.intSlice()[0].value);
             try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_quant_a8_g1", &.{
                 .{ .name = "x", .dtype = dt },
                 .{ .name = "M_size", .dtype = .int32, .scalar = true },
                 .{ .name = "RPAD_size", .dtype = .int32, .scalar = true },
             }, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+            try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+            try testing.expectEqual(k_fc, out.intSlice()[0].value);
             try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_swiglu_quant_a8", &.{
                 .{ .name = "gate", .dtype = dt },
                 .{ .name = "up", .dtype = dt },
                 .{ .name = "clamp_limit", .dtype = .float32, .scalar = true },
             }, &.{ .int8, .float32 }, &.{ t_arg, k_arg }, &out));
+            try testing.expectEqual(@as(usize, 1), out.intSlice().len);
+            try testing.expectEqual(k_fc, out.intSlice()[0].value);
         }
     }
 }

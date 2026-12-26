@@ -823,10 +823,19 @@ fn functionOf(lib: Library, function: [:0]const u8, flags: []const Flag, ints: [
     var ns_error: id = null;
     const name = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{function.ptr});
     if (flags.len == 0 and ints.len == 0) {
-        return send(id, lib.raw, "newFunctionWithName:", .{name}) orelse {
+        const entry = send(id, lib.raw, "newFunctionWithName:", .{name}) orelse {
             noteError(null, function);
             return error.MetalCompile;
         };
+        // Metal's newFunctionWithName: succeeds on kernels with [[function_constant]]s but returns
+        // an unspecialized MTLFunction that aborts with SIGABRT (`validateWithDevice`) if passed to
+        // newComputePipelineStateWithFunction:. When any function constant is declared, release the
+        // unspecialized handle and fall through to newFunctionWithName:constantValues:error: so
+        // optional constants specialize cleanly and missing required constants (e.g. a stale
+        // pre-upgrade manifest `.stock` recipe) return error.MetalCompile instead of aborting.
+        const fc_dict = send(id, entry, "functionConstantsDictionary", .{});
+        if (fc_dict == null or send(usize, fc_dict, "count", .{}) == 0) return entry;
+        send(void, entry, "release", .{});
     }
     const values = send(id, send(id, objc_getClass("MTLFunctionConstantValues"), "alloc", .{}), "init", .{});
     defer send(void, values, "release", .{});
@@ -6175,4 +6184,34 @@ test "metal: Recorder sticky BindMeta survives repeat dispatches and clears on b
     rec.clear();
     try t.expectEqual(@as(u32, 0), rec.buf_meta_valid);
     try t.expectEqual(@as(u32, 0), rec.buf_meta_pending);
+}
+
+test "metal: pipelineOf rejects unspecialized function_constant kernel with error.MetalCompile instead of SIGABRT" {
+    const dev = device() catch return error.SkipZigTest;
+    const src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\constant int K_OFFSET [[function_constant(0)]];
+        \\constant bool HAS_K_OFFSET = is_function_constant_defined(K_OFFSET);
+        \\kernel void fc_req_probe(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    out[gid] = float(K_OFFSET);
+        \\}
+        \\kernel void fc_opt_probe(device float* out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+        \\    out[gid] = HAS_K_OFFSET ? float(K_OFFSET) : 0.0f;
+        \\}
+    ;
+    const lib = try dev.compileSource(src, true);
+    defer lib.release();
+
+    // Unspecialized lookup (stale `.stock` manifest recipe with 0 flags / 0 ints) must return
+    // error.MetalCompile cleanly rather than crashing in Metal compute pipeline validation.
+    try expectError(error.MetalCompile, dev.pipelineOf(lib, "fc_req_probe"));
+
+    // Explicit specialization succeeds cleanly.
+    const spec_pipe = try dev.pipelineOfConstants(lib, "fc_req_probe", &.{}, &.{.{ .index = 0, .value = 0 }});
+    defer spec_pipe.release();
+
+    // Optional function constant specializes cleanly even with 0 supplied constants.
+    const opt_pipe = try dev.pipelineOf(lib, "fc_opt_probe");
+    defer opt_pipe.release();
 }
