@@ -122,9 +122,37 @@ pub const INDEXED_COOP_SOURCE: [:0]const u8 = indexedCoopBody("uint split = uint
 
 pub const INDEXED_PAIR_COOP_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ indexedCoopBody("uint split = 0u;", false);
 
-pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
+/// Comptime generator for fused mid-activation + down GEMV (`DOWN_FUSED_SOURCE`).
+/// When `clamp_policy` is non-null (e.g. `"SwigluClampPolicy"`), emits zero-overhead
+/// `<Policy>::pre_enabled`/`post_enabled`/`post_limit`/`clamp_gate`/`clamp_up` hook calls
+/// instead of post-hoc `replaceOnceAlloc` string surgery.
+pub fn downFusedSource(comptime clamp_policy: ?[]const u8) [:0]const u8 {
     @setEvalBranchQuota(200000);
-    break :blk
+    const qual = if (clamp_policy != null) "float" else "const float";
+    const pre_hook = if (clamp_policy) |pol|
+        "  if (" ++ pol ++ "::pre_enabled()) {\n" ++
+            "    g0 = " ++ pol ++ "::clamp_gate(g0, float(FC_I41)); g1 = " ++ pol ++ "::clamp_gate(g1, float(FC_I41));\n" ++
+            "    g2 = " ++ pol ++ "::clamp_gate(g2, float(FC_I41)); g3 = " ++ pol ++ "::clamp_gate(g3, float(FC_I41));\n" ++
+            "    u0 = " ++ pol ++ "::clamp_up(u0, float(FC_I41));\n" ++
+            "    u1 = " ++ pol ++ "::clamp_up(u1, float(FC_I41));\n" ++
+            "    u2 = " ++ pol ++ "::clamp_up(u2, float(FC_I41));\n" ++
+            "    u3 = " ++ pol ++ "::clamp_up(u3, float(FC_I41));\n" ++
+            "  }\n"
+    else
+        "";
+    const post_hook = if (clamp_policy) |pol|
+        "  if (" ++ pol ++ "::post_enabled()) {\n" ++
+            "    const float plim = " ++ pol ++ "::post_limit();\n" ++
+            "    silu0 = " ++ pol ++ "::clamp_gate(silu0, plim); silu1 = " ++ pol ++ "::clamp_gate(silu1, plim);\n" ++
+            "    silu2 = " ++ pol ++ "::clamp_gate(silu2, plim); silu3 = " ++ pol ++ "::clamp_gate(silu3, plim);\n" ++
+            "    u0 = " ++ pol ++ "::clamp_up(u0, plim);\n" ++
+            "    u1 = " ++ pol ++ "::clamp_up(u1, plim);\n" ++
+            "    u2 = " ++ pol ++ "::clamp_up(u2, plim);\n" ++
+            "    u3 = " ++ pol ++ "::clamp_up(u3, plim);\n" ++
+            "  }\n"
+    else
+        "";
+    return
     \\#ifdef SUSHI_METALLIB
     \\constexpr uint OTPT_CAP = 2u;
     \\#else
@@ -172,167 +200,232 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 = blk: {
     \\  float s1 = v.x - v.y;
     \\  float s2 = v.z + v.w;
     \\  float s3 = v.z - v.w;
-    \\  const float g0 = (s0 + s2) * sc * float(svhg[sb + lane]);
-    \\  const float g1 = (s1 + s3) * sc * float(svhg[sb + lane + 32u]);
-    \\  const float g2 = (s0 - s2) * sc * float(svhg[sb + lane + 64u]);
-    \\  const float g3 = (s1 - s3) * sc * float(svhg[sb + lane + 96u]);
-    \\  v = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    \\  for (uint sp = 0u; sp < uint(NSPLIT); sp++) {
-    \\    const size_t xbu = ((size_t)slot * uint(NSPLIT) + sp) * (size_t)(IDIM) + base;
-    \\    v += float4(float(iu[xbu + lane]), float(iu[xbu + lane + 32u]), float(iu[xbu + lane + 64u]), float(iu[xbu + lane + 96u]));
-    \\  }
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  const float u0 = (s0 + s2) * sc * float(svhu[sb + lane]);
-    \\  const float u1 = (s1 + s3) * sc * float(svhu[sb + lane + 32u]);
-    \\  const float u2 = (s0 - s2) * sc * float(svhu[sb + lane + 64u]);
-    \\  const float u3 = (s1 - s3) * sc * float(svhu[sb + lane + 96u]);
-    \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
-    \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
-    \\  const float ysig2 = 1 / (1 + exp(abs(g2)));
-    \\  const float ysig3 = 1 / (1 + exp(abs(g3)));
-    \\  const float sig0 = (g0 < 0) ? ysig0 : 1 - ysig0;
-    \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
-    \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
-    \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\  const float silu0 = g0 * sig0;
-    \\  const float silu1 = g1 * sig1;
-    \\  const float silu2 = g2 * sig2;
-    \\  const float silu3 = g3 * sig3;
-    \\  const float h0 = silu0 * u0;
-    \\  const float h1 = silu1 * u1;
-    \\  const float h2 = silu2 * u2;
-    \\  const float h3 = silu3 * u3;
-    \\  v = float4(h0 * float(suhd[sb + lane]), h1 * float(suhd[sb + lane + 32u]), h2 * float(suhd[sb + lane + 64u]), h3 * float(suhd[sb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  prepared[base + lane] = half((s0 + s2) * sc);
-    \\  prepared[base + lane + 32u] = half((s1 + s3) * sc);
-    \\  prepared[base + lane + 64u] = half((s0 - s2) * sc);
-    \\  prepared[base + lane + 96u] = half((s1 - s3) * sc);
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\const uint prow = (lane & 3u) * 2u;
-    \\const uint pcol = lane >> 2u;
-    \\const uint row0 = prow;
-    \\const uint row1 = prow + 1u;
-    \\const uint row2 = prow + 8u;
-    \\const uint row3 = prow + 9u;
-    \\float acc[OTPT_CAP][4] = {};
-    \\const device uint* trellis_e = (const device uint*)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
-    \\if (FUNNEL) {
-    \\  // Both k-tiles' words load before either decodes; a k range is whole H128
-    \\  // blocks (8 tiles), so the second k-tile of an iteration is always in range.
-    \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
-    \\  const threadgroup half *pp = prepared + (tk0 + sg) * TILE;
-    \\  constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
-    \\  for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\    trellis_lane_bits<N> merged[2][OTPT_CAP];
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint u = 0u; u < 2u; u++) {
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint o = 0u; o < OTPT_CAP; o++) {
-    \\        if (o >= uint(OTPT)) break;
-    \\        const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-    \\        merged[u][o] = trellis_lane<N>(words, lane);
-    \\      }
-    \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint u = 0u; u < 2u; u++) {
-    \\      const float in0 = float(pp[u * SGS * TILE + row0]);
-    \\      const float in1 = float(pp[u * SGS * TILE + row1]);
-    \\      const float in2 = float(pp[u * SGS * TILE + row2]);
-    \\      const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\      const float4 ins = float4(in0, in1, in2, in3);
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint o = 0u; o < OTPT_CAP; o++) {
-    \\        if (o >= uint(OTPT)) break;
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint p = 0u; p < 4u; p++) {
-    \\          const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
-    \\          const float2 w = trellis_decode2(cw);
-    \\          const uint ai = p & 2u;
-    \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
-    \\          const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
-    \\          acc[o][ai] = sum.x;
-    \\          acc[o][ai + 1u] = sum.y;
-    \\        }
-    \\      }
-    \\    }
-    \\    wp += 2u * SGS * OT * PACKED_W;
-    \\    pp += 2u * SGS * TILE;
-    \\  }
-    \\} else {
-    \\  uint w0[4];
-    \\  uint w1[4];
-    \\  uint shv[4];
-    \\  uint frv[4];
-    \\  for (uint p = 0u; p < 4u; p++) {
-    \\    const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
-    \\    w0[p] = wv.i0;
-    \\    w1[p] = wv.i1;
-    \\    shv[p] = wv.sh;
-    \\    frv[p] = wv.fresh;
-    \\  }
-    \\  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
-    \\    const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
-    \\    const float in0 = float(prepared[tk * TILE + row0]);
-    \\    const float in1 = float(prepared[tk * TILE + row1]);
-    \\    const float in2 = float(prepared[tk * TILE + row2]);
-    \\    const float in3 = float(prepared[tk * TILE + row3]);
-    \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
-    \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
-    \\      const uint funnel = uint(merged >> shv[p]);
-    \\      const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
-    \\      const float2 w = trellis_decode2(cw);
-    \\      const uint ai = p & 2u;
-    \\      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
-    \\      acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
-    \\    }
-    \\  }
-    \\}
     \\
+    ++ "  " ++ qual ++ " g0 = (s0 + s2) * sc * float(svhg[sb + lane]);\n" ++
+        "  " ++ qual ++ " g1 = (s1 + s3) * sc * float(svhg[sb + lane + 32u]);\n" ++
+        "  " ++ qual ++ " g2 = (s0 - s2) * sc * float(svhg[sb + lane + 64u]);\n" ++
+        "  " ++ qual ++ " g3 = (s1 - s3) * sc * float(svhg[sb + lane + 96u]);\n" ++
+        \\  v = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        \\  for (uint sp = 0u; sp < uint(NSPLIT); sp++) {
+        \\    const size_t xbu = ((size_t)slot * uint(NSPLIT) + sp) * (size_t)(IDIM) + base;
+        \\    v += float4(float(iu[xbu + lane]), float(iu[xbu + lane + 32u]), float(iu[xbu + lane + 64u]), float(iu[xbu + lane + 96u]));
+        \\  }
+        \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\    const float p0 = simd_shuffle_xor(v.x, bit);
+        \\    const float p1 = simd_shuffle_xor(v.y, bit);
+        \\    const float p2 = simd_shuffle_xor(v.z, bit);
+        \\    const float p3 = simd_shuffle_xor(v.w, bit);
+        \\    const bool lower = (lane & bit) == 0u;
+        \\    v.x = lower ? v.x + p0 : p0 - v.x;
+        \\    v.y = lower ? v.y + p1 : p1 - v.y;
+        \\    v.z = lower ? v.z + p2 : p2 - v.z;
+        \\    v.w = lower ? v.w + p3 : p3 - v.w;
+        \\  }
+        \\  s0 = v.x + v.y;
+        \\  s1 = v.x - v.y;
+        \\  s2 = v.z + v.w;
+        \\  s3 = v.z - v.w;
+        \\
+    ++ "  " ++ qual ++ " u0 = (s0 + s2) * sc * float(svhu[sb + lane]);\n" ++
+        "  " ++ qual ++ " u1 = (s1 + s3) * sc * float(svhu[sb + lane + 32u]);\n" ++
+        "  " ++ qual ++ " u2 = (s0 - s2) * sc * float(svhu[sb + lane + 64u]);\n" ++
+        "  " ++ qual ++ " u3 = (s1 - s3) * sc * float(svhu[sb + lane + 96u]);\n" ++
+        pre_hook ++
+        \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
+        \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
+        \\  const float ysig2 = 1 / (1 + exp(abs(g2)));
+        \\  const float ysig3 = 1 / (1 + exp(abs(g3)));
+        \\  const float sig0 = (g0 < 0) ? ysig0 : 1 - ysig0;
+        \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
+        \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
+        \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+        \\
+    ++ "  " ++ qual ++ " silu0 = g0 * sig0;\n" ++
+        "  " ++ qual ++ " silu1 = g1 * sig1;\n" ++
+        "  " ++ qual ++ " silu2 = g2 * sig2;\n" ++
+        "  " ++ qual ++ " silu3 = g3 * sig3;\n" ++
+        post_hook ++
+        \\  const float h0 = silu0 * u0;
+        \\  const float h1 = silu1 * u1;
+        \\  const float h2 = silu2 * u2;
+        \\  const float h3 = silu3 * u3;
+        \\  v = float4(h0 * float(suhd[sb + lane]), h1 * float(suhd[sb + lane + 32u]), h2 * float(suhd[sb + lane + 64u]), h3 * float(suhd[sb + lane + 96u]));
+        \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\    const float p0 = simd_shuffle_xor(v.x, bit);
+        \\    const float p1 = simd_shuffle_xor(v.y, bit);
+        \\    const float p2 = simd_shuffle_xor(v.z, bit);
+        \\    const float p3 = simd_shuffle_xor(v.w, bit);
+        \\    const bool lower = (lane & bit) == 0u;
+        \\    v.x = lower ? v.x + p0 : p0 - v.x;
+        \\    v.y = lower ? v.y + p1 : p1 - v.y;
+        \\    v.z = lower ? v.z + p2 : p2 - v.z;
+        \\    v.w = lower ? v.w + p3 : p3 - v.w;
+        \\  }
+        \\  s0 = v.x + v.y;
+        \\  s1 = v.x - v.y;
+        \\  s2 = v.z + v.w;
+        \\  s3 = v.z - v.w;
+        \\  prepared[base + lane] = half((s0 + s2) * sc);
+        \\  prepared[base + lane + 32u] = half((s1 + s3) * sc);
+        \\  prepared[base + lane + 64u] = half((s0 - s2) * sc);
+        \\  prepared[base + lane + 96u] = half((s1 - s3) * sc);
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\const uint tiles_per_split = (IT + SPLITS - 1u) / SPLITS;
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\const uint prow = (lane & 3u) * 2u;
+        \\const uint pcol = lane >> 2u;
+        \\const uint row0 = prow;
+        \\const uint row1 = prow + 1u;
+        \\const uint row2 = prow + 8u;
+        \\const uint row3 = prow + 9u;
+        \\float acc[OTPT_CAP][4] = {};
+        \\const device uint* trellis_e = (const device uint*)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
+        \\if (FUNNEL) {
+        \\  // Both k-tiles' words load before either decodes; a k range is whole H128
+        \\  // blocks (8 tiles), so the second k-tile of an iteration is always in range.
+        \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
+        \\  const threadgroup half *pp = prepared + (tk0 + sg) * TILE;
+        \\  constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
+        \\  for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
+        \\    trellis_lane_bits<N> merged[2][OTPT_CAP];
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint u = 0u; u < 2u; u++) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\        if (o >= uint(OTPT)) break;
+        \\        const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
+        \\        merged[u][o] = trellis_lane<N>(words, lane);
+        \\      }
+        \\    }
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint u = 0u; u < 2u; u++) {
+        \\      const float in0 = float(pp[u * SGS * TILE + row0]);
+        \\      const float in1 = float(pp[u * SGS * TILE + row1]);
+        \\      const float in2 = float(pp[u * SGS * TILE + row2]);
+        \\      const float in3 = float(pp[u * SGS * TILE + row3]);
+        \\      const float4 ins = float4(in0, in1, in2, in3);
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\        if (o >= uint(OTPT)) break;
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint p = 0u; p < 4u; p++) {
+        \\          const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+        \\          const float2 w = trellis_decode2(cw);
+        \\          const uint ai = p & 2u;
+        \\          const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+        \\          const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+        \\          acc[o][ai] = sum.x;
+        \\          acc[o][ai + 1u] = sum.y;
+        \\        }
+        \\      }
+        \\    }
+        \\    wp += 2u * SGS * OT * PACKED_W;
+        \\    pp += 2u * SGS * TILE;
+        \\  }
+        \\} else {
+        \\  uint w0[4];
+        \\  uint w1[4];
+        \\  uint shv[4];
+        \\  uint frv[4];
+        \\  for (uint p = 0u; p < 4u; p++) {
+        \\    const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
+        \\    w0[p] = wv.i0;
+        \\    w1[p] = wv.i1;
+        \\    shv[p] = wv.sh;
+        \\    frv[p] = wv.fresh;
+        \\  }
+        \\  for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
+        \\    const device uint* words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
+        \\    const float in0 = float(prepared[tk * TILE + row0]);
+        \\    const float in1 = float(prepared[tk * TILE + row1]);
+        \\    const float in2 = float(prepared[tk * TILE + row2]);
+        \\    const float in3 = float(prepared[tk * TILE + row3]);
+        \\    const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+        \\    for (uint p = 0u; p < 4u; p++) {
+        \\      const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
+        \\      const uint funnel = uint(merged >> shv[p]);
+        \\      const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
+        \\      const float2 w = trellis_decode2(cw);
+        \\      const uint ai = p & 2u;
+        \\      acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
+        \\      acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
+        \\    }
+        \\  }
+        \\}
+        \\
     ++ fastEpilogueSingle(true, true, "*(device half4 *)(y + (size_t)slot * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = half4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));") ++
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
     ;
+}
+
+pub const DOWN_FUSED_SOURCE: [:0]const u8 = downFusedSource(null);
+
+/// Comptime configuration for `pairGemvSource`: selects single-projection `pair_split`,
+/// custom `prepared` threadgroup storage, and zero-overhead `static inline` Core+Hook policy.
+pub const PairGemvConfig = struct {
+    split_proj: bool = false,
+    prep_policy: ?[]const u8 = null,
+    prep_decl: ?[]const u8 = null,
 };
 
-/// The suh scale + H128 Hadamard that feeds this GEMV is applied here, over the
-/// k range this threadgroup owns, rather than in a dispatch of its own: the tile
-/// loop then reads its operands from threadgroup memory instead of device.
-pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
+/// Comptime generator for fused suh+H128 pair GEMV (`PAIR_GEMV_SOURCE` and Core+Hook variants).
+pub fn pairGemvSource(comptime cfg: PairGemvConfig) [:0]const u8 {
     @setEvalBranchQuota(200000);
-    break :blk
+    const prep_decl = if (cfg.prep_decl) |decl|
+        decl ++ "\n"
+    else
+        "threadgroup half prepared[2u * KSPAN];\n";
+    const pj_loop = if (cfg.split_proj)
+        "    {\nconst uint pj = proj;\n"
+    else
+        "    for (uint pj = 0u; pj < 2u; pj++) {\n";
+    const store_block = if (cfg.prep_policy) |pol|
+        "      " ++ pol ++ "::store_block(prepared, pj, KSPAN, b, lane, s0, s1, s2, s3, psc);\n"
+    else
+        \\      const uint pw = pj * KSPAN + b * 128u;
+        \\      prepared[pw + lane] = half((s0 + s2) * psc);
+        \\      prepared[pw + lane + 32u] = half((s1 + s3) * psc);
+        \\      prepared[pw + lane + 64u] = half((s0 - s2) * psc);
+        \\      prepared[pw + lane + 96u] = half((s1 - s3) * psc);
+        \\
+    ;
+    const xb_decl = if (cfg.split_proj)
+        "  const uint xb = 0u;\n"
+    else
+        "  const uint xb = proj * KSPAN;\n";
+    const funnel_load = if (cfg.prep_policy) |pol|
+        "        const float4 in4 = float4(" ++ pol ++ "::load_tile(pp + u * SGS * TILE, lane & 3u, row0, row1, row2, row3));\n" ++
+            "        const float in0 = in4.x;\n" ++
+            "        const float in1 = in4.y;\n" ++
+            "        const float in2 = in4.z;\n" ++
+            "        const float in3 = in4.w;\n" ++
+            "        const float4 ins = float4(in0, in1, in2, in3);\n"
+    else
+        \\        const float in0 = float(pp[u * SGS * TILE + row0]);
+        \\        const float in1 = float(pp[u * SGS * TILE + row1]);
+        \\        const float in2 = float(pp[u * SGS * TILE + row2]);
+        \\        const float in3 = float(pp[u * SGS * TILE + row3]);
+        \\        const float4 ins = float4(in0, in1, in2, in3);
+        \\
+    ;
+    const scalar_load = if (cfg.prep_policy) |pol|
+        "      const float4 in4 = float4(" ++ pol ++ "::load_tile(prepared + xb + (tk - tk0) * TILE, lane & 3u, row0, row1, row2, row3));\n" ++
+            "      const float in0 = in4.x;\n" ++
+            "      const float in1 = in4.y;\n" ++
+            "      const float in2 = in4.z;\n" ++
+            "      const float in3 = in4.w;\n" ++
+            "      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};\n"
+    else
+        \\      const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);
+        \\      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);
+        \\      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);
+        \\      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);
+        \\      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
+        \\
+    ;
+    return
     \\#ifdef SUSHI_METALLIB
     \\constexpr uint OTPT_CAP = 2u;
     \\#else
@@ -357,144 +450,146 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 = blk: {
     \\const uint tk1 = min(tk0 + tiles_per_split, IT);
     \\const uint eid = uint(slots[slot]);
     \\constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);
-    \\threadgroup half prepared[2u * KSPAN];
-    \\{
-    \\  const uint xrow = slot / uint(TOPK);
-    \\  const float psc = 0.08838834764831845f;
-    \\  for (uint b = sg; b < KSPAN / 128u; b += SGS) {
-    \\    const uint pbase = tk0 * TILE + b * 128u;
-    \\    const size_t xr = (size_t)xrow * (size_t)(IDIM) + pbase;
-    \\    const size_t sr = (size_t)eid * (size_t)(IDIM) + pbase;
-    \\    const float x0 = float(x[xr + lane]);
-    \\    const float x1 = float(x[xr + lane + 32u]);
-    \\    const float x2 = float(x[xr + lane + 64u]);
-    \\    const float x3 = float(x[xr + lane + 96u]);
-    \\    for (uint pj = 0u; pj < 2u; pj++) {
-    \\      const device half *suh = (pj == 0u) ? suhg : suhu;
-    \\      float4 v = float4(
-    \\        x0 * float(suh[sr + lane]),
-    \\        x1 * float(suh[sr + lane + 32u]),
-    \\        x2 * float(suh[sr + lane + 64u]),
-    \\        x3 * float(suh[sr + lane + 96u]));
-    \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\        const float p0 = simd_shuffle_xor(v.x, bit);
-    \\        const float p1 = simd_shuffle_xor(v.y, bit);
-    \\        const float p2 = simd_shuffle_xor(v.z, bit);
-    \\        const float p3 = simd_shuffle_xor(v.w, bit);
-    \\        const bool lower = (lane & bit) == 0u;
-    \\        v.x = lower ? v.x + p0 : p0 - v.x;
-    \\        v.y = lower ? v.y + p1 : p1 - v.y;
-    \\        v.z = lower ? v.z + p2 : p2 - v.z;
-    \\        v.w = lower ? v.w + p3 : p3 - v.w;
-    \\      }
-    \\      const float s0 = v.x + v.y;
-    \\      const float s1 = v.x - v.y;
-    \\      const float s2 = v.z + v.w;
-    \\      const float s3 = v.z - v.w;
-    \\      const uint pw = pj * KSPAN + b * 128u;
-    \\      prepared[pw + lane] = half((s0 + s2) * psc);
-    \\      prepared[pw + lane + 32u] = half((s1 + s3) * psc);
-    \\      prepared[pw + lane + 64u] = half((s0 - s2) * psc);
-    \\      prepared[pw + lane + 96u] = half((s1 - s3) * psc);
-    \\    }
-    \\  }
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\const uint prow = (lane & 3u) * 2u;
-    \\const uint pcol = lane >> 2u;
-    \\const uint row0 = prow;
-    \\const uint row1 = prow + 1u;
-    \\const uint row2 = prow + 8u;
-    \\const uint row3 = prow + 9u;
-    \\for (uint proj = 0u; proj < 2u; proj++) {
-    \\  const uint xb = proj * KSPAN;
-    \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
-    \\  device float *y = (proj == 0u) ? yg : yu;
-    \\  float acc[OTPT_CAP][4] = {};
-    \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
-    \\  if (FUNNEL) {
-    \\    // Both k-tiles' words load before either decodes; a k range is whole H128
-    \\    // blocks (8 tiles), so the second k-tile of an iteration is always in range.
-    \\    const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
-    \\    const threadgroup half *pp = prepared + xb + sg * TILE;
-    \\    constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
-    \\    for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\      trellis_lane_bits<N> merged[2][OTPT_CAP];
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint u = 0u; u < 2u; u++) {
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint o = 0u; o < OTPT_CAP; o++) {
-    \\          if (o >= uint(OTPT)) break;
-    \\          const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
-    \\          merged[u][o] = trellis_lane<N>(words, lane);
-    \\        }
-    \\      }
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint u = 0u; u < 2u; u++) {
-    \\        const float in0 = float(pp[u * SGS * TILE + row0]);
-    \\        const float in1 = float(pp[u * SGS * TILE + row1]);
-    \\        const float in2 = float(pp[u * SGS * TILE + row2]);
-    \\        const float in3 = float(pp[u * SGS * TILE + row3]);
-    \\        const float4 ins = float4(in0, in1, in2, in3);
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint o = 0u; o < OTPT_CAP; o++) {
-    \\          if (o >= uint(OTPT)) break;
-    \\          #pragma clang loop unroll(full)
-    \\          for (uint p = 0u; p < 4u; p++) {
-    \\            const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
-    \\            const float2 w = trellis_decode2(cw);
-    \\            const uint ai = p & 2u;
-    \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
-    \\            const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
-    \\            acc[o][ai] = sum.x;
-    \\            acc[o][ai + 1u] = sum.y;
-    \\          }
-    \\        }
-    \\      }
-    \\      wp += 2u * SGS * OT * PACKED_W;
-    \\      pp += 2u * SGS * TILE;
-    \\    }
-    \\  } else {
-    \\    uint w0[4];
-    \\    uint w1[4];
-    \\    uint shv[4];
-    \\    uint frv[4];
-    \\    for (uint p = 0u; p < 4u; p++) {
-    \\      const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
-    \\      w0[p] = wv.i0;
-    \\      w1[p] = wv.i1;
-    \\      shv[p] = wv.sh;
-    \\      frv[p] = wv.fresh;
-    \\    }
-    \\    for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
-    \\      const device uint *words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
-    \\      const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);
-    \\      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);
-    \\      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);
-    \\      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);
-    \\      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
-    \\      for (uint p = 0u; p < 4u; p++) {
-    \\        const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
-    \\        const uint funnel = uint(merged >> shv[p]);
-    \\        const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
-    \\        const float2 w = trellis_decode2(cw);
-    \\        const uint ai = p & 2u;
-    \\        acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
-    \\        acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
-    \\      }
-    \\    }
-    \\  }
     \\
+    ++ prep_decl ++
+        \\{
+        \\  const uint xrow = slot / uint(TOPK);
+        \\  const float psc = 0.08838834764831845f;
+        \\  for (uint b = sg; b < KSPAN / 128u; b += SGS) {
+        \\    const uint pbase = tk0 * TILE + b * 128u;
+        \\    const size_t xr = (size_t)xrow * (size_t)(IDIM) + pbase;
+        \\    const size_t sr = (size_t)eid * (size_t)(IDIM) + pbase;
+        \\    const float x0 = float(x[xr + lane]);
+        \\    const float x1 = float(x[xr + lane + 32u]);
+        \\    const float x2 = float(x[xr + lane + 64u]);
+        \\    const float x3 = float(x[xr + lane + 96u]);
+        \\
+    ++ pj_loop ++
+        \\      const device half *suh = (pj == 0u) ? suhg : suhu;
+        \\      float4 v = float4(
+        \\        x0 * float(suh[sr + lane]),
+        \\        x1 * float(suh[sr + lane + 32u]),
+        \\        x2 * float(suh[sr + lane + 64u]),
+        \\        x3 * float(suh[sr + lane + 96u]));
+        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\        const float p0 = simd_shuffle_xor(v.x, bit);
+        \\        const float p1 = simd_shuffle_xor(v.y, bit);
+        \\        const float p2 = simd_shuffle_xor(v.z, bit);
+        \\        const float p3 = simd_shuffle_xor(v.w, bit);
+        \\        const bool lower = (lane & bit) == 0u;
+        \\        v.x = lower ? v.x + p0 : p0 - v.x;
+        \\        v.y = lower ? v.y + p1 : p1 - v.y;
+        \\        v.z = lower ? v.z + p2 : p2 - v.z;
+        \\        v.w = lower ? v.w + p3 : p3 - v.w;
+        \\      }
+        \\      const float s0 = v.x + v.y;
+        \\      const float s1 = v.x - v.y;
+        \\      const float s2 = v.z + v.w;
+        \\      const float s3 = v.z - v.w;
+        \\
+    ++ store_block ++
+        \\    }
+        \\  }
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\const uint prow = (lane & 3u) * 2u;
+        \\const uint pcol = lane >> 2u;
+        \\const uint row0 = prow;
+        \\const uint row1 = prow + 1u;
+        \\const uint row2 = prow + 8u;
+        \\const uint row3 = prow + 9u;
+        \\for (uint proj = 0u; proj < 2u; proj++) {
+        \\
+    ++ xb_decl ++
+        \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
+        \\  device float *y = (proj == 0u) ? yg : yu;
+        \\  float acc[OTPT_CAP][4] = {};
+        \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
+        \\  if (FUNNEL) {
+        \\    // Both k-tiles' words load before either decodes; a k range is whole H128
+        \\    // blocks (8 tiles), so the second k-tile of an iteration is always in range.
+        \\    const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
+        \\    const threadgroup half *pp = prepared + xb + sg * TILE;
+        \\    constexpr uint sh[8] = {trellis_lane_sh(N, 0u), trellis_lane_sh(N, 1u), trellis_lane_sh(N, 2u), trellis_lane_sh(N, 3u), trellis_lane_sh(N, 4u), trellis_lane_sh(N, 5u), trellis_lane_sh(N, 6u), trellis_lane_sh(N, 7u)};
+        \\    for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
+        \\      trellis_lane_bits<N> merged[2][OTPT_CAP];
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint u = 0u; u < 2u; u++) {
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\          if (o >= uint(OTPT)) break;
+        \\          const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
+        \\          merged[u][o] = trellis_lane<N>(words, lane);
+        \\        }
+        \\      }
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint u = 0u; u < 2u; u++) {
+        \\
+    ++ funnel_load ++
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\          if (o >= uint(OTPT)) break;
+        \\          #pragma clang loop unroll(full)
+        \\          for (uint p = 0u; p < 4u; p++) {
+        \\            const uint2 cw = uint2(trellis_lane_word(merged[u][o], sh[p * 2u]), trellis_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(TRELLIS_WIN_MASK_N(N));
+        \\            const float2 w = trellis_decode2(cw);
+        \\            const uint ai = p & 2u;
+        \\            const float2 x = (p & 1u) == 0u ? ins.xy : ins.zw;
+        \\            const float2 sum = fma(x, w, float2(acc[o][ai], acc[o][ai + 1u]));
+        \\            acc[o][ai] = sum.x;
+        \\            acc[o][ai + 1u] = sum.y;
+        \\          }
+        \\        }
+        \\      }
+        \\      wp += 2u * SGS * OT * PACKED_W;
+        \\      pp += 2u * SGS * TILE;
+        \\    }
+        \\  } else {
+        \\    uint w0[4];
+        \\    uint w1[4];
+        \\    uint shv[4];
+        \\    uint frv[4];
+        \\    for (uint p = 0u; p < 4u; p++) {
+        \\      const trellis_win wv = trellis_pair_window(lane * 8u + p * 2u, N);
+        \\      w0[p] = wv.i0;
+        \\      w1[p] = wv.i1;
+        \\      shv[p] = wv.sh;
+        \\      frv[p] = wv.fresh;
+        \\    }
+        \\    for (uint tk = tk0 + sg; tk < tk1; tk += SGS) {
+        \\      const device uint *words = trellis_e + ((size_t)tk * (size_t)OT + ot) * PACKED_W;
+        \\
+    ++ scalar_load ++
+        \\      for (uint p = 0u; p < 4u; p++) {
+        \\        const ulong merged = ((ulong)words[w0[p]] << 32) | (ulong)words[w1[p]];
+        \\        const uint funnel = uint(merged >> shv[p]);
+        \\        const uint2 cw = uint2((funnel >> frv[p]) & TRELLIS_WIN_MASK_N(N), funnel & TRELLIS_WIN_MASK_N(N));
+        \\        const float2 w = trellis_decode2(cw);
+        \\        const uint ai = p & 2u;
+        \\        acc[0][ai] = fma(ins[p * 2u], w.x, acc[0][ai]);
+        \\        acc[0][ai + 1u] = fma(ins[p * 2u + 1u], w.y, acc[0][ai + 1u]);
+        \\      }
+        \\    }
+        \\  }
+        \\
     ++ fastEpilogueSingle(true, true, "*(device float4 *)(y + (size_t)(slot * uint(NSPLIT) + split) * (size_t)(ODIM) + (ot + o) * TILE + q * 4u) = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));") ++
         \\  if (proj == 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}
     ;
-};
+}
 
-pub const DECODE_MID_LINEAR_SOURCE: [:0]const u8 = blk: {
+/// The suh scale + H128 Hadamard that feeds this GEMV is applied here, over the
+/// k range this threadgroup owns, rather than in a dispatch of its own: the tile
+/// loop then reads its operands from threadgroup memory instead of device.
+pub const PAIR_GEMV_SOURCE: [:0]const u8 = pairGemvSource(.{});
+
+/// Comptime generator for decode-mid kernels (`DECODE_MID_LINEAR_SOURCE`, `DECODE_MID_SOURCE`,
+/// and Core+Hook clamped variants).
+pub fn decodeMidSource(comptime lane_order: bool, comptime clamp_policy: ?[]const u8) [:0]const u8 {
     @setEvalBranchQuota(200000);
-    const start = std.mem.indexOf(u8, DOWN_FUSED_SOURCE, "const float sc =").?;
-    const end = start + std.mem.indexOf(u8, DOWN_FUSED_SOURCE[start..], "threadgroup_barrier(mem_flags::mem_threadgroup);").?;
+    const down_src = downFusedSource(clamp_policy);
+    const start = std.mem.indexOf(u8, down_src, "const float sc =").?;
+    const end = start + std.mem.indexOf(u8, down_src[start..], "threadgroup_barrier(mem_flags::mem_threadgroup);").?;
     const head =
         \\const uint slot = uint(threadgroup_position_in_grid.y);
         \\const uint sg = uint(threadgroup_position_in_grid.x);
@@ -503,12 +598,16 @@ pub const DECODE_MID_LINEAR_SOURCE: [:0]const u8 = blk: {
         \\if (eid >= uint(svhg_shape[0])) return;
         \\constexpr uint SGS = uint(IDIM) / 128u;
     ;
-    break :blk head ++ "\n" ++ src_f16.metalReplaceAll(DOWN_FUSED_SOURCE[start..end], "prepared[base", "prepared[(size_t)slot * uint(IDIM) + base");
-};
+    const linear: [:0]const u8 = head ++ "\n" ++ src_f16.metalReplaceAll(down_src[start..end], "prepared[base", "prepared[(size_t)slot * uint(IDIM) + base");
+    if (!lane_order) return linear;
+    return src_f16.metalReplaceFound(linear, "base + lane", "base + " ++ src_f16.LANE_ORDER_SLOT);
+}
+
+pub const DECODE_MID_LINEAR_SOURCE: [:0]const u8 = decodeMidSource(false, null);
 
 /// `DECODE_MID_LINEAR_SOURCE` writing each 128-block in lane order so `DOWN_PREPARED_SOURCE` and
 /// `downGroupedSource` read one device `half4` per lane and k-tile instead of four strided halves.
-pub const DECODE_MID_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(DECODE_MID_LINEAR_SOURCE, "base + lane", "base + " ++ src_f16.LANE_ORDER_SLOT);
+pub const DECODE_MID_SOURCE: [:0]const u8 = decodeMidSource(true, null);
 
 const NSG_SGS_OLD = "constexpr uint SGS = 4u;";
 const NSG_SGS_NEW = "#ifdef SUSHI_METALLIB\nconst uint SGS = uint(NSG);\n#else\nconstexpr uint SGS = uint(NSG);\n#endif";
@@ -2101,4 +2200,38 @@ test "withNsgAlloc rewrites all ten prepared g0/g2/g4 sources cleanly" {
         try t.expect(std.mem.indexOf(u8, rt, "SGS_CAP") != null);
         try t.expect(std.mem.indexOf(u8, rt, "constexpr uint SGS = 4u;") == null);
     }
+}
+
+test "pairGemvSource and downFusedSource emit Core+Hook call sites cleanly" {
+    const t = std.testing;
+    const pair_hooked = pairGemvSource(.{ .prep_policy = "PairPrepPolicy" });
+    try t.expect(std.mem.indexOf(u8, pair_hooked, "PairPrepPolicy::store_block(") != null);
+    try t.expect(std.mem.indexOf(u8, pair_hooked, "PairPrepPolicy::load_tile(") != null);
+    try t.expect(std.mem.indexOf(u8, pair_hooked, "for (uint pj = 0u; pj < 2u; pj++) {") != null);
+    try t.expect(std.mem.indexOf(u8, pair_hooked, "const uint xb = proj * KSPAN;") != null);
+
+    const split_hooked = pairGemvSource(.{
+        .split_proj = true,
+        .prep_policy = "PairSplitPrepPolicy",
+        .prep_decl = "threadgroup half4 prep_s[320];",
+    });
+    try t.expect(std.mem.indexOf(u8, split_hooked, "PairSplitPrepPolicy::store_block(") != null);
+    try t.expect(std.mem.indexOf(u8, split_hooked, "PairSplitPrepPolicy::load_tile(") != null);
+    try t.expect(std.mem.indexOf(u8, split_hooked, "const uint pj = proj;") != null);
+    try t.expect(std.mem.indexOf(u8, split_hooked, "const uint xb = 0u;") != null);
+    try t.expect(std.mem.indexOf(u8, split_hooked, "threadgroup half4 prep_s[320];") != null);
+
+    const down_hooked = downFusedSource("SwigluClampPolicy");
+    try t.expect(std.mem.indexOf(u8, down_hooked, "SwigluClampPolicy::clamp_gate(") != null);
+    try t.expect(std.mem.indexOf(u8, down_hooked, "SwigluClampPolicy::clamp_up(") != null);
+    try t.expect(std.mem.indexOf(u8, down_hooked, "const float g0 =") == null);
+
+    const mid_hooked = decodeMidSource(true, "SwigluClampPolicy");
+    try t.expect(std.mem.indexOf(u8, mid_hooked, "SwigluClampPolicy::clamp_gate(") != null);
+    try t.expect(std.mem.indexOf(u8, mid_hooked, "SwigluClampPolicy::clamp_up(") != null);
+    try t.expect(std.mem.indexOf(u8, mid_hooked, src_f16.LANE_ORDER_SLOT) != null);
+
+    // Unhooked stock sources remain intact for JIT / legacy callers.
+    try t.expect(std.mem.indexOf(u8, PAIR_GEMV_SOURCE, "prepared[pw + lane]") != null);
+    try t.expect(std.mem.indexOf(u8, DOWN_FUSED_SOURCE, "const float g0 =") != null);
 }
