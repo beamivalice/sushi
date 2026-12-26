@@ -128,13 +128,13 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     var blocks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(blocks);
     try mlx.check(mlx.mlx_zeros(&blocks, &[_]c_int{ 1, rows, kb }, 3, .int32, xfm.s));
-    if (view.has_quant_triple) {
+    if (view.hasQuantTriple()) {
         const out = (try qwen4_qsa_gather.gatherQsa256Packed(xfm.s, q, &view, 1.0, blocks, ratio)) orelse return error.WarmPackedGatherDeclined;
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
     }
     try view.dense(xfm.s);
-    if (try qwen4_qsa_gather.gatherQsa256(xfm.s, q, view.k, view.v, 1.0, blocks, ratio)) |dense_out| {
+    if (try qwen4_qsa_gather.gatherQsa256(xfm.s, q, view.kArr(), view.vArr(), 1.0, blocks, ratio)) |dense_out| {
         defer _ = mlx.mlx_array_free(dense_out);
         try mlx.check(mlx.mlx_array_eval(dense_out));
     }

@@ -65,7 +65,7 @@ pub fn kvAppendOperandsEqual(a: *const KVCacheEntry, b: *const KVCacheEntry, s: 
 pub fn kvAppendDummyAttn(cache: *KVCache, s: mlx.mlx_stream) !mlx.mlx_array {
     var dv = try cache.denseView(0, s);
     defer dv.deinit();
-    const ksh = mlx.getShape(dv.k);
+    const ksh = mlx.getShape(dv.kArr());
     const q_shape = [_]c_int{ ksh[0], ksh[1], 1, ksh[3] };
     var q = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(q);
@@ -78,8 +78,8 @@ pub fn kvAppendDummyAttn(cache: *KVCache, s: mlx.mlx_stream) !mlx.mlx_array {
     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(
         &out,
         q,
-        dv.k,
-        dv.v,
+        dv.kArr(),
+        dv.vArr(),
         scale,
         "",
         none,
@@ -170,8 +170,8 @@ pub fn ringCheckpointFeed(a: *KVCache, b: *KVCache, window: u32, from: usize, to
             defer av.deinit();
             var bv = try b.update(@intCast(li), k, v, s, span);
             defer bv.deinit();
-            try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(av.k, bv.k, s));
-            try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(av.v, bv.v, s));
+            try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(av.kArr(), bv.kArr(), s));
+            try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(av.vArr(), bv.vArr(), s));
         }
         pos += @intCast(q);
     }
@@ -326,16 +326,18 @@ pub const TestQuantView = struct {
             .kq = kq,
             .vq = vq,
             .view = .{
-                .k = dk,
-                .v = dv,
-                .owned = true,
-                .k_triple_q = kq.q,
-                .k_triple_scales = kq.scales,
-                .k_triple_biases = kq.biases,
-                .v_triple_q = vq.q,
-                .v_triple_scales = vq.scales,
-                .v_triple_biases = vq.biases,
-                .has_quant_triple = true,
+                .storage = .{ .deferred_affine = .{
+                    .triples = .{
+                        .k_q = kq.q,
+                        .k_scales = kq.scales,
+                        .k_biases = kq.biases,
+                        .v_q = vq.q,
+                        .v_scales = vq.scales,
+                        .v_biases = vq.biases,
+                    },
+                    .dense = .{ .k = dk, .v = dv },
+                } },
+                .scheme = .affine,
                 .bits = bits,
                 .group_size = group_size,
             },

@@ -7110,8 +7110,8 @@ test "qsa scatter writes both dense KV heads for eight slots with different offs
         defer api.free(seed);
         var view = try cache.update(0, seed, seed, s, 0);
         defer view.deinit();
-        _ = try core.ready(view.k);
-        _ = try core.ready(view.v);
+        _ = try core.ready(view.kArr());
+        _ = try core.ready(view.vArr());
     }
     {
         const saved = try api.copy(slots[7].entries[0].value_view);

@@ -324,10 +324,10 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
                 .ratio = ratio,
                 .dtype = .bfloat16,
             };
-            const ref_arrays: [6]mlx.mlx_array = if (ref_view.has_quant_triple)
-                .{ ref_view.k_triple_q, ref_view.k_triple_scales, ref_view.k_triple_biases, ref_view.v_triple_q, ref_view.v_triple_scales, ref_view.v_triple_biases }
+            const ref_arrays: [6]mlx.mlx_array = if (ref_view.quantTriples()) |t|
+                t.asArray()
             else
-                .{ ref_view.k, ref_view.k, ref_view.k, ref_view.v, ref_view.v, ref_view.v };
+                .{ ref_view.kArr(), ref_view.kArr(), ref_view.kArr(), ref_view.vArr(), ref_view.vArr(), ref_view.vArr() };
             const ref_out = (try attn_kernels.splitKAttnDispatch(s, q, blocks, ref_arrays, scale, key)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(ref_out);
 
@@ -361,10 +361,10 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
             const saved_tiled = qwen4_qsa_gather.qsaTiledGatherOverridePtr().*;
             qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = false;
             defer qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
-            const ref_out = (if (ref_view.has_quant_triple)
+            const ref_out = (if (ref_view.hasQuantTriple())
                 try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blocks, ratio)
             else
-                try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.k, ref_view.v, scale, blocks, ratio)) orelse return error.TestUnexpectedResult;
+                try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.kArr(), ref_view.vArr(), scale, blocks, ratio)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(ref_out);
 
             var rw = try rt.scheduleResolve(&.{.{
@@ -384,7 +384,7 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
             defer _ = mlx.mlx_array_free(got_out);
 
             const max_diff = try maxAbsDiffBf16(got_out, ref_out);
-            if (!ref_view.has_quant_triple and qwen4_qsa_gather.qsaNaxEnabled() and qwen4_qsa_gather.qsaNaxPaired(@divExact(hq, hkv), 4, false)) {
+            if (!ref_view.hasQuantTriple() and qwen4_qsa_gather.qsaNaxEnabled() and qwen4_qsa_gather.qsaNaxPaired(@divExact(hq, hkv), 4, false)) {
                 // Dense GQA-8 NAX pairs two adjacent queries per tile (#853), changing online-softmax
                 // step boundaries vs the unpaired slab gather kernel by at most 1 BF16 ULP (<= 4.9e-4).
                 try testing.expect(max_diff <= 4.9e-4);
@@ -409,10 +409,10 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
                 qwen4_qsa_gather.qsa_nax_override = saved_nax;
                 qwen4_qsa_gather.qsaTiledGatherOverridePtr().* = saved_tiled;
             }
-            const ref_out = (if (ref_view.has_quant_triple)
+            const ref_out = (if (ref_view.hasQuantTriple())
                 try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blocks, ratio)
             else
-                try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.k, ref_view.v, scale, blocks, ratio)) orelse return error.TestUnexpectedResult;
+                try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.kArr(), ref_view.vArr(), scale, blocks, ratio)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(ref_out);
 
             var tu = try qwen4_qsa_gather.qsaTileUnion(s, blocks, k_len, ratio);
@@ -542,7 +542,7 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const ref_mtp_out = (try attn_kernels.splitKAttnDispatch(s, q_mtp, mtp_blocks, .{ mtp_view.k, mtp_view.k, mtp_view.k, mtp_view.v, mtp_view.v, mtp_view.v }, scale, mtp_key)) orelse return error.TestUnexpectedResult;
+    const ref_mtp_out = (try attn_kernels.splitKAttnDispatch(s, q_mtp, mtp_blocks, .{ mtp_view.kArr(), mtp_view.kArr(), mtp_view.kArr(), mtp_view.vArr(), mtp_view.vArr(), mtp_view.vArr() }, scale, mtp_key)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_mtp_out);
     var rw_mtp = try rt.scheduleResolve(&.{.{
         .req_slot = 0,
@@ -660,7 +660,7 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const ref_deep_out = (try attn_kernels.splitKAttnDispatch(s, q_mtp, deep_blocks, .{ dv2.k_triple_q, dv2.k_triple_scales, dv2.k_triple_biases, dv2.v_triple_q, dv2.v_triple_scales, dv2.v_triple_biases }, scale, deep_key)) orelse return error.TestUnexpectedResult;
+    const ref_deep_out = (try attn_kernels.splitKAttnDispatch(s, q_mtp, deep_blocks, dv2.quantTriples().?.asArray(), scale, deep_key)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_deep_out);
     var rw_deep = try rt.scheduleResolve(&.{.{
         .req_slot = 0,
@@ -1044,7 +1044,7 @@ test "qwen4 offload: 4096-tok chunked prefill append with post-append fence and 
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const ref_out = (try attn_kernels.splitKAttnDispatch(s, q, blocks, .{ ref_view.k_triple_q, ref_view.k_triple_scales, ref_view.k_triple_biases, ref_view.v_triple_q, ref_view.v_triple_scales, ref_view.v_triple_biases }, scale, key)) orelse return error.TestUnexpectedResult;
+    const ref_out = (try attn_kernels.splitKAttnDispatch(s, q, blocks, ref_view.quantTriples().?.asArray(), scale, key)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_out);
     var rw = try rt.scheduleResolve(&.{.{
         .req_slot = 0,
@@ -1136,7 +1136,7 @@ test "qwen4 offload: dense->slab migration on short-to-long growth preserves bit
 
     var dv_mig = try dense_cache.denseView(0, s);
     defer dv_mig.deinit();
-    try appendTokensToOffload(rt, 0, 0, dv_mig.k, dv_mig.v, @intCast(dense_toks), 180);
+    try appendTokensToOffload(rt, 0, 0, dv_mig.kArr(), dv_mig.vArr(), @intCast(dense_toks), 180);
     try testing.expectEqual(@as(usize, @intCast(dense_toks)), rt.layerState(0, 0).pos);
 
     // 3. Append tokens `180..224` into both `rt` and reference `dense_cache`, then verify bit-exact parity!
@@ -1170,7 +1170,7 @@ test "qwen4 offload: dense->slab migration on short-to-long growth preserves bit
         .ratio = ratio,
         .dtype = .bfloat16,
     };
-    const ref_out = (try attn_kernels.splitKAttnDispatch(s, q, blocks, .{ ref_view.k_triple_q, ref_view.k_triple_scales, ref_view.k_triple_biases, ref_view.v_triple_q, ref_view.v_triple_scales, ref_view.v_triple_biases }, scale, key)) orelse return error.TestUnexpectedResult;
+    const ref_out = (try attn_kernels.splitKAttnDispatch(s, q, blocks, ref_view.quantTriples().?.asArray(), scale, key)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_out);
     var rw = try rt.scheduleResolve(&.{.{
         .req_slot = 0,
@@ -1950,7 +1950,7 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
                 const ref_out = if (kv_cfg.isQuant())
                     (try qwen4_qsa_gather.gatherQsa256Packed(s, q, &ref_view, scale, blks, ratio)) orelse return error.TestUnexpectedResult
                 else
-                    (try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.k, ref_view.v, scale, blks, ratio)) orelse return error.TestUnexpectedResult;
+                    (try qwen4_qsa_gather.gatherQsa256(s, q, ref_view.kArr(), ref_view.vArr(), scale, blks, ratio)) orelse return error.TestUnexpectedResult;
                 defer _ = mlx.mlx_array_free(ref_out);
 
                 var remap = try qwen4_qsa_gather.remapSlabLut(s, blks, lut_view.arr, k_len, ratio, layout.blocks_per_slab, rt.lut_stride, false);
@@ -1979,7 +1979,7 @@ test "qwen4 offload: Zero-Event GPU-Direct page_lut achieves 0.0 parity across B
             const ref_pf = if (kv_cfg.isQuant())
                 (try qwen4_qsa_gather.gatherQsa256Packed(s, q_pf, &ref_view, scale, blks_pf, ratio)) orelse return error.TestUnexpectedResult
             else
-                (try qwen4_qsa_gather.gatherQsa256(s, q_pf, ref_view.k, ref_view.v, scale, blks_pf, ratio)) orelse return error.TestUnexpectedResult;
+                (try qwen4_qsa_gather.gatherQsa256(s, q_pf, ref_view.kArr(), ref_view.vArr(), scale, blks_pf, ratio)) orelse return error.TestUnexpectedResult;
             defer _ = mlx.mlx_array_free(ref_pf);
 
             var tu = try qwen4_qsa_gather.qsaTileUnion(s, blks_pf, k_len, ratio);
@@ -2532,7 +2532,7 @@ test "qwen4 offload: M5 Max GQA=12 NAX slab gather, wide .rows prefill slab, set
         const ref_out = if (kv_cfg.isQuant())
             (try qwen4_qsa_gather.gatherQsa256Packed(s, q_wide, &view, scale, blks, ratio)) orelse return error.TestUnexpectedResult
         else
-            (try qwen4_qsa_gather.gatherQsa256(s, q_wide, view.k, view.v, scale, blks, ratio)) orelse return error.TestUnexpectedResult;
+            (try qwen4_qsa_gather.gatherQsa256(s, q_wide, view.kArr(), view.vArr(), scale, blks, ratio)) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(ref_out);
 
         const rt = try qwen4_offload.Runtime.create(testing.allocator, .{

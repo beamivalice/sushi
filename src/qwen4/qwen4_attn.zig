@@ -984,15 +984,15 @@ fn gatedFullAttnImpl(
                     var dv = try slot_ctx.cache.denseView(layer, self.s);
                     defer dv.deinit();
                     if (seq_len > 1) {
-                        if (try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale)) |split_out| {
+                        if (try splitCausalSdpa(self.s, q_i, dv.kArr(), dv.vArr(), attn_scale)) |split_out| {
                             out_parts[i] = split_out;
                         } else {
                             out_parts[i] = mlx.mlx_array_new();
-                            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.k), self.s));
+                            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.kArr(), dv.vArr(), attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.kArr()), self.s));
                         }
                     } else {
                         out_parts[i] = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_parts[i], q_i, dv.kArr(), dv.vArr(), attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
                     }
                 }
                 const stacked_out = try Trunk.concatAxis0(self.s, out_parts[0..slots.len]);
@@ -1004,13 +1004,13 @@ fn gatedFullAttnImpl(
                     for (dense_views) |*dv| dv.deinit();
                     self.allocator.free(dense_views);
                 }
-                for (dense_views) |*dv| dv.* = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false };
+                for (dense_views) |*dv| dv.* = DenseKVView.emptyBorrowed();
                 const kv_len_buf = try self.allocator.alloc(i32, slots.len);
                 defer self.allocator.free(kv_len_buf);
                 var kv_max: c_int = 0;
                 for (slots, 0..) |slot_ctx, i| {
                     dense_views[i] = try slot_ctx.cache.denseView(layer, self.s);
-                    const klen: c_int = mlx.getShape(dense_views[i].k)[2];
+                    const klen: c_int = mlx.getShape(dense_views[i].kArr())[2];
                     kv_len_buf[i] = klen;
                     if (klen > kv_max) kv_max = klen;
                 }
@@ -1101,8 +1101,8 @@ fn gatedFullAttnImpl(
         Qwen4Trace.set(&tr.q3_rope, q_rope);
         Qwen4Trace.set(&tr.k3_rope, k_rope.?);
         Qwen4Trace.set(&tr.v3_t, v_t.?);
-        Qwen4Trace.set(&tr.kv3_k, kv_view.k);
-        Qwen4Trace.set(&tr.kv3_v, kv_view.v);
+        Qwen4Trace.set(&tr.kv3_k, kv_view.kArr());
+        Qwen4Trace.set(&tr.kv3_v, kv_view.vArr());
     };
     _ = mlx.mlx_array_free(k_rope.?);
     k_rope = null;
@@ -1118,13 +1118,13 @@ fn gatedFullAttnImpl(
     defer _ = mlx.mlx_array_free(none_mask);
 
     if (Qwen4AttnProf.isActive()) {
-        if (kv_view.has_quant_triple) {
-            for ([_]mlx.mlx_array{ kv_view.k_triple_q, kv_view.k_triple_scales, kv_view.k_triple_biases, kv_view.v_triple_q, kv_view.v_triple_scales, kv_view.v_triple_biases }) |a| {
+        if (kv_view.quantTriples()) |t| {
+            for (t.asArray()) |a| {
                 if (a.ctx != null) Qwen4AttnProf.sync(a);
             }
         } else {
-            Qwen4AttnProf.sync(kv_view.k);
-            Qwen4AttnProf.sync(kv_view.v);
+            Qwen4AttnProf.sync(kv_view.kArr());
+            Qwen4AttnProf.sync(kv_view.vArr());
         }
         Qwen4AttnProf.lap(q_rope, .proj);
     }
@@ -1135,7 +1135,7 @@ fn gatedFullAttnImpl(
         const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
         var gathered: ?mlx.mlx_array = null;
         const qsa_ok = qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null and !qwen4Standin().attn_sdpa;
-        if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
+        if (qsa_ok and qsaSparseAttnServes(kv_view.hasQuantTriple(), seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
             // Keep `nsplit` width-invariant when speculative verification (MTP or
             // active verify/capture) is in play so verify blocks stay bit-identical to serial ticks.
@@ -1165,11 +1165,11 @@ fn gatedFullAttnImpl(
             }
             const h_kv = kv_view.kShape()[1];
             const gqa: c_int = if (h_kv > 0) @divTrunc(mlx.getShape(q_rope)[1], h_kv) else 0;
-            if (kv_view.has_quant_triple and qsaPackedGatherServesView(&kv_view, gqa, seq_len, kv_len, mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2], ratio))
+            if (kv_view.hasQuantTriple() and qsaPackedGatherServesView(&kv_view, gqa, seq_len, kv_len, mlx.getShape(qwen4_state.ctxOf(ctx).qsa_blocks)[2], ratio))
                 gathered = try gatherQsa256Packed(self.s, q_rope, &kv_view, attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
             if (gathered == null) {
                 try kv_view.dense(self.s);
-                gathered = try gatherQsa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
+                gathered = try gatherQsa256(self.s, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, qwen4_state.ctxOf(ctx).qsa_blocks, ratio);
             }
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 8;
             if (prof) if (gathered) |g| {
@@ -1190,18 +1190,18 @@ fn gatedFullAttnImpl(
             if (qwen4Standin().attn_sdpa) {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = try standinRef(q_rope);
-            } else if (try fusedSdpa256Masked(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
+            } else if (try fusedSdpa256Masked(self.s, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = fused;
-            } else if (try splitMaskedSdpa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
+            } else if (try splitMaskedSdpa256(self.s, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = split_out;
             } else {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
             }
         }
     } else if (if (self.config.head_dim == 256 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and kv_len >= seq_len and
-        (kv_view.has_quant_triple or layer != cfg.num_hidden_layers or self.cache.config.scheme == .off))
+        (kv_view.hasQuantTriple() or layer != cfg.num_hidden_layers or self.cache.config.scheme == .off))
         try qwen4_qsa_attn.qsaDenseAttnWith(self.s, q_rope, &kv_view, attn_scale, qwen4_qsa.qsaAdaptiveNsplit(self, ctx))
     else
         null) |out|
@@ -1211,20 +1211,20 @@ fn gatedFullAttnImpl(
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
     } else if (is_prefill) {
         try kv_view.dense(self.s);
-        if (try fusedSdpaPrefill(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, 0)) |fused| {
+        if (try fusedSdpaPrefill(self.s, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, 0)) |fused| {
             _ = mlx.mlx_array_free(attn_out);
             attn_out = fused;
-        } else if (try splitCausalSdpa(self.s, q_rope, kv_view.k, kv_view.v, attn_scale)) |split_out| {
+        } else if (try splitCausalSdpa(self.s, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale)) |split_out| {
             // Verify-width (<= 9) dense blocks exceeding sdpa_vector's q*gqa <= 32 / q <= 8 wall:
             // vector-sized chunks beat MLX's unfused hd-256 fallback.
             _ = mlx.mlx_array_free(attn_out);
             attn_out = split_out;
         } else {
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, kv_view.k), self.s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, kv_view.kArr()), self.s));
         }
     } else {
         try kv_view.dense(self.s);
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.kArr(), kv_view.vArr(), attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
     }
 
     if (Qwen4AttnProf.isActive()) Qwen4AttnProf.lap(attn_out, .qsa);
@@ -1631,7 +1631,7 @@ pub fn qwen4AttnProjectedBatch(
         const blk = qwen4_state.ctxOf(ctx).qsa_blocks;
         const msk = qwen4_state.ctxOf(ctx).qsa_mask;
         const kv_len = kv_views[i].kShape()[2];
-        if ((blk.ctx != null) != sparse or msk.ctx != null or kv_views[i].has_quant_triple != quant or (sparse and kv_len - seq_len < budget + ratio - 1)) {
+        if ((blk.ctx != null) != sparse or msk.ctx != null or kv_views[i].hasQuantTriple() != quant or (sparse and kv_len - seq_len < budget + ratio - 1)) {
             can_batch = false;
             break;
         }
@@ -1707,7 +1707,7 @@ pub fn qwen4AttnProjectedBatch(
         if (qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null or qwen4_state.ctxOf(ctx).qsa_mask.ctx != null) {
             var gathered: ?mlx.mlx_array = null;
             const qsa_ok = qwen4_state.ctxOf(ctx).qsa_blocks.ctx != null and qwen4_state.ctxOf(ctx).qsa_mask.ctx == null;
-            if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
+            if (qsa_ok and qsaSparseAttnServes(kv_view.hasQuantTriple(), seq_len)) {
                 gathered = try qsaAlignedSparseAttnWith(self.s, q_ropes[i], kv_view, qwen4_state.ctxOf(ctx).qsa_blocks, ratio, attn_scale, budget, adaptive_nsplit);
                 if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
             }
@@ -1728,14 +1728,14 @@ pub fn qwen4AttnProjectedBatch(
                 try kv_view.dense(self.s);
                 if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
                 if (qwen4_state.ctxOf(ctx).qsa_mask.ctx == null) qwen4_state.ctxOf(ctx).qsa_mask = try qsaMaskFromBlocks(self.s, qwen4_state.ctxOf(ctx).qsa_blocks, kv_len, ratio);
-                if (try fusedSdpa256Masked(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
+                if (try fusedSdpa256Masked(self.s, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |fused| {
                     _ = mlx.mlx_array_free(attn_out);
                     attn_out = fused;
-                } else if (try splitMaskedSdpa256(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
+                } else if (try splitMaskedSdpa256(self.s, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale, qwen4_state.ctxOf(ctx).qsa_mask)) |split_out| {
                     _ = mlx.mlx_array_free(attn_out);
                     attn_out = split_out;
                 } else {
-                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale, "array", qwen4_state.ctxOf(ctx).qsa_mask, .{ .ctx = null }, false, self.s));
                 }
             }
         } else if (try qwen4_qsa_attn.qsaDenseAttnWith(self.s, q_ropes[i], kv_view, attn_scale, adaptive_nsplit)) |out| {
@@ -1744,15 +1744,15 @@ pub fn qwen4AttnProjectedBatch(
             if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 1;
         } else if (is_prefill) {
             try kv_view.dense(self.s);
-            if (try splitCausalSdpa(self.s, q_ropes[i], kv_view.k, kv_view.v, attn_scale)) |split_out| {
+            if (try splitCausalSdpa(self.s, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale)) |split_out| {
                 _ = mlx.mlx_array_free(attn_out);
                 attn_out = split_out;
             } else {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_ropes[i], kv_view.k), self.s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_ropes[i], kv_view.kArr()), self.s));
             }
         } else {
             try kv_view.dense(self.s);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_ropes[i], kv_view.kArr(), kv_view.vArr(), attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
         }
         out_flat[i] = try gatedAttnTailWithGatePack(self, &attn_out, &gates[i], &q_gate_rs[i], fa, flat_shape, true, true, null);
         built = i + 1;
@@ -2106,9 +2106,9 @@ fn qwen4OffloadMigrateDenseToSlab(
     defer owned_wide.end();
     var dv = try cache.denseView(layer, s);
     defer dv.deinit();
-    const kv_len: usize = @intCast(mlx.getShape(dv.k)[2]);
+    const kv_len: usize = @intCast(mlx.getShape(dv.kArr())[2]);
     if (kv_len == 0) return;
-    try qwen4OffloadAppendChunked(s, rt, bind.req_slot, bind.layer_ord, dv.k, dv.v, 0, kv_len, 0);
+    try qwen4OffloadAppendChunked(s, rt, bind.req_slot, bind.layer_ord, dv.kArr(), dv.vArr(), 0, kv_len, 0);
 }
 
 fn qwen4OffloadAppendPrepared(
@@ -3133,18 +3133,18 @@ fn qwen4OffloadDispatchBatched(
             var dv = try sc.cache.denseView(layer, self.s);
             defer dv.deinit();
             if (seq_len > 1) {
-                if (try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale)) |split_out| {
+                if (try splitCausalSdpa(self.s, q_i, dv.kArr(), dv.vArr(), attn_scale)) |split_out| {
                     parts[i] = split_out;
                 } else {
                     var o_i = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(o_i);
-                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.k), self.s));
+                    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.kArr(), dv.vArr(), attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_i, dv.kArr()), self.s));
                     parts[i] = o_i;
                 }
             } else {
                 var o_i = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(o_i);
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o_i, q_i, dv.kArr(), dv.vArr(), attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
                 parts[i] = o_i;
             }
             if (seq_len <= 16) rt.commitAppend(bind.req_slot, bind.layer_ord, pos_after[i] - @as(usize, @intCast(seq_len)), @intCast(seq_len), if (rw_opt) |rw| rw.seq else 0);

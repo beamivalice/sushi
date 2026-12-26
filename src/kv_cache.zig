@@ -26,15 +26,34 @@ pub const KvPrefixView = struct {
     pub fn initRange(s: mlx.mlx_stream, source: DenseKVView, start: c_int, end: c_int) !KvPrefixView {
         var result = KvPrefixView{ .view = source };
         errdefer result.deinit();
-        inline for (.{ "k", "v", "k_triple_q", "k_triple_scales", "k_triple_biases", "v_triple_q", "v_triple_scales", "v_triple_biases" }, 0..) |name, i| {
-            const src_arr = @field(source, name);
-            if (i < 2 or (source.has_quant_triple and src_arr.ctx != null)) {
-                result.owned[i] = try sliceAttentionSeq(s, src_arr, start, end);
-                @field(result.view, name) = result.owned[i];
-            }
+        switch (source.storage) {
+            .borrowed, .owned_dense => |pair| {
+                result.owned[0] = try sliceAttentionSeq(s, pair.k, start, end);
+                result.owned[1] = try sliceAttentionSeq(s, pair.v, start, end);
+                result.view.storage = .{ .borrowed = .{ .k = result.owned[0], .v = result.owned[1] } };
+            },
+            .deferred_affine => |aff| {
+                var dense_out: ?DenseKVView.KvPair = null;
+                if (aff.dense) |pair| {
+                    result.owned[0] = try sliceAttentionSeq(s, pair.k, start, end);
+                    result.owned[1] = try sliceAttentionSeq(s, pair.v, start, end);
+                    dense_out = .{ .k = result.owned[0], .v = result.owned[1] };
+                }
+                var out_t: DenseKVView.QuantTriples = .{ .owns_handles = false };
+                inline for (.{ "k_q", "k_scales", "k_biases", "v_q", "v_scales", "v_biases" }, 2..) |name, i| {
+                    const src_arr = @field(aff.triples, name);
+                    if (src_arr.ctx != null) {
+                        result.owned[i] = try sliceAttentionSeq(s, src_arr, start, end);
+                        @field(out_t, name) = result.owned[i];
+                    }
+                }
+                result.view.storage = .{ .deferred_affine = .{
+                    .triples = out_t,
+                    .dense = dense_out,
+                    .owns_dense = false,
+                } };
+            },
         }
-        result.view.owned = false;
-        result.view.owns_triple = false;
         return result;
     }
     pub fn deinit(self: *KvPrefixView) void {
@@ -84,34 +103,53 @@ pub const KVCacheEntry = struct {
     dense_dtype: mlx.mlx_dtype = .bfloat16,
 };
 
-/// Materialized dense `[B,H,T,D]` K/V pair handed to SDPA. Owns its arrays
-/// only when `owned == true` (i.e. when the cache stores quantized data and
-/// `KVCache.denseView` had to dequantize on read). In dense mode `k`/`v`
-/// alias the cache's `key_view`/`value_view` and `deinit` is a no-op.
-///
-/// Phase 2 (fused-attn): in `.affine` mode the view ALSO carries borrowed
-/// references to the cache's quantized K/V triples (`k_triple_q`, etc.).
-/// MiMo's packed attention arms read the triples directly;
-/// everyone else uses `k`/`v` as before
-/// and pays for the dense materialization. The arrays are non-owning
-/// borrows of the cache's `key_view` / `key_scales_view` / `key_biases_view`
-/// (and the V trio) — the cache keeps them alive for the request's lifetime.
+/// View over a layer's K/V state handed to attention arms. Ownership and
+/// storage mode live in the exhaustive tagged union `storage`:
+///   * `.borrowed`        — dense K/V aliasing `KVCacheEntry`'s views (no-op `deinit`).
+///   * `.owned_dense`     — owned dense K/V handed off by ring compaction.
+///   * `.deferred_affine` — quantized K/V triples (`.affine` or `.sym_i8`), either
+///                          borrowed from the cache or owned from ring compaction,
+///                          with an optional materialized dense K/V pair built
+///                          eagerly (`update`/`denseView`) or on demand (`dense`).
 pub const DenseKVView = struct {
-    k: mlx.mlx_array,
-    v: mlx.mlx_array,
-    owned: bool,
+    pub const KvPair = struct {
+        k: mlx.mlx_array = .{ .ctx = null },
+        v: mlx.mlx_array = .{ .ctx = null },
+    };
 
-    /// Borrowed quant triples. Set to `.ctx = null` when not applicable
-    /// (scheme == .off). Read-only; the cache owns these handles.
-    k_triple_q: mlx.mlx_array = .{ .ctx = null },
-    k_triple_scales: mlx.mlx_array = .{ .ctx = null },
-    k_triple_biases: mlx.mlx_array = .{ .ctx = null },
-    v_triple_q: mlx.mlx_array = .{ .ctx = null },
-    v_triple_scales: mlx.mlx_array = .{ .ctx = null },
-    v_triple_biases: mlx.mlx_array = .{ .ctx = null },
-    /// True iff the triple fields above are populated. Lets call sites
-    /// avoid checking `.ctx == null` on every field.
-    has_quant_triple: bool = false,
+    pub const QuantTriples = struct {
+        k_q: mlx.mlx_array = .{ .ctx = null },
+        k_scales: mlx.mlx_array = .{ .ctx = null },
+        k_biases: mlx.mlx_array = .{ .ctx = null },
+        v_q: mlx.mlx_array = .{ .ctx = null },
+        v_scales: mlx.mlx_array = .{ .ctx = null },
+        v_biases: mlx.mlx_array = .{ .ctx = null },
+        /// True iff the triples slice a ring's pre-compaction buffer and are
+        /// this view's to free (`KVCache.handOffRingViews`); otherwise they are the cache's.
+        owns_handles: bool = false,
+
+        pub fn asArray(self: QuantTriples) [6]mlx.mlx_array {
+            return .{ self.k_q, self.k_scales, self.k_biases, self.v_q, self.v_scales, self.v_biases };
+        }
+    };
+
+    pub const AffineTriplePair = struct {
+        triples: QuantTriples,
+        /// Materialized dense `[B,H,T,D]` pair; `null` while deferred (`updatePacked`).
+        dense: ?KvPair = null,
+        /// True when `dense` handles are owned by this view and freed by `deinit`
+        /// (`false` only for non-owning `KvPrefixView` slices whose backing lives in `KvPrefixView.owned`).
+        owns_dense: bool = true,
+    };
+
+    pub const Storage = union(enum) {
+        borrowed: KvPair,
+        owned_dense: KvPair,
+        deferred_affine: AffineTriplePair,
+    };
+
+    storage: Storage,
+
     /// Quant params copied off the cache config so call sites don't need
     /// a pointer to it.
     scheme: kv_quant.Scheme = .off,
@@ -119,44 +157,122 @@ pub const DenseKVView = struct {
     group_size: u32 = 0,
     /// Output dtype for `dense()` under `.sym_i8`.
     dense_dtype: mlx.mlx_dtype = .bfloat16,
-    /// The triples slice a ring's pre-compaction buffer and are this view's to free
-    /// (`KVCache.handOffRingViews`); otherwise they are the cache's.
-    owns_triple: bool = false,
-
-    /// The dense pair is not built yet (`KVCache.updatePacked`): `dense` builds it.
-    deferred: bool = false,
 
     /// Buffer capacity along the kv axis of the triples this view borrows
     /// (0 = unknown: a hand-built fixture view). The batched slots split-K
     /// launch derives every stride from it; the solo arm reads real strides.
     kv_cap: c_int = 0,
 
+    comptime {
+        std.debug.assert(@hasField(DenseKVView, "storage"));
+        for ([_][]const u8{
+            "k",
+            "v",
+            "owned",
+            "owns_triple",
+            "has_quant_triple",
+            "deferred",
+            "k_triple_q",
+            "k_triple_scales",
+            "k_triple_biases",
+            "v_triple_q",
+            "v_triple_scales",
+            "v_triple_biases",
+        }) |old_field| {
+            if (@hasField(DenseKVView, old_field)) {
+                @compileError("DenseKVView must not retain legacy flat field: " ++ old_field);
+            }
+        }
+    }
+
+    pub fn borrowed(k: mlx.mlx_array, v: mlx.mlx_array) DenseKVView {
+        return .{ .storage = .{ .borrowed = .{ .k = k, .v = v } } };
+    }
+
+    pub fn ownedDense(k: mlx.mlx_array, v: mlx.mlx_array) DenseKVView {
+        return .{ .storage = .{ .owned_dense = .{ .k = k, .v = v } } };
+    }
+
+    pub fn emptyBorrowed() DenseKVView {
+        return .{ .storage = .{ .borrowed = .{} } };
+    }
+
+    /// Dense K/V pair when materialized (borrowed or owned), or null handles when deferred.
+    pub fn densePair(self: *const DenseKVView) KvPair {
+        return switch (self.storage) {
+            .borrowed, .owned_dense => |pair| pair,
+            .deferred_affine => |aff| aff.dense orelse .{},
+        };
+    }
+
+    pub fn kArr(self: *const DenseKVView) mlx.mlx_array {
+        return self.densePair().k;
+    }
+
+    pub fn vArr(self: *const DenseKVView) mlx.mlx_array {
+        return self.densePair().v;
+    }
+
+    pub fn hasQuantTriple(self: *const DenseKVView) bool {
+        return self.storage == .deferred_affine;
+    }
+
+    pub fn quantTriples(self: *const DenseKVView) ?QuantTriples {
+        return switch (self.storage) {
+            .deferred_affine => |aff| aff.triples,
+            .borrowed, .owned_dense => null,
+        };
+    }
+
+    pub fn isDeferred(self: *const DenseKVView) bool {
+        return switch (self.storage) {
+            .deferred_affine => |aff| aff.dense == null,
+            .borrowed, .owned_dense => false,
+        };
+    }
+
     /// Builds the dense pair of a deferred view; a view that has it is left as it is. MLX would skip an unread dequant;
     /// the engine runs every op it is given, so a reader that needs the pair asks for it here.
     pub fn dense(self: *DenseKVView, s: mlx.mlx_stream) !void {
-        if (!self.deferred) return;
-        const k = if (self.scheme == .sym_i8)
-            try kv_quant.dequantizeSymI8(s, self.k_triple_q, self.k_triple_scales, self.group_size, self.dense_dtype)
-        else
-            try kv_quant.dequantizeAffine(s, self.k_triple_q, self.k_triple_scales, self.k_triple_biases, self.group_size, self.bits);
-        errdefer _ = mlx.mlx_array_free(k);
-        const v = if (self.scheme == .sym_i8)
-            try kv_quant.dequantizeSymI8(s, self.v_triple_q, self.v_triple_scales, self.group_size, self.dense_dtype)
-        else
-            try kv_quant.dequantizeAffine(s, self.v_triple_q, self.v_triple_scales, self.v_triple_biases, self.group_size, self.bits);
-        self.k = k;
-        self.v = v;
-        self.owned = true;
-        self.deferred = false;
+        switch (self.storage) {
+            .borrowed, .owned_dense => return,
+            .deferred_affine => |*aff| {
+                if (aff.dense != null) return;
+                const t = aff.triples;
+                const k = if (self.scheme == .sym_i8)
+                    try kv_quant.dequantizeSymI8(s, t.k_q, t.k_scales, self.group_size, self.dense_dtype)
+                else
+                    try kv_quant.dequantizeAffine(s, t.k_q, t.k_scales, t.k_biases, self.group_size, self.bits);
+                errdefer _ = mlx.mlx_array_free(k);
+                const v = if (self.scheme == .sym_i8)
+                    try kv_quant.dequantizeSymI8(s, t.v_q, t.v_scales, self.group_size, self.dense_dtype)
+                else
+                    try kv_quant.dequantizeAffine(s, t.v_q, t.v_scales, t.v_biases, self.group_size, self.bits);
+                aff.dense = .{ .k = k, .v = v };
+                aff.owns_dense = true;
+            },
+        }
     }
 
     /// The dense K's shape `[B, heads, len, dim]`, built or not.
     pub fn kShape(self: *const DenseKVView) [4]c_int {
-        return if (self.deferred) denseShapeOf(self.k_triple_q, self.k_triple_scales, self.group_size) else mlx.getShape(self.k)[0..4].*;
+        return switch (self.storage) {
+            .borrowed, .owned_dense => |pair| mlx.getShape(pair.k)[0..4].*,
+            .deferred_affine => |aff| if (aff.dense) |pair|
+                mlx.getShape(pair.k)[0..4].*
+            else
+                denseShapeOf(aff.triples.k_q, aff.triples.k_scales, self.group_size),
+        };
     }
 
     pub fn vShape(self: *const DenseKVView) [4]c_int {
-        return if (self.deferred) denseShapeOf(self.v_triple_q, self.v_triple_scales, self.group_size) else mlx.getShape(self.v)[0..4].*;
+        return switch (self.storage) {
+            .borrowed, .owned_dense => |pair| mlx.getShape(pair.v)[0..4].*,
+            .deferred_affine => |aff| if (aff.dense) |pair|
+                mlx.getShape(pair.v)[0..4].*
+            else
+                denseShapeOf(aff.triples.v_q, aff.triples.v_scales, self.group_size),
+        };
     }
 
     fn denseShapeOf(q: mlx.mlx_array, scales: mlx.mlx_array, group_size: u32) [4]c_int {
@@ -164,21 +280,38 @@ pub const DenseKVView = struct {
         return .{ qs[0], qs[1], qs[2], mlx.getShape(scales)[3] * @as(c_int, @intCast(group_size)) };
     }
 
+    fn freeMlxArray(_: void, arr: mlx.mlx_array) void {
+        _ = mlx.mlx_array_free(arr);
+    }
+
+    /// Exhaustive ownership teardown parameterized over the free hook (used by `deinit` and pure-CPU unit tests).
+    pub fn deinitWith(self: *DenseKVView, ctx: anytype, comptime freeFn: fn (@TypeOf(ctx), mlx.mlx_array) void) void {
+        switch (self.storage) {
+            .borrowed => {},
+            .owned_dense => |pair| {
+                if (pair.k.ctx != null) freeFn(ctx, pair.k);
+                if (pair.v.ctx != null) freeFn(ctx, pair.v);
+                self.storage = .{ .borrowed = .{} };
+            },
+            .deferred_affine => |aff| {
+                if (aff.dense) |pair| {
+                    if (aff.owns_dense) {
+                        if (pair.k.ctx != null) freeFn(ctx, pair.k);
+                        if (pair.v.ctx != null) freeFn(ctx, pair.v);
+                    }
+                }
+                if (aff.triples.owns_handles) {
+                    for (aff.triples.asArray()) |a| {
+                        if (a.ctx != null) freeFn(ctx, a);
+                    }
+                }
+                self.storage = .{ .borrowed = .{} };
+            },
+        }
+    }
+
     pub fn deinit(self: *DenseKVView) void {
-        if (self.owned) {
-            _ = mlx.mlx_array_free(self.k);
-            _ = mlx.mlx_array_free(self.v);
-            self.k = mlx.mlx_array_new();
-            self.v = mlx.mlx_array_new();
-            self.owned = false;
-        }
-        if (self.owns_triple) {
-            for ([_]*mlx.mlx_array{ &self.k_triple_q, &self.k_triple_scales, &self.k_triple_biases, &self.v_triple_q, &self.v_triple_scales, &self.v_triple_biases }) |a| {
-                if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
-            }
-            self.owns_triple = false;
-        }
+        self.deinitWith({}, freeMlxArray);
     }
 };
 
@@ -1384,45 +1517,34 @@ pub const KVCache = struct {
             _ = mlx.mlx_array_free(a);
         };
         const kv_cap: c_int = if (compacted) 0 else sharedQuantBufferCap(entry, .sym_i8);
+        const triples: DenseKVView.QuantTriples = .{
+            .k_q = trip[0],
+            .k_scales = trip[1],
+            .v_q = trip[2],
+            .v_scales = trip[3],
+            .owns_handles = compacted,
+        };
         if (deferred) return .{
-            .k = .{ .ctx = null },
-            .v = .{ .ctx = null },
-            .owned = false,
-            .deferred = true,
+            .storage = .{ .deferred_affine = .{ .triples = triples, .dense = null } },
             .kv_cap = kv_cap,
-            .k_triple_q = trip[0],
-            .k_triple_scales = trip[1],
-            .k_triple_biases = .{ .ctx = null },
-            .v_triple_q = trip[2],
-            .v_triple_scales = trip[3],
-            .v_triple_biases = .{ .ctx = null },
-            .has_quant_triple = true,
             .scheme = .sym_i8,
             .bits = 8,
             .group_size = group_size,
             .dense_dtype = dt,
-            .owns_triple = compacted,
         };
         const dense_k = try kv_quant.dequantizeSymI8(s, trip[0], trip[1], group_size, dt);
         errdefer _ = mlx.mlx_array_free(dense_k);
         const dense_v = try kv_quant.dequantizeSymI8(s, trip[2], trip[3], group_size, dt);
         return .{
-            .k = dense_k,
-            .v = dense_v,
-            .owned = true,
+            .storage = .{ .deferred_affine = .{
+                .triples = triples,
+                .dense = .{ .k = dense_k, .v = dense_v },
+            } },
             .kv_cap = kv_cap,
-            .k_triple_q = trip[0],
-            .k_triple_scales = trip[1],
-            .k_triple_biases = .{ .ctx = null },
-            .v_triple_q = trip[2],
-            .v_triple_scales = trip[3],
-            .v_triple_biases = .{ .ctx = null },
-            .has_quant_triple = true,
             .scheme = .sym_i8,
             .bits = 8,
             .group_size = group_size,
             .dense_dtype = dt,
-            .owns_triple = compacted,
         };
     }
 
@@ -1623,43 +1745,34 @@ pub const KVCache = struct {
         //    forward calls update(), not denseView() — omitting the triples
         //    here made the packed arms a silent no-op.)
         const kv_cap: c_int = if (compacted) 0 else sharedQuantBufferCap(entry, .affine);
+        const triples: DenseKVView.QuantTriples = .{
+            .k_q = trip[0],
+            .k_scales = trip[1],
+            .k_biases = trip[2],
+            .v_q = trip[3],
+            .v_scales = trip[4],
+            .v_biases = trip[5],
+            .owns_handles = compacted,
+        };
         if (deferred) return .{
-            .k = .{ .ctx = null },
-            .v = .{ .ctx = null },
-            .owned = false,
-            .deferred = true,
+            .storage = .{ .deferred_affine = .{ .triples = triples, .dense = null } },
             .kv_cap = kv_cap,
-            .k_triple_q = trip[0],
-            .k_triple_scales = trip[1],
-            .k_triple_biases = trip[2],
-            .v_triple_q = trip[3],
-            .v_triple_scales = trip[4],
-            .v_triple_biases = trip[5],
-            .has_quant_triple = true,
             .scheme = .affine,
             .bits = bits,
             .group_size = group_size,
-            .owns_triple = compacted,
         };
         const dense_k = try kv_quant.dequantizeAffine(s, trip[0], trip[1], trip[2], group_size, bits);
         errdefer _ = mlx.mlx_array_free(dense_k);
         const dense_v = try kv_quant.dequantizeAffine(s, trip[3], trip[4], trip[5], group_size, bits);
         return .{
-            .k = dense_k,
-            .v = dense_v,
-            .owned = true,
+            .storage = .{ .deferred_affine = .{
+                .triples = triples,
+                .dense = .{ .k = dense_k, .v = dense_v },
+            } },
             .kv_cap = kv_cap,
-            .k_triple_q = trip[0],
-            .k_triple_scales = trip[1],
-            .k_triple_biases = trip[2],
-            .v_triple_q = trip[3],
-            .v_triple_scales = trip[4],
-            .v_triple_biases = trip[5],
-            .has_quant_triple = true,
             .scheme = .affine,
             .bits = bits,
             .group_size = group_size,
-            .owns_triple = compacted,
         };
     }
 
@@ -1956,10 +2069,10 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.value_view, entry.values.array, total, view_start);
         if (try self.ringCompact(layer, s)) {
             const kv = try handOffRingViews(entry, s, 2, max_seq);
-            return .{ .k = kv[0], .v = kv[1], .owned = true };
+            return DenseKVView.ownedDense(kv[0], kv[1]);
         }
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+        return DenseKVView.borrowed(entry.key_view, entry.value_view);
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -1979,25 +2092,21 @@ pub const KVCache = struct {
     fn denseViewMode(self: *KVCache, layer: u32, s: mlx.mlx_stream, deferred: bool) !DenseKVView {
         const entry = &self.entries[layer];
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false },
+            .off => return DenseKVView.borrowed(entry.key_view, entry.value_view),
             .sym_i8 => {
                 if (!entry.initialized) {
-                    return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+                    return DenseKVView.borrowed(entry.key_view, entry.value_view);
                 }
                 const dt = entry.dense_dtype;
+                const triples: DenseKVView.QuantTriples = .{
+                    .k_q = entry.key_view,
+                    .k_scales = entry.key_scales_view,
+                    .v_q = entry.value_view,
+                    .v_scales = entry.value_scales_view,
+                };
                 if (deferred) return .{
-                    .k = .{ .ctx = null },
-                    .v = .{ .ctx = null },
-                    .owned = false,
-                    .deferred = true,
+                    .storage = .{ .deferred_affine = .{ .triples = triples, .dense = null } },
                     .kv_cap = sharedQuantBufferCap(entry, .sym_i8),
-                    .k_triple_q = entry.key_view,
-                    .k_triple_scales = entry.key_scales_view,
-                    .k_triple_biases = .{ .ctx = null },
-                    .v_triple_q = entry.value_view,
-                    .v_triple_scales = entry.value_scales_view,
-                    .v_triple_biases = .{ .ctx = null },
-                    .has_quant_triple = true,
                     .scheme = .sym_i8,
                     .bits = 8,
                     .group_size = self.config.group_size,
@@ -2007,17 +2116,11 @@ pub const KVCache = struct {
                 errdefer _ = mlx.mlx_array_free(dense_k);
                 const dense_v = try kv_quant.dequantizeSymI8(s, entry.value_view, entry.value_scales_view, self.config.group_size, dt);
                 return .{
-                    .k = dense_k,
-                    .v = dense_v,
-                    .owned = true,
+                    .storage = .{ .deferred_affine = .{
+                        .triples = triples,
+                        .dense = .{ .k = dense_k, .v = dense_v },
+                    } },
                     .kv_cap = sharedQuantBufferCap(entry, .sym_i8),
-                    .k_triple_q = entry.key_view,
-                    .k_triple_scales = entry.key_scales_view,
-                    .k_triple_biases = .{ .ctx = null },
-                    .v_triple_q = entry.value_view,
-                    .v_triple_scales = entry.value_scales_view,
-                    .v_triple_biases = .{ .ctx = null },
-                    .has_quant_triple = true,
                     .scheme = .sym_i8,
                     .bits = 8,
                     .group_size = self.config.group_size,
@@ -2026,21 +2129,19 @@ pub const KVCache = struct {
             },
             .affine => {
                 if (!entry.initialized) {
-                    return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+                    return DenseKVView.borrowed(entry.key_view, entry.value_view);
                 }
+                const triples: DenseKVView.QuantTriples = .{
+                    .k_q = entry.key_view,
+                    .k_scales = entry.key_scales_view,
+                    .k_biases = entry.key_biases_view,
+                    .v_q = entry.value_view,
+                    .v_scales = entry.value_scales_view,
+                    .v_biases = entry.value_biases_view,
+                };
                 if (deferred) return .{
-                    .k = .{ .ctx = null },
-                    .v = .{ .ctx = null },
-                    .owned = false,
-                    .deferred = true,
+                    .storage = .{ .deferred_affine = .{ .triples = triples, .dense = null } },
                     .kv_cap = sharedQuantBufferCap(entry, .affine),
-                    .k_triple_q = entry.key_view,
-                    .k_triple_scales = entry.key_scales_view,
-                    .k_triple_biases = entry.key_biases_view,
-                    .v_triple_q = entry.value_view,
-                    .v_triple_scales = entry.value_scales_view,
-                    .v_triple_biases = entry.value_biases_view,
-                    .has_quant_triple = true,
                     .scheme = .affine,
                     .bits = self.config.bits,
                     .group_size = self.config.group_size,
@@ -2049,21 +2150,11 @@ pub const KVCache = struct {
                 errdefer _ = mlx.mlx_array_free(dense_k);
                 const dense_v = try kv_quant.dequantizeAffine(s, entry.value_view, entry.value_scales_view, entry.value_biases_view, self.config.group_size, self.config.bits);
                 return .{
-                    .k = dense_k,
-                    .v = dense_v,
-                    .owned = true,
+                    .storage = .{ .deferred_affine = .{
+                        .triples = triples,
+                        .dense = .{ .k = dense_k, .v = dense_v },
+                    } },
                     .kv_cap = sharedQuantBufferCap(entry, .affine),
-                    // Borrow the cache's quant triples so fused-attn call
-                    // sites can skip the dense materialization above (the
-                    // dequant arrays still get computed — mlx is lazy, so
-                    // the cost is only paid if SDPA actually reads them).
-                    .k_triple_q = entry.key_view,
-                    .k_triple_scales = entry.key_scales_view,
-                    .k_triple_biases = entry.key_biases_view,
-                    .v_triple_q = entry.value_view,
-                    .v_triple_scales = entry.value_scales_view,
-                    .v_triple_biases = entry.value_biases_view,
-                    .has_quant_triple = true,
                     .scheme = .affine,
                     .bits = self.config.bits,
                     .group_size = self.config.group_size,

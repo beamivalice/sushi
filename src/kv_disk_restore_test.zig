@@ -534,8 +534,8 @@ fn affineDiskRoundTrip(bits: u8) !void {
         const st = [_]c_int{ 0, 0, @intCast(p[0]), @intCast(p[1]) };
         const sp = [_]c_int{ 1, 1, @intCast(p[0] + 1), @intCast(p[1] + 1) };
         const sd = [_]c_int{ 1, 1, 1, 1 };
-        try mlx.check(mlx.mlx_slice(&d1, v1.k, &st, 4, &sp, 4, &sd, 4, s));
-        try mlx.check(mlx.mlx_slice(&d2, v2.k, &st, 4, &sp, 4, &sd, 4, s));
+        try mlx.check(mlx.mlx_slice(&d1, v1.kArr(), &st, 4, &sp, 4, &sd, 4, s));
+        try mlx.check(mlx.mlx_slice(&d2, v2.kArr(), &st, 4, &sp, 4, &sd, 4, s));
         var f1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f1);
         var f2 = mlx.mlx_array_new();

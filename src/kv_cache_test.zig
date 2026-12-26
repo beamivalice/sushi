@@ -212,8 +212,8 @@ fn swaRingWalk(kv_cfg: KVQuantConfig) !void {
         var rv = try ringed.update(0, k, v, s, span);
         defer rv.deinit();
 
-        try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(pv.k, rv.k, s));
-        try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(pv.v, rv.v, s));
+        try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(pv.kArr(), rv.kArr(), s));
+        try std.testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(pv.vArr(), rv.vArr(), s));
         pos += q_len;
     }
 
@@ -261,7 +261,7 @@ fn swaRingChunkResidue(kv_cfg: KVQuantConfig, layers: u32, chunk: c_int) !usize 
         for (0..layers) |li| {
             var view = try cache.update(@intCast(li), k, v, s, slidingTailSpan(window, @intCast(chunk), SLIDING_TRIM_UNBOUNDED));
             defer view.deinit();
-            for ([_]mlx.mlx_array{ view.k, view.v }) |side| {
+            for ([_]mlx.mlx_array{ view.kArr(), view.vArr() }) |side| {
                 var read = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(read);
                 try mlx.check(mlx.mlx_sum(&read, side, false, s));
@@ -528,9 +528,9 @@ test "KVCache trims the tail view for a BLOCK-wide update, not just decode" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, span);
         defer dv.deinit();
-        const view_shape = mlx.getShape(dv.k);
+        const view_shape = mlx.getShape(dv.kArr());
         try testing.expectEqual(@as(c_int, 6), view_shape[2]);
-        const v_shape = mlx.getShape(dv.v);
+        const v_shape = mlx.getShape(dv.vArr());
         try testing.expectEqual(@as(c_int, 6), v_shape[2]);
     }
     // Absolute bookkeeping is untouched by the view trim.
@@ -562,9 +562,9 @@ test "KVCache carries a V head dim narrower than K (MLA 192/128)" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 0);
         defer dv.deinit();
-        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.k)[3]);
-        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.v)[3]);
-        try testing.expectEqual(@as(c_int, 3), mlx.getShape(dv.v)[2]);
+        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.kArr())[3]);
+        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.vArr())[3]);
+        try testing.expectEqual(@as(c_int, 3), mlx.getShape(dv.vArr())[2]);
     }
     for (0..2) |_| {
         const k = testKVWide(1, 192, s);
@@ -573,8 +573,8 @@ test "KVCache carries a V head dim narrower than K (MLA 192/128)" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 0);
         defer dv.deinit();
-        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.k)[3]);
-        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.v)[3]);
+        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.kArr())[3]);
+        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.vArr())[3]);
     }
     try testing.expectEqual(@as(usize, 5), cache.entries[0].offset);
     // The views must be evaluable: a mis-shaped slice_update throws here.
@@ -620,21 +620,21 @@ test "KVCache affine quant carries an asymmetric K/V too (--kv-quant on MLA)" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 0);
         defer dv.deinit();
-        try testing.expect(dv.has_quant_triple);
+        const t = dv.quantTriples() orelse return error.TestUnexpectedResult;
         // 8-bit affine, group 64: K packs 192/4 = 48 u32 with 3 groups, V
         // 128/4 = 32 u32 with 2 — the point of the fix.
-        try testing.expectEqual(@as(c_int, 48), mlx.getShape(dv.k_triple_q)[3]);
-        try testing.expectEqual(@as(c_int, 32), mlx.getShape(dv.v_triple_q)[3]);
-        try testing.expectEqual(@as(c_int, 3), mlx.getShape(dv.k_triple_scales)[3]);
-        try testing.expectEqual(@as(c_int, 2), mlx.getShape(dv.v_triple_scales)[3]);
+        try testing.expectEqual(@as(c_int, 48), mlx.getShape(t.k_q)[3]);
+        try testing.expectEqual(@as(c_int, 32), mlx.getShape(t.v_q)[3]);
+        try testing.expectEqual(@as(c_int, 3), mlx.getShape(t.k_scales)[3]);
+        try testing.expectEqual(@as(c_int, 2), mlx.getShape(t.v_scales)[3]);
         // The dequantized views must be evaluable at their own widths, and the
         // values must survive the round trip (ones in, ones out).
-        try mlx.check(mlx.mlx_array_eval(dv.v));
-        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.k)[3]);
-        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.v)[3]);
+        try mlx.check(mlx.mlx_array_eval(dv.vArr()));
+        try testing.expectEqual(@as(c_int, 192), mlx.getShape(dv.kArr())[3]);
+        try testing.expectEqual(@as(c_int, 128), mlx.getShape(dv.vArr())[3]);
         var vf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(vf);
-        try mlx.check(mlx.mlx_astype(&vf, dv.v, .float32, s));
+        try mlx.check(mlx.mlx_astype(&vf, dv.vArr(), .float32, s));
         try mlx.check(mlx.mlx_array_eval(vf));
         const vd = mlx.mlx_array_data_float32(vf) orelse return error.InvalidDtype;
         try testing.expect(@abs(vd[0] - 1.0) < 1e-2);
@@ -647,8 +647,8 @@ test "KVCache affine quant carries an asymmetric K/V too (--kv-quant on MLA)" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 0);
         defer dv.deinit();
-        try mlx.check(mlx.mlx_array_eval(dv.k));
-        try mlx.check(mlx.mlx_array_eval(dv.v));
+        try mlx.check(mlx.mlx_array_eval(dv.kArr()));
+        try mlx.check(mlx.mlx_array_eval(dv.vArr()));
     }
     try testing.expectEqual(@as(usize, 6), cache.entries[0].offset);
 
@@ -659,9 +659,9 @@ test "KVCache affine quant carries an asymmetric K/V too (--kv-quant on MLA)" {
     try testing.expectEqual(@as(c_int, 3), mlx.getShape(cache.entries[0].key_scales_view)[3]);
     var restored = try cache.denseView(0, s);
     defer restored.deinit();
-    try mlx.check(mlx.mlx_array_eval(restored.v));
-    try testing.expectEqual(@as(c_int, 3), mlx.getShape(restored.v)[2]);
-    try testing.expectEqual(@as(c_int, 128), mlx.getShape(restored.v)[3]);
+    try mlx.check(mlx.mlx_array_eval(restored.vArr()));
+    try testing.expectEqual(@as(c_int, 3), mlx.getShape(restored.vArr())[2]);
+    try testing.expectEqual(@as(c_int, 128), mlx.getShape(restored.vArr())[3]);
 }
 
 test "a REFUSED KVCache re-init leaves the live cache intact, not freed" {
@@ -705,8 +705,8 @@ test "a REFUSED KVCache re-init leaves the live cache intact, not freed" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 0);
         defer dv.deinit();
-        try mlx.check(mlx.mlx_array_eval(dv.k));
-        try mlx.check(mlx.mlx_array_eval(dv.v));
+        try mlx.check(mlx.mlx_array_eval(dv.kArr()));
+        try mlx.check(mlx.mlx_array_eval(dv.vArr()));
     }
     try testing.expectEqual(@as(usize, 4), cache.entries[0].offset);
 
@@ -760,7 +760,7 @@ test "KVCache sliding window views return last max_seq entries" {
         var dv = try cache.update(0, k, v, s, 4);
         defer dv.deinit();
         // View should be 4 entries (max_seq), not 5
-        const view_shape = mlx.getShape(dv.k);
+        const view_shape = mlx.getShape(dv.kArr());
         try testing.expectEqual(@as(c_int, 4), view_shape[2]);
     }
     // Buffer has 5 entries, but view shows 4. step=5 (absolute).
@@ -775,7 +775,7 @@ test "KVCache sliding window views return last max_seq entries" {
         defer _ = mlx.mlx_array_free(v);
         var dv = try cache.update(0, k, v, s, 4);
         defer dv.deinit();
-        const view_shape = mlx.getShape(dv.k);
+        const view_shape = mlx.getShape(dv.kArr());
         try testing.expectEqual(@as(c_int, 4), view_shape[2]);
     }
     try testing.expectEqual(@as(usize, 8), cache.entries[0].offset);
@@ -803,9 +803,9 @@ test "KVCache updateAffine returns quant triples so fused attention can engage" 
 
     var dv = try cache.update(0, k, v, s, 0);
     defer dv.deinit();
-    try testing.expect(dv.has_quant_triple);
-    try testing.expect(dv.k_triple_q.ctx != null);
-    try testing.expect(dv.v_triple_q.ctx != null);
+    const t = dv.quantTriples() orelse return error.TestUnexpectedResult;
+    try testing.expect(t.k_q.ctx != null);
+    try testing.expect(t.v_q.ctx != null);
     try testing.expectEqual(@as(u8, 8), dv.bits);
     try testing.expectEqual(@as(u32, 64), dv.group_size);
 }
@@ -834,11 +834,11 @@ test "KVCache updatePacked on the engine builds no dense pair until asked, then 
     var view = try deferred.updatePacked(0, k, v, s, 0);
     defer view.deinit();
     try testing.expect(mlx.engine.stats().dispatches - at_packed < eager_dispatches);
-    try testing.expect(view.k.ctx == null and view.v.ctx == null and view.has_quant_triple);
-    try testing.expectEqualSlices(c_int, mlx.getShape(whole.k), &view.kShape());
-    try testing.expectEqualSlices(c_int, mlx.getShape(whole.v), &view.vShape());
+    try testing.expect(view.kArr().ctx == null and view.vArr().ctx == null and view.hasQuantTriple());
+    try testing.expectEqualSlices(c_int, mlx.getShape(whole.kArr()), &view.kShape());
+    try testing.expectEqualSlices(c_int, mlx.getShape(whole.vArr()), &view.vShape());
     try view.dense(s);
-    for ([_][2]mlx.mlx_array{ .{ whole.k, view.k }, .{ whole.v, view.v } }) |pair| {
+    for ([_][2]mlx.mlx_array{ .{ whole.kArr(), view.kArr() }, .{ whole.vArr(), view.vArr() } }) |pair| {
         try mlx.check(mlx.mlx_array_eval(pair[0]));
         try mlx.check(mlx.mlx_array_eval(pair[1]));
         const n = mlx.mlx_array_size(pair[0]) * mlx.mlx_array_itemsize(pair[0]);
@@ -1071,7 +1071,7 @@ test "KVCache: a shared restore's first append allocates what the request reserv
         try testing.expectEqual(want, KVCache.bufferCapacity(warm.entries[0].values.array));
         try testing.expectEqual(@as(usize, 1024 + 8), warm.entries[0].offset);
         if (cfg.scheme == .off) {
-            const head = try sliceAttentionSeq(s, wv.k, 0, 1024);
+            const head = try sliceAttentionSeq(s, wv.kArr(), 0, 1024);
             defer _ = mlx.mlx_array_free(head);
             try testing.expectEqual(@as(f32, 0), try maxAbsDiffF32(head, k, s));
         }
@@ -1158,8 +1158,8 @@ test "KVCache.growToReservation: the attention reads the same rows, and the deco
                 var lv = try lazy.update(0, step, step, s, 0);
                 defer lv.deinit();
                 lazy_grows += KVCache.kvCapBufGrows().* - g0;
-                try qkvExpectBitsEqual(s, ev.k, lv.k);
-                try qkvExpectBitsEqual(s, ev.v, lv.v);
+                try qkvExpectBitsEqual(s, ev.kArr(), lv.kArr());
+                try qkvExpectBitsEqual(s, ev.vArr(), lv.vArr());
                 at += w;
             }
             try testing.expect(lazy_grows > 0);
@@ -1990,12 +1990,12 @@ test "upstream bugfix: KVCache affine quant keeps its dtype through growth" {
             var dv = try cache.update(0, k, k, s, 0);
             defer dv.deinit();
             try testing.expect(KVCache.bufferCapacity(cache.entries[0].keys.array) > old_cap);
-            try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.k));
-            try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.v));
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.kArr()));
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.vArr()));
             var restored = try cache.denseView(0, s);
             defer restored.deinit();
-            try testing.expectEqual(dt, mlx.mlx_array_dtype(restored.k));
-            try testing.expectEqual(dt, mlx.mlx_array_dtype(restored.v));
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(restored.kArr()));
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(restored.vArr()));
             for ([_]mlx.mlx_array{ cache.entries[0].keys_scales.array, cache.entries[0].keys_biases.array, cache.entries[0].values_scales.array, cache.entries[0].values_biases.array }) |arr| {
                 try testing.expectEqual(dt, mlx.mlx_array_dtype(arr));
             }
@@ -2725,8 +2725,8 @@ test "KVCache: growToReservation and preallocateGlobalLayer recover cleanly afte
     try mlx.check(mlx.mlx_zeros(&k1, &one_shape, 4, .bfloat16, s));
     try mlx.check(mlx.mlx_zeros(&v1, &one_shape, 4, .bfloat16, s));
     const upd = try cache.update(0, k1, v1, s, 0);
-    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.k)[2]);
-    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.v)[2]);
+    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.kArr())[2]);
+    try testing.expectEqual(@as(c_int, 257), mlx.getShape(upd.vArr())[2]);
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.keys.array));
     try testing.expectEqual(@as(usize, 1024), KVCache.bufferCapacity(e.values.array));
     try testing.expectEqual(@as(usize, 1024), KVCache.inPlaceCapacity(e));
@@ -2895,8 +2895,8 @@ test "KVCache: truncate clamps to stored rows and dense V preserves its own dtyp
     try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 100, 64 }, 4, .bfloat16, s));
     try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 2, 100, 64 }, 4, .float16, s));
     var dv = try cache.update(0, k, v, s, 0);
-    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(dv.k));
-    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dv.v));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(dv.kArr()));
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dv.vArr()));
     dv.deinit();
 
     try cache.truncate(60, s);
@@ -2972,8 +2972,8 @@ test "R2P-06: handOffRingViews and appendAffineBatched enforce max_seq on denseV
             // Subsequent denseView must still expose exactly `max_seq` (`window`) rows, not `ringKeep(window)`.
             var dv = try cache.denseView(0, s);
             defer dv.deinit();
-            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.k)[2]);
-            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.v)[2]);
+            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.kArr())[2]);
+            try testing.expectEqual(@as(c_int, @intCast(window)), mlx.getShape(dv.vArr())[2]);
         }
     }
 }
@@ -3241,4 +3241,162 @@ test "splithunt: KVCache.preallocateGlobalLayer rejects unsupported group_size t
     defer cache.deinit();
     cache.bound(16);
     try expectError(error.TensorShape, cache.preallocateGlobalLayer(0, 1, 2, 4, 4, .bfloat16, mlx.gpuStream()));
+}
+
+test "DenseKVView.Storage: exhaustive ownership variants and deinit idempotence (CPU)" {
+    const DV = sut.DenseKVView;
+    const Tracker = struct {
+        freed: [16]usize = @splat(0),
+        count: usize = 0,
+
+        fn record(self: *@This(), arr: mlx.mlx_array) void {
+            self.freed[self.count] = @intFromPtr(arr.ctx);
+            self.count += 1;
+        }
+    };
+    const fakeArr = struct {
+        fn make(tag: usize) mlx.mlx_array {
+            return .{ .ctx = @ptrFromInt(tag) };
+        }
+    }.make;
+
+    // 1. `.borrowed`: deinit frees zero handles and preserves borrowed state across repeated calls.
+    {
+        var tr = Tracker{};
+        var view = DV.borrowed(fakeArr(0x1010), fakeArr(0x1020));
+        try testing.expect(!view.hasQuantTriple());
+        try testing.expect(!view.isDeferred());
+        try testing.expectEqual(@as(usize, 0x1010), @intFromPtr(view.kArr().ctx));
+        try testing.expectEqual(@as(usize, 0x1020), @intFromPtr(view.vArr().ctx));
+        view.deinitWith(&tr, Tracker.record);
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 0), tr.count);
+    }
+
+    // 2. `.owned_dense`: deinit frees both K/V exactly once and transitions to empty `.borrowed` (double-deinit safe).
+    {
+        var tr = Tracker{};
+        var view = DV.ownedDense(fakeArr(0x2010), fakeArr(0x2020));
+        try testing.expect(!view.hasQuantTriple());
+        try testing.expect(!view.isDeferred());
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 2), tr.count);
+        try testing.expectEqual(@as(usize, 0x2010), tr.freed[0]);
+        try testing.expectEqual(@as(usize, 0x2020), tr.freed[1]);
+        try testing.expect(view.storage == .borrowed);
+        try testing.expect(view.kArr().ctx == null and view.vArr().ctx == null);
+        // Second deinit is a strict no-op.
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 2), tr.count);
+    }
+
+    // 3a. `.deferred_affine` (deferred, borrowed triples): frees zero handles, resets to `.borrowed`.
+    {
+        var tr = Tracker{};
+        var view = DV{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fakeArr(0x3010),
+                    .k_scales = fakeArr(0x3020),
+                    .k_biases = fakeArr(0x3030),
+                    .v_q = fakeArr(0x3040),
+                    .v_scales = fakeArr(0x3050),
+                    .v_biases = fakeArr(0x3060),
+                    .owns_handles = false,
+                },
+                .dense = null,
+            } },
+            .scheme = .affine,
+            .bits = 8,
+            .group_size = 64,
+        };
+        try testing.expect(view.hasQuantTriple());
+        try testing.expect(view.isDeferred());
+        try testing.expect(view.kArr().ctx == null and view.vArr().ctx == null);
+        view.deinitWith(&tr, Tracker.record);
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 0), tr.count);
+        try testing.expect(view.storage == .borrowed);
+    }
+
+    // 3b. `.deferred_affine` (deferred sym_i8 with owned compacted triples): frees the 4 non-null triple handles once.
+    {
+        var tr = Tracker{};
+        var view = DV{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fakeArr(0x4010),
+                    .k_scales = fakeArr(0x4020),
+                    .v_q = fakeArr(0x4030),
+                    .v_scales = fakeArr(0x4040),
+                    .owns_handles = true,
+                },
+                .dense = null,
+            } },
+            .scheme = .sym_i8,
+            .bits = 8,
+            .group_size = 16,
+        };
+        try testing.expect(view.hasQuantTriple() and view.isDeferred());
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 4), tr.count);
+        try testing.expectEqualSlices(usize, &.{ 0x4010, 0x4020, 0x4030, 0x4040 }, tr.freed[0..4]);
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 4), tr.count);
+    }
+
+    // 3c. `.deferred_affine` (materialized owned dense + owned 6-tensor affine triples): frees all 8 handles once.
+    {
+        var tr = Tracker{};
+        var view = DV{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fakeArr(0x5010),
+                    .k_scales = fakeArr(0x5020),
+                    .k_biases = fakeArr(0x5030),
+                    .v_q = fakeArr(0x5040),
+                    .v_scales = fakeArr(0x5050),
+                    .v_biases = fakeArr(0x5060),
+                    .owns_handles = true,
+                },
+                .dense = .{ .k = fakeArr(0x5070), .v = fakeArr(0x5080) },
+                .owns_dense = true,
+            } },
+            .scheme = .affine,
+            .bits = 4,
+            .group_size = 64,
+        };
+        try testing.expect(view.hasQuantTriple() and !view.isDeferred());
+        try testing.expectEqual(@as(usize, 0x5070), @intFromPtr(view.kArr().ctx));
+        try testing.expectEqual(@as(usize, 0x5080), @intFromPtr(view.vArr().ctx));
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 8), tr.count);
+        try testing.expectEqualSlices(usize, &.{ 0x5070, 0x5080, 0x5010, 0x5020, 0x5030, 0x5040, 0x5050, 0x5060 }, tr.freed[0..8]);
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 8), tr.count);
+    }
+
+    // 3d. `.deferred_affine` (non-owning KvPrefixView view: owns_dense=false, owns_handles=false): frees 0 handles.
+    {
+        var tr = Tracker{};
+        var view = DV{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fakeArr(0x6010),
+                    .k_scales = fakeArr(0x6020),
+                    .v_q = fakeArr(0x6030),
+                    .v_scales = fakeArr(0x6040),
+                    .owns_handles = false,
+                },
+                .dense = .{ .k = fakeArr(0x6050), .v = fakeArr(0x6060) },
+                .owns_dense = false,
+            } },
+            .scheme = .sym_i8,
+            .bits = 8,
+            .group_size = 16,
+        };
+        view.deinitWith(&tr, Tracker.record);
+        view.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 0), tr.count);
+    }
 }

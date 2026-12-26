@@ -957,8 +957,8 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
     defer fx0.deinit();
     var fx1 = try QsaBlockFixture.build(rnd, 1, kL1, kb, ratio);
     defer fx1.deinit();
-    const view0 = DenseKVView{ .k = k0, .v = v0, .owned = false };
-    const view1 = DenseKVView{ .k = k1, .v = v1, .owned = false };
+    const view0 = DenseKVView.borrowed(k0, v0);
+    const view1 = DenseKVView.borrowed(k1, v1);
 
     const solo0 = (try qsaDecodeGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(solo0);
@@ -1022,8 +1022,8 @@ test "qsa batched gather mixed group: a mask-only slot matches its solo masked S
     defer fx0.deinit();
     var fx1 = try QsaBlockFixture.build(rnd, 1, kL1, kb, ratio);
     defer fx1.deinit();
-    const view0 = DenseKVView{ .k = k0, .v = v0, .owned = false };
-    const view1 = DenseKVView{ .k = k1, .v = v1, .owned = false };
+    const view0 = DenseKVView.borrowed(k0, v0);
+    const view1 = DenseKVView.borrowed(k1, v1);
     const solo0 = (try qsaDecodeGatherAttn(s, q0, &view0, fx0.blocks, ratio, scale)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(solo0);
     const solo1 = try attn256Reference(q1, k1, v1, scale, "array", fx1.mask, s);
@@ -1287,7 +1287,7 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
         defer prefix.deinit();
         const view = &prefix.view;
         const scale: f32 = 1.0 / 16.0;
-        const ref = try attn256ReferenceRows(q, view.k, view.v, scale, mask, 64, s);
+        const ref = try attn256ReferenceRows(q, view.kArr(), view.vArr(), scale, mask, 64, s);
         defer _ = mlx.mlx_array_free(ref);
         const ref32 = try H.toF32(s, ref);
         defer _ = mlx.mlx_array_free(ref32);
@@ -1305,7 +1305,7 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
 
         for (nax_arms, 0..) |nax, ai| {
             qwen4_qsa_gather.qsa_nax_override = nax;
-            const old = (try gatherQsa256(s, q, view.k, view.v, scale, blocks, ratio)) orelse return error.GatherDeclined;
+            const old = (try gatherQsa256(s, q, view.kArr(), view.vArr(), scale, blocks, ratio)) orelse return error.GatherDeclined;
             defer _ = mlx.mlx_array_free(old);
             try std.testing.expectEqual(nax, qwen4_qsa_gather.qsa_gather_used_nax);
             const got = (try gatherQsa256Packed(s, q, view, scale, blocks, ratio)) orelse return error.PackedGatherDeclined;
@@ -2019,5 +2019,97 @@ test "splithunt3: qwen4 QSA gather & NAX kernels must guard zero sum_score (1.0f
         try mlx.check(mlx.mlx_array_eval(out_f32));
         const data = mlx.mlx_array_data_float32(out_f32).?[0..mlx.mlx_array_size(out_f32)];
         for (data) |val| try testing.expect(std.math.isFinite(val));
+    }
+}
+
+test "DenseKVView.Storage: exhaustive borrowed, owned_dense, and deferred_affine teardown (CPU)" {
+    const Tracker = struct {
+        freed: [16]usize = @splat(0),
+        count: usize = 0,
+
+        fn record(self: *@This(), arr: mlx.mlx_array) void {
+            self.freed[self.count] = @intFromPtr(arr.ctx);
+            self.count += 1;
+        }
+    };
+    const fake = struct {
+        fn arr(tag: usize) mlx.mlx_array {
+            return .{ .ctx = @ptrFromInt(tag) };
+        }
+    }.arr;
+
+    // 1. borrowed -> 0 frees, idempotent.
+    {
+        var tr = Tracker{};
+        var v = DenseKVView.borrowed(fake(0x1100), fake(0x1200));
+        try testing.expect(!v.hasQuantTriple() and !v.isDeferred());
+        v.deinitWith(&tr, Tracker.record);
+        v.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 0), tr.count);
+    }
+
+    // 2. owned_dense -> 2 frees once, transitions to empty borrowed.
+    {
+        var tr = Tracker{};
+        var v = DenseKVView.ownedDense(fake(0x2100), fake(0x2200));
+        v.deinitWith(&tr, Tracker.record);
+        v.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 2), tr.count);
+        try testing.expectEqualSlices(usize, &.{ 0x2100, 0x2200 }, tr.freed[0..2]);
+        try testing.expect(v.storage == .borrowed and v.kArr().ctx == null);
+    }
+
+    // 3. deferred_affine (owned dense + owned 6-tensor affine triples) -> all 8 handles freed once.
+    {
+        var tr = Tracker{};
+        var v = DenseKVView{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fake(0x3100),
+                    .k_scales = fake(0x3200),
+                    .k_biases = fake(0x3300),
+                    .v_q = fake(0x3400),
+                    .v_scales = fake(0x3500),
+                    .v_biases = fake(0x3600),
+                    .owns_handles = true,
+                },
+                .dense = .{ .k = fake(0x3700), .v = fake(0x3800) },
+                .owns_dense = true,
+            } },
+            .scheme = .affine,
+            .bits = 8,
+            .group_size = 64,
+        };
+        try testing.expect(v.hasQuantTriple() and !v.isDeferred());
+        v.deinitWith(&tr, Tracker.record);
+        v.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 8), tr.count);
+        try testing.expectEqualSlices(usize, &.{ 0x3700, 0x3800, 0x3100, 0x3200, 0x3300, 0x3400, 0x3500, 0x3600 }, tr.freed[0..8]);
+        try testing.expect(v.storage == .borrowed);
+    }
+
+    // 4. deferred_affine (deferred sym_i8 with borrowed triples) -> 0 frees, idempotent.
+    {
+        var tr = Tracker{};
+        var v = DenseKVView{
+            .storage = .{ .deferred_affine = .{
+                .triples = .{
+                    .k_q = fake(0x4100),
+                    .k_scales = fake(0x4200),
+                    .v_q = fake(0x4300),
+                    .v_scales = fake(0x4400),
+                    .owns_handles = false,
+                },
+                .dense = null,
+            } },
+            .scheme = .sym_i8,
+            .bits = 8,
+            .group_size = 16,
+        };
+        try testing.expect(v.hasQuantTriple() and v.isDeferred());
+        v.deinitWith(&tr, Tracker.record);
+        v.deinitWith(&tr, Tracker.record);
+        try testing.expectEqual(@as(usize, 0), tr.count);
+        try testing.expect(v.storage == .borrowed);
     }
 }

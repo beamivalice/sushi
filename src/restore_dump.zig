@@ -124,8 +124,8 @@ fn dumpRestore(
         if (!entry.initialized) continue;
         var view = cache.denseView(@intCast(i), s) catch continue;
         defer view.deinit();
-        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.k_tail", .{i}), view.k, s);
-        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.v_tail", .{i}), view.v, s);
+        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.k_tail", .{i}), view.kArr(), s);
+        try putKvTail(&map, try std.fmt.bufPrint(&key_buf, "kv.{d}.v_tail", .{i}), view.vArr(), s);
     }
 
     _ = try map.writeFile(std.Io.Threaded.global_single_threaded.io(), st_path, s);

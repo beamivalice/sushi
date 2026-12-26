@@ -1642,8 +1642,8 @@ fn perRowDecodeEqualsSolo(model_dir: [*:0]const u8) !void {
                 defer ds.deinit();
                 var db = try batch[slot].cache.denseView(@intCast(l), s);
                 defer db.deinit();
-                try state_flags.append(allocator, try qwen4BitEqualFlag(s, ds.k, db.k));
-                try state_flags.append(allocator, try qwen4BitEqualFlag(s, ds.v, db.v));
+                try state_flags.append(allocator, try qwen4BitEqualFlag(s, ds.kArr(), db.kArr()));
+                try state_flags.append(allocator, try qwen4BitEqualFlag(s, ds.vArr(), db.vArr()));
                 // Evaluate while `ds`/`db` views are live.
                 try testing.expect(try qwen4EvalFlags(state_flags.items));
                 for (state_flags.items) |f| _ = mlx.mlx_array_free(f);

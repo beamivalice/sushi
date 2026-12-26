@@ -27,23 +27,80 @@ pub const KVQuantConfig = struct {
     group_size: u32,
 
     pub const sym_i8_group_size: u32 = 16;
+    pub const default_affine_group_size: u32 = 64;
 
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
     /// What a load stores at when neither `--kv-quant` nor `model-settings.json` names a scheme.
     pub const engine_default: KVQuantConfig = symI8();
+
+    /// Canonical constructor for dense (unquantized) BF16 KV storage.
+    pub fn off() KVQuantConfig {
+        return dense;
+    }
 
     /// Affine widths the cache stores and every packed reader serves.
     pub fn supportedBits(bits: u8) bool {
         return bits == 4 or bits == 6 or bits == 8;
     }
 
-    pub fn affine(bits: u8) KVQuantConfig {
-        std.debug.assert(supportedBits(bits));
-        return .{ .scheme = .affine, .bits = bits, .group_size = 64 };
+    /// Affine group sizes supported by quantized KV kernels and storage.
+    pub fn supportedGroupSize(group_size: u32) bool {
+        return group_size == 32 or group_size == 64 or group_size == 128;
     }
 
+    /// Canonical constructor for affine KV quantization with the default group size (64).
+    pub fn affine(bits: u8) KVQuantConfig {
+        return affineWithGroup(bits, default_affine_group_size);
+    }
+
+    /// Canonical constructor for affine KV quantization with an explicit supported group size.
+    pub fn affineWithGroup(bits: u8, group_size: u32) KVQuantConfig {
+        const cfg: KVQuantConfig = .{ .scheme = .affine, .bits = bits, .group_size = group_size };
+        cfg.assertValid();
+        return cfg;
+    }
+
+    /// Canonical constructor for symmetric signed int8 KV quantization (bits=8, group_size=16).
     pub fn symI8() KVQuantConfig {
-        return .{ .scheme = .sym_i8, .bits = 8, .group_size = sym_i8_group_size };
+        const cfg: KVQuantConfig = .{ .scheme = .sym_i8, .bits = 8, .group_size = sym_i8_group_size };
+        cfg.assertValid();
+        return cfg;
+    }
+
+    /// True iff `self` holds a valid scheme/bits/group_size combination.
+    /// For `.off`, `bits` and `group_size` are ignored (legacy callers/manifests may carry defaults);
+    /// use `isCanonical` to require zeroed `.off` fields.
+    pub fn isValid(self: KVQuantConfig) bool {
+        return switch (self.scheme) {
+            .off => true,
+            .sym_i8 => self.bits == 8 and self.group_size == sym_i8_group_size,
+            .affine => supportedBits(self.bits) and supportedGroupSize(self.group_size),
+        };
+    }
+
+    /// True iff `self` is valid AND `.off` carries canonical zeroed `bits`/`group_size`.
+    pub fn isCanonical(self: KVQuantConfig) bool {
+        return switch (self.scheme) {
+            .off => self.bits == 0 and self.group_size == 0,
+            .sym_i8, .affine => self.isValid(),
+        };
+    }
+
+    /// Runtime validation helper for external/deserialized entry points.
+    pub fn validate(self: KVQuantConfig) error{InvalidKvQuantConfig}!KVQuantConfig {
+        if (!self.isValid()) return error.InvalidKvQuantConfig;
+        return self;
+    }
+
+    /// Validate and normalize `.off` to canonical `{ .scheme = .off, .bits = 0, .group_size = 0 }`.
+    pub fn canonicalize(self: KVQuantConfig) error{InvalidKvQuantConfig}!KVQuantConfig {
+        if (!self.isValid()) return error.InvalidKvQuantConfig;
+        return if (self.scheme == .off) off() else self;
+    }
+
+    /// Debug-checked contract assertion for internal entry points.
+    pub fn assertValid(self: KVQuantConfig) void {
+        std.debug.assert(self.isValid());
     }
 
     pub fn isQuant(self: KVQuantConfig) bool {
@@ -52,12 +109,8 @@ pub const KVQuantConfig = struct {
 
     pub fn validWidth(self: KVQuantConfig, dim: c_int) bool {
         if (dim <= 0) return false;
-        switch (self.scheme) {
-            .off => return true,
-            .sym_i8 => if (!std.meta.eql(self, symI8())) return false,
-            .affine => if (!supportedBits(self.bits) or
-                (self.group_size != 32 and self.group_size != 64 and self.group_size != 128)) return false,
-        }
+        if (!self.isValid()) return false;
+        if (self.scheme == .off) return true;
         return @as(u32, @intCast(dim)) % self.group_size == 0;
     }
 
@@ -79,7 +132,7 @@ pub const KVQuantConfig = struct {
     pub fn fromJsonValue(v: std.json.Value) ?KVQuantConfig {
         switch (v) {
             .string => |s| {
-                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "16")) return dense;
+                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "16")) return off();
                 if (std.mem.eql(u8, s, "4")) return affine(4);
                 if (std.mem.eql(u8, s, "6")) return affine(6);
                 if (std.mem.eql(u8, s, "8")) return symI8();
@@ -87,7 +140,7 @@ pub const KVQuantConfig = struct {
                 return null;
             },
             .integer => |i| {
-                if (i == 0 or i == 16) return dense;
+                if (i == 0 or i == 16) return off();
                 if (i == 4) return affine(4);
                 if (i == 6) return affine(6);
                 if (i == 8) return symI8();
@@ -95,7 +148,7 @@ pub const KVQuantConfig = struct {
             },
             .number_string => |s| {
                 const i = std.fmt.parseInt(i64, s, 10) catch return null;
-                if (i == 0 or i == 16) return dense;
+                if (i == 0 or i == 16) return off();
                 if (i == 4) return affine(4);
                 if (i == 6) return affine(6);
                 if (i == 8) return symI8();
@@ -143,6 +196,8 @@ pub const KvCacheChoice = struct {
     source: setting_source.Source,
 
     pub fn resolve(flag: ?KVQuantConfig, file: ?KVQuantConfig) KvCacheChoice {
+        if (flag) |f| f.assertValid();
+        if (file) |f| f.assertValid();
         const p = setting_source.resolve(KVQuantConfig, flag, file, KVQuantConfig.engine_default);
         return .{ .config = p.value, .source = p.source };
     }
@@ -212,4 +267,72 @@ test "kv_quant: reservation accepts wire geometry and rejects stale or ragged gr
     stale = C.affine(4);
     stale.group_size = 16;
     try std.testing.expect(!stale.validWidth(256));
+}
+
+test "kv_quant: canonical constructors and invalid-combo validation" {
+    const C = KVQuantConfig;
+
+    // Flat struct layout stays C-ABI / cross-arch compatible.
+    comptime {
+        std.debug.assert(@FieldType(C, "scheme") == Scheme);
+        std.debug.assert(@FieldType(C, "bits") == u8);
+        std.debug.assert(@FieldType(C, "group_size") == u32);
+    }
+
+    // Valid canonical constructors.
+    const dense_cfg = C.off();
+    try std.testing.expectEqual(C.dense, dense_cfg);
+    try std.testing.expect(dense_cfg.isValid() and dense_cfg.isCanonical());
+    try std.testing.expectEqual(dense_cfg, try dense_cfg.validate());
+    try std.testing.expectEqual(dense_cfg, try dense_cfg.canonicalize());
+    dense_cfg.assertValid();
+
+    const sym_cfg = C.symI8();
+    try std.testing.expect(sym_cfg.isValid() and sym_cfg.isCanonical());
+    try std.testing.expectEqual(@as(u8, 8), sym_cfg.bits);
+    try std.testing.expectEqual(C.sym_i8_group_size, sym_cfg.group_size);
+    try std.testing.expectEqual(sym_cfg, try sym_cfg.validate());
+
+    for ([_]u8{ 4, 6, 8 }) |bits| {
+        const def = C.affine(bits);
+        try std.testing.expectEqual(@as(u32, 64), def.group_size);
+        try std.testing.expect(def.isValid() and def.isCanonical());
+        for ([_]u32{ 32, 64, 128 }) |gs| {
+            const cfg = C.affineWithGroup(bits, gs);
+            try std.testing.expect(cfg.isValid() and cfg.isCanonical());
+            try std.testing.expectEqual(cfg, try cfg.validate());
+            try std.testing.expectEqual(cfg, try cfg.canonicalize());
+            try std.testing.expect(cfg.validWidth(@intCast(gs * 2)));
+        }
+    }
+
+    // Non-canonical `.off` with legacy non-zero bits/group_size is accepted by isValid/validate and normalized by canonicalize.
+    const legacy_off: C = .{ .scheme = .off, .bits = 8, .group_size = 64 };
+    try std.testing.expect(legacy_off.isValid());
+    try std.testing.expect(!legacy_off.isCanonical());
+    try std.testing.expectEqual(C.off(), try legacy_off.canonicalize());
+    try std.testing.expect(legacy_off.validWidth(1));
+
+    // Invalid combinations are rejected by isValid, validate, canonicalize, and validWidth.
+    const invalid_cases = [_]C{
+        .{ .scheme = .sym_i8, .bits = 4, .group_size = 16 },
+        .{ .scheme = .sym_i8, .bits = 8, .group_size = 32 },
+        .{ .scheme = .sym_i8, .bits = 8, .group_size = 64 },
+        .{ .scheme = .sym_i8, .bits = 0, .group_size = 0 },
+        .{ .scheme = .affine, .bits = 2, .group_size = 64 },
+        .{ .scheme = .affine, .bits = 3, .group_size = 64 },
+        .{ .scheme = .affine, .bits = 5, .group_size = 64 },
+        .{ .scheme = .affine, .bits = 0, .group_size = 64 },
+        .{ .scheme = .affine, .bits = 4, .group_size = 0 },
+        .{ .scheme = .affine, .bits = 4, .group_size = 4 },
+        .{ .scheme = .affine, .bits = 4, .group_size = 16 },
+        .{ .scheme = .affine, .bits = 8, .group_size = 256 },
+    };
+    for (invalid_cases) |bad| {
+        try std.testing.expect(!bad.isValid());
+        try std.testing.expect(!bad.isCanonical());
+        try std.testing.expect(!bad.validWidth(256));
+        if (bad.validate()) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(error.InvalidKvQuantConfig, err);
+        if (bad.canonicalize()) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(error.InvalidKvQuantConfig, err);
+    }
 }
