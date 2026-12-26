@@ -3489,3 +3489,162 @@ test "hy4 TP2 fused sumPairBf16Local and finishSingleBack match reference with m
         for (try api.data(f32, ref_nx.x), try api.data(f32, fin_next.next.?.x)) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
     }
 }
+
+test "hy4 TP2 wide census probes both .expand and .expand_norm so dry solo/joined recording never hits Hy4HcWideUnprobed" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    const was_eng = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const d: c_int = 128;
+    const hc: c_int = 4;
+    const saved_grants = try hy4_hc.encodeGrants(testing.allocator, hc, d);
+    defer testing.allocator.free(saved_grants);
+    defer {
+        hy4_hc.forgetGrants();
+        _ = hy4_hc.decodeGrants(saved_grants) catch {};
+    }
+    const planned_was = tp.shared().planned_size;
+    tp.setPlannedSize(2);
+    defer tp.setPlannedSize(planned_was);
+
+    var w_ops: Ops = .{ .s = s };
+    defer w_ops.deinit();
+    const nw = try w_ops.zeros(&.{d}, .bfloat16);
+    const w_mix: Mix = .{
+        .fn_ = try w_ops.zeros(&.{ 2 * hc, hc * d }, .float32),
+        .base = try w_ops.zeros(&.{2 * hc}, .float32),
+        .scale = try w_ops.ones(&.{2}, .float32),
+    };
+    const attn: Attn = .{
+        .q_a = Lin.dense(api.none),
+        .q_a_norm = api.none,
+        .q_b = Lin.dense(api.none),
+        .kv_a = Lin.dense(api.none),
+        .kv_a_norm = api.none,
+        .kv_b = api.none,
+        .gate = Lin.dense(api.none),
+        .o = Lin.dense(try w_ops.zeros(&.{ d, d }, .bfloat16)),
+        .post_norm = nw,
+        .sinks = api.none,
+    };
+    const ag: AttnGeometry = .{
+        .heads = 2,
+        .nope = 32,
+        .rope = 32,
+        .latent = 32,
+        .v = 64,
+        .theta = 10000.0,
+        .eps = 1e-6,
+    };
+    try api.evalAll(&.{ nw, w_mix.fn_, w_mix.base, w_mix.scale, attn.o.w });
+
+    // 1. Reproduce the #604 failure mode: censusing only `.expand_norm` leaves `.expand` unprobed,
+    //    so a subsequent dry recording of `expandWhole(.normed)` returns `Hy4HcWideUnprobed`.
+    hy4_hc.forgetGrants();
+    {
+        hy4_hc.beginCensus();
+        var done = false;
+        defer if (!done) hy4_hc.abortCensus();
+        {
+            defer hy4_hc.stopCensus();
+            var rec = plan.Recorder.begin(testing.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = testing.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const h = try o.zeros(&.{ 1, hc, d }, .float32);
+            const post = try o.zeros(&.{ 1, hc }, .float32);
+            const gated = try o.zeros(&.{ 1, d }, .bfloat16);
+            var o_left: OLeft = .normed;
+            const y = try outputWhole(&o, gated, attn, ag, &o_left);
+            try testing.expect(o_left == .unnormed);
+            _ = try expandWhole(&o, h, post, y, o_left, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        }
+        try hy4_hc.probeAndEndCensus(s);
+        done = true;
+    }
+    {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const h = try o.zeros(&.{ 2, hc, d }, .float32);
+        const post = try o.zeros(&.{ 2, hc }, .float32);
+        const y_f32 = try o.zeros(&.{ 2, d }, .float32);
+        try expectError(error.Hy4HcWideUnprobed, expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw));
+    }
+
+    // 2. Dual-form census (matching `Model.censusExpandWideForms`) latches `.plain`, `.expand` (f32),
+    //    and `.expand_norm` (bf16 & f32) so dry solo & joined TP2 recordings never hit `Hy4HcWideUnprobed`.
+    hy4_hc.forgetGrants();
+    {
+        hy4_hc.beginCensus();
+        var done = false;
+        defer if (!done) hy4_hc.abortCensus();
+        {
+            defer hy4_hc.stopCensus();
+            var rec = plan.Recorder.begin(testing.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = testing.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const h = try o.zeros(&.{ 1, hc, d }, .float32);
+            const post = try o.zeros(&.{ 1, hc }, .float32);
+            const y_f32 = try o.zeros(&.{ 1, d }, .float32);
+            const y_bf16 = try o.zeros(&.{ 1, d }, .bfloat16);
+            _ = try mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandNormMixNorm(&o, h, post, y_bf16, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandNormMixNorm(&o, h, post, y_f32, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        }
+        try hy4_hc.probeAndEndCensus(s);
+        done = true;
+    }
+
+    for ([_]c_int{ 1, 2, 4, 8 }) |rows| {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const h = try o.zeros(&.{ rows, hc, d }, .float32);
+        const post = try o.zeros(&.{ rows, hc }, .float32);
+        const gated = try o.zeros(&.{ rows, d }, .bfloat16);
+        const y_f32 = try o.zeros(&.{ rows, d }, .float32);
+        const y_bf16 = try o.zeros(&.{ rows, d }, .bfloat16);
+        _ = try mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        var o_left: OLeft = .normed;
+        const y_tp = try outputWhole(&o, gated, attn, ag, &o_left);
+        try testing.expect(o_left == .unnormed);
+        _ = try expandWhole(&o, h, post, y_tp, o_left, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        _ = try expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        _ = try expandNormMixNorm(&o, h, post, y_f32, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        const fin = try finishSingleBack(&o, y_bf16, nw, ag.eps, .{
+            .h = h,
+            .post = post,
+            .next = .{ .mix = w_mix, .n = hc, .magnitude = 2.0, .eps = 1e-6, .norm_eps = 1e-6, .norm_w = nw },
+        });
+        try testing.expect(fin.expanded and fin.next != null);
+    }
+}

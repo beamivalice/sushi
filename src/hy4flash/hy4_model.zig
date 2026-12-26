@@ -2610,9 +2610,54 @@ pub const Model = struct {
                 if (lg.ctx != null) api.free(lg);
                 try core.endRecording();
             }
+            // Also census plain, `.expand` (f32), and `.expand_norm` (bf16 & f32) across every
+            // layer's actual weights/dtypes/eps so joined, fallback, and TP dry recordings never
+            // hit `Hy4HcWideUnprobed` when solo forwards only exercise one form.
+            {
+                var rec = plan.Recorder.begin(self.gpa);
+                defer rec.deinit();
+                var driver: plan.Driver = .{ .gpa = self.gpa };
+                defer driver.deinit();
+                try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+                self.censusExpandWideForms() catch |e| {
+                    core.endRecording() catch {};
+                    return e;
+                };
+                try core.endRecording();
+            }
         }
         try hy4_hc.probeAndEndCensus(self.s);
         done = true;
+    }
+
+    fn censusExpandWideForms(self: *Model) !void {
+        if (!api.isStream(self.s) or self.config.layers == 0) return;
+        const c = &self.config;
+        const hc: c_int = @intCast(c.hc_mult);
+        const d: c_int = @intCast(c.dim);
+        for (0..c.layers) |l| {
+            const L = &self.layers[l];
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const h = try o.zeros(&.{ 1, hc, d }, .float32);
+            const post = try o.zeros(&.{ 1, hc }, .float32);
+            const y_f32 = try o.zeros(&.{ 1, d }, .float32);
+            const y_bf16 = try o.zeros(&.{ 1, d }, .bfloat16);
+            _ = try fwd.mixNorm(&o, h, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
+            _ = try fwd.expandWhole(&o, h, post, y_f32, .normed, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+            _ = try fwd.expandNormMixNorm(&o, h, post, y_bf16, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+            _ = try fwd.expandNormMixNorm(&o, h, post, y_f32, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
+            if (l + 1 < c.layers) {
+                const next = &self.layers[l + 1];
+                const ffn_norm_w: Arr = switch (L.ffn) {
+                    .dense => |dn| dn.post_norm,
+                    .moe => |m| m.combine,
+                };
+                _ = try fwd.expandWhole(&o, h, post, y_f32, .normed, L.attn, c.eps, next.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, next.input_norm);
+                _ = try fwd.expandNormMixNorm(&o, h, post, y_bf16, ffn_norm_w, c.eps, next.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, next.input_norm);
+                _ = try fwd.expandNormMixNorm(&o, h, post, y_f32, ffn_norm_w, c.eps, next.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, next.input_norm);
+            }
+        }
     }
 };
 
