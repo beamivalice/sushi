@@ -806,7 +806,7 @@ pub const BinaryArchive = struct {
 
     /// Writes the archive's compiled binaries to `path`.
     pub fn serialize(a: BinaryArchive, path: [:0]const u8) Error!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_BinaryArchive_serialize", @TypeOf(serialize), .{a, path});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_BinaryArchive_serialize", @TypeOf(serialize), .{ a, path });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -1203,7 +1203,45 @@ const M4DispatchRec = struct {
     ts_idx: u32,
 };
 
+const BufferSlot = u5;
+
+inline fn checkedBufferSlot(index: usize) BufferSlot {
+    if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
+    return @intCast(index);
+}
+
+inline fn tryBufferSlot(index: usize) ?BufferSlot {
+    if (index >= max_buffer_slots) return null;
+    return @intCast(index);
+}
+
 const M4Slot = struct {
+    const FeedbackState = union(enum) {
+        none,
+        /// Per-commit `MTL4CommitOptions` timing/error feedback box (owned until `releaseFeedback()`).
+        armed: *FeedbackBox,
+        /// Shared `M4State.fb_ring` error feedback armed for `ev_val` (no heap `FeedbackBox`).
+        err_fb,
+        /// Error feedback already observed and latched from `M4State.fb_ring` (idempotent across ring wrap).
+        latched_err,
+    };
+
+    const Timing = union(enum) {
+        off,
+        active: struct {
+            gran: u8,
+            next: u32 = 0,
+            dropped: u32 = 0,
+        },
+    };
+
+    const Ordering = union(enum) {
+        concurrent,
+        serial: struct {
+            dispatched: bool = false,
+        },
+    };
+
     allocator: id,
     cmd: id,
     arg_table: id,
@@ -1228,14 +1266,11 @@ const M4Slot = struct {
     cur_pso_id: u32 = 0,
     cur_addr: [max_buffer_slots]u64 = @splat(std.math.maxInt(u64)),
     queue_barrier_done: bool = false,
-    serial: bool = false,
-    serial_dispatched: bool = false,
+    ordering: Ordering = .concurrent,
     ev_val: u64 = 0,
     timed_out: bool = false,
     checked_out: bool = false,
-    has_err_fb: bool = false,
-    failed_latched: bool = false,
-    fb: ?*FeedbackBox = null,
+    fb_state: FeedbackState = .none,
     counter_chunks: std.ArrayList(CounterChunk) = .empty,
     dispatches: std.ArrayListUnmanaged(M4DispatchRec) = .empty,
     dispatch_batch_buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -1247,11 +1282,72 @@ const M4Slot = struct {
     serial_meta_valid: u32 = 0,
     serial_meta_pending: u32 = 0,
     serial_dispatch_idx: u32 = 0,
-    ts_next: u32 = 0,
-    ts_gran: u8 = 0xFF,
-    dropped_dispatches: u32 = 0,
+    timing: Timing = .off,
     state: *M4State,
     next_free: ?*M4Slot = null,
+
+    inline fn feedbackBox(self: *const M4Slot) ?*FeedbackBox {
+        return switch (self.fb_state) {
+            .armed => |box| box,
+            .none, .err_fb, .latched_err => null,
+        };
+    }
+
+    fn releaseFeedback(self: *M4Slot) void {
+        switch (self.fb_state) {
+            .armed => |box| box.release(),
+            .none, .err_fb, .latched_err => {},
+        }
+        self.fb_state = .none;
+    }
+
+    inline fn timingNext(self: *const M4Slot) u32 {
+        return switch (self.timing) {
+            .off => 0,
+            .active => |a| a.next,
+        };
+    }
+
+    inline fn droppedDispatches(self: *const M4Slot) u32 {
+        return switch (self.timing) {
+            .off => 0,
+            .active => |a| a.dropped,
+        };
+    }
+
+    /// For serial passes, returns true if a prior dispatch already ran (caller must emit an encoder barrier),
+    /// and marks this pass as having dispatched. Always returns false on concurrent passes.
+    inline fn noteDispatchNeedBarrier(self: *M4Slot) bool {
+        return switch (self.ordering) {
+            .concurrent => false,
+            .serial => |*s| {
+                const need = s.dispatched;
+                s.dispatched = true;
+                return need;
+            },
+        };
+    }
+
+    /// Binds a GPU address to argument-table `slot`, deduplicating redundant writes against `cur_addr` when `dedup` is true.
+    inline fn setBufferSlot(self: *M4Slot, slot: BufferSlot, addr: u64, comptime dedup: bool) void {
+        const idx: usize = slot;
+        if (!dedup or self.cur_addr[idx] != addr) {
+            sendSel(void, self.arg_table, replay_sels.m4_set_address, .{ addr, idx });
+            self.cur_addr[idx] = addr;
+        }
+    }
+
+    inline fn clearSerialSlotMeta(self: *M4Slot, slot: BufferSlot) void {
+        if (self.serial_buf_mask != 0 or self.serial_bound_this_dispatch != 0 or self.serial_meta_valid != 0) {
+            @branchHint(.unlikely);
+            const bbit = @as(u32, 1) << slot;
+            self.serial_buf_mask &= ~bbit;
+            self.serial_bound_this_dispatch &= ~bbit;
+            self.serial_meta_valid &= ~bbit;
+            self.serial_meta_pending &= ~bbit;
+            self.serial_bind_meta[slot] = .{};
+        }
+    }
 
     fn ensureCounterHeapChunk(self: *M4Slot, chunk_idx: u32) ?CounterChunk {
         if (chunk_idx < self.counter_chunks.items.len) return self.counter_chunks.items[chunk_idx];
@@ -1263,27 +1359,34 @@ const M4Slot = struct {
     }
 
     inline fn beginDispatchTimestamp(self: *M4Slot, enc: id) ?u32 {
-        if (self.ts_gran == 0xFF) return null;
+        const t = switch (self.timing) {
+            .off => return null,
+            .active => |*a| a,
+        };
         const write_sel = replay_sels.m4_write_timestamp orelse return null;
-        const idx0 = self.ts_next;
+        const idx0 = t.next;
         const chunk_idx = idx0 / m4_counter_heap_chunk;
         const local_idx = idx0 % m4_counter_heap_chunk;
         const chunk = self.ensureCounterHeapChunk(chunk_idx) orelse {
-            self.dropped_dispatches += 1;
+            t.dropped += 1;
             return null;
         };
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), chunk.heap.raw, chunk.offset() + local_idx });
+        sendSel(void, enc, write_sel, .{ @as(isize, t.gran), chunk.heap.raw, chunk.offset() + local_idx });
         return idx0;
     }
 
     inline fn endDispatchTimestamp(self: *M4Slot, enc: id, idx0_opt: ?u32, pso_id: u32, dag_level: u32, grid: Size, group: Size, groups: bool) void {
         const idx0 = idx0_opt orelse return;
+        const t = switch (self.timing) {
+            .off => return,
+            .active => |*a| a,
+        };
         const write_sel = replay_sels.m4_write_timestamp orelse return;
         const chunk_idx = idx0 / m4_counter_heap_chunk;
         const local_idx = idx0 % m4_counter_heap_chunk;
         const chunk = self.counter_chunks.items[chunk_idx];
-        sendSel(void, enc, write_sel, .{ @as(isize, self.ts_gran), chunk.heap.raw, chunk.offset() + local_idx + 1 });
-        self.ts_next = idx0 + 2;
+        sendSel(void, enc, write_sel, .{ @as(isize, t.gran), chunk.heap.raw, chunk.offset() + local_idx + 1 });
+        t.next = idx0 + 2;
         self.dispatches.append(std.heap.c_allocator, .{
             .pso_id = pso_id,
             .dag_level = dag_level,
@@ -1292,7 +1395,7 @@ const M4Slot = struct {
             .groups = groups,
             .ts_idx = idx0,
         }) catch {
-            self.dropped_dispatches += 1;
+            t.dropped += 1;
         };
     }
 
@@ -1442,18 +1545,18 @@ const M4Slot = struct {
         // an encoder barrier, so each dispatch occupies its own level (`disp_idx`).
         var mask = self.serial_bound_this_dispatch;
         while (mask != 0) {
-            const idx: usize = @ctz(mask);
+            const slot: BufferSlot = @intCast(@ctz(mask));
             mask &= mask - 1;
-            const addr = self.cur_addr[idx];
+            const addr = self.cur_addr[slot];
             if (addr == std.math.maxInt(u64) or addr == 0) continue;
-            const bbit = @as(u32, 1) << @intCast(idx);
-            const has_meta = (self.serial_meta_valid & bbit) != 0 and self.serial_bind_meta[idx].valid;
-            const meta = self.serial_bind_meta[idx];
-            const bytes: u64 = if (has_meta) meta.bytes else self.serial_buf_len[idx];
+            const bbit = @as(u32, 1) << slot;
+            const has_meta = (self.serial_meta_valid & bbit) != 0 and self.serial_bind_meta[slot].valid;
+            const meta = self.serial_bind_meta[slot];
+            const bytes: u64 = if (has_meta) meta.bytes else self.serial_buf_len[slot];
             self.bind_recs.append(std.heap.c_allocator, .{
                 .level = disp_idx,
                 .dispatch = disp_idx,
-                .slot = @intCast(idx),
+                .slot = slot,
                 .pipe = self.cur_pipe,
                 .gpu_addr = addr,
                 .bytes = bytes,
@@ -1486,10 +1589,7 @@ const M4Slot = struct {
     }
 
     fn destroy(self: *M4Slot) void {
-        if (self.fb) |box| {
-            box.release();
-            self.fb = null;
-        }
+        self.releaseFeedback();
         self.clearExternalResidency();
         self.ext_bufs.deinit(std.heap.c_allocator);
         self.ext_seen.deinit(std.heap.c_allocator);
@@ -1798,13 +1898,10 @@ const M4State = struct {
         slot.cur_pso_id = 0;
         slot.cur_addr = @splat(std.math.maxInt(u64));
         slot.queue_barrier_done = false;
-        slot.serial = false;
-        slot.serial_dispatched = false;
+        slot.ordering = .concurrent;
         slot.ev_val = 0;
         slot.timed_out = false;
-        slot.has_err_fb = false;
-        slot.failed_latched = false;
-        slot.fb = null;
+        slot.fb_state = .none;
         slot.dispatches.clearRetainingCapacity();
         slot.bind_recs.clearRetainingCapacity();
         slot.serial_buf_mask = 0;
@@ -1812,10 +1909,11 @@ const M4State = struct {
         slot.serial_meta_valid = 0;
         slot.serial_meta_pending = 0;
         slot.serial_dispatch_idx = 0;
-        slot.ts_next = 0;
-        slot.dropped_dispatches = 0;
-        slot.ts_gran = if (self.counter_heap_ok) (timeline.dispatchGranularity() orelse 0xFF) else 0xFF;
-        if (slot.ts_gran != 0xFF and self.has_sample_timestamps) {
+        slot.timing = if (self.counter_heap_ok)
+            if (timeline.dispatchGranularity()) |gran| .{ .active = .{ .gran = gran } } else .off
+        else
+            .off;
+        if (slot.timing == .active and self.has_sample_timestamps) {
             const now = timeline.nowNs();
             if (self.cal_cpu_ns == 0 or now -| self.cal_last_ns >= 2 * std.time.ns_per_s) {
                 var cpu_ts: u64 = 0;
@@ -1842,10 +1940,7 @@ const M4State = struct {
             self.quarantined = slot;
             return;
         }
-        if (slot.fb) |box| {
-            box.release();
-            slot.fb = null;
-        }
+        slot.releaseFeedback();
         const small_pass = slot.isSmallPass();
         const streak_step = M4Slot.updateSmallPassStreak(slot.small_pass_streak, small_pass);
         slot.small_pass_streak = streak_step.streak;
@@ -1920,9 +2015,10 @@ const M4State = struct {
         for (self.all_slots.items) |slot| {
             if (slot.checked_out) return false;
             if (slot.ev_val <= done) continue;
-            if (slot.fb) |box| {
-                if (!box.ready.load(.acquire)) return false;
-            } else if (self.fb_ring[slot.ev_val & fb_ring_mask].load(.acquire) >> 1 != slot.ev_val) return false;
+            switch (slot.fb_state) {
+                .armed => |box| if (!box.ready.load(.acquire)) return false,
+                .none, .err_fb, .latched_err => if (self.fb_ring[slot.ev_val & fb_ring_mask].load(.acquire) >> 1 != slot.ev_val) return false,
+            }
         }
         return true;
     }
@@ -2298,7 +2394,7 @@ pub const Device = struct {
 
     /// The compiled library at `path` (a `.metallib`).
     pub fn load(dev: *const Device, path: [:0]const u8) Error!Library {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_load", @TypeOf(load), .{dev, path});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_load", @TypeOf(load), .{ dev, path });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2316,7 +2412,7 @@ pub const Device = struct {
     /// `MTLMathFloatingPointFunctionsPrecise` (`1`) on macOS 15+, falling back to
     /// `fastMathEnabled = NO` on older SDKs.
     pub fn compileSource(dev: *const Device, source: [:0]const u8, safe_math: bool) Error!Library {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_compileSource", @TypeOf(compileSource), .{dev, source, safe_math});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_compileSource", @TypeOf(compileSource), .{ dev, source, safe_math });
         return dev.compileSourceVersion(source, safe_math, false);
     }
 
@@ -2327,7 +2423,7 @@ pub const Device = struct {
     }
 
     pub fn compileSourceVersion(dev: *const Device, source: [:0]const u8, safe_math: bool, metal4: bool) Error!Library {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_compileSourceVersion", @TypeOf(compileSourceVersion), .{dev, source, safe_math, metal4});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_compileSourceVersion", @TypeOf(compileSourceVersion), .{ dev, source, safe_math, metal4 });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2387,19 +2483,19 @@ pub const Device = struct {
 
     /// The compute pipeline of `function`, a kernel `lib` holds.
     pub fn pipelineOf(dev: *const Device, lib: Library, function: [:0]const u8) Error!Pipeline {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOf", @TypeOf(pipelineOf), .{dev, lib, function});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOf", @TypeOf(pipelineOf), .{ dev, lib, function });
         return dev.pipelineOfConstants(lib, function, &.{}, &.{});
     }
 
     /// `pipelineOf` for a function specialized by boolean function constants, as MLX builds its matmul kernels.
     pub fn pipelineOfFlags(dev: *const Device, lib: Library, function: [:0]const u8, flags: []const Flag) Error!Pipeline {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOfFlags", @TypeOf(pipelineOfFlags), .{dev, lib, function, flags});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOfFlags", @TypeOf(pipelineOfFlags), .{ dev, lib, function, flags });
         return dev.pipelineOfConstants(lib, function, flags, &.{});
     }
 
     /// `pipelineOfFlags` with int function constants as well.
     pub fn pipelineOfConstants(dev: *const Device, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) Error!Pipeline {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOfConstants", @TypeOf(pipelineOfConstants), .{dev, lib, function, flags, ints});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineOfConstants", @TypeOf(pipelineOfConstants), .{ dev, lib, function, flags, ints });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2426,7 +2522,7 @@ pub const Device = struct {
 
     /// Opens an existing `MTLBinaryArchive` from `path`, or creates an empty one when `path` is null.
     pub fn newBinaryArchive(dev: *const Device, path: ?[:0]const u8) Error!BinaryArchive {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_newBinaryArchive", @TypeOf(newBinaryArchive), .{dev, path});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_newBinaryArchive", @TypeOf(newBinaryArchive), .{ dev, path });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2446,7 +2542,7 @@ pub const Device = struct {
 
     /// Adds a compute pipeline function (with optional specialization constants) from `lib` into `archive`.
     pub fn addComputeToArchive(dev: *const Device, archive: BinaryArchive, lib: Library, function: [:0]const u8, flags: []const Flag, ints: []const IntConstant) Error!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_addComputeToArchive", @TypeOf(addComputeToArchive), .{dev, archive, lib, function, flags, ints});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_addComputeToArchive", @TypeOf(addComputeToArchive), .{ dev, archive, lib, function, flags, ints });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2472,7 +2568,7 @@ pub const Device = struct {
         ints: []const IntConstant,
         fail_on_miss: bool,
     ) Error!Pipeline {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineFromArchive", @TypeOf(pipelineFromArchive), .{dev, archive, lib, function, flags, ints, fail_on_miss});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_pipelineFromArchive", @TypeOf(pipelineFromArchive), .{ dev, archive, lib, function, flags, ints, fail_on_miss });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         var ns_error: id = null;
@@ -2505,7 +2601,7 @@ pub const Device = struct {
 
     /// A zeroed buffer of `len` bytes that Metal allocates.
     pub fn alloc(dev: *const Device, len: usize) Error!Buffer {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_alloc", @TypeOf(alloc), .{dev, len});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_alloc", @TypeOf(alloc), .{ dev, len });
         const raw = send(id, dev.raw, "newBufferWithLength:options:", .{ @max(len, 1), alias_options }) orelse {
             noteError(null, "Metal refused a buffer");
             return error.MetalBuffer;
@@ -2516,7 +2612,7 @@ pub const Device = struct {
 
     /// A zeroed buffer of `len` bytes for the plan's arena, in residency sets of its own.
     pub fn allocArena(dev: *const Device, len: usize) Error!Buffer {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_allocArena", @TypeOf(allocArena), .{dev, len});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_allocArena", @TypeOf(allocArena), .{ dev, len });
         const raw = send(id, dev.raw, "newBufferWithLength:options:", .{ @max(len, 1), alias_options }) orelse {
             noteError(null, "Metal refused the arena's buffer");
             return error.MetalBuffer;
@@ -2528,7 +2624,7 @@ pub const Device = struct {
     /// A buffer over `len` bytes at the page-aligned `ptr`, which the caller keeps mapped until the buffer is released
     /// and every pass that binds it has run. No copy: the pages are wired once, under this buffer.
     pub fn wrap(dev: *const Device, ptr: [*]u8, len: usize) Error!Buffer {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_wrap", @TypeOf(wrap), .{dev, ptr, len});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_wrap", @TypeOf(wrap), .{ dev, ptr, len });
         const raw = send(id, dev.raw, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ ptr, len, alias_options, @as(id, null) }) orelse {
             noteError(null, "Metal refused a buffer over mapped memory");
             return error.MetalBuffer;
@@ -2757,7 +2853,7 @@ pub const Device = struct {
         if (dev.unavailable()) return .{ .cmd = null, .encoder = null };
         if (dev.m4) |m4| {
             const slot = m4.acquireSlot();
-            slot.serial = true;
+            slot.ordering = .{ .serial = .{} };
             const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
             if (enc) |e| {
                 _ = send(id, e, "retain", .{});
@@ -2775,7 +2871,7 @@ pub const Device = struct {
     /// A command buffer with one compute encoder whose dispatches may overlap, held in `rec` until `Pass.replay`
     /// encodes them by level. The encoder is opened lazily in `replay` so `waitSharedEvent` can be encoded beforehand.
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_beginConcurrent", @TypeOf(beginConcurrent), .{dev, rec});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Device_beginConcurrent", @TypeOf(beginConcurrent), .{ dev, rec });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         rec.clear();
@@ -2874,7 +2970,7 @@ pub const Queue = struct {
         if (q.m4) |m4| {
             if (m4.stalled_val.load(.acquire) != 0) return .{ .cmd = null, .encoder = null };
             const slot = m4.acquireSlot();
-            slot.serial = true;
+            slot.ordering = .{ .serial = .{} };
             const enc = send(id, slot.cmd, "computeCommandEncoder", .{});
             if (enc) |e| {
                 _ = send(id, e, "retain", .{});
@@ -2918,7 +3014,7 @@ pub const Library = struct {
 
     /// Names of every kernel function compiled into `l`, owned by the caller.
     pub fn functionNames(l: Library, a: std.mem.Allocator) error{OutOfMemory}![][]u8 {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Library_functionNames", @TypeOf(functionNames), .{l, a});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Library_functionNames", @TypeOf(functionNames), .{ l, a });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         const arr = send(id, l.raw, "functionNames", .{});
@@ -3161,7 +3257,7 @@ pub const SharedEventListener = struct {
     /// Waits for `ev.signaledValue() >= val` using a `spin_us` hybrid spin (default 50 us)
     /// followed by a zero-CPU `MTLSharedEventListener` blocking wait (with instant abort wakeup).
     pub fn waitHybrid(self: *SharedEventListener, ev: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64) WaitOutcome {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEventListener_waitHybrid", @TypeOf(waitHybrid), .{self, ev, val, spin_us, timeout_ms});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEventListener_waitHybrid", @TypeOf(waitHybrid), .{ self, ev, val, spin_us, timeout_ms });
         if (ev.signaledValue() >= val) return .signaled;
         if (self.box.aborted.load(.acquire)) return .aborted;
 
@@ -3249,12 +3345,12 @@ pub const SharedEvent = struct {
     }
 
     pub fn setSignaledValue(e: SharedEvent, val: u64) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_setSignaledValue", @TypeOf(setSignaledValue), .{e, val});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_setSignaledValue", @TypeOf(setSignaledValue), .{ e, val });
         send(void, e.raw, "setSignaledValue:", .{val});
     }
 
     pub fn waitUntilSignaledValue(e: SharedEvent, val: u64, timeout_ms: u64) bool {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_waitUntilSignaledValue", @TypeOf(waitUntilSignaledValue), .{e, val, timeout_ms});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_waitUntilSignaledValue", @TypeOf(waitUntilSignaledValue), .{ e, val, timeout_ms });
         return send(u8, e.raw, "waitUntilSignaledValue:timeoutMS:", .{ val, timeout_ms }) != 0;
     }
 
@@ -3262,7 +3358,7 @@ pub const SharedEvent = struct {
     /// checking `abort_flag` so abort never hangs. Prefer `SharedEventListener.waitHybrid` for
     /// instant condition-variable abort wakeups on dedicated worker threads.
     pub fn waitHybrid(e: SharedEvent, val: u64, spin_us: u64, timeout_ms: u64, abort_flag: ?*const std.atomic.Value(bool)) WaitOutcome {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_waitHybrid", @TypeOf(waitHybrid), .{e, val, spin_us, timeout_ms, abort_flag});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_SharedEvent_waitHybrid", @TypeOf(waitHybrid), .{ e, val, spin_us, timeout_ms, abort_flag });
         if (e.signaledValue() >= val) return .signaled;
         if (abort_flag) |ab| if (ab.load(.acquire)) return .aborted;
 
@@ -3471,12 +3567,12 @@ pub const Recorder = struct {
     counts: std.ArrayList(u32) = .empty,
 
     pub fn trySetBuffer(r: *Recorder, raw: id, offset: usize, index: usize) error{SlotOutOfRange}!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBuffer", @TypeOf(trySetBuffer), .{r, raw, offset, index});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBuffer", @TypeOf(trySetBuffer), .{ r, raw, offset, index });
         return r.trySetBoundBuffer(.{ .raw = raw }, offset, index);
     }
 
     pub fn trySetBoundBuffer(r: *Recorder, b: Buffer, offset: usize, index: usize) error{SlotOutOfRange}!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBoundBuffer", @TypeOf(trySetBoundBuffer), .{r, b, offset, index});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBoundBuffer", @TypeOf(trySetBoundBuffer), .{ r, b, offset, index });
         if (index >= slots) return error.SlotOutOfRange;
         const bit: u5 = @intCast(index);
         const bbit = @as(u32, 1) << bit;
@@ -3499,7 +3595,7 @@ pub const Recorder = struct {
     }
 
     pub fn trySetBytes(r: *Recorder, data: []const u8, index: usize) error{SlotOutOfRange}!void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBytes", @TypeOf(trySetBytes), .{r, data, index});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_trySetBytes", @TypeOf(trySetBytes), .{ r, data, index });
         if (index >= slots) return error.SlotOutOfRange;
         const bit: u5 = @intCast(index);
         const bbit = @as(u32, 1) << bit;
@@ -3678,7 +3774,7 @@ pub const Recorder = struct {
     /// Encodes the held dispatches into `p` in the order of their levels (the order made within one), a barrier
     /// between levels; returns the barriers.
     pub fn replay(r: *Recorder, p: Pass) u64 {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_replay", @TypeOf(replay), .{r, p});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Recorder_replay", @TypeOf(replay), .{ r, p });
         const a = std.heap.c_allocator;
         if (r.grids == .pending) r.cancelPendingGrids();
         // A counting sort by level: stable, so a level keeps the order its dispatches were made in.
@@ -3751,7 +3847,6 @@ pub const Recorder = struct {
 
         std.debug.assert(replay_sels_ready);
         const sels = replay_sels;
-        const arg_table = slot.arg_table;
         const emit_binds = timeline.memGuardDeepEnabled() and timeline.enabled();
         var disp_idx: u32 = 0;
         var barriers: u64 = 0;
@@ -3772,7 +3867,7 @@ pub const Recorder = struct {
                 slot.cur_pipe = c.pipe;
             }
             for (r.binds.items[c.binds[0]..c.binds[1]], c.binds[0]..) |b, bind_pos| {
-                const idx: usize = b.index;
+                const slot_idx: BufferSlot = @intCast(b.index);
                 if (b.set == no_set and b.raw != null) {
                     @branchHint(.unlikely);
                     slot.trackExternal(b.raw);
@@ -3784,10 +3879,7 @@ pub const Recorder = struct {
                 else
                     0;
                 const addr = base_addr + b.offset;
-                if (slot.cur_addr[idx] != addr) {
-                    sendSel(void, arg_table, sels.m4_set_address, .{ addr, idx });
-                    slot.cur_addr[idx] = addr;
-                }
+                slot.setBufferSlot(slot_idx, addr, true);
                 if (emit_binds and addr != 0) {
                     @branchHint(.unlikely);
                     const meta: BindMeta = if (bind_pos < r.bind_meta.items.len) r.bind_meta.items[bind_pos] else .{};
@@ -3816,10 +3908,9 @@ pub const Recorder = struct {
                 disp_idx += 1;
             }
             for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
-                const idx: usize = y.index;
+                const slot_idx: BufferSlot = @intCast(y.index);
                 const addr = slot.stageBytesAssumeCapacity(r.arena.items[y.at..][0..y.len]);
-                sendSel(void, arg_table, sels.m4_set_address, .{ addr, idx });
-                slot.cur_addr[idx] = addr;
+                slot.setBufferSlot(slot_idx, addr, false);
             }
             const ts_idx0 = slot.beginDispatchTimestamp(enc);
             if (c.indirect != no_indirect) {
@@ -3861,69 +3952,85 @@ pub const Pass = struct {
     /// Set on passes created from a secondary `Queue`; null on primary `Device` passes.
     queue: ?*Queue = null,
 
+    const BackendView = union(enum) {
+        recorder: *Recorder,
+        metal4: *M4Slot,
+        metal3,
+    };
+
+    inline fn backendView(p: Pass) BackendView {
+        if (p.rec) |r| return .{ .recorder = r };
+        if (p.m4) |slot| return .{ .metal4 = slot };
+        return .metal3;
+    }
+
     pub fn pipeline(p: Pass, state: Pipeline) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_pipeline", @TypeOf(pipeline), .{p, state});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_pipeline", @TypeOf(pipeline), .{ p, state });
         if (p.queue == null) @atomicStore(id, &bound_pipeline, state.raw, .monotonic);
-        if (p.rec) |r| {
-            r.pipe = state.raw;
-            r.pipe_pso_id = state.pso_id;
-            return;
-        }
-        std.debug.assert(replay_sels_ready);
-        if (p.m4) |slot| {
-            slot.cur_pso_id = state.pso_id;
-            if (slot.cur_pipe != state.raw) {
+        switch (p.backendView()) {
+            .recorder => |r| {
+                r.pipe = state.raw;
+                r.pipe_pso_id = state.pso_id;
+            },
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                slot.cur_pso_id = state.pso_id;
+                if (slot.cur_pipe != state.raw) {
+                    sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
+                    slot.cur_pipe = state.raw;
+                }
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
                 sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
-                slot.cur_pipe = state.raw;
-            }
-            return;
+            },
         }
-        sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
     }
 
     pub fn noteBindMeta(p: Pass, index: usize, nbytes: u64, rw: BindRw, inplace: bool) void {
-        if (index >= max_buffer_slots) return;
-        if (p.rec) |r| {
-            r.noteBindMeta(index, nbytes, rw, inplace);
-            return;
-        }
-        if (p.m4) |slot| {
-            const bbit = @as(u32, 1) << @intCast(index);
-            slot.serial_bind_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true, .active = true };
-            slot.serial_bound_this_dispatch |= bbit;
-            slot.serial_meta_valid |= bbit;
-            slot.serial_meta_pending |= bbit;
+        const slot_idx = tryBufferSlot(index) orelse return;
+        switch (p.backendView()) {
+            .recorder => |r| r.noteBindMeta(slot_idx, nbytes, rw, inplace),
+            .metal4 => |slot| {
+                const bbit = @as(u32, 1) << slot_idx;
+                slot.serial_bind_meta[slot_idx] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true, .active = true };
+                slot.serial_bound_this_dispatch |= bbit;
+                slot.serial_meta_valid |= bbit;
+                slot.serial_meta_pending |= bbit;
+            },
+            .metal3 => {},
         }
     }
 
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_buffer", @TypeOf(buffer), .{p, b, offset, index});
-        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
-        if (p.rec) |r| return r.setBoundBuffer(b, offset, index);
-        std.debug.assert(replay_sels_ready);
-        if (p.m4) |slot| {
-            if (b.set == no_set and b.raw != null) slot.trackExternal(b.raw);
-            const addr = b.gpuAddress() + offset;
-            if (slot.cur_addr[index] != addr) {
-                sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
-                slot.cur_addr[index] = addr;
-            }
-            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
-                @branchHint(.unlikely);
-                const bbit = @as(u32, 1) << @intCast(index);
-                slot.serial_buf_len[index] = if (b.raw) |raw| send(usize, raw, "length", .{}) -| offset else 0;
-                slot.serial_buf_mask |= bbit;
-                slot.serial_bound_this_dispatch |= bbit;
-                if ((slot.serial_meta_pending & bbit) != 0) {
-                    slot.serial_meta_pending &= ~bbit;
-                } else {
-                    slot.serial_meta_valid &= ~bbit;
-                    slot.serial_bind_meta[index] = .{};
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_buffer", @TypeOf(buffer), .{ p, b, offset, index });
+        const slot_idx = checkedBufferSlot(index);
+        switch (p.backendView()) {
+            .recorder => |r| r.setBoundBuffer(b, offset, slot_idx),
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                if (b.set == no_set and b.raw != null) slot.trackExternal(b.raw);
+                const addr = b.gpuAddress() + offset;
+                slot.setBufferSlot(slot_idx, addr, true);
+                if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                    @branchHint(.unlikely);
+                    const bbit = @as(u32, 1) << slot_idx;
+                    slot.serial_buf_len[slot_idx] = if (b.raw) |raw| send(usize, raw, "length", .{}) -| offset else 0;
+                    slot.serial_buf_mask |= bbit;
+                    slot.serial_bound_this_dispatch |= bbit;
+                    if ((slot.serial_meta_pending & bbit) != 0) {
+                        slot.serial_meta_pending &= ~bbit;
+                    } else {
+                        slot.serial_meta_valid &= ~bbit;
+                        slot.serial_bind_meta[slot_idx] = .{};
+                    }
                 }
-            }
-            return;
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
+                sendSel(void, p.encoder, replay_sels.set_buffer, .{ b.raw, offset, @as(usize, slot_idx) });
+            },
         }
-        sendSel(void, p.encoder, replay_sels.set_buffer, .{ b.raw, offset, index });
     }
 
     /// A small constant copied into the command buffer.
@@ -3932,76 +4039,68 @@ pub const Pass = struct {
             const v = value;
             return p.bytes(std.mem.asBytes(&v), index);
         }
-        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
+        const slot_idx = checkedBufferSlot(index);
         const v = value;
-        if (p.rec) |r| return r.setBytes(std.mem.asBytes(&v), index);
-        std.debug.assert(replay_sels_ready);
-        if (p.m4) |slot| {
-            const addr = slot.stageBytes(std.mem.asBytes(&v));
-            sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
-            slot.cur_addr[index] = addr;
-            if (slot.serial_buf_mask != 0 or slot.serial_bound_this_dispatch != 0 or slot.serial_meta_valid != 0) {
-                @branchHint(.unlikely);
-                const bbit = @as(u32, 1) << @intCast(index);
-                slot.serial_buf_mask &= ~bbit;
-                slot.serial_bound_this_dispatch &= ~bbit;
-                slot.serial_meta_valid &= ~bbit;
-                slot.serial_meta_pending &= ~bbit;
-                slot.serial_bind_meta[index] = .{};
-            }
-            return;
+        switch (p.backendView()) {
+            .recorder => |r| r.setBytes(std.mem.asBytes(&v), slot_idx),
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                const addr = slot.stageBytes(std.mem.asBytes(&v));
+                slot.setBufferSlot(slot_idx, addr, false);
+                slot.clearSerialSlotMeta(slot_idx);
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
+                sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), @as(usize, slot_idx) });
+            },
         }
-        sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), index });
     }
 
     /// A few constant bytes copied into the command buffer.
     pub fn bytes(p: Pass, data: []const u8, index: usize) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_bytes", @TypeOf(bytes), .{p, data, index});
-        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
-        if (p.rec) |r| return r.setBytes(data, index);
-        std.debug.assert(replay_sels_ready);
-        if (p.m4) |slot| {
-            const addr = slot.stageBytes(data);
-            sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
-            slot.cur_addr[index] = addr;
-            if (slot.serial_buf_mask != 0 or slot.serial_bound_this_dispatch != 0 or slot.serial_meta_valid != 0) {
-                @branchHint(.unlikely);
-                const bbit = @as(u32, 1) << @intCast(index);
-                slot.serial_buf_mask &= ~bbit;
-                slot.serial_bound_this_dispatch &= ~bbit;
-                slot.serial_meta_valid &= ~bbit;
-                slot.serial_meta_pending &= ~bbit;
-                slot.serial_bind_meta[index] = .{};
-            }
-            return;
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_bytes", @TypeOf(bytes), .{ p, data, index });
+        const slot_idx = checkedBufferSlot(index);
+        switch (p.backendView()) {
+            .recorder => |r| r.setBytes(data, slot_idx),
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                const addr = slot.stageBytes(data);
+                slot.setBufferSlot(slot_idx, addr, false);
+                slot.clearSerialSlotMeta(slot_idx);
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
+                sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, data.ptr), data.len, @as(usize, slot_idx) });
+            },
         }
-        sendSel(void, p.encoder, replay_sels.set_bytes, .{ @as(*const anyopaque, data.ptr), data.len, index });
     }
 
     pub fn dispatch(p: Pass, grid: Size, group: Size) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatch", @TypeOf(dispatch), .{p, grid, group});
-        if (p.rec) |r| return r.record(grid, group, false);
-        std.debug.assert(replay_sels_ready);
-        var ts_idx0: ?u32 = null;
-        if (p.m4) |slot| {
-            if (slot.serial) {
-                if (slot.serial_dispatched) {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatch", @TypeOf(dispatch), .{ p, grid, group });
+        switch (p.backendView()) {
+            .recorder => |r| r.record(grid, group, false),
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                if (slot.noteDispatchNeedBarrier()) {
                     sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
                         mtl_stage_dispatch,
                         mtl_stage_dispatch,
                         mtl4_visibility_device,
                     });
                 }
-                slot.serial_dispatched = true;
-            }
-            ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
-            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
-                @branchHint(.unlikely);
-                slot.recordSerialBinds();
-            }
+                const ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
+                if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                    @branchHint(.unlikely);
+                    slot.recordSerialBinds();
+                }
+                sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
+                slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, false);
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
+                sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
+            },
         }
-        sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
-        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, false);
     }
 
     /// True when this pass runs on Metal 4 (`MTL4CommandBuffer`, queue-level events only).
@@ -4053,7 +4152,7 @@ pub const Pass = struct {
 
     /// Encodes a command-buffer wait for `ev >= val`; must be called before an encoder is opened (`p.encoder == null`).
     pub fn waitSharedEvent(p: *const Pass, ev: SharedEvent, val: u64) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_waitSharedEvent", @TypeOf(waitSharedEvent), .{p, ev, val});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_waitSharedEvent", @TypeOf(waitSharedEvent), .{ p, ev, val });
         std.debug.assert(p.encoder == null);
         if (p.m4) |slot| {
             if (slot.wait_event_n >= slot.wait_events.len) @panic("metal: too many shared event waits on one Metal 4 pass");
@@ -4066,7 +4165,7 @@ pub const Pass = struct {
 
     /// The pass does not start before the pass that updates `fence` has run.
     pub fn waitFence(p: Pass, fence: Fence) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_waitFence", @TypeOf(waitFence), .{p, fence});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_waitFence", @TypeOf(waitFence), .{ p, fence });
         if (p.m4) |slot| {
             if (fence.raw) |raw| {
                 send(void, p.encoder, "waitForFence:beforeEncoderStages:", .{ raw, mtl_stage_dispatch });
@@ -4100,7 +4199,7 @@ pub const Pass = struct {
 
     /// `fence` is reached when this pass has run.
     pub fn updateFence(p: Pass, fence: Fence) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_updateFence", @TypeOf(updateFence), .{p, fence});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_updateFence", @TypeOf(updateFence), .{ p, fence });
         if (p.m4 != null) {
             if (fence.raw) |raw| {
                 send(void, p.encoder, "updateFence:afterEncoderStages:", .{ raw, mtl_stage_dispatch });
@@ -4120,29 +4219,31 @@ pub const Pass = struct {
 
     /// `grid` counts threadgroups, not threads.
     pub fn dispatchGroups(p: Pass, grid: Size, group: Size) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroups", @TypeOf(dispatchGroups), .{p, grid, group});
-        if (p.rec) |r| return r.record(grid, group, true);
-        std.debug.assert(replay_sels_ready);
-        var ts_idx0: ?u32 = null;
-        if (p.m4) |slot| {
-            if (slot.serial) {
-                if (slot.serial_dispatched) {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroups", @TypeOf(dispatchGroups), .{ p, grid, group });
+        switch (p.backendView()) {
+            .recorder => |r| r.record(grid, group, true),
+            .metal4 => |slot| {
+                std.debug.assert(replay_sels_ready);
+                if (slot.noteDispatchNeedBarrier()) {
                     sendSel(void, p.encoder, replay_sels.m4_barrier_encoder, .{
                         mtl_stage_dispatch,
                         mtl_stage_dispatch,
                         mtl4_visibility_device,
                     });
                 }
-                slot.serial_dispatched = true;
-            }
-            ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
-            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
-                @branchHint(.unlikely);
-                slot.recordSerialBinds();
-            }
+                const ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
+                if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                    @branchHint(.unlikely);
+                    slot.recordSerialBinds();
+                }
+                sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
+                slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
+            },
+            .metal3 => {
+                std.debug.assert(replay_sels_ready);
+                sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
+            },
         }
-        sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
-        if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
     }
 
     /// The GPU supplies three consecutive u32 threadgroup counts from `args` at `offset`.
@@ -4150,28 +4251,27 @@ pub const Pass = struct {
     pub fn dispatchGroupsIndirect(p: Pass, args: Buffer, offset: usize, group: Size) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_dispatchGroupsIndirect", @TypeOf(dispatchGroupsIndirect), .{ p, args, offset, group });
         if (args.raw == null or offset % 4 != 0 or args.length() -| offset < 12 or group.x == 0 or group.y == 0 or group.z == 0) @panic("metal: invalid indirect dispatch range");
-        if (p.rec) |r| {
-            r.recordIndirect(args, offset, group);
-            return;
-        }
-        const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
-        if (address % 4 != 0) @panic("metal: misaligned indirect address");
-        if (p.m4) |slot| {
-            if (args.set == no_set and args.raw != null) slot.trackExternal(args.raw);
-            if (slot.serial) {
-                if (slot.serial_dispatched) p.memoryBarrier();
-                slot.serial_dispatched = true;
-            }
-            const ts = slot.beginDispatchTimestamp(p.encoder);
-            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
-                @branchHint(.unlikely);
-                slot.recordSerialBinds();
-            }
-            send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:", .{ address, group });
-            // Grid is unknown on the CPU.
-            slot.endDispatchTimestamp(p.encoder, ts, slot.cur_pso_id, 0, .{ .x = 0 }, group, true);
-        } else {
-            send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", .{ args.raw, offset, group });
+        switch (p.backendView()) {
+            .recorder => |r| r.recordIndirect(args, offset, group),
+            .metal4 => |slot| {
+                const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
+                if (address % 4 != 0) @panic("metal: misaligned indirect address");
+                if (args.set == no_set and args.raw != null) slot.trackExternal(args.raw);
+                if (slot.noteDispatchNeedBarrier()) p.memoryBarrier();
+                const ts = slot.beginDispatchTimestamp(p.encoder);
+                if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                    @branchHint(.unlikely);
+                    slot.recordSerialBinds();
+                }
+                send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:", .{ address, group });
+                // Grid is unknown on the CPU.
+                slot.endDispatchTimestamp(p.encoder, ts, slot.cur_pso_id, 0, .{ .x = 0 }, group, true);
+            },
+            .metal3 => {
+                const address = std.math.add(u64, args.gpuAddress(), offset) catch @panic("metal: indirect address overflow");
+                if (address % 4 != 0) @panic("metal: misaligned indirect address");
+                send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", .{ args.raw, offset, group });
+            },
         }
     }
 
@@ -4203,19 +4303,19 @@ pub const Pass = struct {
     /// Hands the command buffer to the GPU; on Metal 4, attaches a fresh per-commit `MTL4CommitOptions`
     /// feedback handler only when `want_timing` is true (never on the hot non-profiling path).
     pub fn commitWithTiming(p: Pass, want_timing: bool) Committed {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitWithTiming", @TypeOf(commitWithTiming), .{p, want_timing});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitWithTiming", @TypeOf(commitWithTiming), .{ p, want_timing });
         return p.commitSignalWithTiming(null, want_timing);
     }
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` after encoding ends.
     pub fn commitSignal(p: Pass, sig: ?EventPoint) Committed {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitSignal", @TypeOf(commitSignal), .{p, sig});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitSignal", @TypeOf(commitSignal), .{ p, sig });
         return p.commitSignalWithTiming(sig, false);
     }
 
     /// Hands the command buffer to the GPU, optionally signaling `sig` and/or requesting GPU timing feedback.
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitSignalWithTiming", @TypeOf(commitSignalWithTiming), .{p, sig, want_timing});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_commitSignalWithTiming", @TypeOf(commitSignalWithTiming), .{ p, sig, want_timing });
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
         if (p.queue) |q| q.syncSets();
@@ -4251,11 +4351,11 @@ pub const Pass = struct {
                     .box = box,
                 };
                 send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
-                slot.fb = box;
+                slot.fb_state = .{ .armed = box };
                 send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
                 send(void, co, "release", .{});
             } else if (metal4ErrorFeedbackEnabled()) {
-                slot.has_err_fb = true;
+                slot.fb_state = .err_fb;
                 m4.commitWithErrorFeedback(raw_cb, ev_val);
             } else {
                 send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
@@ -4290,7 +4390,7 @@ pub const Committed = struct {
     /// True for a submitted Metal 3 command; true on Metal 4 only when committed with `want_timing = true`
     /// and the command buffer did not time out.
     pub fn hasTiming(c: Committed) bool {
-        if (c.m4) |slot| return slot.fb != null and !slot.timed_out;
+        if (c.m4) |slot| return slot.fb_state == .armed and !slot.timed_out;
         return c.cmd != null;
     }
 
@@ -4298,7 +4398,7 @@ pub const Committed = struct {
     pub fn hadFeedbackError(c: Committed) bool {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_hadFeedbackError", @TypeOf(hadFeedbackError), .{c});
         if (c.m4) |slot| {
-            if (slot.fb) |box| {
+            if (slot.feedbackBox()) |box| {
                 return box.ready.load(.acquire) and box.had_error;
             }
         }
@@ -4310,21 +4410,28 @@ pub const Committed = struct {
     pub fn failed(c: Committed) bool {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_failed", @TypeOf(failed), .{c});
         if (c.m4) |slot| {
-            if (slot.fb) |box| {
-                if (!slot.timed_out) _ = box.waitReady(100 * std.time.ns_per_ms);
-                if (box.ready.load(.acquire) and box.had_error) {
-                    slot.failed_latched = true;
-                    noteError(null, box.errSlice());
-                    return true;
-                }
-            } else if (slot.has_err_fb) {
-                if (!slot.timed_out and slot.state.done_event.signaledValue() >= slot.ev_val)
-                    _ = slot.state.waitFeedback(slot.ev_val, 100 * std.time.ns_per_ms);
-                if (slot.failed_latched or slot.state.feedbackHadError(slot.ev_val)) {
-                    slot.failed_latched = true;
+            switch (slot.fb_state) {
+                .armed => |box| {
+                    if (!slot.timed_out) _ = box.waitReady(100 * std.time.ns_per_ms);
+                    if (box.ready.load(.acquire) and box.had_error) {
+                        noteError(null, box.errSlice());
+                        return true;
+                    }
+                },
+                .err_fb => {
+                    if (!slot.timed_out and slot.state.done_event.signaledValue() >= slot.ev_val)
+                        _ = slot.state.waitFeedback(slot.ev_val, 100 * std.time.ns_per_ms);
+                    if (slot.state.feedbackHadError(slot.ev_val)) {
+                        slot.fb_state = .latched_err;
+                        slot.state.noteLastError(slot.ev_val);
+                        return true;
+                    }
+                },
+                .latched_err => {
                     slot.state.noteLastError(slot.ev_val);
                     return true;
-                }
+                },
+                .none => {},
             }
             if (slot.timed_out) noteError(null, "the Metal 4 command buffer timed out");
             return slot.timed_out;
@@ -4372,7 +4479,7 @@ pub const Committed = struct {
     pub fn waitDone(c: Committed) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_waitDone", @TypeOf(waitDone), .{c});
         if (c.m4) |slot| {
-            if (!slot.timed_out) slot.timed_out = !slot.state.waitEvent(slot.ev_val, slot.fb, m4_wait_timeout_ms);
+            if (!slot.timed_out) slot.timed_out = !slot.state.waitEvent(slot.ev_val, slot.feedbackBox(), m4_wait_timeout_ms);
             return;
         }
         send(void, c.cmd, "waitUntilCompleted", .{});
@@ -4394,7 +4501,7 @@ pub const Committed = struct {
     pub fn gpuSpan(c: Committed) [2]f64 {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_gpuSpan", @TypeOf(gpuSpan), .{c});
         if (c.m4) |slot| {
-            if (slot.fb) |box| {
+            if (slot.feedbackBox()) |box| {
                 if (box.ready.load(.acquire)) return .{ box.start_s, box.end_s };
             }
             return .{ 0, 0 };
@@ -4405,7 +4512,7 @@ pub const Committed = struct {
     /// Number of Metal 4 dispatches dropped due to `MTL4CounterHeap` saturation or OOM on this pass.
     pub fn droppedDispatches(c: Committed) u32 {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_droppedDispatches", @TypeOf(droppedDispatches), .{c});
-        if (c.m4) |slot| return slot.dropped_dispatches;
+        if (c.m4) |slot| return slot.droppedDispatches();
         return 0;
     }
 
@@ -4414,16 +4521,20 @@ pub const Committed = struct {
     /// `MTLDevice.sampleTimestamps:gpuTimestamp:` calibration (or back-anchors to `span[1]`) so queued CBs
     /// waiting on fences never shift backward onto prior CBs. Call after GPU completion and before `release()`.
     pub fn emitDispatchTimeline(c: Committed, span: [2]f64, phase: u8) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_emitDispatchTimeline", @TypeOf(emitDispatchTimeline), .{c, span, phase});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_emitDispatchTimeline", @TypeOf(emitDispatchTimeline), .{ c, span, phase });
         c.emitDispatchTimelineWithPhase(span, phase, .{});
     }
 
     pub fn emitDispatchTimelineWithPhase(c: Committed, span: [2]f64, phase: u8, pass_phase: timeline.PassPhase) void {
-        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_emitDispatchTimelineWithPhase", @TypeOf(emitDispatchTimelineWithPhase), .{c, span, phase, pass_phase});
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_emitDispatchTimelineWithPhase", @TypeOf(emitDispatchTimelineWithPhase), .{ c, span, phase, pass_phase });
         const slot = c.m4 orelse return;
         if (slot.timed_out or slot.dispatches.items.len == 0) return;
         if (!std.math.isFinite(span[0]) or !std.math.isFinite(span[1]) or span[0] <= 0 or span[1] < span[0] or span[1] >= 1e10) return;
-        const count: usize = slot.ts_next;
+        const timing = switch (slot.timing) {
+            .off => return,
+            .active => |a| a,
+        };
+        const count: usize = timing.next;
         if (count < 2) return;
 
         const pool = objc_autoreleasePoolPush();
@@ -4478,7 +4589,7 @@ pub const Committed = struct {
                 pass_phase,
                 rec.pso_id,
                 rec.dag_level,
-                slot.ts_gran,
+                timing.gran,
                 .{ rec.grid.x, rec.grid.y, rec.grid.z },
                 .{ rec.group.x, rec.group.y, rec.group.z },
                 rec.groups,
@@ -4518,7 +4629,7 @@ pub const Committed = struct {
     pub fn setTestFeedbackError(c: Committed, msg: []const u8) void {
         if (comptime !build_options.test_seams) @compileError("test-only");
         const slot = c.m4 orelse return;
-        const box = slot.fb orelse return;
+        const box = slot.feedbackBox() orelse return;
         if (!box.waitReady(5000 * std.time.ns_per_ms)) return;
         box.start_s = 0;
         box.end_s = 0;
@@ -4592,7 +4703,7 @@ pub fn runBindTelemetrySelfTest() u32 {
         .param_ptr = &dummy_param,
         .param_addr = 0,
         .param_cap = 16,
-        .serial = true,
+        .ordering = .{ .serial = .{} },
         .state = &dummy_state,
     };
     defer slot.bind_recs.deinit(std.heap.c_allocator);
@@ -5159,7 +5270,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
             try t.expectEqual((ev % 2) == 0, isolated.feedbackHadError(ev));
         }
 
-        // Verify idempotent failed_latched, F5 hasTiming() == false on timed-out profiled slots,
+        // Verify idempotent fb_state error latching, F5 hasTiming() == false on timed-out profiled slots,
         // and out-of-order `c2.release()` never clobbering `c1.failed()`.
         var fake_box: FeedbackBox = .{ .state = isolated };
         var fake_slot: M4Slot = .{
@@ -5172,8 +5283,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
             .param_cap = 0,
             .ev_val = 7,
             .timed_out = false,
-            .has_err_fb = false,
-            .fb = &fake_box,
+            .fb_state = .{ .armed = &fake_box },
             .state = isolated,
         };
         const fake_cmd: Committed = .{ .cmd = null, .m4 = &fake_slot };
@@ -5182,10 +5292,8 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         try t.expect(!fake_cmd.hasTiming());
         try t.expect(fake_cmd.failed());
         try t.expect(fake_cmd.failed()); // non-destructive / idempotent
-        fake_slot.fb = null;
         fake_slot.timed_out = false;
-        fake_slot.failed_latched = false;
-        fake_slot.has_err_fb = true;
+        fake_slot.fb_state = .err_fb;
         fake_slot.ev_val = 9;
         isolated.done_event.setSignaledValue(10);
         isolated.recordErrorSlice(9, "discardOpenPass error survives to waitUpto");
@@ -5195,7 +5303,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         const c2_slot = isolated.acquireSlot();
         send(void, c2_slot.cmd, "endCommandBuffer", .{});
         c2_slot.ev_val = 10;
-        c2_slot.has_err_fb = true;
+        c2_slot.fb_state = .err_fb;
         const c2_cmd: Committed = .{ .cmd = c2_slot.cmd, .m4 = c2_slot };
         c2_cmd.release();
         try t.expect(fake_cmd.failed()); // simulates discardOpenPass check
@@ -5218,7 +5326,7 @@ test "Metal backend honors SUSHI_METAL4, runs multi-commit timing feedback witho
         const entry12 = isolated.waitFeedback(12, 2 * std.time.ns_per_s);
         w_thr.join();
         try t.expectEqual(@as(u64, (12 << 1) | 1), entry12);
-        fake_slot.failed_latched = false;
+        fake_slot.fb_state = .err_fb;
         fake_slot.ev_val = 12;
         isolated.done_event.setSignaledValue(13);
         try t.expect(fake_cmd.failed());
@@ -5434,7 +5542,7 @@ test "Metal 4 feedback without an event recovers the queue and quarantines late 
     send(void, slot.cmd, "endCommandBuffer", .{});
     old.ev_val = 1;
     slot.ev_val = 1;
-    slot.has_err_fb = true;
+    slot.fb_state = .err_fb;
     const fault = "Insufficient Memory [IOGPU:8]";
     old.recordErrorSlice(1, fault);
     old.recordErrorSlice(2, "cancelled");
@@ -5484,7 +5592,7 @@ test "Metal 4 feedback without an event recovers the queue and quarantines late 
     timed.ev_val = state.ev_val;
     const box = try std.heap.c_allocator.create(FeedbackBox);
     box.* = .{ .state = state, .ev_val = timed.ev_val };
-    timed.fb = box;
+    timed.fb_state = .{ .armed = box };
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const domain = send(id, objc_getClass("NSString"), "stringWithUTF8String:", .{@as([*:0]const u8, "MTLCommandBufferErrorDomain")});
@@ -5774,8 +5882,7 @@ test "metal: MTL4CounterHeap shares capacity across live slots and resets on reu
     try t.expect(first.offset() + m4_counter_heap_chunk <= tail.offset());
     try t.expectEqual(0, m4_counter_heap_chunk % 2);
     try t.expectEqual(4096, m4_heap_size);
-    last.ts_next = 2;
-    last.dropped_dispatches = 1;
+    last.timing = .{ .active = .{ .gran = 0, .next = 2, .dropped = 1 } };
     state.recycleSlot(last);
     live -= 1;
     const reused = state.acquireSlot();
@@ -5784,8 +5891,8 @@ test "metal: MTL4CounterHeap shares capacity across live slots and resets on reu
     try t.expectEqual(last, reused);
     try t.expectEqual(0, reused.counter_chunks.items.len);
     try t.expectEqual(tail, reused.ensureCounterHeapChunk(0).?);
-    try t.expectEqual(0, reused.ts_next);
-    try t.expectEqual(0, reused.dropped_dispatches);
+    try t.expectEqual(@as(u32, 0), reused.timingNext());
+    try t.expectEqual(@as(u32, 0), reused.droppedDispatches());
 }
 
 test "Pass opened on one thread commits and discards safely on another thread without cross-thread autorelease crash" {
@@ -6339,4 +6446,120 @@ test "metal: pipelineOf rejects unspecialized function_constant kernel with erro
     // Optional function constant specializes cleanly even with 0 supplied constants.
     const opt_pipe = try dev.pipelineOf(lib, "fc_opt_probe");
     defer opt_pipe.release();
+}
+
+test "metal: M4Slot fb_state, timing, ordering, BufferSlot, and Pass.backendView pure-CPU transitions" {
+    const t = std.testing;
+    defer setError("");
+
+    // 1. C-ABI Pass layout invariant (5 pointer-sized fields, unchanged across 18 metal_Pass_* exports).
+    comptime {
+        std.debug.assert(@sizeOf(Pass) == 5 * @sizeOf(usize));
+        const names = @typeInfo(Pass).@"struct".field_names;
+        std.debug.assert(names.len == 5);
+        std.debug.assert(std.mem.eql(u8, names[0], "cmd"));
+        std.debug.assert(std.mem.eql(u8, names[1], "encoder"));
+        std.debug.assert(std.mem.eql(u8, names[2], "rec"));
+        std.debug.assert(std.mem.eql(u8, names[3], "m4"));
+        std.debug.assert(std.mem.eql(u8, names[4], "queue"));
+    }
+
+    // 2. BufferSlot bounds (`0..max_buffer_slots-1` accepted; `>= max_buffer_slots` rejected).
+    try t.expectEqual(@as(?BufferSlot, 0), tryBufferSlot(0));
+    try t.expectEqual(@as(?BufferSlot, @intCast(max_buffer_slots - 1)), tryBufferSlot(max_buffer_slots - 1));
+    try t.expectEqual(@as(?BufferSlot, null), tryBufferSlot(max_buffer_slots));
+    try t.expectEqual(@as(?BufferSlot, null), tryBufferSlot(32));
+    try t.expectEqual(@as(?BufferSlot, null), tryBufferSlot(128));
+
+    // 3. M4Slot.Ordering transitions: concurrent never requests barriers; serial requests barriers on dispatch #2+.
+    var state: M4State = .{
+        .dev_raw = null,
+        .queue = null,
+        .done_event = .{ .raw = null },
+        .touch_alloc = null,
+        .touch_cb = null,
+    };
+    defer for (&state.errors) |*slot_err| {
+        if (slot_err.*) |s| {
+            std.heap.c_allocator.free(s);
+            slot_err.* = null;
+        }
+    };
+    var dummy_param: [16]u8 = @splat(0);
+    var slot: M4Slot = .{
+        .allocator = null,
+        .cmd = null,
+        .arg_table = null,
+        .param_buf = null,
+        .param_ptr = &dummy_param,
+        .param_addr = 0,
+        .param_cap = 16,
+        .state = &state,
+    };
+    try t.expect(!slot.noteDispatchNeedBarrier());
+    try t.expect(!slot.noteDispatchNeedBarrier());
+    slot.ordering = .{ .serial = .{} };
+    try t.expect(!slot.noteDispatchNeedBarrier());
+    try t.expect(slot.noteDispatchNeedBarrier());
+    try t.expect(slot.noteDispatchNeedBarrier());
+
+    // 4. M4Slot.Timing transitions (.off vs .active).
+    const cmd: Committed = .{ .cmd = null, .m4 = &slot };
+    try t.expectEqual(@as(u32, 0), slot.timingNext());
+    try t.expectEqual(@as(u32, 0), cmd.droppedDispatches());
+    slot.timing = .{ .active = .{ .gran = 1, .next = 6, .dropped = 2 } };
+    try t.expectEqual(@as(u32, 6), slot.timingNext());
+    try t.expectEqual(@as(u32, 2), cmd.droppedDispatches());
+    slot.timing = .off;
+    try t.expectEqual(@as(u32, 0), slot.timingNext());
+    try t.expectEqual(@as(u32, 0), cmd.droppedDispatches());
+
+    // 5. M4Slot.FeedbackState transitions (.none -> .armed -> release -> .err_fb -> .latched_err).
+    try t.expect(!cmd.hasTiming());
+    try t.expect(!cmd.hadFeedbackError());
+    try t.expect(!cmd.failed());
+
+    const box = try std.heap.c_allocator.create(FeedbackBox);
+    box.* = .{ .state = &state, .ev_val = 5, .start_s = 1.25, .end_s = 2.5, .had_error = true };
+    const fault_msg = "pure-cpu armed feedback fault";
+    @memcpy(box.err_buf[0..fault_msg.len], fault_msg);
+    box.err_len = fault_msg.len;
+    box.ready.store(true, .release);
+    slot.ev_val = 5;
+    slot.fb_state = .{ .armed = box };
+    try t.expect(cmd.hasTiming());
+    try t.expect(cmd.hadFeedbackError());
+    try t.expectEqual([2]f64{ 1.25, 2.5 }, cmd.gpuSpan());
+    try t.expect(cmd.failed());
+    try t.expect(cmd.failed()); // idempotent; box remains owned until releaseFeedback()
+    try t.expectEqualStrings(fault_msg, lastError());
+    slot.timed_out = true;
+    try t.expect(!cmd.hasTiming());
+    slot.timed_out = false;
+    slot.releaseFeedback();
+    try t.expect(slot.fb_state == .none);
+    try t.expect(!cmd.hasTiming());
+
+    // `.err_fb` latches to `.latched_err` on first observed fault and survives subsequent ring overwrite.
+    slot.ev_val = 11;
+    slot.fb_state = .err_fb;
+    state.recordErrorSlice(11, "ring fault 11");
+    state.noteFeedbackDone(11, true);
+    try t.expect(cmd.failed());
+    try t.expect(slot.fb_state == .latched_err);
+    try t.expectEqualStrings("ring fault 11", lastError());
+    // Overwrite ring entry with a newer healthy event; `.latched_err` must stay latched!
+    state.noteFeedbackDone(11 + M4State.fb_ring_len, false);
+    try t.expect(cmd.failed());
+
+    // 6. Pass.backendView() dispatch precedence: recorder > metal4 > metal3.
+    var rec: Recorder = .{};
+    const p_m3: Pass = .{ .cmd = null, .encoder = null };
+    const p_m4: Pass = .{ .cmd = null, .encoder = null, .m4 = &slot };
+    const p_rec_m3: Pass = .{ .cmd = null, .encoder = null, .rec = &rec };
+    const p_rec_m4: Pass = .{ .cmd = null, .encoder = null, .rec = &rec, .m4 = &slot };
+    try t.expect(p_m3.backendView() == .metal3);
+    try t.expectEqual(&slot, p_m4.backendView().metal4);
+    try t.expectEqual(&rec, p_rec_m3.backendView().recorder);
+    try t.expectEqual(&rec, p_rec_m4.backendView().recorder);
 }
