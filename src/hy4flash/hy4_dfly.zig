@@ -1051,7 +1051,7 @@ pub const Drafter = struct {
                 try fwd.absorbValueGatedRows(&ol, u, gate_all, ly.attn, ly.geometry)
             else
                 try ol.concat(gated_parts[0..n], 0);
-            const attn_out = try fwd.output(&ol, gated, ly.attn, ly.geometry, null);
+            const attn_out = try fwd.outputLocal(&ol, gated, ly.attn, ly.geometry, null);
             const post = try addRms(&ol, x, attn_out, ly.post_norm, dfly_eps, true, 0, 0);
             const ffn = try fwd.swiglu(&ol, post.norm, ly.mlp, null);
             if (li + 1 < self.layers.len) {

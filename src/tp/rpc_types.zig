@@ -958,6 +958,8 @@ pub const CoolerFollowerOps = struct {
     warmup: *const fn (*anyopaque) anyerror!void,
     reset_cache: *const fn (*anyopaque) anyerror!void,
     run_tokens: *const fn (*anyopaque, u64, []const u32, u32) anyerror!void,
+    verify_tokens: ?*const fn (*anyopaque, u64, []const u32, u32) anyerror!void = null,
+    run_rows: ?*const fn (*anyopaque, []const ForwardRowSeg) anyerror!void = null,
     drop_req: *const fn (*anyopaque, u64) void,
     begin_group: ?*const fn (*anyopaque, u64, []const u32) anyerror!void = null,
     finish_group: ?*const fn (*anyopaque, u64, u32) anyerror!void = null,
@@ -986,7 +988,8 @@ pub const CoolerFollower = struct {
         self.active_reqs.deinit(self.gpa);
     }
 
-    pub fn onWarm(self: *CoolerFollower, _: bool) !void {
+    pub fn onWarm(self: *CoolerFollower, stop_on_warm: bool) !void {
+        if (stop_on_warm) return;
         try self.ops.warmup(self.ctx);
     }
 
@@ -1019,7 +1022,11 @@ pub const CoolerFollower = struct {
         const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
         try self.open_verify.put(self.gpa, rid, .{ .mark_pos = pos, .rows = n_u32 });
         errdefer _ = self.open_verify.remove(rid);
-        try self.ops.run_tokens(self.ctx, rid, ids, pos);
+        if (self.ops.verify_tokens) |vcb| {
+            try vcb(self.ctx, rid, ids, pos);
+        } else {
+            try self.ops.run_tokens(self.ctx, rid, ids, pos);
+        }
         entry.value_ptr.* = next_pos;
     }
 
@@ -1068,6 +1075,38 @@ pub const CoolerFollower = struct {
     pub fn onForwardRows(self: *CoolerFollower, _: Header, payload: []const u32) !void {
         if (payload.len < 1) return error.SushiTpInvalidPayload;
         const count: usize = payload[0];
+        if (self.ops.run_rows) |run_rows_cb| {
+            if (count > (payload.len - 1) / 4) return error.SushiTpInvalidPayload;
+            var stack_segs: [64]ForwardRowSeg = undefined;
+            const heap_segs = if (count > stack_segs.len) try self.gpa.alloc(ForwardRowSeg, count) else null;
+            defer if (heap_segs) |hs| self.gpa.free(hs);
+            const segs = if (heap_segs) |hs| hs else stack_segs[0..count];
+            var at: usize = 1;
+            for (0..count) |i| {
+                if (payload.len - at < 3) return error.SushiTpInvalidPayload;
+                const rid = unpackU64(.{ payload[at], payload[at + 1] });
+                const n_ids: usize = payload[at + 2];
+                at += 3;
+                const n_u32 = std.math.cast(u32, n_ids) orelse return error.SushiTpInvalidPayload;
+                if (n_u32 == 0 or payload.len - at < n_ids) return error.SushiTpInvalidPayload;
+                segs[i] = .{ .rid = TpReqId.fromU64(rid), .ids = payload[at..][0..n_ids] };
+                at += n_ids;
+            }
+            if (at != payload.len) return error.SushiTpInvalidPayload;
+            for (segs) |sg| {
+                const entry = try self.active_reqs.getOrPut(self.gpa, sg.rid.toU64());
+                if (!entry.found_existing) entry.value_ptr.* = 0;
+                const n_u32: u32 = @intCast(sg.ids.len);
+                _ = std.math.add(u32, entry.value_ptr.*, n_u32) catch return error.SushiTpInvalidPayload;
+            }
+            try run_rows_cb(self.ctx, segs);
+            for (segs) |sg| {
+                if (self.active_reqs.getPtr(sg.rid.toU64())) |pos_ptr| {
+                    pos_ptr.* = std.math.add(u32, pos_ptr.*, @intCast(sg.ids.len)) catch return error.SushiTpInvalidPayload;
+                }
+            }
+            return;
+        }
         var at: usize = 1;
         for (0..count) |_| {
             if (payload.len - at < 3) return error.SushiTpInvalidPayload;

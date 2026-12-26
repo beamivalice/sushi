@@ -6,6 +6,7 @@ const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
 const census = @import("hy4_census.zig");
+const hy4_tp = @import("hy4_tp.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const catalog_loader = @import("../arch/catalog_loader.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -36,6 +37,41 @@ pub fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
         return 0;
     }
     return entry.nbytes;
+}
+
+pub fn isFollowerConfig(config: *const ModelConfig) bool {
+    const rs = hy4_tp.resolvedRankSizeOrSingle(config);
+    return rs.size > 1 and rs.rank > 0;
+}
+
+/// Whether `key` is a TP-sharded tensor whose per-rank resident footprint scales by `1 / tp_size`.
+pub fn isTpShardedKey(c: *const @import("hy4_config.zig").Config, key: []const u8) bool {
+    const entry = census.roleOf(c, key) catch return false;
+    return switch (entry.role) {
+        .routed_experts, .dense_ffn, .shared_experts => true,
+        .attention => std.mem.indexOf(u8, key, ".self_attn.q_b_proj.") != null or
+            std.mem.indexOf(u8, key, ".self_attn.kv_b_proj.") != null or
+            std.mem.indexOf(u8, key, ".self_attn.linear_gate.") != null or
+            std.mem.indexOf(u8, key, ".self_attn.o_proj.") != null or
+            std.mem.endsWith(u8, key, ".self_attn.learnable_sink_param"),
+        else => false,
+    };
+}
+
+/// Whether `key` is kept on this TP rank's load: skips `lm_head`, `dfly2`, and `vision` on TP followers
+/// (`head_locality = .rank0_local`, `drafter_locality = .rank0_local`).
+pub fn keptForConfig(config: *const ModelConfig, load_vision: bool, mtp: bool, key: []const u8) !bool {
+    const c = @import("hy4_config.zig").ofPtr(config) orelse return error.InvalidModelConfig;
+    if (std.mem.startsWith(u8, key, @import("sushi_trellis").group_layout.pad_prefix)) return false;
+    const role = (try census.roleOf(c, key)).role;
+    if (isFollowerConfig(config)) {
+        return switch (role) {
+            .engram_table, .lm_head, .dfly2, .vision => false,
+            .routed_experts => !config.expert_streaming,
+            else => true,
+        };
+    }
+    return Loader.keptWith(c, config.expert_streaming, load_vision and config.has_vision, mtp, key);
 }
 
 const CatalogSpec = struct {
@@ -70,6 +106,11 @@ const CatalogSpec = struct {
     pub fn isTransientEntry(entry: *const catalog_mod.TensorEntry, config: *const ModelConfig) bool {
         if (decodedAtLoad(entry.name) != null) return true;
         if (!config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
+        if (hy4_tp.resolvedRankSizeOrSingle(config).size > 1) {
+            if (ownConfig(config)) |c| {
+                if (isTpShardedKey(c, entry.name)) return true;
+            }
+        }
         return false;
     }
 
@@ -90,20 +131,161 @@ const Loader = catalog_loader.CatalogLoader(CatalogSpec);
 
 pub const kept = Loader.kept;
 pub const keptWith = Loader.keptWith;
-pub const catalogResidentSplit = Loader.catalogResidentSplit;
-pub const streamedSplitFromCatalog = Loader.streamedSplitFromCatalog;
-pub const streamedSplit = Loader.streamedSplit;
-pub const residentLoadBytesFromCatalog = Loader.residentLoadBytesFromCatalog;
-pub const residentLoadBytes = Loader.residentLoadBytes;
+
+fn scanTpSplit(
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+    streamed: bool,
+    want_vision: bool,
+    want_mtp: bool,
+    log_unknown: bool,
+) !Loader.SplitResult {
+    const c = CatalogSpec.ownConfig(config) orelse return error.InvalidModelConfig;
+    const rs = try hy4_tp.resolvedRankSize(config);
+    const tp_size: u64 = @max(1, rs.size);
+    const follower = rs.size > 1 and rs.rank > 0;
+    const pad_prefix = @import("sushi_trellis").group_layout.pad_prefix;
+    var trunk_bytes: u64 = 0;
+    var mtp_bytes: u64 = 0;
+    var vision_bytes: u64 = 0;
+    var embed_bank = false;
+    var unknown: usize = 0;
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            const key = entry.name;
+            if (std.mem.startsWith(u8, key, pad_prefix)) continue;
+            const role = (census.roleOf(c, key) catch |err| {
+                if (!log_unknown) return err;
+                log.err(CatalogSpec.log_name ++ ": the pack holds {s}, a tensor the release does not ship\n", .{key});
+                unknown += 1;
+                continue;
+            }).role;
+            if (follower and (role == .lm_head or role == .dfly2 or role == .vision)) continue;
+            const dst: ?*u64 = switch (role) {
+                .engram_table => null,
+                .routed_experts => if (!streamed) &trunk_bytes else null,
+                .vision => if (want_vision) &vision_bytes else null,
+                .dfly2 => if (want_mtp) &mtp_bytes else null,
+                else => &trunk_bytes,
+            };
+            const out = dst orelse continue;
+            if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) embed_bank = true;
+            var held = try entryHeldBytes(entry);
+            if (tp_size > 1 and isTpShardedKey(c, key)) held = (held + tp_size - 1) / tp_size;
+            out.* +|= held;
+        }
+    }
+    if (matched_shards == 0) return error.NoWeightFiles;
+    if (unknown > 0) return CatalogSpec.UnknownErr;
+    return .{
+        .split = .{ .trunk = trunk_bytes, .mtp = mtp_bytes, .vision = vision_bytes },
+        .embed_bank = embed_bank,
+    };
+}
+
+pub fn catalogResidentSplit(
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+    streamed: bool,
+    want_vision: bool,
+    mtp_on: bool,
+    log_unknown: bool,
+) !?model_weights.ResidentSplit {
+    if ((try hy4_tp.resolvedRankSize(config)).size <= 1) {
+        return Loader.catalogResidentSplit(allocator, catalog, config, streamed, want_vision, mtp_on, log_unknown);
+    }
+    const c = CatalogSpec.ownConfig(config) orelse return error.InvalidModelConfig;
+    const res = try scanTpSplit(catalog, config, streamed, want_vision, mtp_on and CatalogSpec.hasMtpConfig(c), false);
+    var split = res.split;
+    split.trunk +|= CatalogSpec.embedCacheBytes(config, res.embed_bank);
+    return split;
+}
+
+pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model_weights.ResidentSplit {
+    if ((try hy4_tp.resolvedRankSize(config)).size <= 1) return Loader.streamedSplitFromCatalog(catalog, config);
+    const c = CatalogSpec.ownConfig(config) orelse return error.InvalidModelConfig;
+    const res = try scanTpSplit(catalog, config, true, config.has_vision, CatalogSpec.hasMtpConfig(c), true);
+    return .{
+        .trunk = res.split.trunk +| CatalogSpec.embedCacheBytes(config, res.embed_bank),
+        .mtp = res.split.mtp,
+        .vision = res.split.vision,
+    };
+}
+
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model_weights.ResidentSplit {
+    return catalog_loader.withCatalog(io, allocator, model_dir, config, streamedSplitFromCatalog);
+}
+
+pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
+    if ((try hy4_tp.resolvedRankSize(config)).size <= 1) return Loader.residentLoadBytesFromCatalog(catalog, config, load_vision, mtp_on);
+    const c = CatalogSpec.ownConfig(config) orelse return error.InvalidModelConfig;
+    const res = try scanTpSplit(
+        catalog,
+        config,
+        config.expert_streaming,
+        load_vision and config.has_vision,
+        mtp_on and CatalogSpec.hasMtpConfig(c),
+        true,
+    );
+    return res.split.trunk +| res.split.mtp +| res.split.vision +| CatalogSpec.embedCacheBytes(config, res.embed_bank);
+}
+
+pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
+    const Ctx = struct { config: *const ModelConfig, load_vision: bool, mtp_on: bool };
+    return try catalog_loader.withCatalog(io, allocator, model_dir, Ctx{ .config = config, .load_vision = load_vision, .mtp_on = mtp_on }, struct {
+        fn run(cat: *const CheckpointCatalog, ctx: Ctx) !u64 {
+            return residentLoadBytesFromCatalog(cat, ctx.config, ctx.load_vision, ctx.mtp_on);
+        }
+    }.run);
+}
+
 pub const shipsHeadFromCatalog = Loader.shipsHeadFromCatalog;
 pub const shipsHead = Loader.shipsHead;
 
 pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model_weights.Weights {
-    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weightsFromCatalog(allocator, catalog, config, load_vision);
+    if (!isFollowerConfig(config)) {
+        return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weightsFromCatalog(allocator, catalog, config, load_vision);
+    }
+    const weights_where = @import("../weights_where.zig");
+    const Keep = struct {
+        config: *const ModelConfig,
+        unknown: usize = 0,
+    };
+    const helpers = struct {
+        fn keeps(key: []const u8, k: *Keep) bool {
+            return keptForConfig(k.config, false, false, key) catch {
+                log.err(CatalogSpec.log_name ++ ": the pack holds {s}, a tensor the release does not ship\n", .{key});
+                k.unknown += 1;
+                return false;
+            };
+        }
+        fn isTransient(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
+            return CatalogSpec.isTransientEntry(entry, k.config);
+        }
+    };
+    var k: Keep = .{ .config = config };
+    var w = try weights_where.loadWhereFromCatalogWithTransient(CatalogSpec.load_tag, allocator, catalog, &k, helpers.keeps, helpers.isTransient);
+    errdefer w.deinit();
+    if (k.unknown > 0) return CatalogSpec.UnknownErr;
+    return w;
 }
 
 pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
-    return @import("../arch/cooler_kit.zig").CatalogWeights(CatalogSpec).weights(io, allocator, model_dir, config, load_vision);
+    const Ctx = struct { allocator: std.mem.Allocator, config: *const ModelConfig, load_vision: bool };
+    return try catalog_loader.withCatalog(io, allocator, model_dir, Ctx{
+        .allocator = allocator,
+        .config = config,
+        .load_vision = load_vision,
+    }, struct {
+        fn run(cat: *const CheckpointCatalog, ctx: Ctx) !model_weights.Weights {
+            return weightsFromCatalog(ctx.allocator, cat, ctx.config, ctx.load_vision);
+        }
+    }.run);
 }
 
 pub const canonical_vision_weight = "vit.embeddings.patch_embedding.weight";
@@ -547,4 +729,72 @@ test "hy4 load: V3-16 entryHeldBytes rejects overflow and zero dimensions on kv_
     other.name = "model.layers.0.self_attn.q_a_proj.weight";
     other.nbytes = 4096;
     try t.expectEqual(@as(u64, 4096), try entryHeldBytes(&other));
+}
+
+test "hy4 load: TP follower skips lm_head, dfly2, and vision while identifying sharded vs replicated tensors" {
+    const t = std.testing;
+    const hy4_cfg = @import("hy4_config.zig");
+    const c = try hy4_cfg.parseText(hy4_cfg.release_config);
+    var mc: ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .hidden_size = c.dim,
+        .num_hidden_layers = c.layers,
+        .vocab_size = c.vocab,
+        .has_vision = true,
+        .stream_mtp_head = true,
+        .expert_streaming = false,
+        .tp = .{ .rank = 0, .size = 2 },
+    };
+    hy4_cfg.set(&mc, c);
+
+    // Rank 0 keeps lm_head, dfly2, vision, routed experts, and trunk.
+    try t.expect(!isFollowerConfig(&mc));
+    try t.expect(try keptForConfig(&mc, true, true, "lm_head.trellis"));
+    try t.expect(try keptForConfig(&mc, true, true, "model.dfly_layers.0.self_attn.q_a_proj.trellis"));
+    try t.expect(try keptForConfig(&mc, true, true, canonical_vision_weight));
+    try t.expect(try keptForConfig(&mc, true, true, "model.layers.1.mlp.switch_mlp.gate_proj.g0.trellis_pm"));
+
+    // Rank 1 (follower) skips lm_head, dfly2, and vision, while keeping trunk & routed experts.
+    mc.tp.rank = 1;
+    try t.expect(isFollowerConfig(&mc));
+    try t.expect(!(try keptForConfig(&mc, true, true, "lm_head.trellis")));
+    try t.expect(!(try keptForConfig(&mc, true, true, "lm_head.weight")));
+    try t.expect(!(try keptForConfig(&mc, true, true, "model.dfly_layers.0.self_attn.q_a_proj.trellis")));
+    try t.expect(!(try keptForConfig(&mc, true, true, canonical_vision_weight)));
+    try t.expect(try keptForConfig(&mc, true, true, "model.embed_tokens.trellis"));
+    try t.expect(try keptForConfig(&mc, true, true, "model.layers.1.self_attn.q_b_proj.trellis"));
+    try t.expect(try keptForConfig(&mc, true, true, "model.layers.1.mlp.switch_mlp.gate_proj.g0.trellis_pm"));
+
+    // Sharded vs replicated classification matches hy4_weights.resolveLayer.
+    try t.expect(isTpShardedKey(&c, "model.layers.1.self_attn.q_b_proj.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.self_attn.kv_b_proj.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.self_attn.linear_gate.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.self_attn.o_proj.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.self_attn.learnable_sink_param"));
+    try t.expect(isTpShardedKey(&c, "model.layers.0.mlp.gate_proj.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.mlp.shared_experts.down_proj.trellis"));
+    try t.expect(isTpShardedKey(&c, "model.layers.1.mlp.switch_mlp.gate_proj.g0.trellis_pm"));
+    try t.expect(!isTpShardedKey(&c, "model.layers.1.self_attn.q_a_proj.trellis"));
+    try t.expect(!isTpShardedKey(&c, "model.layers.1.self_attn.kv_a_proj_with_mqa.weight"));
+    try t.expect(!isTpShardedKey(&c, "model.layers.1.mlp.routed_expert_down_proj.trellis"));
+    try t.expect(!isTpShardedKey(&c, "model.layers.1.mlp.routed_expert_up_proj.trellis"));
+    try t.expect(!isTpShardedKey(&c, "model.layers.1.mlp.gate.weight"));
+
+    // Launching with `config.tp.size = null` and `--ibv-devices` resolves TP2 cleanly via `resolveRankSize`.
+    var mc_ibv = mc;
+    mc_ibv.tp = .{ .rank = null, .size = null, .ibv_devices = "[[null,\"rdma_en2\"],[\"rdma_en2\",null]]" };
+    const sh0 = (try hy4_tp.activeShard(&c, &mc_ibv)).?;
+    try t.expectEqual(@as(u32, 0), sh0.rank);
+    try t.expectEqual(@as(u32, 16), sh0.localSparseHeads());
+    try t.expectEqual(@as(u32, 32), sh0.localSlidingHeads());
+    try t.expectEqual(@as(u32, 256), sh0.localExperts());
+    try t.expect(!isFollowerConfig(&mc_ibv));
+    mc_ibv.tp.rank = 1;
+    const sh1 = (try hy4_tp.activeShard(&c, &mc_ibv)).?;
+    try t.expectEqual(@as(u32, 1), sh1.rank);
+    try t.expectEqual(@as(u32, 256), sh1.expert_lo);
+    try t.expectEqual(@as(u32, 512), sh1.expert_hi);
+    try t.expect(isFollowerConfig(&mc_ibv));
+    try t.expect(!(try keptForConfig(&mc_ibv, true, true, "lm_head.trellis")));
+    try t.expect(!(try keptForConfig(&mc_ibv, true, true, "model.dfly_layers.0.self_attn.q_a_proj.trellis")));
 }

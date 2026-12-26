@@ -70,8 +70,36 @@ pub const State = struct {
     own_run: ?hy4_model.Model.Lent = null,
     /// Per-model grouped decode cost/gate/calibration state (`group_spec_policy`).
     group_sched: group_spec_policy.GroupSchedState = .{},
+    /// Per-request TP follower state keyed by leader `rid` (`arch.hy4FollowerOps`).
+    follower_reqs: std.AutoHashMapUnmanaged(u64, FollowerReq) = .empty,
 
     pub const Verify = hy4_model.Verify;
+
+    pub const FollowerReq = struct {
+        req: *hy4_model.Request,
+        mark: ?hy4_kv.Mark = null,
+        verify_ids: std.ArrayList(u32) = .empty,
+
+        pub fn deinit(self: *FollowerReq, m: ?*hy4_model.Model, allocator: std.mem.Allocator) void {
+            if (self.mark) |*mk| {
+                if (m) |model| {
+                    const lent = model.lend(self.req);
+                    defer lent.end();
+                    model.dropMark(mk);
+                }
+                self.mark = null;
+            }
+            self.verify_ids.deinit(allocator);
+            self.req.deinit();
+            allocator.destroy(self.req);
+        }
+    };
+
+    pub fn clearFollowerReqs(self: *State, allocator: std.mem.Allocator) void {
+        var it = self.follower_reqs.valueIterator();
+        while (it.next()) |fr| fr.deinit(self.model, allocator);
+        self.follower_reqs.clearRetainingCapacity();
+    }
 
     /// Whether a served request may draft: DFly2.1 rolls the model back to the verify's mark itself.
     pub fn specRollsBack(self: *const State) bool {
@@ -80,6 +108,8 @@ pub const State = struct {
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         dropVerify(self, false);
+        self.clearFollowerReqs(allocator);
+        self.follower_reqs.deinit(allocator);
         if (self.ubench_mark) |*mk| {
             if (self.model) |m| m.dropMark(mk);
             self.ubench_mark = null;

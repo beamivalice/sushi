@@ -429,8 +429,20 @@ pub const Model = struct {
     /// Optional override for `lmHead`'s `lm_head_nax` flag (null = false, preserving solo 1-row bits).
     /// Callers may opt unseeded non-greedy joined ticks (`> 8` rows) into `lm_head_nax = true` via `pushRowsLmHeadNax`.
     rows_lm_head_nax: ?bool = null,
+    /// Active TP shard geometry when distributed (`size > 1`), else null.
+    tp_shard: ?@import("hy4_forward_types.zig").TpShard = null,
+    /// Global-to-local routed expert map `[E]` int32 (`e - expert_lo` in-range, `local_experts` sentinel outside).
+    tp_expert_map: ?Arr = null,
 
     pub const Seat = arch_seats.Seat(Request);
+
+    pub fn hasLmHead(self: *const Model) bool {
+        return self.lm_head_stq != null or self.lm_head.ctx != null;
+    }
+
+    pub fn isFollower(self: *const Model) bool {
+        return if (self.tp_shard) |sh| sh.isFollower() else false;
+    }
 
     pub fn loadCtx(self: *Model) hy4_weights.LoadCtx {
         return .{
@@ -444,6 +456,7 @@ pub const Model = struct {
             .stq_decoded_bytes = &self.stq_decoded_bytes,
             .decode_eye = &self.decode_eye,
             .decode_eye_dim = &self.decode_eye_dim,
+            .tp_shard = self.tp_shard,
         };
     }
 
@@ -477,6 +490,9 @@ pub const Model = struct {
             .prefetch_n = self.prefetch_n,
             .prefetch_m = self.prefetch_m,
             .tap = self.tap,
+            .tp_expert_map = self.tp_expert_map,
+            .tp_expert_lo = if (self.tp_shard) |sh| sh.expert_lo else 0,
+            .tp_expert_hi = if (self.tp_shard) |sh| sh.expert_hi else 0,
         };
     }
 
@@ -505,8 +521,19 @@ pub const Model = struct {
     pub fn parkSeat(self: *Model, r: *Request) void {
         const seat_idx = r.seat orelse return;
         std.debug.assert(self.seats[seat_idx].holder == r);
-        // Open verify/mark holds unaccepted draft state; a request that never ran parks nothing.
-        if (r.verify != null or r.marked) {
+        // Under TP, Rank 1 drops per-request state on `dropReq`, so never park KV state across turns on Rank 0 seats.
+        if (self.tp_shard != null) {
+            if (r.verify) |*v| {
+                if (v.mark) |*mk| {
+                    const lent = self.lend(r);
+                    defer lent.end();
+                    self.dropMark(mk);
+                }
+                r.verify = null;
+            }
+            r.marked = false;
+            r.reset();
+        } else if (r.verify != null or r.marked) {
             if (r.verify) |*v| {
                 if (v.mark) |*mk| {
                     const lent = self.lend(r);
@@ -627,6 +654,7 @@ pub const Model = struct {
         served: bool = false,
         engram_cache_rows: ?u64 = null,
         engram_source: @import("../engram_store_types.zig").Source = .default,
+        tp_shard: ?@import("hy4_forward_types.zig").TpShard = null,
     };
 
     pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: api.Stream, src: Sources) !*Model {
@@ -652,8 +680,11 @@ pub const Model = struct {
             .served = src.served,
             .serves_requests = src.served,
             .own = .{ .gpa = gpa },
+            .tp_shard = src.tp_shard,
         };
         errdefer {
+            if (m.tp_expert_map) |a| api.free(a);
+            m.tp_expert_map = null;
             hy4_weights.freeStq(m.gpa, m.served, m.quant, &m.embed_gather, &m.stq_experts, &m.stq_owned);
             m.stream_scratch.deinit(m.gpa);
         }
@@ -670,8 +701,21 @@ pub const Model = struct {
                 m.stq_decoded_bytes += g.bytes();
             } else m.embed = try hy4_weights.get(weights, "model.embed_tokens.weight", .{});
         }
-        m.lm_head_stq = try hy4_weights.bankOf(lctx, weights, "lm_head");
-        if (m.lm_head_stq == null) m.lm_head = try hy4_weights.get(weights, "lm_head.weight", .{});
+        if (!m.isFollower()) {
+            m.lm_head_stq = try hy4_weights.bankOf(lctx, weights, "lm_head");
+            if (m.lm_head_stq == null) m.lm_head = try hy4_weights.get(weights, "lm_head.weight", .{});
+        }
+        if (src.tp_shard) |sh| if (config.dense_layers < config.layers and config.experts > 0) {
+            const host_map = try gpa.alloc(i32, config.experts);
+            defer gpa.free(host_map);
+            const sentinel: i32 = @intCast(sh.localExperts());
+            for (0..config.experts) |e| {
+                host_map[e] = if (e >= sh.expert_lo and e < sh.expert_hi) @intCast(e - sh.expert_lo) else sentinel;
+            }
+            const scope = api.enter(s);
+            defer scope.end();
+            m.tp_expert_map = try api.newData(host_map.ptr, &.{@intCast(config.experts)}, .int32);
+        };
         errdefer hy4_weights.freeEngram(m.gpa, &m.engram_pool, &m.token_map, &m.engram_store);
         defer m.freeDecodeEye();
         for (0..config.layers) |l| m.layers[l] = try hy4_weights.resolveLayer(lctx, weights, l);
@@ -750,6 +794,8 @@ pub const Model = struct {
         }
         self.gpa.free(self.seats);
         if (self.placeholder) |a| api.free(a);
+        if (self.tp_expert_map) |a| api.free(a);
+        self.tp_expert_map = null;
         hy4_weights.freeEngram(self.gpa, &self.engram_pool, &self.token_map, &self.engram_store);
         hy4_weights.freeStq(self.gpa, self.served, self.quant, &self.embed_gather, &self.stq_experts, &self.stq_owned);
         self.stream_scratch.deinit(self.gpa);
@@ -858,7 +904,7 @@ pub const Model = struct {
             return error.Hy4ReadoutPastBlock;
         }
         const logits = try self.forwardSpliced(ids, image, readout);
-        if (!plan.planned() or self.logits_fixed[0] == null or readout == .none) return logits;
+        if (!plan.planned() or self.logits_fixed[0] == null or readout == .none or logits.ctx == null) return logits;
         defer api.free(logits);
         const blocks: *[2]?Arr = if (self.bound) |r| &r.logits_fixed else &self.logits_fixed;
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
@@ -868,9 +914,10 @@ pub const Model = struct {
         return api.slice(block.*.?, &.{ 0, 0 }, api.getShape(logits), &.{ 1, 1 });
     }
 
-    /// The logits blocks (D19), made anew.
+    /// The logits blocks (D19), made anew. Skipped on TP followers without a local LM head.
     pub fn makeLogitsBlocks(self: *Model) !void {
         self.freeLogitsBlocks();
+        if (!self.hasLmHead()) return;
         try fixed_ring.ensureShapeSlice(&self.logits_fixed, &.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s);
         self.logits_turn = 0;
     }
@@ -881,6 +928,7 @@ pub const Model = struct {
 
     /// The request's logits pair, made where it has none: every block is `logits_rows` x vocab, whichever path writes it.
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
+        if (!self.hasLmHead()) return;
         if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
         const owned = api.engine.widePhase();
         defer owned.end();
@@ -946,12 +994,16 @@ pub const Model = struct {
         if (!self.keep_hidden) self.dropHidden();
         // Streamed MoE submits around slot reads. Only split live resident passes, leaving dry recording intact.
         const kick = t <= fwd.verify_rows_max and !self.streamed and api.streamIsGpu(self.s) and !api.engine.dryOn();
+        // Under TP wide prefill, each layer's 2x `tp.sum` allocates `[T, D]` BF16 in the wide host ring; reclaim every 2 layers
+        // (matching `core.evalPoint` in both dry planning and live arena execution) so 42 layers stay ~192 MiB instead of ~4 GiB.
+        const tp_reclaim = self.tp_shard != null and t > @as(c_int, @intCast(trellis.kernels.DECODE_ROWS_MAX));
         for (0..self.config.layers) |l| {
             const next = try self.passLayerAhead(l, hs, ahead, rows, t, p0 + t, p0, engram_pf);
             hy4_kv.freeMixed(ahead);
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
+            if (tp_reclaim and (l + 1) % 2 == 0 and l + 1 < self.config.layers) try api.evalAll(&.{hs});
             if (kick and residentKick(l, self.config.layers, t)) try api.engine.submit();
         }
         if (self.keep_hidden) try hy4_kv.keepHidden(self.kvEnv(), req_.kvMut(), hs);
@@ -961,12 +1013,12 @@ pub const Model = struct {
             eng.drainPendingReaders();
         };
         const logits = try self.readoutStreams(hs, readout);
-        errdefer if (readout != .none) {
+        errdefer if (logits.ctx != null) {
             api.free(logits);
         };
+        try self.submitState(if (logits.ctx != null) logits else hs);
         api.free(hs);
         hs = api.none;
-        try self.submitState(if (readout == .none) null else logits);
         try hy4_kv.appendHistory(self.kvEnv(), req_.kvMut(), ids);
         req_.pos += ids.len;
         return logits;
@@ -1096,9 +1148,10 @@ pub const Model = struct {
                 return fwd.headNorm(ops, x, m.head_mix, @intCast(m.config.hc_mult), m.config.hc_eps, m.config.eps, m.final_norm);
             }
         }.rows;
-        const all = if (self.tap != null or readout == .all) try head_in(self, &o, hs) else null;
+        const eff_readout: Readout = if (!self.hasLmHead() and readout != .hidden_last) .none else readout;
+        const all = if (self.tap != null or eff_readout == .all) try head_in(self, &o, hs) else null;
         if (self.tap) |tp| try tp.input(tp.ctx, c.layers, .head_in, all.?);
-        return switch (readout) {
+        return switch (eff_readout) {
             .none => api.none,
             .all => o.result(try self.projectLogits(&o, all.?)),
             // The read row on its own, as with no tap: a product over one row need not round as one over T.
@@ -2071,11 +2124,12 @@ pub const Model = struct {
                 var driver: plan.Driver = .{ .gpa = self.gpa };
                 defer driver.deinit();
                 try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
-                const lg = self.forwardReadout(ids[0..rows], .all) catch |e| {
+                const ro: Readout = if (self.hasLmHead()) .all else .none;
+                const lg = self.forwardReadout(ids[0..rows], ro) catch |e| {
                     core.endRecording() catch {};
                     return e;
                 };
-                api.free(lg);
+                if (lg.ctx != null) api.free(lg);
                 try core.endRecording();
             }
         }

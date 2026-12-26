@@ -500,6 +500,7 @@ pub const DECODE_MID_LINEAR_SOURCE: [:0]const u8 = blk: {
         \\const uint sg = uint(threadgroup_position_in_grid.x);
         \\const uint lane = uint(thread_index_in_simdgroup);
         \\const uint eid = uint(slots[slot]);
+        \\if (eid >= uint(svhg_shape[0])) return;
         \\constexpr uint SGS = uint(IDIM) / 128u;
     ;
     break :blk head ++ "\n" ++ src_f16.metalReplaceAll(DOWN_FUSED_SOURCE[start..end], "prepared[base", "prepared[(size_t)slot * uint(IDIM) + base");
@@ -1696,6 +1697,7 @@ pub const PAIR_PREP_SOURCE: [:0]const u8 =
     \\const uint slot = uint(threadgroup_position_in_grid.y);
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(suhg_shape[0])) return;
     \\const uint pbase = block * 128u;
     \\const size_t xr = (size_t)(slot / uint(TOPK)) * (size_t)(IDIM) + pbase;
     \\const size_t sr = (size_t)eid * (size_t)(IDIM) + pbase;

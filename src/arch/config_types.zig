@@ -77,6 +77,8 @@ pub const Facts = struct {
     interleave_chunk: u32 = 0,
     /// Under tensor parallelism, only rank 0 loads the vision tower and broadcasts projected vision rows.
     tp_vision_rank0_only: bool = false,
+    tp_vision_unsupported: bool = false,
+    tp_prefix_cache_unsupported: bool = false,
 };
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major.

@@ -168,12 +168,49 @@ pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
 fn moeLayerImpl(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, at: ?fwd.At, back: ?fwd.Back) !fwd.Fin {
     const g = moeGeometry(ctx.config);
     if (ctx.stq_experts[l]) |*rb| return moeStqRouted(ctx, o, x, m, g, rb, null, at, back);
-    const engine = ctx.experts orelse return .{ .y = (try fwd.moe(ctx.gpa, o, x, m, g, at)).y, .expanded = false };
+    const engine = ctx.experts orelse {
+        if (ctx.tp_expert_hi > ctx.tp_expert_lo) {
+            return .{ .y = try moeDenseSharded(ctx, o, x, m, g, at), .expanded = false };
+        }
+        return .{ .y = (try fwd.moe(ctx.gpa, o, x, m, g, at)).y, .expanded = false };
+    };
     if (ctx.quant.expert != null) {
         if (engine.residentRoute(@intCast(l))) |rr| return moeStqRouted(ctx, o, x, m, g, rr.bank, rr.map, at, back);
+        if (ctx.tp_expert_hi > ctx.tp_expert_lo) return error.SushiTpUnsupportedArch;
         return .{ .y = try moeStqStreamed(ctx, o, l, x, m, g, engine, at), .expanded = false };
     }
     return .{ .y = try moeLayerRest(ctx, o, l, x, m, g, engine, at), .expanded = false };
+}
+
+/// Expert-ID sharded BF16 MoE fallback: filters router picks to `[ctx.tp_expert_lo .. ctx.tp_expert_hi)`,
+/// shifts in-range picks by `-tp_expert_lo`, and zeros routing weights for out-of-range picks before `moeFinish`.
+fn moeDenseSharded(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, at: ?fwd.At) !Arr {
+    const r = try fwd.route(o, x, m.router, g.top_k, g.scale);
+    const experts: u32 = @intCast(api.getShape(m.router.weight)[0]);
+    const host = try fwd.hostPicks(ctx.gpa, o, r.picks, experts);
+    defer ctx.gpa.free(host);
+    if (at) |a| try a.tap.routes(a.tap.ctx, a.layer, host, r.weights);
+    const lat = try fwd.expertLatent(o, x, m.lat_down, at);
+    try fwd.At.input(at, .expert_in, lat);
+    const local_rows = try ctx.gpa.alloc(u32, host.len);
+    defer ctx.gpa.free(local_rows);
+    const mask_vals = try ctx.gpa.alloc(f32, host.len);
+    defer ctx.gpa.free(mask_vals);
+    for (host, local_rows, mask_vals) |e, *dst_r, *dst_m| {
+        if (e >= ctx.tp_expert_lo and e < ctx.tp_expert_hi) {
+            dst_r.* = e - ctx.tp_expert_lo;
+            dst_m.* = 1.0;
+        } else {
+            dst_r.* = 0;
+            dst_m.* = 0.0;
+        }
+    }
+    const wsh = api.getShape(r.weights);
+    const mask_arr = try o.own(try api.newData(mask_vals.ptr, wsh, .float32));
+    const masked_w = try o.binary(.mul, r.weights, mask_arr);
+    const tap_all: ?fwd.ExpertTap = if (at) |a| .{ .at = a, .experts = host } else null;
+    const acc = try o.own(try fwd.routedExperts(ctx.gpa, o.s, lat, masked_w, null, local_rows, g, m.gate_up, m.down, tap_all));
+    return fwd.moeFinish(o, x, m, g, acc, at);
 }
 
 fn moeLayerRest(ctx: MoeCtx, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, engine: *expert_stream.Engine, at: ?fwd.At) !Arr {
@@ -265,7 +302,8 @@ fn moeStqRouted(ctx: MoeCtx, o: *Ops, x: Arr, m: fwd.Moe, g: fwd.MoeGeometry, rb
         fwd.linearInputDtype(m.shared.gate) == .bfloat16 and fwd.linearInputDtype(m.shared.up) == .bfloat16;
     const x_bf = if (share_bf) try o.cast(x, .bfloat16) else x;
     const router_x = if (api.getShape(x)[0] >= 64 and api.dtype(m.router.weight) == .bfloat16) x_bf else x;
-    const rm = try fwd.routeMapped(o, router_x, m.router, g.top_k, g.scale, slot_map);
+    const eff_map = slot_map orelse ctx.tp_expert_map;
+    const rm = try fwd.routeMapped(o, router_x, m.router, g.top_k, g.scale, eff_map);
     const r = rm.routed;
     if (at) |a| {
         const host = try fwd.hostPicks(ctx.gpa, o, r.picks, @intCast(api.getShape(m.router.weight)[0]));

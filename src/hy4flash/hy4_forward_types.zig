@@ -201,6 +201,7 @@ pub const SpanIn = struct {
     rows_as: ?c_int = null,
     q_raw: ?Arr = null,
     hold: ?*Arr = null,
+    tp_reduce: bool = true,
 };
 
 pub const OLeft = union(enum) { normed, parts: c_int, rows };
@@ -347,6 +348,42 @@ pub const VisionTower = struct {
 };
 
 // ── hy4_weights types ──
+/// Pure-type per-rank Hy4.1-Flash TP shard bounds shared across `hy4flash.o` / `hy4flash_forward.o`.
+pub const TpShard = struct {
+    rank: u32,
+    size: u32,
+    sparse_heads_lo: u32,
+    sparse_heads_hi: u32,
+    sliding_heads_lo: u32,
+    sliding_heads_hi: u32,
+    dense_grain_lo: u32,
+    dense_grain_hi: u32,
+    moe_grain_lo: u32,
+    moe_grain_hi: u32,
+    expert_lo: u32,
+    expert_hi: u32,
+
+    pub fn isFollower(self: TpShard) bool {
+        return self.size > 1 and self.rank > 0;
+    }
+
+    pub fn headsLo(self: TpShard, sparse: bool) usize {
+        return if (sparse) self.sparse_heads_lo else self.sliding_heads_lo;
+    }
+
+    pub fn headsHi(self: TpShard, sparse: bool) usize {
+        return if (sparse) self.sparse_heads_hi else self.sliding_heads_hi;
+    }
+
+    pub fn localHeads(self: TpShard, sparse: bool) u32 {
+        return if (sparse) self.sparse_heads_hi - self.sparse_heads_lo else self.sliding_heads_hi - self.sliding_heads_lo;
+    }
+
+    pub fn localExperts(self: TpShard) u32 {
+        return self.expert_hi - self.expert_lo;
+    }
+};
+
 pub const Ffn = union(enum) {
     dense: struct { sw: Swiglu, post_norm: Arr },
     moe: Moe,
@@ -384,6 +421,7 @@ pub const LoadCtx = struct {
     stq_decoded_bytes: *u64,
     decode_eye: *?Arr,
     decode_eye_dim: *usize,
+    tp_shard: ?TpShard = null,
 };
 
 pub const EngramCtx = struct {
@@ -476,4 +514,7 @@ pub const MoeCtx = struct {
     prefetch_m: u8,
     tap: ?*const Tap,
     routed_nax: bool = true,
+    tp_expert_map: ?Arr = null,
+    tp_expert_lo: u32 = 0,
+    tp_expert_hi: u32 = 0,
 };

@@ -1459,10 +1459,22 @@ pub const QuantStore = struct {
                     const shard_name = weight_map.get(key) orelse return error.MissingExpertTensor;
                     const file = try openSource(allocator, &files_list, catalog, shard_name, open_fds);
                     var region = try catalogTensorRegion(catalog, shard_name, key);
+                    const total_experts: u64 = if (chosen == .trellis_k4)
+                        if (geometry.tp_expert_range) |r| blk: {
+                            if (geometry.tp_moe_slice != null or geometry.drop != null) return error.InvalidExpertGeometry;
+                            if (r.lo >= r.hi or r.hi > r.total or r.hi - r.lo != geometry.experts) return error.InvalidExpertGeometry;
+                            break :blk r.total;
+                        } else geometry.experts
+                    else
+                        geometry.experts;
+                    const expert_lo: u64 = if (chosen == .trellis_k4)
+                        if (geometry.tp_expert_range) |r| r.lo else 0
+                    else
+                        0;
                     if (chosen == .trellis_k4) {
                         const in_dim: u64 = if (projectionOf(c) == .down) geometry.intermediate else geometry.hidden;
                         const out_dim: u64 = if (projectionOf(c) == .down) geometry.hidden else geometry.intermediate;
-                        if (region.shape[0] != geometry.experts or in_dim % 16 != 0 or out_dim % 16 != 0)
+                        if (region.shape[0] != total_experts or in_dim % 16 != 0 or out_dim % 16 != 0)
                             return error.TrellisGeometry;
                         if (partOf(c) == .weight) {
                             const rate = expert_trellis.kFromPackedDim(@intCast(region.shape[3])) orelse return error.TrellisGeometry;
@@ -1482,7 +1494,7 @@ pub const QuantStore = struct {
                         }
                         region.rank = 3;
                     }
-                    if (region.rank != 3 or region.shape[0] != geometry.experts) return error.InvalidExpertTensor;
+                    if (region.rank != 3 or region.shape[0] != total_experts) return error.InvalidExpertTensor;
                     if (region.shape[1] == 0 or region.shape[1] > std.math.maxInt(u32)) return error.InvalidExpertTensor;
                     if (region.shape[2] == 0 or region.shape[2] > std.math.maxInt(u32)) return error.InvalidExpertTensor;
                     const elem: u64 = switch (region.dtype) {
@@ -1495,7 +1507,7 @@ pub const QuantStore = struct {
                     const expected_elems = std.math.mul(u64, expected_rows, region.shape[2]) catch return error.InvalidExpertTensor;
                     const expected_bytes = std.math.mul(u64, elem, expected_elems) catch return error.InvalidExpertTensor;
                     if (region.tensor_bytes != expected_bytes) return error.InvalidExpertTensor;
-                    const per_expert = region.tensor_bytes / geometry.experts;
+                    const per_expert = region.tensor_bytes / total_experts;
                     if (!metadata_ready) {
                         store.rows[ci] = @intCast(region.shape[1]);
                         store.cols[ci] = @intCast(region.shape[2]);
@@ -1513,7 +1525,7 @@ pub const QuantStore = struct {
                     for (0..geometry.experts) |expert| {
                         spans[(layer_usize * geometry.experts + expert) * component_count + ci] = .{
                             .file = file,
-                            .offset = std.math.add(u64, base, @as(u64, expert) * per_expert) catch return error.InvalidExpertTensor,
+                            .offset = std.math.add(u64, base, (expert_lo + @as(u64, expert)) * per_expert) catch return error.InvalidExpertTensor,
                             .len = per_expert,
                         };
                     }
@@ -1656,70 +1668,180 @@ fn populateTrellisGroupedLayer(
     var pieces: pack.GroupPieces = @splat(@splat(.{}));
     var start_buf: [192]u8 = undefined;
     const start = std.fmt.bufPrint(&start_buf, "{s}{d}.mlp.switch_mlp.", .{ prefix, layer }) catch return error.InvalidExpertGeometry;
-    var it = catalog.weight_map.iterator();
-    while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, start)) continue;
-        const shard_name = entry.value_ptr.*;
-        const name = try gl.Name.parse(key[start.len..]);
-        const file = try openSource(allocator, files_list, catalog, shard_name, open_fds);
-        if (name.part == 0) {
-            const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
-            try @import("sushi_trellis").shardTileOrderAgrees(store.tile_order, shard.metaValue("tile_order"));
-        }
-        const region = try catalogTensorRegion(catalog, shard_name, key);
-        const dtype: gl.Dtype = switch (region.dtype) {
-            .u16 => .u16,
-            .f16 => .f16,
-            else => .other,
+    if (geometry.tp_expert_range) |range| {
+        if (geometry.tp_moe_slice != null or geometry.drop != null) return error.InvalidExpertGeometry;
+        if (range.lo >= range.hi or range.hi > range.total or range.hi - range.lo != geometry.experts) return error.InvalidExpertGeometry;
+        const RawPart = struct {
+            file: u16 = 0,
+            base: u64 = 0,
+            full_per_expert: u64 = 0,
+            rank: u8 = 0,
+            shape: [8]u64 = @splat(0),
+            dtype: gl.Dtype = .other,
+            pair_major: bool = false,
         };
-        if (region.shape[0] == 0 or region.tensor_bytes % region.shape[0] != 0) return error.InvalidExpertTensor;
-        const full_per_expert = region.tensor_bytes / region.shape[0];
-        var sliced_shape: [8]u64 = undefined;
-        if (region.rank > sliced_shape.len) return error.InvalidExpertTensor;
-        @memcpy(sliced_shape[0..region.rank], region.shape[0..region.rank]);
-        var lo_off: u64 = 0;
-        var out_per_expert: u64 = full_per_expert;
-        var strided: ?pack.Strided = null;
-        if (geometry.tp_moe_slice) |sl| {
-            const slice_ax: ?usize = switch (name.part) {
-                0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
-                1 => if (name.projection == 2) @as(usize, 1) else null,
-                2 => if (name.projection < 2) @as(usize, 1) else null,
-                else => null,
-            };
-            if (slice_ax) |ax| {
-                if (ax == 0 or ax >= region.rank or sl.grains == 0 or sl.lo >= sl.hi or sl.hi > sl.grains) return error.InvalidExpertTensor;
-                const ax_dim = region.shape[ax];
-                if (ax_dim % sl.grains != 0) return error.InvalidExpertTensor;
-                var outer: u64 = 1;
-                for (1..ax) |di| outer *= region.shape[di];
-                var inner: u64 = 2; // u16 & f16 are both 2 bytes
-                for (ax + 1..region.rank) |di| inner *= region.shape[di];
-                const run_bytes = ax_dim * inner;
-                const grain_bytes = run_bytes / sl.grains;
-                lo_off = @as(u64, sl.lo) * grain_bytes;
-                const piece_bytes = @as(u64, sl.hi - sl.lo) * grain_bytes;
-                sliced_shape[ax] = ax_dim / sl.grains * (sl.hi - sl.lo);
-                out_per_expert = outer * piece_bytes;
-                if (outer > 1) strided = .{ .outer = @intCast(outer), .stride = run_bytes, .piece = piece_bytes };
+        const RawGroup = struct {
+            mask: u16 = 0,
+            experts: u32 = 0,
+            parts: [component_count]RawPart = @splat(.{}),
+        };
+        var raw_groups: [pack.rate_group_limit]RawGroup = @splat(.{});
+        var raw_count: usize = 0;
+        var raw_grouped: ?bool = null;
+        var it = catalog.weight_map.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (!std.mem.startsWith(u8, key, start)) continue;
+            const shard_name = entry.value_ptr.*;
+            const name = try gl.Name.parse(key[start.len..]);
+            if (raw_grouped) |g| if (g != name.grouped) return error.TrellisMixedGroupLayout;
+            raw_grouped = name.grouped;
+            const file = try openSource(allocator, files_list, catalog, shard_name, open_fds);
+            if (name.part == 0) {
+                const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
+                try @import("sushi_trellis").shardTileOrderAgrees(store.tile_order, shard.metaValue("tile_order"));
             }
+            const region = try catalogTensorRegion(catalog, shard_name, key);
+            const dtype: gl.Dtype = switch (region.dtype) {
+                .u16 => .u16,
+                .f16 => .f16,
+                else => .other,
+            };
+            if (region.shape[0] == 0 or region.shape[0] > std.math.maxInt(u32) or region.tensor_bytes % region.shape[0] != 0 or region.rank > 8)
+                return error.InvalidExpertTensor;
+            const rg = &raw_groups[name.group];
+            const ci: usize = name.projection * 3 + name.part;
+            const bit = @as(u16, 1) << @intCast(ci);
+            if (rg.mask & bit != 0) return error.TrellisGroupNameInvalid;
+            if (rg.experts != 0 and rg.experts != region.shape[0]) return error.TrellisGroupGeometry;
+            rg.experts = @intCast(region.shape[0]);
+            rg.mask |= bit;
+            var rp: RawPart = .{
+                .file = file,
+                .base = std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor,
+                .full_per_expert = region.tensor_bytes / region.shape[0],
+                .rank = region.rank,
+                .dtype = dtype,
+                .pair_major = name.pair_major,
+            };
+            @memcpy(rp.shape[0..region.rank], region.shape[0..region.rank]);
+            rg.parts[ci] = rp;
+            raw_count = @max(raw_count, name.group + 1);
         }
-        _ = try plan.add(key[start.len..], sliced_shape[0..region.rank], dtype);
-        // Components run (weight, scales, biases) per projection, as (trellis, suh, svh) do here.
-        pieces[name.group][name.projection * 3 + name.part] = .{
-            .file = file,
-            .base = std.math.add(u64, std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor, lo_off) catch return error.InvalidExpertTensor,
-            .per_expert = out_per_expert,
-            .per_expert_file = full_per_expert,
-            .strided = strided,
-            .experts = @intCast(region.shape[0]),
-        };
+        if (raw_count == 0) return error.MissingWeight;
+        var total_seen: u64 = 0;
+        for (raw_groups[0..raw_count]) |rg| {
+            if (rg.mask != 511) return if (raw_grouped.?) error.TrellisGroupMissing else error.MissingWeight;
+            total_seen += rg.experts;
+        }
+        if (total_seen != range.total) return error.TrellisRouterWidthMismatch;
+        const proj_names = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+        var global_at: u32 = 0;
+        var out_g: usize = 0;
+        for (raw_groups[0..raw_count]) |rg| {
+            const group_lo = global_at;
+            const group_hi = std.math.add(u32, global_at, rg.experts) catch return error.InvalidExpertTensor;
+            global_at = group_hi;
+            const ov_lo = @max(group_lo, range.lo);
+            const ov_hi = @min(group_hi, range.hi);
+            if (ov_hi <= ov_lo) continue;
+            const sub_lo: u64 = ov_lo - group_lo;
+            const sub_e: u32 = ov_hi - ov_lo;
+            for (0..component_count) |ci| {
+                const rp = rg.parts[ci];
+                const proj = ci / 3;
+                const part = ci % 3;
+                const leaf: []const u8 = switch (part) {
+                    0 => if (rp.pair_major) "trellis_pm" else "trellis",
+                    1 => "suh",
+                    else => "svh",
+                };
+                var suffix_buf: [64]u8 = undefined;
+                const suffix = if (raw_grouped.?)
+                    std.fmt.bufPrint(&suffix_buf, "{s}.g{d}.{s}", .{ proj_names[proj], out_g, leaf }) catch return error.InvalidExpertGeometry
+                else
+                    std.fmt.bufPrint(&suffix_buf, "{s}.{s}", .{ proj_names[proj], leaf }) catch return error.InvalidExpertGeometry;
+                var sliced_shape = rp.shape;
+                sliced_shape[0] = sub_e;
+                _ = try plan.add(suffix, sliced_shape[0..rp.rank], rp.dtype);
+                const off = std.math.mul(u64, sub_lo, rp.full_per_expert) catch return error.InvalidExpertTensor;
+                pieces[out_g][ci] = .{
+                    .file = rp.file,
+                    .base = std.math.add(u64, rp.base, off) catch return error.InvalidExpertTensor,
+                    .per_expert = rp.full_per_expert,
+                    .per_expert_file = rp.full_per_expert,
+                    .strided = null,
+                    .experts = sub_e,
+                };
+            }
+            out_g += 1;
+        }
+    } else {
+        var it = catalog.weight_map.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (!std.mem.startsWith(u8, key, start)) continue;
+            const shard_name = entry.value_ptr.*;
+            const name = try gl.Name.parse(key[start.len..]);
+            const file = try openSource(allocator, files_list, catalog, shard_name, open_fds);
+            if (name.part == 0) {
+                const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
+                try @import("sushi_trellis").shardTileOrderAgrees(store.tile_order, shard.metaValue("tile_order"));
+            }
+            const region = try catalogTensorRegion(catalog, shard_name, key);
+            const dtype: gl.Dtype = switch (region.dtype) {
+                .u16 => .u16,
+                .f16 => .f16,
+                else => .other,
+            };
+            if (region.shape[0] == 0 or region.tensor_bytes % region.shape[0] != 0) return error.InvalidExpertTensor;
+            const full_per_expert = region.tensor_bytes / region.shape[0];
+            var sliced_shape: [8]u64 = undefined;
+            if (region.rank > sliced_shape.len) return error.InvalidExpertTensor;
+            @memcpy(sliced_shape[0..region.rank], region.shape[0..region.rank]);
+            var lo_off: u64 = 0;
+            var out_per_expert: u64 = full_per_expert;
+            var strided: ?pack.Strided = null;
+            if (geometry.tp_moe_slice) |sl| {
+                const slice_ax: ?usize = switch (name.part) {
+                    0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
+                    1 => if (name.projection == 2) @as(usize, 1) else null,
+                    2 => if (name.projection < 2) @as(usize, 1) else null,
+                    else => null,
+                };
+                if (slice_ax) |ax| {
+                    if (ax == 0 or ax >= region.rank or sl.grains == 0 or sl.lo >= sl.hi or sl.hi > sl.grains) return error.InvalidExpertTensor;
+                    const ax_dim = region.shape[ax];
+                    if (ax_dim % sl.grains != 0) return error.InvalidExpertTensor;
+                    var outer: u64 = 1;
+                    for (1..ax) |di| outer *= region.shape[di];
+                    var inner: u64 = 2; // u16 & f16 are both 2 bytes
+                    for (ax + 1..region.rank) |di| inner *= region.shape[di];
+                    const run_bytes = ax_dim * inner;
+                    const grain_bytes = run_bytes / sl.grains;
+                    lo_off = @as(u64, sl.lo) * grain_bytes;
+                    const piece_bytes = @as(u64, sl.hi - sl.lo) * grain_bytes;
+                    sliced_shape[ax] = ax_dim / sl.grains * (sl.hi - sl.lo);
+                    out_per_expert = outer * piece_bytes;
+                    if (outer > 1) strided = .{ .outer = @intCast(outer), .stride = run_bytes, .piece = piece_bytes };
+                }
+            }
+            _ = try plan.add(key[start.len..], sliced_shape[0..region.rank], dtype);
+            // Components run (weight, scales, biases) per projection, as (trellis, suh, svh) do here.
+            pieces[name.group][name.projection * 3 + name.part] = .{
+                .file = file,
+                .base = std.math.add(u64, std.math.add(u64, region.data_offset, region.tensor_offset) catch return error.InvalidExpertTensor, lo_off) catch return error.InvalidExpertTensor,
+                .per_expert = out_per_expert,
+                .per_expert_file = full_per_expert,
+                .strided = strided,
+                .experts = @intCast(region.shape[0]),
+            };
+        }
     }
     try plan.finish(geometry.experts, 1, false, geometry.experts);
     // A pair-major pack starts every trellis on a page of its shard, so its pools start on pages and a fill can skip the bounce.
     // On-the-fly TP slicing offsets into an unsplit shard, so skip page-aligned bounce bypass.
-    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null;
+    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null and geometry.tp_expert_range == null;
     const layer_spans = store.spans[@as(usize, layer) * geometry.experts * component_count ..][0 .. @as(usize, geometry.experts) * component_count];
     const cut = try pack.groupedLayerSpans(
         &plan,
@@ -2285,4 +2407,122 @@ pub fn testPair1Markers() !void {
     _ = map.remove("layers.13.experts.offsets");
     try map.put(t.allocator, "layers.13.router_biases", "s");
     try t.expectEqual(null, detectW12Layout(wm));
+}
+
+test "trellis grouped store slices tp_expert_range across rate groups" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Layer 1 with 2 rate groups (g0: 3 experts [rates 16,16,32], g1: 5 experts [rates 32,32,16], total = 8).
+    // hidden = 128 (8 tiles), inter = 128 (8 tiles), pair_major shape [E, 4, 8, 2, n].
+    const specs = [_]struct { g: u32, e: u64, rates: [3]u64 }{
+        .{ .g = 0, .e = 3, .rates = .{ 16, 16, 32 } },
+        .{ .g = 1, .e = 5, .rates = .{ 32, 32, 16 } },
+    };
+    const projs = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(t.allocator);
+    var wm: std.ArrayList(u8) = .empty;
+    defer wm.deinit(t.allocator);
+    try hdr.appendSlice(t.allocator, "{\"__metadata__\":{\"tile_order\":\"pair_major\"}");
+    try wm.appendSlice(t.allocator, "{\"weight_map\":{");
+    var data_len: u64 = 0;
+    var first_wm = true;
+    for (specs) |sp| {
+        for (projs, 0..) |pn, pi| {
+            const n = sp.rates[pi];
+            // trellis_pm: [e, 4, 8, 2, n] u16
+            const t_bytes = sp.e * 4 * 8 * 2 * n * 2;
+            const s_bytes = sp.e * 128 * 2;
+            const items = [_]struct { leaf: []const u8, dt: []const u8, bytes: u64, is_w: bool }{
+                .{ .leaf = "trellis_pm", .dt = "U16", .bytes = t_bytes, .is_w = true },
+                .{ .leaf = "suh", .dt = "F16", .bytes = s_bytes, .is_w = false },
+                .{ .leaf = "svh", .dt = "F16", .bytes = s_bytes, .is_w = false },
+            };
+            for (items) |it| {
+                var kbuf: [128]u8 = undefined;
+                const key = try std.fmt.bufPrint(&kbuf, "model.layers.1.mlp.switch_mlp.{s}.g{d}.{s}", .{ pn, sp.g, it.leaf });
+                if (!first_wm) try wm.append(t.allocator, ',');
+                first_wm = false;
+                try wm.print(t.allocator, "\"{s}\":\"s.safetensors\"", .{key});
+                if (it.is_w) {
+                    try hdr.print(t.allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},4,8,2,{d}],\"data_offsets\":[{d},{d}]}}", .{
+                        key, it.dt, sp.e, n, data_len, data_len + it.bytes,
+                    });
+                } else {
+                    try hdr.print(t.allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},128],\"data_offsets\":[{d},{d}]}}", .{
+                        key, it.dt, sp.e, data_len, data_len + it.bytes,
+                    });
+                }
+                data_len += it.bytes;
+            }
+        }
+    }
+    try hdr.append(t.allocator, '}');
+    try wm.appendSlice(t.allocator, "}}");
+
+    const blob = try t.allocator.alloc(u8, 8 + hdr.items.len + @as(usize, @intCast(data_len)));
+    defer t.allocator.free(blob);
+    @memset(blob, 0);
+    std.mem.writeInt(u64, blob[0..8], hdr.items.len, .little);
+    @memcpy(blob[8..][0..hdr.items.len], hdr.items);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "s.safetensors", .data = blob });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = wm.items });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+    var cat = try CheckpointCatalog.open(t.allocator, t.io, path);
+    defer cat.deinit();
+
+    const base_geo = Geometry{
+        .layers = 2,
+        .experts = 8,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .trellis_n = 32,
+        .tile_order = .pair_major,
+    };
+    var full = try QuantStore.openCatalog(t.allocator, &cat, base_geo, .trellis_k4, false);
+    defer full.deinit();
+
+    // Rank 0: [0..4) spans g0 (all 3 experts) + g1 (first 1 expert) -> 2 local groups (3, 1).
+    var g0_geo = base_geo;
+    g0_geo.experts = 4;
+    g0_geo.tp_expert_range = .{ .lo = 0, .hi = 4, .total = 8 };
+    var s0 = try QuantStore.openCatalog(t.allocator, &cat, g0_geo, .trellis_k4, false);
+    defer s0.deinit();
+    const lg0 = s0.groupsOf(1).?;
+    try t.expectEqual(@as(u8, 2), lg0.count);
+    try t.expectEqual(@as(u16, 3), lg0.experts[0]);
+    try t.expectEqual(@as(u16, 1), lg0.experts[1]);
+    try t.expectEqual(@as(u32, 0), lg0.align_bytes);
+    for (0..4) |e| {
+        for (0..component_count) |ci| {
+            try t.expectEqual(full.spanAt(1, @intCast(e), ci), s0.spanAt(1, @intCast(e), ci));
+        }
+    }
+
+    // Rank 1: [4..8) lies strictly inside g1 (experts 1..5 of g1) -> 1 local group (4) with g1 rates [32,32,16].
+    var g1_geo = base_geo;
+    g1_geo.experts = 4;
+    g1_geo.tp_expert_range = .{ .lo = 4, .hi = 8, .total = 8 };
+    var s1 = try QuantStore.openCatalog(t.allocator, &cat, g1_geo, .trellis_k4, false);
+    defer s1.deinit();
+    const lg1 = s1.groupsOf(1).?;
+    try t.expectEqual(@as(u8, 1), lg1.count);
+    try t.expectEqual(@as(u16, 4), lg1.experts[0]);
+    try t.expectEqual([3]u32{ 32, 32, 16 }, lg1.n[0]);
+    try t.expectEqual(@as(u32, 0), lg1.align_bytes);
+    for (0..4) |e| {
+        for (0..component_count) |ci| {
+            try t.expectEqual(full.spanAt(1, @intCast(4 + e), ci), s1.spanAt(1, @intCast(e), ci));
+        }
+    }
+
+    // Bad range total mismatches checkpoint experts.
+    var bad_geo = g0_geo;
+    bad_geo.tp_expert_range = .{ .lo = 0, .hi = 4, .total = 16 };
+    try expectError(error.TrellisRouterWidthMismatch, QuantStore.openCatalog(t.allocator, &cat, bad_geo, .trellis_k4, false));
 }

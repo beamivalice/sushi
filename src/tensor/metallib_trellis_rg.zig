@@ -233,7 +233,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
             try out.appendSlice(a, "default: break;\n}\n");
         }
         if (group == 0) try out.appendSlice(a, base[z + 1 ..]);
-        return out.toOwnedSlice(a);
+        const eid_old: []const u8 = if (group > 0) "const uint eid = uint(slots[first]);" else "const uint eid = uint(slots[slot]);";
+        const eid_new: []const u8 = if (group > 0)
+            "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;"
+        else
+            "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;";
+        const raw_split = try out.toOwnedSlice(a);
+        return try common.replaceOnceAlloc(a, raw_split, eid_old, eid_new);
     }
     try out.appendSlice(a, base[0..d]);
     try out.appendSlice(a, base[d + n_decl.len .. anchor_pos]);
@@ -266,7 +272,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         try out.appendSlice(a, "default: break;\n}\n}\n");
     }
     if (group == 0 and !down) try out.appendSlice(a, base[z + 1 ..]);
-    return out.toOwnedSlice(a);
+    const eid_old: []const u8 = if (group > 0) "const uint eid = uint(slots[first]);" else "const uint eid = uint(slots[slot]);";
+    const eid_new: []const u8 = if (group > 0)
+        "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;"
+    else
+        "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;";
+    const raw_res = try out.toOwnedSlice(a);
+    return try common.replaceOnceAlloc(a, raw_res, eid_old, eid_new);
 }
 
 fn buildRidersHeaderFc(a: std.mem.Allocator) ![]u8 {

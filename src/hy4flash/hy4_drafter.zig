@@ -154,6 +154,7 @@ pub const headOf = Kit.headOf;
 pub const groupEligible = Kit.groupEligible;
 pub const copyArm = Kit.Hooks.copyArm;
 pub const copy_narrow = Kit.Hooks.copy_narrow;
+pub const widthExact = Spec.widthExact;
 pub const draftBlock = Kit.draftBlock;
 pub const draftBatch = Kit.draftBatch;
 pub const beginGroupVerify = Kit.beginGroupVerify;

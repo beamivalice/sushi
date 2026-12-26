@@ -27,27 +27,10 @@ pub const GPU_WINDOW_SOURCE: [:0]const u8 =
 ;
 
 fn sortedInverseWrap(comptime base: [:0]const u8) [:0]const u8 {
-    const with_inv = src_f16.metalReplaceFound(
+    return src_f16.metalReplaceFound(
         base,
         "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
         "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;",
-    );
-    const guard_open = src_f16.metalReplaceFound(
-        with_inv,
-        "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
-        "if (eid < uint(svh_shape[0])) {\nconst size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
-    );
-    return src_f16.metalReplaceFound(
-        guard_open,
-        "threadgroup_barrier(mem_flags::mem_threadgroup);",
-        \\} else {
-        \\  vals[sg * 128u + lane] = 0.0f;
-        \\  vals[sg * 128u + lane + 32u] = 0.0f;
-        \\  vals[sg * 128u + lane + 64u] = 0.0f;
-        \\  vals[sg * 128u + lane + 96u] = 0.0f;
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        ,
     );
 }
 

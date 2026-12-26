@@ -611,7 +611,11 @@ pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const Rat
         }
         try out.appendSlice(alloc, "default: break;\n}\n");
         try out.appendSlice(alloc, base[z + 1 ..]);
-        return out.toOwnedSliceSentinel(alloc, 0);
+        const raw = try out.toOwnedSlice(alloc);
+        defer alloc.free(raw);
+        const guarded = try replaceOnce(alloc, raw, "const uint eid = uint(slots[slot]);", "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;");
+        defer alloc.free(guarded);
+        return alloc.dupeSentinel(u8, guarded, 0);
     }
     try out.appendSlice(alloc, base[0..d]);
     try out.appendSlice(alloc, base[d + N_DECL.len .. a]);
@@ -631,12 +635,14 @@ pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const Rat
     }
     try out.appendSlice(alloc, "default: break;\n}\n");
     if (!down) try out.appendSlice(alloc, base[z + 1 ..]);
-    const raw_out = try out.toOwnedSliceSentinel(alloc, 0);
+    const raw_out = try out.toOwnedSlice(alloc);
+    defer alloc.free(raw_out);
+    const guarded = try replaceOnce(alloc, raw_out, "const uint eid = uint(slots[slot]);", "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;");
+    defer alloc.free(guarded);
     if (kind == .down_prepared) {
-        defer alloc.free(raw_out);
-        return rewriteDownPreparedPartials(alloc, raw_out);
+        return rewriteDownPreparedPartials(alloc, guarded);
     }
-    return raw_out;
+    return alloc.dupeSentinel(u8, guarded, 0);
 }
 
 /// The fused mid with clamped SwiGLU after output scales: `limit > 0` caps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
@@ -753,17 +759,20 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
             }
         }
         try out.appendSlice(alloc, "default: break;\n}\n");
-        const raw_out = try out.toOwnedSliceSentinel(alloc, 0);
+        const raw_out = try out.toOwnedSlice(alloc);
+        defer alloc.free(raw_out);
+        const guarded_out = try replaceOnce(alloc, raw_out, "const uint eid = uint(slots[first]);", "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;");
         if (group == 2 and !snax and lowreg) {
-            defer alloc.free(raw_out);
-            const nobar = if (std.mem.indexOf(u8, raw_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);") != null)
-                try replaceEvery(alloc, raw_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);", " = (trellis_out(sum));\n}")
+            defer alloc.free(guarded_out);
+            const nobar = if (std.mem.indexOf(u8, guarded_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);") != null)
+                try replaceEvery(alloc, guarded_out, " = (trellis_out(sum));\n}\nthreadgroup_barrier(mem_flags::mem_threadgroup);", " = (trellis_out(sum));\n}")
             else
-                try alloc.dupe(u8, raw_out);
+                try alloc.dupe(u8, guarded_out);
             defer alloc.free(nobar);
             return rewriteG2LrPartials(alloc, nobar);
         }
-        return raw_out;
+        defer alloc.free(guarded_out);
+        return alloc.dupeSentinel(u8, guarded_out, 0);
     }
     try out.appendSlice(alloc, base[d + n_decl.len .. t]);
     try out.appendSlice(alloc, "switch (meta[eid * 8u + 2u]) {\n");
@@ -774,9 +783,11 @@ pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []co
         try out.appendSlice(alloc, "\n} break;\n");
     }
     try out.appendSlice(alloc, "default: break;\n}\n");
-    const raw_down = try out.toOwnedSliceSentinel(alloc, 0);
+    const raw_down = try out.toOwnedSlice(alloc);
     defer alloc.free(raw_down);
-    return rewriteDownPreparedPartials(alloc, raw_down);
+    const guarded_down = try replaceOnce(alloc, raw_down, "const uint eid = uint(slots[first]);", "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;");
+    defer alloc.free(guarded_down);
+    return rewriteDownPreparedPartials(alloc, guarded_down);
 }
 
 pub fn mixedText(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, group: c_int, tile_major: bool, lowreg: bool) ![:0]u8 {
