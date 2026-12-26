@@ -357,7 +357,12 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
                 gated_joined = try o.concat(gated[0..n], 0);
             }
             var o_left: fwd.OLeft = .normed;
-            const offered = if (!tp_mod.on() and fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
+            const offered: ?*fwd.OLeft = if (tp_mod.on())
+                (if (api.streamIsGpu(self.s)) &o_left else null)
+            else if (fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn))
+                &o_left
+            else
+                null;
             const y_joined = try fwd.outputWhole(&o, gated_joined, L.attn, L.geometry, offered);
             const em = try fwd.expandWhole(&o, hs, mixed.post, y_joined, o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             mid = try o.result(em.m);
@@ -685,7 +690,12 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
                 gated_joined = try o.concat(gated[0..n], 0);
             }
             var o_left: fwd.OLeft = .normed;
-            const offered = if (!tp_mod.on() and fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn)) &o_left else null;
+            const offered: ?*fwd.OLeft = if (tp_mod.on())
+                (if (api.streamIsGpu(self.s)) &o_left else null)
+            else if (fwd.oPartsReady(&o, hs, L.mix_ffn, L.attn))
+                &o_left
+            else
+                null;
             const y_joined = try fwd.outputWhole(&o, gated_joined, L.attn, L.geometry, offered);
             const em = try fwd.expandWhole(&o, hs, mixed.post, y_joined, o_left, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             mid = try o.result(em.m);
