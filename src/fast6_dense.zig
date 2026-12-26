@@ -801,7 +801,8 @@ pub fn linearPreQuant(
             return outs[0];
         }
 
-        // Compact-TG Staged Metal 4 NAX prefill (`tgnax64` / `tgnax128`, 6,144 B TG <= 8 KiB, 0 spills, 0 inner K folds).
+        // Compact-TG Staged Metal 4 NAX prefill with SWZ=8 M-strip raster: `tgnax64` (BK=32 double-buffered, 8,192 B TG)
+        // / `tgnax128` (BK=64 single-buffered, 7,456 B TG), both <= 8 KiB, 0 spills.
         const use_128 = qa.rows >= 128 and @mod(qa.rpad, 128) == 0;
         if (@mod(qa.rpad, 64) != 0) return error.InvalidQuantizedActivation;
         const bm_tile: c_int = if (use_128) 128 else 64;
