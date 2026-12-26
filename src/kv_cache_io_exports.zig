@@ -713,10 +713,6 @@ pub const fns = struct {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         self.clearDisk();
     }
-    pub fn hc_takeCommitMeta(raw: *kv_call.HotPrefixCacheHandle) prefix_cache_types.CommitMeta {
-        const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
-        return self.takeCommitMeta();
-    }
     pub fn hc_poisonUnreadable(d_raw: *kv_call.DiskTierHandle, idx: usize, ename: []const u8, refusals_before: u64) void {
         const d: *kv_disk_cache.DiskTier = @ptrCast(@alignCast(d_raw));
         prefix_cache.HotPrefixCache.poisonUnreadable(d, idx, err_name.toError(ename), refusals_before);
@@ -845,17 +841,17 @@ pub const fns = struct {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         return self.evictLruToAdmitProtecting(seq_tokens, ctx, fits, protect_ids);
     }
-    pub fn hc_commitWithRing(raw: *kv_call.HotPrefixCacheHandle, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?prefix_cache_types.SpecCommit, prompt_len: usize, ring_cps: prefix_cache_types.SlotRingCps) anyerror!prefix_cache_types.CommitStatus {
+    pub fn hc_commitWithRing(raw: *kv_call.HotPrefixCacheHandle, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?prefix_cache_types.SpecCommit, prompt_len: usize, ring_cps: prefix_cache_types.SlotRingCps, meta: prefix_cache_types.CommitMeta) anyerror!prefix_cache_types.CommitStatus {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
-        return self.commitWithRing(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps);
+        return self.commitWithRingMeta(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, meta);
     }
     pub fn hc_spillIdleEntries(raw: *kv_call.HotPrefixCacheHandle, caller_stream: mlx.mlx_stream) void {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
         self.spillIdleEntries(caller_stream);
     }
-    pub fn hc_writeThroughHybrid(raw: *kv_call.HotPrefixCacheHandle, kv_entries: []const kv_cache.KVCacheEntry, config: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media: prefix_cache_types.MediaStamp, restored: ?kv_disk_types.RestoredRows, cps: []ssm_cache.SSMCheckpoint, live_ssm: []const ssm_cache.SSMCacheEntry, flush_bound: u64, s: mlx.mlx_stream) void {
+    pub fn hc_writeThroughHybrid(raw: *kv_call.HotPrefixCacheHandle, kv_entries: []const kv_cache.KVCacheEntry, config: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media: prefix_cache_types.MediaStamp, media_chain: []const prefix_cache_types.MediaSpan, restored: ?kv_disk_types.RestoredRows, cps: []ssm_cache.SSMCheckpoint, live_ssm: []const ssm_cache.SSMCacheEntry, flush_bound: u64, s: mlx.mlx_stream) void {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));
-        self.writeThroughHybrid(kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s);
+        self.writeThroughHybridWithChain(kv_entries, config, prompt, has_tools, media, media_chain, restored, cps, live_ssm, flush_bound, s);
     }
     pub fn hc_flushPendingDisk(raw: *kv_call.HotPrefixCacheHandle, caller_stream: mlx.mlx_stream) void {
         const self: *prefix_cache.HotPrefixCache = @ptrCast(@alignCast(raw));

@@ -271,15 +271,15 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             const hc = &entry.prefix_cache.?;
             const d = &hc.disk.?;
             for (hc.entries.items) |*e| {
-                if (e.disk_dirty or e.checkout != null) continue;
+                if (e.isDiskDirty() or e.checkout != null) continue;
                 const text_len = prefix_cache_mod.diskTextLen(e.tokens.len, e.vision_key, e.media_start);
                 if (text_len < kv_disk_cache.MIN_PERSIST_TOKENS) continue;
-                if (e.disk_restored) |r| if (e.tokens.len <= r.rows) continue;
+                if (e.diskRestored()) |r| if (e.tokens.len <= r.rows) continue;
                 const stamp = prefix_cache_mod.MediaStamp.of(e.vision_key, e.media_start);
                 const media: kv_disk_cache.DiskTier.CommitMedia = .{ .key = stamp.key, .start = stamp.start };
                 const covered_on_disk = d.fullPrefixEntryIdMedia(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config, media) != null;
                 if (covered_on_disk) continue;
-                e.disk_dirty = true;
+                e.disk_sync.markPending();
                 hc.lazy_deferred_commits += 1;
             }
         }

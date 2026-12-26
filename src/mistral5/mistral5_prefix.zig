@@ -1245,8 +1245,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         const cps = try a.alloc(Checkpoint, 1);
         cps[0] = try captureRequest(a, &src, pos, s);
 
-        hc.commit_restored = restored_disk;
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1);
+        const st = try hc.commitWithMediaStateMeta(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1, .{ .restored = restored_disk });
         try t.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();

@@ -1235,7 +1235,6 @@ pub fn commitOwn(
     const dsv = dsv41_state.modelOf(slot.model.trunk orelse return false) orelse return false;
     const drop_prefix = skipLoopCdPrefix(dsv, slot) or (if (slotRequest(slot)) |r| r.ablation != null else false);
     if (drop_prefix) {
-        _ = hc.takeCommitMeta();
         if (cps) |all| {
             const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
             for (all) |*cp| cp.deinit(alloc);
@@ -1250,7 +1249,6 @@ pub fn commitOwn(
     // (with `.kvp` via `afterWriteThrough`). Free any remaining prefill checkpoints and skip the generic
     // `commitWithRing` path, which runs after `publishLive` unbound `slot.request` in joined-rows mode.
     if (gen != null and hc.ssd_first) {
-        _ = hc.takeCommitMeta();
         if (cps) |all| {
             const alloc = gen.?.ssm_checkpoint_alloc orelse hc.allocator;
             for (all) |*cp| cp.deinit(alloc);
@@ -1267,10 +1265,22 @@ pub fn commitOwn(
     else
         prefix_cache.MediaStamp.of(slot.vision_key, slot.media_start);
     const media_start: ?usize = if (media.start) |v| @as(usize, v) else null;
-    hc.commit_restored = slot.restored_disk;
-    hc.commit_media_chain = slot.media_chain;
-    hc.commit_slot = @intFromPtr(slot);
-    const st = hc.commitWithMediaState(slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, prompt_len) catch |err| {
+    const st = hc.commitWithMediaStateMeta(
+        slot.cache,
+        tokens,
+        slot.has_tools,
+        media.key,
+        slot.cache_key,
+        media_start,
+        cps,
+        null,
+        prompt_len,
+        .{
+            .restored = slot.restored_disk,
+            .media_chain = slot.media_chain,
+            .slot_id = @intFromPtr(slot),
+        },
+    ) catch |err| {
         log.warn("[dsv41-prefix] kv-offload disk commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return true;
     };
@@ -1466,9 +1476,10 @@ pub fn writeThrough(
     }
     const lent = lendSlot(slot);
     defer if (lent) |l| l.end();
-    hc.commit_restored = slot.restored_disk;
-    hc.commit_media_chain = slot.media_chain;
-    dsv41_prefix.writeThroughDsv41(hc, dsv, slot.cache, prompt, slot.has_tools, media, cps, if (prompt_end) .prompt_end else .chunk);
+    dsv41_prefix.writeThroughDsv41WithMeta(hc, dsv, slot.cache, prompt, slot.has_tools, media, .{
+        .restored = slot.restored_disk,
+        .media_chain = slot.media_chain,
+    }, cps, if (prompt_end) .prompt_end else .chunk);
     return true;
 }
 
@@ -1622,12 +1633,10 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
     publishLive(.{ .io = std.testing.io, .live_unflushed = &live_unflushed }, slot, &hc, &prompt);
     try std.testing.expect(!dsv41_prefix.liveOf(&hc).ready);
 
-    // 4. commitOwn consumes staged meta, frees any SSM checkpoints without leaking, and returns true.
-    hc.commit_restored = .{ .id = 1, .rows = 4 };
+    // 4. commitOwn frees any SSM checkpoints without leaking and returns true.
     const cps = try gpa.alloc(transformer.SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
     try std.testing.expect(commitOwn(&hc, slot, null, &prompt, cps, prompt.len));
-    try std.testing.expect(hc.commit_restored == null);
     try std.testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 
     // 5. Contrast: a thinking slot under armed LoopCD-Hidden does NOT skip commitOwn (returns false).
@@ -1660,7 +1669,6 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     hc.ssd_first = true;
     hc.disk = try @import("../kv_disk_client.zig").DiskTier.init(gpa, std.testing.io, base, "dsv41-commitown-kvp", 0, 128);
     hc.disk.?.kvp_required = true;
-    hc.commit_restored = .{ .id = 9, .rows = 64 };
 
     var gen: Generator = undefined;
     gen.ssm_checkpoint_alloc = gpa;
@@ -1668,7 +1676,6 @@ test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished 
     cps[0] = .{ .pos = 32, .layers = try gpa.alloc(@import("../ssm_cache.zig").SSMCacheEntrySnapshot, 0) };
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try std.testing.expect(commitOwn(&hc, slot, &gen, &prompt, cps, prompt.len));
-    try std.testing.expectEqual(@as(?@import("../kv_disk_client.zig").RestoredRows, null), hc.commit_restored);
     try std.testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
 }
 

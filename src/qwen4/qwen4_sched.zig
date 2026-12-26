@@ -314,7 +314,6 @@ pub fn commitOwn(
     _: usize,
 ) bool {
     if (!loopCdSkipsPrefixCache(slot)) return false;
-    _ = hc.takeCommitMeta();
     if (cps) |list| {
         const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
         for (list) |*cp| cp.deinit(alloc);
@@ -426,10 +425,8 @@ test "qwen4_sched: non-thinking requests under LoopCD (cd_omega > 0) skip prefix
     defer hc.deinit();
     var eid: ?u64 = null;
     try std.testing.expect(writeThrough(&hc, &slot, &eid, &.{}, .{}, &.{}, true, .{ .ctx = null }));
-    hc.commit_restored = .{ .id = 1, .rows = 4 };
     const empty_cps = try std.testing.allocator.alloc(trunk_mod.SSMCheckpoint, 0);
     try std.testing.expect(commitOwn(&hc, &slot, null, &.{}, empty_cps, 0));
-    try std.testing.expect(hc.commit_restored == null);
 
     // Thinking requests and cd_omega == 0 requests continue to use the prefix cache normally.
     slot.enable_thinking = true;

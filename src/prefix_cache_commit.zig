@@ -546,8 +546,12 @@ pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: b
 }
 
 /// `oldestIdleIndexIn` over any entry carrying `last_used`, `vision_key`, `checkout` and
-/// `spill_durable`: ineligible lanes become `maxInt(u64)`, so only an eligible lane can win, and
-/// `@ctz` of the lowest hit reproduces the scalar's first-index-wins rule.
+/// `isSpillDurable()` (or `spill_durable`): ineligible lanes become `maxInt(u64)`, so only an eligible
+/// lane can win, and `@ctz` of the lowest hit reproduces the scalar's first-index-wins rule.
+fn entrySpillDurable(comptime E: type, e: *const E) bool {
+    return if (comptime @hasDecl(E, "isSpillDurable")) e.isSpillDurable() else e.spill_durable;
+}
+
 fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, durable_only: bool) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
@@ -557,7 +561,7 @@ fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, du
         inline for (0..8) |k| {
             const e = &entries[i + k];
             const eligible = e.last_used < keep_from and e.vision_key == 0 and
-                e.checkout == null and (!durable_only or e.spill_durable);
+                e.checkout == null and (!durable_only or entrySpillDurable(E, e));
             used[k] = if (eligible) e.last_used else std.math.maxInt(u64);
         }
         const block_min: u64 = @reduce(.Min, used);
@@ -572,7 +576,7 @@ fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, du
         if (e.last_used >= keep_from) continue;
         if (e.vision_key != 0) continue;
         if (e.checkout != null) continue;
-        if (durable_only and !e.spill_durable) continue;
+        if (durable_only and !entrySpillDurable(E, e)) continue;
         if (e.last_used < best_used) {
             best_used = e.last_used;
             best = i;
@@ -1565,7 +1569,7 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
         .ring = ringCommitOf(&e.snapshot, e.ring_cps),
         .vision_key = media.key,
         .media_start = media.start,
-        .restored = e.disk_restored,
+        .restored = e.diskRestored(),
     }, s, .{}) catch |err| {
         log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
         return false;
@@ -1584,7 +1588,7 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
         log.warn("  [hot-cache] idle spill: the persisted chunks do not match the index — entry stays resident\n", .{});
         return false;
     }
-    e.spill_durable = true;
+    e.disk_sync.markSpillDurable(disk_id);
     return true;
 }
 
@@ -1745,7 +1749,7 @@ fn flushNewestEntryToDisk(
         log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
         return false;
     };
-    if (d.last_store_id) |sid| newest.disk_written_id = sid;
+    if (d.last_store_id) |sid| newest.disk_sync.noteStaged(sid);
     return !complete.nothingPending();
 }
 
@@ -1756,10 +1760,6 @@ fn validateHooks(comptime HotPrefixCache: type) void {
         "max_entries",
         "max_kv_bytes",
         "ssm_checkpoint_max",
-        "commit_end_note",
-        "commit_restored",
-        "commit_media_chain",
-        "commit_slot",
         "current_kv_bytes",
         "counter",
         "disk",
@@ -1794,21 +1794,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             validateHooks(HotPrefixCache);
         }
 
-        /// Atomically consumes all per-commit transient side-channel fields so no early return can leak them.
-        pub fn takeCommitMeta(self: *HotPrefixCache) types.CommitMeta {
-            const meta: types.CommitMeta = .{
-                .end_note = self.commit_end_note,
-                .restored = self.commit_restored,
-                .media_chain = self.commit_media_chain,
-                .slot_id = self.commit_slot,
-            };
-            self.commit_end_note = "";
-            self.commit_restored = null;
-            self.commit_media_chain = &.{};
-            self.commit_slot = null;
-            return meta;
-        }
-
         /// Does a commit record the live state for the SSD tier (`pending_disk`)? Wherever the flush
         /// lands it whole: SSD-first, or a tier with the background writer — except under lazy RAM
         /// persistence, where RAM-retained entries stay dirty in RAM until eviction, idle, or shutdown.
@@ -1820,7 +1805,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn commit(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool) !CommitStatus {
-            return commitWithSsm(self, source_cache, tokens, has_tools, null, null);
+            return commitWithMeta(self, source_cache, tokens, has_tools, .{});
+        }
+
+        pub fn commitWithMeta(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, meta: types.CommitMeta) !CommitStatus {
+            return commitWithMediaStateMeta(self, source_cache, tokens, has_tools, 0, 0, null, null, null, tokens.len, meta);
         }
 
         pub fn commitWithSsm(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit) !CommitStatus {
@@ -1832,11 +1821,19 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn commitWithMediaState(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize) !CommitStatus {
-            return commitWithRing(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{});
+            return commitWithMediaStateMeta(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{});
+        }
+
+        pub fn commitWithMediaStateMeta(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, meta: types.CommitMeta) !CommitStatus {
+            return commitWithRingMeta(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{}, meta);
         }
 
         pub fn commitWithRing(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps) !CommitStatus {
-            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps);
+            return commitWithRingMeta(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, .{});
+        }
+
+        pub fn commitWithRingMeta(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps, meta: types.CommitMeta) !CommitStatus {
+            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, meta);
         }
 
         pub fn commitImpl(
@@ -1851,10 +1848,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             mtp: ?SpecCommit,
             prompt_len: usize,
             ring_cps: SlotRingCps,
+            meta: types.CommitMeta,
         ) !CommitStatus {
             const owned_wide = if (mlx.engine.isStream(types.arraysStream(self.arrays_on))) mlx.engine.widePhase() else null;
             defer if (owned_wide) |w| w.end();
-            const meta = takeCommitMeta(self);
             const end_note = meta.end_note;
             const restored = meta.restored;
             const media_chain = meta.media_chain;
@@ -2325,13 +2322,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.end_note = end_note;
                 const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
                 const entry_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
-                e.disk_dirty = entry_dirty;
-                const kept_restored: ?kv_disk_cache.RestoredRows = if (e.disk_restored) |dr|
+                const kept_restored: ?kv_disk_cache.RestoredRows = if (e.diskRestored()) |dr|
                     if (dr.rows <= keep_old_limit) dr else null
                 else
                     null;
-                e.disk_restored = restored orelse kept_restored;
-                e.disk_written_id = null;
+                e.disk_sync = types.DiskSync.forCommit(entry_dirty, restored orelse kept_restored);
                 e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_mtp_bytes + ring_bytes;
                 e.ssm_checkpoints = merged_cps;
                 e.ssm_checkpoints_cap = merged_cps_cap;
@@ -2431,8 +2426,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .snapshot_gen = incoming_gen,
                 .last_used = types.bumpCounter(&self.counter),
                 .quant_config = quant_config,
-                .disk_dirty = incoming_dirty,
-                .disk_restored = restored,
+                .disk_sync = types.DiskSync.forCommit(incoming_dirty, restored),
                 .end_note = end_note,
                 .kv_bytes = new_bytes,
                 .ssm_checkpoints = eff_cps,
@@ -2536,7 +2530,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // its retained RAM entry dirty if eligible so SSD persistence stays retryable.
                 if (findEntryBySnapshot(self.entries.items, stale.ram_entry_id, stale.ram_snapshot_gen)) |e| {
                     if (diskTextLen(e.tokens.len, e.vision_key, e.media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS) {
-                        e.disk_dirty = true;
+                        e.disk_sync.markPending();
                     }
                 }
                 stale.deinit(self.allocator);
@@ -2577,7 +2571,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var spilled: usize = 0;
             var idle_bytes: u64 = 0;
             for (self.entries.items) |*e| {
-                e.spill_durable = false;
+                e.disk_sync.clearSpillDurable();
                 if (!prefix_policy.idleSpillEligible(e.last_used, keep_from, e.checkout != null, e.vision_key)) continue;
                 idle_bytes +|= e.kv_bytes;
                 if (spillOneIdleEntry(d, e, errs_before, s)) spilled += 1;
@@ -2631,7 +2625,23 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             flush_bound: u64,
             s: mlx.mlx_stream,
         ) void {
-            const raw_media_chain = takeCommitMeta(self).media_chain;
+            writeThroughHybridWithChain(self, kv_entries, config, prompt, has_tools, media, &.{}, restored, cps, live_ssm, flush_bound, s);
+        }
+
+        pub fn writeThroughHybridWithChain(
+            self: *HotPrefixCache,
+            kv_entries: []const trunk_mod.KVCacheEntry,
+            config: kv_quant.KVQuantConfig,
+            prompt: []const u32,
+            has_tools: bool,
+            media: MediaStamp,
+            raw_media_chain: []const MediaSpan,
+            restored: ?kv_disk_cache.RestoredRows,
+            cps: []SSMCheckpoint,
+            live_ssm: []const SSMCacheEntry,
+            flush_bound: u64,
+            s: mlx.mlx_stream,
+        ) void {
             const eff_media = effectiveCommitMedia(if (media.start) |ms| @as(usize, ms) else null, media.key, raw_media_chain, prompt.len);
             const eff_stamp = MediaStamp.of(eff_media.vision_key, eff_media.start);
             const d = if (self.disk) |*dd| dd else return;
@@ -2655,7 +2665,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
             if (d.last_store_id) |disk_id| {
                 if (findEntryBySnapshot(self.entries.items, ram_entry_id, ram_snapshot_gen)) |e| {
-                    e.disk_written_id = disk_id;
+                    e.disk_sync.noteStaged(disk_id);
                 } else if (ram_entry_id == 0) {
                     self.disk_only_written_id = disk_id;
                     self.disk_only_written_seq = commit_seq;
@@ -2740,8 +2750,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     count: *usize,
                 ) void {
                     if (!entryDurableOnDisk(disk_tier, disk_id, base_errs)) return;
-                    e.disk_dirty = false;
-                    if (stored_id) |sid| e.disk_written_id = sid;
+                    e.disk_sync.markClean(stored_id orelse disk_id);
                     count.* += 1;
                     hc.lazy_flush_writes += 1;
                 }
@@ -2760,7 +2769,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     .persisted => {
                         const stored_id = d.last_store_id;
                         const disk_id = entryPersistedDiskId(d, e);
-                        if (stored_id) |sid| e.disk_written_id = sid;
+                        if (stored_id) |sid| e.disk_sync.noteStaged(sid);
                         if (drain) {
                             if (n_staged < staged_buf.len) {
                                 staged_buf[n_staged] = .{ .idx = idx, .disk_id = disk_id, .stored_id = stored_id };
@@ -3102,10 +3111,6 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
         max_kv_bytes: u64 = 0,
         ssm_checkpoint_max: u32 = 8,
         lean_points: ?prefix_arch.LeanPoints = null,
-        commit_end_note: []const u8 = "",
-        commit_restored: ?kv_disk_cache.RestoredRows = null,
-        commit_media_chain: []const MediaSpan = &.{},
-        commit_slot: ?usize = null,
         current_kv_bytes: u64 = 0,
         allocator: std.mem.Allocator,
         counter: u64 = 0,
@@ -3187,9 +3192,10 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
 
         const chain1 = [_]MediaSpan{.{ .start = 600, .len = 80, .key = 0x1111 }};
         cache.step = tok2.len;
-        hc.commit_slot = 7;
-        hc.commit_media_chain = &chain1;
-        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok2, false, 0x1111, 0, 600, null, null, tok2.len);
+        const st2 = try commit_ops.commitWithMediaStateMeta(&hc, &cache, &tok2, false, 0x1111, 0, 600, null, null, tok2.len, .{
+            .slot_id = 7,
+            .media_chain = &chain1,
+        });
         try t.expectEqual(CommitStatus{ .ok = 700 }, st2);
         try t.expectEqual(@as(usize, 1), hc.entries.items.len);
         const e = &hc.entries.items[0];
@@ -3207,9 +3213,10 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
         defer hc.deinit();
         const chain1 = [_]MediaSpan{.{ .start = 100, .len = 80, .key = 0x1111 }};
         cache.step = tok1.len;
-        hc.commit_media_chain = &chain1;
         const cps1 = try makeCps(a, &.{ 64, 384 });
-        const st1 = try commit_ops.commitWithMediaState(&hc, &cache, &tok1, false, 0x1111, 0, 100, cps1, null, tok1.len);
+        const st1 = try commit_ops.commitWithMediaStateMeta(&hc, &cache, &tok1, false, 0x1111, 0, 100, cps1, null, tok1.len, .{
+            .media_chain = &chain1,
+        });
         try t.expectEqual(CommitStatus{ .ok = 600 }, st1);
         hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
         evict_ops.donateCheckout(&hc, 7);
@@ -3219,9 +3226,10 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
             .{ .start = 600, .len = 80, .key = 0x2222 },
         };
         cache.step = tok2.len;
-        hc.commit_slot = 7;
-        hc.commit_media_chain = &chain2;
-        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok2, false, 0x2222, 0, 100, null, null, tok2.len);
+        const st2 = try commit_ops.commitWithMediaStateMeta(&hc, &cache, &tok2, false, 0x2222, 0, 100, null, null, tok2.len, .{
+            .slot_id = 7,
+            .media_chain = &chain2,
+        });
         try t.expectEqual(CommitStatus{ .ok = 700 }, st2);
         try t.expectEqual(@as(usize, 1), hc.entries.items.len);
         const e = &hc.entries.items[0];
@@ -3241,7 +3249,7 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
         const cps1 = try makeCps(a, &.{ 128, 450 });
         const st1 = try commit_ops.commitWithMediaState(&hc, &cache, &tok1, false, 0x1111, 0, 200, cps1, null, tok1.len);
         try t.expectEqual(CommitStatus{ .ok = 600 }, st1);
-        hc.entries.items[0].disk_restored = .{ .id = 42, .rows = 450 };
+        hc.entries.items[0].disk_sync = .{ .restored = .{ .id = 42, .rows = 450 } };
         hc.entries.items[0].checkout = .{ .slot = 7, .kind = .whole };
         evict_ops.donateCheckout(&hc, 7);
 
@@ -3253,14 +3261,15 @@ test "commitImpl: reclaims own donated checkout across text-to-media, image1-to-
         for (300..500) |i| tok_div[i] = @intCast(500_000 + i);
         const chain_new = [_]MediaSpan{.{ .start = 200, .len = 80, .key = 0x9999 }};
         cache.step = tok_div.len;
-        hc.commit_slot = 7;
-        hc.commit_media_chain = &chain_new;
-        const st2 = try commit_ops.commitWithMediaState(&hc, &cache, &tok_div, false, 0x9999, 0, 200, null, null, tok_div.len);
+        const st2 = try commit_ops.commitWithMediaStateMeta(&hc, &cache, &tok_div, false, 0x9999, 0, 200, null, null, tok_div.len, .{
+            .slot_id = 7,
+            .media_chain = &chain_new,
+        });
         try t.expectEqual(CommitStatus{ .ok = 500 }, st2);
         try t.expectEqual(@as(usize, 1), hc.entries.items.len);
         const e = &hc.entries.items[0];
         try t.expect(e.checkout == null);
-        try t.expect(e.disk_restored == null);
+        try t.expect(e.diskRestored() == null);
         try t.expectEqual(@as(u64, 0x9999), e.vision_key);
         try t.expectEqual(@as(usize, 1), e.ssm_checkpoints.?.len);
         try t.expectEqual(@as(usize, 128), e.ssm_checkpoints.?[0].pos);

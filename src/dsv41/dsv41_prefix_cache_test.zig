@@ -2389,8 +2389,7 @@ test "DeepSeek SSD tier: restoring from SSD reports disk_restore so a follow-up 
         var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = 512;
-        hc.commit_media_chain = chain[0..1];
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, tokens[0..512], false, .{ .key = k1, .start = img1_at }, cps.items, .chunk);
+        dsv41_prefix.writeThroughDsv41WithMeta(&hc, net.m, &cache, tokens[0..512], false, .{ .key = k1, .start = img1_at }, .{ .media_chain = chain[0..1] }, cps.items, .chunk);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         donor_id = hc.disk.?.entries.items[0].id;
@@ -2417,9 +2416,7 @@ test "DeepSeek SSD tier: restoring from SSD reports disk_restore so a follow-up 
     var cache2 = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
     defer cache2.deinit();
     cache2.step = 640;
-    hc.commit_restored = dr;
-    hc.commit_media_chain = &chain;
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache2, tokens[0..640], false, .{ .key = k2, .start = img1_at }, &cp640, .chunk);
+    dsv41_prefix.writeThroughDsv41WithMeta(&hc, net.m, &cache2, tokens[0..640], false, .{ .key = k2, .start = img1_at }, .{ .restored = dr, .media_chain = &chain }, &cp640, .chunk);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
     const heir = &hc.disk.?.entries.items[1];
@@ -2466,8 +2463,7 @@ test "DeepSeek live record: rolling back before a later image and flushing trunc
         defer cp660.deinit(a);
         try dsv41_prefix.liveOf(&hc).keep(a, net.m, &cp660, null);
     }
-    hc.commit_media_chain = &chain;
-    _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, tokens[0..660], false, .{ .key = k2, .start = img1_at }, kv_quant.KVQuantConfig.dense);
+    _ = try dsv41_prefix.publishLiveDsv41WithChain(&hc, net.m, tokens[0..660], false, .{ .key = k2, .start = img1_at }, &chain, kv_quant.KVQuantConfig.dense);
 
     // Roll back to 540 (before image 2 at 580), then flush without publishing (simulating a failed/cancelled turn).
     try dsv41_prefix.liveOf(&hc).rollback(a, net.m, 0, tokens[0..600]);
@@ -2503,14 +2499,10 @@ test "DeepSeek write-through and decode point: one that stops before writing lea
     const chain = [_]pc.MediaSpan{.{ .start = 8, .key = 0x1111_AAAA }};
     var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
     defer cache.deinit();
-    // No SSD tier: the write-through has nothing to write to.
-    hc.commit_media_chain = &chain;
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, net.ids[0..16], false, .{}, &.{}, .chunk);
-    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+    // No SSD tier: the write-through has nothing to write to (explicit CommitMeta carries no side-channel state on `hc`).
+    dsv41_prefix.writeThroughDsv41WithMeta(&hc, net.m, &cache, net.ids[0..16], false, .{}, .{ .media_chain = &chain }, &.{}, .chunk);
     // The model stands at no position, so the point cannot be captured.
-    hc.commit_media_chain = &chain;
-    try expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, net.ids[0..16], false, .{}));
-    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+    try expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41WithMeta(&hc, &cache, net.m, net.ids[0..16], false, .{}, .{ .media_chain = &chain }));
 }
 
 test "DeepSeek seats: a short turn restored from a shared SSD system prompt does not let another conversation steal its seat over an empty seat, and rolling back below an unflushed tip flushes it to SSD first (DSV41_TINY)" {

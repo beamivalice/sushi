@@ -92,8 +92,7 @@ pub fn write(
     d.last_store_id = null;
     d.rows_base = @intCast(@min(base, std.math.maxInt(u32)));
     defer d.rows_base = std.math.maxInt(u32);
-    hc.commit_media_chain = media_chain;
-    hc.writeThroughHybrid(kv_entries, config, tokens, has_tools, media, restored, cps, &.{}, std.math.maxInt(u64), s);
+    hc.writeThroughHybridWithChain(kv_entries, config, tokens, has_tools, media, media_chain, restored, cps, &.{}, std.math.maxInt(u64), s);
     return .{ .bytes = d.point_bytes_written -| before, .id = d.last_store_id };
 }
 

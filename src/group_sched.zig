@@ -1038,8 +1038,7 @@ pub fn SeatedPrefix(comptime H: type) type {
             const m = H.modelOf(slot.model.trunk orelse return false) orelse return false;
             const lent = lendSlot(slot);
             defer if (lent) |l| l.end();
-            hc.commit_media_chain = slot.media_chain;
-            H.prefix.writeThrough(hc, m, slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
+            H.prefix.writeThrough(hc, m, slot.cache, prompt, slot.has_tools, media, slot.media_chain, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
             return true;
         }
 
@@ -1149,9 +1148,8 @@ pub fn SeatedPrefix(comptime H: type) type {
             const media = prefix_cache.MediaStamp.of(slot.vision_key, slot.media_start);
             const lent = lendSlot(slot);
             defer if (lent) |l| l.end();
-            hc.commit_media_chain = slot.media_chain;
-            const live = H.prefix.liveFor(hc, m) orelse return H.prefix.writeEndPoint(hc, m, slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
-            H.prefix.publishLive(hc, m, tokens, slot.has_tools, media);
+            const live = H.prefix.liveFor(hc, m) orelse return H.prefix.writeEndPoint(hc, m, slot.cache, tokens, slot.has_tools, media, slot.media_chain, slot.restored_disk);
+            H.prefix.publishLive(hc, m, tokens, slot.has_tools, media, slot.media_chain);
             if (hc.disk != null and live.unflushed(if (hc.disk) |*d| d else null)) pub_ctx.live_unflushed.store(true, .release);
         }
 

@@ -53,6 +53,8 @@ pub const SpecSnap = prefix_cache_types.SpecSnap;
 pub const SpecCommit = prefix_cache_types.SpecCommit;
 pub const SpecTarget = prefix_cache_types.SpecTarget;
 pub const EvictionReport = prefix_cache_types.EvictionReport;
+pub const CommitMeta = prefix_cache_types.CommitMeta;
+pub const DiskSync = prefix_cache_types.DiskSync;
 pub const unlimited_entries = prefix_cache_types.unlimited_entries;
 pub const RestoreKey = prefix_cache_types.RestoreKey;
 pub const RestoreMatch = prefix_cache_types.RestoreMatch;
@@ -160,10 +162,6 @@ pub const HotPrefixCacheClient = struct {
     max_kv_bytes: u64,
     ssm_checkpoint_max: u32 = 0,
     lean_points: ?prefix_vtable.LeanPoints = null,
-    commit_end_note: []const u8 = "",
-    commit_restored: ?kv_disk_client.RestoredRows = null,
-    commit_media_chain: []const MediaSpan = &.{},
-    commit_slot: ?usize = null,
     current_kv_bytes: u64,
     allocator: std.mem.Allocator,
     counter: u64 = 0,
@@ -198,6 +196,7 @@ pub const HotPrefixCacheClient = struct {
     restore_pin_min_bytes: u64 = prefix_policy.RESTORE_PIN_MIN_BYTES,
 
     pub const CommitMeta = prefix_cache_types.CommitMeta;
+    pub const DiskSync = prefix_cache_types.DiskSync;
     pub const Restored = prefix_cache_types.Restored;
     pub const EntryDigest = prefix_cache_types.EntryDigest;
     pub const DIGEST_PREFIX_TOKENS = prefix_cache_types.DIGEST_PREFIX_TOKENS;
@@ -268,7 +267,7 @@ pub const HotPrefixCacheClient = struct {
         if (self.disk == null) return false;
         if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.len > 0) return true;
         for (self.entries.items) |*e| {
-            if (e.disk_dirty and e.checkout == null) return true;
+            if (e.isDiskDirty() and e.checkout == null) return true;
         }
         return false;
     }
@@ -365,12 +364,6 @@ pub const HotPrefixCacheClient = struct {
 
     pub fn entryCount(self: *const HotPrefixCacheClient) usize {
         return self.entries.items.len;
-    }
-
-    pub fn takeCommitMeta(self: *HotPrefixCacheClient) CommitMeta {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_takeCommitMeta", .{@as(*kv_call.HotPrefixCacheHandle, @ptrCast(self))});
-        const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
-        return impl.takeCommitMeta();
     }
 
     pub fn poisonUnreadable(d: *kv_disk_client.DiskTier, idx: usize, err: anyerror, refusals_before: u64) void {
@@ -550,7 +543,11 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn commit(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool) anyerror!CommitStatus {
-        return self.commitWithMediaState(source_cache, tokens, has_tools, 0, 0, null, null, null, 0);
+        return self.commitWithMeta(source_cache, tokens, has_tools, .{});
+    }
+
+    pub fn commitWithMeta(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, meta: prefix_cache_types.CommitMeta) anyerror!CommitStatus {
+        return self.commitWithMediaStateMeta(source_cache, tokens, has_tools, 0, 0, null, null, null, 0, meta);
     }
 
     pub fn commitWithSsm(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit) anyerror!CommitStatus {
@@ -562,15 +559,23 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn commitWithMediaState(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize) anyerror!CommitStatus {
-        return self.commitWithRing(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{});
+        return self.commitWithMediaStateMeta(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{});
+    }
+
+    pub fn commitWithMediaStateMeta(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, meta: prefix_cache_types.CommitMeta) anyerror!CommitStatus {
+        return self.commitWithRingMeta(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{}, meta);
     }
 
     pub fn commitWithRing(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps) anyerror!CommitStatus {
+        return self.commitWithRingMeta(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, .{});
+    }
+
+    pub fn commitWithRingMeta(self: *HotPrefixCacheClient, source_cache: *const kv_cache.KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]ssm_cache.SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps, meta: prefix_cache_types.CommitMeta) anyerror!CommitStatus {
         if (comptime split.call_kv_cache_io_extern) {
-            return kv_call.call("hc_commitWithRing", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps });
+            return kv_call.call("hc_commitWithRing", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, meta });
         }
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
-        return impl.commitWithRing(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps);
+        return impl.commitWithRingMeta(source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps, meta);
     }
 
     pub fn spillIdleEntries(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream) void {
@@ -580,9 +585,13 @@ pub const HotPrefixCacheClient = struct {
     }
 
     pub fn writeThroughHybrid(self: *HotPrefixCacheClient, kv_entries: []const kv_cache.KVCacheEntry, config: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media: MediaStamp, restored: ?kv_disk_client.RestoredRows, cps: []ssm_cache.SSMCheckpoint, live_ssm: []const ssm_cache.SSMCacheEntry, flush_bound: u64, s: mlx.mlx_stream) void {
-        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_writeThroughHybrid", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s });
+        self.writeThroughHybridWithChain(kv_entries, config, prompt, has_tools, media, &.{}, restored, cps, live_ssm, flush_bound, s);
+    }
+
+    pub fn writeThroughHybridWithChain(self: *HotPrefixCacheClient, kv_entries: []const kv_cache.KVCacheEntry, config: kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, media: MediaStamp, media_chain: []const MediaSpan, restored: ?kv_disk_client.RestoredRows, cps: []ssm_cache.SSMCheckpoint, live_ssm: []const ssm_cache.SSMCacheEntry, flush_bound: u64, s: mlx.mlx_stream) void {
+        if (comptime split.call_kv_cache_io_extern) return kv_call.call("hc_writeThroughHybrid", .{ @as(*kv_call.HotPrefixCacheHandle, @ptrCast(self)), kv_entries, config, prompt, has_tools, media, media_chain, restored, cps, live_ssm, flush_bound, s });
         const impl: *local().HotPrefixCache = @ptrCast(@alignCast(self));
-        impl.writeThroughHybrid(kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s);
+        impl.writeThroughHybridWithChain(kv_entries, config, prompt, has_tools, media, media_chain, restored, cps, live_ssm, flush_bound, s);
     }
 
     pub fn flushPendingDisk(self: *HotPrefixCacheClient, caller_stream: mlx.mlx_stream) void {
