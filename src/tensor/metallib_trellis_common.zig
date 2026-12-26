@@ -290,6 +290,7 @@ pub const CodecHeaderOpts = struct {
     mixed_rate: bool = false,
     secondary: bool = false,
     fc_nhw: bool = false,
+    linear_lanes: bool = false,
 };
 
 fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
@@ -527,6 +528,8 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     const win_at = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "struct trellis_win") orelse std.debug.panic("metallib_trellis: missing trellis_win anchor", .{});
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
+    // The dense matrix reader can pass a permuted lane. Its neighbours need not share adjacent words.
+    try raw.appendSlice(a, if (opts.linear_lanes) "static inline constexpr bool trellis_linear_lanes() { return true; }\n" else "static inline constexpr bool trellis_linear_lanes() { return false; }\n");
     try raw.appendSlice(a, FC_LANE_HELPERS);
     if (opts.mixed_rate) {
         try raw.appendSlice(a, kernel_src.P1_4GRP_TEMPLATE_HELPERS);
@@ -545,9 +548,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
 /// Function-constant lane reader (`trellis_lane_fc`) with small structural leaf arms:
 /// dead branches and unused `uint3` channels are eliminated at PSO specialization time.
 pub const FC_LANE_HELPERS: []const u8 =
-    \\__attribute__((always_inline)) static inline uint trellis_fc_funnel(uint late, uint early, uint s) {
-    \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
-    \\}
+    kernel_src.ORDERED_W18_HELPERS ++
     \\__attribute__((always_inline)) static inline bool trellis_use_p2(uint N) {
     \\  return TRELLIS_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
     \\}
@@ -581,6 +582,9 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\}
     \\__attribute__((always_inline)) static inline uint3 trellis_lane_fc(uint N, const device uint *words, uint lane) {
     \\  if (TRELLIS_LANE_FIRST == 1u) {
+    \\    // The ordered GEMV reader assigns each lane eight consecutive weights in the same tile.
+    \\    const bool share = trellis_linear_lanes() && TRELLIS_WIDTH_N(N) == 18u;
+    \\    if (share && (N == 32u || (N > 64u && N <= 80u))) return trellis_ordered_w18(N, words, lane);
     \\    if (N == 32u) {
     \\      const uint a = ((const device ushort *)words)[lane ^ 1u];
     \\      return uint3((simd_shuffle_rotate_up(a, 1u) << 16u) | a, 0u, 0u);
@@ -644,7 +648,7 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\    : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
     \\}
     \\
-;
+    ;
 
 /// Function-constant PAIR1 4-group (`G1..G4`) helpers for single-rate `fc_nhw` kernels where `N` is an FC.
 pub const FC_P1_4GRP_HELPERS: []const u8 = kernel_src.p14grpHelpers(true);
@@ -1119,7 +1123,7 @@ pub const ROWS_RING_HELPERS_FC: [:0]const u8 = project_rows.ROWS_RING_HELPERS ++
 
 pub fn trellisHeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
     switch (arg) {
-        hdr_codec => return buildCodecHeader(a, .{ .fc_nhw = true }),
+        hdr_codec => return buildCodecHeader(a, .{ .fc_nhw = true, .linear_lanes = true }),
         hdr_codec_smat => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS });
