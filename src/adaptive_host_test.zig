@@ -69,11 +69,22 @@ test "SH-06: guard registry OOM keeps the slab releasable exactly once" {
         n += 1;
         if (slabs[n - 1].guard_reg_oom) break;
     }
+    // The registry is now at its growth threshold, so a second insert also fails: two live OOM slabs.
+    var second: storage.MappedSlab = .{ .buffer = .{ .raw = null }, .ptr = &byte, .len = 1, .payload = null, .release_fn = release };
+    storage.registerGuardSlab(&second, @returnAddress());
     storage.test_host_alloc.fail_alloc = false;
     try std.testing.expect(slabs[n - 1].guard_reg_oom);
+    try std.testing.expect(second.guard_reg_oom);
     const oom = &slabs[n - 1];
+    try std.testing.expect(storage.checkGuardSlabLive(oom, @returnAddress()));
     try std.testing.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(oom, null, @returnAddress()));
     try std.testing.expectEqual(@as(u64, 0), trace.guardFaultCount());
+    // With `second` still OOM-live, the freed OOM slab must read as dead and its re-release as a double free.
+    try std.testing.expect(!storage.checkGuardSlabLive(oom, @returnAddress()));
+    try std.testing.expectEqual(storage.GuardSlabDetach.abort, storage.guardDetachMappedSlab(oom, null, @returnAddress()));
+    try std.testing.expectEqual(@as(u64, 2), trace.guardFaultCount());
+    try std.testing.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(&second, null, @returnAddress()));
+    trace.resetGuardFaultCountForTest();
     for (slabs[0 .. n - 1]) |*s| {
         try std.testing.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(s, null, @returnAddress()));
     }

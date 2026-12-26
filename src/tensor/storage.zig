@@ -801,7 +801,11 @@ pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?PassSeq, pc: usize)
                                 fault = .{ .reason = "gpu_async_uaf", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
                             }
                         }
-                        if (oom_live) guard_oom_slabs -= 1 else _ = guard_live_slabs.remove(key);
+                        if (oom_live) {
+                            // Clear so a stale alias of this freed slab is not re-admitted while other OOM slabs live.
+                            slab.guard_reg_oom = false;
+                            guard_oom_slabs -= 1;
+                        } else _ = guard_live_slabs.remove(key);
                         res = .freed;
                     } else {
                         res = .keep;
