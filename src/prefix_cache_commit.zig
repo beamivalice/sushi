@@ -1749,7 +1749,7 @@ fn flushNewestEntryToDisk(
         log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
         return false;
     };
-    if (d.last_store_id) |sid| newest.disk_sync.notePersisted(sid);
+    if (d.last_store_id) |sid| newest.disk_sync.noteStaged(sid);
     return !complete.nothingPending();
 }
 
@@ -2665,7 +2665,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
             if (d.last_store_id) |disk_id| {
                 if (findEntryBySnapshot(self.entries.items, ram_entry_id, ram_snapshot_gen)) |e| {
-                    e.disk_sync.notePersisted(disk_id);
+                    e.disk_sync.noteStaged(disk_id);
                 } else if (ram_entry_id == 0) {
                     self.disk_only_written_id = disk_id;
                     self.disk_only_written_seq = commit_seq;

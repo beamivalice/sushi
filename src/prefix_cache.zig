@@ -984,21 +984,27 @@ test "prefix_cache: DiskSync state transitions enforce invariants across pending
     try t.expectEqual(@as(?u64, 99), s.writtenId());
     try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
 
-    // 4. markSpillDurable & clearSpillDurable toggle durability only in .persisted
+    // 4. markSpillDurable & clearSpillDurable toggle durability only in .persisted;
+    //    noteStaged on .persisted updates disk_id and clears stale spill_durable.
     s.markSpillDurable(105);
     try t.expect(!s.isDirty());
     try t.expect(s.isSpillDurable());
     try t.expectEqual(@as(?u64, 105), s.writtenId());
+    s.noteStaged(106);
+    try t.expect(!s.isDirty());
+    try t.expect(!s.isSpillDurable());
+    try t.expectEqual(@as(?u64, 106), s.writtenId());
+    s.markSpillDurable(106);
     s.clearSpillDurable();
     try t.expect(!s.isSpillDurable());
-    try t.expectEqual(@as(?u64, 105), s.writtenId());
+    try t.expectEqual(@as(?u64, 106), s.writtenId());
 
     // 5. markPending from .persisted clears spill_durable and retains donor + staged_id
-    s.markSpillDurable(105);
+    s.markSpillDurable(106);
     s.markPending();
     try t.expect(s.isDirty());
     try t.expect(!s.isSpillDurable());
-    try t.expectEqual(@as(?u64, 105), s.writtenId());
+    try t.expectEqual(@as(?u64, 106), s.writtenId());
     try t.expectEqual(@as(?kv_disk_cache.RestoredRows, donor), s.restoredRows());
 }
 

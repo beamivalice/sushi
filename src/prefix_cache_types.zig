@@ -365,7 +365,10 @@ pub const DiskSync = union(enum) {
             .pending => |*p| p.staged_id = disk_id,
             .none => self.* = .{ .persisted = .{ .disk_id = disk_id } },
             .restored => |dr| self.* = .{ .persisted = .{ .disk_id = disk_id, .restored = dr } },
-            .persisted => |*p| p.disk_id = disk_id,
+            .persisted => |*p| {
+                p.disk_id = disk_id;
+                p.spill_durable = false;
+            },
         }
     }
 
