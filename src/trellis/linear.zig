@@ -90,12 +90,10 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, in }, 2, s));
     try dec_a.requireTable();
-    kernels.setDecodeParams(dec_a);
-    const part = try project_rows.launchRowsParts(s, flat, a.trellis, a.suh, a.svh, .{ .in_dim = in, .out_dim = mid, .rows = rows, .groups = groups, .n = (try kernels.packedRate(ta[3])).n, .out_dt = dt }, ga);
+    const part = try project_rows.launchRowsPartsFor(s, flat, a.trellis, a.suh, a.svh, .{ .in_dim = in, .out_dim = mid, .rows = rows, .groups = groups, .n = (try kernels.packedRate(ta[3])).n, .out_dt = dt }, ga, dec_a);
     defer _ = mlx.mlx_array_free(part);
     try dec_b.requireTable();
-    kernels.setDecodeParams(dec_b);
-    return try project_rows.launchRowsFrom(s, part, a.svh, .{ .xsplit = ga.nsplit, .xodim = mid, .xdt = dt }, b.trellis, b.suh, b.svh, lb, gb, fitted);
+    return try project_rows.launchRowsFromFor(s, part, a.svh, .{ .xsplit = ga.nsplit, .xodim = mid, .xdt = dt }, b.trellis, b.suh, b.svh, lb, gb, fitted, dec_b);
 }
 
 /// A one-bank launch's k-split partials, `[rows * nsplit, out]` f32: row r's split s at row `r * nsplit + s`.
@@ -117,9 +115,8 @@ pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.
     const g = project_rows.rowsGeometry(in, out, rows, 1, t[3], opts.rows);
     if (rows > project_rows.geomRowsMax(g) or !project_rows.hasFinish(g)) return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
     const l: project_rows.RowsLaunch = .{ .in_dim = in, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(t[3])).n, .out_dt = .float32, .thru = true };
-    return .{ .part = try project_rows.launchRowsParts(s, x, p.trellis, p.suh, p.svh, l, g), .nsplit = g.nsplit, .out = out };
+    return .{ .part = try project_rows.launchRowsPartsFor(s, x, p.trellis, p.suh, p.svh, l, g, dec), .nsplit = g.nsplit, .out = out };
 }
 
 /// The one-bank through launch of f32 rows `x` [rows, in] through `p` that a counted launch takes, or null where none
@@ -143,9 +140,8 @@ pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl
     if (dec.codebook == .pair1) return null;
     const k = (try countedLaunch(x, p, opts)) orelse return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
-    if (!project_rows.countedFits(s, k.l, k.g, c)) return null;
-    return project_rows.launchRowsCounted(s, x, p.trellis, p.suh, p.svh, k.l, k.g, c);
+    const plan = project_rows.fitCounted(s, k.l, k.g, @splat(k.l.out_dim), c, dec) orelse return null;
+    return project_rows.launchRowsCountedPlanned(s, x, p.trellis, p.suh, p.svh, plan);
 }
 
 /// `silu(linearWith(x, gate)) · linearWith(x, up)` through bf16 of f32 rows `x` [rows, in], two banks of one shape, in
@@ -156,9 +152,8 @@ pub fn linearPairCounted(s: mlx.mlx_stream, x: mlx.mlx_array, gate: root.Proj, u
     const k = (try countedLaunch(x, gate, opts)) orelse return null;
     if (!std.mem.eql(c_int, mlx.getShape(gate.trellis), mlx.getShape(up.trellis))) return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
-    if (!project_rows.pairFits(s, k.l, k.g)) return null;
-    return project_rows.launchRowsPair(s, x, .{ gate.trellis, gate.suh, gate.svh }, .{ up.trellis, up.suh, up.svh }, k.l, k.g);
+    const plan = project_rows.fitCountedPair(s, k.l, k.g, dec) orelse return null;
+    return project_rows.launchRowsPairPlanned(s, x, .{ gate.trellis, gate.suh, gate.svh }, .{ up.trellis, up.suh, up.svh }, plan);
 }
 
 /// Whether decode-once dense INT8 NAX serves this linear call: caller must bill decoded scratch (`opts.decoded_billed`),
@@ -200,10 +195,9 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, xs[2] }, 2, s));
         const inputs = try gemmInputs(@intCast(groups), @intCast(rows), kernels.gemmWindowRows());
-        kernels.setDecodeParams(dec);
         var prepared = try kernels.prepareIndexedI8(s, flat, p.suh, inputs.slots);
         defer prepared.deinit();
-        return try kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, null, mlx.mlx_array_dtype(x), true);
+        return try kernels.denseNaxI8FastFusedFor(s, prepared, p.trellis, p.svh, null, mlx.mlx_array_dtype(x), true, dec);
     }
     if (rows > project_rows.ROWS_NAX_BF16_MAX) {
         if (p.columns != null or mlx.mlx_array_dtype(p.trellis) != .uint16) return null;
@@ -219,7 +213,9 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, xs[2] }, 2, s));
         try dec.requireTable();
-        kernels.setDecodeParams(dec);
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         const part = try project_rows.launchRowsI8Parts(s, flat, p.trellis, p.suh, p.svh, out_dt, nsplit, null);
         defer _ = mlx.mlx_array_free(part);
         return try project_rows.rowsFinishRowMajor(s, part, p.svh, l, nsplit);
@@ -231,8 +227,7 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, xs[2] }, 2, s));
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
-    const part = try project_rows.launchRowsParts(s, flat, p.trellis, p.suh, p.svh, l, g);
+    const part = try project_rows.launchRowsPartsFor(s, flat, p.trellis, p.suh, p.svh, l, g, dec);
     defer _ = mlx.mlx_array_free(part);
     return try project_rows.rowsFinishRowMajor(s, part, p.svh, l, g.nsplit);
 }
@@ -262,7 +257,9 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
         if (nsplit <= 1) return null;
         const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = out_dt };
         try dec.requireTable();
-        kernels.setDecodeParams(dec);
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         const part = try project_rows.launchRowsI8Parts(s, x, p.trellis, p.suh, p.svh, out_dt, nsplit, null);
         defer _ = mlx.mlx_array_free(part);
         return try project_rows.rowsFinishExpand(s, part, p.svh, l, nsplit, fitted);
@@ -272,8 +269,7 @@ pub fn linearExpanded(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: ex
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
     const fitted = project_rows.fitExpand(l, g, expand) orelse return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
-    const part = try project_rows.launchRowsParts(s, x, p.trellis, p.suh, p.svh, l, g);
+    const part = try project_rows.launchRowsPartsFor(s, x, p.trellis, p.suh, p.svh, l, g, dec);
     defer _ = mlx.mlx_array_free(part);
     return try project_rows.rowsFinishExpand(s, part, p.svh, l, g.nsplit, fitted);
 }
@@ -291,7 +287,9 @@ pub fn linearPairSharedI8(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: 
     const scope = host_side.enter(s);
     defer scope.end();
     try dec_a.requireTable();
-    kernels.setDecodeParams(dec_a);
+    const prev_dec = kernels.activeDecode();
+    kernels.setDecodeParams(dec_a); // legacy sibling project_rows_i8 boundary
+    defer kernels.setDecodeParams(prev_dec);
     if (!project_rows.projectRowsPairI8Serves(x, a.trellis, a.suh, a.svh, a.columns, b.trellis, b.suh, b.svh, b.columns, opts.rows)) return null;
     const out_dt: mlx.mlx_dtype = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
     return try project_rows.projectRowsPairI8(s, x, a.trellis, a.suh, a.svh, a.columns, b.trellis, b.suh, b.svh, b.columns, out_dt);
@@ -383,7 +381,6 @@ pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj,
     const r = geo.row(rows) orelse return null;
     if (r.g.nax and !kernels.gemmNaxOn()) return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
     var l = geo.launch(rows);
     if (opts.rows.out_f32) {
         l.in_dt = .bfloat16;
@@ -393,9 +390,9 @@ pub fn linearGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, p: root.Proj,
     if (geo.key.bounds == null) {
         if (try project_rows_dispatch.tryPinnedCountedBf16(s, x, p.trellis, p.suh, p.svh, r.g, eff, r.counted, opts.rows.out_f32)) |y| return y;
     } else {
-        if (try project_rows.tryCountedBf16(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim))) |y| return y;
+        if (try project_rows.tryCountedBf16For(s, x, p.trellis, p.suh, p.svh, l, r.g, @splat(l.out_dim), dec)) |y| return y;
     }
-    return try project_rows.launchRows(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), null, if (opts.rows.out_f32) null else r.pin);
+    return try project_rows.launchRowsFor(s, x, p.trellis, p.suh, p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), null, if (opts.rows.out_f32) null else r.pin, dec);
 }
 
 /// `x` [rows, in] (rows <= `project_rows.rowsMax(opts.rows)`) through every linear of `sh` in one multi-row launch: `outs[s]` is
@@ -409,18 +406,20 @@ pub fn linearSharedWith(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: ex
     try dec.requireTable();
     if (outs.len != sh.count) return error.BadTrellisShape;
     const rows: c_int = mlx.getShape(x)[0];
-    kernels.setDecodeParams(dec);
     const total = sh.cols[sh.count];
     var bounds: [3]c_int = @splat(total);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     if (sh.p.columns == null and rows > project_rows.ROWS_NAX_BF16_MAX and rows <= project_rows.rowsMax(opts.rows) and
         project_rows.projectRowsSegmentedI8ServesFor(x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, opts.rows, dec))
     {
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         const out_dt: mlx.mlx_dtype = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
         try project_rows.projectRowsSegmentedI8Outs(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, out_dt, null, outs);
         return;
     }
-    const flat = try project_rows.projectRowsSegmented(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, opts.rows);
+    const flat = try project_rows.projectRowsSegmentedFor(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, opts.rows, dec);
     defer _ = mlx.mlx_array_free(flat);
     try splitShared(s, flat, rows, sh, outs);
 }
@@ -433,7 +432,6 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
     if (r.g.nax and !kernels.gemmNaxOn()) return false;
     if (outs.len != sh.count) return error.BadTrellisShape;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     var l = geo.launch(rows);
@@ -445,8 +443,8 @@ pub fn linearSharedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rows: c_int, sh: Sha
     const y = (if (geo.key.bounds != null and std.mem.eql(c_int, &geo.key.bounds.?, &bounds))
         try project_rows_dispatch.tryPinnedCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, r.g, eff, r.counted, opts.rows.out_f32)
     else
-        try project_rows.tryCountedBf16(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds)) orelse
-        try project_rows.launchRows(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), bounds, if (opts.rows.out_f32) null else r.pin);
+        try project_rows.tryCountedBf16For(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, bounds, dec)) orelse
+        try project_rows.launchRowsFor(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, r.g, try project_rows.rowsKernelFor(r.g, eff), bounds, if (opts.rows.out_f32) null else r.pin, dec);
     defer _ = mlx.mlx_array_free(y);
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
@@ -478,7 +476,9 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
         if (mlx.mlx_array_size(norm.w) != @as(usize, @intCast(norm.cols))) return false;
         if (!project_rows.projectRowsSegmentedI8ServesFor(x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, opts.rows, dec)) return false;
         try dec.requireTable();
-        kernels.setDecodeParams(dec);
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         try project_rows.projectRowsSegmentedI8Outs(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, bounds, out_dt, norm, outs);
         return true;
     }
@@ -489,7 +489,6 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = if (thru) .float32 else mlx.mlx_array_dtype(x), .thru = thru };
     if (!project_rows.normedFits(l, g, bounds, norm)) return false;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
     const pin: ?project_rows.PinnedCfg = if (sh.geo) |geo| (if (!thru and l.out_dt == .bfloat16 and opts.rows.exact == geo.key.exact) (if (geo.row(rows)) |r| (if (std.meta.eql(r.g, g)) r.pin else null) else null) else null) else null;
     const eff = dec.effectiveForRate(.{ .n = l.n });
     const y = try project_rows.launchRowsNormed(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, l, g, if (thru) try project_rows.rowsThruKernelFor(g, eff) else try project_rows.rowsKernelFor(g, eff), bounds, pin, norm);
@@ -501,14 +500,12 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     return true;
 }
 
-const NormedRingPlan = struct {
-    l: project_rows.RowsLaunch,
-    g: project_rows.RowsGeom,
-    bounds: [3]c_int,
+const LinearNormedRingPlan = struct {
+    plan: project_rows.NormedRingPlan,
     pin: ?project_rows.PinnedCfg,
 };
 
-fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) !?NormedRingPlan {
+fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) !?LinearNormedRingPlan {
     if (sh.count != 2) return null;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(sh.p.trellis);
@@ -521,19 +518,18 @@ fn prepareNormedRing(x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts,
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = mlx.mlx_array_dtype(x) };
-    if (!project_rows.normedRingFits(l, g, bounds, norm, kr)) return null;
+    const plan = project_rows.fitNormedRing(l, g, bounds, norm, kr) orelse return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
     const pin: ?project_rows.PinnedCfg = if (sh.geo) |geo| (if (l.out_dt == .bfloat16 and opts.rows.exact == geo.key.exact) (if (geo.row(rows)) |r| (if (std.meta.eql(r.g, g)) r.pin else null) else null) else null) else null;
-    return .{ .l = l, .g = g, .bounds = bounds, .pin = pin };
+    return .{ .plan = plan, .pin = pin };
 }
 
 /// `linearSharedNormed` for a 2-segment `[q_lora, kv_row]` attention input that writes normed `q_lora` `[rows, norm.cols]`
 /// and the updated KV ring `[cap, kv_dim]` in one finish dispatch, eliminating `ropeKvRing`.
 pub fn linearSharedNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: exl3.Decode, opts: Opts, norm: project_rows.Norm, kr: project_rows.KvRing) anyerror!?project_rows.NormedRingOut {
-    const plan = try prepareNormedRing(x, sh, dec, opts, norm, kr) orelse return null;
-    const eff = dec.effectiveForRate(.{ .n = plan.l.n });
-    return try project_rows.launchRowsNormedRing(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, plan.l, plan.g, try project_rows.rowsKernelFor(plan.g, eff), plan.bounds, plan.pin, norm, kr);
+    const prepared = try prepareNormedRing(x, sh, dec, opts, norm, kr) orelse return null;
+    const eff = dec.effectiveForRate(.{ .n = prepared.plan.l.n });
+    return try project_rows.launchRowsNormedRingPlanned(s, x, sh.p.trellis, sh.p.suh, sh.p.svh, prepared.plan, try project_rows.rowsKernelFor(prepared.plan.g, eff), prepared.pin);
 }
 
 /// `linearWith` for a one-bank query projection whose `rp.hd`-channel heads leave tail-rotated by `rp.rd` in-register,
@@ -564,7 +560,9 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
         const out_dt: mlx.mlx_dtype = if (opts.rows.out_f32) .float32 else dt;
         const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = out_dt };
         try dec.requireTable();
-        kernels.setDecodeParams(dec);
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         const part = try project_rows.launchRowsI8Parts(s, x, p.trellis, p.suh, p.svh, out_dt, nsplit, null);
         defer _ = mlx.mlx_array_free(part);
         return try project_rows.rowsFinishRope(s, part, p.svh, l, nsplit, rp);
@@ -584,11 +582,9 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
         .ot_stride = if (p.columns != null) ts[2] else 0,
         .ot_lo = if (p.columns) |tiles| tiles.ot_lo else 0,
     };
-    if (!project_rows.ropeKernelFits(l, g, dec.codebook)) return null;
+    if (!project_rows.ropeFitsFor(l, g, rp, dec)) return null;
     try dec.requireTable();
-    kernels.setDecodeParams(dec);
-    if (!project_rows.ropeFits(l, g, rp)) return null;
-    return try project_rows.launchRowsRope(s, x, p.trellis, p.suh, p.svh, l, g, rp);
+    return try project_rows.launchRowsRopeFor(s, x, p.trellis, p.suh, p.svh, l, g, rp, dec);
 }
 
 fn splitShared(s: mlx.mlx_stream, flat: mlx.mlx_array, rows: c_int, sh: Shared, outs: []mlx.mlx_array) !void {
@@ -671,15 +667,14 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     try dec.requireTable();
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadTrellisShape;
-    kernels.setDecodeParams(dec);
     const use_rows = (force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows;
     if (p.columns) |tiles| {
         if (groups != 1 or !tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0)
             return error.BadTrellisShape;
         if (use_rows)
-            return project_rows.projectColumns(s, x, p.trellis, p.suh, p.svh, tiles, opts.rows);
+            return project_rows.projectColumnsFor(s, x, p.trellis, p.suh, p.svh, tiles, opts.rows, dec);
     } else if (use_rows)
-        return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh, opts.rows);
+        return project_rows.projectRowsFor(s, x, p.trellis, p.suh, p.svh, opts.rows, dec);
     // Past the rows arm a launch through bf16 is the casts around the bf16 launch, which it stands for.
     if (opts.rows.thru_bf16) {
         var inner_opts = opts;
@@ -708,36 +703,43 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     if (use_i8 and denseI8FastServesOpts(s, rows, in_dim, out_dim, groups, opts)) {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
-        return kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, p.columns, out_dt, false);
+        return kernels.denseNaxI8FastFusedFor(s, prepared, p.trellis, p.svh, p.columns, out_dt, false, dec);
     }
     const inner = if (use_i8) blk: {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
-        break :blk try kernels.innerDenseNaxI8OnTheFly(s, prepared, p.trellis, p.columns);
+        break :blk try kernels.innerDenseNaxI8OnTheFlyFor(s, prepared, p.trellis, p.columns, dec);
     } else blk: {
         const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
         defer _ = mlx.mlx_array_free(prepared);
         if (p.columns) |tiles| {
-            if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights))
+            if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
+                const prev_dec = kernels.activeDecode();
+                kernels.setDecodeParams(dec); // legacy sibling trunk_gemm boundary
+                defer kernels.setDecodeParams(prev_dec);
                 break :blk try trunk_gemm.innerDenseColumns(s, prepared, p.trellis, tiles.ot_lo, tiles.ot);
+            }
             if (kernels.gemmNaxOn())
-                break :blk try kernels.residentGemmSorted(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null);
+                break :blk try kernels.residentGemmSortedFor(s, prepared, null, p.trellis, slots, kernels.gemmWindowRows(), inputs.tab, .pack, tiles, null, dec);
             if (tiles.ot_lo == 0 and tiles.ot == tsh[2])
-                break :blk try kernels.innerGemmSortedTable(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab);
+                break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
             const sub = try sliceTrellisView(s, p.trellis, tiles, .pack);
             defer _ = mlx.mlx_array_free(sub);
-            break :blk try kernels.innerGemmSortedTable(s, prepared, sub, slots, kernels.gemmWindowRows(), true, inputs.tab);
+            break :blk try kernels.innerGemmSortedTableFor(s, prepared, sub, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
         }
         if ((force_arm orelse .gemm) == .gemm) {
             if (trunk_gemm.decodedServesWith(opts.decoded_billed, @intCast(rows), in_dim, out_dim, groups, opts.decoded_min_rows, opts.decoded_max_weights)) {
+                const prev_dec = kernels.activeDecode();
+                kernels.setDecodeParams(dec); // legacy sibling trunk_gemm boundary
+                defer kernels.setDecodeParams(prev_dec);
                 break :blk if (groups == 1)
                     try trunk_gemm.innerDense(s, prepared, p.trellis)
                 else
                     try trunk_gemm.innerDenseGrouped(s, prepared, p.trellis, @intCast(groups));
             }
-            break :blk try kernels.innerGemmSortedTable(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab);
+            break :blk try kernels.innerGemmSortedTableFor(s, prepared, p.trellis, slots, kernels.gemmWindowRows(), true, inputs.tab, dec);
         }
-        break :blk try kernels.indexedGemvCoopF16(s, prepared, p.trellis, slots);
+        break :blk try kernels.indexedGemvCoopF16For(s, prepared, p.trellis, slots, dec);
     };
     defer _ = mlx.mlx_array_free(inner);
     return kernels.finishIndexedAs(s, inner, p.svh, slots, out_dt);

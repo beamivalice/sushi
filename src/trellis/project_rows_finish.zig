@@ -120,28 +120,83 @@ pub const KvRing = types.KvRing;
 
 pub const NormedRingOut = types.NormedRingOut;
 
-pub fn normedRingFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, kr: KvRing) bool {
-    if (l.thru or !normedFits(l, g, bounds, norm)) return false;
-    if (l.out_dim != norm.cols + kr.kv_dim or kr.kv_dim < 128 or kr.kv_dim > 2048 or @rem(kr.kv_dim, 128) != 0) return false;
-    if (kr.rd <= 0 or @rem(kr.rd, 4) != 0 or kr.rd > kr.kv_dim or kr.cap < l.rows) return false;
-    if (mlx.mlx_array_dtype(kr.kw) != l.out_dt or mlx.mlx_array_dtype(kr.ring) != l.out_dt) return false;
-    if (mlx.mlx_array_dtype(kr.freqs) != .float32 or mlx.mlx_array_dtype(kr.pos) != .int32) return false;
+/// A witnessed normed+KV-ring launch plan (`launchRowsNormedRingPlanned` / `rowsFinishRmsRing`);
+/// only `fitNormedRing` constructs one.
+pub const NormedRingPlan = struct {
+    l: RowsLaunch,
+    g: RowsGeom,
+    bounds: [3]c_int,
+    norm: Norm,
+    kr: KvRing,
+    threads: c_int,
+    ip_threads: c_int,
+    row_vecs: c_int,
+    ctgs: c_int,
+};
+
+/// Pure dimension and threadgroup-memory contract for `fitNormedRing` (independent of MLX array handles).
+pub fn normedRingDimsFit(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm_cols: c_int, kv_dim: c_int, rd: c_int, cap: c_int) bool {
+    if (l.thru or l.groups != 1 or rowsFolds(g)) return false;
+    if (l.out_dt != .float16 and l.out_dt != .bfloat16 and l.out_dt != .float32) return false;
+    if ((g.tgrp != 1 and g.tgrp != 2 and g.tgrp != 4) or g.kph < 1 or g.tgrp * g.kph > 32) return false;
+    if (l.rows < 1 or l.rows > policy.geomRowsMax(g)) return false;
+    if (l.out_dim <= 0 or l.out_dim > 4096 or @rem(l.out_dim, 128) != 0) return false;
+    if (g.nsplit < 1 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return false;
+    if (g.chunk <= 0 or @rem(g.chunk, 32) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
+    if (norm_cols < 128 or @rem(norm_cols, 128) != 0 or bounds[0] != norm_cols or bounds[1] != l.out_dim or bounds[2] != l.out_dim) return false;
+    if (l.out_dim != norm_cols + kv_dim or kv_dim < 128 or kv_dim > 2048 or @rem(kv_dim, 128) != 0) return false;
+    if (rd <= 0 or @rem(rd, 4) != 0 or rd > kv_dim or cap < l.rows) return false;
     const elem_bytes: c_int = if (l.out_dt == .float32) 4 else 2;
-    return @rem(kr.kv_dim * elem_bytes, 16) == 0;
+    return @rem(kv_dim * elem_bytes, 16) == 0;
 }
 
-pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, nsplit: c_int, norm: Norm, kr: KvRing) !NormedRingOut {
+/// Validates `l`, `g`, `bounds`, `norm`, and `kr` and returns a witnessed `NormedRingPlan`,
+/// or null if `rowsFinishRmsRing` cannot serve them.
+pub fn fitNormedRing(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, kr: KvRing) ?NormedRingPlan {
+    if (!normedFits(l, g, bounds, norm)) return null;
+    if (!normedRingDimsFit(l, g, bounds, norm.cols, kr.kv_dim, kr.rd, kr.cap)) return null;
+    if (mlx.mlx_array_dtype(kr.kw) != l.out_dt or mlx.mlx_array_dtype(kr.ring) != l.out_dt) return null;
+    if (mlx.mlx_array_dtype(kr.freqs) != .float32 or mlx.mlx_array_dtype(kr.pos) != .int32) return null;
+    const threads = @divExact(l.out_dim, 4);
+    const ip_threads = @divExact(@max(norm.cols, kr.kv_dim), 4);
+    const elem_bytes: c_int = if (l.out_dt == .float32) 4 else 2;
+    const row_vecs = @divExact(kr.kv_dim * elem_bytes, 16);
+    const ctgs = @divFloor(kr.cap * row_vecs + threads - 1, threads);
+    return .{
+        .l = l,
+        .g = g,
+        .bounds = bounds,
+        .norm = norm,
+        .kr = kr,
+        .threads = threads,
+        .ip_threads = ip_threads,
+        .row_vecs = row_vecs,
+        .ctgs = ctgs,
+    };
+}
+
+pub fn normedRingFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, kr: KvRing) bool {
+    return fitNormedRing(l, g, bounds, norm, kr) != null;
+}
+
+pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_array, plan: NormedRingPlan) !NormedRingOut {
+    const l = plan.l;
+    const nsplit = plan.g.nsplit;
+    const norm = plan.norm;
+    const kr = plan.kr;
+    const threads = plan.threads;
+    const ip_threads = plan.ip_threads;
+    const ctgs = plan.ctgs;
     const fkey = RowsFinishRmsRingKey{ .out_dim = l.out_dim, .rows = l.rows, .nsplit = nsplit, .out_dt = l.out_dt, .norm = norm.cols, .kv_dim = kr.kv_dim, .rd = kr.rd, .qat = kr.qat, .cap = kr.cap };
     if (kr.qout_in_place.ctx != null) {
         const fcfg_ip = rows_finish_rms_ring_ip_cfgs.get(fkey) orelse blk: {
             const c = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            const threads = @divExact(@max(norm.cols, kr.kv_dim), 4);
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ l.rows, norm.cols }, 2, l.out_dt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ kr.cap, kr.kv_dim }, 2, l.out_dt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", l.out_dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 2 * l.rows * threads, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, threads, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 2 * l.rows * ip_threads, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, ip_threads, 1, 1));
             inline for (.{ "ODIM", "ROWS", "NSPLIT", "NORM", "KV_D", "RD", "QAT", "CAP" }, .{ l.out_dim, l.rows, nsplit, norm.cols, kr.kv_dim, kr.rd, @as(c_int, @intFromBool(kr.qat)), kr.cap }) |name, v|
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));
             rows_finish_rms_ring_ip_cfgs.put(fkey, c);
@@ -159,10 +214,6 @@ pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_ar
     const fcfg = rows_finish_rms_ring_cfgs.get(fkey) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        const threads = @divExact(l.out_dim, 4);
-        const elem_bytes: c_int = if (l.out_dt == .float32) 4 else 2;
-        const row_vecs = @divExact(kr.kv_dim * elem_bytes, 16);
-        const ctgs = @divFloor(kr.cap * row_vecs + threads - 1, threads);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ l.rows, norm.cols }, 2, l.out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ kr.cap, kr.kv_dim }, 2, l.out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", l.out_dt));

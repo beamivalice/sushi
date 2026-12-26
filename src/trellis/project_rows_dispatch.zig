@@ -65,7 +65,8 @@ const rowsFinishRms = finish.rowsFinishRms;
 const Rope = finish.Rope;
 const KvRing = finish.KvRing;
 const NormedRingOut = finish.NormedRingOut;
-const normedRingFits = finish.normedRingFits;
+const NormedRingPlan = finish.NormedRingPlan;
+const fitNormedRing = finish.fitNormedRing;
 const ropeDimsFit = finish.ropeDimsFit;
 const rowsFinishRope = finish.rowsFinishRope;
 const Fitted = finish.Fitted;
@@ -75,9 +76,7 @@ const rowsFinish = finish.rowsFinish;
 
 const projectColumnsI8Serves = row32_i8.projectColumnsI8Serves;
 const projectRowsI8PreparedView = row32_i8.projectRowsI8PreparedView;
-const projectRowsI8Serves = row32_i8.projectRowsI8Serves;
 const projectRowsI8As = row32_i8.projectRowsI8As;
-const projectRowsSegmentedI8Serves = row32_i8.projectRowsSegmentedI8Serves;
 const projectRowsSegmentedI8Outs = row32_i8.projectRowsSegmentedI8Outs;
 const getRow32Slots = row32_i8.getRow32Slots;
 
@@ -124,6 +123,10 @@ pub fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, 
 }
 
 pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) !mlx.mlx_array {
+    return projectColumnsFor(s, x, trellis, suh, svh, tiles, mode, kernels.activeDecode());
+}
+
+pub fn projectColumnsFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode, dec: exl3.Decode) !mlx.mlx_array {
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
     if (ts.len != 4 or sh.len != 2 or ts[0] != 1 or !tiles.fits(ts[1], ts[2]) or tiles.it_lo != 0 or tiles.it != ts[1] or
@@ -143,7 +146,7 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         var xb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xb);
         try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
-        const y = try projectColumns(s, xb, trellis, suh, svh, tiles, inner_mode);
+        const y = try projectColumnsFor(s, xb, trellis, suh, svh, tiles, inner_mode, dec);
         defer _ = mlx.mlx_array_free(y);
         var y_f32 = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y_f32);
@@ -151,23 +154,28 @@ pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         return y_f32;
     }
     const out = tiles.ot * 16;
-    if (sh[0] > ROWS_NAX_BF16_MAX and projectColumnsI8Serves(x, trellis, suh, svh, tiles, mode)) {
-        const slots = try getRow32Slots(s, 1, sh[0]);
-        defer if (slots.owned) {
-            _ = mlx.mlx_array_free(slots.arr);
-        };
-        var prepared = try kernels.prepareIndexedI8(s, x, suh, slots.arr);
-        defer prepared.deinit();
-        const out_dt: mlx.mlx_dtype = if (mode.out_f32) .float32 else mlx.mlx_array_dtype(x);
-        return projectRowsI8PreparedView(s, prepared, trellis, svh, out_dt, null, tiles);
+    if (sh[0] > ROWS_NAX_BF16_MAX) {
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
+        if (projectColumnsI8Serves(x, trellis, suh, svh, tiles, mode)) {
+            const slots = try getRow32Slots(s, 1, sh[0]);
+            defer if (slots.owned) {
+                _ = mlx.mlx_array_free(slots.arr);
+            };
+            var prepared = try kernels.prepareIndexedI8(s, x, suh, slots.arr);
+            defer prepared.deinit();
+            const out_dt: mlx.mlx_dtype = if (mode.out_f32) .float32 else mlx.mlx_array_dtype(x);
+            return projectRowsI8PreparedView(s, prepared, trellis, svh, out_dt, null, tiles);
+        }
     }
     const g = columnRowsGeometry(sh[1], out, sh[0], ts[3], mode);
     const cap = geomRowsMax(g);
-    if (sh[0] > cap) return projectRowsChunked(s, x, trellis, suh, svh, 1, sh[0], sh[1], out, ts[3], cap, mode, tiles);
-    return launchColumns(s, x, trellis, suh, svh, tiles, mode, g);
+    if (sh[0] > cap) return projectRowsChunked(s, x, trellis, suh, svh, 1, sh[0], sh[1], out, ts[3], cap, mode, tiles, dec);
+    return launchColumns(s, x, trellis, suh, svh, tiles, mode, g, dec);
 }
 
-fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode, g: RowsGeom) !mlx.mlx_array {
+fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode, g: RowsGeom, dec: exl3.Decode) !mlx.mlx_array {
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
     const out = tiles.ot * 16;
@@ -185,9 +193,9 @@ fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
         .ot_stride = ts[2],
         .ot_lo = tiles.ot_lo,
     };
-    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const eff = dec.effectiveForRate(.{ .n = l.n });
     const kernel = if (g.nax) try columnKernel(eff, true) else try columnKernel(eff, false);
-    return launchRows(s, x, trellis, suh, svh, l, g, kernel, null, null);
+    return launchRowsFor(s, x, trellis, suh, svh, l, g, kernel, null, null, dec);
 }
 
 /// The k walk of a chunk: each k-tile's weights decode once, into registers, and every row multiplies them. A row
@@ -203,29 +211,67 @@ pub fn dynGeom(l: RowsLaunch, g: RowsGeom) RowsGeom {
     return d;
 }
 
-/// Whether `launchRowsDyn` serves `l` under `g` on codebook `cb` (`sushi_trellis_rows_{nax,smat}_dyn_scalar`).
-pub fn dynRowsFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
-    if (l.thru or cb == .pair1 or l.rows < 1 or l.rows > ROWS_NAX_BF16_MAX) return false;
+/// A witnessed dynamic-rows launch plan (`launchRowsDyn`); only `fitDynRows` constructs one.
+pub const DynRowsPlan = struct {
+    l: RowsLaunch,
+    d: RowsGeom,
+    bounds: [3]c_int,
+    cap: c_int,
+    dec: exl3.Decode,
+};
+
+/// Validates `l`, `g`, `bounds`, and `dec` for `launchRowsDyn`, returning a witnessed `DynRowsPlan`
+/// or null if `sushi_trellis_rows_{nax,smat}_dyn` cannot serve them.
+pub fn fitDynRows(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, dec: exl3.Decode) ?DynRowsPlan {
+    if (l.thru or l.ot_stride != 0 or dec.codebook == .pair1) return null;
+    if (l.groups < 1 or l.rows < 1 or l.rows > ROWS_NAX_BF16_MAX) return null;
+    if (l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return null;
+    if (g.nsplit <= 0 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return null;
+    const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
+    if (!unsegmented) {
+        if (l.groups != 1) return null;
+        _ = parseSegBounds(l.out_dim, bounds) catch return null;
+    }
     const fold = rowsFolds(g);
-    if (l.xDt() == .float32 or (fold and l.out_dt == .float32)) return false;
-    if (g.nax) return g.tgrp == 4 and g.unr == 2 and (g.kph == 1 or g.kph == 2 or g.kph == 4);
-    if (g.smat) return g.tgrp == 4 and g.kph == 1;
-    return false;
+    if (l.xDt() == .float32 or (fold and l.out_dt == .float32)) return null;
+    const arm_ok = if (g.nax)
+        g.tgrp == 4 and g.unr == 2 and (g.kph == 1 or g.kph == 2 or g.kph == 4)
+    else if (g.smat)
+        g.tgrp == 4 and g.kph == 1
+    else
+        false;
+    if (!arm_ok) return null;
+    const cap = dynCap(l.rows);
+    const d = dynGeom(l, g);
+    if (d.chunk <= 0 or @rem(d.chunk, 32) != 0 or @as(i64, cap) * @as(i64, d.chunk) > policy.ROWS_TG_BYTES / 2) return null;
+    return .{
+        .l = l,
+        .d = d,
+        .bounds = bounds,
+        .cap = cap,
+        .dec = dec.effectiveForRate(.{ .n = l.n }),
+    };
 }
 
-fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !mlx.mlx_array {
-    const d = dynGeom(l, g);
+/// Whether `launchRowsDyn` serves `l` under `g` on codebook `cb` (`sushi_trellis_rows_{nax,smat}_dyn_scalar`).
+pub fn dynRowsFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
+    return fitDynRows(l, g, @splat(l.out_dim), .{ .codebook = cb }) != null;
+}
+
+fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, plan: DynRowsPlan) !mlx.mlx_array {
+    const l = plan.l;
+    const d = plan.d;
+    const bounds = plan.bounds;
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = d };
     const cfg = rows_dyn_cfgs.get(key) orelse blk: {
-        const c = try buildRowsCfg(l, d, bounds, .{}, dynCap(l.rows), false);
+        const c = try buildRowsCfg(l, d, bounds, .{}, plan.cap, false);
         rows_dyn_cfgs.put(key, c);
         break :blk c;
     };
-    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
-    const kernel = if (g.nax)
-        try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, dec, "sushi_trellis_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
+    const kernel = if (d.nax)
+        try kernel_src.codebookKernelWith(&rows_nax_dyn_kernel, plan.dec, "sushi_trellis_rows_nax_dyn", &ROWS_INS, &.{"y"}, ROWS_NAX_DYN_SOURCE, ROWS_NAX_FRAGS)
     else
-        try kernel_src.codebookKernelWith(&rows_smat_dyn_kernel, dec, "sushi_trellis_rows_smat_dyn", &ROWS_INS, &.{"y"}, ROWS_SMAT_DYN_SOURCE, ROWS_SMAT_FRAGS);
+        try kernel_src.codebookKernelWith(&rows_smat_dyn_kernel, plan.dec, "sushi_trellis_rows_smat_dyn", &ROWS_INS, &.{"y"}, ROWS_SMAT_DYN_SOURCE, ROWS_SMAT_FRAGS);
     const ov = try kernels.applyOuts(s, kernel, &.{ x, trellis, suh, svh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
@@ -237,7 +283,7 @@ fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
         return whole;
     }
 
-    return finish.rowsFinishDyn(s, y, svh, l, d.nsplit, bounds, dynCap(l.rows));
+    return finish.rowsFinishDyn(s, y, svh, l, d.nsplit, bounds, plan.cap);
 }
 
 /// `rowsKernel` for a launch whose input is another launch's partials (`Pending`).
@@ -313,29 +359,83 @@ pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3
     return true;
 }
 
-/// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
-/// (or a direct BF16 `.stored` / `.f32_out` launch of one or more banks) that leaves partials, on a stream whose counter
-/// page holds a counter for each bank's 128-wide output block (and, normed, one more).
-pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
+/// A witnessed counted launch plan (`launchRowsCountedPlanned`); only `fitCounted` constructs one.
+pub const CountedPlan = struct {
+    l: RowsLaunch,
+    g: RowsGeom,
+    bounds: [3]c_int,
+    counted: Counted,
+    dec: exl3.Decode,
+};
+
+/// A witnessed fused gate+up counted pair launch plan (`launchRowsPairPlanned`); only `fitCountedPair` constructs one.
+pub const CountedPairPlan = struct {
+    l: RowsLaunch,
+    g: RowsGeom,
+    dec: exl3.Decode,
+};
+
+/// Validates `l`, `g`, `bounds`, `c`, `dec`, and stream `s`'s counter-page capacity,
+/// returning a witnessed `CountedPlan` or null if a counted launch cannot serve them.
+pub fn fitCounted(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted, dec: exl3.Decode) ?CountedPlan {
     const kind: CountedKind = switch (c) {
         .thru => .thru,
         .stored => .stored,
         .f32_out => .f32_out,
         .normed => .normed,
     };
-    if (!countedKernelFits(l, g, kind, kernels.activeDecode().codebook)) return false;
+    if (!countedKernelFits(l, g, kind, dec.codebook)) return null;
+    const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
+    if ((c == .normed or l.groups != 1) and !unsegmented) return null;
+    if (!unsegmented) _ = parseSegBounds(l.out_dim, bounds) catch return null;
     const blocks = @as(usize, @intCast(l.groups)) * @as(usize, @intCast(@divFloor(l.out_dim, 128))) + @intFromBool(c == .normed);
-    if (host_side.counters(s) < blocks) return false;
-    return switch (c) {
-        .normed => |n| normedFits(l, g, @splat(l.out_dim), n),
-        else => true,
+    if (host_side.counters(s) < blocks) return null;
+    switch (c) {
+        .normed => |n| if (!normedFits(l, g, bounds, n)) return null,
+        else => {},
+    }
+    return .{
+        .l = l,
+        .g = g,
+        .bounds = bounds,
+        .counted = c,
+        .dec = dec.effectiveForRate(.{ .n = l.n }),
     };
+}
+
+/// Validates a fused gate+up counted pair launch (`launchRowsPairPlanned`), returning a witnessed `CountedPairPlan`
+/// or null if the pair cannot be served.
+pub fn fitCountedPair(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, dec: exl3.Decode) ?CountedPairPlan {
+    const base = fitCounted(s, l, g, @splat(l.out_dim), .thru, dec) orelse return null;
+    var lp = base.l;
+    lp.groups = 2;
+    return .{
+        .l = lp,
+        .g = base.g,
+        .dec = base.dec,
+    };
+}
+
+/// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c` under explicit `dec`.
+pub fn countedFitsFor(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted, dec: exl3.Decode) bool {
+    return fitCounted(s, l, g, @splat(l.out_dim), c, dec) != null;
+}
+
+/// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
+/// (or a direct BF16 `.stored` / `.f32_out` launch of one or more banks) that leaves partials, on a stream whose counter
+/// page holds a counter for each bank's 128-wide output block (and, normed, one more).
+pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
+    return countedFitsFor(s, l, g, c, kernels.activeDecode());
+}
+
+pub fn pairFitsFor(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, dec: exl3.Decode) bool {
+    return fitCountedPair(s, l, g, dec) != null;
 }
 
 /// Whether `launchRowsPair` serves a gate and up pair of one shape `l` (one bank's launch) under `g` on stream `s`:
 /// as `countedFits` serves one bank's.
 pub fn pairFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) bool {
-    return countedFits(s, l, g, .thru);
+    return pairFitsFor(s, l, g, kernels.activeDecode());
 }
 
 fn buildCountedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype) !mlx.mlx_fast_metal_kernel_config {
@@ -442,19 +542,31 @@ fn countedArm(g: RowsGeom) usize {
     return if (g.nax) 2 else if (g.smat) 1 else 0;
 }
 
+/// Launches a witnessed `CountedPlan` produced by `fitCounted`.
+pub fn launchRowsCountedPlanned(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, plan: CountedPlan) !?mlx.mlx_array {
+    return launchRowsCountedChecked(s, x, trellis, suh, svh, plan);
+}
+
+/// `launchRowsCounted` with explicit segment bounds `bounds` and explicit `dec`.
+pub fn launchRowsCountedBoundedFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted, dec: exl3.Decode) !?mlx.mlx_array {
+    const plan = fitCounted(s, l, g, bounds, c, dec) orelse return error.BadTrellisShape;
+    return launchRowsCountedChecked(s, x, trellis, suh, svh, plan);
+}
+
 /// `launchRowsCounted` with explicit segment bounds `bounds` (`SB1..SB3`, each a multiple of 128; `@splat(l.out_dim)`
 /// for unsegmented projections). Supports F32 `thru`, direct BF16 `.stored`, and BF16-in -> unrounded F32-out `.f32_out`;
 /// a bank of `l.groups > 1` (direct BF16, unsegmented) leaves `[groups * rows, out]` as `launchRows` does.
 pub fn launchRowsCountedBounded(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
-    if (!countedFits(s, l, g, c)) return error.BadTrellisShape;
-    const unsegmented = std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)));
-    if ((c == .normed or l.groups != 1) and !unsegmented) return error.BadTrellisShape;
-    return launchRowsCountedChecked(s, x, trellis, suh, svh, l, g, bounds, c);
+    return launchRowsCountedBoundedFor(s, x, trellis, suh, svh, l, g, bounds, c, kernels.activeDecode());
 }
 
-fn launchRowsCountedChecked(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, c: Counted) !?mlx.mlx_array {
+fn launchRowsCountedChecked(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, plan: CountedPlan) !?mlx.mlx_array {
+    const l = plan.l;
+    const g = plan.g;
+    const bounds = plan.bounds;
+    const c = plan.counted;
     const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
-    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const dec = plan.dec;
     const arm = countedArm(g);
     switch (c) {
         .thru, .stored, .f32_out => {
@@ -491,18 +603,18 @@ pub fn launchRowsCounted(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
     return launchRowsCountedBounded(s, x, trellis, suh, svh, l, g, @splat(l.out_dim), c);
 }
 
-/// A gate bank `a` and an up bank `b` of one shape over the same f32 rows `x` in one counted launch (`pairFits`, `l`
-/// one bank's): each bank's threadgroups run its own launch's sums and the last of a block's to count in finishes both
-/// as `rows_finish_thru` does, leaving `silu(gate) · up` `[rows, out]` f32 as MLX's Sigmoid and Multiply give it over
-/// the two finished rows. Null, with nothing launched, where the stream has no page.
-pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, b: [3]mlx.mlx_array, l: RowsLaunch, g: RowsGeom) !?mlx.mlx_array {
-    if (!pairFits(s, l, g)) return error.BadTrellisShape;
-    var lp = l;
-    lp.groups = 2;
-    const rk = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 2, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = @splat(l.out_dim), .geom = g, .thru = true };
+/// Launches a witnessed `CountedPairPlan` produced by `fitCountedPair`.
+pub fn launchRowsPairPlanned(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, b: [3]mlx.mlx_array, plan: CountedPairPlan) !?mlx.mlx_array {
+    return launchRowsPairChecked(s, x, a, b, plan);
+}
+
+fn launchRowsPairChecked(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, b: [3]mlx.mlx_array, plan: CountedPairPlan) !?mlx.mlx_array {
+    const lp = plan.l;
+    const g = plan.g;
+    const rk = RowsKey{ .in_dim = lp.in_dim, .out_dim = lp.out_dim, .rows = lp.rows, .groups = 2, .n = lp.n, .in_dt = lp.xDt(), .out_dt = lp.out_dt, .bounds = @splat(lp.out_dim), .geom = g, .thru = true };
     const cfg = try countedCfg(.{ .rows = rk, .kind = .pair }, lp, g, .float32);
     const ins = ROWS_INS ++ [_][*:0]const u8{ "trellis2", "suh2", "svh2" };
-    const dec = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const dec = plan.dec;
     const arm = countedArm(g);
     const kernel = if (g.nax)
         try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_trellis_rows_nax_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, ROWS_NAX_FRAGS ++ COUNTED_STORE)
@@ -511,6 +623,19 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
     else
         try kernel_src.codebookKernelWith(&rows_counted_kernels[2][arm], dec, "sushi_trellis_rows_thru_counted_pair", &ins, &ROWS_COUNTED_OUTS, ROWS_THRU_COUNTED_PAIR_SOURCE, ROWS_HELPERS ++ COUNTED_STORE);
     return applyCountedRows(s, kernel, &.{ x, a[0], a[1], a[2], b[0], b[1], b[2] }, cfg);
+}
+
+pub fn launchRowsPairFor(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, b: [3]mlx.mlx_array, l: RowsLaunch, g: RowsGeom, dec: exl3.Decode) !?mlx.mlx_array {
+    const plan = fitCountedPair(s, l, g, dec) orelse return error.BadTrellisShape;
+    return launchRowsPairChecked(s, x, a, b, plan);
+}
+
+/// A gate bank `a` and an up bank `b` of one shape over the same f32 rows `x` in one counted launch (`pairFits`, `l`
+/// one bank's): each bank's threadgroups run its own launch's sums and the last of a block's to count in finishes both
+/// as `rows_finish_thru` does, leaving `silu(gate) · up` `[rows, out]` f32 as MLX's Sigmoid and Multiply give it over
+/// the two finished rows. Null, with nothing launched, where the stream has no page.
+pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, b: [3]mlx.mlx_array, l: RowsLaunch, g: RowsGeom) !?mlx.mlx_array {
+    return launchRowsPairFor(s, x, a, b, l, g, kernels.activeDecode());
 }
 
 pub fn rowsKernel(g: RowsGeom) anyerror!mlx.mlx_fast_metal_kernel {
@@ -564,6 +689,7 @@ fn projectRowsChunked(
     chunk_cap: c_int,
     mode: Mode,
     columns: ?kernels.TileView,
+    dec: exl3.Decode,
 ) !mlx.mlx_array {
     const max_chunks = @divExact(NAX_ROWS_MAX, PROJECT_ROWS_MAX);
     const n_chunks: usize = @intCast(@divFloor(rows + chunk_cap - 1, chunk_cap));
@@ -594,7 +720,7 @@ fn projectRowsChunked(
             try mlx.check(mlx.mlx_reshape(&xp, x_sl, &[_]c_int{ groups * len, in_dim }, 2, s));
         }
         const gp = if (columns != null) columnRowsGeometry(in_dim, out_dim, len, rate_w, mode) else rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
-        const yp = if (columns) |tiles| try launchColumns(s, xp, trellis, suh, svh, tiles, mode, gp) else try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16, mode.out_f32);
+        const yp = if (columns) |tiles| try launchColumns(s, xp, trellis, suh, svh, tiles, mode, gp, dec) else try projectRowsThruFor(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16, mode.out_f32, dec);
         if (groups == 1) {
             parts[ci] = yp;
         } else {
@@ -622,15 +748,18 @@ fn projectRowsChunked(
 /// Attempts a single-dispatch counted BF16 launch (`.stored` for bf16 output, `.f32_out` for exact unrounded f32 output)
 /// for `1..COUNTED_ROWS_MAX` rows when the stream holds a counter page and `dyn_rows` is off; returns null otherwise.
 pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !?mlx.mlx_array {
+    return tryCountedBf16For(s, x, trellis, suh, svh, l, g, bounds, kernels.activeDecode());
+}
+
+pub fn tryCountedBf16For(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, dec: exl3.Decode) !?mlx.mlx_array {
     if (facade.dyn_rows or l.thru or l.groups < 1 or l.xDt() != .bfloat16 or l.rows < 1 or l.rows > COUNTED_ROWS_MAX) return null;
-    if (l.groups != 1 and !std.mem.eql(c_int, &bounds, &@as([3]c_int, @splat(l.out_dim)))) return null;
     const kind: Counted = switch (l.out_dt) {
         .bfloat16 => .stored,
         .float32 => .f32_out,
         else => return null,
     };
-    if (!countedFits(s, l, g, kind)) return null;
-    return launchRowsCountedChecked(s, x, trellis, suh, svh, l, g, bounds, kind);
+    const plan = fitCounted(s, l, g, bounds, kind, dec) orelse return null;
+    return launchRowsCountedChecked(s, x, trellis, suh, svh, plan);
 }
 
 /// `y[r] = svh * H128(W . H128(suh * x[r]))` for every row of `x` (`[rows, in]` f16, bf16 or f32, rows 1 to `rowsMax(mode)`), over one
@@ -638,6 +767,10 @@ pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 /// numbers, each weight decoded once for all rows. Returns `[rows, out]` in x's dtype, rounded once from the f32 sum. A bank `[G, in/16, out/16, n]` takes
 /// `x` `[G * rows, in]`, group g's rows contiguous, `suh [G, in]` and `svh [G, out]`, and returns `[G * rows, out]`.
 pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) anyerror!mlx.mlx_array {
+    return projectRowsFor(s, x, trellis, suh, svh, mode, kernels.activeDecode());
+}
+
+pub fn projectRowsFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode, dec: exl3.Decode) anyerror!mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len < 3) return error.BadTrellisShape;
@@ -645,7 +778,7 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadTrellisShape;
     const rows = @divExact(xs[0], groups);
     const out = ts[ts.len - 2] * 16;
-    if (mode.thru_bf16 and (kernels.activeDecode().codebook == .pair1 or mlx.mlx_array_dtype(x) == .float16)) {
+    if (mode.thru_bf16 and (dec.codebook == .pair1 or mlx.mlx_array_dtype(x) == .float16)) {
         var inner_mode = mode;
         inner_mode.thru_bf16 = false;
         inner_mode.i8_row32 = false;
@@ -653,22 +786,25 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
         var xb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xb);
         try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
-        const y = try projectRows(s, xb, trellis, suh, svh, inner_mode);
+        const y = try projectRowsFor(s, xb, trellis, suh, svh, inner_mode, dec);
         defer _ = mlx.mlx_array_free(y);
         var y_f32 = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y_f32);
         try mlx.check(mlx.mlx_astype(&y_f32, y, .float32, s));
         return y_f32;
     }
-    if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and projectRowsI8Serves(x, trellis, suh, svh, mode)) {
+    if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and row32_i8.projectRowsI8ServesFor(x, trellis, suh, svh, mode, dec)) {
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         return projectRowsI8As(s, x, trellis, suh, svh, null, if (mode.out_f32) .float32 else null);
     }
     const g = rowsGeometry(xs[1], out, rows, groups, ts[ts.len - 1], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        return projectRowsThru(s, x, trellis, suh, svh, g, null, mode.thru_bf16, mode.out_f32);
+        return projectRowsThruFor(s, x, trellis, suh, svh, g, null, mode.thru_bf16, mode.out_f32, dec);
     }
-    return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode, null);
+    return projectRowsChunked(s, x, trellis, suh, svh, groups, rows, xs[1], out, ts[ts.len - 1], chunk_cap, mode, null, dec);
 }
 
 /// `projectRows` over linears that share their input, stacked along the output (one trellis `[1, in/16, out/16, n]`,
@@ -676,6 +812,10 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
 /// `bounds[s]` (`out` past the last), every bound a multiple of 128. Returns `[rows * out]`, each linear's
 /// `[rows, width]` contiguous at `start * rows`.
 pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, bounds: [3]c_int, mode: Mode) !mlx.mlx_array {
+    return projectRowsSegmentedFor(s, x, trellis, suh, svh, bounds, mode, kernels.activeDecode());
+}
+
+pub fn projectRowsSegmentedFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, bounds: [3]c_int, mode: Mode, dec: exl3.Decode) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1) return error.BadTrellisShape;
@@ -686,7 +826,10 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     const seg_ends = plan.ends;
     if (mlx.mlx_array_size(suh) != segs * @as(usize, @intCast(xs[1]))) return error.BadTrellisShape;
     const rows = xs[0];
-    if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and projectRowsSegmentedI8Serves(x, trellis, suh, svh, bounds, mode)) {
+    if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and row32_i8.projectRowsSegmentedI8ServesFor(x, trellis, suh, svh, bounds, mode, dec)) {
+        const prev_dec = kernels.activeDecode();
+        kernels.setDecodeParams(dec); // legacy sibling project_rows_i8 boundary
+        defer kernels.setDecodeParams(prev_dec);
         const out_dt: mlx.mlx_dtype = if (mode.out_f32) .float32 else mlx.mlx_array_dtype(x);
         var seg_outs_i8: [4]mlx.mlx_array = @splat(.{});
         defer for (seg_outs_i8[0..segs]) |a| {
@@ -717,7 +860,7 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     const g = rowsGeometry(xs[1], out, rows, 1, ts[3], mode);
     const chunk_cap = geomRowsMax(g);
     if (rows <= chunk_cap or rows > rowsMax(mode)) {
-        const y = try projectRowsThru(s, x, trellis, suh, svh, g, bounds, false, mode.out_f32);
+        const y = try projectRowsThruFor(s, x, trellis, suh, svh, g, bounds, false, mode.out_f32, dec);
         defer _ = mlx.mlx_array_free(y);
         var flat = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(flat);
@@ -744,8 +887,8 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
         defer _ = mlx.mlx_array_free(xp);
         try mlx.check(mlx.mlx_slice(&xp, x, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, xs[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
         const gp = rowsGeometry(xs[1], out, len, 1, ts[3], mode);
-        const eff = kernels.activeDecode().effectiveForRate(try kernels.packedRate(ts[3]));
-        const yp = try projectRowsKernel(s, xp, trellis, suh, svh, gp, try rowsKernelFor(gp, eff), bounds, false, mode.out_f32, false);
+        const eff = dec.effectiveForRate(try kernels.packedRate(ts[3]));
+        const yp = try projectRowsKernelFor(s, xp, trellis, suh, svh, gp, try rowsKernelFor(gp, eff), bounds, false, mode.out_f32, false, dec);
         defer _ = mlx.mlx_array_free(yp);
         try mlx.check(mlx.mlx_reshape(&chunk_flats[ci], yp, &[_]c_int{len * out}, 1, s));
         start = stop;
@@ -788,10 +931,18 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
 
 /// `projectRowsWith` on `g`'s own kernel, through bf16 when `thru` (`Mode.thru_bf16`) or outputting exact f32 when `out_f32`.
 pub fn projectRowsThru(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool) !mlx.mlx_array {
-    return projectRowsKernel(s, x, trellis, suh, svh, g, null, seg_bounds, thru, out_f32, !thru);
+    return projectRowsThruFor(s, x, trellis, suh, svh, g, seg_bounds, thru, out_f32, kernels.activeDecode());
+}
+
+pub fn projectRowsThruFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, dec: exl3.Decode) !mlx.mlx_array {
+    return projectRowsKernelFor(s, x, trellis, suh, svh, g, null, seg_bounds, thru, out_f32, !thru, dec);
 }
 
 pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: ?mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool) !mlx.mlx_array {
+    return projectRowsKernelFor(s, x, trellis, suh, svh, g, kernel, seg_bounds, thru, out_f32, try_counted, kernels.activeDecode());
+}
+
+pub fn projectRowsKernelFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: ?mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, thru: bool, out_f32: bool, try_counted: bool, dec: exl3.Decode) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or !(ts.len == 3 or ts.len == 4)) return error.BadTrellisShape;
@@ -819,13 +970,13 @@ pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
         .thru = thru,
     };
     if (try_counted) {
-        if (try tryCountedBf16(s, x, trellis, suh, svh, launch, g, seg_bounds orelse @splat(launch.out_dim))) |y| return y;
+        if (try tryCountedBf16For(s, x, trellis, suh, svh, launch, g, seg_bounds orelse @splat(launch.out_dim), dec)) |y| return y;
     }
     const k = kernel orelse blk: {
-        const eff = kernels.activeDecode().effectiveForRate(rate);
+        const eff = dec.effectiveForRate(rate);
         break :blk if (thru) try rowsThruKernelFor(g, eff) else try rowsKernelFor(g, eff);
     };
-    return launchRows(s, x, trellis, suh, svh, launch, g, k, seg_bounds, null);
+    return launchRowsFor(s, x, trellis, suh, svh, launch, g, k, seg_bounds, null, dec);
 }
 
 /// The configs of a launch, kept for good so a call looks neither up: the kernel's and, when its k split needs a
@@ -888,6 +1039,10 @@ fn buildRowsCfg(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, pend: Pending, tmp
 
 /// `projectRowsWith` for operands whose shapes the caller holds already (`l`), with configs it may have pinned.
 pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, pin: ?PinnedCfg) !mlx.mlx_array {
+    return launchRowsFor(s, x, trellis, suh, svh, l, g, kernel, seg_bounds, pin, kernels.activeDecode());
+}
+
+pub fn launchRowsFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int, pin: ?PinnedCfg, dec: exl3.Decode) !mlx.mlx_array {
     const fold = rowsFolds(g);
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
     // Folded launches (`nsplit == 1`, e.g. `in_dim == 128` or vocab heads) write final outputs in the rows kernel
@@ -902,7 +1057,9 @@ pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, s
         x_in = x_cast;
         la.in_dt = null;
     }
-    if (facade.dyn_rows and la.ot_stride == 0 and dynRowsFits(la, g, kernels.activeDecode().codebook)) return launchRowsDyn(s, x_in, trellis, suh, svh, la, g, bounds);
+    if (facade.dyn_rows) {
+        if (fitDynRows(la, g, bounds, dec)) |plan| return launchRowsDyn(s, x_in, trellis, suh, svh, plan);
+    }
     const key = RowsKey{ .in_dim = la.in_dim, .out_dim = la.out_dim, .rows = la.rows, .groups = la.groups, .n = la.n, .in_dt = la.xDt(), .out_dt = la.out_dt, .bounds = bounds, .geom = g, .thru = la.thru, .ot_stride = la.ot_stride, .ot_lo = la.ot_lo };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(la, g, bounds, .{}, null, false);
@@ -941,8 +1098,10 @@ pub fn launchRowsNormed(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     return rowsFinishRms(s, part, svh, l, g.nsplit, bounds, norm);
 }
 
-fn launchRowsNormedRingPart(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, bounds: [3]c_int, pin: ?PinnedCfg, norm: Norm, kr: KvRing) !mlx.mlx_array {
-    if (!normedRingFits(l, g, bounds, norm, kr)) return error.BadTrellisShape;
+fn launchRowsNormedRingPart(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, plan: NormedRingPlan, kernel: mlx.mlx_fast_metal_kernel, pin: ?PinnedCfg) !mlx.mlx_array {
+    const l = plan.l;
+    const g = plan.g;
+    const bounds = plan.bounds;
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(l, g, bounds, .{}, null, false);
@@ -957,13 +1116,18 @@ fn launchRowsNormedRingPart(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     return part;
 }
 
+/// Launches a witnessed `NormedRingPlan` produced by `fitNormedRing`.
+pub fn launchRowsNormedRingPlanned(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, plan: NormedRingPlan, kernel: mlx.mlx_fast_metal_kernel, pin: ?PinnedCfg) !NormedRingOut {
+    const part = try launchRowsNormedRingPart(s, x, trellis, suh, svh, plan, kernel, pin);
+    defer _ = mlx.mlx_array_free(part);
+    return finish.rowsFinishRmsRing(s, part, svh, plan);
+}
+
 /// `launchRowsNormed` for a 2-segment `[q_lora, kv_row]` attention input that writes the normed query `[rows, norm.cols]`
 /// and the updated KV ring `[cap, kv_dim]` in one finish dispatch, eliminating `ropeKvRing`.
 pub fn launchRowsNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, bounds: [3]c_int, pin: ?PinnedCfg, norm: Norm, kr: KvRing) !NormedRingOut {
-    const part = try launchRowsNormedRingPart(s, x, trellis, suh, svh, l, g, kernel, bounds, pin, norm, kr);
-    defer _ = mlx.mlx_array_free(part);
-
-    return finish.rowsFinishRmsRing(s, part, svh, l, g.nsplit, norm, kr);
+    const plan = fitNormedRing(l, g, bounds, norm, kr) orelse return error.BadTrellisShape;
+    return launchRowsNormedRingPlanned(s, x, trellis, suh, svh, plan, kernel, pin);
 }
 
 /// Pure geometry, dtype, and codebook contract for `launchRowsRope` (`sushi_trellis_rows_nax_rope_{scalar,pair1}` when folded).
@@ -976,16 +1140,24 @@ pub fn ropeKernelFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
     return true;
 }
 
-pub fn ropeFits(l: RowsLaunch, g: RowsGeom, rp: Rope) bool {
-    if (facade.dyn_rows or !ropeKernelFits(l, g, kernels.activeDecode().codebook)) return false;
+pub fn ropeFitsFor(l: RowsLaunch, g: RowsGeom, rp: Rope, dec: exl3.Decode) bool {
+    if (facade.dyn_rows or !ropeKernelFits(l, g, dec.codebook)) return false;
     return ropeDimsFit(l.out_dim, rp);
+}
+
+pub fn ropeFits(l: RowsLaunch, g: RowsGeom, rp: Rope) bool {
+    return ropeFitsFor(l, g, rp, kernels.activeDecode());
 }
 
 /// `rowsFinish` with tail RoPE folded into the output store (`sushi_trellis_rows_finish_rope`).
 /// `launchRows` with tail RoPE folded into the output store (in `ROWS_NAX_ROPE_SOURCE` when folded, or in
 /// `ROWS_FINISH_ROPE_SOURCE` when k-split), eliminating the full-query DRAM roundtrip in `ropeKvRing`.
 pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, rp: Rope) !mlx.mlx_array {
-    if (!ropeFits(l, g, rp)) return error.BadTrellisShape;
+    return launchRowsRopeFor(s, x, trellis, suh, svh, l, g, rp, kernels.activeDecode());
+}
+
+pub fn launchRowsRopeFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, rp: Rope, dec: exl3.Decode) !mlx.mlx_array {
+    if (!ropeFitsFor(l, g, rp, dec)) return error.BadTrellisShape;
     const bounds: [3]c_int = @splat(l.out_dim);
     if (rowsFolds(g)) {
         const key = RowsNaxRopeKey{ .base = .{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = 1, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru, .ot_stride = l.ot_stride, .ot_lo = l.ot_lo }, .hd = rp.hd, .rd = rp.rd };
@@ -997,7 +1169,7 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
             rows_nax_rope_cfgs.put(key, c);
             break :blk c;
         };
-        const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+        const eff = dec.effectiveForRate(.{ .n = l.n });
         const kernel = if (l.ot_stride != 0)
             try columnRopeKernel(eff)
         else
@@ -1009,7 +1181,7 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
         try mlx.check(mlx.mlx_vector_array_get(&y, ov, 0));
         return y;
     }
-    const part = try launchRowsParts(s, x, trellis, suh, svh, l, g);
+    const part = try launchRowsPartsFor(s, x, trellis, suh, svh, l, g, dec);
     defer _ = mlx.mlx_array_free(part);
     return rowsFinishRope(s, part, svh, l, g.nsplit, rp);
 }
@@ -1017,9 +1189,13 @@ pub fn launchRowsRope(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 pub const NAX_WIDE_CHUNK = 512;
 
 pub fn widenedNaxGeometry(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) RowsGeom {
+    return widenedNaxGeometryFor(s, l, g, kernels.activeDecode());
+}
+
+pub fn widenedNaxGeometryFor(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, dec: exl3.Decode) RowsGeom {
     if (!g.nax or g.tgrp != 4 or g.kph != 1 or g.unr != 2 or g.nsplit <= 1 or g.chunk > NAX_WIDE_CHUNK or
         l.rows != 1 or l.groups != 1 or l.n != 80 or l.out_dt != .bfloat16 or l.thru or
-        !mlx.engine.isStream(s) or !kernels.activeDecode().codebook.isHashMask()) return g;
+        !mlx.engine.isStream(s) or !dec.codebook.isHashMask()) return g;
     const gpu = device.current();
     if (!gpu.has(.matrix_g17) or (gpu.class != .s and gpu.class != .d)) return g;
     if (gpu.class == .d and l.in_dim == 1280 and l.out_dim == 8192) return g;
@@ -1031,8 +1207,12 @@ pub fn widenedNaxGeometry(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom) RowsGeo
 /// `launchRows` without its finish, for a launch that has one (`g` does not fold): the k-split partials
 /// `[groups * rows * nsplit, out]` in f32, which `launchRowsFrom` reads.
 pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom) !mlx.mlx_array {
+    return launchRowsPartsFor(s, x, trellis, suh, svh, l, geom, kernels.activeDecode());
+}
+
+pub fn launchRowsPartsFor(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom, dec: exl3.Decode) !mlx.mlx_array {
     const g = if (l.ot_stride == 0 and l.in_dim == 1280 and (l.out_dim == 8192 or l.out_dim == 16384) and geom.nsplit == 5)
-        widenedNaxGeometry(s, l, geom)
+        widenedNaxGeometryFor(s, l, geom, dec)
     else
         geom;
     if (rowsFolds(g)) return error.BadTrellisShape;
@@ -1044,7 +1224,7 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
         rows_cfgs.put(key, c);
         break :blk c;
     };
-    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const eff = dec.effectiveForRate(.{ .n = l.n });
     const k = if (l.ot_stride != 0)
         (if (g.nax) try columnKernel(eff, true) else try columnKernel(eff, false))
     else if (l.thru)
@@ -1063,9 +1243,13 @@ pub fn launchRowsParts(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
 /// svh): input column `g * pend.xodim + c` of row r is that launch's finished `[g, r, c]`. The bytes of the two launches
 /// with a finish between them, one dispatch fewer. With `expand` (fitted to `l` and `g`) the finish expands the rows into it.
 pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_array, pend: Pending, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom, expand: ?Fitted) !mlx.mlx_array {
+    return launchRowsFromFor(s, part, xsvh, pend, trellis, suh, svh, l, geom, expand, kernels.activeDecode());
+}
+
+pub fn launchRowsFromFor(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_array, pend: Pending, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, geom: RowsGeom, expand: ?Fitted, dec: exl3.Decode) !mlx.mlx_array {
     const g = if (l.out_dim == 5120 and pend.xodim == 1024 and pend.xdt == .bfloat16 and geom.nsplit == 8 and
         ((l.in_dim == 2048 and pend.xsplit == 32) or (l.in_dim == 4096 and pend.xsplit == 16)))
-        widenedNaxGeometry(s, l, geom)
+        widenedNaxGeometryFor(s, l, geom, dec)
     else
         geom;
     if (pend.xsplit < 1 or l.groups != 1 or @rem(pend.xodim, 128) != 0 or @rem(l.in_dim, pend.xodim) != 0) return error.BadTrellisShape;
@@ -1077,7 +1261,7 @@ pub fn launchRowsFrom(s: mlx.mlx_stream, part: mlx.mlx_array, xsvh: mlx.mlx_arra
         rows_cfgs.put(key, c);
         break :blk c;
     };
-    const eff = kernels.activeDecode().effectiveForRate(.{ .n = l.n });
+    const eff = dec.effectiveForRate(.{ .n = l.n });
     const ov = try kernels.applyOuts(s, try rowsPendKernelFor(g, eff), &.{ part, trellis, suh, svh, xsvh }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var y = mlx.mlx_array_new();
