@@ -80,7 +80,7 @@ pub inline fn shared() *SharedState {
 pub inline fn launchLocks() *LaunchLocks {
     return &shared().launch_locks;
 }
-/// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
+/// The most `--expert-cache-bias` / `expert_cache_bias` takes, as unified dimensionless log-weight tolerance `delta in [0, 2.0]`.
 pub const expert_cache_bias_max = settings_schema.expert_cache_bias_max;
 
 /// The manual context: `--ctx-size` > `ctx_size` > auto. 0 = auto, i.e. not given, on both sides.
@@ -447,7 +447,12 @@ fn fromValue(v: std.json.Value) Override {
                 } else if (comptime FieldT == ?kv_quant.KVQuantConfig) {
                     if (accepts(spec.name, val)) o.kv_quant = kv_quant.KVQuantConfig.fromJsonValue(val);
                 } else if (comptime FieldT == ?ExpertCacheBias) {
-                    if (accepts(spec.name, val)) o.expert_cache_bias = ExpertCacheBias.fromJsonValue(val);
+                    if (accepts(spec.name, val)) {
+                        o.expert_cache_bias = ExpertCacheBias.fromJsonValue(val);
+                    } else if (legacyCacheBiasAboveMax(val) != null) {
+                        // Legacy saved raw floats above `expert_cache_bias_max` (2.0) clamp instead of failing/dropping.
+                        o.expert_cache_bias = .{ .raw = expert_cache_bias_max };
+                    }
                 } else if (comptime FieldT == ?loop_spec.CdRef) {
                     if (accepts(spec.name, val)) o.loop_cd_ref = loop_spec.parseCdRef(val.string);
                 } else if (comptime std.mem.eql(u8, spec.name, "prefill_chunk_max") or std.mem.eql(u8, spec.name, "prefill_chunk_min")) {
@@ -474,6 +479,18 @@ fn fromValue(v: std.json.Value) Override {
         o.budget_conflict = true;
     }
     return o;
+}
+
+/// Returns the raw numeric value when a legacy saved `expert_cache_bias` exceeds `expert_cache_bias_max` (`2.0`).
+pub fn legacyCacheBiasAboveMax(v: std.json.Value) ?f64 {
+    const f: f64 = switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |flt| flt,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        else => return null,
+    };
+    if (!std.math.isFinite(f) or f <= expert_cache_bias_max) return null;
+    return f;
 }
 
 /// What a key takes, as the clause after "expected" in a rejection line.
@@ -506,13 +523,16 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
     }) catch "a valid value";
 }
 
-/// The warning for a hand-edited value the loader ignores; null for a value it reads (null counts as unset).
+/// The warning for a hand-edited value the loader ignores or clamps; null for a value it reads as-is (null counts as unset).
 pub fn rejectionLine(buf: []u8, section: []const u8, spec: KeySpec, v: std.json.Value) ?[]const u8 {
     if (v == .null) return null;
     validate(spec, v) catch {
         var value_buf: [96]u8 = undefined;
         var vw = std.Io.Writer.fixed(&value_buf);
         std.json.Stringify.value(v, .{}, &vw) catch {};
+        if (std.mem.eql(u8, spec.name, "expert_cache_bias") and legacyCacheBiasAboveMax(v) != null) {
+            return std.fmt.bufPrint(buf, "[model-settings] {s}: expert_cache_bias {s} exceeds max {d}; clamped to {d}", .{ section, vw.buffered(), expert_cache_bias_max, expert_cache_bias_max }) catch null;
+        }
         var expected_buf: [160]u8 = undefined;
         return std.fmt.bufPrint(buf, "[model-settings] {s}: {s} {s} is ignored; expected {s}", .{ section, spec.name, vw.buffered(), expectedText(&expected_buf, spec) }) catch null;
     };
@@ -985,9 +1005,8 @@ pub fn choiceAllowed(key: []const u8, choice: []const u8, fit: Fit) bool {
         const rows = v.value() orelse return false;
         return rows == 0 or (rows >= fit.engram_geometry.min_rows and rows <= fit.engram_geometry.max_rows);
     }
-    // `auto` walks a per-layer profile built by auto calibration; on an arch without it the preset would
-    // silently pin the medium scalar, so the settings page and API refuse it instead of storing a lie.
-    if (std.mem.eql(u8, key, "expert_cache_bias") and std.mem.eql(u8, choice, "auto")) return fit.cache_bias_auto;
+    // `auto` is supported on every architecture that exposes `cache_bias` (unified BiasController).
+    if (std.mem.eql(u8, key, "expert_cache_bias") and std.mem.eql(u8, choice, "auto")) return fit.cache_bias;
     if (fit.kv_choices.len == 0 or !std.mem.eql(u8, key, "kv_quant")) return true;
     for (fit.kv_choices) |c| if (std.mem.eql(u8, c, choice)) return true;
     return false;
@@ -1855,36 +1874,61 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     try t.expectEqual(Source.default, auto.source);
 }
 
-test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) or a number from 0 to 2, anything else is ignored" {
+test "model_settings: expert_cache_bias takes presets (off|verylow|low|medium|high|max|auto) or 0..2, clamping legacy >2 with a warning" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}, "/m/off": {"expert_cache_bias": "off"}, "/m/low": {"expert_cache_bias": "low"}, "/m/med_ok": {"expert_cache_bias": "medium"}, "/m/med_bad": {"expert_cache_bias": "med"}, "/m/high": {"expert_cache_bias": "high"}, "/m/max": {"expert_cache_bias": "max"}}
+        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}, "/m/off": {"expert_cache_bias": "off"}, "/m/vlow": {"expert_cache_bias": "verylow"}, "/m/low": {"expert_cache_bias": "low"}, "/m/med_ok": {"expert_cache_bias": "medium"}, "/m/med_bad": {"expert_cache_bias": "med"}, "/m/high": {"expert_cache_bias": "high"}, "/m/max": {"expert_cache_bias": "max"}}
     );
     defer s.deinit();
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 0.2 }), s.lookup("/m/a").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 2 }), s.lookup("/m/b").expert_cache_bias);
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g", "/m/med_bad" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
+    // Legacy saved raw floats > 2.0 clamp to 2.0 instead of dropping/crashing.
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 2 }), s.lookup("/m/c").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 2 }), s.lookup("/m/g").expert_cache_bias);
+    for ([_][]const u8{ "/m/d", "/m/e", "/m/med_bad" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
     try std.testing.expectEqual(@as(?ExpertCacheBias, .off), s.lookup("/m/f").expert_cache_bias);
     try std.testing.expect(!s.lookup("/m/f").isEmpty());
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .off }), s.lookup("/m/off").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .verylow }), s.lookup("/m/vlow").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .low }), s.lookup("/m/low").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .medium }), s.lookup("/m/med_ok").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .high }), s.lookup("/m/high").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .max }), s.lookup("/m/max").expert_cache_bias);
+    try std.testing.expectEqual(ExpertCacheBias{ .preset = .verylow }, try ExpertCacheBias.parse("verylow"));
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .verylow }), ExpertCacheBias.fromJsonValue(.{ .string = "verylow" }));
     try std.testing.expectEqual(ExpertCacheBias{ .preset = .auto }, try ExpertCacheBias.parse("auto"));
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .auto }), ExpertCacheBias.fromJsonValue(.{ .string = "auto" }));
+    try std.testing.expect(ExpertCacheBias.fromJsonValue(.{ .string = "very_low" }) == null);
     try std.testing.expect(ExpertCacheBias.fromJsonValue(.{ .string = "adaptive" }) == null);
-    // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
+    // Legacy saved values > 2.0 emit a boot clamp warning; negative/bad spellings emit expected choices including verylow.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, auto, or a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 exceeds max 2; clamped to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
-    // Numeric 0 canonicalizes to "off", "auto" stays "auto", positive floats stay numeric.
+    try std.testing.expectEqualStrings(
+        "[model-settings] /m/c: expert_cache_bias 2.5 exceeds max 2; clamped to 2",
+        rejectionLine(&buf, "/m/c", findKey(&model_keys, "expert_cache_bias").?, .{ .float = 2.5 }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "[model-settings] /m/d: expert_cache_bias -0.1 is ignored; expected one of off, verylow, low, medium, high, max, auto, or a number from 0 to 2",
+        rejectionLine(&buf, "/m/d", findKey(&model_keys, "expert_cache_bias").?, .{ .float = -0.1 }).?,
+    );
+    // Numeric 0 canonicalizes to "off", "verylow"/"auto" stay canonical, positive floats stay numeric.
     const spec = findKey(&model_keys, "expert_cache_bias").?;
     try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .integer = 0 }).string);
     try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .float = 0.0 }).string);
+    try std.testing.expectEqualStrings("verylow", canonicalValue(spec, .{ .string = "verylow" }).string);
     try std.testing.expectEqualStrings("auto", canonicalValue(spec, .{ .string = "auto" }).string);
+    try validate(spec, .{ .string = "verylow" });
     try validate(spec, .{ .string = "auto" });
+    // Non-finite floats (`NaN`, `±inf`) are never clamped and always rejected by `validate`.
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = std.math.nan(f64) }) == null);
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = std.math.inf(f64) }) == null);
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = -std.math.inf(f64) }) == null);
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = std.math.nan(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = std.math.inf(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = -std.math.inf(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = 2.5 }));
     try std.testing.expectEqual(@as(f64, 0.6), canonicalValue(spec, .{ .float = 0.6 }).float);
 }
 
@@ -1905,19 +1949,18 @@ test "model_settings: expert_cache_bias shows only for a pack whose router favou
     const plain: Fit = .{ .arch = "plain_moe", .streams_experts = true, .has_vision = false };
     try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", plain).?);
 
-    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false`
-    // and accepted on models with `cache_bias_auto = true`.
-    const fixed_bias_fit: Fit = .{ .arch = "fixed_bias_arch", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
-    const dsv_auto: Fit = .{ .arch = "deepseek_v41", .cache_bias = true, .cache_bias_auto = true, .streams_experts = true, .has_vision = true };
-    try t.expect(!choiceAllowed("expert_cache_bias", "auto", fixed_bias_fit));
-    try t.expect(choiceAllowed("expert_cache_bias", "medium", fixed_bias_fit));
-    try t.expect(choiceAllowed("expert_cache_bias", "auto", dsv_auto));
+    // `auto` and `verylow` are accepted whenever `cache_bias == true` (all 4 MoE arches including Hy4.1 Flash STQ)
+    // and rejected when `cache_bias == false`.
+    const bias_fit: Fit = .{ .arch = "hy_v4_flash", .cache_bias = true, .streams_experts = true, .has_vision = false };
+    try t.expect(choiceAllowed("expert_cache_bias", "verylow", bias_fit));
+    try t.expect(choiceAllowed("expert_cache_bias", "auto", bias_fit));
+    try t.expect(!choiceAllowed("expert_cache_bias", "auto", plain));
     var ref_buf: [192]u8 = undefined;
-    const ref_fixed = refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
-    try t.expectEqualStrings("expert_cache_bias", ref_fixed.key);
-    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_fixed.why);
-    try t.expect(refuseEdits(fixed_bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
-    try t.expect(refuseEdits(dsv_auto, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf) == null);
+    try t.expect(refuseEdits(bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "verylow" } }}, &ref_buf) == null);
+    try t.expect(refuseEdits(bias_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf) == null);
+    const ref_plain = refuseEdits(plain, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
+    try t.expectEqualStrings("expert_cache_bias", ref_plain.key);
+    try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", ref_plain.why);
 }
 
 test "model_settings: preserve_thinking is a bool, anything else is unset" {

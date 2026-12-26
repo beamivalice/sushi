@@ -308,32 +308,33 @@ const shared =
     \\                        (default:
 ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
-    \\                      LOSSY, streamed packs only (default: 0 = off,
-    \\                        exact routing). A routed expert missing from the
+    \\                      LOSSY, streamed packs only (deprecated; prefer
+    \\                        --expert-cache-bias; default: 0 = off, exact
+    \\                        routing). A routed expert missing from the
     \\                        cache is replaced by the best cached expert the
     \\                        router did not pick, when that expert's probability
     \\                        is at least (1 - n) x the missed one's. 0..0.6;
     \\                        0.3 is a mild setting. A sigmoid router
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <level|n>
-    \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
-    \\                        Mistral 5, and Hy4.1-Flash streamed packs only
+    \\                      LOSSY, DeepSeek-V4.1, Qwen 4, Mistral 5 (Nano/Flash),
+    \\                        and Hy4.1 Flash streamed packs only
     \\                        (default: off = exact routing).
-    \\                        Accepts a calibrated preset (off, low, medium, high,
-    \\                        max, auto) or a raw flat router penalty (0..2);
-    \\                        `auto` starts at medium and walks the target mean
-    \\                        from the live decode hit rate. At decode widths the
-    \\                        router scores an uncached expert lower so a cached
-    \\                        near-tie wins; routing weights stay unbiased. Ignored
-    \\                        when --expert-pick-tolerance is set.
-    \\                        On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5, every
-    \\                        active preset (low/medium/high/max) auto-calibrates
-    \\                        per layer from top1/top2 router score gaps (512
-    \\                        samples/layer, 1-in-8 staggered stride), caches
-    \\                        normalized ratios (v3, mean 1.0) under
-    \\                        ~/.sushi/cache/bias-auto/, and clamps to [0.25x, 3x]
-    \\                        of the preset mean (DSv4.1: 0.35/0.70/1.10/1.50);
-    \\                        switching presets reuses cached ratios immediately.
+    \\                        Accepts a calibrated preset (off, verylow, low,
+    \\                        medium, high, max, auto) or a raw log-weight
+    \\                        tolerance delta (0..2) on the unified scale
+    \\                        (0.20/0.40/0.70/1.20/2.00). `auto` starts at medium
+    \\                        (0.70) and walks strictly inside [verylow (0.20),
+    \\                        high (1.20)] from live decode hit rates. At decode
+    \\                        widths the router favours cached near-ties while
+    \\                        routing weights stay unbiased. Ignored when
+    \\                        --expert-pick-tolerance is set.
+    \\                        Every active preset auto-calibrates per layer from
+    \\                        router flip gaps (512 samples/layer, 1-in-8
+    \\                        staggered stride), caches normalized ratios (v4,
+    \\                        mean 1.0) under ~/.sushi/cache/bias-auto/, and
+    \\                        clamps to [0.25x, 3x] of the preset mean; switching
+    \\                        presets reuses cached ratios immediately.
     \\  --memory-budget-gb <n[.d]>
     \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
     \\                        or 45.5) for streaming routed experts from SSD
