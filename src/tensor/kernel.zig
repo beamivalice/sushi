@@ -441,6 +441,83 @@ pub const OutSpec = struct {
     dtype: Dtype,
 };
 
+const ConstSeal = opaque {};
+const const_seal: *const ConstSeal = @ptrFromInt(0x5355_5348_495F_4350); // "SUSHI_CP"
+
+/// D97-safe inline constant parameter payload for `LaunchOpts.const_params` (zero heap allocation,
+/// zero FC slots, unforgeable opaque seal requiring construction via `ConstParams.of` / `ofAt`
+/// which comptime-enforces `metal.abi.isAllowedConstantType` and `metal.abi.validateStruct`).
+pub const ConstParams = struct {
+    pub const max_bytes: usize = 512;
+
+    _const_seal: *const ConstSeal,
+    buf: [max_bytes]u8 = undefined,
+    len: u16,
+    /// Explicit Metal buffer index, or `null` to bind sequentially right after the last output tensor.
+    slot: ?u8,
+
+    /// Packs `value` into an inline constant buffer bound sequentially after all tensor/shape slots.
+    pub fn of(value: anytype) ConstParams {
+        return ofAt(value, null);
+    }
+
+    /// Packs `value` into an inline constant buffer bound at `slot` (or sequential when `slot == null`).
+    pub fn ofAt(value: anytype, slot: ?u8) ConstParams {
+        const T = @TypeOf(value);
+        comptime {
+            if (!metal.abi.isAllowedConstantType(T)) {
+                @compileError(metal.abi.constantTypeError(T) orelse "kernel.ConstParams: disallowed constant buffer type");
+            }
+            if (@sizeOf(T) > max_bytes) {
+                @compileError(std.fmt.comptimePrint(
+                    "kernel.ConstParams: `{s}` size {d} exceeds ConstParams.max_bytes ({d})",
+                    .{ @typeName(T), @sizeOf(T), max_bytes },
+                ));
+            }
+            if (@typeInfo(T) == .@"struct") {
+                metal.abi.validateStruct(T);
+            }
+        }
+        var cp: ConstParams = .{
+            ._const_seal = const_seal,
+            .len = @intCast(@sizeOf(T)),
+            .slot = slot,
+        };
+        const v = value;
+        @memcpy(cp.buf[0..@sizeOf(T)], std.mem.asBytes(&v));
+        return cp;
+    }
+
+    pub fn isValid(self: *const ConstParams) bool {
+        return self._const_seal == const_seal and self.len > 0 and self.len <= max_bytes;
+    }
+
+    pub fn slice(self: *const ConstParams) []const u8 {
+        std.debug.assert(self.isValid());
+        return self.buf[0..self.len];
+    }
+};
+
+/// Validates constant-param slot placement against `tensor_slots` (inputs + shape descriptors + outputs)
+/// and returns total high-water buffer slots (must stay `<= metal.max_buffer_slots`).
+pub fn bindingSlotsWithConst(tensor_slots: usize, const_params: ?ConstParams) LaunchError!usize {
+    const cp = const_params orelse {
+        if (tensor_slots > metal.max_buffer_slots)
+            return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+        return tensor_slots;
+    };
+    if (!cp.isValid()) return error.TensorShape;
+    const cp_slot: usize = if (cp.slot) |s| blk: {
+        if (s < tensor_slots)
+            return core.refusing("LaunchOpts.const_params slot collides with a bound tensor/shape slot", error.TensorUnsupported);
+        break :blk s;
+    } else tensor_slots;
+    const total = cp_slot + 1;
+    if (total > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    return total;
+}
+
 /// Direct precompiled `sushi.metallib` kernel launch descriptor: resolves straight to `stock` with typed
 /// function constants, bypassing `Def` allocation, MSL string duplication, and string-name reverse parsing.
 pub const Precompiled = struct {
@@ -477,6 +554,8 @@ pub const LaunchOpts = struct {
     grid: [3]c_int,
     group: [3]c_int,
     outs: []const OutSpec = &.{},
+    /// Optional D97-safe inline constant struct bound via `Pass.bytes` (zero arena alloc, zero FCs).
+    const_params: ?ConstParams = null,
 };
 
 pub fn canonicalizeFcs(
@@ -588,11 +667,16 @@ pub fn launchPrecompiledCounted(spec: Precompiled, inputs: []const *Tensor, opts
 
 /// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`.
 pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor) LaunchError!void {
+    return launchPrecompiledInPlaceWithConst(spec, inputs, grid, group, dsts, null);
+}
+
+/// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`
+/// with an optional D97-safe inline `ConstParams` buffer.
+pub fn launchPrecompiledInPlaceWithConst(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor, const_params: ?ConstParams) LaunchError!void {
     if (inputs.len > max_inputs or dsts.len > max_outputs) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
     try validateLaunchDims(grid, group);
-    if (bindingSlotsFor(spec.shape_infos, inputs, dsts.len) > metal.max_buffer_slots)
-        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    _ = try bindingSlotsWithConst(bindingSlotsFor(spec.shape_infos, inputs, dsts.len), const_params);
 
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
@@ -617,7 +701,7 @@ pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group, if (const_params) |*cp| cp else null);
 }
 
 fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, how: Outputs) LaunchError!void {
@@ -626,8 +710,7 @@ fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: Launc
     if ((how == .into or how == .counted) and opts.outs.len == 0) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
     try validateLaunchDims(opts.grid, opts.group);
-    if (bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len) > metal.max_buffer_slots)
-        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    _ = try bindingSlotsWithConst(bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len), opts.const_params);
 
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
@@ -656,7 +739,7 @@ fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: Launc
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group, if (opts.const_params) |*cp| cp else null);
 }
 
 fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max_inputs]*Tensor, copied: *[max_inputs]bool, n_bound: *usize) LaunchError!void {
@@ -685,7 +768,14 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     }
 }
 
-fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int) LaunchError!void {
+fn bindConstParams(p: metal.Pass, const_params: ?*const ConstParams, next_index: usize) void {
+    if (const_params) |cp| {
+        const slot_idx: usize = if (cp.slot) |s| s else next_index;
+        p.bytes(cp.slice(), slot_idx);
+    }
+}
+
+fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int, const_params: ?*const ConstParams) LaunchError!void {
     const p = try core.pass();
     p.pipeline(pipeline);
     var index: usize = 0;
@@ -719,6 +809,7 @@ fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos
         if ((how == .into and i == 0) or how == .disjoint) core.bindOutDisjoint(p, out, index) else core.bindOut(p, out, index);
         index += 1;
     }
+    bindConstParams(p, const_params, index);
     const grid: metal.Size = .{ .x = @intCast(grid_i[0]), .y = @intCast(grid_i[1]), .z = @intCast(grid_i[2]) };
     core.dispatch(p, grid, .{
         .x = @min(@as(usize, @intCast(group_i[0])), grid.x),
@@ -762,7 +853,7 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, dsts, .fresh, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, dsts, .fresh, cfg.grid, cfg.group, null);
 }
 
 /// `launch` whose last output (u32 [core.counter_page_words]) is the engine's counter page, read and written: counted
@@ -814,6 +905,65 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group, null);
 }
 
+test "kernel.ConstParams: metal_abi packing, slot accounting <= 31, collision refusal, and dry recorder bind" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const GridP = extern struct {
+        pub const metal_abi: metal.abi.ParamsTag = .generated;
+        ax: u32,
+        ay: u32,
+        bx: u32,
+        by: u32,
+        na: u32,
+        nb: u32,
+        b_first: u32,
+        _pad: u32 = 0,
+    };
+
+    const val: GridP = .{ .ax = 12, .ay = 1, .bx = 5, .by = 1, .na = 12, .nb = 5, .b_first = 0 };
+    const cp = ConstParams.of(val);
+    try t.expect(cp.isValid());
+    try t.expectEqual(@as(u16, 32), cp.len);
+    try t.expectEqual(@as(?u8, null), cp.slot);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), cp.slice());
+
+    // Sequential slot accounting: 30 tensor slots + 1 const_params = 31 OK; 31 + 1 = 32 rejected.
+    try t.expectEqual(@as(usize, 31), try bindingSlotsWithConst(30, cp));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(31, cp));
+    try t.expectEqual(@as(usize, 31), try bindingSlotsWithConst(31, null));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(32, null));
+
+    // Explicit slot accounting: >= tensor_slots and < 31 OK; colliding or >= 31 rejected.
+    const cp_slot10 = ConstParams.ofAt(val, 10);
+    try t.expectEqual(@as(usize, 11), try bindingSlotsWithConst(10, cp_slot10));
+    try t.expectEqual(@as(usize, 11), try bindingSlotsWithConst(8, cp_slot10));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(11, cp_slot10));
+    const cp_slot31 = ConstParams.ofAt(val, 31);
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(4, cp_slot31));
+
+    // Scalar ConstParams works too.
+    const cp_u32 = ConstParams.of(@as(u32, 0xCAFE_BABE));
+    try t.expectEqual(@as(u16, 4), cp_u32.len);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&@as(u32, 0xCAFE_BABE)), cp_u32.slice());
+
+    // Pure-CPU dry-recorder bind (zero GPU/Metal device calls): records exact bytes into expected slots.
+    var rec: metal.Recorder = .{};
+    defer rec.arena.deinit(std.heap.c_allocator);
+    const pass: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &rec };
+    bindConstParams(pass, &cp, 7);
+    bindConstParams(pass, &cp_slot10, 7);
+    try t.expectEqual(@as(u32, (@as(u32, 1) << 7) | (@as(u32, 1) << 10)), rec.bytes_set);
+    try t.expectEqual(@as(u32, 32), rec.bytes_at[7].len);
+    try t.expectEqual(@as(u32, 32), rec.bytes_at[10].len);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), rec.arena.items[rec.bytes_at[7].at..][0..rec.bytes_at[7].len]);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), rec.arena.items[rec.bytes_at[10].at..][0..rec.bytes_at[10].len]);
+
+    // LaunchOpts defaults `const_params` to null so existing callers stay source-compatible.
+    const opts: LaunchOpts = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try t.expect(opts.const_params == null);
+    const opts_with_cp: LaunchOpts = .{ .grid = .{ 17, 1, 1 }, .group = .{ 128, 1, 1 }, .const_params = cp };
+    try t.expect(opts_with_cp.const_params != null);
+}
