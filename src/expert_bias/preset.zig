@@ -115,7 +115,7 @@ pub const ExpertCacheBias = union(enum) {
     pub fn resolve(self: ExpertCacheBias, scale: ?CacheBiasScale) f32 {
         return switch (self) {
             .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
-            .raw => |r| if (r > 0) @floatCast(r) else 0,
+            .raw => |r| if (std.math.isFinite(r) and r > 0) @floatCast(r) else 0,
         };
     }
 
@@ -146,7 +146,7 @@ pub const ExpertCacheBias = union(enum) {
     pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
         return switch (self) {
             .preset => |p| .{ .string = p.wireName() },
-            .raw => |r| if (r <= 0)
+            .raw => |r| if (!std.math.isFinite(r) or r <= 0)
                 .{ .string = "off" }
             else if (@floor(r) == r and r <= expert_cache_bias_max)
                 .{ .integer = @intFromFloat(r) }
@@ -261,6 +261,13 @@ test "expert_bias.preset: verylow parse, JSON round-trip, label, and autoBounds 
     try t.expectEqual(@as(f32, 0.20), bounds.floor);
     try t.expectEqual(@as(f32, 1.20), bounds.ceiling);
     try t.expect(bounds.ceiling < CacheBiasScale.unified.max);
+
+    // Non-finite programmatic `.raw` values sanitize safely to 0 / "off".
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |bad| {
+        const b: ExpertCacheBias = .{ .raw = bad };
+        try t.expectEqual(@as(f32, 0.0), b.resolve(CacheBiasScale.unified));
+        try t.expectEqualStrings("off", b.toJsonValue().string);
+    }
 }
 
 test "expert_bias.preset: BiasLayoutKey -cbias3- formatting and injectivity across all presets and raw" {

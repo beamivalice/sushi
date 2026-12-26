@@ -192,6 +192,7 @@ pub fn criticalDeltaGap(
     return switch (kind) {
         .pre_softmax_logit, .signed_logit_with_bias => @min(gap, max_critical_delta),
         .positive_score_with_bias => blk: {
+            if (s1 < 0.0) break :blk null;
             const anchor = if (std.math.isFinite(b0)) b0 else 0.0;
             const db1 = @max(b1 - anchor, 0.0);
             const denom = s1 + db1;
@@ -201,7 +202,7 @@ pub fn criticalDeltaGap(
             if (!std.math.isFinite(raw_ratio)) break :blk null;
             const ratio = std.math.clamp(raw_ratio, min_ratio, 1.0);
             const delta = -@log(ratio);
-            if (!std.math.isFinite(delta) or delta < 0.0) break :blk 0.0;
+            if (!std.math.isFinite(delta) or delta <= 0.0) break :blk 0.0;
             break :blk @min(delta, max_critical_delta);
         },
     };
@@ -348,7 +349,25 @@ test "expert_bias.math: criticalDeltaGap exact inverse and stableSoftplusSqrt ed
     // Fewer than 2 finite experts returns null.
     try t.expectEqual(@as(?f32, null), criticalDeltaGap(&.{ 1.0, -std.math.inf(f32) }, null, 0.0, .pre_softmax_logit));
 
-    // `stableSoftplusSqrt` edge values (-50, 0, +50).
+    // Exact tie returns canonical +0.0 (never IEEE-754 -0.0).
+    const tie_delta = criticalDeltaGap(&.{ 1.2, 1.2, 0.4 }, &.{ 0.1, 0.1, 0.0 }, 0.0, .positive_score_with_bias).?;
+    try t.expectEqual(@as(u32, 0), @as(u32, @bitCast(tie_delta)));
+
+    // Outlier branch (b1 < b0): exact inverse still holds when top-1 has bias below anchor b0.
+    const out_scores = [_]f32{ 1.5, 1.1 };
+    const out_bias = [_]f32{ -0.4, -0.2 };
+    const out_b0: f32 = 0.0;
+    const out_delta = criticalDeltaGap(&out_scores, &out_bias, out_b0, .positive_score_with_bias).?;
+    try t.expect(out_delta > 0.0 and out_delta < max_critical_delta);
+    const out_v1 = applyScoreBias(out_scores[0], out_bias[0], out_b0, false, out_delta, .positive_score_with_bias);
+    try t.expectApproxEqAbs(out_scores[1] + out_bias[1], out_v1, 1e-5);
+
+    // Dead top-2 far below anchor b0 clamps cleanly to max_critical_delta (4.0), and negative scores reject.
+    const dead_delta = criticalDeltaGap(&.{ 1.0, 0.01 }, &.{ 0.2, -5.0 }, 0.0, .positive_score_with_bias).?;
+    try t.expectEqual(max_critical_delta, dead_delta);
+    try t.expectEqual(@as(?f32, null), criticalDeltaGap(&.{ -0.5, -1.0 }, &.{ 1.0, 0.0 }, 0.0, .positive_score_with_bias));
+
+    // `stableSoftplusSqrt` edge values (-50, 0, +50, -inf, +inf, NaN).
     const s_neg50 = stableSoftplusSqrt(-50.0);
     const s_zero = stableSoftplusSqrt(0.0);
     const s_pos50 = stableSoftplusSqrt(50.0);
@@ -356,4 +375,7 @@ test "expert_bias.math: criticalDeltaGap exact inverse and stableSoftplusSqrt ed
     try t.expectApproxEqRel(@exp(@as(f32, -25.0)), s_neg50, 1e-5);
     try t.expectApproxEqAbs(@sqrt(@log(@as(f32, 2.0))), s_zero, 1e-6);
     try t.expectApproxEqAbs(@sqrt(@as(f32, 50.0)), s_pos50, 1e-5);
+    try t.expectEqual(@as(f32, 0.0), stableSoftplusSqrt(-std.math.inf(f32)));
+    try t.expect(std.math.isPositiveInf(stableSoftplusSqrt(std.math.inf(f32))));
+    try t.expect(std.math.isNan(stableSoftplusSqrt(std.math.nan(f32))));
 }

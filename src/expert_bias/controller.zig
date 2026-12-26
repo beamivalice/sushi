@@ -18,7 +18,8 @@ pub const Adaptive = bias_auto.Adaptive;
 /// Maximum finite per-layer override accepted from `SUSHI_BIAS_PROFILE`.
 pub const max_env_bias: f32 = 10.0;
 /// Maximum decode batch width whose hit rates feed `Adaptive` (wide prefill chunks are ignored).
-pub const decode_max_rows: usize = 8;
+/// Matches `DECODE_ROWS_MAX` (`src/trellis/sources/policy.zig`) and `decode_bias_max_rows` (`mistral5_stream.zig`).
+pub const decode_max_rows: usize = 16;
 
 pub const InitOptions = struct {
     layers: usize,
@@ -378,9 +379,15 @@ test "expert_bias.controller: warmup guard suppresses Adaptive and gap sampling,
     try t.expectEqual(@as(u64, 0), ctrl.adaptive.?.forwards);
     try t.expectEqual(@as(u64, 0), ctrl.auto_tick);
 
-    // Leaving warmup allows sampling and adaptive updates; prefill rows > decode_max_rows are ignored.
+    // Leaving warmup allows sampling and adaptive updates; boundary width `decode_max_rows` (16) feeds,
+    // while wide prefill rows (`decode_max_rows + 1`) are ignored.
     ctrl.setWarmup(false);
+    try t.expectEqual(@as(usize, 16), decode_max_rows);
     try t.expectEqual(@as(?f32, null), ctrl.onDecodeForward(decode_max_rows + 1, 0, 100));
+    try t.expectEqual(@as(u64, 0), ctrl.adaptive.?.forwards);
+    try t.expectEqual(@as(?f32, null), ctrl.onDecodeForward(decode_max_rows, 98, 100));
+    try t.expectEqual(@as(u64, 1), ctrl.adaptive.?.forwards);
+    ctrl.resetAdaptive();
     try t.expectEqual(@as(u64, 0), ctrl.adaptive.?.forwards);
 
     // Resident / full layers are not sampled.
