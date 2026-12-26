@@ -161,6 +161,12 @@ pub const excluded_top_files = [_][]const u8{
     "effort.zig",
     "reasoning_protocol.zig",
     "stop_sequences.zig",
+    "text_chat.zig",
+    "text_chat_abi.zig",
+    "text_chat_backend.zig",
+    "text_chat_call.zig",
+    "text_chat_exports.zig",
+    "text_chat_unit.zig",
     "think_tags.zig",
     "tool_calls.zig",
     "tool_progress.zig",
@@ -826,6 +832,12 @@ test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion
     try writeTestFile(io, tmp.dir, "src/mcp/board.zig", "pub const m = 999;\n");
     try writeTestFile(io, tmp.dir, "src/http.zig", "pub const h = 999;\n");
     try writeTestFile(io, tmp.dir, "src/cli_serve.zig", "pub const c = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat.zig", "pub const tc = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat_abi.zig", "pub const tca = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat_backend.zig", "pub const tcb = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat_call.zig", "pub const tcc = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat_exports.zig", "pub const tce = 999;\n");
+    try writeTestFile(io, tmp.dir, "src/text_chat_unit.zig", "pub const tcu = 999;\n");
     try writeTestFile(io, tmp.dir, "src/dsv41/dsv41_plan_test.zig", "test { _ = 999; }\n");
     try writeTestFile(io, tmp.dir, "src/tests.zig", "test { _ = 999; }\n");
     var t_non = try computeTree(io, a, tmp.dir);
@@ -1105,6 +1117,87 @@ test "host plan digest separates embedded Metal from host dispatch in the same Z
         try std.testing.expect(!std.mem.eql(u8, &engines[0], &engines[1]));
         try std.testing.expect(!std.mem.eql(u8, &engines[1], &engines[2]));
     }
+}
+
+test "engine digest: every excluded_top_files entry exists on disk and text_chat*.zig is excluded" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{});
+    defer src_dir.close(io);
+
+    // Every excluded top-level file, dir, and relative file must exist on disk (no stale dead names).
+    for (excluded_top_files, 0..) |name, i| {
+        const st = try src_dir.statFile(io, name, .{});
+        try std.testing.expectEqual(std.Io.File.Kind.file, st.kind);
+        for (excluded_top_files[0..i]) |prev| {
+            try std.testing.expect(!std.mem.eql(u8, prev, name));
+        }
+    }
+    for (excluded_top_dirs, 0..) |name, i| {
+        const st = try src_dir.statFile(io, name, .{});
+        try std.testing.expectEqual(std.Io.File.Kind.directory, st.kind);
+        for (excluded_top_dirs[0..i]) |prev| {
+            try std.testing.expect(!std.mem.eql(u8, prev, name));
+        }
+    }
+    for (excluded_rel_files, 0..) |name, i| {
+        const st = try src_dir.statFile(io, name, .{});
+        try std.testing.expectEqual(std.Io.File.Kind.file, st.kind);
+        for (excluded_rel_files[0..i]) |prev| {
+            try std.testing.expect(!std.mem.eql(u8, prev, name));
+        }
+    }
+
+    // All 6 text_chat*.zig files must be excluded from shouldHashFile and from real repo watched_files.
+    const text_chat_files = [_][]const u8{
+        "text_chat.zig",
+        "text_chat_abi.zig",
+        "text_chat_backend.zig",
+        "text_chat_call.zig",
+        "text_chat_exports.zig",
+        "text_chat_unit.zig",
+    };
+    for (text_chat_files) |name| {
+        try std.testing.expect(!shouldHashFile(name));
+    }
+
+    var tree = try computeTree(io, a, std.Io.Dir.cwd());
+    defer tree.deinit(a);
+    for (tree.watched_files) |f| {
+        try std.testing.expect(!std.mem.startsWith(u8, f, "src/text_chat"));
+    }
+
+    // Synthetic tree: adding and mutating all 6 text_chat*.zig files preserves common, all, per-arch, and plan digests.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeTestFile(io, tmp.dir, "src/tensor/kernel.zig", "pub const k = 1;\n");
+    try writeTestFile(io, tmp.dir, "src/dsv41/arch.zig", "pub const d = 1;\n");
+    for (text_chat_files) |name| {
+        const rel = try std.fmt.allocPrint(a, "src/{s}", .{name});
+        defer a.free(rel);
+        try writeTestFile(io, tmp.dir, rel, "pub const v = 1;\n");
+    }
+    var t0 = try computeTree(io, a, tmp.dir);
+    defer t0.deinit(a);
+    var r0 = try resolve(a, &t0, .{});
+    defer r0.deinit(a);
+    const p0 = planDigest(&t0, .{}, 0);
+
+    for (text_chat_files) |name| {
+        const rel = try std.fmt.allocPrint(a, "src/{s}", .{name});
+        defer a.free(rel);
+        try writeTestFile(io, tmp.dir, rel, "pub const v = 2; // chat edit\n");
+    }
+    var t1 = try computeTree(io, a, tmp.dir);
+    defer t1.deinit(a);
+    var r1 = try resolve(a, &t1, .{});
+    defer r1.deinit(a);
+    const p1 = planDigest(&t1, .{}, 0);
+
+    try std.testing.expectEqualStrings(&r0.common, &r1.common);
+    try std.testing.expectEqualStrings(&r0.all, &r1.all);
+    try std.testing.expectEqualStrings(r0.forArch("dsv41"), r1.forArch("dsv41"));
+    try std.testing.expectEqualStrings(&p0, &p1);
 }
 
 test "host plan digest retains unaudited multiline scratch sizing in a shader module" {
