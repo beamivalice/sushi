@@ -429,6 +429,58 @@ fn straddleDepth(c: *const hy4_config.Config, reach: usize, rows: usize) ?usize 
     return if (thr - dense + rows > reach) null else thr - dense;
 }
 
+/// Interior KV depths strictly below `reach - rows` where Hy4.1's wide sparse-indexer scratch can peak
+/// (mirroring `qwen4_plan.wideInteriorProbeDepths`):
+/// 1. `recalledPrepared` score-sheet tiling sawtooth peaks (`hy4_config.indexScorePeakGroups`), and
+/// 2. `hy4_model.spanWidth` halving ceilings (`ws = attn_span, attn_span/2, ... > gathered_span`, 32 MiB sheet)
+///    where wider `loop_span` runs `attendSpanCore` over 256/128/64 rows instead of 32.
+pub fn wideInteriorProbeDepths(
+    c: *const hy4_config.Config,
+    reach: usize,
+    rows: usize,
+    buf: *[8]usize,
+) []const usize {
+    if (reach <= rows or rows == 0 or c.indexer.group == 0 or c.sparseCount() == 0) return buf[0..0];
+    const n_deep = reach - rows;
+    const ratio: usize = c.indexer.group;
+    const sparse_floor: usize = @as(usize, c.indexer.group_topk) * ratio;
+    const max_groups: u64 = @intCast(reach / ratio);
+    if (max_groups <= 1) return buf[0..0];
+
+    var len: usize = 0;
+    const pushKv = struct {
+        fn add(out: *[8]usize, count: *usize, kv: usize, r: usize, max_reach: usize, deep_n: usize, floor_kv: usize) void {
+            const eff = @min(max_reach, kv);
+            if (eff <= r or eff <= floor_kv) return;
+            const n = eff - r;
+            if (n == 0 or n == deep_n) return;
+            for (out[0..count.*]) |prev| if (prev == n) return;
+            if (count.* < out.len) {
+                out[count.*] = n;
+                count.* += 1;
+            }
+        }
+    }.add;
+
+    var peak_buf: [4]u64 = undefined;
+    for (hy4_config.indexScorePeakGroups(rows, max_groups, &peak_buf)) |pg| {
+        const kv = std.math.mul(usize, @intCast(pg), ratio) catch continue;
+        pushKv(buf, &len, kv, rows, reach, n_deep, sparse_floor);
+    }
+
+    var ws: u64 = @intCast(hy4_model.attn_span);
+    const g_span: u64 = @intCast(hy4_model.gathered_span);
+    while (ws > g_span) : (ws /= 2) {
+        const g_cap: u64 = (32 << 20) / (ws * 4);
+        if (g_cap > 0 and g_cap < max_groups) {
+            const kv = std.math.mul(usize, @intCast(g_cap), ratio) catch continue;
+            pushKv(buf, &len, kv, rows, reach, n_deep, sparse_floor);
+        }
+    }
+
+    return buf[0..len];
+}
+
 /// Measures worst-case wide chunk region demand at `rows` width (cached by `rows` on `p.wide_cache`).
 pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
@@ -453,6 +505,15 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             try measureWide(m, p, &most, r, 0, .last, @intCast(r));
             if (straddleDepth(&m.config, p.reach, r)) |n| {
                 try measureWide(m, p, &most, r, n, .last, @intCast(r));
+            }
+        }
+    }
+    {
+        var interior_buf: [8]usize = undefined;
+        for (wideInteriorProbeDepths(&m.config, p.reach, rows, &interior_buf)) |n_mid| {
+            try measureWide(m, p, &most, rows, n_mid, .last, 0);
+            if (m.config.vision != null and rows > 0) {
+                try measureWide(m, p, &most, rows, n_mid, .last, @intCast(rows));
             }
         }
     }
@@ -963,7 +1024,7 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
 
 pub const endJoinedGroups = Exec.endJoinedGroups;
 
-pub const envelope_arch = "hy4flash-v5";
+pub const envelope_arch = "hy4flash-v6";
 
 pub const DrafterKey = struct {
     draft: u32 = 0,
@@ -981,6 +1042,7 @@ pub const DrafterKey = struct {
 pub const VisionEncodeKey = struct {
     max_patches: u64 = 0,
     attn_rows: u64 = 0,
+    mlp_rows: u64 = hy4_config.vision_mlp_rows,
     /// `0 = bf16`, `1 = fast8`, `2 = mixed`.
     codec: u8 = 0,
     vision: hy4_config.Vision = .{},
@@ -1020,6 +1082,7 @@ pub const EnvelopeKeyInput = struct {
     pick_tg: usize = 0,
     fwd_flags: u32 = 0,
     widen_block_bytes: u64 = 0,
+    index_score_sheet_bytes: u64 = hy4_config.index_score_sheet_bytes,
     prefetch_lead_rows: u8 = 0,
     trunk_rates_hash: [16]u8 = @splat('0'),
     expert_rates_hash: [16]u8 = @splat('0'),
@@ -1209,6 +1272,7 @@ pub noinline fn envelopeKeyFor(
         .encode = if (has_encode) .{
             .max_patches = max_patches,
             .attn_rows = vision_attn_rows,
+            .mlp_rows = hy4_config.vision_mlp_rows,
             .codec = vision_codec,
             .vision = m.config.vision orelse .{},
         } else null,
@@ -1234,6 +1298,7 @@ pub noinline fn envelopeKeyFor(
         .pick_tg = @import("hy4_forward_call.zig").index.pickTg() orelse 0,
         .fwd_flags = fwdFlagsMask(),
         .widen_block_bytes = fwd.widenBlockBytes(),
+        .index_score_sheet_bytes = hy4_config.index_score_sheet_bytes,
         .prefetch_lead_rows = m.prefetch_lead_rows,
         .trunk_rates_hash = trunkRatesHash(m),
         .expert_rates_hash = expertRatesHash(m),

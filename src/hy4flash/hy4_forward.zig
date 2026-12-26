@@ -2470,21 +2470,22 @@ pub fn indexPrepare(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: I
     return .{ .r0 = r0, .qt = qt, .hw = hw, .k_rot = k_rot };
 }
 
-/// `recalledAt` for rows `r0..r1` over the inputs `indexPrepare` made: the same picks, read from the shared inputs.
-pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_groups: c_int, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
-    const t = r1 - r0;
-    const s0 = r0 - idx.r0;
-    const s1 = r1 - idx.r0;
-    const take = @min(g.group_topk - 1, pooled_groups);
-    if (take <= 0) {
-        const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
-        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
-        return .{ .rows = sel.rows, .keep = sel.keep };
-    }
-    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+fn recalledPreparedTile(
+    o: *Ops,
+    idx: IndexIn,
+    s0: c_int,
+    s1: c_int,
+    take: c_int,
+    scale: f32,
+    g: IndexerGeometry,
+    p0: c_int,
+    n: c_int,
+    use_nax_span: bool,
+) !Recalled {
+    const t = s1 - s0;
     const qt = try o.slice(idx.qt, 0, s0, s1);
     const hw = try o.slice(idx.hw, 0, s0, s1);
-    const logits = if (t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, idx.k_rot, hw))
+    const logits = if (use_nax_span and hy4_index.wideScoresNaxApply(o.s, qt, idx.k_rot, hw))
         try o.own(try hy4_index.wideScoresNax(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
     else if (hy4_index.wideScoresSgApply(o.s, qt, idx.k_rot, hw))
         try o.own(try hy4_index.wideScoresSg(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
@@ -2500,6 +2501,55 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
     const order = try o.own(try sparse.topkIndices(o.s, logits, @intCast(take)));
     const sel = try recalledRows(o, t, n, p0, try o.own(try hy4_chain.recallGroups(o.s, order, p0, g.ratio)), g.ratio);
     return .{ .rows = sel.rows, .keep = sel.keep };
+}
+
+/// `recalledAt` for rows `r0..r1` over the inputs `indexPrepare` made: the same picks, read from the shared inputs.
+/// Tiles query rows when `t * pooled_groups * 4 > index_score_sheet_bytes` (128 MiB), dropping each tile's score sheet
+/// before the next tile runs so 1M-context spans stay bounded and bit-exact.
+pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_groups: c_int, g: IndexerGeometry, p0: c_int, n: c_int) !Recalled {
+    const hy4_config = @import("hy4_config.zig");
+    const t = r1 - r0;
+    const s0 = r0 - idx.r0;
+    const s1 = r1 - idx.r0;
+    const take = @min(g.group_topk - 1, pooled_groups);
+    if (take <= 0) {
+        const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
+    const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
+    const use_nax_span = t > hy4_index.rows_max;
+    const tile_u64 = hy4_config.indexScoreRowsPerTile(@intCast(t), @intCast(pooled_groups));
+    if (tile_u64 >= @as(u64, @intCast(t))) {
+        return recalledPreparedTile(o, idx, s0, s1, take, scale, g, p0, n, use_nax_span);
+    }
+    const max_tiles: usize = 128;
+    const min_step: c_int = @intCast(@divTrunc(@as(u64, @intCast(t)) + max_tiles - 1, max_tiles));
+    const step: c_int = @max(@as(c_int, @intCast(tile_u64)), min_step);
+    var rows_parts: [max_tiles]Arr = undefined;
+    var keep_parts: [max_tiles]Arr = undefined;
+    var n_tiles: usize = 0;
+    var off: c_int = 0;
+    while (off < t) : (off += step) {
+        const sub_t = @min(step, t - off);
+        var co: Ops = .{ .s = o.s };
+        defer co.deinit();
+        const sel = try recalledPreparedTile(&co, idx, s0 + off, s0 + off + sub_t, take, scale, g, p0 + off, n, use_nax_span);
+        const rows_res = try co.result(sel.rows);
+        const keep_res = co.result(sel.keep) catch |e| {
+            api.free(rows_res);
+            return e;
+        };
+        try ownAll(o, &.{ rows_res, keep_res });
+        rows_parts[n_tiles] = rows_res;
+        keep_parts[n_tiles] = keep_res;
+        n_tiles += 1;
+    }
+    if (n_tiles == 1) return .{ .rows = rows_parts[0], .keep = keep_parts[0] };
+    return .{
+        .rows = try o.concat(rows_parts[0..n_tiles], 0),
+        .keep = try o.concat(keep_parts[0..n_tiles], 0),
+    };
 }
 
 /// Pooled keys [G, d] rotated at their groups' first positions (`g · ratio`), on the trailing `rope` dims.

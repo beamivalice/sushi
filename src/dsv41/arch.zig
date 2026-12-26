@@ -454,7 +454,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const ds = dsv41_state.of(xfm);
     const m = ds.model orelse return error.Dsv41NoModel;
     if (m.plans != null or m.recorded != null) return;
-    const reach: usize = bills_ledger.recordReach(&xfm.config);
+    const reach: usize = bills_ledger.recordReachForRoom(&xfm.config, bills_ledger.openLedgerRoom(&xfm.config));
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
     const is_tp_follower = if (xfm.config.tpSlicePlan() catch null) |pl| pl.rank > 0 else false;

@@ -366,7 +366,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     const has_encode = effective_tower_ptr != null or has_resident_weight;
     const max_patches: u64 = if (has_encode) media.maxImagePatches(media.preproc(&xfm.config)) else 0;
-    const reach = bills_ledger.planReach(&xfm.config);
+    const reach = bills_ledger.planReachForRoom(&xfm.config, bills_ledger.openLedgerRoom(&xfm.config));
     const kv = bills_policy.configuredKvQuantFor(&xfm.config);
     const joined = hy4_plan.joinedRows(&xfm.config);
     const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
@@ -756,10 +756,17 @@ test "arch: VisionEncodeKey, visionCodecOfBlocks/Weights, and envelopeKeyFor dif
     const c = try config_file.parseText(config_file.release_config);
     const v = c.vision.?;
     const max_patches: u64 = config_file.vision_max_pixels / (v.patch * v.patch);
-    const bf16_arena = bill.encodeArenaBytesFor(&c, v, max_patches, .bf16);
-    const fast8_arena = bill.encodeArenaBytesFor(&c, v, max_patches, .fast8);
-    try testing.expect(bf16_arena != fast8_arena);
+    const max_bf16 = bill.encodeArenaBytesFor(&c, v, max_patches, .bf16);
+    const max_fast8 = bill.encodeArenaBytesFor(&c, v, max_patches, .fast8);
+    // Chunked ViT encode keeps full 4.19MP arena well under 1.2 GiB (down from ~2.8+ GiB).
+    try testing.expect(max_bf16 > 0 and max_bf16 < (1200 << 20));
+    try testing.expect(max_fast8 > 0 and max_fast8 < (1200 << 20));
+    // Small grids (probed by hy4_encode_plan.probeGrids) still differentiate BF16 vs FAST8 linear scratch.
+    const small_bf16 = bill.encodeArenaBytesFor(&c, v, 64, .bf16);
+    const small_fast8 = bill.encodeArenaBytesFor(&c, v, 64, .fast8);
+    try testing.expect(small_bf16 != small_fast8);
     try testing.expect(@hasField(hy4_plan.VisionEncodeKey, "codec"));
+    try testing.expect(@hasField(hy4_plan.VisionEncodeKey, "mlp_rows"));
 
     // Verify both pre-load (`visionCodecOfWeights`) and post-load (`visionCodecOfBlocks`) codec derivation.
     try testing.expectEqual(@as(u8, 0), visionCodecOfWeights(2, null));

@@ -38,13 +38,72 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     return @intCast(@min(@as(u64, cap), @max(@as(u64, manual), @max(warm, two_chunks))));
 }
 
+/// Coarse power-of-2 buckets for budget-bounded `planReachForRoom` to keep disk plan-envelope cache hit rates high.
+pub const plan_reach_buckets = [_]u64{ 64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20 };
+
+/// Open-time ledger room stamped by `openLedger` before `planRecord`; null outside `openLedger` or in unit tests.
+pub fn openLedgerRoom(config: *const model_mod.ModelConfig) ?u64 {
+    const l = config.static_ledger orelse return null;
+    return l.open_room;
+}
+
+/// Budget-bounded, coarse-bucketed plan reach when `openLedger` knows `room` before `planRecord`:
+/// - Leaves manual `--ctx-size`, `model-settings.json ctx_size`, session-pinned `pinned_context`, off-ledger loads,
+///   and `room == null` 100% unchanged (`planReach(config)`).
+/// - Otherwise computes the exact mathematical upper bound on sealed context `max_ctx = contextFor(room, terms, window)`
+///   (taking the max over `b.min` and `chunk_cap`), clamps to `[max(warm_reach, 2 * chunk_cap + 128), window]`, and
+///   rounds UP to coarse buckets (`64K, 128K, 256K, 512K, 1M`), capped at `window`.
+/// - Guarantees zero `WideFull` because `sealed_fits = contextFor(room - arena, chosen_terms, window) <= max_ctx <= reach`,
+///   while leaving 256 GB+ 1M loads 100% unchanged and reclaiming 1M-only scratch on tight budgets.
+pub fn planReachForRoom(config: *const model_mod.ModelConfig, room: ?u64) u32 {
+    const base = planReach(config);
+    const r = room orelse return base;
+    if (!ledgerArch(config)) return base;
+    if (bills_policy.manualContext(config) > 0 or config.pinned_context > 0) return base;
+    const window = ledgerWindow(config);
+    if (window == 0) return base;
+    const b = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |bounds| bounds,
+        .refused => return base,
+    };
+    const chunk_cap: u64 = effectiveLedgerChunkMax(config, b);
+    const kv = bills_policy.defaultKvBits(config);
+    const narrow_terms = ledgerTermsAt(config, kv, b.min) orelse return base;
+    const wide_terms = ledgerTermsAt(config, kv, chunk_cap) orelse narrow_terms;
+    const max_ctx: u64 = @max(
+        ledger_mod.contextFor(r, narrow_terms, window),
+        ledger_mod.contextFor(r, wide_terms, window),
+    );
+    const verify_drafts: u64 = if (@import("../arch/handle.zig").verifyRowsMax(config)) |rows| @as(u64, rows - 1) else @import("../mtp_depth_bounds.zig").MAX_DEPTH;
+    const warm_floor: u64 = @max(
+        bills_policy.warmReach(config, chunk_cap) +| verify_drafts +| 1,
+        bills_policy.warmLongestPrompt(config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS,
+    );
+    const two_chunks: u64 = if (chunk_cap > 0) 2 *| chunk_cap +| 128 else 0;
+    const floor: u64 = @max(warm_floor, two_chunks);
+    const need: u64 = @min(@as(u64, window), @max(max_ctx, floor));
+    var bucketed: u64 = window;
+    for (plan_reach_buckets) |bk| {
+        if (need <= bk) {
+            bucketed = @min(bk, @as(u64, window));
+            break;
+        }
+    }
+    return @intCast(bucketed);
+}
+
 /// Effective recording reach for Cooler `planRecord` implementations: guarantees room for
-/// `planReach(config)`, the load's served warm (`warmLongestPrompt + WARM_REPLY_TOKENS`), and a
+/// `planReachForRoom(config, room)`, the load's served warm (`warmLongestPrompt + WARM_REPLY_TOKENS`), and a
 /// two-chunk prefill (`2 * chunk_cap + 128`) even on small-context fixtures whose `max_pos` is smaller.
-pub fn recordReach(config: *const model_mod.ModelConfig) usize {
+pub fn recordReachForRoom(config: *const model_mod.ModelConfig, room: ?u64) usize {
     const chunk_cap: usize = @intCast(effectiveLedgerChunkMax(config, chunkBoundsOf(config)));
     const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
-    return @max(@as(usize, planReach(config)), @max(warm_reach, 2 * chunk_cap + 128));
+    return @max(@as(usize, planReachForRoom(config, room)), @max(warm_reach, 2 * chunk_cap + 128));
+}
+
+/// Effective recording reach for Cooler `planRecord` implementations without an open-ledger room bound.
+pub fn recordReach(config: *const model_mod.ModelConfig) usize {
+    return recordReachForRoom(config, null);
 }
 
 /// Explicit or session-pinned context for a resident-budgeted load:

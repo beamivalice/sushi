@@ -162,6 +162,9 @@ pub const Ledger = struct {
     /// Machine GPU room (`budgetFor(before) -| held`) recorded at `static_bill.open` for transient wide-arena mount
     /// safety before `ArenaHost.mount` frees replaced tail-aliased decoder slabs; null when unset (pure unit tests).
     open_mount_room: ?u64 = null,
+    /// Ledger room (`budget - held - margin - host`) recorded at `openLedger` before `planRecord` so budget-bounded
+    /// `planReachForRoom` can cap dry-probe reach to coarse buckets that fit `room`; null when unset.
+    open_room: ?u64 = null,
     /// True when no prior Cooler model owned the shared wide arena at `static_bill.open` (`before.held.arena == 0`),
     /// matching `ArenaHost.mount`'s `allow_alias = (self.wide_baseline == null)` gate.
     open_sole_arena: bool = true,

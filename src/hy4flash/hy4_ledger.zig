@@ -254,22 +254,44 @@ pub fn encodeArenaBytesFor(c: *const hy4_config.Config, v: hy4_config.Vision, n:
             };
         }
     }.calc;
-    const host_raw = 4 *| n *| feat +| 32 *| n;
-    const s_embed = denseLinearBytes(n, feat, d) +| 48 *| n *| d;
+    const host_raw = 4 *| n *| feat +| 32 *| @min(@as(u64, hy4_config.vision_mlp_rows), n);
+    const pos_rows = @min(@as(u64, hy4_config.vision_mlp_rows), n);
+    const mlp_rows = @min(@as(u64, hy4_config.vision_mlp_rows), n);
+    const merger_rows = @min(@as(u64, hy4_config.vision_mlp_rows), cells);
+    // Embed: scoped patch linear, then chunked position taps beside patch output `e`.
+    const s_embed = @max(
+        denseLinearBytes(n, feat, d),
+        8 *| n *| d +| 44 *| pos_rows *| d +| (if (n > pos_rows) 4 *| n *| d else 0),
+    ) +| 4 *| n *| d;
+    // Block attention: `norm1` dropped after `q/k/v`; `q/k/v/outs` dropped before `o_proj`;
+    // `chunkContext` drops unscaled matmul before softmax (2x score sheet); entire attention dropped before MLP.
     const rows = @min(@as(u64, hy4_config.vision_attn_query_rows), n);
-    const s_attn_prefix = 4 *| n *| d +| (4 *| n *| d +| 8 *| d) +| 3 *| projBytes(n, d, d, codec) +| 4 *| n *| d;
-    const s_block_attn = s_attn_prefix +| 12 *| h *| rows *| n;
-    const s_block_mlp = s_attn_prefix +|
-        (if (n > rows) 4 *| n *| d else 0) +|
-        4 *| n *| d +|
-        projBytes(n, d, d, codec) +| 4 *| n *| d +|
-        4 *| n *| d +| 8 *| d +|
-        projBytes(n, d, inter, codec) +| 28 *| n *| inter +|
-        projBytes(n, inter, d, codec) +| 4 *| n *| d;
+    const s_block_qkv = 16 *| n *| d +| 8 *| d +| projBytes(n, d, d, codec);
+    const s_block_attn_loop = 20 *| n *| d +| @max(8 *| h *| rows *| n, if (n > rows) 8 *| n *| d else 0);
+    const s_block_o = 12 *| n *| d +| projBytes(n, d, d, codec);
+    const s_block_attn = @max(@max(s_block_qkv, s_block_attn_loop), s_block_o);
+    // Block MLP: row-chunked over `vision_mlp_rows`, with `q/k/v` already released.
+    const s_block_mlp_chunk = 8 *| n *| d +|
+        4 *| mlp_rows *| d +| 8 *| d +|
+        @max(
+            projBytes(mlp_rows, d, inter, codec),
+            @max(
+                4 *| mlp_rows *| inter +| 28 *| mlp_rows *| inter,
+                4 *| mlp_rows *| inter +| projBytes(mlp_rows, inter, d, codec) +| 4 *| mlp_rows *| d,
+            ),
+        );
+    const s_block_mlp = @max(s_block_mlp_chunk, 12 *| n *| d);
+    // Merger: row-chunked over `vision_mlp_rows` cells.
     const rows_max = 2 *| cells;
-    const s_merger = 12 *| n *| d +|
-        denseLinearBytes(cells, dm, dm) +| 28 *| cells *| dm +|
-        denseLinearBytes(cells, dm, out) +| 8 *| rows_max *| out;
+    const s_merger_chunk = 12 *| n *| d +| 4 *| cells *| out +|
+        @max(
+            denseLinearBytes(merger_rows, dm, dm),
+            @max(
+                4 *| merger_rows *| dm +| 28 *| merger_rows *| dm,
+                4 *| merger_rows *| dm +| denseLinearBytes(merger_rows, dm, out),
+            ),
+        );
+    const s_merger = @max(s_merger_chunk, 12 *| n *| d +| 8 *| cells *| out +| 8 *| rows_max *| out);
 
     const raw_scratch = @max(@max(s_embed, s_block_attn), @max(s_block_mlp, s_merger)) +| 4 *| n *| feat;
     const padded_scratch = raw_scratch +| (raw_scratch +| 15) / 16;

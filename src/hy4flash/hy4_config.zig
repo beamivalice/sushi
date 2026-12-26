@@ -25,10 +25,73 @@ pub const default_chunk: u32 = 8192;
 pub const verify_rows_max: u32 = 8;
 /// Maximum concurrent request slots joined in one tick.
 pub const max_concurrent_slots: usize = 16;
-/// Image pixel bounds from the release's processor_config.json and attention chunk width.
+/// Image pixel bounds from the release's processor_config.json and attention/MLP chunk widths.
 pub const vision_min_pixels: u32 = 4096;
 pub const vision_max_pixels: u32 = 4194304;
-pub const vision_attn_query_rows: u32 = 512;
+pub const vision_attn_query_rows: u32 = 128;
+pub const vision_mlp_rows: u32 = 2048;
+/// Cap on a single `recalledPrepared` indexer score sheet (`[tile_rows, pooled_groups] f32`).
+pub const index_score_sheet_bytes: u64 = 128 << 20;
+/// Row tile granularity matching `wideScoresNax`'s 8-row grid tile.
+pub const index_score_row_tile: u64 = 8;
+/// Minimum query rows per score-sheet tile (`>= hy4_index.rows_max`).
+pub const index_score_min_rows: u64 = 16;
+
+/// Query rows per score-sheet tile in `hy4_forward.recalledPrepared` so `tile_rows * pooled_groups * 4 <= 128 MiB`.
+pub fn indexScoreRowsPerTile(rows: u64, pooled_groups: u64) u64 {
+    if (rows == 0 or pooled_groups == 0) return rows;
+    const per_row = std.math.mul(u64, pooled_groups, 4) catch return @min(rows, index_score_min_rows);
+    const max_rows = index_score_sheet_bytes / per_row;
+    if (rows <= max_rows) return rows;
+    const aligned = (max_rows / index_score_row_tile) * index_score_row_tile;
+    return @max(index_score_min_rows, @min(rows, aligned));
+}
+
+/// Interior pooled-group counts `g < max_groups` where `recalledPrepared`'s row-tiled score sheet hits
+/// local sawtooth peaks strictly below `max_groups` (mirroring `qwen4_qsa_select.qsaScorePeakBlocks`).
+pub fn indexScorePeakGroups(rows: u64, max_groups: u64, buf: *[4]u64) []const u64 {
+    if (rows <= index_score_min_rows or max_groups <= 1) return buf[0..0];
+    const cap_cells = index_score_sheet_bytes / 4;
+    const g_unsplit = cap_cells / rows;
+    if (max_groups <= g_unsplit) return buf[0..0];
+    var len: usize = 0;
+    const push = struct {
+        fn add(out: *[4]u64, n: *usize, g: u64, limit: u64) void {
+            if (g == 0 or g >= limit) return;
+            for (out[0..n.*]) |prev| if (prev == g) return;
+            if (n.* < out.len) {
+                out[n.*] = g;
+                n.* += 1;
+            }
+        }
+    }.add;
+
+    // 1. Unsplit ceiling (`rows_per == rows`).
+    push(buf, &len, g_unsplit, max_groups);
+
+    // 2. First split plateau right endpoint (largest split `rows_per < rows`).
+    const g_first_split = g_unsplit + 1;
+    if (g_first_split < max_groups) {
+        const k_hi = indexScoreRowsPerTile(rows, g_first_split);
+        if (k_hi > 0 and k_hi < rows) push(buf, &len, cap_cells / k_hi, max_groups);
+    }
+
+    // 3. Multi-full-chunk plateau right endpoint (`rows_per <= rows / 2`).
+    if (rows >= 2 * index_score_min_rows) {
+        const half = rows / 2;
+        const k_half = @max(index_score_min_rows, (half / index_score_row_tile) * index_score_row_tile);
+        if (k_half < rows) push(buf, &len, cap_cells / k_half, max_groups);
+    }
+
+    // 4. Deepest sawtooth tooth strictly below `max_groups` (just before `max_groups`'s step-down).
+    const k_max = indexScoreRowsPerTile(rows, max_groups);
+    if (k_max < rows) {
+        const k_prev = @min(rows, k_max + index_score_row_tile);
+        if (k_prev > 0) push(buf, &len, cap_cells / k_prev, max_groups);
+    }
+
+    return buf[0..len];
+}
 /// Exclusive upper bound of `swiglu_limit` (largest whole f32 fitting in `c_int`).
 pub const max_swiglu_limit: f32 = @floatFromInt(std.math.maxInt(c_int));
 
@@ -789,4 +852,36 @@ test "capture audit: explicit Engram encoding must match disk" {
 test "hy4 default prefill admits an 8K chunk within the wide arena limit" {
     try std.testing.expectEqual(@as(u32, 8192), default_chunk);
     try std.testing.expect(default_chunk <= widest_chunk);
+}
+
+test "hy4 indexScoreRowsPerTile and indexScorePeakGroups bracket every score-sheet sawtooth peak" {
+    const testing = std.testing;
+    // Below 128 MiB cap: unsplit.
+    try testing.expectEqual(@as(u64, 32), indexScoreRowsPerTile(32, 262_144));
+    try testing.expectEqual(@as(u64, 4096), indexScoreRowsPerTile(4096, 8192));
+    // Above 128 MiB cap: tiles down to 8-row multiples staying <= 128 MiB.
+    try testing.expectEqual(@as(u64, 128), indexScoreRowsPerTile(4096, 262_144));
+    try testing.expect(indexScoreRowsPerTile(4096, 262_144) * 262_144 * 4 <= index_score_sheet_bytes);
+
+    // Exhaustive check: max sheet bytes across all g in 1..max_groups is reached by max_groups or one of indexScorePeakGroups.
+    for ([_]struct { rows: u64, max_g: u64 }{
+        .{ .rows = 256, .max_g = 262_144 },
+        .{ .rows = 512, .max_g = 262_144 },
+        .{ .rows = 2048, .max_g = 196_608 },
+        .{ .rows = 4096, .max_g = 262_144 },
+    }) |c| {
+        var peak_buf: [4]u64 = undefined;
+        const peaks = indexScorePeakGroups(c.rows, c.max_g, &peak_buf);
+        try testing.expect(peaks.len > 0);
+        var probed_max: u64 = indexScoreRowsPerTile(c.rows, c.max_g) * c.max_g * 4;
+        for (peaks) |pg| {
+            try testing.expect(pg > 0 and pg < c.max_g);
+            probed_max = @max(probed_max, indexScoreRowsPerTile(c.rows, pg) * pg * 4);
+        }
+        var g: u64 = 1;
+        while (g <= c.max_g) : (g += 1) {
+            const sheet = indexScoreRowsPerTile(c.rows, g) * g * 4;
+            try testing.expect(sheet <= probed_max);
+        }
+    }
 }
