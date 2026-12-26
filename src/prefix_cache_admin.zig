@@ -70,7 +70,7 @@ fn loadedClearableModels(allocator: std.mem.Allocator, registry: *model_registry
             .unloaded, .error_state => continue,
         }
         const snap = e.disk_stats.snapshot();
-        if (snap.namespace == 0 and e.prefix_cache == null and e.vision_encoder == null) continue;
+        if (snap.namespace == 0 and e.prefix_cache == null and e.vision_encoder == null and e.handle == null) continue;
         try list.append(allocator, .{ .id = e.id, .entry = e, .snap = snap, .ready = e.state == .ready });
     }
     return list.toOwnedSlice(allocator);

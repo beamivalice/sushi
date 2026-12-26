@@ -2,15 +2,25 @@
 //! and inference-thread clearing. Kept free of HTTP and `server_state` imports so the `engine`
 //! compile unit can run `ClearRequest` without pulling the host HTTP stack.
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const disk_placement = @import("disk_placement_client.zig");
 const prefix_store = @import("prefix_store_client.zig");
 const prefix_cache_ops_types = @import("prefix_cache_ops_types.zig");
+const arch_sched_parked = @import("arch/sched_parked.zig");
 const split = @import("unit_split.zig");
 const scheduler_call = @import("scheduler_call.zig");
 const billing_call = @import("billing/engine_call.zig");
+
+extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+
+fn releaseHostMallocMagazines() void {
+    if (comptime builtin.os.tag == .macos) {
+        _ = malloc_zone_pressure_relief(null, 0);
+    }
+}
 
 pub const ns_name_len = disk_placement.ns_name_len;
 pub const isNamespaceName = disk_placement.isNamespaceName;
@@ -365,11 +375,12 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         return;
     }
 
-    // `.clear`: proceed whenever RAM/SSD prefix cache or vision embedding cache is present.
+    // `.clear`: proceed whenever RAM/SSD prefix cache, vision embedding cache, or arch-owned parked state is present.
     const hc_opt: ?*@import("prefix_cache_client.zig").HotPrefixCache = if (entry.prefix_cache) |*h| h else null;
-    if (hc_opt == null and entry.vision_encoder == null) return;
+    const arch_parked_before = arch_sched_parked.parkedStateBytes(entry);
+    if (hc_opt == null and entry.vision_encoder == null and arch_parked_before == 0) return;
 
-    // Atomic `.busy` gates BEFORE any RAM, VisionEmbCache, or disk mutation.
+    // Atomic `.busy` gates BEFORE any arch-parked, RAM, VisionEmbCache, or disk mutation.
     if (entry.refcount.load(.acquire) > 0) {
         req.outcome = .busy;
         return;
@@ -389,27 +400,50 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     var vision_freed: u64 = 0;
     var entries_removed: u32 = 0;
 
+    // Snapshot pre-clear disk usage before `releaseParked` so any transient live flush wiped by `clearDisk`
+    // is not counted as pre-existing disk bytes or entries.
+    var disk_before_bytes: u64 = 0;
+    var disk_entries_before: u32 = 0;
     if (hc_opt) |hc| {
         if (hc.disk) |*d| {
             const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
             const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
             const ns_id = namespaceOfRoot(d.root, d.private_root);
-            const before = scanNamespace(entry.allocator, io, base, ns_id);
-            entries_removed +|= @intCast(d.entryCount());
+            disk_before_bytes = scanNamespace(entry.allocator, io, base, ns_id).bytes;
+            disk_entries_before = @intCast(d.entryCount());
+        }
+    }
+
+    // Release arch-owned parked seats / live state (DSv4.1, Hy4.1) BEFORE `clearDisk` so no flushed point
+    // survives on SSD and no stale `"the live state"` hit or `Line.parked` bytes remain in RAM.
+    if (entry.handle != null) {
+        arch_sched_parked.releaseParked(entry, .{ .bytes = std.math.maxInt(u64) });
+        ram_freed +|= arch_parked_before -| arch_sched_parked.parkedStateBytes(entry);
+    }
+
+    if (hc_opt) |hc| {
+        if (hc.disk) |*d| {
+            const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+            const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+            const ns_id = namespaceOfRoot(d.root, d.private_root);
+            entries_removed +|= disk_entries_before;
             hc.clearDisk();
             const after = scanNamespace(entry.allocator, io, base, ns_id);
-            disk_freed = before.bytes -| after.bytes;
+            disk_freed = disk_before_bytes -| after.bytes;
         }
         const ram_before = hc.residentBytes();
         const ram_entries_before = hc.entryCount();
         hc.clearRamEntries("admin clear");
-        ram_freed = ram_before -| hc.residentBytes();
+        ram_freed +|= ram_before -| hc.residentBytes();
         entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
         entry.hot_gauge.publish(entry.allocator, io, hc);
+        if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
+    } else if (ram_freed > 0) {
         if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
     }
     if (entry.vision_encoder) |ve| {
         vision_freed = ve.emb_cache.clear();
+        if (vision_freed > 0) releaseHostMallocMagazines();
     }
     syncParked(entry);
     emitPrefixCompactSnapshot(entry);
