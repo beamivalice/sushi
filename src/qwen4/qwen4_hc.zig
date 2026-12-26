@@ -2477,7 +2477,7 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
 /// gathered + bf16-packed into `pk` (`[n][emb_dim]`), advancing the
 /// entry's n-gram history.
 pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, pk: []u16, capture: bool) !void {
-    if (ctx.ple_ahead) |ahead| {
+    if (ctx.gather_ahead) |ahead| {
         if (ctx.batch_slots == null and self.config.ple_layer_idx >= 0 and
             layer == @as(usize, @intCast(self.config.ple_layer_idx)) and
             seq_len == 1 + @as(c_int, @intCast(ahead.drafts.len)))

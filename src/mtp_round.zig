@@ -1598,8 +1598,8 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     self.ctx.lazy_ids = true;
     const ahead_m = st.chain.m;
     if (ahead_m > 0 and !st.chain.lookup and !st.chain.sampled and st.chain.q_probs == null and st.chain.conf_arrs == null and mlx.engine.isOurs(st.chain.draft_arrs[0]))
-        self.ctx.ple_ahead = .{ .t1 = st.chain.t1, .drafts = st.chain.draft_arrs[0..ahead_m] };
-    defer self.ctx.ple_ahead = null;
+        self.ctx.gather_ahead = .{ .t1 = st.chain.t1, .drafts = st.chain.draft_arrs[0..ahead_m] };
+    defer self.ctx.gather_ahead = null;
     arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, true);
     defer arch_state.setVerifyRows(&xfm.config, &self.ctx.arch_ctx, false);
     const v_rows: u16 = @intCast(@min(st.verify_len, std.math.maxInt(u16)));

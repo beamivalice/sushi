@@ -116,7 +116,7 @@ pub const ForwardCtx = struct {
     batch_slots: ?[]const *ForwardCtx = null,
     batch_rope_offsets: ?mlx.mlx_array = null,
     lazy_ids: bool = false,
-    ple_ahead: ?PleAhead = null,
+    gather_ahead: ?PleAhead = null,
     enable_thinking: ?bool = null,
     prefilled: ?*PrefilledRow = null,
 };
