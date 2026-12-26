@@ -7760,6 +7760,21 @@ test "exl3 uniform verify: serial bytes through 16, Cooler INT8 and FP16 NAX at 
     try @import("rate_groups_test.zig").checkWideVerify(false);
 }
 
+test "exl3 moe_i8_bn128 only unrolls the PAIR1 pair-major projection" {
+    const bn = @import("moe_i8_bn128.zig");
+    const unroll = "#pragma clang loop unroll_count(4)";
+    const rolled = "#pragma clang loop unroll(disable)";
+    for ([_][]const u8{ bn.MOE_GEMM_I8_BN128_PACK_SOURCE, bn.RESIDENT_PACK_SOURCE }) |src| {
+        try std.testing.expect(std.mem.indexOf(u8, src, unroll) == null);
+    }
+    for ([_][]const u8{ bn.MOE_GEMM_I8_BN128_TM_SOURCE, bn.RESIDENT_TM_SOURCE }) |src| {
+        const start = std.mem.indexOf(u8, src, "if (TRELLIS_LANE_FIRST == 1u)") orelse return error.MissingPair1Guard;
+        const fallback = std.mem.indexOfPos(u8, src, start, "} else {") orelse return error.MissingScalarFallback;
+        try std.testing.expect(std.mem.indexOf(u8, src[start..fallback], unroll) != null);
+        try std.testing.expect(std.mem.indexOf(u8, src[fallback..], rolled) != null);
+    }
+}
+
 test "exl3 moe_i8_bn128 sparse routing, resident bounds and grid" {
     const bn = @import("moe_i8_bn128.zig");
     const t = std.testing;
