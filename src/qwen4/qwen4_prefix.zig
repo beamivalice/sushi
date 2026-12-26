@@ -283,25 +283,40 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
     else
         null;
     const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan_types.zig").shared().pick_tolerance else 0;
-    const cache_bias: f32 = if (xfm.expert_stream) |e|
-        if (config.expertCacheBiasAuto() and e.cache_bias > 0) config.expertCacheBiasLayoutKey() else e.cache_bias
-    else
-        0;
+    const cache_bias: BiasLayoutKey = if (xfm.expert_stream) |e| blk: {
+        if (e.cache_bias > 0.0) {
+            const cfg_key = config.expertCacheBiasKey();
+            break :blk if (cfg_key != .off) cfg_key else .{ .raw = @bitCast(e.cache_bias) };
+        }
+        if (e.bias_ctrl.isEnvLocked()) {
+            const d0 = e.layerDelta(0);
+            if (d0 > 0.0) break :blk .{ .raw = @bitCast(d0) };
+            if (e.cache_bias_per_layer) |pl| {
+                for (pl) |v| if (v > 0.0) break :blk .{ .raw = @bitCast(v) };
+            }
+        }
+        break :blk .off;
+    } else .off;
     const kv_offload_on = qs.kv_offload != null or config.kv_offload_active;
     return layoutKeyWithOffload(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, loop_key, kv_offload_on);
 }
 
+const BiasLayoutKey = @import("../expert_bias/preset.zig").BiasLayoutKey;
+
 pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey) !?[]u8 {
-    return layoutKeyWithOffload(allocator, tag, pick_tolerance, cache_bias, loop_key, false);
+    const bias_key: BiasLayoutKey = if (std.math.isFinite(cache_bias) and cache_bias > 0.0) .{ .raw = @bitCast(cache_bias) } else .off;
+    return layoutKeyWithOffload(allocator, tag, pick_tolerance, bias_key, loop_key, false);
 }
 
-pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: f32, loop_key: ?LoopKey, kv_offload_on: bool) !?[]u8 {
-    if (!(pick_tolerance > 0) and cache_bias == 0 and loop_key == null and !kv_offload_on) return null;
+pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: BiasLayoutKey, loop_key: ?LoopKey, kv_offload_on: bool) !?[]u8 {
+    if (!(pick_tolerance > 0) and cache_bias == .off and loop_key == null and !kv_offload_on) return null;
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, tag);
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
-    if (cache_bias != 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    var bias_buf: [48]u8 = undefined;
+    const bias_suffix = try cache_bias.formatSuffix(&bias_buf);
+    if (bias_suffix.len > 0) try key.appendSlice(allocator, bias_suffix);
     // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
     // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
     if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
@@ -311,10 +326,25 @@ pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_
     return try key.toOwnedSlice(allocator);
 }
 
-test "qwen4_prefix: layoutKeyWithOffload isolates trunk-only kvoff2 sidecars" {
+test "qwen4_prefix: layoutKeyWithOffload isolates trunk-only kvoff2 sidecars and -cbias3- bias modes" {
     const t = std.testing;
-    const off_key = (try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, true)).?;
+    const off_key = (try layoutKeyWithOffload(t.allocator, "q4", 0, .off, null, true)).?;
     defer t.allocator.free(off_key);
     try t.expectEqualStrings("q4-kvoff2", off_key);
-    try t.expectEqual(@as(?[]u8, null), try layoutKeyWithOffload(t.allocator, "q4", 0, 0, null, false));
+    try t.expectEqual(@as(?[]u8, null), try layoutKeyWithOffload(t.allocator, "q4", 0, .off, null, false));
+
+    const k_raw = (try layoutKeyWithOffload(t.allocator, "q4", 0, .{ .raw = @bitCast(@as(f32, 0.70)) }, null, false)).?;
+    defer t.allocator.free(k_raw);
+    const k_vlow = (try layoutKeyWithOffload(t.allocator, "q4", 0, .{ .preset = .{ .preset = .verylow, .bits = @bitCast(@as(f32, 0.20)) } }, null, false)).?;
+    defer t.allocator.free(k_vlow);
+    const k_med = (try layoutKeyWithOffload(t.allocator, "q4", 0, .{ .preset = .{ .preset = .medium, .bits = @bitCast(@as(f32, 0.70)) } }, null, false)).?;
+    defer t.allocator.free(k_med);
+    const k_auto = (try layoutKeyWithOffload(t.allocator, "q4", 0, .{ .auto = @bitCast(@as(f32, 0.70)) }, null, false)).?;
+    defer t.allocator.free(k_auto);
+    try t.expect(std.mem.startsWith(u8, k_raw, "q4-cbias3-r"));
+    try t.expect(std.mem.startsWith(u8, k_vlow, "q4-cbias3-p1-"));
+    try t.expect(std.mem.startsWith(u8, k_med, "q4-cbias3-p3-"));
+    try t.expect(std.mem.startsWith(u8, k_auto, "q4-cbias3-a"));
+    const all = [_][]const u8{ k_raw, k_vlow, k_med, k_auto };
+    for (all, 0..) |x, i| for (all[i + 1 ..]) |y| try t.expect(!std.mem.eql(u8, x, y));
 }
