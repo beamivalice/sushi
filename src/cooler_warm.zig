@@ -537,14 +537,15 @@ fn vtHasRowsForward(xfm: *const Trunk) bool {
     return vt.sched.has_rows_forward;
 }
 
-pub fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32) !void {
+pub noinline fn joinedRows(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, ids: []const u32) !void {
     const vt = @import("arch/vtable.zig").ofModelType(xfm.config.model_type) orelse return;
     const most = @min(vtCoolerRows(&xfm.config), trunk_mod.MAX_BATCH_ROWS);
     if (most < 2 or !vt.sched.has_rows_forward) return;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var slots: [trunk_mod.MAX_BATCH_ROWS]*Trunk.SpecWarmSlot = undefined;
-    var gens: [trunk_mod.MAX_BATCH_ROWS]generate.Generator = undefined;
+    const gens = try a.alloc(generate.Generator, most);
+    defer a.free(gens);
     var made: usize = 0;
     var started: usize = 0;
     defer for (slots[0..made]) |sl| {

@@ -403,7 +403,7 @@ fn liveOpen(raw: Raw) OpenError!GpuSource {
         .chFormat = @ptrCast(@alignCast(raw.ptrs[6])),
         .simpleInt = @ptrCast(@alignCast(raw.ptrs[7])),
     };
-    const group = cfs(group_name);
+    const group = cfs(group_name) orelse return error.NoGroup;
     defer CFRelease(group);
     const all = f.copyGroup(group, null, 0, 0, 0) orelse return error.NoGroup;
     defer CFRelease(all);
@@ -422,8 +422,11 @@ fn liveOpen(raw: Raw) OpenError!GpuSource {
     defer CFRelease(pruned);
     CFDictionarySetValue(pruned, channels_key, kept);
     var subbed: CF = null;
+    errdefer if (subbed != null) CFRelease(subbed);
     const sub = f.createSub(null, pruned, &subbed, 0, null) orelse return error.NoSubscription;
+    errdefer CFRelease(sub);
     const base = f.samples(sub, subbed, null) orelse return error.NoSubscription;
+    errdefer CFRelease(base);
     const live = std.heap.page_allocator.create(Live) catch return error.NoSubscription;
     live.* = .{ .fns = f, .sub = sub, .subbed = subbed, .base = base, .channels_key = channels_key };
     return .{ .ctx = live, .read = Live.read };
@@ -679,18 +682,30 @@ test "energy timeline: begin forgets the points before it, and a mark that canno
 extern "c" const kCFTypeDictionaryKeyCallBacks: anyopaque;
 extern "c" const kCFTypeDictionaryValueCallBacks: anyopaque;
 extern "c" fn CFDictionaryCreateMutable(alloc: CF, cap: isize, key_cb: *const anyopaque, value_cb: *const anyopaque) CF;
+extern "c" fn CFRetain(o: CF) CF;
+extern "c" fn CFGetRetainCount(o: CF) isize;
 
 const fake_io = struct {
     var elems: [2]CF = .{ null, null };
     var names: [2]?[*:0]const u8 = .{ null, null };
     var units: [2]?[*:0]const u8 = .{ null, null };
     var formats: [2]c_int = .{ 1, 1 };
+    var custom_sub: CF = null;
+    var custom_subbed: CF = null;
+    var fail_sub: bool = false;
+    var fail_sub_sets_subbed: bool = false;
+    var fail_sample: bool = false;
 
     fn set(n0: ?[*:0]const u8, n1: ?[*:0]const u8, ua: ?[*:0]const u8, ub: ?[*:0]const u8) void {
         elems = .{ cfs("channel 0"), cfs("channel 1") };
         names = .{ n0, n1 };
         units = .{ ua, ub };
         formats = .{ 1, 1 };
+        custom_sub = null;
+        custom_subbed = null;
+        fail_sub = false;
+        fail_sub_sets_subbed = false;
+        fail_sample = false;
     }
 
     fn indexOf(ch: CF) usize {
@@ -707,11 +722,18 @@ const fake_io = struct {
     }
 
     fn sub(_: CF, _: CF, subbed: *CF, _: u64, _: CF) callconv(.c) CF {
-        subbed.* = cfs("subscribed");
-        return cfs("subscription");
+        if (fail_sub) {
+            if (fail_sub_sets_subbed) {
+                subbed.* = if (custom_subbed) |s| CFRetain(s) else cfs("subscribed");
+            }
+            return null;
+        }
+        subbed.* = if (custom_subbed) |s| CFRetain(s) else cfs("subscribed");
+        return if (custom_sub) |s| CFRetain(s) else cfs("subscription");
     }
 
     fn sample(_: CF, _: CF, _: CF) callconv(.c) CF {
+        if (fail_sample) return null;
         return cfs("sample");
     }
 
@@ -739,7 +761,7 @@ const fake_io = struct {
 
     fn lookup(_: ?*anyopaque, symbol: [:0]const u8) ?*anyopaque {
         inline for (symbol_names, .{ &group, &sub, &sample, &delta, &name, &unit, &format, &value }) |n, f| {
-            if (std.mem.eql(u8, symbol, n)) return @constCast(@ptrCast(f));
+            if (std.mem.eql(u8, symbol, n)) return @ptrCast(@constCast(f));
         }
         return null;
     }
@@ -810,4 +832,39 @@ test "energy IOReport: a unit that goes missing after open reads null" {
     try testing.expectEqual(@as(?u64, 5), source.read(source.ctx));
     fake_io.units[0] = null;
     try testing.expectEqual(@as(?u64, null), source.read(source.ctx));
+}
+
+test "energy IOReport: failed subscription or initial sample releases CF handles without null-release trap" {
+    if (!is_macos) return error.SkipZigTest;
+    const probe_sub = CFArrayCreateMutable(null, 0, &kCFTypeArrayCallBacks) orelse return error.TestUnexpectedResult;
+    defer CFRelease(probe_sub);
+    const probe_subbed = CFArrayCreateMutable(null, 0, &kCFTypeArrayCallBacks) orelse return error.TestUnexpectedResult;
+    defer CFRelease(probe_subbed);
+
+    // Case 1: createSub succeeds (retaining sub + subbed), initial samples() fails -> both released back to rc=1.
+    fake_io.set("GPU Energy", null, "nJ", "nJ");
+    fake_io.custom_sub = probe_sub;
+    fake_io.custom_subbed = probe_subbed;
+    fake_io.fail_sample = true;
+    const g1 = fake_io.open();
+    try testing.expect(g1 == .unavailable);
+    try testing.expect(std.mem.indexOf(u8, g1.unavailable, "refused a subscription") != null);
+    try testing.expectEqual(@as(isize, 1), CFGetRetainCount(probe_sub));
+    try testing.expectEqual(@as(isize, 1), CFGetRetainCount(probe_subbed));
+
+    // Case 2: createSub populates subbed then returns null -> subbed released back to rc=1.
+    fake_io.set("GPU Energy", null, "nJ", "nJ");
+    fake_io.custom_subbed = probe_subbed;
+    fake_io.fail_sub = true;
+    fake_io.fail_sub_sets_subbed = true;
+    const g2 = fake_io.open();
+    try testing.expect(g2 == .unavailable);
+    try testing.expectEqual(@as(isize, 1), CFGetRetainCount(probe_subbed));
+
+    // Case 3: createSub leaves subbed == null and returns null -> no CFRelease(null) trap.
+    fake_io.set("GPU Energy", null, "nJ", "nJ");
+    fake_io.fail_sub = true;
+    fake_io.fail_sub_sets_subbed = false;
+    const g3 = fake_io.open();
+    try testing.expect(g3 == .unavailable);
 }
