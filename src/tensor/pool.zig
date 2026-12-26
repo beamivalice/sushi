@@ -281,7 +281,143 @@ pub const Pool = struct {
         if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
 
-    /// Opt-in `SUSHI_MEM_GUARD=1` GPU async UAF check on pool buffer reuse.
+    pub const guard_redzone_bytes: usize = 64;
+    pub const guard_waf_window_bytes: usize = 4096;
+    pub const guard_waf_poison_word: u32 = 0x7FC0DEAD;
+
+    /// Deterministic trailing redzone byte pattern keyed by `(ptr ^ gen)` and byte index.
+    pub fn redzoneByte(ptr_addr: u64, gen: u32, idx: usize) u8 {
+        var x: u64 = (ptr_addr ^ (@as(u64, gen) *% 0x9E3779B97F4A7C15)) +% (@as(u64, idx) *% 0xBF58476D1CE4E5B9);
+        x = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+        x = (x ^ (x >> 27)) *% 0x94D049BB133111EB;
+        return @truncate(x ^ (x >> 31));
+    }
+
+    /// Stamps the 64-byte trailing redzone canary at `store.ptr[store.len .. store.len + 64)` (`SUSHI_MEM_GUARD=2`).
+    pub fn stampRedzone(store: *Store, class_bytes: usize) void {
+        if (store.len > class_bytes or class_bytes - store.len < guard_redzone_bytes) {
+            store.guard_redzone = false;
+            return;
+        }
+        const base = @intFromPtr(store.ptr);
+        const dst = store.ptr[store.len..][0..guard_redzone_bytes];
+        for (dst, 0..) |*b, i| {
+            b.* = redzoneByte(base, store.gen, i);
+        }
+        store.guard_redzone = true;
+    }
+
+    /// Verifies the trailing 64-byte redzone canary once GPU execution is complete (`store.seq <= sched_done`).
+    /// Returns `true` when intact (or not armed/not yet complete), `false` on corruption (`redzone_corrupt`).
+    pub fn verifyRedzone(store: *Store, class_bytes: usize, sched_done: u64, pc: usize) bool {
+        if (!store.guard_redzone) return true;
+        if (store.seq > sched_done) return true;
+        store.guard_redzone = false;
+        if (store.len > class_bytes or class_bytes - store.len < guard_redzone_bytes) return true;
+        const base = @intFromPtr(store.ptr);
+        const slice = store.ptr[store.len..][0..guard_redzone_bytes];
+        for (slice, 0..) |act, i| {
+            const exp = redzoneByte(base, store.gen, i);
+            if (act != exp) {
+                timeline.recordGuardFaultDetail(.{
+                    .reason = "redzone_corrupt",
+                    .tag = "pool",
+                    .id = @intFromPtr(store),
+                    .gen = store.gen,
+                    .ptr = base,
+                    .bytes = store.len,
+                    .pc = pc,
+                    .sched_done_seq = sched_done,
+                    .last_use_seq = store.seq,
+                    .offset = store.len + i,
+                    .expected = exp,
+                    .actual = act,
+                });
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn writePoisonWords(dst: [*]u8, start: usize, end: usize) void {
+        var off = start;
+        while (off + 4 <= end) : (off += 4) {
+            std.mem.writeInt(u32, dst[off..][0..4], guard_waf_poison_word, .little);
+        }
+    }
+
+    /// Scribbles deterministic NaN-tagged poison (`0x7FC0DEAD`) into up to the first 4 KiB + last 4 KiB
+    /// of a retired GPU-complete pool buffer (`SUSHI_MEM_GUARD=2`).
+    pub fn poisonWaf(store: *Store, class_bytes: usize, sched_done: u64) void {
+        if (store.seq > sched_done or class_bytes < 4) return;
+        const head_end = @min(class_bytes, guard_waf_window_bytes) & ~@as(usize, 3);
+        writePoisonWords(store.ptr, 0, head_end);
+        if (class_bytes > guard_waf_window_bytes) {
+            const tail_start = @max(head_end, (class_bytes - guard_waf_window_bytes) & ~@as(usize, 3));
+            const tail_end = class_bytes & ~@as(usize, 3);
+            writePoisonWords(store.ptr, tail_start, tail_end);
+        }
+        store.guard_poisoned = true;
+    }
+
+    /// Verifies WAF poison words in head + tail 4 KiB windows are untouched right before reuse/eviction.
+    /// Returns `true` when intact (or not poisoned), `false` on GPU write-after-free (`waf_gpu`).
+    pub fn verifyWafPoison(store: *Store, class_bytes: usize, sched_done: u64, pc: usize) bool {
+        if (!store.guard_poisoned) return true;
+        if (store.seq > sched_done) return true;
+        store.guard_poisoned = false;
+        if (class_bytes < 4) return true;
+        const head_end = @min(class_bytes, guard_waf_window_bytes) & ~@as(usize, 3);
+        var off: usize = 0;
+        while (off + 4 <= head_end) : (off += 4) {
+            const act = std.mem.readInt(u32, store.ptr[off..][0..4], .little);
+            if (act != guard_waf_poison_word) {
+                timeline.recordGuardFaultDetail(.{
+                    .reason = "waf_gpu",
+                    .tag = "pool",
+                    .id = @intFromPtr(store),
+                    .gen = store.gen,
+                    .ptr = @intFromPtr(store.ptr),
+                    .bytes = class_bytes,
+                    .pc = pc,
+                    .sched_done_seq = sched_done,
+                    .last_use_seq = store.seq,
+                    .offset = off,
+                    .expected = guard_waf_poison_word,
+                    .actual = act,
+                });
+                return false;
+            }
+        }
+        if (class_bytes > guard_waf_window_bytes) {
+            const tail_start = @max(head_end, (class_bytes - guard_waf_window_bytes) & ~@as(usize, 3));
+            const tail_end = class_bytes & ~@as(usize, 3);
+            off = tail_start;
+            while (off + 4 <= tail_end) : (off += 4) {
+                const act = std.mem.readInt(u32, store.ptr[off..][0..4], .little);
+                if (act != guard_waf_poison_word) {
+                    timeline.recordGuardFaultDetail(.{
+                        .reason = "waf_gpu",
+                        .tag = "pool",
+                        .id = @intFromPtr(store),
+                        .gen = store.gen,
+                        .ptr = @intFromPtr(store.ptr),
+                        .bytes = class_bytes,
+                        .pc = pc,
+                        .sched_done_seq = sched_done,
+                        .last_use_seq = store.seq,
+                        .offset = off,
+                        .expected = guard_waf_poison_word,
+                        .actual = act,
+                    });
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Opt-in `SUSHI_MEM_GUARD>=1` GPU async UAF check on pool buffer reuse.
     /// Returns `true` when safe, `false` when a premature reuse (`for_host` while GPU still uses `store`,
     /// or re-binding inside the same open pass) was detected and logged as a `guard_fault`.
     pub fn checkPoolReuseGuard(store: *const Store, for_host: bool, sched: *const Scheduler, pc: usize) bool {
@@ -327,7 +463,12 @@ pub const Pool = struct {
             pool_refusals.* += 1;
             return error.PoolOverBudget;
         };
-        const class = classOf(len);
+        const guard_deep = timeline.memGuardDeepEnabled();
+        const alloc_len: usize = if (guard_deep) blk: {
+            @branchHint(.unlikely);
+            break :blk std.math.add(usize, len, guard_redzone_bytes) catch return error.TensorShape;
+        } else len;
+        const class = classOf(alloc_len);
         if (class >= classes) return error.TensorShape;
         const bytes = classBytes(class);
         const list = &self.free[class];
@@ -337,7 +478,7 @@ pub const Pool = struct {
                 at -= 1;
                 const store = list.items[at];
                 const rseq = store.rdma.get().last();
-                if ((for_host or sched.timeout_done_cap != null) and store.seq > sched.done) continue;
+                if ((for_host or guard_deep or sched.timeout_done_cap != null) and store.seq > sched.done) continue;
                 if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
                 // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
                 if (store.seq == sched.seq and sched.pass != null) continue;
@@ -361,6 +502,11 @@ pub const Pool = struct {
             // `MappedRelease` callback can re-enter `dropPoolStore` -> `evict` and destroy idle stores in `self.free`.
             _ = list.swapRemove(at);
             env.stats.pool_free -= bytes;
+            if (guard_deep) {
+                @branchHint(.unlikely);
+                _ = verifyRedzone(store, bytes, sched.done, @returnAddress());
+                _ = verifyWafPoison(store, bytes, sched.done, @returnAddress());
+            }
             if (comptime build_options.test_seams) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
                 if (list.append(gpa, store)) |_| {
                     env.stats.pool_free += bytes;
@@ -380,9 +526,15 @@ pub const Pool = struct {
             store.len = len;
             store.known_zero = false;
             store.guard_freed = false;
+            store.guard_redzone = false;
+            store.guard_poisoned = false;
             store.gen +%= 1;
             if (store.gen == 0) store.gen = 1;
             store.rdma = .{};
+            if (guard_deep) {
+                @branchHint(.unlikely);
+                stampRedzone(store, bytes);
+            }
             _ = checkPoolReuseGuard(store, for_host, sched, @returnAddress());
             env.stats.pool_allocs += 1;
             env.stats.pool_asked += len;
@@ -414,6 +566,10 @@ pub const Pool = struct {
             @memset(store.ptr[0..bytes], b);
             store.known_zero = false;
         };
+        if (guard_deep) {
+            @branchHint(.unlikely);
+            stampRedzone(store, bytes);
+        }
         env.stats.pool_bytes += bytes;
         env.stats.pool_misses += 1;
         env.stats.pool_allocs += 1;
@@ -542,6 +698,11 @@ pub const Pool = struct {
                     @branchHint(.unlikely);
                     timeline.recordGuardFault("gpu_async_uaf", "pool", @intFromPtr(store), store.gen, @intFromPtr(store.ptr), classBytes(class), @returnAddress(), sched.done, store.seq);
                 }
+                if (timeline.memGuardDeepEnabled()) {
+                    @branchHint(.unlikely);
+                    _ = verifyRedzone(store, classBytes(class), sched.done, @returnAddress());
+                    _ = verifyWafPoison(store, classBytes(class), sched.done, @returnAddress());
+                }
                 if (timeline.memTraceEnabled()) {
                     @branchHint(.unlikely);
                     timeline.recordMemLife(.{
@@ -589,6 +750,13 @@ pub const Pool = struct {
         env.stats.pool_asked -= store.len;
         if (self.free[class].append(gpa, store)) |_| {
             env.stats.pool_free += classBytes(class);
+            if (timeline.memGuardDeepEnabled()) {
+                @branchHint(.unlikely);
+                if (store.seq <= sched.done) {
+                    _ = verifyRedzone(store, classBytes(class), sched.done, @returnAddress());
+                    poisonWaf(store, classBytes(class), sched.done);
+                }
+            }
             if (timeline.memTraceEnabled()) {
                 @branchHint(.unlikely);
                 timeline.recordMemLife(.{
@@ -622,6 +790,10 @@ pub const Pool = struct {
                 return;
             }
             _ = sched.writers.remove(store);
+            if (timeline.memGuardDeepEnabled()) {
+                @branchHint(.unlikely);
+                _ = verifyRedzone(store, classBytes(class), sched.done, @returnAddress());
+            }
             if (timeline.memTraceEnabled()) {
                 @branchHint(.unlikely);
                 timeline.recordMemLife(.{

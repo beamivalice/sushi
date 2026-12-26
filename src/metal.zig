@@ -545,19 +545,115 @@ pub fn residentDirty() bool {
     return any_dirty.load(.acquire);
 }
 
+const GuardResidencyState = enum(u8) { resident, removed_uncommitted };
+var guard_res_mu: std.c.pthread_mutex_t = .{};
+var guard_res_map: std.AutoHashMapUnmanaged(usize, GuardResidencyState) = .empty;
+
+/// Tracks a residency-set addition and emits `mem.life` `op="residency_add"` under `SUSHI_MEM_GUARD=2`.
+pub fn noteGuardResidencyAdd(buf: id, bytes: usize, pc: usize) void {
+    const raw = buf orelse return;
+    const key = @intFromPtr(raw);
+    {
+        _ = std.c.pthread_mutex_lock(&guard_res_mu);
+        defer _ = std.c.pthread_mutex_unlock(&guard_res_mu);
+        guard_res_map.put(std.heap.c_allocator, key, .resident) catch {};
+    }
+    timeline.recordMemLifeDeep(.{
+        .op = "residency_add",
+        .id = key,
+        .ptr = key,
+        .bytes = bytes,
+        .tag = "residency",
+        .pc = pc,
+    });
+}
+
+/// Marks a residency-set removal as uncommitted and emits `mem.life` `op="residency_remove"` under `SUSHI_MEM_GUARD=2`.
+pub fn noteGuardResidencyRemove(buf: id, bytes: usize, pc: usize) void {
+    const raw = buf orelse return;
+    const key = @intFromPtr(raw);
+    {
+        _ = std.c.pthread_mutex_lock(&guard_res_mu);
+        defer _ = std.c.pthread_mutex_unlock(&guard_res_mu);
+        guard_res_map.put(std.heap.c_allocator, key, .removed_uncommitted) catch {};
+    }
+    timeline.recordMemLifeDeep(.{
+        .op = "residency_remove",
+        .id = key,
+        .ptr = key,
+        .bytes = bytes,
+        .tag = "residency",
+        .pc = pc,
+    });
+}
+
+/// Finalizes all uncommitted residency removals and emits `mem.life` `op="commit_resident"` under `SUSHI_MEM_GUARD=2`.
+pub fn noteGuardCommitResident(committed_sets: usize, pc: usize) void {
+    {
+        _ = std.c.pthread_mutex_lock(&guard_res_mu);
+        defer _ = std.c.pthread_mutex_unlock(&guard_res_mu);
+        var to_remove: [64]usize = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = guard_res_map.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* == .removed_uncommitted) {
+                    to_remove[n] = e.key_ptr.*;
+                    n += 1;
+                    if (n == to_remove.len) break;
+                }
+            }
+            for (to_remove[0..n]) |k| _ = guard_res_map.remove(k);
+            if (n < to_remove.len) break;
+        }
+    }
+    timeline.recordMemLifeDeep(.{
+        .op = "commit_resident",
+        .id = 0,
+        .ptr = 0,
+        .bytes = committed_sets,
+        .tag = "residency",
+        .pc = pc,
+    });
+}
+
+/// Returns true iff `SUSHI_MEM_GUARD>=2` is active and `buf` is still registered in a Metal
+/// residency set or removed without a subsequent `commitResident()`. Zero cost when OFF.
+pub fn isBufferResidentOrUncommitted(buf: id) bool {
+    if (!timeline.memGuardDeepEnabled()) return false;
+    const raw = buf orelse return false;
+    _ = std.c.pthread_mutex_lock(&guard_res_mu);
+    defer _ = std.c.pthread_mutex_unlock(&guard_res_mu);
+    return guard_res_map.contains(@intFromPtr(raw));
+}
+
+pub fn resetGuardResidencyForTest() void {
+    _ = std.c.pthread_mutex_lock(&guard_res_mu);
+    defer _ = std.c.pthread_mutex_unlock(&guard_res_mu);
+    guard_res_map.clearRetainingCapacity();
+}
+
 fn commitSets() void {
     if (comptime build_options.test_seams) {
         if (CommitTestHook.hook) |hook| hook();
     }
     if (!any_dirty.load(.acquire)) return;
-    _ = std.c.pthread_mutex_lock(&sets_mu);
-    defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-    if (!any_dirty.load(.monotonic)) return;
-    for (sets[0..n_sets]) |*set| if (set.dirty) {
-        set.dirty = false;
-        send(void, set.raw, "commit", .{});
-    };
-    any_dirty.store(false, .release);
+    var committed_sets: usize = 0;
+    {
+        _ = std.c.pthread_mutex_lock(&sets_mu);
+        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+        if (!any_dirty.load(.monotonic)) return;
+        for (sets[0..n_sets]) |*set| if (set.dirty) {
+            set.dirty = false;
+            send(void, set.raw, "commit", .{});
+            committed_sets += 1;
+        };
+        any_dirty.store(false, .release);
+    }
+    if (timeline.memGuardDeepEnabled()) {
+        @branchHint(.unlikely);
+        noteGuardCommitResident(committed_sets, @returnAddress());
+    }
 }
 
 var touch_scratch: ?Buffer = null;
@@ -1014,6 +1110,67 @@ fn registerPsoDef(
     return pso_id;
 }
 
+pub const BindRw = enum(u8) {
+    r = 0,
+    w = 1,
+    rw = 2,
+
+    pub fn label(self: BindRw) []const u8 {
+        return switch (self) {
+            .r => "r",
+            .w => "w",
+            .rw => "rw",
+        };
+    }
+};
+
+const M4BindRec = struct {
+    level: u32,
+    dispatch: u32,
+    slot: u8,
+    pipe: id,
+    gpu_addr: u64,
+    bytes: u64,
+    rw: BindRw,
+    inplace: bool,
+};
+
+var pipe_name_mu: std.c.pthread_mutex_t = .{};
+var pipe_names: std.AutoHashMapUnmanaged(usize, []u8) = .empty;
+
+fn registerPipeName(pipe: id, name: []const u8) void {
+    const raw = pipe orelse return;
+    if (name.len == 0) return;
+    const duped = std.heap.c_allocator.dupe(u8, name) catch return;
+    _ = std.c.pthread_mutex_lock(&pipe_name_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pipe_name_mu);
+    const gop = pipe_names.getOrPut(std.heap.c_allocator, @intFromPtr(raw)) catch {
+        std.heap.c_allocator.free(duped);
+        return;
+    };
+    if (gop.found_existing) std.heap.c_allocator.free(gop.value_ptr.*);
+    gop.value_ptr.* = duped;
+}
+
+fn unregisterPipeName(pipe: id) void {
+    const raw = pipe orelse return;
+    _ = std.c.pthread_mutex_lock(&pipe_name_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pipe_name_mu);
+    if (pipe_names.fetchRemove(@intFromPtr(raw))) |kv| {
+        std.heap.c_allocator.free(kv.value);
+    }
+}
+
+fn lookupPipeName(pipe: id, buf: *[128]u8) []const u8 {
+    const raw = pipe orelse return "";
+    _ = std.c.pthread_mutex_lock(&pipe_name_mu);
+    defer _ = std.c.pthread_mutex_unlock(&pipe_name_mu);
+    const name = pipe_names.get(@intFromPtr(raw)) orelse return "";
+    const n = @min(name.len, buf.len);
+    @memcpy(buf[0..n], name[0..n]);
+    return buf[0..n];
+}
+
 const M4DispatchRec = struct {
     pso_id: u32,
     dag_level: u32,
@@ -1059,6 +1216,12 @@ const M4Slot = struct {
     counter_chunks: std.ArrayList(CounterChunk) = .empty,
     dispatches: std.ArrayListUnmanaged(M4DispatchRec) = .empty,
     dispatch_batch_buf: std.ArrayListUnmanaged(u8) = .empty,
+    bind_recs: std.ArrayListUnmanaged(M4BindRec) = .empty,
+    serial_bind_meta: [max_buffer_slots]Recorder.BindMeta = @splat(.{}),
+    serial_buf_raw: [max_buffer_slots]id = @splat(null),
+    serial_buf_off: [max_buffer_slots]usize = @splat(0),
+    serial_buf_mask: u32 = 0,
+    serial_dispatch_idx: u32 = 0,
     ts_next: u32 = 0,
     ts_gran: u8 = 0xFF,
     dropped_dispatches: u32 = 0,
@@ -1243,6 +1406,56 @@ const M4Slot = struct {
         self.stale_bufs.clearRetainingCapacity();
     }
 
+    fn recordSerialBinds(self: *M4Slot) void {
+        const disp_idx = self.serial_dispatch_idx;
+        self.serial_dispatch_idx += 1;
+        var mask = self.serial_buf_mask;
+        while (mask != 0) {
+            const idx: usize = @ctz(mask);
+            mask &= mask - 1;
+            const addr = self.cur_addr[idx];
+            if (addr == std.math.maxInt(u64) or addr == 0) continue;
+            const meta = self.serial_bind_meta[idx];
+            const bytes: u64 = if (meta.valid)
+                meta.bytes
+            else if (self.serial_buf_raw[idx]) |raw|
+                send(usize, raw, "length", .{}) -| self.serial_buf_off[idx]
+            else
+                0;
+            self.bind_recs.append(std.heap.c_allocator, .{
+                .level = 0,
+                .dispatch = disp_idx,
+                .slot = @intCast(idx),
+                .pipe = self.cur_pipe,
+                .gpu_addr = addr,
+                .bytes = bytes,
+                .rw = if (meta.valid) meta.rw else .rw,
+                .inplace = if (meta.valid) meta.inplace else false,
+            }) catch {};
+            self.serial_bind_meta[idx] = .{};
+        }
+    }
+
+    fn flushBindTelemetry(self: *M4Slot, ev_val: u64) void {
+        if (self.bind_recs.items.len == 0) return;
+        var name_buf: [128]u8 = undefined;
+        for (self.bind_recs.items) |rec| {
+            const kernel = lookupPipeName(rec.pipe, &name_buf);
+            timeline.recordMemBind(.{
+                .cb_seq = ev_val,
+                .level = rec.level,
+                .dispatch = rec.dispatch,
+                .slot = rec.slot,
+                .kernel = kernel,
+                .gpu_addr = rec.gpu_addr,
+                .bytes = rec.bytes,
+                .rw = rec.rw.label(),
+                .inplace = rec.inplace,
+            });
+        }
+        self.bind_recs.clearRetainingCapacity();
+    }
+
     fn destroy(self: *M4Slot) void {
         if (self.fb) |box| {
             box.release();
@@ -1258,6 +1471,7 @@ const M4Slot = struct {
         self.counter_chunks.deinit(std.heap.c_allocator);
         self.dispatches.deinit(std.heap.c_allocator);
         self.dispatch_batch_buf.deinit(std.heap.c_allocator);
+        self.bind_recs.deinit(std.heap.c_allocator);
         M4State.removeInternalBuffer(self.param_buf);
         send(void, self.param_buf, "release", .{});
         send(void, self.arg_table, "release", .{});
@@ -1446,22 +1660,34 @@ const M4State = struct {
     /// Adds an internal Metal 4 parameter staging buffer to `sets[0]` (the permanent pool residency set,
     /// without altering `sets[0].bytes`) so `q4` never exceeds Apple's 32-residency-set queue limit.
     fn addInternalBuffer(buf: id) void {
-        _ = std.c.pthread_mutex_lock(&sets_mu);
-        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-        if (n_sets > 0) {
-            send(void, sets[0].raw, "addAllocation:", .{buf});
-            sets[0].dirty = true;
-            any_dirty.store(true, .release);
+        {
+            _ = std.c.pthread_mutex_lock(&sets_mu);
+            defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+            if (n_sets > 0) {
+                send(void, sets[0].raw, "addAllocation:", .{buf});
+                sets[0].dirty = true;
+                any_dirty.store(true, .release);
+            }
+        }
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            noteGuardResidencyAdd(buf, 0, @returnAddress());
         }
     }
 
     fn removeInternalBuffer(buf: id) void {
-        _ = std.c.pthread_mutex_lock(&sets_mu);
-        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-        if (n_sets > 0) {
-            send(void, sets[0].raw, "removeAllocation:", .{buf});
-            sets[0].dirty = true;
-            any_dirty.store(true, .release);
+        {
+            _ = std.c.pthread_mutex_lock(&sets_mu);
+            defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+            if (n_sets > 0) {
+                send(void, sets[0].raw, "removeAllocation:", .{buf});
+                sets[0].dirty = true;
+                any_dirty.store(true, .release);
+            }
+        }
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            noteGuardResidencyRemove(buf, 0, @returnAddress());
         }
     }
 
@@ -1537,6 +1763,9 @@ const M4State = struct {
         slot.failed_latched = false;
         slot.fb = null;
         slot.dispatches.clearRetainingCapacity();
+        slot.bind_recs.clearRetainingCapacity();
+        slot.serial_buf_mask = 0;
+        slot.serial_dispatch_idx = 0;
         slot.ts_next = 0;
         slot.dropped_dispatches = 0;
         slot.ts_gran = if (self.counter_heap_ok) (timeline.dispatchGranularity() orelse 0xFF) else 0xFF;
@@ -2137,6 +2366,10 @@ pub const Device = struct {
         const max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{});
         const static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{});
         const pso_id = registerPsoDef(function, flags, ints, max_threads, static_tg_mem);
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            registerPipeName(state, function);
+        }
         return .{
             .raw = state,
             .max_threads = max_threads,
@@ -2212,6 +2445,10 @@ pub const Device = struct {
         const max_threads = send(usize, state, "maxTotalThreadsPerThreadgroup", .{});
         const static_tg_mem = send(usize, state, "staticThreadgroupMemoryLength", .{});
         const pso_id = registerPsoDef(function, flags, ints, max_threads, static_tg_mem);
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            registerPipeName(state, function);
+        }
         return .{
             .raw = state,
             .max_threads = max_threads,
@@ -2439,17 +2676,24 @@ pub const Device = struct {
         const len = send(usize, buffer, "length", .{});
         const wired_len: usize = if (kind != .pool) send(usize, buffer, "allocatedSize", .{}) else 0;
         const cur_alloc: usize = if (kind != .pool) send(usize, dev.raw, "currentAllocatedSize", .{}) else 0;
-        _ = std.c.pthread_mutex_lock(&sets_mu);
-        defer _ = std.c.pthread_mutex_unlock(&sets_mu);
-        const want_wired = shouldWireBuffer(kind, wired_len, wired_bytes, wired_cap_bytes, cur_alloc, true);
-        const at = chooseSetLocked(dev, kind, len, want_wired);
-        send(void, sets[at].raw, "addAllocation:", .{buffer});
-        sets[at].bytes += len;
-        if (sets[at].wired) {
-            wired_bytes += wired_len;
+        const at: u8 = blk: {
+            _ = std.c.pthread_mutex_lock(&sets_mu);
+            defer _ = std.c.pthread_mutex_unlock(&sets_mu);
+            const want_wired = shouldWireBuffer(kind, wired_len, wired_bytes, wired_cap_bytes, cur_alloc, true);
+            const idx = chooseSetLocked(dev, kind, len, want_wired);
+            send(void, sets[idx].raw, "addAllocation:", .{buffer});
+            sets[idx].bytes += len;
+            if (sets[idx].wired) {
+                wired_bytes += wired_len;
+            }
+            sets[idx].dirty = true;
+            any_dirty.store(true, .release);
+            break :blk idx;
+        };
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            noteGuardResidencyAdd(buffer, len, @returnAddress());
         }
-        sets[at].dirty = true;
-        any_dirty.store(true, .release);
         return at;
     }
 
@@ -3016,6 +3260,10 @@ pub const Pipeline = struct {
 
     pub fn release(p: Pipeline) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pipeline_release", @TypeOf(release), .{p});
+        if (timeline.memGuardDeepEnabled()) {
+            @branchHint(.unlikely);
+            unregisterPipeName(p.raw);
+        }
         send(void, p.raw, "release", .{});
     }
 };
@@ -3062,20 +3310,28 @@ pub const Buffer = struct {
     pub fn release(b: Buffer) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Buffer_release", @TypeOf(release), .{b});
         if (b.set != no_set) {
-            _ = std.c.pthread_mutex_lock(&sets_mu);
-            const set = &sets[b.set];
-            send(void, set.raw, "removeAllocation:", .{b.raw});
-            const len = send(usize, b.raw, "length", .{});
-            std.debug.assert(set.bytes >= len);
-            set.bytes -|= len;
-            if (set.wired) {
-                const alloc_len = send(usize, b.raw, "allocatedSize", .{});
-                std.debug.assert(wired_bytes >= alloc_len);
-                wired_bytes -|= alloc_len;
+            var removed_len: usize = 0;
+            {
+                _ = std.c.pthread_mutex_lock(&sets_mu);
+                const set = &sets[b.set];
+                send(void, set.raw, "removeAllocation:", .{b.raw});
+                const len = send(usize, b.raw, "length", .{});
+                removed_len = len;
+                std.debug.assert(set.bytes >= len);
+                set.bytes -|= len;
+                if (set.wired) {
+                    const alloc_len = send(usize, b.raw, "allocatedSize", .{});
+                    std.debug.assert(wired_bytes >= alloc_len);
+                    wired_bytes -|= alloc_len;
+                }
+                set.dirty = true;
+                any_dirty.store(true, .release);
+                _ = std.c.pthread_mutex_unlock(&sets_mu);
             }
-            set.dirty = true;
-            any_dirty.store(true, .release);
-            _ = std.c.pthread_mutex_unlock(&sets_mu);
+            if (timeline.memGuardDeepEnabled()) {
+                @branchHint(.unlikely);
+                noteGuardResidencyRemove(b.raw, removed_len, @returnAddress());
+            }
         }
         if (b.raw) |raw| send(void, raw, "release", .{});
     }
@@ -3109,6 +3365,12 @@ pub const Recorder = struct {
         /// so the pass scheduler orders every gated dispatch after the gate writer.
         store: ?*anyopaque = null,
     };
+    pub const BindMeta = struct {
+        bytes: u64 = 0,
+        rw: BindRw = .rw,
+        inplace: bool = false,
+        valid: bool = false,
+    };
     const Bind = struct { index: u8, set: u8 = no_set, raw: id, gpu_addr: u64 = 0, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
     const Cmd = struct {
@@ -3127,6 +3389,7 @@ pub const Recorder = struct {
     pipe: id = null,
     pipe_pso_id: u32 = 0,
     buf: [slots]Bind = undefined,
+    buf_meta: [slots]BindMeta = @splat(.{}),
     bytes_at: [slots]Bytes = undefined,
     buf_set: u32 = 0,
     bytes_set: u32 = 0,
@@ -3138,6 +3401,7 @@ pub const Recorder = struct {
 
     cmds: std.ArrayList(Cmd) = .empty,
     binds: std.ArrayList(Bind) = .empty,
+    bind_meta: std.ArrayListUnmanaged(BindMeta) = .empty,
     byte_recs: std.ArrayList(Bytes) = .empty,
     indirects: std.ArrayList(Indirect) = .empty,
     arena: std.ArrayList(u8) = .empty,
@@ -3212,9 +3476,27 @@ pub const Recorder = struct {
         return .{ @intCast(gx), @intCast(gy), @intCast(gz) };
     }
 
+    pub fn noteBindMeta(r: *Recorder, index: usize, nbytes: u64, rw: BindRw, inplace: bool) void {
+        if (index >= slots) return;
+        r.buf_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true };
+    }
+
     fn appendCmd(r: *Recorder, grid: Size, group: Size, groups: bool, indirect: u32) void {
         const a = std.heap.c_allocator;
         const binds = snapshot(Bind, &r.binds, &r.buf, r.buf_set);
+        if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+            @branchHint(.unlikely);
+            const n = binds[1] - binds[0];
+            if (r.bind_meta.items.len < binds[0]) {
+                r.bind_meta.appendNTimes(a, .{}, binds[0] - r.bind_meta.items.len) catch {};
+            }
+            if (r.bind_meta.addManyAsSlice(a, n)) |out| {
+                for (r.binds.items[binds[0]..binds[1]], out) |b, *m| {
+                    m.* = r.buf_meta[b.index];
+                    r.buf_meta[b.index] = .{};
+                }
+            } else |_| {}
+        }
         const bytes = snapshot(Bytes, &r.byte_recs, &r.bytes_at, r.bytes_set);
         r.cmds.append(a, .{
             .pipe = r.pipe,
@@ -3293,6 +3575,7 @@ pub const Recorder = struct {
         r.bytes_set = 0;
         r.cmds.clearRetainingCapacity();
         r.binds.clearRetainingCapacity();
+        r.bind_meta.clearRetainingCapacity();
         r.byte_recs.clearRetainingCapacity();
         r.indirects.clearRetainingCapacity();
         r.arena.clearRetainingCapacity();
@@ -3375,6 +3658,8 @@ pub const Recorder = struct {
         std.debug.assert(replay_sels_ready);
         const sels = replay_sels;
         const arg_table = slot.arg_table;
+        const emit_binds = timeline.memGuardDeepEnabled() and timeline.enabled();
+        var disp_idx: u32 = 0;
         var barriers: u64 = 0;
         var level: ?u32 = null;
         for (r.order.items) |i| {
@@ -3392,7 +3677,7 @@ pub const Recorder = struct {
                 sendSel(void, enc, sels.set_pipeline, .{c.pipe});
                 slot.cur_pipe = c.pipe;
             }
-            for (r.binds.items[c.binds[0]..c.binds[1]]) |b| {
+            for (r.binds.items[c.binds[0]..c.binds[1]], c.binds[0]..) |b, bind_pos| {
                 const idx: usize = b.index;
                 if (b.set == no_set and b.raw != null) {
                     @branchHint(.unlikely);
@@ -3409,6 +3694,30 @@ pub const Recorder = struct {
                     sendSel(void, arg_table, sels.m4_set_address, .{ addr, idx });
                     slot.cur_addr[idx] = addr;
                 }
+                if (emit_binds and addr != 0) {
+                    @branchHint(.unlikely);
+                    const meta: BindMeta = if (bind_pos < r.bind_meta.items.len) r.bind_meta.items[bind_pos] else .{};
+                    const bytes: u64 = if (meta.valid)
+                        meta.bytes
+                    else if (b.raw) |raw|
+                        send(usize, raw, "length", .{}) -| b.offset
+                    else
+                        0;
+                    slot.bind_recs.append(std.heap.c_allocator, .{
+                        .level = c.level,
+                        .dispatch = disp_idx,
+                        .slot = b.index,
+                        .pipe = c.pipe,
+                        .gpu_addr = addr,
+                        .bytes = bytes,
+                        .rw = if (meta.valid) meta.rw else .rw,
+                        .inplace = if (meta.valid) meta.inplace else false,
+                    }) catch {};
+                }
+            }
+            if (emit_binds) {
+                @branchHint(.unlikely);
+                disp_idx += 1;
             }
             for (r.byte_recs.items[c.bytes[0]..c.bytes[1]]) |y| {
                 const idx: usize = y.index;
@@ -3476,6 +3785,17 @@ pub const Pass = struct {
         sendSel(void, p.encoder, replay_sels.set_pipeline, .{state.raw});
     }
 
+    pub fn noteBindMeta(p: Pass, index: usize, nbytes: u64, rw: BindRw, inplace: bool) void {
+        if (index >= max_buffer_slots) return;
+        if (p.rec) |r| {
+            r.noteBindMeta(index, nbytes, rw, inplace);
+            return;
+        }
+        if (p.m4) |slot| {
+            slot.serial_bind_meta[index] = .{ .bytes = nbytes, .rw = rw, .inplace = inplace, .valid = true };
+        }
+    }
+
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
         if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Pass_buffer", @TypeOf(buffer), .{p, b, offset, index});
         if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
@@ -3487,6 +3807,12 @@ pub const Pass = struct {
             if (slot.cur_addr[index] != addr) {
                 sendSel(void, slot.arg_table, replay_sels.m4_set_address, .{ addr, index });
                 slot.cur_addr[index] = addr;
+            }
+            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                @branchHint(.unlikely);
+                slot.serial_buf_raw[index] = b.raw;
+                slot.serial_buf_off[index] = offset;
+                slot.serial_buf_mask |= @as(u32, 1) << @intCast(index);
             }
             return;
         }
@@ -3544,6 +3870,10 @@ pub const Pass = struct {
                 slot.serial_dispatched = true;
             }
             ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
+            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                @branchHint(.unlikely);
+                slot.recordSerialBinds();
+            }
         }
         sendSel(void, p.encoder, replay_sels.dispatch_threads, .{ grid, group });
         if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, false);
@@ -3681,6 +4011,10 @@ pub const Pass = struct {
                 slot.serial_dispatched = true;
             }
             ts_idx0 = slot.beginDispatchTimestamp(p.encoder);
+            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                @branchHint(.unlikely);
+                slot.recordSerialBinds();
+            }
         }
         sendSel(void, p.encoder, replay_sels.dispatch_groups, .{ grid, group });
         if (p.m4) |slot| slot.endDispatchTimestamp(p.encoder, ts_idx0, slot.cur_pso_id, 0, grid, group, true);
@@ -3704,6 +4038,10 @@ pub const Pass = struct {
                 slot.serial_dispatched = true;
             }
             const ts = slot.beginDispatchTimestamp(p.encoder);
+            if (timeline.memGuardDeepEnabled() and timeline.enabled()) {
+                @branchHint(.unlikely);
+                slot.recordSerialBinds();
+            }
             send(void, p.encoder, "dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:", .{ address, group });
             // Grid is unknown on the CPU.
             slot.endDispatchTimestamp(p.encoder, ts, slot.cur_pso_id, 0, .{ .x = 0 }, group, true);
@@ -3800,6 +4138,10 @@ pub const Pass = struct {
             if (sig) |s| send(void, m4.queue, "signalEvent:value:", .{ s.ev.raw, s.val });
             send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev_val });
             _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
+            if (slot.bind_recs.items.len > 0) {
+                @branchHint(.unlikely);
+                slot.flushBindTelemetry(ev_val);
+            }
 
             return .{ .cmd = slot.cmd, .m4 = slot };
         }
@@ -5663,8 +6005,12 @@ test "metal: SharedEventListener.waitHybrid deduplicates timeout retry registrat
         try t.expectEqual(@as(u64, 1), listener.box.notify_registrations.load(.acquire));
         try t.expectEqual(@as(usize, 1), listener.box.armedCount());
         try t.expectEqual(@as(u32, 2), listener.box.refs.load(.acquire));
+        // On macOS Metal, `MTLSharedEvent.notifyListener:atValue:block:` retains the event and
+        // block inside the listener's kernel notification port until `ev` reaches `val` or the
+        // listener tears down; signal `ev` past `val` to verify the single deduplicated block
+        // fires and disposes cleanly with zero leaked refs.
+        ev.setSignaledValue(1);
     }
-    // After ev.release(), MTLSharedEvent dealloc disposes the single pending block (zero leaked refs).
     var spins: usize = 0;
     const nap: std.c.timespec = .{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
     while (spins < 100 and listener.box.armedCount() != 0) : (spins += 1) {

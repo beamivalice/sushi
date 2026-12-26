@@ -2863,3 +2863,113 @@ pub fn runMemGuardSelfTest() u32 {
 
     return 0;
 }
+
+/// Host-tier (zero-GPU) test seam verifying `SUSHI_MEM_GUARD=2` deep corruption guards:
+///   1. Guard level gating (`0` off, `1` fast-only, `2` deep)
+///   2. Pool trailing 64-byte redzone canary (`redzone_corrupt` with exact offset/expected/actual)
+///   3. Pool head/tail 4 KiB GPU WAF poison (`waf_gpu` with `0x7FC0DEAD` & exact offset/expected/actual)
+///   4. Metal 4 `mem.bind` JSONL telemetry (`cb_seq`, `level`, `dispatch`, `slot`, `kernel`, `gpu_addr`, `bytes`, `rw`, `inplace`)
+///   5. Residency-set unmap race (`residency_add`/`residency_remove`/`commit_resident` + `residency_unmap_race`)
+/// Returns 0 on pass, or a non-zero failure step code.
+pub fn runMemGuardDeepSelfTest() u32 {
+    if (comptime !build_options.test_seams) return 0;
+    if (comptime split.call_cooler_extern) {
+        const uc = @import("../unit_call.zig");
+        const Fn = @TypeOf(runMemGuardDeepSelfTest);
+        return uc.callTyped("sushi_cooler_test_core_mem_guard_deep_selftest_" ++ uc.abiSigHex(Fn), Fn, .{});
+    }
+    const prev_level = timeline.memGuardLevel();
+    timeline.resetGuardFaultCountForTest();
+    metal.resetGuardResidencyForTest();
+    defer {
+        timeline.setMemGuardLevelForTest(prev_level);
+        timeline.resetGuardFaultCountForTest();
+        metal.resetGuardResidencyForTest();
+    }
+
+    // 1. Level gating: 0 = off, 1 = fast only, 2 = deep.
+    timeline.setMemGuardLevelForTest(0);
+    if (timeline.memGuardEnabled() or timeline.memGuardDeepEnabled()) return 1;
+    timeline.setMemGuardLevelForTest(1);
+    if (!timeline.memGuardEnabled() or timeline.memGuardDeepEnabled()) return 2;
+    timeline.setMemGuardLevelForTest(2);
+    if (!timeline.memGuardEnabled() or !timeline.memGuardDeepEnabled()) return 3;
+
+    // 2. Pool redzone canary: clean check passes, single-byte corruption fires `redzone_corrupt`.
+    const class_bytes: usize = 16384;
+    const raw_mem = gpa.alloc(u8, class_bytes) catch return 4;
+    defer gpa.free(raw_mem);
+    @memset(raw_mem, 0);
+    var pstore: Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = raw_mem.ptr,
+        .len = 256,
+        .seq = 14,
+        .gen = 5,
+        .origin = .{ .pool = 0 },
+    };
+    pool_mod.Pool.stampRedzone(&pstore, class_bytes);
+    if (!pstore.guard_redzone) return 5;
+    // GPU still in-flight (done=13 < seq=14): must defer check without faulting or clearing flag.
+    if (!pool_mod.Pool.verifyRedzone(&pstore, class_bytes, 13, @returnAddress())) return 6;
+    if (!pstore.guard_redzone or timeline.guardFaultCount() != 0) return 7;
+    // GPU complete (done=14 >= seq=14): intact redzone passes with 0 faults.
+    if (!pool_mod.Pool.verifyRedzone(&pstore, class_bytes, 14, @returnAddress())) return 8;
+    if (pstore.guard_redzone or timeline.guardFaultCount() != 0) return 9;
+    // Re-stamp and corrupt byte at offset 256 + 13 = 269 -> catches `redzone_corrupt`.
+    pool_mod.Pool.stampRedzone(&pstore, class_bytes);
+    raw_mem[256 + 13] ^= 0x5A;
+    if (pool_mod.Pool.verifyRedzone(&pstore, class_bytes, 14, @returnAddress())) return 10;
+    if (timeline.guardFaultCount() != 1) return 11;
+
+    // 3. GPU WAF poison: head + tail 4 KiB windows scribbled with 0x7FC0DEAD; tail write fires `waf_gpu`.
+    pool_mod.Pool.poisonWaf(&pstore, class_bytes, 14);
+    if (!pstore.guard_poisoned) return 12;
+    if (!pool_mod.Pool.verifyWafPoison(&pstore, class_bytes, 14, @returnAddress())) return 13;
+    if (pstore.guard_poisoned or timeline.guardFaultCount() != 1) return 14;
+    pool_mod.Pool.poisonWaf(&pstore, class_bytes, 14);
+    std.mem.writeInt(u32, raw_mem[class_bytes - 16 ..][0..4], 0x12345678, .little);
+    if (pool_mod.Pool.verifyWafPoison(&pstore, class_bytes, 14, @returnAddress())) return 15;
+    if (timeline.guardFaultCount() != 2) return 16;
+
+    // 4. Metal 4 buffer bind telemetry (`mem.bind`).
+    timeline.recordMemBind(.{
+        .cb_seq = 77,
+        .level = 2,
+        .dispatch = 3,
+        .slot = 1,
+        .kernel = "sushi_test_gemm_nax",
+        .gpu_addr = 0x1000_8000,
+        .bytes = 4096,
+        .rw = "w",
+        .inplace = false,
+    });
+
+    // 5. Residency-set unmap race: resident -> fault, removed_uncommitted -> fault, committed -> pass.
+    var dummy_mtl: u64 = 0;
+    const fake_buf: metal.id = @ptrCast(&dummy_mtl);
+    metal.noteGuardResidencyAdd(fake_buf, class_bytes, @returnAddress());
+    if (!metal.isBufferResidentOrUncommitted(fake_buf)) return 17;
+    if (storage.MappedStorage.checkResidencyBeforeUnmap(fake_buf, 0x9001, 2, @intFromPtr(raw_mem.ptr), class_bytes, "mapped_slab", @returnAddress())) return 18;
+    if (timeline.guardFaultCount() != 3) return 19;
+
+    metal.noteGuardResidencyRemove(fake_buf, class_bytes, @returnAddress());
+    if (!metal.isBufferResidentOrUncommitted(fake_buf)) return 20;
+    if (storage.MappedStorage.checkResidencyBeforeUnmap(fake_buf, 0x9001, 2, @intFromPtr(raw_mem.ptr), class_bytes, "mapped_slab", @returnAddress())) return 21;
+    if (timeline.guardFaultCount() != 4) return 22;
+
+    metal.noteGuardCommitResident(1, @returnAddress());
+    if (metal.isBufferResidentOrUncommitted(fake_buf)) return 23;
+    if (!storage.MappedStorage.checkResidencyBeforeUnmap(fake_buf, 0x9001, 2, @intFromPtr(raw_mem.ptr), class_bytes, "mapped_slab", @returnAddress())) return 24;
+    if (timeline.guardFaultCount() != 4) return 25;
+
+    // Under level 0 and level 1, residency query must stay disabled (0-cost no-op).
+    metal.noteGuardResidencyAdd(fake_buf, class_bytes, @returnAddress());
+    timeline.setMemGuardLevelForTest(1);
+    if (metal.isBufferResidentOrUncommitted(fake_buf)) return 26;
+    timeline.setMemGuardLevelForTest(0);
+    if (metal.isBufferResidentOrUncommitted(fake_buf)) return 27;
+
+    return 0;
+}

@@ -191,8 +191,12 @@ pub const Store = struct {
     /// True ONLY for streaming `PageSlab` mappings whose bytes may be asynchronously overwritten by `fill_marks`.
     /// Immutable static model weights leave this `false` so `Scheduler.bindBuffer` skips `pass_mapped` tracking.
     fillable: bool = false,
-    /// Set once `refs` reaches 0; checked under `SUSHI_MEM_GUARD=1` to catch double-free without underflowing `refs`.
+    /// Set once `refs` reaches 0; checked under `SUSHI_MEM_GUARD>=1` to catch double-free without underflowing `refs`.
     guard_freed: bool = false,
+    /// Set under `SUSHI_MEM_GUARD=2` when trailing 64-byte redzone canary is stamped at `ptr[len..len+64)`.
+    guard_redzone: bool = false,
+    /// Set under `SUSHI_MEM_GUARD=2` when retired pool buffer head/tail windows are scribbled with WAF poison.
+    guard_poisoned: bool = false,
     /// Monotonic generation tag bumped on allocation / reuse for `SUSHI_TIMELINE_MEM` and `SUSHI_MEM_GUARD`.
     gen: u32 = 0,
     /// Highest RDMA sequence reading from or writing into this store.
@@ -804,7 +808,76 @@ pub const MappedStorage = struct {
     pub const PendingUnmap = struct {
         release: MappedRelease,
         payload: ?*anyopaque,
+        buf_raw: metal.id = null,
+        guard_id: u64 = 0,
+        guard_gen: u32 = 0,
+        guard_ptr: u64 = 0,
+        guard_bytes: u64 = 0,
+        sched_done: u64 = 0,
+        last_use_seq: u64 = 0,
+        emit_unmap: bool = false,
+
+        /// Runs strictly AFTER `metal.commitResident()`: verifies no residency-set unmap race
+        /// under `SUSHI_MEM_GUARD=2`, emits `mem.life` `op="unmap"` in physical post-commit order,
+        /// and invokes the host unmap callback.
+        pub fn invoke(self: PendingUnmap, pc: usize) void {
+            if (timeline.memGuardDeepEnabled()) {
+                @branchHint(.unlikely);
+                _ = checkResidencyBeforeUnmap(
+                    self.buf_raw,
+                    self.guard_id,
+                    self.guard_gen,
+                    self.guard_ptr,
+                    self.guard_bytes,
+                    "mapped_slab",
+                    pc,
+                );
+            }
+            if (self.emit_unmap and (timeline.memTraceEnabled() or timeline.memGuardDeepEnabled())) {
+                @branchHint(.unlikely);
+                timeline.recordMemLifeDeep(.{
+                    .op = "unmap",
+                    .id = self.guard_id,
+                    .gen = self.guard_gen,
+                    .ptr = self.guard_ptr,
+                    .bytes = self.guard_bytes,
+                    .tag = "mapped_slab",
+                    .pc = pc,
+                    .sched_done_seq = self.sched_done,
+                    .last_use_seq = self.last_use_seq,
+                });
+            }
+            self.release(self.payload);
+        }
     };
+
+    /// Verifies under `SUSHI_MEM_GUARD=2` that `buf_raw` is neither still registered in a Metal
+    /// residency set nor awaiting `commitResident()` when host pages are about to be unmapped.
+    /// Returns `true` when safe, `false` when a `residency_unmap_race` was detected and recorded.
+    pub fn checkResidencyBeforeUnmap(
+        buf_raw: metal.id,
+        id_val: u64,
+        gen: u32,
+        ptr: u64,
+        bytes: u64,
+        tag: []const u8,
+        pc: usize,
+    ) bool {
+        if (!timeline.memGuardDeepEnabled()) return true;
+        if (buf_raw != null and metal.isBufferResidentOrUncommitted(buf_raw)) {
+            timeline.recordGuardFaultDetail(.{
+                .reason = "residency_unmap_race",
+                .tag = tag,
+                .id = id_val,
+                .gen = gen,
+                .ptr = ptr,
+                .bytes = bytes,
+                .pc = pc,
+            });
+            return false;
+        }
+        return true;
+    }
 
     pub const DetachedAlias = struct {
         unmap: ?PendingUnmap = null,
@@ -851,26 +924,29 @@ pub const MappedStorage = struct {
         } else {
             if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
         }
-        if (timeline.memTraceEnabled()) {
-            @branchHint(.unlikely);
-            timeline.recordMemLife(.{
-                .op = "unmap",
-                .id = @intFromPtr(slab),
-                .gen = slab.gen,
-                .ptr = @intFromPtr(slab.ptr),
-                .bytes = slab.len,
-                .tag = "mapped_slab",
-                .pc = pc,
-                .sched_done_seq = sched_done orelse 0,
-                .last_use_seq = slab.last_seq,
-            });
-        }
+        const buf_raw = slab.buffer.raw;
+        const slab_id = @intFromPtr(slab);
+        const slab_gen = slab.gen;
+        const slab_ptr = @intFromPtr(slab.ptr);
+        const slab_len = slab.len;
+        const slab_seq = slab.last_seq;
         slab.buffer.release();
         if (stats_opt) |stats| {
             stats.mapped_bytes -= slab.len;
             counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         }
-        const pending: PendingUnmap = .{ .release = slab.release_fn, .payload = slab.payload };
+        const pending: PendingUnmap = .{
+            .release = slab.release_fn,
+            .payload = slab.payload,
+            .buf_raw = buf_raw,
+            .guard_id = slab_id,
+            .guard_gen = slab_gen,
+            .guard_ptr = slab_ptr,
+            .guard_bytes = slab_len,
+            .sched_done = sched_done orelse 0,
+            .last_use_seq = slab_seq,
+            .emit_unmap = true,
+        };
         gpa.destroy(slab);
         return pending;
     }
@@ -885,7 +961,7 @@ pub const MappedStorage = struct {
     pub fn releaseMappedSlabWithSeq(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64) void {
         const pending = detachMappedSlab(slab, counters, stats_opt, sched_done, @returnAddress()) orelse return;
         metal.commitResident();
-        pending.release(pending.payload);
+        pending.invoke(@returnAddress());
     }
 
     /// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`: shares `slab`'s single
@@ -1095,20 +1171,12 @@ pub const MappedStorage = struct {
                             }
                         }
                     }
-                    if (timeline.memTraceEnabled()) {
-                        @branchHint(.unlikely);
-                        timeline.recordMemLife(.{
-                            .op = "unmap",
-                            .id = @intFromPtr(store),
-                            .gen = store.gen,
-                            .ptr = @intFromPtr(store.ptr),
-                            .bytes = store.len,
-                            .tag = "mapped_slab",
-                            .pc = @returnAddress(),
-                            .sched_done_seq = sched_done orelse 0,
-                            .last_use_seq = store.seq,
-                        });
-                    }
+                    const buf_raw = store.buffer.raw;
+                    const store_id = @intFromPtr(store);
+                    const store_gen = store.gen;
+                    const store_ptr = @intFromPtr(store.ptr);
+                    const store_len = store.len;
+                    const store_seq = store.seq;
                     store.buffer.release();
                     if (m.aliased_metal) |aliased_bytes| {
                         stats.aliased_mapped_bytes -= aliased_bytes;
@@ -1117,7 +1185,18 @@ pub const MappedStorage = struct {
                         stats.mapped_bytes -= store.len;
                         counters.mapped_total.store(stats.mapped_bytes, .monotonic);
                     }
-                    out.unmap = .{ .release = m.release, .payload = m.payload };
+                    out.unmap = .{
+                        .release = m.release,
+                        .payload = m.payload,
+                        .buf_raw = buf_raw,
+                        .guard_id = store_id,
+                        .guard_gen = store_gen,
+                        .guard_ptr = store_ptr,
+                        .guard_bytes = store_len,
+                        .sched_done = sched_done orelse 0,
+                        .last_use_seq = store_seq,
+                        .emit_unmap = true,
+                    };
                     out.released_buffer = true;
                 }
             },
@@ -1137,7 +1216,7 @@ pub const MappedStorage = struct {
     ) void {
         const detached = detachAlias(counters, stats, store, hooks);
         if (detached.released_buffer) metal.commitResident();
-        if (detached.unmap) |u| u.release(u.payload);
+        if (detached.unmap) |u| u.invoke(@returnAddress());
     }
 
     /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.

@@ -106,8 +106,8 @@ var dispatch_state: std.atomic.Value(u8) = .init(0);
 /// 0 = uninitialized, 1 = disabled, 2 = slabs/pool/weight/vision/guard (`SUSHI_TIMELINE_MEM=1|slabs`),
 /// 3 = full including `array_new`/`array_free` (`SUSHI_TIMELINE_MEM=all|arrays` or `SUSHI_TIMELINE_MEM_ARRAYS=1`).
 var mem_state: std.atomic.Value(u8) = .init(0);
-/// 0 = uninitialized, 1 = disabled, 2 = active (`SUSHI_MEM_GUARD=1`)
-var mem_guard_state: std.atomic.Value(u8) = .init(0);
+/// 0 = uninitialized, 1 = disabled (`0`), 2 = fast lifecycle (`1`), 3 = deep corruption (`>=2`)
+var mem_guard_level: std.atomic.Value(u8) = .init(0);
 var guard_faults: std.atomic.Value(u64) = .init(0);
 var mu: std.c.pthread_mutex_t = .{};
 
@@ -213,19 +213,47 @@ fn initMemFromEnv() u8 {
     return mode;
 }
 
-/// Fast-path check for opt-in runtime memory safety guard (`SUSHI_MEM_GUARD=1`).
-/// Zero cost when unset: single atomic acquire load once initialized.
-pub inline fn memGuardEnabled() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memGuardEnabled", @TypeOf(memGuardEnabled), .{});
-    const g = mem_guard_state.load(.acquire);
-    if (g != 0) return g == 2;
+/// Cached guard level parsed once from `SUSHI_MEM_GUARD`:
+/// `0` = off (100% zero-cost), `1` = fast lifecycle guards, `2` = deep corruption guards
+/// (redzone canaries, GPU WAF poison, Metal 4 `mem.bind`, residency/pin unmap race checks).
+pub inline fn memGuardLevel() u8 {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memGuardLevel", @TypeOf(memGuardLevel), .{});
+    const raw = mem_guard_level.load(.acquire);
+    if (raw != 0) return raw - 1;
     return initMemGuardFromEnv();
 }
 
-fn initMemGuardFromEnv() bool {
-    const on = parseBoolEnv("SUSHI_MEM_GUARD");
-    mem_guard_state.store(if (on) 2 else 1, .release);
-    return on;
+/// Fast-path check for opt-in runtime memory safety guard (`SUSHI_MEM_GUARD>=1`).
+/// Zero cost when unset: single atomic acquire load once initialized.
+pub inline fn memGuardEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memGuardEnabled", @TypeOf(memGuardEnabled), .{});
+    return memGuardLevel() >= 1;
+}
+
+/// Fast-path check for deep runtime memory corruption guards (`SUSHI_MEM_GUARD>=2`).
+/// Zero cost when `0` or `1`: single atomic acquire load once initialized.
+pub inline fn memGuardDeepEnabled() bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("tl_memGuardDeepEnabled", @TypeOf(memGuardDeepEnabled), .{});
+    return memGuardLevel() >= 2;
+}
+
+fn parseMemGuardLevel(raw: ?[*:0]const u8) u8 {
+    const ptr = raw orelse return 0;
+    const v = std.mem.trim(u8, std.mem.span(ptr), " \t\r\n");
+    if (v.len == 0 or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "off") or std.ascii.eqlIgnoreCase(v, "false")) {
+        return 0;
+    }
+    if (std.ascii.eqlIgnoreCase(v, "deep") or std.ascii.eqlIgnoreCase(v, "full")) return 2;
+    if (std.fmt.parseInt(u8, v, 10)) |n| {
+        return if (n >= 2) 2 else if (n == 1) 1 else 0;
+    } else |_| {}
+    return 1;
+}
+
+fn initMemGuardFromEnv() u8 {
+    const lvl = parseMemGuardLevel(std.c.getenv("SUSHI_MEM_GUARD"));
+    mem_guard_level.store(lvl + 1, .release);
+    return lvl;
 }
 
 /// Total runtime memory guard faults detected since process/test start (`SUSHI_MEM_GUARD=1`).
@@ -1579,7 +1607,7 @@ pub fn recordMemSnapshotFull(tag: []const u8, extra_in: MemSnapshotExtra) void {
     appendLine(line_buf[0..pos]);
 }
 
-/// Compact lifecycle event payload for opt-in `SUSHI_TIMELINE_MEM=1` (`event: "mem.life"`).
+/// Compact lifecycle event payload for opt-in `SUSHI_TIMELINE_MEM=1` / `SUSHI_MEM_GUARD>=1` (`event: "mem.life"`).
 pub const MemLifeEvent = struct {
     op: []const u8,
     id: u64 = 0,
@@ -1593,11 +1621,17 @@ pub const MemLifeEvent = struct {
     for_host: ?bool = null,
     open_seq: u64 = 0,
     reason: []const u8 = "",
+    offset: ?u64 = null,
+    expected: ?u64 = null,
+    actual: ?u64 = null,
+    cb_seq: ?u64 = null,
+    gpu_addr: ?u64 = null,
+    kernel: []const u8 = "",
 };
 
 fn emitMemLifeLine(ev: MemLifeEvent) void {
     const ts_ns = nowNs();
-    var line_buf: [768]u8 = undefined;
+    var line_buf: [1024]u8 = undefined;
     var pos: usize = 0;
     appendFmt(
         &line_buf,
@@ -1685,6 +1719,50 @@ fn emitMemLifeLine(ev: MemLifeEvent) void {
             return;
         };
     }
+    if (ev.offset) |off| {
+        appendFmt(&line_buf, &pos, ",\"offset\":{d}", .{off}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.expected) |exp| {
+        appendFmt(&line_buf, &pos, ",\"expected\":{d}", .{exp}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.actual) |act| {
+        appendFmt(&line_buf, &pos, ",\"actual\":{d}", .{act}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.cb_seq) |cb| {
+        appendFmt(&line_buf, &pos, ",\"cb_seq\":{d}", .{cb}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.gpu_addr) |ga| {
+        appendFmt(&line_buf, &pos, ",\"gpu_addr\":{d}", .{ga}) catch {
+            noteDropped();
+            return;
+        };
+    }
+    if (ev.kernel.len > 0) {
+        appendFmt(&line_buf, &pos, ",\"kernel\":\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+        appendJsonEscaped(&line_buf, &pos, ev.kernel) catch {
+            noteDropped();
+            return;
+        };
+        appendFmt(&line_buf, &pos, "\"", .{}) catch {
+            noteDropped();
+            return;
+        };
+    }
     appendFmt(&line_buf, &pos, "}}}}\n", .{}) catch {
         noteDropped();
         return;
@@ -1696,6 +1774,86 @@ fn emitMemLifeLine(ev: MemLifeEvent) void {
 pub fn recordMemLife(ev: MemLifeEvent) void {
     if (!memTraceEnabled()) return;
     emitMemLifeLine(ev);
+}
+
+/// Record a lifecycle event when either `SUSHI_TIMELINE_MEM` or `SUSHI_MEM_GUARD>=2` is active
+/// (used for residency-set transitions `residency_add`/`residency_remove`/`commit_resident`).
+pub fn recordMemLifeDeep(ev: MemLifeEvent) void {
+    if (!enabled()) return;
+    if (!memTraceEnabled() and !memGuardDeepEnabled()) return;
+    emitMemLifeLine(ev);
+}
+
+/// Enriched guard-fault payload for `SUSHI_MEM_GUARD>=1` / `SUSHI_MEM_GUARD=2`.
+pub const GuardFaultDetail = struct {
+    reason: []const u8,
+    tag: []const u8 = "",
+    id: u64 = 0,
+    gen: u32 = 0,
+    ptr: u64 = 0,
+    bytes: u64 = 0,
+    pc: u64 = 0,
+    sched_done_seq: u64 = 0,
+    last_use_seq: u64 = 0,
+    offset: ?u64 = null,
+    expected: ?u64 = null,
+    actual: ?u64 = null,
+    cb_seq: ?u64 = null,
+    gpu_addr: ?u64 = null,
+    kernel: []const u8 = "",
+};
+
+/// Record a `SUSHI_MEM_GUARD` runtime memory safety/corruption fault (`op: "guard_fault"`) with
+/// optional corruption details (`offset`, `expected`, `actual`, `cb_seq`, `gpu_addr`, `kernel`).
+pub noinline fn recordGuardFaultDetail(d: GuardFaultDetail) void {
+    noteGuardFault();
+    if (enabled()) {
+        emitMemLifeLine(.{
+            .op = "guard_fault",
+            .id = d.id,
+            .gen = d.gen,
+            .ptr = d.ptr,
+            .bytes = d.bytes,
+            .tag = d.tag,
+            .pc = d.pc,
+            .sched_done_seq = d.sched_done_seq,
+            .last_use_seq = d.last_use_seq,
+            .reason = d.reason,
+            .offset = d.offset,
+            .expected = d.expected,
+            .actual = d.actual,
+            .cb_seq = d.cb_seq,
+            .gpu_addr = d.gpu_addr,
+            .kernel = d.kernel,
+        });
+    }
+    if (d.offset != null or d.expected != null or d.actual != null or d.cb_seq != null or d.gpu_addr != null or d.kernel.len > 0) {
+        log.warn(
+            "[mem-guard] FAULT reason={s} tag={s} id=0x{x} gen={d} ptr=0x{x} bytes={d} pc=0x{x} sched_done={d} last_use={d} off={d} exp=0x{x} act=0x{x} cb_seq={d} gpu_addr=0x{x} kernel={s}\n",
+            .{
+                d.reason,
+                d.tag,
+                d.id,
+                d.gen,
+                d.ptr,
+                d.bytes,
+                d.pc,
+                d.sched_done_seq,
+                d.last_use_seq,
+                d.offset orelse 0,
+                d.expected orelse 0,
+                d.actual orelse 0,
+                d.cb_seq orelse 0,
+                d.gpu_addr orelse 0,
+                d.kernel,
+            },
+        );
+    } else {
+        log.warn(
+            "[mem-guard] FAULT reason={s} tag={s} id=0x{x} gen={d} ptr=0x{x} bytes={d} pc=0x{x} sched_done={d} last_use={d}\n",
+            .{ d.reason, d.tag, d.id, d.gen, d.ptr, d.bytes, d.pc, d.sched_done_seq, d.last_use_seq },
+        );
+    }
 }
 
 /// Record a `SUSHI_MEM_GUARD=1` runtime memory safety fault (`op: "guard_fault"`).
@@ -1712,25 +1870,69 @@ pub noinline fn recordGuardFault(
     sched_done_seq: u64,
     last_use_seq: u64,
 ) void {
-    noteGuardFault();
-    if (enabled()) {
-        emitMemLifeLine(.{
-            .op = "guard_fault",
-            .id = id,
-            .gen = gen,
-            .ptr = ptr,
-            .bytes = bytes,
-            .tag = tag,
-            .pc = pc,
-            .sched_done_seq = sched_done_seq,
-            .last_use_seq = last_use_seq,
-            .reason = reason,
-        });
-    }
-    log.warn(
-        "[mem-guard] FAULT reason={s} tag={s} id=0x{x} gen={d} ptr=0x{x} bytes={d} pc=0x{x} sched_done={d} last_use={d}\n",
-        .{ reason, tag, id, gen, ptr, bytes, pc, sched_done_seq, last_use_seq },
-    );
+    recordGuardFaultDetail(.{
+        .reason = reason,
+        .tag = tag,
+        .id = id,
+        .gen = gen,
+        .ptr = ptr,
+        .bytes = bytes,
+        .pc = pc,
+        .sched_done_seq = sched_done_seq,
+        .last_use_seq = last_use_seq,
+    });
+}
+
+/// Metal 4 per-dispatch buffer bind telemetry payload (`event: "mem.bind"`, `SUSHI_MEM_GUARD=2`).
+pub const MemBindEvent = struct {
+    cb_seq: u64,
+    level: u32,
+    dispatch: u32,
+    slot: u8 = 0,
+    kernel: []const u8 = "",
+    gpu_addr: u64,
+    bytes: u64,
+    rw: []const u8 = "rw",
+    inplace: bool = false,
+};
+
+/// Emit one `mem.bind` JSONL record for Metal 4 same-pass aliasing & dangling-GPUVA sweeps.
+pub fn recordMemBind(ev: MemBindEvent) void {
+    if (!enabled()) return;
+    const ts_ns = nowNs();
+    var line_buf: [768]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":0,\"lane\":\"mem\",\"event\":\"mem.bind\",\"tid\":\"gpu0\",\"layer\":-1,\"bytes\":{d},\"meta\":{{\"cb_seq\":{d},\"level\":{d},\"dispatch\":{d},\"slot\":{d},\"kernel\":\"",
+        .{ ts_ns, ev.bytes, ev.cb_seq, ev.level, ev.dispatch, ev.slot },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, ev.kernel) catch {
+        noteDropped();
+        return;
+    };
+    appendFmt(
+        &line_buf,
+        &pos,
+        "\",\"gpu_addr\":{d},\"bytes\":{d},\"rw\":\"",
+        .{ ev.gpu_addr, ev.bytes },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, ev.rw) catch {
+        noteDropped();
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"inplace\":{}}}}}\n", .{ev.inplace}) catch {
+        noteDropped();
+        return;
+    };
+    appendLine(line_buf[0..pos]);
 }
 
 // ── Opt-in in-process arm64 Mach CPU stack sampler (`SUSHI_TIMELINE_CPU_SAMPLE_US`) ──
@@ -2007,6 +2209,17 @@ pub fn setMemArrayTraceForTest(on: bool) void {
     mem_state.store(if (on) 3 else 2, .release);
 }
 
+pub fn setMemGuardLevelForTest(level: u8) void {
+    if (comptime split.call_cooler_extern) {
+        comptime std.debug.assert(@import("build_options").test_seams);
+        const uc = @import("unit_call.zig");
+        const Fn = @TypeOf(setMemGuardLevelForTest);
+        return uc.callTyped("sushi_cooler_test_tl_set_mem_guard_level_" ++ uc.abiSigHex(Fn), Fn, .{level});
+    }
+    const clamped: u8 = if (level >= 2) 2 else level;
+    mem_guard_level.store(clamped + 1, .release);
+}
+
 pub fn setMemGuardForTest(on: bool) void {
     if (comptime split.call_cooler_extern) {
         comptime std.debug.assert(@import("build_options").test_seams);
@@ -2014,7 +2227,7 @@ pub fn setMemGuardForTest(on: bool) void {
         const Fn = @TypeOf(setMemGuardForTest);
         return uc.callTyped("sushi_cooler_test_tl_set_mem_guard_" ++ uc.abiSigHex(Fn), Fn, .{on});
     }
-    mem_guard_state.store(if (on) 2 else 1, .release);
+    mem_guard_level.store(if (on) 2 else 1, .release);
 }
 
 pub fn resetGuardFaultCountForTest() void {
@@ -2757,6 +2970,123 @@ test "timeline_trace mem.modules, slab-default vs array trace modes, and pool re
             try t.expectEqualStrings("mem.life", ev);
             try t.expectEqual(true, meta.get("for_host").?.bool);
             try t.expectEqual(@as(i64, 12), meta.get("open_seq").?.integer);
+        }
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 3), lines);
+}
+
+test "timeline_trace SUSHI_MEM_GUARD=2 parsing, recordGuardFaultDetail, and recordMemBind JSONL" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), parseMemGuardLevel(null));
+    try t.expectEqual(@as(u8, 0), parseMemGuardLevel(""));
+    try t.expectEqual(@as(u8, 0), parseMemGuardLevel("0"));
+    try t.expectEqual(@as(u8, 0), parseMemGuardLevel("off"));
+    try t.expectEqual(@as(u8, 0), parseMemGuardLevel("false"));
+    try t.expectEqual(@as(u8, 1), parseMemGuardLevel("1"));
+    try t.expectEqual(@as(u8, 1), parseMemGuardLevel("on"));
+    try t.expectEqual(@as(u8, 1), parseMemGuardLevel("true"));
+    try t.expectEqual(@as(u8, 2), parseMemGuardLevel("2"));
+    try t.expectEqual(@as(u8, 2), parseMemGuardLevel("3"));
+    try t.expectEqual(@as(u8, 2), parseMemGuardLevel("deep"));
+    try t.expectEqual(@as(u8, 2), parseMemGuardLevel("full"));
+
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/guard2.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    const prev_level = memGuardLevel();
+    try openPathForTest(full);
+    defer {
+        setMemGuardLevelForTest(prev_level);
+        resetGuardFaultCountForTest();
+        closeForTest();
+    }
+    setMemTraceForTest(false);
+    setMemGuardLevelForTest(2);
+    resetGuardFaultCountForTest();
+
+    recordGuardFaultDetail(.{
+        .reason = "redzone_corrupt",
+        .tag = "pool",
+        .id = 0x5000,
+        .gen = 9,
+        .ptr = 0x9000,
+        .bytes = 256,
+        .pc = @returnAddress(),
+        .sched_done_seq = 20,
+        .last_use_seq = 19,
+        .offset = 269,
+        .expected = 0xAA,
+        .actual = 0x55,
+        .cb_seq = 42,
+        .gpu_addr = 0x1000_9000,
+        .kernel = "sushi_test_kernel",
+    });
+    recordMemBind(.{
+        .cb_seq = 42,
+        .level = 1,
+        .dispatch = 7,
+        .slot = 2,
+        .kernel = "sushi_test_kernel",
+        .gpu_addr = 0x1000_9000,
+        .bytes = 16384,
+        .rw = "rw",
+        .inplace = true,
+    });
+    recordMemLifeDeep(.{
+        .op = "residency_add",
+        .id = 0xABCD,
+        .ptr = 0xABCD,
+        .bytes = 16384,
+        .tag = "residency",
+    });
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    try t.expectEqual(@as(u64, 1), guardFaultCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "guard2.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const ev = obj.get("event").?.string;
+        const meta = obj.get("meta").?.object;
+        if (lines == 0) {
+            try t.expectEqualStrings("mem.life", ev);
+            try t.expectEqualStrings("guard_fault", meta.get("op").?.string);
+            try t.expectEqualStrings("redzone_corrupt", meta.get("reason").?.string);
+            try t.expectEqual(@as(i64, 269), meta.get("offset").?.integer);
+            try t.expectEqual(@as(i64, 0xAA), meta.get("expected").?.integer);
+            try t.expectEqual(@as(i64, 0x55), meta.get("actual").?.integer);
+            try t.expectEqual(@as(i64, 42), meta.get("cb_seq").?.integer);
+            try t.expectEqual(@as(i64, 0x1000_9000), meta.get("gpu_addr").?.integer);
+            try t.expectEqualStrings("sushi_test_kernel", meta.get("kernel").?.string);
+        } else if (lines == 1) {
+            try t.expectEqualStrings("mem.bind", ev);
+            try t.expectEqual(@as(i64, 42), meta.get("cb_seq").?.integer);
+            try t.expectEqual(@as(i64, 1), meta.get("level").?.integer);
+            try t.expectEqual(@as(i64, 7), meta.get("dispatch").?.integer);
+            try t.expectEqual(@as(i64, 2), meta.get("slot").?.integer);
+            try t.expectEqualStrings("sushi_test_kernel", meta.get("kernel").?.string);
+            try t.expectEqual(@as(i64, 0x1000_9000), meta.get("gpu_addr").?.integer);
+            try t.expectEqual(@as(i64, 16384), meta.get("bytes").?.integer);
+            try t.expectEqualStrings("rw", meta.get("rw").?.string);
+            try t.expectEqual(true, meta.get("inplace").?.bool);
+        } else if (lines == 2) {
+            try t.expectEqualStrings("mem.life", ev);
+            try t.expectEqualStrings("residency_add", meta.get("op").?.string);
+            try t.expectEqualStrings("residency", meta.get("tag").?.string);
         }
         lines += 1;
     }

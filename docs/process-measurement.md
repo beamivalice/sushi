@@ -74,8 +74,9 @@ Max, inherited QoS pins work to the 12 Performance cores and never reaches the 6
   `timeline.flush()` (or normal exit), and keep tracing out of signal handlers. Serving phase boundaries
   (`model_ready`, `prefill_done`, `request_end`, `idle`, `vision_attach`, `vision_detach`, `prefix_compact`) emit
   enriched `mem.snapshot` records; add `SUSHI_TIMELINE_MEM=1` (`all` or `SUSHI_TIMELINE_MEM_ARRAYS=1` for per-array
-  lifecycle) for `mem.modules` + `mem.life` streams, and `SUSHI_MEM_GUARD=1` for opt-in double-free / GPU async UAF
-  guards (zero overhead when unset).
+  lifecycle) for `mem.modules` + `mem.life` streams, and `SUSHI_MEM_GUARD=1` (fast double-free / GPU async UAF) or
+  `SUSHI_MEM_GUARD=2` (redzone canaries, GPU WAF poison, Metal 4 `mem.bind`, residency/pin unmap race) guards (zero
+  overhead when unset).
 
 ## 4b. Cool the box before a bench
 
