@@ -12,6 +12,7 @@ const w_mod = @import("dsv41_weights.zig");
 const mla_mod = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
 const Config = @import("dsv41_config.zig").Config;
+const kernel_contracts = @import("kernel_contracts.zig");
 const kernels = @import("dsv41_kernels.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const hooks = kernels.test_hooks;
@@ -4997,6 +4998,40 @@ test "dsv41 hoistFp4MaxNc: default cap and test override" {
     try testing.expect(!kernels.dequantCompFp4GroupFits(384, 48));
     try testing.expect(!kernels.dequantCompFp4GroupFits(512, 4));
     try testing.expect(!kernels.dequantCompFp4GroupFits(48, 16));
+}
+
+test "dsv41_kernels: dequantCompFp4 contract enforces D in {256,512}, valid G, and FP4 MODE" {
+    const dims = [_]usize{ 0, 32, 48, 64, 128, 256, 384, 512, 768, 1024 };
+    const groups = [_]usize{ 0, 4, 8, 16, 24, 32, 48, 64, 128, 256, 512 };
+    for (dims) |d| {
+        for (groups) |g| {
+            const want_group = kernel_contracts.DequantCompFp4.groupFits(d, g);
+            try testing.expectEqual(want_group, kernels.dequantCompFp4GroupFits(d, g));
+            try testing.expectEqual(want_group, kernel_contracts.DequantCompFp4.fits(d, g, qat_mod.packMode(.fp4_ue8m0)));
+            try testing.expectEqual(want_group, kernel_contracts.DequantCompFp4.fits(d, g, qat_mod.packMode(.fp4_e4m3)));
+            try testing.expect(!kernel_contracts.DequantCompFp4.fits(d, g, qat_mod.packMode(.sym_i8)));
+            try testing.expect(!kernel_contracts.DequantCompFp4.fits(d, g, 0));
+            try testing.expect(!kernel_contracts.DequantCompFp4.fits(d, g, -1));
+        }
+    }
+    // Previously accepted by `d % 32 == 0` despite metallib restricting `D` to `{256, 512}`.
+    try testing.expect(!kernels.dequantCompFp4GroupFits(64, 16));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(128, 16));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(384, 32));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(1024, 32));
+    try testing.expect(kernels.dequantCompFp4GroupFits(256, 8));
+    try testing.expect(kernels.dequantCompFp4GroupFits(256, 16));
+    try testing.expect(kernels.dequantCompFp4GroupFits(256, 32));
+    try testing.expect(kernels.dequantCompFp4GroupFits(256, 256));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(256, 512));
+
+    // Runtime launcher fails closed with error.TensorShape on out-of-contract D, G, or mode.
+    var sc = Scope.plain(testing.allocator, mlx.engine.stream());
+    defer sc.deinit();
+    try expectError(error.TensorShape, kernels.dequantCompFp4(&sc, sc_mod.none, sc_mod.none, 128, 16, .fp4_ue8m0, .bfloat16));
+    try expectError(error.TensorShape, kernels.dequantCompFp4(&sc, sc_mod.none, sc_mod.none, 512, 24, .fp4_ue8m0, .bfloat16));
+    try expectError(error.TensorShape, kernels.dequantCompFp4(&sc, sc_mod.none, sc_mod.none, 512, 16, .sym_i8, .bfloat16));
+    try expectError(error.TensorShape, kernels.dequantCompFp4(&sc, sc_mod.none, sc_mod.none, 512, 16, .fp8_ue8m0, .bfloat16));
 }
 
 test "dsv41 indexNax wide & gather: matches indexScoresPackedNax/GatherNax scores and top-k picks across edge shapes" {

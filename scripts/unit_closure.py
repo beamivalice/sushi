@@ -174,7 +174,7 @@ def _allow_gen_metallib(path):
         return True
     if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/trellis/sources/")):
         return True
-    if re.match(r"^src/[^/]+/(metallib|msl|.*_msl)\.zig$", path):
+    if re.match(r"^src/[^/]+/(metallib|msl|.*_msl|kernel_contracts)\.zig$", path):
         return True
     return False
 
@@ -1219,8 +1219,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 74,
-        "target_note": "<= 74 files (zero-host MSL + trellis/sources)",
+        "max_files": 75,
+        "target_note": "<= 75 files (zero-host MSL + kernel_contracts + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",

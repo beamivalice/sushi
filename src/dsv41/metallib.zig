@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 const msl = @import("msl.zig");
 const metal_def = @import("../kernels/msl/metal_def.zig");
 const hck = @import("../kernels/msl/hc.zig");
@@ -237,7 +238,8 @@ fn dequantCompFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
     const d = findIntTarg(targs, "D") orelse return false;
     const g = findIntTarg(targs, "G") orelse return false;
     const mode = findIntTarg(targs, "MODE") orelse return false;
-    return (d == 256 or d == 512) and (g == 8 or g == 16 or (g >= 32 and @rem(g, 32) == 0)) and @rem(d, g) == 0 and (mode == 1 or mode == 2);
+    if (d <= 0 or g <= 0) return false;
+    return kernel_contracts.DequantCompFp4.fits(@intCast(d), @intCast(g), mode);
 }
 
 fn attnDecNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
