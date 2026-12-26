@@ -42,8 +42,6 @@ pub const Sigs = struct {
     pub const billing_transferHeadroomLiveNow = fn (*const ModelConfig) u64;
     pub const billing_transferBytesAdd = fn (u64) void;
     pub const billing_transferBytesSub = fn (u64) void;
-    pub const billing_priceAblation = fn (bool) bool;
-    pub const billing_setPricingAblation = fn (bool) void;
     pub const billing_getEffectiveContextLength = fn (*const ModelConfig) u32;
     pub const billing_admissionCommitBytes = fn (*const ModelConfig, usize, u32, u64, u32, billing_ledger.WarmPrefix) u64;
     pub const billing_walkStrideBase = fn (*const ModelConfig, usize, bool) usize;
@@ -55,7 +53,7 @@ pub const Sigs = struct {
     pub const billing_warmPlan = fn (*const ModelConfig) WarmPlan;
 
     pub const static_bill_kvRefusal = fn ([]u8, *const ModelConfig, kv_quant_config.KVQuantConfig) anyerror!?[]const u8;
-    pub const static_bill_check = fn (*const ModelConfig, usize, u32, ?*const media_types.DeferredMedia) billing_types.StaticCheck;
+    pub const static_bill_check = fn (*const ModelConfig, usize, u32, ?*const media_types.DeferredMedia, bool) billing_types.StaticCheck;
     pub const static_bill_offLedgerMediaFault = fn (*const ModelConfig, *const media_types.DeferredMedia) ?media_types.MediaFault;
     pub const static_bill_sealContext = fn (*const ModelConfig, u64, billing_ledger.RequestTerms) billing_types.SealContext;
     pub const static_bill_sealFloorBytes = fn (*const ModelConfig, u64, u64, billing_ledger.RequestTerms, u32) u64;
@@ -97,12 +95,6 @@ pub fn billingTransferBytesAdd(bytes: u64) void {
 pub fn billingTransferBytesSub(bytes: u64) void {
     return call("billing_transferBytesSub", .{bytes});
 }
-pub fn billingPriceAblation(ablated: bool) bool {
-    return call("billing_priceAblation", .{ablated});
-}
-pub fn billingSetPricingAblation(prev: bool) void {
-    return call("billing_setPricingAblation", .{prev});
-}
 pub fn billingGetEffectiveContextLength(config: *const ModelConfig) u32 {
     return call("billing_getEffectiveContextLength", .{config});
 }
@@ -134,8 +126,8 @@ pub fn billingWarmPlan(config: *const ModelConfig) WarmPlan {
 pub fn staticBillKvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant_config.KVQuantConfig) anyerror!?[]const u8 {
     return call("static_bill_kvRefusal", .{ buf, config, kv });
 }
-pub fn staticBillCheck(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const media_types.DeferredMedia) billing_types.StaticCheck {
-    return call("static_bill_check", .{ config, prompt_len, max_tokens, media });
+pub fn staticBillCheck(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const media_types.DeferredMedia, ablated: bool) billing_types.StaticCheck {
+    return call("static_bill_check", .{ config, prompt_len, max_tokens, media, ablated });
 }
 pub fn staticBillOffLedgerMediaFault(config: *const ModelConfig, media: *const media_types.DeferredMedia) ?media_types.MediaFault {
     return call("static_bill_offLedgerMediaFault", .{ config, media });

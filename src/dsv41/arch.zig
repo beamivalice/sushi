@@ -633,6 +633,7 @@ pub const memory_bill = struct {
         want_vision: bool,
         mtp_on: bool,
         _: bool,
+        vision_bf16: bool,
     ) !?@import("../model_weights.zig").ResidentSplit {
         const dsv41_source = @import("dsv41_source.zig");
         const want_stages = mtp_on and dsv41_source.shipsDsparkFromCatalog(catalog);
@@ -644,7 +645,7 @@ pub const memory_bill = struct {
             want_stages,
             want_vision and !is_tp_follower,
             want_vision or config.visionEnabled(),
-            @import("../vision_common_types.zig").shared().vision_bf16,
+            vision_bf16,
             tp_plan,
         );
     }
@@ -912,6 +913,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .ledger_wide_chunk_max = bill.ledgerWideChunkMax,
     .load_ships_head = load.shipsHead,
     .neutral_chunk_width = bill.neutralChunkWidth,
+    .neutral_chunk_width_env = bill.neutralChunkWidthEnv,
     .parked_bytes = bill.parkedBytes,
     .prefill_chunk_load_line = bill.prefillChunkLoadLine,
     .request_bill = bill.requestBill,

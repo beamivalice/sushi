@@ -454,12 +454,13 @@ pub fn requestPrefillChunkNow(
     warm_capacity: u64,
     warm_will_donate: bool,
     enable_mtp: bool,
+    ablated: bool,
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
     const seq: u64 = @intCast(prompt_len);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     const available = admissionAvailableNow(config);
-    const warm = bills_policy.WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
+    const warm = bills_policy.WarmPrefix{ .ablated = ablated, .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
     const chosen = bills_ledger.requestPrefillPick(config, seq, max_tokens, kv_bits, available, unchunked_prefill, warm);
     if (chosen != pin and !unchunked_prefill and bills_ledger.perRequestPrefillChunkEnabled(config)) {
         const width: u64 = chosen;
@@ -688,6 +689,7 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
     if (config.static_ledger != null) return true;
     // `fits` reads no hot-cache credit: the pass that calls this evicts and asks again.
     return prefillAdmissionBill(config, null, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{
+        .ablated = checkpoints.ablated,
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
@@ -699,10 +701,11 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
 }
 
 /// The cold bill, live memory re-read, for the scheduler's sibling hold.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool) services_mod.MemoryBill {
-    const bill = prefillAdmissionBill(config, null, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{ .mtp_on = enable_mtp });
+pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool, ablated: bool) services_mod.MemoryBill {
+    const warm: bills_policy.WarmPrefix = .{ .ablated = ablated, .mtp_on = enable_mtp };
+    const bill = prefillAdmissionBill(config, null, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, warm);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
-    return .{ .needed = bill.needed, .available = bill.available, .commit = bills_ledger.admissionCommitBytes(config, prompt_len, max_tokens, kv_bits, bill.chunk, .{ .mtp_on = enable_mtp }), .held = bill.needed -| bills_policy.billMargin(config) };
+    return .{ .needed = bill.needed, .available = bill.available, .commit = bills_ledger.admissionCommitBytes(config, prompt_len, max_tokens, kv_bits, bill.chunk, warm), .held = bill.needed -| bills_policy.billMargin(config) };
 }
 
 /// The inference thread's refusal, quoting the numbers it compared.
@@ -710,6 +713,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, model: ?*model_re
     if (config.static_ledger != null) return null;
     // The same warm inputs the probe was refused on, the checkout decision included.
     const warm = bills_policy.WarmPrefix{
+        .ablated = checkpoints.ablated,
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,

@@ -166,7 +166,7 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
 
 /// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.
 pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
-    const total = @import("../status.zig").getTotalMemBytes();
+    const total = config.host_total_mem_bytes orelse @import("../status.zig").getTotalMemBytes();
     const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
         config.expert_memory_budget_tenths
     else
@@ -176,7 +176,7 @@ pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
 }
 
 pub fn engramPolicy(config: *const model_mod.ModelConfig) engram.HostPolicy {
-    return .{ .headroom = engramHeadroomBytes(config), .options = config.engramOptions() };
+    return .{ .headroom = engramHeadroomBytes(config), .options = config.engramOptions(), .total_mem = config.host_total_mem_bytes };
 }
 
 /// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
@@ -333,7 +333,7 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const slots = @min(config.max_concurrent, @import("dsv41_store.zig").joinedSlotsCap(), row_cap);
     if (slots < 2) return peak;
     // Plain peers bring no extra pool reservation and may already be near the load's context limit.
-    const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;
+    const context = if (config.static_ledger) |l| l.servedContext() else 0;
     const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
     var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
     seqs[0] = end;
@@ -462,6 +462,14 @@ pub fn slotRing(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
 pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
     const sr = @import("../settings_resolve.zig");
     return switch (sr.chunkBounds(config)) {
+        .bounds => |b| if (b.max_given) @min(b.max, dsv41_config.widest_chunk) else config.prefillStartWidth(),
+        .refused => config.prefillStartWidth(),
+    };
+}
+
+pub fn neutralChunkWidthEnv(config: *const model_mod.ModelConfig, chunk_max: ?u32, chunk_min: ?u32) ?u32 {
+    const sr = @import("../settings_resolve.zig");
+    return switch (sr.chunkBoundsWith(config, .{ .prefill_chunk_max = chunk_max, .prefill_chunk_min = chunk_min })) {
         .bounds => |b| if (b.max_given) @min(b.max, dsv41_config.widest_chunk) else config.prefillStartWidth(),
         .refused => config.prefillStartWidth(),
     };

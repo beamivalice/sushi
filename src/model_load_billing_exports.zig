@@ -299,12 +299,6 @@ pub const fns = struct {
             cur = bills_policy.transferBytes().cmpxchgWeak(cur, next, .acq_rel, .acquire) orelse return;
         }
     }
-    pub fn billing_priceAblation(ablated: bool) bool {
-        return bills_policy.priceAblation(ablated);
-    }
-    pub fn billing_setPricingAblation(prev: bool) void {
-        return bills_policy.setPricingAblation(prev);
-    }
     pub fn billing_getEffectiveContextLength(config: *const ModelConfig) u32 {
         return bills_ledger.getEffectiveContextLength(config);
     }
@@ -356,8 +350,8 @@ pub const fns = struct {
     pub fn static_bill_kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant_config.KVQuantConfig) anyerror!?[]const u8 {
         return static_bill.kvRefusalImpl(buf, config, kv);
     }
-    pub fn static_bill_check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) billing_types.StaticCheck {
-        return static_bill.checkImpl(config, prompt_len, max_tokens, media);
+    pub fn static_bill_check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, ablated: bool) billing_types.StaticCheck {
+        return static_bill.checkImpl(config, prompt_len, max_tokens, media, ablated);
     }
     pub fn static_bill_offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
         return static_bill.offLedgerMediaFaultImpl(config, media);
@@ -374,8 +368,8 @@ pub const fns = struct {
     pub fn static_bill_propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) anyerror!?[]u8 {
         return static_bill.propsJsonImpl(allocator, config);
     }
-    pub fn static_bill_holdBillProtecting(config: *const ModelConfig, model: ?*const LoadedModel, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, protect_ids: []const u64) ?state.services_mod.MemoryBill {
-        return static_bill.holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids);
+    pub fn static_bill_holdBillProtecting(config: *const ModelConfig, model: ?*const LoadedModel, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia, protect_ids: []const u64, ablated: bool) ?state.services_mod.MemoryBill {
+        return static_bill.holdBillProtectingImpl(config, model, prompt_len, max_tokens, media, protect_ids, ablated);
     }
 
     pub fn kld_parseBudgetFlag(kind: mlb_kld_call.KldBudgetFlagKind, raw: []const u8) anyerror!mlb_kld_call.KldBudgetParseResult {

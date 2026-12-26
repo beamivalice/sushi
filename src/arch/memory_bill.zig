@@ -111,10 +111,11 @@ pub fn catalogResidentSplit(
     want_vision: bool,
     mtp_on: bool,
     engine: bool,
+    vision_bf16: bool,
 ) !?model_weights.ResidentSplit {
     const tag = arch_config.tagOf(config) orelse return null;
     if (vtable.get(tag).memory_bill.catalog_resident_split) |f| {
-        return try f(allocator, catalog, config, streamed, want_vision, mtp_on, engine).unwrap();
+        return try f(allocator, catalog, config, streamed, want_vision, mtp_on, engine, vision_bf16).unwrap();
     }
     return null;
 }

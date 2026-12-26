@@ -87,7 +87,7 @@ pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before,
         try bills.refuseStaticChunkBeforePlans(config, r);
         const prev_ledger = xfm.config.static_ledger;
         if (config.static_ledger) |l| {
-            l.open_room = r;
+            l.setOpenRoom(r);
             xfm.config.static_ledger = l;
         }
         defer xfm.config.static_ledger = prev_ledger;

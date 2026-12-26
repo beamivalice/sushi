@@ -1748,3 +1748,131 @@ test "billing ledger: decide waits on pending media release and Reservation.give
         try testing.expectEqual(@as(u64, 500), l.committed());
     }
 }
+
+test "memory-bill: static-ledger compute honors explicit vision_bf16 and BillingEnv under poisoned globals" {
+    if (comptime !@hasField(arch_registry.Tag, "qwen4")) return error.SkipZigTest;
+    const vision_common = @import("vision_common_types.zig");
+    const trunk_mod = @import("trunk.zig");
+    const kv_quant = @import("kv_quant.zig");
+    const settings_resolve = @import("settings_resolve.zig");
+    const status = @import("status.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createStaticLedgerFixture(a, io, tmp.dir);
+    // Replace shard + index with a 2D BF16 vision linear matrix (`model.visual.blocks.0.attn.qkv.weight`)
+    // plus an MTP tensor so `vision_bf16`, `mtp_flag`, and `mtp_head_kv_quant` all visibly change the bill.
+    const trunk_bytes: usize = 16 * MiB;
+    const gu_bytes: usize = 4 * 128 * 128 * 2;
+    const dn_bytes: usize = 4 * 128 * 64 * 2;
+    const vis_patch_bytes: usize = 64 * 1024;
+    const vis_2d_bytes: usize = 1024 * 1024 * 2; // 2 MiB BF16 -> ~1 MiB quantized when vision_bf16=false
+    const mtp_bytes: usize = 2 * MiB;
+    const o0: usize = 0;
+    const o1: usize = o0 + trunk_bytes;
+    const o2: usize = o1 + gu_bytes;
+    const o3: usize = o2 + dn_bytes;
+    const o4: usize = o3 + gu_bytes;
+    const o5: usize = o4 + dn_bytes;
+    const o6: usize = o5 + vis_patch_bytes;
+    const o7: usize = o6 + vis_2d_bytes;
+    const o8: usize = o7 + mtp_bytes;
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "{{" ++
+            "\"model.language_model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.0.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,128],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.0.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,64],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.1.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,128],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.language_model.layers.1.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[4,128,64],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.visual.patch_embed.proj.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"model.visual.blocks.0.attn.qkv.weight\":{{\"dtype\":\"BF16\",\"shape\":[1024,1024],\"data_offsets\":[{d},{d}]}}," ++
+            "\"language_model.mtp.layers.0.fc.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}" ++
+            "}}",
+        .{ trunk_bytes / 2, o0, o1, o1, o2, o2, o3, o3, o4, o4, o5, vis_patch_bytes / 2, o5, o6, o6, o7, mtp_bytes / 2, o7, o8 },
+    );
+    defer a.free(hdr);
+    try writeSyntheticSafetensors(a, io, tmp.dir, "model-00001-of-00001.safetensors", hdr, o8);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{
+        \\  "weight_map": {
+        \\    "model.language_model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+        \\    "model.language_model.layers.0.mlp.experts.gate_up_proj": "model-00001-of-00001.safetensors",
+        \\    "model.language_model.layers.0.mlp.experts.down_proj": "model-00001-of-00001.safetensors",
+        \\    "model.language_model.layers.1.mlp.experts.gate_up_proj": "model-00001-of-00001.safetensors",
+        \\    "model.language_model.layers.1.mlp.experts.down_proj": "model-00001-of-00001.safetensors",
+        \\    "model.visual.patch_embed.proj.weight": "model-00001-of-00001.safetensors",
+        \\    "model.visual.blocks.0.attn.qkv.weight": "model-00001-of-00001.safetensors",
+        \\    "language_model.mtp.layers.0.fc.weight": "model-00001-of-00001.safetensors"
+        \\  }
+        \\}
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const mac = MachineProfile.fromSynthetic("applegpu_g17d", 128 * GiB, 96 * GiB, 96 * GiB);
+
+    // Explicit vision_bf16 must change resident vision bytes purely via opts (not process globals).
+    var clean_q8 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic_flag = false, .vision_bf16 = false, .mtp_flag = true, .mtp_head_kv_quant = false }, mac);
+    defer clean_q8.deinit(a);
+    var clean_bf16 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic_flag = false, .vision_bf16 = true, .mtp_flag = true, .mtp_head_kv_quant = true, .kv_quant_flag = kv_quant.KVQuantConfig.affine(4) }, mac);
+    defer clean_bf16.deinit(a);
+    try testing.expect(clean_bf16.weights_vision_bytes > clean_q8.weights_vision_bytes);
+    try testing.expect(clean_bf16.kv_bytes_per_token < clean_q8.kv_bytes_per_token);
+
+    // Poison process globals opposite to opts and confirm bit-identical results with zero mutation.
+    const saved_vbf16 = vision_common.shared().vision_bf16;
+    const saved_mtp_kv = trunk_mod.Trunk.mtpHeadKvQuantFlag().*;
+    const saved_mtp = server_state.shared().configured_mtp;
+    const saved_kv = server_state.shared().configured_kv_quant;
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    const saved_cmax = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_cmin = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_margin = bills_machine.billMarginOverride().*;
+    const saved_total = status.shared().total_mem_override;
+    defer {
+        vision_common.shared().vision_bf16 = saved_vbf16;
+        trunk_mod.Trunk.mtpHeadKvQuantFlag().* = saved_mtp_kv;
+        server_state.shared().configured_mtp = saved_mtp;
+        server_state.shared().configured_kv_quant = saved_kv;
+        server_state.shared().server_config.max_context_size = saved_ctx;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_cmax;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_cmin;
+        bills_machine.billMarginOverride().* = saved_margin;
+        status.shared().total_mem_override = saved_total;
+    }
+
+    vision_common.shared().vision_bf16 = true;
+    trunk_mod.Trunk.mtpHeadKvQuantFlag().* = true;
+    server_state.shared().configured_mtp = false;
+    server_state.shared().configured_kv_quant = kv_quant.KVQuantConfig.affine(4);
+    server_state.shared().server_config.max_context_size = 2048;
+    settings_resolve.shared().launch.prefill_chunk_max = 512;
+    settings_resolve.shared().launch.prefill_chunk_min = 512;
+    bills_machine.billMarginOverride().* = 777 * MiB;
+    status.shared().total_mem_override = 512 * GiB;
+
+    var dirty_q8 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic_flag = false, .vision_bf16 = false, .mtp_flag = true, .mtp_head_kv_quant = false }, mac);
+    defer dirty_q8.deinit(a);
+    try testing.expectEqual(clean_q8.weights_vision_bytes, dirty_q8.weights_vision_bytes);
+    try testing.expectEqual(clean_q8.kv_bytes_per_token, dirty_q8.kv_bytes_per_token);
+    try testing.expectEqual(clean_q8.admitted_chunk_rows, dirty_q8.admitted_chunk_rows);
+    try testing.expectEqual(clean_q8.effective_context_tokens, dirty_q8.effective_context_tokens);
+    try testing.expectEqual(clean_q8.model_bill_bytes, dirty_q8.model_bill_bytes);
+    try testing.expectEqual(clean_q8.total_need_bytes, dirty_q8.total_need_bytes);
+    try testing.expectEqual(true, vision_common.shared().vision_bf16);
+    try testing.expectEqual(true, trunk_mod.Trunk.mtpHeadKvQuantFlag().*);
+    try testing.expectEqual(@as(?bool, false), server_state.shared().configured_mtp);
+    try testing.expectEqual(@as(?u64, 512 * GiB), status.shared().total_mem_override);
+
+    vision_common.shared().vision_bf16 = false;
+    trunk_mod.Trunk.mtpHeadKvQuantFlag().* = false;
+    server_state.shared().configured_mtp = false;
+    var dirty_bf16 = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = true, .vision_dynamic_flag = false, .vision_bf16 = true, .mtp_flag = true, .mtp_head_kv_quant = true, .kv_quant_flag = kv_quant.KVQuantConfig.affine(4) }, mac);
+    defer dirty_bf16.deinit(a);
+    try testing.expectEqual(clean_bf16.weights_vision_bytes, dirty_bf16.weights_vision_bytes);
+    try testing.expectEqual(clean_bf16.kv_bytes_per_token, dirty_bf16.kv_bytes_per_token);
+    try testing.expectEqual(clean_bf16.model_bill_bytes, dirty_bf16.model_bill_bytes);
+    try testing.expectEqual(clean_bf16.total_need_bytes, dirty_bf16.total_need_bytes);
+}

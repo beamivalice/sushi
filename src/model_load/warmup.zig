@@ -196,7 +196,7 @@ pub fn prefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, cfg: *const ModelCon
         return;
     };
     // A wider forward than admission would run allocates outside the load's memory bill.
-    const rows = @max(1, @min(asked, pick(cfg, asked + 1, 1, &xfm.cache.config, false, 0, 0, false, false)));
+    const rows = @max(1, @min(asked, pick(cfg, asked + 1, 1, &xfm.cache.config, false, 0, 0, false, false, false)));
     var arms: [16]?bool = @splat(null);
     const n_arms = if (std.c.getenv("SUSHI_PREFILL_UBENCH_ARMS")) |r| settings.parseUbenchArms(std.mem.sliceTo(r, 0), &arms) else 1;
     const decoded_lever = if (std.c.getenv("SUSHI_PREFILL_UBENCH_LEVER")) |l| std.mem.eql(u8, std.mem.sliceTo(l, 0), "decoded") else false;

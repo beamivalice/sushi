@@ -485,7 +485,17 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
     return indexedResidentSplitFromCatalogImpl(catalog, streaming, mtp_on, engine);
 }
 
+/// Pure `vision_bf16`-explicit variant of `indexedResidentSplitFromCatalog` (zero process-global reads).
+pub fn indexedResidentSplitFromCatalogWithVisionBf16(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool, vision_bf16: bool) !ResidentSplit {
+    if (comptime unit_split.call_trunk_kld_extern) return trunk_kld_call.weightsIndexedResidentSplitFromCatalogWithVisionBf16(catalog, streaming, mtp_on, engine, vision_bf16);
+    return indexedResidentSplitFromCatalogWithVisionBf16Impl(catalog, streaming, mtp_on, engine, vision_bf16);
+}
+
 pub fn indexedResidentSplitFromCatalogImpl(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) anyerror!ResidentSplit {
+    return indexedResidentSplitFromCatalogWithVisionBf16Impl(catalog, streaming, mtp_on, engine, @import("vision_common_types.zig").shared().vision_bf16);
+}
+
+pub fn indexedResidentSplitFromCatalogWithVisionBf16Impl(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool, vision_bf16: bool) anyerror!ResidentSplit {
     if (!catalog.has_index) return error.InvalidSafetensorsIndex;
     if (!catalog.uses_index) return error.NoWeightFiles;
     var total: u64 = 0;
@@ -511,7 +521,7 @@ pub fn indexedResidentSplitFromCatalogImpl(catalog: *const CheckpointCatalog, st
             size += expert_quant.rateGroupMetaBytes(classified.canonical, entry.shape[0]);
         }
         // A tower its arch requantizes at load (`media.quantGroupAtLoad`) is billed as the codes.
-        if (classified.role == .vision and !@import("vision_common_types.zig").shared().vision_bf16 and entry.ndim == 2) {
+        if (classified.role == .vision and !vision_bf16 and entry.ndim == 2) {
             const dims = [2]u64{ entry.shape[0], entry.shape[1] };
             if (towerQuantGroupAtLoad(classified.canonical, entry.wire_dtype == .bf16, &dims)) |group|
                 size = @import("vision_common_types.zig").quantizedHeldBytes(dims[0], dims[1], group, engine);

@@ -1188,7 +1188,26 @@ fn buildMemoryBill(comptime Mod: type) vtable.MemoryBillVTable {
         .has_mtp_tensors_for_config = if (@hasDecl(MB, "hasMtpTensorsForConfig")) &MB.hasMtpTensorsForConfig else null,
         .has_mtp_tensors = if (@hasDecl(MB, "hasMtpTensors")) &MB.hasMtpTensors else null,
         .disable_drafter = if (@hasDecl(MB, "disableDrafter")) &MB.disableDrafter else null,
-        .catalog_resident_split = if (@hasDecl(MB, "catalogResidentSplit")) adapt(*const fn (std.mem.Allocator, *const catalog_mod.CheckpointCatalog, *const ModelConfig, bool, bool, bool, bool) err_name.Result(?model_weights.ResidentSplit), MB.catalogResidentSplit) else null,
+        .catalog_resident_split = if (@hasDecl(MB, "catalogResidentSplit")) &struct {
+            fn call(
+                allocator: std.mem.Allocator,
+                catalog: *const catalog_mod.CheckpointCatalog,
+                config: *const ModelConfig,
+                streamed: bool,
+                want_vision: bool,
+                mtp_on: bool,
+                engine: bool,
+                vision_bf16: bool,
+            ) err_name.Result(?model_weights.ResidentSplit) {
+                const param_count = @typeInfo(@TypeOf(MB.catalogResidentSplit)).@"fn".param_types.len;
+                comptime std.debug.assert(param_count == 7 or param_count == 8);
+                const res = if (comptime param_count == 8)
+                    MB.catalogResidentSplit(allocator, catalog, config, streamed, want_vision, mtp_on, engine, vision_bf16)
+                else
+                    MB.catalogResidentSplit(allocator, catalog, config, streamed, want_vision, mtp_on, engine);
+                return err_name.Result(?model_weights.ResidentSplit).from(res);
+            }
+        }.call else null,
         .parse_flag = if (has_opt and @hasDecl(MB, "parseFlag")) &struct {
             fn call(box: *handles.OptionStateBox, args: []const []const u8, i: *usize) ?config_types.FlagParseResult {
                 return MB.parseFlag(box.ensure(MB.OptionState), args, i);

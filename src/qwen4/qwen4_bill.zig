@@ -91,6 +91,11 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     return ledgerTermsWithCore(config, kv_bits, chunk, null, null);
 }
 
+/// Pure `TermsEnv` variant of `ledgerTerms` (zero process global reads for MTP/head-KV-quant/context).
+pub fn ledgerTermsEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, tenv: ledger.TermsEnv) ?ledger.RequestTerms {
+    return ledgerTermsWithCoreEnv(config, kv_bits, chunk, null, null, tenv);
+}
+
 fn kvOffloadEffective(config: *const model_mod.ModelConfig) bool {
     return config.kv_offload_active;
 }
@@ -127,15 +132,19 @@ fn qsaStateBytesForLayers(config: *const model_mod.ModelConfig, layers: u64) u64
 /// + decode thought point) at `<= reach`:
 ///   sum_{j=1..m} j*stride + 2*reach = (m*stride)*(m+1)/2 + 2*reach <= reach * (M + 5) / 2.
 /// For `M == 0` (`window < stride`), only the 2 tail checkpoints can exist -> `2`.
-fn unlimitedLoopCpKvCap(config: *const model_mod.ModelConfig, stride: u64) u64 {
+fn unlimitedLoopCpKvCap(config: *const model_mod.ModelConfig, stride: u64, tenv: ?ledger.TermsEnv) u64 {
     std.debug.assert(stride > 0);
-    const grid_cps = effectiveLoopCheckpointTokens(config) / stride;
+    const grid_cps = effectiveLoopCheckpointTokens(config, tenv) / stride;
     if (grid_cps == 0) return 2;
     return divCeilSat(grid_cps +| 5, 2);
 }
 
 pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, core_start: ?u32, core_end: ?u32) ?ledger.RequestTerms {
-    if (kvOffloadEffective(config) and pageGeometryFor(config, slabBits(kv_bits)).offloaded_layers > 0) return ledgerTermsOffloaded(config, kv_bits, chunk, core_start, core_end);
+    return ledgerTermsWithCoreEnv(config, kv_bits, chunk, core_start, core_end, null);
+}
+
+fn ledgerTermsWithCoreEnv(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, core_start: ?u32, core_end: ?u32, tenv: ?ledger.TermsEnv) ?ledger.RequestTerms {
+    if (kvOffloadEffective(config) and pageGeometryFor(config, slabBits(kv_bits)).offloaded_layers > 0) return ledgerTermsOffloadedEnv(config, kv_bits, chunk, core_start, core_end, tenv);
     const base_attn_layers: u64 = config.attnCacheLayerCount();
     const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
     const loop_extra = loopExtraLayerCounts(config, core_start, core_end);
@@ -159,8 +168,12 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
         0;
     const trunk_qsa = base_trunk_qsa +| extra_trunk_qsa;
 
-    const has_mtp = bills_policy.mtpHeadDefaultOn(config);
-    const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
+    const has_mtp = if (tenv) |e|
+        bills_policy.mtpHeadDefaultOnEnv(config, .{ .mtp_flag = e.mtp_flag })
+    else
+        bills_policy.mtpHeadDefaultOn(config);
+    const head_kv_quant = if (tenv) |e| e.mtp_head_kv_quant else qwen4_common.mtpHeadKvQuantEnabled();
+    const head_bits: u64 = if (has_mtp and head_kv_quant) kv_bits else 16;
     const head_kv = if (has_mtp and base_attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / base_attn_layers, head_bits) else 0;
     const head_qsa = if (has_mtp and base_attn_layers > 0) qsaStateBytesForLayers(config, 1) else 0;
 
@@ -197,7 +210,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     else
         stride;
     const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride);
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride, tenv);
     // Packed extra-pass QSA K/V in each retained `SSMCheckpoint` holds `[0..cp.pos)` rows (triangular-bounded
     // across stride captures in `unlimited_cp` mode, `cp_max` when bounded), plus stacked extra-pass QSA pooled
     // history on the latest checkpoint (`extra_qsa_hist_rate`).
@@ -292,9 +305,13 @@ pub fn headStatePerToken(config: *const model_mod.ModelConfig) ?u64 {
     return bills_policy.statePerTokenBilled(config) / n;
 }
 
-fn effectiveLoopCheckpointTokens(config: *const model_mod.ModelConfig) u64 {
-    const win = bills_ledger.ledgerWindow(config);
-    const manual = @import("../model_settings.zig").contextPick(bills_server_state.shared().server_config.max_context_size, config.overrides.ctx).value;
+fn effectiveLoopCheckpointTokens(config: *const model_mod.ModelConfig, tenv: ?ledger.TermsEnv) u64 {
+    const win = if (tenv) |e|
+        bills_ledger.ledgerWindowEnv(config, .{ .ctx_size = e.ctx_size })
+    else
+        bills_ledger.ledgerWindow(config);
+    const flag_ctx: u32 = if (tenv) |e| e.ctx_size else bills_server_state.shared().server_config.max_context_size;
+    const manual = @import("../model_settings.zig").contextPick(flag_ctx, config.overrides.ctx).value;
     if (manual > 0) return if (win > 0) @min(manual, win) else manual;
     if (config.pinned_context > 0) return if (win > 0) @min(config.pinned_context, win) else config.pinned_context;
     return if (win > 0) win else config.max_position_embeddings;
@@ -320,7 +337,7 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.War
     if (loop_extra.attn > 0) {
         const base_attn_layers = config.attnCacheLayerCount();
         if (base_attn_layers > 0) {
-            const eff_tokens = effectiveLoopCheckpointTokens(config);
+            const eff_tokens = effectiveLoopCheckpointTokens(config, null);
             const kv_bits = bills_policy.defaultKvBits(config);
             const extra_kv_per_tok = bills_policy.kvBytesPerTokenAtBits((config.kvBytesPerToken() / base_attn_layers) *| loop_extra.attn, kv_bits);
             const extra_qsa_hist_per_tok = qsaHistoryBytesForLayers(config, loop_extra.attn);
@@ -575,10 +592,21 @@ pub fn ledgerTermsOffloaded(
     core_start: ?u32,
     core_end: ?u32,
 ) ?ledger.RequestTerms {
+    return ledgerTermsOffloadedEnv(config, kv_bits, chunk, core_start, core_end, null);
+}
+
+fn ledgerTermsOffloadedEnv(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+    core_start: ?u32,
+    core_end: ?u32,
+    tenv: ?ledger.TermsEnv,
+) ?ledger.RequestTerms {
     if (pageGeometryFor(config, slabBits(kv_bits)).offloaded_layers == 0) {
         var fallback_cfg = config.*;
         fallback_cfg.kv_offload_active = false;
-        return ledgerTermsWithCore(&fallback_cfg, kv_bits, chunk, core_start, core_end);
+        return ledgerTermsWithCoreEnv(&fallback_cfg, kv_bits, chunk, core_start, core_end, tenv);
     }
     const base_attn_layers: u64 = config.attnCacheLayerCount();
     const base_linear_layers: u64 = @as(u64, config.num_hidden_layers) -| base_attn_layers;
@@ -594,7 +622,10 @@ pub fn ledgerTermsOffloaded(
         0;
     const trunk_qsa = base_trunk_qsa +| extra_trunk_qsa;
 
-    const has_mtp = bills_policy.mtpHeadDefaultOn(config);
+    const has_mtp = if (tenv) |e|
+        bills_policy.mtpHeadDefaultOnEnv(config, .{ .mtp_flag = e.mtp_flag })
+    else
+        bills_policy.mtpHeadDefaultOn(config);
     // Trunk QSA layers offload to SSD; MTP stays strictly RAM-only in a bounded `<= indexer_budget`
     // local window, so MTP's KV + pooled QSA bank sit in `fixed` instead of per-token `raw_rate`.
     const offloaded_layers = base_attn_layers;
@@ -630,7 +661,7 @@ pub fn ledgerTermsOffloaded(
     else
         stride;
     const unlimited_cp_rate: u64 = if (unlimited_cp) divCeilSat(per_cp, unlimited_stride) else 0;
-    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride);
+    const cp_kv_cap: u64 = if (!unlimited_cp) cp_max else unlimitedLoopCpKvCap(config, unlimited_stride, tenv);
     const extra_qsa_hist_rate: u64 = if (cp_kv_cap > 0 and loop_extra.attn > 0 and base_attn_layers > 0)
         qsaHistoryBytesForLayers(config, loop_extra.attn)
     else
@@ -673,7 +704,8 @@ pub fn ledgerTermsOffloaded(
     // in `qwen4_store.reserveFor` before dense->sparse retirement) plus the bounded local-window MTP head KV
     // and pooled QSA bank (always RAM-resident) MUST remain in `fixed`.
     const base_trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
-    const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
+    const head_kv_quant = if (tenv) |e| e.mtp_head_kv_quant else qwen4_common.mtpHeadKvQuantEnabled();
+    const head_bits: u64 = if (has_mtp and head_kv_quant) kv_bits else 16;
     const head_kv: u64 = if (has_mtp and base_attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / base_attn_layers, head_bits) else 0;
     const dense_cap: u64 = if (config.indexer_budget > 0)
         std.mem.alignForward(u64, @as(u64, config.indexer_budget) +| @max(config.indexer_compress_ratio, 1), kv_cache.KVCache.chunk_step)

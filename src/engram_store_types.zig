@@ -332,8 +332,10 @@ pub const Options = struct {
 pub const HostPolicy = struct {
     headroom: u64,
     options: Options,
+    total_mem: ?u64 = null,
 
     pub fn forLoad(self: HostPolicy, e: Geometry, available: u64) HostPlan {
+        if (self.total_mem) |total| return hostPlanForTotalMem(e, total, self.options.pins);
         return hostPlanForLoadWith(e, self.headroom, available, self.options.pins);
     }
 };

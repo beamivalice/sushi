@@ -804,7 +804,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain,  null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, @intFromPtr(slot_c), false, &.{}, .whole);
         arch_sched.restoreEnd(slot_c, xfm);
 
         try testing.expectEqual(point1, lookup.matched);
@@ -910,7 +910,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         try static_bill.admit(slot_b);
         const target = arch_sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
         const r_b = slot_b.request.?.as(.dsv41, dsv41_model.Request).?;
-        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{},  null, @intFromPtr(slot_b), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{}, null, @intFromPtr(slot_b), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_b.cache.step == res.matched);
         arch_sched.restoreEnd(slot_b, xfm);
         try testing.expect(slot_b.cache.step > 0);
@@ -940,7 +940,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
         const r_c = slot_c.request.?.as(.dsv41, dsv41_model.Request).?;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, @intFromPtr(slot_c), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched and slot_c.moe_seq_offset == res.matched);
 
         mlx.fault.arm(1);
@@ -1066,7 +1066,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         }
         try static_bill.admit(slot_m);
         const target = arch_sched.restoreTarget(slot_m, xfm) orelse return error.TestUnexpectedResult;
-        const res = try hc.lookupImpl(&slot_m.cache, &slot_m.moe_seq_offset, target.rec, xfm.s, slot_m.full_prompt, slot_m.has_tools, 0, null, &.{},  null, @intFromPtr(slot_m), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_m.cache, &slot_m.moe_seq_offset, target.rec, xfm.s, slot_m.full_prompt, slot_m.has_tools, 0, null, &.{}, null, @intFromPtr(slot_m), false, &.{}, .whole);
         try testing.expectEqual(@as(usize, 0), res.matched);
         try testing.expectEqual(@as(usize, 0), slot_m.cache.step);
         arch_sched.restoreEnd(slot_m, xfm);
@@ -1087,7 +1087,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         }
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, @intFromPtr(slot_c), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
 
         mlx.fault.arm(1);
@@ -1160,7 +1160,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     mlx.fault.disarm();
     try testing.expect(fired_target);
     try testing.expect(!mlx.errorPending());
-    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{},  null, @intFromPtr(slot_c), false, &.{}, .whole);
+    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, @intFromPtr(slot_c), false, &.{}, .whole);
     try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
 
     const held_before = dsv41_store.heldBytes(&m.dec_state.?);
@@ -1559,24 +1559,19 @@ test "ablation admission reserves extra workspace on the static ledger only for 
     const t = std.testing;
     const ledger_m = @import("../billing/ledger.zig");
     const cfg_mod = @import("dsv41_config.zig");
-    const policy = @import("../billing/policy.zig");
     var l: ledger_m.Ledger = .{};
     defer l.letGo();
     l.terms = .{ .per_token = 128 };
     var cfg = @import("../model.zig").ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = 512, .static_ledger = &l };
     cfg.setOwnConfig(try cfg_mod.releaseStqForTest());
-    const prev = policy.priceAblation(false);
-    defer policy.setPricingAblation(prev);
-    const plain = static_bill.reservation(&cfg, 512, 64, null);
+    const plain = static_bill.reservationWithAblation(&cfg, 512, 64, null, false);
     try t.expectEqual(@as(u64, 0), plain.projection);
-    _ = policy.priceAblation(true);
-    const selected = static_bill.reservation(&cfg, 512, 64, null);
+    const selected = static_bill.reservationWithAblation(&cfg, 512, 64, null, true);
     try t.expect(selected.projection > 0 and selected.projection < std.math.maxInt(u64));
     try t.expectEqual(plain.state() + selected.projection, selected.state());
     l.setBudget(selected.state() - 1);
-    try t.expect(static_bill.check(&cfg, 512, 64, null) == .refused);
-    _ = policy.priceAblation(false);
-    try t.expect(static_bill.check(&cfg, 512, 64, null) == .proceed);
+    try t.expect(static_bill.checkWithAblation(&cfg, 512, 64, null, true) == .refused);
+    try t.expect(static_bill.checkWithAblation(&cfg, 512, 64, null, false) == .proceed);
 }
 
 test "a tower config without a vision block reserves the pixel-cap image, not a token budget it does not have" {

@@ -1056,26 +1056,19 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
-        const pricing = if (comptime split.call_model_load_billing_extern)
-            mlb_call.billingPriceAblation(@import("arch/handle.zig").requestAblated(&s.request))
-        else
-            @import("module_root").model_load_billing_backend.billing_policy.priceAblation(@import("arch/handle.zig").requestAblated(&s.request));
-        defer if (comptime split.call_model_load_billing_extern)
-            mlb_call.billingSetPricingAblation(pricing)
-        else
-            @import("module_root").model_load_billing_backend.billing_policy.setPricingAblation(pricing);
+        const ablated = @import("arch/handle.zig").requestAblated(&s.request);
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};
             defer protect.deinit(sch.allocator);
             protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch {};
             bills[i] = if (comptime split.call_model_load_billing_extern)
-                mlb_call.staticBillHoldBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items())
+                mlb_call.staticBillHoldBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items(), ablated)
             else
-                @import("module_root").model_load_billing_backend.static_bill.holdBillProtecting(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items());
+                @import("module_root").model_load_billing_backend.static_bill.holdBillProtectingWithAblation(cfg, s.model, s.full_prompt.len, s.max_tokens, s.deferred_media, protect.items(), ablated);
         } else if (numbers_fn) |f| {
             var bill: MemoryBill = undefined;
-            f(cfg, s.full_prompt.len, s.max_tokens, &s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp, &bill);
+            f(cfg, s.full_prompt.len, s.max_tokens, &s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp, ablated, &bill);
             bills[i] = bill;
         }
         if (bills[i] != null) {

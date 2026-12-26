@@ -161,11 +161,12 @@ const IdleUnloadFit = struct {
     kv_override: ?trunk.KVQuantConfig,
     unchunked_prefill: bool,
     enable_mtp: bool,
+    ablated: bool,
 
     fn unloadOne(self: *IdleUnloadFit) bool {
         const gone = self.sch.unloadLruIdleModel(if (self.model) |m| m.id else "") orelse return false;
         log.info("  prompt {d} tokens does not fit: unloaded idle model {s} ({d} MB)\n", .{ self.prompt_ids.len, gone.id, gone.bytes / (1024 * 1024) });
-        self.bill.* = bills.prefillAdmissionBill(self.config, self.model, self.prompt_ids.len, self.max_tokens, self.kv_override, self.unchunked_prefill, self.prompt_ids, .{ .mtp_on = self.enable_mtp });
+        self.bill.* = bills.prefillAdmissionBill(self.config, self.model, self.prompt_ids.len, self.max_tokens, self.kv_override, self.unchunked_prefill, self.prompt_ids, .{ .ablated = self.ablated, .mtp_on = self.enable_mtp });
         return true;
     }
 };
@@ -191,8 +192,7 @@ pub fn checkAttentionMemory(
     enable_mtp: bool,
     media: ?*const vision_queue.DeferredMedia,
 ) !bool {
-    const pricing = bills_policy.priceAblation(stream.ablation != null);
-    defer bills_policy.setPricingAblation(pricing);
+    const ablated = stream.ablation != null;
     const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
     var kv_buf: [384]u8 = undefined;
     if (try kvOverrideRefusal(&kv_buf, config, kv_override)) |msg| {
@@ -219,7 +219,7 @@ pub fn checkAttentionMemory(
             return false;
         }
     }
-    if (config.static_ledger != null) switch (static_bill.check(config, prompt_len, max_tokens, media)) {
+    if (config.static_ledger != null) switch (static_bill.checkWithAblation(config, prompt_len, max_tokens, media, ablated)) {
         .proceed => return true,
         .refused => |r| {
             const msg = try bills.memoryContextRefusalMessage(allocator, r);
@@ -257,7 +257,7 @@ pub fn checkAttentionMemory(
     }
     if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
-    var bill = bills.prefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_ids, .{ .mtp_on = enable_mtp });
+    var bill = bills.prefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_ids, .{ .ablated = ablated, .mtp_on = enable_mtp });
     bills.logAdmissionDecision(bill);
     const needed = bill.needed;
     const available = bill.available;
@@ -276,7 +276,7 @@ pub fn checkAttentionMemory(
         return true;
     }
     if (needed > available) if (server_state.shared().global_scheduler) |sch| {
-        var unloading = IdleUnloadFit{ .sch = sch, .model = model, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp };
+        var unloading = IdleUnloadFit{ .sch = sch, .model = model, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp, .ablated = ablated };
         if (bills.fitAfterUnloadingIdle(&bill, &unloading, IdleUnloadFit.unloadOne)) return true;
     };
     if (bill.needed > bill.available) if (server_state.shared().global_scheduler) |sch| {
@@ -294,7 +294,7 @@ pub fn checkAttentionMemory(
         log.warn("  prompt {d} tokens needs {f} (KV+working+margin) at prefill chunk {d}, {f} available + {f} reclaimable of {f} resident hot cache — rejecting\n", .{
             prompt_len, bills_refusal.Mem.need(bill.needed, u), bill.chunk, bills_refusal.Mem.have(bill.available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(bill.evictable, u),
         });
-        const refusal = bills.requestContextRefusal(config, prompt_len, max_tokens, kv, bill, .{ .mtp_on = enable_mtp });
+        const refusal = bills.requestContextRefusal(config, prompt_len, max_tokens, kv, bill, .{ .ablated = ablated, .mtp_on = enable_mtp });
         const msg = if (refusal) |r|
             try bills.memoryContextRefusalMessage(allocator, r)
         else
@@ -307,11 +307,12 @@ pub fn checkAttentionMemory(
                     kv_override: ?trunk.KVQuantConfig,
                     unchunked_prefill: bool,
                     enable_mtp: bool,
+                    ablated: bool,
                     pub fn at(n: @This(), m: u32) u64 {
-                        return bills.prefillAdmissionBill(n.config, n.model, n.prompt_ids.len, m, n.kv_override, n.unchunked_prefill, n.prompt_ids, .{ .mtp_on = n.enable_mtp }).needed;
+                        return bills.prefillAdmissionBill(n.config, n.model, n.prompt_ids.len, m, n.kv_override, n.unchunked_prefill, n.prompt_ids, .{ .ablated = n.ablated, .mtp_on = n.enable_mtp }).needed;
                     }
                 };
-                const need: Need = .{ .config = config, .model = model, .prompt_ids = prompt_ids, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp };
+                const need: Need = .{ .config = config, .model = model, .prompt_ids = prompt_ids, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp, .ablated = ablated };
                 break :fitting bills.fittingMaxTokensBy(max_tokens, if (carries) bill.available +| bill.evictionCredit() else bill.available, need);
             }, bill, config.admissionEvictsHotCache());
         defer allocator.free(msg);

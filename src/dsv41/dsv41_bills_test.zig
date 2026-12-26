@@ -1611,7 +1611,7 @@ test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     config.max_concurrent = 4;
     var l: @import("../billing/ledger.zig").Ledger = .{};
     config.static_ledger = &l;
-    l.served_context.store(262144, .release);
+    l.sealFloor(0, 262144, 262144, 0);
     const peer_end = 262144 + dsv41_config.verify_rows;
     const seqs = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
     const hold = bills_policy.billingOf(&config).ablation_workspace.?(&config, 1, 64).?;
@@ -2040,7 +2040,7 @@ test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith co
 
     // Witness A (joined-verify): slots=2, eff_block=8 (per_slot=9), served_context=4620 -> must cover [9, 9] at [82, 4608].
     var l: @import("../billing/ledger.zig").Ledger = .{};
-    l.served_context.store(4620, .release);
+    l.sealFloor(0, 4620, 4620, 0);
     config.static_ledger = &l;
     config.max_concurrent = 2;
     config.static_prefill_chunk = 2048;
@@ -2066,7 +2066,7 @@ test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block,
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
     const c = dsv41_config.ofPtr(&config).?;
     var l: @import("../billing/ledger.zig").Ledger = .{};
-    l.served_context.store(4620, .release);
+    l.sealFloor(0, 4620, 4620, 0);
     config.static_ledger = &l;
 
     // CE-5: folded_dspark_block_size > max_block (16) is clamped to 16 in both mtpDepthCap and ablationWorkspace.
@@ -2118,7 +2118,7 @@ test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batche
     try t.expectEqual(@as(u32, 5), c.dspark.block);
 
     var l: @import("../billing/ledger.zig").Ledger = .{};
-    l.served_context.store(4620, .release);
+    l.sealFloor(0, 4620, 4620, 0);
     config.static_ledger = &l;
 
     const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);
@@ -2150,7 +2150,7 @@ test "dsv41 bill: resident NAX ablationWorkspace covers 192-row joined verify" {
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
     const c = dsv41_config.ofPtr(&config).?;
     var l: @import("../billing/ledger.zig").Ledger = .{};
-    l.served_context.store(4620, .release);
+    l.sealFloor(0, 4620, 4620, 0);
     config.static_ledger = &l;
 
     const hold = dsv41_bill.ablationWorkspace(&config, 1, 64);

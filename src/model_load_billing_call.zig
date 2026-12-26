@@ -67,7 +67,7 @@ pub const Sigs = struct {
 
     pub const static_bill_requestEnded = fn (*Slot) void;
     pub const static_bill_admitProtecting = fn (*Slot, []const u64) error{PrefillDoesNotFit}!void;
-    pub const static_bill_holdBillProtecting = fn (*const ModelConfig, ?*const LoadedModel, usize, u32, ?*const media_types.DeferredMedia, []const u64) ?state.services_mod.MemoryBill;
+    pub const static_bill_holdBillProtecting = fn (*const ModelConfig, ?*const LoadedModel, usize, u32, ?*const media_types.DeferredMedia, []const u64, bool) ?state.services_mod.MemoryBill;
 
     pub const billing_pinAutoContext = billing_call.Sigs.billing_pinAutoContext;
     pub const billing_prefillAdmissionBill = billing_call.Sigs.billing_prefillAdmissionBill;
@@ -79,8 +79,6 @@ pub const Sigs = struct {
     pub const billing_transferHeadroomLiveNow = billing_call.Sigs.billing_transferHeadroomLiveNow;
     pub const billing_transferBytesAdd = billing_call.Sigs.billing_transferBytesAdd;
     pub const billing_transferBytesSub = billing_call.Sigs.billing_transferBytesSub;
-    pub const billing_priceAblation = billing_call.Sigs.billing_priceAblation;
-    pub const billing_setPricingAblation = billing_call.Sigs.billing_setPricingAblation;
     pub const billing_getEffectiveContextLength = billing_call.Sigs.billing_getEffectiveContextLength;
     pub const billing_admissionCommitBytes = billing_call.Sigs.billing_admissionCommitBytes;
     pub const billing_walkStrideBase = billing_call.Sigs.billing_walkStrideBase;
@@ -180,8 +178,8 @@ pub fn staticBillRequestEnded(slot: *Slot) void {
 pub fn staticBillAdmitProtecting(slot: *Slot, protect_ids: []const u64) error{PrefillDoesNotFit}!void {
     return call("static_bill_admitProtecting", .{ slot, protect_ids });
 }
-pub fn staticBillHoldBillProtecting(config: *const ModelConfig, model: ?*const LoadedModel, prompt_len: usize, max_tokens: u32, media: ?*const media_types.DeferredMedia, protect_ids: []const u64) ?state.services_mod.MemoryBill {
-    return call("static_bill_holdBillProtecting", .{ config, model, prompt_len, max_tokens, media, protect_ids });
+pub fn staticBillHoldBillProtecting(config: *const ModelConfig, model: ?*const LoadedModel, prompt_len: usize, max_tokens: u32, media: ?*const media_types.DeferredMedia, protect_ids: []const u64, ablated: bool) ?state.services_mod.MemoryBill {
+    return call("static_bill_holdBillProtecting", .{ config, model, prompt_len, max_tokens, media, protect_ids, ablated });
 }
 
 pub const billingPinAutoContext = billing_call.billingPinAutoContext;
@@ -194,8 +192,6 @@ pub const billingPreflightAvailableNow = billing_call.billingPreflightAvailableN
 pub const billingTransferHeadroomLiveNow = billing_call.billingTransferHeadroomLiveNow;
 pub const billingTransferBytesAdd = billing_call.billingTransferBytesAdd;
 pub const billingTransferBytesSub = billing_call.billingTransferBytesSub;
-pub const billingPriceAblation = billing_call.billingPriceAblation;
-pub const billingSetPricingAblation = billing_call.billingSetPricingAblation;
 pub const billingGetEffectiveContextLength = billing_call.billingGetEffectiveContextLength;
 pub const billingAdmissionCommitBytes = billing_call.billingAdmissionCommitBytes;
 pub const billingWalkStrideBase = billing_call.billingWalkStrideBase;

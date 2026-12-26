@@ -517,6 +517,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .cooler_pipeline_scope = coolerPipelineScope,
     .engram_host_bytes = bill.engramCacheBytes,
     .ledger_terms = bill.ledgerTerms,
+    .ledger_terms_env = bill.ledgerTermsEnv,
     .load_ships_head = load.shipsHead,
 });
 

@@ -599,8 +599,9 @@ test "M-06: planReachForRoom bounds tight budgets into coarse buckets with zero 
     try testing.expectEqual(@as(?u64, null), ledger_plan.openLedgerRoom(&cfg));
     try testing.expectEqual(@as(u32, 1_048_576), ledger_plan.planReachForRoom(&cfg, null));
 
-    // 2. openLedgerRoom reads l.open_room from static_ledger.
-    var l: ledger_mod.Ledger = .{ .open_room = 2 << 30 };
+    // 2. openLedgerRoom reads l.openRoom() from static_ledger.
+    var l: ledger_mod.Ledger = .{};
+    l.setOpenRoom(2 << 30);
     cfg.static_ledger = &l;
     defer cfg.static_ledger = null;
     try testing.expectEqual(@as(?u64, 2 << 30), ledger_plan.openLedgerRoom(&cfg));

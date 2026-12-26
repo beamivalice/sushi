@@ -705,3 +705,99 @@ test "M-02: VisionEmbCache accounts live bytes on Line.parked, clamps to room, e
     try testing.expectEqual(@as(u64, 20 * mb), l.of(.parked));
     l.restoreCeded(cede.given);
 }
+
+test "billing: explicit ablated bool replaces pricing_ablation_tls and BillingEnv evaluates purely" {
+    const runtime_cells = @import("../runtime_cells.zig");
+    const trunk = @import("../trunk.zig");
+    const server_state = @import("../runtime_state.zig");
+    const settings_resolve = @import("../settings_resolve.zig");
+    const bills_machine = @import("machine.zig");
+    comptime {
+        std.debug.assert(!@hasDecl(runtime_cells, "pricing_ablation_tls"));
+        std.debug.assert(!@hasDecl(bills_policy, "priceAblation"));
+        std.debug.assert(!@hasDecl(bills_policy, "setPricingAblation"));
+        std.debug.assert(!@hasDecl(bills_policy, "isPricingAblation"));
+    }
+
+    // 1. Explicit `ablated` parameter in `static_bill.reservationWithAblation` / `checkWithAblation` /
+    //    `holdBillProtectingWithAblation` bills the ablation projection strictly when `ablated == true`.
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(200 * mb);
+    try l.reserve(.weights, 80 * mb, null);
+    l.terms = .{ .per_token = 1 * mb, .fixed = 10 * mb };
+    l.context.store(120, .release);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 65536 };
+    cfg.static_ledger = &l;
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.prefix_cache = null;
+    lm.vision_encoder = null;
+
+    // 65 tokens -> normal bill = 10M + 65M = 75M (fits 120M room, projection == 0);
+    // ablated on an arch without an ablation_workspace hook sets projection = maxInt(u64) (refuses cleanly!).
+    const r_plain = static_bill.reservationWithAblation(&cfg, 65, 0, null, false);
+    const r_ablated = static_bill.reservationWithAblation(&cfg, 65, 0, null, true);
+    try testing.expectEqual(@as(u64, 75 * mb), r_plain.total());
+    try testing.expectEqual(@as(u64, 0), r_plain.projection);
+    try testing.expectEqual(std.math.maxInt(u64), r_ablated.projection);
+    try testing.expectEqual(std.math.maxInt(u64), r_ablated.total());
+    try testing.expect(static_bill.checkWithAblation(&cfg, 65, 0, null, false) == .proceed);
+    try testing.expect(static_bill.checkWithAblation(&cfg, 65, 0, null, true) == .refused);
+
+    const normal_hold = static_bill.holdBillProtectingWithAblation(&cfg, &lm, 65, 0, null, &.{}, false).?;
+    const ablated_hold = static_bill.holdBillProtectingWithAblation(&cfg, &lm, 65, 0, null, &.{}, true).?;
+    try testing.expectEqual(@as(u64, 75 * mb), normal_hold.needed);
+    try testing.expectEqual(std.math.maxInt(u64), ablated_hold.needed);
+    try testing.expectEqual(normal_hold.available, ablated_hold.available);
+
+    // 2. Pure `BillingEnv` evaluation ignores poisoned ambient process globals.
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    const saved_kv = server_state.shared().configured_kv_quant;
+    const saved_mtp = server_state.shared().configured_mtp;
+    const saved_cmax = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_cmin = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_mtp_kv = trunk.Trunk.mtpHeadKvQuantFlag().*;
+    const saved_margin = bills_machine.billMarginOverride().*;
+    defer {
+        server_state.shared().server_config.max_context_size = saved_ctx;
+        server_state.shared().configured_kv_quant = saved_kv;
+        server_state.shared().configured_mtp = saved_mtp;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_cmax;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_cmin;
+        trunk.Trunk.mtpHeadKvQuantFlag().* = saved_mtp_kv;
+        bills_machine.billMarginOverride().* = saved_margin;
+    }
+    server_state.shared().server_config.max_context_size = 99999;
+    server_state.shared().configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    server_state.shared().configured_mtp = true;
+    settings_resolve.shared().launch.prefill_chunk_max = 4096;
+    settings_resolve.shared().launch.prefill_chunk_min = 4096;
+    trunk.Trunk.mtpHeadKvQuantFlag().* = true;
+    bills_machine.billMarginOverride().* = 999 * mb;
+
+    const env: bills_policy.BillingEnv = .{
+        .ctx_size = 16384,
+        .kv_quant_flag = trunk.KVQuantConfig.affine(4),
+        .mtp_flag = false,
+        .mtp_head_kv_quant = false,
+        .margin_bytes = 256 * mb,
+        .resolve_env = .{
+            .prefill_chunk_max = 2048,
+            .prefill_chunk_min = 512,
+            .total_mem_bytes = 64 * (@as(u64, 1) << 30),
+        },
+    };
+    var dense_cfg = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 65536 };
+    try testing.expectEqual(@as(u32, 16384), bills_policy.manualContextEnv(&dense_cfg, env));
+    try testing.expectEqual(@as(u64, 4), bills_policy.defaultKvBitsEnv(&dense_cfg, env));
+    try testing.expect(!bills_policy.mtpHeadDefaultOnEnv(&dense_cfg, env));
+    try testing.expectEqual(@as(u64, 16), bills_policy.headKvBitsOrDefaultEnv(&dense_cfg, env));
+    var bbuf: [256]u8 = undefined;
+    const b = bills_ledger.prefillChunkBoundsEnv(&bbuf, &dense_cfg, env).bounds;
+    try testing.expectEqual(@as(u32, 512), b.min);
+    try testing.expectEqual(@as(u32, 2048), b.max);
+    const expected_beside = 256 * mb + bills_policy.heldPointsBill(&dense_cfg) + bills_policy.hostOverheadBytes(&dense_cfg) + 128 * mb;
+    try testing.expectEqual(expected_beside, bills_ledger.ledgerBesideLoadBytesForEnv(&dense_cfg, 128 * mb, env));
+}

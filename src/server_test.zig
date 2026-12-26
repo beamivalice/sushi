@@ -1150,12 +1150,12 @@ const PrefillHold = struct {
     var held: std.atomic.Value(bool) = .init(false);
     var released: std.Io.Event = .unset;
 
-    fn chunk(cfg: *const model_mod.ModelConfig, n: usize, max: u32, kv: *const trunk.KVQuantConfig, a: bool, b: u64, c: u64, d: bool, e: bool) callconv(.c) u32 {
+    fn chunk(cfg: *const model_mod.ModelConfig, n: usize, max: u32, kv: *const trunk.KVQuantConfig, a: bool, b: u64, c: u64, d: bool, e: bool, f: bool) callconv(.c) u32 {
         if (armed.swap(false, .acq_rel)) {
             held.store(true, .release);
             released.waitUncancelable(io);
         }
-        return served.?(cfg, n, max, kv, a, b, c, d, e);
+        return served.?(cfg, n, max, kv, a, b, c, d, e, f);
     }
     /// After a first request: serve installs the hook this one wraps.
     fn install() !void {

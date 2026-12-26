@@ -140,6 +140,7 @@ pub const ParkedAsk = struct {
     media_limits: kv_disk_types.MediaLimits = .{},
     kv: ?kv_quant_config.KVQuantConfig = null,
     protect_ids: []const u64 = &.{},
+    ablated: bool = false,
 };
 
 /// Minimal scheduler context passed to arch `publishLive` hooks without exposing `*Scheduler`.
@@ -158,11 +159,12 @@ pub const RequestChunkFn = *const fn (
     warm_capacity: u64,
     warm_will_donate: bool,
     enable_mtp: bool,
+    ablated: bool,
 ) callconv(.c) u32;
 
-pub fn wrapRequestChunk(
-    comptime f: fn (*const model.ModelConfig, usize, u32, kv_quant_config.KVQuantConfig, bool, u64, u64, bool, bool) u32,
-) RequestChunkFn {
+pub fn wrapRequestChunk(comptime f: anytype) RequestChunkFn {
+    const param_count = @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+    comptime std.debug.assert(param_count == 9 or param_count == 10);
     return struct {
         fn call(
             config: *const model.ModelConfig,
@@ -174,7 +176,11 @@ pub fn wrapRequestChunk(
             warm_capacity: u64,
             warm_will_donate: bool,
             enable_mtp: bool,
+            ablated: bool,
         ) callconv(.c) u32 {
+            if (comptime param_count == 10) {
+                return f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, warm_matched, warm_capacity, warm_will_donate, enable_mtp, ablated);
+            }
             return f(config, prompt_len, max_tokens, kv_cfg.*, unchunked_prefill, warm_matched, warm_capacity, warm_will_donate, enable_mtp);
         }
     }.call;

@@ -1807,7 +1807,7 @@ pub fn ngramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
         config.expert_memory_budget_tenths
     else
         config.overrides.memory_budget_tenths;
-    return engram_store.effectiveRamBytes(status_mod.getTotalMemBytes(), tenths);
+    return engram_store.effectiveRamBytes(config.host_total_mem_bytes orelse status_mod.getTotalMemBytes(), tenths);
 }
 
 /// Pure host-memory bill for Qwen4 PLE `NgramRowCache` (unconditionally active on >= 32 GiB hosts or with `SUSHI_ENGRAM_CACHE_ROWS`).
