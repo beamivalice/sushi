@@ -33,6 +33,115 @@ pub const LayoutKind = enum { dense, ragged, pair1 };
 /// Maximum row count that applies `cache_bias` and samples router gaps (prefill chunks stay exact).
 pub const decode_bias_max_rows: usize = 16;
 
+/// Full-model (global, checkpoint-indexed `[0..full_num_experts)`) expert ID.
+/// Distinct from `LocalExpertId` and `CacheSlotId` so global vs shard-local swaps fail to compile.
+pub const GlobalExpertId = enum(u32) {
+    _,
+
+    pub inline fn raw(self: GlobalExpertId) u32 {
+        return @backingInt(self);
+    }
+
+    pub inline fn index(self: GlobalExpertId) usize {
+        return @intCast(self.raw());
+    }
+
+    pub inline fn fromIndex(idx: usize) GlobalExpertId {
+        return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
+    }
+
+    /// Maps a global expert ID into this shard's `[expert_lo..expert_lo + local_count)` domain,
+    /// returning `null` if the expert belongs to another TP rank.
+    pub inline fn toLocal(self: GlobalExpertId, expert_lo: u16, local_count: u16) ?LocalExpertId {
+        const g = self.raw();
+        if (g < expert_lo) return null;
+        const off = g - expert_lo;
+        if (off >= local_count) return null;
+        return @fromBackingInt(@intCast(off));
+    }
+};
+
+/// Shard-local expert ID (`[0..num_experts)`), distinct from `GlobalExpertId` and `CacheSlotId`.
+pub const LocalExpertId = enum(u32) {
+    _,
+
+    pub inline fn raw(self: LocalExpertId) u32 {
+        return @backingInt(self);
+    }
+
+    pub inline fn index(self: LocalExpertId) usize {
+        return @intCast(self.raw());
+    }
+
+    pub inline fn asU16(self: LocalExpertId) u16 {
+        return @intCast(self.raw());
+    }
+
+    pub inline fn fromU16(v: u16) LocalExpertId {
+        return @fromBackingInt(@intCast(@as(u32, v)));
+    }
+
+    pub inline fn fromIndex(idx: usize) LocalExpertId {
+        return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
+    }
+
+    /// Maps a shard-local expert ID back to its global checkpoint expert ID (`expert_lo + local`).
+    pub inline fn toGlobal(self: LocalExpertId, expert_lo: u16) GlobalExpertId {
+        return @fromBackingInt(@intCast(self.raw() + @as(u32, expert_lo)));
+    }
+
+    /// Validates a raw GPU route ID in `[0..num_experts)` (or returns `null` for TP inactive sentinel `== num_experts`).
+    pub inline fn decodeRoute(raw_id: u32, num_experts: u16, allow_sentinel: bool) error{ExpertOutOfRange}!?LocalExpertId {
+        if (allow_sentinel and raw_id == num_experts) return null;
+        if (raw_id >= num_experts) return error.ExpertOutOfRange;
+        return @fromBackingInt(@intCast(raw_id));
+    }
+};
+
+/// Physical cache-slab slot index (`[0..slots)`), or `.inactive` when unmapped / TP-filtered.
+pub const CacheSlotId = enum(u32) {
+    inactive = std.math.maxInt(u32),
+    _,
+
+    pub inline fn raw(self: CacheSlotId) u32 {
+        return @backingInt(self);
+    }
+
+    pub inline fn index(self: CacheSlotId) usize {
+        std.debug.assert(self != .inactive);
+        return @intCast(self.raw());
+    }
+
+    pub inline fn asU16(self: CacheSlotId) u16 {
+        std.debug.assert(self != .inactive);
+        return @intCast(self.raw());
+    }
+
+    pub inline fn fromU16(v: u16) CacheSlotId {
+        return @fromBackingInt(@intCast(@as(u32, v)));
+    }
+
+    pub inline fn fromIndex(idx: usize) CacheSlotId {
+        return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
+    }
+
+    pub inline fn fromCacheMapping(mapped: i32) CacheSlotId {
+        return if (mapped < 0) .inactive else @fromBackingInt(@intCast(@as(u32, @intCast(mapped))));
+    }
+
+    /// Encodes a physical slot (or `.inactive` -> `slots_sentinel`) for GPU `u32` route/spec buffers.
+    pub inline fn toGpuU32(self: CacheSlotId, slots_sentinel: u16) u32 {
+        return if (self == .inactive) slots_sentinel else self.raw();
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(GlobalExpertId) == @sizeOf(u32));
+    std.debug.assert(@sizeOf(LocalExpertId) == @sizeOf(u32));
+    std.debug.assert(@sizeOf(CacheSlotId) == @sizeOf(u32));
+    std.debug.assert(@alignOf(CacheSlotId) == @alignOf(u32));
+}
+
 const slab_align: usize = 256;
 const page_align: usize = 4096;
 
@@ -244,7 +353,8 @@ pub const Pair1SlotBank = struct {
         };
     }
 
-    fn setMeta(self: Pair1SlotBank, bytes: []u8, s: usize, h: u32, n1: u32, n2: u32) void {
+    fn setMeta(self: Pair1SlotBank, bytes: []u8, slot: CacheSlotId, h: u32, n1: u32, n2: u32) void {
+        const s = slot.index();
         const strides = self.layout.strides;
         const entry = pair1_moe.Layout.Entry{
             .up = @intCast(s * strides[0] / 4),
@@ -261,32 +371,36 @@ pub const Pair1SlotBank = struct {
     fn reset(self: Pair1SlotBank, bytes: []u8) void {
         @memset(bytes, 0);
         // Prepare clamps inactive IDs to the last slot even before its first fill.
-        for (0..self.slots) |s| self.setMeta(bytes, s, 128, 24, 24);
+        for (0..self.slots) |s| self.setMeta(bytes, CacheSlotId.fromIndex(s), 128, 24, 24);
     }
 
     fn fill(self: Pair1SlotBank, bytes: []u8, spans: []const Pair1ExpertSpan, misses: []const MissEntry, fds: []const std.c.fd_t, pool: *expert_io.IoPool, ops: []expert_io.ReadOp) !u64 {
         var total: u64 = 0;
         for (misses, 0..) |miss, i| {
-            const expert = &spans[miss.expert];
+            const expert = &spans[miss.expert.index()];
+            const s = miss.slot.index();
             for (expert.parts, 0..) |part, col| {
-                const off = self.layout.offset(self.slots, col) + miss.slot * self.layout.strides[col];
+                const off = self.layout.offset(self.slots, col) + s * self.layout.strides[col];
                 ops[i * 6 + col] = .{ .fd = fds[part.file_idx], .offset = part.offset, .dst = bytes[off..][0..part.len] };
                 total += part.len;
             }
         }
         try pool.readBatch(ops);
         for (misses) |miss| {
-            const e = &spans[miss.expert];
+            const e = &spans[miss.expert.index()];
             self.setMeta(bytes, miss.slot, e.h, e.n1, e.n2);
         }
         return total;
     }
 };
 
-fn remapPair1Wave(ids: []const u32, experts: []const u16, mapping: []const i32, slots: u16, out: []u32) void {
-    var local: [512]u32 = @splat(slots);
-    for (experts) |e| local[e] = @intCast(mapping[e]);
-    for (ids, out) |e, *dst| dst.* = if (e < mapping.len) local[e] else slots;
+fn remapPair1Wave(ids: []const u32, experts: []const LocalExpertId, mapping: []const i32, slots: u16, out: []u32) void {
+    var local: [512]CacheSlotId = @splat(.inactive);
+    for (experts) |e| local[e.index()] = CacheSlotId.fromCacheMapping(mapping[e.index()]);
+    for (ids, out) |raw_e, *dst| {
+        const slot: CacheSlotId = if (raw_e < mapping.len) local[raw_e] else .inactive;
+        dst.* = slot.toGpuU32(slots);
+    }
 }
 
 const SlotBank = union(LayoutKind) {
@@ -311,6 +425,14 @@ const LayerCache = struct {
     spec_ready: usize = 0,
     pinned: bool = false,
 
+    inline fn slotOf(self: *const LayerCache, local: LocalExpertId) CacheSlotId {
+        return CacheSlotId.fromCacheMapping(self.cache.expert_to_slot[local.index()]);
+    }
+
+    inline fn specSlotOf(self: *const LayerCache, local: LocalExpertId) CacheSlotId {
+        return CacheSlotId.fromCacheMapping(self.spec_host[local.index()]);
+    }
+
     fn refreshSpec(self: *LayerCache) void {
         const host = self.spec_host[0..self.cache.expert_to_slot.len];
         _ = cache_mod.refreshSpecMap(self.cache.expert_to_slot, self.cache.ready, host);
@@ -319,9 +441,12 @@ const LayerCache = struct {
         // The extra trailing slot `gpu[host.len]` permanently holds `self.slots` so TP-filtered
         // sentinel routes (`local_id == local_experts`) map in-bounds to the inactive slot sentinel.
         const gpu = std.mem.bytesAsSlice(u32, self.slab.bytes()[self.spec_offset..][0 .. (host.len + 1) * 4]);
-        gpu[host.len] = self.slots;
-        const fallback = std.mem.findScalar(bool, self.cache.ready, true) orelse return;
-        for (gpu[0..host.len], host) |*dst, slot| dst.* = if (slot < 0) @intCast(fallback) else @intCast(slot);
+        gpu[host.len] = CacheSlotId.inactive.toGpuU32(self.slots);
+        const fallback = CacheSlotId.fromIndex(std.mem.findScalar(bool, self.cache.ready, true) orelse return);
+        for (gpu[0..host.len], host) |*dst, mapped| {
+            const slot = CacheSlotId.fromCacheMapping(mapped);
+            dst.* = if (slot == .inactive) fallback.raw() else slot.raw();
+        }
     }
 
     fn deinitViews(self: *LayerCache) void {
@@ -335,8 +460,8 @@ const LayerCache = struct {
 };
 
 pub const MissEntry = struct {
-    expert: u16,
-    slot: u16,
+    expert: LocalExpertId,
+    slot: CacheSlotId,
 };
 
 pub const StatsSnapshot = struct {
@@ -428,29 +553,32 @@ pub fn collectHitsFirst(
     seen: []bool,
     out_unique: []u16,
 ) !usize {
-    return collectHitsFirstEx(ids, num_experts, cached_mask, seen, out_unique, false);
+    var local_buf: [512]LocalExpertId = undefined;
+    const n = try collectLocalHitsFirst(ids, @intCast(num_experts), cached_mask, seen, local_buf[0..out_unique.len], false);
+    for (local_buf[0..n], out_unique[0..n]) |e, *dst| dst.* = e.asU16();
+    return n;
 }
 
-fn collectHitsFirstEx(
+fn collectLocalHitsFirst(
     ids: []const u32,
-    num_experts: usize,
+    num_experts: u16,
     cached_mask: []const bool,
     seen: []bool,
-    out_unique: []u16,
+    out_unique: []LocalExpertId,
     allow_sentinel: bool,
 ) !usize {
-    @memset(seen[0..num_experts], false);
+    const n_exp: usize = num_experts;
+    @memset(seen[0..n_exp], false);
     var hits_n: usize = 0;
     var misses_n: usize = 0;
     // First pass: mark seen and place cached hits at the front.
     for (ids) |raw_e| {
-        if (allow_sentinel and raw_e == num_experts) continue;
-        if (raw_e >= num_experts) return error.ExpertOutOfRange;
-        const e: usize = @intCast(raw_e);
+        const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+        const e = local.index();
         if (seen[e]) continue;
         seen[e] = true;
         if (cached_mask[e]) {
-            out_unique[hits_n] = @intCast(e);
+            out_unique[hits_n] = local;
             hits_n += 1;
         } else {
             misses_n += 1;
@@ -460,12 +588,12 @@ fn collectHitsFirstEx(
     // Second pass: append misses in deterministic first-seen order.
     var pos = hits_n;
     for (ids) |raw_e| {
-        if (allow_sentinel and raw_e == num_experts) continue;
-        const e: usize = @intCast(raw_e);
+        const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+        const e = local.index();
         if (!seen[e]) continue;
         seen[e] = false;
         if (!cached_mask[e]) {
-            out_unique[pos] = @intCast(e);
+            out_unique[pos] = local;
             pos += 1;
         }
     }
@@ -638,16 +766,17 @@ pub const StreamEngine = struct {
             for (c.layerSlice()) |spec| {
                 if (spec.ffn != .moe) continue;
                 var key_buf: [192]u8 = undefined;
-                for (0..num_experts) |local_e| {
-                    const disk_e: usize = @as(usize, expert_lo) + local_e;
-                    const dst = &dense_spans[moe_idx * num_experts + local_e];
+                for (0..num_experts) |local_i| {
+                    const local_e = LocalExpertId.fromIndex(local_i);
+                    const disk_e: GlobalExpertId = local_e.toGlobal(expert_lo);
+                    const dst = &dense_spans[moe_idx * num_experts + local_e.index()];
                     inline for (.{
                         .{ "w1.weight", w1_shape, &dst.w1 },
                         .{ "w1.weight_scale", ws1_shape, &dst.ws1 },
                         .{ "w2.weight", w2_shape, &dst.w2 },
                         .{ "w2.weight_scale", ws2_shape, &dst.ws2 },
                     }) |item| {
-                        const key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.{s}", .{ spec.mixer_sublayer, disk_e, item[0] });
+                        const key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.{s}", .{ spec.mixer_sublayer, disk_e.raw(), item[0] });
                         const part = src.entries.get(key) orelse return error.MissingWeight;
                         if (part.entry.wire_dtype != .u8 and part.entry.wire_dtype != .f8_e8m0) return error.InvalidWeightDtype;
                         if (!std.mem.eql(c_int, part.entry.shape, &item[1])) return error.InvalidWeightShape;
@@ -694,18 +823,19 @@ pub const StreamEngine = struct {
                 if (offsets_buf[0] != 0 or offsets_buf[full_experts] != h_part.entry.offset) return error.InvalidExpertOffset;
 
                 var max_h: u32 = 32;
-                for (0..num_experts) |local_e| {
-                    const e: usize = @as(usize, expert_lo) + local_e;
-                    const h = heights_buf[e];
+                for (0..num_experts) |local_i| {
+                    const local_e = LocalExpertId.fromIndex(local_i);
+                    const global_e: GlobalExpertId = local_e.toGlobal(expert_lo);
+                    const h = heights_buf[global_e.index()];
                     if (h > 7168 or h > m.expert_hidden_dim or h % 32 != 0) return error.InvalidWeightShape;
                     max_h = @max(max_h, h);
-                    const start_rel = offsets_buf[e];
-                    const end_rel = offsets_buf[e + 1];
+                    const start_rel = offsets_buf[global_e.index()];
+                    const end_rel = offsets_buf[global_e.index() + 1];
                     if (end_rel < start_rel) return error.InvalidExpertOffset;
                     const total_len: u32 = std.math.cast(u32, end_rel - start_rel) orelse return error.Overflow;
                     max_ragged_expert_bytes = @max(max_ragged_expert_bytes, total_len);
 
-                    const dst = &ragged_spans[moe_idx * num_experts + local_e];
+                    const dst = &ragged_spans[moe_idx * num_experts + local_e.index()];
                     dst.file_idx = file_idx;
                     dst.start = shard_data_start + start_rel;
                     dst.total_len = total_len;
@@ -715,13 +845,13 @@ pub const StreamEngine = struct {
                         .{ 1, @as(u64, h) * @as(u64, m.latent_dim / 2), &dst.w1_rel, &dst.w1_len, &dst.ws1 },
                         .{ 2, @as(u64, m.latent_dim) * @as(u64, h / 2), &dst.w2_rel, &dst.w2_len, &dst.ws2 },
                     }) |mat| {
-                        const w_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w{d}.weight", .{ spec.mixer_sublayer, e, mat[0] });
+                        const w_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w{d}.weight", .{ spec.mixer_sublayer, global_e.raw(), mat[0] });
                         const wp = src.entries.get(w_key) orelse return error.MissingWeight;
                         try checkExpertPart(wp, h_part.fd, start_rel, end_rel);
                         if (wp.entry.nbytes != mat[1]) return error.InvalidExpertOffset;
                         mat[2].* = @intCast(wp.entry.offset - start_rel);
                         mat[3].* = @intCast(wp.entry.nbytes);
-                        mat[4].* = try inspectRaggedScale(src, spec.mixer_sublayer, e, mat[0], h_part.fd, start_rel, end_rel);
+                        mat[4].* = try inspectRaggedScale(src, spec.mixer_sublayer, global_e, mat[0], h_part.fd, start_rel, end_rel);
                     }
                 }
                 layer_max_hs[moe_idx] = max_h;
@@ -833,18 +963,18 @@ pub const StreamEngine = struct {
         for (self.layers, 0..) |*lc, li| {
             const ranked = if (usage) |u| try expert_usage.rank(self.allocator, u.counts[li][self.expert_offset..][0..self.num_experts]) else null;
             defer if (ranked) |ids| self.allocator.free(ids);
-            var ids: [512]u16 = undefined;
+            var ids: [512]LocalExpertId = undefined;
             var count: usize = 0;
             for (0..self.num_experts) |i| {
-                const e: u16 = if (ranked) |order| order[order.len - 1 - i] else @intCast(i);
-                if (lc.slots < self.num_experts and self.layout == .ragged and self.ragged_spans[li * self.num_experts + e].h == 0) continue;
+                const e = if (ranked) |order| LocalExpertId.fromU16(order[order.len - 1 - i]) else LocalExpertId.fromIndex(i);
+                if (lc.slots < self.num_experts and self.layout == .ragged and self.ragged_spans[self.spanIndex(li, e)].h == 0) continue;
                 ids[count] = e;
                 count += 1;
                 if (count == lc.slots) break;
             }
             if (count == 0) continue;
             // Touch the hottest ranked entries last so they survive the first demand miss.
-            if (ranked != null) std.mem.reverse(u16, ids[0..count]);
+            if (ranked != null) std.mem.reverse(LocalExpertId, ids[0..count]);
             bytes += try self.resolveAndFillWave(li, ids[0..count], true);
             filled += count;
         }
@@ -1038,6 +1168,10 @@ pub const StreamEngine = struct {
         a.destroy(self);
     }
 
+    inline fn spanIndex(self: *const StreamEngine, moe_idx: usize, local: LocalExpertId) usize {
+        return moe_idx * self.num_experts + local.index();
+    }
+
     /// Preserve ranked residents and fill empty slots. A partial pin rejects out-of-set routes.
     pub fn pinLayer(self: *StreamEngine, moe_idx: usize) !void {
         if (moe_idx >= self.layers.len) return error.InvalidGeometry;
@@ -1045,12 +1179,16 @@ pub const StreamEngine = struct {
         if (lc.pinned) return;
         if (lc.spec_ready < lc.slots) {
             try api.synchronize(api.stream());
-            var ids: [512]u16 = undefined;
-            var n = lc.cache.collectReady(&ids).len;
-            for (0..self.num_experts) |e| {
+            var raw_ids: [512]u16 = undefined;
+            const ready = lc.cache.collectReady(&raw_ids);
+            var ids: [512]LocalExpertId = undefined;
+            var n: usize = ready.len;
+            for (ready, ids[0..n]) |e, *dst| dst.* = LocalExpertId.fromU16(e);
+            for (0..self.num_experts) |e_i| {
                 if (n == lc.slots) break;
-                if (lc.cache.expert_to_slot[e] >= 0) continue;
-                ids[n] = @intCast(e);
+                const local = LocalExpertId.fromIndex(e_i);
+                if (lc.slotOf(local) != .inactive) continue;
+                ids[n] = local;
                 n += 1;
             }
             _ = try self.resolveAndFillWave(moe_idx, ids[0..n], true);
@@ -1135,19 +1273,18 @@ pub const StreamEngine = struct {
 
     fn confirmSpec(self: *StreamEngine, lc: *LayerCache, ids: []const u32, allow_sentinel: bool) bool {
         // Validate the entire route before touching LRU. A redo resolves it exactly once.
-        for (ids) |e| {
-            if (allow_sentinel and e == self.num_experts) continue;
-            if (e >= self.num_experts) return false;
-            const slot = lc.cache.expert_to_slot[e];
-            if (slot < 0 or !cache_mod.specPickHeld(&lc.spec_host, @intCast(e), @intCast(slot))) return false;
+        for (ids) |raw_e| {
+            const local = (LocalExpertId.decodeRoute(raw_e, self.num_experts, allow_sentinel) catch return false) orelse continue;
+            const slot = lc.slotOf(local);
+            if (slot == .inactive or !cache_mod.specPickHeld(&lc.spec_host, local.asU16(), slot.asU16())) return false;
         }
         var seen: [512]bool = @splat(false);
         var count: usize = 0;
-        for (ids) |e| {
-            if (allow_sentinel and e == self.num_experts) continue;
-            if (seen[e]) continue;
-            seen[e] = true;
-            lc.cache.touchHit(@intCast(lc.spec_host[e]));
+        for (ids) |raw_e| {
+            const local = (LocalExpertId.decodeRoute(raw_e, self.num_experts, allow_sentinel) catch unreachable) orelse continue;
+            if (seen[local.index()]) continue;
+            seen[local.index()] = true;
+            lc.cache.touchHit(lc.specSlotOf(local).asU16());
             count += 1;
         }
         self.recordSpecHit(lc, count);
@@ -1221,19 +1358,20 @@ pub const StreamEngine = struct {
 
         var cached_mask: [512]bool = @splat(false);
         var seen_mask: [512]bool = @splat(false);
-        var unique_buf: [512]u16 = undefined;
+        var unique_buf: [512]LocalExpertId = undefined;
         lc.cache.cachedMask(cached_mask[0..self.num_experts]);
-        const unique_count = try collectHitsFirst(
+        const unique_count = try collectLocalHitsFirst(
             host_ids,
             self.num_experts,
             cached_mask[0..self.num_experts],
             seen_mask[0..self.num_experts],
             unique_buf[0..self.num_experts],
+            false,
         );
         const unique = unique_buf[0..unique_count];
 
         var hits: usize = 0;
-        while (hits < unique_count and cached_mask[unique[hits]]) hits += 1;
+        while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
         if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
         // A full hit slab leaves no safe destination until its readers retire.
         const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
@@ -1243,10 +1381,11 @@ pub const StreamEngine = struct {
 
             const remapped_host = try self.allocator.alloc(u32, total_pairs);
             defer self.allocator.free(remapped_host);
-            for (host_ids, remapped_host) |e, *dst| {
-                const s = lc.cache.expert_to_slot[e];
-                std.debug.assert(s >= 0 and lc.cache.ready[@intCast(s)]);
-                dst.* = @intCast(s);
+            for (host_ids, remapped_host) |raw_e, *dst| {
+                const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                const slot = lc.slotOf(local);
+                std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                dst.* = slot.raw();
             }
             const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
             defer api.free(remapped);
@@ -1291,7 +1430,7 @@ pub const StreamEngine = struct {
         defer self.allocator.free(scratch);
         const inv_perm = scratch[0..total_pairs];
         const wave_tokens = scratch[total_pairs .. 2 * total_pairs];
-        const wave_slots = scratch[2 * total_pairs ..];
+        const wave_slots: []CacheSlotId = @ptrCast(scratch[2 * total_pairs ..]);
         // Ragged pair projection only checks the weight shape. The final mix applies router weights once.
         const pair_shape = [_]c_int{ @intCast(total_pairs), 1 };
         const pair_weights = if (dense_use_nax) blk: {
@@ -1319,18 +1458,19 @@ pub const StreamEngine = struct {
             if (!hit_wave) _ = try self.resolveAndFillWave(moe_idx, unique[start..end], false);
             self.total_waves += 1;
 
-            for (wave_experts) |e| in_wave[e] = true;
+            for (wave_experts) |e| in_wave[e.index()] = true;
             defer for (wave_experts) |e| {
-                in_wave[e] = false;
+                in_wave[e.index()] = false;
             };
 
             var p_count: usize = 0;
             for (host_ids, 0..) |raw_e, pair_idx| {
-                if (!in_wave[raw_e]) continue;
-                const slot = lc.cache.expert_to_slot[raw_e];
-                std.debug.assert(slot >= 0 and lc.cache.ready[@intCast(slot)]);
+                const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                if (!in_wave[local.index()]) continue;
+                const slot = lc.slotOf(local);
+                std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
                 wave_tokens[p_count] = @intCast(pair_idx / topk);
-                wave_slots[p_count] = @intCast(slot);
+                wave_slots[p_count] = slot;
                 inv_perm[pair_idx] = out_cursor;
                 out_cursor += 1;
                 p_count += 1;
@@ -1428,9 +1568,9 @@ pub const StreamEngine = struct {
 
         var cached_mask: [512]bool = @splat(false);
         var seen_mask: [512]bool = @splat(false);
-        var unique_buf: [512]u16 = undefined;
+        var unique_buf: [512]LocalExpertId = undefined;
         lc.cache.cachedMask(cached_mask[0..self.num_experts]);
-        const unique_count = try collectHitsFirstEx(
+        const unique_count = try collectLocalHitsFirst(
             host_ids,
             self.num_experts,
             cached_mask[0..self.num_experts],
@@ -1444,7 +1584,7 @@ pub const StreamEngine = struct {
         const unique = unique_buf[0..unique_count];
 
         var hits: usize = 0;
-        while (hits < unique_count and cached_mask[unique[hits]]) hits += 1;
+        while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
         if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
         const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
         if (!split and unique_count <= lc.slots and lc.slots >= topk) {
@@ -1453,14 +1593,14 @@ pub const StreamEngine = struct {
 
             const remapped_host = try self.allocator.alloc(u32, total_pairs);
             defer self.allocator.free(remapped_host);
-            for (host_ids, remapped_host) |e, *dst| {
-                if (e >= self.num_experts) {
-                    dst.* = lc.slots;
+            for (host_ids, remapped_host) |raw_e, *dst| {
+                const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, true)) orelse {
+                    dst.* = CacheSlotId.inactive.toGpuU32(lc.slots);
                     continue;
-                }
-                const s = lc.cache.expert_to_slot[e];
-                std.debug.assert(s >= 0 and lc.cache.ready[@intCast(s)]);
-                dst.* = @intCast(s);
+                };
+                const slot = lc.slotOf(local);
+                std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                dst.* = slot.raw();
             }
             const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t), topk_i }, .uint32);
             defer api.free(remapped);
@@ -1503,7 +1643,7 @@ pub const StreamEngine = struct {
         const inv_perm = scratch[0..total_pairs];
         @memset(inv_perm, std.math.maxInt(u32));
         const wave_tokens = scratch[total_pairs .. 2 * total_pairs];
-        const wave_slots = scratch[2 * total_pairs ..];
+        const wave_slots: []CacheSlotId = @ptrCast(scratch[2 * total_pairs ..]);
         const pair_shape = [_]c_int{ @intCast(total_pairs), 1 };
         const pair_weights = if (dense_use_nax) blk: {
             const ones = try self.allocator.alloc(f32, total_pairs);
@@ -1529,18 +1669,19 @@ pub const StreamEngine = struct {
             if (!hit_wave) _ = try self.resolveAndFillWave(moe_idx, unique[start..end], false);
             self.total_waves += 1;
 
-            for (wave_experts) |e| in_wave[e] = true;
+            for (wave_experts) |e| in_wave[e.index()] = true;
             defer for (wave_experts) |e| {
-                in_wave[e] = false;
+                in_wave[e.index()] = false;
             };
 
             var p_count: usize = 0;
             for (host_ids, 0..) |raw_e, pair_idx| {
-                if (raw_e >= self.num_experts or !in_wave[raw_e]) continue;
-                const slot = lc.cache.expert_to_slot[raw_e];
-                std.debug.assert(slot >= 0 and lc.cache.ready[@intCast(slot)]);
+                const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, true)) orelse continue;
+                if (!in_wave[local.index()]) continue;
+                const slot = lc.slotOf(local);
+                std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
                 wave_tokens[p_count] = @intCast(pair_idx / topk);
-                wave_slots[p_count] = @intCast(slot);
+                wave_slots[p_count] = slot;
                 inv_perm[pair_idx] = out_cursor;
                 out_cursor += 1;
                 p_count += 1;
@@ -1655,7 +1796,7 @@ pub const StreamEngine = struct {
         lc: *const LayerCache,
         latent: Arr,
         tokens: []const u32,
-        slots: []const u32,
+        slots: []const CacheSlotId,
         pair_weights: Arr,
         clamp_scale: f32,
         dense_use_nax: bool,
@@ -1672,7 +1813,8 @@ pub const StreamEngine = struct {
         switch (lc.bank) {
             .pair1 => unreachable,
             .dense => |b| {
-                const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
+                const raw_slots: []const u32 = @ptrCast(slots);
+                const wave_ids = try api.newData(raw_slots.ptr, &.{ @intCast(p), 1 }, .uint32);
                 defer api.free(wave_ids);
                 if (dense_use_nax) {
                     const wave_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(p), 1 }, &.{ 1, 1 });
@@ -1710,13 +1852,15 @@ pub const StreamEngine = struct {
         }
     }
 
-    fn resolveAndFillWave(self: *StreamEngine, moe_idx: usize, wave_experts: []const u16, comptime warming: bool) !u64 {
+    fn resolveAndFillWave(self: *StreamEngine, moe_idx: usize, wave_experts: []const LocalExpertId, comptime warming: bool) !u64 {
         const lc = &self.layers[moe_idx];
         std.debug.assert(wave_experts.len <= lc.slots);
         try self.route_scratch.begin(self.allocator, wave_experts.len, self.num_experts);
         defer self.route_scratch.end();
 
-        const res = try lc.cache.resolveInto(&self.route_scratch, wave_experts, false);
+        var raw_wave: [512]u16 = undefined;
+        for (wave_experts, raw_wave[0..wave_experts.len]) |e, *dst| dst.* = e.asU16();
+        const res = try lc.cache.resolveInto(&self.route_scratch, raw_wave[0..wave_experts.len], false);
         std.debug.assert(!res.workspace);
         if (!warming) {
             lc.hits_total += res.hits;
@@ -1735,7 +1879,10 @@ pub const StreamEngine = struct {
         var n_miss: usize = 0;
         for (res.bindings) |b| {
             if (b.hit) continue;
-            miss_buf[n_miss] = .{ .expert = b.expert, .slot = b.slot.? };
+            miss_buf[n_miss] = .{
+                .expert = LocalExpertId.fromU16(b.expert),
+                .slot = CacheSlotId.fromU16(b.slot.?),
+            };
             n_miss += 1;
         }
         defer lc.refreshSpec();
@@ -1743,7 +1890,7 @@ pub const StreamEngine = struct {
         const t0 = timeline.nowNs();
         const bytes = try self.fillMisses(moe_idx, miss_buf[0..n_miss], warming);
         const dur_ns = timeline.nowNs() -| t0;
-        for (miss_buf[0..n_miss]) |m_entry| lc.cache.markReady(m_entry.slot);
+        for (miss_buf[0..n_miss]) |m_entry| lc.cache.markReady(m_entry.slot.asU16());
         if (warming) return bytes;
         self.fwd_fill_bytes += bytes;
         self.fwd_fill_ns += dur_ns;
@@ -1778,8 +1925,8 @@ pub const StreamEngine = struct {
                 var n_ops: usize = 0;
                 var total_bytes: u64 = 0;
                 for (misses) |m_entry| {
-                    const span = self.dense_spans[moe_idx * self.num_experts + m_entry.expert];
-                    const s: usize = m_entry.slot;
+                    const span = self.dense_spans[self.spanIndex(moe_idx, m_entry.expert)];
+                    const s = m_entry.slot.index();
                     const parts = [_]struct { sp: FileSpan, off: usize, stride: usize }{
                         .{ .sp = span.w1, .off = b.off_w1, .stride = b.slot_w1 },
                         .{ .sp = span.ws1, .off = b.off_ws1, .stride = b.slot_ws1 },
@@ -1808,7 +1955,7 @@ pub const StreamEngine = struct {
                     var chunk_end = i;
                     var bounce_pos: usize = 0;
                     while (chunk_end < misses.len) {
-                        const span = self.ragged_spans[moe_idx * self.num_experts + misses[chunk_end].expert];
+                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
                         const need: usize = span.total_len;
                         if (bounce_pos + need > self.ragged_bounce.len) {
                             if (chunk_end == i) {
@@ -1824,7 +1971,7 @@ pub const StreamEngine = struct {
 
                     var n_ops: usize = 0;
                     for (i..chunk_end) |k| {
-                        const span = self.ragged_spans[moe_idx * self.num_experts + misses[k].expert];
+                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[k].expert)];
                         if (span.total_len == 0) continue;
                         ops[n_ops] = .{
                             .fd = self.fds[span.file_idx],
@@ -1844,8 +1991,8 @@ pub const StreamEngine = struct {
                     const l_dim: usize = self.latent_dim;
                     for (i..chunk_end) |k| {
                         const m_entry = misses[k];
-                        const s: usize = m_entry.slot;
-                        const span = self.ragged_spans[moe_idx * self.num_experts + m_entry.expert];
+                        const s = m_entry.slot.index();
+                        const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
                         const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
                         const w1_dst = slab_bytes[b.off_w1 + s * b.slot_w1 ..][0..b.slot_w1];
                         const w2_dst = slab_bytes[b.off_w2 + s * b.slot_w2 ..][0..b.slot_w2];
@@ -1875,9 +2022,10 @@ pub const StreamEngine = struct {
     }
 };
 
-fn runRaggedChunk(x: Arr, slots: []const u32, pair_weights: Arr, bank: lossless.RaggedBank, clamp_scale: f32) !Arr {
+fn runRaggedChunk(x: Arr, slots: []const CacheSlotId, pair_weights: Arr, bank: lossless.RaggedBank, clamp_scale: f32) !Arr {
     const len: c_int = @intCast(slots.len);
-    const ids = try api.newData(slots.ptr, &.{ len, 1 }, .uint32);
+    const raw_slots: []const u32 = @ptrCast(slots);
+    const ids = try api.newData(raw_slots.ptr, &.{ len, 1 }, .uint32);
     defer api.free(ids);
     const w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ len, 1 }, &.{ 1, 1 });
     defer api.free(w);
@@ -1891,7 +2039,7 @@ fn checkExpertPart(p: anytype, expected_fd: std.c.fd_t, start_rel: u64, end_rel:
 
 // Resident G17 prefill quantizes both projections. Group the short wave on the
 // host so it keeps that arithmetic without a sort dispatch or dummy pairs.
-fn shortNaxPairs(x: Arr, slots: []const u32, bank: lossless.RaggedBank, limit: f32) !Arr {
+fn shortNaxPairs(x: Arr, slots: []const CacheSlotId, bank: lossless.RaggedBank, limit: f32) !Arr {
     const kernel = @import("mistral5_mlp.zig").kernel;
     const dims = api.getShape(x);
     const e = api.size(bank.expert_h);
@@ -1921,15 +2069,15 @@ fn shortNaxPairs(x: Arr, slots: []const u32, bank: lossless.RaggedBank, limit: f
     var count: usize = 0;
     var cursor: usize = 0;
     for (slots, 0..) |slot, i| {
-        if (slot >= e) return error.ExpertOutOfRange;
-        if (std.mem.indexOfScalar(u32, slots[0..i], slot) != null) continue;
+        if (slot == .inactive or slot.raw() >= e) return error.ExpertOutOfRange;
+        if (std.mem.indexOfScalar(CacheSlotId, slots[0..i], slot) != null) continue;
         const start = cursor;
         for (slots[i..], i..) |other, j| {
             if (other != slot) continue;
             order[cursor] = @intCast(j);
             cursor += 1;
         }
-        windows[count] = .{ slot, @intCast(start), @intCast(cursor - start) };
+        windows[count] = .{ slot.raw(), @intCast(start), @intCast(cursor - start) };
         count += 1;
     }
     std.debug.assert(cursor == slots.len);
@@ -1987,18 +2135,19 @@ fn unpackRaggedScale(raw: []const u8, meta: RaggedScaleMeta, rows: usize, cols: 
 fn inspectRaggedScale(
     src: *const store.Source,
     sublayer: u16,
-    expert: usize,
+    expert: GlobalExpertId,
     which: usize,
     expected_fd: std.c.fd_t,
     start_rel: u64,
     end_rel: u64,
 ) !RaggedScaleMeta {
     var buf: [192]u8 = undefined;
-    const mode_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    const e_raw = expert.raw();
+    const mode_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, e_raw, which })) orelse return error.MissingWeight;
     try checkExpertPart(mode_p, expected_fd, start_rel, end_rel);
     var meta: RaggedScaleMeta = .{ .mode_rel = @intCast(mode_p.entry.offset - start_rel) };
 
-    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, expert, which }))) |raw_p| {
+    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, e_raw, which }))) |raw_p| {
         try checkExpertPart(raw_p, expected_fd, start_rel, end_rel);
         meta.mode = 0;
         meta.data_rel = @intCast(raw_p.entry.offset - start_rel);
@@ -2006,21 +2155,21 @@ fn inspectRaggedScale(
         return meta;
     }
 
-    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.lut", .{ sublayer, expert, which }))) |lut_p| {
+    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.lut", .{ sublayer, e_raw, which }))) |lut_p| {
         try checkExpertPart(lut_p, expected_fd, start_rel, end_rel);
         meta.mode = 1;
         meta.aux_rel = @intCast(lut_p.entry.offset - start_rel);
         meta.aux_len = @intCast(lut_p.entry.nbytes);
-    } else if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.row_base", .{ sublayer, expert, which }))) |row_p| {
+    } else if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.row_base", .{ sublayer, e_raw, which }))) |row_p| {
         try checkExpertPart(row_p, expected_fd, start_rel, end_rel);
         meta.mode = 2;
         meta.aux_rel = @intCast(row_p.entry.offset - start_rel);
         meta.aux_len = @intCast(row_p.entry.nbytes);
     } else return error.MissingWeight;
 
-    const codes_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.codes", .{ sublayer, expert, which })) orelse return error.MissingWeight;
-    const esc_idx_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_idx", .{ sublayer, expert, which })) orelse return error.MissingWeight;
-    const esc_val_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_val", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    const codes_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.codes", .{ sublayer, e_raw, which })) orelse return error.MissingWeight;
+    const esc_idx_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_idx", .{ sublayer, e_raw, which })) orelse return error.MissingWeight;
+    const esc_val_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_val", .{ sublayer, e_raw, which })) orelse return error.MissingWeight;
     for ([_]*const @TypeOf(codes_p){ &codes_p, &esc_idx_p, &esc_val_p }) |p| try checkExpertPart(p.*, expected_fd, start_rel, end_rel);
     if (esc_idx_p.entry.nbytes != esc_val_p.entry.nbytes * 4) return error.InvalidScale;
     meta.data_rel = @intCast(codes_p.entry.offset - start_rel);
@@ -2835,8 +2984,9 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             const tail = try api.slice(inp.latent, &.{ 13, 0 }, &.{ 16, L }, &.{ 1, 1 });
             defer api.free(tail);
             const bank = engine.layers[0].bank.ragged.bank;
-            try expectError(error.TensorShape, shortNaxPairs(tail, &.{ 0, 0 }, bank, opts.clamp_scale));
-            try expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ 0, 0, cache_slots }, bank, opts.clamp_scale));
+            try expectError(error.TensorShape, shortNaxPairs(tail, &.{ CacheSlotId.fromIndex(0), CacheSlotId.fromIndex(0) }, bank, opts.clamp_scale));
+            try expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ CacheSlotId.fromIndex(0), CacheSlotId.fromIndex(0), CacheSlotId.fromU16(cache_slots) }, bank, opts.clamp_scale));
+            try expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ CacheSlotId.fromIndex(0), CacheSlotId.fromIndex(0), .inactive }, bank, opts.clamp_scale));
             var scores: [16][E]f32 = @splat(@splat(-10));
             for (&scores, 0..) |*row, i| row[if (i < 13) hit else miss] = 10;
             const logits = try api.newData(&scores, &.{ 16, E }, .float32);
@@ -2898,7 +3048,7 @@ pub fn testPair1Slots(src: *store.Source, dir: []const u8, m: cfg.MoeConfig, exp
     var pool = expert_io.IoPool.init(t.allocator, 2);
     defer pool.deinit();
     var ops: [12]expert_io.ReadOp = undefined;
-    _ = try b.fill(bytes, &spans, &.{ .{ .expert = 3, .slot = 0 }, .{ .expert = 9, .slot = 1 } }, lookup.files.items, &pool, &ops);
+    _ = try b.fill(bytes, &spans, &.{ .{ .expert = LocalExpertId.fromIndex(3), .slot = CacheSlotId.fromIndex(0) }, .{ .expert = LocalExpertId.fromIndex(9), .slot = CacheSlotId.fromIndex(1) } }, lookup.files.items, &pool, &ops);
     for ([_]usize{ 3, 9 }, 0..) |e, slot| {
         for (spans[e].parts, 0..) |part, col| {
             const off = layout.offset(2, col) + slot * layout.strides[col];
@@ -2911,7 +3061,7 @@ pub fn testPair1Slots(src: *store.Source, dir: []const u8, m: cfg.MoeConfig, exp
     try t.expectEqual(layout.strides[3] / 4, meta[5] & ~@as(u32, 31));
     try t.expectEqual(spans[9].n1, ((meta[4] & 31) + 1) * 2);
     try t.expectEqual(spans[9].n2, ((meta[5] & 31) + 1) * 2);
-    _ = try b.fill(bytes, &spans, &.{.{ .expert = 3, .slot = 1 }}, lookup.files.items, &pool, ops[0..6]);
+    _ = try b.fill(bytes, &spans, &.{.{ .expert = LocalExpertId.fromIndex(3), .slot = CacheSlotId.fromIndex(1) }}, lookup.files.items, &pool, ops[0..6]);
     try t.expectEqual(1 | 512 | (2 << 15), meta[3]);
     try t.expectEqual(spans[3].n2, ((meta[5] & 31) + 1) * 2);
 }
@@ -2920,14 +3070,15 @@ pub fn testPair1Waves() !void {
     const t = std.testing;
     const ids = [_]u32{ 2, 0, 1, 1, 2, 0 };
     var seen: [3]bool = undefined;
-    var unique: [3]u16 = undefined;
-    try t.expectEqual(3, try collectHitsFirst(&ids, 3, &.{ false, true, false }, &seen, &unique));
+    var unique: [3]LocalExpertId = undefined;
+    try t.expectEqual(3, try collectLocalHitsFirst(&ids, 3, &.{ false, true, false }, &seen, &unique, false));
     var out: [6]u32 = undefined;
     remapPair1Wave(&ids, unique[0..2], &.{ -1, 1, 0 }, 2, &out);
     try t.expectEqualSlices(u32, &.{ 0, 2, 1, 1, 0, 2 }, &out);
     remapPair1Wave(&ids, unique[2..], &.{ 1, -1, 0 }, 2, &out);
     try t.expectEqualSlices(u32, &.{ 2, 1, 2, 2, 2, 1 }, &out);
-    try t.expectError(error.ExpertOutOfRange, collectHitsFirst(&.{3}, 3, &.{ false, false, false }, &seen, &unique));
+    var unique_u16: [3]u16 = undefined;
+    try t.expectError(error.ExpertOutOfRange, collectHitsFirst(&.{3}, 3, &.{ false, false, false }, &seen, &unique_u16));
     const slots = @import("../pair1_slots.zig");
     const a = SlotLayout{ .strides = .{ 3072, 256, 256, 3072, 256, 256 } };
     const b = SlotLayout{ .strides = .{ 22528, 256, 512, 14336, 512, 256 } };
@@ -3177,4 +3328,33 @@ test "mistral5_stream: decodeRaggedScales mode 2 rejects wrapping base+code" {
     // col 0: code=0 (255+0=255), col 1: code=3 (escape -> 42). Packed byte: 0b00_00_11_00 = 0x0C.
     try decodeRaggedScales(2, &.{0x0C}, &.{255}, &esc_idx, &.{42}, 1, 2, out[0..2]);
     try std.testing.expectEqualSlices(u8, &.{ 255, 42 }, out[0..2]);
+}
+
+test "mistral5_stream: branded GlobalExpertId, LocalExpertId, and CacheSlotId enforce shard & slot boundaries" {
+    const t = std.testing;
+    // Distinct types prevent accidental global/local/slot swaps at compile time.
+    try t.expect(GlobalExpertId != LocalExpertId);
+    try t.expect(LocalExpertId != CacheSlotId);
+    try t.expect(GlobalExpertId != CacheSlotId);
+
+    // TP2 rank 1 shard [256..512): global <-> local round-trip & out-of-shard rejection.
+    const g_in = GlobalExpertId.fromIndex(300);
+    const local = g_in.toLocal(256, 256).?;
+    try t.expectEqual(@as(u32, 44), local.raw());
+    try t.expectEqual(g_in, local.toGlobal(256));
+    try t.expectEqual(@as(?LocalExpertId, null), GlobalExpertId.fromIndex(255).toLocal(256, 256));
+    try t.expectEqual(@as(?LocalExpertId, null), GlobalExpertId.fromIndex(512).toLocal(256, 256));
+
+    // GPU route decoding handles in-range, TP sentinel (== num_experts), and OOB.
+    try t.expectEqual(@as(?LocalExpertId, LocalExpertId.fromIndex(7)), try LocalExpertId.decodeRoute(7, 256, true));
+    try t.expectEqual(@as(?LocalExpertId, null), try LocalExpertId.decodeRoute(256, 256, true));
+    try expectError(error.ExpertOutOfRange, LocalExpertId.decodeRoute(256, 256, false));
+    try expectError(error.ExpertOutOfRange, LocalExpertId.decodeRoute(257, 256, true));
+
+    // CacheSlotId mapping & GPU sentinel encoding.
+    try t.expectEqual(CacheSlotId.inactive, CacheSlotId.fromCacheMapping(-1));
+    try t.expectEqual(@as(u32, 64), CacheSlotId.inactive.toGpuU32(64));
+    const active = CacheSlotId.fromCacheMapping(19);
+    try t.expectEqual(@as(u32, 19), active.raw());
+    try t.expectEqual(@as(u32, 19), active.toGpuU32(64));
 }
