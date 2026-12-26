@@ -1,6 +1,6 @@
 //! PAIR1's Metal pair search: sashimi's v2 kernel (`sashimi/tinyquant/pair_search.py`, `_source_v2`), written per
 //! rate. A threadgroup searches `tiles` tiles at once; each step keeps one or two rows of half costs in
-//! threadgroup memory and every step's half costs in device scratch, so the traceback re-scores the traced state's
+//! threadgroup memory or reads directly from the traceback rows in device scratch, so the traceback re-scores the traced state's
 //! candidates (lowest candidate at the strict minimum) instead of storing back-pointers. Its codewords are
 //! `pair_search.Search.run`'s, byte for byte.
 const std = @import("std");
@@ -38,27 +38,52 @@ pub fn planFor(n: u32) Plan {
 
 const tg_bytes = 32768;
 
+const wide_table_rows = 1 << 10;
+
+/// Each step shares half2 loads across the tiles that fit in one threadgroup.
+pub fn denseWidePlan(n: u32) Plan {
+    return .{
+        .window = .w18,
+        .tiles = if (n < 56) 4 else 8,
+        .threads = if (n < 48) 1024 else if (n < 64) 512 else 256,
+        .table_rows = wide_table_rows,
+    };
+}
+
 pub const Shape = struct {
     ks: [8]u8,
     /// Cost slots per tile row: the most states any step has.
     sm: u32,
-    /// W16 below n24 and W18 below n40 fit one row. A barrier protects the reads before overwriting it.
+    /// Row stride between tiles. A full set of rows lives directly in traceback scratch.
     cost_rows: u32,
+
     /// The pins live in device scratch when the threadgroup is full of costs.
     pins_device: bool,
+
+    fn inScratch(self: Shape) bool {
+        return self.cost_rows == pair_search.pairs;
+    }
+
+    fn costSpace(self: Shape) []const u8 {
+        return if (self.inScratch()) "device" else "threadgroup";
+    }
 };
 
 pub fn shapeOf(n: u32, policy: Plan) Shape {
     const plan = policy.effectiveForN(n);
     const ks = pair_search.ksteps(.{ .n = n });
     const sm = @as(u32, 1) << @intCast(plan.window.bits() - std.mem.min(u8, &ks));
-    const cost_rows: u32 = if (sm * @sizeOf(f16) == tg_bytes) 1 else 2;
+    // At low rates four tiles exceed 32 KiB even with a single row. Reuse the traceback allocation.
+    const wide = plan.window == .w18 and plan.table_rows == wide_table_rows;
+    if (wide and n < 48 and plan.tiles == 4) return .{ .ks = ks, .sm = sm, .cost_rows = pair_search.pairs, .pins_device = false };
+    const in_place = wide and @as(u64, plan.tiles) * sm * @sizeOf(f16) == tg_bytes;
+    const cost_rows: u32 = if (in_place or sm * @sizeOf(f16) == tg_bytes) 1 else 2;
     const tg_need = @as(u64, plan.tiles) * (cost_rows * sm * @sizeOf(f16) + @sizeOf(u32));
     return .{ .ks = ks, .sm = sm, .cost_rows = cost_rows, .pins_device = tg_need > tg_bytes };
 }
 
 /// Whether `plan` is admissible for PAIR1 rate `n`: valid rate, non-zero tiles, power-of-two threadgroup in
-/// `[32 * tiles, min(1024, 2^(window - max(ks)))]`, cost rows fit in 32 KiB threadgroup memory, and `table_rows <= 256`.
+/// `[32 * tiles, min(1024, 2^(window - max(ks)))]`, cost rows fit in 32 KiB threadgroup memory.
 pub fn isValidPlan(n: u32, policy: Plan) bool {
     return isValidDensePlan(n, policy, .{ .codebook = .pair1, .window = policy.window });
 }
@@ -66,14 +91,17 @@ pub fn isValidPlan(n: u32, policy: Plan) bool {
 pub fn isValidDensePlan(n: u32, policy: Plan, dec: format.Decode) bool {
     const plan = policy.effectiveForN(n);
     if (dec.pairForRate(.{ .n = n }) == null or dec.window.effectiveForRate(.{ .n = n }) != plan.window) return false;
-    if (plan.window != .w16 and !(plan.window == .w18 and plan.table_rows == 0)) return false;
+    switch (plan.window) {
+        .w16 => if (plan.table_rows > 256) return false,
+        .w18 => if (plan.table_rows != 0 and !(plan.table_rows == wide_table_rows and dec.needsDensePair(.{ .n = n }))) return false,
+        else => return false,
+    }
     if (plan.tiles == 0 or plan.threads < 32 or plan.threads > 1024) return false;
     if (!std.math.isPowerOfTwo(plan.threads)) return false;
     if (@as(u64, plan.tiles) * 32 > plan.threads) return false;
-    if (plan.table_rows > 256) return false;
     const shape = shapeOf(n, plan);
     const row_bytes = @as(u64, plan.tiles) * shape.sm * @sizeOf(f16);
-    if (row_bytes * shape.cost_rows > tg_bytes) return false;
+    if (!shape.inScratch() and row_bytes * shape.cost_rows > tg_bytes) return false;
     const max_threads = @as(u32, 1) << @intCast(plan.window.bits() - std.mem.max(u8, &shape.ks));
     return plan.threads <= max_threads;
 }
@@ -210,7 +238,7 @@ const Ctx = struct {
     }
 
     fn firstBody(self: Ctx, kc: u32, kn: u32) !void {
-        return self.firstBodyEx(kc, kn, true, true);
+        return self.firstBodyEx(kc, kn, !self.shape.inScratch(), true);
     }
 
     fn firstBodyEx(self: Ctx, kc: u32, kn: u32, write_row: bool, allow_pin: bool) !void {
@@ -260,8 +288,8 @@ const Ctx = struct {
                 \\
                 \\                    if (err < best) best = err;
                 \\                }}
-                \\                costs[{d}u + e] = half(best);
-            , .{j * 2 * self.shape.sm});
+                \\                costs[{d}u + e + pi * {d}u] = half(best);
+            , .{ j * self.shape.cost_rows * self.shape.sm, if (self.shape.inScratch()) self.shape.sm else @as(u32, 0) });
             if (write_row) {
                 if (self.use_base_ptrs) {
                     try self.w(
@@ -280,7 +308,7 @@ const Ctx = struct {
     }
 
     fn stepBody(self: Ctx, kc: u32, kn: u32) !void {
-        return self.stepBodyEx(kc, kn, true, true);
+        return self.stepBodyEx(kc, kn, !self.shape.inScratch(), true);
     }
 
     fn stepBodyEx(self: Ctx, kc: u32, kn: u32, write_row: bool, allow_full_unroll: bool) !void {
@@ -313,9 +341,9 @@ const Ctx = struct {
             while (gb * gi < gsz) : (gb += 1) {
                 try self.w("                ", .{});
                 if (self.fp16) {
-                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]; ", .{ j, gb, j * 2, sm, s_bits, gb * gi, kc });
+                    for (0..m) |j| try self.w("const half prev{d}_{d} = costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]; ", .{ j, gb, j * self.shape.cost_rows, sm, s_bits, gb * gi, kc });
                 } else {
-                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]); ", .{ j, gb, j * 2, sm, s_bits, gb * gi, kc });
+                    for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + (((a << {d}u) | (ebase + {d}u)) >> {d}u)]); ", .{ j, gb, j * self.shape.cost_rows, sm, s_bits, gb * gi, kc });
                 }
                 try self.w("\n", .{});
                 if (table) {
@@ -428,7 +456,7 @@ const Ctx = struct {
                 var v: u32 = 0;
                 while (v < gsz / 4) : (v += 1) {
                     const b = j * gsz + v * 4;
-                    try self.w("((threadgroup half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ j * 2, sm / 4, v, b, b + 1, b + 2, b + 3 });
+                    try self.w("(({s} half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.shape.cost_rows, sm / 4, v, b, b + 1, b + 2, b + 3 });
                 }
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
@@ -446,7 +474,7 @@ const Ctx = struct {
                 var v: u32 = 0;
                 while (v < gsz / 2) : (v += 1) {
                     const b = j * gsz + v * 2;
-                    try self.w("((threadgroup half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ j * 2, sm / 2, v, b, b + 1 });
+                    try self.w("(({s} half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ self.shape.costSpace(), j * self.shape.cost_rows, sm / 2, v, b, b + 1 });
                 }
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
@@ -461,7 +489,7 @@ const Ctx = struct {
                     try self.w("\n", .{});
                 }
             } else {
-                for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * 2, sm, g, j * gsz + g });
+                for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * self.shape.cost_rows, sm, g, j * gsz + g });
                 if (write_row) {
                     try self.w("\n            if (keep) {{ ", .{});
                     for (0..gsz) |g| {
@@ -481,7 +509,7 @@ const Ctx = struct {
 };
 
 /// The kernel body for rate `n` and pin `pin_pass` pairs: inputs `tiles` [rows, 256] f32 (trellis order) and `dq_tab`
-/// (65536 half2 as u32, both weights of every codeword); outputs `q_tiles` [rows, 256] f32, `indices` [rows, 128] pair
+/// (one packed half2 per codeword); outputs `q_tiles` [rows, 256] f32, `indices` [rows, 128] pair
 /// codewords, `temp_edges` (each tile's per-step half costs) and `temp_costs` (the pins, when in device memory).
 pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) ![:0]u8 {
     return sourceEx(allocator, n, plan, pin_pass, false);
@@ -511,7 +539,9 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
         \\    uint pin{d} = 0u;
         \\
     , .{ j, m, j, j, m, j, sm, j });
-    try c.w(
+    if (shape.inScratch()) {
+        try c.w("    device half* costs = row0;\n    threadgroup uint sh_cw[{d}u];\n", .{m * pair_search.pairs});
+    } else try c.w(
         \\    threadgroup ulong costs_qwords[{d}u];
         \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
         \\    threadgroup uint* sh_cw = (threadgroup uint*)costs_qwords;
@@ -520,18 +550,19 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
     if (!shape.pins_device) try c.w("    threadgroup uint sh_pin[{d}];\n", .{m});
     try c.w("    bool pinned = false;\n    const float INF = 65504.0f;\n", .{});
     var nsteps_buf: [48]u8 = undefined;
+    const fence = if (shape.inScratch()) "mem_flags::mem_device" else "mem_flags::mem_threadgroup";
     const nsteps = if (pin_pass == pair_search.full_pin_pass) "128u" else std.fmt.bufPrint(&nsteps_buf, "(pass == 0u ? {d}u : 128u)", .{2 * pin_pass}) catch unreachable;
     try c.w(
         \\    for (uint pass = 0u; pass < 2u; pass++) {{
         \\        const bool last = pass == 1u;
         \\        const uint roll = pass == 0u ? {d}u : 0u;
         \\        const uint nsteps = {s};
-        \\        uint curr = 0u;
+        \\        uint curr = {s};
         \\        {{
         \\            const uint pi = roll;
         \\            const bool keep = last || pi < {d}u || pi == 127u;
         \\
-    , .{ pair_search.pairs - pin_pass, nsteps, pin_pass });
+    , .{ pair_search.pairs - pin_pass, nsteps, if (shape.inScratch()) "roll" else "0u", pin_pass });
     const targets = struct {
         fn emit(cc: Ctx) !void {
             try cc.w("            ", .{});
@@ -552,14 +583,14 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
     try c.w(
         \\            }}
         \\        }}
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        threadgroup_barrier({s});
         \\        for (uint step = 1u; step < nsteps; step++) {{
         \\            const uint pi = (step + roll) & 127u;
         \\            const uint prev_buf = curr;
         \\            curr = {s};
         \\            const bool keep = last || pi < {d}u || pi == 127u;
         \\
-    , .{ if (shape.cost_rows == 1) "0u" else "1u - curr", pin_pass });
+    , .{ fence, if (shape.inScratch()) "pi" else if (shape.cost_rows == 1) "0u" else "1u - curr", pin_pass });
     try targets.emit(c);
     try c.w("            switch (VAR[pi & 7u]) {{\n", .{});
     for (vs[0..v.count], 0..) |vv, vi| {
@@ -569,13 +600,13 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
     }
     try c.w(
         \\            }}
-        \\            if (step == nsteps - 1u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier(mem_flags::mem_threadgroup); }}
+        \\            if (step == nsteps - 1u) {{ threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device); }} else {{ threadgroup_barrier({s}); }}
         \\        }}
         \\        if ((tid >> 5u) < {d}u) {{
         \\            const uint j = tid >> 5u;
         \\            const uint tile = grp * {d}u + j;
         \\            uint edge =
-    , .{ m, m });
+    , .{ fence, m, m });
     try c.pinAt("j");
     try c.w(
         \\;
@@ -583,7 +614,7 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
         \\            if (pass == 0u) {{
         \\                float lbest = INF; uint lidx = 0xFFFFFFFFu;
         \\                const uint s_last4 = 1u << ({d}u - uint(KST[(roll + nsteps) & 7u]));
-        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                const {s} half4* c4 = (const {s} half4*)costs + (j * {d}u + curr) * {d}u;
         \\                for (uint e4 = lane; e4 < s_last4; e4 += 32u) {{
         \\                    const half4 hv = c4[e4];
         \\                    const uint eb = e4 << 2u;
@@ -599,7 +630,7 @@ pub fn sourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, pin_pass
         \\            const device half* row = (const device half*)temp_edges + ulong(tile) * 128u * {d}u;
         \\            const device float2* in_t = (const device float2*)(tiles + tile * 256u);
         \\            const uint pin_j =
-    , .{ plan.window.bits() - 2, sm / 4, sm });
+    , .{ plan.window.bits() - 2, shape.costSpace(), shape.costSpace(), shape.cost_rows, sm / 4, sm });
     try c.pinAt("j");
     try c.w(
         \\;
@@ -1371,9 +1402,13 @@ pub fn scaleScoreSource(allocator: std.mem.Allocator, n: u32, plan: Plan, nsteps
 
 /// Both weights of every codeword as one half2 (low = the even weight), as u32: the table the high rates read.
 pub fn decodeTableWords(allocator: std.mem.Allocator, rate: format.Rate, mode: pair_search.Pair1I8Aware) ![]u32 {
-    const p = format.pair1Pair(rate) orelse return error.RateUnsupported;
-    const objective = pair_search.Objective.init(rate, mode);
-    const words = try allocator.alloc(u32, 1 << 16);
+    return decodeTableWordsFor(allocator, rate, .{ .codebook = .pair1, .window = .w16 }, mode);
+}
+
+pub fn decodeTableWordsFor(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, mode: pair_search.Pair1I8Aware) ![]u32 {
+    const p = dec.pairForRate(rate) orelse return error.RateUnsupported;
+    const objective = pair_search.Objective.initDecode(rate, dec, mode);
+    const words = try allocator.alloc(u32, @as(usize, 1) << @intCast(dec.window.effectiveForRate(rate).bits()));
     for (words, 0..) |*v, cw| {
         const h = objective.weights(format.decodePair(@intCast(cw), p));
         v.* = @as(u32, h[0]) | (@as(u32, h[1]) << 16);

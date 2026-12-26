@@ -1409,27 +1409,37 @@ fn getSphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: form
     return built;
 }
 
-var pair_tables: [3 * 21]?metal.Buffer = @splat(null);
+var pair_tables: [3][21]?metal.Buffer = @splat(@splat(null));
+// W18 v2 and v3 differ at K3. Keep the table identity, scoring mode and rate in the cache key.
+var wide_tables: [2][3][25]?metal.Buffer = @splat(@splat(@splat(null)));
 
-/// Both weights of every codeword at `rate` as one half2 word, built on the host from `format.decodePair`.
 fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
-    const idx = @as(usize, @backingInt(pair_search.i8_aware)) * 21 + (rate.n - 24) / 2;
+    return cachedPairTable(allocator, ctx, rate, .{ .codebook = .pair1, .window = .w16 });
+}
+
+fn cachedPairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode) Error!metal.Buffer {
+    const mode = pair_search.i8_aware;
+    const slot = if (dec.window == .w18)
+        &wide_tables[@intFromBool(dec.isPair1W18V3())][@backingInt(mode)][(rate.n - 32) / 2]
+    else
+        &pair_tables[@backingInt(mode)][(rate.n - 24) / 2];
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-        if (pair_tables[idx]) |t| return t;
+        if (slot.*) |t| return t;
     }
-    const words = try pair_kernel.decodeTableWords(allocator, rate, pair_search.i8_aware);
+    const words = try pair_kernel.decodeTableWordsFor(allocator, rate, dec, mode);
     defer allocator.free(words);
-    const buf = try ctx.dev.alloc(words.len * @sizeOf(u32));
-    @memcpy(buf.bytes()[0 .. words.len * @sizeOf(u32)], std.mem.sliceAsBytes(words));
+    const bytes = std.mem.sliceAsBytes(words);
+    const buf = try ctx.allocTracked(bytes.len);
+    @memcpy(buf.bytes()[0..bytes.len], bytes);
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-    if (pair_tables[idx]) |existing| {
-        buf.release();
+    if (slot.*) |existing| {
+        ctx.releaseTracked(buf, bytes.len);
         return existing;
     }
-    pair_tables[idx] = buf;
+    slot.* = buf;
     return buf;
 }
 
@@ -1447,13 +1457,24 @@ fn pairPlan(n: u32) pair_kernel.Plan {
     return plan;
 }
 
+// Keep the one-tile kernel when sharing lookups would leave too few groups to fill the GPU.
+const min_wide_groups = 48;
+
+fn widePairPlan(n: u32, dense: bool, count: usize, cap: u32) pair_kernel.Plan {
+    const plan = pair_kernel.denseWidePlan(n);
+    if (dense and count >= min_wide_groups * plan.tiles and cap >= 32 * plan.tiles) return plan;
+    return .{ .window = .w18, .threads = if (n < 40) 1024 else if (n > 72) 256 else 512, .tiles = 1, .table_rows = 0 };
+}
+
 fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
     if (dec.codebook == .spec1 and spec1_kernel.wavaEligible(rate, dec)) {
         if (spec1UsePull(rate, dec)) return @as(usize, spec1_kernel.pullTilesPerTg(rate, dec.window));
         const plan = spec1_kernel.planFor(rate, dec.window, device_threads);
         return @max(@as(usize, 1), @as(usize, plan.tiles));
     }
-    if (dec.codebook != .pair1 or dec.window.effectiveForRate(rate) == .w18 or dec.needsDensePair(rate)) return 1;
+    if (dec.codebook != .pair1) return 1;
+    if (dec.window.effectiveForRate(rate) == .w18) return if (dec.needsDensePair(rate)) pair_kernel.denseWidePlan(rate.n).tiles else 1;
+    if (dec.needsDensePair(rate)) return 1;
     const beam = activePairBeam(rate.n);
     if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
         return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
@@ -1707,8 +1728,9 @@ pub const Search = struct {
                 return submitPairBeam(allocator, ctx, pool, rate, dec, tiles, pre_permuted, beam, ring_slot, pin_pass, tensors);
             }
         }
+        const n_tiles = tiles.len / tile_len;
         var plan: pair_kernel.Plan = if (dec.window == .w18)
-            .{ .window = .w18, .threads = if (rate.n < 40) 1024 else if (rate.n > 72) 256 else 512, .tiles = 1, .table_rows = 0 }
+            widePairPlan(rate.n, dense, n_tiles, cap)
         else if (dense)
             .{ .threads = 1024, .tiles = 1, .table_rows = 0 }
         else
@@ -1726,18 +1748,18 @@ pub const Search = struct {
         }
 
         var pipe = try getPairKernel(allocator, ctx, rate.n, dec, plan, pin_pass / 2);
-        if (plan.threads > pipe.max_threads) {
+        while (plan.threads > pipe.max_threads) {
             const pmax: u32 = @intCast(@min(pipe.max_threads, device_threads));
+            if (dec.window == .w18) plan = widePairPlan(rate.n, dense, n_tiles, pmax);
             while (plan.threads > pmax and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
             if (plan.threads > pmax or !pair_kernel.isValidDensePlan(rate.n, plan, dec)) return error.GeometryUnsupported;
             pipe = try getPairKernel(allocator, ctx, rate.n, dec, plan, pin_pass / 2);
         }
 
         const shape = pair_kernel.shapeOf(rate.n, plan);
-        const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
-        const n_tiles: usize = tiles.len / tile_len;
+        const dq_buf = if (plan.table_rows > 0) try cachedPairTable(allocator, ctx, rate, dec) else try dummyBuf(ctx);
         const group: usize = plan.tiles;
-        const total_rows: usize = (n_tiles + group - 1) / group * group;
+        const total_rows = try paddedPairRows(n_tiles, group);
         const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
         const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
         const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
@@ -9056,5 +9078,85 @@ test "metal_search: pair1-w18-v3 uses a bounded row and matches CPU across a tab
         _ = try cpu.encodeTile(&tile, want[0..n], &reference);
         try t.expectEqualSlices(u16, want[0..n], got[0..n]);
         try t.expectEqualSlices(f32, &reference, &recon);
+    }
+}
+
+test "metal_search: W18 table search respects the thread cap and small batches" {
+    const t = std.testing;
+    const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w18-v3") };
+    for (0..25) |k| {
+        const n: u32 = @intCast(32 + k * 2);
+        const plan = pair_kernel.denseWidePlan(n);
+        const count = min_wide_groups * plan.tiles;
+        try t.expect(pair_kernel.isValidDensePlan(n, plan, dec));
+        try t.expectEqual(plan, widePairPlan(n, true, count, plan.threads));
+        try t.expectEqual(1, widePairPlan(n, true, count - 1, plan.threads).tiles);
+        try t.expectEqual(1, widePairPlan(n, true, count, 32 * plan.tiles - 1).tiles);
+        try t.expectEqual(1, widePairPlan(n, false, count, plan.threads).tiles);
+    }
+}
+
+test "metal_search: W18 table search accounts for each cached table once" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const ctx = try metal_ctx.default();
+    const rate = format.Rate{ .n = 34 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w18-v3") };
+    const old = pair_search.i8_aware;
+    defer pair_search.i8_aware = old;
+    pair_search.i8_aware = .pure;
+    const before = ctx.pool.snapshot().live_bytes;
+    const first = try cachedPairTable(t.allocator, ctx, rate, dec);
+    const again = try cachedPairTable(t.allocator, ctx, rate, dec);
+    try t.expectEqual(first.bytes().ptr, again.bytes().ptr);
+    try t.expectEqual(before + (1 << 20), ctx.pool.snapshot().live_bytes);
+}
+
+test "metal_search: W18 table search matches pinned CPU across groups, modes and table changes" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const v3 = tables.indexOf("pair1-w18-v3");
+    const v2 = tables.indexOf("pair1-v2");
+    const old = pair_search.i8_aware;
+    defer pair_search.i8_aware = old;
+    var prng = std.Random.DefaultPrng.init(0x4477ab);
+    const max_count = min_wide_groups * 8 + 1;
+    const tiles = try t.allocator.alloc(f32, max_count * tile_len);
+    defer t.allocator.free(tiles);
+    for (tiles) |*x| x.* = prng.random().floatNorm(f32);
+    const recon = try t.allocator.alloc(f32, tiles.len);
+    defer t.allocator.free(recon);
+    const packed_words = try t.allocator.alloc(u16, max_count * 80);
+    defer t.allocator.free(packed_words);
+    const Case = struct { n: u32, table: u8, mode: pair_search.Pair1I8Aware };
+    for ([_]Case{
+        .{ .n = 48, .table = v2, .mode = .blend },
+        .{ .n = 48, .table = v3, .mode = .blend },
+        .{ .n = 48, .table = v3, .mode = .pure },
+        .{ .n = 48, .table = v3, .mode = .off },
+        .{ .n = 38, .table = v3, .mode = .blend },
+        .{ .n = 42, .table = v3, .mode = .blend },
+        .{ .n = 58, .table = v3, .mode = .blend },
+        .{ .n = 78, .table = v2, .mode = .blend },
+    }) |case| {
+        const rate = format.Rate{ .n = case.n };
+        const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = case.table };
+        pair_search.i8_aware = case.mode;
+        const group = pairTileGroup(rate, dec);
+        const count = min_wide_groups * group + 1;
+        const pin = 32;
+        try encodeTiles(t.allocator, rate, dec, tiles[0 .. count * tile_len], packed_words[0 .. count * case.n], recon[0 .. count * tile_len], pin);
+        var cpu = try encode.Encoder.initPinned(t.allocator, rate, dec, pin);
+        defer cpu.deinit();
+        // Sample the last full lane and the only live lane of the padded group.
+        for ([_]usize{ count - 2, count - 1 }) |j| {
+            var want: [80]u16 = undefined;
+            var reference: [tile_len]f32 = undefined;
+            const base = j * tile_len;
+            _ = try cpu.encodeTile(tiles[base..][0..tile_len], want[0..case.n], &reference);
+            try t.expectEqualSlices(u16, want[0..case.n], packed_words[j * case.n ..][0..case.n]);
+            try t.expectEqualSlices(f32, &reference, recon[base..][0..tile_len]);
+        }
     }
 }
