@@ -218,6 +218,9 @@ pub const MappedSlab = struct {
     refs: std.atomic.Value(usize) = .init(1),
     gen: u32 = 0,
     last_seq: PassSeq = .none,
+    /// `registerGuardSlab` could not insert into `guard_live_slabs` (OOM): the guard treats the slab as
+    /// live without a registry entry so its last release is not mistaken for a double free.
+    guard_reg_oom: bool = false,
 };
 
 /// Queue-local watermarks on storage that may outlive a TP group. The engine thread owns
@@ -716,6 +719,9 @@ pub const MappedCounters = struct {
 var guard_slab_mu: std.c.pthread_mutex_t = .{};
 var guard_live_slabs: std.AutoHashMapUnmanaged(usize, u32) = .empty;
 var guard_slab_gen: std.atomic.Value(u32) = .init(1);
+/// Live slabs whose registry insert failed (`MappedSlab.guard_reg_oom`); guarded by `guard_slab_mu`.
+/// Zero keeps `guardDetachMappedSlab` from ever dereferencing an unregistered (bogus) pointer.
+var guard_oom_slabs: usize = 0;
 
 fn nextSlabGen() u32 {
     const g = guard_slab_gen.fetchAdd(1, .monotonic);
@@ -731,7 +737,11 @@ pub fn registerGuardSlab(slab: *MappedSlab, pc: usize) void {
         if (guard_on) {
             _ = std.c.pthread_mutex_lock(&guard_slab_mu);
             defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-            guard_live_slabs.put(gpa, @intFromPtr(slab), slab.gen) catch {};
+            slab.guard_reg_oom = false;
+            guard_live_slabs.put(gpa, @intFromPtr(slab), slab.gen) catch {
+                slab.guard_reg_oom = true;
+                guard_oom_slabs += 1;
+            };
         }
         if (trace_on) {
             timeline.recordMemLife(.{
@@ -767,8 +777,10 @@ pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?PassSeq, pc: usize)
     {
         _ = std.c.pthread_mutex_lock(&guard_slab_mu);
         defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-        if (guard_live_slabs.get(key)) |live_gen| {
-            if (live_gen != slab.gen) {
+        const registered = guard_live_slabs.get(key);
+        const oom_live = registered == null and guard_oom_slabs > 0 and slab.guard_reg_oom;
+        if (registered != null or oom_live) {
+            if (registered != null and registered.? != slab.gen) {
                 fault = .{ .reason = "double_free", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
                 res = .abort;
             } else {
@@ -789,7 +801,11 @@ pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?PassSeq, pc: usize)
                                 fault = .{ .reason = "gpu_async_uaf", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
                             }
                         }
-                        _ = guard_live_slabs.remove(key);
+                        if (oom_live) {
+                            // Clear so a stale alias of this freed slab is not re-admitted while other OOM slabs live.
+                            slab.guard_reg_oom = false;
+                            guard_oom_slabs -= 1;
+                        } else _ = guard_live_slabs.remove(key);
                         res = .freed;
                     } else {
                         res = .keep;
@@ -825,7 +841,9 @@ pub fn checkGuardSlabLive(slab: *const MappedSlab, pc: usize) bool {
         const live_gen: ?u32 = blk: {
             _ = std.c.pthread_mutex_lock(&guard_slab_mu);
             defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-            break :blk guard_live_slabs.get(key);
+            const registered = guard_live_slabs.get(key);
+            if (registered == null and guard_oom_slabs > 0 and slab.guard_reg_oom) break :blk slab.gen;
+            break :blk registered;
         };
         if (live_gen == null or live_gen.? != slab.gen) {
             timeline.recordGuardFault("use_after_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, 0, slab.last_seq.raw());
@@ -1200,6 +1218,7 @@ pub const MappedStorage = struct {
         const end = std.math.add(usize, offset, store.len) catch
             return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
         if (end > slab.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+        _ = checkGuardSlabLive(slab, @returnAddress());
         if (!already_synced or store.seq.gt(hooks.done())) try hooks.sync();
         const dst = slab.ptr + offset;
         @memcpy(dst[0..store.len], store.ptr[0..store.len]);

@@ -5150,3 +5150,68 @@ test "RDMA staged submit exercises <=16KiB fused signal, >16KiB multi-TG v4 copy
     rdma_ptr.store(6, .release);
     done_seq.store(6, .release);
 }
+
+test "SH-09: moveToMappedSlice must catch freed MappedSlab UAF under SUSHI_MEM_GUARD" {
+    const t = std.testing;
+    const timeline = @import("../timeline_trace.zig");
+    const prev_level = timeline.memGuardLevel();
+    timeline.setMemGuardLevelForTest(1);
+    timeline.resetGuardFaultCountForTest();
+    defer {
+        timeline.setMemGuardLevelForTest(prev_level);
+        timeline.resetGuardFaultCountForTest();
+    }
+
+    const noop = struct {
+        fn f(_: ?*anyopaque) callconv(.c) void {}
+    }.f;
+    var slab_mem: [4096]u8 = @splat(0);
+    var src_mem: [256]u8 = @splat(0x5A);
+    var fake_slab: storage.MappedSlab = .{
+        .buffer = .{ .raw = null },
+        .ptr = &slab_mem,
+        .len = slab_mem.len,
+        .payload = null,
+        .release_fn = noop,
+        .refs = .init(1),
+    };
+    storage.registerGuardSlab(&fake_slab, @returnAddress());
+    // Detach last ref -> slab is now freed and removed from guard_live_slabs (refs == 0).
+    try t.expectEqual(storage.GuardSlabDetach.freed, storage.guardDetachMappedSlab(&fake_slab, PassSeq.from(1), @returnAddress()));
+    try t.expectEqual(@as(usize, 0), fake_slab.refs.load(.acquire));
+    try t.expectEqual(@as(u64, 0), timeline.guardFaultCount());
+
+    var store: storage.Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &src_mem,
+        .len = src_mem.len,
+        .seq = PassSeq.from(1),
+        .gen = 1,
+        .origin = .{ .pool = 0 },
+    };
+    var tensor: storage.Tensor = .{
+        .store = &store,
+        .offset = 0,
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = .{ 256, 0, 0, 0, 0, 0, 0, 0 },
+        .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+        .live = true,
+        .gen = 1,
+    };
+    var why: ?[]const u8 = null;
+    const Hooks = struct {
+        pub fn done(_: @This()) PassSeq {
+            return PassSeq.from(1);
+        }
+        pub fn sync(_: @This()) storage.Error!void {}
+        pub fn untrackPeak(_: @This(), _: *storage.Store) void {}
+        pub fn dropStore(_: @This(), old: *storage.Store) void {
+            gpa.destroy(old);
+        }
+    };
+    try storage.MappedStorage.moveToMappedSlice(&tensor, .{ .why = &why }, &fake_slab, 0, true, Hooks{});
+    // SUSHI_MEM_GUARD>=1 catches use_after_free, like wrapMappedSlice.
+    try t.expect(timeline.guardFaultCount() >= 1);
+}
