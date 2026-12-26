@@ -652,6 +652,11 @@ pub const StqStream = struct {
         self.engine.biasAutoSample(layer, values, experts);
     }
 
+    fn gapSampleDeltaOpaque(ctx: *anyopaque, layer: usize, scores: []const f32, bias: ?[]const f32, b0: f32, experts: usize) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        self.engine.biasAutoSampleDelta(layer, scores, bias, b0, experts);
+    }
+
     fn gapSampleActiveOpaque(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.biasAutoActive(layer);
@@ -662,7 +667,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .gap_sample = gapSampleOpaque, .gap_sample_active = gapSampleActiveOpaque };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .cache_map_host = cacheMapHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .prefetch_cache_map = prefetchCacheMapOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .gap_sample = gapSampleOpaque, .gap_sample_delta = gapSampleDeltaOpaque, .gap_sample_active = gapSampleActiveOpaque };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -708,9 +713,19 @@ pub const StqStream = struct {
         return self.engine.cachePenaltyHost(@intCast(layer), out);
     }
 
+    fn cacheMapHostOpaque(ctx: *anyopaque, layer: usize, delta_out: *f32) anyerror!?[]const i32 {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        const map = try self.engine.cacheMapHost(@intCast(layer)) orelse {
+            delta_out.* = 0.0;
+            return null;
+        };
+        delta_out.* = self.engine.layerDelta(layer);
+        return if (delta_out.* > 0.0) map else null;
+    }
+
     fn hasPenaltyOpaque(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (!(self.engine.cache_bias > 0) or expert_plan.shared().pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (!(self.engine.layerDelta(layer) > 0) or expert_plan.shared().pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const st = &self.engine.layers[layer];
         return st.active and !st.borrowed and st.resident_map.ctx == null and !self.engine.plan.resident;
     }
@@ -738,6 +753,15 @@ pub const StqStream = struct {
     fn prefetchPenaltyOpaque(ctx: *anyopaque, layer: usize, out: []f32) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return layer < self.engine.layers.len and self.engine.prefetchPenalty(@intCast(layer), out);
+    }
+
+    fn prefetchCacheMapOpaque(ctx: *anyopaque, layer: usize, delta_out: *f32) ?[]const i32 {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        if (layer >= self.engine.layers.len) {
+            delta_out.* = 0.0;
+            return null;
+        }
+        return self.engine.prefetchCacheMap(@intCast(layer), delta_out);
     }
 
     pub fn canQueue(ctx: *anyopaque, layer: usize) bool {

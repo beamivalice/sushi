@@ -14,6 +14,7 @@ const quant = @import("../expert_store.zig");
 const plan_mod = @import("../expert_plan.zig");
 const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
 const cache_mod = @import("cache.zig");
 const slabs_mod = @import("slabs.zig");
 
@@ -255,10 +256,11 @@ pub fn SpecFor(comptime Engine: type) type {
         /// `--expert-pick-tolerance` is set (it swaps on the host and keeps nothing queued), or the layer has no live
         /// cache map (`groupedLayer` for rate-grouped layers, `uniformLayer` for uniform layers of any layout).
         fn biasedLayer(self: *Engine, layer_index: u16) ?*LayerState {
-            if (!(self.cache_bias > 0) or self.plan.resident) return null;
+            if (!(self.layerDelta(layer_index) > 0) or self.plan.resident) return null;
             if (plan_mod.shared().pick_tolerance > 0) {
                 if (!self.bias_logged) log.warn("[expert-bias] --expert-cache-bias is ignored: --expert-pick-tolerance is set\n", .{});
                 self.bias_logged = true;
+                self.bias_ctrl.engaged_logged = true;
                 return null;
             }
             const grouped = layer_index < self.layers.len and self.layers[layer_index].grouped != null;
@@ -268,12 +270,40 @@ pub fn SpecFor(comptime Engine: type) type {
         fn biasEngaged(self: *Engine) void {
             if (!self.bias_logged) {
                 if (self.cache_bias_label) |label| {
-                    log.info("[expert-bias] engaged: {s} (bias={d:.2}, lossy: an expert the cache lacks scores that much lower at decode widths)\n", .{ label, self.cache_bias });
+                    log.info("[expert-bias] engaged: {s} (delta={d:.2}, lossy: an expert the cache lacks is discounted at decode widths)\n", .{ label, self.cache_bias });
                 } else {
-                    log.info("[expert-bias] engaged: bias={d:.2} (lossy: an expert the cache lacks scores that much lower at decode widths)\n", .{self.cache_bias});
+                    log.info("[expert-bias] engaged: delta={d:.2} (lossy: an expert the cache lacks is discounted at decode widths)\n", .{self.cache_bias});
                 }
             }
             self.bias_logged = true;
+            self.bias_ctrl.engaged_logged = true;
+        }
+
+        /// Returns the host-resident cache-slot map (`>= 0` cached, `-1` uncached) for `layer_index` when
+        /// `--expert-cache-bias` is active on it (`null` otherwise). Refreshes `layer.spec_host` in place
+        /// without allocating any GPU array.
+        pub fn cacheMapHost(self: *Engine, layer_index: u16) !?[]const i32 {
+            self.applyBiasAuto();
+            const layer = biasedLayer(self, layer_index) orelse return null;
+            try layer.refreshSpecHost(self.allocator);
+            biasEngaged(self);
+            return layer.spec_host;
+        }
+
+        /// Fills packed `[2 * E]` f32 router bias buffer (`[eff_bias[0..E], mult[0..E]]`) for
+        /// `.positive_score_with_bias` routers using `layer.spec_host` and `layerDelta(layer_index)`.
+        /// Returns `false` when cache bias is inactive on `layer_index`.
+        pub fn fillPackedBiasHost(
+            self: *Engine,
+            layer_index: u16,
+            base_bias: []const f32,
+            b0: f32,
+            out_packed: []f32,
+        ) !bool {
+            const map = try cacheMapHost(self, layer_index) orelse return false;
+            if (map.len != base_bias.len or out_packed.len < 2 * base_bias.len) return error.ExpertPenaltyWidth;
+            expert_bias_math.fillPackedBias(map, base_bias, b0, self.layerDelta(layer_index), out_packed);
+            return true;
         }
 
         /// The pick-score penalty `--expert-cache-bias` gives a layer's decode-width router (f32 `[experts]`); null where
@@ -281,7 +311,7 @@ pub fn SpecFor(comptime Engine: type) type {
         pub fn cachePenalty(self: *Engine, layer_index: u16) !?mlx.mlx_array {
             self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.layerBias(layer_index));
+            try layer.refreshSpec(self.allocator, self.s, self.layerDelta(layer_index));
             if (layer.spec_pen.ctx == null) return null;
             biasEngaged(self);
             return layer.spec_pen;
@@ -290,12 +320,9 @@ pub fn SpecFor(comptime Engine: type) type {
         /// `cachePenalty`'s scores written into `out` (f32 `[experts]`) for a forward that makes its own array of them, a
         /// planned forward's host ask (D102); false where `biasedLayer` is null. No GPU map is made.
         pub fn cachePenaltyHost(self: *Engine, layer_index: u16, out: []f32) !bool {
-            self.applyBiasAuto();
-            const layer = biasedLayer(self, layer_index) orelse return false;
-            try layer.refreshSpecHost(self.allocator);
-            if (out.len != layer.spec_host.len) return error.ExpertPenaltyWidth;
-            plan_mod.biasPenalty(layer.spec_host, self.layerBias(layer_index), out);
-            biasEngaged(self);
+            const map = try cacheMapHost(self, layer_index) orelse return false;
+            if (out.len != map.len) return error.ExpertPenaltyWidth;
+            plan_mod.biasPenalty(map, self.layerDelta(layer_index), out);
             return true;
         }
 

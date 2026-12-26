@@ -65,7 +65,10 @@ pub const k = struct {
         \\  const float y = metal::exp(-metal::abs(z)), yp = 1.0f + y;
         \\  const float lp = yp == 1.0f ? y : y * (metal::log(yp) / (yp - 1.0f));
         \\  s = metal::sqrt(metal::max(z, 0.0f) + lp);
-        \\  v = s + bias[(bias_shape[0] == 1 ? 0 : l) * E + e];
+        \\  const int bs = (bias_ndim == 1 ? bias_shape[0] : bias_shape[1]);
+        \\  const bool has_mult = (bs == 2 * E);
+        \\  const int off = (bias_ndim == 1 || bias_shape[0] == 1 ? 0 : l) * bs;
+        \\  v = has_mult ? metal::fma(s, bias[off + E + e], bias[off + e]) : (s + bias[off + e]);
         \\  t_s[e] = s;
         \\}
         \\if (e < K) t_pick[e] = 0;
@@ -3855,10 +3858,13 @@ pub const k = struct {
         \\    *(device float4*)(comb + (r * HC + i) * HC) = float4(v[0], v[1], v[2], v[3]);
         \\  }
         \\} else {
+        \\  const int bs = (bias_ndim == 1 ? bias_shape[0] : bias_shape[1]);
+        \\  const bool has_mult = (bs == 2 * E);
         \\  for (int i = tid; i < R * E; i += 256) {
         \\    const float s = dsv41_seg_read_f32(scores, uint(i));
         \\    const int rr = i / E, ee = i % E;
-        \\    const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
+        \\    const int off = (bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * bs;
+        \\    const float b = has_mult ? metal::fma(s, bias[off + E + ee], bias[off + ee]) : (s + bias[off + ee]);
         \\    tgm[i] = s;
         \\    tgm[R * E + i] = b;
         \\  }
@@ -3996,10 +4002,13 @@ pub const k = struct {
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\if (last == 0u) return;
         \\dsv41_seg_acquire();
+        \\const int bs = (bias_ndim == 1 ? bias_shape[0] : bias_shape[1]);
+        \\const bool has_mult = (bs == 2 * E);
         \\for (int i = tid; i < R * E; i += 256) {
         \\  const float s = dsv41_seg_read_f32(scores, uint(i));
         \\  const int rr = i / E, ee = i % E;
-        \\  const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
+        \\  const int off = (bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * bs;
+        \\  const float b = has_mult ? metal::fma(s, bias[off + E + ee], bias[off + ee]) : (s + bias[off + ee]);
         \\  tgm[i] = b;
         \\}
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);

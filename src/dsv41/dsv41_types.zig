@@ -400,11 +400,14 @@ pub const Experts = union(enum) {
         layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) callconv(.c) bool = null,
         penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,
         penalty_host: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) anyerror!bool = null,
+        cache_map_host: ?*const fn (ctx: *anyopaque, layer: usize, delta_out: *f32) anyerror!?[]const i32 = null,
         has_penalty: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
         tight_residency: ?*const fn (ctx: *anyopaque) bool = null,
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
+        prefetch_cache_map: ?*const fn (ctx: *anyopaque, layer: usize, delta_out: *f32) ?[]const i32 = null,
         fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
         gap_sample: ?*const fn (ctx: *anyopaque, layer: usize, values: []const f32, experts: usize) void = null,
+        gap_sample_delta: ?*const fn (ctx: *anyopaque, layer: usize, scores: []const f32, bias: ?[]const f32, b0: f32, experts: usize) void = null,
         gap_sample_active: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
     };
 
@@ -461,6 +464,12 @@ pub const Layer = struct {
     gate_bias_vl: A = none,
     gate_bias_non_bos: A = none,
     gate_bias_vl_non_bos: A = none,
+    /// Host `f32` copy of `gate_bias` and its robust `q05` anchor (cached once at load, ~60 KB total).
+    gate_bias_host: []f32 = &.{},
+    gate_bias_b0: f32 = 0.0,
+    /// Host `f32` copy of `gate_bias_non_bos` and its robust `q05` anchor (when `gate_bias_non_bos` is present).
+    gate_bias_non_bos_host: []f32 = &.{},
+    gate_bias_non_bos_b0: f32 = 0.0,
     shared: [3]Lin,
     shared_lane: ?exl3.rate_groups.SharedLane = null,
     shared_gu: ?exl3.linear.Shared = null,
