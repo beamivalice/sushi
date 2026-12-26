@@ -604,7 +604,7 @@ pub const ManagerClient = opaque {
     pub fn setSlotClosingForTest(self: *ManagerClient, slot: u8, v: bool) void {
         if (comptime split.call_kv_cache_io_extern) return kv_call.call("kvo_mgrSetSlotClosing", .{ @as(*kv_call.KvoMgrHandle, @ptrCast(self)), slot, v });
         const impl: *localMod().Manager = @ptrCast(@alignCast(self));
-        impl.slots[slot].closing = v;
+        impl.setSlotClosingForTest(slot, v);
     }
 };
 

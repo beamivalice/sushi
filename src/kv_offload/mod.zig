@@ -1209,6 +1209,9 @@ pub const Manager = struct {
         return self.engine.preadBatch(reqs, prio);
     }
     pub inline fn setSlotClosingForTest(self: *Manager, slot: u8, v: bool) void {
+        const io_ = io();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
         self.slots[slot] = switch (self.slots[slot]) {
             .idle => .idle,
             .active => |a| if (v) .{ .closing = a } else .{ .active = a },
