@@ -1296,6 +1296,19 @@ pub const GroupSchedState = struct {
     pub const predraft_probe_interval: u32 = 10;
     pub const plain_gain_probe_min_prob: f32 = 0.35;
 
+    pub const ScratchSlot = struct {
+        ptr: ?*anyopaque = null,
+        deinit_fn: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+        allocator: ?std.mem.Allocator = null,
+
+        pub fn deinit(self: *ScratchSlot) void {
+            if (self.ptr) |p| {
+                if (self.deinit_fn) |f| f(p, self.allocator.?);
+            }
+            self.* = .{};
+        }
+    };
+
     inited: bool = false,
     gates: [max_rows + 1]cost_model.EpisodeGate = initGroupGates(),
     cost: cost_model.GroupCost = .{},
@@ -1313,6 +1326,13 @@ pub const GroupSchedState = struct {
     rows_logged: bool = false,
     group_logged: bool = false,
     pending_tick_obs: ?PendingTickObs = null,
+    /// Persistent heap-owned scratch for `group_sched.Runtime.groupForward`, lazily allocated on
+    /// first grouped tick and freed via `GroupSchedState.deinit`.
+    scratch: ScratchSlot = .{},
+
+    pub fn deinit(self: *GroupSchedState) void {
+        self.scratch.deinit();
+    }
 
     pub fn ensure(self: *GroupSchedState, policy: cost_model.CostPolicy, resident: bool) void {
         if (self.inited) return;
@@ -2163,4 +2183,35 @@ test "SoloPolicy grouped wide-block burst ladder holds B=5 unchanged, floors res
             try t.expectEqual(@as(?u32, 5), pol.groupDraftLimit(false));
         }
     }
+}
+
+test "GroupSchedState: scratch slot survives ensure and frees cleanly on idempotent deinit" {
+    const t = std.testing;
+    const DummyScratch = struct {
+        buf: [64]u64 = @splat(0),
+        fn destroyOpaque(raw: *anyopaque, alloc: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            alloc.destroy(self);
+        }
+    };
+    var gs: GroupSchedState = .{};
+    const policy: cost_model.CostPolicy = .{
+        .resident = .{ .base_ms = 10.0, .row_ms = 1.0, .draft_ms = 2.0 },
+        .streamed = .{ .base_ms = 20.0, .row_ms = 2.0, .draft_ms = 4.0 },
+    };
+    gs.ensure(policy, true);
+    const sc = try t.allocator.create(DummyScratch);
+    sc.buf[0] = 42;
+    gs.scratch = .{
+        .ptr = sc,
+        .deinit_fn = DummyScratch.destroyOpaque,
+        .allocator = t.allocator,
+    };
+    // Idempotent ensure must not clobber the attached scratch slot.
+    gs.ensure(policy, true);
+    try t.expectEqual(@as(?*anyopaque, sc), gs.scratch.ptr);
+    gs.deinit();
+    try t.expect(gs.scratch.ptr == null);
+    // Double deinit is safe and idempotent.
+    gs.deinit();
 }

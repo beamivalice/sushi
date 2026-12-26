@@ -606,10 +606,22 @@ pub const GroupTraits = struct {
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
 
+        pub fn reset(self: *DraftScope) void {
+            @memset(&self.copy_len, 0);
+            @memset(&self.strong, false);
+            @memset(&self.slot_draft_idx, null);
+            @memset(&self.predraft_gated_slots, false);
+            self.greedy_batch_ok = false;
+            self.greedy_suppress = null;
+            self.n_drafting = 0;
+            self.draft_ns = 0;
+        }
+
         pub fn deinit(self: *DraftScope) void {
             for (0..self.n_drafting) |d| if (!self.isCopy(d)) {
                 self.blocks[d].deinit();
             };
+            self.n_drafting = 0;
         }
         pub fn isCopy(self: *const DraftScope, d: usize) bool {
             return self.copy_len[d] != 0;

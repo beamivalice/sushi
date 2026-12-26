@@ -97,6 +97,7 @@ pub const State = struct {
             allocator.destroy(w);
             self.weights = null;
         }
+        self.group_sched.deinit();
         self.group_sched = .{};
     }
 

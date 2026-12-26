@@ -126,6 +126,8 @@ pub fn deinitModel(self: *Model) void {
     }
     self.dropAhead();
     if (self.engram_pool) |pool| pool.destroy();
+    self.gpa.free(self.engram_prefetch_ids);
+    self.engram_prefetch_ids = &.{};
     for (self.engrams) |*e| w_mod.closeEngram(e);
     self.gpa.free(self.engrams);
     self.gpa.free(self.token_map);

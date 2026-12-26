@@ -664,6 +664,7 @@ test "mistral5 joined decode matches independent slots and resumes solo MTP" {
     xfm.config = .{ .model_type = "mistral5" };
     @import("mistral5_config.zig").Config.set(&xfm.config, c);
     state.of(&xfm).model = @ptrCast(&m);
+    defer state.of(&xfm).group_sched.deinit();
     m.mtp_enabled = false;
     var copies: [model.max_batch]model.Request = @splat(.{ .spec = empty.spec, .dim = c.dim, .limit = 32 });
     defer for (&copies) |*copy| copy.deinit();
