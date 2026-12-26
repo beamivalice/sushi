@@ -4,6 +4,15 @@
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 
+pub const LineClass = enum {
+    /// Fixed per-load memory committed at seal and held for the load's lifetime.
+    model_fixed,
+    /// Parked conversation state that admission may flush for room.
+    parked,
+    /// Transient per-request memory freed once running requests complete.
+    request_live,
+};
+
 pub const Line = enum {
     /// What the loader maps: the pack's tensors and the weights a load builds.
     weights,
@@ -28,6 +37,15 @@ pub const Line = enum {
     media,
     /// Dynamic vision tower weights transiently attached during image/video encoding (single-charged, released on detach).
     vision_attach,
+
+    /// Total exhaustive partition of every ledger line; adding a `Line` variant fails to compile until classified.
+    pub fn class(self: Line) LineClass {
+        return switch (self) {
+            .weights, .slots, .kv_slab, .static, .pipelines, .arena, .margin, .host => .model_fixed,
+            .parked => .parked,
+            .state, .media, .vision_attach => .request_live,
+        };
+    }
 };
 
 const lines = std.enums.values(Line).len;
@@ -88,20 +106,43 @@ pub const Snapshot = struct {
         return s.by_line[@backingInt(line)];
     }
 
-    /// What the load holds whatever its requests: every line but `state`, `media`, `parked`, and transient `vision_attach`.
+    /// Sum of every line in `target_class`.
+    pub fn classBytes(s: Snapshot, comptime target_class: LineClass) u64 {
+        var total: u64 = 0;
+        inline for (std.enums.values(Line)) |line| {
+            if (comptime line.class() == target_class) total +|= s.of(line);
+        }
+        return total;
+    }
+
+    /// What the load holds whatever its requests: every `.model_fixed` line (`committed` less `.parked` and `.request_live`).
     pub fn modelBill(s: Snapshot) u64 {
-        return s.committed -| s.of(.state) -| s.of(.media) -| s.of(.parked) -| s.of(.vision_attach);
+        var non_fixed: u64 = 0;
+        inline for (std.enums.values(Line)) |line| {
+            switch (comptime line.class()) {
+                .model_fixed => {},
+                .parked, .request_live => non_fixed +|= s.of(line),
+            }
+        }
+        return s.committed -| non_fixed;
     }
 
     /// What admission may take back, by what it waits for.
     pub const Freed = enum { parked, running };
 
-    /// The bytes `freed` gives back: the parked state, and with the running requests' their `state`, `media`, and transient `vision_attach`.
+    /// The bytes `freed` gives back: `.parked`, and with `.running` every `.request_live` line as well.
     pub fn freeable(s: Snapshot, freed: Freed) u64 {
-        return switch (freed) {
-            .parked => s.of(.parked),
-            .running => s.of(.parked) +| s.of(.state) +| s.of(.media) +| s.of(.vision_attach),
-        };
+        var total: u64 = 0;
+        inline for (std.enums.values(Line)) |line| {
+            switch (comptime line.class()) {
+                .model_fixed => {},
+                .parked => total +|= s.of(line),
+                .request_live => if (freed == .running) {
+                    total +|= s.of(line);
+                },
+            }
+        }
+        return total;
     }
 
     /// The room a request of this load has once `freed` is given back.
@@ -770,21 +811,70 @@ pub const ModelBill = struct {
     host: u64 = 0,
     margin: u64 = 0,
 
-    const owners = [_]struct { Line, []const u8 }{
-        .{ .weights, "weights" }, .{ .slots, "slots" }, .{ .kv_slab, "kv_slab" }, .{ .static, "static" }, .{ .pipelines, "pipelines" },
-        .{ .arena, "arena" },     .{ .host, "host" },   .{ .margin, "margin" },
+    const fixed_line_count = blk: {
+        var n: usize = 0;
+        for (std.enums.values(Line)) |line| {
+            if (line.class() == .model_fixed) n += 1;
+        }
+        break :blk n;
     };
+
+    comptime {
+        for (std.enums.values(Line)) |line| {
+            const name = @tagName(line);
+            switch (line.class()) {
+                .model_fixed => {
+                    if (!@hasField(ModelBill, name)) {
+                        @compileError("ModelBill is missing field for model_fixed Line." ++ name);
+                    }
+                    if (@FieldType(ModelBill, name) != u64) {
+                        @compileError("ModelBill." ++ name ++ " must have type u64");
+                    }
+                },
+                .parked, .request_live => {
+                    if (@hasField(ModelBill, name)) {
+                        @compileError("ModelBill must not carry non-fixed Line." ++ name);
+                    }
+                },
+            }
+        }
+        for (@typeInfo(ModelBill).@"struct".field_names) |field_name| {
+            const matched: ?Line = for (std.enums.values(Line)) |line| {
+                if (std.mem.eql(u8, @tagName(line), field_name)) break line;
+            } else null;
+            const line = matched orelse {
+                @compileError("ModelBill field '" ++ field_name ++ "' does not match any Line variant");
+            };
+            if (line.class() != .model_fixed) {
+                @compileError("ModelBill field '" ++ field_name ++ "' is not LineClass.model_fixed");
+            }
+        }
+    }
 
     pub fn sum(m: ModelBill) u64 {
         var total: u64 = 0;
-        inline for (owners) |o| total +|= @field(m, o[1]);
+        inline for (std.enums.values(Line)) |line| {
+            switch (comptime line.class()) {
+                .model_fixed => total +|= @field(m, @tagName(line)),
+                .parked, .request_live => {},
+            }
+        }
         return total;
     }
 
     /// Commits every line, or none when the bill passes the budget.
     pub fn reserveOn(m: ModelBill, l: *Ledger, refused: ?*Refusal) error{OverBudget}!void {
-        var items: [owners.len]struct { Line, u64 } = undefined;
-        inline for (owners, 0..) |o, i| items[i] = .{ o[0], @field(m, o[1]) };
+        var items: [fixed_line_count]struct { Line, u64 } = undefined;
+        comptime var idx: usize = 0;
+        inline for (std.enums.values(Line)) |line| {
+            switch (comptime line.class()) {
+                .model_fixed => {
+                    items[idx] = .{ line, @field(m, @tagName(line)) };
+                    idx += 1;
+                },
+                .parked, .request_live => {},
+            }
+        }
         try l.reserveMany(&items, refused);
     }
 };
@@ -843,8 +933,8 @@ pub fn decide(s: Snapshot, need: u64) Verdict {
         }
     }.without;
     if (fits(s, need, 0)) return .admit;
-    if (s.of(.parked) > 0 and fits(s, need, s.freeable(.parked))) return .release_parked;
-    if ((s.of(.state) > 0 or s.of(.media) > 0 or s.of(.vision_attach) > 0) and fits(s, need, s.freeable(.running))) return .wait;
+    if (s.classBytes(.parked) > 0 and fits(s, need, s.freeable(.parked))) return .release_parked;
+    if (s.classBytes(.request_live) > 0 and fits(s, need, s.freeable(.running))) return .wait;
     return .refuse;
 }
 
@@ -896,3 +986,24 @@ pub const WarmPrefix = struct {
         return seq <= self.capacity_tokens and reserved > self.capacity_tokens;
     }
 };
+
+comptime {
+    var snap: Snapshot = .{ .budget = 10_000, .committed = 0, .by_line = @splat(0) };
+    var expected_fixed: u64 = 0;
+    var expected_parked: u64 = 0;
+    var expected_live: u64 = 0;
+    for (std.enums.values(Line), 0..) |line, i| {
+        const val: u64 = @as(u64, 1) << @intCast(i);
+        snap.by_line[@backingInt(line)] = val;
+        snap.committed += val;
+        switch (line.class()) {
+            .model_fixed => expected_fixed += val,
+            .parked => expected_parked += val,
+            .request_live => expected_live += val,
+        }
+    }
+    if (snap.modelBill() != expected_fixed) @compileError("Snapshot.modelBill must equal sum of LineClass.model_fixed lines");
+    if (snap.freeable(.parked) != expected_parked) @compileError("Snapshot.freeable(.parked) must equal sum of LineClass.parked lines");
+    if (snap.freeable(.running) != expected_parked + expected_live) @compileError("Snapshot.freeable(.running) must equal parked + request_live lines");
+    if (snap.modelBill() + snap.freeable(.running) != snap.committed) @compileError("Line.class() must partition Snapshot.committed");
+}
