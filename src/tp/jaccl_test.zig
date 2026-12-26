@@ -3185,3 +3185,125 @@ test "jaccl: FailureState.claimFirstLog fires once per failure epoch and resets 
     try t.expect(fail.isFailed());
     try t.expect(!fail.claimFirstLog());
 }
+
+test "jaccl: pre-post QP guard skips active hot path and blocks post after idle QP error" {
+    const t = std.testing;
+    const Probe = struct {
+        in_error: bool = false,
+        calls: *u32,
+        fn check(ctx: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            self.calls.* += 1;
+            return self.in_error;
+        }
+    };
+
+    var call_count: u32 = 0;
+    var probe = Probe{ .in_error = true, .calls = &call_count };
+    var fail: FailureState = .{};
+    var dummy_storage: [128]u8 = @splat(0);
+    const dummy_buf = SharedBuffer{ .data = &dummy_storage, .num_bytes = dummy_storage.len };
+
+    // 1. Active hot path (`last_ok_ns` fresh within PRE_POST_QP_CHECK_IDLE_NS): zero probe calls.
+    var active: Connection = .{
+        .failure = &fail,
+        .qp_in_error_fn = Probe.check,
+        .qp_in_error_ctx = &probe,
+        .last_ok_ns = Connection.nowNs(),
+    };
+    try active.ensureQpHealthyForPost("post_send");
+    try t.expectEqual(@as(u32, 0), call_count);
+    try t.expect(!fail.isFailed());
+
+    // 2. Idle gap >= PRE_POST_QP_CHECK_IDLE_NS: every post entrypoint fails with JacclQpErrorState
+    // BEFORE touching `pd`/`qp`/`ibv_shim_post_send` (preventing tbt_post_send SIGSEGV).
+    const stale_ns = Connection.nowNs() - sut.PRE_POST_QP_CHECK_IDLE_NS - 10 * std.time.ns_per_ms;
+    {
+        fail.reset();
+        call_count = 0;
+        var cn: Connection = .{
+            .failure = &fail,
+            .qp_in_error_fn = Probe.check,
+            .qp_in_error_ctx = &probe,
+            .last_ok_ns = stale_ns,
+        };
+        try expectError(error.JacclQpErrorState, cn.postSendBytes(&dummy_buf, 64, 1));
+        try t.expectEqual(@as(u32, 1), call_count);
+        try t.expect(fail.isFailed());
+    }
+    {
+        fail.reset();
+        call_count = 0;
+        var cn: Connection = .{
+            .failure = &fail,
+            .qp_in_error_fn = Probe.check,
+            .qp_in_error_ctx = &probe,
+            .last_ok_ns = stale_ns,
+        };
+        try expectError(error.JacclQpErrorState, cn.postRecvBytes(0, 64));
+        try t.expectEqual(@as(u32, 1), call_count);
+        try t.expect(fail.isFailed());
+    }
+    {
+        fail.reset();
+        call_count = 0;
+        var cn: Connection = .{
+            .failure = &fail,
+            .qp_in_error_fn = Probe.check,
+            .qp_in_error_ctx = &probe,
+            .last_ok_ns = stale_ns,
+        };
+        try expectError(error.JacclQpErrorState, cn.postWideRecvBytes(0, 64));
+        try t.expectEqual(@as(u32, 1), call_count);
+        try t.expect(fail.isFailed());
+    }
+    {
+        fail.reset();
+        call_count = 0;
+        var cn: Connection = .{
+            .failure = &fail,
+            .qp_in_error_fn = Probe.check,
+            .qp_in_error_ctx = &probe,
+            .last_ok_ns = stale_ns,
+        };
+        try expectError(error.JacclQpErrorState, cn.postReadyRecv());
+        try t.expectEqual(@as(u32, 1), call_count);
+        try t.expect(fail.isFailed());
+    }
+    {
+        fail.reset();
+        call_count = 0;
+        var cn: Connection = .{
+            .failure = &fail,
+            .qp_in_error_fn = Probe.check,
+            .qp_in_error_ctx = &probe,
+            .last_ok_ns = stale_ns,
+        };
+        try expectError(error.JacclQpErrorState, cn.announceReady());
+        try t.expectEqual(@as(u32, 1), call_count);
+        try t.expect(fail.isFailed());
+    }
+
+    // 3. Healthy idle check via `checkQpHealth` does NOT refresh `last_ok_ns`, so the next
+    // pre-post check still verifies the QP right before posting; `ensureQpHealthyForPost` DOES
+    // refresh `last_ok_ns` on success so immediate back-to-back posts stay zero-overhead.
+    fail.reset();
+    probe.in_error = false;
+    call_count = 0;
+    var cn: Connection = .{
+        .failure = &fail,
+        .qp_in_error_fn = Probe.check,
+        .qp_in_error_ctx = &probe,
+        .last_ok_ns = stale_ns,
+    };
+    try cn.checkQpHealth("idle_health");
+    try t.expectEqual(@as(u32, 1), call_count);
+    try t.expectEqual(stale_ns, cn.last_ok_ns);
+
+    try cn.ensureQpHealthyForPost("post_send");
+    try t.expectEqual(@as(u32, 2), call_count);
+    try t.expect(cn.last_ok_ns > stale_ns);
+
+    try cn.ensureQpHealthyForPost("post_send");
+    try t.expectEqual(@as(u32, 2), call_count);
+}

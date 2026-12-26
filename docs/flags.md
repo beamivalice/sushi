@@ -126,6 +126,7 @@ Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepS
 | `--world-size <n>` | env `MLX_WORLD_SIZE` (`>= 1`) | Tensor-parallel world size override. | keep |
 | `--tp-coord <ip:port>` | env `MLX_JACCL_COORDINATOR` | JACCL coordinator address override. | keep |
 | `--ibv-devices <path\|json>` | env `MLX_IBV_DEVICES` | JACCL IBV device matrix JSON path or string override. | keep |
+| `--tp-reconnect-ms <n>` | `5000` (env `SUSHI_TP_RECONNECT_MS`, `>= 0`) | Bounded static-TP reconnect window in ms on transport loss (`0` = immediate fail-fast exit). | keep |
 | `--adaptive-tp` | off | Prewarm resident DeepSeek-V4.1 STQ views for TP1, TP2, and TP4 so the router can form and release groups. | keep |
 | `--internal-key-file <path>` | env `SUSHI_INTERNAL_KEY_FILE` | Bearer-authenticated mode/health endpoints under `/v1/internal/`. | keep |
 | `--cache-transfer-key-file <path>` | env `SUSHI_CACHE_TRANSFER_KEY_FILE` | Same-build HTTP/RDMA session transfer key (must differ from serving and internal keys). | keep |

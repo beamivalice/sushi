@@ -43,6 +43,8 @@ pub const MESH_MULTI_WIRE_MIN_BYTES = common.MESH_MULTI_WIRE_MIN_BYTES;
 pub const TWO_RANK_MULTI_WIRE_MIN_BYTES = common.TWO_RANK_MULTI_WIRE_MIN_BYTES;
 pub const STALL_CHECK_POLLS = common.STALL_CHECK_POLLS;
 pub const STALL_QUERY_NS = common.STALL_QUERY_NS;
+pub const PRE_POST_QP_CHECK_IDLE_NS = common.PRE_POST_QP_CHECK_IDLE_NS;
+pub const LEADER_IDLE_HEALTH_POLL_NS = common.LEADER_IDLE_HEALTH_POLL_NS;
 pub const DEFAULT_COLLECTIVE_TIMEOUT_NS = common.DEFAULT_COLLECTIVE_TIMEOUT_NS;
 pub const DEFAULT_COORD_DEADLINE_MS = common.DEFAULT_COORD_DEADLINE_MS;
 pub const DEFAULT_CONNECT_INITIAL_WAIT_MS = common.DEFAULT_CONNECT_INITIAL_WAIT_MS;
@@ -93,6 +95,7 @@ pub const parseDevicesJson = side_channel.parseDevicesJson;
 pub const loadDevicesJson = side_channel.loadDevicesJson;
 pub const monotonicMs = side_channel.monotonicMs;
 pub const sleepMs = side_channel.sleepMs;
+pub const sleepCancelableMs = side_channel.sleepCancelableMs;
 pub const parseHostPort = side_channel.parseHostPort;
 pub const setNonBlocking = side_channel.setNonBlocking;
 pub const finishConnect = side_channel.finishConnect;
@@ -293,6 +296,45 @@ pub const JacclGroup = struct {
         self.setIdleWaitHooks(true);
         defer self.setIdleWaitHooks(false);
         return self.broadcast(buf, bytes, root);
+    }
+
+    /// Non-blocking idle link health probe for a parked leader: inspects the TCP side-channel for
+    /// peer close/error and checks every active mesh/fixed/ring QP without refreshing `last_ok_ns`.
+    pub fn checkIdleHealth(self: *JacclGroup) !void {
+        if (self.isFailedOrCancelled()) return error.JacclPeerFailed;
+        if (self.sideChannel().isPeerClosed()) {
+            const f = switch (self.backend) {
+                .mesh => |*m| m.failure,
+                .ring => |*r| r.failure,
+            };
+            if (f.claimFirstLog()) {
+                log.err("[jaccl] TCP side-channel closed by peer (idle_health): rank={d}/{d}\n", .{ self.rank, self.world_size });
+            }
+            f.markFailed();
+            return error.JacclTcpClosed;
+        }
+        switch (self.backend) {
+            .mesh => |*m| {
+                for (m.conns) |wire| {
+                    for (wire, 0..) |*cn, p| {
+                        if (p == m.rank) continue;
+                        try cn.checkQpHealth("idle_health");
+                    }
+                }
+                for (m.fixed_sum_buckets) |maybe_peers| {
+                    if (maybe_peers) |peers| {
+                        for (peers, 0..) |*cn, p| {
+                            if (p == m.rank) continue;
+                            try cn.checkQpHealth("idle_health_fixed");
+                        }
+                    }
+                }
+            },
+            .ring => |*r| {
+                for (r.left) |*cn| try cn.checkQpHealth("idle_health_left");
+                for (r.right) |*cn| try cn.checkQpHealth("idle_health_right");
+            },
+        }
     }
 
     fn sideChannel(self: *JacclGroup) *TcpSideChannel {

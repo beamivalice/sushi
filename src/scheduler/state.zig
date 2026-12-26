@@ -570,6 +570,12 @@ pub const Scheduler = struct {
         return @import("module_root").scheduler_backend.scheduler.beginShutdownImpl(self);
     }
 
+    pub fn wakeInferenceLoop(self: *Scheduler) void {
+        self.queue_mu.lockUncancelable(self.io);
+        self.queue_cond.broadcast(self.io);
+        self.queue_mu.unlock(self.io);
+    }
+
     pub fn stillHeld(self: *Scheduler, buf: []u8) []const u8 {
         if (comptime split.call_scheduler_extern) return scheduler_call.schedulerStillHeld(self, buf);
         return @import("module_root").scheduler_backend.scheduler.stillHeldImpl(self, buf);

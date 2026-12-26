@@ -43,6 +43,11 @@ pub const MESH_MULTI_WIRE_MIN_BYTES: usize = 512 * 1024;
 pub const TWO_RANK_MULTI_WIRE_MIN_BYTES: usize = 64 * 1024;
 pub const STALL_CHECK_POLLS: u64 = 1024;
 pub const STALL_QUERY_NS: i64 = 100 * std.time.ns_per_ms;
+/// Idle gap after which the next RDMA post verifies QP state before touching `ibv_post_send`/`ibv_post_recv`,
+/// preventing `tbt_post_send` SIGSEGV on QPs whose peer interface vanished while idle (zero overhead during active decode).
+pub const PRE_POST_QP_CHECK_IDLE_NS: i64 = 50 * std.time.ns_per_ms;
+/// Interval at which an idle static-TP leader polls QP and side-channel health so `/health` flips to 503 promptly.
+pub const LEADER_IDLE_HEALTH_POLL_NS: u64 = 150 * std.time.ns_per_ms;
 pub const DEFAULT_COLLECTIVE_TIMEOUT_NS: i64 = 30 * std.time.ns_per_s;
 pub const DEFAULT_COORD_DEADLINE_MS: i64 = 1_200_000;
 pub const DEFAULT_CONNECT_INITIAL_WAIT_MS: i64 = 20;

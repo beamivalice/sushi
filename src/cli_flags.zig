@@ -124,6 +124,7 @@ pub const LaunchArgs = struct {
     tp_size_flag: ?u32 = null,
     tp_coord_flag: ?[]const u8 = null,
     ibv_devices_flag: ?[]const u8 = null,
+    tp_reconnect_ms_flag: ?u32 = null,
     memory_budget_tenths: u32 = 0,
     weight_budget_tenths: u32 = 0,
     weight_budget_given: bool = false,
@@ -457,6 +458,10 @@ pub fn tryParseLaunchArgs(
                 .ibv_devices => {
                     i += 1;
                     out.ibv_devices_flag = args[i];
+                },
+                .tp_reconnect_ms => {
+                    i += 1;
+                    out.tp_reconnect_ms_flag = flagIntOrDiag(u32, "--tp-reconnect-ms", args[i], 0, &diag) orelse return .{ .refused = diag };
                 },
                 .prefix_cache_mem => {
                     // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
@@ -837,6 +842,7 @@ pub fn tryValidateAndFinalize(
     runtime_state.setBanScriptFlag(parsed.ban_script_flag);
     runtime_state.shared().kv_offload_flag = parsed.kv_offload_flag;
     runtime_state.shared().kv_offload_dir_flag = parsed.kv_offload_dir_flag;
+    runtime_state.shared().tp_reconnect_ms_flag = parsed.tp_reconnect_ms_flag;
     pinLaunchFlags(.{
         .ctx_size = parsed.ctx_size,
         .kv_quant = if (parsed.kv_quant_flag) |q| q.wireName() else null,
@@ -2062,5 +2068,49 @@ test "launch flags: --vision-dynamic and --no-vision-dynamic parse, reject confl
             },
             else => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "--tp-reconnect-ms parses 0 and positive ms, rejects invalid values, and outranks SUSHI_TP_RECONNECT_MS" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const prev_flag = runtime_state.shared().tp_reconnect_ms_flag;
+    defer runtime_state.shared().tp_reconnect_ms_flag = prev_flag;
+
+    // Default (when flag and env unset) is 5000 ms; env parses 0 / positive ms and flag outranks env.
+    runtime_state.shared().tp_reconnect_ms_flag = null;
+    if (std.c.getenv("SUSHI_TP_RECONNECT_MS") == null) {
+        try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.resolvedTpReconnectMs());
+    }
+    try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.parseTpReconnectMs(null, null));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(null, "0"));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(null, " 0 \n"));
+    try std.testing.expectEqual(@as(u32, 1234), runtime_state.parseTpReconnectMs(null, "1234"));
+    try std.testing.expectEqual(runtime_state.DEFAULT_TP_RECONNECT_MS, runtime_state.parseTpReconnectMs(null, "bogus"));
+    try std.testing.expectEqual(@as(u32, 7500), runtime_state.parseTpReconnectMs(7500, "0"));
+    try std.testing.expectEqual(@as(u32, 0), runtime_state.parseTpReconnectMs(0, "9000"));
+
+    // Valid values: 0 (immediate fail-fast) and positive ms.
+    {
+        const p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--tp-reconnect-ms", "0" }, 1).ok;
+        try std.testing.expectEqual(@as(?u32, 0), p.tp_reconnect_ms_flag);
+    }
+    {
+        var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--tp-reconnect-ms", "7500" }, 1).ok;
+        try std.testing.expectEqual(@as(?u32, 7500), p.tp_reconnect_ms_flag);
+        try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false }) == .ok);
+        try std.testing.expectEqual(@as(u32, 7500), runtime_state.resolvedTpReconnectMs());
+    }
+
+    // Invalid values refused.
+    for ([_][]const u8{ "-1", "abc", "" }) |bad| {
+        const r = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--tp-reconnect-ms", bad }, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, r.refused.kind);
+    }
+    {
+        const r = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--tp-reconnect-ms" }, 1);
+        try std.testing.expect(r == .refused);
+        try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r.refused.kind);
     }
 }

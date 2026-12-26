@@ -22,6 +22,8 @@ pub const WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_wired_
 pub const STATIC_WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_static_wired_margin_gib) << 30;
 /// Runaway-thinking watchdog: single-turn thinking budget (UTF-8 bytes) for native MCP workers.
 pub const default_thinking_watchdog_chars: usize = 64_000;
+/// Default bounded reconnect window (ms) for static TP on transport loss (0 = immediate fail-fast exit).
+pub const DEFAULT_TP_RECONNECT_MS: u32 = 5_000;
 
 const no_server_cache_file = std.math.maxInt(u32);
 const no_max_concurrent_file = std.math.maxInt(u32);
@@ -245,6 +247,20 @@ fn wiredMarginBytesWithDefault(default_bytes: u64) u64 {
     const st = shared();
     const file = st.wired_margin_file_gib.load(.monotonic);
     return setting_source.resolve(u64, st.wired_margin_flag_bytes, if (file != no_wired_margin_file) @as(u64, file) << 30 else null, default_bytes).value;
+}
+
+pub fn parseTpReconnectMs(flag: ?u32, env_raw: ?[]const u8) u32 {
+    if (flag) |ms| return ms;
+    if (env_raw) |raw| {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.fmt.parseInt(u32, s, 10)) |ms| return ms else |_| {}
+    }
+    return DEFAULT_TP_RECONNECT_MS;
+}
+
+pub fn resolvedTpReconnectMs() u32 {
+    const env_raw: ?[]const u8 = if (std.c.getenv("SUSHI_TP_RECONNECT_MS")) |raw| std.mem.span(raw) else null;
+    return parseTpReconnectMs(shared().tp_reconnect_ms_flag, env_raw);
 }
 
 pub fn wiredMarginBytes() u64 {

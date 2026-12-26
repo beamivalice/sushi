@@ -189,6 +189,18 @@ pub const Impl = struct {
         tp.deinit();
     }
 
+    pub fn tp_checkIdleLinkHealth() bool {
+        return tp.checkIdleLinkHealth();
+    }
+
+    pub fn tp_reconnect(allocator: std.mem.Allocator, window_ms: u64, hold_health: bool) anyerror!void {
+        return if (hold_health) tp.reconnectHoldingHealth(allocator, window_ms) else tp.reconnect(allocator, window_ms);
+    }
+
+    pub fn tp_setCollectiveTimeoutNs(ns: u64, cap_only: bool) u64 {
+        return tp.setCollectiveTimeoutNs(ns, cap_only);
+    }
+
     pub fn tp_waitWorkerIdle() anyerror!void {
         return tp.waitWorkerIdle();
     }

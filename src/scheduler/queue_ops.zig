@@ -863,6 +863,46 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     slot_admission.releaseHoldLocked(sch, freed);
 }
 
+/// Fails and evicts every live decoding slot on static-TP transport loss so no request can continue
+/// with partial/desynchronized KV state while the group tears down and attempts to re-form.
+pub fn evictAllDecodingForTpLoss(sch: *Scheduler) void {
+    var evicted: [32]*Slot = undefined;
+    while (true) {
+        var n_evicted: usize = 0;
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            while (sch.decoding.items.len > 0 and n_evicted < evicted.len) {
+                const live = sch.decoding.orderedRemove(0);
+                const s_key = @intFromPtr(live);
+                for (&sch.slot_req_bytes_cache) |*ce| if (ce.slot == s_key) {
+                    ce.* = .{};
+                    break;
+                };
+                _ = live.in_pass.fetchAdd(1, .seq_cst);
+                evicted[n_evicted] = live;
+                n_evicted += 1;
+            }
+            if (n_evicted > 0) {
+                if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
+                publishLiveKvResidency(sch);
+            }
+        }
+        if (n_evicted == 0) break;
+        {
+            defer leavePassBatch(sch, evicted[0..n_evicted]);
+            for (evicted[0..n_evicted]) |live| {
+                log.err("[scheduler] failing decoding slot due to TpLost model={s} req={d}\n", .{ live.model.id, live.request_id });
+                scheduler_mod.releaseNativeState(live);
+                live.markError("TpLost");
+            }
+            sch.queue_mu.lockUncancelable(sch.io);
+            publishLiveKvResidency(sch);
+            sch.queue_mu.unlock(sch.io);
+        }
+    }
+}
+
 /// Fails and evicts any live decoding slots on `model` whose SSM state was part of a batched
 /// group whose teardown drop/repack failed, so no request can continue with desynchronized state.
 pub fn evictFailedSsmGroupSlots(sch: *Scheduler, model: *LoadedModel, err: anyerror) void {

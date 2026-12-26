@@ -651,16 +651,78 @@ pub fn finishTpFollower(follow_res: anyerror!void) void {
         log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
         // Unconditionally invoke `markLostWith` when not leaving (even if `workerLoop` already
         // set `isLost()`) so `on_lost_hook` runs BEFORE `requestShutdown()` and attributes the exit.
-        if (!tp.leaving()) tp.markLostWith(err, "follower_loop");
+        if (!tp.leaving()) {
+            tp.markLostWith(err, "follower_loop");
+            tp.notifyLostFatal();
+        }
     };
     @import("runtime_state.zig").requestShutdown();
 }
 
-pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
+pub fn runTpFollowerWith(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ctx: anytype,
+    comptime follow_fn: fn (@TypeOf(ctx)) anyerror!void,
+    comptime reconnect_fn: fn (std.mem.Allocator, u64) anyerror!void,
+) void {
+    const tp = @import("tp_types.zig");
+    const runtime_state = @import("runtime_state.zig");
+    while (true) {
+        const follow_res = follow_fn(ctx);
+        if (follow_res) |_| {
+            runtime_state.requestShutdown();
+            return;
+        } else |err| {
+            log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+            if (mlx.engine.recoverTickState()) |recovered| {
+                log.warn("[engine] recovered {s} after follower TP error\n", .{recovered});
+            }
+            if (tp.leaving() or tp.isShuttingDown() or runtime_state.shared().shutdown_requested.load(.acquire)) {
+                runtime_state.requestShutdown();
+                return;
+            }
+            tp.markLostWith(err, "follower_loop");
+            const window_ms = runtime_state.resolvedTpReconnectMs();
+            if (window_ms > 0 and !runtime_state.shared().adaptive_tp and (err == error.TpLost or tp.isLost())) {
+                log.warn("[tp] rank {d}: transport lost ({s}); attempting static TP reconnect for {d} ms...\n", .{
+                    tp.shared().rank, tp.firstLostErrorName() orelse @errorName(err), window_ms,
+                });
+                const t0_ms = io_util.nowMsMonotonic(io);
+                if (reconnect_fn(allocator, window_ms)) |_| {
+                    const elapsed_ms = @max(@as(i64, 0), io_util.nowMsMonotonic(io) - t0_ms);
+                    log.info("[tp] rank {d}: static TP group re-formed in {d} ms; resuming follower loop\n", .{
+                        tp.shared().rank, elapsed_ms,
+                    });
+                    continue;
+                } else |re_err| {
+                    const elapsed_ms = @max(@as(i64, 0), io_util.nowMsMonotonic(io) - t0_ms);
+                    if (!tp.leaving() and !tp.isShuttingDown() and !runtime_state.shared().shutdown_requested.load(.acquire)) {
+                        log.err("[tp] rank {d}: static TP reconnect failed after {d} ms ({s}); shutting down\n", .{
+                            tp.shared().rank, elapsed_ms, @errorName(re_err),
+                        });
+                        tp.notifyLostFatal();
+                    }
+                    runtime_state.requestShutdown();
+                    return;
+                }
+            }
+            tp.notifyLostFatal();
+            runtime_state.requestShutdown();
+            return;
+        }
+    }
+}
+
+pub fn runTpFollowerFor(allocator: std.mem.Allocator, io: std.Io, handle: ?arch_handle.Handle) bool {
     const tp = @import("tp_types.zig");
     if (!tp.isFollower()) return false;
-    finishTpFollower(@import("arch/handle.zig").followLoop(handle));
+    runTpFollowerWith(allocator, io, handle, @import("arch/handle.zig").followLoop, tp.reconnect);
     return true;
+}
+
+pub fn runTpFollowerIfNeeded(handle: ?arch_handle.Handle) bool {
+    return runTpFollowerFor(std.heap.c_allocator, std.Io.Threaded.global_single_threaded.io(), handle);
 }
 
 pub const StartupState = state_mod.StartupState;
@@ -1121,6 +1183,11 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     return queue_ops.drainSlots(sch, slots);
 }
 pub const flushDeferredPoolReturn = queue_ops.flushDeferredPoolReturn;
+pub const evictAllDecodingForTpLoss = queue_ops.evictAllDecodingForTpLoss;
+pub const handleStaticTpLossWith = inference_loop_ops.handleStaticTpLossWith;
+pub fn syncParkedModel(model: *LoadedModel) void {
+    PrefixBridge.syncParked(model);
+}
 const evictFailedSsmGroupSlots = queue_ops.evictFailedSsmGroupSlots;
 const evictFailedSsmGroupSlotsWith = queue_ops.evictFailedSsmGroupSlotsWith;
 
