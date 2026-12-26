@@ -56,6 +56,7 @@ COMMON_LEAVES = (
     "src/transient_peak.zig",
     "src/uncached_read.zig",
     "src/folder_identity.zig",
+    "src/metal_abi.zig",
     "src/metal_minify.zig",
     "src/trellis_spec.zig",
     "src/engine_digest_abi.zig",
@@ -1226,8 +1227,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 76,
-        "target_note": "<= 76 files (zero-host MSL + kernel_contracts + trellis/sources)",
+        "max_files": 77,
+        "target_note": "<= 77 files (zero-host MSL + metal_abi + kernel_contracts + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",

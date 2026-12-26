@@ -50,6 +50,7 @@ test {
     _ = @import("loop_catalog.zig");
     _ = @import("loop_bundle.zig");
     _ = @import("cli_error.zig");
+    _ = @import("metal_abi.zig");
     _ = @import("engine_abi.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");

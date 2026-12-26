@@ -19,6 +19,7 @@ const m5_ops = @import("tune_m5_ops.zig");
 pub const Bound = common.Bound;
 
 pub const TileMapEntry = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     slot: u32,
     row_off: u32,
 };
@@ -87,6 +88,7 @@ pub const Fast6Spec = struct {
 };
 
 const Pair1Params = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32 = 0,
     k: u32 = 0,
     n: u32 = 0,
@@ -106,6 +108,7 @@ const Pair1Params = extern struct {
 };
 
 const Fast6Params = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32 = 0,
     k: u32 = 0,
     n: u32 = 0,
@@ -117,6 +120,7 @@ const Fast6Params = extern struct {
 };
 
 const AuxParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32 = 0,
     d: u32 = 0,
     use_sm64: u32 = 0,
@@ -526,28 +530,10 @@ const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\#define M5_UNROLL _Pragma("clang loop unroll(full)")
     \\
 ++ common.pair1_books_msl ++ common.pair1_window_msl ++
-    \\struct Pair1Params {
-    \\    uint m, k, n, it;
-    \\    uint ot, n_hw, mult, rot;
-    \\    uint mask0, mask1;
-    \\    float scale;
-    \\    uint num_tiles, add, _pad0, _pad1, _pad2;
-    \\};
-    \\
-    \\struct TileMapEntry {
-    \\    uint slot;
-    \\    uint row_off;
-    \\};
-    \\
-    \\struct Fast6Params {
-    \\    uint m, k, n, k_words;
-    \\    uint use_scales, add, _pad0, _pad1;
-    \\};
-    \\
-    \\struct AuxParams {
-    \\    uint m, d, use_sm64, round_bf;
-    \\    uint save_raw, add, use_scales, _pad;
-    \\};
+    metal.abi.mslStruct(Pair1Params, "Pair1Params") ++
+    metal.abi.mslStruct(TileMapEntry, "TileMapEntry") ++
+    metal.abi.mslStruct(Fast6Params, "Fast6Params") ++
+    metal.abi.mslStruct(AuxParams, "AuxParams") ++
     \\
     \\constant ushort4 FAST6_G1_EBCH128_Q_U16[8] = {
     \\    ushort4(0x96AAu, 0x5AF0u, 0x0CC0u, 0x6060u),

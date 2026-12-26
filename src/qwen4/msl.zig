@@ -1,6 +1,7 @@
 //! Pure leaf containing Qwen4 MSL kernel source constants.
 //! Imports ONLY `std`, `../kernels/msl/{affine_int8,fp8_int8,attn}.zig`, and `../tensor/metallib_custom.zig`.
 const std = @import("std");
+const metal_abi_mod = @import("../metal_abi.zig");
 const custom = @import("../tensor/metallib_custom.zig");
 const affine_int8 = @import("../kernels/msl/affine_int8.zig");
 const fp8_int8 = @import("../kernels/msl/fp8_int8.zig");
@@ -4059,6 +4060,26 @@ pub const qsel = struct {
 
 // ── src/qwen4/qwen4_qsa_state.zig ──
 pub const qstate = struct {
+    pub const ScatterJobParams = extern struct {
+        pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+        width: u32 = 0,
+        at: u32 = 0,
+        drop: u32 = 0,
+        rows: u32 = 0,
+        src_slot_off: u32 = 0,
+        src_row_stride: u32 = 0,
+        src_head_stride: u32 = 0,
+        dst_head_stride: u32 = 0,
+        val_slot_stride: u32 = 0,
+        val_head_stride: u32 = 0,
+    };
+
+    pub const ScatterMetaParams = extern struct {
+        pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+        jobs: [8]ScatterJobParams = @splat(.{}),
+        val_row_stride: u32 = 0,
+    };
+
     pub const scatter_kernel = custom.KernelSpec{
         .name = "sushi_qwen4_scatter_append",
         .inputs = &blk: {
@@ -4076,26 +4097,29 @@ pub const qstate = struct {
             for (&outs, 0..) |*o, i| o.* = .{ .name = std.fmt.comptimePrint("d{d}", .{i}), .ty = .{ .fixed = .uint16 } };
             break :blk @as([8]custom.OutputSlot, outs);
         },
+        .header = metal_abi_mod.mslStruct(ScatterJobParams, "ScatterJobParams") ++
+            metal_abi_mod.mslStruct(ScatterMetaParams, "ScatterMetaParams"),
         .source =
         \\uint3 g = thread_position_in_grid;
         \\uint i = g.z;
-        \\const device uint *m = meta + 10*i;
+        \\const device ScatterMetaParams *mp = reinterpret_cast<const device ScatterMetaParams*>(meta);
+        \\const device ScatterJobParams &m = mp->jobs[i];
         \\const device ushort *sources[] = {s0,s1,s2,s3,s4,s5,s6,s7};
         \\device ushort *keys[] = {d0,d1,d2,d3,d4,d5,d6,d7};
         \\const device ushort *vs[] = {v0,v1,v2,v3,v4,v5,v6,v7};
         \\uint col = g.x * 4;
-        \\uint width = m[0], at = m[1], drop = m[2], rows = m[3];
-        \\device ushort *dst = keys[i] + g.y*m[7] + col;
-        \\const device ushort *src = sources[i] + m[4] + g.y*m[6] + col;
+        \\uint width = m.width, at = m.at, drop = m.drop, rows = m.rows;
+        \\device ushort *dst = keys[i] + g.y*m.dst_head_stride + col;
+        \\const device ushort *src = sources[i] + m.src_slot_off + g.y*m.src_head_stride + col;
         \\// Each lane owns four columns across the whole ring, including the overlap.
         \\if (drop) for (uint r=0; r<at; ++r)
         \\    *reinterpret_cast<device ushort4*>(dst+r*width) = *reinterpret_cast<const device ushort4*>(dst+(r+drop)*width);
         \\for (uint r=0; r<rows; ++r) {
-        \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m[5]);
-        \\    if (m[7]) {
-        \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m[7] + col;
-        \\        const device ushort *v = values + i*m[8] + g.y*m[9] + col;
-        \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*meta[80]);
+        \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m.src_row_stride);
+        \\    if (m.dst_head_stride) {
+        \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m.dst_head_stride + col;
+        \\        const device ushort *v = values + i*m.val_slot_stride + g.y*m.val_head_stride + col;
+        \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*mp->val_row_stride);
         \\    }
         \\}
         ,

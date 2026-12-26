@@ -133,6 +133,7 @@ const forbidden_rate_groups_dispatch = [_][]const u8{
 const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_trellis_sources", "sushi_device" };
 
 const allowed_metallib_common = [_][]const u8{
+    "src/metal_abi.zig",
     "src/tensor/metallib_custom.zig",
     "src/tensor/metallib_spec.zig",
 };

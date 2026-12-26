@@ -20,6 +20,7 @@ const fmt = exl3.format;
 pub const Bound = common.Bound;
 
 pub const TileMapEntry = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     slot: u32,
     row_off: u32,
 };
@@ -153,6 +154,7 @@ pub const MqaBwdBufs = struct {
 };
 
 const StqParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32 = 0,
     k: u32 = 0,
     n: u32 = 0,
@@ -172,6 +174,7 @@ const StqParams = extern struct {
 };
 
 const DenseParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     m: u32 = 0,
     n: u32 = 0,
     k: u32 = 0,
@@ -181,6 +184,7 @@ const DenseParams = extern struct {
 };
 
 const MqaParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     rows: u32 = 0,
     heads: u32 = 0,
     heads_pad: u32 = 0,
@@ -991,30 +995,10 @@ pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\#define NAX_UNROLL _Pragma("clang loop unroll(full)")
     \\
 ++ common.pair1_books_msl ++ common.pair1_window_msl ++
-    \\struct StqParams {
-    \\    uint m, k, n, groups;
-    \\    uint it, ot, n_hw, pair_major;
-    \\    uint mask, mult, rot, lo, hi;
-    \\    float scale;
-    \\    uint num_tiles, _pad;
-    \\};
-    \\
-    \\struct TileMapEntry {
-    \\    uint slot;
-    \\    uint row_off;
-    \\};
-    \\
-    \\struct DenseParams {
-    \\    uint m, n, k, groups, add, _pad;
-    \\};
-    \\
-    \\struct MqaParams {
-    \\    uint rows, heads, heads_pad, dim, dim_pad;
-    \\    uint seq_len, total_kv, n_ckv, n_blocks;
-    \\    uint window, topk, row_offset;
-    \\    float scale;
-    \\    uint max_dups, n_items, _pad;
-    \\};
+    metal.abi.mslStruct(StqParams, "StqParams") ++
+    metal.abi.mslStruct(TileMapEntry, "TileMapEntry") ++
+    metal.abi.mslStruct(DenseParams, "DenseParams") ++
+    metal.abi.mslStruct(MqaParams, "MqaParams") ++
     \\
     \\// Apple10 NAX 16x16 cooperative fragment origin:
     \\// j in 0..3 -> (row = oy, col = ox + j); j in 4..7 -> (row = oy + 8, col = ox + j - 4).

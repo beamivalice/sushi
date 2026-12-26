@@ -2,6 +2,7 @@
 //! slot assignments, unified FC codebook header emission, and build-time MSL rewrite helpers.
 //! Tier 0 leaf under `src/tensor/metallib_trellis*.zig`.
 const std = @import("std");
+const metal_abi_mod = @import("../metal_abi.zig");
 const custom = @import("metallib_custom.zig");
 const spec = @import("metallib_spec.zig");
 const trellis_mod = @import("sushi_trellis_sources");
@@ -297,8 +298,22 @@ pub const CodecHeaderOpts = struct {
     linear_lanes: bool = false,
 };
 
+const TrellisPairRow = extern struct {
+    pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+    mult: u32,
+    rot: u32,
+    mask0: u32,
+    mask1: u32,
+};
+
+const TrellisHashRow = extern struct {
+    pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+    mult: u32,
+    mask: u32,
+};
+
 fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
-    try out.appendSlice(a, "struct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n");
+    try out.appendSlice(a, comptime metal_abi_mod.mslStruct(TrellisPairRow, "trellis_pair_row"));
     for ([_]format.Decode{ .{ .codebook = .pair1 }, w18_v3 }) |dec| {
         const suffix = if (dec.isPair1W18V3()) "_v3" else "";
         try out.print(a, "__attribute__((always_inline)) static inline constexpr trellis_pair_row trellis_pair_row_at{s}(uint n) {{\n  switch (n) {{\n", .{suffix});
@@ -313,8 +328,8 @@ fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
 
 fn emitMixedHashTables(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
     const alpha = format.Codebook.alpha.hashMask().?;
+    try out.appendSlice(a, comptime metal_abi_mod.mslStruct(TrellisHashRow, "trellis_hash_row"));
     try out.appendSlice(a,
-        \\struct trellis_hash_row { uint mult; uint mask; };
         \\__attribute__((always_inline)) static inline trellis_hash_row trellis_hash_row_at(int tid, uint n) {
         \\  if (tid == 0) {
         \\
