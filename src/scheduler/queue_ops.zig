@@ -1170,7 +1170,7 @@ fn mixLayerState(h: *u64, st: anytype) void {
         .@"union" => {
             switch (st.*) {
                 inline else => |*payload, tag| {
-                    mixU64(h, @backingInt(tag) + 1);
+                    mixU64(h, @as(u64, @backingInt(tag)) + 1);
                     if (@TypeOf(payload.*) != void) mixLayerState(h, payload);
                 },
             }
