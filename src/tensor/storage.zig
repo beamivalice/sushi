@@ -638,36 +638,73 @@ pub fn registerGuardSlab(slab: *MappedSlab, pc: usize) void {
     }
 }
 
-/// Checks `SUSHI_MEM_GUARD=1` invariants before decrementing `slab.refs`.
+pub const GuardSlabDetach = enum { abort, keep, freed };
+
+/// Atomically checks `SUSHI_MEM_GUARD=1` invariants (`guard_live_slabs` presence + generation match +
+/// non-zero refcount), decrements `slab.refs` via CAS, checks `gpu_async_uaf`, and removes `slab` from
+/// `guard_live_slabs` iff this thread won the `1 -> 0` last-reference transition.
+/// Eliminates TOCTOU races between multi-ref releases and never holds `guard_slab_mu` while logging faults.
+pub fn guardDetachMappedSlab(slab: *MappedSlab, sched_done: ?u64, pc: usize) GuardSlabDetach {
+    const key = @intFromPtr(slab);
+    const Fault = struct {
+        reason: []const u8,
+        gen: u32 = 0,
+        ptr: u64 = 0,
+        len: u64 = 0,
+        last_seq: u64 = 0,
+    };
+    var fault: ?Fault = null;
+    var res: GuardSlabDetach = .keep;
+    {
+        _ = std.c.pthread_mutex_lock(&guard_slab_mu);
+        defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
+        if (guard_live_slabs.get(key)) |live_gen| {
+            if (live_gen != slab.gen) {
+                fault = .{ .reason = "double_free", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                res = .abort;
+            } else {
+                var cur = slab.refs.load(.acquire);
+                while (true) {
+                    if (cur == 0) {
+                        fault = .{ .reason = "double_free", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                        res = .abort;
+                        break;
+                    }
+                    if (slab.refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |actual| {
+                        cur = actual;
+                        continue;
+                    }
+                    if (cur == 1) {
+                        if (sched_done) |done| {
+                            if (slab.last_seq > done) {
+                                fault = .{ .reason = "gpu_async_uaf", .gen = slab.gen, .ptr = @intFromPtr(slab.ptr), .len = slab.len, .last_seq = slab.last_seq };
+                            }
+                        }
+                        _ = guard_live_slabs.remove(key);
+                        res = .freed;
+                    } else {
+                        res = .keep;
+                    }
+                    break;
+                }
+            }
+        } else {
+            fault = .{ .reason = "double_free" };
+            res = .abort;
+        }
+    }
+    if (fault) |f| {
+        timeline.recordGuardFault(f.reason, "mapped_slab", key, f.gen, f.ptr, f.len, pc, sched_done orelse 0, f.last_seq);
+    }
+    return res;
+}
+
+/// Checks `SUSHI_MEM_GUARD=1` invariants and decrements `slab.refs` when guard is enabled.
 /// Returns `false` if a double-free was caught (caller must abort release without dereferencing `slab`).
 pub fn checkGuardSlabRelease(slab: *MappedSlab, sched_done: ?u64, pc: usize) bool {
     if (timeline.memGuardEnabled()) {
         @branchHint(.unlikely);
-        const key = @intFromPtr(slab);
-        const live_gen: ?u32 = blk: {
-            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-            break :blk guard_live_slabs.get(key);
-        };
-        if (live_gen == null) {
-            timeline.recordGuardFault("double_free", "mapped_slab", key, 0, 0, 0, pc, sched_done orelse 0, 0);
-            return false;
-        }
-        const cur_refs = slab.refs.load(.acquire);
-        if (cur_refs == 0) {
-            timeline.recordGuardFault("double_free", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, sched_done orelse 0, slab.last_seq);
-            return false;
-        }
-        if (cur_refs == 1) {
-            if (sched_done) |done| {
-                if (slab.last_seq > done) {
-                    timeline.recordGuardFault("gpu_async_uaf", "mapped_slab", key, slab.gen, @intFromPtr(slab.ptr), slab.len, pc, done, slab.last_seq);
-                }
-            }
-            _ = std.c.pthread_mutex_lock(&guard_slab_mu);
-            defer _ = std.c.pthread_mutex_unlock(&guard_slab_mu);
-            _ = guard_live_slabs.remove(key);
-        }
+        return guardDetachMappedSlab(slab, sched_done, pc) != .abort;
     }
     return true;
 }
@@ -805,8 +842,15 @@ pub const MappedStorage = struct {
     /// Decrements `slab`'s refcount; when the last reference dies, releases its `metal.Buffer`, subtracts
     /// `mapped_bytes`, destroys `slab`, and returns the deferred unmap callback to invoke AFTER `metal.commitResident()`.
     fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats, sched_done: ?u64, pc: usize) ?PendingUnmap {
-        if (!checkGuardSlabRelease(slab, sched_done, pc)) return null;
-        if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
+        if (timeline.memGuardEnabled()) {
+            @branchHint(.unlikely);
+            switch (guardDetachMappedSlab(slab, sched_done, pc)) {
+                .abort, .keep => return null,
+                .freed => {},
+            }
+        } else {
+            if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
+        }
         if (timeline.memTraceEnabled()) {
             @branchHint(.unlikely);
             timeline.recordMemLife(.{

@@ -1191,7 +1191,7 @@ fn dropStore(store: *Store) void {
             if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
                 if (s.mapped.retired.append(gpa, store)) |_| {
                     mapped_counters.addRetired(store.len);
-                    if (timeline.memTraceEnabled()) {
+                    if (m.tail_owner == null and timeline.memTraceEnabled()) {
                         @branchHint(.unlikely);
                         const id: u64 = if (m.slab) |sl| @intFromPtr(sl) else @intFromPtr(store);
                         const gen: u32 = if (m.slab) |sl| sl.gen else store.gen;
@@ -2811,19 +2811,30 @@ pub fn runMemGuardSelfTest() u32 {
         .len = dummy_buf.len,
         .payload = null,
         .release_fn = noop,
+        .refs = .init(2),
         .last_seq = 12,
     };
     storage.registerGuardSlab(&fake_slab, @returnAddress());
     if (!storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 12;
-    // Premature release while GPU done=10 < last_seq=12 -> records gpu_async_uaf & removes from live set.
-    if (!storage.checkGuardSlabRelease(&fake_slab, 10, @returnAddress())) return 13;
-    if (timeline.guardFaultCount() != 4) return 14;
+    // First release on multi-ref slab (2 -> 1) must keep slab live in guard_live_slabs with 0 faults.
+    if (storage.guardDetachMappedSlab(&fake_slab, 10, @returnAddress()) != .keep) return 25;
+    if (fake_slab.refs.load(.acquire) != 1 or timeline.guardFaultCount() != 3) return 26;
+    if (!storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 27;
+    // Stale-generation release at the same address must be caught as double_free without decrementing refs.
+    const saved_gen = fake_slab.gen;
+    fake_slab.gen +%= 1;
+    if (storage.guardDetachMappedSlab(&fake_slab, 12, @returnAddress()) != .abort) return 28;
+    if (fake_slab.refs.load(.acquire) != 1 or timeline.guardFaultCount() != 4) return 29;
+    fake_slab.gen = saved_gen;
+    // Final premature release (1 -> 0) while GPU done=10 < last_seq=12 -> records gpu_async_uaf & removes from live set.
+    if (storage.guardDetachMappedSlab(&fake_slab, 10, @returnAddress()) != .freed) return 13;
+    if (timeline.guardFaultCount() != 5) return 14;
     // Second release on already-freed slab -> caught as double_free and returns false!
     if (storage.checkGuardSlabRelease(&fake_slab, 12, @returnAddress())) return 15;
-    if (timeline.guardFaultCount() != 5) return 16;
+    if (timeline.guardFaultCount() != 6) return 16;
     // Subsequent alias check against stale slab -> caught as use_after_free!
     if (storage.checkGuardSlabLive(&fake_slab, @returnAddress())) return 17;
-    if (timeline.guardFaultCount() != 6) return 18;
+    if (timeline.guardFaultCount() != 7) return 18;
 
     // 5. Pool reuse GPU async UAF check (host reuse with seq > done & same-pass reuse).
     var sched: pass_mod.Scheduler = .{ .seq = 9, .done = 7 };
@@ -2839,16 +2850,16 @@ pub fn runMemGuardSelfTest() u32 {
     // Legal completed reuse (done=8 >= seq=8) -> passes with 0 new faults.
     sched.done = 8;
     if (!pool_mod.Pool.checkPoolReuseGuard(&pool_store, true, &sched, @returnAddress())) return 19;
-    if (timeline.guardFaultCount() != 6) return 20;
+    if (timeline.guardFaultCount() != 7) return 20;
     // Illegal host reuse (done=7 < seq=8) -> caught as gpu_async_uaf!
     sched.done = 7;
     if (pool_mod.Pool.checkPoolReuseGuard(&pool_store, true, &sched, @returnAddress())) return 21;
-    if (timeline.guardFaultCount() != 7) return 22;
+    if (timeline.guardFaultCount() != 8) return 22;
     // Illegal same-pass GPU reuse (store.seq == sched.seq with pass open) -> caught as gpu_async_uaf!
     pool_store.seq = 9;
     sched.pass = .{ .cmd = null, .encoder = null, .rec = null };
     if (pool_mod.Pool.checkPoolReuseGuard(&pool_store, false, &sched, @returnAddress())) return 23;
-    if (timeline.guardFaultCount() != 8) return 24;
+    if (timeline.guardFaultCount() != 9) return 24;
 
     return 0;
 }

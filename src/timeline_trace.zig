@@ -1489,11 +1489,11 @@ pub fn recordMemSnapshot(tag: []const u8, metal_alloc: u64, ledger_committed: u6
 /// automatically fills Cooler pool/arena/mapped/array/Metal counters from any caller unit without
 /// pulling `tensor/core.zig` into leaf units (e.g. `gen-metallib`, `kv_disk_*`).
 pub const CoolerSnapshotProvider = *const fn (*MemSnapshotExtra) void;
-var cooler_snapshot_provider: ?CoolerSnapshotProvider = null;
+var cooler_snapshot_provider: std.atomic.Value(?*const anyopaque) = .init(null);
 
 pub fn setCoolerSnapshotProvider(provider: ?CoolerSnapshotProvider) void {
     if (comptime split.call_cooler_extern) return;
-    cooler_snapshot_provider = provider;
+    cooler_snapshot_provider.store(if (provider) |p| @ptrCast(p) else null, .release);
 }
 
 /// Record an enriched memory-subsystem snapshot (`lane: "mem"`, `event: "mem.snapshot"`) carrying
@@ -1506,7 +1506,8 @@ pub fn recordMemSnapshotFull(tag: []const u8, extra_in: MemSnapshotExtra) void {
         return;
     }
     var extra = extra_in;
-    if (cooler_snapshot_provider) |fill| {
+    if (cooler_snapshot_provider.load(.acquire)) |raw| {
+        const fill: CoolerSnapshotProvider = @ptrCast(@alignCast(raw));
         const caller_supplied_cooler = extra.pool_live != 0 or extra.pool_free != 0 or extra.pool_requested != 0 or
             extra.arena_cap != 0 or extra.mapped_total != 0 or extra.live_arrays != 0;
         if (!caller_supplied_cooler) fill(&extra);

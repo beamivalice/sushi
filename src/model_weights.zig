@@ -2147,7 +2147,7 @@ test "mem guard: SUSHI_MEM_GUARD catches Cooler double-free, UAF, and GPU async 
         if (std.mem.eql(u8, reason, "gpu_async_uaf")) has_gpu_async_uaf = true;
         lines += 1;
     }
-    try testing.expectEqual(@as(usize, 8), lines);
+    try testing.expectEqual(@as(usize, 9), lines);
     try testing.expect(has_double_free);
     try testing.expect(has_uaf);
     try testing.expect(has_gpu_async_uaf);

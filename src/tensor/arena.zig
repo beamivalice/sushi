@@ -413,6 +413,7 @@ pub const Manager = struct {
         na.live.deinit(gpa);
         gpa.destroy(na);
         self.narrow_arena_bytes -= bytes;
+        if (self.wide_arena_bytes == 0 and self.narrow_arena_bytes == 0) self.arena_hwm_atomic.store(0, .monotonic);
         self.publishTotals();
     }
 
