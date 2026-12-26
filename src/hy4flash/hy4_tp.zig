@@ -1,0 +1,694 @@
+//! Type-enforced Tensor Parallel contract, 128-element Hadamard grain sharding descriptors,
+//! comptime-exhaustive `OwnConfig` digest, and `FollowerContract` gateway for Hy4.1-Flash (`hy_v4_flash`).
+//! Connects exclusively through `tp.runFollower(FollowerContract)` (never direct `tp.follow(`).
+const std = @import("std");
+const tp = @import("../tp_types.zig");
+const envelope_hash = @import("../tensor/plan/envelope_hash.zig");
+const model_mod = @import("../model.zig");
+const hy4_config = @import("hy4_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
+
+pub const Config = model_mod.ModelConfig;
+pub const OwnConfig = hy4_config.Config;
+pub const bucket0_bytes: usize = 16384;
+
+/// Per-rank Hy4.1-Flash TP shard geometry (128-element Hadamard grain sharding for 3-matrix SwiGLU MoEs
+/// & dense layer 0, plus MLA head sharding across sparse 32-head and sliding 64-head layers).
+pub const ShardSpec = struct {
+    world: tp.TpWorld,
+    rank: u32,
+    sparse_heads_lo: u32,
+    sparse_heads_hi: u32,
+    sliding_heads_lo: u32,
+    sliding_heads_hi: u32,
+    dense_grain_lo: u32,
+    dense_grain_hi: u32,
+    dense_k_offset: tp.KGrainOffset,
+    moe_grain_lo: u32,
+    moe_grain_hi: u32,
+    moe_k_offset: tp.KGrainOffset,
+
+    pub fn localSparseHeads(self: ShardSpec) u32 {
+        return self.sparse_heads_hi - self.sparse_heads_lo;
+    }
+
+    pub fn localSlidingHeads(self: ShardSpec) u32 {
+        return self.sliding_heads_hi - self.sliding_heads_lo;
+    }
+
+    pub fn localDenseInter(self: ShardSpec) u32 {
+        return (self.dense_grain_hi - self.dense_grain_lo) * 128;
+    }
+
+    pub fn localMoeInter(self: ShardSpec) u32 {
+        return (self.moe_grain_hi - self.moe_grain_lo) * 128;
+    }
+};
+
+/// Validates Hy4.1-Flash TP geometry and derives the per-rank `ShardSpec` across TP2/TP4/TP8.
+pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
+    const world = try tp.TpWorld.checkedFromSize(size);
+    if (!world.isDistributed() or rank >= size) return error.SushiTpGeometry;
+    if (c.sparse_heads == 0 or c.sparse_heads % size != 0) return error.SushiTpGeometry;
+    if (c.sliding_heads == 0 or c.sliding_heads % size != 0) return error.SushiTpGeometry;
+    if (c.moe_inter == 0 or c.moe_inter % 128 != 0) return error.SushiTpGeometry;
+    if (c.dense_layers > 0 and (c.dense_inter == 0 or c.dense_inter % 128 != 0)) return error.SushiTpGeometry;
+
+    const sparse_r = try tp.grainRange(c.sparse_heads, rank, size);
+    const sliding_r = try tp.grainRange(c.sliding_heads, rank, size);
+    const moe_r = try tp.grainRange(c.moe_inter / 128, rank, size);
+    const dense_r = if (c.dense_layers > 0)
+        try tp.grainRange(c.dense_inter / 128, rank, size)
+    else
+        tp.slice_plan.GrainRange{ .lo = 0, .hi = 0 };
+
+    const dense_k_lo = std.math.mul(u32, dense_r.lo, 128) catch return error.SushiTpGeometry;
+    const moe_k_lo = std.math.mul(u32, moe_r.lo, 128) catch return error.SushiTpGeometry;
+    return .{
+        .world = world,
+        .rank = rank,
+        .sparse_heads_lo = sparse_r.lo,
+        .sparse_heads_hi = sparse_r.hi,
+        .sliding_heads_lo = sliding_r.lo,
+        .sliding_heads_hi = sliding_r.hi,
+        .dense_grain_lo = dense_r.lo,
+        .dense_grain_hi = dense_r.hi,
+        .dense_k_offset = tp.KGrainOffset.checkedFromElements(dense_k_lo) catch return error.SushiTpGeometry,
+        .moe_grain_lo = moe_r.lo,
+        .moe_grain_hi = moe_r.hi,
+        .moe_k_offset = tp.KGrainOffset.checkedFromElements(moe_k_lo) catch return error.SushiTpGeometry,
+    };
+}
+
+/// Validates and constructs Hy4.1-Flash's load-time `SlicePlan` (`tp_slice_plan` vtable hook).
+pub fn slicePlan(config: *const Config, rank: u32, size: u32) !?tp.SlicePlan {
+    const c = hy4_config.ofPtr(config) orelse return error.SushiTpUnsupportedArch;
+    _ = try shardForOwn(c, rank, size);
+    try TpModelSpec.wireGeometry(config).validateBucket0(bucket0_bytes);
+    return try tp.SlicePlan.initFull(rank, size, c.sparse_heads, c.moe_inter, 0, true);
+}
+
+/// Typed `codec_slice` weight-slicing descriptor validated against 128-element grain bounds.
+pub fn describeWeightSlice(
+    comptime codec: tp.codec_slice.SliceCodec,
+    comptime axis: tp.codec_slice.SliceAxis,
+    full_rows: usize,
+    full_cols: usize,
+    grain_lo: u32,
+    grain_hi: u32,
+) !tp.codec_slice.ShardedSlice(codec, axis).Result {
+    const lo = @as(usize, grain_lo) * 128;
+    const hi = @as(usize, grain_hi) * 128;
+    return tp.codec_slice.ShardedSlice(codec, axis).validate(full_rows, full_cols, lo, hi);
+}
+
+/// Explicit allowlist of rank-local `OwnConfig` fields excluded from the TP handshake digest
+/// (empty: every `OwnConfig` field is cluster-wide from `config.json`).
+pub const tp_digest_rank_local_skip: []const []const u8 = &.{};
+
+/// Comptime-exhaustive payload hashed by `tpConfigDigest`. Every `OwnConfig` field MUST appear here
+/// with identical name and type OR in `tp_digest_rank_local_skip`.
+pub const TpDigestFields = struct {
+    vocab: u32,
+    dim: u32,
+    layers: u32,
+    kinds: [hy4_config.max_layers]hy4_config.LayerKind,
+    dense_layers: u32,
+    dense_inter: u32,
+    sparse_heads: u32,
+    sliding_heads: u32,
+    q_lora: u32,
+    kv_lora: u32,
+    nope_dim: u32,
+    rope_dim: u32,
+    v_dim: u32,
+    window: u32,
+    eps: f32,
+    max_pos: u32,
+    sparse_rope: hy4_config.Rope,
+    sliding_rope: hy4_config.Rope,
+    indexer: hy4_config.Indexer,
+    experts: u32,
+    top_k: u32,
+    moe_inter: u32,
+    route_scale: f32,
+    swiglu_limit: f32,
+    hc_mult: u32,
+    hc_eps: f32,
+    hc_magnitude: f32,
+    engram: hy4_config.Engram,
+    dfly: hy4_config.Dfly,
+    vision: ?hy4_config.Vision,
+    bos: u32,
+    eos: u32,
+    pad: u32,
+    image_id: u32,
+    image_start_id: u32,
+    image_end_id: u32,
+    image_newline_id: u32,
+    // Runtime ModelConfig execution-mode flags that must match across all TP ranks.
+    drafter_on: bool,
+    expert_resident: bool,
+    expert_streaming: bool,
+    trunk_quant_rate_n: u32,
+};
+
+comptime {
+    for (@typeInfo(OwnConfig).@"struct".field_names) |fname| {
+        const in_digest = @hasField(TpDigestFields, fname);
+        var in_skip = false;
+        for (tp_digest_rank_local_skip) |skipped| {
+            if (std.mem.eql(u8, fname, skipped)) {
+                in_skip = true;
+                break;
+            }
+        }
+        if (in_digest and in_skip)
+            @compileError("hy4flash TpDigestFields: OwnConfig field '" ++ fname ++ "' is in both TpDigestFields and tp_digest_rank_local_skip");
+        if (!in_digest and !in_skip)
+            @compileError("hy4flash TpDigestFields: OwnConfig field '" ++ fname ++ "' is neither hashed in TpDigestFields nor listed in tp_digest_rank_local_skip");
+        if (in_digest and @FieldType(OwnConfig, fname) != @FieldType(TpDigestFields, fname))
+            @compileError("hy4flash TpDigestFields: field '" ++ fname ++ "' type mismatch with OwnConfig");
+    }
+    for (tp_digest_rank_local_skip) |skipped| {
+        if (!@hasField(OwnConfig, skipped))
+            @compileError("hy4flash TpDigestFields: tp_digest_rank_local_skip entry '" ++ skipped ++ "' does not exist on OwnConfig");
+    }
+}
+
+pub noinline fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha256, _: ?*const Config.TpDigestEnvForTest) void {
+    const c = hy4_config.ofPtr(self) orelse return;
+    var payload: TpDigestFields = undefined;
+    inline for (@typeInfo(OwnConfig).@"struct".field_names) |fname| {
+        if (comptime @hasField(TpDigestFields, fname)) {
+            @field(payload, fname) = @field(c, fname);
+        }
+    }
+    // Canonicalize unused fixed-array tails so unreferenced slots never cause false mismatches.
+    if (c.layers < hy4_config.max_layers) @memset(payload.kinds[c.layers..], .sliding);
+    if (c.engram.n < hy4_config.max_engram) {
+        @memset(payload.engram.layers[c.engram.n..], 0);
+        @memset(payload.engram.hash_ids[c.engram.n..], 0);
+        @memset(payload.engram.rows[c.engram.n..], 0);
+        @memset(payload.engram.primes[c.engram.n..], @splat(0));
+    }
+    const n_primes = @min(c.engram.primeCount(), hy4_config.max_engram_primes);
+    for (0..@min(c.engram.n, hy4_config.max_engram)) |i| {
+        if (n_primes < hy4_config.max_engram_primes) @memset(payload.engram.primes[i][n_primes..], 0);
+    }
+    if (c.dfly.n_targets < hy4_config.max_dfly_targets) @memset(payload.dfly.targets[c.dfly.n_targets..], 0);
+    payload.drafter_on = self.stream_mtp_head and c.dfly.layers > 0;
+    payload.expert_resident = self.expert_resident;
+    payload.expert_streaming = self.expert_streaming;
+    payload.trunk_quant_rate_n = if (self.trunk_quant_rate) |r| r.n else 0;
+    envelope_hash.hashStruct(h, payload);
+}
+
+pub const default_group_cost_policy: tp.contract.CostPolicy = .{
+    .resident = .{
+        .base_ms = 20.0,
+        .row_ms = 0.7,
+        .draft_ms = 3.2,
+        .cliff_rows = 16,
+        .outlier_cap_mult = 1.5,
+        .plain_row_drift = 0.08,
+        .moe_row_decay = 496.0 / 512.0,
+    },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .stale_plain_rounds = 16,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+};
+
+/// Resolves Hy4.1-Flash's routed-expert codec (`STQ Trellis`, `STQ PAIR1`, or `BF16`).
+pub fn codecOf(config: *const Config) tp.CodecKind {
+    return switch (config.expert_layout) {
+        .trellis_k4 => .stq_trellis,
+        .pair1_w12 => .stq_pair1,
+        .mxfp4_w12, .mxfp4_w123 => .mxfp4_dense,
+        .mxfp4_w12_ragged => .mxfp4_ragged,
+        .bf16_fused => .bf16_fp8,
+        else => .stq_trellis,
+    };
+}
+
+/// Exhaustive Hy4.1-Flash solo latency priors over `CodecKind × (G17 / SIMD) × TpWorld`.
+/// DFly2.1 drafter & LM head are `.rank0_local`, so `draft_ms` stays invariant across `tp_world`
+/// while `plain_ms` / `step_ms` scale down cleanly with TP.
+pub fn soloCostPriorsForWorld(
+    codec: tp.CodecKind,
+    has_g17: bool,
+    tp_world: tp.TpWorld,
+) tp.contract.SoloCostPriors {
+    if (!has_g17) {
+        return switch (tp_world) {
+            .tp1 => .{ .plain_ms = 22.0, .step_ms = 3.2, .draft_ms = 2.6 },
+            .tp2 => .{ .plain_ms = 14.0, .step_ms = 1.9, .draft_ms = 2.6 },
+            .tp4, .tp8 => .{ .plain_ms = 9.8, .step_ms = 1.2, .draft_ms = 2.6 },
+        };
+    }
+    return switch (codec) {
+        .stq_trellis, .stq_pair1 => switch (tp_world) {
+            .tp1 => .{ .plain_ms = 13.3, .step_ms = 1.60, .draft_ms = 1.7 },
+            .tp2 => .{ .plain_ms = 8.6, .step_ms = 0.95, .draft_ms = 1.7 },
+            .tp4, .tp8 => .{ .plain_ms = 6.2, .step_ms = 0.58, .draft_ms = 1.7 },
+        },
+        .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+            .tp1 => .{ .plain_ms = 15.5, .step_ms = 1.90, .draft_ms = 1.7 },
+            .tp2 => .{ .plain_ms = 10.0, .step_ms = 1.15, .draft_ms = 1.7 },
+            .tp4, .tp8 => .{ .plain_ms = 7.1, .step_ms = 0.70, .draft_ms = 1.7 },
+        },
+    };
+}
+
+/// Exhaustive Hy4.1-Flash `TpSpecDescriptor` over CodecKind, G17/SIMD, and `TpWorld`.
+pub fn specProfileForDevice(
+    config: *const Config,
+    tp_world: tp.TpWorld,
+    has_g17: bool,
+) tp.TpSpecDescriptor {
+    const codec = codecOf(config);
+    const rdma_max_rows: usize = if (tp_world.isDistributed()) TpModelSpec.wireGeometry(config).rdmaZeroCreditMaxRows() else 0;
+    const solo = soloCostPriorsForWorld(codec, has_g17, tp_world);
+
+    const policy: tp.contract.CostPolicy = if (!has_g17) blk: {
+        var p = default_group_cost_policy;
+        p.resident.cliff_rows = 0;
+        p.resident.cliff_rows_2 = 0;
+        p.resident.rdma_zero_credit_max_rows = rdma_max_rows;
+        p.resident.base_ms = @floatCast(solo.plain_ms * 1.15);
+        p.resident.row_ms = @floatCast(solo.step_ms * 0.60);
+        p.resident.draft_ms = 4.2;
+        break :blk p;
+    } else blk: {
+        const base_row: struct { base_ms: f64, row_ms: f64 } = switch (tp_world) {
+            .tp1 => .{ .base_ms = 20.0, .row_ms = 0.70 },
+            .tp2 => .{ .base_ms = 12.8, .row_ms = 0.45 },
+            .tp4, .tp8 => .{ .base_ms = 9.2, .row_ms = 0.30 },
+        };
+        break :blk .{
+            .resident = .{
+                .base_ms = base_row.base_ms,
+                .row_ms = base_row.row_ms,
+                .draft_ms = 3.2,
+                .cliff_rows = 16,
+                .cliff_rows_2 = 32,
+                .rdma_zero_credit_max_rows = rdma_max_rows,
+                .plain_row_drift = 0.08,
+                .outlier_cap_mult = 1.5,
+                .moe_row_decay = 496.0 / 512.0,
+            },
+            .streamed = default_group_cost_policy.streamed,
+            .plain_row_drift = default_group_cost_policy.plain_row_drift,
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+            .stale_plain_rounds = 16,
+            .row_alpha = default_group_cost_policy.row_alpha,
+        };
+    };
+
+    return .{
+        .codec = codec,
+        .tp_world = tp_world,
+        .drafter_locality = .rank0_local,
+        .head_locality = .rank0_local,
+        .cost_policy = policy,
+        .solo_priors = solo,
+    };
+}
+
+pub fn specProfile(config: *const Config, tp_world: tp.TpWorld) tp.TpSpecDescriptor {
+    return specProfileForDevice(config, tp_world, @import("sushi_device").current().has(.matrix_g17));
+}
+
+pub const TpModelSpec = struct {
+    pub const arch_name: []const u8 = "hy4flash";
+    pub const moe_sharding: tp.contract.MoeSharding = .{
+        .inter_grain = .{ .grain_elements = 128, .codec = .stq_trellis },
+    };
+    pub const drafter_locality: tp.contract.Locality = .rank0_local;
+    pub const head_locality: tp.contract.Locality = .rank0_local;
+    pub const configDigest = tpConfigDigest;
+    pub const specProfile = @import("hy4_tp.zig").specProfile;
+
+    pub fn wireGeometry(config: *const Config) tp.contract.WireGeometry {
+        const cols: u32 = if (hy4_config.ofPtr(config)) |c| c.dim else if (config.hidden_size > 0) config.hidden_size else 3072;
+        // Hy4.1-Flash BF16 hidden row: 3072 * 2 = 6,144 B (80 rows in 480 KiB, fits JACCL Bucket 0 = 16,384 B).
+        return tp.contract.WireGeometry.bf16Row(cols);
+    }
+};
+
+pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModelSpec);
+
+// ── Mandatory FollowerContract Gateway Integration ─────────────────────────
+
+pub const RuntimeOps = struct {
+    warmup: *const fn (*anyopaque) anyerror!void,
+    reset_cache: *const fn (*anyopaque) anyerror!void,
+    run_tokens: *const fn (*anyopaque, u64, []const u32, u32) anyerror!void,
+    drop_req: *const fn (*anyopaque, u64) void,
+};
+
+pub const Hy4Follower = struct {
+    gpa: std.mem.Allocator,
+    ctx: *anyopaque,
+    ops: RuntimeOps,
+    active_reqs: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+
+    pub fn deinit(self: *Hy4Follower) void {
+        var it = self.active_reqs.keyIterator();
+        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
+        self.active_reqs.deinit(self.gpa);
+    }
+
+    pub fn onWarm(self: *Hy4Follower, _: bool) !void {
+        try self.ops.warmup(self.ctx);
+    }
+
+    pub fn onResetCache(self: *Hy4Follower) !void {
+        var it = self.active_reqs.keyIterator();
+        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
+        self.active_reqs.clearRetainingCapacity();
+        try self.ops.reset_cache(self.ctx);
+    }
+
+    pub fn onPrefill(self: *Hy4Follower, hdr: tp.Header, payload: []const u32, _: ?tp.MediaMeta) !void {
+        if (hdr.rows == 0 or payload.len < hdr.rows) return error.SushiTpInvalidPayload;
+        const rid = hdr.reqId();
+        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        const pos = entry.value_ptr.*;
+        const next_pos = std.math.add(u32, pos, hdr.rows) catch return error.SushiTpInvalidPayload;
+        try self.ops.run_tokens(self.ctx, rid, payload[0..hdr.rows], pos);
+        entry.value_ptr.* = next_pos;
+    }
+
+    pub fn onVerify(self: *Hy4Follower, _: tp.Header, rid: u64, ids: []const u32) !void {
+        const n_u32 = std.math.cast(u32, ids.len) orelse return error.SushiTpInvalidPayload;
+        if (n_u32 == 0) return error.SushiTpInvalidPayload;
+        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        const pos = entry.value_ptr.*;
+        const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
+        try self.ops.run_tokens(self.ctx, rid, ids, pos);
+        entry.value_ptr.* = next_pos;
+    }
+
+    pub fn onForwardRows(self: *Hy4Follower, _: tp.Header, payload: []const u32) !void {
+        if (payload.len < 1) return error.SushiTpInvalidPayload;
+        const count: usize = payload[0];
+        var at: usize = 1;
+        for (0..count) |_| {
+            if (payload.len - at < 3) return error.SushiTpInvalidPayload;
+            const rid = tp.unpackU64(.{ payload[at], payload[at + 1] });
+            const n_ids: usize = payload[at + 2];
+            at += 3;
+            const n_u32 = std.math.cast(u32, n_ids) orelse return error.SushiTpInvalidPayload;
+            if (n_u32 == 0 or payload.len - at < n_ids) return error.SushiTpInvalidPayload;
+            const ids = payload[at..][0..n_ids];
+            at += n_ids;
+            const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+            if (!entry.found_existing) entry.value_ptr.* = 0;
+            const pos = entry.value_ptr.*;
+            const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
+            try self.ops.run_tokens(self.ctx, rid, ids, pos);
+            entry.value_ptr.* = next_pos;
+        }
+        if (at != payload.len) return error.SushiTpInvalidPayload;
+    }
+
+    pub fn onDropReq(self: *Hy4Follower, rid: u64) void {
+        _ = self.active_reqs.remove(rid);
+        self.ops.drop_req(self.ctx, rid);
+    }
+};
+
+/// Connects Hy4.1-Flash followers exclusively through `tp.runFollower(FollowerContract)`.
+pub noinline fn runFollowerWithOps(gpa: std.mem.Allocator, ctx: *anyopaque, ops: RuntimeOps, stop_on_warm: bool) !void {
+    var follower: Hy4Follower = .{ .gpa = gpa, .ctx = ctx, .ops = ops };
+    defer follower.deinit();
+    try tp.runFollower(gpa, tp.FollowerContract.from(Hy4Follower, &follower), stop_on_warm);
+}
+
+// ── Pure-Host Unit Tests ───────────────────────────────────────────────────
+
+fn releaseModelConfig() !Config {
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var mc: Config = .{
+        .model_type = "hy_v4_flash",
+        .hidden_size = c.dim,
+        .num_hidden_layers = c.layers,
+        .vocab_size = c.vocab,
+        .stream_mtp_head = true,
+        .expert_layout = .trellis_k4,
+    };
+    hy4_config.set(&mc, c);
+    return mc;
+}
+
+test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile across codecs and TpWorld" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    try t.expectEqualStrings("hy4flash", tp_arch_token.arch_name);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.drafter_locality);
+    try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
+    try t.expect(tp_arch_token.spec_capable);
+    switch (tp_arch_token.moe_sharding) {
+        .inter_grain => |g| {
+            try t.expectEqual(@as(u32, 128), g.grain_elements);
+            try t.expectEqual(tp.CodecKind.stq_trellis, g.codec);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const mc = try releaseModelConfig();
+    const wg = TpModelSpec.wireGeometry(&mc);
+    try t.expectEqual(@as(u32, 6144), wg.max_row_bytes);
+    try t.expectEqual(@as(u32, 3072), wg.fused_allreduce_cols);
+    try t.expectEqual(@as(usize, 80), wg.rdmaZeroCreditMaxRows());
+    try wg.validateBucket0(bucket0_bytes);
+
+    var too_wide = mc;
+    hy4_config.ofMut(&too_wide).?.dim = 8193;
+    try expectError(error.WireRowExceedsBucket0, TpModelSpec.wireGeometry(&too_wide).validateBucket0(bucket0_bytes));
+
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    for ([_]struct { layout: @import("../expert_quant.zig").Layout, want_codec: tp.CodecKind }{
+        .{ .layout = .trellis_k4, .want_codec = .stq_trellis },
+        .{ .layout = .bf16_fused, .want_codec = .bf16_fp8 },
+    }) |lc| {
+        var cfg = mc;
+        cfg.expert_layout = lc.layout;
+        const d1 = TpModelSpec.specProfile(&cfg, .tp1);
+        const d2 = TpModelSpec.specProfile(&cfg, .tp2);
+        const d4 = TpModelSpec.specProfile(&cfg, .tp4);
+        const d8 = TpModelSpec.specProfile(&cfg, .tp8);
+        for ([_]tp.TpSpecDescriptor{ d1, d2, d4, d8 }, [_]tp.TpWorld{ .tp1, .tp2, .tp4, .tp8 }) |d, w| {
+            try t.expectEqual(lc.want_codec, d.codec);
+            try t.expectEqual(w, d.tp_world);
+            try t.expectEqual(tp.Locality.rank0_local, d.drafter_locality);
+            try t.expectEqual(tp.Locality.rank0_local, d.head_locality);
+            try t.expectEqual(@as(usize, 16), d.cost_policy.resident.cliff_rows);
+            try t.expectEqual(@as(usize, 32), d.cost_policy.resident.cliff_rows_2);
+            const want_rdma: usize = if (w.isDistributed()) 80 else 0;
+            try t.expectEqual(want_rdma, d.cost_policy.resident.rdma_zero_credit_max_rows);
+        }
+        try t.expect(d1.solo_priors.plain_ms > d2.solo_priors.plain_ms);
+        try t.expect(d2.solo_priors.plain_ms > d4.solo_priors.plain_ms);
+        try t.expect(d1.solo_priors.step_ms > d2.solo_priors.step_ms);
+        try t.expect(d2.solo_priors.step_ms > d4.solo_priors.step_ms);
+        try t.expectEqual(d1.solo_priors.draft_ms, d2.solo_priors.draft_ms);
+        try t.expectEqual(d2.solo_priors.draft_ms, d4.solo_priors.draft_ms);
+        try t.expect(d1.cost_policy.resident.base_ms > d2.cost_policy.resident.base_ms);
+        try t.expect(d2.cost_policy.resident.base_ms > d4.cost_policy.resident.base_ms);
+        if (lc.want_codec == .stq_trellis) {
+            try t.expectApproxEqAbs(@as(f32, 13.3), d1.solo_priors.plain_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 1.6), d1.solo_priors.step_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 1.7), d1.solo_priors.draft_ms, 1e-6);
+        }
+    }
+
+    // Non-G17 SIMD profile disables NAX cliffs while preserving RDMA cap and TP scaling.
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        const s1 = TpModelSpec.specProfile(&mc, .tp1);
+        const s2 = TpModelSpec.specProfile(&mc, .tp2);
+        try t.expectEqual(@as(usize, 0), s1.cost_policy.resident.cliff_rows);
+        try t.expectEqual(@as(usize, 0), s1.cost_policy.resident.cliff_rows_2);
+        try t.expectEqual(@as(usize, 80), s2.cost_policy.resident.rdma_zero_credit_max_rows);
+        try t.expect(s1.solo_priors.plain_ms > s2.solo_priors.plain_ms);
+    }
+}
+
+test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
+    const t = std.testing;
+    const mc = try releaseModelConfig();
+    const c = hy4_config.ofPtr(&mc).?;
+
+    // TP2: 12 MoE grains (1536 el) -> 6 grains/rank (768 el); 108 dense grains (13824 el) -> 54/rank (6912 el).
+    const s0 = try shardForOwn(c, 0, 2);
+    const s1 = try shardForOwn(c, 1, 2);
+    try t.expectEqual(@as(u32, 16), s0.localSparseHeads());
+    try t.expectEqual(@as(u32, 32), s0.localSlidingHeads());
+    try t.expectEqual(@as(u32, 6912), s0.localDenseInter());
+    try t.expectEqual(@as(u32, 6912), s1.localDenseInter());
+    try t.expectEqual(@as(u32, 0), s0.dense_k_offset.grains());
+    try t.expectEqual(@as(u32, 54), s1.dense_k_offset.grains());
+    try t.expectEqual(@as(u32, 768), s0.localMoeInter());
+    try t.expectEqual(@as(u32, 768), s1.localMoeInter());
+    try t.expectEqual(@as(u32, 0), s0.moe_k_offset.grains());
+    try t.expectEqual(@as(u32, 6), s1.moe_k_offset.grains());
+    try t.expectEqual(@as(u64, 768), s1.moe_k_offset.elements());
+
+    // TP4: 12 MoE grains -> 3 grains/rank (384 el); 108 dense grains -> 27/rank (3456 el); 32 sparse -> 8/rank; 64 sliding -> 16/rank.
+    var total_moe: u32 = 0;
+    var total_dense: u32 = 0;
+    var total_sparse: u32 = 0;
+    var total_sliding: u32 = 0;
+    for (0..4) |r| {
+        const s = try shardForOwn(c, @intCast(r), 4);
+        try t.expectEqual(@as(u32, @intCast(r * 3)), s.moe_k_offset.grains());
+        try t.expectEqual(@as(u32, @intCast(r * 27)), s.dense_k_offset.grains());
+        total_moe += s.localMoeInter();
+        total_dense += s.localDenseInter();
+        total_sparse += s.localSparseHeads();
+        total_sliding += s.localSlidingHeads();
+        const pl = (try slicePlan(&mc, @intCast(r), 4)).?;
+        try t.expectEqual(@as(u32, 4), pl.size);
+        try t.expectEqual(@as(u32, @intCast(r)), pl.rank);
+        try t.expect(pl.replicate_drafter_rank0);
+    }
+    try t.expectEqual(@as(u32, 1536), total_moe);
+    try t.expectEqual(@as(u32, 13824), total_dense);
+    try t.expectEqual(@as(u32, 32), total_sparse);
+    try t.expectEqual(@as(u32, 64), total_sliding);
+
+    // codec_slice descriptors validate exact byte shapes and typed KGrainOffset for rank 1 MoE/dense down_proj.
+    const bf16_moe = try describeWeightSlice(.bf16, .k_cols, c.dim, c.moe_inter, s1.moe_grain_lo, s1.moe_grain_hi);
+    try t.expectEqual(@as(usize, 3072), bf16_moe.rows);
+    try t.expectEqual(@as(usize, 768), bf16_moe.cols);
+    try t.expectEqual(@as(usize, 3072 * 768 * 2), bf16_moe.weight_bytes);
+    const f8_dense = try describeWeightSlice(.fast8, .k_cols, c.dim, c.dense_inter, s1.dense_grain_lo, s1.dense_grain_hi);
+    try t.expectEqual(s1.dense_k_offset, f8_dense.k_offset);
+    try t.expectEqual(@as(i32, 54), try f8_dense.k_offset.fcIntForWidth(f8_dense.cols));
+
+    // Invalid geometries fail loudly.
+    try expectError(error.SushiTpGeometry, shardForOwn(c, 0, 1));
+    try expectError(error.SushiTpGeometry, shardForOwn(c, 0, 3));
+    try expectError(error.SushiTpGeometry, shardForOwn(c, 2, 2));
+    var bad_moe = c.*;
+    bad_moe.moe_inter = 1500;
+    try expectError(error.SushiTpGeometry, shardForOwn(&bad_moe, 0, 2));
+    var bad_heads = c.*;
+    bad_heads.sparse_heads = 30;
+    try expectError(error.SushiTpGeometry, shardForOwn(&bad_heads, 0, 4));
+}
+
+test "hy4 tpConfigDigest determinism, field sensitivity, and tail canonicalization" {
+    const t = std.testing;
+    const base = try releaseModelConfig();
+    const d0 = base.tpConfigDigest();
+    const d1 = base.tpConfigDigest();
+    try t.expectEqualSlices(u8, &d0, &d1);
+
+    // Unused tail slots past `layers` must not perturb the digest.
+    var tail_dirty = base;
+    hy4_config.ofMut(&tail_dirty).?.kinds[hy4_config.max_layers - 1] = .sparse;
+    try t.expectEqualSlices(u8, &d0, &tail_dirty.tpConfigDigest());
+
+    var c_engram = base;
+    hy4_config.ofMut(&c_engram).?.engram.sym_i8_row = true;
+    try t.expect(!std.mem.eql(u8, &d0, &c_engram.tpConfigDigest()));
+
+    var c_dfly = base;
+    c_dfly.stream_mtp_head = false;
+    try t.expect(!std.mem.eql(u8, &d0, &c_dfly.tpConfigDigest()));
+
+    var c_res = base;
+    c_res.expert_resident = true;
+    try t.expect(!std.mem.eql(u8, &d0, &c_res.tpConfigDigest()));
+
+    var c_moe = base;
+    hy4_config.ofMut(&c_moe).?.moe_inter = 1664;
+    try t.expect(!std.mem.eql(u8, &d0, &c_moe.tpConfigDigest()));
+}
+
+test "hy4 FollowerContract dispatches warm, prefill, verify, forward_rows, drop_req, and reset_cache" {
+    const t = std.testing;
+    const Mock = struct {
+        warm_n: usize = 0,
+        reset_n: usize = 0,
+        tokens_n: usize = 0,
+        last_rid: u64 = 0,
+        last_pos: u32 = 0,
+        dropped_n: usize = 0,
+
+        fn warmup(raw: *anyopaque) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.warm_n += 1;
+        }
+        fn reset(raw: *anyopaque) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.reset_n += 1;
+        }
+        fn runTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.tokens_n += ids.len;
+            m.last_rid = rid;
+            m.last_pos = pos;
+        }
+        fn dropReq(raw: *anyopaque, rid: u64) void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.dropped_n += 1;
+            m.last_rid = rid;
+        }
+    };
+
+    var mock: Mock = .{};
+    var follower: Hy4Follower = .{
+        .gpa = t.allocator,
+        .ctx = @ptrCast(&mock),
+        .ops = .{
+            .warmup = Mock.warmup,
+            .reset_cache = Mock.reset,
+            .run_tokens = Mock.runTokens,
+            .drop_req = Mock.dropReq,
+        },
+    };
+    defer follower.deinit();
+
+    const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    try fc.on_warm(fc.ctx, true);
+    try t.expectEqual(@as(usize, 1), mock.warm_n);
+
+    try fc.on_prefill(fc.ctx, (tp.Header{ .rows = 4, .pos = 0 }).withReqId(7), &.{ 1, 2, 3, 4 }, null);
+    try t.expectEqual(@as(usize, 4), mock.tokens_n);
+    try t.expectEqual(@as(u64, 7), mock.last_rid);
+    try t.expectEqual(@as(usize, 1), follower.active_reqs.count());
+
+    try fc.on_verify(fc.ctx, (tp.Header{ .rows = 2, .pos = 4 }).withReqId(7), 7, &.{ 5, 6 });
+    try t.expectEqual(@as(usize, 6), mock.tokens_n);
+    try t.expectEqual(@as(u32, 4), mock.last_pos);
+
+    const r11 = tp.packU64(11);
+    try fc.on_forward_rows(fc.ctx, .{}, &.{ 1, r11[0], r11[1], 1, 9 });
+    try t.expectEqual(@as(usize, 7), mock.tokens_n);
+    try t.expectEqual(@as(usize, 2), follower.active_reqs.count());
+
+    fc.on_drop_req(fc.ctx, 7);
+    try t.expectEqual(@as(usize, 1), mock.dropped_n);
+    try t.expectEqual(@as(usize, 1), follower.active_reqs.count());
+
+    try fc.on_reset_cache(fc.ctx);
+    try t.expectEqual(@as(usize, 1), mock.reset_n);
+    try t.expectEqual(@as(usize, 2), mock.dropped_n);
+    try t.expectEqual(@as(usize, 0), follower.active_reqs.count());
+
+    try expectError(error.SushiTpInvalidPayload, fc.on_prefill(fc.ctx, (tp.Header{ .rows = 3 }).withReqId(1), &.{1}, null));
+    try expectError(error.SushiTpInvalidPayload, fc.on_forward_rows(fc.ctx, .{}, &.{}));
+}

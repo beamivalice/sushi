@@ -7,6 +7,8 @@ const arch_config = @import("../arch/config.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("hy4_config.zig");
 const hy4_state = @import("hy4_state.zig");
+const tp_mod = @import("../tp_types.zig");
+const hy4_tp = @import("hy4_tp.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = @import("../arch/meta.zig").archs.hy4flash.model_types;
@@ -89,6 +91,11 @@ fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
 
 pub const OwnConfig = config_file.Config;
 pub const serveDefaults = config_file.Config.serveDefaults;
+
+pub const TpModelSpec = hy4_tp.TpModelSpec;
+pub const tp_arch_token: tp_mod.contract.TpArchToken = tp_mod.contract.bindModel(TpModelSpec);
+pub const tpSlicePlan = hy4_tp.slicePlan;
+pub const tpConfigDigest = hy4_tp.tpConfigDigest;
 
 pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     try config_file.parseFamily(config, root, cfg_obj);
@@ -179,10 +186,18 @@ fn planHost() type {
 }
 
 pub fn deinit(xfm: Model) void {
+    if (tp_mod.on() and tp_mod.isLead()) {
+        tp_mod.lead(.shutdown, .{}, &.{}) catch {};
+        tp_mod.deinit();
+    }
     planHost().deinit(xfm);
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp_mod.isLost()) return error.TpLost;
+    if (tp_mod.on() and tp_mod.isLead() and !tp_mod.leadSuppressed()) {
+        try tp_mod.lead(.reset_cache, .{}, &.{});
+    }
     return planHost().resetCache(xfm);
 }
 
@@ -246,6 +261,11 @@ fn archWarmMarkerFor(
 }
 
 pub fn warmup(xfm: Model) !void {
+    if (tp_mod.isLost()) return error.TpLost;
+    const was_suppressed = tp_mod.leadSuppressed();
+    const suppressed = tp_mod.on();
+    if (suppressed) tp_mod.setSuppressLead(true);
+    defer if (suppressed) tp_mod.setSuppressLead(was_suppressed);
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const hy4_plan = @import("hy4_plan.zig");
     const joined = hy4_plan.joinedRows(&xfm.config);
@@ -253,8 +273,11 @@ pub fn warmup(xfm: Model) !void {
     const st = hy4_state.of(xfm);
     const trunk_rates: ?[16]u8 = if (st.model) |m| hy4_plan.trunkRatesHash(m) else null;
     const dfly_banks: ?[16]u8 = if (st.drafter) |*d| hy4_plan.drafterBanksHash(d) else null;
-    const marker: ?[16]u8 = if (cooler_pipelines.settledScope()) |scope|
-        archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, trunk_rates, dfly_banks)
+    const marker: ?[16]u8 = if (!suppressed)
+        (if (cooler_pipelines.settledScope()) |scope|
+            archWarmMarkerFor(scope, &xfm.config, xfm.expert_stream, joined, kv, trunk_rates, dfly_banks)
+        else
+            null)
     else
         null;
     if (cooler_pipelines.takeWarmMarker(marker, "[warm] hy4 arch warmup skipped: the manifest holds all arch and joined pipelines\n")) return;
@@ -265,6 +288,49 @@ pub fn warmup(xfm: Model) !void {
     }
     try arch_host.warmupHost(xfm);
     cooler_pipelines.recordWarmMarker("hy4 arch warm", marker);
+}
+
+fn hy4FollowerOps() hy4_tp.RuntimeOps {
+    const OpsImpl = struct {
+        fn selfOf(raw: *anyopaque) Model {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn onWarmup(raw: *anyopaque) anyerror!void {
+            return warmup(selfOf(raw));
+        }
+        fn onResetCache(raw: *anyopaque) anyerror!void {
+            return resetCache(selfOf(raw));
+        }
+        fn onRunTokens(raw: *anyopaque, _: u64, ids_u32: []const u32, pos: u32) anyerror!void {
+            const xfm = selfOf(raw);
+            const m = hy4_state.of(xfm).model orelse return error.Hy4ModelMissing;
+            if (pos == 0) m.reset();
+            const out = try m.forwardReadout(ids_u32, .none);
+            if (out.ctx != null) {
+                defer api.free(out);
+                try api.eval(out);
+            }
+        }
+        fn onDropReq(raw: *anyopaque, _: u64) void {
+            const xfm = selfOf(raw);
+            if (hy4_state.of(xfm).model) |m| m.reset();
+        }
+    };
+    return .{
+        .warmup = OpsImpl.onWarmup,
+        .reset_cache = OpsImpl.onResetCache,
+        .run_tokens = OpsImpl.onRunTokens,
+        .drop_req = OpsImpl.onDropReq,
+    };
+}
+
+/// Tensor-parallel follower loop connected exclusively through `tp.runFollower(FollowerContract)`.
+pub fn followLoop(xfm: Model) !void {
+    return hy4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), hy4FollowerOps(), false);
+}
+
+pub fn followUntilWarmDone(xfm: Model) !void {
+    return hy4_tp.runFollowerWithOps(xfm.allocator, @ptrCast(xfm), hy4FollowerOps(), true);
 }
 
 noinline fn visionCodecOfBlocks(blocks: []const @import("hy4_forward_types.zig").VisionBlock) u8 {
@@ -539,6 +605,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .deinit = deinit,
     .reset_cache = resetCache,
     .warmup = warmup,
+    .follow_loop = followLoop,
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
@@ -556,6 +623,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .serve_load_lines = flags.serve.loadLines,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .load_follow_until_warm_done = followUntilWarmDone,
     .load_warm_ubench = load.warmUbench,
     .load_ubench_mark = load.ubenchMark,
     .load_ubench_rollback = load.ubenchRollback,
@@ -1313,4 +1381,21 @@ test "arch: V3-15/V3-31 vision encodeHeldBytes and media imageRows/scratchBytes 
     try testing.expectEqual(@as(usize, 4 * (6 + 1)), media.imageRows(2, 8, 12));
     const max_u32: usize = std.math.maxInt(u32);
     try testing.expectEqual(max_u32 * (max_u32 + 1), media.imageRows(0, std.math.maxInt(u32), std.math.maxInt(u32)));
+}
+
+test "hy4 arch TpModelSpec binds comptime tp_arch_token, specProfile, and validates Bucket 0" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("hy4flash", tp_arch_token.arch_name);
+    try testing.expectEqual(tp_mod.Locality.rank0_local, tp_arch_token.drafter_locality);
+    try testing.expectEqual(tp_mod.Locality.rank0_local, tp_arch_token.head_locality);
+    try testing.expect(tp_arch_token.spec_capable);
+    var mc = try testReleaseModelConfig(config_file.release_config);
+    mc.expert_layout = .trellis_k4;
+    const wg = TpModelSpec.wireGeometry(&mc);
+    try testing.expectEqual(@as(u32, 6144), wg.max_row_bytes);
+    try testing.expectEqual(@as(usize, 80), wg.rdmaZeroCreditMaxRows());
+    try wg.validateBucket0(hy4_tp.bucket0_bytes);
+    const desc = TpModelSpec.specProfile(&mc, .tp2);
+    try testing.expectEqual(tp_mod.CodecKind.stq_trellis, desc.codec);
+    try testing.expectEqual(@as(usize, 80), desc.cost_policy.resident.rdma_zero_credit_max_rows);
 }

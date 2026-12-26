@@ -42,4 +42,5 @@ pub const host_tests = .{
     @import("hy4_census.zig"),
     @import("hy4_flags.zig"),
     @import("hy4_stq_pack_test.zig"),
+    @import("hy4_tp.zig"),
 };

@@ -33,6 +33,63 @@ const qwen4_qsa = qwen4_attn;
 const qwen4_qsa_select = qwen4_attn;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const loop_spec = @import("../loop_spec.zig");
+const tp = @import("../tp_types.zig");
+
+/// Zero-overhead inline TP AllReduce guard for Qwen4 layer outputs (2×/layer: attn/GDN + FFN/MoE).
+/// Passes through untouched on single-Mac (`!tp.on()`) with zero hot-path overhead.
+inline fn tpAllReduceInPlace(s: mlx.mlx_stream, x: *mlx.mlx_array) !void {
+    if (!tp.on()) return;
+    try tpAllReduceSlow(s, x);
+}
+
+noinline fn tpAllReduceSlow(s: mlx.mlx_stream, x: *mlx.mlx_array) !void {
+    const orig_dt = mlx.mlx_array_dtype(x.*);
+    var o: @import("../tensor_ops.zig").Ops = .{ .s = s };
+    defer o.deinit();
+    const wire = try o.cast(x.*, .bfloat16);
+    const summed = try tp.sum(&o, wire);
+    const restored = if (orig_dt != .bfloat16) try o.cast(summed, orig_dt) else summed;
+    const out = try o.result(restored);
+    _ = mlx.mlx_array_free(x.*);
+    x.* = out;
+}
+
+/// Zero-overhead inline batched TP AllReduce over a slice of `[1, seq_i, H]` row outputs,
+/// packing into ONE BF16 collective per layer when `tp.on()`.
+inline fn tpAllReduceSliceInPlace(s: mlx.mlx_stream, arrays: []mlx.mlx_array) !void {
+    if (!tp.on()) return;
+    try tpAllReduceSliceSlow(s, arrays);
+}
+
+noinline fn tpAllReduceSliceSlow(s: mlx.mlx_stream, arrays: []mlx.mlx_array) !void {
+    if (arrays.len == 0) return;
+    if (arrays.len == 1) return tpAllReduceSlow(s, &arrays[0]);
+    const vec = mlx.mlx_vector_array_new_data(arrays.ptr, arrays.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, s));
+    try tpAllReduceSlow(s, &joined);
+    const out_dim = mlx.getShape(joined)[2];
+    var off: c_int = 0;
+    for (arrays) |*slot| {
+        const w = mlx.getShape(slot.*)[1];
+        const slot_dt = mlx.mlx_array_dtype(slot.*);
+        var sl = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sl);
+        try mlx.check(mlx.mlx_slice(&sl, joined, &.{ 0, off, 0 }, 3, &.{ 1, off + w, out_dim }, 3, &.{ 1, 1, 1 }, 3, s));
+        if (mlx.mlx_array_dtype(sl) != slot_dt) {
+            var cast_sl = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(cast_sl);
+            try mlx.check(mlx.mlx_astype(&cast_sl, sl, slot_dt, s));
+            _ = mlx.mlx_array_free(sl);
+            sl = cast_sl;
+        }
+        _ = mlx.mlx_array_free(slot.*);
+        slot.* = sl;
+        off += w;
+    }
+}
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -816,11 +873,12 @@ pub fn forwardQwen4VerifyRows(
                     const prev_cap = self.spec_capture_ssm;
                     self.spec_capture_ssm = row.seq >= 2;
                     defer self.spec_capture_ssm = prev_cap;
-                    const attn = switch (layer.attn) {
+                    var attn = switch (layer.attn) {
                         .linear => |*la| try gatedDeltaNetWithLora(self, read.mixed, la, attn_entries[i], layer_idx, 1, row.seq, row.seq > 1, vi.lora),
                         .full => |*fa| try qwen4AttnWithLora(self, pass_ctxs[i], read.mixed, fa, attn_entries[i], @intCast(kv_layer_idx), @intCast(row.offset), 0, 1, row.seq, row.seq > 1, vi.lora),
                     };
                     defer _ = mlx.mlx_array_free(attn);
+                    try tpAllReduceInPlace(self.s, &attn);
                     try qwen4_hc.hcWriteOrDefer(self, &row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
                 }
             }
@@ -835,16 +893,20 @@ pub fn forwardQwen4VerifyRows(
                     for (values) |value| _ = mlx.mlx_array_free(value);
                     self.allocator.free(values);
                 };
+                if (projected) |values| try tpAllReduceSliceInPlace(self.s, values);
                 for (rows[0..initialized], attn_reads[0..initialized], 0..) |*row, read, i| {
                     self.fwd_gen = row.generation;
                     const attn = if (projected) |values| try standinRef(values[i]) else blk_solo: {
                         const prev_cap = self.spec_capture_ssm;
                         self.spec_capture_ssm = row.seq >= 2;
                         defer self.spec_capture_ssm = prev_cap;
-                        break :blk_solo switch (layer.attn) {
+                        var solo = switch (layer.attn) {
                             .linear => |*la| try gatedDeltaNetWithLora(self, read.mixed, la, attn_entries[i], layer_idx, 1, row.seq, row.seq > 1, vi.lora),
                             .full => |*fa| try qwen4AttnWithLora(self, pass_ctxs[i], read.mixed, fa, attn_entries[i], @intCast(kv_layer_idx), @intCast(row.offset), 0, 1, row.seq, row.seq > 1, vi.lora),
                         };
+                        errdefer _ = mlx.mlx_array_free(solo);
+                        try tpAllReduceInPlace(self.s, &solo);
+                        break :blk_solo solo;
                     };
                     defer _ = mlx.mlx_array_free(attn);
                     try qwen4_hc.hcWriteOrDefer(self, &row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
@@ -890,6 +952,7 @@ pub fn forwardQwen4VerifyRows(
                     for (mlp) |value| _ = mlx.mlx_array_free(value);
                     self.allocator.free(mlp);
                 }
+                try tpAllReduceSliceInPlace(self.s, mlp);
                 for (rows[first..end], mlp, reads[first..end]) |*row, value, read| {
                     self.fwd_gen = row.generation;
                     try qwen4_hc.hcWriteOrDefer(self, &row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
@@ -1183,11 +1246,17 @@ pub fn forwardQwen4DecodeRows(
                 for (values) |value| _ = mlx.mlx_array_free(value);
                 self.allocator.free(values);
             };
+            if (projected) |values| try tpAllReduceSliceInPlace(self.s, values);
             for (live, attn_reads[0..n], 0..) |*row, read, i| {
                 self.fwd_gen = row.generation;
-                const attn = if (projected) |values| try standinRef(values[i]) else switch (layer.attn) {
-                    .linear => |*la| try gatedDeltaNetWithLora(self, read.mixed, la, entries[i], layer_idx, 1, 1, false, vi.lora),
-                    .full => |*fa| try qwen4AttnWithLora(self, pass_ctxs[i], read.mixed, fa, entries[i], @intCast(kv_layer_idx), @intCast(row.offset), 0, 1, 1, false, vi.lora),
+                const attn = if (projected) |values| try standinRef(values[i]) else blk_solo: {
+                    var solo = switch (layer.attn) {
+                        .linear => |*la| try gatedDeltaNetWithLora(self, read.mixed, la, entries[i], layer_idx, 1, 1, false, vi.lora),
+                        .full => |*fa| try qwen4AttnWithLora(self, pass_ctxs[i], read.mixed, fa, entries[i], @intCast(kv_layer_idx), @intCast(row.offset), 0, 1, 1, false, vi.lora),
+                    };
+                    errdefer _ = mlx.mlx_array_free(solo);
+                    try tpAllReduceInPlace(self.s, &solo);
+                    break :blk_solo solo;
                 };
                 defer _ = mlx.mlx_array_free(attn);
                 try qwen4_hc.hcWriteOrDefer(self, &row.h, attn, read.inj, 1, 1, layer.hc_mlp.?.inject_flat, &row.pending);
@@ -1208,6 +1277,7 @@ pub fn forwardQwen4DecodeRows(
                 for (mlp) |value| _ = mlx.mlx_array_free(value);
                 self.allocator.free(mlp);
             }
+            try tpAllReduceSliceInPlace(self.s, mlp);
             const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, visit_idx + 1) else null;
             const need_flush_after = loop_rt != null and ((vi.in_core and (vi.is_core_exit or (loop_rt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < loop_rt.?.depth))) or
                 (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
@@ -1424,7 +1494,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         const ladder = if (ctx.batch_slots != null) qwen4_state.ofConst(self).decode_async_ladder else self.decode_async_ladder;
 
-        const defer_moe = loop_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
+        const defer_moe = !tp.on() and loop_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
             !prof.timing and !prof.ops and !dt.on and !dumping and qwen4_common.shared().qwen4_trace == null and ctx.capture_layers == null and
             @as(u16, @bitCast(qwen4Standin())) == 0 and !decodeProfileEnabled() and
             !diagEnvOnCached(&qwen4_common.expert_defer_sync_env, "SUSHI_EXPERT_DEFER_SYNC");
@@ -1502,11 +1572,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     if (la_target) |lt| {
                         try runQsaLookaheadProbe(self, ctx, h, &ml[lt], &entries[lt], @intCast(offset), batch, seq_len);
                     }
-                    const attn_out = switch (lw.attn) {
+                    var attn_out = switch (lw.attn) {
                         .linear => |*la| try qwen4_gdn.gatedDeltaNetPreQuantWithLora(self, &pre_pq.qa, la, entry, layer_idx, batch, seq_len, is_prefill, vi.lora),
                         .full => |*fa| try qwen4_attn.qwen4AttnPreQuantWithLora(self, pass_ctx, &pre_pq.qa, fa, entry, kv_li, @intCast(offset), 0, batch, seq_len, is_prefill, vi.lora),
                     };
                     defer _ = mlx.mlx_array_free(attn_out);
+                    try tpAllReduceInPlace(self.s, &attn_out);
                     try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
                     try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre_pq.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
                     if (prof.timing) try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
@@ -1520,11 +1591,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     if (la_target) |lt| {
                         try runQsaLookaheadProbe(self, ctx, h, &ml[lt], &entries[lt], @intCast(offset), batch, seq_len);
                     }
-                    const attn_out = switch (lw.attn) {
+                    var attn_out = switch (lw.attn) {
                         .linear => |*la| if (si.gdn) try standinRef(pre.mixed) else try gatedDeltaNetWithLora(self, pre.mixed, la, entry, layer_idx, batch, seq_len, is_prefill, vi.lora),
                         .full => |*fa| if (si.attn) try standinRef(pre.mixed) else try qwen4AttnWithLora(self, pass_ctx, pre.mixed, fa, entry, kv_li, @intCast(offset), 0, batch, seq_len, is_prefill, vi.lora),
                     };
                     defer _ = mlx.mlx_array_free(attn_out);
+                    try tpAllReduceInPlace(self.s, &attn_out);
                     try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
                     if (vi.pass == 0 and layer_idx == 3) if (qwen4_common.shared().qwen4_trace) |tr| {
                         Qwen4Trace.set(&tr.attn3_input, pre.mixed);
@@ -1564,6 +1636,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 try prof.lap(pre2_pq.xqArray(), .hc_read);
                 const mixed_shape = [_]c_int{ batch, seq_len, @intCast(cfg.hidden_size) };
                 mlp_out = try trunk_ops.denseMLPPreQuant(self, pre2_pq.qa.?, &mixed_shape, &lw.mlp.dense);
+                try tpAllReduceInPlace(self.s, &mlp_out);
                 pre2_pq.qa.?.deinit();
                 pre2_pq.qa = null;
                 try prof.lap(mlp_out, .mlp);
@@ -1609,6 +1682,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                         mlp_out = exact;
                     }
                 }
+                try tpAllReduceInPlace(self.s, &mlp_out);
                 try prof.lap(mlp_out, .mlp);
                 if (vi.pass == 0 and layer_idx == 0) if (qwen4_common.shared().qwen4_trace) |tr| {
                     Qwen4Trace.set(&tr.mixed_mlp, pre2.mixed);
@@ -2261,14 +2335,15 @@ pub fn forwardQwen4PrefillRows(
                 };
                 made += 1;
             }
-            const attn_out = try concatAxis1(self.s, parts[0..n]);
+            var attn_out = try concatAxis1(self.s, parts[0..n]);
             defer _ = mlx.mlx_array_free(attn_out);
             for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
             made = 0;
+            try tpAllReduceInPlace(self.s, &attn_out);
             if (si.hc) h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, 1, total) else try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
             var pre2 = if (si.hc) try qwen4_hc.hcReadStandin(self, h, 1, total) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, 1, total, &pending);
             defer pre2.deinit();
-            const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
+            var mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
                 .moe => |*mw| if (split_moe) blk_moe: {
                     for (0..n) |i| {
                         const x = try rowSlice(self.s, pre2.mixed, starts[i], seqs[i]);
@@ -2284,6 +2359,7 @@ pub fn forwardQwen4PrefillRows(
                 .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
             };
             defer _ = mlx.mlx_array_free(mlp_out);
+            try tpAllReduceInPlace(self.s, &mlp_out);
             const next_inj = if (!si.hc and layer_idx + 1 < n_layers) (if (ml[layer_idx + 1].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null }) else mlx.mlx_array{ .ctx = null };
             if (si.hc) h = try qwen4_hc.hcWrite(self, h, mlp_out, pre2.inj, 1, total) else try qwen4_hc.hcWriteOrDefer(self, &h, mlp_out, pre2.inj, 1, total, next_inj, &pending);
             if (Trunk.prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {

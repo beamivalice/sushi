@@ -21,6 +21,15 @@ const hy4_index = @import("hy4_index.zig");
 const hy4_front = @import("hy4_front.zig");
 const router_pf_nax = @import("../router_pf_nax.zig");
 const types = @import("hy4_forward_types.zig");
+const tp = @import("../tp_types.zig");
+
+noinline fn tpSumBf16(o: *Ops, x: Arr) !Arr {
+    return tp.sum(o, try o.cast(x, .bfloat16));
+}
+
+noinline fn tpSumPairBf16(o: *Ops, a: Arr, b: Arr) !Arr {
+    return tp.sum(o, try o.cast(try o.binary(.add, try o.cast(a, .float32), try o.cast(b, .float32)), .bfloat16));
+}
 /// A trunk linear: the stored weight, or an STQ pack's trellis bank (`hy4_stq`).
 pub const Lin = types.Lin;
 
@@ -585,6 +594,10 @@ fn swigluStored(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
 
 /// `norm(swiglu(x, w), norm_w, eps)`: the dense layer's FFN and its `post_fc2_norm` (`linearNormed`).
 pub fn swigluNormed(o: *Ops, x: Arr, w: Swiglu, norm_w: Arr, eps: f32, at: ?At) !Arr {
+    if (tp.on()) {
+        const y = try tpSumBf16(o, try swigluStored(o, x, w, at));
+        return normAs(o, y, null, norm_w, eps, .float32);
+    }
     if (try swigluPreparedDown(o, x, w, at)) |prep| return normAs(o, try applyPreparedDown(o, prep, w.down.stq.?), null, norm_w, eps, .float32);
     return linearNormed(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down, norm_w, eps);
 }
@@ -744,6 +757,10 @@ pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr,
     try At.input(at, .lat_up_in, routed);
     const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
     const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    if (tp.on()) {
+        const combined = try tpSumPairBf16(o, up, shared);
+        return normAs(o, combined, null, w.combine, g.eps, .float32);
+    }
     return normAs(o, up, shared, w.combine, g.eps, .float32);
 }
 
@@ -770,7 +787,7 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
     // The shared expert first: launches that finish themselves run in the order made, so it runs beside the routed
     // experts rather than after W_lat_up.
     const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
-    if (back) |b| if (narrow and hcKernels(o)) {
+    if (!tp.on()) if (back) |b| if (narrow and hcKernels(o)) {
         if (w.shared.down.stq) |db| if (w.lat_up.stq) |ub| if (hy4_stq.wideInnerApplies(routed, ub)) {
             if (try swigluPreparedDown(o, x, w.shared, at)) |prep| {
                 const shared_in = switch (prep) {
@@ -795,6 +812,10 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
     };
     const shared = if (narrow and storedCheap(x, w.shared.down)) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
     const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    if (tp.on()) {
+        const combined = try tpSumPairBf16(o, up, shared);
+        return .{ .y = try normAs(o, combined, null, w.combine, g.eps, .float32), .expanded = false };
+    }
     if (back) |b| if (hcKernels(o)) {
         const h = try o.contiguous(try o.cast(b.h, .float32));
         const post = try o.contiguous(try o.cast(b.post, .float32));
@@ -2198,6 +2219,10 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
 }
 
 pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) !Arr {
+    if (tp.on()) {
+        const y = try tpSumBf16(o, try linearStored(o, gated, w.o));
+        return norm(o, y, w.post_norm, g.eps);
+    }
     if (o_left) |ol| if (w.o.stq) |b| {
         if (api.getShape(gated)[0] <= o_rows_max) if (try hy4_stq.applyFinished(o, gated, b)) |y| {
             ol.* = .rows;
@@ -2214,10 +2239,11 @@ pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLef
 /// The gated attention rows (`attendGated`, as `W_o` reads them) through `W_o` and `post_proj_norm`, in f32; with `span`
 /// each row as its own attention span's launch would give it (`linearSpans`).
 pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
-    const y = if (span) |r| blk: {
+    var y = if (span) |r| blk: {
         const s = try linearSpans(o, gated, w.o, r);
         break :blk if (api.streamIsGpu(o.s)) s else try o.cast(s, .float32);
     } else try linear(o, gated, w.o);
+    if (tp.on()) y = try tpSumBf16(o, y);
     return norm(o, y, w.post_norm, g.eps);
 }
 

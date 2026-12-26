@@ -31,6 +31,7 @@ const hy4_weights = @import("hy4_forward_call.zig").weights;
 const hy4_kv = @import("hy4_kv.zig");
 const hy4_moe = @import("hy4_forward_call.zig").moe;
 const trellis = @import("sushi_trellis");
+const tp_mod = @import("../tp_types.zig");
 
 const Arr = api.Arr;
 const max_layers = hy4_config.max_layers;
@@ -1854,7 +1855,7 @@ pub const Model = struct {
         // W_o's rows (or its partials) go to the iHC mix's launch, which norms them (no tap reads the attention's output).
         var o_left: fwd.OLeft = .normed;
         in.o_left = null;
-        if (at == null and in.whole) {
+        if (!tp_mod.on() and at == null and in.whole) {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
             if (fwd.oPartsReady(&o, h, L.mix_ffn, L.attn)) in.o_left = &o_left;
@@ -1960,12 +1961,16 @@ pub const Model = struct {
             // The chunk's only span ran W_o and its norm itself (`SpanIn.whole`).
             y = if (in.whole) try keep.own(try o.result(spans[0])) else blk: {
                 const gated = if (rows_block) |b| b else try o.concat(spans[0..count], 0);
-                break :blk if (prep_o)
-                    try keep.own(try o.result(try hy4_stq.applyPreparedStored(&o, gated, L.attn.o.stq.?)))
+                var raw_y = if (prep_o)
+                    try hy4_stq.applyPreparedStored(&o, gated, L.attn.o.stq.?)
                 else if (fuse_o_norm)
-                    try keep.own(try o.result(try fwd.linearSpans(&o, gated, L.attn.o, span)))
+                    try fwd.linearSpans(&o, gated, L.attn.o, span)
                 else
-                    try keep.own(try o.result(try fwd.output(&o, gated, L.attn, L.geometry, span)));
+                    try fwd.output(&o, gated, L.attn, L.geometry, span);
+                if (tp_mod.on() and fuse_o_norm) {
+                    raw_y = try tp_mod.sum(&o, try o.cast(raw_y, .bfloat16));
+                }
+                break :blk try keep.own(try o.result(raw_y));
             };
         }
         held.deinit();
