@@ -1133,7 +1133,8 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         @memset(img_bytes, 0xaa);
         ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(2, 2, "both-img"), 2, 2, 1, img_bytes);
         static_bill.syncParked(entry);
-        try testing.expectEqual(@as(u64, 4096 + 2048), l.of(.parked));
+        try testing.expectEqual(@as(u64, 4096), l.of(.parked));
+        try testing.expectEqual(@as(u64, 2048), l.of(.parked_host));
         try testing.expectEqual(@as(u64, 4096), entry.hot_gauge.resident.load(.monotonic));
 
         // 2a. Atomic `.busy` when refcount > 0: leaves disk, RAM, and VisionEmbCache untouched.
@@ -1178,6 +1179,7 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         try testing.expectEqual(@as(u64, 0), ve.emb_cache.total_bytes);
         try testing.expectEqual(@as(usize, 0), ve.emb_cache.count());
         try testing.expectEqual(@as(u64, 0), l.of(.parked));
+        try testing.expectEqual(@as(u64, 0), l.of(.parked_host));
     }
 
     // 3. RAM-only (`disk == null`) clear succeeds on `.clear`, syncs Line.parked == 0, while `.set_cap`/`.clear_kvp` stay `.not_loaded`.
@@ -1225,7 +1227,7 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         try testing.expectEqual(@as(u64, 0), l.of(.parked));
     }
 
-    // 4. Vision-only (`prefix_cache == null`, `vision_encoder != null`) clears VisionEmbCache and drops Line.parked to 0.
+    // 4. Vision-only (`prefix_cache == null`, `vision_encoder != null`) clears VisionEmbCache and drops Line.parked_host to 0.
     {
         const entry = try reg.registerStub("m-vision-clear", "m-vision-clear", 1);
         entry.state = .ready;
@@ -1251,7 +1253,7 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         @memset(img_bytes, 0xcd);
         ve.emb_cache.putOwned(vision_emb_cache.keyEncoded(4, 4, "vis-only"), 4, 4, 1, img_bytes);
         static_bill.syncParked(entry);
-        try testing.expectEqual(@as(u64, 4096), l.of(.parked));
+        try testing.expectEqual(@as(u64, 4096), l.of(.parked_host));
 
         var req: ClearRequest = .{ .entry = entry, .action = .clear };
         runClear(io, &req);
@@ -1261,6 +1263,6 @@ test "prefix_cache_admin (M-03): clear empties disk+RAM, RAM-only, and VisionEmb
         try testing.expectEqual(@as(u64, 4096), req.vision_freed_bytes);
         try testing.expectEqual(@as(u64, 0), ve.emb_cache.total_bytes);
         try testing.expectEqual(@as(usize, 0), ve.emb_cache.count());
-        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+        try testing.expectEqual(@as(u64, 0), l.of(.parked_host));
     }
 }

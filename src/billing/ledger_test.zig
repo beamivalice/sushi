@@ -278,7 +278,7 @@ test "the ledger's JSON lists every line, the budget and what is committed" {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try writeJson(lineSnapshot(1000, &.{ .{ .weights, 600 }, .{ .arena, 70 }, .{ .parked, 30 } }), &w);
-    try t.expectEqualStrings("{\"lines\":{\"weights\":600,\"slots\":0,\"kv_slab\":0,\"static\":0,\"pipelines\":0,\"arena\":70,\"margin\":0,\"state\":0,\"parked\":30,\"host\":0,\"media\":0,\"vision_attach\":0},\"budget\":1000,\"committed\":700}", w.buffered());
+    try t.expectEqualStrings("{\"lines\":{\"weights\":600,\"slots\":0,\"kv_slab\":0,\"static\":0,\"pipelines\":0,\"arena\":70,\"margin\":0,\"state\":0,\"parked\":30,\"parked_host\":0,\"host\":0,\"media\":0,\"vision_attach\":0},\"budget\":1000,\"committed\":700}", w.buffered());
 }
 
 test "a request at the context its room gives fits the room, and one token more does not, whatever its terms and its copy's cap" {

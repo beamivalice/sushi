@@ -651,3 +651,29 @@ test "M-06: planReachForRoom bounds tight budgets into coarse buckets with zero 
     cfg.serve_defaults.context = 1_000_000;
     try testing.expectEqual(@as(u32, 1_000_000), ledger_plan.planReachForRoom(&cfg, 64 << 30));
 }
+
+test "ledger terms (env): dry-load copy cap follows the target RAM writer permit, not the live process" {
+    var cfg = @import("fixtures_test.zig").qwen4DeployedTestConfig();
+    cfg.expert_layout = .trellis_k4;
+    cfg.expert_quant_codebook = .spec1;
+    const ram: u64 = 64 << 30;
+    cfg.host_total_mem_bytes = ram;
+    const env = @import("policy.zig").BillingEnv{ .resolve_env = .{ .total_mem_bytes = ram } };
+    settings_resolve.resolvePrefixCacheWith(&cfg, env.resolve_env);
+    const dry = ledger_plan.ledgerTermsAtEnv(&cfg, 8, 1024, env).?;
+    var served = dry;
+    served.copy_cap = @import("../prefix_policy.zig").permitForRam(ram);
+    try testing.expectEqual(served.at(131072), dry.at(131072));
+}
+
+test "ledger beside-load (env): explicit disk-off flag excludes held points before stamping" {
+    var cfg = @import("fixtures_test.zig").qwen4DeployedTestConfig();
+    cfg.expert_layout = .trellis_k4;
+    cfg.expert_quant_codebook = .spec1;
+    const env = @import("policy.zig").BillingEnv{ .resolve_env = .{
+        .prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag },
+    } };
+    const before = ledger_plan.ledgerBesideLoadBytesForEnv(&cfg, 0, env);
+    settings_resolve.resolvePrefixCacheWith(&cfg, env.resolve_env);
+    try testing.expectEqual(ledger_plan.ledgerBesideLoadBytesForEnv(&cfg, 0, env), before);
+}

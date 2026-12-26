@@ -31,6 +31,9 @@ pub const Line = enum {
     state,
     /// The state of finished conversations still in memory: admission may flush it and take its room.
     parked,
+    /// Finished work parked in host RAM (cached vision embeddings): admission may flush it like `.parked`, but it is not
+    /// an engine allocation, so unlike `.parked` it never shrinks `unseen` (the GPU reading a load still promises).
+    parked_host,
     /// Host memory that follows a load.
     host,
     /// A request's decoded pixels, host memory that follows the request: given back when it ends.
@@ -42,7 +45,7 @@ pub const Line = enum {
     pub fn class(self: Line) LineClass {
         return switch (self) {
             .weights, .slots, .kv_slab, .static, .pipelines, .arena, .margin, .host => .model_fixed,
-            .parked => .parked,
+            .parked, .parked_host => .parked,
             .state, .media, .vision_attach => .request_live,
         };
     }
@@ -67,6 +70,9 @@ pub const TermsEnv = struct {
     ctx_size: u32 = 0,
     mtp_flag: ?bool = null,
     mtp_head_kv_quant: bool = false,
+    /// The SSD tier's writer-permit bytes the evaluating machine would serve with (`prefix_policy.permitForRam`);
+    /// null reads the live process value.
+    disk_writer_permit_bytes: ?u64 = null,
 };
 
 /// Scoped idempotent lease representing a single reserved `(line, bytes)` hold on a `Ledger`.
@@ -790,7 +796,8 @@ pub const Ledger = struct {
             const phase_w2 = l.phase.words[2].load(.seq_cst);
             const limit = l.mut.limit.load(.seq_cst);
             const total = l.mut.total.load(.seq_cst);
-            const parked = l.mut.by_line[@backingInt(Line.parked)].load(.seq_cst);
+            const parked = l.mut.by_line[@backingInt(Line.parked)].load(.seq_cst) +|
+                l.mut.by_line[@backingInt(Line.parked_host)].load(.seq_cst);
             const seen = l.mut.seen.load(.seq_cst);
             const held_whole = l.mut.held_whole.load(.seq_cst);
             if (l.mut.seq.load(.seq_cst) == before) {
@@ -982,6 +989,7 @@ pub const Ledger = struct {
     fn computeUnseenLocked(l: *const Ledger) u64 {
         const limit = l.mut.limit.load(.monotonic);
         const seen = l.mut.seen.load(.monotonic);
+        // Engine-resident parked bytes only: `.parked_host` is not in the active bytes `seen` was read from.
         const parked = l.mut.by_line[@backingInt(Line.parked)].load(.monotonic);
         const state = l.mut.by_line[@backingInt(Line.state)].load(.monotonic);
         const live = @min(l.mut.live_seen.load(.monotonic), state);

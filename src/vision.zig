@@ -293,7 +293,7 @@ pub const VisionEncoder = struct {
                 extra.ledger_committed = snap.committed;
                 extra.ledger_budget = snap.budget;
                 extra.kv_bytes = snap.of(.state) +| snap.of(.kv_slab);
-                extra.parked_bytes = snap.of(.parked);
+                extra.parked_bytes = snap.classBytes(.parked);
                 if (extra.vision_attach == 0) extra.vision_attach = snap.of(.vision_attach);
             }
             timeline.recordMemSnapshotFull(snap_tag, extra);

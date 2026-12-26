@@ -947,7 +947,7 @@ pub fn ledgerBesideLoadBytesFor(config: *const model_mod.ModelConfig, arena_floo
 /// Pure `BillingEnv` variant of `ledgerBesideLoadBytesFor` (reads `env.margin_bytes` instead of process globals).
 pub fn ledgerBesideLoadBytesForEnv(config: *const model_mod.ModelConfig, arena_floor_bytes: u64, env: bills_policy.BillingEnv) u64 {
     return if (ledgerArch(config))
-        env.margin_bytes +| bills_policy.heldPointsBill(config) +| bills_policy.hostOverheadBytes(config) +| arena_floor_bytes
+        env.margin_bytes +| bills_policy.heldPointsBillEnv(config, env) +| bills_policy.hostOverheadBytes(config) +| arena_floor_bytes
     else
         0;
 }

@@ -1876,3 +1876,25 @@ test "memory-bill: static-ledger compute honors explicit vision_bf16 and Billing
     try testing.expectEqual(clean_bf16.model_bill_bytes, dirty_bf16.model_bill_bytes);
     try testing.expectEqual(clean_bf16.total_need_bytes, dirty_bf16.total_need_bytes);
 }
+
+test "memory-bill: compute ignores the ambient server ssm_checkpoint_stride" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createStaticLedgerFixture(a, testing.io, tmp.dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const m = MachineProfile.fromSynthetic("applegpu_g17d", 256 * GiB, 240 * GiB, 240 * GiB);
+    const stride = &server_state.shared().ssm_checkpoint_stride;
+    const saved = stride.*;
+    defer stride.* = saved;
+    stride.* = 8192;
+    var x = try compute(a, testing.io, dir, .{ .pack = dir, .vision_flag = false }, m);
+    defer x.deinit(a);
+    try testing.expect(x.host_restore_points_bytes > 0);
+    stride.* = 0;
+    var y = try compute(a, testing.io, dir, .{ .pack = dir, .vision_flag = false }, m);
+    defer y.deinit(a);
+    try testing.expectEqual(x.host_restore_points_bytes, y.host_restore_points_bytes);
+    try testing.expectEqual(x.model_bill_bytes, y.model_bill_bytes);
+}

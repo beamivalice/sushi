@@ -190,7 +190,7 @@ fn ledgerTermsWithCoreEnv(config: *const model_mod.ModelConfig, kv_bits: u64, ch
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
+    const copy_cap: u64 = if (!disk_on) 0 else if (tenv) |e| e.disk_writer_permit_bytes orelse bills_server_state.shared().disk_writer_permit_bytes else bills_server_state.shared().disk_writer_permit_bytes;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
     // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
     // Without a disk tier, `ssm_checkpoint_max == 0` means unlimited in the engine (`thinHeldCheckpoints` never drops),
@@ -646,7 +646,7 @@ fn ledgerTermsOffloadedEnv(
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and bills_policy.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
-    const copy_cap: u64 = if (disk_on) bills_server_state.shared().disk_writer_permit_bytes else 0;
+    const copy_cap: u64 = if (!disk_on) 0 else if (tenv) |e| e.disk_writer_permit_bytes orelse bills_server_state.shared().disk_writer_permit_bytes else bills_server_state.shared().disk_writer_permit_bytes;
     const unlimited_cp = per_cp > 0 and stride > 0 and residentCheckpointCap(config) == null and bills_server_state.shared().ssm_checkpoint_max == 0;
     const cp_max: u64 = if (per_cp == 0 or stride == 0)
         0
