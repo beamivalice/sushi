@@ -2477,6 +2477,14 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
 /// gathered + bf16-packed into `pk` (`[n][emb_dim]`), advancing the
 /// entry's n-gram history.
 pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, pk: []u16, capture: bool) !void {
+    if (ctx.ple_ahead) |ahead| {
+        if (ctx.batch_slots == null and self.config.ple_layer_idx >= 0 and
+            layer == @as(usize, @intCast(self.config.ple_layer_idx)) and
+            seq_len == 1 + @as(c_int, @intCast(ahead.drafts.len)))
+        {
+            return pleGatherAhead(self, ctx, entry, layer, seq_len, pk, capture, ahead.t1, ahead.drafts);
+        }
+    }
     const ids_c = try plePrepareIds(self, token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -2495,6 +2503,65 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     }
     self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     return pleFillFromIds(self, ctx, ids_c, entry, layer, seq_len, pk, capture);
+}
+
+/// `pleGatherBf16` for a single-slot MTP verify whose draft tokens are still
+/// arriving on the GPU: gather `t1` immediately, then each draft's rows as its
+/// pass finishes, so the SSD preads overlap the later draft passes.
+fn pleGatherAhead(self: *Trunk, ctx: *ForwardCtx, entry: *SSMCacheEntry, layer: usize, seq_len: c_int, pk: []u16, capture: bool, t1: u32, drafts: []const mlx.mlx_array) !void {
+    _ = ctx;
+    _ = seq_len;
+    const st = qwen4_state.ofConst(self).model orelse return error.MissingModel;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    const n: usize = 1 + drafts.len;
+    const nh = st.hash.n_heads;
+    const emb_dim: usize = st.table.dim * nh;
+    std.debug.assert(ctx_len <= 8 and ctx_len > 0);
+    std.debug.assert(pk.len >= n * emb_dim);
+    const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
+    var prev: [8]u32 = @splat(st.hash.eos);
+    if (entry.ple_prev_valid) prev = entry.ple_prev;
+    const prev0 = prev;
+    var roll = prev;
+    var ids: [16]u32 = undefined;
+    var rows: [16 * @import("qwen4_exp.zig").MAX_HEADS]i64 = undefined;
+    const unmapped = !st.table.isRamBacked();
+    const t0 = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+    // Hand Layer 0's open dispatches to the GPU so it runs behind the draft passes.
+    if (mlx.engine.isOurs(drafts[0]) and hc_d8_plan_api.current().mode != .dry and unmapped and mlx.engine.openDispatches() > 0)
+        try mlx.engine.submit();
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var tok: u32 = undefined;
+        if (i == 0) {
+            tok = t1;
+        } else {
+            const arr = drafts[i - 1];
+            if (mlx.engine.isOurs(arr)) {
+                try mlx.engine.waitWritten(arr);
+            } else {
+                try mlx.check(mlx.mlx_array_eval(arr));
+            }
+            const src = try mlx.hostResult(i32, arr, vocab_bound);
+            tok = @intCast(src[0]);
+        }
+        ids[i] = tok;
+        st.hash.rowIds(roll[0..ctx_len], ids[i .. i + 1], rows[0..nh]);
+        try st.table.gatherBf16Checked(self.allocator, rows[0..nh], pk[i * emb_dim ..][0..emb_dim]);
+        if (i + 1 < n and ctx_len > 0) {
+            var k: usize = 0;
+            while (k + 1 < ctx_len) : (k += 1) roll[k] = roll[k + 1];
+            roll[ctx_len - 1] = tok;
+        }
+    }
+    self.spec.verify_laps.ple_sync_ns = t0.read();
+    if (capture) {
+        std.debug.assert(ctx_len + n <= entry.spec_ple_tokens.len);
+        fillPleSpecTokens(entry, prev0[0..ctx_len], ids[0..n]);
+        entry.spec_ple_len = @intCast(ctx_len + n);
+    } else entry.spec_ple_len = 0;
+    advancePlePrev(entry, prev0, ids[0..n], ctx_len);
+    _ = layer;
 }
 
 /// Hands the pass that writes `token_ids` (a sampled token) to the GPU before a forward encodes on it:
