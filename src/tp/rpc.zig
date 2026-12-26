@@ -18,13 +18,14 @@ pub const Header = rpc_types.Header;
 pub const inline_words = rpc_types.inline_words;
 pub const packet_words = rpc_types.packet_words;
 pub const record_words = rpc_types.record_words;
+pub const BookRecord = rpc_types.BookRecord;
 pub const Call = rpc_types.Call;
 pub const WordsFn = rpc_types.WordsFn;
 pub const GroupVerifyHooks = rpc_types.GroupVerifyHooks;
 pub const beginGroupVerify = rpc_types.beginGroupVerify;
 
 pub const StreamState = struct {
-    book: std.ArrayList(u32) = .empty,
+    book: std.ArrayList(BookRecord) = .empty,
     mu: std.c.pthread_mutex_t = .{},
     seq: u32 = 0,
 
@@ -34,12 +35,9 @@ pub const StreamState = struct {
         return self.appendRecord(std.heap.c_allocator, kind, args);
     }
 
-    /// Reserves the whole `record_words` record before appending either half, so a failed append can never
-    /// leave a partial record in `book` for `leadWith` to send.
+    /// Appends one whole `BookRecord` atomically, so a failed append can never leave a partial record in `book`.
     fn appendRecord(self: *StreamState, allocator: std.mem.Allocator, kind: Book, args: [4]u32) !void {
-        try self.book.ensureUnusedCapacity(allocator, 1 + args.len);
-        self.book.appendAssumeCapacity(@backingInt(kind));
-        self.book.appendSliceAssumeCapacity(&args);
+        try self.book.append(allocator, BookRecord.init(kind, args));
     }
 
     pub fn clear(self: *StreamState) void {
@@ -51,12 +49,13 @@ pub const StreamState = struct {
     pub fn leadWith(self: *StreamState, h: Header, payload: []const u32, send_fn: WordsFn) !void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const total_body = std.math.add(usize, self.book.items.len, payload.len) catch return error.SushiTpPayloadTooLarge;
+        const book_words_len = std.math.mul(usize, self.book.items.len, record_words) catch return error.SushiTpPayloadTooLarge;
+        const total_body = std.math.add(usize, book_words_len, payload.len) catch return error.SushiTpPayloadTooLarge;
         if (total_body > max_body_words) return error.SushiTpPayloadTooLarge;
         var head = h;
         const next_seq = self.seq +% 1;
         head.seq = next_seq;
-        head.book_words = std.math.cast(u32, self.book.items.len) orelse return error.SushiTpPayloadTooLarge;
+        head.book_words = std.math.cast(u32, book_words_len) orelse return error.SushiTpPayloadTooLarge;
         head.payload_words = std.math.cast(u32, payload.len) orelse return error.SushiTpPayloadTooLarge;
         var pkt: [packet_words]u32 = undefined;
         const overflow = if (total_body > inline_words) try std.heap.c_allocator.alloc(u32, total_body - inline_words) else null;
@@ -113,9 +112,10 @@ fn writeBodySlice(dst_inline: []u32, dst_over: ?[]u32, offset: usize, src: []con
     return pos;
 }
 
-pub fn packPacket(head: Header, book_items: []const u32, payload: []const u32, pkt: *[packet_words]u32, overflow: ?[]u32) void {
+pub fn packPacket(head: Header, book_records: []const BookRecord, payload: []const u32, pkt: *[packet_words]u32, overflow: ?[]u32) void {
     pkt[0..Header.words].* = @bitCast(std.mem.toBytes(head));
     @memset(pkt[Header.words..], 0);
+    const book_items = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(book_records));
     const after_book = writeBodySlice(pkt[Header.words..], overflow, 0, book_items);
     _ = writeBodySlice(pkt[Header.words..], overflow, after_book, payload);
 }
@@ -329,7 +329,7 @@ test "rpc: followWith rejects invalid op, invalid book tags, misaligned book_wor
 
     // Unknown Book tag inside inline bookkeeping record must fail cleanly without leaking body.
     st.seq = 0;
-    const bad_book = [_]u32{ 99, 1, 2, 3, 4 };
+    const bad_book = [_]BookRecord{.{ .kind = 99, .args = .{ 1, 2, 3, 4 } }};
     packPacket(.{ .seq = 1, .op = @backingInt(Op.end), .book_words = record_words }, &bad_book, &.{}, &BadWire.pkt, null);
     try expectError(error.SushiTpInvalidBook, st.followWith(BadWire.recv));
 
@@ -452,15 +452,29 @@ test "rpc: StreamState.queue reserves its whole record so a failed append leaves
     var st: StreamState = .{};
     defer st.book.deinit(t.allocator);
 
-    // One free slot: the old two-step append put the kind word in it, then failed growing for the args,
-    // leaving a partial record. The fixed append reserves the whole record first and fails with none.
-    try st.book.ensureTotalCapacity(t.allocator, record_words);
-    while (st.book.items.len < st.book.capacity - 1) try st.book.append(t.allocator, 0);
+    // At full capacity, a failed append leaves `book.items.len` unchanged and every stored entry is a complete BookRecord.
+    try st.book.ensureTotalCapacity(t.allocator, 1);
+    while (st.book.items.len < st.book.capacity) try st.book.append(t.allocator, BookRecord.init(.reset, .{ 0, 0, 0, 0 }));
     const before = st.book.items.len;
     FailNext.fail = true;
     defer FailNext.fail = false;
     try expectError(error.OutOfMemory, st.appendRecord(.{ .ptr = undefined, .vtable = &FailNext.vt }, .arm, .{ 1, 2, 3, 4 }));
     try t.expectEqual(before, st.book.items.len);
+    try t.expectEqual(before * record_words, BookRecord.words(st.book.items).len);
+}
+
+test "rpc: BookRecord extern layout matches 5-word wire format" {
+    const t = std.testing;
+    try t.expectEqual(record_words * @sizeOf(u32), @sizeOf(BookRecord));
+    const recs = [_]BookRecord{
+        BookRecord.init(.arm, .{ 10, 20, 30, 40 }),
+        BookRecord.init(.restore, .{ 1, 2, 3, 4 }),
+    };
+    try t.expectEqual(Book.arm, try recs[0].decodeKind());
+    try t.expectEqualSlices(u32, &.{
+        @backingInt(Book.arm),     10, 20, 30, 40,
+        @backingInt(Book.restore), 1,  2,  3,  4,
+    }, BookRecord.words(&recs));
 }
 
 test "v1 and v2 peers cannot join a v3 group using wide RDMA collectives" {
@@ -471,4 +485,43 @@ test "v1 and v2 peers cannot join a v3 group using wide RDMA collectives" {
         legacy.rank = 1;
         try @import("std").testing.expectError(error.SushiTpVersionMismatch, current.verifyCluster(&(current.encode() ++ legacy.encode())));
     }
+}
+
+test "jaccl transport: WrId packed struct is bit-identical to legacy bit-shifts and safe on unknown kinds" {
+    const t = std.testing;
+    const jaccl_common = @import("jaccl/common.zig");
+    const transport = @import("jaccl/transport.zig");
+    const WrId = transport.WrId;
+    const WrKind = transport.WrKind;
+    const Connection = transport.Connection;
+    for ([_]usize{ 0, 1, 7, 255 }) |peer| {
+        for ([_]usize{ 0, 1, 2, 255 }) |slot| {
+            const raw: u64 = (jaccl_common.SEND_WR << 16) | (@as(u64, slot) << 8) | peer;
+            const wr = WrId.send(slot, peer);
+            try t.expectEqual(raw, wr.toU64());
+            const decoded = WrId.fromU64(raw);
+            try t.expectEqual(WrKind.send, decoded.kind);
+            try t.expectEqual(@as(u8, @intCast(slot)), decoded.slot);
+            try t.expectEqual(@as(u8, @intCast(peer)), decoded.peer);
+            try t.expectEqual(@as(u40, 0), decoded._pad);
+        }
+    }
+    for ([_]usize{ 0, 1, 2, 3, 255 }) |slot| {
+        const raw: u64 = (jaccl_common.RECV_WR << 16) | slot;
+        const wr = WrId.recv(slot);
+        try t.expectEqual(raw, wr.toU64());
+        const decoded = WrId.fromU64(raw);
+        try t.expectEqual(WrKind.recv, decoded.kind);
+        try t.expectEqual(@as(u8, @intCast(slot)), decoded.peer);
+        try t.expectEqual(@as(u8, 0), decoded.slot);
+    }
+    try t.expectEqual(Connection.ready_recv_wr << 16, WrId.readyRecv().toU64());
+    try t.expectEqual(Connection.ready_send_wr << 16, WrId.readySend().toU64());
+
+    // Unknown kind and non-zero upper pad bits decode cleanly without UB and are ignored by applyWc.
+    var cn: Connection = .{};
+    try cn.applyWc(.{ .wr_id = (@as(u64, 99) << 16) | 7, .status = 0, .opcode = 0, .byte_len = 0, .qp_num = 0 }, null);
+    try cn.applyWc(.{ .wr_id = (@as(u64, 1) << 24) | WrId.readyRecv().toU64(), .status = 0, .opcode = 0, .byte_len = 0, .qp_num = 0 }, null);
+    try t.expectEqual(@as(usize, 0), cn.ready_received);
+    try t.expectEqual(@as(usize, 0), cn.arrived_len);
 }

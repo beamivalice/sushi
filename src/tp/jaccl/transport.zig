@@ -23,6 +23,57 @@ const IDLE_SLEEP_MAX_NS = common.IDLE_SLEEP_MAX_NS;
 const FailureState = common.FailureState;
 const ArrivedRecv = common.ArrivedRecv;
 
+pub const WrKind = enum(u8) {
+    send = @intCast(SEND_WR),
+    recv = @intCast(RECV_WR),
+    ready_recv = 3,
+    ready_send = 4,
+    _,
+};
+
+/// Typed 64-bit RDMA work-request ID, bit-identical to `(kind << 16) | (slot << 8) | peer`:
+/// - `send`: `peer` = peer rank, `slot` = send pipeline buffer index, `kind = .send`
+/// - `recv`: `peer` = recv pool slot, `slot = 0`, `kind = .recv`
+/// - `ready_recv` / `ready_send`: `peer = 0`, `slot = 0`, `kind = .ready_recv` / `.ready_send`
+pub const WrId = packed struct(u64) {
+    peer: u8 = 0,
+    slot: u8 = 0,
+    kind: WrKind,
+    _pad: u40 = 0,
+
+    pub inline fn send(slot: usize, peer: usize) WrId {
+        return .{ .peer = @intCast(peer), .slot = @intCast(slot), .kind = .send };
+    }
+
+    pub inline fn recv(recv_slot: usize) WrId {
+        return .{ .peer = @intCast(recv_slot), .slot = 0, .kind = .recv };
+    }
+
+    pub inline fn readyRecv() WrId {
+        return .{ .kind = .ready_recv };
+    }
+
+    pub inline fn readySend() WrId {
+        return .{ .kind = .ready_send };
+    }
+
+    pub inline fn toU64(self: WrId) u64 {
+        return @bitCast(self);
+    }
+
+    pub inline fn fromU64(raw: u64) WrId {
+        return @bitCast(raw);
+    }
+};
+
+comptime {
+    std.debug.assert(@bitSizeOf(WrId) == 64 and @sizeOf(WrId) == @sizeOf(u64));
+    std.debug.assert(WrId.send(1, 2).toU64() == ((SEND_WR << 16) | (1 << 8) | 2));
+    std.debug.assert(WrId.recv(3).toU64() == ((RECV_WR << 16) | 3));
+    std.debug.assert(WrId.readyRecv().toU64() == (@as(u64, 3) << 16));
+    std.debug.assert(WrId.readySend().toU64() == (@as(u64, 4) << 16));
+}
+
 const MrSlot = struct {
     pd: *c.ibv_shim_pd,
     mr: ?*c.ibv_shim_mr,
@@ -272,7 +323,7 @@ pub const Connection = struct {
         const buf = &self.recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
-        const rc = c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey);
+        const rc = c.ibv_shim_post_recv(self.qp.?, WrId.recv(slot).toU64(), @intFromPtr(buf.data), @intCast(byte_len), lkey);
         if (rc != 0) {
             const err_no = std.c._errno().*;
             if (self.claimFirstLog()) {
@@ -293,7 +344,7 @@ pub const Connection = struct {
         const buf = &self.wide_recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
-        const rc = c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey);
+        const rc = c.ibv_shim_post_recv(self.qp.?, WrId.recv(slot).toU64(), @intFromPtr(buf.data), @intCast(byte_len), lkey);
         if (rc != 0) {
             const err_no = std.c._errno().*;
             if (self.claimFirstLog()) {
@@ -320,8 +371,8 @@ pub const Connection = struct {
     }
 
     pub const ready_bytes = common.READY_BYTES;
-    pub const ready_recv_wr = 3;
-    pub const ready_send_wr = 4;
+    pub const ready_recv_wr: u64 = @backingInt(WrKind.ready_recv);
+    pub const ready_send_wr: u64 = @backingInt(WrKind.ready_send);
 
     pub fn nextReadyRecvOffset(offset: usize) usize {
         return offset ^ ready_bytes;
@@ -334,7 +385,7 @@ pub const Connection = struct {
         try self.ensureQpHealthyForPost("post_ready_recv");
         self.resetStall();
         const buf = &self.recv_pool[RECV_POOL - 1];
-        const rc = c.ibv_shim_post_recv(self.qp.?, ready_recv_wr << 16, @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?));
+        const rc = c.ibv_shim_post_recv(self.qp.?, WrId.readyRecv().toU64(), @intFromPtr(buf.data + self.next_ready_offset), ready_bytes, buf.lkeyFor(self.pd.?));
         if (rc != 0) {
             const err_no = std.c._errno().*;
             if (self.claimFirstLog()) {
@@ -354,7 +405,7 @@ pub const Connection = struct {
         try self.checkFailureState();
         try self.ensureQpHealthyForPost("announce_ready");
         const buf = &self.recv_pool[RECV_POOL - 1];
-        const rc = c.ibv_shim_post_send(self.qp.?, ready_send_wr << 16, @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?));
+        const rc = c.ibv_shim_post_send(self.qp.?, WrId.readySend().toU64(), @intFromPtr(buf.data + 2 * ready_bytes), ready_bytes, buf.lkeyFor(self.pd.?));
         if (rc != 0) {
             const err_no = std.c._errno().*;
             if (self.claimFirstLog()) {
@@ -431,27 +482,32 @@ pub const Connection = struct {
             if (self.failure) |f| f.markFailed();
             return error.JacclWcError;
         }
-        const work_type = wc.wr_id >> 16;
-        if (work_type == ready_recv_wr) {
-            self.ready_received += 1;
-        } else if (work_type == ready_send_wr) {} else if (work_type == SEND_WR) {
-            if (self.pending_sends == 0) return error.JacclUnexpectedSendWc;
-            if (send_buf_done) |done| {
-                const b: usize = @intCast((wc.wr_id >> 8) & 0xff);
-                if (b >= PIPELINE) return error.JacclUnexpectedSendWc;
-                self.pending_sends -= 1;
-                done[b] += 1;
-            } else {
-                self.pending_sends -= 1;
-            }
-        } else if (work_type == RECV_WR) {
-            if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
-            const tail = (self.arrived_head + self.arrived_len) % RECV_POOL;
-            self.arrived[tail] = .{
-                .slot = @intCast(wc.wr_id & 0xff),
-                .byte_len = wc.byte_len,
-            };
-            self.arrived_len += 1;
+        const wr = WrId.fromU64(wc.wr_id);
+        if (wr._pad != 0) return;
+        switch (wr.kind) {
+            .ready_recv => self.ready_received += 1,
+            .ready_send => {},
+            .send => {
+                if (self.pending_sends == 0) return error.JacclUnexpectedSendWc;
+                if (send_buf_done) |done| {
+                    const b: usize = wr.slot;
+                    if (b >= PIPELINE) return error.JacclUnexpectedSendWc;
+                    self.pending_sends -= 1;
+                    done[b] += 1;
+                } else {
+                    self.pending_sends -= 1;
+                }
+            },
+            .recv => {
+                if (self.arrived_len >= RECV_POOL) return error.JacclRecvQueueOverflow;
+                const tail = (self.arrived_head + self.arrived_len) % RECV_POOL;
+                self.arrived[tail] = .{
+                    .slot = wr.peer,
+                    .byte_len = wc.byte_len,
+                };
+                self.arrived_len += 1;
+            },
+            _ => {},
         }
     }
 

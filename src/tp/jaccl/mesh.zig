@@ -19,7 +19,6 @@ const WIDE_MIN_BYTES = common.WIDE_MIN_BYTES;
 const WIDE_PIPELINE = common.WIDE_PIPELINE;
 const WIDE_DEFAULT_CHUNK_BYTES = common.WIDE_DEFAULT_CHUNK_BYTES;
 const WIDE_POOL_SHARD_MIN_BYTES = common.WIDE_POOL_SHARD_MIN_BYTES;
-const SEND_WR = common.SEND_WR;
 const MESH_RS_MIN_BYTES = common.MESH_RS_MIN_BYTES;
 const MESH_MULTI_WIRE_MIN_BYTES = common.MESH_MULTI_WIRE_MIN_BYTES;
 const TWO_RANK_MULTI_WIRE_MIN_BYTES = common.TWO_RANK_MULTI_WIRE_MIN_BYTES;
@@ -44,6 +43,7 @@ const Formation = side_channel.Formation;
 
 const SharedBuffer = transport.SharedBuffer;
 const Connection = transport.Connection;
+const WrId = transport.WrId;
 
 const WidePeer = wide.WidePeer;
 const WideHost = wide.WideHost;
@@ -539,18 +539,16 @@ pub const MeshGroup = struct {
 
     pub fn postSendAllBytes(self: *MeshGroup, w: usize, buff: usize, byte_len: usize) !void {
         const b = self.sendBuf(w, buff);
-        const wr_id = (SEND_WR << 16) | (@as(u64, buff) << 8);
         for (0..self.size) |p| {
             if (p == self.rank) continue;
-            try self.conns[w][p].postSendBytes(b, byte_len, wr_id | p);
+            try self.conns[w][p].postSendBytes(b, byte_len, WrId.send(buff, p).toU64());
         }
     }
 
     fn scatterPostSendAllBytes(self: *MeshGroup, w: usize, buff: usize, byte_len: usize) !void {
-        const wr_id = (SEND_WR << 16) | (@as(u64, buff) << 8);
         for (0..self.size) |p| {
             if (p == self.rank) continue;
-            try self.conns[w][p].postSendBytes(self.scatterSendBuf(w, buff, p), byte_len, wr_id | p);
+            try self.conns[w][p].postSendBytes(self.scatterSendBuf(w, buff, p), byte_len, WrId.send(buff, p).toU64());
         }
     }
 
@@ -694,8 +692,7 @@ pub const MeshGroup = struct {
                 &c0.grp.wide_send_buffers.?[wire][slot]
             else
                 c0.grp.sendBuf(wire, slot);
-            const wr_id = (SEND_WR << 16) | (@as(u64, slot) << 8) | c0.peer;
-            try c0.grp.conns[wire][c0.peer].postSendBytes(buf, byte_len, wr_id);
+            try c0.grp.conns[wire][c0.peer].postSendBytes(buf, byte_len, WrId.send(slot, c0.peer).toU64());
         }
     };
 
@@ -823,7 +820,7 @@ pub const MeshGroup = struct {
         };
         const send_buf = self.sendBuf(w, b);
         @memcpy(send_buf.data[0..byte_len], in_ptr[0..byte_len]);
-        try conn.postSendBytes(send_buf, xfer_bytes, (SEND_WR << 16) | (@as(u64, b) << 8) | peer);
+        try conn.postSendBytes(send_buf, xfer_bytes, WrId.send(b, peer).toU64());
         self.two_rank_slot_busy[w][b] = true;
         self.two_rank_send_slot[w] = (b + 1) % PIPELINE;
 
@@ -1072,8 +1069,7 @@ pub const MeshGroup = struct {
                 (if (c0.use_scatter) &c0.grp.wide_scatter_send_buffers.?[c0.wire][slot * c0.grp.size + peer] else &c0.grp.wide_send_buffers.?[c0.wire][slot])
             else
                 (if (c0.use_scatter) c0.grp.scatterSendBuf(c0.wire, slot, peer) else c0.grp.sendBuf(c0.wire, slot));
-            const wr_id = (SEND_WR << 16) | (@as(u64, slot) << 8) | peer;
-            try c0.grp.conns[c0.wire][peer].postSendBytes(buf, byte_len, wr_id);
+            try c0.grp.conns[c0.wire][peer].postSendBytes(buf, byte_len, WrId.send(slot, peer).toU64());
         }
     };
 

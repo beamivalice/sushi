@@ -213,6 +213,30 @@ pub const inline_words: usize = 32;
 pub const packet_words: usize = Header.words + inline_words;
 pub const record_words: usize = 5;
 
+/// Fixed 5-word (20-byte) inline bookkeeping record sent between `Header` and `payload` words.
+/// Storing typed `BookRecord` elements in `StreamState.book` makes partial 5-word records unrepresentable.
+pub const BookRecord = extern struct {
+    kind: u32,
+    args: [4]u32,
+
+    pub fn init(kind: Book, args: [4]u32) BookRecord {
+        return .{ .kind = @backingInt(kind), .args = args };
+    }
+
+    pub fn decodeKind(self: BookRecord) error{SushiTpInvalidBook}!Book {
+        return decodeBook(self.kind);
+    }
+
+    pub fn words(records: []const BookRecord) []const u32 {
+        return std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(records));
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(BookRecord) == record_words * 4);
+    std.debug.assert(@alignOf(BookRecord) == @alignOf(u32));
+}
+
 pub const Call = struct {
     h: Header,
     body: []u32,
