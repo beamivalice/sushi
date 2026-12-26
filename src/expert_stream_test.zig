@@ -4233,3 +4233,84 @@ test "expert stream drop mask follows wide prefill and decode logits dtype" {
     try std.testing.expectEqual(f32_first.ctx, (try engine.dropMask(0, .float32)).?.ctx);
     try std.testing.expect((try engine.dropMask(0, .float16)) != null);
 }
+
+test "fillStats: Engine.fillStats aggregates serving direct reads, prefetch direct and bounce reads, and bulk bytes" {
+    const t = std.testing;
+    const page: usize = io_mod.pageSize();
+    const total_file_bytes: usize = 4 * page;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try t.allocator.alloc(u8, total_file_bytes);
+    defer t.allocator.free(payload);
+    for (payload, 0..) |*b, idx| b.* = @truncate((idx * 31) ^ 0x5a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "experts.bin", .data = payload });
+
+    const f = try tmp.dir.openFile(t.io, "experts.bin", .{});
+    defer f.close(t.io);
+    const fds = [_]std.c.fd_t{f.handle};
+
+    const serving_pool = try io_mod.FillPool.create(t.allocator, .{ .workers = 1, .queue_capacity = 2 });
+    defer serving_pool.destroy();
+    const prefetch_pool = try io_mod.FillPool.create(t.allocator, .{ .workers = 1, .queue_capacity = 2, .priority = .prefetch });
+    defer prefetch_pool.destroy();
+
+    const dst_serving = try t.allocator.alignedAlloc(u8, .fromByteUnits(io_mod.align_bytes), page);
+    defer t.allocator.free(dst_serving);
+    const dst_pf_direct = try t.allocator.alignedAlloc(u8, .fromByteUnits(io_mod.align_bytes), page);
+    defer t.allocator.free(dst_pf_direct);
+    const bounce_len: usize = 1024;
+    const dst_pf_bounce = try t.allocator.alloc(u8, bounce_len);
+    defer t.allocator.free(dst_pf_bounce);
+
+    // 1. Serving pool: 1 page-aligned direct read.
+    {
+        const spans = [_]io_mod.FillSpan{.{ .file = 0, .offset = 0, .len = page, .dst = dst_serving.ptr }};
+        var plan = try io_mod.FillPlan.init(t.allocator, &spans, 1 << 20, 1, false);
+        defer plan.deinit();
+        try serving_pool.run(&fds, &plan);
+    }
+    // 2. Prefetch pool: 1 page-aligned direct read + 1 unaligned bounce read.
+    {
+        const spans = [_]io_mod.FillSpan{
+            .{ .file = 0, .offset = page, .len = page, .dst = dst_pf_direct.ptr },
+            .{ .file = 0, .offset = 2 * page + 128, .len = bounce_len, .dst = dst_pf_bounce.ptr },
+        };
+        var plan = try io_mod.FillPlan.init(t.allocator, &spans, 1 << 20, 1, false);
+        defer plan.deinit();
+        try prefetch_pool.run(&fds, &plan);
+    }
+
+    const a = serving_pool.stats();
+    const b = prefetch_pool.stats();
+    try t.expectEqualSlices(u8, payload[0..page], dst_serving);
+    try t.expectEqualSlices(u8, payload[page .. 2 * page], dst_pf_direct);
+    try t.expectEqualSlices(u8, payload[2 * page + 128 .. 2 * page + 128 + bounce_len], dst_pf_bounce);
+    try t.expectEqual(@as(u64, 1), a.reads_issued);
+    try t.expectEqual(@as(u64, 1), a.reads_direct);
+    try t.expectEqual(@as(u64, 0), a.bytes_bounced);
+    try t.expectEqual(@as(u64, 2), b.reads_issued);
+    try t.expectEqual(@as(u64, 1), b.reads_direct);
+    try t.expect(b.bytes_bounced >= bounce_len);
+
+    var pf: sut.Prefetcher = undefined;
+    pf.pool = prefetch_pool;
+    var eng: Engine = undefined;
+    eng.io_pool = serving_pool;
+    eng.prefetcher = &pf;
+    const bulk_bytes: u64 = 512;
+    eng.bulk_bytes_read = bulk_bytes;
+
+    const all = eng.fillStats();
+    try t.expectEqual(a.bytes_read + b.bytes_read + bulk_bytes, all.bytes_read);
+    try t.expectEqual(a.bytes_issued + b.bytes_issued + bulk_bytes, all.bytes_issued);
+    try t.expectEqual(a.bytes_bounced + b.bytes_bounced, all.bytes_bounced);
+    try t.expectEqual(a.bytes_reshuffled + b.bytes_reshuffled, all.bytes_reshuffled);
+    try t.expectEqual(a.reads_issued + b.reads_issued, all.reads_issued);
+    try t.expectEqual(a.reads_direct + b.reads_direct, all.reads_direct);
+    try t.expectEqual(a.pread_ns + b.pread_ns, all.pread_ns);
+    try t.expectEqual(@as(u64, 3), all.reads_issued);
+    try t.expectEqual(@as(u64, 2), all.reads_direct);
+    try t.expect(all.bytes_bounced >= bounce_len);
+    try t.expectEqual(a.add(b).add(.{ .bytes_read = bulk_bytes, .bytes_issued = bulk_bytes }), all);
+}
