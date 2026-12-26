@@ -56,13 +56,15 @@ pub const SourceIndex = struct {
 
 /// The decoder a shard was written for, as sashimi stamps it
 /// (docs/pack-format.md). Every value is a string there. A shard
-/// naming none predates the stamp and is admitted; one that names a decoder
+/// without a stamp can use the original decoder. A shard naming a decoder
 /// the config does not is refused, because the same bytes decode to different
 /// weights under each.
 pub const ShardStamp = struct {
     k: ?[]const u8 = null,
     codebook: ?[]const u8 = null,
     window: ?[]const u8 = null,
+    table: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
 };
 
 pub fn readFileAlloc(
@@ -112,6 +114,8 @@ pub fn sourceIndexFromCatalog(allocator: Allocator, catalog: *const CheckpointCa
             .k = if (shard.metaValue("k")) |v| try allocator.dupe(u8, v) else null,
             .codebook = if (shard.metaValue("codebook")) |v| try allocator.dupe(u8, v) else null,
             .window = if (shard.metaValue("window")) |v| try allocator.dupe(u8, v) else null,
+            .table = if (shard.metaValue("codebook_table")) |v| try allocator.dupe(u8, v) else null,
+            .digest = if (shard.metaValue("codebook_digest")) |v| try allocator.dupe(u8, v) else null,
         };
         try source.stamps.put(fname, stamp);
     }
@@ -238,6 +242,16 @@ pub fn validateTrellisLayerIndexed(source: *const SourceIndex, index: *const Tre
     return validateTrellisLayerWithIndex(source, index, allocator, config, layer_prefix);
 }
 
+// A single shard can contain projections for two differently quantized layers.
+fn checkRoutedTable(config: *const model.ModelConfig, layer: []const u8, table: ?[]const u8, digest: ?[]const u8) !void {
+    const is_head = config.mtp_expert_quant != null and switch (arch_config.packLayout(config).head) {
+        .layer => |head| std.mem.eql(u8, layer, head),
+        else => false,
+    };
+    const dec = if (is_head) config.mtpExpertDecode() else config.expertDecode();
+    try dec.checkShardTable(table, digest);
+}
+
 fn validateTrellisLayerWithIndex(source: *const SourceIndex, index: ?*const TrellisSourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_trellis").GroupLayout {
     // The experts' own width (`expertGeometry`).
     var plan = @import("sushi_trellis").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
@@ -256,11 +270,15 @@ fn validateTrellisLayerWithIndex(source: *const SourceIndex, index: ?*const Trel
     if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.TrellisRouterWidthMismatch;
     if (index) |idx| {
         for (idx.layerEntries(layer_prefix)) |entry| {
-            _ = try plan.add(entry.suffix, entry.meta.shape, switch (entry.meta.dtype) {
+            const name = try plan.add(entry.suffix, entry.meta.shape, switch (entry.meta.dtype) {
                 .u16 => .u16,
                 .f16 => .f16,
                 else => .other,
             });
+            if (name.part == 0) {
+                const stamp = source.stamps.get(entry.meta.file) orelse ShardStamp{};
+                try checkRoutedTable(config, layer_prefix, stamp.table, stamp.digest);
+            }
             _ = try payloadBytes(entry.meta, null);
         }
     } else {
@@ -270,11 +288,15 @@ fn validateTrellisLayerWithIndex(source: *const SourceIndex, index: ?*const Trel
         while (it.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key_ptr.*, prefix)) continue;
             const meta = entry.value_ptr.*;
-            _ = try plan.add(entry.key_ptr.*[prefix.len..], meta.shape, switch (meta.dtype) {
+            const name = try plan.add(entry.key_ptr.*[prefix.len..], meta.shape, switch (meta.dtype) {
                 .u16 => .u16,
                 .f16 => .f16,
                 else => .other,
             });
+            if (name.part == 0) {
+                const stamp = source.stamps.get(meta.file) orelse ShardStamp{};
+                try checkRoutedTable(config, layer_prefix, stamp.table, stamp.digest);
+            }
             _ = try payloadBytes(meta, null);
         }
     }
@@ -474,7 +496,7 @@ test "pack_index preadExact rejects off_t overflows and maps short reads" {
 
 /// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its
 /// projection's, or a shard's `tile_order` stamp missing or another order. Pure in-memory over `catalog`.
-pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @import("sushi_trellis").format.TileOrder, hidden: u32, inter: u32) !void {
+pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, config: ?*const model.ModelConfig, order: @import("sushi_trellis").format.TileOrder, hidden: u32, inter: u32) !void {
     const exl3 = @import("sushi_trellis");
     const marker = ".mlp.switch_mlp.";
     var seen_pack = false;
@@ -486,6 +508,7 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
             const at = std.mem.indexOf(u8, key, marker) orelse continue;
             const parsed = exl3.group_layout.Name.parse(key[at + marker.len ..]) catch continue;
             if (parsed.part != 0) continue;
+            if (config) |cfg| try checkRoutedTable(cfg, key[0..at], shard.metaValue("codebook_table"), shard.metaValue("codebook_digest"));
             holds = true;
             if (parsed.pair_major) seen_major = true else seen_pack = true;
             if (seen_major and seen_pack) return error.TrellisTileOrderMixed;
@@ -501,11 +524,11 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
 /// projection's, or a shard's `tile_order` stamp missing or another order.
 pub fn validateTileOrder(io: std.Io, allocator: Allocator, dir_path: []const u8, order: @import("sushi_trellis").format.TileOrder, hidden: u32, inter: u32) !void {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return validateTileOrderCatalog(cat, order, hidden, inter);
+        return validateTileOrderCatalog(cat, null, order, hidden, inter);
     }
     var cat = try CheckpointCatalog.openWithOptions(allocator, io, dir_path, .{ .scan_subdirs = true });
     defer cat.deinit();
-    return validateTileOrderCatalog(&cat, order, hidden, inter);
+    return validateTileOrderCatalog(&cat, null, order, hidden, inter);
 }
 
 pub fn validateTrellisCatalog(catalog: *const CheckpointCatalog, allocator: Allocator, config: *const model.ModelConfig) !void {

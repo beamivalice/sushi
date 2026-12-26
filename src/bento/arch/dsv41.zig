@@ -1470,7 +1470,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     const base = try std.fmt.allocPrint(a, "{s}|dsv41|experts {s} {s}{s}|plan {s}|pin {d}|rows {d}|trunk spec1-w15 n{d} head n{d} stage n{d} embed {d}/{d}|calib {d} stride {d}", .{
         opts.version,
         opts.rate.kText(&k_buf),
-        codebook_tables.tables[expert_dec.table.?].name,
+        codebook_tables.tables[opts.expert_table].name,
         if (opts.expert_window == .w18) " w18" else if (opts.expert_window == .w16_18) " w" ++ comptime format.Window.w16_18.resumeText() else "",
         if (opts.plan) |p| p.sha256[0..] else "none",
         opts.pin_pass,
@@ -3040,6 +3040,20 @@ test "encoder v41: NextLayerPrewarm isolates prefetch errors and cleans up acros
         try testing.expect(pw.prefetched_rows != null);
         try testing.expectEqualSlices(u8, rows_bytes, pw.prefetched_rows.?.rawBytes());
     }
+}
+
+test "dsv41: pair1-w18-v3 applies to the backbone and DSpark and invalidates a v1 resume" {
+    const a = testing.allocator;
+    var opts = Options{ .model_dir = "m", .out_dir = "o", .capture_dir = "c", .rate = .{ .n = 48 }, .version = "v1", .expert_window = .w18 };
+    const old = try policyKey(a, &opts, 1024);
+    defer a.free(old);
+    opts.expert_table = codebook_tables.indexOf("pair1-w18-v3");
+    const current = try policyKey(a, &opts, 1024);
+    defer a.free(current);
+    try testing.expect(!std.mem.eql(u8, old, current));
+    try testing.expect(opts.expertDecode().isPair1W18V3());
+    try testing.expect(encode.searchable(opts.expertDecode(), opts.rate));
+    try testing.expect(encode.searchable(opts.expertDecode(), opts.drafter_experts_rate));
 }
 
 test "dsv41 fisher resume key preserves legacy and separates local and directory modes" {

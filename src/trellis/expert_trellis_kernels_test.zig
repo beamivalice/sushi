@@ -3571,6 +3571,34 @@ test "exl3 PAIR1 prefill GEMM holds the host-decode parity bar on the NAX, simdg
     }
 }
 
+test "PAIR1 W18 v3 indexed decode and sorted prefill match host weights across the table" {
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w18-v3") };
+    const arms = [_]GemmArmSpec{
+        .{ .simd_only = false, .simdmat = null },
+        .{ .simd_only = true, .simdmat = true },
+        .{ .simd_only = true, .simdmat = false },
+    };
+    var n: u32 = 32;
+    while (n <= 80) : (n += 2) {
+        const rate: exl3.Rate = .{ .n = n };
+        try indexedParityCooler(rate, 128, 128, 4, 10, 7210 + n, dec);
+        try sortedGemmParityArms(rate, dec, 32, 8220 + n, .{}, &arms);
+    }
+    // Reuse the same pipeline shapes with two sets of constants in one process.
+    const old: exl3.Decode = .{ .codebook = .pair1, .window = .w18 };
+    for ([_]exl3.Decode{ old, dec, old }) |d| try indexedParityCooler(.{ .n = 48 }, 128, 128, 4, 10, 7258, d);
+}
+
+test "PAIR1 W18 v3 one-token and multi-row routed layers match f32 truth" {
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w18-v3") };
+    for ([_]u32{ 32, 38, 48, 66, 80 }) |n| {
+        try bf16TruthCaseMultiRows(.{ .e = 16, .hidden = 256, .inter = 128, .topk = 10, .rows = 33, .rate = .{ .n = n }, .dec = dec, .seed = 8620 + n, .banks = kernels.SERVED_W12_BANKS, .x_scale = 3 }, 32, true, &.{
+            .{ .rows = 1, .decode = true },
+            .{ .rows = 33, .decode = false },
+        });
+    }
+}
+
 test "exl3 PAIR1 branch-free aligned uint2+uint NAX loads match host decode across every 4-multiple rate" {
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const nax_arm = [_]GemmArmSpec{.{ .simd_only = false, .simdmat = null }};

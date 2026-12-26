@@ -698,10 +698,10 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // Pin the Zig surrounding the audited Metal runs. A new multiline host
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
-    .{ "trellis/sources/project_rows_source.zig", "1127f173b71bf6ccb126d58d4d3090e690e392f2e10d6708fc91b688d0c83872" },
-    .{ "trellis/sources/kernels_source_i8.zig", "9fd5db0225c5801a6a52b0261e7625919f7c0b8fe85446e656bb2155fd1f9cd9" },
-    .{ "trellis/sources/rate_groups_kernels.zig", "eca946e2954b7c3cea1c5987a8ed77f96748abeaf1df7f94309b077c15253ff5" },
-    .{ "tensor/metallib_trellis_rg.zig", "4aae428c6a1cd1715a7f0df35697a9ed92ec7a8d92954e7b6f80e75897f080e8" },
+    .{ "trellis/sources/project_rows_source.zig", "8e19d923d5fa8ddac8973def4801fbb392d349bfc2353cbe38af7eb707df38d7" },
+    .{ "trellis/sources/kernels_source_i8.zig", "75373504c83d8d8d6c026faf6e41503e505508424965862315e61d7612f2e398" },
+    .{ "trellis/sources/rate_groups_kernels.zig", "1e7007a909adde21443b139ac349ae7cf011aef176ec7b376fee1d6132a543e5" },
+    .{ "tensor/metallib_trellis_rg.zig", "c0b7d1555b5ee8603fbbaf029dd8e3e0f5625a2d295fac73cd1a7b48da258ef3" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {

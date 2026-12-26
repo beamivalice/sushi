@@ -34,6 +34,7 @@ pub const max_dspark_block: u32 = 15;
 
 pub const Options = struct {
     expert_window: format.Window = .w16,
+    expert_table: u8 = expert_dec.table.?,
 
     model_dir: []const u8,
     out_dir: []const u8,
@@ -73,9 +74,7 @@ pub const Options = struct {
     }
 
     pub fn expertDecode(self: *const Options) format.Decode {
-        var dec = expert_dec;
-        dec.window = self.expert_window;
-        return dec;
+        return .{ .codebook = .pair1, .window = self.expert_window, .table = self.expert_table };
     }
 };
 

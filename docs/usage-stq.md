@@ -42,10 +42,13 @@ bento dequant --in weights.stq.safetensors --out recon.safetensors --dtype bf16
 |---|---|---|
 | `pair1-v2` | K1 to K2.875 | K2.75 to K5 |
 | `pair1-w16-v1` | K1.5 to K4 | K2.75 to K4 |
+| `pair1-w18-v3` | Unsupported | K2 to K5 |
 
-The new table uses separate W16 rows at K1 through K1.5 and W18 rows at K3 through K5. It keeps the old rows in between. If you force W16 and leave the table unspecified, Bento uses v1 at K3 through K4. To reproduce a v1 conversion, pass `--codebook-table pair1-w16-v1` and the original window (W16 by default).
+`pair1-v2` uses separate W16 rows at K1 through K1.5 and W18 rows at K3 through K5. It keeps the old rows in between. If you force W16 and leave the table unspecified, Bento uses v1 at K3 through K4. To reproduce a v1 conversion, pass `--codebook-table pair1-w16-v1` and the original window (W16 by default).
 
-`bento verify` and `bento dequant` read the table stored with each tensor. Older PAIR1 tensors without a table still decode as v1. Model packs and Sushi inference use v1.
+`bento verify` and `bento dequant` read the table stored with each tensor. Older PAIR1 tensors without a table still decode as v1. Sushi serves v1 and explicit W18 v3 packs. The v2 table remains for standalone tensors.
+
+Select `--codebook pair1 --codebook-table pair1-w18-v3 --k 2.5` to quantize a tensor with the [W18 pack table](encoder.md#pair1). It has its own constants from K2 through K3 and the v2 W18 rows above K3. Its only window is 18.
 
 ### Decode Cost (Heaviest → Lightest)
 
@@ -191,9 +194,9 @@ bento pack --model model/ --capture calib/ --out pack-combo/ \
 | `--stq <file\|dir>` | `verify` | required | STQ file/dir to compare against `--in` |
 | `--k <K>` | `quant` | `4` | Bits per weight in `0.125` steps, `1.5` to `8` for SPEC1 and `1` to `5` for PAIR1 |
 | `--codebook <name>` | `quant` | `spec1` | `spec1` or `pair1` (`stq-` prefix accepted) |
-| `--codebook-table <name>` | `quant` | auto | `spec1-w16`, `spec1-w15`, `pair1-v2`, or `pair1-w16-v1` |
+| `--codebook-table <name>` | `quant` | auto | `spec1-w16`, `spec1-w15`, `pair1-v2`, `pair1-w18-v3`, or `pair1-w16-v1` |
 | `--window <12..16>` | `quant` | `16` | `spec1` trellis window (`pair1` accepts `16` only) |
-| `--pair1-window <16\|18\|16+18\|auto>` | `quant` | `auto` for v2, `16` for v1 | `18` starts at K2.75. `auto` selects W18 from K3. |
+| `--pair1-window <16\|18\|16+18\|auto>` | `quant` | `auto` for v2, `16` for v1, `18` for v3 | W18 starts at K2 for v3 and K2.75 for v1 and v2. `auto` selects W18 from K3. |
 | `--tile-order <order>` | `quant` | `pair-major` | `pair-major`/`pair_major` (16 KiB aligned `.trellis_pm`) or `pack` (`.trellis`) |
 | `--pair1-i8-aware <mode>` | `quant` | `blend` | PAIR1 search objective (`=` form also accepted): `blend`, `pure`, or `off` (format/decoder unchanged) |
 | `--pin-pass <16..128>` | `quant` | `64` | Tail-biting pass-0 width per side of wrap (multiple of 16; `128` = full; `pair1` counts pairs) |

@@ -705,7 +705,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     defer name.deinit(alloc);
     try name.print(alloc, "sushi_trellis_rg_{s}_{s}_w{d}", .{ @tagName(kind), @tagName(dec.codebook), dec.window.key() });
     if (group > 0) try name.print(alloc, "_g{d}", .{group});
-    if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
+    if (dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
     if (limit > 0) try name.print(alloc, "_clamp{d}", .{limit}) else if (limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(limit)});
     if (lowreg) try name.appendSlice(alloc, "_lr");
@@ -1360,9 +1360,9 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     const head = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_trellis_fz_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.key() });
-    if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
+    if (k.dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     try name.print(alloc, "_s{s}_w{d}_n{d}", .{ @tagName(k.sdec.codebook), k.sdec.window.key(), k.sn });
-    if (k.sdec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.sdec.table.?].digest});
+    if (k.sdec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.sdec.table.?].digest});
     if (coded) {
         for (k.classes[0..k.class_count]) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
         try name.print(alloc, "_g{d}", .{k.group});
@@ -2180,14 +2180,14 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     const header_text = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ @tagName(k.kind), @tagName(k.dec.codebook), k.dec.window.key() });
-    if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
+    if (k.dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
     if (!down and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (k.tr) |t| {
         const tag = if (t.gu.nax) "_tr_" else "_tr_simd_";
         try name.print(alloc, "{s}{s}_w{d}_n{d}_{d}", .{ tag, @tagName(t.dec.codebook), t.dec.window.key(), t.n_gu, t.n_dn });
-        if (t.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
+        if (t.dec.usesTableKey()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
     }
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;

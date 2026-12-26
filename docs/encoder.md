@@ -39,17 +39,17 @@ bento pack --model <source dir> --out <pack dir> [options]
 |---|---|---|
 | `--model <dir>` | required | Source checkpoint (BF16, FP8 block, or MXFP4); `qwen4_exp`/`qwen4_moe`, `deepseek_v41`, `hy_v4_flash` only (Mistral 5 uses `pack-mistral5*`) |
 | `--out <dir>` | required | New pack directory; refused if non-empty unless `--resume` |
-| `--experts-k <K>` | `2.5` | Routed-expert rate in bpw: `1.5..4` for `pair1`, `1.5..8` for `spec1`, in `0.125` steps; fallback rate for layers omitted by `--rate-plan` |
+| `--experts-k <K>` | `2.5` | Routed-expert rate in bpw: `1.5..4` for PAIR1 v1, `2..5` for PAIR1 W18 v3, `1.5..8` for `spec1`, in `0.125` steps; fallback rate for layers omitted by `--rate-plan` |
 | `--rate-plan <file>` | none | JSON (`exls-rate-plan-1`) per-expert `gate_up` and `down` rates per layer; writes [rate groups](#rate-groups) |
 | `--expert-codebook pair1\|spec1` | `pair1` | Routed-expert codec (`stq-pair1`/`stq-spec1` aliases accepted; retired `mcg`/`mul1`/`std1`/`alpha`/`exl3-*` refused) |
-| `--expert-codebook-table <name>` | auto | `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
+| `--expert-codebook-table <name>` | auto | `pair1-w16-v1` (default for `pair1`), `pair1-w18-v3`, `spec1-w16`, or `spec1-w15` |
 | `--trunk-codebook spec1` | `spec1` | With `--trunk stq`, trunk and `lm_head` codec (only `spec1` accepted) |
 | `--trunk-codebook-table <name>` | `spec1-w15` | With `--trunk stq`, trunk table (only `spec1-w15` accepted) |
 | `--trunk-k 4\|5\|6` | `4` (`6` on Hy4.1) | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` stays K6. Always requires `--trunk stq` |
 | `--drafter-k 4\|5\|6` | arch default | DeepSeek-V4.1 (DSpark trunk, inherits trunk) or Hy4.1-Flash (DFly2.1, default `4`; `logit_correction.out_proj` stays `K6`) |
 | `--drafter-experts-k <K>` | `2` | DeepSeek-V4.1 only (`DrafterExpertsKDsv41Only`): DSpark routed experts on PAIR1 grid `1.5..4` in `0.125` steps |
 | `--window <12..16>` | `16` | SPEC1 trellis search window |
-| `--pair1-window <16\|18\|16+18\|auto>` | `16` | PAIR1 window (`18` requires `K2.75..4`; `16+18`/`auto` uses W16 through `K2.875` and W18 from `K3` per bank) |
+| `--pair1-window <16\|18\|16+18\|auto>` | `16` | PAIR1 window (W18 v3 fixes this at `18` for `K2..5`. In v1, `18` requires `K2.75..4`; `16+18`/`auto` uses W16 through `K2.875` and W18 from `K3` per bank) |
 | `--calib <file>` | built-in mix | Calibration text (default: 64k tokens, half WikiText-103 raw, half `src/bento/calib/code.txt`) |
 | `--calib-tokens <n>` | `65536` | Calibration token count (`>= 2048`) |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | Pre-tokenized u32 LE ids + JSON `lengths` array; replaces `--calib` |
@@ -105,6 +105,10 @@ routed shards, SPEC1 trunk shards, and `pack_revision` stamps.
 - <a id="pair1"></a>`pair1` (table `pair1-w16-v1`, digest `c089b4eb`, `format: stq`) runs the 128-step pair trellis at
   even `n = 24..64` (`K1.5..K4`; outside refuses with `Pair1RateUnsupported`). Default `--pin-pass 64` runs 32 pairs;
   `--pin-pass 128` runs the full tile.
+- For a W18 expert pack, use `--expert-codebook pair1 --expert-codebook-table pair1-w18-v3 --experts-k 2.5`.
+  This selects W18 for every group, including rates below K3. Choose any eighth of a bit from K2 to K5.
+  Bento stamps the [table and digest](pack-format.md#stq) on every routed shard. Re-encode from the original
+  weights to change tables. The v1 defaults and existing pack bytes stay unchanged.
 - `--trunk-from` clones every non-expert shard and `ngram_table.bin` copy-on-write, reordering planned routers in
   place. Rate-grouped packs are refused under `--trunk gptq` (`TrunkFromRateGrouped`), but allowed under `--trunk stq`.
 

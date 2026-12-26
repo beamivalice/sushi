@@ -74,7 +74,6 @@ pub fn build(b: *std.Build) void {
     const test_options_mod = addBuildOptions(b, test_opts_cfg, archs, false, true, true).createModule();
     test_options_mod.strip = strip;
     const ubench_options = addBuildOptions(b, test_opts_cfg, archs, false, true, false);
-    ubench_options.addOption(bool, "pair1_w18_bench", true);
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse deps.readGitDescribe(b);
 
     // Keep `.version`, `.git_describe`, and `.git_sha` in a dedicated options module attached
@@ -190,7 +189,6 @@ pub fn build(b: *std.Build) void {
         mr_ub_opts.addOption(bool, "host_tier", false);
         mr_ub_opts.addOption(bool, "metallib_codegen", false);
         mr_ub_opts.addOption(bool, "include_test_kernels", true);
-        mr_ub_opts.addOption(bool, "pair1_w18_bench", true);
         mr_ub_opts.addOption(bool, "test_seams", false);
         mr_ub_opts.addOption(bool, "units", true);
         const mr_ub_opts_mod = mr_ub_opts.createModule();

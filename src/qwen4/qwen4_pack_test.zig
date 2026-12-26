@@ -137,4 +137,60 @@ test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk e
         .rates = exl3.codebook_tables.lookup("spec1-w15").?.rates(),
     };
     try validateTrellisPack(t.io, alloc, buf[0..len], &cfg);
+
+    // Both K2.5 and K4 are valid in v3. A shared v1 shard still cannot serve a v3 head.
+    cfg.mtp_expert_quant = .{
+        .rate = .{ .n = 64 },
+        .codebook = .pair1,
+        .window = .w18,
+        .table = exl3.codebook_tables.indexOf("pair1-w18-v3"),
+        .rates = exl3.codebook_tables.lookup("pair1-w18-v3").?.rates(),
+    };
+    try expectError(error.TrellisShardStampMismatch, validateTrellisPack(t.io, alloc, buf[0..len], &cfg));
+}
+
+test "PAIR1 W18 v3 checks the configured MTP table on each routed shard" {
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const v3 = tables.indexOf("pair1-w18-v3");
+    const v1 = tables.indexOf("pair1-w16-v1");
+    var cfg = model.ModelConfig{
+        .model_type = "qwen4_exp",
+        .hidden_size = 128,
+        .moe_intermediate_size = 128,
+        .expert_layout = .trellis_k4,
+        .expert_quant_rate = .{ .n = 48 },
+        .expert_quant_codebook = .pair1,
+        .expert_quant_window = .w18,
+        .expert_quant_table = v1,
+        .mtp_expert_quant = .{ .rate = .{ .n = 48 }, .codebook = .pair1, .window = .w18, .table = v3 },
+    };
+    const head = "language_model.mtp.layers.0";
+    const key = head ++ ".mlp.switch_mlp.gate_proj.trellis";
+    const stamp = "\"codebook_table\":\"pair1-w18-v3\",\"codebook_digest\":\"9ed5fd49\"";
+    for ([_]?[]const u8{ null, stamp }) |metadata| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+        const data: [8 * 8 * 48 * 2]u8 = @splat(0);
+        try pack_index.writeTestShardStamped(t.io, t.allocator, tmp.dir, "mtp.safetensors", &.{
+            .{ .key = key, .dtype = "U16", .shape = &.{ 1, 8, 8, 48 }, .bytes = &data },
+        }, metadata);
+        try writeTestIndex(t.io, t.allocator, tmp.dir, &.{.{ .key = key, .file = "mtp.safetensors" }});
+        var cat = try @import("../checkpoint_catalog.zig").CheckpointCatalog.openWithOptions(t.allocator, t.io, path, .{ .require_index = true });
+        defer cat.deinit();
+        const v3_head = cfg.mtp_expert_quant;
+        defer cfg.mtp_expert_quant = v3_head;
+        const check = pack_index.validateTileOrderCatalog;
+        if (metadata != null) {
+            try check(&cat, &cfg, .pack, 128, 128);
+            cfg.mtp_expert_quant = null;
+            try expectError(error.TrellisShardStampMismatch, check(&cat, &cfg, .pack, 128, 128));
+        } else {
+            try expectError(error.TrellisShardStampMismatch, check(&cat, &cfg, .pack, 128, 128));
+            cfg.mtp_expert_quant = null;
+            try check(&cat, &cfg, .pack, 128, 128);
+        }
+    }
 }

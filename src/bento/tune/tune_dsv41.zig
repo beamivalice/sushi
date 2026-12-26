@@ -158,6 +158,12 @@ fn indexFiles(m: *Model, dir: std.Io.Dir, teacher: bool) !Index {
     return index;
 }
 
+test "tune dsv41: pair1-w18-v3 cannot use legacy PAIR1 tune kernels" {
+    var tensor = Tensor{ .name = "gate_proj.trellis", .dt = "U16", .shape = &.{ 2, 8, 8, 48 }, .shard = undefined, .offset = 0, .len = 2 * 8 * 8 * 48 * 2 };
+    const dec: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = exl3.codebook_tables.indexOf("pair1-w18-v3") };
+    try expectError(error.UnsupportedCodebook, Model.validateCodes(.{ .input = 128, .output = 128, .groups = 2, .codes = &tensor, .dec = dec }, true));
+}
+
 const Weight = struct {
     t: *Tensor,
     param: ?usize = null,
@@ -526,6 +532,8 @@ const Model = struct {
         return b;
     }
     fn validateCodes(b: Bank, grouped: bool) !void {
+        // The tune kernels still use the original PAIR1 rows for both windows.
+        if (b.dec.isPair1W18V3()) return error.UnsupportedCodebook;
         const t = b.codes.?;
         if (t.shape.len == 0 or b.input % 128 != 0 or b.output % 128 != 0) return error.ShapeMismatch;
         const n = t.shape[t.shape.len - 1];

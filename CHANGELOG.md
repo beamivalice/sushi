@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- Bento and Sushi now support `pair1-w18-v3` for routed experts from K2 through K5, including mixed rates.
+
 - `bento quant --codebook pair1` now covers K1 to K5 and selects W18 from K3, while `verify` and `dequant` still read v1 tensors.
 - **STQ routed MoE prefill on M5 Max (`#1481`, `@Cuteshy`)**: sparse routed experts stay on lossless F16/bf16 (pair-major always, pack-order below 32 tokens/expert), with routed INT8 only at or above that floor.
 

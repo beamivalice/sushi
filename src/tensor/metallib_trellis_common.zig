@@ -102,7 +102,7 @@ pub const fc_hash_mult: u32 = 38; // uint bitcast to i32 (Part A single-rate sca
 
 pub const fc_hash_mask: u32 = 39; // uint bitcast to i32 (Part A single-rate scalar)
 
-pub const fc_table_id: u32 = 40; // 0=alpha, 1=spec1-w15, 2=spec1-w16, 3=std1 (Part A mixed)
+pub const fc_table_id: u32 = 40; // 0=alpha, 1=spec1-w15, 2=spec1-w16, 3=std1, 4=PAIR1 W18 v3 (Part A mixed)
 
 // Single-rate PAIR1 reuses slots 36, 38, 39, 40 (unused by PAIR1) for its 4 per-rate pair constants.
 pub const fc_pair1_rot: u32 = fc_cb_kind;
@@ -160,10 +160,14 @@ pub const served_scalar_rates = [_]i32{
     112, 128,
 };
 
-pub fn admittedSingleRate(cb: format.Codebook, n: u32) bool {
-    if (cb == .pair1) return format.pair1Pair(.{ .n = n }) != null;
-    return n >= format.Rate.min_n and n <= format.Rate.max_n and (n & 1) == 0;
-}
+pub const w18_v3: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-w18-v3") };
+pub const w18_table_id = 4;
+
+// There are 36 rates but only 32 mask bits per projection. The six new W18
+// rates use slots that would otherwise refer to n16..26, below v3's minimum.
+// FC_I40 guards both sets of cases in the generated switch.
+pub const w18_extra_rates = [_]i32{ 66, 68, 70, 74, 76, 78 };
+pub const served_w18_rates = w18_extra_rates ++ served_scalar_rates[w18_extra_rates.len..].*;
 
 pub fn fix(d: Dtype) TypeRef {
     return .{ .fixed = d };
@@ -294,23 +298,17 @@ pub const CodecHeaderOpts = struct {
 };
 
 fn emitPair1RowsTable(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
-    try out.appendSlice(a,
-        \\struct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };
-        \\__attribute__((always_inline)) static inline constexpr trellis_pair_row trellis_pair_row_at(uint n) {
-        \\  switch (n) {
-        \\
-    );
-    var n: u32 = format.Rate.min_n;
-    while (n <= format.Rate.max_n) : (n += 2) {
-        const p = format.pair1Pair(.{ .n = n }) orelse continue;
-        try out.print(a, "    case {d}u: return {{0x{X}u, {d}u, 0x{X}u, 0x{X}u}};\n", .{ n, p.mult, p.rot, p.mask0, p.mask1 });
+    try out.appendSlice(a, "struct trellis_pair_row { uint mult; uint rot; uint mask0; uint mask1; };\n");
+    for ([_]format.Decode{ .{ .codebook = .pair1 }, w18_v3 }) |dec| {
+        const suffix = if (dec.isPair1W18V3()) "_v3" else "";
+        try out.print(a, "__attribute__((always_inline)) static inline constexpr trellis_pair_row trellis_pair_row_at{s}(uint n) {{\n  switch (n) {{\n", .{suffix});
+        var n: u32 = format.Rate.min_n;
+        while (n <= format.Rate.max_n) : (n += 2) {
+            const p = dec.pairForRate(.{ .n = n }) orelse continue;
+            try out.print(a, "    case {d}u: return {{0x{X}u, {d}u, 0x{X}u, 0x{X}u}};\n", .{ n, p.mult, p.rot, p.mask0, p.mask1 });
+        }
+        try out.appendSlice(a, "  }\n  return {0u, 0u, 0u, 0u};\n}\n");
     }
-    try out.appendSlice(a,
-        \\  }
-        \\  return {0u, 0u, 0u, 0u};
-        \\}
-        \\
-    );
 }
 
 fn emitMixedHashTables(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
@@ -450,7 +448,7 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
         try raw.print(a,
             \\template<uint N> __attribute__((always_inline)) static inline half2 trellis_unscaled_n(uint2 cw) {{
             \\  if (FC_B{d}) {{
-            \\    constexpr trellis_pair_row r = trellis_pair_row_at(N);
+            \\    const trellis_pair_row r = FC_I{d} == {d} ? trellis_pair_row_at_v3(N) : trellis_pair_row_at(N);
             \\    const uint c = cw.y & TRELLIS_WIN_MASK_N(N);
             \\    const uint p = c * r.mult;
             \\    const half4 h = as_type<half4>(uint2(p & r.mask0, uint(as_type<ulong>(uint2(p, p)) >> (32u - r.rot)) & r.mask1));
@@ -500,6 +498,8 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             \\
         , .{
             p1_b,
+            fc_table_id,
+            w18_table_id,
             win_fc,
             cb_fc,
             fc_table_id,
@@ -613,7 +613,7 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\    const uint b = words[prev];
     \\    const uint w0 = trellis_fc_funnel(a, b, s);
     \\    if (full) {
-    \\      if (TRELLIS_LANE_FIRST == 1u) {
+    \\      if (TRELLIS_LANE_FIRST == 1u && W < 32u) {
     \\        const uint prior = simd_shuffle_rotate_up(w0, 1u);
     \\        return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\      }
@@ -835,7 +835,9 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
         \\}
         \\template<bool Scaled = false>
         \\__attribute__((always_inline)) static inline nfrag nax_wfrag_fc(uint N, const device uint *words, uint lane) {
-        \\  if (TRELLIS_LANE_FIRST == 1u) {
+        \\  // Above K4 the two quads are more than one word apart. Use the
+        \\  // four-word reader (or the K5 fragment) below, as in nax_wfrag_k.
+        \\  if (TRELLIS_LANE_FIRST == 1u && N <= 64u) {
         \\    if (TRELLIS_WIDTH_N(N) == 18u && N == 64u) {
         \\      const uint source0 = (lane & 16u) + ((lane & 7u) << 1u);
         \\      const uint2 cur = *(const device uint2 *)(words + source0);

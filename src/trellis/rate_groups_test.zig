@@ -574,6 +574,43 @@ test "exl3 rate groups: decode rows hold the f32-truth bar for every codebook, i
     }
 }
 
+test "PAIR1 W18 v3 mixed rates match host truth in decode and prefill" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w18-v3") };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    const rates = [_][3]u32{ .{ 32, 38, 46 }, .{ 66, 68, 70 }, .{ 74, 76, 78 }, .{ 80, 80, 48 } };
+    const experts = [_]u32{ 3, 3, 3, 3 };
+    for ([_]usize{ 1, 40 }) |rows| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var f = try Fixture.init(alloc, s, .{ .hidden = 256, .inter = 128, .rates = &rates, .experts = &experts, .rows = rows, .topk = 10, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 40 });
+        defer f.deinit();
+        const limit: c_int = 10;
+        const want = try hostTruthClamped(alloc, &f, dec, @floatFromInt(limit));
+        const y = if (rows <= kernels.DECODE_ROWS_MAX)
+            try rg.moeDecodeClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit)
+        else
+            try rg.moePrefillClamped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), limit);
+        defer _ = mlx.mlx_array_free(y);
+        var cy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cy);
+        const got = try toF32(s, y, &cy);
+        for (got) |v| try t.expect(std.math.isFinite(v));
+        const bar: f64 = if (rows > kernels.DECODE_ROWS_MAX and routedPrefillI8(&f.rb, dec, rows, f.topk())) 0.05 else 0.01;
+        try t.expect(relRms(got, want) < bar);
+    }
+}
+
 test "exl3 rate groups: a clamped SwiGLU holds the f32-truth bar at decode and prefill where the clamp is live" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;

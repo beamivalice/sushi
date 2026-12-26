@@ -76,9 +76,8 @@ pub const encode = struct {
     }
 
     pub fn pairSearchable(policy: format.Decode, rate: format.Rate) bool {
-        const dec = policy.effectiveForRate(rate);
-        if (dec.codebook != .pair1 or (dec.window != .w16 and !(dec.window == .w18 and rate.n >= 44))) return false;
-        return dec.pairForRate(rate) != null;
+        const win = policy.window.effectiveForRate(rate);
+        return (win == .w16 or win == .w18) and policy.pairForRate(rate) != null;
     }
 
     pub fn tableSearchableAny(t: *const codebook_tables.Table) bool {

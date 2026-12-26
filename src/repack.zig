@@ -270,6 +270,8 @@ fn stateOf(marker: []const u8, info: Info) !State {
 }
 
 fn stampsAgree(spec: exl3.Spec, info: Info) !void {
+    const dec: exl3.format.Decode = .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
+    try dec.checkShardTable(info.stamp("codebook_table"), info.stamp("codebook_digest"));
     try exl3.shardStampAgrees(spec, info.stamp("k"), info.stamp("codebook"), info.stamp("window"));
 }
 

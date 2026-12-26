@@ -174,7 +174,7 @@ pub const Encoder = struct {
     }
 
     pub fn initPinned(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
-        if (dec.codebook == .pair1) return initPair(allocator, rate, dec.effectiveForRate(rate), pin_pass);
+        if (dec.codebook == .pair1) return initPair(allocator, rate, dec, pin_pass);
         if (dec.window == .w16_18) return error.WindowUnsupported;
         if (dec.codebook != .spec1) return error.CodebookUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
@@ -212,9 +212,10 @@ pub const Encoder = struct {
         return self;
     }
 
-    fn initPair(allocator: std.mem.Allocator, rate: format.Rate, dec: format.Decode, pin_pass: u32) Error!Encoder {
+    fn initPair(allocator: std.mem.Allocator, rate: format.Rate, policy: format.Decode, pin_pass: u32) Error!Encoder {
+        const dec = policy.effectiveForRate(rate);
         if (dec.window != .w16 and dec.window != .w18) return error.WindowUnsupported;
-        if (!pairSearchable(dec, rate)) return error.RateUnsupported;
+        if (!pairSearchable(policy, rate)) return error.RateUnsupported;
         if (!validPinPass(pin_pass)) return error.PinPassUnsupported;
         const search = try allocator.create(pair_search.Search);
         errdefer allocator.destroy(search);

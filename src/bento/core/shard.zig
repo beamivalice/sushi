@@ -119,7 +119,7 @@ fn writeNamed(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, naming:
     if (dec.codebook != .pair1 and (dec.window == .w16_18 or dec.window.bits() < 12 or dec.window.bits() > 16)) return error.WindowUnsupported;
     if (dec.codebook == .pair1 and dec.window != .w16 and dec.window != .w18 and dec.window != .w16_18) return error.WindowUnsupported;
     for (groups) |g| for (g.banks, g.rates) |b, rate| {
-        if (dec.codebook == .pair1 and (format.pair1Pair(rate) == null or (dec.window == .w18 and rate.n < 44))) return error.RateUnsupported;
+        if (dec.codebook == .pair1 and dec.pairForRate(rate) == null) return error.RateUnsupported;
         if (rate.n % 2 != 0 or rate.n < format.Rate.min_n or rate.n > format.Rate.max_n) return error.RateUnsupported;
         if (!bankOk(b, rate) or b.experts != g.banks[0].experts) return error.BankShape;
     };
@@ -279,6 +279,10 @@ fn packShard(allocator: std.mem.Allocator, naming: Naming, groups: []const Group
     const high = dec.window.effectiveForRate(widest);
     const stamp = if (high == dec.window.effectiveForRate(narrowest)) high else dec.window;
     try header.print(allocator, "{{\"__metadata__\":{{\"format\":\"{s}\",\"k\":\"{s}\",\"codebook\":\"{s}\",\"window\":\"{s}\"", .{ formatName(dec.codebook), widest.kText(&k_buf), @tagName(dec.codebook), stamp.text() });
+    if (dec.isPair1W18V3()) {
+        const table = api.codebook_tables.tables[dec.table.?];
+        try header.print(allocator, ",\"codebook_table\":\"{s}\",\"codebook_digest\":\"{s}\"", .{ table.name, table.digest });
+    }
     for (provenance) |pair| {
         try header.print(allocator, ",{f}:{f}", .{ std.json.fmt(pair[0], .{}), std.json.fmt(pair[1], .{}) });
     }
