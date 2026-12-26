@@ -17,6 +17,10 @@ pub const max_cand_span: u32 = 1 << 24;
 pub const max_rope_dim: u32 = 512; // One frequency per pair in the model's 256-entry buffer.
 pub const max_non_bos_per_layer = 16;
 
+/// DeepSeek-V4.1's DSpark drafter runs TP-sharded across ranks (single source of truth for
+/// `dsv41/arch.zig`'s `TpModelSpec.drafter_locality` and `dsv41_serving.zig`'s `shardedDrafter`).
+pub const tp_drafter_locality: @import("../tp/contract.zig").Locality = .tp_sharded;
+
 pub const NonBosMask = struct {
     counts: [max_layers]u8 = @splat(0),
     experts: [max_layers][max_non_bos_per_layer]u16 = @splat(@splat(0)),

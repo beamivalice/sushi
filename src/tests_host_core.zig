@@ -116,6 +116,8 @@ test {
     _ = @import("tp/codec_slice.zig");
     _ = @import("tp/flight.zig");
     _ = @import("tp/follower_gateway.zig");
+    _ = @import("tp/leader_gateway.zig");
+    _ = @import("tp/loopback_pair_test.zig");
     _ = @import("tp/rpc.zig");
     _ = @import("arch/tp_kit.zig");
 }

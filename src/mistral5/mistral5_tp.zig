@@ -238,12 +238,10 @@ pub const FollowerSnapMirror = tp.snap_mirror.SnapMirror(trunk.SSMCheckpoint);
 var snap_tracker: SnapTracker = .{};
 
 fn queueSnapAction(snap: tp.EpochedSnapId, action: SnapAction) void {
-    if (action == .none or !snap.matches(tp.sessionEpoch())) return;
-    const w = tp.packU64(snap.id);
     switch (action) {
         .none => {},
-        .lean => tp.queue(.snap_slice, .{ w[0], w[1], 0, 0 }) catch {},
-        .free => tp.queue(.snap_free, .{ w[0], w[1], 0, 0 }) catch {},
+        .lean => tp.leader.snapLean(snap) catch {},
+        .free => tp.leader.snapFree(snap) catch {},
     }
 }
 
@@ -356,7 +354,7 @@ pub fn leadSnapTakeWithPeerGdp(m: *const ModelOpaque, r: *state.Request, pos: us
         .want_kv = want_kv,
         .want_peer_gdp = want_peer_gdp,
     });
-    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_take) }, &body);
+    try tp.leader.restoreState(.{ .flags = @backingInt(RestoreSub.snap_take) }, &body);
     led = true;
     if (!want_peer_gdp) return .{ .snap = snap };
 
@@ -398,7 +396,7 @@ pub fn leadDiskRestore(r: *state.Request, pos: usize, peer_gdp: []u8) !void {
         .pos = pos_u32,
         .gdp_bytes_per_rank = per_rank_u32,
     });
-    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.disk_restore) }, &body);
+    try tp.leader.restoreState(.{ .flags = @backingInt(RestoreSub.disk_restore) }, &body);
     try tp.bcastBytes(peer_gdp);
     for (0..dsa_n) |i| {
         try tp.bcastBytes(kv_slices[i]);
@@ -412,12 +410,7 @@ pub fn leadSnapRestore(r: *state.Request, cp_snap: tp.EpochedSnapId, rows_snap: 
         return error.TpStaleSnapshot;
     }
     const rid = markLedReq(r);
-    const body = tp.rpc.encodeSnapRestoreMsg(.{
-        .rid = rid,
-        .cp_snap = cp_snap,
-        .rows_snap = rows_snap,
-    });
-    try tp.lead(.restore_state, .{ .flags = @backingInt(RestoreSub.snap_restore) }, &body);
+    try tp.leader.snapRestore(tp.TpReqId.fromU64(rid), cp_snap, rows_snap);
 }
 
 pub fn leadForward(
@@ -491,35 +484,39 @@ pub fn leadForward(
         @memset(dst_b, 0);
         @memcpy(dst_b[0..vis_bytes.len], vis_bytes);
     }
-    try tp.lead(.prefill, .{
+    const media_meta: ?tp.MediaMeta = if (vis_ndim > 0) .{
+        .ndim = vis_ndim,
+        .shape = vis_shape,
+        .dtype = vis_dtype,
+        .offset = vis_offset,
+        .elems = 0,
+    } else null;
+    try tp.leader.prefill(.{
         .rows = ids_len_u32,
-        .media_ndim = vis_ndim,
-        .media_shape = vis_shape,
-        .media_dtype = vis_dtype,
-        .media_offset = vis_offset,
+        .media = media_meta,
     }, body);
 }
 
 pub fn leadVerifyPlain(m: *const ModelOpaque, r: *state.Request, id: u32) !void {
     const rid = markLed(m, r);
     const body = [1]u32{id};
-    try tp.lead(.verify, (tp.Header{ .rows = 1, .flags = verify_flag_plain }).withReqId(rid), &body);
+    try tp.leader.verify(tp.TpReqId.fromU64(rid), &body, verify_flag_plain);
 }
 
 pub fn leadVerify(m: *const ModelOpaque, r: *state.Request, ids: []const u32) !void {
-    const rows_u32 = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
+    _ = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
-    try tp.lead(.verify, (tp.Header{ .rows = rows_u32, .flags = 0 }).withReqId(rid), ids);
+    try tp.leader.verify(tp.TpReqId.fromU64(rid), ids, 0);
 }
 
 pub fn leadFinishVerify(m: *const ModelOpaque, r: *state.Request, accepted: usize) !void {
     const acc_u32 = std.math.cast(u32, accepted) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
-    try tp.lead(.end, (tp.Header{ .prev_accepted = acc_u32 }).withReqId(rid), &.{});
+    try tp.leader.end(tp.TpReqId.fromU64(rid), acc_u32);
 }
 
 /// Broadcasts ONE `.finish_group` RPC committing pre-encoded `entries` for `reqs`
-/// (replaces `N` serial `tp.lead(.end)` RPCs in grouped verification).
+/// via `tp.leader.finishGroup` (replaces `N` serial `.end` RPCs in grouped verification).
 pub fn leadFinishGroupEntries(
     m: *const ModelOpaque,
     reqs: []const *state.Request,
@@ -528,7 +525,7 @@ pub fn leadFinishGroupEntries(
 ) !void {
     if (reqs.len != entries.len or reqs.len > types.max_batch) return error.Mistral5InvalidTpPayload;
     for (reqs) |r| _ = markLed(m, r);
-    try tp.leadFinishGroup(fwd_call.modelAllocator(m), entries, flags);
+    try tp.leader.finishGroup(fwd_call.modelAllocator(m), entries, flags);
 }
 
 pub fn leadFinishGroupVerify(m: *const ModelOpaque, reqs: []const *state.Request, accepteds: []const usize) !void {
@@ -536,20 +533,21 @@ pub fn leadFinishGroupVerify(m: *const ModelOpaque, reqs: []const *state.Request
     var entries: [types.max_batch]tp.FinishGroupEntry = undefined;
     for (reqs, accepteds, 0..) |r, acc, i| {
         const rid = markLed(m, r);
-        entries[i] = tp.FinishGroupEntry.init(rid, acc) catch return error.Mistral5InvalidTpPayload;
+        entries[i] = tp.FinishGroupEntry.initHandle(tp.TpReqId.fromU64(rid), acc) catch return error.Mistral5InvalidTpPayload;
     }
-    try tp.leadFinishGroup(fwd_call.modelAllocator(m), entries[0..reqs.len], 0);
+    try tp.leader.finishGroup(fwd_call.modelAllocator(m), entries[0..reqs.len], 0);
 }
 
 pub fn leadAbortVerify(m: *const ModelOpaque, r: *state.Request) !void {
     const rid = markLed(m, r);
-    try tp.lead(.drop_group, (tp.Header{}).withReqId(rid), &.{});
+    try tp.leader.dropGroup(tp.TpReqId.fromU64(rid));
 }
 
 pub fn leadBeginGroupVerify(m: *const ModelOpaque, r: *state.Request, ids: []const u32) !void {
     const rows_u32 = std.math.cast(u32, ids.len) orelse return error.Mistral5InvalidTpPayload;
     const rid = markLed(m, r);
-    try tp.lead(.begin_group, (tp.Header{ .rows = rows_u32 }).withReqId(rid), ids);
+    var guard = try tp.leader.beginGroupVerify(tp.TpReqId.fromU64(rid), rows_u32, ids);
+    guard.disown();
 }
 
 pub fn leadForwardGroups(m: *const ModelOpaque, groups: []const state.GroupSpec) !void {
@@ -581,7 +579,7 @@ pub fn leadForwardGroups(m: *const ModelOpaque, groups: []const state.GroupSpec)
         @memcpy(body[at..][0..g.ids.len], g.ids);
         at += g.ids.len;
     }
-    try tp.lead(.forward_rows, .{ .rows = count_u32, .flags = 0 }, body);
+    try tp.leader.forwardRows(count_u32, 0, body);
 }
 
 pub fn leadForwardPrefillGroups(
@@ -618,11 +616,11 @@ pub fn leadForwardPrefillGroups(
         at += g.rows;
         id_off += g.rows;
     }
-    try tp.lead(.forward_rows, .{ .rows = count_u32, .flags = rows_flag_prefill }, body);
+    try tp.leader.forwardRows(count_u32, rows_flag_prefill, body);
 }
 
 pub fn leadDropReq(rid: u64) void {
-    tp.leadDropReq(rid);
+    tp.leader.dropReq(tp.TpReqId.fromU64(rid));
 }
 
 fn decodeMediaDtype(raw: u32) error{Mistral5InvalidTpPayload}!struct { dt: api.Dtype, elem_bytes: usize } {

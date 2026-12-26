@@ -485,6 +485,7 @@ pub const Known = error{
     ExpertStreamingUnsupportedLayout,
     TpLost,
     TpInvalidHandle,
+    TpStaleSnapshot,
     TpTeardownFailed,
     TpUnsupportedDtype,
     TpMissingCoordinator,
@@ -493,6 +494,10 @@ pub const Known = error{
     TpShape,
     SushiTpGeometry,
     SushiTpInvalidOp,
+    SushiTpInvalidPayload,
+    SushiTpRoundMismatch,
+    SushiTpUnsupportedOp,
+    SushiTpVerifyAlreadyFinished,
     SushiTpBuildMismatch,
     SushiTpDevicesFileError,
     SushiTpHandshakeBadMagic,
@@ -2347,6 +2352,11 @@ test "err_name: Known includes TensorFailure, HostArrayRefused, and TP/JACCL/RPC
     try std.testing.expectEqual(error.JacclBufferTooSmall, toError("JacclBufferTooSmall"));
     try std.testing.expectEqual(error.TpShape, toError("TpShape"));
     try std.testing.expectEqual(error.TpNotInitialized, toError("TpNotInitialized"));
+    try std.testing.expectEqual(error.TpStaleSnapshot, toError("TpStaleSnapshot"));
+    try std.testing.expectEqual(error.SushiTpInvalidPayload, toError("SushiTpInvalidPayload"));
+    try std.testing.expectEqual(error.SushiTpRoundMismatch, toError("SushiTpRoundMismatch"));
+    try std.testing.expectEqual(error.SushiTpUnsupportedOp, toError("SushiTpUnsupportedOp"));
+    try std.testing.expectEqual(error.SushiTpVerifyAlreadyFinished, toError("SushiTpVerifyAlreadyFinished"));
     try std.testing.expectEqual(error.SushiTpVersionMismatch, toError("SushiTpVersionMismatch"));
     try std.testing.expectEqual(error.SushiTpBuildMismatch, toError("SushiTpBuildMismatch"));
     try std.testing.expectEqual(error.SushiTpHandshakeBadMagic, toError("SushiTpHandshakeBadMagic"));

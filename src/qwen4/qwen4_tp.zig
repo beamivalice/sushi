@@ -428,92 +428,12 @@ pub const tp_arch_token: tp.contract.TpArchToken = tp.contract.bindModel(TpModel
 
 // ── Mandatory FollowerContract Gateway Integration ─────────────────────────
 
-pub const RuntimeOps = struct {
-    warmup: *const fn (*anyopaque) anyerror!void,
-    reset_cache: *const fn (*anyopaque) anyerror!void,
-    run_tokens: *const fn (*anyopaque, u64, []const u32, u32) anyerror!void,
-    drop_req: *const fn (*anyopaque, u64) void,
-};
+pub const RuntimeOps = tp.CoolerFollowerOps;
+pub const Qwen4Follower = tp.CoolerFollower;
 
-pub const Qwen4Follower = struct {
-    gpa: std.mem.Allocator,
-    ctx: *anyopaque,
-    ops: RuntimeOps,
-    active_reqs: std.AutoHashMapUnmanaged(u64, u32) = .empty,
-
-    pub fn deinit(self: *Qwen4Follower) void {
-        var it = self.active_reqs.keyIterator();
-        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
-        self.active_reqs.deinit(self.gpa);
-    }
-
-    pub fn onWarm(self: *Qwen4Follower, _: bool) !void {
-        try self.ops.warmup(self.ctx);
-    }
-
-    pub fn onResetCache(self: *Qwen4Follower) !void {
-        var it = self.active_reqs.keyIterator();
-        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
-        self.active_reqs.clearRetainingCapacity();
-        try self.ops.reset_cache(self.ctx);
-    }
-
-    pub fn onPrefill(self: *Qwen4Follower, hdr: tp.Header, payload: []const u32, _: ?tp.MediaMeta) !void {
-        if (hdr.rows == 0 or payload.len < hdr.rows) return error.SushiTpInvalidPayload;
-        const rid = hdr.reqId();
-        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
-        if (!entry.found_existing) entry.value_ptr.* = 0;
-        const pos = entry.value_ptr.*;
-        const next_pos = std.math.add(u32, pos, hdr.rows) catch return error.SushiTpInvalidPayload;
-        try self.ops.run_tokens(self.ctx, rid, payload[0..hdr.rows], pos);
-        entry.value_ptr.* = next_pos;
-    }
-
-    pub fn onVerify(self: *Qwen4Follower, _: tp.Header, rid: u64, ids: []const u32) !void {
-        const n_u32 = std.math.cast(u32, ids.len) orelse return error.SushiTpInvalidPayload;
-        if (n_u32 == 0) return error.SushiTpInvalidPayload;
-        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
-        if (!entry.found_existing) entry.value_ptr.* = 0;
-        const pos = entry.value_ptr.*;
-        const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
-        try self.ops.run_tokens(self.ctx, rid, ids, pos);
-        entry.value_ptr.* = next_pos;
-    }
-
-    pub fn onForwardRows(self: *Qwen4Follower, _: tp.Header, payload: []const u32) !void {
-        if (payload.len < 1) return error.SushiTpInvalidPayload;
-        const count: usize = payload[0];
-        var at: usize = 1;
-        for (0..count) |_| {
-            if (payload.len - at < 3) return error.SushiTpInvalidPayload;
-            const rid = tp.unpackU64(.{ payload[at], payload[at + 1] });
-            const n_ids: usize = payload[at + 2];
-            at += 3;
-            const n_u32 = std.math.cast(u32, n_ids) orelse return error.SushiTpInvalidPayload;
-            if (n_u32 == 0 or payload.len - at < n_ids) return error.SushiTpInvalidPayload;
-            const ids = payload[at..][0..n_ids];
-            at += n_ids;
-            const entry = try self.active_reqs.getOrPut(self.gpa, rid);
-            if (!entry.found_existing) entry.value_ptr.* = 0;
-            const pos = entry.value_ptr.*;
-            const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
-            try self.ops.run_tokens(self.ctx, rid, ids, pos);
-            entry.value_ptr.* = next_pos;
-        }
-        if (at != payload.len) return error.SushiTpInvalidPayload;
-    }
-
-    pub fn onDropReq(self: *Qwen4Follower, rid: u64) void {
-        _ = self.active_reqs.remove(rid);
-        self.ops.drop_req(self.ctx, rid);
-    }
-};
-
-/// Connects Qwen4 followers exclusively through `tp.runFollower(FollowerContract)`.
+/// Connects Qwen4 followers exclusively through `tp.runCoolerFollower` (`expert_io_tp.o`).
 pub noinline fn runFollowerWithOps(gpa: std.mem.Allocator, ctx: *anyopaque, ops: RuntimeOps, stop_on_warm: bool) !void {
-    var follower: Qwen4Follower = .{ .gpa = gpa, .ctx = ctx, .ops = ops };
-    defer follower.deinit();
-    try tp.runFollower(gpa, tp.FollowerContract.from(Qwen4Follower, &follower), stop_on_warm);
+    try tp.runCoolerFollower(gpa, ctx, ops, stop_on_warm);
 }
 
 // ── Pure-Host Unit Tests ───────────────────────────────────────────────────
@@ -584,6 +504,7 @@ test "qwen4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfil
     const device = @import("sushi_device");
     try t.expectEqualStrings("qwen4", tp_arch_token.arch_name);
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.drafter_locality);
+    try t.expect(!(comptime tp.leader.allowsShardedDrafter(TpModelSpec)));
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
     try t.expect(tp_arch_token.spec_capable);
     switch (tp_arch_token.moe_sharding) {

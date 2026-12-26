@@ -261,7 +261,7 @@ pub const TpModelSpec = struct {
     pub const moe_sharding: tp.contract.MoeSharding = .{
         .inter_grain = .{ .grain_elements = 128, .codec = .stq_trellis },
     };
-    pub const drafter_locality: tp.contract.Locality = .tp_sharded;
+    pub const drafter_locality: tp.contract.Locality = config_file.tp_drafter_locality;
     pub const head_locality: tp.contract.Locality = .tp_sharded;
     pub const configDigest = tpConfigDigest;
 
@@ -702,6 +702,8 @@ test "a model stamped as dsv41 is dispatched to dsv41" {
 
 test "dsv41 TpModelSpec wireGeometry validates 10240 B row against 16 KiB Bucket 0" {
     const t = std.testing;
+    try t.expect(comptime tp.leader.allowsShardedDrafter(TpModelSpec));
+    _ = tp.leader.shardedDrafter(TpModelSpec);
     try t.expectEqualStrings("dsv41", tp_arch_token.arch_name);
     try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.drafter_locality);
     try t.expectEqual(tp.Locality.tp_sharded, tp_arch_token.head_locality);

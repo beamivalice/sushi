@@ -97,6 +97,8 @@ pub const Request = struct {
     /// The seat whose conversation it runs, or parks (`Model.seats`); null for a request no seat was free for and for
     /// the model's own.
     seat: ?u8 = null,
+    /// True once rank 0 has broadcast a TP leader RPC referencing `@intFromPtr(self)`.
+    tp_led: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, _: usize) !Request {
         return .{ .gpa = gpa };
@@ -184,6 +186,10 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        if (self.tp_led) {
+            self.tp_led = false;
+            @import("../tp_types.zig").leader.dropReq(@import("../tp_types.zig").TpReqId.fromPtr(self));
+        }
         self.clearMrope();
         // A request that goes while it holds a seat leaves the conversation there; a seat's own parked request holds
         // none (a flush lends it, which leaves `model` set).

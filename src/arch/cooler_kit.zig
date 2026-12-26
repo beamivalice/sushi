@@ -35,7 +35,25 @@ const core = @import("../tensor/core.zig");
 const arch_host = @import("host.zig");
 const arch_prefix = @import("prefix.zig");
 const arch_sched = @import("sched_types.zig");
+const tp = @import("../tp_types.zig");
 const exl3 = @import("sushi_trellis");
+
+inline fn tpCanLead() bool {
+    return tp.on() and tp.isLead() and !tp.leadSuppressed();
+}
+
+inline fn markTpLed(req: anytype) void {
+    const ptr = switch (@typeInfo(@TypeOf(req))) {
+        .optional => req orelse return,
+        else => req,
+    };
+    const T = @TypeOf(ptr);
+    if (comptime @typeInfo(T) == .pointer) {
+        if (comptime @hasField(@typeInfo(T).pointer.child, "tp_led")) {
+            ptr.tp_led = true;
+        }
+    }
+}
 
 pub const catalog_loader = @import("catalog_loader.zig");
 pub const Bucket = catalog_loader.Bucket;
@@ -305,6 +323,14 @@ pub fn PlanHost(comptime Spec: type) type {
             try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
             try mlx.check(mlx.mlx_array_eval(flat));
             const host = (mlx.mlx_array_data_uint32(flat) orelse return Spec.InvalidInputErr)[0..n];
+            if (tp.isLost()) return error.TpLost;
+            if (tpCanLead()) {
+                const req_opt = state_mod.requestOf(ctx);
+                markTpLed(req_opt);
+                const rid = tp.TpReqId.fromOptionalPtr(req_opt);
+                const flags: u32 = if (ctx.cache.step == 0) tp.rpc.prefill_flag_reset else 0;
+                try tp.leader.prefill(.{ .rid = rid, .rows = @intCast(n), .flags = flags }, host);
+            }
             if (xfm.expert_stream) |engine| engine.beginForward();
             const vision: ?ModelT.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
             const spliced = if (vision) |v| m.splicesImage(host, v) else false;
@@ -885,7 +911,16 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 .n = ids.len,
             };
             @memcpy(v.ids[0..ids.len], ids);
+            if (tp.isLost()) return error.TpLost;
             r.verify = v;
+            errdefer state_mod.dropVerifyReq(m, r, false);
+            if (tpCanLead()) {
+                const req_opt = state_mod.requestOf(ctx);
+                markTpLed(req_opt);
+                const rid = tp.TpReqId.fromOptionalPtr(req_opt);
+                var guard = try tp.leader.beginGroupVerify(rid, @intCast(ids.len), ids);
+                guard.disown();
+            }
         }
 
         pub fn finishGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
@@ -947,8 +982,15 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 @memcpy(v.ids[0..ids.len], ids);
                 // Install `r.verify` before running forward so model hooks observe the open verify;
                 // on any failure, `dropVerifyReq` drops the mark and clears `r.verify`.
+                if (tp.isLost()) return error.TpLost;
                 r.verify = v;
                 errdefer state_mod.dropVerifyReq(m, r, false);
+                if (tpCanLead()) {
+                    const req_opt = state_mod.requestOf(ctx);
+                    markTpLed(req_opt);
+                    const rid = tp.TpReqId.fromOptionalPtr(req_opt);
+                    try tp.leader.verify(rid, ids, 0);
+                }
                 if (xfm.expert_stream) |engine| engine.beginForward();
                 defer if (xfm.expert_stream) |engine| engine.finishForward(ids.len);
                 const logits = try plan_mod.run(m, ids, null, .all);
@@ -978,6 +1020,13 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 defer m.keep_hidden = was_keep;
                 m.dropHidden();
                 if (comptime @hasDecl(Spec, "onPlainDropHidden")) Spec.onPlainDropHidden(r);
+                if (tp.isLost()) return error.TpLost;
+                if (tpCanLead()) {
+                    const req_opt = state_mod.requestOf(ctx);
+                    markTpLed(req_opt);
+                    const rid = tp.TpReqId.fromOptionalPtr(req_opt);
+                    try tp.leader.verify(rid, &.{id}, 0);
+                }
                 if (xfm.expert_stream) |engine| engine.beginForward();
                 defer if (xfm.expert_stream) |engine| engine.finishForward(1);
                 const logits = try plan_mod.run(m, &.{id}, null, .last);
@@ -1014,6 +1063,9 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 const m = st.model orelse return;
                 const scope = m.enterForward(state_mod.requestOf(ctx));
                 defer scope.endForward();
+                if (tpCanLead()) {
+                    tp.leader.dropGroup(tp.TpReqId.fromOptionalPtr(state_mod.requestOf(ctx))) catch {};
+                }
                 state_mod.dropVerifyReq(m, m.req(), false);
                 m.reset();
                 ctx.cache.step = 0;
@@ -1028,6 +1080,13 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 const v = if (r.verify) |*vp| vp else return Spec.VerifyNotOpenErr;
                 const keep = 1 + accepted;
                 if (keep > v.n) return error.SpecDecodeUnsupported;
+                if (tp.isLost()) return error.TpLost;
+                if (tpCanLead()) {
+                    const req_opt = state_mod.requestOf(ctx);
+                    markTpLed(req_opt);
+                    const rid = tp.TpReqId.fromOptionalPtr(req_opt);
+                    try tp.leader.end(rid, @intCast(accepted));
+                }
                 if (keep < v.n) {
                     if (comptime @hasDecl(Spec, "tryFastKeepRows")) {
                         if (Hooks.widthExact(xfm) and Spec.tryFastKeepRows(m, &v.mark.?, keep)) {
@@ -1284,6 +1343,9 @@ pub fn CoolerSched(comptime Spec: type) type {
             const st = xfm.arch_state.get(StateT) orelse return;
             const m = st.model orelse return;
             const r = state_mod.requestOf(ctx) orelse return;
+            if (tpCanLead()) {
+                tp.leader.dropGroup(tp.TpReqId.fromPtr(r)) catch {};
+            }
             const lent = m.lend(r);
             defer lent.end();
             state_mod.dropVerifyReq(m, r, false);
@@ -1410,7 +1472,30 @@ pub fn CoolerSched(comptime Spec: type) type {
                 if (build_options.test_seams) state_mod.joined_ticks_for_test += 1;
             }
 
-            pub const forwardPlain = joined_fwd.forwardPlain;
+            pub fn forwardPlain(
+                allocator: std.mem.Allocator,
+                xfm: *Trunk,
+                m: Model,
+                next_tokens: []const u32,
+                reqs: []const Request,
+                nax_ok: bool,
+                eval_timer: ?*io_util.Stopwatch,
+                forwarded: *bool,
+            ) !group_sched.PlainForwardRaw {
+                if (tp.isLost()) return error.TpLost;
+                if (tpCanLead()) {
+                    if (reqs.len > max_rows) return Spec.RowsWidthErr;
+                    var segs: [max_rows]tp.ForwardRowSeg = undefined;
+                    var single_toks: [max_rows][1]u32 = undefined;
+                    for (reqs, next_tokens, 0..) |req, tok, i| {
+                        markTpLed(req);
+                        single_toks[i] = .{tok};
+                        segs[i] = .{ .rid = tp.TpReqId.fromPtr(req), .ids = &single_toks[i] };
+                    }
+                    try tp.leader.forwardRowsSegs(allocator, segs[0..reqs.len], 0);
+                }
+                return joined_fwd.forwardPlain(allocator, xfm, m, next_tokens, reqs, nax_ok, eval_timer, forwarded);
+            }
 
             fn verifyCurve(cost: *const group_policy.GroupCost, n: usize, cap: usize) ?group_sched.VerifyCurve {
                 if (!free_narrow_widths or cost.stream_mode or cap <= 16 or !exl3.kernels.gemmNaxOn()) return null;
@@ -1664,21 +1749,105 @@ pub fn CoolerSched(comptime Spec: type) type {
                 }
             }
 
-            pub const forwardVerify = joined_fwd.forwardVerify;
+            pub fn forwardVerify(
+                xfm: *Trunk,
+                m: Model,
+                reqs: []const Request,
+                perm: []const usize,
+                seg_ids: []const []const u32,
+                total_rows: usize,
+                nax_ok: bool,
+                scope: *const DraftScope,
+                rollback_reset: *bool,
+                views_out: []mlx.mlx_array,
+            ) !mlx.mlx_array {
+                if (tp.isLost()) return error.TpLost;
+                if (tpCanLead()) {
+                    if (reqs.len > max_rows) return Spec.RowsWidthErr;
+                    var segs: [max_rows]tp.ForwardRowSeg = undefined;
+                    for (0..reqs.len) |k| {
+                        const orig = perm[k];
+                        markTpLed(reqs[orig]);
+                        segs[k] = .{ .rid = tp.TpReqId.fromPtr(reqs[orig]), .ids = seg_ids[orig] };
+                    }
+                    try tp.leader.forwardRowsSegs(xfm.allocator, segs[0..reqs.len], 0);
+                }
+                return joined_fwd.forwardVerify(xfm, m, reqs, perm, seg_ids, total_rows, nax_ok, scope, rollback_reset, views_out);
+            }
 
             pub fn finishGroupVerify(
                 xfm: *Trunk,
                 verify_ctxs: []const *ForwardCtx,
-                _: []const Request,
+                verify_reqs: []const Request,
                 verify_slot_idx: []const usize,
                 accepteds: []const usize,
                 _: *const DraftScope,
                 opened_ctxs: []?*ForwardCtx,
             ) !void {
-                for (0..verify_ctxs.len) |vi| {
-                    try drafter_mod.finishGroupVerify(xfm, verify_ctxs[vi], accepteds[vi]);
-                    opened_ctxs[verify_slot_idx[vi]] = null;
+                if (verify_ctxs.len == 0) return;
+                if (tp.isLost()) return error.TpLost;
+                if (!tpCanLead()) {
+                    for (0..verify_ctxs.len) |vi| {
+                        try drafter_mod.finishGroupVerify(xfm, verify_ctxs[vi], accepteds[vi]);
+                        opened_ctxs[verify_slot_idx[vi]] = null;
+                    }
+                    return;
                 }
+                if (verify_ctxs.len > max_rows) return Spec.RowsWidthErr;
+                var entries: [max_rows]tp.FinishGroupEntry = undefined;
+                for (verify_reqs, accepteds, 0..) |req, acc, vi| {
+                    markTpLed(req);
+                    entries[vi] = tp.FinishGroupEntry.initHandle(tp.TpReqId.fromPtr(req), acc) catch return error.SpecDecodeUnsupported;
+                }
+                const BatchCtxLocal = struct {
+                    xfm: *Trunk,
+                    verify_ctxs: []const *ForwardCtx,
+                    verify_slot_idx: []const usize,
+                    accepteds: []const usize,
+                    opened_ctxs: []?*ForwardCtx,
+                    led_group: bool = false,
+
+                    fn leadFinish(raw: *anyopaque, fg_entries: []const tp.FinishGroupEntry, flags: u32) anyerror!void {
+                        const c: *@This() = @ptrCast(@alignCast(raw));
+                        try tp.leader.finishGroup(c.xfm.allocator, fg_entries, flags);
+                        c.led_group = true;
+                    }
+                    fn commitLocal(raw: *anyopaque) anyerror!void {
+                        const c: *@This() = @ptrCast(@alignCast(raw));
+                        const prev_sup = tp.leadSuppressed();
+                        tp.setSuppressLead(true);
+                        defer tp.setSuppressLead(prev_sup);
+                        for (0..c.verify_ctxs.len) |vi| {
+                            drafter_mod.finishGroupVerify(c.xfm, c.verify_ctxs[vi], c.accepteds[vi]) catch |err| {
+                                if (c.led_group and tp.on()) tp.markLostWith(err, "cooler_finish_group_local");
+                                return err;
+                            };
+                            c.opened_ctxs[c.verify_slot_idx[vi]] = null;
+                        }
+                    }
+                    fn abortRemaining(raw: *anyopaque) void {
+                        const c: *@This() = @ptrCast(@alignCast(raw));
+                        const prev_sup = tp.leadSuppressed();
+                        if (c.led_group) tp.setSuppressLead(true);
+                        defer if (c.led_group) tp.setSuppressLead(prev_sup);
+                        for (c.verify_ctxs, c.verify_slot_idx) |ctx, sidx| {
+                            if (c.opened_ctxs[sidx] != null) {
+                                dropVerify(c.xfm, ctx, true);
+                                c.opened_ctxs[sidx] = null;
+                            }
+                        }
+                    }
+                };
+                var bctx: BatchCtxLocal = .{
+                    .xfm = xfm,
+                    .verify_ctxs = verify_ctxs,
+                    .verify_slot_idx = verify_slot_idx,
+                    .accepteds = accepteds,
+                    .opened_ctxs = opened_ctxs,
+                };
+                var guard = tp.GroupVerifyGuard.armBatch(@ptrCast(&bctx), BatchCtxLocal.abortRemaining);
+                defer guard.abortIfUnfinished();
+                try guard.finishGroup(entries[0..verify_ctxs.len], 0, @ptrCast(&bctx), BatchCtxLocal.leadFinish, @ptrCast(&bctx), BatchCtxLocal.commitLocal);
             }
 
             pub fn onPlainSlotAfterDraft(gen: *Generator, draft_idx: ?usize, probs: []const f32) void {

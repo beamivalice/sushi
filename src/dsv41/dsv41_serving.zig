@@ -1384,8 +1384,8 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
             if (!tp.on() or !tp.isLead() or tp.leadSuppressed()) return;
             try syncReqStateIfNeeded(c.m, c.req, c.goal);
             c.req.tp_led = true;
-            const rid: u64 = @intFromPtr(c.req);
-            try tp.lead(.begin_group, (tp.Header{ .rows = @intCast(r) }).withReqId(rid), &.{});
+            var guard = try tp.leader.beginGroupVerify(tp.TpReqId.fromPtr(c.req), @intCast(r), &.{});
+            guard.disown();
         }
     };
     var vctx = VerifyCtx{ .m = m, .req = req, .goal = st.n + rows + 64 };
@@ -1396,8 +1396,7 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
 pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
     const req = dsv41_state.requestOf(ctx) orelse return;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
-        const rid: u64 = @intFromPtr(req);
-        tp.lead(.drop_group, (tp.Header{}).withReqId(rid), &.{}) catch {};
+        tp.leader.dropGroup(tp.TpReqId.fromPtr(req)) catch {};
     }
     const m = dsv41_state.modelOf(self) orelse {
         dsv41_forward.dropVerifyReq(req);
@@ -1466,7 +1465,7 @@ fn dsv41DraftMeasuredHeads(
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
         const w = encodeDraftWire(req, t1, limit, heads_wanted == .full);
-        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
+        try dsv41_sharded_drafter.draft(tp.TpReqId.fromOptionalPtr(req), w.hdr.rows, w.hdr.flags, w.hdr.strength_bits, w.body[0..w.len]);
     }
     m.s = self.s;
     _ = dsv41_model.ownBegin(m);
@@ -1502,7 +1501,7 @@ pub fn dsv41DraftMeasuredSampled(
         try syncReqStateIfNeeded(m, req, 0);
         if (req) |r| r.tp_led = true;
         const w = encodeDraftWire(req, t1, limit, true);
-        try tp.lead(.draft, w.hdr, w.body[0..w.len]);
+        try dsv41_sharded_drafter.draft(tp.TpReqId.fromOptionalPtr(req), w.hdr.rows, w.hdr.flags, w.hdr.strength_bits, w.body[0..w.len]);
     }
     m.s = self.s;
     if (m.bound) |r| if (m.logits_fixed[0] != null and r.logits_fixed[0] == null) try m.makeRequestLogits(r);
@@ -1551,9 +1550,8 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         try syncReqStateIfNeeded(m, req, st.n + ids.len + 64);
         if (req) |r| r.tp_led = true;
-        const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         const vflags = encodeVerifyFlags(m.greedy_head, m.use_suppress, active_mask);
-        try tp.lead(.verify, (tp.Header{ .rows = @intCast(ids.len), .flags = vflags }).withReqId(rid), ids);
+        try tp.leader.verify(tp.TpReqId.fromOptionalPtr(req), ids, vflags);
     }
     const prev_borrowable = m.borrowable_pools;
     defer m.borrowable_pools = prev_borrowable;
@@ -1601,8 +1599,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
     if (tp.isLost()) return error.TpLost;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         if (req) |r| r.tp_led = true;
-        const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
-        try tp.lead(.end, (tp.Header{ .prev_accepted = @intCast(accepted) }).withReqId(rid), &.{});
+        try tp.leader.end(tp.TpReqId.fromOptionalPtr(req), @intCast(accepted));
     }
     m.s = self.s;
     {
@@ -1622,6 +1619,11 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 
 const dsv41_plan = @import("dsv41_kld_aux_call.zig");
 const dsv41_macro = @import("dsv41_forward_call.zig");
+
+const Dsv41DrafterSpec = struct {
+    pub const drafter_locality: tp.Locality = dsv41_config.tp_drafter_locality;
+};
+const dsv41_sharded_drafter = tp.leader.shardedDrafter(Dsv41DrafterSpec);
 
 fn reqIdOf(req: ?*dsv41_model.Request) u64 {
     return if (req) |r| @intFromPtr(r) else 0;
@@ -1765,7 +1767,7 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     writeWireFrame(RestoreStateFrame, body, RestoreStateFrame.init(rid, total_u64));
     if (step.flags != 0) body[RestoreStateFrame.words] = step.profile_idx;
     @memcpy(body[meta_words..], hist);
-    try tp.lead(.restore_state, .{
+    try tp.leader.restoreState(.{
         .pos = @intCast(st.n),
         .rows = @intCast(hist.len),
         .arg = @intCast(@min(goal, std.math.maxInt(u32))),
@@ -1845,14 +1847,18 @@ fn leadForward(
         @memset(dst_b, 0);
         @memcpy(dst_b[0..vis_bytes.len], vis_bytes);
     }
-    try tp.lead(.prefill, .{
+    const media_meta: ?tp.MediaMeta = if (vis_ndim > 0) .{
+        .ndim = vis_ndim,
+        .shape = vis_shape,
+        .dtype = vis_dtype,
+        .offset = @intCast(vis_offset),
+        .elems = 0,
+    } else null;
+    try tp.leader.prefill(.{
+        .rows = @intCast(ids.len),
         .flags = step.flags,
         .strength_bits = step.strength_bits,
-        .rows = @intCast(ids.len),
-        .media_ndim = vis_ndim,
-        .media_shape = vis_shape,
-        .media_dtype = vis_dtype,
-        .media_offset = @intCast(vis_offset),
+        .media = media_meta,
     }, body);
 }
 
@@ -1870,7 +1876,7 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
         const rid: u64 = @intFromPtr(sg.request);
         at += Row.encode(body[at..], rid, sg.ids, sg.request.ablation);
     }
-    try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
+    try tp.leader.forwardRows(@intCast(segs.len), 0, body);
 }
 
 const draft_batch_entry_words: usize = DraftBatchEntryFrame.words;
@@ -2003,7 +2009,7 @@ fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1
         encodeDraftBatchEntry(body[at..], @intFromPtr(r), t1, w, r.ablation);
         at += draft_batch_entry_words;
     }
-    try tp.lead(.draft_batch, .{ .rows = @intCast(reqs.len), .flags = @intFromBool(planned) }, body);
+    try dsv41_sharded_drafter.draftBatch(@intCast(reqs.len), @intFromBool(planned), body);
 }
 
 fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
@@ -2011,9 +2017,9 @@ fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, a
     if (reqs.len > entries_stack.len) return error.Dsv41RowsWidth;
     for (reqs, accepteds, 0..) |r, acc, i| {
         r.tp_led = true;
-        entries_stack[i] = try tp.FinishGroupEntry.init(@intFromPtr(r), acc);
+        entries_stack[i] = try tp.FinishGroupEntry.initHandle(tp.TpReqId.fromPtr(r), acc);
     }
-    try tp.leadFinishGroup(gpa, entries_stack[0..reqs.len], @intFromBool(planned));
+    try tp.leader.finishGroup(gpa, entries_stack[0..reqs.len], @intFromBool(planned));
 }
 
 pub fn followerMedia(m: *dsv41_model.Model, bytes: []const u8, rows: usize, dt: mlx.mlx_dtype) !mlx.mlx_array {

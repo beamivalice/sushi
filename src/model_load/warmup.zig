@@ -119,7 +119,7 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
             logWarmFailure("[warm] a served request failed", err, "a load on Sushi Cooler does not serve without it");
             return err;
         };
-        if (tp.on() and tp.isLead()) try tp.lead(.warm, .{ .arg = 1 }, &.{});
+        if (tp.on() and tp.isLead()) try tp.leader.warm(1);
         tp_warm_done = true;
     }
     arch_cooler.planLoad(xfm) catch |err| {

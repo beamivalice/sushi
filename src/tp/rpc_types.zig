@@ -1,12 +1,109 @@
-//! Pure-`std` TP RPC wire types (`Op`, `Book`, `Header`, `Handshake`, `TpRpcMsg`,
-//! `GroupVerifyGuard`, `FollowerContract`, typed `u64` & frame wire codecs).
-//! Imported by both `src/tp/rpc.zig` / `src/tp/follower_gateway.zig` (inside `expert_io_tp.o`)
-//! and external callers (`ablation.zig`, `tp_types.zig`, arch modules).
+//! Pure-`std` TP RPC wire types (`TpReqId`, `Op`, `Book`, `Header`, `Handshake`, `TpRpcMsg`,
+//! `GroupRoundStamp`, `GroupVerifyGuard`, `FollowerContract`, `CoolerFollower`, typed `u64` & frame wire codecs).
+//! Imported by both `src/tp/rpc.zig` / `src/tp/leader_gateway.zig` / `src/tp/follower_gateway.zig`
+//! (inside `expert_io_tp.o`) and external callers (`ablation.zig`, `tp_types.zig`, arch modules).
 const std = @import("std");
 const contract = @import("contract.zig");
 
 pub const TpSessionEpoch = contract.TpSessionEpoch;
 pub const EpochedSnapId = contract.EpochedSnapId;
+
+/// Type-safe 64-bit TP request handle (zero runtime overhead).
+/// `invalid` (`0`) denotes an unbound / model-owned single request.
+pub const TpReqId = enum(u64) {
+    invalid = 0,
+    _,
+
+    pub inline fn fromU64(raw: u64) TpReqId {
+        return @fromBackingInt(raw);
+    }
+
+    pub inline fn fromPtr(ptr: anytype) TpReqId {
+        return fromU64(@intFromPtr(ptr));
+    }
+
+    pub inline fn fromOptionalPtr(ptr: anytype) TpReqId {
+        return if (ptr) |p| fromU64(@intFromPtr(p)) else .invalid;
+    }
+
+    pub inline fn toU64(self: TpReqId) u64 {
+        return @backingInt(self);
+    }
+
+    pub inline fn isValid(self: TpReqId) bool {
+        return self != .invalid;
+    }
+};
+
+/// One `(req_id, width)` slot participating in a grouped speculative verification round.
+pub const GroupSlot = struct {
+    rid: TpReqId,
+    width: u32,
+};
+
+/// Maximum concurrent verifying slots tracked in a single lockstep group round.
+pub const max_group_slots: usize = 64;
+
+/// Round-ID lockstep stamp carried in `Header.media_shape[0..2]` across `.begin_group` -> `.finish_group`.
+/// `round_seq == 0` indicates an unstamped legacy header; `LeaderGateway` always stamps `round_seq >= 1`.
+pub const GroupRoundStamp = struct {
+    round_seq: u32 = 0,
+    slots_hash: u32 = 0,
+
+    pub const none: GroupRoundStamp = .{ .round_seq = 0, .slots_hash = 0 };
+
+    pub inline fn isStamped(self: GroupRoundStamp) bool {
+        return self.round_seq != 0;
+    }
+
+    pub inline fn eql(self: GroupRoundStamp, other: GroupRoundStamp) bool {
+        return self.round_seq == other.round_seq and self.slots_hash == other.slots_hash;
+    }
+};
+
+/// Deterministic non-zero 32-bit avalanche mix of one `(req_id, width)` pair.
+pub fn hashGroupSlot(rid: TpReqId, width: u32) u32 {
+    var x: u64 = rid.toU64() ^ (@as(u64, width) *% 0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+    x = (x ^ (x >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    x = (x ^ (x >> 27)) *% 0x94D0_49BB_1331_11EB;
+    x = x ^ (x >> 31);
+    const h: u32 = @truncate(x ^ (x >> 32));
+    return if (h == 0) 1 else h;
+}
+
+/// Order-independent deterministic hash over a slice of `(req_id, width)` group slots.
+pub fn hashGroupSlots(slots: []const GroupSlot) u32 {
+    var acc: u32 = 0;
+    for (slots) |s| acc +%= hashGroupSlot(s.rid, s.width);
+    return acc;
+}
+
+/// Header flag bit (above `Header.flag_*` bits 0..3) signalling a cold step-0 reset on `CoolerFollower.onPrefill`.
+pub const prefill_flag_reset: u32 = 1 << 4;
+
+/// Typed joined-row segment for `LeaderGateway.forwardRowsSegs` / `CoolerFollower.onForwardRows`.
+pub const ForwardRowSeg = struct {
+    rid: TpReqId,
+    ids: []const u32,
+};
+
+/// Typed header parameters for `LeaderGateway.prefill`.
+pub const PrefillOpts = struct {
+    rid: TpReqId = .invalid,
+    rows: u32 = 0,
+    flags: u32 = 0,
+    strength_bits: u32 = 0,
+    media: ?MediaMeta = null,
+};
+
+/// Typed header parameters for `LeaderGateway.restoreState`.
+pub const RestoreStateOpts = struct {
+    pos: u32 = 0,
+    rows: u32 = 0,
+    arg: u32 = 0,
+    flags: u32 = 0,
+    strength_bits: u32 = 0,
+};
 
 /// Packs a 64-bit integer into two little-endian 32-bit wire words `{ lo, hi }`.
 pub inline fn packU64(v: u64) [2]u32 {
@@ -263,6 +360,29 @@ pub const Header = extern struct {
         out.arg = w[1];
         return out;
     }
+
+    /// Unpacks the typed `TpReqId` stored in `(pos, arg)`.
+    pub fn reqHandle(self: Header) TpReqId {
+        return TpReqId.fromU64(self.reqId());
+    }
+
+    /// Returns a copy of this header with `rid` packed into `(pos, arg)`.
+    pub fn withReqHandle(self: Header, rid: TpReqId) Header {
+        return self.withReqId(rid.toU64());
+    }
+
+    /// Extracts the `(round_seq, slots_hash)` group-verify lockstep stamp from `media_shape[0..2]`.
+    pub fn groupRound(self: Header) GroupRoundStamp {
+        return .{ .round_seq = self.media_shape[0], .slots_hash = self.media_shape[1] };
+    }
+
+    /// Returns a copy of this header stamped with `(round_seq, slots_hash)` in `media_shape[0..2]`.
+    pub fn withGroupRound(self: Header, stamp: GroupRoundStamp) Header {
+        var out = self;
+        out.media_shape[0] = stamp.round_seq;
+        out.media_shape[1] = stamp.slots_hash;
+        return out;
+    }
 };
 
 comptime {
@@ -320,8 +440,16 @@ pub const FinishGroupEntry = extern struct {
         };
     }
 
+    pub fn initHandle(req_id: TpReqId, accepted: usize) error{SushiTpInvalidPayload}!FinishGroupEntry {
+        return init(req_id.toU64(), accepted);
+    }
+
     pub fn rid(self: FinishGroupEntry) u64 {
         return unpackU64(.{ self.rid_lo, self.rid_hi });
+    }
+
+    pub fn reqHandle(self: FinishGroupEntry) TpReqId {
+        return TpReqId.fromU64(self.rid());
     }
 };
 
@@ -574,14 +702,21 @@ pub fn beginGroupVerify(hooks: GroupVerifyHooks, rows: usize) !void {
     guard.disown();
 }
 
-/// Linear / scoped group verify guard:
-/// `begin()` opens the local verify snapshot first (rolling back on lead error) and returns an armed
-/// guard. Either `finishGroup()` broadcasts ONE `.finish_group` RPC + commits locally, `disown()`
-/// hands ownership to an external batch commit table, or `defer guard.abortIfUnfinished()` rolls
-/// back cleanly on any early error return.
+/// Linear / scoped group verify guard with `(round_seq, slots_hash)` lockstep stamp:
+/// - `begin()` / `LeaderGateway.beginGroupVerify*()` opens the verify snapshot and stores `round_stamp`.
+/// - `finish()` / `finishGroup()` broadcasts ONE `.finish_group` RPC echoing `round_stamp` (and commits locally).
+/// - `disown()` hands ownership to an external batch commit table (e.g. `group_sched`).
+/// - `defer guard.abortIfUnfinished()` guarantees `.drop_group` + local rollback on any early error return.
 pub const GroupVerifyGuard = struct {
     hooks: ?GroupVerifyHooks = null,
     finished: bool = false,
+    round_stamp: GroupRoundStamp = .none,
+    rid: TpReqId = .invalid,
+    is_batch: bool = false,
+    drop_group_ctx: ?*anyopaque = null,
+    drop_group_fn: ?*const fn (?*anyopaque, TpReqId, bool) void = null,
+    finish_ctx: ?*anyopaque = null,
+    finish_fn: ?*const fn (?*anyopaque, std.mem.Allocator, []const FinishGroupEntry, u32, GroupRoundStamp) anyerror!void = null,
 
     pub const LeadFinishFn = *const fn (*anyopaque, []const FinishGroupEntry, u32) anyerror!void;
     pub const CommitLocalFn = *const fn (*anyopaque) anyerror!void;
@@ -591,6 +726,29 @@ pub const GroupVerifyGuard = struct {
         errdefer hooks.drop_local(hooks.ctx);
         try hooks.lead_begin_group(hooks.ctx, rows);
         return .{ .hooks = hooks, .finished = false };
+    }
+
+    /// Creates an armed guard bound to a `LeaderGateway` round stamp so `finish()` echoes
+    /// `(round_seq, slots_hash)` and `defer abortIfUnfinished()` guarantees `.drop_group` on error.
+    pub fn armedLeader(
+        stamp: GroupRoundStamp,
+        rid: TpReqId,
+        is_batch: bool,
+        drop_group_ctx: ?*anyopaque,
+        drop_group_fn: *const fn (?*anyopaque, TpReqId, bool) void,
+        finish_ctx: ?*anyopaque,
+        finish_fn: *const fn (?*anyopaque, std.mem.Allocator, []const FinishGroupEntry, u32, GroupRoundStamp) anyerror!void,
+    ) GroupVerifyGuard {
+        return .{
+            .finished = false,
+            .round_stamp = stamp,
+            .rid = rid,
+            .is_batch = is_batch,
+            .drop_group_ctx = drop_group_ctx,
+            .drop_group_fn = drop_group_fn,
+            .finish_ctx = finish_ctx,
+            .finish_fn = finish_fn,
+        };
     }
 
     /// Creates an armed guard for a batch of already-opened verify snapshots whose abort cleanup
@@ -609,10 +767,33 @@ pub const GroupVerifyGuard = struct {
 
     fn noopBegin(_: *anyopaque, _: usize) anyerror!void {}
 
-    /// Releases ownership without invoking `drop_local` (used when handing off to `group_sched`).
+    pub fn roundStamp(self: GroupVerifyGuard) GroupRoundStamp {
+        return self.round_stamp;
+    }
+
+    /// Releases ownership without invoking `drop_group_fn` or `drop_local` (hand-off to `group_sched`).
     pub fn disown(self: *GroupVerifyGuard) void {
         self.finished = true;
         self.hooks = null;
+        self.drop_group_fn = null;
+        self.finish_fn = null;
+    }
+
+    /// Broadcasts ONE `.finish_group` RPC echoing `self.round_stamp` via the bound `LeaderGateway`
+    /// and disarms the guard on success.
+    pub fn finish(
+        self: *GroupVerifyGuard,
+        allocator: std.mem.Allocator,
+        entries: []const FinishGroupEntry,
+        flags: u32,
+    ) !void {
+        if (self.finished) return error.SushiTpVerifyAlreadyFinished;
+        const f = self.finish_fn orelse return error.SushiTpUnsupportedOp;
+        try f(self.finish_ctx, allocator, entries, flags, self.round_stamp);
+        self.finished = true;
+        self.hooks = null;
+        self.drop_group_fn = null;
+        self.finish_fn = null;
     }
 
     /// Broadcasts a single `.finish_group` RPC via `lead_fn` and commits locally via `commit_local_fn`.
@@ -631,16 +812,23 @@ pub const GroupVerifyGuard = struct {
         try commit_local_fn(commit_ctx);
         self.finished = true;
         self.hooks = null;
+        self.drop_group_fn = null;
+        self.finish_fn = null;
     }
 
-    /// Rolls back via `drop_local` if neither `finishGroup` nor `disown` succeeded.
+    /// Rolls back via `.drop_group` + `drop_local` if neither `finish*` nor `disown` succeeded.
     pub fn abortIfUnfinished(self: *GroupVerifyGuard) void {
         if (self.finished) return;
         self.finished = true;
+        if (self.drop_group_fn) |df| {
+            df(self.drop_group_ctx, self.rid, self.is_batch);
+            self.drop_group_fn = null;
+        }
         if (self.hooks) |h| {
             h.drop_local(h.ctx);
             self.hooks = null;
         }
+        self.finish_fn = null;
     }
 };
 
@@ -761,5 +949,148 @@ pub const FollowerContract = struct {
             .on_snap_free = if (@hasDecl(T, "onSnapFree")) Adapter.onSnapFree else null,
             .on_book = if (@hasDecl(T, "onBook")) Adapter.onBook else null,
         };
+    }
+};
+
+/// Runtime callback table for `CoolerFollower` (shared by `Hy4Follower`, `Qwen4Follower`,
+/// and any future `CoolerArchKit` architecture).
+pub const CoolerFollowerOps = struct {
+    warmup: *const fn (*anyopaque) anyerror!void,
+    reset_cache: *const fn (*anyopaque) anyerror!void,
+    run_tokens: *const fn (*anyopaque, u64, []const u32, u32) anyerror!void,
+    drop_req: *const fn (*anyopaque, u64) void,
+    begin_group: ?*const fn (*anyopaque, u64, []const u32) anyerror!void = null,
+    finish_group: ?*const fn (*anyopaque, u64, u32) anyerror!void = null,
+    drop_group: ?*const fn (*anyopaque, u64) void = null,
+};
+
+/// Symmetric Cooler TP follower handler aligned wire-for-wire with `CoolerSched` / `LeaderGateway`
+/// broadcasts (`prefill`, `verify`, `forward_rows`, `begin_group`, `finish_group`, `drop_group`,
+/// `end`, `drop_req`, `warm`, `reset_cache`). Compiled once inside `expert_io_tp.o` via `runCoolerFollower`.
+pub const CoolerFollower = struct {
+    pub const VerifyMark = struct {
+        mark_pos: u32,
+        rows: u32,
+    };
+
+    gpa: std.mem.Allocator,
+    ctx: *anyopaque,
+    ops: CoolerFollowerOps,
+    active_reqs: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    open_verify: std.AutoHashMapUnmanaged(u64, VerifyMark) = .empty,
+
+    pub fn deinit(self: *CoolerFollower) void {
+        self.open_verify.deinit(self.gpa);
+        var it = self.active_reqs.keyIterator();
+        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
+        self.active_reqs.deinit(self.gpa);
+    }
+
+    pub fn onWarm(self: *CoolerFollower, _: bool) !void {
+        try self.ops.warmup(self.ctx);
+    }
+
+    pub fn onResetCache(self: *CoolerFollower) !void {
+        self.open_verify.clearRetainingCapacity();
+        var it = self.active_reqs.keyIterator();
+        while (it.next()) |rid| self.ops.drop_req(self.ctx, rid.*);
+        self.active_reqs.clearRetainingCapacity();
+        try self.ops.reset_cache(self.ctx);
+    }
+
+    pub fn onPrefill(self: *CoolerFollower, hdr: Header, payload: []const u32, _: ?MediaMeta) !void {
+        if (hdr.rows == 0 or payload.len < hdr.rows) return error.SushiTpInvalidPayload;
+        const rid = hdr.reqId();
+        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+        if ((hdr.flags & prefill_flag_reset) != 0) _ = self.open_verify.remove(rid);
+        if (!entry.found_existing or (hdr.flags & prefill_flag_reset) != 0) entry.value_ptr.* = 0;
+        const pos = entry.value_ptr.*;
+        const next_pos = std.math.add(u32, pos, hdr.rows) catch return error.SushiTpInvalidPayload;
+        try self.ops.run_tokens(self.ctx, rid, payload[0..hdr.rows], pos);
+        entry.value_ptr.* = next_pos;
+    }
+
+    pub fn onVerify(self: *CoolerFollower, _: Header, rid: u64, ids: []const u32) !void {
+        const n_u32 = std.math.cast(u32, ids.len) orelse return error.SushiTpInvalidPayload;
+        if (n_u32 == 0) return error.SushiTpInvalidPayload;
+        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        const pos = entry.value_ptr.*;
+        const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
+        try self.open_verify.put(self.gpa, rid, .{ .mark_pos = pos, .rows = n_u32 });
+        errdefer _ = self.open_verify.remove(rid);
+        try self.ops.run_tokens(self.ctx, rid, ids, pos);
+        entry.value_ptr.* = next_pos;
+    }
+
+    pub fn onBeginGroup(self: *CoolerFollower, hdr: Header, rid: u64, payload: []const u32) !void {
+        if (hdr.rows == 0) return error.SushiTpInvalidPayload;
+        if (payload.len > 0 and payload.len < hdr.rows) return error.SushiTpInvalidPayload;
+        const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        try self.open_verify.put(self.gpa, rid, .{ .mark_pos = entry.value_ptr.*, .rows = hdr.rows });
+        errdefer _ = self.open_verify.remove(rid);
+        if (self.ops.begin_group) |cb| {
+            try cb(self.ctx, rid, if (payload.len >= hdr.rows) payload[0..hdr.rows] else payload);
+        }
+    }
+
+    pub fn onDropGroup(self: *CoolerFollower, rid: u64) void {
+        if (self.open_verify.fetchRemove(rid)) |kv| {
+            if (self.active_reqs.getPtr(rid)) |pos_ptr| pos_ptr.* = kv.value.mark_pos;
+        }
+        if (self.ops.drop_group) |cb| cb(self.ctx, rid);
+    }
+
+    pub fn onFinishGroup(self: *CoolerFollower, entries: []const FinishGroupEntry, _: u32) !void {
+        for (entries) |e| {
+            const rid = e.rid();
+            if (self.open_verify.fetchRemove(rid)) |kv| {
+                if (e.accepted >= kv.value.rows) return error.SushiTpRoundMismatch;
+                if (self.active_reqs.getPtr(rid)) |pos_ptr| {
+                    pos_ptr.* = std.math.add(u32, kv.value.mark_pos, 1 + e.accepted) catch return error.SushiTpInvalidPayload;
+                }
+            }
+            if (self.ops.finish_group) |cb| try cb(self.ctx, rid, e.accepted);
+        }
+    }
+
+    pub fn onEnd(self: *CoolerFollower, rid: u64, accepted: u32) !void {
+        if (self.open_verify.fetchRemove(rid)) |kv| {
+            if (accepted >= kv.value.rows) return error.SushiTpInvalidPayload;
+            if (self.active_reqs.getPtr(rid)) |pos_ptr| {
+                pos_ptr.* = std.math.add(u32, kv.value.mark_pos, 1 + accepted) catch return error.SushiTpInvalidPayload;
+            }
+        }
+        if (self.ops.finish_group) |cb| try cb(self.ctx, rid, accepted);
+    }
+
+    pub fn onForwardRows(self: *CoolerFollower, _: Header, payload: []const u32) !void {
+        if (payload.len < 1) return error.SushiTpInvalidPayload;
+        const count: usize = payload[0];
+        var at: usize = 1;
+        for (0..count) |_| {
+            if (payload.len - at < 3) return error.SushiTpInvalidPayload;
+            const rid = unpackU64(.{ payload[at], payload[at + 1] });
+            const n_ids: usize = payload[at + 2];
+            at += 3;
+            const n_u32 = std.math.cast(u32, n_ids) orelse return error.SushiTpInvalidPayload;
+            if (n_u32 == 0 or payload.len - at < n_ids) return error.SushiTpInvalidPayload;
+            const ids = payload[at..][0..n_ids];
+            at += n_ids;
+            const entry = try self.active_reqs.getOrPut(self.gpa, rid);
+            if (!entry.found_existing) entry.value_ptr.* = 0;
+            const pos = entry.value_ptr.*;
+            const next_pos = std.math.add(u32, pos, n_u32) catch return error.SushiTpInvalidPayload;
+            try self.ops.run_tokens(self.ctx, rid, ids, pos);
+            entry.value_ptr.* = next_pos;
+        }
+        if (at != payload.len) return error.SushiTpInvalidPayload;
+    }
+
+    pub fn onDropReq(self: *CoolerFollower, rid: u64) void {
+        _ = self.open_verify.remove(rid);
+        _ = self.active_reqs.remove(rid);
+        self.ops.drop_req(self.ctx, rid);
     }
 };

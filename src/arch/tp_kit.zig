@@ -20,7 +20,7 @@ pub fn WithTp(comptime TpMod: type) type {
         pub fn deinitWithTp(ctx: anytype, comptime local_deinit: anytype) void {
             if (TpMod.on() and TpMod.isLead()) {
                 TpMod.markShutdown();
-                TpMod.lead(.shutdown, .{}, &.{}) catch {};
+                TpMod.leader.shutdown() catch {};
             }
             TpMod.cancelForShutdown();
             local_deinit(ctx);
@@ -34,7 +34,7 @@ pub fn WithTp(comptime TpMod: type) type {
         pub fn resetCacheWithTp(ctx: anytype, comptime on_lead_reset: ?*const fn () void, comptime local_reset: anytype) !void {
             if (TpMod.isLost()) return error.TpLost;
             if (TpMod.on() and TpMod.isLead() and !TpMod.leadSuppressed()) {
-                try TpMod.lead(.reset_cache, .{}, &.{});
+                try TpMod.leader.resetCache();
                 if (on_lead_reset) |hook| hook();
             }
             return local_reset(ctx);
@@ -136,14 +136,16 @@ test "tp_kit: deinitWithTp, resetCacheWithTp, and warmupWithTp enforce exact TP 
         pub fn deinit() void {
             MockState.push(.tp_deinit);
         }
-        pub fn lead(op: tp_types.Op, _: tp_types.Header, _: []const u32) !void {
-            if (MockState.fail_lead) return error.TpLost;
-            switch (op) {
-                .shutdown => MockState.push(.lead_shutdown),
-                .reset_cache => MockState.push(.lead_reset),
-                else => return error.Unexpected,
+        pub const leader = struct {
+            pub fn shutdown() !void {
+                if (MockState.fail_lead) return error.TpLost;
+                MockState.push(.lead_shutdown);
             }
-        }
+            pub fn resetCache() !void {
+                if (MockState.fail_lead) return error.TpLost;
+                MockState.push(.lead_reset);
+            }
+        };
     };
 
     const Hooks = struct {
