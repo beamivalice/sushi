@@ -380,6 +380,9 @@ pub const ModelConfig = struct {
     drop_expert: u16 = 0,
     engram_flags: flag_value.TableCacheFlags = .{},
     engram_env: engram_store.EnvOverrides = .{},
+    /// Actual CPU host-RAM bytes allocated for Engram/N-gram tables (RowCache + resident scales;
+    /// 0 when mmap-only or disabled), stamped after model load; null before load.
+    engram_host_bytes: ?u64 = null,
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
     ssd_prefetch: ?SsdPrefetchMode = null,

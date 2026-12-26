@@ -965,13 +965,14 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const held_pts = bills_policy.heldPointsBill(&ev_512.config);
     try testing.expect(held_pts > 0);
     const margin = bills_machine.billMarginBytes();
+    const host_oh = bills_policy.hostOverheadBytes(&ev_512.config);
     const warm_512 = bills_policy.warmFloorChunkBytes(&ev_512.config);
-    try testing.expectEqual(margin +| held_pts +| warm_512, ev_512.breakdown.cooler_bytes);
+    try testing.expectEqual(margin +| held_pts +| host_oh +| warm_512, ev_512.breakdown.cooler_bytes);
 
     // At the exact solved budget `B = ev_512.breakdown.total_need_bytes`, `static_bill.open` subtracts
-    // `weights + billMarginBytes + heldPointsBill`; remaining room must still hold `warm_512` + one 512-tok request.
+    // `weights + billMarginBytes + heldPointsBill + hostOverheadBytes`; remaining room must still hold `warm_512` + one 512-tok request.
     const terms_512 = bills_ledger.ledgerTermsAt(&ev_512.config, bills_policy.defaultKvBits(&ev_512.config), 512).?;
-    const open_room_512 = ev_512.breakdown.total_need_bytes -| ev_512.breakdown.weights_budget_bytes -| margin -| held_pts;
+    const open_room_512 = ev_512.breakdown.total_need_bytes -| ev_512.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
     try testing.expect(open_room_512 >= warm_512 +| terms_512.at(512));
 
     // Verify `ledgerDesiredBudget` does NOT double-count `heldPointsBill` (both at resolved concurrency and at max_concurrent=4).
@@ -979,7 +980,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const desired = bills_ledger.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
     const full_req = bills_ledger.ledgerRequestBeforeLoad(&ev_512.config, bills_ledger.ledgerWindow(&ev_512.config)).?;
     try testing.expectEqual(
-        ev_512.breakdown.weights_budget_bytes +| margin +| held_pts +| warm_512 +| conc *| full_req,
+        ev_512.breakdown.weights_budget_bytes +| margin +| held_pts +| host_oh +| warm_512 +| conc *| full_req,
         desired,
     );
     var cfg_4 = ev_512.config;
@@ -987,7 +988,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const held_pts_4 = bills_policy.heldPointsBill(&cfg_4);
     try testing.expect(held_pts_4 > held_pts);
     try testing.expectEqual(
-        ev_512.breakdown.weights_budget_bytes +| margin +| held_pts_4 +| warm_512 +| 4 *| full_req,
+        ev_512.breakdown.weights_budget_bytes +| margin +| held_pts_4 +| host_oh +| warm_512 +| 4 *| full_req,
         bills_ledger.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
     );
 
@@ -1005,9 +1006,9 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     try testing.expect(ev_2048.breakdown.resident);
     const warm_2048 = bills_policy.warmFloorChunkBytes(&ev_2048.config);
     try testing.expect(warm_2048 > warm_512);
-    try testing.expectEqual(margin +| held_pts +| warm_2048, ev_2048.breakdown.cooler_bytes);
+    try testing.expectEqual(margin +| held_pts +| host_oh +| warm_2048, ev_2048.breakdown.cooler_bytes);
     const terms_2048 = bills_ledger.ledgerTermsAt(&ev_2048.config, bills_policy.defaultKvBits(&ev_2048.config), 2048).?;
-    const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts;
+    const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
     try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
     try testing.expect(ev_2048.breakdown.total_need_bytes > ev_512.breakdown.total_need_bytes);
 }
@@ -1211,10 +1212,11 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
 
         const margin = bills_machine.billMarginBytes();
         const held_pts = bills_policy.heldPointsBill(&ev.config);
+        const host_oh = bills_policy.hostOverheadBytes(&ev.config);
         const warm_floor = bills_policy.warmFloorChunkBytes(&ev.config);
         const bounds = bills_ledger.chunkBoundsOf(&ev.config);
         const terms_min = bills_ledger.ledgerTermsAt(&ev.config, 6, bounds.min).?;
-        const open_room = budget -| ev.breakdown.weights_budget_bytes -| margin -| held_pts;
+        const open_room = budget -| ev.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
         try testing.expect(open_room >= warm_floor +| terms_min.at(200_000));
 
         const ArenaStub = struct {
@@ -1313,7 +1315,8 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
 
     const margin = bills_machine.billMarginBytes();
     const held_pts = bills_policy.heldPointsBill(&post_load_cfg);
-    const open_room = budget -| res_preload.breakdown.weights_budget_bytes -| margin -| held_pts;
+    const host_oh = bills_policy.hostOverheadBytes(&post_load_cfg);
+    const open_room = budget -| res_preload.breakdown.weights_budget_bytes -| margin -| held_pts -| host_oh;
 
     const ArenaStub = struct {
         cfg: *const ModelConfig,

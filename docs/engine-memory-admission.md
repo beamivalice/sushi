@@ -101,7 +101,7 @@ Supporting modules:
 - **SSD-first default**: RAM retention is off by default (`--prefix-cache-mem` enables it) and SSD tier is on (`--prefix-cache-disk`, default sized for `default_disk_sizing_entries = 32` entries at pinned context via `disk_placement.resolveDiskBudget`).
 - On static-ledger loads, `prefixCacheMemForLoad` leaves `--prefix-cache-mem` unclamped (as `ssd_idle_mem` under SSD-first), because parked RAM entries sit on the ledger's `.parked` line and admission evicts them as needed.
 - **Writer permit**: `kv_disk_writer.permitForRam = clamp(total_ram / 128, 128 MiB, 1 GiB)`; pageable host bytes outside the GPU ceiling, not billed by GPU admission.
-- **Held off-grid restore points** (`policy.heldPointsBill`): on archs with `holds_off_grid_points` (Qwen4 SSD-first), `max_concurrent * HELD_POINTS_PER_REQUEST + 1` points are billed on the static ledger's `.host` line (`0` on `dsv41`).
+- **Load host bill** (`policy.modelHostBill`): `heldPointsBill` (on archs with `holds_off_grid_points`, e.g. Qwen4 SSD-first `max_concurrent * HELD_POINTS_PER_REQUEST + 1` points) + `actualOrPlannedEngramHostBytes` (stamped actual CPU Engram/N-gram host bytes on `config.engram_host_bytes`, `0` when mmap-only/disabled, falling back to `arch_config.engramHostBytes` pre-load) + `hostOverheadBytes` (`256 MiB` base + `256 MiB` when `expert_streaming`), committed on the static ledger's `.host` line (`ledgerBesideLoadBytesFor` includes `hostOverheadBytes` without double-counting `admission.residentExtra`).
 
 <a id="bill-net"></a>
 ### Request bill net, phases, and regrow
@@ -128,7 +128,7 @@ Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills
 
 ### Open, chunk, and seal (`src/billing/static_bill.zig`, `src/model_load/cooler_lifecycle.zig`)
 
-1. **`static_bill.open(config, before)`**: trims temporary load-time Cooler pool buffers, reads `room = budgetFor(before) = ceilingNowStatic().planning() -| othersBytes(before)` (where `othersBytes` subtracts other models' `promisedActive`, surviving pre-load engine free pool, and active `transfer_bytes`), clamps `B = budgetWithin(room, config)` (`--memory-budget-gb`), records `open_mount_room` and `open_sole_arena`, and returns `B -| heldSince -| billMarginBytes -| heldPointsBill`.
+1. **`static_bill.open(config, before)`**: trims temporary load-time Cooler pool buffers and calls `malloc_zone_pressure_relief(null, 0)` on macOS, reads `room = budgetFor(before) = ceilingNowStatic().planning() -| othersBytes(before)` (where `othersBytes` subtracts other models' `promisedActive`, surviving pre-load engine free pool, and active `transfer_bytes`), clamps `B = budgetWithin(room, config)` (`--memory-budget-gb`), records `open_mount_room` and `open_sole_arena`, and returns `B -| heldSince -| billMarginBytes -| modelHostBill`.
 2. **Pre-plan gate & D97 probes**: `refuseStaticChunkBeforePlans` fails fast if zero-arena `b.min` cannot fit; `planRecord` loads cached `.plan.bin` or runs dry probes; `fixStaticPrefillChunk` chooses the chunk and sets `Ledger.terms`; `planLoad` mounts `ArenaHost` before warmup.
 3. **`static_bill.seal(config, before, arena)`**:
    - Commits all 8 `ModelBill` lines (`weights`, `slots`, `kv_slab`, `static`, `pipelines`, `arena`, `host`, `margin`) atomically via `bill.reserveOn(l)` or refuses with `ModelBillPastBudget`.
@@ -142,7 +142,7 @@ Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills
 - **`Reservation`**: `{ reach = terms.at(prompt + max_tokens), projection (ablation workspace if active), encode = arch_media.mediaBill(...), media = decoded f32 pixel bytes }`. `.state` reserves `reach + encode + projection`; `.media` reserves `media`.
 - **Single decision rule (`ledger.decide`)**:
   - `committed + need <= B` -> `.admit`.
-  - Fits after freeing `.parked` -> `.release_parked` (evicts arch parked seats / excess reserve, then RAM prefix-cache entries LRU-first with the waiting prompt last, protecting `protect_ids` held by live slots).
+  - Fits after freeing `.parked` -> `.release_parked` (evicts arch parked seats / excess reserve, then `VisionEmbCache` LRU entries, then RAM prefix-cache entries LRU-first with the waiting prompt last, protecting `protect_ids` held by live slots).
   - Fits after freeing `.parked + .state + .media` while `.state > 0` -> `.wait` (scheduler holds pending via `holdBillProtecting`).
   - Otherwise -> `.refuse` (connection-thread `static_bill.check` returns 400 naming `roomAfter(.running)`, maximum fitting context, and `fitting_max_tokens`).
 - **Inference-thread admission (`admitProtecting`)**: syncs `.parked`, evaluates `decide`, runs `releaseParked` + `postReleaseRefusal` if needed, reserves atomically (`reserveMany`), and checks `ledger.freeRamBelowNeed(free_ram, total)` as an **advisory warning only** (never refuses an in-budget request, since macOS compresses/swaps idle apps). Static-ledger loads never run the legacy evict-to-admit pass or unload other models during request admission.

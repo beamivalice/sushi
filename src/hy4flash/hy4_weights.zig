@@ -309,6 +309,7 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
     @import("../log.zig").info("[engram] {d} table(s): total={d:.2} GB RAM, row_cache={s}, config={s}, tune via --engram-cache-rows or WebUI Advanced\n", .{
         e.n, @as(f64, @floatFromInt(cache_bytes)) / 1e9, @import("../engram_store_types.zig").cacheLabel(&label, cap_rows, cache_bytes), @tagName(ctx.engram_source),
     });
+    if (ctx.engram_host_bytes) |out| out.* = cache_bytes;
 }
 
 pub fn freeEngram(

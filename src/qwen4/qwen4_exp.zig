@@ -448,6 +448,13 @@ pub const NgramTable = struct {
         return true;
     }
 
+    /// Actual host RAM bytes currently allocated by this table's `NgramRowCache` (0 when mmap-only or disabled).
+    pub fn hostBytes(self: *const NgramTable) u64 {
+        if (self.isMapped()) return 0;
+        const rc = self.row_cache orelse return 0;
+        return NgramRowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
+    }
+
     /// Widths `mx.quantize` packs and `dequantRow` unpacks.
     fn bitsSupported(bits: u32) bool {
         return ngram_header.bitsSupported(bits);

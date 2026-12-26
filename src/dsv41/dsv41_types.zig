@@ -1268,6 +1268,7 @@ pub const LoadCtx = struct {
     token_map: *[]u32,
     engram_pool: *?*engram.ReadPool,
     engram_policy: ?engram_store.HostPolicy = null,
+    engram_host_bytes: ?*u64 = null,
     dspark: *?DsparkW,
 
     pub fn engramPolicy(self: *const LoadCtx) engram_store.HostPolicy {
@@ -2121,6 +2122,7 @@ pub const Model = struct {
     engram_ahead: ?*engram.Prefetch = null,
     draft_engram_warm: ?*engram.Prefetch = null,
     engram_pool: ?*engram.ReadPool = null,
+    engram_host_bytes: u64 = 0,
     engram_ahead_used: u64 = 0,
     state_only_used: u64 = 0,
     lazy_head: bool = true,
@@ -2283,6 +2285,7 @@ pub const Model = struct {
             .hash = &self.hash,
             .token_map = &self.token_map,
             .engram_pool = &self.engram_pool,
+            .engram_host_bytes = &self.engram_host_bytes,
             .dspark = &self.dspark,
         };
     }

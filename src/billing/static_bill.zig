@@ -3,6 +3,7 @@
 //! context in closed form; and each request's admission and end, decided on the ledger's lines. A load is on it when
 //! its arch answers `ledgerTerms` (it plans) and it warms (its plans are built in the warm).
 const std = @import("std");
+const builtin = @import("builtin");
 const ledger = @import("ledger.zig");
 const bills = @import("root.zig");
 const bills_policy = @import("policy.zig");
@@ -32,6 +33,16 @@ const engine_call = @import("engine_call.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 pub const mb: u64 = 1 << 20;
+
+extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;
+
+/// Purges dead cached host `malloc` magazines back to macOS so load-time transient heap allocations
+/// do not sit in `ri_phys_footprint` after `static_bill.open` / `seal`.
+fn releaseHostMallocMagazines() void {
+    if (comptime builtin.os.tag == .macos) {
+        _ = malloc_zone_pressure_relief(null, 0);
+    }
+}
 
 /// The engine's counts at a load's start: what the load holds is what they gained since.
 pub const Before = struct {
@@ -173,6 +184,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
         mlx.engine.close();
         mlx.engine.trim();
     }
+    releaseHostMallocMagazines();
     const l = try std.heap.c_allocator.create(ledger.Ledger);
     l.* = .{};
     const room = budgetFor(b);
@@ -185,7 +197,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else
         log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
-    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills_policy.heldPointsBill(config);
+    return l.budget() -| held -| bills_machine.billMarginBytes() -| bills_policy.modelHostBill(config);
 }
 
 /// The load ends or fails: its ledger goes with it.
@@ -218,10 +230,11 @@ pub fn sealContextImpl(config: *const ModelConfig, room: u64, terms: ledger.Requ
 /// context (`--ctx-size`, the model's `ctx_size`, a pinned one) the lines no longer hold refuses the load by name, with
 /// the widest narrower chunk that holds it (`bills.chunkHoldingContext`, its arena measured dry from the plans).
 pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
+    releaseHostMallocMagazines();
     const l = config.static_ledger.?;
     var bill = b.modelBill();
-    // The restore points the SSD tier holds in RAM: a fixed budget, never released for an admission.
-    bill.host = bills_policy.heldPointsBill(config);
+    // Host RAM pinned by this load: SSD off-grid restore points + CPU Engram/N-gram host tables + host runtime overhead.
+    bill.host = bills_policy.modelHostBill(config);
     var why: ledger.Refusal = undefined;
     bill.reserveOn(l, &why) catch {
         log.err("[ledger] the model bill of {d} MB is past the budget of {d} MB ({t} refused at {d} MB committed)\n", .{ bill.sum() / mb, l.budget() / mb, why.line, why.committed / mb });
@@ -253,7 +266,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     if (ctx.source == .auto) config.pinned_context = ctx.tokens;
     l.context.store(fits, .release);
-    // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
+    // `bill.sum()` already includes `bill.host = bills_policy.modelHostBill(config)`.
     const floor = sealFloorBytes(config, l.budget(), bill.sum(), terms, ctx.tokens);
     l.sealFloor(bill.sum(), ctx.tokens, sc.window, floor);
     l.holdWhole(gpu_mem.activeBytes() -| b.active);
@@ -457,18 +470,26 @@ fn hotCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
     return total;
 }
 
-/// All parked state bytes a model holds on the static ledger: arch-owned parked state plus unpinned hot-cache RAM.
+/// Host-RAM bytes currently held in `entry.vision_encoder.emb_cache` (0 for text-only or empty cache).
+fn visionEmbCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
+    const ve = entry.vision_encoder orelse return 0;
+    return ve.emb_cache.total_bytes;
+}
+
+/// All parked state bytes a model holds on the static ledger: arch-owned parked state, unpinned hot-cache RAM,
+/// and live cached vision embeddings (`VisionEmbCache.total_bytes`).
 /// While a request holds `.state > 0`, queries `sched.parkedBesideLive` so single-row models (`!serves_rows` /
 /// `!serves_requests`) never double-count their live request's sole state onto `.parked`.
 pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
     const live = if (entry.config) |c| if (c.static_ledger) |l| l.of(.state) > 0 else false else false;
     const arch_parked = if (live) sched.parkedBesideLive(entry) else sched.parkedStateBytes(entry);
-    return arch_parked +| hotCacheParkedBytes(entry);
+    return arch_parked +| hotCacheParkedBytes(entry) +| visionEmbCacheParkedBytes(entry);
 }
 
-/// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then the RAM tier's sessions,
-/// each least recently used first with the waiting prompt's own last. What that covers stays. The SSD tier's held
-/// points are the load's fixed host line and stay too.
+/// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then cached vision
+/// embeddings (`VisionEmbCache`), then the RAM tier's sessions, each least recently used first with the
+/// waiting prompt's own last. What that covers stays. The SSD tier's held points are the load's fixed host
+/// line and stay too.
 fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
     const before = parkedBytes(entry);
     var left = ask.bytes;
@@ -482,6 +503,11 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
     });
     left = ask.bytes -| (before -| parkedBytes(entry));
     if (left == 0) return;
+    if (entry.vision_encoder) |ve| {
+        const freed = ve.emb_cache.evictBytes(left);
+        left -|= freed;
+        if (left == 0) return;
+    }
     if (entry.prefix_cache) |*hc| {
         if (hc.releaseSessions(left, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, ask.protect_ids, "admission") > 0) @import("../tensor.zig").engine.trim();
     }
@@ -545,9 +571,9 @@ pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids:
     if (want == 0) return .{};
     const config = donor.config orelse return .{};
     const l = config.static_ledger orelse return .{};
-    const has_backing = donor.handle != null or donor.prefix_cache != null;
+    const has_backing = donor.handle != null or donor.prefix_cache != null or donor.vision_encoder != null;
     if (has_backing) syncParked(donor);
-    if (has_backing and l.of(.state) > 0 and sched.parkedBesideLive(donor) == 0 and hotCacheParkedBytes(donor) == 0) {
+    if (has_backing and l.of(.state) > 0 and sched.parkedBesideLive(donor) == 0 and hotCacheParkedBytes(donor) == 0 and visionEmbCacheParkedBytes(donor) == 0) {
         const given = l.cede(want);
         if (given > 0) logDonorCede(donor.id, given, l);
         return .{ .given = given, .flushed = false };
@@ -669,7 +695,7 @@ pub fn requestEnded(slot: anytype) void {
         sched.parkedBesideLive(slot.model)
     else
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
-    const held = arch_parked +| hotCacheParkedBytes(slot.model);
+    const held = arch_parked +| hotCacheParkedBytes(slot.model) +| visionEmbCacheParkedBytes(slot.model);
     if (held > r.state() +| was) {
         if (@import("build_options").test_seams) over_park_alarms_for_test += 1;
         log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
@@ -678,7 +704,8 @@ pub fn requestEnded(slot: anytype) void {
     if (r.vision_attach > 0) l.releaseVisionAttach();
     const committed = l.snapshot().committed;
     l.publish();
-    log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB req={d}\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(), slot.request_id });
+    const metal_mb: u64 = if (comptime @import("build_options").host_tier) 0 else gpu_mem.metalAllocated().metal / mb;
+    log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB req={d}\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, metal_mb, metrics.getAppMemFootprintMb(), slot.request_id });
 }
 
 /// `/props` `memory.ledger` of a load on the ledger; null for any other.

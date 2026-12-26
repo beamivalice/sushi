@@ -396,6 +396,7 @@ pub const EngramCtx = struct {
     engram_pool: *?*engram_mod.ReadPool,
     engram_cache_rows: ?u64 = null,
     engram_source: engram_store_types.Source = .default,
+    engram_host_bytes: ?*u64 = null,
 };
 
 // ── hy4_moe types ──

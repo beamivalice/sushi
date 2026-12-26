@@ -2228,7 +2228,7 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
     // static_bill.open must have trimmed the dead 32 MiB free-pool buffer before measuring heldSince.
     try t.expectEqual(@as(u64, 0), mlx.engine.stats().pool_free);
     const budget = cfg.static_ledger.?.budget();
-    const expected_min_room = budget -| bills_machine.billMarginBytes() -| bills_policy.heldPointsBill(&cfg) -| 4 * MiB;
+    const expected_min_room = budget -| bills_machine.billMarginBytes() -| bills_policy.modelHostBill(&cfg) -| 4 * MiB;
     try t.expect(room >= expected_min_room);
 }
 

@@ -153,6 +153,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
     config.kv_offload_active = loaded.kv_offload_active;
     config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
+    if (loaded.engram_host_bytes) |bytes| config.engram_host_bytes = bytes;
     if (config_file.ofMut(config)) |c| {
         const lc = config_file.ofPtr(loaded).?;
         c.wide_arms = lc.wide_arms;
@@ -253,10 +254,14 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     );
 }
 
+pub fn engramHostBytes(config: *const Config) u64 {
+    return bill.engramHostPlanForConfig(config).totalBytes();
+}
+
 pub fn residentExtra(config: *const Config) u64 {
     const c = config_file.ofPtr(config) orelse return 0;
     const loop_bytes: u64 = if (config.loop.billedActive()) bill.loopResidentBytes(@max(c.loopResidentBytes(), config.loop.resident_bytes)) else 0;
-    return bill.engramHostPlanForConfig(config).totalBytes() +| loop_bytes;
+    return engramHostBytes(config) +| loop_bytes;
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
@@ -871,6 +876,7 @@ pub const billing_traits: traits.BillingTraits = traits.make(traits.BillingTrait
     .commit_bytes = bill.commitBytes,
     .cooler_pipeline_scope = coolerPipelineScope,
     .disk_token_bytes = bill.diskTokenBytes,
+    .engram_host_bytes = engramHostBytes,
     .ledger_terms = bill.ledgerTerms,
     .ledger_wide_chunk_max = bill.ledgerWideChunkMax,
     .load_ships_head = load.shipsHead,

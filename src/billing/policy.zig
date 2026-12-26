@@ -185,6 +185,31 @@ pub fn heldPointsBill(config: *const model_mod.ModelConfig) u64 {
     return if (budget == 0) 0 else budget +| heldPointBytes(config);
 }
 
+/// Deterministic baseline host-RAM overhead for a static-ledger model (plan envelopes, tokenizer/BPE tables,
+/// runtime metadata, ObjC/Metal host structs; plus expert-stream index/LRU host metadata when streaming).
+/// Priced identically in both pre-load (`ledgerBesideLoadBytesFor`) and post-load (`modelHostBill`) so
+/// `budget.zig` and `static_bill.open`/`seal` stay strictly 1:1.
+pub const HOST_OVERHEAD_BASE_BYTES: u64 = 256 << 20;
+pub const HOST_OVERHEAD_STREAMING_BYTES: u64 = 256 << 20;
+
+pub fn hostOverheadBytes(config: *const model_mod.ModelConfig) u64 {
+    return HOST_OVERHEAD_BASE_BYTES +| (if (config.expert_streaming) HOST_OVERHEAD_STREAMING_BYTES else 0);
+}
+
+/// Pure CPU host-RAM bytes held by Engram / N-gram tables: actual allocated bytes once stamped at load
+/// (`config.engram_host_bytes`, 0 when mmap-only or disabled), falling back to the arch's planned estimate
+/// (`arch_config.engramHostBytes`) before load.
+pub fn actualOrPlannedEngramHostBytes(config: *const model_mod.ModelConfig) u64 {
+    return config.engram_host_bytes orelse arch_config.engramHostBytes(config);
+}
+
+/// Complete host-RAM line (`Line.host`) committed on a static-ledger load: SSD off-grid restore points
+/// (`heldPointsBill`) + CPU Engram/N-gram host tables (`actualOrPlannedEngramHostBytes`) + deterministic
+/// host runtime overhead (`hostOverheadBytes`).
+pub fn modelHostBill(config: *const model_mod.ModelConfig) u64 {
+    return heldPointsBill(config) +| actualOrPlannedEngramHostBytes(config) +| hostOverheadBytes(config);
+}
+
 /// PURE: the boot line for a requested hot prefix cache that did not engage, naming the cause that applies.
 pub fn hotCacheDisabledLine(buf: []u8, ram_enabled: bool, disk_on: bool, full_attention: bool) []const u8 {
     const text = if (!ram_enabled and !disk_on)

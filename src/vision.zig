@@ -53,10 +53,27 @@ pub const VisionEncoder = struct {
         ledger_reserved: bool = false,
     };
 
+    fn embCacheBudget(config: *const ModelConfig) u64 {
+        if (!config.visionEnabled()) return 0;
+        const total_ram = @import("status.zig").getTotalMemBytes();
+        const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
+            config.expert_memory_budget_tenths
+        else
+            config.overrides.memory_budget_tenths;
+        var model_budget: u64 = if (tenths > 0) (@as(u64, tenths) * (1 << 30)) / 10 else 0;
+        if (config.static_ledger) |l| {
+            const lb = l.budget();
+            if (lb > 0 and lb < std.math.maxInt(u64)) {
+                model_budget = if (model_budget > 0) @min(model_budget, lb) else lb;
+            }
+        }
+        return vision_emb_cache.budgetBytesFor(total_ram, true, model_budget);
+    }
+
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !VisionEncoder {
         const tower = try arch_media.Tower.init(allocator, config, weights);
         const s = tower.ownStream() orelse mlx.engine.stream();
-        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        const budget = embCacheBudget(&config);
         return .{
             .allocator = allocator,
             .s = s,
@@ -86,7 +103,7 @@ pub const VisionEncoder = struct {
             .config = config,
             .attach_bytes = attach_bytes,
         };
-        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        const budget = embCacheBudget(&config);
         return .{
             .allocator = allocator,
             .s = mlx.engine.stream(),
