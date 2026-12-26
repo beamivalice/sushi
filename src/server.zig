@@ -768,7 +768,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
         }
     }
     const tp_mod = @import("tp_types.zig");
-    if (tp_mod.isFollower() or tp_mod.isReconnecting() or tp_mod.isLost()) tp_mod.cancelLink();
+    if (tp_mod.isFollower() or tp_mod.phase().needsShutdownCancel() or tp_mod.isLost()) tp_mod.cancelLink();
     if (server_state.shared().global_scheduler) |sch| sch.beginShutdown();
     // The embedded client may still send after the shutdown: it ends before the drain counts the connections.
     if (listener.*) |*l| {
@@ -3259,16 +3259,16 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
     try t.expect(std.mem.startsWith(u8, leaving_resp, "HTTP/1.1 200 OK\r\n"));
     try t.expect(std.mem.indexOf(u8, leaving_resp, "{\"status\":\"ok\"}") != null);
 
-    // While reconnecting (even when `lost_flag` is cleared during teardown/retry), `/health` MUST stay 503.
+    // While reconnecting (even after teardown cleared `size`), `/health` MUST stay 503.
     tp.deinit();
-    tp.shared().reconnecting.store(true, .release);
+    tp.shared().phase.store(.reconnecting_transport, .release);
     const reconnecting_resp = try probeHealth(t.allocator, t.io);
     defer t.allocator.free(reconnecting_resp);
     try t.expect(std.mem.startsWith(u8, reconnecting_resp, "HTTP/1.1 503 Service Unavailable\r\n"));
     try t.expect(std.mem.indexOf(u8, reconnecting_resp, "{\"status\":\"error\",\"reason\":\"tp_lost\"}") != null);
 
-    // Once reconnect succeeds (`reconnecting == false`, `isLost() == false`), `/health` returns 200 OK.
-    tp.shared().reconnecting.store(false, .release);
+    // Once reconnect finishes (`phase == .active`), `/health` returns 200 OK.
+    tp.shared().phase.store(.active, .release);
     const ok_resp = try probeHealth(t.allocator, t.io);
     defer t.allocator.free(ok_resp);
     try t.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200 OK\r\n"));

@@ -2108,6 +2108,9 @@ fn decodeMediaDtype(raw: u32) error{Dsv41InvalidTpPayload}!struct { dt: mlx.mlx_
 fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     const gpa = m.gpa;
+    const was_suppressed = tp.leadSuppressed();
+    tp.setSuppressLead(true);
+    defer tp.setSuppressLead(was_suppressed);
     var req_map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty;
     defer {
         var it = req_map.valueIterator();
@@ -2135,6 +2138,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     gpa.destroy(rp.*);
                 }
                 req_map.clearRetainingCapacity();
+                if (m.kv_offload) |rt| rt.resetAllSlots();
                 dsv41_state.stateOf(self).?.reset();
                 try self.resetTrunk();
             },

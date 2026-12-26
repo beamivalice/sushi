@@ -15,6 +15,7 @@ const sampler = @import("../sampler.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const kind = @import("../spec_kind.zig");
 const kld_abi = @import("../kld_abi.zig");
+const tp_contract = @import("../tp/contract.zig");
 const unit_call = @import("../unit_call.zig");
 
 const cfg_mod = @import("mistral5_config.zig");
@@ -154,11 +155,13 @@ pub const Sigs = struct {
     pub const tpLeadAbortVerify = fn (*const ModelOpaque, *Request) anyerror!void;
     pub const tpLeadBeginGroupVerify = fn (*const ModelOpaque, *Request, []const u32) anyerror!void;
     pub const tpLeadForwardPrefillGroups = fn (*const ModelOpaque, []const Group, []const usize, []const bool, []const u32) anyerror!void;
-    pub const tpOnSnapLean = fn (u64) void;
+    pub const tpOnSnapLean = fn (tp_contract.EpochedSnapId) void;
     pub const tpReqIdOf = fn (*const ModelOpaque, *const Request) u64;
     pub const tpLeadSnapTakeWithPeerGdp = fn (*const ModelOpaque, *Request, usize, bool, bool) anyerror!SnapTakeResult;
     pub const tpSnapHooks = fn () *const trunk.SSMCheckpoint.TpSnapHooks;
-    pub const tpLeadSnapRestore = fn (*Request, u64, u64) anyerror!void;
+    pub const tpCanRestoreSnap = fn (tp_contract.EpochedSnapId, tp_contract.EpochedSnapId) bool;
+    pub const tpLeadSnapRestore = fn (*Request, tp_contract.EpochedSnapId, tp_contract.EpochedSnapId) anyerror!void;
+    pub const tpResetSnaps = fn () void;
     pub const tpLeadDiskRestore = fn (*Request, usize, []u8) anyerror!void;
 
     // Calibration / KLD
@@ -483,9 +486,9 @@ pub fn tpLeadBeginGroupVerify(m: *const ModelOpaque, r: *Request, ids: []const u
 pub fn tpLeadForwardPrefillGroups(m: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
     return call("tpLeadForwardPrefillGroups", .{ m, groups, goals, resets, ids });
 }
-pub fn tpOnSnapLean(id: u64) void {
+pub fn tpOnSnapLean(snap: tp_contract.EpochedSnapId) void {
     if (@import("build_options").host_tier) return;
-    return call("tpOnSnapLean", .{id});
+    return call("tpOnSnapLean", .{snap});
 }
 pub fn tpReqIdOf(m: *const ModelOpaque, r: *const Request) u64 {
     return call("tpReqIdOf", .{ m, r });
@@ -496,8 +499,16 @@ pub fn tpLeadSnapTakeWithPeerGdp(m: *const ModelOpaque, r: *Request, pos: usize,
 pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
     return call("tpSnapHooks", .{});
 }
-pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
-    return call("tpLeadSnapRestore", .{ r, cp_snap_id, rows_snap_id });
+pub fn tpCanRestoreSnap(cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) bool {
+    if (@import("build_options").host_tier) return false;
+    return call("tpCanRestoreSnap", .{ cp_snap, rows_snap });
+}
+pub fn tpLeadSnapRestore(r: *Request, cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) anyerror!void {
+    return call("tpLeadSnapRestore", .{ r, cp_snap, rows_snap });
+}
+pub fn tpResetSnaps() void {
+    if (@import("build_options").host_tier) return;
+    call("tpResetSnaps", .{});
 }
 pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
     return call("tpLeadDiskRestore", .{ r, pos, peer_gdp });

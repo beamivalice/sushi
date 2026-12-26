@@ -108,6 +108,8 @@ test {
     _ = @import("internal_mode_test.zig");
     _ = @import("cache_transfer_test.zig");
     _ = @import("tp/jaccl_test.zig");
+    _ = @import("tp/contract.zig");
+    _ = @import("tp/snap_mirror.zig");
     _ = @import("tp/k_grain_offset.zig");
     _ = @import("tp/slice_plan.zig");
     _ = @import("tp/rpc.zig");

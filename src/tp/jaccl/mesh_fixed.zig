@@ -2,6 +2,7 @@
 const std = @import("std");
 const log = @import("../../log.zig");
 const rpc = @import("../rpc.zig");
+const contract = @import("../contract.zig");
 const common = @import("common.zig");
 const reduce = @import("reduce.zig");
 const transport = @import("transport.zig");
@@ -251,11 +252,12 @@ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHo
 
 /// Fixed payload buckets for zero-credit BF16 sums (TP2 and TP4).
 /// Apple macOS TB5 `librdma` caps QPs at 3 per PD (1 base mesh QP + 2 fixed QPs), so two buckets
-/// cover 100% of standard decode/verify widths (`rows = 1` exact at 10 KiB; `rows = 2..6` in 60 KiB)
+/// cover 100% of single-row decode (`Bucket 0 = 16 KiB`: DS4.1 10,240 B, Mistral-5 Nano 7,680 B,
+/// Mistral-5 Flash fused `[5632 || 1536]` 14,336 B) and multi-row verify widths (`Bucket 1 = 60 KiB`)
 /// in a single zero-credit RTT with exact `recv_len == send_len`.
 pub const fixed_sum_bucket_bytes = [_]usize{
-    10240, // r = 1 (exact 1 row)
-    61440, // r = 2..6 (exact 6 rows, covers all standard DSpark verify widths)
+    16384, // 16 KiB: T=1 for DS4.1 (10,240 B) and Mistral-5 Nano/Flash (7,680 / 14,336 B)
+    61440, // 60 KiB: multi-row verify widths (DS4.1 r=2..6, Mistral-5 Nano r=2..8)
 };
 
 comptime {
@@ -264,9 +266,12 @@ comptime {
         std.debug.assert(cap > 0 and (cap & 1) == 0 and cap <= MAX_BUFFER_SIZE);
         if (idx > 0) std.debug.assert(cap > fixed_sum_bucket_bytes[idx - 1]);
     }
+    contract.WireGeometry.bf16Row(5120).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("DS4.1 T=1 row exceeds Bucket 0");
+    contract.WireGeometry.bf16Row(3840).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("Mistral-5 Nano T=1 fused row exceeds Bucket 0");
+    contract.WireGeometry.bf16Row(7168).validateBucket0(fixed_sum_bucket_bytes[0]) catch @compileError("Mistral-5 Flash T=1 fused row exceeds Bucket 0");
 }
 
-/// One BF16 hidden row (5,120 elements): smallest fixed-sum bucket.
+/// Smallest zero-credit fixed-sum bucket (`16 KiB`).
 pub const fixed_sum_bytes = fixed_sum_bucket_bytes[0];
 
 pub fn fixedBucketIndex(total_bytes: usize) ?usize {
@@ -560,6 +565,6 @@ pub fn gatherFixed(
 /// Sends with no readiness credit: each peer keeps two receives posted, and a slot is re-posted after its
 /// reduction and before this rank's next send, which is what lets a peer advance one more sum.
 pub fn sumFourFixed(peers: []const FixedPeer, rank: usize, tx: *SharedBuffer, input: []const u8, out: [*]u8) !void {
-    std.debug.assert(input.len == fixed_sum_bytes);
+    std.debug.assert(input.len > 0 and (input.len & 1) == 0 and input.len <= fixed_sum_bytes);
     return sumFixed(peers, rank, fixed_sum_bytes, tx, 0, 0, null, null, input, out);
 }

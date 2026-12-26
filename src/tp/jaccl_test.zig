@@ -955,12 +955,12 @@ test "jaccl: fixed TP4 receives tolerate peers one sum ahead without credits" {
         rank: usize,
 
         pub fn postRecvBytes(self: *@This(), slot: usize, bytes: usize) !void {
-            if (self.posted == 2 or bytes != 10240) return error.InvalidReceive;
+            if (self.posted == 2 or bytes != fixed_sum_bytes) return error.InvalidReceive;
             self.rq[(self.rq_head + self.posted) % 2] = slot;
             self.posted += 1;
         }
         pub fn postSendBytes(self: *@This(), tx: *const SharedBuffer, bytes: usize, _: u64) !void {
-            if (bytes != 10240 or self.pending_sends != 0) return error.InvalidSend;
+            if (bytes != fixed_sum_bytes or self.pending_sends != 0) return error.InvalidSend;
             try std.testing.expectEqual(f32ToBf16(@floatFromInt(self.sent)), std.mem.bytesToValue(u16, tx.data[0..2]));
             self.pending_sends = 1;
             self.sent += 1;
@@ -989,8 +989,8 @@ test "jaccl: fixed TP4 receives tolerate peers one sum ahead without credits" {
             return item;
         }
     };
-    var rx: [4][2][10240]u8 align(16) = undefined;
-    var buf: [10240]u8 align(16) = undefined;
+    var rx: [4][2][fixed_sum_bytes]u8 align(16) = undefined;
+    var buf: [fixed_sum_bytes]u8 align(16) = undefined;
     var tx = SharedBuffer{ .data = &buf, .num_bytes = buf.len };
     var peers: [4]Peer = undefined;
     var fixed_peers: [4]FixedPeer = undefined;
@@ -1101,13 +1101,17 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
     }
 }
 
-test "jaccl: fixedBucketIndex maps 1..6 BF16 rows onto zero-credit buckets and rejects invalid sizes" {
+test "jaccl: fixedBucketIndex maps T=1 (<=16 KiB) and multi-row (<=60 KiB) BF16 payloads and rejects invalid sizes" {
     const t = std.testing;
     try t.expectEqual(@as(?usize, null), fixedBucketIndex(0));
     try t.expectEqual(@as(?usize, null), fixedBucketIndex(3));
-    try t.expectEqual(@as(?usize, null), fixedBucketIndex(10241));
+    try t.expectEqual(@as(?usize, null), fixedBucketIndex(16385));
     try t.expectEqual(@as(?usize, 0), fixedBucketIndex(2));
-    try t.expectEqual(@as(?usize, 0), fixedBucketIndex(10240));
+    try t.expectEqual(@as(?usize, 0), fixedBucketIndex(7680)); // Mistral-5 Nano T=1 fused
+    try t.expectEqual(@as(?usize, 0), fixedBucketIndex(10240)); // DS4.1 T=1
+    try t.expectEqual(@as(?usize, 0), fixedBucketIndex(14336)); // Mistral-5 Flash T=1 fused
+    try t.expectEqual(@as(?usize, 0), fixedBucketIndex(16384)); // Bucket 0 exact ceiling
+    try t.expectEqual(@as(?usize, 1), fixedBucketIndex(16386));
     try t.expectEqual(@as(?usize, 1), fixedBucketIndex(20480));
     try t.expectEqual(@as(?usize, 1), fixedBucketIndex(30720));
     try t.expectEqual(@as(?usize, 1), fixedBucketIndex(40960));

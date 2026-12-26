@@ -6773,7 +6773,7 @@ test "static TP follower reconnects within window, falls back on timeout, and re
         fn reconnect(_: std.mem.Allocator, window_ms: u64) anyerror!void {
             reconnect_calls += 1;
             last_window_ms = window_ms;
-            tp.shared().lost_flag.store(false, .release);
+            tp.shared().phase.store(.active, .release);
         }
     };
     RecoverCase.follow_calls = 0;
@@ -6871,8 +6871,7 @@ test "static TP leader handleStaticTpLossWith reconnects, resets state, or falls
         var fatal_calls: std.atomic.Value(u32) = .init(0);
         fn okReconnect(_: std.mem.Allocator, _: u64) anyerror!void {
             reconnect_calls += 1;
-            tp.shared().reconnecting.store(true, .seq_cst);
-            tp.shared().lost_flag.store(false, .seq_cst);
+            tp.shared().phase.store(.reconnecting_reset_cache, .seq_cst);
         }
         fn failReconnect(_: std.mem.Allocator, _: u64) anyerror!void {
             reconnect_calls += 1;

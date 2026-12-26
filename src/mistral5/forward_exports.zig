@@ -10,6 +10,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const sampler = @import("../sampler.zig");
 const kld_abi = @import("../kld_abi.zig");
+const tp_contract = @import("../tp/contract.zig");
 const unit_call = @import("../unit_call.zig");
 
 const cfg_mod = @import("mistral5_config.zig");
@@ -324,8 +325,8 @@ pub const fns = struct {
     pub fn tpLeadForwardPrefillGroups(op: *const ModelOpaque, groups: []const Group, goals: []const usize, resets: []const bool, ids: []const u32) anyerror!void {
         return m5_tp.leadForwardPrefillGroups(asModelConst(op), groups, goals, resets, ids);
     }
-    pub fn tpOnSnapLean(id: u64) void {
-        m5_tp.onSnapLean(id);
+    pub fn tpOnSnapLean(snap: tp_contract.EpochedSnapId) void {
+        m5_tp.onSnapLean(snap);
     }
     pub fn tpReqIdOf(op: *const ModelOpaque, r: *const Request) u64 {
         return m5_tp.reqIdOf(asModelConst(op), r);
@@ -336,8 +337,14 @@ pub const fns = struct {
     pub fn tpSnapHooks() *const trunk.SSMCheckpoint.TpSnapHooks {
         return &m5_tp.snap_hooks;
     }
-    pub fn tpLeadSnapRestore(r: *Request, cp_snap_id: u64, rows_snap_id: u64) anyerror!void {
-        return m5_tp.leadSnapRestore(r, cp_snap_id, rows_snap_id);
+    pub fn tpCanRestoreSnap(cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) bool {
+        return m5_tp.canRestoreSnap(cp_snap, rows_snap);
+    }
+    pub fn tpLeadSnapRestore(r: *Request, cp_snap: tp_contract.EpochedSnapId, rows_snap: tp_contract.EpochedSnapId) anyerror!void {
+        return m5_tp.leadSnapRestore(r, cp_snap, rows_snap);
+    }
+    pub fn tpResetSnaps() void {
+        m5_tp.resetSnaps();
     }
     pub fn tpLeadDiskRestore(r: *Request, pos: usize, peer_gdp: []u8) anyerror!void {
         return m5_tp.leadDiskRestore(r, pos, peer_gdp);
