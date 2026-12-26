@@ -67,5 +67,5 @@ verify_qmm.vqmm_mixed_plain_engaged
 verify_qmm.mtp_coarse_nax_engaged
 
 # Monotonic PID-scoped temp-filename counters (unique per PID + atomic sequence; never compared across units)
-expert_stream.bias_auto.tmp_seq
+expert_bias.bias_auto.tmp_seq
 core.shard.atomic_tmp_seq
