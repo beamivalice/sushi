@@ -9,6 +9,7 @@ const Arr = api.Arr;
 const nax_gate = @import("../nax_gate.zig");
 const nax_msl = @import("hy4_absorb_nax_msl.zig");
 const kcfg = @import("hy4_row.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 
 /// `out[h, n] = Σ_k q[h, k] · W[h·ROWS + k, n]`: `q` [H, NOPE] f32, `W` = kv_b [H·ROWS, LAT] BF16. `gemv_t`'s tile: NSG
 /// simdgroups of 8 x 4 lanes, 4 inputs by 4 outputs a thread, NSG · 16 outputs a threadgroup.
@@ -39,13 +40,20 @@ fn getKernel(slot: *?api.Kernel, name: []const u8, inputs: []const []const u8, s
 
 /// The geometry of one layer's `kv_b` [heads · (nope + v), latent].
 pub const Geometry = @import("hy4_forward_types.zig").AbsorbGeometry;
-pub const max_rows: c_int = 8;
+pub const max_rows: c_int = kernel_contracts.Absorb.max_rows;
 pub const joined_max_rows: c_int = @import("sushi_trellis").project_rows.NAX_ROWS_MAX;
 
 fn appliesCap(s: api.Stream, kv_b: Arr, g: Geometry, rows: c_int, cap: c_int) bool {
-    return rows >= 1 and rows <= cap and api.streamIsGpu(s) and api.dtype(kv_b) == .bfloat16 and
-        g.nope < 8192 and @rem(g.nope, 32) == 0 and @rem(g.latent, gemvTSimdgroups(g.latent) * 16) == 0 and
-        g.latent > 64 and @rem(g.latent, 128) == 0 and g.v < 4096 and @rem(g.v, 16) == 0 and g.latent < 16 * g.v;
+    return api.streamIsGpu(s) and api.dtype(kv_b) == .bfloat16 and
+        kernel_contracts.Absorb.fits(.{
+            .heads = g.heads,
+            .nope = g.nope,
+            .v = g.v,
+            .latent = g.latent,
+            .rows = rows,
+            .max_rows_cap = cap,
+            .mode = .gemv,
+        });
 }
 
 /// Whether the products run here: one to `max_rows` rows, a BF16 `kv_b`, a GPU stream, and shapes on the tiles MLX picks for them
@@ -62,7 +70,7 @@ pub fn appliesJoined(s: api.Stream, kv_b: Arr, g: Geometry, rows: c_int) bool {
 
 /// The simdgroups a `gemv_t` threadgroup spans for `out` outputs (MLX's `bn`).
 fn gemvTSimdgroups(out: c_int) c_int {
-    return if (out >= 2048) 16 else if (out >= 512) 4 else 2;
+    return kernel_contracts.Absorb.gemvTSimdgroups(out);
 }
 
 const Key = struct { g: Geometry, rows: c_int, qs: c_int, out_cols: c_int, groups_x: c_int, simdgroups: c_int, gated: bool = false, row_major: bool = false };
@@ -161,10 +169,15 @@ pub fn valueOutGated(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gate: Ar
 /// Whether the wide-span absorb kernels serve a span of `rows` rows: BF16 `kv_b`,
 /// wider than the decode/verify GEMV cap, and dimensions aligned to the BM=64/BN=64/BK=16 tiles.
 pub fn wideSgApplies(s: api.Stream, kv_b: Arr, g: Geometry, rows: c_int) bool {
-    return rows > max_rows and api.streamIsGpu(s) and api.dtype(kv_b) == .bfloat16 and
-        g.heads > 0 and g.nope > 0 and @rem(g.nope, 16) == 0 and
-        g.latent > 0 and @rem(g.latent, 64) == 0 and
-        g.v > 0 and @rem(g.v, 64) == 0;
+    return api.streamIsGpu(s) and api.dtype(kv_b) == .bfloat16 and
+        kernel_contracts.Absorb.fits(.{
+            .heads = g.heads,
+            .nope = g.nope,
+            .v = g.v,
+            .latent = g.latent,
+            .rows = rows,
+            .mode = .wide_sg,
+        });
 }
 
 /// Whether `valueOutWideSgGated` / `valueOutWideSgGatedInto` serves `u_lat`, `kv_b`, `gate`, and optional `dst`.
@@ -186,11 +199,21 @@ pub fn wideSgGatedApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gat
 
 /// Whether `valueOutWideSgPreparedInto` serves `u_lat`, `kv_b`, `gate`, `suh`, and `dst` (f16, 128-wide Hadamard).
 pub fn wideSgPreparedIntoApplies(s: api.Stream, u_lat: Arr, kv_b: Arr, g: Geometry, gate: Arr, suh: Arr, dst: Arr) bool {
-    if (!api.isStream(s) or @rem(g.v, 128) != 0) return false;
+    if (!api.isStream(s)) return false;
     const us = api.getShape(u_lat);
     const gs = api.getShape(gate);
     const gd = api.dtype(gate);
-    if (us.len != 3 or us[0] != g.heads or us[2] != g.latent or !wideSgApplies(s, kv_b, g, us[1])) return false;
+    if (us.len != 3 or us[0] != g.heads or us[2] != g.latent) return false;
+    if (!api.streamIsGpu(s) or api.dtype(kv_b) != .bfloat16) return false;
+    if (!kernel_contracts.Absorb.fits(.{
+        .heads = g.heads,
+        .nope = g.nope,
+        .v = g.v,
+        .latent = g.latent,
+        .rows = us[1],
+        .mode = .wide_sg,
+        .prepared_into = true,
+    })) return false;
     if (api.dtype(u_lat) != .float32) return false;
     if (gs.len != 2 or gs[0] != us[1] or gs[1] != g.heads * g.v or (gd != .bfloat16 and gd != .float32)) return false;
     const ds = api.getShape(dst);
@@ -220,8 +243,14 @@ fn useNax(g: Geometry, rows: c_int) bool {
 }
 
 fn naxAvailable(g: Geometry) bool {
-    return nax_absorb_on and @rem(g.nope, 32) == 0 and
-        @rem(g.latent, 128) == 0 and @rem(g.v, 128) == 0 and nax_gate.verifyQmmNaxAvailable();
+    return nax_absorb_on and
+        kernel_contracts.Absorb.fits(.{
+            .heads = g.heads,
+            .nope = g.nope,
+            .v = g.v,
+            .latent = g.latent,
+            .mode = .nax,
+        }) and nax_gate.verifyQmmNaxAvailable();
 }
 
 var nax_kernels: [4]?api.Kernel = @splat(null);

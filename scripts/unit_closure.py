@@ -1219,8 +1219,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 75,
-        "target_note": "<= 75 files (zero-host MSL + kernel_contracts + trellis/sources)",
+        "max_files": 76,
+        "target_note": "<= 76 files (zero-host MSL + kernel_contracts + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",

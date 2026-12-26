@@ -1,6 +1,7 @@
 //! Hy4Flash precompiled custom kernels catalog (`sushi.metallib`).
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 const trellis_sources = if (custom.is_codegen) @import("sushi_trellis_sources") else struct {};
 const sparse = if (custom.is_codegen) @import("../kernels/msl/sparse.zig") else struct {};
 const msl = if (custom.is_codegen) @import("msl.zig") else struct {};
@@ -32,12 +33,7 @@ const f32_bf16: []const Dtype = &.{ .float32, .bfloat16 };
 const bool_f32: []const Dtype = &.{ .bool_, .float32 };
 const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
 
-fn hcMixFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const tg = findIntTarg(targs, "TG") orelse return false;
-    const r = findIntTarg(targs, "R") orelse return false;
-    const m = findIntTarg(targs, "M") orelse return false;
-    return tg >= 32 and tg <= 1024 and @rem(tg, 32) == 0 and r * m <= tg;
-}
+const hcMixFcFilter = kernel_contracts.HcMixNorm.identityMixFcFilterFn(custom.RuntimeTarg);
 
 fn idxSlot(n: []const u8) InputSlot {
     return .{ .name = n, .ty = .{ .fixed = .uint32 }, .allow_i32_as_u32 = true };
@@ -223,6 +219,16 @@ fn hcSpec(comptime f: HcForm, comptime wide: bool) KernelSpec {
         .expand_parts => &.{ .{ .name = "OSPLIT", .kind = .fc_int }, .{ .name = "OEPS", .kind = .fc_int } },
     };
 
+    const contract_form: kernel_contracts.HcMixNorm.Form = switch (f) {
+        .plain => .plain,
+        .expand => .expand,
+        .back => .back,
+        .back_inner => .back_inner,
+        .expand_norm => .expand_norm,
+        .expand_parts => .expand_parts,
+        .expand_rows => .expand_rows,
+    };
+
     return .{
         .name = name,
         .header = if (custom.is_codegen and (f == .expand_parts or f == .back_inner)) trellis_sources.project_rows_source.ROWS_HELPERS else "",
@@ -230,6 +236,7 @@ fn hcSpec(comptime f: HcForm, comptime wide: bool) KernelSpec {
         .inputs = ins,
         .outputs = outs,
         .params = base_params ++ dt_params ++ ctr_params ++ extra_params,
+        .fc_filter = kernel_contracts.HcMixNorm.fcFilterFn(custom.RuntimeTarg, contract_form, wide),
     };
 }
 
@@ -300,10 +307,11 @@ fn engramDeltaInputs(comptime nc: usize) []const InputSlot {
 }
 
 // Both implementations have the same buffers and function constants.
-fn absorbNax(comptime sg: KernelSpec, comptime name: []const u8, comptime body: []const u8) KernelSpec {
+fn absorbNax(comptime sg: KernelSpec, comptime name: []const u8, comptime body: []const u8, comptime kind: kernel_contracts.Absorb.FcKind) KernelSpec {
     var spec = sg;
     spec.name = name;
     spec.nax = true;
+    spec.fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, kind);
     if (custom.is_codegen) {
         spec.header = if (sg.header.len == 0) absorb_nax.header else absorb_nax.gated_header;
         spec.source = @field(absorb_nax, body);
@@ -324,6 +332,7 @@ const absorb_q_sg: KernelSpec = .{
         .{ .name = "NOPE", .kind = .fc_int },
         .{ .name = "LAT", .kind = .fc_int },
     },
+    .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .sg_q),
 };
 
 const absorb_v_sg: KernelSpec = .{
@@ -340,6 +349,7 @@ const absorb_v_sg: KernelSpec = .{
         .{ .name = "VDIM", .kind = .fc_int },
         .{ .name = "LAT", .kind = .fc_int },
     },
+    .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .sg_v),
 };
 
 const absorb_gated_sg: KernelSpec = .{
@@ -362,6 +372,7 @@ const absorb_gated_sg: KernelSpec = .{
         .{ .name = "VDIM", .kind = .fc_int },
         .{ .name = "LAT", .kind = .fc_int },
     },
+    .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .sg_gated),
 };
 
 const absorb_prepared_sg: KernelSpec = .{
@@ -384,6 +395,7 @@ const absorb_prepared_sg: KernelSpec = .{
         .{ .name = "VDIM", .kind = .fc_int },
         .{ .name = "LAT", .kind = .fc_int },
     },
+    .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .sg_prepared),
 };
 
 const joined = @import("hy4_joined_msl.zig");
@@ -677,6 +689,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "ROW_MAJOR", .kind = .fc_bool },
         },
+        .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .gemv_q),
     },
     .{
         .name = "sushi_hy4_absorb_v",
@@ -699,6 +712,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "ROW_MAJOR", .kind = .ignored },
         },
+        .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .gemv_v),
     },
     .{
         .name = "sushi_hy4_absorb_v_gated",
@@ -724,15 +738,16 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "ROW_MAJOR", .kind = .ignored },
         },
+        .fc_filter = kernel_contracts.Absorb.fcFilterFn(custom.RuntimeTarg, .gemv_v),
     },
     absorb_q_sg,
-    absorbNax(absorb_q_sg, "sushi_hy4_absorb_q_nax", "q"),
+    absorbNax(absorb_q_sg, "sushi_hy4_absorb_q_nax", "q", .nax_q),
     absorb_v_sg,
-    absorbNax(absorb_v_sg, "sushi_hy4_absorb_v_nax", "v"),
+    absorbNax(absorb_v_sg, "sushi_hy4_absorb_v_nax", "v", .nax_v),
     absorb_gated_sg,
-    absorbNax(absorb_gated_sg, "sushi_hy4_absorb_v_nax_gated", "gated"),
+    absorbNax(absorb_gated_sg, "sushi_hy4_absorb_v_nax_gated", "gated", .nax_gated),
     absorb_prepared_sg,
-    absorbNax(absorb_prepared_sg, "sushi_hy4_absorb_v_nax_prepared_into", "prepared"),
+    absorbNax(absorb_prepared_sg, "sushi_hy4_absorb_v_nax_prepared_into", "prepared", .nax_prepared),
 
     // ── hy4_engram_gate ─────────────────────────────────────────────────────────
     .{
@@ -846,6 +861,7 @@ const base_specs: []const KernelSpec = &.{
         },
         .outputs = &.{ .{ .name = "out", .ty = .{ .fixed = .int8 } }, .{ .name = "out_s", .ty = .{ .fixed = .float32 } } },
         .params = &.{.{ .name = "DIM", .kind = .fc_int }},
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .swiglu_finish_prepare_i8),
     },
     .{
         .name = "sushi_hy4_recall_groups",
@@ -883,6 +899,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "TG", .kind = .io_dtype, .dtypes = f32_bf16 },
             .{ .name = "V", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .gated),
     },
     .{
         .name = "sushi_hy4_gated_into",
@@ -899,6 +916,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "OT", .kind = .ct_dtype, .dtypes = f32_bf16 },
             .{ .name = "V", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .gated),
     },
     .{
         .name = "sushi_hy4_gated_prepared_into",
@@ -916,6 +934,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "V", .kind = .fc_int },
             .{ .name = "HV", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .gated_prepared_into),
     },
     .{
         .name = "sushi_hy4_sink_softmax_causal",
@@ -1016,6 +1035,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "NPART", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_direct_scores),
     },
     .{
         .name = "sushi_hy4_steel_scores_direct_kv8",
@@ -1042,6 +1062,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "NPART", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_direct_scores),
     },
     .{
         .name = "sushi_hy4_steel_values_direct",
@@ -1063,6 +1084,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "NPART", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_direct_values),
     },
     .{
         .name = "sushi_hy4_steel_values_direct_kv8",
@@ -1086,6 +1108,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "NPART", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_direct_values),
     },
     .{
         .name = "sushi_hy4_ring_keys",
@@ -1131,6 +1154,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_scores),
     },
     .{
         .name = "sushi_hy4_steel_values",
@@ -1149,6 +1173,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "PK", .kind = .ignored },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_values),
     },
     .{
         .name = "sushi_hy4_steel_scores_groups",
@@ -1171,6 +1196,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_scores_groups),
     },
     .{
         .name = "sushi_hy4_steel_values_groups",
@@ -1188,6 +1214,7 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "PK", .kind = .fc_int },
         },
+        .fc_filter = kernel_contracts.Chain.fcFilterFn(custom.RuntimeTarg, .steel_values_groups),
     },
 
     // ── hy4_front ───────────────────────────────────────────────────────────────

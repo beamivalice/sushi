@@ -1275,7 +1275,7 @@ pub const StageMixes = struct { z: A, hc: usize, iters: usize, eps: A };
 
 /// Whether `attnDecode` serves head rows of `d` channels.
 pub fn attnDecodeFits(d: usize) bool {
-    return d > 0 and d % 32 == 0 and d <= 512;
+    return kernel_contracts.AttnSplit.simdHeadDimFits(d);
 }
 
 var attn_smat_cache: std.atomic.Value(u8) = .init(0);
@@ -1296,25 +1296,29 @@ pub fn attnSmatOn() bool {
 
 /// Whether `attnDecode` can serve Q·K and P·V over 16-head MQA tiles on `simdgroup_matrix` (`HB = 16`, `NSG = 8`, `KT = 16`).
 pub fn attnDecodeSmatFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
-    if (nax_gate.verifyQmmNaxAvailable() or !attnSmatOn() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
+    if (nax_gate.verifyQmmNaxAvailable() or !attnSmatOn()) return false;
     if (q_dt != .bfloat16 or q_dt != ring_dt) return false;
-    if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
-    return true;
+    return kernel_contracts.AttnDecNax.fits(.{
+        .h = h,
+        .d = d,
+        .group = if (packed_comp) pack_group else null,
+    });
 }
 
 /// Whether `attnDecode` can serve Q·K and P·V on the NAX matrix units (`HB = 16`, `NSG = 8`, `KT = 16`).
 pub fn attnDecodeNaxFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
-    if (!nax_gate.verifyQmmNaxAvailable() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
+    if (!nax_gate.verifyQmmNaxAvailable()) return false;
     if (q_dt != .bfloat16 or q_dt != ring_dt) return false;
-    if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
-    return true;
+    return kernel_contracts.AttnDecNax.fits(.{
+        .h = h,
+        .d = d,
+        .group = if (packed_comp) pack_group else null,
+    });
 }
 
 /// Whether `attnDecode` can unpack FP4 compressed rows in registers for head dim `d` and scale group `group`.
 pub fn attnDecodePackedFits(d: usize, group: usize) bool {
-    if (!attnDecodeFits(d) or group < 2 or group % 2 != 0) return false;
-    const v = d / 32;
-    return v % 2 == 0 and d % group == 0 and (group % v == 0 or v % group == 0);
+    return kernel_contracts.AttnSplit.simdPackedGroupFits(d, group);
 }
 
 /// The splits row `r` of the block takes: those of its one-row step.
@@ -1360,10 +1364,15 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const kt = mlx.mlx_array_dtype(a.ring);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    if (!attnDecodeFits(D)) return error.TensorShape;
-    if (a.rd > D or a.rd % 2 != 0) return error.TensorShape;
-    if (packed_comp and !attnDecodePackedFits(D, a.pack_group)) return error.TensorShape;
-    if (a.mixes) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const ride_params: ?kernel_contracts.Ride.Params = if (a.mixes) |r| .{ .hc = r.hc, .iters = r.iters } else null;
+    if (!kernel_contracts.AttnSplit.fits(.{
+        .kind = .simd,
+        .d = D,
+        .rd = a.rd,
+        .og = a.groups,
+        .group = if (packed_comp) a.pack_group else null,
+        .ride = ride_params,
+    })) return error.TensorShape;
     const nc: usize = if (K == 0) 0 else if (packed_comp and a.comp_n > 0) a.comp_n else dim(a.comp, 0);
     const meta_v = [_]i32{ ci(a.p0), ci(L), ci(K), ci(a.window), ci(dim(a.ring, 0)), ci(nc), ci(a.ratio) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
@@ -2186,11 +2195,18 @@ var attn_split_nax_i8_ride_def = Def{ .name = "dsv41_attn_split_nax_i8_ride", .i
 
 fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
     const ride = a.mixes;
-    const hb: usize = 16;
-    const nsg: usize = 8;
-    const tile_k: usize = 16;
-    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
-    if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const hb: usize = kernel_contracts.AttnDecNax.hb;
+    const nsg: usize = kernel_contracts.AttnDecNax.nsg;
+    const tile_k: usize = kernel_contracts.AttnDecNax.kt;
+    const ride_params: ?kernel_contracts.Ride.Params = if (ride) |r| .{ .hc = r.hc, .iters = r.iters } else null;
+    if (!kernel_contracts.AttnDecNax.fits(.{
+        .h = H,
+        .d = D,
+        .rd = a.rd,
+        .og = og,
+        .group = if (packed_comp) a.pack_group else null,
+        .ride = ride_params,
+    })) return error.TensorShape;
     const head_blocks = H / hb;
     // Keep at least 16 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
     const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
@@ -2278,11 +2294,18 @@ var attn_split_smat_packed_ride_def = Def{ .name = "dsv41_attn_split_smat_packed
 
 fn attnDecodeSmatSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
     const ride = a.mixes;
-    const hb: usize = 16;
-    const nsg: usize = 8;
-    const tile_k: usize = 16;
-    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
-    if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const hb: usize = kernel_contracts.AttnDecNax.hb;
+    const nsg: usize = kernel_contracts.AttnDecNax.nsg;
+    const tile_k: usize = kernel_contracts.AttnDecNax.kt;
+    const ride_params: ?kernel_contracts.Ride.Params = if (ride) |r| .{ .hc = r.hc, .iters = r.iters } else null;
+    if (!kernel_contracts.AttnDecNax.fits(.{
+        .h = H,
+        .d = D,
+        .rd = a.rd,
+        .og = og,
+        .group = if (packed_comp) a.pack_group else null,
+        .ride = ride_params,
+    })) return error.TensorShape;
     const head_blocks = H / hb;
     const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
     const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
@@ -2335,19 +2358,19 @@ fn attnDecodeSmatSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: us
     return o[0];
 }
 
-const fused_hb = 16;
-const fused_nsg = 8;
-const fused_kt = 16;
+const fused_hb = kernel_contracts.AttnFused.hb;
+const fused_nsg = kernel_contracts.AttnFused.nsg;
+const fused_kt = kernel_contracts.AttnFused.kt;
 
 /// Whether `attnFused` serves `h` heads of `d` channels.
 pub fn attnFusedFits(h: usize, d: usize) bool {
-    return h > 0 and h % fused_hb == 0 and d > 0 and d % (fused_nsg * 8) == 0 and d <= 512;
+    return kernel_contracts.AttnFused.headsFit(h, d);
 }
 
 /// Whether `attnFused`'s matrix-unit arm (`nax`) serves `h` heads of `d` channels here: the simdgroup slices are whole
 /// 32-channel steps and the GPU has the units.
 pub fn attnNaxFits(h: usize, d: usize) bool {
-    return attnFusedFits(h, d) and d % (fused_nsg * 32) == 0 and nax_gate.verifyQmmNaxAvailable();
+    return kernel_contracts.AttnNax.headsFit(h, d) and nax_gate.verifyQmmNaxAvailable();
 }
 
 /// What attnOut does to the heads before `wo_a`, done by the kernel's store: the tail's inverse rotation at
@@ -2363,9 +2386,7 @@ pub const Epilogue = struct {
 
 /// Whether the store can hold an `Epilogue` for `h` heads of `d` channels: fp8 groups of 32 lie inside a simdgroup's slice.
 pub fn attnEpilogueFits(h: usize, d: usize, og: usize) bool {
-    if (og == 0 or !attnFusedFits(h, d) or d % (fused_nsg * 32) != 0) return false;
-    const hd = std.math.mul(usize, h, d) catch return false;
-    return hd % og == 0 and (hd / og) % 32 == 0;
+    return kernel_contracts.AttnNax.epilogueFits(h, d, og);
 }
 
 /// Test seam for the KT=32 NAX prefill attention kernel (`null` = ON; `false` falls back to KT=16).
@@ -2426,7 +2447,7 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const d = dim(q, 2);
     const is_i8 = mode == .sym_i8;
     const codes_ok = if (is_i8) dim(codes, 1) == d else dim(codes, 1) * 2 == d;
-    if (group < 8 or group % 8 != 0 or !codes_ok or d % group != 0 or dim(scales, 1) * group != d or dim(codes, 0) != dim(scales, 0)) return error.TensorShape;
+    if (!kernel_contracts.AttnFused.groupFits(d, group) or !codes_ok or dim(scales, 1) * group != d or dim(codes, 0) != dim(scales, 0)) return error.TensorShape;
     const dt = mlx.mlx_array_dtype(q);
     const keys = try sc.astype(keys_w, dt);
     const K = dim(topk, 1);
@@ -2461,9 +2482,21 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
     const D = dim(q, 2);
     const is_kt32 = def == &attn_nax_kt32_def or def == &attn_nax_fp4_kt32_def or def == &attn_nax_i8_kt32_def;
     const is_nax = def == &attn_nax_def or def == &attn_nax_fp4_def or is_kt32;
-    if (!attnFusedFits(H, D)) return error.TensorShape;
-    if (is_nax and D % (fused_nsg * 32) != 0) return error.TensorShape;
-    if (epi) |e| if (e.rd > D or e.rd % 2 != 0 or e.og == 0 or (H * D) % e.og != 0 or (H * D / e.og) % 4 != 0 or (e.qat and D % 256 != 0)) return error.TensorShape;
+    const og = if (epi) |e| e.og else 1;
+    if (epi) |e| if (e.og == 0 or (H * D) % e.og != 0 or (H * D / e.og) % 4 != 0) return error.TensorShape;
+    const contract_params: kernel_contracts.AttnFused.Params = .{
+        .h = H,
+        .d = D,
+        .epi = epi != null,
+        .rd = if (epi) |e| e.rd else 0,
+        .qat = if (epi) |e| e.qat else false,
+        .gin = H * D / og,
+    };
+    if (is_nax) {
+        if (!kernel_contracts.AttnNax.fits(contract_params)) return error.TensorShape;
+    } else {
+        if (!kernel_contracts.AttnFused.fits(contract_params)) return error.TensorShape;
+    }
     const span = if (epi) |e| e.span else null;
     const rows = if (span) |part| part.rows else L;
     const first = if (span) |part| part.first else 0;
@@ -2480,7 +2513,6 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
         n += 1;
     }
     var tmpl: [10]Tmpl = undefined;
-    const og = if (epi) |e| e.og else 1;
     const hb: usize = if (is_kt32) fused_hb else if (is_nax and H % 32 == 0) 32 else fused_hb;
     const kt: usize = if (is_kt32) 32 else fused_kt;
     const base = [_]Tmpl{

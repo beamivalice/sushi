@@ -147,181 +147,40 @@ fn segGateRouteSplitR4FcFilter(targs: []const custom.RuntimeTarg) bool {
     return r * e <= 384 * 4;
 }
 
-fn rideOk(targs: []const custom.RuntimeTarg) bool {
-    const hc = findIntTarg(targs, "HC") orelse return false;
-    const iters = findIntTarg(targs, "ITERS") orelse return false;
-    return hc >= 1 and hc <= 5 and iters >= 1;
-}
-
-fn attnDecFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const rd = findIntTarg(targs, "RD") orelse return false;
-    const og = findIntTarg(targs, "OG") orelse return false;
-    return d >= 32 and d <= 512 and @rem(d, 32) == 0 and rd >= 0 and rd <= d and @rem(rd, 2) == 0 and og >= 0;
-}
-
-fn attnDecRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecFcFilter(targs) and rideOk(targs);
-}
-
-fn attnDecPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnDecFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    if (d < 64 or @rem(d, 64) != 0 or g < 2 or @rem(g, 2) != 0 or @rem(d, g) != 0) return false;
-    const v = @divExact(d, 32);
-    return @rem(g, v) == 0 or @rem(v, g) == 0;
-}
-
-fn attnDecPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecPackedFcFilter(targs) and rideOk(targs);
-}
-
-fn attnSplitFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    return d >= 32 and d <= 512 and @rem(d, 32) == 0;
-}
-
-fn attnSplitRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnSplitFcFilter(targs) and rideOk(targs);
-}
-
-fn attnSplitPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    if (d < 64 or d > 512 or @rem(d, 64) != 0 or g < 2 or @rem(g, 2) != 0 or @rem(d, g) != 0) return false;
-    const v = @divExact(d, 32);
-    return @rem(g, v) == 0 or @rem(v, g) == 0;
-}
-
-fn attnSplitPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnSplitPackedFcFilter(targs) and rideOk(targs);
-}
+const attnDecFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .decode_epi = true });
+const attnDecRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .decode_epi = true, .ride = true });
+const attnDecPackedFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .decode_epi = true, .packed_group = true });
+const attnDecPackedRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .decode_epi = true, .packed_group = true, .ride = true });
+const attnSplitFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd });
+const attnSplitRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .ride = true });
+const attnSplitPackedFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .packed_group = true });
+const attnSplitPackedRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .simd, .packed_group = true, .ride = true });
 
 fn attnSoftmaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     const nj = findIntTarg(targs, "NJ") orelse return false;
     return nj >= 1 and nj <= 32;
 }
 
-fn attnFusedFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const epi = findIntTarg(targs, "EPI") orelse return false;
-    const qat_on = findIntTarg(targs, "QAT") orelse 0;
-    const rd = findIntTarg(targs, "RD") orelse return false;
-    const gin = findIntTarg(targs, "GIN") orelse return false;
-    return d >= 64 and d <= 512 and @rem(d, 64) == 0 and rd >= 0 and rd <= d and @rem(rd, 2) == 0 and (epi == 0 or (gin >= 1 and (qat_on == 0 or @rem(d, 256) == 0)));
-}
-
-fn attnFusedFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnFusedFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnFusedFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const epi = findIntTarg(targs, "EPI") orelse return false;
-    const gin = findIntTarg(targs, "GIN") orelse return false;
-    return (d == 256 or d == 512) and (epi == 0 or @rem(gin, 4) == 0);
-}
-
-fn attnNaxFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnNaxFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn dequantCompFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    const mode = findIntTarg(targs, "MODE") orelse return false;
-    if (d <= 0 or g <= 0) return false;
-    return kernel_contracts.DequantCompFp4.fits(@intCast(d), @intCast(g), mode);
-}
-
-fn attnDecNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const rd = findIntTarg(targs, "RD") orelse return false;
-    const og = findIntTarg(targs, "OG") orelse return false;
-    return (d == 256 or d == 512) and rd >= 0 and rd <= d and @rem(rd, 2) == 0 and og >= 0;
-}
-
-fn attnDecNaxRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecNaxFcFilter(targs) and rideOk(targs);
-}
-
-fn attnDecNaxPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnDecNaxFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnDecNaxPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecNaxPackedFcFilter(targs) and rideOk(targs);
-}
-
-fn attnDecNaxMqFcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnDecNaxFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const nsg = findIntTarg(targs, "NSG") orelse return false;
-    const qb = findIntTarg(targs, "QB") orelse return false;
-    return qb == 2 and d == nsg * 32;
-}
-
-fn attnDecNaxPackedMqFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecNaxPackedFcFilter(targs) and attnDecNaxMqFcFilter(targs);
-}
-
-fn attnSplitNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    return d == 256 or d == 512;
-}
-
-fn attnSplitNaxRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnSplitNaxFcFilter(targs) and rideOk(targs);
-}
-
-fn attnSplitNaxPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnNaxFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnDecNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
-    if (!attnDecNaxFcFilter(targs)) return false;
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnDecNaxI8RideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnDecNaxI8FcFilter(targs) and rideOk(targs);
-}
-
-fn attnSplitNaxI8FcFilter(targs: []const custom.RuntimeTarg) bool {
-    const d = findIntTarg(targs, "D") orelse return false;
-    const g = findIntTarg(targs, "G") orelse return false;
-    return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
-}
-
-fn attnSplitNaxI8RideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnSplitNaxI8FcFilter(targs) and rideOk(targs);
-}
-
-fn attnSplitNaxPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
-    return attnSplitNaxPackedFcFilter(targs) and rideOk(targs);
-}
+const attnFusedFcFilter = kernel_contracts.AttnFused.fcFilterFn(custom.RuntimeTarg, false);
+const attnFusedFp4FcFilter = kernel_contracts.AttnFused.fcFilterFn(custom.RuntimeTarg, true);
+const attnNaxFcFilter = kernel_contracts.AttnNax.fcFilterFn(custom.RuntimeTarg, false);
+const attnNaxFp4FcFilter = kernel_contracts.AttnNax.fcFilterFn(custom.RuntimeTarg, true);
+const attnNaxI8FcFilter = kernel_contracts.AttnNax.fcFilterFn(custom.RuntimeTarg, true);
+const dequantCompFp4FcFilter = kernel_contracts.DequantCompFp4.fcFilterFn(custom.RuntimeTarg);
+const attnDecNaxFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{});
+const attnDecNaxRideFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .ride = true });
+const attnDecNaxPackedFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .packed_group = true });
+const attnDecNaxPackedRideFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .packed_group = true, .ride = true });
+const attnDecNaxMqFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .mq = true });
+const attnDecNaxPackedMqFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .packed_group = true, .mq = true });
+const attnDecNaxI8FcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .packed_group = true });
+const attnDecNaxI8RideFcFilter = kernel_contracts.AttnDecNax.fcFilterFn(custom.RuntimeTarg, .{ .packed_group = true, .ride = true });
+const attnSplitNaxFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax });
+const attnSplitNaxRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax, .ride = true });
+const attnSplitNaxPackedFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax, .packed_group = true });
+const attnSplitNaxPackedRideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax, .packed_group = true, .ride = true });
+const attnSplitNaxI8FcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax, .packed_group = true });
+const attnSplitNaxI8RideFcFilter = kernel_contracts.AttnSplit.fcFilterFn(custom.RuntimeTarg, .{ .kind = .nax, .packed_group = true, .ride = true });
 
 fn idxPackedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const ih = findIntTarg(targs, "IH") orelse return false;

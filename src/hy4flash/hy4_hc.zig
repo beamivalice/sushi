@@ -11,6 +11,7 @@ const api = @import("../tensor/api.zig");
 const metal_def = @import("../metal_def.zig");
 const hck = @import("../hc_kernels.zig");
 const kcfg = @import("hy4_row.zig");
+const kernel_contracts = @import("kernel_contracts.zig");
 const trellis = @import("sushi_trellis");
 const log = @import("../log.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -86,7 +87,7 @@ pub fn mixExpandIdentity(s: api.Stream, h: Arr, y: Arr, post: Arr, hw: hck.HcWei
     const mix = dimOf(hw.fn_w, 0);
     const tg = hck.shared().hc_tg;
     const cols = if (tile.cols != 0 and mix % tile.cols == 0) tile.cols else 1;
-    if (tile.rows == 0 or tile.rows > 4 or cols == 0 or cols > 12 or hc == 0 or hc > 8 or tg < 32 or tg % 32 != 0 or tile.rows * cols > tg) return error.UnsupportedHcGeometry;
+    if (!kernel_contracts.HcMixNorm.identityMixFits(.{ .tg = ci(tg), .r = ci(tile.rows), .m = ci(cols), .hc = ci(hc) })) return error.UnsupportedHcGeometry;
     var o: [2]Arr = undefined;
     try metal_def.launch(s, &hc_ident_mix_expand_def, &.{ h, y, post, hw.fn_w, hw.scale, hw.base, eps }, &.{
         .{ .shape = api.getShape(h), .dt = .float32 },
@@ -669,7 +670,7 @@ pub fn backInnerApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, a_svh: Arr,
     inline for (.{ a_svh, b_svh }) |sv| {
         if (api.dtype(sv) != .float16 or api.size(sv) != @as(usize, @intCast(d))) return false;
     }
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
+    return kernel_contracts.HcMixNorm.formDimsFit(.back_inner, d, null) and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
         api.getShape(wn).len == 1 and api.getShape(wn)[0] == d and api.dtype(wn) == api.dtype(norm_w);
 }
 
@@ -686,7 +687,7 @@ pub fn expandNormApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, wn: Arr, h
     const hs = api.getShape(h);
     const rows = [_]c_int{ hs[0], hs[2] };
     const lanes = [_]c_int{ hs[0], hs[1] };
-    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(a), &rows) and f32OrBf16(a) and
+    return kernel_contracts.HcMixNorm.formDimsFit(.expand_norm, hs[2], null) and std.mem.eql(c_int, api.getShape(a), &rows) and f32OrBf16(a) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
         api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and api.dtype(wn) == api.dtype(norm_w);
 }
@@ -714,7 +715,7 @@ pub fn expandRowsApplies(s: api.Stream, h: Arr, post_in: Arr, oy: Arr, ow: Arr, 
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const rows = [_]c_int{ hs[0], d };
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(oy), &rows) and api.dtype(oy) == .float32 and
+    return kernel_contracts.HcMixNorm.formDimsFit(.expand_rows, d, null) and std.mem.eql(c_int, api.getShape(oy), &rows) and api.dtype(oy) == .float32 and
         api.size(ow) == @as(usize, @intCast(d)) and api.dtype(ow) == api.dtype(norm_w) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
 }
@@ -727,7 +728,7 @@ pub fn expandPartsApplies(s: api.Stream, h: Arr, post_in: Arr, op: Arr, osvh: Ar
     const d = hs[2];
     const lanes = [_]c_int{ hs[0], hs[1] };
     const parts = [_]c_int{ hs[0] * osplit, d };
-    return @rem(d, 128) == 0 and d <= 3072 and std.mem.eql(c_int, api.getShape(op), &parts) and api.dtype(op) == .float32 and
+    return kernel_contracts.HcMixNorm.formDimsFit(.expand_parts, d, osplit) and std.mem.eql(c_int, api.getShape(op), &parts) and api.dtype(op) == .float32 and
         api.size(osvh) == @as(usize, @intCast(d)) and api.dtype(osvh) == .float16 and
         api.size(ow) == @as(usize, @intCast(d)) and api.dtype(ow) == api.dtype(norm_w) and
         std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32;
@@ -743,7 +744,7 @@ pub fn backApplies(s: api.Stream, h: Arr, post_in: Arr, a: Arr, b: Arr, wn: Arr,
     inline for (.{ a, b }) |r| {
         if (!std.mem.eql(c_int, api.getShape(r), &rows) or !f32OrBf16(r)) return false;
     }
-    return hs[2] <= 3072 and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
+    return kernel_contracts.HcMixNorm.formDimsFit(.back, hs[2], null) and std.mem.eql(c_int, api.getShape(post_in), &lanes) and api.dtype(post_in) == .float32 and
         api.getShape(wn).len == 1 and api.getShape(wn)[0] == hs[2] and api.dtype(wn) == api.dtype(norm_w);
 }
 
