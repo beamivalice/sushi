@@ -80,7 +80,7 @@ pub inline fn shared() *SharedState {
 pub inline fn launchLocks() *LaunchLocks {
     return &shared().launch_locks;
 }
-/// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
+/// The most `--expert-cache-bias` / `expert_cache_bias` takes, as unified dimensionless log-weight tolerance `delta in [0, 2.0]`.
 pub const expert_cache_bias_max = settings_schema.expert_cache_bias_max;
 
 /// The manual context: `--ctx-size` > `ctx_size` > auto. 0 = auto, i.e. not given, on both sides.
@@ -1921,6 +1921,14 @@ test "model_settings: expert_cache_bias takes presets (off|verylow|low|medium|hi
     try std.testing.expectEqualStrings("auto", canonicalValue(spec, .{ .string = "auto" }).string);
     try validate(spec, .{ .string = "verylow" });
     try validate(spec, .{ .string = "auto" });
+    // Non-finite floats (`NaN`, `±inf`) are never clamped and always rejected by `validate`.
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = std.math.nan(f64) }) == null);
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = std.math.inf(f64) }) == null);
+    try std.testing.expect(legacyCacheBiasAboveMax(.{ .float = -std.math.inf(f64) }) == null);
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = std.math.nan(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = std.math.inf(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = -std.math.inf(f64) }));
+    try expectError(error.InvalidSetting, validate(spec, .{ .float = 2.5 }));
     try std.testing.expectEqual(@as(f64, 0.6), canonicalValue(spec, .{ .float = 0.6 }).float);
 }
 

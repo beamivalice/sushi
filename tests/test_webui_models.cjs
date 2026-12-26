@@ -45,7 +45,7 @@ const ALL_SPECS = [
   { name: 'top_p', type: 'number', min: 0, max: 1, min_exclusive: true },
   { name: 'top_k', type: 'int', min: 0, max: 1000 },
   { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
-  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max', 'auto'], min: 0, max: 2 },
+  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'verylow', 'low', 'medium', 'high', 'max', 'auto'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192', '16384'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 64 },
@@ -629,46 +629,53 @@ async function main() {
     const pressedBiasButtons = (h) => [...h.document.querySelectorAll('.set[data-key="expert_cache_bias"] .seg button')].filter((b) => b.getAttribute('aria-pressed') === 'true');
     const click = (b) => b.dispatchEvent({ type: 'click', bubbles: true });
 
-    // Hy4.1-Flash omits "auto" in limits.expert_cache_bias.choices; stale saved "auto" can be cleanly replaced without re-showing Auto.
-    const hyModel = { id: 'Hy4.1-Flash', state: 'unloaded', bytes_on_disk: 64 * GiB, context_length: 131072, meta: { architecture: 'hy_v4_flash' } };
-    const hyLimits = { expert_cache_bias: { choices: ['off', 'low', 'medium', 'high', 'max'], why: "This model's cache bias has no adaptive controller." } };
+    // When a model narrows limits.expert_cache_bias.choices (omitting "auto"), stale saved "auto" can be replaced cleanly without re-showing Auto.
+    const hyModel = { id: 'NarrowBias-Model', state: 'unloaded', bytes_on_disk: 64 * GiB, context_length: 131072, meta: { architecture: 'custom_moe' } };
+    const hyLimits = { expert_cache_bias: { choices: ['off', 'verylow', 'low', 'medium', 'high', 'max'], why: "This model's cache bias has no adaptive controller." } };
     const hHy = bootModelsHarness({
       models: [hyModel],
-      settingsModels: [{ ...hyModel, path: '/models/hy4', keys: ['expert_cache_bias'], limits: hyLimits, settings: allSettings({ expert_cache_bias: keyState({ file: 'auto', source: 'file' }) }) }],
+      settingsModels: [{ ...hyModel, path: '/models/narrow', keys: ['expert_cache_bias'], limits: hyLimits, settings: allSettings({ expert_cache_bias: keyState({ file: 'auto', source: 'file' }) }) }],
     });
     hHy.win.sushiAdmin.show('models');
     await flushMicrotasks();
-    assert.deepEqual(visibleBiasButtons(hHy).map((b) => b.textContent), ['Off', 'Low', 'Medium', 'High', 'Max'], 'Auto is hidden when omitted from limits.expert_cache_bias.choices');
+    assert.deepEqual(visibleBiasButtons(hHy).map((b) => b.textContent), ['Off', 'Very low', 'Low', 'Medium', 'High', 'Max'], 'Auto is hidden when omitted from limits.expert_cache_bias.choices');
     assert.equal(pressedBiasButtons(hHy).length, 0, 'stale saved "auto" leaves no button pressed while Auto is hidden');
     assert.match(hHy.document.querySelector('.set[data-key="expert_cache_bias"] .hint').textContent, /no adaptive controller/);
     click(visibleBiasButtons(hHy).find((b) => b.textContent === 'Medium'));
-    assert.deepEqual(visibleBiasButtons(hHy).map((b) => b.textContent), ['Off', 'Low', 'Medium', 'High', 'Max'], 'clicking a preset keeps Auto hidden');
+    assert.deepEqual(visibleBiasButtons(hHy).map((b) => b.textContent), ['Off', 'Very low', 'Low', 'Medium', 'High', 'Max'], 'clicking a preset keeps Auto hidden');
     assert.deepEqual(pressedBiasButtons(hHy).map((b) => b.textContent), ['Medium']);
     click([...hHy.document.querySelectorAll('.savebar button')].find((b) => b.textContent === 'Save'));
     await flushMicrotasks();
     await flushMicrotasks();
-    assert.deepEqual(hHy.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1).body, { model: 'Hy4.1-Flash', set: { expert_cache_bias: 'medium' } });
+    assert.deepEqual(hHy.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1).body, { model: 'NarrowBias-Model', set: { expert_cache_bias: 'medium' } });
 
-    // Locked --expert-cache-bias medium on Hy4.1-Flash keeps Auto hidden and highlights Medium.
+    // Locked --expert-cache-bias medium keeps narrowed choices hidden and highlights Medium.
     const hHyLocked = bootModelsHarness({
       models: [hyModel],
-      settingsModels: [{ ...hyModel, path: '/models/hy4', keys: ['expert_cache_bias'], limits: hyLimits, settings: allSettings({ expert_cache_bias: keyState({ flag: 'medium', source: 'flag', locked: true }) }) }],
+      settingsModels: [{ ...hyModel, path: '/models/narrow', keys: ['expert_cache_bias'], limits: hyLimits, settings: allSettings({ expert_cache_bias: keyState({ flag: 'medium', source: 'flag', locked: true }) }) }],
     });
     hHyLocked.win.sushiAdmin.show('models');
     await flushMicrotasks();
-    assert.deepEqual(visibleBiasButtons(hHyLocked).map((b) => b.textContent), ['Off', 'Low', 'Medium', 'High', 'Max']);
+    assert.deepEqual(visibleBiasButtons(hHyLocked).map((b) => b.textContent), ['Off', 'Very low', 'Low', 'Medium', 'High', 'Max']);
     assert.deepEqual(pressedBiasButtons(hHyLocked).map((b) => b.textContent), ['Medium']);
     assert.equal(visibleBiasButtons(hHyLocked).every((b) => b.disabled), true);
 
-    // DeepSeek (no narrowed choices / "auto" included) shows Auto.
+    // All 4 streamed MoE arches (including Hy4.1-Flash and DeepSeek) expose all 7 presets including "verylow" ("Very low") and "auto".
     const dsBiasModel = { id: 'DeepSeek-V4.1', state: 'unloaded', bytes_on_disk: 96 * GiB, context_length: 131072, meta: { architecture: 'deepseek_v41' } };
     const hDs = bootModelsHarness({
       models: [dsBiasModel],
-      settingsModels: [{ ...dsBiasModel, path: '/models/ds', keys: ['expert_cache_bias'], limits: { expert_cache_bias: { choices: ['off', 'low', 'medium', 'high', 'max', 'auto'] } }, settings: allSettings() }],
+      settingsModels: [{ ...dsBiasModel, path: '/models/ds', keys: ['expert_cache_bias'], limits: { expert_cache_bias: { choices: ['off', 'verylow', 'low', 'medium', 'high', 'max', 'auto'] } }, settings: allSettings() }],
     });
     hDs.win.sushiAdmin.show('models');
     await flushMicrotasks();
-    assert.deepEqual(visibleBiasButtons(hDs).map((b) => b.textContent), ['Off', 'Low', 'Medium', 'High', 'Max', 'Auto'], 'Auto is visible when included in limits.expert_cache_bias.choices');
+    assert.deepEqual(visibleBiasButtons(hDs).map((b) => b.textContent), ['Off', 'Very low', 'Low', 'Medium', 'High', 'Max', 'Auto'], '7-segment bar shows Very low and Auto');
+    click(visibleBiasButtons(hDs).find((b) => b.textContent === 'Very low'));
+    assert.deepEqual(pressedBiasButtons(hDs).map((b) => b.textContent), ['Very low']);
+    click([...hDs.document.querySelectorAll('.savebar button')].find((b) => b.textContent === 'Save'));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.deepEqual(hDs.requests.filter((r) => r.method === 'POST' && r.url === '/v1/settings').at(-1).body, { model: 'DeepSeek-V4.1', set: { expert_cache_bias: 'verylow' } });
+    assert.ok(hDs.document.body.textContent.includes('Bias: Very low'), 'summary renders Very low label');
   }
 
   // 3. Full Headless DOM Contract: Hero Meters, 6 Domains, Customized Filter, Smart Savebar, Deprecated Migration

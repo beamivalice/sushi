@@ -2144,6 +2144,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     const old_bias_logged = eng.bias_logged;
                     const old_auto = eng.cache_bias_per_layer != null or eng.bias_auto != null;
                     const old_adaptive = eng.bias_adaptive;
+                    const old_tick = eng.bias_auto_tick;
                     const had_ratios = eng.bias_auto_ratios != null;
                     const had_cal = eng.bias_auto != null;
                     // `SUSHI_BIAS_PROFILE` overrides scalar/preset `cache_bias` from load time; refuse live edits
@@ -2165,6 +2166,21 @@ pub fn applyModelEditsOnEntryWithResolver(
                     const allow_auto = !eng.plan.resident and expert_plan.shared().pick_tolerance == 0;
                     const allow_adaptive = allow_auto and !tp.on();
                     eng.prefetchQuiesce();
+                    // Hold detached per-layer/calibrator allocations across `refreshSpec` so a rollback under OOM
+                    // restores them directly with zero re-allocation and never loses in-flight calibration.
+                    const detach_on_commit = !new_auto or !allow_auto or !(new_bias > 0);
+                    var held_per_layer: ?[]f32 = null;
+                    var held_cal: @TypeOf(eng.bias_auto) = null;
+                    var held_ctrl_cal: @TypeOf(eng.bias_ctrl.calibrator) = null;
+                    if (detach_on_commit) {
+                        held_per_layer = eng.cache_bias_per_layer;
+                        eng.cache_bias_per_layer = null;
+                        eng.bias_ctrl.per_layer = null;
+                        held_cal = eng.bias_auto;
+                        held_ctrl_cal = eng.bias_ctrl.calibrator;
+                        eng.bias_auto = null;
+                        eng.bias_ctrl.calibrator = null;
+                    }
                     eng.reconfigureCacheBias(.{
                         .target_delta = new_bias,
                         .label = new_label,
@@ -2173,7 +2189,15 @@ pub fn applyModelEditsOnEntryWithResolver(
                         .allow_auto = allow_auto,
                         .allow_adaptive = allow_adaptive,
                         .use_disk_cache = true,
-                    }) catch continue;
+                    }) catch {
+                        if (detach_on_commit) {
+                            eng.cache_bias_per_layer = held_per_layer;
+                            eng.bias_auto = held_cal;
+                            eng.bias_ctrl.per_layer = held_per_layer;
+                            eng.bias_ctrl.calibrator = held_ctrl_cal;
+                        }
+                        continue;
+                    };
                     var refresh_ok = true;
                     for (eng.layers, 0..) |*layer, li| {
                         if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
@@ -2186,15 +2210,33 @@ pub fn applyModelEditsOnEntryWithResolver(
                         }
                     }
                     if (!refresh_ok) {
-                        eng.reconfigureCacheBias(.{
-                            .target_delta = old_bias,
-                            .label = old_label,
-                            .auto_calibrate = old_auto,
-                            .adaptive = old_adaptive != null,
-                            .allow_auto = allow_auto,
-                            .allow_adaptive = allow_adaptive,
-                            .use_disk_cache = false,
-                        }) catch {};
+                        if (detach_on_commit) {
+                            eng.cache_bias = old_bias;
+                            eng.cache_bias_label = old_label;
+                            eng.cache_bias_per_layer = held_per_layer;
+                            eng.bias_auto = held_cal;
+                            eng.bias_auto_tick = old_tick;
+                            eng.bias_ctrl.target_delta = old_bias;
+                            eng.bias_ctrl.label = old_label;
+                            eng.bias_ctrl.per_layer = held_per_layer;
+                            eng.bias_ctrl.calibrator = held_ctrl_cal;
+                            eng.bias_ctrl.auto_tick = old_tick;
+                        } else {
+                            // Pass `adaptive = false` so rollback rescales `per_layer` in place back to any walked
+                            // `old_bias` (instead of resetting to `scale.medium`), or frees newly allocated auto state
+                            // with zero allocations when `old_auto == false`.
+                            eng.reconfigureCacheBias(.{
+                                .target_delta = old_bias,
+                                .label = old_label,
+                                .auto_calibrate = old_auto,
+                                .adaptive = false,
+                                .allow_auto = allow_auto,
+                                .allow_adaptive = false,
+                                .use_disk_cache = false,
+                            }) catch {};
+                            eng.bias_auto_tick = old_tick;
+                            eng.bias_ctrl.auto_tick = old_tick;
+                        }
                         eng.bias_adaptive = old_adaptive;
                         eng.bias_logged = old_bias_logged;
                         if (old_adaptive) |ad| {
@@ -2220,6 +2262,8 @@ pub fn applyModelEditsOnEntryWithResolver(
                         }
                         continue;
                     }
+                    if (held_per_layer) |pl| eng.bias_ctrl.allocator.free(pl);
+                    if (held_cal) |cal| cal.deinit();
                     if (!had_ratios and eng.bias_auto_ratios != null) {
                         log.info("expert-stream: cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ new_label orelse "preset", eng.bias_auto_ratios.?.len, eng.cache_bias });
                     } else if (!had_cal and eng.bias_auto != null) {
@@ -6517,10 +6561,18 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             try testing.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(3), 1e-6);
         }
 
-        // `refreshSpec` failure rolls back `bias_adaptive` (preserving live EMA/forwards).
+        // `refreshSpec` failure rolls back walked `bias_adaptive` + `cache_bias` + `per_layer` across both
+        // preset switches (`auto -> medium`) and detaching transitions (`auto -> off`) under total OOM.
         {
+            const walked: f32 = 0.85;
+            eng.bias_adaptive.?.target = walked;
+            eng.bias_ctrl.adaptive.?.target = walked;
+            eng.cache_bias = walked;
+            eng.bias_ctrl.target_delta = walked;
+            bias_auto_mod.scaleProfileInto(eng.cache_bias_per_layer.?, eng.bias_auto_ratios.?, walked);
             _ = eng.bias_adaptive.?.feed(1, 2);
             try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+            const prof_ptr = eng.cache_bias_per_layer.?.ptr;
             var layer_cache = try @import("expert_stream_types.zig").GroupCache.init(a, 1, 8);
             defer layer_cache.deinit();
             var layers = [_]@import("expert_stream_types.zig").LayerState{.{
@@ -6537,12 +6589,22 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             }
             var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
             eng.allocator = failing.allocator();
+            eng.bias_ctrl.allocator = failing.allocator();
             const r_rb = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
+            const r_rb_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "off" } }}, &empty_locks);
             eng.allocator = a;
+            eng.bias_ctrl.allocator = a;
             try testing.expectEqual(@as(usize, 0), r_rb.applied);
+            try testing.expectEqual(@as(usize, 0), r_rb_off.applied);
             try testing.expect(eng.bias_adaptive != null);
             try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
             try testing.expectApproxEqAbs(@as(f64, 0.5), eng.bias_adaptive.?.ema, 1e-12);
+            try testing.expectApproxEqAbs(walked, eng.bias_adaptive.?.target, 1e-6);
+            try testing.expectApproxEqAbs(walked, eng.cache_bias, 1e-6);
+            try testing.expectApproxEqAbs(walked, eng.bias_ctrl.target_delta, 1e-6);
+            try testing.expectEqual(prof_ptr, eng.cache_bias_per_layer.?.ptr);
+            try testing.expectApproxEqAbs(walked * 0.5, eng.layerBias(0), 1e-6);
+            try testing.expectApproxEqAbs(walked * 1.5, eng.layerBias(3), 1e-6);
             try testing.expectEqualStrings("auto", eng.cache_bias_label.?);
         }
 
