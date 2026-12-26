@@ -237,6 +237,7 @@ pub fn swapTake(
     }
     seat.req.seat = @intCast(i);
     seat.req.model = null;
+    seat.req.pending_turn = .{};
     r.seat = @intCast(i);
     r.model = m;
     r.pending_turn = .{};
@@ -255,7 +256,8 @@ pub fn swapPark(
     bound: *?*Request,
     r: *Request,
 ) void {
-    const seat = &seats[r.seat orelse return];
+    const seat_idx = r.seat orelse return;
+    const seat = &seats[seat_idx];
     std.debug.assert(seat.holder == r);
     if (bound.* == r) bound.* = null;
     seat.holder = null;
@@ -273,8 +275,10 @@ pub fn swapPark(
         std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
         std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
     }
+    seat.req.seat = seat_idx;
     seat.req.model = null;
     seat.req.pending_turn = .{};
+    r.model = null;
     r.pending_turn = .{};
     r.seat = null;
 }
@@ -3982,7 +3986,11 @@ test "swapTake/swapPark with seat_payload swaps only SeatPayload and keeps all s
     };
 
     swapTake(Fixtures.PayloadReq, Fixtures.PayloadModel, u32, &m.seats, &m.seat_clock, m.bound, &m, &r, 0);
-    // Swapped payload moves into r; reach is cleared.
+    // Swapped payload moves into r; reach is cleared; ownership pointers match legacy swapTake.
+    try t.expectEqual(@as(?*Fixtures.PayloadModel, &m), r.model);
+    try t.expectEqual(@as(?*Fixtures.PayloadModel, null), m.seats[0].req.model);
+    try t.expectEqual(@as(?u8, 0), r.seat);
+    try t.expectEqual(@as(?u8, 0), m.seats[0].req.seat);
     try t.expectEqual(@as(usize, 12), r.seat_payload.pos);
     try t.expectEqual(@as(usize, 0), r.seat_payload.reach);
     try t.expectEqual(@as(u64, 999), r.seat_payload.kv_gen);
@@ -4001,6 +4009,10 @@ test "swapTake/swapPark with seat_payload swaps only SeatPayload and keeps all s
     r.seat_payload.kv_gen = 1234;
     swapPark(Fixtures.PayloadReq, u32, &m.seats, &m.seat_clock, &m.bound, &r);
     try t.expectEqual(@as(?u8, null), r.seat);
+    try t.expectEqual(@as(?*Fixtures.PayloadModel, null), r.model);
+    try t.expectEqual(@as(?*Fixtures.PayloadModel, null), m.seats[0].req.model);
+    try t.expectEqual(@as(?u8, 0), m.seats[0].req.seat);
+    try t.expect(isParked(Fixtures.PayloadReq, &m.seats, &m.seats[0].req));
     try t.expectEqual(@as(usize, 0), r.seat_payload.pos);
     try t.expectEqual(@as(usize, 30), m.seats[0].req.seat_payload.pos);
     try t.expectEqual(@as(u64, 1234), m.seats[0].req.seat_payload.kv_gen);
