@@ -701,6 +701,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             }
             if (sp.job) |*j| j.deinit();
             if (sp.media) |*m| m.end();
+            slot.release_vision_attach(slot.raw);
             if (sp.mtp_restored) |*mr| mr.cache.deinit();
             slot.cache.ring_marks = &.{};
             _ = sp.inflight_tokens.fetchSub(sp.gauge_tokens, .monotonic);
@@ -880,6 +881,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 sp.media = .{};
                 host.hooks.begin_media_encode(&sp.media.?, host.raw, slot.model, d, sp.vision_consumed, slot.cancelled) catch |e| {
                     sp.media = null;
+                    slot.release_vision_attach(slot.raw);
                     return e;
                 };
             }
@@ -2024,4 +2026,251 @@ test "prefill_driver: starvation_trace bound lets aged started prefill beat fres
     try testing.expectEqual(@as(?usize, 5), aged.pick(false));
     aged.observeWithPassed(6, 12, true, false, false, false, 0);
     try testing.expectEqual(@as(?usize, 6), aged.pick(false));
+}
+
+test "prefill_driver: mid-encode cancel and begin_media_encode error release Line.vision_attach immediately without underflow" {
+    const ledger = @import("../billing/ledger.zig");
+
+    const attach: u64 = 512 << 20;
+    const state_bytes: u64 = 256 << 20;
+    const weights: u64 = 1 << 30;
+    const budget: u64 = 4 << 30;
+
+    const StubMedia = struct {
+        ledger_ptr: ?*ledger.Ledger = null,
+        attached: bool = false,
+
+        pub fn stepsLeft(_: *const @This()) usize {
+            return 1;
+        }
+        pub fn step(_: *@This()) enum { more, done } {
+            return .more;
+        }
+        pub fn finish(_: *@This(), _: *?services_mod.MediaRefusal) anyerror!struct { embeddings: ?mlx.mlx_array, skipped_rows: usize } {
+            return .{ .embeddings = null, .skipped_rows = 0 };
+        }
+        pub fn end(self: *@This()) void {
+            if (!self.attached) return;
+            self.attached = false;
+            if (self.ledger_ptr) |l| {
+                l.releaseVisionAttach();
+                l.publish();
+            }
+        }
+    };
+    const TestPrefill = SlotPrefillFor(StubMedia);
+
+    const State = struct {
+        var fail_begin: bool = false;
+        fn beginMedia(raw_media: *anyopaque, _: *anyopaque, model: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {
+            if (fail_begin) return error.MediaRefused;
+            const m: *StubMedia = @ptrCast(@alignCast(raw_media));
+            const l = model.config.?.static_ledger.?;
+            var why: ledger.Refusal = undefined;
+            try l.acquireVisionAttach(attach, &why);
+            m.ledger_ptr = l;
+            m.attached = true;
+        }
+    };
+
+    const StubSlot = struct {
+        allocator: std.mem.Allocator = testing.allocator,
+        model: *LoadedModel,
+        cache: KVCache,
+        moe_seq_offset: usize = 0,
+        ctx: model_handle.ForwardCtx = undefined,
+        decode_state: ?Generator = null,
+        mrope: slot_mod.MropeSpec = .{},
+        admission: slot_mod.AdmissionHold = .{},
+        vision_embeddings: ?mlx.mlx_array = null,
+        deferred_media: ?*u8 = null,
+        ring_cps: prefix_cache_mod.SlotRingCps = .{},
+        restored_entry: u64 = 0,
+        restored_whole: bool = false,
+        restored_disk: ?kv_disk_cache.RestoredRows = null,
+        prefill_computed: u32 = 0,
+        cached_tokens: u32 = 0,
+        prompt_tokens: u32 = 0,
+        restore_ns: ?u64 = null,
+        prefill_progress: slot_mod.PrefillProgress = .{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        state: sched_policy.SlotState = .pending_prefill,
+        handover_token: ?u32 = null,
+        media_refusal: ?services_mod.MediaRefusal = null,
+        memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
+        driver: ?*TestPrefill = null,
+        ledger_hold: ?ledger.Reservation = null,
+
+        fn getDriver(raw: *anyopaque) ?*anyopaque {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return s.driver;
+        }
+        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
+        }
+        fn releaseVisionAttach(raw: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            const r = &(s.ledger_hold orelse return);
+            if (r.vision_attach == 0) return;
+            r.vision_attach = 0;
+            const cfg = s.model.config orelse return;
+            const l = cfg.static_ledger orelse return;
+            l.releaseVisionAttach();
+            l.publish();
+        }
+        fn simulateRequestEnded(self: *@This()) void {
+            const cfg = self.model.config orelse return;
+            const l = cfg.static_ledger orelse return;
+            const r = self.ledger_hold orelse return;
+            self.ledger_hold = null;
+            l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, 0);
+            if (r.vision_attach > 0) l.releaseVisionAttach();
+            l.publish();
+        }
+        fn prefixView(_: *anyopaque) prefix_ops.PrefixSlot {
+            unreachable;
+        }
+        fn view(self: *@This()) PrefillSlot {
+            return .{
+                .raw = self,
+                .allocator = self.allocator,
+                .model = self.model,
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .ctx = &self.ctx,
+                .decode_state = &self.decode_state,
+                .mrope = &self.mrope,
+                .admission = &self.admission,
+                .vision_embeddings = &self.vision_embeddings,
+                .deferred_media = self.deferred_media,
+                .ring_cps = &self.ring_cps,
+                .restored_entry = &self.restored_entry,
+                .restored_whole = &self.restored_whole,
+                .restored_disk = &self.restored_disk,
+                .prefill_computed = &self.prefill_computed,
+                .cached_tokens = &self.cached_tokens,
+                .prompt_tokens = &self.prompt_tokens,
+                .restore_ns = &self.restore_ns,
+                .prefill_progress = &self.prefill_progress,
+                .cancelled = &self.cancelled,
+                .state = &self.state,
+                .handover_token = &self.handover_token,
+                .media_refusal = &self.media_refusal,
+                .memory_context_refusal = &self.memory_context_refusal,
+                .get_driver = getDriver,
+                .set_driver = setDriver,
+                .release_vision_attach = releaseVisionAttach,
+                .prefix_view = prefixView,
+            };
+        }
+    };
+
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(budget);
+    try l.reserve(.weights, weights, null);
+
+    var cfg = model_mod.ModelConfig{ .static_ledger = &l };
+    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("stub", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var queue_mu: std.Io.Mutex = .init;
+    var inflight_tokens = std.atomic.Value(u64).init(0);
+    var inflight_expected = std.atomic.Value(u64).init(0);
+    var dummy_sch: u8 = 0;
+    var dummy_media: u8 = 0;
+    const stub_prefix_hooks: prefix_ops.PrefixHooks = .{};
+    const stub_prefill_hooks: PrefillHooks = .{
+        .prefix = &stub_prefix_hooks,
+        .begin_media_encode = State.beginMedia,
+    };
+    const host: PrefillHost = .{
+        .raw = &dummy_sch,
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &stub_prefill_hooks,
+    };
+
+    // Case 1: mid-encode cancel after admit (holder #1) + attachTower (holder #2).
+    {
+        State.fail_begin = false;
+        var slot = StubSlot{
+            .model = model,
+            .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+            .deferred_media = &dummy_media,
+        };
+        var why: ledger.Refusal = undefined;
+        const r: ledger.Reservation = .{ .reach = state_bytes, .vision_attach = attach };
+        try r.take(&l, &why);
+        slot.ledger_hold = r;
+        try testing.expectEqual(@as(u32, 1), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(attach, l.of(.vision_attach));
+
+        const sv = slot.view();
+        const sp = try TestPrefill.of(&host, &sv);
+        sp.phase = .encode;
+        try testing.expectEqual(PrefillStep.more, try sp.phases(&host, &sv));
+        try testing.expect(sp.media != null);
+        try testing.expectEqual(@as(u32, 2), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(attach, l.of(.vision_attach));
+
+        // Client disconnects mid-encode -> `phases()` aborts early with `error.Cancelled`.
+        slot.cancelled.store(true, .release);
+        try expectError(error.Cancelled, sp.phases(&host, &sv));
+        try testing.expectEqual(@as(u32, 2), l.mut.vision_attach_holders.load(.monotonic));
+
+        // `SlotPrefill.close()` must drop holders 2 -> 0 and clear `Line.vision_attach` immediately, before `requestEnded`.
+        TestPrefill.close(&sv, &stub_prefill_hooks);
+        try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+        try testing.expectEqual(@as(u64, 0), slot.ledger_hold.?.vision_attach);
+        try testing.expectEqual(weights + state_bytes, l.committed());
+
+        // Subsequent `requestEnded` releases `.state` with zero `release_underflows`.
+        slot.simulateRequestEnded();
+        try testing.expectEqual(@as(u64, 0), l.releaseUnderflows());
+        try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+        try testing.expectEqual(@as(u64, 0), l.of(.state));
+        try testing.expectEqual(weights, l.committed());
+    }
+
+    // Case 2: `begin_media_encode` error releases the slot's `Line.vision_attach` hold immediately.
+    {
+        State.fail_begin = true;
+        var slot = StubSlot{
+            .model = model,
+            .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+            .deferred_media = &dummy_media,
+        };
+        var why: ledger.Refusal = undefined;
+        const r: ledger.Reservation = .{ .reach = state_bytes, .vision_attach = attach };
+        try r.take(&l, &why);
+        slot.ledger_hold = r;
+        try testing.expectEqual(@as(u32, 1), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(attach, l.of(.vision_attach));
+
+        const sv = slot.view();
+        const sp = try TestPrefill.of(&host, &sv);
+        sp.phase = .encode;
+        try expectError(error.MediaRefused, sp.encode(&host, &sv, &dummy_media));
+        try testing.expect(sp.media == null);
+        try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+        try testing.expectEqual(@as(u64, 0), slot.ledger_hold.?.vision_attach);
+
+        TestPrefill.close(&sv, &stub_prefill_hooks);
+        slot.simulateRequestEnded();
+        try testing.expectEqual(@as(u64, 0), l.releaseUnderflows());
+        try testing.expectEqual(@as(u32, 0), l.mut.vision_attach_holders.load(.monotonic));
+        try testing.expectEqual(@as(u64, 0), l.of(.vision_attach));
+        try testing.expectEqual(weights, l.committed());
+    }
 }

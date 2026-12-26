@@ -136,10 +136,10 @@ pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 2, .run_gib = 2 },
     .{ .name = "test-host-mcp", .root = "src/tests_host_mcp.zig", .needs_engine_deps = false, .compile_gib = 2 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = false, .compile_gib = 3 },
-    .{ .name = "test-host-bills-dsv41", .root = "src/tests_host_bills_dsv41.zig", .has_arch_bills = true, .arch_bills_only = &.{"dsv41"}, .compile_gib = 3 },
-    .{ .name = "test-host-bills-arch", .root = "src/tests_host_bills_arch.zig", .has_arch_bills = true, .arch_bills_exclude = &.{"dsv41"}, .compile_gib = 3 },
-    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 3 },
-    .{ .name = "test-host-net", .root = "src/tests_host_net.zig", .needs_version = true, .compile_gib = 2 },
+    .{ .name = "test-host-bills-dsv41", .root = "src/tests_host_bills_dsv41.zig", .has_arch_bills = true, .arch_bills_only = &.{"dsv41"}, .compile_gib = 4 },
+    .{ .name = "test-host-bills-arch", .root = "src/tests_host_bills_arch.zig", .has_arch_bills = true, .arch_bills_exclude = &.{"dsv41"}, .compile_gib = 5 },
+    .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
+    .{ .name = "test-host-net", .root = "src/tests_host_net.zig", .needs_version = true, .compile_gib = 3 },
 };
 
 const cooler_load_fault_tensor_tests = [_]TestRef{

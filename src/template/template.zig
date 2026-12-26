@@ -676,12 +676,11 @@ test "template: repeating an empty string or list any number of times is immedia
 
 test "template: the finder gives std.mem's first and last index on ordinary and adversarial text" {
     const fixed = [_][2][]const u8{
-        .{ "", "" },           .{ "abc", "" },     .{ "", "a" },          .{ "a", "ab" },
-        .{ "aaaaab", "aab" },  .{ "abababa", "aba" }, .{ "abcabcabd", "abcabd" }, .{ "xyz", "xyz" },
-        .{ "aaaa", "aa" },     .{ "<think>z</think>x", "</think>" },
+        .{ "", "" },                                                                     .{ "abc", "" },                                          .{ "", "a" },               .{ "a", "ab" },
+        .{ "aaaaab", "aab" },                                                            .{ "abababa", "aba" },                                   .{ "abcabcabd", "abcabd" }, .{ "xyz", "xyz" },
+        .{ "aaaa", "aa" },                                                               .{ "<think>z</think>x", "</think>" },
         .{ "<|user|>hi<|assistant|><think></think>Hello, wörld<|user|>again<|assistant|><think></think>Hello, wörld", "Hello, wörld" },
-        .{ "<|im_start|>assistant\n<think>\n\n</think>\n\nPartial ans", "Partial ans" },
-        .{ "<|im_start|>assistant\nPartial", "Partial answer" },
+        .{ "<|im_start|>assistant\n<think>\n\n</think>\n\nPartial ans", "Partial ans" }, .{ "<|im_start|>assistant\nPartial", "Partial answer" },
     };
     for (fixed) |c| try expectFinderAgrees(testing.allocator, c[0], c[1]);
     const Ctx = struct {
@@ -813,6 +812,7 @@ test "template: work inside comparisons, lookups, sorts and string scans is mete
 const StackProbe = struct {
     text: []const u8,
     extra: []const u8,
+    max_stack: usize = (Limits{}).max_stack,
     result: Error![]const u8 = "",
     peak: usize = 0,
 
@@ -821,7 +821,7 @@ const StackProbe = struct {
         const top = @frameAddress();
         value.stack_low = std.math.maxInt(usize);
         var diag = Diagnostic{};
-        self.result = renderForTest(arena, self.text, "[]", self.extra, .{}, &diag);
+        self.result = renderForTest(arena, self.text, "[]", self.extra, .{ .max_stack = self.max_stack }, &diag);
         self.peak = top - value.stack_low;
     }
 };
@@ -844,7 +844,11 @@ test "template: a render at every depth limit at once returns on a request threa
     } else unreachable;
     try testing.expect(nesting > parser.max_nesting - 10);
 
-    var probe = StackProbe{ .text = probe_text, .extra = deep_value };
+    var probe = StackProbe{
+        .text = probe_text,
+        .extra = deep_value,
+        .max_stack = std.Thread.SpawnConfig.default_stack_size / stack_share,
+    };
     const thread = try std.Thread.spawn(.{ .stack_size = std.Thread.SpawnConfig.default_stack_size }, StackProbe.run, .{ &probe, arena });
     thread.join();
     _ = try probe.result;
@@ -1405,21 +1409,21 @@ test "template: request text marked with private-use characters keeps the input'
         "{% set l = [b, 1, ac] %}{% set d = {'a': b, 'b': [ac], 'c': none} %}{% set q = {b: ac} %}" ++
         "{% set people = [{'name': b, 'age': 31}, {'name': ac, 'age': 25}] %}";
     const exprs = [_][]const u8{
-        "s",                          "s|upper",                     "s|title",                       "s|capitalize",               "s[1:4]",
-        "s[::-1]",                    "s|reverse|join",              "s|list|join('-')",              "s|first",                    "s|last",
-        "astral[1:]",                 "astral|length",               "t6|trim",                       "t6.lstrip()",                "t6.rstrip()",
-        "t6|indent(2)",               "t6|truncate(3)",                "t7|indent(2, true)",         "t7.split('\\n')|join('|')",
-        "t7.rsplit('\\n', 1)|last",   "t7|replace('\\n', t6)",       "t7|replace('', b)",             "t6|replace(' ', t7)",
-        "t7|sort|join",               "t7|unique|join",              "t7|tojson",                     "t7|tojson(indent=1)",        "t7|string",
-        "t7 ~ t6",                    "t7 * 2",                      "t7 + t6",                       "'%s|%s' % (t7, t6)",         "'%(a)s' % {'a': t7}",
-        "'%r' % t7",                  "'%-9s|' % t7",                "'%.3s' % t7",                   "e|default(t7)",              "(t7 if t else t6)",
-        "(e or t7)",                  "[t7, t6]|join(t6)",           "[t7, t6]|max",                  "[t7, t6]|map('upper')|join", "[t7, t6]|select('string')|join",
-        "[t7, t6]|sum(start='')",     "{'k': t7}|tojson",            "{'k': t7}|string",              "{t7: 1}|tojson",             "{t7: 1}|list|first",
-        "namespace(a=t7).a",          "(t7, t6)|join",               "range(3)|map('string')|join(t7)", "t7|trim('\\n')",           "t7.strip(t6)",
-        "t6.split()|join(',')",       "t6.split(none, 1)|last",      "d|tojson",                      "q|items|list|string",        "people|map(attribute='name')|join",
-        "people|selectattr('age', 'gt', 26)|map(attribute='name')|first", "l|join", "l|string",       "d.b|first",                  "q[b]",
-        "l|map('string')|first",      "ac.title()",                  "(t7|tojson)[1:-1]",             "t7|safe ~ t6",               "s|format",
-        "dict(**{t7: 1})|list|first", "dict(**{t7: 1})|tojson",        "namespace(**{t7: 1})|string",
+        "s",                               "s|upper",                    "s|title",                           "s|capitalize",                                                   "s[1:4]",
+        "s[::-1]",                         "s|reverse|join",             "s|list|join('-')",                  "s|first",                                                        "s|last",
+        "astral[1:]",                      "astral|length",              "t6|trim",                           "t6.lstrip()",                                                    "t6.rstrip()",
+        "t6|indent(2)",                    "t6|truncate(3)",             "t7|indent(2, true)",                "t7.split('\\n')|join('|')",                                      "t7.rsplit('\\n', 1)|last",
+        "t7|replace('\\n', t6)",           "t7|replace('', b)",          "t6|replace(' ', t7)",               "t7|sort|join",                                                   "t7|unique|join",
+        "t7|tojson",                       "t7|tojson(indent=1)",        "t7|string",                         "t7 ~ t6",                                                        "t7 * 2",
+        "t7 + t6",                         "'%s|%s' % (t7, t6)",         "'%(a)s' % {'a': t7}",               "'%r' % t7",                                                      "'%-9s|' % t7",
+        "'%.3s' % t7",                     "e|default(t7)",              "(t7 if t else t6)",                 "(e or t7)",                                                      "[t7, t6]|join(t6)",
+        "[t7, t6]|max",                    "[t7, t6]|map('upper')|join", "[t7, t6]|select('string')|join",    "[t7, t6]|sum(start='')",                                         "{'k': t7}|tojson",
+        "{'k': t7}|string",                "{t7: 1}|tojson",             "{t7: 1}|list|first",                "namespace(a=t7).a",                                              "(t7, t6)|join",
+        "range(3)|map('string')|join(t7)", "t7|trim('\\n')",             "t7.strip(t6)",                      "t6.split()|join(',')",                                           "t6.split(none, 1)|last",
+        "d|tojson",                        "q|items|list|string",        "people|map(attribute='name')|join", "people|selectattr('age', 'gt', 26)|map(attribute='name')|first", "l|join",
+        "l|string",                        "d.b|first",                  "q[b]",                              "l|map('string')|first",                                          "ac.title()",
+        "(t7|tojson)[1:-1]",               "t7|safe ~ t6",               "s|format",                          "dict(**{t7: 1})|list|first",                                     "dict(**{t7: 1})|tojson",
+        "namespace(**{t7: 1})|string",
     };
     const shapes = [_][2][]const u8{
         .{ "{{ ", " }}" },

@@ -155,6 +155,9 @@ int32_t sushi_extract_video_frames(
         }
 
         int32_t rc = SUSHI_VIDEO_ERR_DECODE;
+        CGColorSpaceRef cs = NULL;
+        uint8_t *rgb_all = NULL;
+        uint8_t *rgba_scratch = NULL;
         @try {
             NSString *pathStr = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:tmp_path length:strlen(tmp_path)];
             if (!pathStr) {
@@ -291,15 +294,13 @@ int32_t sushi_extract_video_frames(
                 gen.maximumSize = CGSizeMake((CGFloat)max_target_side, (CGFloat)max_target_side);
             }
 
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             if (!cs) cs = CGColorSpaceCreateDeviceRGB();
             if (!cs) {
                 rc = SUSHI_VIDEO_ERR_OOM;
                 return rc;
             }
 
-            uint8_t *rgb_all = NULL;
-            uint8_t *rgba_scratch = NULL;
             uint32_t out_w = 0;
             uint32_t out_h = 0;
             uint32_t extracted = 0;
@@ -340,9 +341,6 @@ int32_t sushi_extract_video_frames(
                     (uint64_t)cw * (uint64_t)ch > max_frame_pixels) {
                     CGImageRelease(cg);
                     if (extracted == 0) {
-                        CGColorSpaceRelease(cs);
-                        free(rgb_all);
-                        free(rgba_scratch);
                         rc = SUSHI_VIDEO_ERR_FRAME_TOO_LARGE;
                         return rc;
                     }
@@ -355,7 +353,6 @@ int32_t sushi_extract_video_frames(
                     uint64_t actual_px = (uint64_t)out_w * (uint64_t)out_h;
                     if (actual_px > max_total_pixels || actual_px > max_working_set_bytes / 7ULL) {
                         CGImageRelease(cg);
-                        CGColorSpaceRelease(cs);
                         rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
                         return rc;
                     }
@@ -364,7 +361,6 @@ int32_t sushi_extract_video_frames(
                     uint64_t cap_n = cap_by_pixels < cap_by_ws ? cap_by_pixels : cap_by_ws;
                     if (cap_n == 0) {
                         CGImageRelease(cg);
-                        CGColorSpaceRelease(cs);
                         rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
                         return rc;
                     }
@@ -374,7 +370,6 @@ int32_t sushi_extract_video_frames(
                     if (total_rgb > max_working_set_bytes || scratch_rgba > max_working_set_bytes - total_rgb ||
                         total_rgb > SIZE_MAX || scratch_rgba > SIZE_MAX) {
                         CGImageRelease(cg);
-                        CGColorSpaceRelease(cs);
                         rc = SUSHI_VIDEO_ERR_PIXEL_BUDGET;
                         return rc;
                     }
@@ -383,9 +378,6 @@ int32_t sushi_extract_video_frames(
                     rgba_scratch = (uint8_t *)malloc((size_t)scratch_rgba);
                     if (!rgb_all || !rgba_scratch) {
                         CGImageRelease(cg);
-                        CGColorSpaceRelease(cs);
-                        free(rgb_all);
-                        free(rgba_scratch);
                         rc = SUSHI_VIDEO_ERR_OOM;
                         return rc;
                     }
@@ -430,16 +422,13 @@ int32_t sushi_extract_video_frames(
                 extracted += 1;
             }
 
-            CGColorSpaceRelease(cs);
-            free(rgba_scratch);
-
             if (deadline_exceeded || extracted == 0) {
-                free(rgb_all);
                 rc = SUSHI_VIDEO_ERR_DECODE;
                 return rc;
             }
 
             out->rgb = rgb_all;
+            rgb_all = NULL;
             out->width = out_w;
             out->height = out_h;
             out->count = extracted;
@@ -448,6 +437,9 @@ int32_t sushi_extract_video_frames(
             rc = SUSHI_VIDEO_OK;
             return rc;
         } @finally {
+            if (cs) CGColorSpaceRelease(cs);
+            free(rgb_all);
+            free(rgba_scratch);
             unlink(tmp_path);
             free(tmp_path);
             if (rc != SUSHI_VIDEO_OK) {

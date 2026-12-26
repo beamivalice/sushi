@@ -422,8 +422,11 @@ fn liveOpen(raw: Raw) OpenError!GpuSource {
     defer CFRelease(pruned);
     CFDictionarySetValue(pruned, channels_key, kept);
     var subbed: CF = null;
+    errdefer if (subbed != null) CFRelease(subbed);
     const sub = f.createSub(null, pruned, &subbed, 0, null) orelse return error.NoSubscription;
+    errdefer CFRelease(sub);
     const base = f.samples(sub, subbed, null) orelse return error.NoSubscription;
+    errdefer CFRelease(base);
     const live = std.heap.page_allocator.create(Live) catch return error.NoSubscription;
     live.* = .{ .fns = f, .sub = sub, .subbed = subbed, .base = base, .channels_key = channels_key };
     return .{ .ctx = live, .read = Live.read };
@@ -739,7 +742,7 @@ const fake_io = struct {
 
     fn lookup(_: ?*anyopaque, symbol: [:0]const u8) ?*anyopaque {
         inline for (symbol_names, .{ &group, &sub, &sample, &delta, &name, &unit, &format, &value }) |n, f| {
-            if (std.mem.eql(u8, symbol, n)) return @constCast(@ptrCast(f));
+            if (std.mem.eql(u8, symbol, n)) return @ptrCast(@constCast(f));
         }
         return null;
     }
