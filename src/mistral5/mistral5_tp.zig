@@ -931,6 +931,19 @@ const Mistral5Follower = struct {
             kv.value.deinit();
             f.gpa.destroy(kv.value);
         }
+        // Symmetric with leader `sched.releaseState`: once all follower requests drain to idle,
+        // release cached Metal pool buffers so stale small/medium size classes from prior turns
+        // do not accumulate below `layerPoolKeepBytes` and force largest-first `Pool.evictFor`
+        // to thrash active wide-prefill scratch buffers on subsequent turns.
+        if (f.req_map.count() == 0) {
+            const s = fwd_call.modelStream(f.m);
+            if (api.streamIsGpu(s)) {
+                const scope = api.enter(s);
+                defer scope.end();
+                api.engine.close();
+                api.engine.trim();
+            }
+        }
     }
 
     pub fn onSnapRestore(f: *Mistral5Follower, rid: u64, cp_snap: tp.EpochedSnapId, rows_snap: tp.EpochedSnapId) !void {
