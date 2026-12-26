@@ -50,7 +50,17 @@ const SchedSpec = struct {
     pub const NoGeneratorErr = error.Hy4NoGenerator;
     pub const RowsWidthErr = error.Hy4RowsWidth;
 
-    pub const cost_policy = drafter_mod.group_cost_policy;
+    /// Calibrated resident Hy4.1-Flash STQ grouped cost policy: aligns `row_ms` (`1.35 ms/row`) with
+    /// measured M5U within-verify marginal scaling (`1.25-1.45 ms/row`, matching `verifyCurve`) so
+    /// `GroupCost` wide observations isolate only the true kernel step into `cliff_ms` rather than
+    /// dumping `(1.35 - 0.7) * extra` of slope mismatch into a fake `T=16` cliff wall.
+    pub const cost_policy: group_policy.CostPolicy = blk: {
+        var p = drafter_mod.group_cost_policy;
+        p.resident.base_ms = 14.5;
+        p.resident.row_ms = 1.35;
+        p.resident.draft_ms = 2.7;
+        break :blk p;
+    };
 
     pub fn expertCounts(config: *const model.ModelConfig) struct { experts: usize, top_k: usize } {
         return if (hy4_config.ofPtr(config)) |h| .{ .experts = h.experts, .top_k = h.top_k } else .{ .experts = 0, .top_k = 0 };
@@ -129,3 +139,10 @@ pub const publishLive = Kit.publishLive;
 pub const modelStateBytes = Kit.modelStateBytes;
 pub const releaseParked = Kit.releaseParked;
 pub const parkedStateBytes = Kit.parkedStateBytes;
+
+comptime {
+    std.debug.assert(SchedSpec.cost_policy.resident.base_ms == 14.5);
+    std.debug.assert(SchedSpec.cost_policy.resident.row_ms == 1.35);
+    std.debug.assert(SchedSpec.cost_policy.resident.draft_ms == 2.7);
+    std.debug.assert(SchedSpec.cost_policy.resident.cliff_rows == 16);
+}

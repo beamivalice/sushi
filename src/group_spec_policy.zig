@@ -2570,3 +2570,48 @@ test "group spec policy: observeVerifyConf skips non-finite logits and allocateD
     try t.expect(widths[3] >= 1); // forced slot bypasses floor
     try t.expectEqual(@as(u32, 12), widths[0] + widths[1] + widths[2] + widths[3]);
 }
+
+test "group spec policy: calibrated resident slope prior prevents fake cliff inflation and preserves <20% predraft abort" {
+    const t = std.testing;
+    const calibrated_policy: CostPolicy = .{
+        .resident = .{
+            .base_ms = 14.5,
+            .row_ms = 1.35,
+            .draft_ms = 2.7,
+            .cliff_rows = 16,
+            .outlier_cap_mult = 1.5,
+            .plain_row_drift = 0.08,
+            .moe_row_decay = 496.0 / 512.0,
+        },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .stale_plain_rounds = GroupSchedState.plain_gain_probe_interval,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    // Under realistic plain=26.5ms, verify(24)=47.0ms, draft=2.6ms, calibrated row_ms=1.35 keeps
+    // cliff_ms near the real ~4-5ms step instead of inflating >10ms as a 0.7 ms/row under-prior does.
+    var cal = GroupCost.forLoad(calibrated_policy, true);
+    var under_pol = calibrated_policy;
+    under_pol.resident.row_ms = 0.7;
+    var under = GroupCost.forLoad(under_pol, true);
+
+    cal.observePlain(8, 26.5);
+    under.observePlain(8, 26.5);
+    for (0..6) |_| {
+        cal.observeVerify(8, 24, 47.0, 0.2, 2.6);
+        under.observeVerify(8, 24, 47.0, 0.2, 2.6);
+    }
+    try t.expect(cal.cliff_ms < 7.0);
+    try t.expect(under.cliff_ms > 10.0);
+    try t.expect(cal.cliff_ms + 4.0 < under.cliff_ms);
+
+    // predraftBatchProfitable accepts 65% acceptance batches and rejects <20% low-acceptance batches.
+    const max_d: [8]usize = @splat(5);
+    const priors_65: [8]f32 = @splat(0.65);
+    const priors_15: [8]f32 = @splat(0.15);
+    try t.expect(predraftBatchProfitable(&cal, 8, 64, &priors_65, &max_d, GroupSchedState.predraft_draft_margin));
+    try t.expect(!predraftBatchProfitable(&cal, 8, 64, &priors_15, &max_d, GroupSchedState.predraft_draft_margin));
+}
