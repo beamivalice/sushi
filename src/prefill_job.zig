@@ -1007,12 +1007,19 @@ pub const PrefillJob = struct {
             if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
         }
         if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) {
-            generate_mod.clearPool(xfm);
+            if (xfm.config.static_ledger == null and mlx.engine.isStream(xfm.outStream())) {
+                // Keep a bounded warm free pool across active off-ledger prefill/decode
+                // chunks (`SUSHI_OFFLEDGER_POOL_KEEP_MB`) instead of thrashing to 0 B mid-request.
+                mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes());
+            } else {
+                generate_mod.clearPool(xfm);
+            }
         } else if (mlx.engine.isStream(xfm.outStream())) {
             // Non-blocking: evict largest completed idle pool buckets (e.g. 112 MiB w16
             // pre-dequant buffers and 32 MiB growing DSA [tile, n] score buckets) past a
-            // 256 MiB free cap so wired GPU memory stays flat across 92K+ prefills.
-            mlx.engine.trimFreeAbove(256 << 20);
+            // bounded free cap so wired GPU memory stays flat across 92K+ prefills.
+            const keep: u64 = if (xfm.config.static_ledger == null) mlx.engine.offledgerPoolKeepBytes() else 256 << 20;
+            mlx.engine.trimFreeAbove(keep);
         }
         if (self.trace_enabled) {
             const eval_dt = self.prefill_sw.read() - eval_start_ns;
@@ -1053,7 +1060,9 @@ pub const PrefillJob = struct {
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
             const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
-            if (freed and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
+            if (freed and mlx.engine.isStream(xfm.outStream())) {
+                if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
+            }
         }
 
         if (self.vision_chunked) {
@@ -1142,7 +1151,9 @@ pub const PrefillJob = struct {
                     arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 }
                 const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
-                if (freed and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
+                if (freed and mlx.engine.isStream(xfm.outStream())) {
+                    if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
+                }
             }
         }
     }

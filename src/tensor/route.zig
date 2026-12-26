@@ -859,6 +859,7 @@ pub const poolLimit = core.poolLimit;
 pub const poolTotal = core.poolTotal;
 pub const poolFree = core.poolFree;
 pub const trimFreeAbove = core.trimFreeAbove;
+pub const offledgerPoolKeepBytes = pool_mod.Pool.offledgerPoolKeepBytes;
 pub const fault = core.fault;
 pub const poison = core.poison;
 pub fn poolRefusals() u64 {

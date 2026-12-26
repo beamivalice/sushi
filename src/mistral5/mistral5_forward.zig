@@ -359,6 +359,17 @@ const Block = struct {
     }
 
     fn mix(self: *Block) !void {
+        // Scope mixer intermediates in an inner `Ops` so GDP/DSA projections and activations
+        // return to the pool immediately before dense/MoE FFN allocates its peak scratch.
+        const saved_o = self.o;
+        var mix_o: Ops = .{ .s = saved_o.s };
+        defer {
+            self.o = saved_o;
+            self.mixer = null;
+            self.mixer_rot = null;
+            mix_o.deinit();
+        }
+        self.o = &mix_o;
         const y = try self.mixLocal(true);
         try self.write(self.w.attention_connection, y, null);
     }
@@ -536,20 +547,23 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
     const len_a_c: c_int = @intCast(len_a);
     const total_c: c_int = @intCast(total_rows);
 
-    const x = try api.astype(embeddings, .float32);
-    defer api.free(x);
-    const x_a_view = try api.slice(x, &.{ 0, 0 }, &.{ len_a_c, dim_c }, &.{ 1, 1 });
-    defer api.free(x_a_view);
-    const x_b_view = try api.slice(x, &.{ len_a_c, 0 }, &.{ total_c, dim_c }, &.{ 1, 1 });
-    defer api.free(x_b_view);
-    const x_a = try api.contiguous(x_a_view);
-    defer api.free(x_a);
-    const x_b = try api.contiguous(x_b_view);
-    defer api.free(x_b);
-
-    const streams_a = try api.concat(&.{ x_a, x_a, x_a }, 1);
+    const streams_a, const streams_b = blk: {
+        const x = try api.astype(embeddings, .float32);
+        defer api.free(x);
+        const x_a_view = try api.slice(x, &.{ 0, 0 }, &.{ len_a_c, dim_c }, &.{ 1, 1 });
+        defer api.free(x_a_view);
+        const x_b_view = try api.slice(x, &.{ len_a_c, 0 }, &.{ total_c, dim_c }, &.{ 1, 1 });
+        defer api.free(x_b_view);
+        const x_a = try api.contiguous(x_a_view);
+        defer api.free(x_a);
+        const x_b = try api.contiguous(x_b_view);
+        defer api.free(x_b);
+        const sa = try api.concat(&.{ x_a, x_a, x_a }, 1);
+        errdefer api.free(sa);
+        const sb = try api.concat(&.{ x_b, x_b, x_b }, 1);
+        break :blk .{ sa, sb };
+    };
     defer api.free(streams_a);
-    const streams_b = try api.concat(&.{ x_b, x_b, x_b }, 1);
     defer api.free(streams_b);
 
     const pos_a = r.cache.pos;
@@ -711,6 +725,9 @@ fn runTwoMicrobatch(m: *model.Model, r: *model.Request, embeddings: Arr, total_r
         }
 
         cursor.* += 1;
+        if (total_rows >= 64 and !core.planActive()) {
+            api.engine.trimFreeAbove(api.engine.offledgerPoolKeepBytes());
+        }
     }
 
     // Drain any final in-flight FFN collectives before readout.
@@ -744,21 +761,30 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     }
     if (m.stream) |st| st.beginForward();
     defer if (m.stream) |st| st.finishForward();
-    const x = try api.astype(embeddings, .float32);
-    defer api.free(x);
-    const streams = try api.concat(&.{ x, x, x }, 1);
+    const streams = blk: {
+        const x = try api.astype(embeddings, .float32);
+        defer api.free(x);
+        break :blk try api.concat(&.{ x, x, x }, 1);
+    };
     defer api.free(streams);
     var pending: ?wide.PendingWrite = null;
     defer if (pending) |*p| p.deinit();
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
+    const trim_between_layers = total_rows >= 64 and !core.planActive();
+    const keep_cap = if (trim_between_layers) api.engine.offledgerPoolKeepBytes() else 0;
     for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
-        var o: Ops = .{ .s = m.s };
-        defer o.deinit();
-        const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .shard = m.shard, .sign_fix = m.tp_sign_fix, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
-        try block(&b, spec.ffn, sink);
-        cursor.* += 1;
+        {
+            var o: Ops = .{ .s = m.s };
+            defer o.deinit();
+            const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
+            var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .shard = m.shard, .sign_fix = m.tp_sign_fix, .streams = streams, .w = weights, .slot = cursor.*, .pending = &pending };
+            try block(&b, spec.ffn, sink);
+            cursor.* += 1;
+        }
+        // Non-blocking: evict completed giant one-shot buffers (e.g. per-layer ragged PAIR1 up
+        // tensors across differing max_h size classes) while keeping reusable classes warm.
+        if (trim_between_layers) api.engine.trimFreeAbove(keep_cap);
     }
     const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
     const out = try readoutStreams(streams, &pending, final, m.config.wide_res.max_forget);

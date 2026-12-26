@@ -99,6 +99,12 @@ const CounterChunk = struct {
 
 const m4_param_align: usize = 16;
 const m4_param_init_cap: usize = 64 * 1024;
+const m4_max_cached_slots: usize = 8;
+const m4_small_pass_shrink_streak: u8 = 8;
+const m4_param_shrink_threshold: usize = 1024 * 1024;
+const m4_dispatches_shrink_cap: usize = 4096;
+const m4_ext_bufs_shrink_cap: usize = 256;
+const m4_dispatch_batch_shrink_cap: usize = 64 * 1024;
 const m4_wait_timeout_ms: u64 = 60_000;
 const block_has_copy_dispose: c_int = 1 << 25;
 const block_has_signature: c_int = 1 << 30;
@@ -1026,6 +1032,8 @@ const M4Slot = struct {
     param_addr: u64,
     param_cap: usize,
     param_used: usize = 0,
+    param_grew: bool = false,
+    small_pass_streak: u8 = 0,
     stale_bufs: std.ArrayList(id) = .empty,
     ext_res_set: id = null,
     has_ext_res: bool = false,
@@ -1124,6 +1132,55 @@ const M4Slot = struct {
         self.param_addr = send(u64, new_buf, "gpuAddress", .{});
         self.param_cap = new_cap;
         self.param_used = 0;
+        self.param_grew = true;
+    }
+
+    fn updateSmallPassStreak(streak: u8, small_pass: bool) struct { streak: u8, should_shrink: bool } {
+        if (small_pass) {
+            const next = streak +| 1;
+            if (next >= m4_small_pass_shrink_streak) return .{ .streak = 0, .should_shrink = true };
+            return .{ .streak = next, .should_shrink = false };
+        }
+        return .{ .streak = 0, .should_shrink = false };
+    }
+
+    fn hasOversizedStorage(self: *const M4Slot) bool {
+        return self.param_cap > m4_param_shrink_threshold or
+            self.dispatches.capacity > m4_dispatches_shrink_cap or
+            self.ext_bufs.capacity > m4_ext_bufs_shrink_cap or
+            self.ext_seen.capacity() > m4_ext_bufs_shrink_cap or
+            self.dispatch_batch_buf.capacity > m4_dispatch_batch_shrink_cap;
+    }
+
+    fn shrinkOversized(self: *M4Slot) void {
+        if (!self.hasOversizedStorage()) return;
+        if (self.param_cap > m4_param_shrink_threshold) {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            if (send(id, self.state.dev_raw, "newBufferWithLength:options:", .{ m4_param_init_cap, alias_options })) |new_buf| {
+                self.state.addInternalBuffer(new_buf);
+                self.state.removeInternalBuffer(self.param_buf);
+                send(void, self.param_buf, "release", .{});
+                self.param_buf = new_buf;
+                self.param_ptr = send([*]u8, new_buf, "contents", .{});
+                self.param_addr = send(u64, new_buf, "gpuAddress", .{});
+                self.param_cap = m4_param_init_cap;
+                self.param_used = 0;
+            }
+        }
+        if (self.dispatches.capacity > m4_dispatches_shrink_cap) {
+            self.dispatches.clearAndFree(std.heap.c_allocator);
+        }
+        if (self.ext_bufs.capacity > m4_ext_bufs_shrink_cap) {
+            self.ext_bufs.clearAndFree(std.heap.c_allocator);
+        }
+        if (self.ext_seen.capacity() > m4_ext_bufs_shrink_cap) {
+            self.ext_seen.deinit(std.heap.c_allocator);
+            self.ext_seen = .empty;
+        }
+        if (self.dispatch_batch_buf.capacity > m4_dispatch_batch_shrink_cap) {
+            self.dispatch_batch_buf.clearAndFree(std.heap.c_allocator);
+        }
     }
 
     inline fn stageBytesAssumeCapacity(self: *M4Slot, data: []const u8) u64 {
@@ -1237,6 +1294,7 @@ const M4State = struct {
     cal_gpu_ticks: u64 = 0,
     cal_last_ns: u64 = 0,
     free_slots: ?*M4Slot = null,
+    free_slots_count: usize = 0,
     all_slots: std.ArrayList(*M4Slot) = .empty,
     next_retired: ?*M4State = null,
     quarantined: ?*M4Slot = null,
@@ -1445,6 +1503,7 @@ const M4State = struct {
             if (self.free_slots) |s| {
                 self.free_slots = s.next_free;
                 s.next_free = null;
+                self.free_slots_count -= 1;
                 s.checked_out = true;
                 break :blk s;
             }
@@ -1456,6 +1515,7 @@ const M4State = struct {
         send(void, slot.allocator, "reset", .{});
         send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
         slot.param_used = 0;
+        slot.param_grew = false;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
         slot.cur_pso_id = 0;
@@ -1503,15 +1563,31 @@ const M4State = struct {
             box.release();
             slot.fb = null;
         }
+        const small_pass = !slot.param_grew and slot.stale_bufs.items.len == 0 and slot.param_used <= m4_param_init_cap;
+        const streak_step = M4Slot.updateSmallPassStreak(slot.small_pass_streak, small_pass);
+        slot.small_pass_streak = streak_step.streak;
         slot.clearExternalResidency();
         slot.freeStaleBuffers();
         CounterChunk.releaseAll(slot.counter_chunks.items);
         slot.counter_chunks.clearRetainingCapacity();
-        _ = std.c.pthread_mutex_lock(&self.slot_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
-        slot.checked_out = false;
-        slot.next_free = self.free_slots;
-        self.free_slots = slot;
+        if (streak_step.should_shrink) slot.shrinkOversized();
+        var destroy_excess = false;
+        {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            if (self.free_slots_count >= m4_max_cached_slots) {
+                if (std.mem.indexOfScalar(*M4Slot, self.all_slots.items, slot)) |idx| {
+                    _ = self.all_slots.swapRemove(idx);
+                }
+                destroy_excess = true;
+            } else {
+                slot.checked_out = false;
+                slot.next_free = self.free_slots;
+                self.free_slots = slot;
+                self.free_slots_count += 1;
+            }
+        }
+        if (destroy_excess) slot.destroy();
     }
 
     fn reclaimSignaled(self: *M4State) void {
@@ -2578,11 +2654,59 @@ fn monotonicNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
+const ArmedNotify = struct {
+    ev_raw: usize = 0,
+    val: u64 = 0,
+};
+
 const SharedEventWaitBox = struct {
     refs: std.atomic.Value(u32) = .init(1),
     aborted: std.atomic.Value(bool) = .init(false),
     mu: std.c.pthread_mutex_t = .{},
     cond: std.c.pthread_cond_t = .{},
+    /// Zero-ABA dedup table of pending `notifyListener:atValue:block:` registrations.
+    /// Entries are cleared in `sharedEventBlockDispose` (invoked on both signal and `MTLSharedEvent` dealloc),
+    /// so a live entry guarantees `ev_raw` has not been freed/reallocated.
+    armed: [4]ArmedNotify = @splat(.{}),
+    notify_registrations: std.atomic.Value(u64) = .init(0),
+
+    const ArmResult = enum { already_armed, armed, table_full };
+
+    fn armNotify(self: *SharedEventWaitBox, ev_raw: usize, val: u64) ArmResult {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        var free_slot: ?*ArmedNotify = null;
+        for (&self.armed) |*slot| {
+            if (slot.ev_raw == ev_raw and slot.val == val) return .already_armed;
+            if (slot.ev_raw == 0 and free_slot == null) free_slot = slot;
+        }
+        if (free_slot) |slot| {
+            slot.* = .{ .ev_raw = ev_raw, .val = val };
+            return .armed;
+        }
+        return .table_full;
+    }
+
+    fn disarmNotify(self: *SharedEventWaitBox, ev_raw: usize, val: u64) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (&self.armed) |*slot| {
+            if (slot.ev_raw == ev_raw and slot.val == val) {
+                slot.* = .{};
+                return;
+            }
+        }
+    }
+
+    fn armedCount(self: *SharedEventWaitBox) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        var n: usize = 0;
+        for (self.armed) |slot| {
+            if (slot.ev_raw != 0) n += 1;
+        }
+        return n;
+    }
 
     fn retain(self: *SharedEventWaitBox) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -2617,17 +2741,30 @@ const SharedEventNotifyBlock = extern struct {
     invoke: *const fn (*const SharedEventNotifyBlock, id, u64) callconv(.c) void,
     descriptor: *const BlockDescriptor,
     box: *SharedEventWaitBox,
+    ev_raw: usize,
+    val: u64,
+    tracked: u8,
+    copied_flag: ?*anyopaque,
 };
 
 fn sharedEventBlockCopy(dst_raw: *anyopaque, src_raw: *const anyopaque) callconv(.c) void {
     const dst: *SharedEventNotifyBlock = @ptrCast(@alignCast(dst_raw));
     const src: *const SharedEventNotifyBlock = @ptrCast(@alignCast(src_raw));
     dst.box = src.box;
+    dst.ev_raw = src.ev_raw;
+    dst.val = src.val;
+    dst.tracked = src.tracked;
+    dst.copied_flag = null;
+    if (src.copied_flag) |p| {
+        const flag: *std.atomic.Value(u8) = @ptrCast(@alignCast(p));
+        flag.store(1, .release);
+    }
     src.box.retain();
 }
 
 fn sharedEventBlockDispose(src_raw: *const anyopaque) callconv(.c) void {
     const src: *const SharedEventNotifyBlock = @ptrCast(@alignCast(src_raw));
+    if (src.tracked != 0) src.box.disarmNotify(src.ev_raw, src.val);
     src.box.release();
 }
 
@@ -2727,16 +2864,30 @@ pub const SharedEventListener = struct {
         if (timeout_ms == 0) return .timed_out;
 
         if (self.raw != null and hasSharedEventNotifyAbi(ev.raw)) {
-            const pool = objc_autoreleasePoolPush();
-            var blk: SharedEventNotifyBlock = .{
-                .isa = @ptrCast(&_NSConcreteStackBlock),
-                .flags = block_has_copy_dispose | block_has_signature,
-                .invoke = &sharedEventBlockInvoke,
-                .descriptor = &shared_event_block_descriptor,
-                .box = self.box,
-            };
-            send(void, ev.raw, "notifyListener:atValue:block:", .{ self.raw, val, @as(id, @ptrCast(&blk)) });
-            objc_autoreleasePoolPop(pool);
+            const ev_key: usize = @intFromPtr(ev.raw);
+            const arm_res = self.box.armNotify(ev_key, val);
+            if (arm_res != .already_armed) {
+                const tracked: u8 = if (arm_res == .armed) 1 else 0;
+                var block_copied = std.atomic.Value(u8).init(0);
+                const pool = objc_autoreleasePoolPush();
+                var blk: SharedEventNotifyBlock = .{
+                    .isa = @ptrCast(&_NSConcreteStackBlock),
+                    .flags = block_has_copy_dispose | block_has_signature,
+                    .invoke = &sharedEventBlockInvoke,
+                    .descriptor = &shared_event_block_descriptor,
+                    .box = self.box,
+                    .ev_raw = ev_key,
+                    .val = val,
+                    .tracked = tracked,
+                    .copied_flag = @ptrCast(&block_copied),
+                };
+                _ = self.box.notify_registrations.fetchAdd(1, .monotonic);
+                send(void, ev.raw, "notifyListener:atValue:block:", .{ self.raw, val, @as(id, @ptrCast(&blk)) });
+                objc_autoreleasePoolPop(pool);
+                if (tracked != 0 and block_copied.load(.acquire) == 0) {
+                    self.box.disarmNotify(ev_key, val);
+                }
+            }
 
             var ts: std.c.timespec = undefined;
             _ = std.c.clock_gettime(.REALTIME, &ts);
@@ -5288,4 +5439,164 @@ test "Recorder dispatch gate records exact threadgroups, flags non-divisible/ove
     try t.expectEqual(@as(usize, 0), rec.cmds.items.len);
     try t.expectEqual(@as(usize, 0), rec.indirects.items.len);
     try t.expect(rec.gate != null);
+}
+
+test "metal: M4Slot small-pass hysteresis streak resets on large passes and triggers after 8 small passes" {
+    const t = std.testing;
+    var streak: u8 = 0;
+    for (0..7) |i| {
+        const step = M4Slot.updateSmallPassStreak(streak, true);
+        try t.expect(!step.should_shrink);
+        try t.expectEqual(@as(u8, @intCast(i + 1)), step.streak);
+        streak = step.streak;
+    }
+    // A large pass breaks the streak before 8.
+    const reset = M4Slot.updateSmallPassStreak(streak, false);
+    try t.expect(!reset.should_shrink);
+    try t.expectEqual(@as(u8, 0), reset.streak);
+    streak = reset.streak;
+
+    // 8 consecutive small passes trigger a shrink and reset streak to 0.
+    for (0..7) |_| {
+        const step = M4Slot.updateSmallPassStreak(streak, true);
+        try t.expect(!step.should_shrink);
+        streak = step.streak;
+    }
+    const fire = M4Slot.updateSmallPassStreak(streak, true);
+    try t.expect(fire.should_shrink);
+    try t.expectEqual(@as(u8, 0), fire.streak);
+}
+
+test "metal: SharedEventWaitBox zero-ABA notify dedup table tracks, deduplicates, overflows, and clears on dispose" {
+    const t = std.testing;
+    const box = try std.heap.c_allocator.create(SharedEventWaitBox);
+    box.* = .{};
+    defer box.release();
+
+    const ev1: usize = 0x1000;
+    const ev2: usize = 0x2000;
+    try t.expectEqual(SharedEventWaitBox.ArmResult.armed, box.armNotify(ev1, 10));
+    try t.expectEqual(SharedEventWaitBox.ArmResult.already_armed, box.armNotify(ev1, 10));
+    try t.expectEqual(@as(usize, 1), box.armedCount());
+
+    // Different value on same event or different event occupy separate slots up to capacity 4.
+    try t.expectEqual(SharedEventWaitBox.ArmResult.armed, box.armNotify(ev1, 11));
+    try t.expectEqual(SharedEventWaitBox.ArmResult.armed, box.armNotify(ev2, 10));
+    try t.expectEqual(SharedEventWaitBox.ArmResult.armed, box.armNotify(ev2, 11));
+    try t.expectEqual(@as(usize, 4), box.armedCount());
+    try t.expectEqual(SharedEventWaitBox.ArmResult.table_full, box.armNotify(0x3000, 1));
+    try t.expectEqual(SharedEventWaitBox.ArmResult.already_armed, box.armNotify(ev2, 11));
+
+    // Simulate Block_copy + dispose clearing the armed slot and balancing refs.
+    var copied_flag = std.atomic.Value(u8).init(0);
+    var src: SharedEventNotifyBlock = .{
+        .isa = undefined,
+        .flags = block_has_copy_dispose | block_has_signature,
+        .invoke = &sharedEventBlockInvoke,
+        .descriptor = &shared_event_block_descriptor,
+        .box = box,
+        .ev_raw = ev1,
+        .val = 10,
+        .tracked = 1,
+        .copied_flag = @ptrCast(&copied_flag),
+    };
+    var dst: SharedEventNotifyBlock = undefined;
+    sharedEventBlockCopy(&dst, &src);
+    try t.expectEqual(@as(u8, 1), copied_flag.load(.acquire));
+    try t.expect(dst.copied_flag == null);
+    try t.expectEqual(@as(u32, 2), box.refs.load(.acquire));
+
+    sharedEventBlockDispose(&dst);
+    try t.expectEqual(@as(u32, 1), box.refs.load(.acquire));
+    try t.expectEqual(@as(usize, 3), box.armedCount());
+    // Re-arming the freed (ev1, 10) pair succeeds cleanly (zero stale entry).
+    try t.expectEqual(SharedEventWaitBox.ArmResult.armed, box.armNotify(ev1, 10));
+    try t.expectEqual(@as(usize, 4), box.armedCount());
+    box.disarmNotify(ev1, 10);
+    box.disarmNotify(ev1, 11);
+    box.disarmNotify(ev2, 10);
+    box.disarmNotify(ev2, 11);
+    try t.expectEqual(@as(usize, 0), box.armedCount());
+}
+
+test "metal: M4Slot caps free_slots at 8 and shrinks oversized param_buf and vectors after 8 small passes" {
+    const t = std.testing;
+    const live = device() catch return error.SkipZigTest;
+    const state = probeMetal4(live.raw) orelse return error.SkipZigTest;
+    defer {
+        state.deinit();
+        reapRetired();
+    }
+
+    // 1. Spawn 12 concurrent slots, recycle all 12 -> excess 4 destroyed, all_slots <= 8.
+    var slots: [12]*M4Slot = undefined;
+    for (&slots) |*entry| {
+        const s = state.acquireSlot();
+        send(void, s.cmd, "endCommandBuffer", .{});
+        entry.* = s;
+    }
+    try t.expectEqual(@as(usize, 12), state.all_slots.items.len);
+    for (slots) |s| state.recycleSlot(s);
+    try t.expectEqual(@as(usize, m4_max_cached_slots), state.free_slots_count);
+    try t.expectEqual(@as(usize, m4_max_cached_slots), state.all_slots.items.len);
+
+    // 2. Grow a single slot's param_buf > 2 MiB and host vectors past thresholds,
+    // then run 8 consecutive small passes -> param_cap shrinks back to 64 KiB and vectors shrink.
+    const big = state.acquireSlot();
+    big.ensureParamRoom(2 * 1024 * 1024 + 16);
+    try t.expect(big.param_cap > 2 * 1024 * 1024);
+    try big.dispatches.ensureTotalCapacity(std.heap.c_allocator, m4_dispatches_shrink_cap + 64);
+    try big.ext_bufs.ensureTotalCapacity(std.heap.c_allocator, m4_ext_bufs_shrink_cap + 32);
+    try big.ext_seen.ensureTotalCapacity(std.heap.c_allocator, m4_ext_bufs_shrink_cap + 32);
+    send(void, big.cmd, "endCommandBuffer", .{});
+    state.recycleSlot(big);
+
+    // Passes 1..7 keep the large buffer (hysteresis prevents churn).
+    for (0..m4_small_pass_shrink_streak - 1) |_| {
+        const s = state.acquireSlot();
+        try t.expectEqual(big, s);
+        _ = s.stageBytes(&.{ 1, 2, 3, 4 });
+        send(void, s.cmd, "endCommandBuffer", .{});
+        state.recycleSlot(s);
+        try t.expect(big.param_cap > 2 * 1024 * 1024);
+    }
+    // Pass 8 triggers shrink back to 64 KiB and frees oversized host vectors.
+    {
+        const s = state.acquireSlot();
+        try t.expectEqual(big, s);
+        _ = s.stageBytes(&.{ 5, 6, 7, 8 });
+        send(void, s.cmd, "endCommandBuffer", .{});
+        state.recycleSlot(s);
+    }
+    try t.expectEqual(m4_param_init_cap, big.param_cap);
+    try t.expectEqual(@as(usize, 0), big.dispatches.capacity);
+    try t.expectEqual(@as(usize, 0), big.ext_bufs.capacity);
+    try t.expectEqual(@as(usize, 0), big.ext_seen.capacity());
+}
+
+test "metal: SharedEventListener.waitHybrid deduplicates timeout retry registrations and clears on release" {
+    const t = std.testing;
+    const dev = device() catch return error.SkipZigTest;
+    var listener = try SharedEventListener.init();
+    defer listener.deinit();
+    if (listener.raw == null) return error.SkipZigTest;
+
+    {
+        const ev = try dev.sharedEvent();
+        defer ev.release();
+        for (0..50) |_| {
+            try t.expectEqual(WaitOutcome.timed_out, listener.waitHybrid(ev, 1, 0, 1));
+        }
+        try t.expectEqual(@as(u64, 1), listener.box.notify_registrations.load(.acquire));
+        try t.expectEqual(@as(usize, 1), listener.box.armedCount());
+        try t.expectEqual(@as(u32, 2), listener.box.refs.load(.acquire));
+    }
+    // After ev.release(), MTLSharedEvent dealloc disposes the single pending block (zero leaked refs).
+    var spins: usize = 0;
+    const nap: std.c.timespec = .{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+    while (spins < 100 and listener.box.armedCount() != 0) : (spins += 1) {
+        _ = std.c.nanosleep(&nap, null);
+    }
+    try t.expectEqual(@as(usize, 0), listener.box.armedCount());
+    try t.expectEqual(@as(u32, 1), listener.box.refs.load(.acquire));
 }

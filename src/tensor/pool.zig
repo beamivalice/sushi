@@ -659,6 +659,27 @@ pub const Pool = struct {
         _ = self.evict(stats.pool_bytes -| excess, sched, rdma_cfg, stats, peaks);
     }
 
+    /// Default warm free-pool cap retained during active off-ledger (`mistral5`) prefill/decode chunks.
+    /// Keeps hot small/medium size-class buffers reusable across layers without letting dead giant
+    /// one-shot buffers pile up in `IOAccelerator`; overridable via `SUSHI_OFFLEDGER_POOL_KEEP_MB` (`0` = trim to 0 B).
+    pub const default_offledger_pool_keep_bytes: u64 = 384 << 20;
+    pub const max_offledger_pool_keep_mb: u64 = 4096;
+
+    /// Pure parser for `SUSHI_OFFLEDGER_POOL_KEEP_MB` (returns bytes; `0` disables warm keep).
+    pub fn parseOffledgerPoolKeepBytes(raw: ?[]const u8) u64 {
+        const text = raw orelse return default_offledger_pool_keep_bytes;
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return default_offledger_pool_keep_bytes;
+        const mb = std.fmt.parseInt(u64, trimmed, 10) catch return default_offledger_pool_keep_bytes;
+        return @as(u64, @min(mb, max_offledger_pool_keep_mb)) << 20;
+    }
+
+    /// Runtime value of `SUSHI_OFFLEDGER_POOL_KEEP_MB` in bytes (stateless so split units share no mutable global).
+    pub fn offledgerPoolKeepBytes() u64 {
+        const raw: ?[]const u8 = if (std.c.getenv("SUSHI_OFFLEDGER_POOL_KEEP_MB")) |p| std.mem.span(p) else null;
+        return parseOffledgerPoolKeepBytes(raw);
+    }
+
     /// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use, free buffers and the
     /// size rounding of what is made from here included: a forward's cap, installed as it begins. Free buffers past it
     /// go now.
@@ -763,4 +784,97 @@ test "Pool.storeStillBound guards uncompleted timed-out passes" {
     try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
     store.seq = 0;
     try std.testing.expect(!Pool.storeStillBound(&store, &sched, null));
+}
+
+test "Pool.parseOffledgerPoolKeepBytes honors default, zero, explicit MB, and clamping" {
+    const t = std.testing;
+    try t.expectEqual(Pool.default_offledger_pool_keep_bytes, Pool.parseOffledgerPoolKeepBytes(null));
+    try t.expectEqual(Pool.default_offledger_pool_keep_bytes, Pool.parseOffledgerPoolKeepBytes(""));
+    try t.expectEqual(Pool.default_offledger_pool_keep_bytes, Pool.parseOffledgerPoolKeepBytes("  \n"));
+    try t.expectEqual(Pool.default_offledger_pool_keep_bytes, Pool.parseOffledgerPoolKeepBytes("abc"));
+    try t.expectEqual(Pool.default_offledger_pool_keep_bytes, Pool.parseOffledgerPoolKeepBytes("-1"));
+    try t.expectEqual(@as(u64, 0), Pool.parseOffledgerPoolKeepBytes("0"));
+    try t.expectEqual(@as(u64, 256 << 20), Pool.parseOffledgerPoolKeepBytes(" 256 "));
+    try t.expectEqual(@as(u64, 384 << 20), Pool.parseOffledgerPoolKeepBytes("384"));
+    try t.expectEqual(Pool.max_offledger_pool_keep_mb << 20, Pool.parseOffledgerPoolKeepBytes("999999"));
+}
+
+test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm small buffers, and skips in-flight passes" {
+    const t = std.testing;
+    const c_small = classOf(16 * 1024);
+    const c_med = classOf(256 * 1024);
+    const c_big = classOf(4 * 1024 * 1024);
+    const b_small = classBytes(c_small);
+    const b_med = classBytes(c_med);
+    const b_big = classBytes(c_big);
+
+    const makeStore = struct {
+        fn make(class: usize, seq: u64) !*Store {
+            const st = try gpa.create(Store);
+            st.* = .{
+                .buffer = .{ .raw = null, .gpu_addr = 0 },
+                .ptr = undefined,
+                .at = 0,
+                .len = classBytes(class),
+                .origin = .{ .pool = @intCast(class) },
+                .seq = seq,
+                .refs = 0,
+            };
+            return st;
+        }
+    }.make;
+
+    var pool: Pool = .{ .pool_limit = 64 << 20 };
+    defer for (&pool.free) |*list| {
+        for (list.items) |st| gpa.destroy(st);
+        list.deinit(gpa);
+    };
+    const s_small = try makeStore(c_small, 1);
+    const s_med = try makeStore(c_med, 1);
+    const s_big_done = try makeStore(c_big, 1);
+    const s_big_flying = try makeStore(c_big, 5);
+    try pool.free[c_small].append(gpa, s_small);
+    try pool.free[c_med].append(gpa, s_med);
+    try pool.free[c_big].append(gpa, s_big_done);
+    try pool.free[c_big].append(gpa, s_big_flying);
+
+    const in_use: u64 = 1 << 20;
+    const free0: u64 = b_small + b_med + 2 * b_big;
+    var sched: Scheduler = .{ .seq = 6, .done = 2 };
+    var stats: Stats = .{ .pool_bytes = in_use + free0, .pool_free = free0 };
+    var peaks: PeakTracker = .{};
+
+    // Cap above current free is a no-op.
+    pool.trimFreeAbove(free0, &sched, null, &stats, &peaks);
+    try t.expectEqual(free0, stats.pool_free);
+    try t.expectEqual(@as(u64, 0), stats.pool_evictions);
+
+    // Cap just above (b_small + b_med + b_big) evicts ONLY the completed giant buffer;
+    // small, medium, and in-flight giant buffers remain intact, and pool_limit is unchanged.
+    const cap_warm = b_small + b_med + b_big;
+    pool.trimFreeAbove(cap_warm, &sched, null, &stats, &peaks);
+    try t.expectEqual(cap_warm, stats.pool_free);
+    try t.expectEqual(in_use + cap_warm, stats.pool_bytes);
+    try t.expectEqual(@as(u64, 1), stats.pool_evictions);
+    try t.expectEqual(@as(usize, 1), pool.free[c_small].items.len);
+    try t.expectEqual(@as(usize, 1), pool.free[c_med].items.len);
+    try t.expectEqual(@as(usize, 1), pool.free[c_big].items.len);
+    try t.expectEqual(s_big_flying, pool.free[c_big].items[0]);
+    try t.expectEqual(@as(?u64, 64 << 20), pool.pool_limit);
+
+    // Cap = 0 evicts remaining completed small+med buffers while still sparing the in-flight giant.
+    pool.trimFreeAbove(0, &sched, null, &stats, &peaks);
+    try t.expectEqual(b_big, stats.pool_free);
+    try t.expectEqual(in_use + b_big, stats.pool_bytes);
+    try t.expectEqual(@as(u64, 3), stats.pool_evictions);
+    try t.expectEqual(@as(usize, 0), pool.free[c_small].items.len);
+    try t.expectEqual(@as(usize, 0), pool.free[c_med].items.len);
+    try t.expectEqual(@as(usize, 1), pool.free[c_big].items.len);
+
+    // Once the GPU completes pass 5, cap = 0 evicts the last buffer cleanly.
+    sched.done = 5;
+    pool.trimFreeAbove(0, &sched, null, &stats, &peaks);
+    try t.expectEqual(@as(u64, 0), stats.pool_free);
+    try t.expectEqual(in_use, stats.pool_bytes);
+    try t.expectEqual(@as(u64, 4), stats.pool_evictions);
 }

@@ -887,7 +887,11 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (prefill_plan.shouldClearAllocatorCache(self.step, self.last_cache_clear_step, prefill_plan.CACHE_CLEAR_INTERVAL)) {
-            clearPool(self.xfm);
+            if (self.xfm.config.static_ledger == null and mlx.engine.isStream(self.xfm.outStream())) {
+                mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes());
+            } else {
+                clearPool(self.xfm);
+            }
             self.last_cache_clear_step = self.step;
         }
     }
