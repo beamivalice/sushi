@@ -13,6 +13,7 @@ const custom = @import("../tensor/metallib_custom.zig");
 const metal = @import("../metal.zig");
 const metal_compose = @import("../metal_compose.zig");
 const hy4_metallib = @import("metallib.zig");
+const types = @import("hy4_forward_types.zig");
 const Arr = api.Arr;
 
 /// Cooler `*api.KernelConfig` cache (replaces deleted `hy4_kcfg.zig`).
@@ -231,13 +232,10 @@ pub fn rowsStored(s: api.Stream, x: Arr, w: Arr) !Arr {
 
 // ── Horizontal Decode Fronts (metal_compose.HorizontalSpec + 32 B HorizontalGridParams) ──
 
-pub const gemv_horiz_max_rows: c_int = 8;
-pub const wide_horiz_max_rows: c_int = 4;
+pub const gemv_horiz_max_rows: c_int = types.gemv_horiz_max_rows;
+pub const wide_horiz_max_rows: c_int = types.wide_horiz_max_rows;
 
-pub const HorizPair = struct {
-    a: Arr,
-    b: Arr,
-};
+pub const HorizPair = types.HorizPair;
 
 /// True when Hy4.1-Flash horizontal decode fronts are enabled (`SUSHI_HY4_HORIZ_FRONT`, default ON;
 /// `"0"/"false"/"off"/"no"` opts out).
@@ -369,6 +367,8 @@ fn dispatchHoriz(
     defer core.release(tx);
 
     const pipeline = try api.kernel_mod.precompiledPipeline(spec);
+    const tg_threads = group.x * group.y * group.z;
+    if (!core.dryOn() and tg_threads > pipeline.max_threads) return error.ThreadGroupTooLarge;
     const out_a = try core.freshOut(odt, &.{ rows, n_a });
     errdefer core.release(out_a);
     const out_b = try core.freshOut(odt, &.{ rows, n_b });
@@ -389,11 +389,13 @@ fn dispatchHoriz(
 /// Fused horizontal BF16-operand GEMV `(x · w_aᵀ, x · w_bᵀ)` in one launch (bit-exact with `rowsThru`/`rowsStored`).
 pub fn rowsThruHoriz(_: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) !HorizPair {
     const xs = api.getShape(x);
-    if (xs[0] < 1 or xs[0] > gemv_horiz_max_rows) return error.Hy4RowRows;
+    if (xs.len != 2 or xs[0] < 1 or xs[0] > gemv_horiz_max_rows) return error.Hy4RowRows;
     const wa = api.getShape(w_a);
     const wb = api.getShape(w_b);
     const rows = xs[0];
     const k = xs[1];
+    if (wa.len != 2 or wb.len != 2 or wa[1] != k or wb[1] != k or k <= 0 or @rem(k, 128) != 0) return error.TensorShape;
+    if (wa[0] < tm * nsg or @rem(wa[0], tm * nsg) != 0 or wb[0] < tm * nsg or @rem(wb[0], tm * nsg) != 0) return error.TensorShape;
     const hgrid = gemvHorizGrid(wa[0], wb[0], false);
     const ints = [_]metal.IntConstant{
         .{ .index = 0, .value = rows },
@@ -424,11 +426,13 @@ pub fn rowsThruHoriz(_: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) 
 /// Fused horizontal wide f32 GEMV `(x · w_aᵀ, x · w_bᵀ)` in one unioned-SRAM launch (bit-exact with `rowF32`).
 pub fn rowF32WideHoriz(_: api.Stream, x: Arr, w_a: Arr, w_b: Arr) !HorizPair {
     const xs = api.getShape(x);
-    if (xs[0] < 1 or xs[0] > wide_horiz_max_rows) return error.Hy4RowRows;
+    if (xs.len != 2 or xs[0] < 1 or xs[0] > wide_horiz_max_rows) return error.Hy4RowRows;
     const wa = api.getShape(w_a);
     const wb = api.getShape(w_b);
     const rows = xs[0];
     const k = xs[1];
+    if (wa.len != 2 or wb.len != 2 or wa[1] != k or wb[1] != k or k <= 0 or @rem(k, 4) != 0) return error.TensorShape;
+    if (wa[0] < 4 or @rem(wa[0], 4) != 0 or wb[0] < 4 or @rem(wb[0], 4) != 0) return error.TensorShape;
     const hgrid = wideHorizGrid(wa[0], wb[0], false);
     const ints = [_]metal.IntConstant{
         .{ .index = 0, .value = rows },

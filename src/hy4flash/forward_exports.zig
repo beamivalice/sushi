@@ -361,6 +361,18 @@ pub const fns = struct {
     pub fn rowAppliesStored(s: api.Stream, x: Arr, w: Arr) bool {
         return hy4_row.appliesStored(s, x, w);
     }
+    pub fn rowAppliesWideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesWideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowF32WideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) anyerror!types.HorizPair {
+        return hy4_row.rowF32WideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowAppliesThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesThruHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowRowsThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) anyerror!types.HorizPair {
+        return hy4_row.rowsThruHoriz(s, x, w_a, w_b, odt);
+    }
 
     // ── hy4_vision ──
     pub fn visionTowerInit(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_weights.Weights) anyerror!types.VisionTower {

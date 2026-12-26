@@ -1186,6 +1186,52 @@ test "hy4.1 horizontal fronts: HorizontalSpec metadata, HorizontalGridParams mat
         try testing.expectEqual(@as(i32, 3072), resolved.ints[1].value);
     }
 
+    // 3b. fc_filter rejects invalid R (> RB, 0, > max) and non-aligned K.
+    {
+        var bad_res: custom.Resolved = .{};
+        const g_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const g_out = [_]custom.Dtype{ .bfloat16, .bfloat16 };
+        const bad_r_gt_rb = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_r_gt_rb, &bad_res));
+        const bad_k_gemv = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3076 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_k_gemv, &bad_res));
+
+        const w_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const w_out = [_]custom.Dtype{ .float32, .float32 };
+        const bad_r_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_r_wide, &bad_res));
+        const bad_k_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "K", .value = .{ .int = 3070 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_k_wide, &bad_res));
+    }
+
     // 4. SUSHI_HY4_HORIZ_FRONT env gate (default ON; 0/false/off/no disables) + Cooler addRecipeEnv digest parity.
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const manifest = @import("../pipeline_manifest.zig");

@@ -31,6 +31,13 @@ pub const append_rows_max: c_int = 16;
 pub const hc_rows_max: usize = 8;
 pub const absorb_max_rows: c_int = 8;
 pub const index_rows_max: usize = 16;
+pub const gemv_horiz_max_rows: c_int = 8;
+pub const wide_horiz_max_rows: c_int = 4;
+
+pub const HorizPair = struct {
+    a: Arr,
+    b: Arr,
+};
 
 // ── hy4_latent types ──
 pub const LatentPacked = struct {

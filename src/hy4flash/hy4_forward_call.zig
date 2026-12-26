@@ -151,6 +151,10 @@ pub const Sigs = struct {
 
     // hy4_row
     pub const rowAppliesStored = fn (api.Stream, Arr, Arr) bool;
+    pub const rowAppliesWideHoriz = fn (api.Stream, Arr, Arr, Arr) bool;
+    pub const rowF32WideHoriz = fn (api.Stream, Arr, Arr, Arr) anyerror!types.HorizPair;
+    pub const rowAppliesThruHoriz = fn (api.Stream, Arr, Arr, Arr) bool;
+    pub const rowRowsThruHoriz = fn (api.Stream, Arr, Arr, Arr, api.Dtype) anyerror!types.HorizPair;
 
     // hy4_vision
     pub const visionTowerInit = fn (std.mem.Allocator, hy4_config.Vision, *const model_weights.Weights) anyerror!types.VisionTower;
@@ -611,8 +615,24 @@ pub const index = struct {
 };
 
 pub const row = struct {
+    pub const gemv_horiz_max_rows: c_int = types.gemv_horiz_max_rows;
+    pub const wide_horiz_max_rows: c_int = types.wide_horiz_max_rows;
+    pub const HorizPair = types.HorizPair;
+
     pub fn appliesStored(s: api.Stream, x: Arr, w: Arr) bool {
         return call("rowAppliesStored", .{ s, x, w });
+    }
+    pub fn appliesWideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return call("rowAppliesWideHoriz", .{ s, x, w_a, w_b });
+    }
+    pub fn rowF32WideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) anyerror!HorizPair {
+        return call("rowF32WideHoriz", .{ s, x, w_a, w_b });
+    }
+    pub fn appliesThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return call("rowAppliesThruHoriz", .{ s, x, w_a, w_b });
+    }
+    pub fn rowsThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) anyerror!HorizPair {
+        return call("rowRowsThruHoriz", .{ s, x, w_a, w_b, odt });
     }
 };
 

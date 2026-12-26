@@ -36,6 +36,20 @@ const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
 
 const hcMixFcFilter = kernel_contracts.HcMixNorm.identityMixFcFilterFn(custom.RuntimeTarg);
 
+fn gemvHorizFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const rb = findIntTarg(targs, "RB") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return r >= 1 and r <= rb and r <= 8 and k > 0 and @rem(k, 128) == 0;
+}
+
+fn wideHorizFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const rb = findIntTarg(targs, "RB") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return r >= 1 and r <= rb and r <= 4 and k > 0 and @rem(k, 4) == 0;
+}
+
 pub const gemv_horiz_spec: KernelSpec = .{
     .name = "sushi_hy4_gemv_horiz",
     .header = if (custom.is_codegen) hy4_horiz.gemv_spec.mslHeader() else "",
@@ -57,6 +71,7 @@ pub const gemv_horiz_spec: KernelSpec = .{
         .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
         .{ .name = "K", .kind = .fc_int },
     },
+    .fc_filter = gemvHorizFcFilter,
 };
 
 pub const wide_horiz_spec: KernelSpec = .{
@@ -78,6 +93,7 @@ pub const wide_horiz_spec: KernelSpec = .{
         .{ .name = "R", .kind = .fc_int },
         .{ .name = "K", .kind = .fc_int },
     },
+    .fc_filter = wideHorizFcFilter,
 };
 
 fn idxSlot(n: []const u8) InputSlot {

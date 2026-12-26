@@ -542,6 +542,84 @@ noinline fn warmSpanTails(self: *Model, kv: kv_quant.KVQuantConfig) !void {
             }
         }
     }
+    if (fwd.horizFrontOn()) {
+        // Warm horizontal decode fronts ahead of `seal(true)` so `late_pipelines == 0`:
+        // - `sushi_hy4_row_horiz_wide` (`RB ∈ {1, 4}`, `R = 1..4`) is only reached past `thr = 2048`
+        //   (`need_recall`), which `seedWarmReq` (`reach = 513`) never crosses.
+        // - `sushi_hy4_gemv_horiz` (`RB ∈ {1, 4, 8}`, `R = 1..8`) is deduplicated by `(K, xdt, odt)`
+        //   because `(N_A, N_B)` live in 32 B `HorizontalGridParams`, not function constants.
+        var warmed_wide_horiz = false;
+        const GemvHorizWarmKey = struct { k: c_int, xdt: api.Dtype, odt: api.Dtype };
+        var seen_gemv_horiz: [16]GemvHorizWarmKey = undefined;
+        var seen_gemv_horiz_n: usize = 0;
+        for (self.layers[0..self.config.layers]) |*layer| {
+            if (!warmed_wide_horiz) if (layer.indexer) |iw| {
+                warmed_wide_horiz = true;
+                const in_dim = api.getShape(iw.token_key)[1];
+                var rows: c_int = 1;
+                while (rows <= hy4_row.wide_horiz_max_rows) : (rows += 1) {
+                    var o: Ops = .{ .s = self.s };
+                    defer o.deinit();
+                    const x = try o.own(try api.zeros(&.{ rows, in_dim }, .float32));
+                    if (!hy4_row.appliesWideHoriz(self.s, x, iw.token_key, iw.head_weight)) break;
+                    const pair = try hy4_row.rowF32WideHoriz(self.s, x, iw.token_key, iw.head_weight);
+                    const a = o.own(pair.a) catch |e| {
+                        api.free(pair.b);
+                        return e;
+                    };
+                    const b = try o.own(pair.b);
+                    try api.evalAll(&.{ a, b });
+                }
+            };
+            const bf_pairs = [_]?struct { a: fwd.Lin, b: fwd.Lin }{
+                .{ .a = layer.attn.q_a, .b = layer.attn.kv_a },
+                switch (layer.ffn) {
+                    .dense => |d| .{ .a = d.sw.gate, .b = d.sw.up },
+                    .moe => |m| .{ .a = m.shared.gate, .b = m.shared.up },
+                },
+            };
+            for (bf_pairs) |maybe_p| {
+                const pair_w = maybe_p orelse continue;
+                if (pair_w.a.stq != null or pair_w.b.stq != null) continue;
+                if (api.dtype(pair_w.a.w) != .bfloat16 or api.dtype(pair_w.b.w) != .bfloat16) continue;
+                const in_dim = api.getShape(pair_w.a.w)[1];
+                for ([_]struct { xdt: api.Dtype, odt: api.Dtype }{
+                    .{ .xdt = .float32, .odt = .float32 },
+                    .{ .xdt = .float32, .odt = .bfloat16 },
+                    .{ .xdt = .bfloat16, .odt = .float32 },
+                    .{ .xdt = .bfloat16, .odt = .bfloat16 },
+                }) |dts| {
+                    const wk: GemvHorizWarmKey = .{ .k = in_dim, .xdt = dts.xdt, .odt = dts.odt };
+                    var dup = false;
+                    for (seen_gemv_horiz[0..seen_gemv_horiz_n]) |s| if (std.meta.eql(s, wk)) {
+                        dup = true;
+                        break;
+                    };
+                    if (dup) continue;
+                    var warmed_any = false;
+                    var rows: c_int = 1;
+                    while (rows <= hy4_row.gemv_horiz_max_rows) : (rows += 1) {
+                        var o: Ops = .{ .s = self.s };
+                        defer o.deinit();
+                        const x = try o.own(try api.zeros(&.{ rows, in_dim }, dts.xdt));
+                        if (!hy4_row.appliesThruHoriz(self.s, x, pair_w.a.w, pair_w.b.w)) break;
+                        const pair = try hy4_row.rowsThruHoriz(self.s, x, pair_w.a.w, pair_w.b.w, dts.odt);
+                        const a = o.own(pair.a) catch |e| {
+                            api.free(pair.b);
+                            return e;
+                        };
+                        const b = try o.own(pair.b);
+                        try api.evalAll(&.{ a, b });
+                        warmed_any = true;
+                    }
+                    if (warmed_any and seen_gemv_horiz_n < seen_gemv_horiz.len) {
+                        seen_gemv_horiz[seen_gemv_horiz_n] = wk;
+                        seen_gemv_horiz_n += 1;
+                    }
+                }
+            }
+        }
+    }
     if (api.isStream(self.s)) {
         if (kv.scheme != .off and kv.bits == 8 and kv.group_size >= 4 and kv.group_size % 4 == 0 and self.config.kv_lora % kv.group_size == 0) {
             var o_lat: Ops = .{ .s = self.s };
