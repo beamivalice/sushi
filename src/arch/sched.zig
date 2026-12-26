@@ -108,7 +108,7 @@ pub fn publishCtx(sch: *Scheduler) PublishCtx {
 
 pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
     const pref_driver_started = switch (slot.exec_phase) {
-        .prefilling => |p| if (p.driver) |sp| (sp.lookup != null or sp.job != null) else false,
+        .prefilling => |p| if (p.driver) |sp| sp.hasStartedWork() else false,
         else => false,
     };
     const pref_hot_matched = switch (slot.exec_phase) {
@@ -163,7 +163,7 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
 
 pub fn slotViewConst(slot: *const Slot) SlotConstView {
     const pref_driver_started = switch (slot.exec_phase) {
-        .prefilling => |p| if (p.driver) |sp| (sp.lookup != null or sp.job != null) else false,
+        .prefilling => |p| if (p.driver) |sp| sp.hasStartedWork() else false,
         else => false,
     };
     const pref_hot_matched = switch (slot.exec_phase) {

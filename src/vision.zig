@@ -24,19 +24,36 @@ pub const DynamicTestHooks = struct {
 };
 pub var dynamic_test_hooks: ?*DynamicTestHooks = null;
 
+/// Scoped RAII handle holding a refcounted dynamic-attach lease on a `VisionEncoder`.
+/// For resident towers, holds no dynamic refcount (`enc == null`); `release()` is idempotent.
+pub const TowerLease = struct {
+    enc: ?*VisionEncoder = null,
+
+    pub fn release(self: *TowerLease) void {
+        const enc = self.enc orelse return;
+        self.enc = null;
+        enc.releaseLease();
+    }
+};
+
 /// Resident or dynamic image tower of a served model: exactly one patch-grid ViT of the arch that claims the config,
-/// owning its own weights and GPU stream. When `dynamic != null`, the tower stays detached (0 B GPU RAM at rest) and
-/// attaches on demand for uncached images/videos, tearing down deterministically on detach.
+/// owning its own weights and GPU stream. `mode` is a tagged union so `.resident` always holds a loaded tower and
+/// `.dynamic` exclusively owns attach/detach state (0 B GPU RAM at rest, attaching on demand for uncached media).
 pub const VisionEncoder = struct {
+    pub const Mode = union(enum) {
+        unloaded,
+        resident: arch_media.Tower,
+        dynamic: *Dynamic,
+    };
+
     allocator: std.mem.Allocator,
     /// Stream the patch arrays are made for and the per-image embeddings are joined on: the tower's own when it
     /// brings one.
     s: mlx.mlx_stream,
-    tower: ?arch_media.Tower = null,
     /// Per-model host-RAM LRU cache for encoded image soft-token rows (inference thread only; freed on unload).
     emb_cache: vision_emb_cache.VisionEmbCache = .{},
-    /// Heap-allocated dynamic attach state when loaded in `--vision-dynamic` mode; null for resident towers.
-    dynamic: ?*Dynamic = null,
+    /// Lifecycle mode (layout-matched with `media_types.VisionEncoder.Mode`).
+    mode: Mode = .unloaded,
 
     pub const Dynamic = struct {
         mutex: std.Io.Mutex = .init,
@@ -44,6 +61,8 @@ pub const VisionEncoder = struct {
         allocator: std.mem.Allocator,
         model_dir: []u8,
         config: ModelConfig,
+        /// Dynamically attached tower while `attached == true` (null at rest).
+        tower: ?arch_media.Tower = null,
         /// Active `EncodeRun` leases sharing the currently attached tower.
         active_leases: u32 = 0,
         /// Lock-free status flag read by `/props` and `/v1/models` HTTP handlers.
@@ -78,13 +97,12 @@ pub const VisionEncoder = struct {
         return .{
             .allocator = allocator,
             .s = s,
-            .tower = tower,
             .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
-            .dynamic = null,
+            .mode = .{ .resident = tower },
         };
     }
 
-    /// Initializes a dynamic-vision encoder with `tower == null` (0 B resident vision weights at rest).
+    /// Initializes a dynamic-vision encoder with `dyn.tower == null` (0 B resident vision weights at rest).
     /// Owns a heap-allocated `Dynamic` state (including a copy of `model_dir`) freed in `deinit()`.
     pub fn initDynamic(
         io: std.Io,
@@ -108,40 +126,71 @@ pub const VisionEncoder = struct {
         return .{
             .allocator = allocator,
             .s = mlx.engine.stream(),
-            .tower = null,
             .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
-            .dynamic = dyn,
+            .mode = .{ .dynamic = dyn },
         };
     }
 
     pub fn deinit(self: *VisionEncoder) void {
         self.emb_cache.deinit();
-        if (self.dynamic) |dyn| {
-            self.detachTower();
-            const a = dyn.allocator;
-            a.free(dyn.model_dir);
-            a.destroy(dyn);
-            self.dynamic = null;
-        }
-        if (self.tower) |*t| {
-            t.deinit();
-            self.tower = null;
+        switch (self.mode) {
+            .unloaded => {},
+            .resident => |*t| {
+                t.deinit();
+                self.mode = .unloaded;
+            },
+            .dynamic => |dyn| {
+                self.detachTower();
+                const a = dyn.allocator;
+                a.free(dyn.model_dir);
+                a.destroy(dyn);
+                self.mode = .unloaded;
+            },
         }
     }
 
+    /// Returns a pointer to the currently resident or attached tower, or null when unloaded/detached.
+    pub fn activeTower(self: *VisionEncoder) ?*arch_media.Tower {
+        return switch (self.mode) {
+            .unloaded => null,
+            .resident => |*t| t,
+            .dynamic => |dyn| if (dyn.tower) |*t| t else null,
+        };
+    }
+
+    /// Acquires a scoped RAII `TowerLease` for encoding (`defer lease.release()`).
+    /// - `.resident`: returns a no-op lease.
+    /// - `.dynamic`: acquires a refcounted attach lease (attaching on demand if detached).
+    /// - `.unloaded`: returns `error.VisionEncoderNotLoaded`.
+    pub fn acquireTower(self: *VisionEncoder) !TowerLease {
+        return switch (self.mode) {
+            .resident => .{},
+            .dynamic => {
+                try self.acquireLease();
+                return .{ .enc = self };
+            },
+            .unloaded => error.VisionEncoderNotLoaded,
+        };
+    }
+
     pub fn isDynamic(self: *const VisionEncoder) bool {
-        return self.dynamic != null;
+        return self.mode == .dynamic;
     }
 
     /// Lock-free attachment query safe from HTTP handler threads (`/props`, `/v1/models`).
     pub fn isAttached(self: *const VisionEncoder) bool {
-        if (self.dynamic) |dyn| return dyn.attached.load(.acquire);
-        return self.tower != null;
+        return switch (self.mode) {
+            .unloaded => false,
+            .resident => true,
+            .dynamic => |dyn| dyn.attached.load(.acquire),
+        };
     }
 
     pub fn attachBytes(self: *const VisionEncoder) u64 {
-        if (self.dynamic) |dyn| return dyn.attach_bytes;
-        return 0;
+        return switch (self.mode) {
+            .dynamic => |dyn| dyn.attach_bytes,
+            .resident, .unloaded => 0,
+        };
     }
 
     /// Binds `ledger_ptr` once `openLedger` installs the live static ledger:
@@ -162,20 +211,27 @@ pub const VisionEncoder = struct {
                 }
             }
         }
-        const dyn = self.dynamic orelse return;
-        dyn.mutex.lockUncancelable(dyn.io);
-        defer dyn.mutex.unlock(dyn.io);
-        dyn.config.static_ledger = ledger_ptr;
+        switch (self.mode) {
+            .dynamic => |dyn| {
+                dyn.mutex.lockUncancelable(dyn.io);
+                defer dyn.mutex.unlock(dyn.io);
+                dyn.config.static_ledger = ledger_ptr;
+            },
+            .resident, .unloaded => {},
+        }
     }
 
     /// Attaches the dynamic vision tower on demand if not already attached. No-op for resident towers
     /// or when already attached. Reserves `Line.vision_attach` on the static ledger if configured.
     pub fn attachTower(self: *VisionEncoder) !void {
-        const dyn = self.dynamic orelse return;
+        const dyn = switch (self.mode) {
+            .dynamic => |d| d,
+            .resident, .unloaded => return,
+        };
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);
         if (dyn.attached.load(.acquire)) return;
-        if (self.tower != null) {
+        if (dyn.tower != null) {
             dyn.attached.store(true, .release);
             return;
         }
@@ -211,7 +267,7 @@ pub const VisionEncoder = struct {
         }
 
         const tower = try arch_media.Tower.attachDynamic(dyn.io, dyn.allocator, dyn.model_dir, dyn.config);
-        self.tower = tower;
+        dyn.tower = tower;
         self.s = tower.ownStream() orelse mlx.engine.stream();
         dyn.ledger_reserved = reserved_ledger;
         dyn.attached.store(true, .release);
@@ -251,14 +307,17 @@ pub const VisionEncoder = struct {
     /// 4. `metal.commitResident()` + `mlx.engine.trim()`.
     /// 5. Release `Line.vision_attach` on `static_ledger` if held.
     pub fn detachTower(self: *VisionEncoder) void {
-        const dyn = self.dynamic orelse return;
+        const dyn = switch (self.mode) {
+            .dynamic => |d| d,
+            .resident, .unloaded => return,
+        };
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);
         self.detachTowerLocked(dyn);
     }
 
     fn detachTowerLocked(self: *VisionEncoder, dyn: *Dynamic) void {
-        if (!dyn.attached.load(.acquire) and self.tower == null and !dyn.ledger_reserved) return;
+        if (!dyn.attached.load(.acquire) and dyn.tower == null and !dyn.ledger_reserved) return;
         dyn.attached.store(false, .release);
 
         if (comptime build_options.test_seams) {
@@ -277,12 +336,12 @@ pub const VisionEncoder = struct {
             }
         }
 
-        const had_tower = self.tower != null;
+        const had_tower = dyn.tower != null;
         if (had_tower) {
             if (metal.deviceInitialized()) mlx.engine.close();
-            if (self.tower) |*t| {
+            if (dyn.tower) |*t| {
                 t.deinit();
-                self.tower = null;
+                dyn.tower = null;
             }
             if (metal.deviceInitialized()) {
                 metal.commitResident();
@@ -305,9 +364,12 @@ pub const VisionEncoder = struct {
 
     /// Acquires a refcounted dynamic attach lease for an in-flight `EncodeRun`.
     /// Attaches the tower when `active_leases == 0`; concurrent runs reuse the attached tower.
-    /// No-op for resident towers (`dynamic == null`).
+    /// No-op for resident/unloaded encoders.
     pub fn acquireLease(self: *VisionEncoder) !void {
-        const dyn = self.dynamic orelse return;
+        const dyn = switch (self.mode) {
+            .dynamic => |d| d,
+            .resident, .unloaded => return,
+        };
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);
         if (!dyn.attached.load(.acquire)) {
@@ -317,9 +379,12 @@ pub const VisionEncoder = struct {
     }
 
     /// Releases a dynamic attach lease; detaches the tower deterministically when `active_leases` reaches 0.
-    /// No-op for resident towers (`dynamic == null`).
+    /// No-op for resident/unloaded encoders.
     pub fn releaseLease(self: *VisionEncoder) void {
-        const dyn = self.dynamic orelse return;
+        const dyn = switch (self.mode) {
+            .dynamic => |d| d,
+            .resident, .unloaded => return,
+        };
         dyn.mutex.lockUncancelable(dyn.io);
         defer dyn.mutex.unlock(dyn.io);
         if (dyn.active_leases > 0) dyn.active_leases -= 1;
@@ -332,29 +397,33 @@ pub const VisionEncoder = struct {
     /// `grid_h/grid_w` is the full patch grid. Returns [1, N/merge², out_hidden]
     /// (DeepSeek: the whole span, delimiters included).
     pub fn forwardPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        if (self.tower) |*t| return t.forward(patches, grid_h, grid_w);
+        if (self.activeTower()) |t| return t.forward(patches, grid_h, grid_w);
         return error.NoPatchGridEncoder;
     }
 
     /// Whether the tower writes a request's image rows into the request's own buffer (`arch/media.zig` `writesMedia`).
     pub fn writesMedia(self: *const VisionEncoder) bool {
-        if (self.tower) |*t| return t.writesMedia();
-        if (self.dynamic) |dyn| return arch_media.writesMediaForConfig(&dyn.config);
-        return false;
+        return switch (self.mode) {
+            .unloaded => false,
+            .resident => |*t| t.writesMedia(),
+            .dynamic => |dyn| if (dyn.tower) |*t| t.writesMedia() else arch_media.writesMediaForConfig(&dyn.config),
+        };
     }
 
     /// Encode one VIDEO: `patches` holds `grid_t` temporal-patch groups'
     /// pixel_values concatenated (see `vision_common.buildPixelValuesVideo`).
     /// Only some towers have a video path.
     pub fn forwardVideoPatches(self: *VisionEncoder, patches: mlx.mlx_array, grid_t: u32, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        if (self.tower) |*t| return t.forwardVideo(patches, grid_t, grid_h, grid_w);
+        if (self.activeTower()) |t| return t.forwardVideo(patches, grid_t, grid_h, grid_w);
         return error.NoVideoEncoder;
     }
 
     /// Whether the loaded vision tower supports video inputs.
     pub fn supportsVideo(self: *const VisionEncoder) bool {
-        if (self.tower) |*t| return t.supportsVideo();
-        if (self.dynamic) |dyn| return arch_media.supportsVideoForConfig(&dyn.config);
-        return false;
+        return switch (self.mode) {
+            .unloaded => false,
+            .resident => |*t| t.supportsVideo(),
+            .dynamic => |dyn| if (dyn.tower) |*t| t.supportsVideo() else arch_media.supportsVideoForConfig(&dyn.config),
+        };
     }
 };

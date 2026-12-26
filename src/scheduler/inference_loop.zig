@@ -710,7 +710,7 @@ pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
         if (slot.cancelled.load(.acquire)) return null;
         const sp = slot.prefillDriver();
         if (sp) |d| {
-            if (d.lookup != null or whole or slot.prefillPassed() >= sched_policy.MAX_FRESH_PREFILL_PASSES) return null;
+            if (d.isRestoring() or whole or slot.prefillPassed() >= sched_policy.MAX_FRESH_PREFILL_PASSES) return null;
             continue;
         }
         if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, decode_wait_ns)) continue;
@@ -788,8 +788,8 @@ pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
     var scan: prefill_driver.PrefillPriorityScan = .{};
     for (all, 0..) |slot, i| {
         const sp = slot.prefillDriver();
-        const is_restoring = if (sp) |d| d.lookup != null else false;
-        const is_prefix_done = if (sp) |d| (if (d.job) |*j| j.phase == .prefix_done else false) else false;
+        const is_restoring = if (sp) |d| d.isRestoring() else false;
+        const is_prefix_done = if (sp) |d| d.isPrefixDone() else false;
         scan.observeWithPassed(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done, slot.prefillPassed());
     }
     const whole = !prefillInterleaveEnabled();
@@ -1214,7 +1214,7 @@ fn packedRecruit(ctx_raw: *anyopaque) void {
                 }
                 if (seen) continue;
                 if (slot.prefillDriver()) |sp| {
-                    if (sp.job) |*job| if (group.member(job)) continue;
+                    if (sp.activeJob()) |job| if (group.member(job)) continue;
                 }
                 break :blk slot;
             }
@@ -1358,7 +1358,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         // `runPrefill` honors its harness contract: interleave decode ticks only after an encode step or a non-last
         // chunk, not after lookup or the pre-`finish()` yield on `.prefix_done` (which `loopUnit` pays for).
         const sp = slot.prefillDriver().?;
-        const at_last_chunk = if (sp.job) |*j| j.phase == .prefix_done else false;
+        const at_last_chunk = sp.isPrefixDone();
         if (sp.looked_up or at_last_chunk) continue;
         while (prefillInterleaveEnabled() and !slot.cancelled.load(.acquire)) {
             const counts = blk: {

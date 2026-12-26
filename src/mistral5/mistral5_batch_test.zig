@@ -57,12 +57,11 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.vision_embeddings = null;
     var driver: @TypeOf(slot.prefillDriver().?.*) = undefined;
-    driver.lookup = .{ .target = null, .rec = .none };
-    driver.job = null;
+    driver.state = .{ .restore = .{ .target = null, .rec = .none } };
     driver.hot_matched = 0;
     slot.setPrefillDriver(&driver);
     try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
-    driver.lookup = null;
+    driver.state = .{ .restore = null };
     try std.testing.expect(native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     xfm.config.pinned_prefill_chunk = 10;
     try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));

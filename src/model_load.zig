@@ -971,13 +971,16 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (shortfall > 0) _ = cooler_lifecycle.cedeDonorsIdleOnly(sch.registry, params.entry.id, &txn, shortfall);
     }
     {
-        var dry_tower: ?arch_media.Tower = if (params.config.vision_dynamic and txn.vision_ptr != null and txn.vision_ptr.?.tower == null)
+        var dry_tower: ?arch_media.Tower = if (params.config.vision_dynamic and txn.vision_ptr != null and txn.vision_ptr.?.mode != .resident)
             try arch_media.Tower.initDryForPlan(sch.allocator, params.config.*)
         else
             null;
         defer if (dry_tower) |*dt| dt.deinit();
         const plan_tower: ?*arch_media.Tower = if (txn.vision_ptr) |v|
-            (if (v.tower) |*tw| tw else if (dry_tower) |*dt| dt else null)
+            switch (v.mode) {
+                .resident => |*tw| tw,
+                .dynamic, .unloaded => if (dry_tower) |*dt| dt else null,
+            }
         else
             null;
         try cooler_lifecycle.openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, plan_tower);
