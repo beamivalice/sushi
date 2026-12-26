@@ -552,13 +552,15 @@ fn srcFzPrefillPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
 
 fn srcFzPrefillPrepI8(a: std.mem.Allocator, _: usize) ![]const u8 {
     var body = try srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yg_s", "yu", "yu_s" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    body = try rg_kernels.wrapFzPrefillPrepI8Tg(a, body);
     body = try foldPrepI8Max(a, body, "", "ga");
     body = try foldPrepI8Max(a, body, "g", "ga");
     return foldPrepI8Max(a, body, "u", "ua");
 }
 
 fn srcFzPrefillPrepSharedI8(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    const body = try srcFzPrefillPrepWith(a, rg_kernels.PREFILL_PAIR_PREP_SOURCE, rg_kernels.SHARED_PREFILL_PREP_I8_SOURCE, &.{ "yg", "yu" }, &.{ "yg", "yg_s", "yu", "yu_s" });
+    return rg_kernels.wrapFzPrefillPrepI8Tg(a, body);
 }
 
 fn srcFzPrefillMidWith(a: std.mem.Allocator, raw_a: []const u8, raw_b: []const u8, outs_a: []const [*:0]const u8, outs_b: []const [*:0]const u8) ![]const u8 {

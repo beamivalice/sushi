@@ -75,6 +75,10 @@ pub const RdmaSync = struct {
     fence_update: metal.Pipeline,
     /// Optional dedicated `coherent(system)` staging ring copied from GPU L2 before `fence_update`.
     stage_copy: ?metal.Pipeline = null,
+    /// Multi-TG vectorized `uint4` staging copy (`sushi_rdma_stage_copy_v4`) for 16B-aligned payloads > 16 KiB.
+    stage_copy_v4: ?metal.Pipeline = null,
+    /// Single-TG fused `uint4` staging copy + fence signal (`sushi_rdma_stage_signal`), strictly gated to <= 16 KiB.
+    stage_signal: ?metal.Pipeline = null,
     stage_buf: ?metal.Buffer = null,
     stage_ptr: ?[*]u8 = null,
     stage_slots: u32 = 0,
@@ -95,11 +99,33 @@ pub const RdmaSync = struct {
     }
 
     pub const max_stage_slots: usize = 16;
+    /// Maximum payload size (bytes) eligible for the single-TG fused `sushi_rdma_stage_signal`
+    /// kernel. Strictly capped at 16 KiB so larger payloads (`c=4`/`c=8` decode/verify and prefill)
+    /// always retain multi-TG DRAM parallelism via `sushi_rdma_stage_copy_v4`.
+    pub const stage_signal_max_bytes: usize = 16 * 1024;
+    pub const stage_signal_max_tg: usize = 512;
+    pub const stage_copy_v4_tg: usize = 128;
+    pub const stage_copy_v4_max_tgs: usize = 256;
+
+    pub const StageMode = enum {
+        fused_signal,
+        copy_v4,
+        legacy,
+    };
 
     pub const StageSlice = struct {
         slot: usize,
         offset: usize,
         ptr: [*]const u8,
+    };
+
+    pub const StagePlan = struct {
+        mode: StageMode,
+        slice: StageSlice,
+        nbytes: u32,
+        nvecs: u32,
+        grid: metal.Size,
+        group: metal.Size,
     };
 
     pub fn stageSlice(self: RdmaSync, src: *const Tensor, seq: u64) ?StageSlice {
@@ -115,6 +141,57 @@ pub const RdmaSync = struct {
         const slot: usize = @intCast(seq % slots);
         const off = slot * self.stage_slot_bytes;
         return .{ .slot = slot, .offset = off, .ptr = ptr + off };
+    }
+
+    pub fn stagePlan(self: RdmaSync, src: *const Tensor, seq: u64) ?StagePlan {
+        const st = self.stageSlice(src, seq) orelse return null;
+        const nb_usize = src.nbytes();
+        const nb: u32 = @intCast(nb_usize);
+        const aligned16 = (nb_usize & 15) == 0 and
+            ((src.store.at + src.offset) & 15) == 0 and
+            ((@intFromPtr(st.ptr) | st.offset) & 15) == 0;
+        if (aligned16) {
+            const nvecs: u32 = nb >> 4;
+            if (nb_usize <= stage_signal_max_bytes) {
+                if (self.stage_signal) |pipe| {
+                    const max_tg = @max(@as(usize, 1), @min(stage_signal_max_tg, pipe.max_threads));
+                    const aligned_vecs: usize = ((@as(usize, nvecs) + 31) / 32) * 32;
+                    const tg = @max(@as(usize, 1), @min(aligned_vecs, max_tg));
+                    return .{
+                        .mode = .fused_signal,
+                        .slice = st,
+                        .nbytes = nb,
+                        .nvecs = nvecs,
+                        .grid = .{ .x = 1 },
+                        .group = .{ .x = tg },
+                    };
+                }
+            }
+            if (self.stage_copy_v4) |pipe| {
+                const max_tg = @max(@as(usize, 1), @min(stage_copy_v4_tg, pipe.max_threads));
+                const aligned_vecs: usize = ((@as(usize, nvecs) + 31) / 32) * 32;
+                const tg = @max(@as(usize, 1), @min(aligned_vecs, max_tg));
+                const num_tgs = @max(@as(usize, 1), @min((@as(usize, nvecs) + tg - 1) / tg, stage_copy_v4_max_tgs));
+                return .{
+                    .mode = .copy_v4,
+                    .slice = st,
+                    .nbytes = nb,
+                    .nvecs = nvecs,
+                    .grid = .{ .x = num_tgs },
+                    .group = .{ .x = tg },
+                };
+            }
+        }
+        const threads: usize = @as(usize, nb >> 2) + @intFromBool((nb & 3) != 0);
+        const max_tg = @max(@as(usize, 1), @min(@as(usize, 256), self.stage_copy.?.max_threads));
+        return .{
+            .mode = .legacy,
+            .slice = st,
+            .nbytes = nb,
+            .nvecs = 0,
+            .grid = .{ .x = threads },
+            .group = .{ .x = @min(threads, max_tg) },
+        };
     }
 
     pub fn epochBase(self: RdmaSync) u64 {
@@ -181,6 +258,7 @@ pub const RdmaState = struct {
                     open_pass.dispatch(.{ .x = 1 }, .{ .x = 1 });
                     open_pass.memoryBarrier();
                     open_pass.rec = saved_rec;
+                    noteTestEvent(.fence_wait);
                     waited_rdma = true;
                 }
             }
@@ -204,15 +282,34 @@ pub const RdmaState = struct {
         open_pass.ensureEncoder();
         if (need_barrier) open_pass.memoryBarrier();
         if (rdma_src) |src| {
-            if (rs.stageSlice(src, rdma_sig)) |st| {
-                const nb: u32 = @intCast(src.nbytes());
-                const threads: usize = @as(usize, nb >> 2) + @intFromBool((nb & 3) != 0);
-                open_pass.pipeline(rs.stage_copy.?);
-                open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
-                open_pass.buffer(rs.stage_buf.?, st.offset, 1);
-                open_pass.constant(nb, 2);
-                open_pass.dispatch(.{ .x = threads }, .{ .x = @min(threads, 256) });
-                open_pass.memoryBarrier();
+            if (rs.stagePlan(src, rdma_sig)) |stage| {
+                switch (stage.mode) {
+                    .fused_signal => {
+                        open_pass.pipeline(rs.stage_signal.?);
+                        open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
+                        open_pass.buffer(rs.stage_buf.?, stage.slice.offset, 1);
+                        open_pass.buffer(rs.gpu_done_buf, 0, 2);
+                        open_pass.constant([2]u32{ stage.nvecs, rs.fenceToken(rdma_sig) }, 3);
+                        open_pass.dispatchGroups(stage.grid, stage.group);
+                        return;
+                    },
+                    .copy_v4 => {
+                        open_pass.pipeline(rs.stage_copy_v4.?);
+                        open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
+                        open_pass.buffer(rs.stage_buf.?, stage.slice.offset, 1);
+                        open_pass.constant(stage.nvecs, 2);
+                        open_pass.dispatchGroups(stage.grid, stage.group);
+                        open_pass.memoryBarrier();
+                    },
+                    .legacy => {
+                        open_pass.pipeline(rs.stage_copy.?);
+                        open_pass.buffer(src.store.buffer, src.store.at + src.offset, 0);
+                        open_pass.buffer(rs.stage_buf.?, stage.slice.offset, 1);
+                        open_pass.constant(stage.nbytes, 2);
+                        open_pass.dispatch(stage.grid, stage.group);
+                        open_pass.memoryBarrier();
+                    },
+                }
             } else if (use_input_coherent) {
                 const byte_start = src.store.at + src.offset;
                 const word_start = byte_start & ~@as(usize, 3);
@@ -632,7 +729,7 @@ pub const ExecEnv = struct {
     ext_abort: ?ExternalEventAbort = null,
 };
 
-pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
+pub const TestPassEvent = enum { wait_fence, fence_wait, replay, encode_signal, update_fence };
 pub var test_pass_events: if (build_options.test_seams) ?*std.ArrayList(TestPassEvent) else void = if (build_options.test_seams) null else {};
 
 fn noteTestEvent(ev: TestPassEvent) void {
@@ -1473,10 +1570,11 @@ pub const Scheduler = struct {
         return self.commitPassWithSignal(open, env, null, 0, null);
     }
 
-    /// Encodes `waitForFence:` on the open pass for the previous flying pass (for strict pass ordering) and any
-    /// still-flying writer of a bound store. Must run AFTER `flushWait` (which requires `encoder == null` for
-    /// `waitSharedEvent`) and BEFORE `replay()` / `encodeSignal()`, because Metal's `waitForFence:` only stalls
-    /// commands encoded after it on the same encoder.
+    /// Encodes `waitForFence:` (Metal 3) / `barrierAfterQueueStages:` (Metal 4) on the open pass for the previous
+    /// flying pass (for strict pass ordering) and any still-flying writer of a bound store. Must run BEFORE
+    /// `rdma.flushWait()`, `replay()`, and `encodeSignal()`, because Metal's fence/queue-stage waits only stall
+    /// commands encoded after them on the same encoder; encoding `fence_wait` before the inter-pass wait lets
+    /// Pass `N+1`'s spin kernel launch concurrently with Pass `N`.
     fn encodePassWaitFences(self: *Scheduler, open_pass: *metal.Pass) void {
         if (self.pass_mid_fence) |mf| {
             self.pass_mid_fence = null;
@@ -1518,9 +1616,9 @@ pub const Scheduler = struct {
     fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
         if (fill_marks.liveCount() != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg, env.ext_abort);
         var open_pass = open;
+        self.encodePassWaitFences(&open_pass);
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
-        self.encodePassWaitFences(&open_pass);
         env.stats.barriers += open_pass.replay();
         noteTestEvent(.replay);
         const saved_rec = open_pass.rec;
@@ -1555,11 +1653,12 @@ pub const Scheduler = struct {
         self.writers.ensureUnusedCapacity(gpa, self.pass_writes.count()) catch return error.OutOfMemory;
         self.flying.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
         var open_pass = open;
+        // Each pass waits for the one before it (and any still-flying writer of a bound store) BEFORE encoding
+        // RDMA `fence_wait`, replaying dispatches, or encoding RDMA signals, because Metal's `waitForFence:` /
+        // `barrierAfterQueueStages:` only stalls commands encoded after it.
+        self.encodePassWaitFences(&open_pass);
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
-        // Each pass waits for the one before it (and any still-flying writer of a bound store) BEFORE replaying
-        // dispatches or encoding RDMA signals, because Metal's `waitForFence:` only stalls commands encoded after it.
-        self.encodePassWaitFences(&open_pass);
         env.stats.barriers += open_pass.replay();
         noteTestEvent(.replay);
         open_pass.rec = null;
@@ -1662,8 +1761,8 @@ pub const Scheduler = struct {
         const mid_fence = try self.acquireFence(env.dev);
         errdefer self.returnFreeFence(mid_fence);
 
-        _ = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         self.encodePassWaitFences(&open_pass);
+        _ = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         env.stats.barriers += open_pass.replay();
         noteTestEvent(.replay);
         open_pass.ensureEncoder();

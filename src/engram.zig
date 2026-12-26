@@ -1439,6 +1439,7 @@ pub const Table = struct {
             .w = w,
             .s = sc,
             .mapped = mapped,
+            .coalesce = mapped == null and n >= WIDE_READ_ROWS,
         };
         if (n == 0) return;
         if (mapped != null) return job.readRange(0, n, engram_store.mapChunkCount(n));
@@ -1449,9 +1450,15 @@ pub const Table = struct {
                 return job.readRange(0, n, parts);
             return job.readWide(n, expert_io.processDiskBytesRead);
         }
-        // A joined verify has only layer 0 to hide its first span. Give each
-        // independent miss a pool part up to the cap, after deduplication.
-        const parts = if (ctx.imminent) engram_store.imminentReadParts(n) else readPartsFor(n, disk_scales);
+        // A narrow imminent forward (c=1 plain, c=1/grouped verify) has only layer 0 to hide its
+        // first span. Cap narrow imminent reads at 32 workers (matching M5 Ultra's 32 CPU cores)
+        // to avoid 64-thread oversubscription/wakeup latency while dynamic work-stealing removes
+        // straggler tail stalls.
+        const IMMINENT_NARROW_THREADS: usize = 32;
+        const parts = if (ctx.imminent)
+            @min(engram_store.imminentReadParts(n), IMMINENT_NARROW_THREADS)
+        else
+            readPartsFor(n, disk_scales);
         return job.readRange(0, n, parts);
     }
 
@@ -1624,6 +1631,22 @@ pub const Table = struct {
 
     /// Snapshot of scalar table metadata for shard `pread`s; never dereferences `*const Table` or `*RowCache`.
     const Job = struct {
+        /// Maximum inter-row byte gap and total byte span to coalesce consecutive ascending sorted
+        /// `pread`s on wide unmapped batches (`n >= WIDE_READ_ROWS`). Measured on M5 Ultra NVMe:
+        /// cuts random syscalls ~17.5% at 80k rows with zero extra bandwidth saturation.
+        const COALESCE_MAX_GAP: u64 = 256 << 10;
+        const COALESCE_MAX_SPAN: usize = 256 << 10;
+        /// Dynamic work-stealing chunk size for wide coalesced `pread` batches so straggling
+        /// `pread` threads competing with Metal/RDMA never stall the batch tail.
+        const STEAL_CHUNK: usize = 256;
+
+        fn stealChunkFor(is_mapped: bool, coalesce: bool, count: usize, parts: usize) usize {
+            if (is_mapped or parts <= 1 or count <= parts) return 0;
+            if (!coalesce) return 1;
+            if (count < parts * 64) return 0;
+            return @min(STEAL_CHUNK, @max(@as(usize, 32), count / (parts * 4)));
+        }
+
         fd: c_int,
         rows: u64,
         w_off: u64,
@@ -1641,6 +1664,7 @@ pub const Table = struct {
         w: []u8,
         s: []u8,
         mapped: ?*MappedBuf = null,
+        coalesce: bool = false,
         bad: std.atomic.Value(bool) = .init(false),
 
         fn fromTable(t: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, s: []u8) Job {
@@ -1678,14 +1702,31 @@ pub const Table = struct {
         }
 
         const RangeTask = struct {
-            job: *Job,
+            next_row: std.atomic.Value(usize) align(2 * std.atomic.cache_line) = .init(0),
+            job: *Job align(std.atomic.cache_line),
             start: usize,
             end: usize,
+            steal_chunk: usize = 0,
 
             fn runPart(raw: *anyopaque, k: usize, parts: usize, slot_idx: usize) bool {
                 const self: *RangeTask = @ptrCast(@alignCast(raw));
-                const b = partBounds(self.start, self.end, k, parts);
-                return self.job.run(b.lo, b.hi, parts, slot_idx);
+                var scratch: ?[]u8 = null;
+                defer if (scratch) |buf| std.heap.page_allocator.free(buf);
+                if (self.steal_chunk == 0) {
+                    const b = partBounds(self.start, self.end, k, parts);
+                    return self.job.runWithScratch(b.lo, b.hi, slot_idx, &scratch);
+                }
+                const chunk = self.steal_chunk;
+                if (self.job.diag) |d| d.beginBatch(slot_idx, self.job.layer);
+                defer if (self.job.diag) |d| d.end(slot_idx);
+                var op_idx: usize = 0;
+                while (!self.job.isStopped()) {
+                    const lo = self.next_row.fetchAdd(chunk, .monotonic);
+                    if (lo >= self.end) return true;
+                    const hi = @min(lo + chunk, self.end);
+                    if (!self.job.runPreadRange(lo, hi, slot_idx, &op_idx, &scratch)) return false;
+                }
+                return false;
             }
 
             fn isStopped(raw: *anyopaque) bool {
@@ -1721,7 +1762,13 @@ pub const Table = struct {
 
         fn runRangeOnPool(pool: *ReadPool, job: *Job, start: usize, end: usize, parts: usize) bool {
             if (parts == 0) return true;
-            var task: RangeTask = .{ .job = job, .start = start, .end = end };
+            var task: RangeTask = .{
+                .next_row = .init(start),
+                .job = job,
+                .start = start,
+                .end = end,
+                .steal_chunk = stealChunkFor(job.mapped != null, job.coalesce, end - start, parts),
+            };
             return pool.runTasks(&task, RangeTask.runPart, RangeTask.isStopped, parts, true, null) and !job.bad.load(.acquire);
         }
 
@@ -1735,7 +1782,13 @@ pub const Table = struct {
                 if (!self.run(start, end, 1, 0)) return error.EngramRead;
                 return;
             }
-            var task: RangeTask = .{ .job = self, .start = start, .end = end };
+            var task: RangeTask = .{
+                .next_row = .init(start),
+                .job = self,
+                .start = start,
+                .end = end,
+                .steal_chunk = stealChunkFor(self.mapped != null, self.coalesce, end - start, parts),
+            };
             if (self.core) |core| {
                 if (!core.runTasks(&task, RangeTask.runPart, RangeTask.isStopped, parts, true, null) or self.bad.load(.acquire)) return error.EngramRead;
                 return;
@@ -1814,42 +1867,131 @@ pub const Table = struct {
         }
 
         fn run(self: *Job, lo: usize, hi: usize, _: usize, slot_idx: usize) bool {
+            var scratch: ?[]u8 = null;
+            defer if (scratch) |buf| std.heap.page_allocator.free(buf);
+            return self.runWithScratch(lo, hi, slot_idx, &scratch);
+        }
+
+        fn runWithScratch(self: *Job, lo: usize, hi: usize, slot_idx: usize, scratch_opt: *?[]u8) bool {
             if (self.isStopped()) return false;
             if (lo >= hi) return true;
             // Zero-syscall mapped arm: byte-identical rows straight out of the read-only
             // mapping (scales still honour RAM-resident `scales_buf` when present).
             if (self.mapped != null) return self.runMapped(lo, hi);
-            const wl = self.w_row;
-            const sl = self.sdim;
-            const scales_ram = self.scales_buf;
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
             defer if (self.diag) |d| d.end(slot_idx);
             var op_idx: usize = 0;
+            return self.runPreadRange(lo, hi, slot_idx, &op_idx, scratch_opt);
+        }
+
+        fn runPreadRange(self: *Job, lo: usize, hi: usize, slot_idx: usize, op_idx: *usize, scratch_opt: *?[]u8) bool {
+            const wl = self.w_row;
+            const sl = self.sdim;
+            const scales_ram = self.scales_buf;
+            const can_coalesce = self.coalesce and wl > 0 and wl < COALESCE_MAX_SPAN;
+            const max_span_rows: u64 = if (can_coalesce) (COALESCE_MAX_SPAN - wl) / wl else 0;
+            const max_gap_rows: u64 = if (can_coalesce) COALESCE_MAX_GAP / wl else 0;
             var j = lo;
-            while (j < hi) : (j += 1) {
+            while (j < hi) {
                 if (self.isStopped()) return false;
-                const i = if (self.only) |o| o[j] else j;
-                const r: u64 = self.ids[i];
-                if (r >= self.rows) {
+                const idx0 = if (self.only) |o| o[j] else j;
+                const r0: u64 = self.ids[idx0];
+                if (r0 >= self.rows) {
                     self.bad.store(true, .release);
                     return false;
                 }
-                if (!self.preadTracked(self.w[i * wl ..][0..wl], self.w_off + r * wl, slot_idx, op_idx) or self.isStopped()) {
-                    self.bad.store(true, .release);
-                    return false;
-                }
-                op_idx += 1;
-                if (sl > 0) {
-                    if (scales_ram) |ram| {
-                        ram.readRow(r, self.s[i * sl ..][0..sl]);
-                    } else {
-                        if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx, op_idx) or self.isStopped()) {
-                            self.bad.store(true, .release);
-                            return false;
-                        }
-                        op_idx += 1;
+                var end_j = j + 1;
+                var last_r = r0;
+                if (can_coalesce) {
+                    while (end_j < hi) : (end_j += 1) {
+                        const ik = if (self.only) |o| o[end_j] else end_j;
+                        const rk: u64 = self.ids[ik];
+                        if (rk >= self.rows or rk < last_r) break;
+                        const gap_rows = if (rk > last_r) rk - last_r - 1 else 0;
+                        if (gap_rows > max_gap_rows or rk - r0 > max_span_rows) break;
+                        last_r = rk;
                     }
                 }
+                const run_len = end_j - j;
+                const coalesced_buf: ?[]u8 = if (run_len > 1) blk: {
+                    if (scratch_opt.* == null) {
+                        scratch_opt.* = std.heap.page_allocator.alloc(u8, COALESCE_MAX_SPAN) catch null;
+                    }
+                    break :blk scratch_opt.*;
+                } else null;
+
+                if (coalesced_buf) |buf| {
+                    const span_bytes: usize = @intCast((last_r - r0) * @as(u64, wl) + wl);
+                    if (!self.preadTracked(buf[0..span_bytes], self.w_off + r0 * wl, slot_idx, op_idx.*) or self.isStopped()) {
+                        self.bad.store(true, .release);
+                        return false;
+                    }
+                    op_idx.* += 1;
+                    for (j..end_j) |k| {
+                        const ik = if (self.only) |o| o[k] else k;
+                        const rel: usize = @intCast((@as(u64, self.ids[ik]) - r0) * @as(u64, wl));
+                        io_util.fastCopy(self.w[ik * wl ..][0..wl], buf[rel..][0..wl]);
+                    }
+                    if (sl > 0) {
+                        if (scales_ram) |ram| {
+                            for (j..end_j) |k| {
+                                const ik = if (self.only) |o| o[k] else k;
+                                ram.readRow(self.ids[ik], self.s[ik * sl ..][0..sl]);
+                            }
+                        } else {
+                            const s_span_u64 = (last_r - r0) * @as(u64, sl) + sl;
+                            if (s_span_u64 <= buf.len) {
+                                const s_span: usize = @intCast(s_span_u64);
+                                if (!self.preadTracked(buf[0..s_span], self.s_off + r0 * sl, slot_idx, op_idx.*) or self.isStopped()) {
+                                    self.bad.store(true, .release);
+                                    return false;
+                                }
+                                op_idx.* += 1;
+                                for (j..end_j) |k| {
+                                    const ik = if (self.only) |o| o[k] else k;
+                                    const s_rel: usize = @intCast((@as(u64, self.ids[ik]) - r0) * @as(u64, sl));
+                                    io_util.fastCopy(self.s[ik * sl ..][0..sl], buf[s_rel..][0..sl]);
+                                }
+                            } else {
+                                for (j..end_j) |k| {
+                                    const ik = if (self.only) |o| o[k] else k;
+                                    const rk: u64 = self.ids[ik];
+                                    if (!self.preadTracked(self.s[ik * sl ..][0..sl], self.s_off + rk * sl, slot_idx, op_idx.*) or self.isStopped()) {
+                                        self.bad.store(true, .release);
+                                        return false;
+                                    }
+                                    op_idx.* += 1;
+                                }
+                            }
+                        }
+                    }
+                    j = end_j;
+                    continue;
+                }
+
+                // Single-row (or scratch-OOM fallback) direct pread path.
+                for (j..end_j) |k| {
+                    if (self.isStopped()) return false;
+                    const i = if (self.only) |o| o[k] else k;
+                    const r: u64 = self.ids[i];
+                    if (!self.preadTracked(self.w[i * wl ..][0..wl], self.w_off + r * wl, slot_idx, op_idx.*) or self.isStopped()) {
+                        self.bad.store(true, .release);
+                        return false;
+                    }
+                    op_idx.* += 1;
+                    if (sl > 0) {
+                        if (scales_ram) |ram| {
+                            ram.readRow(r, self.s[i * sl ..][0..sl]);
+                        } else {
+                            if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx, op_idx.*) or self.isStopped()) {
+                                self.bad.store(true, .release);
+                                return false;
+                            }
+                            op_idx.* += 1;
+                        }
+                    }
+                }
+                j = end_j;
             }
             return true;
         }
@@ -2138,19 +2280,26 @@ pub const Prefetch = struct {
 
     fn runBody(self: *Prefetch, core: ?*PoolCore) void {
         const io = std.Io.Threaded.global_single_threaded.io();
+        if (self.layer_major) {
+            // Drain every grid and span of table 0 (e.g. Layer 1 MB0 then MB1) before starting table 1
+            // (Layer 14), so later tables never head-of-line block earlier Engram layers.
+            for (self.tables, 0..) |table, layer| {
+                for (self.grids) |*g| {
+                    const n_spans = g.items.len / self.tables.len;
+                    for (0..n_spans) |k| {
+                        if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
+                    }
+                }
+            }
+            return;
+        }
         for (self.grids) |*g| {
             const n_spans = g.items.len / self.tables.len;
-            if (self.layer_major) {
-                for (self.tables, 0..) |table, layer| for (0..n_spans) |k| {
-                    if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
-                };
-            } else {
-                // Span-major (every table's span 0, then span 1, ...): single-span forwards consume
-                // span k of each table before span k+1, so imminent rows finish first.
-                for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
-                    if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
-                };
-            }
+            // Span-major (every table's span 0, then span 1, ...): single-span forwards consume
+            // span k of each table before span k+1, so imminent rows finish first.
+            for (0..n_spans) |k| for (self.tables, 0..) |table, layer| {
+                if (!self.runItem(io, core, g, table, layer, n_spans, k)) return;
+            };
         }
     }
 
@@ -6092,5 +6241,411 @@ test "engram: sym_i8_row RowCache hit/miss and ShardExchange parity" {
             try testing.expectEqualSlices(u8, ref_wide.w, got.w);
             try testing.expectEqual(@as(usize, 0), got.s.len);
         }
+    }
+}
+
+test "engram: multi-grid startLayerMajor drains MB0 then MB1 of table 0 before table 1 (uneven spans)" {
+    const a = testing.allocator;
+    const saved_par = engram_store.par_threads_override;
+    const saved_hook = engram_store.test_hooks.pread_fn;
+    defer {
+        engram_store.par_threads_override = saved_par;
+        engram_store.test_hooks.pread_fn = saved_hook;
+    }
+    engram_store.par_threads_override = 1;
+
+    const Recorder = struct {
+        var mu: std.Io.Mutex = .init;
+        var fds: [128]c_int = @splat(0);
+        var count: usize = 0;
+
+        fn reset() void {
+            count = 0;
+            @memset(&fds, 0);
+        }
+
+        fn pread(fd: c_int, dst: []u8, off: u64) bool {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            mu.lockUncancelable(io);
+            if (count < fds.len) {
+                fds[count] = fd;
+                count += 1;
+            }
+            mu.unlock(io);
+            for (dst, 0..) |*b, i| b.* = @truncate(@as(u64, @intCast(fd)) * 53 + off + i);
+            return true;
+        }
+    };
+    Recorder.reset();
+    engram_store.test_hooks.pread_fn = Recorder.pread;
+
+    const t0: Table = .{ .fd = 11, .rows = 64, .head_dim = 32, .w_off = 0, .s_off = 2048, .w_row = 32, .sdim = 1 };
+    const t1: Table = .{ .fd = 22, .rows = 64, .head_dim = 32, .w_off = 0, .s_off = 2048, .w_row = 32, .sdim = 1 };
+    const tables = [_]*const Table{ &t0, &t1 };
+    const nc: usize = 2;
+    const stride = tables.len * nc;
+    // Uneven microbatch local slices (like prefill_4k 1024 + 1152): MB0 has 3 tokens, MB1 has 5 tokens.
+    const len_a: usize = 3;
+    const len_b: usize = 5;
+    var ids_a: [len_a * stride]u32 = undefined;
+    var ids_b: [len_b * stride]u32 = undefined;
+    for (&ids_a, 0..) |*v, i| v.* = @intCast((i * 3 + 1) % 64);
+    for (&ids_b, 0..) |*v, i| v.* = @intCast((i * 3 + 25) % 64);
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    const p0: usize = 100;
+    const specs = [_]Prefetch.Spec{
+        .{ .at = p0, .len = len_a, .ids = &ids_a },
+        .{ .at = p0 + len_a, .len = len_b, .ids = &ids_b },
+    };
+    const pf = try Prefetch.startLayerMajor(pool, a, &tables, &specs, nc, @max(len_a, len_b), true);
+    defer pf.finish();
+
+    try testing.expect(pf.matches(p0, &ids_a));
+    try testing.expect(pf.matches(p0 + len_a, &ids_b));
+    try testing.expect(pf.covers(p0, len_a));
+    try testing.expect(!pf.covers(p0, len_a + len_b));
+    try testing.expectEqual(@max(len_a, len_b), pf.spanLen());
+
+    const mb0_l0 = try pf.take(p0, 0, 0);
+    defer mb0_l0.deinit(a);
+    const mb1_l0 = try pf.take(p0 + len_a, 0, 0);
+    defer mb1_l0.deinit(a);
+    const mb0_l1 = try pf.take(p0, 1, 0);
+    defer mb0_l1.deinit(a);
+    const mb1_l1 = try pf.take(p0 + len_a, 1, 0);
+    defer mb1_l1.deinit(a);
+
+    // Every table-0 read (MB0 + MB1) must complete before any table-1 read starts.
+    const total_reads = Recorder.count;
+    try testing.expect(total_reads >= 2 * (len_a + len_b) * nc);
+    var first_t1: usize = total_reads;
+    for (Recorder.fds[0..total_reads], 0..) |fd, i| {
+        if (fd == 22) {
+            first_t1 = i;
+            break;
+        }
+    }
+    try testing.expect(first_t1 > 0 and first_t1 < total_reads);
+    for (Recorder.fds[0..first_t1]) |fd| try testing.expectEqual(@as(c_int, 11), fd);
+    for (Recorder.fds[first_t1..total_reads]) |fd| try testing.expectEqual(@as(c_int, 22), fd);
+
+    // Bit-exact parity against direct Table.read for every (layer, microbatch).
+    var ref_a0_ids: [len_a * nc]u32 = undefined;
+    var ref_a1_ids: [len_a * nc]u32 = undefined;
+    for (0..len_a) |t| {
+        @memcpy(ref_a0_ids[t * nc ..][0..nc], ids_a[t * stride ..][0..nc]);
+        @memcpy(ref_a1_ids[t * nc ..][0..nc], ids_a[t * stride + nc ..][0..nc]);
+    }
+    var ref_b0_ids: [len_b * nc]u32 = undefined;
+    var ref_b1_ids: [len_b * nc]u32 = undefined;
+    for (0..len_b) |t| {
+        @memcpy(ref_b0_ids[t * nc ..][0..nc], ids_b[t * stride ..][0..nc]);
+        @memcpy(ref_b1_ids[t * nc ..][0..nc], ids_b[t * stride + nc ..][0..nc]);
+    }
+    const r_a0 = try t0.read(a, &ref_a0_ids);
+    defer r_a0.deinit(a);
+    const r_b0 = try t0.read(a, &ref_b0_ids);
+    defer r_b0.deinit(a);
+    const r_a1 = try t1.read(a, &ref_a1_ids);
+    defer r_a1.deinit(a);
+    const r_b1 = try t1.read(a, &ref_b1_ids);
+    defer r_b1.deinit(a);
+
+    try testing.expectEqualSlices(u8, r_a0.w, mb0_l0.w);
+    try testing.expectEqualSlices(u8, r_a0.s, mb0_l0.s);
+    try testing.expectEqualSlices(u8, r_b0.w, mb1_l0.w);
+    try testing.expectEqualSlices(u8, r_b0.s, mb1_l0.s);
+    try testing.expectEqualSlices(u8, r_a1.w, mb0_l1.w);
+    try testing.expectEqualSlices(u8, r_a1.s, mb0_l1.s);
+    try testing.expectEqualSlices(u8, r_b1.w, mb1_l1.w);
+    try testing.expectEqualSlices(u8, r_b1.s, mb1_l1.s);
+}
+
+test "engram: wide sorted-offset coalescing and work-stealing match uncoalesced reads bit-for-bit" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u32 = 6000;
+    try writePatternShard(io, td.dir, rows);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var disk_t = try Table.open(a, dir, layer1, rows, 64);
+    defer disk_t.close();
+    var ram_t = try Table.open(a, dir, layer1, rows, 64);
+    defer ram_t.close();
+    try ram_t.loadResidentScales(a);
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    disk_t.pool = pool;
+    ram_t.pool = pool;
+
+    // Wide unsorted batch (> WIDE_READ_ROWS) with repeats, boundaries, and >= 4 * STEAL_CHUNK * 2 rows.
+    const n: usize = WIDE_READ_ROWS + 1024;
+    const ids = try a.alloc(u32, n);
+    defer a.free(ids);
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe);
+    for (ids) |*id| id.* = prng.random().uintLessThan(u32, rows);
+    ids[0] = rows - 1;
+    ids[1] = 0;
+    ids[2] = rows - 1;
+    ids[n - 1] = 0;
+
+    const saved_par = engram_store.par_threads_override;
+    const saved_hook = engram_store.test_hooks.pread_fn;
+    defer {
+        engram_store.par_threads_override = saved_par;
+        engram_store.test_hooks.pread_fn = saved_hook;
+    }
+
+    const CoalesceWatch = struct {
+        var calls: std.atomic.Value(u64) = .init(0);
+        var prev_w_off: u64 = 0;
+        var w_off_end: u64 = 0;
+        var monotonic_w: bool = true;
+
+        fn reset(w_end: u64) void {
+            calls.store(0, .monotonic);
+            prev_w_off = 0;
+            w_off_end = w_end;
+            monotonic_w = true;
+        }
+
+        fn hook(fd: c_int, dst: []u8, off: u64) bool {
+            const c = calls.fetchAdd(1, .monotonic);
+            if (off < w_off_end) {
+                if (c > 0 and prev_w_off != 0 and off <= prev_w_off) monotonic_w = false;
+                prev_w_off = off;
+            }
+            expert_io.readExact(fd, dst, off) catch return false;
+            return true;
+        }
+    };
+
+    // 1. Single-threaded coalesced read with RAM scales: strictly ascending offsets, massive syscall reduction, bit-exact.
+    engram_store.par_threads_override = 1;
+    CoalesceWatch.reset(ram_t.w_off + @as(u64, rows) * ram_t.w_row);
+    engram_store.test_hooks.pread_fn = CoalesceWatch.hook;
+    const ram_1t = try ram_t.read(a, ids);
+    defer ram_1t.deinit(a);
+    try testing.expect(CoalesceWatch.monotonic_w);
+    // 6000 rows * 64 B = 384 KiB -> coalesced into <= 4 preads instead of thousands!
+    try testing.expect(CoalesceWatch.calls.load(.monotonic) <= 8);
+    try expectPatternRows(ram_1t, ids);
+
+    // 2. Multi-threaded work-stealing + coalescing across BOTH disk-scale and RAM-scale tables.
+    engram_store.par_threads_override = 4;
+    CoalesceWatch.reset(disk_t.w_off + @as(u64, rows) * disk_t.w_row);
+    const disk_4t = try disk_t.read(a, ids);
+    defer disk_4t.deinit(a);
+    try testing.expect(CoalesceWatch.calls.load(.monotonic) < 64);
+    try expectPatternRows(disk_4t, ids);
+
+    engram_store.test_hooks.pread_fn = null;
+    const ram_4t = try ram_t.read(a, ids);
+    defer ram_4t.deinit(a);
+    try testing.expectEqualSlices(u8, disk_4t.w, ram_4t.w);
+    try testing.expectEqualSlices(u8, disk_4t.s, ram_4t.s);
+
+    // 3. Out-of-bounds row ID inside a coalesced wide batch must still return error.EngramRead.
+    ids[n / 2] = rows;
+    try expectError(error.EngramRead, ram_t.read(a, ids));
+}
+
+test "engram: lazy 2-layer sharded Prefetch.exchangeSharded completes in identical rank order without deadlock" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u32 = 128;
+    try writePatternShard(io, td.dir, rows);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t0 = try Table.open(a, dir, layer1, rows, 64);
+    defer t0.close();
+    var t1 = try Table.open(a, dir, layer1, rows, 64);
+    defer t1.close();
+
+    const n_tok: usize = 20;
+    const nc: usize = 2;
+    var all_ids: [n_tok * 2 * nc]u32 = undefined;
+    var ids0: [n_tok * nc]u32 = undefined;
+    var ids1: [n_tok * nc]u32 = undefined;
+    for (0..n_tok) |t| {
+        for (0..nc) |c| {
+            const r0: u32 = @intCast((t * 7 + c * 13 + 3) % rows);
+            const r1: u32 = @intCast((t * 11 + c * 19 + 5) % rows);
+            all_ids[(t * 2 + 0) * nc + c] = r0;
+            all_ids[(t * 2 + 1) * nc + c] = r1;
+            ids0[t * nc + c] = r0;
+            ids1[t * nc + c] = r1;
+        }
+    }
+    const want0 = try t0.read(a, &ids0);
+    defer want0.deinit(a);
+    const want1 = try t1.read(a, &ids1);
+    defer want1.deinit(a);
+
+    const Barrier = struct {
+        const Round = struct {
+            bufs: [2][n_tok * nc * 66]u8 = undefined,
+            lens: [2]usize = .{ 0, 0 },
+            arrived: std.atomic.Value(usize) = .init(0),
+            ready: std.Io.Event = .unset,
+        };
+        rounds: [8]Round = @splat(.{}),
+    };
+    var bar: Barrier = .{};
+
+    const Worker = struct {
+        bar: *Barrier,
+        rank: u32,
+        t0: *const Table,
+        t1: *const Table,
+        all_ids: []const u32,
+        want0: Table.Raw,
+        want1: Table.Raw,
+        round: usize = 0,
+        err: ?anyerror = null,
+
+        fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) anyerror![]u8 {
+            if (local.len > max_peer_bytes) return error.OversizedPayload;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const r = &self.bar.rounds[self.round];
+            self.round += 1;
+            @memcpy(r.bufs[self.rank][0..local.len], local);
+            r.lens[self.rank] = local.len;
+            if (r.arrived.fetchAdd(1, .acq_rel) + 1 == 2) r.ready.set(testing.io);
+            try r.ready.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            var total: usize = 0;
+            for (0..2) |i| {
+                offsets[i] = total;
+                lens[i] = r.lens[i];
+                total += lens[i];
+            }
+            const out = try gpa.alloc(u8, total);
+            for (0..2) |i| @memcpy(out[offsets[i]..][0..lens[i]], r.bufs[i][0..lens[i]]);
+            return out;
+        }
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(self: *@This()) !void {
+            const ex: ShardExchange = .{ .rank = self.rank, .size = 2, .ctx = self, .all_gather = gather };
+            const tables = [_]*const Table{ self.t0, self.t1 };
+            const pool = try ReadPool.create(a);
+            defer pool.destroy();
+            // Start sharded prefetch WITHOUT calling exchangeInput before Layer 0.
+            const pf = try Prefetch.startSharded(pool, a, &tables, &.{.{ .at = 0, .len = n_tok, .ids = self.all_ids }}, nc, n_tok, ex);
+            defer pf.finish();
+            // Simulate asymmetric Layer 0 compute across ranks before Layer 1 exchange.
+            if (self.rank == 1) std.Thread.yield() catch {};
+            const got0 = try pf.exchangeSharded(0, 0, 0);
+            defer got0.deinit(a);
+            try testing.expectEqualSlices(u8, self.want0.w, got0.w);
+            try testing.expectEqualSlices(u8, self.want0.s, got0.s);
+            // Simulate Layers 1..13 compute before Layer 14 exchange.
+            if (self.rank == 0) std.Thread.yield() catch {};
+            const got1 = try pf.exchangeSharded(0, 1, 0);
+            defer got1.deinit(a);
+            try testing.expectEqualSlices(u8, self.want1.w, got1.w);
+            try testing.expectEqualSlices(u8, self.want1.s, got1.s);
+        }
+    };
+
+    var w0: Worker = .{ .bar = &bar, .rank = 0, .t0 = &t0, .t1 = &t1, .all_ids = &all_ids, .want0 = want0, .want1 = want1 };
+    var w1: Worker = .{ .bar = &bar, .rank = 1, .t0 = &t0, .t1 = &t1, .all_ids = &all_ids, .want0 = want0, .want1 = want1 };
+    const th0 = try std.Thread.spawn(.{}, Worker.run, .{&w0});
+    const th1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+    th0.join();
+    th1.join();
+    if (w0.err) |e| return e;
+    if (w1.err) |e| return e;
+}
+
+test "engram: narrow imminent Prefetch caps threads at 32 and uses 1-row work-stealing bit-exactly" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u32 = 512;
+    try writePatternShard(io, td.dir, rows);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t0 = try Table.open(a, dir, layer1, rows, 64);
+    defer t0.close();
+    try t0.loadResidentScales(a);
+    var t1 = try Table.open(a, dir, layer1, rows, 64);
+    defer t1.close();
+    try t1.loadResidentScales(a);
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    t0.pool = pool;
+    t1.pool = pool;
+
+    // Verify `stealChunkFor` thresholds across narrow, wide, mapped, and serial regimes.
+    try testing.expectEqual(@as(usize, 0), Table.Job.stealChunkFor(true, false, 350, 32));
+    try testing.expectEqual(@as(usize, 0), Table.Job.stealChunkFor(false, false, 24, 1));
+    try testing.expectEqual(@as(usize, 0), Table.Job.stealChunkFor(false, false, 24, 24));
+    try testing.expectEqual(@as(usize, 1), Table.Job.stealChunkFor(false, false, 96, 32));
+    try testing.expectEqual(@as(usize, 1), Table.Job.stealChunkFor(false, false, 350, 32));
+    try testing.expectEqual(@as(usize, 0), Table.Job.stealChunkFor(false, true, 1024, 64));
+    try testing.expectEqual(@as(usize, 78), Table.Job.stealChunkFor(false, true, 20_000, 64));
+    try testing.expectEqual(@as(usize, 156), Table.Job.stealChunkFor(false, true, 40_000, 64));
+    try testing.expectEqual(@as(usize, 256), Table.Job.stealChunkFor(false, true, 80_000, 64));
+
+    // Exercise narrow decode (1 tok = 24), mtp_verify (4 tok = 96), and decode_verify_mixed (16 tok = 384)
+    // via `Prefetch.startPriority` with repeats and verify bit-exact parity against monolithic `Table.read`.
+    const nc: usize = 24;
+    const tables = [_]*const Table{ &t0, &t1 };
+    const saved_par = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved_par;
+    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
+
+    for ([_]usize{ 1, 4, 16 }) |n_tok| {
+        const all_ids = try a.alloc(u32, n_tok * 2 * nc);
+        defer a.free(all_ids);
+        const want_l0 = try a.alloc(u32, n_tok * nc);
+        defer a.free(want_l0);
+        const want_l1 = try a.alloc(u32, n_tok * nc);
+        defer a.free(want_l1);
+        for (0..n_tok) |tok| {
+            for (0..nc) |c| {
+                const r0: u32 = @intCast((tok * 37 + c * 13 + 7) % rows);
+                const r1: u32 = @intCast((tok * 41 + c * 17 + 3) % rows);
+                all_ids[(tok * 2 + 0) * nc + c] = r0;
+                all_ids[(tok * 2 + 1) * nc + c] = r1;
+                want_l0[tok * nc + c] = r0;
+                want_l1[tok * nc + c] = r1;
+            }
+        }
+        const pf = try Prefetch.startPriority(pool, a, &tables, &.{.{ .at = 10, .len = n_tok, .ids = all_ids }}, nc, n_tok);
+        defer pf.finish();
+
+        const got0 = try pf.take(10, 0, 0);
+        defer got0.deinit(a);
+        const got1 = try pf.take(10, 1, 0);
+        defer got1.deinit(a);
+
+        const ref0 = try t0.read(a, want_l0);
+        defer ref0.deinit(a);
+        const ref1 = try t1.read(a, want_l1);
+        defer ref1.deinit(a);
+
+        try testing.expectEqualSlices(u8, ref0.w, got0.w);
+        try testing.expectEqualSlices(u8, ref0.s, got0.s);
+        try testing.expectEqualSlices(u8, ref1.w, got1.w);
+        try testing.expectEqualSlices(u8, ref1.s, got1.s);
     }
 }

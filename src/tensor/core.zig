@@ -342,10 +342,24 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
 
 pub fn setRdmaSync(cfg: ?RdmaSync) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("core_setRdmaSync", @TypeOf(setRdmaSync), .{cfg});
-    rdma_sync = cfg;
+    var resolved = cfg;
+    if (resolved) |*rs| {
+        if (rs.stage_copy) |sc| {
+            if (sc.raw != null and rs.stage_buf != null and rs.stage_buf.?.raw != null and rs.stage_ptr != null and !dryOn()) {
+                const stock = @import("stock.zig");
+                if (rs.stage_copy_v4 == null) {
+                    rs.stage_copy_v4 = stock.kernel("sushi_rdma_stage_copy_v4") catch null;
+                }
+                if (rs.stage_signal == null) {
+                    rs.stage_signal = stock.kernel("sushi_rdma_stage_signal") catch null;
+                }
+            }
+        }
+    }
+    rdma_sync = resolved;
     if (state) |*s| {
         s.sched.rdma.reset();
-        s.sched.rdma_active = cfg != null;
+        s.sched.rdma_active = resolved != null;
     }
     storage.changeRdmaQueue();
 }

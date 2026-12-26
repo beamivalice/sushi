@@ -136,11 +136,11 @@ pub fn rowsFinishRmsRing(s: mlx.mlx_stream, part: mlx.mlx_array, svh: mlx.mlx_ar
         const fcfg_ip = rows_finish_rms_ring_ip_cfgs.get(fkey) orelse blk: {
             const c = mlx.mlx_fast_metal_kernel_config_new();
             errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            const threads = @divExact(l.out_dim, 4);
+            const threads = @divExact(@max(norm.cols, kr.kv_dim), 4);
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ l.rows, norm.cols }, 2, l.out_dt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ kr.cap, kr.kv_dim }, 2, l.out_dt));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", l.out_dt));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, l.rows * threads, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 2 * l.rows * threads, 1, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, threads, 1, 1));
             inline for (.{ "ODIM", "ROWS", "NSPLIT", "NORM", "KV_D", "RD", "QAT", "CAP" }, .{ l.out_dim, l.rows, nsplit, norm.cols, kr.kv_dim, kr.rd, @as(c_int, @intFromBool(kr.qat)), kr.cap }) |name, v|
                 try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, v));

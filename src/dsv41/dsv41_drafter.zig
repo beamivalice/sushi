@@ -56,7 +56,7 @@ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     const model = dsv41_state.modelOf(xfm);
     const world: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
     if (world >= 4) return .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 };
-    if (world >= 2) return .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0 };
+    if (world >= 2) return .{ .plain_ms = 11.7, .step_ms = 1.2, .draft_ms = 1.55 };
     // TP1 stock decode is ~14 ms. Only trunk visits repeat, not DSpark.
     var plain_ms: f32 = 14.5;
     if (model) |m| if (m.loop) |lp| {
@@ -70,6 +70,7 @@ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
 
 pub fn testLoopCostPriors() !void {
     const model = @import("dsv41_types.zig");
+    const tp = @import("../tp_types.zig");
     var xfm: Trunk = undefined;
     xfm.config = .{ .expert_resident = true };
     xfm.arch_state = .{};
@@ -80,6 +81,8 @@ pub fn testLoopCostPriors() !void {
     dsv41_state.of(&xfm).model = &m;
     const stock = soloCostPriors(&xfm).?;
     try std.testing.expectEqual(@as(f32, 14.5), stock.plain_ms);
+    try std.testing.expectEqual(@as(f32, 2.5), stock.step_ms);
+    try std.testing.expectEqual(@as(f32, 3.0), stock.draft_ms);
     var lp: model.Loop = undefined;
     var meta: @TypeOf(lp.meta) = undefined;
     meta.core_start = 10;
@@ -90,4 +93,21 @@ pub fn testLoopCostPriors() !void {
     try std.testing.expectEqual(stock, soloCostPriors(&xfm).?);
     lp.depth = 3;
     try std.testing.expectApproxEqAbs(@as(f32, 23.2), soloCostPriors(&xfm).?.plain_ms, 0.001);
+
+    // TP2 and TP4 solo priors reflect resident M5 Ultra plain + draft latency without changing TP1.
+    m.loop = null;
+    m.head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, 129280);
+    const tp2_priors = soloCostPriors(&xfm).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 11.7), tp2_priors.plain_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), tp2_priors.step_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.55), tp2_priors.draft_ms, 1e-6);
+
+    m.head_plan = try tp.SlicePlan.initWithVocab(0, 4, 4, 256, 129280);
+    const tp4_priors = soloCostPriors(&xfm).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 11.5), tp4_priors.plain_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), tp4_priors.step_ms, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.4), tp4_priors.draft_ms, 1e-6);
+
+    xfm.config.expert_resident = false;
+    try std.testing.expectEqual(@as(?drafter_rows.CostPriors, null), soloCostPriors(&xfm));
 }

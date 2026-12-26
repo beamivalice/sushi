@@ -2359,8 +2359,26 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
     },
     .{
+        .name = "dsv41_markov_pack_batch",
+        .source = if (custom.is_codegen) k.MARKOV_PACK_BATCH_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+            .{ .name = "v_off", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
+    },
+    .{
         .name = "dsv41_markov_global_pick",
         .source = k.MARKOV_GLOBAL_PICK_SOURCE,
+        .inputs = &.{
+            .{ .name = "gathered", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
+    },
+    .{
+        .name = "dsv41_markov_global_pick_batch",
+        .source = if (custom.is_codegen) k.MARKOV_GLOBAL_PICK_BATCH_SOURCE else "",
         .inputs = &.{
             .{ .name = "gathered", .ty = fix(.uint32) },
         },

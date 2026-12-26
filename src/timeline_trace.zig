@@ -1368,6 +1368,31 @@ pub fn recordSsdSpan(event: []const u8, dur_ns: u64, layer: i32, bytes: u64) voi
     appendLine(line_buf[0..pos]);
 }
 
+/// Record an RDMA collective span (`rdma.allreduce`, `rdma.allgather`) on `lane: "rdma"`, `tid: "rdma0"`.
+pub fn recordRdmaSpan(event: []const u8, ts_ns: u64, dur_ns: u64, layer: i32, bytes: u64) void {
+    if (!enabled()) return;
+    var line_buf: [320]u8 = undefined;
+    var pos: usize = 0;
+    appendFmt(
+        &line_buf,
+        &pos,
+        "{{\"v\":1,\"ts_ns\":{d},\"dur_ns\":{d},\"lane\":\"rdma\",\"event\":\"",
+        .{ ts_ns, dur_ns },
+    ) catch {
+        noteDropped();
+        return;
+    };
+    appendJsonEscaped(&line_buf, &pos, event) catch {
+        noteDropped();
+        return;
+    };
+    appendFmt(&line_buf, &pos, "\",\"tid\":\"rdma0\",\"layer\":{d},\"bytes\":{d}}}\n", .{ layer, bytes }) catch {
+        noteDropped();
+        return;
+    };
+    appendLine(line_buf[0..pos]);
+}
+
 pub const ProcessVmStats = struct {
     phys_footprint: u64 = 0,
     rss_bytes: u64 = 0,
@@ -3091,4 +3116,59 @@ test "timeline_trace SUSHI_MEM_GUARD=2 parsing, recordGuardFaultDetail, and reco
         lines += 1;
     }
     try t.expectEqual(@as(usize, 3), lines);
+}
+
+test "timeline_trace recordRdmaSpan emits valid sushi.timeline.v1 RDMA JSONL and no-ops when disabled" {
+    const t = std.testing;
+    var tmp_dir = t.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var path_buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp_dir.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(dir_path);
+    const slice = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/rdma.jsonl", .{dir_path});
+    path_buf[slice.len] = 0;
+    const full: [*:0]const u8 = path_buf[0..slice.len :0];
+
+    // Disabled path must be a strict no-op.
+    closeForTest();
+    try t.expect(!enabled());
+    recordRdmaSpan("rdma.allreduce", 1_000_000, 100_000, -1, 40960);
+
+    try openPathForTest(full);
+    defer closeForTest();
+
+    recordRdmaSpan("rdma.allreduce", 1_300_000, 400_000, -1, 40960);
+    recordRdmaSpan("rdma.allgather", 1_700_000, 200_000, -1, 81920);
+    flush();
+
+    try t.expectEqual(@as(u64, 0), droppedCount());
+    const data = try tmp_dir.dir.readFileAlloc(io, "rdma.jsonl", t.allocator, .limited(64 * 1024));
+    defer t.allocator.free(data);
+
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqual(@as(i64, 1), obj.get("v").?.integer);
+        try t.expectEqualStrings("rdma", obj.get("lane").?.string);
+        try t.expectEqualStrings("rdma0", obj.get("tid").?.string);
+        try t.expectEqual(@as(i64, -1), obj.get("layer").?.integer);
+        if (lines == 0) {
+            try t.expectEqualStrings("rdma.allreduce", obj.get("event").?.string);
+            try t.expectEqual(@as(i64, 1_300_000), obj.get("ts_ns").?.integer);
+            try t.expectEqual(@as(i64, 400_000), obj.get("dur_ns").?.integer);
+            try t.expectEqual(@as(i64, 40960), obj.get("bytes").?.integer);
+        } else if (lines == 1) {
+            try t.expectEqualStrings("rdma.allgather", obj.get("event").?.string);
+            try t.expectEqual(@as(i64, 1_700_000), obj.get("ts_ns").?.integer);
+            try t.expectEqual(@as(i64, 200_000), obj.get("dur_ns").?.integer);
+            try t.expectEqual(@as(i64, 81920), obj.get("bytes").?.integer);
+        }
+        lines += 1;
+    }
+    try t.expectEqual(@as(usize, 2), lines);
 }

@@ -26,10 +26,29 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_LOOP_LIVE",
     "SUSHI_LOOKUP_SPEC",
     "SUSHI_LOOKUP_WIDTH",
-    "SUSHI_DSV41_M5U_MARKOV_CAP",
     "SUSHI_DSV41_M5U_MARKOV_TGS",
-    "SUSHI_DSV41_M5U_WO_PAIR",
 };
+
+fn m5uEnvBool(raw: ?[*:0]const u8) ?bool {
+    const p = raw orelse return null;
+    const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return false;
+    return null;
+}
+
+/// Mirrors `dsv41_mla.woPairOptOn()` without pulling `dsv41_forward` into the `dsv41` unit closure.
+fn m5uWoPairOn() bool {
+    if (m5uEnvBool(std.c.getenv("SUSHI_DSV41_M5U_WO_PAIR"))) |v| return v;
+    return m5uEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true;
+}
+
+/// Mirrors `dsv41_kernels.markovGridGroups` cap toggle without pulling `dsv41_forward` into `dsv41`.
+fn m5uMarkovCapOn() bool {
+    if (m5uEnvBool(std.c.getenv("SUSHI_DSV41_M5U_MARKOV_CAP"))) |v| return v;
+    return m5uEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true;
+}
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
 /// drafter state, and kernel-selecting env vars; the build part is `cooler_pipelines.buildKey`. Pure over `config` so
@@ -113,6 +132,8 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         }) |f| d.addInt(f[0], f[1]);
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
+    d.addInt("m5u wo pair", @intFromBool(m5uWoPairOn()));
+    d.addInt("m5u markov cap", @intFromBool(m5uMarkovCapOn()));
     if (dsv41_config.verifyMaskTau() > 0.0) d.addInt("verify mask", 1);
     if (dsv41_config.burstEditConfig().enabled) d.addInt("burst edit slack", dsv41_config.verifySlack());
     if (c.lookupSpecOn(config.drafterOn())) {
@@ -483,4 +504,60 @@ test "dsv41 pipelines: scopeKey keys verifyMaskTau as boolean" {
     const k_on2 = scopeKey(&cfg);
     try testing.expect(!std.mem.eql(u8, &k_off, &k_on1));
     try testing.expectEqualSlices(u8, &k_on1, &k_on2);
+}
+
+test "dsv41 pipelines: scopeKey normalizes default-ON m5u wo pair and k6 trunk with =0 opt-out" {
+    const dsv41_config = @import("dsv41_config.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const wo_env: [*:0]const u8 = "SUSHI_DSV41_M5U_WO_PAIR";
+    const k6_env: [*:0]const u8 = "SUSHI_TRELLIS_M5U_K6_TRUNK";
+    const opt_env: [*:0]const u8 = "SUSHI_M5U_KERNEL_OPT";
+    const saved_wo = if (std.c.getenv(wo_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_wo) |v| testing.allocator.free(v);
+    defer _ = if (saved_wo) |v| env.setenv(wo_env, v, 1) else env.unsetenv(wo_env);
+    const saved_k6 = if (std.c.getenv(k6_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_k6) |v| testing.allocator.free(v);
+    defer _ = if (saved_k6) |v| env.setenv(k6_env, v, 1) else env.unsetenv(k6_env);
+    const saved_opt = if (std.c.getenv(opt_env)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_opt) |v| testing.allocator.free(v);
+    defer _ = if (saved_opt) |v| env.setenv(opt_env, v, 1) else env.unsetenv(opt_env);
+
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    const cfg: ModelConfig = (ModelConfig{ .model_type = "deepseek_v41" }).withOwnConfig(own);
+
+    _ = env.unsetenv(wo_env);
+    _ = env.unsetenv(k6_env);
+    _ = env.unsetenv(opt_env);
+    const k_def = scopeKey(&cfg);
+
+    // Explicit =1/true matches default-ON scopeKey cleanly.
+    _ = env.setenv(wo_env, "1", 1);
+    _ = env.setenv(k6_env, "true", 1);
+    try testing.expectEqualSlices(u8, &k_def, &scopeKey(&cfg));
+
+    // Explicit WO_PAIR=0/false invalidates scopeKey and normalizes identically.
+    _ = env.unsetenv(k6_env);
+    _ = env.setenv(wo_env, "0", 1);
+    const k_wo_off = scopeKey(&cfg);
+    try testing.expect(!std.mem.eql(u8, &k_def, &k_wo_off));
+    _ = env.setenv(wo_env, "false", 1);
+    try testing.expectEqualSlices(u8, &k_wo_off, &scopeKey(&cfg));
+
+    // Explicit K6_TRUNK=0 invalidates scopeKey independently.
+    _ = env.unsetenv(wo_env);
+    _ = env.setenv(k6_env, "0", 1);
+    const k_k6_off = scopeKey(&cfg);
+    try testing.expect(!std.mem.eql(u8, &k_def, &k_k6_off));
+    try testing.expect(!std.mem.eql(u8, &k_wo_off, &k_k6_off));
+
+    // Umbrella SUSHI_M5U_KERNEL_OPT=0 invalidates scopeKey and differs from default-ON.
+    _ = env.unsetenv(k6_env);
+    _ = env.setenv(opt_env, "0", 1);
+    const k_opt_off = scopeKey(&cfg);
+    try testing.expect(!std.mem.eql(u8, &k_def, &k_opt_off));
+    _ = env.setenv(wo_env, "1", 1);
+    try testing.expect(!std.mem.eql(u8, &k_opt_off, &scopeKey(&cfg)));
 }

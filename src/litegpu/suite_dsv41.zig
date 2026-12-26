@@ -4,6 +4,7 @@
 //! - `dsv41_gate` (SIMD router logits, bf16 & f32, multi-row L=1,3,16,17,32 + row independence + width invariance)
 //! - `sushi_router_pf_nax` (shared NAX 64x64 router logits, full-tile + boundary TG-staged + non-multiple BK + row independence)
 //! - `dsv41_attn_nax_kt32` (multi-tile KT=32 NAX attention over window + compressed KV with N_KV >= 133, OT=f32 plain & OT=bf16 EPI inverse-RoPE)
+//! - `dsv41_index_scores_fp4` (2x K-half tiled 8 KiB TG packed FP4 indexer scores: MXFP4/NVFP4, bf16/f32 weights, non-multiple nb, G=2/6/32/128, bit-exact)
 const std = @import("std");
 const h = @import("harness.zig");
 const math = @import("math.zig");
@@ -76,7 +77,7 @@ fn runGateSimdOnce(
     pass.bytes(std.mem.sliceAsBytes(&w_shape), 3);
     Context.bindBuffer(pass, bout, 4);
     pass.dispatchGroups(
-        .{ .x = E, .y = (L + 7) / 8, .z = 1 },
+        .{ .x = if (L == 1) E else @min(E, 384), .y = 1, .z = 1 },
         .{ .x = 32, .y = @intCast(sgs), .z = 1 },
     );
     _ = try ctx.commitAndVerify(pass, &.{ bx, bw, bout });
@@ -129,6 +130,16 @@ fn testGateSimd(ctx: *Context) !void {
     try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x_mut), std.mem.sliceAsBytes(w_bf), 3, E, D, got_mut);
     try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[0..E]), std.mem.sliceAsBytes(got_base[0..E]), "dsv41_gate row-indep row0");
     try ctx.expectEqualBytes(std.mem.sliceAsBytes(got_mut[2 * E .. 3 * E]), std.mem.sliceAsBytes(got_base[2 * E .. 3 * E]), "dsv41_gate row-indep row2");
+
+    // Exercise grid-stride expert loop (`e += n_tgs` when E > gate_max_tgs = 384) at L = 17.
+    const E_wide: usize = 400;
+    const w_wide = try a.alloc(u16, E_wide * D);
+    for (w_wide) |*v| v.* = rng.nextBf16(0.5);
+    const ref_wide = try a.alloc(f32, 17 * E_wide);
+    cpuMatmulBf16ToF32(x_bf[0 .. 17 * D], w_wide, ref_wide, 17, E_wide, D);
+    const got_wide = try a.alloc(f32, 17 * E_wide);
+    try runGateSimdOnce(ctx, .bfloat16, std.mem.sliceAsBytes(x_bf[0 .. 17 * D]), std.mem.sliceAsBytes(w_wide), 17, E_wide, D, got_wide);
+    try ctx.expectStats(math.compareF32(got_wide, ref_wide, 5e-4, 5e-4), "dsv41_gate bf16 E=400 grid-stride");
 
     // Also verify f32x f32 path (L=17).
     const x_f32 = try a.alloc(f32, 17 * D);
@@ -800,16 +811,211 @@ fn testAttnMs4(ctx: *Context) !void {
     try ctx.expectStats(math.compareF32(out.payloadConstAs(f32), ref, 1e-4, 2e-6), "ms4 grouped inverse RoPE");
 }
 
+fn fp4ScaleOf(b: u8, mode: i32) f32 {
+    if (mode == 1) {
+        const clamped: u32 = @min(@max(@as(u32, b), 1), 254);
+        return @bitCast(clamped << 23);
+    }
+    const e: u32 = (@as(u32, b) >> 3) & 15;
+    const m: u32 = @as(u32, b) & 7;
+    if (e == 0) return @as(f32, @floatFromInt(m)) * 0.001953125;
+    return @bitCast(((e + 120) << 23) | (m << 20));
+}
+
+fn ftzF32(x: f32) f32 {
+    return if (@abs(x) < std.math.floatMin(f32)) 0.0 else x;
+}
+
+fn cpuIndexScoresFp4Ref(
+    q: []const f32,
+    codes: []const u8,
+    scales: []const u8,
+    w_dt: h.Dtype,
+    w_bytes: []align(4) const u8,
+    wscale: f32,
+    p0: usize,
+    ratio: usize,
+    L: usize,
+    nb: usize,
+    ih: usize,
+    ihd: usize,
+    group: usize,
+    mode: i32,
+    out: []f32,
+) void {
+    const e2m1 = [8]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    const w_bf = if (w_dt == .bfloat16) std.mem.bytesAsSlice(u16, w_bytes) else &[_]u16{};
+    const w_f32 = if (w_dt == .float32) std.mem.bytesAsSlice(f32, w_bytes) else &[_]f32{};
+
+    for (0..L) |l| {
+        const seen = (p0 + l + 1) / ratio;
+        for (0..nb) |n| {
+            const kc = codes[n * (ihd / 2) ..][0 .. ihd / 2];
+            const ks = scales[n * (ihd / group) ..][0 .. ihd / group];
+            var dots: [32]f32 = @splat(0.0);
+            for (0..ihd) |j| {
+                const byte = kc[j / 2];
+                const code: u8 = if ((j & 1) != 0) byte >> 4 else byte & 15;
+                const mag = ftzF32(e2m1[code & 7] * fp4ScaleOf(ks[j / group], mode));
+                const kv: f32 = if ((code & 8) != 0) -mag else mag;
+                for (0..ih) |h_i| {
+                    const qv = q[(l * ih + h_i) * ihd + j];
+                    dots[h_i] = ftzF32(@mulAdd(f32, qv, kv, dots[h_i]));
+                }
+            }
+            var s: f32 = 0.0;
+            for (0..ih) |h_i| {
+                const wv: f32 = if (w_dt == .bfloat16) math.bf16BitsToF32(w_bf[l * ih + h_i]) else w_f32[l * ih + h_i];
+                const relu: f32 = @max(dots[h_i], 0.0);
+                s = ftzF32(@mulAdd(f32, ftzF32(wv * wscale), relu, s));
+            }
+            out[l * nb + n] = if (n < seen) s else -std.math.inf(f32);
+        }
+    }
+}
+
+fn runIndexScoresFp4Case(
+    ctx: *Context,
+    rng: *math.Rng,
+    L: usize,
+    nb: usize,
+    ih: usize,
+    ihd: usize,
+    group: usize,
+    mode: i32,
+    w_dt: h.Dtype,
+    p0: usize,
+    ratio: usize,
+    label: []const u8,
+) !void {
+    const a = ctx.alloc();
+    const q = try a.alloc(f32, L * ih * ihd);
+    const codes = try a.alloc(u8, nb * (ihd / 2));
+    const scales = try a.alloc(u8, nb * (ihd / group));
+    for (q) |*v| v.* = math.roundBf16(rng.nextF32(1.5));
+    for (codes, 0..) |*b, i| {
+        // Cover all 16 FP4 nibbles deterministically (including -0.0 code 8) alongside random bytes.
+        b.* = if (i < 16) @as(u8, @intCast(((i * 5 + 8) & 15) << 4 | (i & 15))) else @truncate(rng.nextU32());
+    }
+    for (scales, 0..) |*s, i| {
+        if (mode == 1) {
+            // UE8M0 exponents around 2^-6..2^5 plus clamped 0 edge byte on multi-group cases
+            // (single-group ihd==group stays normal so GPU FTZ doesn't collapse whole rows to 0).
+            s.* = switch (i % 19) {
+                0 => if (ihd > group) 0 else 124,
+                1 => 121,
+                else => @intCast(121 + (rng.nextU32() % 12)),
+            };
+        } else {
+            // NVFP4 E4M3 scales including zero byte (e=0, m=0) and normal finite values.
+            s.* = if (i % 17 == 0) 0 else @intCast(1 + (rng.nextU32() % 96));
+        }
+    }
+
+    const w_bytes = try a.alignedAlloc(u8, .@"4", L * ih * (if (w_dt == .bfloat16) @as(usize, 2) else 4));
+    if (w_dt == .bfloat16) {
+        for (std.mem.bytesAsSlice(u16, w_bytes)) |*v| v.* = rng.nextBf16(1.0);
+    } else {
+        for (std.mem.bytesAsSlice(f32, w_bytes)) |*v| v.* = rng.nextF32(1.0);
+    }
+    const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
+
+    const ref = try a.alloc(f32, L * nb);
+    cpuIndexScoresFp4Ref(q, codes, scales, w_dt, w_bytes, wscale, p0, ratio, L, nb, ih, ihd, group, mode, ref);
+
+    const res = try ctx.resolveCatalog(
+        "dsv41_index_scores_fp4",
+        &.{
+            .{ .name = "q", .dtype = .float32 },
+            .{ .name = "codes", .dtype = .uint8 },
+            .{ .name = "scales", .dtype = .uint8 },
+            .{ .name = "w", .dtype = w_dt },
+            .{ .name = "meta", .dtype = .int32 },
+            .{ .name = "wsc", .dtype = .float32 },
+        },
+        &.{.float32},
+        &.{
+            .{ .name = "IH", .value = .{ .int = @intCast(ih) } },
+            .{ .name = "IHD", .value = .{ .int = @intCast(ihd) } },
+            .{ .name = "G", .value = .{ .int = @intCast(group) } },
+            .{ .name = "MODE", .value = .{ .int = mode } },
+        },
+    );
+    const pipe = try ctx.pipelineFromResolved(&res);
+    defer pipe.release();
+    // 2x K-half tiling must keep TG SRAM <= 8 KiB (4+ TG/32 KiB slice on Apple10).
+    if (pipe.static_tg_mem == 0 or pipe.static_tg_mem > 8192) {
+        ctx.setFail("dsv41_index_scores_fp4 static_tg_mem={d}B (> 8192B)", .{pipe.static_tg_mem});
+        return error.InvalidPipelineMeta;
+    }
+
+    const bq = try ctx.allocInputSlice(f32, q);
+    defer bq.release();
+    const bcodes = try ctx.allocInputSlice(u8, codes);
+    defer bcodes.release();
+    const bscales = try ctx.allocInputSlice(u8, scales);
+    defer bscales.release();
+    const bw = try ctx.allocInput(w_bytes.len);
+    defer bw.release();
+    @memcpy(bw.payloadBytes(), w_bytes);
+    const meta = [_]i32{ @intCast(p0), @intCast(ratio) };
+    const bmeta = try ctx.allocInputSlice(i32, &meta);
+    defer bmeta.release();
+    const bwsc = try ctx.allocInputSlice(f32, &.{wscale});
+    defer bwsc.release();
+    const bout = try ctx.allocOutput(L * nb * @sizeOf(f32));
+    defer bout.release();
+
+    const codes_shape = [_]i32{ @intCast(nb), @intCast(ihd / 2) };
+    const pass = ctx.dev.begin();
+    pass.pipeline(pipe);
+    Context.bindBuffer(pass, bq, 0);
+    Context.bindBuffer(pass, bcodes, 1);
+    pass.bytes(std.mem.sliceAsBytes(&codes_shape), 2);
+    Context.bindBuffer(pass, bscales, 3);
+    Context.bindBuffer(pass, bw, 4);
+    Context.bindBuffer(pass, bmeta, 5);
+    Context.bindBuffer(pass, bwsc, 6);
+    Context.bindBuffer(pass, bout, 7);
+    pass.dispatchGroups(.{ .x = (nb + 255) / 256, .y = L, .z = 1 }, .{ .x = 256, .y = 1, .z = 1 });
+    _ = try ctx.commitAndVerify(pass, &.{ bq, bcodes, bscales, bw, bmeta, bwsc, bout });
+
+    try ctx.expectEqualBytes(
+        std.mem.sliceAsBytes(bout.payloadConstAs(f32)),
+        std.mem.sliceAsBytes(ref),
+        label,
+    );
+}
+
+fn testIndexScoresFp4(ctx: *Context) !void {
+    var rng = math.Rng.init(0xD541_0005);
+    // Production 2x K-half shape with non-multiple-of-256 nb (2 TGs, tail TG has 212 inactive lanes).
+    try runIndexScoresFp4Case(ctx, &rng, 4, 300, 32, 128, 32, 1, .bfloat16, 280, 1, "index_scores_fp4 prod MXFP4 bf16");
+    // NVFP4 + f32 weights + ratio=2 + single partial TG (100 active, 156 inactive).
+    try runIndexScoresFp4Case(ctx, &rng, 3, 100, 32, 128, 32, 2, .float32, 160, 2, "index_scores_fp4 NVFP4 f32");
+    // Single K-half path (IHD <= 64).
+    try runIndexScoresFp4Case(ctx, &rng, 2, 77, 8, 32, 32, 1, .bfloat16, 70, 1, "index_scores_fp4 single-half IHD32");
+    // Asymmetric 2x K-half (64 + 32 = 96; verifies k_len1 == 32 without OOB ks[3]).
+    try runIndexScoresFp4Case(ctx, &rng, 2, 65, 16, 96, 32, 1, .bfloat16, 60, 1, "index_scores_fp4 asym IHD96");
+    // Split-scale even group G=2 across both K-halves.
+    try runIndexScoresFp4Case(ctx, &rng, 2, 40, 8, 128, 2, 1, .bfloat16, 36, 1, "index_scores_fp4 split-scale G2");
+    // Non-power-of-2 group G=6 (IHD=12).
+    try runIndexScoresFp4Case(ctx, &rng, 2, 20, 4, 12, 6, 2, .float32, 18, 1, "index_scores_fp4 non-pow2 G6");
+    // Whole-row single group G=128 >= K_HALF.
+    try runIndexScoresFp4Case(ctx, &rng, 2, 33, 16, 128, 128, 1, .bfloat16, 30, 1, "index_scores_fp4 full-row G128");
+}
+
 pub const cases = [_]h.TestCase{
     .{ .suite = "dsv41", .name = "dsv41/gate_simd", .run = testGateSimd },
     .{ .suite = "dsv41", .name = "dsv41/gate_logits_nax", .run = testGateLogitsNax },
     .{ .suite = "dsv41", .name = "dsv41/attn_split_nax_ms4", .run = testAttnMs4 },
     .{ .suite = "dsv41", .name = "dsv41/attn_split_nax", .run = testAttnSplitNax },
     .{ .suite = "dsv41", .name = "dsv41/attn_nax_kt32", .run = testAttnNaxKt32 },
+    .{ .suite = "dsv41", .name = "dsv41/index_scores_fp4", .run = testIndexScoresFp4 },
 };
 
 pub const suite: h.SuiteSpec = .{
     .name = "dsv41",
-    .description = "DeepSeek-V4.1 router gate (SIMD + NAX) and split/KT=32 NAX attention",
+    .description = "DeepSeek-V4.1 router gate (SIMD + NAX), split/KT=32 NAX attention, and FP4 indexer scores",
     .cases = &cases,
 };

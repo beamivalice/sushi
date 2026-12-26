@@ -72,55 +72,74 @@ fn buildRowsArgs(
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "exl3 metallib contract: opt-in NAX_ULTRA_K6_WIDE schedules resolve on M5 Ultra" {
+test "exl3 metallib contract: default-ON NAX_ULTRA_K6_WIDE schedules resolve on M5 Ultra with =0 opt-out and non-Class.d unchanged" {
     const testing = std.testing;
     const pol = trellis_mod.policy;
     const dev = trellis_mod.device;
 
-    var prev_buf: [64]u8 = undefined;
-    const prev_val: ?[:0]const u8 = if (std.c.getenv("SUSHI_TRELLIS_M5U_K6_TRUNK")) |p| blk: {
-        const s = std.mem.span(p);
-        if (s.len < prev_buf.len) {
-            @memcpy(prev_buf[0..s.len], s);
-            prev_buf[s.len] = 0;
-            break :blk prev_buf[0..s.len :0];
-        }
-        break :blk null;
-    } else null;
-    defer {
-        if (prev_val) |v| {
-            _ = setenv("SUSHI_TRELLIS_M5U_K6_TRUNK", v.ptr, 1);
-        } else {
-            _ = unsetenv("SUSHI_TRELLIS_M5U_K6_TRUNK");
-        }
-    }
-    _ = setenv("SUSHI_TRELLIS_M5U_K6_TRUNK", "1", 1);
+    const saved_k6 = if (std.c.getenv("SUSHI_TRELLIS_M5U_K6_TRUNK")) |p| try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer if (saved_k6) |v| {
+        _ = setenv("SUSHI_TRELLIS_M5U_K6_TRUNK", v.ptr, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = unsetenv("SUSHI_TRELLIS_M5U_K6_TRUNK");
+    };
+    const saved_opt = if (std.c.getenv("SUSHI_M5U_KERNEL_OPT")) |p| try testing.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer if (saved_opt) |v| {
+        _ = setenv("SUSHI_M5U_KERNEL_OPT", v.ptr, 1);
+        testing.allocator.free(v);
+    } else {
+        _ = unsetenv("SUSHI_M5U_KERNEL_OPT");
+    };
 
-    const prof = dev.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    _ = unsetenv("SUSHI_TRELLIS_M5U_K6_TRUNK");
+    _ = unsetenv("SUSHI_M5U_KERNEL_OPT");
+
+    const prof_ultra = dev.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const prof_max = dev.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false);
     var name_buf: [128]u8 = undefined;
     var args_buf: [24]RuntimeTarg = undefined;
     var res: Resolved = .{};
+    const ins = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+    };
 
+    // Default-ON on matrix_g17 Class.d: every NAX_ULTRA_K6_WIDE shape resolves with its tuned (kph, nsplit).
     for (pol.NAX_ULTRA_K6_WIDE) |t| {
         for ([_]c_int{ 1, 2, 4, 5, 8, 9, 16 }) |rows| {
             const mode: pol.RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = true };
-            const g = pol.rowsGeometry(t.in_dim, t.out_dim, rows, t.groups, 96, mode, prof, null, null, .{});
+            const g = pol.rowsGeometry(t.in_dim, t.out_dim, rows, t.groups, 96, mode, prof_ultra, null, null, .{});
             try testing.expect(g.nax);
             try testing.expectEqual(t.nsplit, g.nsplit);
             try testing.expectEqual(t.kph, g.kph);
             if (rows > pol.geomRowsMax(g)) continue;
             const fold = pol.rowsFolds(g);
             const kname = try std.fmt.bufPrint(&name_buf, "sushi_trellis_rows_nax_spec1_w15_t37f72431", .{});
-            const ins = [_]RuntimeInput{
-                .{ .name = "x", .dtype = .bfloat16 },
-                .{ .name = "trellis", .dtype = .uint16 },
-                .{ .name = "suh", .dtype = .float16 },
-                .{ .name = "svh", .dtype = .float16 },
-            };
             const y_dt: Dtype = if (fold) .bfloat16 else .float32;
             const targs = buildRowsArgs(&args_buf, t.in_dim, t.out_dim, rows, t.groups, 96, g, .bfloat16, fold);
             try testing.expect(resolve(kname, &ins, &.{y_dt}, targs, &res));
         }
+    }
+
+    // Non-Class.d (M5 Max g17s) stays off NAX_ULTRA_K6_WIDE and still resolves cleanly.
+    const mode: pol.RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+    const lm_max = pol.rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_max, null, null, .{});
+    try testing.expect(lm_max.nax and lm_max.nsplit == 10 and !pol.rowsFolds(lm_max));
+    const max_targs = buildRowsArgs(&args_buf, 5120, 64640, 5, 1, 96, lm_max, .bfloat16, false);
+    try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &ins, &.{.float32}, max_targs, &res));
+
+    // Explicit =0 opt-out (individual and umbrella) restores fallback schedules and resolves cleanly.
+    for ([_][*:0]const u8{ "SUSHI_TRELLIS_M5U_K6_TRUNK", "SUSHI_M5U_KERNEL_OPT" }) |env_name| {
+        _ = unsetenv("SUSHI_TRELLIS_M5U_K6_TRUNK");
+        _ = unsetenv("SUSHI_M5U_KERNEL_OPT");
+        _ = setenv(env_name, "0", 1);
+        const lm_off = pol.rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_ultra, null, null, .{});
+        try testing.expect(lm_off.nax and lm_off.nsplit == 10 and !pol.rowsFolds(lm_off));
+        const off_targs = buildRowsArgs(&args_buf, 5120, 64640, 5, 1, 96, lm_off, .bfloat16, false);
+        try testing.expect(resolve("sushi_trellis_rows_nax_spec1_w15_t37f72431", &ins, &.{.float32}, off_targs, &res));
     }
 }
 

@@ -16,6 +16,82 @@ pub fn tpShardExchange(tokens: usize) ?ShardExchange {
     if (tokens <= cfg_mod.narrow_rows) return null;
     return engram.tpShardExchange();
 }
+
+/// Probes up to 64 evenly-spaced Table-0 Engram row IDs from `slice` (`[tok_lo, tok_hi)`).
+/// Returns true when `slice` is predominantly cold (>= half of sampled 8-row chunks miss `RowCache`),
+/// so warm Chunk 0 replays (e.g. `64k_spec` Chunk 0 or warm `pf4k`) stay on the zero-overhead
+/// interleaved path while cold Chunk 0 hides MB1's NVMe read behind MB0's causal layer-ahead.
+pub fn sampleSliceCold(cache: *RowCache, rows: []const u32, stride: usize, nc: usize, slice: [2]usize) bool {
+    if (slice[1] <= slice[0] or nc == 0 or stride < nc) return false;
+    const n_tok = slice[1] - slice[0];
+    const total_rows = n_tok * nc;
+    const max_chunks: usize = 8;
+    const chunk_len: usize = 8;
+    const samples = @min(total_rows, max_chunks * chunk_len);
+    if (samples == 0 or slice[1] * stride > rows.len) return false;
+    var misses: usize = 0;
+    var chunks: usize = 0;
+    var pos: usize = 0;
+    while (pos < samples) {
+        const take = @min(chunk_len, samples - pos);
+        var probe: [chunk_len]u32 = undefined;
+        for (0..take) |j| {
+            const flat = (pos + j) * total_rows / samples;
+            const tok = slice[0] + flat / nc;
+            const col = flat % nc;
+            probe[j] = rows[tok * stride + col];
+        }
+        if (!cache.hasAll(probe[0..take])) misses += 1;
+        chunks += 1;
+        pos += take;
+    }
+    return misses * 2 >= chunks;
+}
+
+/// Packs `[sum(len_q)][n_layers][nc]` Engram row IDs for a 4-quarter Chunk-0 `Prefetch`:
+/// layer 0 (`L1`) takes `l0_slices[q]` (per-quarter TP shard), while layers `>= 1` (`L14`)
+/// take `later_slices[q]` (contiguous post-rejoin `MB0`/`MB1` TP shard split to matching lengths).
+pub fn sliceQuarterIds(
+    gpa: std.mem.Allocator,
+    rows: []const u32,
+    n_layers: usize,
+    nc: usize,
+    l0_slices: [4][2]usize,
+    later_slices: [4][2]usize,
+) ![]u32 {
+    if (n_layers == 0 or nc == 0) return error.EngramRead;
+    const stride = std.math.mul(usize, n_layers, nc) catch return error.EngramRead;
+    var total_tok: usize = 0;
+    for (0..4) |q| {
+        const s0 = l0_slices[q];
+        const s1 = later_slices[q];
+        if (s0[0] > s0[1] or s1[0] > s1[1]) return error.EngramRead;
+        const len0 = s0[1] - s0[0];
+        if (len0 != s1[1] - s1[0]) return error.EngramRead;
+        const hi0 = std.math.mul(usize, s0[1], stride) catch return error.EngramRead;
+        const hi1 = std.math.mul(usize, s1[1], stride) catch return error.EngramRead;
+        if (hi0 > rows.len or hi1 > rows.len) return error.EngramRead;
+        total_tok = std.math.add(usize, total_tok, len0) catch return error.EngramRead;
+    }
+    const total = std.math.mul(usize, total_tok, stride) catch return error.EngramRead;
+    const out = try gpa.alloc(u32, total);
+    const tail_len = (n_layers - 1) * nc;
+    var dst_tok: usize = 0;
+    for (0..4) |q| {
+        const n = l0_slices[q][1] - l0_slices[q][0];
+        for (0..n) |t| {
+            const dst = (dst_tok + t) * stride;
+            const src0 = (l0_slices[q][0] + t) * stride;
+            @memcpy(out[dst..][0..nc], rows[src0..][0..nc]);
+            if (tail_len > 0) {
+                const src1 = (later_slices[q][0] + t) * stride;
+                @memcpy(out[dst + nc ..][0..tail_len], rows[src1 + nc ..][0..tail_len]);
+            }
+        }
+        dst_tok += n;
+    }
+    return out;
+}
 pub const cache_rows = engram.cache_rows;
 pub const cacheBytes = engram.cacheBytes;
 pub const MAX_COLS = engram.MAX_COLS;
@@ -252,5 +328,348 @@ test "dsv41 engram: row reuse by cache capacity over a token file (SUSHI_DSV41_E
     for (caches, caps) |pair, cap| {
         const rate = [2]f64{ @as(f64, @floatFromInt(pair[0].hits)) / @as(f64, @floatFromInt(pair[0].hits + pair[0].misses)), @as(f64, @floatFromInt(pair[1].hits)) / @as(f64, @floatFromInt(pair[1].hits + pair[1].misses)) };
         std.debug.print("[engram-reuse] {d} docs, {d} rows a table ({d:.0} MB a table at 272 B a row): hit layer 1 {d:.3}, layer 14 {d:.3}\n", .{ d, cap, @as(f64, @floatFromInt(RowCache.bytesFor(cap, 256, 8))) / 1e6, rate[0], rate[1] });
+    }
+}
+
+fn writeTestEngramShard(io: std.Io, dir: std.Io.Dir, rows: usize, head_dim: usize) !void {
+    const sdim = head_dim / 32;
+    const w_bytes = rows * head_dim;
+    const s_bytes = rows * sdim;
+    const w1_start: usize = 0;
+    const s1_start = w1_start + w_bytes;
+    const w14_start = s1_start + s_bytes;
+    const s14_start = w14_start + w_bytes;
+    const payload_len = s14_start + s_bytes;
+
+    var hdr_buf: [1024]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
+        rows, head_dim, w1_start,  w1_start + w_bytes,
+        rows, sdim,     s1_start,  s1_start + s_bytes,
+        rows, head_dim, w14_start, w14_start + w_bytes,
+        rows, sdim,     s14_start, s14_start + s_bytes,
+    });
+    const out = try testing.allocator.alloc(u8, 8 + hdr.len + payload_len);
+    defer testing.allocator.free(out);
+    std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+    @memcpy(out[8..][0..hdr.len], hdr);
+    const body = out[8 + hdr.len ..];
+    for (0..rows) |r| {
+        for (0..head_dim) |c| {
+            body[w1_start + r * head_dim + c] = @truncate(r * 17 + c * 3 + 1);
+            body[w14_start + r * head_dim + c] = @truncate(r * 23 + c * 5 + 9);
+        }
+        for (0..sdim) |c| {
+            body[s1_start + r * sdim + c] = @truncate(r * 13 + c + 7);
+            body[s14_start + r * sdim + c] = @truncate(r * 29 + c + 11);
+        }
+    }
+    try dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = out });
+}
+
+test "dsv41 engram: per-microbatch sliceIds + layer-major Prefetch matches monolithic Table.read bit-for-bit" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u64 = 128;
+    const head_dim: u32 = 64;
+    try writeTestEngramShard(io, td.dir, @intCast(rows), head_dim);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t1 = try openTable(a, dir, 1, rows, head_dim);
+    defer t1.close();
+    var t14 = try openTable(a, dir, 14, rows, head_dim);
+    defer t14.close();
+
+    // Uneven microbatch local slices (MB0=4 -> local 2, MB1=6 -> local 3), 2 tables x 4 cols.
+    const L: usize = 10;
+    const nc: usize = 4;
+    const stride: usize = 2 * nc;
+    var all_rows: [L * stride]u32 = undefined;
+    for (&all_rows, 0..) |*v, i| v.* = @intCast((i * 11 + 5) % rows);
+
+    const slices = [_][2]usize{ .{ 0, 2 }, .{ 4, 7 } };
+    const local_rows = try Prefetch.sliceIds(a, &all_rows, stride, &slices);
+    defer a.free(local_rows);
+    const len_a: usize = slices[0][1] - slices[0][0];
+    const len_b: usize = slices[1][1] - slices[1][0];
+    try testing.expectEqual((len_a + len_b) * stride, local_rows.len);
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    const tables = [_]*const Table{ &t1, &t14 };
+    const p0: usize = 64;
+    const specs = [_]Prefetch.Spec{
+        .{ .at = p0, .len = len_a, .ids = local_rows[0 .. len_a * stride] },
+        .{ .at = p0 + len_a, .len = len_b, .ids = local_rows[len_a * stride ..] },
+    };
+    const pf = try Prefetch.startLayerMajor(pool, a, &tables, &specs, nc, @max(len_a, len_b), true);
+    defer pf.finish();
+
+    try testing.expect(pf.matches(p0, local_rows[0 .. len_a * stride]));
+    try testing.expect(pf.matches(p0 + len_a, local_rows[len_a * stride ..]));
+    try testing.expect(pf.covers(p0, len_a));
+    try testing.expect(!pf.covers(p0, len_a + len_b));
+
+    for (tables, 0..) |tbl, ei| {
+        const ra = try pf.take(p0, ei, 0);
+        defer ra.deinit(a);
+        const rb = try pf.take(p0 + len_a, ei, 0);
+        defer rb.deinit(a);
+
+        // Monolithic ground truth over the rank's concatenated local tokens.
+        var mono_ids: [(len_a + len_b) * nc]u32 = undefined;
+        for (0..(len_a + len_b)) |t| {
+            @memcpy(mono_ids[t * nc ..][0..nc], local_rows[(t * 2 + ei) * nc ..][0..nc]);
+        }
+        const want = try tbl.read(a, &mono_ids);
+        defer want.deinit(a);
+
+        try testing.expectEqualSlices(u8, want.w[0..ra.w.len], ra.w);
+        try testing.expectEqualSlices(u8, want.w[ra.w.len..], rb.w);
+        try testing.expectEqualSlices(u8, want.s[0..ra.s.len], ra.s);
+        try testing.expectEqualSlices(u8, want.s[ra.s.len..], rb.s);
+    }
+}
+
+test "dsv41 engram: multi-chunk ahead layer-major Prefetch and decode startPriority overlap match Table.read bit-for-bit" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows: u64 = 256;
+    const head_dim: u32 = 64;
+    try writeTestEngramShard(io, td.dir, @intCast(rows), head_dim);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t1 = try openTable(a, dir, 1, rows, head_dim);
+    defer t1.close();
+    var t14 = try openTable(a, dir, 14, rows, head_dim);
+    defer t14.close();
+    var rc1 = try RowCache.init(a, 128, t1.w_row, t1.sdim);
+    defer rc1.deinit();
+    var rc14 = try RowCache.init(a, 128, t14.w_row, t14.sdim);
+    defer rc14.deinit();
+    t1.cache = &rc1;
+    t14.cache = &rc14;
+
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    t1.pool = pool;
+    t14.pool = pool;
+    const tables = [_]*const Table{ &t1, &t14 };
+
+    // 1. Multi-chunk prefill: Chunk 0 (MB0+MB1) starts with priority=true while Chunk 1 (ahead MB0+MB1)
+    //    queues with priority=false, verifying layer-major completion and bit-exact match across both chunks.
+    const nc: usize = 6;
+    const stride: usize = 2 * nc;
+    const c_len: usize = 8; // 4 MB0 + 4 MB1
+    var c0_ids: [c_len * stride]u32 = undefined;
+    var c1_ids: [c_len * stride]u32 = undefined;
+    for (&c0_ids, 0..) |*v, i| v.* = @intCast((i * 17 + 3) % rows);
+    for (&c1_ids, 0..) |*v, i| v.* = @intCast((i * 29 + 11) % rows);
+
+    const c0_specs = [_]Prefetch.Spec{
+        .{ .at = 0, .len = 4, .ids = c0_ids[0 .. 4 * stride] },
+        .{ .at = 4, .len = 4, .ids = c0_ids[4 * stride ..] },
+    };
+    const c1_specs = [_]Prefetch.Spec{
+        .{ .at = 8, .len = 4, .ids = c1_ids[0 .. 4 * stride] },
+        .{ .at = 12, .len = 4, .ids = c1_ids[4 * stride ..] },
+    };
+
+    const pf0 = try Prefetch.startLayerMajor(pool, a, &tables, &c0_specs, nc, 4, true);
+    defer pf0.finish();
+    const pf1 = try Prefetch.startLayerMajor(pool, a, &tables, &c1_specs, nc, 4, false);
+    defer pf1.finish();
+
+    for ([_]struct { pf: *Prefetch, base: usize, ids: []const u32 }{
+        .{ .pf = pf0, .base = 0, .ids = &c0_ids },
+        .{ .pf = pf1, .base = 8, .ids = &c1_ids },
+    }) |chunk| {
+        for (tables, 0..) |tbl, ei| {
+            const ra = try chunk.pf.take(chunk.base, ei, 0);
+            defer ra.deinit(a);
+            const rb = try chunk.pf.take(chunk.base + 4, ei, 0);
+            defer rb.deinit(a);
+            var want_ids: [c_len * nc]u32 = undefined;
+            for (0..c_len) |t| @memcpy(want_ids[t * nc ..][0..nc], chunk.ids[(t * 2 + ei) * nc ..][0..nc]);
+            const want = try tbl.read(a, &want_ids);
+            defer want.deinit(a);
+            try testing.expectEqualSlices(u8, want.w[0..ra.w.len], ra.w);
+            try testing.expectEqualSlices(u8, want.w[ra.w.len..], rb.w);
+            try testing.expectEqualSlices(u8, want.s[0..ra.s.len], ra.s);
+            try testing.expectEqualSlices(u8, want.s[ra.s.len..], rb.s);
+        }
+    }
+
+    // 2. Decode async overlap: warmDraftEngram-style Table-0 priority warm overlapping a 5-token
+    //    verify `startPriority` job on the same `ReadPool` and `RowCache`.
+    var dec_ids: [5 * stride]u32 = undefined;
+    for (&dec_ids, 0..) |*v, i| v.* = @intCast((i * 31 + 19) % rows);
+    const warm_tables = [_]*const Table{&t1};
+    const warm = try Prefetch.startPriority(pool, a, &warm_tables, &.{.{ .at = 16, .len = 1, .ids = dec_ids[0..nc] }}, nc, 1);
+    defer warm.finish();
+    const verify_pf = try Prefetch.startPriority(pool, a, &tables, &.{.{ .at = 16, .len = 5, .ids = &dec_ids }}, nc, 5);
+    defer verify_pf.finish();
+
+    for (tables, 0..) |tbl, ei| {
+        const got = try verify_pf.take(16, ei, 0);
+        defer got.deinit(a);
+        var want_ids: [5 * nc]u32 = undefined;
+        for (0..5) |t| @memcpy(want_ids[t * nc ..][0..nc], dec_ids[(t * 2 + ei) * nc ..][0..nc]);
+        const want = try tbl.read(a, &want_ids);
+        defer want.deinit(a);
+        try testing.expectEqualSlices(u8, want.w, got.w);
+        try testing.expectEqualSlices(u8, want.s, got.s);
+    }
+}
+
+test "dsv41 engram: sampleSliceCold distinguishes cold vs warm MB1 slices cleanly" {
+    const a = testing.allocator;
+    var cache = try RowCache.init(a, 256, 8, 0);
+    defer cache.deinit();
+
+    const n_tok: usize = 32;
+    const nc: usize = 4;
+    const stride: usize = 2 * nc;
+    var rows: [n_tok * stride]u32 = undefined;
+    for (0..n_tok) |t| {
+        for (0..nc) |c| {
+            rows[(t * 2 + 0) * nc + c] = @intCast(t * nc + c);
+            rows[(t * 2 + 1) * nc + c] = @intCast(1000 + t * nc + c);
+        }
+    }
+
+    // Empty cache -> MB1 slice [16, 32) is cold.
+    try testing.expect(sampleSliceCold(&cache, &rows, stride, nc, .{ 16, 32 }));
+
+    // Insert all Table-0 rows for MB1 slice [16, 32) -> slice becomes warm.
+    var mb1_ids: [16 * nc]u32 = undefined;
+    var mb1_pos: [16 * nc]u32 = undefined;
+    var payload: [16 * nc * 8]u8 = @splat(0x5a);
+    for (0..16) |t| {
+        for (0..nc) |c| {
+            const idx = t * nc + c;
+            mb1_ids[idx] = rows[((16 + t) * 2 + 0) * nc + c];
+            mb1_pos[idx] = @intCast(idx);
+        }
+    }
+    cache.insert(&mb1_ids, &mb1_pos, &payload, &.{});
+    try testing.expect(!sampleSliceCold(&cache, &rows, stride, nc, .{ 16, 32 }));
+    // MB0 slice [0, 16) was never inserted -> still cold.
+    try testing.expect(sampleSliceCold(&cache, &rows, stride, nc, .{ 0, 16 }));
+}
+
+test "dsv41 engram: sliceQuarterIds + 4-quarter layer-major Prefetch matches monolithic Table.read bit-for-bit across TP ranks" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows_n: u64 = 256;
+    const head_dim: u32 = 64;
+    try writeTestEngramShard(io, td.dir, @intCast(rows_n), head_dim);
+    var pbuf: [512]u8 = undefined;
+    const dir = pbuf[0..try td.dir.realPath(io, &pbuf)];
+
+    var t1 = try openTable(a, dir, 1, rows_n, head_dim);
+    defer t1.close();
+    var t14 = try openTable(a, dir, 14, rows_n, head_dim);
+    defer t14.close();
+    const pool = try ReadPool.create(a);
+    defer pool.destroy();
+    t1.pool = pool;
+    t14.pool = pool;
+    const tables = [_]*const Table{ &t1, &t14 };
+
+    // Uneven quarter layout analogous to 4876-tok pf4k (MB0 = 4+6 = 10, MB1 = 6+8 = 14, L = 24, TP=2).
+    const L: usize = 24;
+    const half: usize = 10;
+    const ha: usize = 4;
+    const hb: usize = 6;
+    const q_off = [4]usize{ 0, ha, half, half + hb };
+    const q_len = [4]usize{ ha, half - ha, hb, (L - half) - hb };
+    const nc: usize = 4;
+    const stride: usize = 2 * nc;
+    var all_ids: [L * stride]u32 = undefined;
+    for (&all_ids, 0..) |*v, i| v.* = @intCast((i * 19 + 5) % rows_n);
+
+    for ([_]usize{ 0, 1 }) |rank| {
+        var l0_sl: [4][2]usize = undefined;
+        var local_len: [4]usize = undefined;
+        for (0..4) |q| {
+            local_len[q] = q_len[q] / 2;
+            l0_sl[q] = .{ q_off[q] + rank * local_len[q], q_off[q] + (rank + 1) * local_len[q] };
+        }
+        const a_local = half / 2;
+        const b_local = (L - half) / 2;
+        const mb0_base = rank * a_local;
+        const mb1_base = half + rank * b_local;
+        const later_sl = [4][2]usize{
+            .{ mb0_base, mb0_base + local_len[0] },
+            .{ mb0_base + local_len[0], mb0_base + a_local },
+            .{ mb1_base, mb1_base + local_len[2] },
+            .{ mb1_base + local_len[2], mb1_base + b_local },
+        };
+
+        const packed_ids = try sliceQuarterIds(a, &all_ids, 2, nc, l0_sl, later_sl);
+        defer a.free(packed_ids);
+
+        var specs: [4]Prefetch.Spec = undefined;
+        var at_tok: usize = 0;
+        var off_u32: usize = 0;
+        var max_len: usize = 0;
+        for (0..4) |q| {
+            const ql = local_len[q];
+            specs[q] = .{ .at = at_tok, .len = ql, .ids = packed_ids[off_u32 .. off_u32 + ql * stride] };
+            at_tok += ql;
+            off_u32 += ql * stride;
+            max_len = @max(max_len, ql);
+        }
+        const pf = try Prefetch.startLayerMajor(pool, a, &tables, &specs, nc, max_len, true);
+        defer pf.finish();
+
+        // Layer 0 (Table 0): each quarter matches its own per-quarter TP shard bit-for-bit.
+        var at_q: usize = 0;
+        for (0..4) |q| {
+            const got = try pf.take(at_q, 0, 0);
+            defer got.deinit(a);
+            const sl = l0_sl[q];
+            const n = (sl[1] - sl[0]) * nc;
+            const want_ids = try a.alloc(u32, n);
+            defer a.free(want_ids);
+            for (sl[0]..sl[1], 0..) |tok, t| @memcpy(want_ids[t * nc ..][0..nc], all_ids[tok * stride ..][0..nc]);
+            const want = try t1.read(a, want_ids);
+            defer want.deinit(a);
+            try testing.expectEqualSlices(u8, want.w, got.w);
+            try testing.expectEqualSlices(u8, want.s, got.s);
+            at_q += local_len[q];
+        }
+
+        // Layer 1 (Table 1 / L14): concatenating (Q0, Q1) and (Q2, Q3) matches contiguous MB0 / MB1 shards bit-for-bit.
+        const mb_slices = [2][2]usize{ .{ mb0_base, mb0_base + a_local }, .{ mb1_base, mb1_base + b_local } };
+        const pair_at = [2][2]usize{
+            .{ 0, local_len[0] },
+            .{ local_len[0] + local_len[1], local_len[0] + local_len[1] + local_len[2] },
+        };
+        for (0..2) |mb| {
+            const r0 = try pf.take(pair_at[mb][0], 1, 0);
+            defer r0.deinit(a);
+            const r1 = try pf.take(pair_at[mb][1], 1, 0);
+            defer r1.deinit(a);
+            const sl = mb_slices[mb];
+            const n = (sl[1] - sl[0]) * nc;
+            const want_ids = try a.alloc(u32, n);
+            defer a.free(want_ids);
+            for (sl[0]..sl[1], 0..) |tok, t| @memcpy(want_ids[t * nc ..][0..nc], all_ids[tok * stride + nc ..][0..nc]);
+            const want = try t14.read(a, want_ids);
+            defer want.deinit(a);
+            try testing.expectEqualSlices(u8, want.w[0..r0.w.len], r0.w);
+            try testing.expectEqualSlices(u8, want.w[r0.w.len..], r1.w);
+            try testing.expectEqualSlices(u8, want.s[0..r0.s.len], r0.s);
+            try testing.expectEqualSlices(u8, want.s[r0.s.len..], r1.s);
+        }
     }
 }

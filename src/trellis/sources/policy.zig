@@ -463,26 +463,27 @@ pub const NAX_ULTRA_K5 = [_]NaxTuned{
     .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
 };
 
-/// Opt-in K6 (`n == 96`) 5120-hidden TP2/TP1 trunk & `lm_head` overrides on `Class.d` (80-core M5 Ultra),
-/// gated behind `SUSHI_TRELLIS_M5U_K6_TRUNK=1` or `SUSHI_M5U_KERNEL_OPT=1` (explicit `=0` overrides).
+/// Default-ON K6 (`n == 96`) 5120-hidden TP2/TP1 trunk & `lm_head` overrides on `matrix_g17` `Class.d` (M5 Ultra);
+/// explicit `SUSHI_TRELLIS_M5U_K6_TRUNK=0` or `SUSHI_M5U_KERNEL_OPT=0` opts out back to fallback schedules.
 /// Fixes fallback over-splitting (`lm_head` 5,050 TGs -> 505 folded, `wq_b` 640 TGs -> 128 folded with in-register
-/// tail RoPE, `wo_a` 512 TGs -> 128 TGs / 4x fewer partials, `wo_b` 8 -> 4 splits) and `in_shared` 70-TG (<80-core)
-/// under-occupancy (70 TGs -> 280 TGs).
+/// tail RoPE, `wo_a` 512 TGs -> 128 TGs / 4x fewer partials), `in_shared` `kph=1 -> 2` (`NAX_K32` 16x16x32 + 2x
+/// threads/core + 4 KB TG at `nsplit=20`), and `wo_b` 160-TG cliff (`nsplit=4 -> 8`, 320 TGs = exact 4.0/5.0 waves
+/// on 80c/64c M5 Ultra).
 pub const NAX_ULTRA_K6_WIDE = [_]NaxTuned{
     // 5120-hidden TP2 sharded lm_head (5120 -> 64640) — mirrors TP1 K6 (kph=2, nsplit=1, folded).
     .{ .in_dim = 5120, .out_dim = 64640, .groups = 1, .kph = 2, .nsplit = 1 },
-    // 5120-hidden in_shared (wq_a + wkv: 5120 -> 1792) — mirrors K5 ultra_k5 (280 TGs across 80 cores).
-    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 1, .nsplit = 20 },
-    // 5120-hidden TP2 (wq_b, wo_a, wo_b) — mirrors K5 NAX_ULTRA_K5.
+    // 5120-hidden in_shared (wq_a + wkv: 5120 -> 1792) — 280 TGs, NAX_K32 (2x threads/core, 4 KB TG, 1 chunk).
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 2, .nsplit = 20 },
+    // 5120-hidden TP2 (wq_b, wo_a, wo_b) — wo_b uses nsplit=8 (320 TGs) to avoid the 160-TG M5 Ultra cliff.
     .{ .in_dim = 1280, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .kph = 4, .nsplit = 4 },
-    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 4096, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 8 },
     // 5120-hidden TP1 (wq_b, wo_a) — mirrors K5 ultra_k5.
     .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 1 },
     .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 4, .nsplit = 2 },
 };
 
-fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
+pub fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
     const p = raw orelse return null;
     const s = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
     if (s.len == 0) return null;
@@ -491,10 +492,12 @@ fn m5uOptEnvBool(raw: ?[*:0]const u8) ?bool {
     return null;
 }
 
-/// True when `SUSHI_TRELLIS_M5U_K6_TRUNK=1` (or `SUSHI_M5U_KERNEL_OPT=1` without `SUSHI_TRELLIS_M5U_K6_TRUNK=0`).
+/// Default-ON on `matrix_g17` `Class.d` (`rowsLaunch` gates on `nax and n == 96 and profile.class == .d`).
+/// Honors explicit `SUSHI_TRELLIS_M5U_K6_TRUNK` (`0`/`1`/`false`/`true`/`off`/`on`), falling back to
+/// `SUSHI_M5U_KERNEL_OPT` so explicit `=0` opts out cleanly.
 pub fn m5uK6TrunkOn() bool {
     if (m5uOptEnvBool(std.c.getenv("SUSHI_TRELLIS_M5U_K6_TRUNK"))) |v| return v;
-    return m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse false;
+    return m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true;
 }
 
 /// K6 (`n == 96`) dense trunk overrides on `Class.d` GPUs.
@@ -1297,7 +1300,15 @@ pub fn rowsGeometryArm(
         g.r32 = true;
         g.sw = true;
         const k_slice = @divExact(in_dim, g.nsplit);
-        if (g.kph == 2 and rows <= PROJECT_ROWS_MAX and k_slice <= 2048) g.chunk = @min(k_slice, 128);
+        if (g.kph == 2 and rows <= PROJECT_ROWS_MAX and k_slice <= 2048) {
+            // Stay inside 4 KiB (`ROW_CAP=8` = 2048 halves): collapse single-chunk slices (`rows * k_slice <= 2048`)
+            // into one pass (1 barrier, full 8-SG parallel prep), and size multi-chunk slices for `NBUF=2` double buffering.
+            const cap_halves: c_int = @divExact(ROWS_TG_BYTES, 4);
+            g.chunk = if (@as(i64, rows) * @as(i64, k_slice) <= cap_halves)
+                k_slice
+            else
+                @min(k_slice, @max(128, @divFloor(@divFloor(@divExact(cap_halves, 2), rows), 128) * 128));
+        }
         if (@rem(k_slice, g.kph * 32) == 0 and @rem(g.chunk, g.kph * 32) == 0) g.unr = 2;
     }
     return g;
@@ -1839,12 +1850,17 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             try t.expect(g6.nax and g6.kph == entry.kph and g6.nsplit == entry.nsplit and g6.unr == 2);
             try t.expectEqual(entry.nsplit == 1, rowsFolds(g6));
         }
-        // K3/K4/K6 (n=48, 64, 96) stay off NAX_ULTRA_K5.
-        for ([_]c_int{ 48, 64, 96 }) |other_n| {
+        // K3/K4 (n=48, 64) stay off NAX_ULTRA_K5; K6 (n=96) keeps TP4 shapes off NAX_ULTRA_K5 while
+        // TP2 `1280 -> 16384` resolves via default-ON `NAX_ULTRA_K6_WIDE`.
+        for ([_]c_int{ 48, 64 }) |other_n| {
             try t.expect(rowsGeometry(1280, 8192, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
             try t.expect(rowsGeometry(1280, 16384, 4, 1, other_n, exact_wide, p, null, null, .{}).nsplit > 1);
             try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, other_n, exact_wide, p, null, null, .{}).kph);
         }
+        try t.expect(rowsGeometry(1280, 8192, 4, 1, 96, exact_wide, p, null, null, .{}).nsplit > 1);
+        try t.expectEqual(@as(c_int, 1), rowsGeometry(4096, 1024, 4, 2, 96, exact_wide, p, null, null, .{}).kph);
+        const tp2_k6_qb = rowsGeometry(1280, 16384, 4, 1, 96, exact_wide, p, null, null, .{});
+        try t.expect(tp2_k6_qb.nax and tp2_k6_qb.kph == 4 and tp2_k6_qb.nsplit == 1 and rowsFolds(tp2_k6_qb));
         for ([_]c_int{ 48, 64 }) |other_n| {
             for (hy4_k5_cases) |c| {
                 const go = rowsGeometry(c.in, c.out, 4, 1, other_n, exact_wide, p, null, null, .{});
@@ -2755,7 +2771,7 @@ test "trellisEnv reads SUSHI_TRELLIS_* with SUSHI_EXL3_* fallback and canonical 
     try t.expectEqual(@as(c_int, 7), envMinRows(&cell_legacy, "SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1));
 }
 
-test "exl3 policy: opt-in M5 Ultra K6 5120-hidden TP2 trunk and lm_head overrides" {
+test "exl3 policy: default-ON M5 Ultra K6 5120-hidden TP2 trunk and lm_head overrides with =0 opt-out" {
     const t = std.testing;
     const env = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -2782,54 +2798,91 @@ test "exl3 policy: opt-in M5 Ultra K6 5120-hidden TP2 trunk and lm_head override
     _ = env.unsetenv(k6_env);
     _ = env.unsetenv(opt_env);
 
-    // Control (default OFF): current fallback / NAX_TUNED behavior is unchanged.
-    const lm_ctrl = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 1), lm_ctrl.kph);
-    try t.expectEqual(@as(c_int, 10), lm_ctrl.nsplit);
-    const qb_ctrl = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 1), qb_ctrl.kph);
-    try t.expectEqual(@as(c_int, 5), qb_ctrl.nsplit);
-    const in_ctrl = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 4), in_ctrl.kph);
-    try t.expectEqual(@as(c_int, 5), in_ctrl.nsplit);
-    const woa_ctrl = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 1), woa_ctrl.kph);
-    try t.expectEqual(@as(c_int, 16), woa_ctrl.nsplit);
-    const wob_ctrl = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 1), wob_ctrl.kph);
-    try t.expectEqual(@as(c_int, 8), wob_ctrl.nsplit);
+    // Default-ON on matrix_g17 Class.d (M5 Ultra): every NAX_ULTRA_K6_WIDE shape resolves across L=1..16.
+    try t.expect(m5uK6TrunkOn());
+    for (NAX_ULTRA_K6_WIDE) |entry| {
+        for (1..17) |r| {
+            const g = rowsGeometry(entry.in_dim, entry.out_dim, @intCast(r), entry.groups, 96, mode, prof_m5_ultra, null, null, .{});
+            try t.expect(g.nax);
+            try t.expectEqual(entry.kph, g.kph);
+            try t.expectEqual(entry.nsplit, g.nsplit);
+            try t.expectEqual(@as(c_int, 2), g.unr);
+            try t.expectEqual(entry.nsplit == 1, rowsFolds(g));
+        }
+    }
+    const lm_def = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 2), lm_def.kph);
+    try t.expectEqual(@as(c_int, 1), lm_def.nsplit);
+    try t.expect(rowsFolds(lm_def));
+    const qb_def = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), qb_def.kph);
+    try t.expectEqual(@as(c_int, 1), qb_def.nsplit);
+    try t.expect(rowsFolds(qb_def));
+    const in_def = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 2), in_def.kph);
+    try t.expectEqual(@as(c_int, 20), in_def.nsplit);
+    try t.expectEqual(@as(c_int, 256), in_def.chunk);
+    const woa_def = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 4), woa_def.kph);
+    try t.expectEqual(@as(c_int, 4), woa_def.nsplit);
+    const wob_def = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+    try t.expectEqual(@as(c_int, 2), wob_def.kph);
+    try t.expectEqual(@as(c_int, 8), wob_def.nsplit);
+    try t.expectEqual(@as(c_int, 128), wob_def.chunk);
+    // Single-chunk 4 KiB staging (`rows * k_slice <= 2048`) eliminates multi-chunk serial prep at rows=1..4 on wo_b (`k_slice=512`) and rows=1..8 on in_shared (`k_slice=256`).
+    for ([_]c_int{ 1, 2, 3, 4 }) |r| {
+        const g_wb = rowsGeometry(4096, 5120, r, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 512), g_wb.chunk);
+        try t.expectEqual(@as(c_int, 2), g_wb.unr);
+    }
+    for ([_]c_int{ 1, 4, 8 }) |r| {
+        const g_in = rowsGeometry(5120, 1792, r, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 256), g_in.chunk);
+        try t.expectEqual(@as(c_int, 2), g_in.unr);
+    }
 
-    // Standalone opt-in: SUSHI_TRELLIS_M5U_K6_TRUNK=1 enables tuned M5U K=6 TP2 schedules.
-    _ = env.setenv(k6_env, "1", 1);
-    const lm_opt = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 2), lm_opt.kph);
-    try t.expectEqual(@as(c_int, 1), lm_opt.nsplit);
-    try t.expect(rowsFolds(lm_opt));
-    try t.expectEqual(@as(c_int, 2), lm_opt.unr);
-    const qb_opt = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 4), qb_opt.kph);
-    try t.expectEqual(@as(c_int, 1), qb_opt.nsplit);
-    try t.expect(rowsFolds(qb_opt));
-    try t.expectEqual(@as(c_int, 2), qb_opt.unr);
-    const in_opt = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 1), in_opt.kph);
-    try t.expectEqual(@as(c_int, 20), in_opt.nsplit);
-    const woa_opt = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 4), woa_opt.kph);
-    try t.expectEqual(@as(c_int, 4), woa_opt.nsplit);
-    const wob_opt = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
-    try t.expectEqual(@as(c_int, 2), wob_opt.kph);
-    try t.expectEqual(@as(c_int, 4), wob_opt.nsplit);
-
-    // Non-Ultra (Class.s / M5 Max) stays untouched even when the flag is set.
+    // Non-Ultra (Class.s / M5 Max) and non-matrix_g17 Class.d (M2 Ultra g15d) stay unchanged.
     const lm_max = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_max, null, null, .{});
+    try t.expect(lm_max.nax);
+    try t.expectEqual(@as(c_int, 1), lm_max.kph);
     try t.expectEqual(@as(c_int, 10), lm_max.nsplit);
+    const woa_max = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_max, null, null, .{});
+    try t.expectEqual(@as(c_int, 16), woa_max.nsplit);
+    const prof_m2_ultra = device.Profile.from("applegpu_g15d", ok_os, false);
+    try t.expect(!rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m2_ultra, null, null, .{}).nax);
 
-    // Umbrella flag SUSHI_M5U_KERNEL_OPT=1 enables K6 trunk, and explicit K6_TRUNK=0 overrides it.
+    // Explicit opt-out via SUSHI_TRELLIS_M5U_K6_TRUNK=0/false/off restores fallback / NAX_TUNED schedules.
+    for ([_][*:0]const u8{ "0", "false", "off" }) |off_val| {
+        _ = env.setenv(k6_env, off_val, 1);
+        try t.expect(!m5uK6TrunkOn());
+        const lm_off = rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 1), lm_off.kph);
+        try t.expectEqual(@as(c_int, 10), lm_off.nsplit);
+        const qb_off = rowsGeometry(1280, 16384, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 1), qb_off.kph);
+        try t.expectEqual(@as(c_int, 5), qb_off.nsplit);
+        const in_off = rowsGeometry(5120, 1792, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 4), in_off.kph);
+        try t.expectEqual(@as(c_int, 5), in_off.nsplit);
+        const woa_off = rowsGeometry(4096, 1024, 5, 4, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 1), woa_off.kph);
+        try t.expectEqual(@as(c_int, 16), woa_off.nsplit);
+        const wob_off = rowsGeometry(4096, 5120, 5, 1, 96, mode, prof_m5_ultra, null, null, .{});
+        try t.expectEqual(@as(c_int, 1), wob_off.kph);
+        try t.expectEqual(@as(c_int, 8), wob_off.nsplit);
+    }
+
+    // Umbrella opt-out SUSHI_M5U_KERNEL_OPT=0 disables K6 trunk, and explicit K6_TRUNK=1 overrides it.
     _ = env.unsetenv(k6_env);
-    _ = env.setenv(opt_env, "1", 1);
+    _ = env.setenv(opt_env, "0", 1);
+    try t.expect(!m5uK6TrunkOn());
+    try t.expectEqual(@as(c_int, 10), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
+    _ = env.setenv(k6_env, "1", 1);
     try t.expect(m5uK6TrunkOn());
     try t.expectEqual(@as(c_int, 1), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
+
+    // Explicit K6_TRUNK=0 still overrides umbrella SUSHI_M5U_KERNEL_OPT=1.
+    _ = env.setenv(opt_env, "1", 1);
     _ = env.setenv(k6_env, "0", 1);
     try t.expect(!m5uK6TrunkOn());
     try t.expectEqual(@as(c_int, 10), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);

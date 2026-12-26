@@ -35,28 +35,109 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
             if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_DYN_SOURCE)) {
                 // Only the fold and local K reduction reuse the preparation buffer.
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if (FOLD != 0 || KPARTS > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
-                // buildRowsCfg allocates non-folded partials as f32. ODIM and the tile
-                // base are multiples of 128, and nax_origin.x advances in fours.
-                tr = try common.replaceOnceAlloc(a, tr,
-                    \\        for (uint c = 0u; c < 4u; c++) {
-                    \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-                    \\          trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
-                    \\        }
-                ,
-                    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x);
-                    \\        const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
-                    \\        float4 v;
-                    \\        for (uint c = 0u; c < 4u; c++) v[c] = trellis_out(float(destination[ct * 8u + 4u * h + c]));
-                    \\        ((device float4 *)y)[off >> 2u] = v;
-                );
             }
             tr = try common.transformRowsFcDtypes(a, tr, fc_opts);
+            if (kind == .nax and !is_counted and !fc_opts.is_rope) {
+                // Coalesce non-folded f32 partial stores across NAX_K32, KPH=1, and KPARTS>1 epilogues
+                // into 16B float4 writes (`ODIM` and `ot0 * TILE` are multiples of 128, `origin.x` of 4).
+                if (fc_opts.y_dt) |ydt| {
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\          for (uint c = 0u; c < 4u; c++) {
+                        \\            const uint col = col_k32 * 16u + uint(origin.x) + c;
+                        \\            sushi_fc_st(y, (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[4u * h + c])), Y_DT);
+                        \\          }
+                    , try std.fmt.allocPrint(a,
+                        \\          const uint col = col_k32 * 16u + uint(origin.x);
+                        \\          const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
+                        \\          if ({0s} == SUSHI_DT_F32) {{
+                        \\            ((device float4 *)y)[off >> 2u] = float4(trellis_out(float(destination[4u * h])), trellis_out(float(destination[4u * h + 1u])), trellis_out(float(destination[4u * h + 2u])), trellis_out(float(destination[4u * h + 3u])));
+                        \\          }} else {{
+                        \\            for (uint c = 0u; c < 4u; c++) sushi_fc_st(y, off + c, trellis_out(float(destination[4u * h + c])), {0s});
+                        \\          }}
+                    , .{ydt}));
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\          for (uint c = 0u; c < 4u; c++) {
+                        \\            const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+                        \\            sushi_fc_st(y, (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])), Y_DT);
+                        \\          }
+                    , try std.fmt.allocPrint(a,
+                        \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x);
+                        \\          const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
+                        \\          if ({0s} == SUSHI_DT_F32) {{
+                        \\            ((device float4 *)y)[off >> 2u] = float4(trellis_out(float(destination[ct * 8u + 4u * h])), trellis_out(float(destination[ct * 8u + 4u * h + 1u])), trellis_out(float(destination[ct * 8u + 4u * h + 2u])), trellis_out(float(destination[ct * 8u + 4u * h + 3u])));
+                        \\          }} else {{
+                        \\            for (uint c = 0u; c < 4u; c++) sushi_fc_st(y, off + c, trellis_out(float(destination[ct * 8u + 4u * h + c])), {0s});
+                        \\          }}
+                    , .{ydt}));
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\    for (uint i = lid; i < h_rows * 128u; i += SGS * 32u) {
+                        \\      const uint r = i / 128u;
+                        \\      const uint c = i - r * 128u;
+                        \\      float sum = 0.0f;
+                        \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u))];
+                        \\      sushi_fc_st(y, (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, trellis_out(sum), Y_DT);
+                        \\    }
+                    , try std.fmt.allocPrint(a,
+                        \\    for (uint iv = lid; iv < h_rows * 32u; iv += SGS * 32u) {{
+                        \\      const uint r = iv >> 5u;
+                        \\      const uint c = (iv & 31u) << 2u;
+                        \\      float4 sum = 0.0f;
+                        \\      for (uint k = 0u; k < KPARTS; k++) sum += *(const threadgroup float4 *)(tgm + (r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u)));
+                        \\      const size_t off = (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c;
+                        \\      if ({0s} == SUSHI_DT_F32) {{
+                        \\        ((device float4 *)y)[off >> 2u] = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+                        \\      }} else {{
+                        \\        for (uint j = 0u; j < 4u; j++) sushi_fc_st(y, off + j, trellis_out(sum[j]), {0s});
+                        \\      }}
+                        \\    }}
+                    , .{ydt}));
+                } else {
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\          for (uint c = 0u; c < 4u; c++) {
+                        \\            const uint col = col_k32 * 16u + uint(origin.x) + c;
+                        \\            trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[4u * h + c])));
+                        \\          }
+                    ,
+                        \\          const uint col = col_k32 * 16u + uint(origin.x);
+                        \\          const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
+                        \\          ((device float4 *)y)[off >> 2u] = float4(trellis_out(float(destination[4u * h])), trellis_out(float(destination[4u * h + 1u])), trellis_out(float(destination[4u * h + 2u])), trellis_out(float(destination[4u * h + 3u])));
+                    );
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\          for (uint c = 0u; c < 4u; c++) {
+                        \\            const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+                        \\            trellis_store(y + (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, trellis_out(float(destination[ct * 8u + 4u * h + c])));
+                        \\          }
+                    ,
+                        \\          const uint col = col0 * 32u + ct * 16u + uint(origin.x);
+                        \\          const size_t off = (size_t)(row * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col;
+                        \\          ((device float4 *)y)[off >> 2u] = float4(trellis_out(float(destination[ct * 8u + 4u * h])), trellis_out(float(destination[ct * 8u + 4u * h + 1u])), trellis_out(float(destination[ct * 8u + 4u * h + 2u])), trellis_out(float(destination[ct * 8u + 4u * h + 3u])));
+                    );
+                    tr = try common.replaceOnceAlloc(a, tr,
+                        \\    for (uint i = lid; i < h_rows * 128u; i += SGS * 32u) {
+                        \\      const uint r = i / 128u;
+                        \\      const uint c = i - r * 128u;
+                        \\      float sum = 0.0f;
+                        \\      for (uint k = 0u; k < KPARTS; k++) sum += tgm[(r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u))];
+                        \\      trellis_store(y + (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c, trellis_out(sum));
+                        \\    }
+                    ,
+                        \\    for (uint iv = lid; iv < h_rows * 32u; iv += SGS * 32u) {
+                        \\      const uint r = iv >> 5u;
+                        \\      const uint c = (iv & 31u) << 2u;
+                        \\      float4 sum = 0.0f;
+                        \\      for (uint k = 0u; k < KPARTS; k++) sum += *(const threadgroup float4 *)(tgm + (r * KPARTS + k) * 128u + (c ^ ((r & 3u) << 3u)));
+                        \\      const size_t off = (size_t)((r_base + r) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + c;
+                        \\      ((device float4 *)y)[off >> 2u] = float4(trellis_out(sum.x), trellis_out(sum.y), trellis_out(sum.z), trellis_out(sum.w));
+                        \\    }
+                    );
+                }
+            }
             return common.fcSingleRateNhw(a, tr);
         }
     }.f;
 }
 
-const RowsFinishFcKind = enum { plain, rope, expand, rms, rms_thru, rms_ring };
+const RowsFinishFcKind = enum { plain, rope, expand, rms, rms_thru, rms_ring, rms_ring_ip };
 
 fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
@@ -180,6 +261,57 @@ fn srcRowsFinishFc(comptime raw: []const u8, comptime kind: RowsFinishFcKind) ?c
                         \\  for (int i = 0; i < 4; i++) sushi_fc_st(rout, doff + uint(i), kv[i], OutT_DT);
                     );
                 },
+                .rms_ring_ip => {
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "tx[i] = float(OutT(v[i] * psc * sv[i]));",
+                        "tx[i] = sushi_fc_round(v[i] * psc * sv[i], OutT_DT);",
+                    );
+                    s = try common.replaceOnceAlloc(a, s,
+                        \\  const metal::vec<OutT, 4> wv = *(const device metal::vec<OutT, 4> *)(w + local_b);
+                        \\  metal::vec<OutT, 4> ov;
+                        \\  #pragma clang loop unroll(full)
+                        \\  for (int i = 0; i < 4; ++i) ov[i] = wv[i] * OutT(tx[i] * inv);
+                        \\  *(device metal::vec<OutT, 4> *)(qout + (size_t)r * uint(NORM) + local_b) = ov;
+                    ,
+                        \\  const float4 wv = sushi_fc_ld4(w, local_b, OutT_DT);
+                        \\  float4 ov;
+                        \\  #pragma clang loop unroll(full)
+                        \\  for (int i = 0; i < 4; ++i) ov[i] = trellis_fc_mul_round(wv[i], tx[i] * inv, OutT_DT);
+                        \\  sushi_fc_st4(qout, (size_t)r * uint(NORM) + local_b, ov, OutT_DT);
+                    );
+                    s = try common.replaceOnceAlloc(a, s,
+                        \\  const metal::vec<OutT, 4> kwv = *(const device metal::vec<OutT, 4> *)(kw + local_b);
+                        \\  float4 kv;
+                        \\  #pragma clang loop unroll(full)
+                        \\  for (int i = 0; i < 4; ++i) kv[i] = float(kwv[i] * OutT(tx[i] * inv));
+                    ,
+                        \\  const float4 kwv = sushi_fc_ld4(kw, local_b, OutT_DT);
+                        \\  float4 kv;
+                        \\  #pragma clang loop unroll(full)
+                        \\  for (int i = 0; i < 4; ++i) kv[i] = trellis_fc_mul_round(kwv[i], tx[i] * inv, OutT_DT);
+                    );
+                    s = try common.replaceOnceAlloc(a, s,
+                        \\      kv.x = float(OutT(x1 * cs - x2 * sn));
+                        \\      kv.y = float(OutT(x1 * sn + x2 * cs));
+                    ,
+                        \\      kv.x = sushi_fc_round(x1 * cs - x2 * sn, OutT_DT);
+                        \\      kv.y = sushi_fc_round(x1 * sn + x2 * cs, OutT_DT);
+                    );
+                    s = try common.replaceOnceAlloc(a, s,
+                        \\      kv.z = float(OutT(x1 * cs - x2 * sn));
+                        \\      kv.w = float(OutT(x1 * sn + x2 * cs));
+                    ,
+                        \\      kv.z = sushi_fc_round(x1 * cs - x2 * sn, OutT_DT);
+                        \\      kv.w = sushi_fc_round(x1 * sn + x2 * cs, OutT_DT);
+                    );
+                    s = try common.replaceOnceAlloc(a, s,
+                        \\  *(device metal::vec<OutT, 4> *)(rout + (size_t)(p_row % cap) * uint(KV_D) + local_b) = metal::vec<OutT, 4>(OutT(kv.x), OutT(kv.y), OutT(kv.z), OutT(kv.w));
+                    ,
+                        \\  sushi_fc_st4(rout, (size_t)(p_row % cap) * uint(KV_D) + local_b, kv, OutT_DT);
+                    );
+                },
             }
             return s;
         }
@@ -256,7 +388,7 @@ pub const rows_finish_specs = [_]KernelSpec{
     .{
         .name = "sushi_trellis_rows_finish_rms_ring_ip",
         .header = if (custom.is_codegen) common.ROWS_RING_HELPERS_FC else "",
-        .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_RING_IP_SOURCE, .rms_ring),
+        .source_fn = srcRowsFinishFc(project_rows.ROWS_FINISH_RMS_RING_IP_SOURCE, .rms_ring_ip),
         .inputs = &.{
             common.inSlot("part", common.fix(.float32)),
             common.inSlot("svh", common.fix(.float16)),
