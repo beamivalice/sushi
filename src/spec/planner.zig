@@ -744,9 +744,8 @@ pub const SoloPolicy = struct {
         const split_tail = !self.isStreamedCost();
         for (0..m) |k| {
             if (k > accepted) break;
-            const prob = UnitProb.fromFinite(sigmoidF32(logits[k].raw)) orelse continue;
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
-            cal.observe(prob, k < accepted);
+            cal.observeLogit(logits[k], k < accepted);
         }
     }
 
@@ -2511,6 +2510,22 @@ test "planner: branded ConfLogit/UnitProb and DraftCount/VerifyRows enforce doma
     cal.observeLogit(ConfLogit.fromRaw(-std.math.inf(f32)), false);
     try t.expectEqualSlices(f32, &seen_before, &cal.seen);
     try t.expectEqualSlices(f32, &hit_before, &cal.hit);
+
+    // SoloPolicy.observeGroupedRound skips NaN and ±Inf logits on both calib and calib_tail
+    // while still calibrating finite extreme logits (±1000.0).
+    var pol = SoloPolicy.initWithPriors(.{}, 5, .{ .plain_ms = 16.0, .step_ms = 1.2, .draft_ms = 2.0, .streamed = false });
+    const pol_seen_before = pol.calib.seen;
+    const pol_hit_before = pol.calib.hit;
+    const tail_seen_before = pol.calib_tail.seen;
+    const tail_hit_before = pol.calib_tail.hit;
+    pol.observeGroupedRound(&.{ std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32) }, 4, 3);
+    try t.expectEqualSlices(f32, &pol_seen_before, &pol.calib.seen);
+    try t.expectEqualSlices(f32, &pol_hit_before, &pol.calib.hit);
+    try t.expectEqualSlices(f32, &tail_seen_before, &pol.calib_tail.seen);
+    try t.expectEqualSlices(f32, &tail_hit_before, &pol.calib_tail.hit);
+    pol.observeGroupedRound(&.{ 1000.0, -1000.0 }, 3, 2);
+    try t.expect(pol.calib.seen[11] > pol_seen_before[11]);
+    try t.expect(pol.calib_tail.seen[0] > tail_seen_before[0]);
 
     // 5. Branded survivalDraftCount([]const UnitProb, UnitProb) -> DraftCount and chooseRows([]const UnitProb) -> Choice{VerifyRows}.
     const up = [_]UnitProb{
