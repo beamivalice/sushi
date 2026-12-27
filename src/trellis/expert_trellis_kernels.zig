@@ -414,6 +414,8 @@ pub const GEMM_I8_WINDOW_MAX_ROWS: c_int = 64;
 
 pub var gemm_win_cached: ?c_int = null;
 
+var gemm_win_pinned: ?bool = null;
+
 pub var gemm_align_cached: ?bool = null;
 
 /// null = not a window these kernels run, so the default stands.
@@ -424,11 +426,25 @@ pub fn resolveGemmWindowRows(raw: ?[]const u8) ?c_int {
     return n;
 }
 
+fn gemmWindowPinned() bool {
+    if (gemm_win_pinned) |p| return p;
+    const pinned = resolveGemmWindowRows(policy.trellisEnvSlice("GEMM_WIN")) != null;
+    gemm_win_pinned = pinned;
+    return pinned;
+}
+
 pub fn gemmWindowRows() c_int {
     if (gemm_win_cached) |v| return v;
     const v = blk: {
-        const raw = policy.trellisEnvSlice("GEMM_WIN") orelse break :blk GEMM_WINDOW_ROWS;
-        if (resolveGemmWindowRows(raw)) |n| break :blk n;
+        const raw = policy.trellisEnvSlice("GEMM_WIN") orelse {
+            gemm_win_pinned = false;
+            break :blk GEMM_WINDOW_ROWS;
+        };
+        if (resolveGemmWindowRows(raw)) |n| {
+            gemm_win_pinned = true;
+            break :blk n;
+        }
+        gemm_win_pinned = false;
         log.warn("[trellis] SUSHI_TRELLIS_GEMM_WIN={s} is not a window in 1..{d}; keeping {d}\n", .{ raw, GEMM_WINDOW_MAX_ROWS, GEMM_WINDOW_ROWS });
         break :blk GEMM_WINDOW_ROWS;
     };
@@ -992,19 +1008,25 @@ fn getGemmSimdmatKernel(dec: exl3.Decode, order: TileOrder) !mlx.mlx_fast_metal_
 /// Widest window the simdmat sorted-GEMM body serves on non-NAX GPUs.
 pub const GEMM_SIMDMAT_WINDOW_MAX_ROWS: c_int = 64;
 
+/// Pure window-row decision for a prefill GEMM: on non-NAX with an unpinned default window,
+/// an `out_dim > 0` multiple of 64 takes the 64-row simdmat window.
+pub fn prefillGemmWindowRowsFor(nax: bool, base: c_int, pinned: bool, simdmat_force: ?bool, out_dim: c_int) c_int {
+    if (nax or pinned or base != GEMM_WINDOW_ROWS) return base;
+    if (simdmat_force) |f| if (!f) return base;
+    if (out_dim <= 0 or @rem(out_dim, 64) != 0) return base;
+    return GEMM_SIMDMAT_WINDOW_MAX_ROWS;
+}
+
 /// Window rows for a prefill GEMM: on non-NAX an out_dim multiple of 64 takes the 64-row simdmat window.
 pub fn prefillGemmWindowRows(out_dim: c_int) c_int {
     const base = gemmWindowRows();
-    if (gemmNaxOn() or base != GEMM_WINDOW_ROWS) return base;
-    if (gemm_simdmat_force) |f| if (!f) return base;
-    if (@rem(out_dim, 64) != 0) return base;
-    return GEMM_SIMDMAT_WINDOW_MAX_ROWS;
+    return prefillGemmWindowRowsFor(gemmNaxOn(), base, gemmWindowPinned(), gemm_simdmat_force, out_dim);
 }
 
 /// Maps a sorted-GEMM window limit and row count to the tightest precompiled
 /// `k4_gemm_simdmat` / `_tm` `WIN` variant (`16`, `32` or `64` in `metallib_trellis_moe.zig`).
 pub fn simdmatWindowRows(n: c_int, win: c_int) c_int {
-    return if (win <= 16 or n <= 16) 16 else if (win > 32) GEMM_SIMDMAT_WINDOW_MAX_ROWS else 32;
+    return if (win <= 16 or n <= 16) 16 else if (win <= 32 or n <= 32) 32 else GEMM_SIMDMAT_WINDOW_MAX_ROWS;
 }
 
 fn sortedGemmCfg(cache: *kernel_src.CfgCache(GemmSortedKey, 64), key: GemmSortedKey) !mlx.mlx_fast_metal_kernel_config {
