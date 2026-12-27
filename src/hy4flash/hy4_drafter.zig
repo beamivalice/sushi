@@ -3,7 +3,6 @@
 //! Block geometry on Hy4.1-flash: `dfly_block_size = 8`, `num_speculative_tokens = 7`,
 //! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
 const std = @import("std");
-const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const tp = @import("../tp_types.zig");
 const group_sched = @import("../group_sched.zig");
@@ -160,13 +159,13 @@ const Spec = struct {
         return m.keepRowsApplies(mk, keep);
     }
 
-    pub fn widthExact(xfm: *Trunk) bool {
-        const m = hy4_state.ofConst(xfm).model orelse return false;
-        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
-        if (m.quant.trunk == null or m.quant.expert == null) return false;
-        // DFly2.1: verify_width = draft + 1 (8 on Hy4.1-flash) must fit verify_rows_max.
-        if (m.config.dfly.draft + 1 > hy4_config.verify_rows_max) return false;
-        return true;
+    /// Hy4.1-Flash is not width-exact across `rows == 1` vs `rows >= 2`:
+    /// `preferUltraScalarRow1`, `share_bf`/`routed_dt`/`rowF32` (FP32 vs BF16), `raggedGroup`
+    /// (`group=0` vs `group=2`), and `soloAttnRoute` straddling `win_w=512` all split row-1 from
+    /// multi-row verify. Returning `false` locks deterministic/greedy-equivalent requests onto a
+    /// fixed speculative width instead of wall-clock adaptive widths.
+    pub fn widthExact(_: *Trunk) bool {
+        return false;
     }
 
     pub fn vocab(xfm: *Trunk) usize {
@@ -446,4 +445,12 @@ test "hy4 free verify probes cover feasible totals and peak widths within each k
             }
         }
     }
+}
+
+test "hy4_drafter: widthExact is false and copyArm is null because rows==1 vs rows>=2 is not bit-exact" {
+    const t = std.testing;
+    var trunk: Trunk = undefined;
+    trunk.arch_state = .{};
+    try t.expect(!widthExact(&trunk));
+    try t.expectEqual(@as(?drafter_round.CopyArm, null), copyArm(&trunk));
 }

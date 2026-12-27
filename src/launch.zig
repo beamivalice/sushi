@@ -462,9 +462,17 @@ pub fn opencodeJsonWithEffort(allocator: std.mem.Allocator, base_url: []const u8
 
 fn writeOpencodeReasoning(allocator: std.mem.Allocator, out: *std.ArrayList(u8), words: []const []const u8) !void {
     try out.appendSlice(allocator, ", \"reasoning\": true, \"interleaved\": {\"field\": \"reasoning_content\"}");
+    var has_multi_effort = false;
+    for (words) |w| {
+        if (w.len != 0 and !std.mem.eql(u8, w, "on") and !std.mem.eql(u8, w, "off")) {
+            has_multi_effort = true;
+            break;
+        }
+    }
+    if (!has_multi_effort) return;
     var n: usize = 0;
     for (words) |w| {
-        if (w.len == 0 or std.mem.eql(u8, w, "on") or std.mem.eql(u8, w, "off")) continue;
+        if (w.len == 0 or std.mem.eql(u8, w, "on")) continue;
         try out.print(allocator, "{s}\"{f}\": {{\"reasoningEffort\": \"{f}\"}}", .{ if (n == 0) ", \"variants\": {" else ", ", esc(w), esc(w) });
         n += 1;
     }
@@ -1698,7 +1706,7 @@ test "opencode config for DeepSeek-V4.1: tool calls on, reasoning_content round-
     const variants = m.get("variants").?.object;
     var expected_variants: usize = 0;
     for (fx.dsv41Efforts()) |w| {
-        if (std.mem.eql(u8, w, "off") or std.mem.eql(u8, w, "on")) {
+        if (std.mem.eql(u8, w, "on")) {
             try t.expect(variants.get(w) == null);
             continue;
         }
@@ -1709,7 +1717,7 @@ test "opencode config for DeepSeek-V4.1: tool calls on, reasoning_content round-
     try t.expect(m.get("options") == null);
 }
 
-test "opencode config: a row without efforts is not declared a reasoning model, on/off make no variants" {
+test "opencode config: a row without efforts is not declared a reasoning model, on/off make no variants, multi-effort keeps off" {
     const plain = [_]Entry{.{ .id = "old", .budget = budgetForContext(65536), .vision = false, .loaded = true }};
     const a = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "old", &plain);
     defer t.allocator.free(a);
@@ -1721,6 +1729,19 @@ test "opencode config: a row without efforts is not declared a reasoning model, 
     try t.expect(std.mem.indexOf(u8, b, "variants") == null);
     const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, b, .{});
     parsed.deinit();
+
+    // Multi-effort model (Hy4.1-Flash: off, low, medium, high, xhigh, max) preserves "off" as a selectable variant.
+    const hy4_efforts = [_][]const u8{ "off", "low", "medium", "high", "xhigh", "max" };
+    const multi = [_]Entry{.{ .id = "hy4", .budget = budgetForContext(262144), .vision = false, .loaded = true, .efforts = &hy4_efforts }};
+    const c = try opencodeJson(t.allocator, "http://x:1", placeholder_key, "hy4", &multi);
+    defer t.allocator.free(c);
+    const parsed_multi = try std.json.parseFromSlice(std.json.Value, t.allocator, c, .{});
+    defer parsed_multi.deinit();
+    const variants = parsed_multi.value.object.get("provider").?.object.get("sushi").?.object.get("models").?.object.get("hy4").?.object.get("variants").?.object;
+    try t.expectEqual(hy4_efforts.len, variants.count());
+    for (hy4_efforts) |w| {
+        try t.expectEqualStrings(w, variants.get(w).?.object.get("reasoningEffort").?.string);
+    }
 }
 
 test "opencode script: optional --standalone follows the subcommand, the model rides the config" {
