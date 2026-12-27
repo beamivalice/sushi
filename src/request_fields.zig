@@ -781,7 +781,7 @@ fn conversationFault(buf: []u8, comptime list: []const u8, items: []const std.js
         if (role != .string) return fieldFault(buf, "'" ++ list ++ "[{d}].role' must be a string", .{i});
         for (roles) |r| {
             if (std.mem.eql(u8, role.string, r)) break;
-        } else return fieldFault(buf, "'" ++ list ++ "[{d}].role' must be one of " ++ comptime roleList(roles) ++ "; got \"{s}\"", .{ i, role.string[0..@min(role.string.len, 32)] });
+        } else return fieldFault(buf, "'" ++ list ++ "[{d}].role' must be one of " ++ comptime roleList(roles) ++ "; got \"{s}\"", .{ i, request_parse.utf8Prefix(role.string, 32) });
         _ = contentOf(m.object.get("content")) catch return fieldFault(buf, "'" ++ list ++ "[{d}].content' must be a string or an array of content parts", .{i});
     }
     return null;
@@ -805,7 +805,7 @@ fn taskFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {
         if (t != .string) return fieldFault(buf, "'messages[{d}].task' must be a string", .{i});
         for (task_names) |name| {
             if (std.mem.eql(u8, t.string, name)) break;
-        } else return fieldFault(buf, "'messages[{d}].task' must be one of " ++ comptime roleList(&task_names) ++ "; got \"{s}\"", .{ i, t.string[0..@min(t.string.len, 32)] });
+        } else return fieldFault(buf, "'messages[{d}].task' must be one of " ++ comptime roleList(&task_names) ++ "; got \"{s}\"", .{ i, request_parse.utf8Prefix(t.string, 32) });
     }
     return null;
 }

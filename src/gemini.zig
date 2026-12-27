@@ -524,7 +524,7 @@ fn parseContentItem(
     else if (std.mem.eql(u8, raw_role, "system"))
         "system"
     else
-        return try std.fmt.allocPrint(allocator, "'contents[{d}].role' has unsupported value \"{s}\" (expected \"user\" or \"model\")", .{ idx, raw_role[0..@min(raw_role.len, 32)] });
+        return try std.fmt.allocPrint(allocator, "'contents[{d}].role' has unsupported value \"{s}\" (expected \"user\" or \"model\")", .{ idx, request_parse.utf8Prefix(raw_role, 32) });
 
     const parts_val = obj.get("parts") orelse return try std.fmt.allocPrint(allocator, "'contents[{d}].parts' is required", .{idx});
     const parts = switch (parts_val) {
@@ -574,7 +574,7 @@ fn parseContentItem(
                         return try std.fmt.allocPrint(
                             allocator,
                             "'contents[{d}].parts[{d}].functionCall' is only allowed when role is \"model\" (got \"{s}\")",
-                            .{ idx, pidx, raw_role[0..@min(raw_role.len, 32)] },
+                            .{ idx, pidx, request_parse.utf8Prefix(raw_role, 32) },
                         );
                     }
                     if (try appendFunctionCall(allocator, req, &acc, fc, idx, pidx, next_call_seq, pending_calls)) |fault| return fault;
@@ -802,7 +802,7 @@ fn appendInlineData(
             req.media_fault = try std.fmt.allocPrint(
                 allocator,
                 "contents[{d}]: unsupported inlineData mimeType \"{s}\"; only image/* is supported",
-                .{ idx, mime[0..@min(mime.len, 64)] },
+                .{ idx, request_parse.utf8Prefix(mime, 64) },
             );
         }
         return null;
@@ -892,7 +892,7 @@ fn parseTools(
                 return try std.fmt.allocPrint(
                     allocator,
                     "'tools[{d}].functionDeclarations[{d}]' names \"{s}\", which holds disallowed characters or exceeds 128 bytes",
-                    .{ ti, di, name[0..@min(name.len, 64)] },
+                    .{ ti, di, request_parse.utf8Prefix(name, 64) },
                 );
             }
             const gop = try declared.getOrPut(name);
@@ -900,7 +900,7 @@ fn parseTools(
                 return try std.fmt.allocPrint(
                     allocator,
                     "'tools[{d}].functionDeclarations[{d}]' repeats the function name \"{s}\"",
-                    .{ ti, di, name[0..@min(name.len, 64)] },
+                    .{ ti, di, request_parse.utf8Prefix(name, 64) },
                 );
             }
 
@@ -1013,7 +1013,7 @@ fn parseToolConfig(
                 return try std.fmt.allocPrint(
                     allocator,
                     "'toolConfig.functionCallingConfig.allowedFunctionNames[{d}]' names undeclared function \"{s}\"",
-                    .{ i, name[0..@min(name.len, 64)] },
+                    .{ i, request_parse.utf8Prefix(name, 64) },
                 );
             }
             const gop = try allowed_set.getOrPut(name);

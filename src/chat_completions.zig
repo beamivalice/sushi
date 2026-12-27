@@ -54,14 +54,6 @@ fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: [
 
 pub const MAX_PREDICTION_BYTES: usize = 256 * 1024;
 
-/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 scalar value.
-fn utf8Floor(s: []const u8, max_bytes: usize) usize {
-    if (s.len <= max_bytes) return s.len;
-    var n = max_bytes;
-    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
-    return n;
-}
-
 /// Extracts the plain text from OpenAI `prediction: {"type": "content", "content": string | [{type: "text", text}]}`.
 /// Bounds output to `MAX_PREDICTION_BYTES` on a valid UTF-8 boundary before allocation.
 /// Returns `null` when absent, non-content, or empty. Never fails on unknown shapes so requests remain compatible.
@@ -73,7 +65,7 @@ pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.V
     const content = val.object.get("content") orelse return null;
     switch (content) {
         .string => |s| {
-            const n = utf8Floor(s, MAX_PREDICTION_BYTES);
+            const n = log.utf8Floor(s, MAX_PREDICTION_BYTES);
             if (n == 0) return null;
             return try allocator.dupe(u8, s[0..n]);
         },
@@ -88,7 +80,7 @@ pub fn parsePredictionContent(allocator: std.mem.Allocator, val_opt: ?std.json.V
                 const txt = item.object.get("text") orelse continue;
                 if (txt != .string or txt.string.len == 0) continue;
                 const rem = MAX_PREDICTION_BYTES - out.items.len;
-                const n = utf8Floor(txt.string, rem);
+                const n = log.utf8Floor(txt.string, rem);
                 if (n == 0) break;
                 try out.appendSlice(allocator, txt.string[0..n]);
                 if (n < txt.string.len) break;
@@ -366,7 +358,6 @@ pub fn handleChatCompletions(
 
     // Log the request
     const last_msg = messages.items[messages.items.len - 1];
-    const preview_len = @min(last_msg.content.len, 80);
 
     // Compute sizes for debug info
     var system_chars: usize = 0;
@@ -410,7 +401,7 @@ pub fn handleChatCompletions(
     var max_tokens_desc_buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     const req_id = request_admission.takeRequestId();
     log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count, req_id });
-    log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
+    log.infoPreview(last_msg.content);
     if (spec_flags.enable_drafter) {
         log.info("  drafter=enabled (block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
     }
