@@ -29,6 +29,10 @@ pub const BURST_LONG_SUFFIX: u32 = 8;
 pub const BURST_LOCK_SUFFIX: u32 = 6;
 /// View ID reserved for the client-supplied OpenAI `prediction` buffer.
 pub const PREDICTION_VIEW_ID: u8 = 4;
+/// View ID reserved for the opt-in cross-request suffix corpus snapshot (`SUSHI_CROSS_REQ_SUFFIX=1`).
+pub const CROSS_REQ_VIEW_ID: u8 = 5;
+/// Hard boundary token separating distinct requests inside a `CROSS_REQ_VIEW_ID` snapshot.
+pub const CROSS_REQ_SENTINEL: u32 = std.math.maxInt(u32);
 /// Effective suffix a candidate inside the cursor window gains over one outside it.
 const CURSOR_BONUS: u32 = 16;
 /// Agreement a copy needs to arm the cursor: a short coincidence never does.
@@ -232,6 +236,8 @@ pub const Index = struct {
     shadow: ?*Shadow = null,
     /// Client-supplied OpenAI `prediction` token buffer indexed as its own view (`PREDICTION_VIEW_ID = 4`).
     prediction: ?*Index = null,
+    /// Opt-in cross-request suffix corpus snapshot indexed as its own view (`CROSS_REQ_VIEW_ID = 5`).
+    cross_req: ?*Index = null,
     /// Set on a shadow view: the prompt token its text began at, the prompt's length, the pieces it holds, the position
     /// where each piece begins, and the prompt tokens that lie wholly after each piece. `view_id` is its `Match.view`.
     shadow_origin: ?usize = null,
@@ -277,6 +283,61 @@ pub const Index = struct {
             pred.deinit();
             self.allocator.destroy(pred);
         }
+        if (self.cross_req) |cr| {
+            cr.deinit();
+            self.allocator.destroy(cr);
+        }
+    }
+
+    /// Indexes a sentinel-separated cross-request corpus snapshot as a dedicated read-only view (`CROSS_REQ_VIEW_ID`).
+    /// Skips any 4-gram containing `CROSS_REQ_SENTINEL` so matches never bridge across requests.
+    pub fn initCrossReq(self: *Index, tokens: []const u32, lines: anytype) !void {
+        if (self.cross_req != null or tokens.len <= NGRAM) return;
+        const cr = try self.allocator.create(Index);
+        errdefer self.allocator.destroy(cr);
+        cr.* = Index.init(self.allocator);
+        errdefer cr.deinit();
+        cr.view_id = CROSS_REQ_VIEW_ID;
+        const max_new_ngrams = std.math.cast(u32, tokens.len -| NGRAM) orelse return error.OutOfMemory;
+        try cr.toks.ensureUnusedCapacity(cr.allocator, tokens.len);
+        try cr.breaks.ensureUnusedCapacity(cr.allocator, tokens.len);
+        try cr.prev.ensureTotalCapacity(cr.allocator, tokens.len);
+        if (max_new_ngrams > 0) try cr.next.ensureUnusedCapacity(cr.allocator, max_new_ngrams);
+        for (tokens) |id| {
+            cr.toks.appendAssumeCapacity(id);
+            cr.breaks.appendAssumeCapacity(id != CROSS_REQ_SENTINEL and lines.hasNewline(id));
+            const n = cr.toks.items.len;
+            cr.prev.items.len = n;
+            cr.prev.items[n - 1] = none;
+            if (n <= NGRAM or id == CROSS_REQ_SENTINEL) continue;
+            const toks = cr.toks.items;
+            const g = toks[n - 1 - NGRAM .. n - 1];
+            const a = g[0];
+            const b = g[1];
+            const c = g[2];
+            const d = g[3];
+            if (a == CROSS_REQ_SENTINEL or b == CROSS_REQ_SENTINEL or c == CROSS_REQ_SENTINEL or d == CROSS_REQ_SENTINEL) continue;
+            const h = Table.hash4(a, b, c, d);
+            const pos = n - 1;
+            var slot = cr.next.probeStart(h);
+            while (true) : (slot = cr.next.nextSlot(slot)) {
+                const k = cr.next.keys[slot];
+                if (k == h) {
+                    const old = cr.next.vals[slot];
+                    if (sameGram(toks, old, a, b, c, d)) {
+                        cr.prev.items[pos] = old;
+                        cr.next.vals[slot] = @intCast(pos);
+                        break;
+                    }
+                } else if (k == 0) {
+                    cr.next.keys[slot] = h;
+                    cr.next.vals[slot] = @intCast(pos);
+                    cr.next.len += 1;
+                    break;
+                }
+            }
+        }
+        self.cross_req = cr;
     }
 
     /// Indexes client-supplied OpenAI `prediction` tokens as a dedicated lookup view (`PREDICTION_VIEW_ID`).
@@ -458,6 +519,10 @@ pub const Index = struct {
             const pred = self.prediction orelse return &.{};
             return pred.toks.items;
         }
+        if (self.last_match_view == CROSS_REQ_VIEW_ID) {
+            const cr = self.cross_req orelse return &.{};
+            return cr.toks.items;
+        }
         const shadow = self.shadow orelse return &.{};
         if (self.last_match_view - 1 >= shadow.views.len) return &.{};
         return shadow.views[self.last_match_view - 1].toks.items;
@@ -466,6 +531,7 @@ pub const Index = struct {
     fn cursorViewIndex(self: *const Index) ?*const Index {
         if (self.last_match_view == 0) return self;
         if (self.last_match_view == PREDICTION_VIEW_ID) return self.prediction;
+        if (self.last_match_view == CROSS_REQ_VIEW_ID) return self.cross_req;
         const shadow = self.shadow orelse return null;
         if (self.last_match_view - 1 >= shadow.views.len) return null;
         return &shadow.views[self.last_match_view - 1];
@@ -535,6 +601,14 @@ pub const Index = struct {
             if (pred.search(q, if (self.last_match_view == PREDICTION_VIEW_ID) cursor else null, max_draft)) |pm| {
                 // Prediction content is an explicit client draft hint: prefer it over history matches of equal or shorter suffix.
                 if (best == null or effective(pm) + CURSOR_BONUS >= effective(best.?)) best = pm;
+            }
+        }
+        if (self.cross_req) |cr| {
+            if (cr.search(q, if (self.last_match_view == CROSS_REQ_VIEW_ID) cursor else null, max_draft)) |cm| {
+                // Raw request history wins ties; cross-request hits require at least `BURST_LONG_SUFFIX` unless cursor-locked.
+                if ((cm.locked_cursor or cm.suffix >= BURST_LONG_SUFFIX) and (best == null or effective(cm) > effective(best.?))) {
+                    best = cm;
+                }
             }
         }
         const shadow = self.shadow orelse return best;
@@ -715,6 +789,8 @@ pub const Index = struct {
         // Check consensus & disambiguate against equally-long conflicting occurrences.
         const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
             (self.prediction orelse return null)
+        else if (best.view == CROSS_REQ_VIEW_ID)
+            (self.cross_req orelse return null)
         else if (best.view > 0) blk: {
             const sh = self.shadow orelse return null;
             if (best.view - 1 >= sh.views.len) return null;
@@ -757,6 +833,8 @@ pub const Index = struct {
         if (q.len() < NGRAM) return 0;
         const view: *const Index = if (best.view == PREDICTION_VIEW_ID)
             (self.prediction orelse return 0)
+        else if (best.view == CROSS_REQ_VIEW_ID)
+            (self.cross_req orelse return 0)
         else if (best.view > 0) blk: {
             const sh = self.shadow orelse return 0;
             if (best.view - 1 >= sh.views.len) return 0;
@@ -792,12 +870,16 @@ pub const Index = struct {
         while (suffix < SUFFIX_CAP and a > 0 and b > 0) : (suffix += 1) {
             a -= 1;
             b -= 1;
+            if (self.view_id == CROSS_REQ_VIEW_ID and toks[a] == CROSS_REQ_SENTINEL) break;
             if (toks[a] != q.at(b)) break;
             // A break counts only with agreement after it: a line's last token (a code line
             // ends in e.g. `):\n`) agrees whatever the next line starts with.
             crosses = crosses or (suffix > 0 and self.breaks.items[a]);
         }
-        const end = @min(p + max_draft, toks.len);
+        var end = @min(p + max_draft, toks.len);
+        if (self.view_id == CROSS_REQ_VIEW_ID) {
+            if (std.mem.findScalar(u32, toks[p..end], CROSS_REQ_SENTINEL)) |rel| end = p + rel;
+        }
         return .{
             .draft = toks[p..end],
             .suffix = suffix,
@@ -1008,7 +1090,11 @@ pub const BurstController = struct {
             self.cooldown = 0;
             if (drafted >= self.window) {
                 const grown = @max(@as(usize, self.window) * 2 + 1, @as(usize, self.window) + 8);
-                self.window = @intCast(@min(hi, grown));
+                // Require 2 clean accepts at 31 (streak >= 3 after 15->31) before jumping to 63-draft (64-row) verifies,
+                // avoiding 134 ms overshoot on short 2-line code edits while costing only one 31-row round on long copies.
+                if (!(self.window <= 31 and grown > 31 and self.streak < 3)) {
+                    self.window = @intCast(@min(hi, grown));
+                }
             }
         } else if (accepted * 4 >= drafted * 3 and accepted >= 6) {
             // Hit the end of a verbatim hunk with >=75% acceptance: stay warm instead of crashing to narrow.
@@ -2050,7 +2136,10 @@ test "burst edit: AIMD BurstController ramps 15 -> 31 -> 63 on resident hardware
     ctrl.observe(w1, 15, 63); // 15/15 full hit -> grows to 31
     const w2 = ctrl.propose(bm_direct, 63, 5, true, 7);
     try testing.expectEqual(@as(usize, 31), w2);
-    ctrl.observe(w2, 31, 63); // 31/31 full hit -> grows to 63
+    ctrl.observe(w2, 31, 63); // 1st 31/31 (streak=2) holds at 31 to guard short edits
+    const w2b = ctrl.propose(bm_direct, 63, 5, true, 7);
+    try testing.expectEqual(@as(usize, 31), w2b);
+    ctrl.observe(w2b, 31, 63); // 2nd 31/31 (streak=3) -> grows to 63
     const w3 = ctrl.propose(bm_direct, 63, 5, true, 7);
     try testing.expectEqual(@as(usize, 63), w3);
 
@@ -2122,4 +2211,51 @@ test "burst edit: unproven prediction lock evicts immediately on 0-accept miss a
     try testing.expect(m_short.from_prediction);
     try testing.expectEqual(BurstTier.prediction, m_short.tier);
     try testing.expectEqual(@as(u32, 501), m_short.match.draft[0]);
+}
+
+test "cross-req suffix view: isolates sentinels, locks warm cursor, and prefers raw history on ties" {
+    var idx = Index.init(testing.allocator);
+    defer idx.deinit();
+
+    // Two distinct entries separated by CROSS_REQ_SENTINEL.
+    var snap: [65]u32 = undefined;
+    for (0..32) |i| snap[i] = @intCast(700 + i);
+    snap[32] = CROSS_REQ_SENTINEL;
+    for (0..32) |i| snap[33 + i] = @intCast(900 + i);
+
+    try idx.extend(&.{ 700, 701, 702, 703, 704, 705, 706 }, TestLines{});
+    try idx.initCrossReq(&snap, TestLines{});
+
+    // 8-token match (700..707) locks onto CROSS_REQ_VIEW_ID and stops before CROSS_REQ_SENTINEL.
+    const m0 = idx.matchBurst(707, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(CROSS_REQ_VIEW_ID, m0.match.view);
+    try testing.expectEqual(BurstTier.long_ngram, m0.tier);
+    try testing.expectEqual(@as(usize, 24), m0.available); // 708..731, never includes sentinel
+    for (m0.match.draft) |tok| try testing.expect(tok != CROSS_REQ_SENTINEL);
+    idx.lockBurst(m0);
+
+    // Follow verbatim continuation -> O(1) cursor_direct on CROSS_REQ_VIEW_ID.
+    try idx.extend(&.{ 707, 708, 709 }, TestLines{});
+    const m1 = idx.matchBurst(710, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(CROSS_REQ_VIEW_ID, m1.match.view);
+    try testing.expectEqual(BurstTier.cursor_direct, m1.tier);
+    try testing.expectEqual(@as(u32, 711), m1.match.draft[0]);
+    try testing.expectEqual(@as(usize, 21), m1.available);
+
+    // Bridge attempt across sentinel (728..731 -> 900) must NOT match 900..903.
+    var bridge = Index.init(testing.allocator);
+    defer bridge.deinit();
+    try bridge.extend(&.{ 728, 729, 730, 731, 900, 901, 902 }, TestLines{});
+    try bridge.initCrossReq(&snap, TestLines{});
+    try testing.expectEqual(@as(?BurstMatch, null), bridge.matchBurst(903, 63, 5));
+
+    // Tie against raw request history must prefer view 0.
+    var tie = Index.init(testing.allocator);
+    defer tie.deinit();
+    try tie.extend(&.{ 700, 701, 702, 703, 704, 705, 706, 707, 888, 889, 890, 891, 892, 893, 894, 895 }, TestLines{});
+    try tie.extend(&.{ 700, 701, 702, 703, 704, 705, 706 }, TestLines{});
+    try tie.initCrossReq(&snap, TestLines{});
+    const mt = tie.matchBurst(707, 63, 5) orelse return error.NoMatch;
+    try testing.expectEqual(@as(u8, 0), mt.match.view);
+    try testing.expectEqual(@as(u32, 888), mt.match.draft[0]);
 }

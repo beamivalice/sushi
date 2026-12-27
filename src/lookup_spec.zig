@@ -26,6 +26,7 @@ const NGRAM: usize = mtp_lookup.NGRAM;
 pub const env_on: [:0]const u8 = "SUSHI_LOOKUP_SPEC";
 pub const env_width: [:0]const u8 = "SUSHI_LOOKUP_WIDTH";
 pub const env_global_tokens: [:0]const u8 = "SUSHI_LOOKUP_GLOBAL_TOKENS";
+pub const env_cross_req: [:0]const u8 = "SUSHI_CROSS_REQ_SUFFIX";
 
 /// Is lookup-only speculation enabled on width-exact `--no-mtp` loads? Default on (`SUSHI_LOOKUP_SPEC=0|off|false`
 /// disables it). Read at config and model load, never per round.
@@ -184,6 +185,58 @@ fn ensureTriLocked() ?[][2]TriEntry {
     return buf;
 }
 
+fn lockCrossReq() void {
+    const st = sharedState();
+    while (!st.cross_req_lock.tryLock()) std.atomic.spinLoopHint();
+}
+
+/// Opt-in cross-request suffix ring for BurstEdit (`SUSHI_CROSS_REQ_SUFFIX=1|true|on`). Default `false`.
+pub fn crossReqEnabled() bool {
+    const st = sharedState();
+    if (st.cross_req_inited.load(.acquire)) return st.cross_req_on;
+    lockCrossReq();
+    defer st.cross_req_lock.unlock();
+    if (!st.cross_req_inited.load(.monotonic)) {
+        const raw = std.c.getenv(env_cross_req);
+        const on = if (raw) |r| blk: {
+            const s = std.mem.trim(u8, std.mem.span(r), " \t\r\n");
+            break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+        } else false;
+        st.cross_req_on = on;
+        st.cross_req_inited.store(true, .release);
+    }
+    return st.cross_req_on;
+}
+
+/// Publishes a finished request's generated tokens into the bounded in-memory cross-request ring.
+/// Strict no-op (zero allocations, zero disk/logs) when `SUSHI_CROSS_REQ_SUFFIX` is off.
+pub fn crossReqPublish(tokens: []const u32) void {
+    if (!crossReqEnabled() or tokens.len < runtime_cells.CrossReqSuffixRing.min_entry_tokens) return;
+    const st = sharedState();
+    lockCrossReq();
+    defer st.cross_req_lock.unlock();
+    st.cross_req_ring.publish(tokens);
+}
+
+/// Snapshots the cross-request suffix ring into a sentinel-separated buffer owned by `allocator`.
+/// Returns `null` when disabled or empty.
+pub fn crossReqSnapshot(allocator: std.mem.Allocator) !?[]u32 {
+    if (!crossReqEnabled()) return null;
+    const st = sharedState();
+    lockCrossReq();
+    defer st.cross_req_lock.unlock();
+    return st.cross_req_ring.snapshot(allocator);
+}
+
+pub fn crossReqResetForTest(enabled: bool) void {
+    const st = sharedState();
+    lockCrossReq();
+    defer st.cross_req_lock.unlock();
+    st.cross_req_ring.deinit();
+    st.cross_req_on = enabled;
+    st.cross_req_inited.store(true, .release);
+}
+
 /// Releases any opt-in global corpus allocations cleanly.
 pub fn deinitGlobal() void {
     const st = sharedState();
@@ -192,6 +245,9 @@ pub fn deinitGlobal() void {
     st.index.deinit();
     freeTriLocked();
     st.index_failed = false;
+    lockCrossReq();
+    defer st.cross_req_lock.unlock();
+    st.cross_req_ring.deinit();
 }
 
 fn qOf(src: Src) [NB]f32 {
@@ -887,4 +943,41 @@ test "repro: lookup_spec triUpdateLocked u16 victim sum overflow" {
     try testing.expectEqual(h1, set[1].key_hi);
     try testing.expectEqual(@as(u16, 65535), set[1].cnt1);
     try testing.expectEqual(@as(u16, 65535), set[1].cnt2);
+}
+
+test "cross_req_suffix: defaults off, deduplicates, isolates sentinels, and bounds eviction" {
+    crossReqResetForTest(false);
+    defer crossReqResetForTest(false);
+    var seq: [24]u32 = undefined;
+    for (&seq, 0..) |*v, i| v.* = @intCast(100 + i);
+    crossReqPublish(&seq);
+    try testing.expectEqual(@as(?[]u32, null), try crossReqSnapshot(testing.allocator));
+
+    crossReqResetForTest(true);
+    crossReqPublish(&seq);
+    crossReqPublish(&seq); // duplicate -> deduped (no sentinel)
+    const snap1 = (try crossReqSnapshot(testing.allocator)) orelse return error.MissingSnapshot;
+    defer testing.allocator.free(snap1);
+    try testing.expectEqual(@as(usize, 24), snap1.len);
+
+    // Distinct second entry adds exactly one sentinel separator.
+    var seq2: [20]u32 = undefined;
+    for (&seq2, 0..) |*v, i| v.* = @intCast(200 + i);
+    crossReqPublish(&seq2);
+    const snap2 = (try crossReqSnapshot(testing.allocator)) orelse return error.MissingSnapshot;
+    defer testing.allocator.free(snap2);
+    try testing.expectEqual(@as(usize, 24 + 1 + 20), snap2.len);
+    try testing.expectEqual(mtp_lookup.CROSS_REQ_SENTINEL, snap2[24]);
+
+    // Bounded eviction: publishing 20 distinct entries keeps at most 16.
+    for (0..20) |k| {
+        var e: [16]u32 = undefined;
+        for (&e, 0..) |*v, i| v.* = @intCast(1000 + k * 32 + i);
+        crossReqPublish(&e);
+    }
+    const snap3 = (try crossReqSnapshot(testing.allocator)) orelse return error.MissingSnapshot;
+    defer testing.allocator.free(snap3);
+    try testing.expectEqual(@as(usize, 16 * 16 + 15), snap3.len);
+    // Oldest retained entry should be k=4 (1000 + 4*32 = 1128).
+    try testing.expectEqual(@as(u32, 1128), snap3[0]);
 }

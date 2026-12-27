@@ -543,14 +543,17 @@ pub fn Rounds(comptime A: type) type {
             }
             var burst_cap: usize = 0;
             var burst_round: bool = false;
+            const allow_burst_t0 = !adaptive and (diag == .off or diag == .log) and
+                if (comptime @hasDecl(A, "burstAllowsGreedy")) A.burstAllowsGreedy(xfm) else false;
             const copied: usize = if (lookup_mode)
                 lookup_pick.k
-            else if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1) blk_cp: {
+            else if (self.drafter_copy and !self.opts.lookup_disabled and (adaptive or allow_burst_t0) and !self.spec_disabled_runtime and (think_room orelse 2) > 1) blk_cp: {
                 if (try drafterBurstDrafts(self, allocator, t1, ids_buf[1..], think_room)) |br| {
                     burst_cap = br.cap;
                     burst_round = br.drafts > 0;
                     break :blk_cp br.drafts;
                 }
+                if (!adaptive) break :blk_cp 0;
                 break :blk_cp try drafterCopyDrafts(self, allocator, t1, ids_buf[1..]);
             } else 0;
             const copy_backoff_skipped = copied == 0 and self.drafter_copy_backoff.owed < copy_backoff_owed_before;

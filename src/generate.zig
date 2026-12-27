@@ -1136,6 +1136,9 @@ pub const Generator = struct {
             }
         }
         if (self.lookup_spec_used) lookup_spec.publishRequest(self.generated_ids.items);
+        if (self.generated_ids.items.len >= 16 and lookup_spec.crossReqEnabled()) {
+            lookup_spec.crossReqPublish(self.generated_ids.items);
+        }
         self.generated_ids.deinit(allocator);
         self.seen_counter.deinit();
         if (self.constrained_mask_alloc) |a| {
@@ -1652,6 +1655,13 @@ pub const Generator = struct {
             if (self.prediction_ids_owned.len > 0) {
                 idx.initPrediction(self.prediction_ids_owned, lines) catch
                     log.debug("[lookup] prediction view skipped\n", .{});
+            }
+            if (lookup_spec.crossReqEnabled()) {
+                if (lookup_spec.crossReqSnapshot(allocator) catch null) |snap| {
+                    defer allocator.free(snap);
+                    idx.initCrossReq(snap, lines) catch
+                        log.debug("[lookup] cross-req view skipped\n", .{});
+                }
             }
         }
         return idx;

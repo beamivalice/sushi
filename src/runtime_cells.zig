@@ -506,6 +506,87 @@ fn lookupInitCounts(comptime hits: bool) [2][lookup_nb]f32 {
     return out;
 }
 
+pub const CrossReqSuffixRing = struct {
+    pub const max_entries: usize = 16;
+    pub const max_entry_tokens: usize = 8192;
+    pub const max_total_tokens: usize = 65536;
+    pub const min_entry_tokens: usize = 16;
+    pub const alloc = std.heap.page_allocator;
+
+    const Entry = struct {
+        tokens: []u32 = &.{},
+        hash: u64 = 0,
+    };
+
+    entries: [max_entries]Entry = @splat(.{}),
+    count: usize = 0,
+    total_tokens: usize = 0,
+
+    fn hashTokens(tokens: []const u32) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (tokens) |t| {
+            h ^= @as(u64, t);
+            h *%= 0x100000001b3;
+        }
+        return h;
+    }
+
+    pub fn publish(self: *CrossReqSuffixRing, raw: []const u32) void {
+        if (raw.len < min_entry_tokens) return;
+        const slice = if (raw.len > max_entry_tokens) raw[raw.len - max_entry_tokens ..] else raw;
+        const h = hashTokens(slice);
+        // Dedup exact matches and bump to newest (LRU tail).
+        for (0..self.count) |i| {
+            if (self.entries[i].hash == h and std.mem.eql(u32, self.entries[i].tokens, slice)) {
+                if (i + 1 < self.count) {
+                    const hit = self.entries[i];
+                    std.mem.copyForwards(Entry, self.entries[i .. self.count - 1], self.entries[i + 1 .. self.count]);
+                    self.entries[self.count - 1] = hit;
+                }
+                return;
+            }
+        }
+        const duped = alloc.dupe(u32, slice) catch return;
+        while (self.count > 0 and (self.count >= max_entries or self.total_tokens + duped.len > max_total_tokens)) {
+            const oldest = self.entries[0];
+            self.total_tokens -= oldest.tokens.len;
+            alloc.free(oldest.tokens);
+            std.mem.copyForwards(Entry, self.entries[0 .. self.count - 1], self.entries[1..self.count]);
+            self.count -= 1;
+            self.entries[self.count] = .{};
+        }
+        self.entries[self.count] = .{ .tokens = duped, .hash = h };
+        self.count += 1;
+        self.total_tokens += duped.len;
+    }
+
+    pub fn snapshot(self: *const CrossReqSuffixRing, allocator: std.mem.Allocator) !?[]u32 {
+        if (self.count == 0 or self.total_tokens == 0) return null;
+        const total_len = self.total_tokens + (self.count - 1);
+        const out = try allocator.alloc(u32, total_len);
+        var off: usize = 0;
+        for (0..self.count) |i| {
+            if (i > 0) {
+                out[off] = lookup_sentinel;
+                off += 1;
+            }
+            const t = self.entries[i].tokens;
+            @memcpy(out[off .. off + t.len], t);
+            off += t.len;
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *CrossReqSuffixRing) void {
+        for (0..self.count) |i| {
+            if (self.entries[i].tokens.len > 0) alloc.free(self.entries[i].tokens);
+            self.entries[i] = .{};
+        }
+        self.count = 0;
+        self.total_tokens = 0;
+    }
+};
+
 pub const LookupSpecShared = struct {
     requested_override: ?bool = null,
     params_inited: std.atomic.Value(bool) = .init(false),
@@ -519,6 +600,10 @@ pub const LookupSpecShared = struct {
     index: LookupGlobalIndex = .{},
     tri: ?[][2]LookupTriEntry = null,
     index_failed: bool = false,
+    cross_req_inited: std.atomic.Value(bool) = .init(false),
+    cross_req_on: bool = false,
+    cross_req_lock: std.atomic.Mutex = .unlocked,
+    cross_req_ring: CrossReqSuffixRing = .{},
 };
 pub const lookup_spec_state_cell = shared_cell.SharedOwned(.shared_cells, LookupSpecShared, "lookup_spec_state", .{});
 
