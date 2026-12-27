@@ -417,6 +417,12 @@ pub const Model = struct {
     engram_store: []EngramW = &.{},
     engram_pool: ?*engram_mod.ReadPool = null,
     engram_host_bytes: u64 = 0,
+    /// Carried async Engram prefetch for the next chunk (`ctx.ahead_ids`), joined/freed on adoption,
+    /// mismatch, reset, seat transition, error, or model deinit before `engram_pool` is destroyed.
+    engram_ahead: ?*engram_mod.Prefetch = null,
+    engram_ahead_used: u64 = 0,
+    /// Transient borrowed slice of next-chunk token ids scoped by `arch.forward` from `ctx.ahead_ids`.
+    pending_ahead_ids: []const i32 = &.{},
     own: Request = .{},
     bound: ?*Request = null,
     own_lent: bool = false,
@@ -563,6 +569,7 @@ pub const Model = struct {
     /// `r`, a slot's request before its first forward, runs seat `i`'s conversation from here: it takes what the seat
     /// parks and gives it back at its end (`parkSeat`).
     pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
+        self.dropAhead();
         arch_seats.swapTake(Request, Model, Arr, self.seats, &self.seat_clock, self.bound, self, r, i);
         r.swapMrope(&self.seats[i].req);
     }
@@ -572,6 +579,7 @@ pub const Model = struct {
     /// `hy4_prefix.releaseSeats`), and `r` takes back the empty request it left there. A request with no seat keeps
     /// its state, which its `reset` frees.
     pub fn parkSeat(self: *Model, r: *Request) void {
+        self.dropAhead();
         const seat_idx = r.seat orelse return;
         std.debug.assert(self.seats[seat_idx].holder == r);
         // Under TP, Rank 1 drops per-request state on `dropReq`, so never park KV state across turns on Rank 0 seats.
@@ -611,7 +619,14 @@ pub const Model = struct {
 
     /// Frees what seat `i` parks; a held seat's state is its request's, and stays.
     pub fn dropSeat(self: *Model, i: usize) void {
+        self.dropAhead();
         arch_seats.drop(Request, self.seats, i);
+    }
+
+    /// Cancels and joins any carried next-chunk Engram lookahead prefetch before pools or tables can be freed.
+    pub fn dropAhead(self: *Model) void {
+        if (self.engram_ahead) |pf| pf.finish();
+        self.engram_ahead = null;
     }
 
     /// Whether the state the model runs keeps a live record (`hy4_prefix.Lives`): a load's own always, a served
@@ -821,6 +836,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        self.dropAhead();
         self.freeDecodeEye();
         hy4_weights.freePrefetchBias(self.gpa, &self.router_bias_host);
         if (self.recorded) |p| {
@@ -865,6 +881,7 @@ pub const Model = struct {
 
     /// Drops the request's state: the next `forward` starts at position 0.
     pub fn reset(self: *Model) void {
+        self.dropAhead();
         fixed_ring.freeOne(&self.last_moe_acc);
         const r = self.req();
         const was_bound = self.bound;
@@ -1021,6 +1038,8 @@ pub const Model = struct {
         const req_ = self.req();
         const t: c_int = @intCast(ids.len);
         const p0: c_int = @intCast(req_.pos);
+        // A layer's rows are appended as it runs, so a forward that fails leaves no dangling ahead prefetch.
+        errdefer self.dropAhead();
         // Short passes need one compressed id, one live flag and two hash layouts per row.
         const words = 2 + 2 * hy4_config.max_engram * hy4_config.max_engram_primes;
         var scratch: [hy4_config.verify_rows_max * words]u32 = undefined;
@@ -1030,8 +1049,22 @@ pub const Model = struct {
         defer if (pf_ids) |b| temp.free(b);
         const rows = try self.engramRowsAfterWithPf(temp, req_.history.items, ids, &pf_ids);
         defer if (rows) |r| r.deinit(temp);
-        const engram_pf = if (pf_ids) |p| self.startEngramPrefetch(p, ids.len) else null;
+        const allow_ahead = image == null and self.tap == null and self.tp_shard == null and !tp_mod.on() and req_.verify == null;
+        const engram_pf = if (pf_ids) |p|
+            self.adoptOrStartEngramPrefetch(req_.pos, p, ids.len, allow_ahead)
+        else blk: {
+            if (!api.engine.dryOn() and plan.current().mode == .off) self.dropAhead();
+            break :blk null;
+        };
         defer if (engram_pf) |pf| pf.finish();
+        const ahead_ids = if (allow_ahead) self.pending_ahead_ids else &.{};
+        var ahead_started = false;
+        const engram_mods: usize = if (self.hash) |h| h.n_layers else 0;
+        var engram_consumed: usize = 0;
+        if (ahead_ids.len > 0 and (engram_pf == null or engram_pf.?.finished())) {
+            self.startAheadEngramForCurrent(req_.history.items, ids, ahead_ids);
+            ahead_started = true;
+        }
         var hs = try self.embedStreamsWith(ids, image);
         errdefer if (hs.ctx != null) {
             api.free(hs);
@@ -1068,6 +1101,13 @@ pub const Model = struct {
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
+            if (self.layers[l].engram != null) {
+                engram_consumed += 1;
+                if (!ahead_started and ahead_ids.len > 0 and engram_consumed == engram_mods) {
+                    self.startAheadEngramForCurrent(req_.history.items, ids, ahead_ids);
+                    ahead_started = true;
+                }
+            }
             if (tp_reclaim and (l + 1) % tp_reclaim_stride == 0 and l + 1 < self.config.layers) {
                 if (ahead) |a| {
                     try api.evalAll(&.{ hs, a.post, a.x });
@@ -1256,7 +1296,7 @@ pub const Model = struct {
                 const n_ids: usize = @intCast(t * cols);
                 const mine = r.ids[e.module * n_ids ..][0..n_ids];
                 const gathered = if (e.disk) |*d|
-                    try oe.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+                    try oe.own(try self.gatherDiskEngramAt(d, @intCast(p0), e.module, 0, mine, engram_pf))
                 else
                     try oe.take(e.table, try oe.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
                 engram_table = try oe.result(try oe.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) }));
@@ -1271,7 +1311,7 @@ pub const Model = struct {
                     .table_rows = try oe.slice(engram_table, 0, 0, t_a),
                     .live = rows.?.live[0..t_a_u],
                 } else null;
-                break :blk try self.layerAttnPhase(l, hs_a, ahead_a, null, t_a, p0_a + t_a, p0_a, null, null, .async_tp_local, eslice, false);
+                break :blk try self.layerAttnPhase(l, hs_a, ahead_a, null, t_a, p0_a + t_a, p0_a, null, null, @intCast(p0), 0, .async_tp_local, eslice, false);
             };
             defer attn_a.deinit();
             hy4_kv.freeMixed(ahead_a);
@@ -1292,7 +1332,7 @@ pub const Model = struct {
                     .table_rows = try oe.slice(engram_table, 0, t_a, t),
                     .live = rows.?.live[t_a_u..ids.len],
                 } else null;
-                break :blk try self.layerAttnPhase(l, hs_b, ahead_b, null, t_b, p0_b + t_b, p0_b, null, null, .async_tp_local, eslice, true);
+                break :blk try self.layerAttnPhase(l, hs_b, ahead_b, null, t_b, p0_b + t_b, p0_b, null, null, @intCast(p0), 0, .async_tp_local, eslice, true);
             };
             defer attn_b.deinit();
             hy4_kv.freeMixed(ahead_b);
@@ -1417,11 +1457,29 @@ pub const Model = struct {
         return logits;
     }
 
-    pub fn startEngramPrefetch(self: *Model, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
-        if (total == 0 or api.engine.dryOn()) return null;
+    /// Computes the exact post-current-chunk `historyId` tail (`<= max_ngram - 1` tokens) needed by
+    /// `engram.Hash.rows` to hash `ahead_ids` against the post-chunk context without allocating or
+    /// mutating `req_.history` before the current chunk completes.
+    pub fn postChunkHistoryTail(
+        env: hy4_kv.KvEnv,
+        pre_hist: []const u32,
+        cur_ids: []const u32,
+        buf: *[engram_mod.max_ngram]u32,
+    ) []const u32 {
+        const max_tail: usize = engram_mod.max_ngram - 1;
+        const total = pre_hist.len + cur_ids.len;
+        const take = @min(total, max_tail);
+        const cur_take = @min(cur_ids.len, take);
+        const pre_take = take - cur_take;
+        if (pre_take > 0) @memcpy(buf[0..pre_take], pre_hist[pre_hist.len - pre_take ..]);
+        const cur_start = cur_ids.len - cur_take;
+        for (cur_ids[cur_start..], 0..) |id, i| buf[pre_take + i] = env.historyId(id);
+        return buf[0..take];
+    }
+
+    fn collectDiskEngramTables(self: *const Model, tables_buf: *[16]*const engram_mod.Table) ?usize {
         const hash = self.hash orelse return null;
         const mods = hash.n_layers;
-        var tables_buf: [16]*const engram_mod.Table = undefined;
         if (mods == 0 or mods > tables_buf.len) return null;
         var found: usize = 0;
         for (self.layers[0..self.config.layers]) |*L| if (L.engram) |e| {
@@ -1431,27 +1489,101 @@ pub const Model = struct {
             found += 1;
         };
         if (found != mods) return null;
-        const cols = hash.cols();
+        return mods;
+    }
+
+    fn allEngramCached(tables: []const *const engram_mod.Table, pf_ids: []const u32, total: usize, cols: usize) bool {
         const max_cache_rows: usize = @intCast(trellis.project_rows.NAX_ROWS_MAX);
-        if (total <= max_cache_rows and cols <= engram_mod.MAX_COLS) {
-            var all_cached = true;
-            var mine_buf: [max_cache_rows * engram_mod.MAX_COLS]u32 = undefined;
-            for (0..mods) |mi| {
-                const cache = tables_buf[mi].cache orelse {
-                    all_cached = false;
-                    break;
-                };
-                const mine = mine_buf[0 .. total * cols];
-                for (0..total) |t| @memcpy(mine[t * cols ..][0..cols], pf_ids[(t * mods + mi) * cols ..][0..cols]);
-                if (!cache.hasAll(mine)) {
-                    all_cached = false;
-                    break;
-                }
-            }
-            if (all_cached) return null;
+        if (total > max_cache_rows or cols > engram_mod.MAX_COLS) return false;
+        const mods = tables.len;
+        var mine_buf: [max_cache_rows * engram_mod.MAX_COLS]u32 = undefined;
+        for (0..mods) |mi| {
+            const cache = tables[mi].cache orelse return false;
+            const mine = mine_buf[0 .. total * cols];
+            for (0..total) |t| @memcpy(mine[t * cols ..][0..cols], pf_ids[(t * mods + mi) * cols ..][0..cols]);
+            if (!cache.hasAll(mine)) return false;
         }
-        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = 0, .len = total, .ids = pf_ids }};
+        return true;
+    }
+
+    pub fn startEngramPrefetch(self: *Model, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
+        return self.startEngramPrefetchAt(0, pf_ids, total);
+    }
+
+    pub fn startEngramPrefetchAt(self: *Model, at: usize, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
+        if (total == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        var tables_buf: [16]*const engram_mod.Table = undefined;
+        const mods = self.collectDiskEngramTables(&tables_buf) orelse return null;
+        const cols = self.hash.?.cols();
+        if (allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids }};
         return engram_mod.Prefetch.startWithPool(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, total) catch null;
+    }
+
+    /// Adopts carried `self.engram_ahead` when it matches `(at, pf_ids)` with a compatible span width
+    /// (`>= total` for single-span solo consumption); otherwise cancels and frees any stale carried
+    /// prefetch cleanly and starts a fresh prefetch for the current chunk.
+    pub fn adoptOrStartEngramPrefetch(self: *Model, at: usize, pf_ids: []const u32, total: usize, allow_adopt: bool) ?*engram_mod.Prefetch {
+        if (total == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        const carried = self.engram_ahead;
+        self.engram_ahead = null;
+        var adopted = false;
+        defer if (carried) |pf| if (!adopted) pf.finish();
+        if (allow_adopt and self.tap == null and self.tp_shard == null and !tp_mod.on()) {
+            if (carried) |pf| if (!pf.isSharded() and pf.spanLen() >= total and pf.matches(at, pf_ids)) {
+                adopted = true;
+                self.engram_ahead_used += 1;
+                return pf;
+            };
+        }
+        return self.startEngramPrefetchAt(at, pf_ids, total);
+    }
+
+    fn startAheadEngramForCurrent(self: *Model, pre_hist: []const u32, cur_ids: []const u32, ahead_ids: []const i32) void {
+        var tail_buf: [engram_mod.max_ngram]u32 = undefined;
+        const post_hist = postChunkHistoryTail(self.kvEnv(), pre_hist, cur_ids, &tail_buf);
+        self.startAheadEngramAt(pre_hist.len + cur_ids.len, post_hist, ahead_ids, ahead_ids.len, false);
+    }
+
+    /// Launches async background Engram prefetch on `self.engram_pool` for `ahead_ids` starting at
+    /// `next_pos` after `post_hist` (post-current-chunk compressed history). Strict no-op with zero I/O
+    /// when `engram_pool == null`, RAM-backed Engram, dry/planning mode, tap, TP, verify, or invalid ids.
+    pub fn startAheadEngramAt(
+        self: *Model,
+        next_pos: usize,
+        post_hist: []const u32,
+        ahead_ids: []const i32,
+        span: usize,
+        layer_major: bool,
+    ) void {
+        if (ahead_ids.len == 0 or span == 0) return;
+        const pool = self.engram_pool orelse return;
+        if (api.engine.dryOn() or plan.current().mode != .off) return;
+        if (self.tap != null or self.tp_shard != null or tp_mod.on()) return;
+        if (self.reqConst().verify != null) return;
+        var tables_buf: [16]*const engram_mod.Table = undefined;
+        const mods = self.collectDiskEngramTables(&tables_buf) orelse return;
+        const hash = self.hash.?;
+        const cols = hash.cols();
+        const env = self.kvEnv();
+        const comp = self.gpa.alloc(u32, ahead_ids.len) catch return;
+        defer self.gpa.free(comp);
+        for (ahead_ids, comp) |raw_id, *dst| {
+            if (raw_id < 0) return;
+            dst.* = env.historyId(@intCast(raw_id));
+        }
+        const total_words = std.math.mul(usize, std.math.mul(usize, ahead_ids.len, mods) catch return, cols) catch return;
+        const pf_ids = self.gpa.alloc(u32, total_words) catch return;
+        defer self.gpa.free(pf_ids);
+        hash.rows(post_hist, comp, pf_ids);
+        self.dropAhead();
+        if (allEngramCached(tables_buf[0..mods], pf_ids, ahead_ids.len, cols)) return;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = next_pos, .len = ahead_ids.len, .ids = pf_ids }};
+        const eff_span = @min(ahead_ids.len, span);
+        self.engram_ahead = if (layer_major)
+            engram_mod.Prefetch.startLayerMajor(pool, self.gpa, tables_buf[0..mods], &spec, cols, eff_span, false) catch null
+        else
+            engram_mod.Prefetch.startWithPool(pool, self.gpa, tables_buf[0..mods], &spec, cols, eff_span) catch null;
     }
 
     /// Submits the state arrays that are still graphs (a ring's write after the spans, the pooled keys and open group no
@@ -2042,10 +2174,10 @@ pub const Model = struct {
         return self.layerFrontWith(l, hs, null, rows, t, n, p0, null, null);
     }
 
-    fn gatherDiskEngram(self: *Model, d: *const engram_mod.Table, module: usize, mine: []const u32, pf: ?*engram_mod.Prefetch) !Arr {
+    pub fn gatherDiskEngramAt(self: *Model, d: *const engram_mod.Table, at: usize, module: usize, chunk_idx: usize, mine: []const u32, pf: ?*engram_mod.Prefetch) !Arr {
         if (api.engine.dryOn()) return d.dequantDry(self.gpa, mine.len, self.s);
         if (pf) |p| {
-            if (p.take(0, module, 0)) |raw| {
+            if (p.take(at, module, chunk_idx)) |raw| {
                 defer raw.deinit(self.gpa);
                 return d.dequant(raw, mine.len, self.s);
             } else |e| if (e == error.EngramReadTimeout) return e;
@@ -2066,7 +2198,7 @@ pub const Model = struct {
         const n_ids: usize = @intCast(t * cols);
         const mine = r.ids[e.module * n_ids ..][0..n_ids];
         const gathered = if (e.disk) |*d|
-            try o.own(try self.gatherDiskEngram(d, e.module, mine, pf))
+            try o.own(try self.gatherDiskEngramAt(d, 0, e.module, 0, mine, pf))
         else
             try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
         const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
@@ -2118,7 +2250,13 @@ pub const Model = struct {
 
     /// `layerFront` with `pre`, the attention mix and norm of `hs` the layer before ran (no Engram delta between).
     pub fn layerFrontWith(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch) !Front {
-        var attn = try self.layerAttnPhase(l, hs, pre, rows, t, n, p0, joined, engram_pf, .sync, null, true);
+        return self.layerFrontWithChunk(l, hs, pre, rows, t, n, p0, joined, engram_pf, @intCast(p0), 0, true);
+    }
+
+    /// `layerFrontWith` with explicit Engram prefetch grid position `pf_at`, multi-span chunk index
+    /// `pf_chunk`, and `save_picks` control (for layer-major macro prefill sub-chunks).
+    pub fn layerFrontWithChunk(self: *Model, l: usize, hs: Arr, pre: ?fwd.Mixed, rows: ?EngramRows, t: c_int, n: c_int, p0: c_int, joined: ?FrontIn, engram_pf: ?*engram_mod.Prefetch, pf_at: usize, pf_chunk: usize, save_picks: bool) !Front {
+        var attn = try self.layerAttnPhase(l, hs, pre, rows, t, n, p0, joined, engram_pf, pf_at, pf_chunk, .sync, null, save_picks);
         defer attn.deinit();
         if (attn.joined_done) return .{ .mid = none, .post = none, .x = none };
         const exact = api.engine.exactF32();
@@ -2154,6 +2292,8 @@ pub const Model = struct {
         p0: c_int,
         joined: ?FrontIn,
         engram_pf: ?*engram_mod.Prefetch,
+        pf_at: usize,
+        pf_chunk: usize,
         mode: AttnMode,
         engram_slice: ?EngramSlice,
         save_picks: bool,
@@ -2207,7 +2347,7 @@ pub const Model = struct {
                 const n_ids: usize = @intCast(t * cols);
                 const mine = r.ids[e.module * n_ids ..][0..n_ids];
                 const gathered = if (e.disk) |*d|
-                    try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+                    try o.own(try self.gatherDiskEngramAt(d, pf_at, e.module, pf_chunk, mine, engram_pf))
                 else
                     try o.take(e.table, try o.own(try api.newData(mine.ptr, &.{t * cols}, .uint32)), 0);
                 const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });

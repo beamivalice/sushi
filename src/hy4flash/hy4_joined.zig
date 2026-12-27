@@ -55,6 +55,7 @@ const JoinedEngram = struct {
 
     fn prepare(buf: *JoinedEngram, self: *Model, batch: anytype, total: usize) ?EngramRows {
         buf.pf = null;
+        if (!api.engine.dryOn() and plan.current().mode == .off) self.dropAhead();
         const hash = self.hash orelse return null;
         const env = self.kvEnv();
         const cols = hash.cols();
