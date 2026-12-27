@@ -131,7 +131,7 @@ const Qwen4Hooks = struct {
     pub const config: macro_prefill.DriverConfig = .{
         .max_chunks = MAX_CHUNKS,
         .headroom_margin = HEADROOM_MARGIN,
-        .has_d97_arena = true,
+        .pool_trim = .trim_all,
     };
     pub const Model = *Trunk;
     const EnginePtr = @typeInfo(@FieldType(Trunk, "expert_stream")).optional.child;
@@ -161,7 +161,7 @@ const Qwen4Hooks = struct {
         dim: c_int,
         top_k: usize,
         n: usize,
-        final_gen: u64,
+        final_gen: ?u64 = null,
         chunks: [MAX_CHUNKS]Chunk = @splat(.{ .off = 0, .rows = 0, .gen = 0 }),
         spare: RingBuf = .{},
         picks: []u16 = &.{},
@@ -200,7 +200,6 @@ const Qwen4Hooks = struct {
             .dim = dim,
             .top_k = top_k,
             .n = spans.len,
-            .final_gen = 0,
         };
         errdefer endGroup(&st);
 
@@ -262,7 +261,7 @@ const Qwen4Hooks = struct {
         if (st.picks.len > 0) gpa.free(st.picks);
         for (st.chunks[0..st.n]) |*c| c.deinit();
         st.spare.deinit();
-        if (st.final_gen != 0) st.self.fwd_gen = st.final_gen;
+        if (st.final_gen) |g| st.self.fwd_gen = g;
     }
 
     pub fn layerCount(st: *const GroupState) usize {

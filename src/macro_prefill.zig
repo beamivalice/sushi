@@ -17,7 +17,6 @@ const bills_policy = @import("billing/policy.zig");
 const ModelConfig = @import("model.zig").ModelConfig;
 const trunk_types = @import("trunk_types.zig");
 const tp = @import("tp_types.zig");
-const log = @import("log.zig");
 
 pub const ChunkSpan = math.ChunkSpan;
 pub const ForwardCtx = trunk_types.ForwardCtx;
@@ -154,6 +153,7 @@ pub const RingBuf = struct {
     owner: ?Arr = null,
 
     pub fn alloc(n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !RingBuf {
+        if (n == 0 or n > std.math.maxInt(c_int)) return error.TensorShape;
         return .{ .owner = (try mlx_pages.ringBuffer(&.{ @intCast(n), 1 }, dt, s)).array };
     }
 
@@ -162,7 +162,9 @@ pub const RingBuf = struct {
     }
 
     pub fn store(self: *RingBuf, value: Arr, s: mlx.mlx_stream) !Arr {
-        return fixed_ring.storeFixed(&self.owner, value, @intCast(mlx.mlx_array_size(value)), s);
+        const n = mlx.mlx_array_size(value);
+        if (n == 0 or n > std.math.maxInt(c_int)) return error.TensorShape;
+        return fixed_ring.storeFixed(&self.owner, value, @intCast(n), s);
     }
 
     pub fn view(self: *const RingBuf, shape: []const c_int, s: mlx.mlx_stream) !Arr {
@@ -175,6 +177,20 @@ pub const RingBuf = struct {
     }
 };
 
+/// Dry-warms `fixed_ring.storeFixed` Metal pipelines for each dtype in `dtypes` under Cooler D97
+/// before the pipeline cache seals (zero GPU execution when invoked inside `plan.DryMakesGuard`).
+pub fn warmStoreFixedOps(s: mlx.mlx_stream, dtypes: []const mlx.mlx_dtype) !void {
+    for (dtypes) |dt| {
+        var buf = try RingBuf.alloc(4, dt, s);
+        defer buf.deinit();
+        var z = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 1, 2, 2 }, 3, dt, s));
+        const kept = try buf.store(z, s);
+        defer _ = mlx.mlx_array_free(kept);
+    }
+}
+
 /// Frees every non-null handle in `arrs` and resets each slot to `none`.
 pub fn freeArrays(arrs: []Arr) void {
     for (arrs) |*a| {
@@ -183,12 +199,23 @@ pub fn freeArrays(arrs: []Arr) void {
     }
 }
 
+/// LIFO Cooler pool trim policy registered BEFORE `Hooks.beginGroup` allocates external ring buffers.
+pub const PoolTrimPolicy = enum {
+    /// Static-ledger D97 arches (`qwen4`, `hy4flash`): `defer core.trim()` releases every freed ring.
+    trim_all,
+    /// Off-ledger arches (`mistral5`): `defer core.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes())`
+    /// evicts multi-GB freed rings promptly without thrashing reusable warm scratch to 0 B.
+    trim_offledger,
+    /// Caller/mock tests manage pool trimming externally (zero GPU/Metal pool calls).
+    none,
+};
+
 pub const DriverConfig = struct {
     max_chunks: usize,
     headroom_margin: u64 = 256 << 20,
-    /// When true, `run` registers `defer core.trim()` BEFORE `Hooks.beginGroup` allocates external
-    /// ring buffers so LIFO cleanup always frees every ring owner before trimming Cooler's pool.
-    has_d97_arena: bool = true,
+    /// LIFO Cooler pool trim executed after `Hooks.endGroup` frees external ring buffers (both on
+    /// normal completion and on partial-allocation / mid-layer error unwind).
+    pool_trim: PoolTrimPolicy = .trim_all,
 };
 
 /// Comptime layer-major macro prefill driver parameterized over arch-specific `Hooks`.
@@ -209,7 +236,7 @@ pub const DriverConfig = struct {
 /// Optional `Hooks` declarations:
 /// - `pub fn beginLayer(state: *GroupState, li: usize) !void`
 /// - `pub fn cancelLayer(state: *GroupState, li: usize) void` (called on error after `beginLayer` succeeds)
-/// - `pub fn finishLayer(state: *GroupState, li: usize) void`
+/// - `pub fn finishLayer(state: *GroupState, li: usize) void | !void`
 pub fn MacroPrefill(comptime Hooks: type) type {
     const cfg: DriverConfig = Hooks.config;
     comptime {
@@ -231,8 +258,12 @@ pub fn MacroPrefill(comptime Hooks: type) type {
             defer ahead.end();
 
             // Registered BEFORE `beginGroup` allocates external ring buffers so LIFO cleanup frees
-            // every ring buffer before trimming Cooler's pool on static-ledger D97 arches.
-            defer if (comptime cfg.has_d97_arena) core.trim();
+            // every ring buffer before trimming Cooler's pool (static-ledger or off-ledger keep cap).
+            defer switch (comptime cfg.pool_trim) {
+                .trim_all => core.trim(),
+                .trim_offledger => core.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()),
+                .none => {},
+            };
 
             var state = try Hooks.beginGroup(model, ctx, ids, spans, width);
             defer Hooks.endGroup(&state);
@@ -266,13 +297,17 @@ pub fn MacroPrefill(comptime Hooks: type) type {
 
                 layer_finished = true;
                 if (comptime @hasDecl(Hooks, "finishLayer")) {
-                    Hooks.finishLayer(&state, li);
+                    const Ret = @typeInfo(@TypeOf(Hooks.finishLayer)).@"fn".return_type.?;
+                    if (comptime @typeInfo(Ret) == .error_union) {
+                        try Hooks.finishLayer(&state, li);
+                    } else {
+                        Hooks.finishLayer(&state, li);
+                    }
                 }
             }
 
             try Hooks.finishGroup(&state, ctx.macro_capture);
             ahead.commit(ahead.saved_offset + ids.len);
-            _ = log;
         }
     };
 }
@@ -380,7 +415,7 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
     const MockHooks = struct {
         pub const config: DriverConfig = .{
             .max_chunks = 4,
-            .has_d97_arena = false,
+            .pool_trim = .none,
         };
         pub const Model = *Trace;
         pub const LayerPrep = struct {
@@ -531,5 +566,81 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
         try expectError(error.TensorShape, Driver.run(&trace, &ctx, ids[0..2], 2));
         const too_many = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
         try expectError(error.TensorShape, Driver.run(&trace, &ctx, &too_many, 2));
+    }
+}
+
+test "macro_prefill: offledger trim policy, fallible finishLayer, and RingBuf bounds guards" {
+    // RingBuf rejects zero or > c_int overflow lengths cleanly without touching Metal.
+    const dummy_stream: mlx.mlx_stream = .{ .ctx = null };
+    try expectError(error.TensorShape, RingBuf.alloc(0, .bfloat16, dummy_stream));
+    try expectError(error.TensorShape, RingBuf.alloc(@as(usize, std.math.maxInt(c_int)) + 1, .bfloat16, dummy_stream));
+
+    const State = struct {
+        fail_finish_layer: ?usize = null,
+        ended: bool = false,
+        canceled: usize = 0,
+        finished_layers: usize = 0,
+    };
+    const OffledgerHooks = struct {
+        pub const config: DriverConfig = .{
+            .max_chunks = 4,
+            .pool_trim = .trim_offledger,
+        };
+        pub const Model = *State;
+        pub const GroupState = struct { st: *State };
+        pub const LayerPrep = struct {
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub fn beginGroup(model: Model, _: *ForwardCtx, _: []const i32, _: []const ChunkSpan, _: usize) !GroupState {
+            return .{ .st = model };
+        }
+        pub fn endGroup(g: *GroupState) void {
+            g.st.ended = true;
+        }
+        pub fn layerCount(_: *const GroupState) usize {
+            return 2;
+        }
+        pub fn cancelLayer(g: *GroupState, _: usize) void {
+            g.st.canceled += 1;
+        }
+        pub fn preExperts(_: *GroupState, _: usize, _: usize, _: ChunkSpan) !void {}
+        pub fn prepareLayerExperts(_: *GroupState, _: usize) !LayerPrep {
+            return .{};
+        }
+        pub fn postExperts(_: *GroupState, _: usize, _: usize, _: ChunkSpan, _: *LayerPrep) !void {}
+        pub fn finishLayer(g: *GroupState, li: usize) !void {
+            if (g.st.fail_finish_layer == li) return error.OutOfMemory;
+            g.st.finished_layers += 1;
+        }
+        pub fn finishGroup(_: *GroupState, _: ?*MacroCapture) !void {}
+    };
+
+    const OffDriver = MacroPrefill(OffledgerHooks);
+    var cache: trunk_types.KVCache = undefined;
+    const ids = [_]i32{ 1, 2, 3, 4 };
+
+    // Happy path with `.trim_offledger` runs cleanly on CPU-only host without Metal init.
+    {
+        var st: State = .{};
+        var offset: usize = 10;
+        var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        try OffDriver.run(&st, &ctx, &ids, 2);
+        try testing.expect(st.ended);
+        try testing.expectEqual(@as(usize, 0), st.canceled);
+        try testing.expectEqual(@as(usize, 2), st.finished_layers);
+        try testing.expectEqual(@as(usize, 14), offset);
+    }
+
+    // Failure in fallible `finishLayer` unwinds `endGroup`, trims off-ledger safely, rolls back offset,
+    // and does NOT double-fire `cancelLayer` after `prep.deinit()` already completed.
+    {
+        var st: State = .{ .fail_finish_layer = 1 };
+        var offset: usize = 10;
+        var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        try expectError(error.OutOfMemory, OffDriver.run(&st, &ctx, &ids, 2));
+        try testing.expect(st.ended);
+        try testing.expectEqual(@as(usize, 0), st.canceled);
+        try testing.expectEqual(@as(usize, 1), st.finished_layers);
+        try testing.expectEqual(@as(usize, 10), offset);
     }
 }
