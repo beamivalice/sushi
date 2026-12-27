@@ -819,17 +819,20 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
 }
 
 /// Dry-warms the Metal pipelines specific to Hy4.1-Flash layer-major grouped prefill (`hy4_macro.zig`):
-/// `fixed_ring.storeFixed` (`.float32`, `.bfloat16`, `.uint32`, `.int32`), standalone `layerBack`
-/// (`fwd.expand`), split streamed STQ MoE (`moeFrontSplit` + `moeBackSplit`), and 1-row `fwd.head`
-/// for interior `point_hidden`. Invoked inside `plan.DryMakesGuard` BEFORE Cooler seals.
+/// `fixed_ring.storeFixed` / 2D `fixed_ring.writeFixed` / 2D `api.copyOwned` (`.uint8`, `.float16`,
+/// `.bfloat16`, `.float32`, `.uint32`, `.int32`), standalone `layerBack` (`fwd.expand`), split streamed
+/// STQ MoE (`moeFrontSplit` + `moeBackSplit`), and 1-row `fwd.head` for interior `point_hidden`.
+/// Invoked inside `plan.DryMakesGuard` BEFORE Cooler seals.
 fn warmMacroOps(
     m: *Model,
     gpa: std.mem.Allocator,
     eng: *@import("../expert_stream_types.zig").Engine,
     wide_chunk: usize,
-    keep_hidden: bool,
+    _: bool,
 ) !void {
     const macro_prefill = @import("../macro_prefill.zig");
+    const fixed_ring = plan_host.fixed_ring;
+    const tensor_pages = @import("../tensor_pages.zig");
     const hy4_moe = @import("hy4_forward_call.zig").moe;
     const Ops = @import("../tensor_ops.zig").Ops;
     const c = &m.config;
@@ -840,20 +843,33 @@ fn warmMacroOps(
     var driver: plan.Driver = .{ .gpa = gpa };
     defer driver.deinit();
     try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
-    defer core.endRecording() catch {};
+    var rec_open = true;
+    errdefer if (rec_open) core.endRecording() catch {};
 
     const scope = try GemmScope.begin();
     defer scope.end();
 
-    // 1. Fixed ring copy_into pipelines for f32 streams/x/post/weights, bf16, u32 picks, and i32.
-    try macro_prefill.warmStoreFixedOps(m.s, &.{ .float32, .bfloat16, .uint32, .int32 });
+    // 1. Fixed ring copy_into + 2D interior checkpoint copy/writeFixed pipelines across all ring/KV dtypes.
+    try macro_prefill.warmStoreFixedOps(m.s, &.{ .float32, .bfloat16, .uint32, .int32, .uint8, .float16 });
+    for ([_]api.Dtype{ .uint8, .float16, .bfloat16, .float32 }) |dt| {
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const z2 = try o.zeros(&.{ 2, 4 }, dt);
+        const cp = try api.copyOwned(z2);
+        defer api.free(cp);
+        var rb: ?api.Arr = (try tensor_pages.ringBuffer(&.{ 2, 4 }, dt, m.s)).array;
+        defer fixed_ring.freeOne(&rb);
+        try fixed_ring.writeFixed(&rb, z2, &.{ 2, 4 }, m.s);
+    }
 
     const hc: c_int = @intCast(c.hc_mult);
     const dim: c_int = @intCast(c.dim);
     const top_k: c_int = @intCast(c.top_k);
-    const moe_cut = trellis.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), trellis.device.current().class);
+    const class = trellis.device.current().class;
+    const moe_cut = trellis.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
+    const bm32_cut = trellis.policy.moeI8Bm32WarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
     const min_split: usize = @intCast(fwd.joinedRowsMax());
-    var warm_widths = [_]usize{ wide_chunk, moe_cut[0], moe_cut[1] };
+    const warm_widths = [_]usize{ wide_chunk, moe_cut[0], moe_cut[1], bm32_cut };
 
     // 2. Standalone `layerBack` (`fwd.expand`) and 1-row `fwd.head` (interior `point_hidden`).
     {
@@ -864,10 +880,8 @@ fn warmMacroOps(
         const post = try o.zeros(&.{ r_w, hc }, .float32);
         const y = try o.zeros(&.{ r_w, dim }, .float32);
         _ = try fwd.expand(&o, h, post, y);
-        if (keep_hidden) {
-            const h1 = try o.zeros(&.{ 1, hc, dim }, .float32);
-            _ = try o.contiguous(try fwd.head(&o, h1, m.head_mix, hc, c.hc_eps, c.eps));
-        }
+        const h1 = try o.zeros(&.{ 1, hc, dim }, .float32);
+        _ = try o.contiguous(try fwd.head(&o, h1, m.head_mix, hc, c.hc_eps, c.eps));
     }
 
     // 3. Split streamed STQ MoE (`moeFrontSplit` + `moeBackSplit`) across streamed MoE layers.
@@ -910,6 +924,9 @@ fn warmMacroOps(
             api.free(y_moe);
         }
     }
+
+    rec_open = false;
+    try core.endRecording();
 }
 
 /// Runs a forward on the shared arena: narrow decode/verify/replay uses `.narrow`; wider prefill chunks, image
