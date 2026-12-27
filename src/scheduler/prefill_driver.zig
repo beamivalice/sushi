@@ -329,6 +329,8 @@ pub const PrefillHost = struct {
 pub const SharedState = struct {
     prefill_interleave_cached: std.atomic.Value(u8) = .init(0),
     adaptive_interleave_cached: std.atomic.Value(u8) = .init(0),
+    interleave_base_cached: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    interleave_floor_cached: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
 };
 pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "prefill_driver_state", .{});
 inline fn shared() *SharedState {
@@ -658,6 +660,28 @@ pub fn adaptiveInterleaveCap(base_cap: usize, active_decoders: u32) usize {
     return @min(base_cap, ADAPTIVE_INTERLEAVE_MIN_CAP);
 }
 
+fn cachedEnvUsize(name: [:0]const u8, cell: *std.atomic.Value(usize)) usize {
+    const cached = cell.load(.acquire);
+    if (cached != std.math.maxInt(usize)) return cached;
+    var v: usize = 0;
+    if (std.c.getenv(name.ptr)) |raw| {
+        const trimmed = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+        v = std.fmt.parseInt(usize, trimmed, 10) catch 0;
+    }
+    cell.store(v, .release);
+    return v;
+}
+
+/// Optional opt-in base override (`SUSHI_INTERLEAVE_BASE=<N>`, default 0 = arch `interleave_prefill_chunk`).
+pub fn interleaveBaseOverride() usize {
+    return cachedEnvUsize("SUSHI_INTERLEAVE_BASE", &shared().interleave_base_cached);
+}
+
+/// Optional opt-in adaptive floor (`SUSHI_INTERLEAVE_FLOOR=<N>`, default 0 = stock 128 floor).
+pub fn interleaveFloorOverride() usize {
+    return cachedEnvUsize("SUSHI_INTERLEAVE_FLOOR", &shared().interleave_floor_cached);
+}
+
 /// Narrowest non-zero chunk cap `interleaveCap` may impose on a future chunk of this prefill
 /// (`0` = interleave does not cap this load). Bounds `PrefillJob.InitOptions.interleave_cap_floor`
 /// so CED architectures (DeepSeek-V4.1 `tailUnread`) never skip decoder tails ahead of a chunk
@@ -665,20 +689,26 @@ pub fn adaptiveInterleaveCap(base_cap: usize, active_decoders: u32) usize {
 pub fn interleaveCapFloor(base_cap: usize, interleave_on: bool, adaptive_on: bool) usize {
     if (base_cap == 0 or !interleave_on) return 0;
     if (!adaptive_on) return base_cap;
-    return adaptiveInterleaveCap(base_cap, std.math.maxInt(u32));
+    const raw_floor = adaptiveInterleaveCap(base_cap, std.math.maxInt(u32));
+    const floor = interleaveFloorOverride();
+    return if (floor > 0) @min(base_cap, @max(raw_floor, floor)) else raw_floor;
 }
 
 /// Chunk width cap while another stream is decoding (0 = keep prefill's own width).
 pub fn interleaveCap(host: *const PrefillHost, slot: *const PrefillSlot) usize {
     const cfg = slot.model.config orelse return 0;
     if (cfg.interleave_prefill_chunk == 0 or !prefillInterleaveEnabled()) return 0;
-    const base_cap: usize = cfg.interleave_prefill_chunk;
+    const base_override = interleaveBaseOverride();
+    const max_chunk: usize = if (cfg.static_prefill_chunk != 0) cfg.static_prefill_chunk else cfg.interleave_prefill_chunk;
+    const base_cap: usize = if (base_override > 0) @min(base_override, @max(max_chunk, cfg.interleave_prefill_chunk)) else cfg.interleave_prefill_chunk;
     if (!adaptiveInterleaveEnabled()) {
         return if (host.hooks.has_active_decoders(host.raw)) base_cap else 0;
     }
     const decoders = host.hooks.active_decoders(host.raw);
     if (decoders == 0) return 0;
-    return adaptiveInterleaveCap(base_cap, decoders);
+    const raw_cap = adaptiveInterleaveCap(base_cap, decoders);
+    const floor = interleaveFloorOverride();
+    return if (floor > 0) @min(base_cap, @max(raw_cap, floor)) else raw_cap;
 }
 
 /// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
