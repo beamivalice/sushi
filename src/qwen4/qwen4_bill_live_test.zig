@@ -134,6 +134,9 @@ test "chooseRequestPrefillChunk: the rung the gate widened clears its bill by th
 }
 
 test "prefillNeededAtChunk: the deployed pack's 8192 step is at least the measured peak step" {
+    // The measured 4096 -> 8192 step belongs to the deployed NAX plan.
+    const nax = sushi_trellis.device.forceMatrix(true);
+    defer nax.end();
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     const t = std.testing;

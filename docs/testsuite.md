@@ -145,6 +145,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 - Pin MTP depth (`mtp_depth_bounds.active`) when counting speculative calls/pool asks; pin `Generator.drafter_timing` when injecting `drafter_policy.cost`; read hardware/load-decided shapes from config (`Config.wide_arms`) or `parseText`, never globals.
 - No fixed sleeps for synchronization: bound waits with `test_wait.Bounded` (2 s default hang guard; lint `yield-wait-unbounded`), and join spawned threads on error before stack locals unwind.
 - Deterministic and order-independent: restore global overrides in `defer`; tie f32 GPU tolerances to `matmul.gpu().tf32` or ulps; assume nothing about binary paths (`tests/gate.sh` builds in an external cache).
+- Pin a hardware-specific plan or memory bill with `device.forceMatrix` and restore it with `defer`. Tests that dispatch kernels must use the active device's capabilities.
 - Passing tests print **0 bytes** on stdout and stderr (diagnostics behind env switches or `errdefer`).
 - Regression pins are written red first and named for what failed (never issue numbers/dates). Test names are single-line (`test "name" {`).
 
