@@ -90,12 +90,14 @@ For `pair1-w18-v3` at K2 through K5 and mixed-window `pair1-v2` at K3 through K5
 the two-pass result unless you enable a shortcut. Both shortcuts can change the packed weights.
 The decoder and file format stay the same. Legacy rows keep their existing settings.
 
-* Set `SUSHI_ENCODER_PAIR1_WAVA=24` for a 24-pair warm-up. The wrap-around Viterbi algorithm
-  scores all candidates in FP32, stores FP16 path costs and retries tiles that fail to close
-  with a pinned pass. It uses the same lookup table and batch thresholds as two-pass search.
-  A separate row preserves the initial costs for traceback. The warm-up accepts 8 to 64 pair steps.
-  With `1`, Bento chooses 20, 16, 12 or 8 steps as `n` reaches 32, 36, 48 or 72. With `0` or
-  a nondefault pin length, Bento skips WAVA.
+* Set `SUSHI_ENCODER_PAIR1_WAVA=1` (32-pair default warm-up) or `8..64` for an explicit warm-up.
+  The wrap-around Viterbi algorithm scores candidates in FP32, stores FP16 path costs and retries
+  tiles that fail to close with a pinned pass. At `n = 48..80` (K3 through K5), W18 WAVA uses a
+  cached ~2 MiB circular 2D-grid sphere kernel (1 tile/TG, all-TG state, per-rate radius
+  `0.56..0.21`, every-step FP16 cost renormalization, and fast 128-step sphere scale probes)
+  unless `SUSHI_ENCODER_PAIR1_SPHERE=0` or a custom plan override is set. At `n = 32..46` (and
+  when sphere is off), dense W18 WAVA re-centers FP16 costs every 8 steps on the same lookup
+  table and batch thresholds as two-pass search. With `0` or a nondefault pin length, Bento skips WAVA.
 * Set `SUSHI_ENCODER_PAIR1_BEAM` to 16, 32, 64 or 128 to keep a limited set of paths. Beam
   takes precedence over WAVA. `SUSHI_ENCODER_PAIR1_BEAM_COLD` overrides the width through K2.5.
   At K3 and above, widths 16 and 32 share the dense lookup table. W18 keeps all 18 bits of each
@@ -121,12 +123,16 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 | `40..46` | `4, 256, 256` (table) | `vw = 4` across 4 tiles |
 | `48..64` | `4, 128, 0` (hash) | Hash directly without table reads |
 
-**FP-WAVA, indirect fallback, and BP4:**
-- FP-WAVA records non-closing tiles and their pins in a lane-wide list (global IDs for dense chunks, local IDs for
-  sphere chunks). In the same command buffer, `pair1_prep_fb_indirect` caps dispatch to available scratch and
-  `pair1_fb128` recovers that prefix; the host drains any overflow in bounded batches. A failed wait or recovery fails
-  the search permanently. Env overrides: `SUSHI_ENCODER_PAIR1_INDIRECT_FB=0` (host recovery),
-  `SUSHI_ENCODER_PAIR1_LANES=1` (single WAVA lane).
+**FP-WAVA, sphere pruning, indirect fallback, and BP4:**
+- FP-WAVA defaults to a 32-pair warm-up (`defaultPairWavaWarm = 32`) on both W16 and W18, re-centering dense
+  FP16 costs every 8 steps (`((step + roll) & 7) == 0`). On W16 `n = 48..64` (`K = 3.0..4.0`), Polar 24×24
+  sphere pruning runs 4 tiles/TG with zero TG barriers and every-step cost renormalization (`n = 48..62`
+  pull-SOA with `M = 8/10/14` for `k = 6/7/8`; `n = 64` scatter with `K = 2048`), plus matching 128-step
+  fast scale probes. Non-closing tiles and their pins are recorded in a lane-wide list (global IDs for dense
+  chunks, local IDs for sphere chunks). In the same command buffer, `pair1_prep_fb_indirect` caps dispatch to
+  available scratch and `pair1_fb128` recovers that prefix; the host drains any overflow in bounded batches.
+  A failed wait or recovery fails the search permanently. Env overrides: `SUSHI_ENCODER_PAIR1_INDIRECT_FB=0`
+  (host recovery), `SUSHI_ENCODER_PAIR1_LANES=1` (single WAVA lane).
 - With `SUSHI_ENCODER_PAIR1_FP16=1`, W16 `n24` can store 4-bit parents (BP4) on 1024-thread groups (`0..7` =
   predecessor, `8` = dead hop routed to pinned recovery). W18 keeps wide traceback and FP32 scoring. Re-centering fences
   device writes before replacing the preceding row, and traceback waits on the last stored row.
