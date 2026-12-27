@@ -106,13 +106,13 @@ pub fn testLoopCostPriors() !void {
 
     // TP2 and TP4 solo priors reflect resident M5 Ultra plain + draft latency without changing TP1.
     m.loop = null;
-    m.head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 256, 129280);
+    m.head_plan = try tp.SlicePlan.initWithVocab(0, 2, 2, 2304, 129280);
     const tp2_priors = soloCostPriors(&xfm).?;
     try std.testing.expectApproxEqAbs(@as(f32, 11.7), tp2_priors.plain_ms, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.2), tp2_priors.step_ms, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1.55), tp2_priors.draft_ms, 1e-6);
 
-    m.head_plan = try tp.SlicePlan.initWithVocab(0, 4, 4, 256, 129280);
+    m.head_plan = try tp.SlicePlan.initWithVocab(0, 4, 4, 2304, 129280);
     const tp4_priors = soloCostPriors(&xfm).?;
     try std.testing.expectApproxEqAbs(@as(f32, 11.5), tp4_priors.plain_ms, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.65), tp4_priors.step_ms, 1e-6);

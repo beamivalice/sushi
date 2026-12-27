@@ -774,6 +774,8 @@ test "qwen4 FollowerContract dispatches warm, prefill, verify, forward_rows, dro
 
     const fc = tp.FollowerContract.from(Qwen4Follower, &follower);
     try fc.on_warm(fc.ctx, true);
+    try t.expectEqual(@as(usize, 0), mock.warm_n);
+    try fc.on_warm(fc.ctx, false);
     try t.expectEqual(@as(usize, 1), mock.warm_n);
 
     const p_hdr = (tp.Header{ .rows = 3, .pos = 0 }).withReqId(42);

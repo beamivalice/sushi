@@ -2607,7 +2607,8 @@ test "qsa batched slots verify qL=2..4: one slots launch is byte-identical to pe
             }
             // The original dense KV differs from the quantized solo.
             if (tc.decline) {
-                wide_views[4].storage = .{ .borrowed = wide_views[4].densePair() };
+                const dense_pair = wide_views[4].densePair();
+                wide_views[4].storage = .{ .borrowed = dense_pair };
                 wide_solos[4] = (try qsaSparseAttn(s, wide_qs[4], &wide_views[4], wide_blocks[4], ratio, scale)) orelse return error.SlotsDeclined;
             }
             defer if (tc.decline) {

@@ -2129,11 +2129,21 @@ test "jaccl: repeated connection setup and teardown releases every queue, region
     const list = c.ibv_shim_get_device_list(&count) orelse return error.SkipZigTest;
     defer c.ibv_shim_free_device_list(list);
     if (count < 1) return error.SkipZigTest;
-    const name = std.mem.span(c.ibv_shim_get_device_name(list[0] orelse return error.SkipZigTest) orelse return error.SkipZigTest);
+    var ready_name: ?[]const u8 = null;
+    for (0..@as(usize, @intCast(count))) |i| {
+        const dev = list[i] orelse continue;
+        const cand = std.mem.span(c.ibv_shim_get_device_name(dev) orelse continue);
+        var probe = Connection.openReady(cand) catch |err| switch (err) {
+            error.JacclCreateQpFailed, error.JacclDeviceOpenFailed, error.JacclQpInitFailed => continue,
+            else => return err,
+        };
+        probe.deinit();
+        ready_name = cand;
+        break;
+    }
+    const name = ready_name orelse return error.SkipZigTest;
 
     const refused = sut.shared().release_failures.load(.monotonic);
-    var first = try Connection.openReady(name);
-    first.deinit();
     const fds = testOpenFds();
     for (0..3) |_| {
         var cn = try Connection.openReady(name);

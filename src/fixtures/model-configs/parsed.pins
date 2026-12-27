@@ -1326,6 +1326,7 @@ dsv41.image_token_id=129264
 dsv41.expert_dec=null
 dsv41.trunk_dec=null
 dsv41.rate_groups=1
+dsv41.expert_tile_order=.pack
 dsv41.spill_pools=true
 dsv41.comp_i8=false
 dsv41.comp_i8_group=16
