@@ -1012,6 +1012,11 @@ pub const qgdn = struct {
         \\    const bfloat sig = sushi_q4_sigmoid_bf16_exact(zv);
         \\    return swish ? (zv * sig) * normed : normed * sig;
         \\}
+        \\inline bfloat sushi_q4_add_silu_bf16(bfloat g, bfloat c) {
+        \\    #pragma clang fp contract(off)
+        \\    const bfloat act = c * sushi_q4_sigmoid_bf16_exact(c);
+        \\    return g + act;
+        \\}
         \\inline vec<bfloat, 4> sushi_q4_load_bf4(const device bfloat* p, bool aligned8) {
         \\    return aligned8 ? *(const device vec<bfloat, 4>*)p : vec<bfloat, 4>(p[0], p[1], p[2], p[3]);
         \\}
@@ -1295,10 +1300,10 @@ pub const qhc = struct {
         \\    if (FUSE_ACT_ADD != 0) {
         \\        const vec<bfloat, 4> g4 = sushi_q4_load_bf4(gv + out_row + c4_u, gv_al);
         \\        vec<bfloat, 4> res;
-        \\        res.x = g4.x + (c4v.x * sushi_q4_sigmoid_bf16_exact(c4v.x));
-        \\        res.y = g4.y + (c4v.y * sushi_q4_sigmoid_bf16_exact(c4v.y));
-        \\        res.z = g4.z + (c4v.z * sushi_q4_sigmoid_bf16_exact(c4v.z));
-        \\        res.w = g4.w + (c4v.w * sushi_q4_sigmoid_bf16_exact(c4v.w));
+        \\        res.x = sushi_q4_add_silu_bf16(g4.x, c4v.x);
+        \\        res.y = sushi_q4_add_silu_bf16(g4.y, c4v.y);
+        \\        res.z = sushi_q4_add_silu_bf16(g4.z, c4v.z);
+        \\        res.w = sushi_q4_add_silu_bf16(g4.w, c4v.w);
         \\        sushi_q4_store_bf4(out + out_row + c4_u, res, out_al);
         \\    } else {
         \\        sushi_q4_store_bf4(out + out_row + c4_u, c4v, out_al);
@@ -1316,7 +1321,7 @@ pub const qhc = struct {
         \\    }
         \\    const bfloat cv = bfloat(acc);
         \\    if (FUSE_ACT_ADD != 0) {
-        \\        out[out_row + cu] = gv[out_row + cu] + (cv * sushi_q4_sigmoid_bf16_exact(cv));
+        \\        out[out_row + cu] = sushi_q4_add_silu_bf16(gv[out_row + cu], cv);
         \\    } else {
         \\        out[out_row + cu] = cv;
         \\    }
