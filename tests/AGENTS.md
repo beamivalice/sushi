@@ -84,6 +84,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_doc_links.sh` | herm | Every `tests/<file>` path in docs, AGENTS.md, README, CONTRIBUTING, src, .github and this file exists; `docs/source-map.md` File column exists. |
 | `tests/test_no_local_paths.sh` | herm | No tracked file names a development machine's directories. |
 | `tests/test_private_cache.sh` | herm | No script boots a server on the real `~/.sushi/kv-cache`. |
+| `tests/test_air_equiv_gate.sh` | herm | The AIR gate finds the installed generator relative to its manifest from a different working directory. |
 | `tests/test_shell_guards.py` | herm | `tests/shell_guards.py` catches each pipefail early-exit reader form and passes near misses. |
 | `tests/test_gpu_lock.sh` | herm | `scripts/gpu-lock.sh`: acquire, wait, FIFO queue, dead holder/waiter freed, `run` releases on exit and SIGTERM. |
 | `tests/test_lint.sh` | herm | `scripts/lint/`: a red probe per rule, the allowlist, a stale entry, the real tree. Compile only. |
