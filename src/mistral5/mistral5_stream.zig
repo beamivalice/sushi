@@ -399,12 +399,19 @@ pub const Pair1SlotBank = struct {
 };
 
 fn remapPair1Wave(ids: []const u32, experts: []const LocalExpertId, mapping: []const i32, slots: u16, out: []u32) void {
+    _ = remapPair1WaveCount(ids, experts, mapping, slots, out);
+}
+
+fn remapPair1WaveCount(ids: []const u32, experts: []const LocalExpertId, mapping: []const i32, slots: u16, out: []u32) usize {
     var local: [512]CacheSlotId = @splat(.inactive);
     for (experts) |e| local[e.index()] = CacheSlotId.fromCacheMapping(mapping[e.index()]);
+    var matched: usize = 0;
     for (ids, out) |raw_e, *dst| {
         const slot: CacheSlotId = if (raw_e < mapping.len) local[raw_e] else .inactive;
+        if (slot != .inactive) matched += 1;
         dst.* = slot.toGpuU32(slots);
     }
+    return matched;
 }
 
 const SlotBank = union(LayoutKind) {
@@ -576,6 +583,74 @@ fn collectLocalHitsFirst(
     allow_sentinel: bool,
 ) !usize {
     return collectHitsFirstTyped(LocalExpertId, ids, num_experts, cached_mask, seen, out_unique, allow_sentinel);
+}
+
+/// Deduplicates routed expert IDs across multiple prefill chunks (`chunks[0..K]`) into `out_unique`
+/// with cached hits placed first and misses appended in deterministic first-seen order.
+pub fn collectGroupedHitsFirst(
+    chunks: []const []const u32,
+    num_experts: usize,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []u16,
+) !usize {
+    const n_exp = std.math.cast(u16, num_experts) orelse return error.ExpertOutOfRange;
+    return collectGroupedHitsFirstTyped(u16, chunks, n_exp, cached_mask, seen, out_unique, false);
+}
+
+fn collectLocalGroupedHitsFirst(
+    chunks: []const []const u32,
+    num_experts: u16,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []LocalExpertId,
+    allow_sentinel: bool,
+) !usize {
+    return collectGroupedHitsFirstTyped(LocalExpertId, chunks, num_experts, cached_mask, seen, out_unique, allow_sentinel);
+}
+
+fn collectGroupedHitsFirstTyped(
+    comptime OutT: type,
+    chunks: []const []const u32,
+    num_experts: u16,
+    cached_mask: []const bool,
+    seen: []bool,
+    out_unique: []OutT,
+    allow_sentinel: bool,
+) !usize {
+    const n_exp: usize = num_experts;
+    @memset(seen[0..n_exp], false);
+    var hits_n: usize = 0;
+    var misses_n: usize = 0;
+    for (chunks) |ids| {
+        for (ids) |raw_e| {
+            const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+            const e = local.index();
+            if (seen[e]) continue;
+            seen[e] = true;
+            if (cached_mask[e]) {
+                out_unique[hits_n] = if (OutT == LocalExpertId) local else local.asU16();
+                hits_n += 1;
+            } else {
+                misses_n += 1;
+            }
+        }
+    }
+    if (misses_n == 0) return hits_n;
+    var pos = hits_n;
+    for (chunks) |ids| {
+        for (ids) |raw_e| {
+            const local = (try LocalExpertId.decodeRoute(raw_e, num_experts, allow_sentinel)) orelse continue;
+            const e = local.index();
+            if (!seen[e]) continue;
+            seen[e] = false;
+            if (!cached_mask[e]) {
+                out_unique[pos] = if (OutT == LocalExpertId) local else local.asU16();
+                pos += 1;
+            }
+        }
+    }
+    return pos;
 }
 
 fn collectHitsFirstTyped(
@@ -1766,6 +1841,305 @@ pub const StreamEngine = struct {
         const pairs = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(inv_idx), 0));
         defer api.free(pairs);
         return mxfp4_nax.mixPairs(lossless.specs[5], pairs, local_weights);
+    }
+
+    pub const GroupedChunk = struct {
+        latent: Arr,
+        host_ids: []const u32,
+        weights: Arr,
+    };
+
+    fn evalActive(arrs: []const Arr) !void {
+        var batch: [16]Arr = undefined;
+        var n: usize = 0;
+        for (arrs) |a| {
+            if (a.ctx == null) continue;
+            batch[n] = a;
+            n += 1;
+            if (n == batch.len) {
+                try api.evalAll(&batch);
+                n = 0;
+            }
+        }
+        if (n > 0) try api.evalAll(batch[0..n]);
+    }
+
+    fn asyncEvalActive(arrs: []const Arr) !void {
+        var batch: [16]Arr = undefined;
+        var n: usize = 0;
+        for (arrs) |a| {
+            if (a.ctx == null) continue;
+            batch[n] = a;
+            n += 1;
+            if (n == batch.len) {
+                try api.asyncEval(&batch);
+                n = 0;
+            }
+        }
+        if (n > 0) try api.asyncEval(batch[0..n]);
+    }
+
+    /// Wave-major grouped routed latent execution across `chunks[0..K]` for one streamed MoE layer:
+    /// unions unique routed experts across all `K` chunks (cached hits first), runs the outer `lc.slots`
+    /// wave loop ONCE per layer, and reduces every wave immediately into per-chunk FP32 `out_sums[k]`
+    /// (`[len_k, latent_dim]`) prior to `mixNormRotated(..., topk=0)`. Uses zero extra slab RAM and
+    /// supports `.pair1`, `.ragged`, and `.dense`.
+    pub fn routedLatentGrouped(
+        self: *StreamEngine,
+        moe_idx: usize,
+        chunks: []const GroupedChunk,
+        clamp_scale: f32,
+        out_sums: []Arr,
+    ) !void {
+        if (moe_idx >= self.layers.len) return error.InvalidGeometry;
+        if (chunks.len == 0 or chunks.len != out_sums.len) return error.TensorShape;
+        @memset(out_sums, api.none);
+        errdefer freeAll(out_sums);
+
+        const lat_c: c_int = @intCast(self.latent_dim);
+        var topk: usize = 0;
+        var total_t: usize = 0;
+        var max_pairs: usize = 0;
+        for (chunks, 0..) |ch, ci| {
+            const l_dims = api.getShape(ch.latent);
+            const w_dims = api.getShape(ch.weights);
+            if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] != lat_c or api.dtype(ch.latent) != .bfloat16)
+                return error.TensorShape;
+            if (w_dims.len != 2 or w_dims[0] != l_dims[0] or w_dims[1] <= 0 or api.dtype(ch.weights) != .float32)
+                return error.TensorShape;
+            const t_k: usize = @intCast(l_dims[0]);
+            const tk: usize = @intCast(w_dims[1]);
+            if (ci == 0) topk = tk else if (tk != topk) return error.TensorShape;
+            const pairs_k = t_k * topk;
+            if (ch.host_ids.len != pairs_k) return error.TensorShape;
+            total_t += t_k;
+            max_pairs = @max(max_pairs, pairs_k);
+        }
+        const topk_i: c_int = @intCast(topk);
+        const lc = &self.layers[moe_idx];
+        self.fwd_rows = total_t;
+
+        const id_slices = try self.allocator.alloc([]const u32, chunks.len);
+        defer self.allocator.free(id_slices);
+        for (chunks, id_slices) |ch, *dst| dst.* = ch.host_ids;
+
+        var cached_mask: [512]bool = @splat(false);
+        var seen_mask: [512]bool = @splat(false);
+        var unique_buf: [512]LocalExpertId = undefined;
+        lc.cache.cachedMask(cached_mask[0..self.num_experts]);
+        const unique_count = try collectLocalGroupedHitsFirst(
+            id_slices,
+            self.num_experts,
+            cached_mask[0..self.num_experts],
+            seen_mask[0..self.num_experts],
+            unique_buf[0..self.num_experts],
+            false,
+        );
+        const unique = unique_buf[0..unique_count];
+
+        var hits: usize = 0;
+        while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
+        if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
+
+        const dense_nax_geom = self.layout == .dense and (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
+        const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
+
+        // Single-wave fast path: every unique expert across all K chunks fits in `lc.slots` at once.
+        if (!split and unique_count <= lc.slots and lc.slots >= topk) {
+            _ = try self.resolveAndFillWave(moe_idx, unique, false);
+            self.total_waves += 1;
+
+            const remapped_host = try self.allocator.alloc(u32, max_pairs);
+            defer self.allocator.free(remapped_host);
+            for (chunks, 0..) |ch, k| {
+                const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                const pairs_k = t_k * topk;
+                for (ch.host_ids, remapped_host[0..pairs_k]) |raw_e, *dst| {
+                    const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                    const slot = lc.slotOf(local);
+                    std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                    dst.* = slot.raw();
+                }
+                const remapped = try api.newData(remapped_host.ptr, &.{ @intCast(t_k), topk_i }, .uint32);
+                defer api.free(remapped);
+                const dense_use_nax = dense_nax_geom and mxfp4_nax.isAvailable(t_k);
+                out_sums[k] = try self.singleWavePartial(lc, ch.latent, remapped, ch.weights, clamp_scale, dense_use_nax);
+            }
+            return;
+        }
+
+        // Multi-wave PAIR1: outer wave loop runs ONCE across all K chunks, reducing directly into FP32 `out_sums[k]`.
+        if (lc.bank == .pair1) {
+            const ids_buf = try self.allocator.alloc(u32, max_pairs);
+            defer self.allocator.free(ids_buf);
+            var start: usize = 0;
+            while (start < unique.len) : (start += lc.slots) {
+                const wave = unique[start..@min(start + lc.slots, unique.len)];
+                _ = try self.resolveAndFillWave(moe_idx, wave, false);
+                self.total_waves += 1;
+
+                for (chunks, 0..) |ch, k| {
+                    const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                    const pairs_k = t_k * topk;
+                    const matched = remapPair1WaveCount(ch.host_ids, wave, lc.cache.expert_to_slot, lc.slots, ids_buf[0..pairs_k]);
+                    if (matched == 0) continue;
+                    const local = try api.newData(ids_buf.ptr, &.{ @intCast(t_k), topk_i }, .uint32);
+                    defer api.free(local);
+                    const values = try pair1_moe.forwardPair1Moe(ch.latent, local, ch.weights, lc.bank.pair1.asBank(), topk_i);
+                    defer api.free(values);
+                    const next = if (out_sums[k].ctx == null) try api.retain(values) else try api.binary(.add, out_sums[k], values);
+                    api.free(out_sums[k]);
+                    out_sums[k] = next;
+                }
+                // Retire ALL K chunks' slab readers before the next wave replaces slots and their prefixes.
+                if (start + lc.slots < unique.len) try evalActive(out_sums);
+            }
+            for (chunks, 0..) |ch, k| {
+                if (out_sums[k].ctx == null) {
+                    out_sums[k] = try api.zeros(&.{ api.getShape(ch.latent)[0], lat_c }, .float32);
+                }
+            }
+            return;
+        }
+
+        // Multi-wave `.ragged` / `.dense`: preserve `collectLocalGroupedHitsFirst` + split hit-wave,
+        // execute all K chunks inside each resident wave, and immediately reduce each wave into per-chunk
+        // FP32 `out_sums[k] [len_k, latent_dim]` so transient VRAM stays bounded (no cross-wave stacking).
+        const num_waves = (unique_count + lc.slots - 1) / lc.slots + @as(usize, @intFromBool(split));
+        const scratch = try self.allocator.alloc(u32, 3 * max_pairs);
+        defer self.allocator.free(scratch);
+        const gather_idx = scratch[0..max_pairs];
+        const wave_tokens = scratch[max_pairs .. 2 * max_pairs];
+        const wave_slots: []CacheSlotId = @ptrCast(scratch[2 * max_pairs ..]);
+
+        var any_dense_nax = false;
+        if (dense_nax_geom) {
+            for (chunks) |ch| {
+                if (mxfp4_nax.isAvailable(@intCast(api.getShape(ch.latent)[0]))) {
+                    any_dense_nax = true;
+                    break;
+                }
+            }
+        }
+        const dense_ones = if (any_dense_nax) blk: {
+            const ones = try self.allocator.alloc(f32, max_pairs);
+            defer self.allocator.free(ones);
+            @memset(ones, 1);
+            break :blk try api.newData(ones.ptr, &.{ @intCast(max_pairs), 1 }, .float32);
+        } else api.none;
+        defer api.free(dense_ones);
+
+        const zero_row = try api.zeros(&.{ 1, lat_c }, .float32);
+        defer api.free(zero_row);
+
+        const nax_rows: usize = @intCast(lossless.naxMinRows());
+        const has_nax = @import("sushi_device").current().has(.matrix_g17);
+        var in_wave: [512]bool = @splat(false);
+        var hit_wave_in_flight = false;
+        errdefer if (hit_wave_in_flight) {
+            api.synchronize(api.stream()) catch {};
+        };
+
+        for (0..num_waves) |w| {
+            const hit_wave = split and w == 0;
+            const block = if (split) w -| 1 else w;
+            const start = block * lc.slots;
+            const end = @min(start + lc.slots, unique_count);
+            const wave_experts = if (hit_wave) unique[0..hits] else if (split and w == 1) unique[hits..end] else unique[start..end];
+            // Resolve the whole first block together, pinning every in-flight hit during admission.
+            if (!hit_wave) _ = try self.resolveAndFillWave(moe_idx, unique[start..end], false);
+            self.total_waves += 1;
+
+            for (wave_experts) |e| in_wave[e.index()] = true;
+            defer for (wave_experts) |e| {
+                in_wave[e.index()] = false;
+            };
+
+            for (chunks, 0..) |ch, k| {
+                const t_k: usize = @intCast(api.getShape(ch.latent)[0]);
+                const pairs_k = t_k * topk;
+                var p_count: usize = 0;
+                for (ch.host_ids, 0..) |raw_e, pair_idx| {
+                    const local = (try LocalExpertId.decodeRoute(raw_e, self.num_experts, false)).?;
+                    if (!in_wave[local.index()]) {
+                        gather_idx[pair_idx] = std.math.maxInt(u32);
+                        continue;
+                    }
+                    const slot = lc.slotOf(local);
+                    std.debug.assert(slot != .inactive and lc.cache.ready[slot.index()]);
+                    wave_tokens[p_count] = @intCast(pair_idx / topk);
+                    wave_slots[p_count] = slot;
+                    gather_idx[pair_idx] = @intCast(p_count);
+                    p_count += 1;
+                }
+                if (p_count == 0) continue;
+
+                const dense_use_nax = dense_nax_geom and mxfp4_nax.isAvailable(t_k);
+                const dense_allow_mma = t_k >= @as(usize, @intCast(moe_mod.mma_min_rows));
+                const ragged_want_sorted = self.layout == .ragged and lossless.needsSort(t_k, pairs_k, nax_rows);
+                const pair_weights = if (dense_use_nax)
+                    try api.retain(dense_ones)
+                else if (self.layout == .ragged)
+                    try api.reshape(ch.weights, &.{ @intCast(pairs_k), 1 })
+                else
+                    api.none;
+                defer api.free(pair_weights);
+
+                const wave_pairs = try self.runWave(
+                    lc,
+                    ch.latent,
+                    wave_tokens[0..p_count],
+                    wave_slots[0..p_count],
+                    pair_weights,
+                    clamp_scale,
+                    dense_use_nax,
+                    dense_allow_mma,
+                    ragged_want_sorted,
+                    has_nax,
+                );
+                defer api.free(wave_pairs);
+
+                const wave_sum = blk: {
+                    if (p_count == pairs_k) {
+                        const idx_arr = try api.newData(gather_idx.ptr, &.{@intCast(pairs_k)}, .uint32);
+                        defer api.free(idx_arr);
+                        const gathered = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(wave_pairs), api.core_mod.of(idx_arr), 0));
+                        defer api.free(gathered);
+                        break :blk try mxfp4_nax.mixPairs(lossless.specs[5], gathered, ch.weights);
+                    }
+                    for (gather_idx[0..pairs_k]) |*gi| {
+                        if (gi.* == std.math.maxInt(u32)) gi.* = @intCast(p_count);
+                    }
+                    const stacked = try api.concat(&.{ wave_pairs, zero_row }, 0);
+                    defer api.free(stacked);
+                    const idx_arr = try api.newData(gather_idx.ptr, &.{@intCast(pairs_k)}, .uint32);
+                    defer api.free(idx_arr);
+                    const gathered = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(stacked), api.core_mod.of(idx_arr), 0));
+                    defer api.free(gathered);
+                    break :blk try mxfp4_nax.mixPairs(lossless.specs[5], gathered, ch.weights);
+                };
+                defer api.free(wave_sum);
+
+                const next = if (out_sums[k].ctx == null) try api.retain(wave_sum) else try api.binary(.add, out_sums[k], wave_sum);
+                api.free(out_sums[k]);
+                out_sums[k] = next;
+            }
+
+            if (hit_wave) {
+                try asyncEvalActive(out_sums);
+                hit_wave_in_flight = true;
+            } else if (w + 1 < num_waves) {
+                // Retire EVERY active chunk's readers (including hit_wave) before the next block can evict any slot.
+                try evalActive(out_sums);
+                hit_wave_in_flight = false;
+            }
+        }
+
+        for (chunks, 0..) |ch, k| {
+            if (out_sums[k].ctx == null) {
+                out_sums[k] = try api.zeros(&.{ api.getShape(ch.latent)[0], lat_c }, .float32);
+            }
+        }
     }
 
     // Only bias selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.

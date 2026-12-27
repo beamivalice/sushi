@@ -28,7 +28,7 @@ fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
 }
 
 const verify_max = types.verify_max;
-const prime_tail_max = 512;
+pub const prime_tail_max = 512;
 const Verify = state.Verify;
 const bytes = types.bytes;
 
@@ -557,6 +557,27 @@ fn warmMoeAndGdpPipelines(
             defer api.free(mixed);
             try api.evalAll(&.{mixed});
         }
+        // Warm unfused wide residual write (EXTRA=false/true) and read (DUAL=false/true) for wave-major macro prefill (`late_pipelines == 0`).
+        if (c.dim > 0 and c.dim <= @as(u32, @intCast(@import("mistral5_wide_res.zig").max_dim))) {
+            const wide = @import("mistral5_wide_res.zig");
+            const d_c: c_int = @intCast(c.dim);
+            const st = try api.zeros(&.{ 1, 3 * d_c }, .float32);
+            defer api.free(st);
+            const u = try api.zeros(&.{ 1, d_c }, .bfloat16);
+            defer api.free(u);
+            const lg = try api.zeros(&.{3}, .float32);
+            defer api.free(lg);
+            const nw = try api.zeros(&.{d_c}, .bfloat16);
+            defer api.free(nw);
+            const rd: wide.Read = .{ .logits = lg, .weight = nw, .eps = c.norm_eps };
+            try wide.writeWithForget(st, u, null, lg, lg, c.wide_res.max_forget);
+            try wide.writeWithForget(st, u, u, lg, lg, c.wide_res.max_forget);
+            const ro = try wide.wideResidualReadout(st, rd);
+            defer api.free(ro);
+            const rd_dual = try wide.read(st, rd, rd);
+            defer api.free(rd_dual);
+            try api.evalAll(&.{ st, ro, rd_dual });
+        }
     }
 
     // 2. PAIR1 STQ MoE: warm decode (m=1), NAX int8_single (m=decodeTokensG17+1), and WIN=16/32/128 buckets
@@ -1053,6 +1074,8 @@ pub const Model = struct {
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
+    macro_base_step: usize = 0,
+    macro_logged: bool = false,
     sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
     restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
 
@@ -1468,6 +1491,40 @@ pub const Model = struct {
         return self.forwardChunk(r, ids, null, .greedy_rows, 0, suppress);
     }
 
+    /// Primes MTP head KV for the tail `[first .. n)` of a macro prefill sub-chunk starting at
+    /// absolute position `base`, where `h_tail` holds `h[first -| 1 .. n]` (at most `prime_tail_max + 1`
+    /// rows) and `emb_tail` holds `emb[first .. n]` when `first < n` (at most `prime_tail_max` rows).
+    /// Bit-exact with `updateHistory` + `primeAt` without retaining full chunk embeddings across layers.
+    pub fn primeAtMacroTail(
+        self: *Model,
+        r: *Request,
+        base: usize,
+        n: usize,
+        first: usize,
+        emb_tail: Arr,
+        h_tail: Arr,
+    ) !void {
+        const h_start = first -| 1;
+        const h_rows = n - h_start;
+        if (r.mtp_enabled) {
+            const pos = (base + first) -| 1;
+            try r.clearMtpRows(base -| 1, pos);
+            if (n > first) {
+                const prev = if (n > 1) try rows(h_tail, 0, n - 1 - h_start) else api.none;
+                defer api.free(prev);
+                const joined = if (first == 0 and n > 1) try api.concat(&.{ r.hidden, prev }, 0) else api.none;
+                defer api.free(joined);
+                const history = if (first != 0) prev else if (n == 1) r.hidden else joined;
+                api.free(try mtp.prime(self, r, pos, emb_tail, history));
+            }
+        }
+        const last = try rows(h_tail, h_rows - 1, h_rows);
+        defer api.free(last);
+        const saved = if (api.core_mod.of(last).store.len == bytes(last)) try api.retain(last) else try api.copyOwned(last);
+        api.free(r.hidden);
+        r.hidden = saved;
+    }
+
     /// At target position i, head row i-1 consumes (token[i], target_hidden[i-1]).
     fn primeAt(self: *Model, r: *Request, base: usize, emb: Arr, h: Arr, n: usize, skip: usize, comptime predict: anytype) !void {
         if (r.mtp_enabled) {
@@ -1624,7 +1681,7 @@ pub const Model = struct {
     }
 };
 
-fn primeRest(ctx: *const trunk.ForwardCtx) usize {
+pub fn primeRest(ctx: *const trunk.ForwardCtx) usize {
     // A captured prefix can become the end of a later prompt.
     return if (ctx.holds_point) 0 else ctx.prefill_rest;
 }

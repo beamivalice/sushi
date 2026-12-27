@@ -639,6 +639,7 @@ MISTRAL5_FORWARD_FILES = {
     "src/mistral5/mistral5_attn.zig",
     "src/mistral5/mistral5_index.zig",
     "src/mistral5/mistral5_forward.zig",
+    "src/mistral5/mistral5_macro.zig",
     "src/mistral5/mistral5_shortlist.zig",
     "src/mistral5/mistral5_mtp.zig",
     "src/mistral5/mistral5_offload.zig",

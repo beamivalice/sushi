@@ -475,6 +475,11 @@ pub fn followLoop(xfm: Model) !void {
     return m5_tp.followLoop(xfm);
 }
 pub const forward = fwd_call.forwardTrunk;
+pub const macroPrefillChunkMax = fwd_call.macroPrefillChunkMax;
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !api.Arr {
+    try fwd_call.forwardMacroPrefillIds(xfm, ctx, ids);
+    return api.none;
+}
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
     return fwd_call.modelLmHead(try fwd_call.of(xfm), x);
 }
@@ -643,6 +648,9 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .warmup = warmup,
     .follow_loop = followLoop,
     .forward = forward,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
+    .macro_prefill_captures = true,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
