@@ -1793,7 +1793,8 @@ test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and dona
 test "mistral5 prefix: diskLayoutKey preserves cacheLayoutNamespace prefix under TP" {
     const t = std.testing;
     const a = t.allocator;
-    const m5c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    var m5c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    m5c.applyRuntimeFlags(true);
     var cfg: @import("../model.zig").ModelConfig = .{
         .model_type = "mistral5",
         .stream_mtp_head = true,

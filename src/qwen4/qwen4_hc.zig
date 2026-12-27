@@ -2743,8 +2743,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     }
     // This chunk's PLE rows are in `pk`; warm the next chunk's rows while the rest of this chunk's
     // layers run on the GPU. Launched here (not in prefill_job) so this chunk's gather cannot steal it.
-    if (prev_len > 0 and ctx.ahead_ids.len > 0 and !ctx.ple_ahead_warmed) {
-        ctx.ple_ahead_warmed = true;
+    if (prev_len > 0 and ctx.ahead_ids.len > 0 and !ctx.ahead_ids_warmed) {
+        ctx.ahead_ids_warmed = true;
         const ahead_u: []const u32 = @ptrCast(ctx.ahead_ids);
         warmPrefillPle(self, next_ctx[0..prev_len], ahead_u);
     }

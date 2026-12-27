@@ -6432,12 +6432,17 @@ test "engram: wide sorted-offset coalescing and work-stealing match uncoalesced 
     disk_t.pool = pool;
     ram_t.pool = pool;
 
-    // Wide unsorted batch (> WIDE_READ_ROWS) with repeats, boundaries, and >= 4 * STEAL_CHUNK * 2 rows.
+    // Wide unsorted batch with > WIDE_READ_ROWS unique rows (so dedup stays above WIDE_READ_ROWS
+    // and engages coalescing), repeats, boundaries, and >= 4 * STEAL_CHUNK * 2 rows.
+    const unique_target: usize = WIDE_READ_ROWS + 512;
     const n: usize = WIDE_READ_ROWS + 1024;
     const ids = try a.alloc(u32, n);
     defer a.free(ids);
     var prng = std.Random.DefaultPrng.init(0x5eed_cafe);
-    for (ids) |*id| id.* = prng.random().uintLessThan(u32, rows);
+    const rand = prng.random();
+    for (0..unique_target) |i| ids[i] = @intCast(i);
+    for (unique_target..n) |i| ids[i] = rand.uintLessThan(u32, @intCast(unique_target));
+    rand.shuffle(u32, ids);
     ids[0] = rows - 1;
     ids[1] = 0;
     ids[2] = rows - 1;

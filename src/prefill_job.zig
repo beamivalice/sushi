@@ -913,8 +913,8 @@ pub const PrefillJob = struct {
         else
             self.prompt_ids.len;
         ctx.ahead_ids = self.ids_i32[end..ahead_end];
-        ctx.ple_ahead_warmed = false;
-        defer ctx.ple_ahead_warmed = false;
+        ctx.ahead_ids_warmed = false;
+        defer ctx.ahead_ids_warmed = false;
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
             ctx.prefill_rest = self.prompt_ids.len - end;

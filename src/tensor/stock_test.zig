@@ -2282,7 +2282,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             // (a) Part B `_lane` (FC_I34 = 0)
             {
                 const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ 16 * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
                 try cfg.addOutput(&.{ 16, 16 }, .float16);
@@ -2308,7 +2308,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             // (b) Part B `_one` (FC_I34 = 1): 1 row × 2 output tiles (32 cols)
             if (run_all_modes) {
                 const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_one", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
                 try cfg.addOutput(&.{ 1, 32 }, .float16);
@@ -2335,7 +2335,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             // (c) Part B `_shared_rows` for S_SHARED_ROWS=2, 3, and 4
             if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 }, .{ .sr = 4, .by = 2 } }) |sr| {
                 const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_shared_rows", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ sr.by * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                 try cfg.addOutput(&.{ 1, 16 }, .float16);
                 try cfg.addOutput(&.{ 6, 16 }, .float16);
@@ -2368,7 +2368,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const s_rows_list: []const i32 = if (run_all_modes) &.{ 11, 16 } else &.{11};
                 for (unrs) |unr| for (s_rows_list) |s_rows| {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                    const def = try kernel_mod.Def.create(kn, fz_smat_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_smat_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
                     try cfg.addOutput(&.{ s_rows, 128 }, .float32);
@@ -2413,7 +2413,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
                 for (unrs) |unr| {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_snax", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
                     try cfg.addOutput(&.{ 16, 128 }, .float32);
@@ -2608,7 +2608,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 // (f.1) Simultaneous `fz_down` (SIMD): Part A [16,16] f16 + Part B [16,16] f16
                 {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
-                    const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (16 + 16) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float16);
                     try cfg.addOutput(&.{ 16, 16 }, .float16);
@@ -2634,7 +2634,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 // (f.2) Simultaneous `fz_pair` (SIMD): Part A gate+up (split along z, different rates via FC_I46/FC_I47) + Part B gate+up
                 {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
-                    const def = try kernel_mod.Def.create(kn, fz_pair_in_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_pair_in_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (32 + 32) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
@@ -2675,7 +2675,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     const tr_bg_nax = try core.fromHost(std.mem.sliceAsBytes(bg_nax_slice), .uint16, &.{ 8, 8, @as(c_int, @intCast(cc.b_n)) });
                     defer core.release(tr_bg_nax);
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{d}x0_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g });
-                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names, &.{ "y", "s_y" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (16 + 1) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float16);
                     try cfg.addOutput(&.{ 16, 128 }, .float32);
@@ -2730,7 +2730,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     defer core.release(tr_bu_nax);
                     const fz_pair_snax_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "hgrid_raw" };
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
-                    const def = try kernel_mod.Def.create(kn, fz_pair_snax_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_pair_snax_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "meta_shape", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (32 + 2) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
                     try cfg.addOutput(&.{ 16, 16 }, .float32);
@@ -2896,7 +2896,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             const m_t = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ n_g, n_u, n_g, 0, 0, 0, 0, 0 }), .uint32, &.{8});
             defer core.release(m_t);
 
-            const rg_def = try kernel_mod.Def.create("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
+            const rg_def = try kernel_mod.Def.create("sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_tm", &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "meta_shape", "", true, false);
             var rg_cfg: kernel_mod.Config = .{ .grid = .{ 128, 2, 4 }, .group = .{ 128, 1, 1 } };
             try rg_cfg.addOutput(&.{ 4, 32 }, .float32);
             try rg_cfg.addOutput(&.{ 4, 32 }, .float32);
@@ -2945,7 +2945,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 "sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm",
                 &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "s_ig", "s_iu", "s_svhg", "s_svhu", "s_suhd", "s_slots", "hgrid_raw" },
                 &.{ "prepared", "s_prepared" },
-                "",
+                "svhg_shape s_svhg_shape",
                 "",
                 true,
                 false,
@@ -2988,7 +2988,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 "sushi_trellis_fz_prep_snax",
                 &.{ "x", "suhg", "suhu", "slots", "s_x", "s_suhg", "s_suhu", "s_slots", "hgrid_raw" },
                 &.{ "prep", "s_yg", "s_yu" },
-                "",
+                "suhg_shape",
                 "",
                 true,
                 false,
@@ -9931,7 +9931,8 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
     };
 
     // 1. Single-rate `pair_gemv_prepared_grouped_g2` across OTPT={1,2} and m={1,2}.
-    const sr_def = try kernel_mod.Def.create("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
+    const sr_def_g13 = try kernel_mod.Def.create("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
+    const sr_def_g17 = try kernel_mod.Def.create("sushi_trellis_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
     for ([_]c_int{ 1, 2 }) |otpt| {
         const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
         for ([_]struct { nslots: c_int, prep: *Tensor, slots: *Tensor }{
@@ -9963,7 +9964,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                 try testing.expect(have.contains(res.fnName()));
                 try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
                 if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                try kernel_mod.launch(sr_def, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g13);
+                try kernel_mod.launch(sr_def_g13, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g13);
             }
             defer core.release(outs_g13[0]);
             defer core.release(outs_g13[1]);
@@ -9975,7 +9976,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                 try testing.expect(have.contains(res.fnName()));
                 try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
                 if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                try kernel_mod.launch(sr_def, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g17);
+                try kernel_mod.launch(sr_def_g17, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g17);
             }
             defer core.release(outs_g17[0]);
             defer core.release(outs_g17[1]);
@@ -9994,11 +9995,13 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
         const tm_s = if (tile_major) "_tm" else "";
         var rg_nbuf: [128]u8 = undefined;
         const rg_name = try std.fmt.bufPrint(&rg_nbuf, "sushi_trellis_rg_pair_prepared_pair1_w16_g2_40x56_64x40{s}", .{tm_s});
-        const rg_def = try kernel_mod.Def.create(rg_name, &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
+        const rg_def_g13 = try kernel_mod.Def.create(rg_name, &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "meta_shape", "", true, false);
+        const rg_def_g17 = try kernel_mod.Def.create(rg_name, &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "meta_shape", "", true, false);
 
         var fz_nbuf: [160]u8 = undefined;
         const fz_name = try std.fmt.bufPrint(&fz_nbuf, "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_40x56_64x40_g2_shared_rows{s}", .{tm_s});
-        const fz_def = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots", "hgrid_raw" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
+        const fz_def_g13 = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots", "hgrid_raw" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "meta_shape", "", true, false);
+        const fz_def_g17 = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots", "hgrid_raw" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "meta_shape", "", true, false);
 
         for ([_]c_int{ 1, 2 }) |otpt| {
             const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
@@ -10032,7 +10035,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try kernel_mod.launch(rg_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g13);
+                        try kernel_mod.launch(rg_def_g13, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g13);
                     }
                     defer core.release(outs_g13[0]);
                     defer core.release(outs_g13[1]);
@@ -10044,7 +10047,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try kernel_mod.launch(rg_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g17);
+                        try kernel_mod.launch(rg_def_g17, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g17);
                     }
                     defer core.release(outs_g17[0]);
                     defer core.release(outs_g17[1]);
@@ -10103,7 +10106,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try route_mod.launchHorizontal(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g13);
+                        try route_mod.launchHorizontal(fz_def_g13, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g13);
                     }
                     defer for (outs_g13) |o| core.release(o);
                     {
@@ -10114,7 +10117,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try route_mod.launchHorizontal(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g17);
+                        try route_mod.launchHorizontal(fz_def_g17, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g17);
                     }
                     defer for (outs_g17) |o| core.release(o);
 

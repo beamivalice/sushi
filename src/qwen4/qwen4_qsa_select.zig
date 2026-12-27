@@ -1648,6 +1648,7 @@ pub const QsaPoolTestTrunk = struct {
     freqs: mlx.mlx_array,
 
     pub fn init(self: *QsaPoolTestTrunk, s: mlx.mlx_stream, yarn: bool) !void {
+        self.t = @import("../test_support.zig").testTrunk("qwen4_exp");
         const t = &self.t;
         t.s = s;
         t.allocator = testing.allocator;

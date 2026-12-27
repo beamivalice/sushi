@@ -1306,6 +1306,27 @@ pub fn Rounds(comptime A: type) type {
 
 const testing = std.testing;
 
+fn stubGenerator() Generator {
+    return .{
+        .xfm = undefined,
+        .ctx = undefined,
+        .tok = undefined,
+        .next_token_id = 0,
+        .step = 0,
+        .max_tokens = 128,
+        .sampling = .{},
+        .prompt_tokens = 0,
+        .completion_tokens = 0,
+        .finish_reason = "",
+        .done = false,
+        .eos_token_ids = &.{},
+        .generated_ids = .empty,
+        .timeout_ns = 0,
+        .timer = undefined,
+        .opts = .{},
+    };
+}
+
 test "epoch-move suppression: drafter_round skips timing updates on epoch_moved across measuredRound, pipelined plain, and commitVerdict" {
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
@@ -1371,7 +1392,7 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
     defer cache.deinit();
     var moe_off: usize = 64;
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     gen.timer = io_util.Stopwatch.init(testing.io);
@@ -1512,7 +1533,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.tok = &empty_tok;
     gen.drafter_copy = true;
@@ -1620,7 +1641,7 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
     var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.tok = &empty_tok;
     gen.drafter_copy = true;
@@ -1749,7 +1770,7 @@ test "drafter_round: extendStage on pruned wide block isolates calib and clamps 
     var moe_off: usize = 0;
 
     var prompt = [_]u32{ 1, 2, 3, 4, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     gen.tok = &empty_tok;
@@ -1893,7 +1914,7 @@ test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-d
     defer cache.deinit();
     var moe_off: usize = 0;
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     gen.timer = io_util.Stopwatch.init(testing.io);
@@ -2110,7 +2131,7 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
 
     const initGen = struct {
         fn run(xfm: *Trunk, cache: *@import("trunk.zig").KVCache, moe_off: *usize) Generator {
-            var gen: Generator = undefined;
+            var gen = stubGenerator();
             gen.xfm = xfm;
             gen.ctx = .{ .cache = cache, .moe_seq_offset = moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
             gen.timer = io_util.Stopwatch.init(testing.io);
@@ -2240,7 +2261,7 @@ test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted,
     };
     const R = Rounds(StubA);
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
     gen.step = 0;
@@ -2524,7 +2545,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
     defer cache.deinit();
     var moe_off: usize = 0;
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .argmax_only = true, .allow_suppress = true };
     gen.timer = io_util.Stopwatch.init(testing.io);
@@ -2747,7 +2768,7 @@ test "drafter_round: blind-zone assist extends agreeing d1 and replaces uncertai
     var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.tok = &empty_tok;
     gen.drafter_copy = true;
@@ -2919,7 +2940,7 @@ test "drafter_round: blind-zone bridge extends rows=2 and rows=3 only past draft
     var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.tok = &empty_tok;
     gen.drafter_copy = true;
@@ -3110,7 +3131,7 @@ test "drafter_round: measuredRound blind-zone assist isolates calibration and up
             tok_p: *@import("text_chat.zig").tokenizer.Tokenizer,
             prompt_ids: []u32,
         ) !Generator {
-            var gen: Generator = undefined;
+            var gen = stubGenerator();
             gen.xfm = xfm_p;
             gen.ctx = .{ .cache = cache_p, .moe_seq_offset = moe_p, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
             gen.tok = tok_p;
@@ -3348,7 +3369,7 @@ test "drafter_round: blind-zone assist and bridge clamp to narrowVerifyMax while
     var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(testing.allocator);
     defer empty_tok.deinit();
     var xfm = @import("test_support.zig").testTrunk("");
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.tok = &empty_tok;
     gen.drafter_copy = true;
@@ -3516,7 +3537,7 @@ test "drafter_round: measuredRound stochastic rejection accepts 100% when Q == P
     defer cache.deinit();
     var moe_off: usize = 64;
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     gen.timer = io_util.Stopwatch.init(testing.io);
@@ -3690,7 +3711,7 @@ test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
     const R = Rounds(DummyAdapter);
     const eos = [_]u32{2};
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
     gen.eos_token_ids = &eos;
@@ -3772,7 +3793,7 @@ test "splithunt repro: drafter_round commitVerdict misses consecutive_pad reset"
     const R = Rounds(DummyAdapter);
     const eos = [_]u32{2};
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
     gen.eos_token_ids = &eos;
@@ -3856,7 +3877,7 @@ test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdic
     const R = Rounds(DummyAdapter);
     const eos = [_]u32{2};
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.generated_ids = .empty;
     defer gen.generated_ids.deinit(testing.allocator);
     gen.eos_token_ids = &eos;
@@ -3943,7 +3964,7 @@ test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits a
     const mask = try sampler.buildSuppressMask(&.{0}, 0, 8, s);
     defer _ = mlx.mlx_array_free(mask);
 
-    var gen: Generator = undefined;
+    var gen = stubGenerator();
     gen.xfm = &xfm;
     gen.sampling = .{
         .temperature = 0.8,

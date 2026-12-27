@@ -1595,6 +1595,7 @@ test "cooler_warm: warmImageNeeded and warmSpliceNeeded resolve TP2 via ibv_devi
         .model_type = "hy_v4_flash",
         .vocab_size = 128000,
         .has_vision = true,
+        .keeps_tower = true,
         .image_token_id = 100,
         .mrope_section = .{ 16, 24, 24 },
     };

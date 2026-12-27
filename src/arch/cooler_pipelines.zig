@@ -2525,7 +2525,7 @@ test "cooler_pipelines: KernelEnv EnumArray and getEnv resolve canonical-over-le
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
 
-    try t.expectEqual(@as(usize, 18), std.enums.values(KernelEnv).len);
+    try t.expectEqual(@as(usize, 19), std.enums.values(KernelEnv).len);
     inline for (std.enums.values(KernelEnv)) |k| {
         try t.expect(std.mem.span(recipe_env.get(k).canonical).len > 0);
     }
