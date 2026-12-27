@@ -909,8 +909,8 @@ test "request_ingress.admitAndArm auto-clamps ThinkBound for forced tool_choice 
     try cc.compile();
     defer cc.dropCompiled();
 
-    var dummy_handle: u8 = 0;
-    lm.handle = @ptrCast(&dummy_handle);
+    var dummy_trunk: trunk.Trunk = undefined;
+    lm.handle = .{ .tag = std.enums.values(@import("arch/meta.zig").Tag)[0], .ptr = &dummy_trunk };
     lm.chat_config = &cc;
     defer {
         lm.handle = null;
