@@ -133,6 +133,10 @@ const BodyResult = union(enum) { ok: []const u8, unauthorized, failed };
 
 fn getBody(arena: Allocator, io: std.Io, url: []const u8) ?[]const u8 {
     const token = resolveHfToken(arena, io, HfEnv.fromProcess()) catch null;
+    return getBodyWithFallback(arena, io, url, token);
+}
+
+fn getBodyWithFallback(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) ?[]const u8 {
     return switch (getBodyWithTokenResult(arena, io, url, token)) {
         .ok => |body| body,
         // If an expired/invalid HF token gets HTTP 401, retry once anonymously so public pack checks still succeed.
@@ -1025,12 +1029,15 @@ test "issue #1601: pack update retries anonymously when HF token gets HTTP 401 o
     const Stub = struct {
         s: *std.Io.net.Server,
         io_ctx: std.Io,
+        stop: std.atomic.Value(bool) = .init(false),
         hits: std.atomic.Value(u32) = .init(0),
+        anon_hits: std.atomic.Value(u32) = .init(0),
 
         fn run(self: *@This()) void {
-            for (0..2) |_| {
+            while (!self.stop.load(.acquire)) {
                 var stream = self.s.accept(self.io_ctx) catch break;
                 defer stream.close(self.io_ctx);
+                if (self.stop.load(.acquire)) break;
                 var rbuf: [2048]u8 = undefined;
                 var reader = stream.reader(self.io_ctx, &rbuf);
                 var req_buf: [2048]u8 = undefined;
@@ -1042,11 +1049,19 @@ test "issue #1601: pack update retries anonymously when HF token gets HTTP 401 o
                     len += take;
                     if (line.len == 0 or (line.len == 1 and line[0] == '\r')) break;
                 }
+                if (len == 0) continue;
                 _ = self.hits.fetchAdd(1, .monotonic);
                 const req = req_buf[0..len];
                 const has_auth = std.mem.indexOf(u8, req, "Bearer expired-tok") != null;
-                const resp: []const u8 = if (has_auth)
+                const has_any_auth = std.mem.indexOf(u8, req, "Authorization:") != null or
+                    std.mem.indexOf(u8, req, "authorization:") != null;
+                if (!has_any_auth) _ = self.anon_hits.fetchAdd(1, .monotonic);
+                const resp: []const u8 = if (std.mem.indexOf(u8, req, "/redir-start") != null)
+                    "HTTP/1.1 302 Found\r\nLocation: /beamster/Pub/resolve/main/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (has_auth)
                     "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (std.mem.indexOf(u8, req, "/beamster/Priv/") != null)
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"pack_revision\":{\"id\":1}}";
                 var wbuf: [256]u8 = undefined;
@@ -1059,12 +1074,26 @@ test "issue #1601: pack update retries anonymously when HF token gets HTTP 401 o
 
     var stub: Stub = .{ .s = &server, .io_ctx = io };
     const th = try std.Thread.spawn(.{}, Stub.run, .{&stub});
-    defer th.join();
+    defer {
+        stub.stop.store(true, .release);
+        const wake = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        th.join();
+    }
 
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Pub/resolve/main/config.json", .{port});
-    const r1 = getBodyWithTokenResult(a, io, url, "expired-tok");
-    try testing.expectEqual(BodyResult.unauthorized, r1);
-    const r2 = getBodyWithTokenResult(a, io, url, null);
-    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":1}}", r2.ok);
+    // 1. Direct 401 with expired token -> automatic anonymous retry succeeds on public repo without Authorization header.
+    const pub_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Pub/resolve/main/config.json", .{port});
+    const got_pub = getBodyWithFallback(a, io, pub_url, "expired-tok") orelse return error.TestExpectedBody;
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":1}}", got_pub);
     try testing.expectEqual(@as(u32, 2), stub.hits.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), stub.anon_hits.load(.monotonic));
+
+    // 2. Same-origin 302 -> 401 with expired token -> automatic anonymous retry succeeds.
+    const redir_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-start", .{port});
+    const got_redir = getBodyWithFallback(a, io, redir_url, "expired-tok") orelse return error.TestExpectedBody;
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":1}}", got_redir);
+
+    // 3. Private repo (401 auth -> 403 anon) returns null cleanly.
+    const priv_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Priv/resolve/main/config.json", .{port});
+    try testing.expectEqual(@as(?[]const u8, null), getBodyWithFallback(a, io, priv_url, "expired-tok"));
 }

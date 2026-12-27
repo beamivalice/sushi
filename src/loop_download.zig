@@ -347,12 +347,35 @@ const RemoteManifest = struct {
 };
 
 /// Fetches ONLY the lightweight `< 2 KB` remote manifest JSON + `X-Repo-Commit` header from Hugging Face.
+/// Retries anonymously once if an expired/invalid HF token receives HTTP 401 on a public loop adapter repo.
 fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, entry: *const loop_spec.CatalogEntry) !RemoteManifest {
+    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
+    defer auth.deinit(allocator, io);
+
+    const url = try hf_pull.hfUrl(allocator, endpoint(), "/{s}/raw/main/{s}", .{ entry.repo, entry.manifest_remote_path });
+    defer allocator.free(url);
+
+    var first_status: ?u16 = null;
+    return fetchRemoteManifestOnce(allocator, io, catalog_idx, url, entry, auth, &first_status) catch |err| {
+        if (err == error.ShuttingDown or auth.arg == null or first_status != 401) return err;
+        var retry_status: ?u16 = null;
+        return fetchRemoteManifestOnce(allocator, io, catalog_idx, url, entry, .{}, &retry_status);
+    };
+}
+
+fn fetchRemoteManifestOnce(
+    allocator: Allocator,
+    io: std.Io,
+    catalog_idx: usize,
+    url: []const u8,
+    entry: *const loop_spec.CatalogEntry,
+    auth: HfAuth,
+    status_out: *?u16,
+) !RemoteManifest {
     const tmp_dir = tmpDir();
     var body_tmp = try createUniqueTempFile(allocator, io, tmp_dir, "sushi-loop-chk", ".json");
-    var body_open = true;
+    body_tmp.file.close(io);
     defer {
-        if (body_open) body_tmp.file.close(io);
         std.Io.Dir.cwd().deleteFile(io, body_tmp.path) catch {};
         allocator.free(body_tmp.path);
     }
@@ -362,21 +385,25 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
         std.Io.Dir.cwd().deleteFile(io, hdr_tmp.path) catch {};
         allocator.free(hdr_tmp.path);
     }
+    var status_tmp = try createUniqueTempFile(allocator, io, tmp_dir, "sushi-loop-chk-st", ".txt");
+    var status_open = true;
+    defer {
+        if (status_open) status_tmp.file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, status_tmp.path) catch {};
+        allocator.free(status_tmp.path);
+    }
 
-    var auth = HfAuth.initProcess(allocator, io) catch return error.FetchFailed;
-    defer auth.deinit(allocator, io);
-
-    const url = try hf_pull.hfUrl(allocator, endpoint(), "/{s}/raw/main/{s}", .{ entry.repo, entry.manifest_remote_path });
-    defer allocator.free(url);
-
+    // Omit `-f` so HTTP/2 401/404 responses still report their status cleanly via `-w "%{http_code}"` / `-D`.
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
-        "curl",              "-sfL",
+        "curl",              "-sL",
         "--connect-timeout", "3",
         "--max-time",        "8",
         "--max-filesize",    "262144",
         "-D",                hdr_tmp.path,
+        "-w",                "%{http_code}",
+        "-o",                body_tmp.path,
     });
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
     try argv.append(allocator, url);
@@ -390,11 +417,11 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
-        .stdout = .{ .file = body_tmp.file },
+        .stdout = .{ .file = status_tmp.file },
         .stderr = .ignore,
     }) catch return error.FetchFailed;
-    body_tmp.file.close(io);
-    body_open = false;
+    status_tmp.file.close(io);
+    status_open = false;
     const pid = child.id.?;
     const stop_now = blk: {
         lock();
@@ -414,15 +441,22 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, ent
         manifest_pids[catalog_idx] = null;
     }
     const term = child.wait(io) catch return error.FetchFailed;
+
+    var status_buf: [64]u8 = undefined;
+    const status_raw = readFileHead(io, status_tmp.path, &status_buf);
+    const hdrs = std.Io.Dir.cwd().readFileAlloc(io, hdr_tmp.path, allocator, .limited(64 * 1024)) catch "";
+    defer if (hdrs.len > 0) allocator.free(hdrs);
+    const http_status = resolveHttpStatus(status_raw, hdrs);
+    status_out.* = http_status;
+
     switch (term) {
         .exited => |code| if (code != 0) return error.FetchFailed,
         else => return error.FetchFailed,
     }
+    if (http_status != 200) return error.FetchFailed;
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, body_tmp.path, allocator, .limited(max_remote_manifest_bytes)) catch return error.FetchFailed;
     defer allocator.free(raw);
-    const hdrs = std.Io.Dir.cwd().readFileAlloc(io, hdr_tmp.path, allocator, .limited(64 * 1024)) catch "";
-    defer if (hdrs.len > 0) allocator.free(hdrs);
 
     var id = loop_spec.manifestIdentityFromJson(allocator, entry.format, raw, null, null, entry) orelse return error.InvalidManifest;
     const rev: ?[]u8 = if (loop_spec.parseRepoCommitHeader(hdrs)) |r| try allocator.dupe(u8, r) else null;
@@ -937,7 +971,12 @@ fn parseLastHttpStatus(hdrs: []const u8) ?u16 {
         const rest = std.mem.trimStart(u8, line[sp + 1 ..], " \t");
         if (rest.len < 3) continue;
         if (rest.len > 3 and rest[3] != ' ' and rest[3] != '\t') continue;
-        if (parseHttpCode3(rest[0..3])) |code| last = code;
+        if (parseHttpCode3(rest[0..3])) |code| {
+            const reason = std.mem.trim(u8, rest[3..], " \t");
+            if (code == 200 and (std.ascii.eqlIgnoreCase(reason, "Connection established") or
+                std.ascii.eqlIgnoreCase(reason, "Tunnel established"))) continue;
+            last = code;
+        }
     }
     return last;
 }
@@ -971,12 +1010,13 @@ fn downloadOneFile(
     dest_path: []const u8,
     capture_commit: bool,
     allow_not_found: bool,
+    anon_fallback: *bool,
     detail: ?*FailDetail,
 ) !DownloadedFile {
-    var auth = HfAuth.initProcess(allocator, io) catch |err| {
+    var auth = if (!anon_fallback.*) HfAuth.initProcess(allocator, io) catch |err| {
         if (detail) |d| d.set("HF auth: {s}", .{@errorName(err)});
         return error.DownloadFailed;
-    };
+    } else HfAuth{};
     defer auth.deinit(allocator, io);
 
     var first_status: ?u16 = null;
@@ -988,6 +1028,8 @@ fn downloadOneFile(
         var retry_status: ?u16 = null;
         if (detail) |d| d.len = 0;
         if (downloadOneAttempt(allocator, io, job, staged_dir, url, dest_path, capture_commit, allow_not_found, .{}, &retry_status, detail)) |dl| {
+            anon_fallback.* = true;
+            log.warn("[loop-download] {s}: Hugging Face token rejected (HTTP 401); retrying anonymously — run `hf auth login` or unset HF_TOKEN\n", .{job.model_id});
             return dl;
         } else |retry_err| {
             if (retry_err == error.Cancelled) return error.Cancelled;
@@ -1046,7 +1088,7 @@ fn downloadOneAttempt(
         std.Io.Dir.cwd().deleteFile(io, hp) catch {};
         allocator.free(hp);
     };
-    if (capture_commit or allow_not_found) {
+    if (capture_commit or allow_not_found or auth.arg != null) {
         var hdr_tmp = createUniqueTempFile(allocator, io, staged_dir, ".curl-hdr", ".hdr") catch |err| {
             if (detail) |d| d.set("create header temp file: {s}", .{@errorName(err)});
             return error.DownloadFailed;
@@ -1235,6 +1277,7 @@ fn workerRun(io: std.Io, job: *Job) void {
     defer if (revision) |r| gpa.free(r);
 
     const base = endpoint();
+    var anon_fallback = false;
     for (job.entry.files) |f| {
         if (job.cancel.load(.monotonic)) {
             failJob(job, "loop adapter download was cancelled");
@@ -1258,7 +1301,7 @@ fn workerRun(io: std.Io, job: *Job) void {
 
         const capture_commit = revision == null and std.mem.eql(u8, f.remote_path, job.entry.manifest_remote_path);
         var fail_detail: FailDetail = .{};
-        const dl = downloadOneFile(gpa, io, job, staged_dir, url, dest_path, capture_commit, f.optional, &fail_detail) catch |err| {
+        const dl = downloadOneFile(gpa, io, job, staged_dir, url, dest_path, capture_commit, f.optional, &anon_fallback, &fail_detail) catch |err| {
             if (err == error.NotFound and f.optional) {
                 log.debug("[loop-download] {s}: optional file {s} absent (HTTP 404), skipping\n", .{ job.model_id, f.remote_path });
                 lock();
@@ -2627,5 +2670,181 @@ test "loop_download: optional folded_trunk 404 skips cleanly (including redirect
         defer st.deinit(a);
         try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
         try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "cancelled") != null);
+    }
+}
+
+test "issue #1601: loop download and upstream manifest check retry anonymously on HTTP 401 (preserving optional 404 skip) and surface HTTP 401 on private repo" {
+    const entry = loop_catalog.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    const a = testing.allocator;
+    const io = testing.io;
+
+    const hdr = "{}";
+    const body = "weights-1601-test";
+    const st_valid = try a.alloc(u8, 8 + hdr.len + body.len);
+    defer a.free(st_valid);
+    std.mem.writeInt(u64, st_valid[0..8], hdr.len, .little);
+    @memcpy(st_valid[8 .. 8 + hdr.len], hdr);
+    @memcpy(st_valid[8 + hdr.len ..], body);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st_valid, &digest, .{});
+    const sha_valid = std.fmt.bytesToHex(digest, .lower);
+    const manifest = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":12,"core_end":28,"hc_count":4,"hidden_size":2048,"mixer_layers":[15],"mixer_source":"core_exit","s_hat_mode":"rms_match","coda_lora_layers":0,"dtype":"bfloat16","tensor_count":1,"version":"v1-1601"}}
+    , .{&sha_valid});
+    defer a.free(manifest);
+
+    // Mode 0 (public): expired Bearer token gets 401; anonymous succeeds for manifest+weights and returns 404 for optional folded_trunk.
+    // Mode 1 (private): expired Bearer token gets 401; anonymous gets 403 Forbidden.
+    const StubServer = struct {
+        listener: std.Io.net.Server,
+        io: std.Io,
+        mode: std.atomic.Value(u8) = .init(0),
+        stop_srv: std.atomic.Value(bool) = .init(false),
+        auth_401_hits: std.atomic.Value(u32) = .init(0),
+        anon_hits: std.atomic.Value(u32) = .init(0),
+        manifest: []const u8,
+        st: []const u8,
+
+        fn serve(self: *@This()) void {
+            while (!self.stop_srv.load(.acquire)) {
+                var stream = self.listener.accept(self.io) catch break;
+                defer stream.close(self.io);
+                if (self.stop_srv.load(.acquire)) break;
+                var req_buf: [2048]u8 = undefined;
+                const n_raw = std.c.read(stream.socket.handle, &req_buf, req_buf.len);
+                if (n_raw <= 0) continue;
+                const req = req_buf[0..@intCast(n_raw)];
+                const has_tok = std.mem.indexOf(u8, req, "Bearer expired-loop-tok") != null;
+                var wbuf: [4096]u8 = undefined;
+                var writer = stream.writer(self.io, &wbuf);
+                var hbuf: [512]u8 = undefined;
+
+                if (has_tok) {
+                    _ = self.auth_401_hits.fetchAdd(1, .monotonic);
+                    writer.interface.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                    writer.interface.flush() catch continue;
+                    continue;
+                }
+                _ = self.anon_hits.fetchAdd(1, .monotonic);
+                if (self.mode.load(.acquire) == 1) {
+                    writer.interface.writeAll("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch continue;
+                    writer.interface.flush() catch continue;
+                    continue;
+                }
+                const is_json = std.mem.indexOf(u8, req, "loop_adapter_mlx.json") != null;
+                const is_opt = std.mem.indexOf(u8, req, "folded_trunk.safetensors") != null;
+                if (is_json) {
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nX-Repo-Commit: 1601160116011601160116011601160116011601\r\nConnection: close\r\n\r\n", .{self.manifest.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(self.manifest) catch continue;
+                } else if (is_opt) {
+                    const err_body = "Entry not found";
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 404 Not Found\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(err_body) catch continue;
+                } else {
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.st.len}) catch continue;
+                    writer.interface.writeAll(h) catch continue;
+                    writer.interface.writeAll(self.st) catch continue;
+                }
+                writer.interface.flush() catch continue;
+            }
+        }
+    };
+
+    const listener = try http_conn.startListener("127.0.0.1", 0);
+    const port = listener.socket.address.ip4.port;
+    var stub: StubServer = .{ .listener = listener, .io = io, .manifest = manifest, .st = st_valid };
+    const srv_thread = try std.Thread.spawn(.{}, StubServer.serve, .{&stub});
+    defer {
+        stub.stop_srv.store(true, .release);
+        const wake_addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake_addr, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        srv_thread.join();
+        stub.listener.deinit(io);
+    }
+
+    const old_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const old_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (old_ep) |z| {
+            _ = setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_HF_ENDPOINT");
+        if (old_tok) |z| {
+            _ = setenv("HF_TOKEN", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN");
+    }
+    var ep_buf: [64:0]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
+    ep_buf[ep.len] = 0;
+    _ = setenv("SUSHI_HF_ENDPOINT", ep_buf[0..ep.len :0].ptr, 1);
+    _ = setenv("HF_TOKEN", "expired-loop-tok", 1);
+
+    const waitJobDone = struct {
+        fn wait() void {
+            while (true) {
+                lock();
+                var any_running = false;
+                for (jobs.items) |j| if (j.running) {
+                    any_running = true;
+                    break;
+                };
+                unlock();
+                if (!any_running) return;
+                var ts = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }.wait;
+
+    // 1. Upstream manifest check retries anonymously on 401 and returns version + commit.
+    {
+        var remote = try fetchRemoteManifest(a, io, 0, entry);
+        defer remote.deinit(a);
+        try testing.expectEqualStrings("v1-1601", remote.identity.version());
+        try testing.expectEqualStrings("1601160116011601160116011601160116011601", remote.revision.?);
+        try testing.expectEqual(@as(u32, 1), stub.auth_401_hits.load(.monotonic));
+        try testing.expectEqual(@as(u32, 1), stub.anon_hits.load(.monotonic));
+    }
+
+    // 2. Public loop download with expired token: retries anonymously on file 1, sticks anon_fallback across files
+    // so optional folded_trunk.safetensors 404 skips cleanly instead of failing with HTTP 401.
+    {
+        stub.auth_401_hits.store(0, .monotonic);
+        stub.anon_hits.store(0, .monotonic);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(0, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-1601-pub", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(loop_catalog.hasBakedAdapter(io, model_dir));
+        // Only the very first file tried auth once; subsequent files (weights + optional folded_trunk) stayed anonymous.
+        try testing.expectEqual(@as(u32, 1), stub.auth_401_hits.load(.monotonic));
+        try testing.expectEqual(@as(u32, 3), stub.anon_hits.load(.monotonic));
+    }
+
+    // 3. Private/gated loop download with expired token (401 auth -> 403 anon): fails with HTTP 401 token-rejected error.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const model_dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        stub.mode.store(1, .release);
+        try testing.expectEqual(StartOutcome.started, try startDownload(io, "test-1601-priv", model_dir, entry, false));
+        waitJobDone();
+        try testing.expect(!loop_catalog.hasBakedAdapter(io, model_dir));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+        var st = statusFor(a, io, model_dir, false, false);
+        defer st.deinit(a);
+        try testing.expectEqual(loop_spec.DownloadState.failed, st.state);
+        try testing.expect(st.error_msg != null and std.mem.indexOf(u8, st.error_msg.?, "HTTP 401") != null);
+        try testing.expect(std.mem.indexOf(u8, st.error_msg.?, "token rejected or expired") != null);
     }
 }

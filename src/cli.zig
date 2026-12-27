@@ -498,10 +498,7 @@ fn curlGetWithAuth(allocator: std.mem.Allocator, io: std.Io, url: []const u8, qu
         errdefer allocator.free(first.body);
         const retry = curlGetOnce(allocator, io, url, quick, .{}, reporter) catch |err| switch (err) {
             error.PullCancelled => return error.PullCancelled,
-            else => {
-                allocator.free(first.body);
-                return error.FetchFailed;
-            },
+            else => return error.FetchFailed,
         };
         const kind = classifyHfStatus(true, first.status, retry.status);
         if (kind == .ok) {
@@ -561,11 +558,7 @@ fn curlGetPage(allocator: std.mem.Allocator, io: std.Io, url: []const u8, use_au
         }
         const retry = curlGetPageOnce(allocator, io, url, .{}, reporter) catch |err| switch (err) {
             error.PullCancelled => return error.PullCancelled,
-            else => {
-                allocator.free(first.body);
-                if (first.next_link) |nl| allocator.free(nl);
-                return error.FetchFailed;
-            },
+            else => return error.FetchFailed,
         };
         const kind = classifyHfStatus(true, first.status, retry.status);
         if (kind == .ok) {
@@ -1205,6 +1198,14 @@ fn reconcileParallelPartialForSingle(allocator: std.mem.Allocator, io: std.Io, p
 
 const SingleDownloadResult = enum { ok, unauthorized_401, not_found_4xx, failed, cancelled };
 
+fn parseCurlHttpCode(raw: []const u8) ?u16 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len != 3) return null;
+    if (!std.ascii.isDigit(trimmed[0]) or !std.ascii.isDigit(trimmed[1]) or !std.ascii.isDigit(trimmed[2])) return null;
+    const code = std.fmt.parseInt(u16, trimmed, 10) catch return null;
+    return if (code >= 100 and code <= 599) code else null;
+}
+
 fn curlDownloadSingleOnce(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1215,20 +1216,34 @@ fn curlDownloadSingleOnce(
     reporter: Reporter,
 ) !SingleDownloadResult {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
+    const seq = curl_out_seq.fetchAdd(1, .monotonic);
     const hdr_path = try std.fmt.allocPrint(allocator, "{s}/sushi-dl-hdr-{d}-{d}.hdr", .{
         tmp_dir,
         std.c.getpid(),
-        curl_out_seq.fetchAdd(1, .monotonic),
+        seq,
     });
     defer allocator.free(hdr_path);
     var hdr_file = std.Io.Dir.cwd().createFile(io, hdr_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .failed;
     hdr_file.close(io);
     defer std.Io.Dir.cwd().deleteFile(io, hdr_path) catch {};
 
+    const status_path = try std.fmt.allocPrint(allocator, "{s}/sushi-dl-st-{d}-{d}.txt", .{
+        tmp_dir,
+        std.c.getpid(),
+        seq,
+    });
+    defer allocator.free(status_path);
+    var status_file = std.Io.Dir.cwd().createFile(io, status_path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return .failed;
+    var status_open = true;
+    defer {
+        if (status_open) status_file.close(io);
+        std.Io.Dir.cwd().deleteFile(io, status_path) catch {};
+    }
+
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
     try curlBaseArgs(&argv, allocator, auth);
-    try argv.appendSlice(allocator, &.{ "-D", hdr_path, "--create-dirs", "-C", "-", "-o", partial });
+    try argv.appendSlice(allocator, &.{ "-D", hdr_path, "-w", "%{http_code}", "--create-dirs", "-C", "-", "-o", partial });
     if (show_progress) {
         try argv.append(allocator, "--progress-bar");
     } else {
@@ -1239,9 +1254,11 @@ fn curlDownloadSingleOnce(
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
-        .stdout = .ignore,
+        .stdout = .{ .file = status_file },
         .stderr = if (show_progress) .inherit else .ignore,
     }) catch return .failed;
+    status_file.close(io);
+    status_open = false;
     const term = runCurlChild(io, &child, reporter) catch |err| switch (err) {
         error.PullCancelled => return .cancelled,
         else => return .failed,
@@ -1251,9 +1268,12 @@ fn curlDownloadSingleOnce(
         else => false,
     };
     if (ok) return .ok;
+    const status_bytes = std.Io.Dir.cwd().readFileAlloc(io, status_path, allocator, .limited(64)) catch null;
+    defer if (status_bytes) |b| allocator.free(b);
     const hdr_bytes = std.Io.Dir.cwd().readFileAlloc(io, hdr_path, allocator, .limited(256 * 1024)) catch null;
     defer if (hdr_bytes) |b| allocator.free(b);
-    const http_status: ?u16 = if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null;
+    const http_status: ?u16 = (if (status_bytes) |b| parseCurlHttpCode(b) else null) orelse
+        (if (hdr_bytes) |b| pull_chunks.parseFinalHttpStatus(b) else null);
     if (http_status == 401) return .unauthorized_401;
     if (http_status == 403 or http_status == 404) return .not_found_4xx;
     return .failed;
@@ -1732,7 +1752,7 @@ fn fetchListingViaCurl(ctx: *anyopaque, repo: []const u8) ListingOutcome {
     const env: *ListEnv = @ptrCast(@alignCast(ctx));
     const url = hf_pull.hfUrl(env.allocator, hf_pull.endpoint(), "/api/models/{s}?blobs=true", .{repo}) catch return .offline;
     defer env.allocator.free(url);
-    const got = curlGetWithAuth(env.allocator, env.io, url, true, !env.anon_only, stderr_reporter) catch return .offline;
+    const got = curlGetWithAuth(env.allocator, env.io, url, true, !env.anon_only, env.reporter) catch return .offline;
     defer env.allocator.free(got.body);
     if (got.anon_fallback) env.anon_only = true;
     switch (got.kind) {
@@ -3358,6 +3378,12 @@ pub const test_hooks = if (build_options.test_seams) struct {
         const res = self_mod.fetchSizeViaCurl(&env, repo);
         anon_only.* = env.anon_only;
         return res;
+    }
+    pub fn curlGetWithAuthForTest(allocator: std.mem.Allocator, io: std.Io, url: []const u8, quick: bool, use_auth: bool, reporter: self_mod.Reporter) !self_mod.Fetched {
+        return self_mod.curlGetWithAuth(allocator, io, url, quick, use_auth, reporter);
+    }
+    pub fn curlGetPageForTest(allocator: std.mem.Allocator, io: std.Io, url: []const u8, use_auth: bool, reporter: self_mod.Reporter) !self_mod.FetchedPage {
+        return self_mod.curlGetPage(allocator, io, url, use_auth, reporter);
     }
 } else struct {};
 
