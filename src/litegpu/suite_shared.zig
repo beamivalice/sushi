@@ -657,6 +657,10 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
         packToPairMajor(tu_pack[e * e_hw ..][0..e_hw], tu_pm[e * e_hw ..][0..e_hw], IT, OT, rate_a.n);
     }
 
+    const hgrid_pair = [_]u32{ @intCast(fz_ax), @intCast(fz_ay), @intCast(fz_bx), @intCast(fz_by), @intCast(fz_na), @intCast(fz_nb), 0, 0 };
+    const bhgrid = try ctx.allocInputSlice(u32, &hgrid_pair);
+    defer bhgrid.release();
+
     for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
         const kname = if (group == 4)
             "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_32x32_g4_snax_tm"
@@ -676,6 +680,7 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
                 .{ .name = "s_xu", .dtype = .float16 },
                 .{ .name = "s_tg", .dtype = .uint16 },
                 .{ .name = "s_tu", .dtype = .uint16 },
+                .{ .name = "hgrid_raw", .dtype = .uint32 },
             },
             &.{ .float32, .float32, .float32, .float32 },
             &.{
@@ -703,13 +708,6 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
                 .{ .name = "S_UNR", .value = .{ .int = 2 } },
                 .{ .name = "S_R32", .value = .{ .int = 1 } },
                 .{ .name = "S_SW", .value = .{ .int = 1 } },
-                .{ .name = "FZ_AX", .value = .{ .int = fz_ax } },
-                .{ .name = "FZ_AY", .value = .{ .int = fz_ay } },
-                .{ .name = "FZ_BX", .value = .{ .int = fz_bx } },
-                .{ .name = "FZ_BY", .value = .{ .int = fz_by } },
-                .{ .name = "FZ_NA", .value = .{ .int = fz_na } },
-                .{ .name = "FZ_NB", .value = .{ .int = fz_nb } },
-                .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
             },
         );
         const pipe = try ctx.pipelineFromResolved(&res);
@@ -739,12 +737,13 @@ fn testExl3FzPairG2Snax(ctx: *Context) !void {
         Context.bindBuffer(pass, bsxu, 6);
         Context.bindBuffer(pass, bstg, 7);
         Context.bindBuffer(pass, bstu, 8);
-        Context.bindBuffer(pass, byg, 9);
-        Context.bindBuffer(pass, byu, 10);
-        Context.bindBuffer(pass, bsyg, 11);
-        Context.bindBuffer(pass, bsyu, 12);
+        Context.bindBuffer(pass, bhgrid, 9);
+        Context.bindBuffer(pass, byg, 10);
+        Context.bindBuffer(pass, byu, 11);
+        Context.bindBuffer(pass, bsyg, 12);
+        Context.bindBuffer(pass, bsyu, 13);
         pass.dispatchGroups(.{ .x = @intCast(fz_na + fz_nb), .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
-        _ = try ctx.commitAndVerify(pass, &.{ bprep, btg, btu, bslots, bmeta, bsxg, bsxu, bstg, bstu, byg, byu, bsyg, bsyu });
+        _ = try ctx.commitAndVerify(pass, &.{ bprep, btg, btu, bslots, bmeta, bsxg, bsxu, bstg, bstu, bhgrid, byg, byu, bsyg, bsyu });
 
         try ctx.expectStats(math.compareF32(byg.payloadConstAs(f32), ref_yg, 2e-3, 1e-3), "fz_pair_snax Part A yg");
         try ctx.expectStats(math.compareF32(byu.payloadConstAs(f32), ref_yu, 2e-3, 1e-3), "fz_pair_snax Part A yu");
@@ -835,6 +834,10 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
     const fz_by: i32 = 1;
     const fz_nb: i32 = fz_bx * fz_by; // 1
 
+    const hgrid_down = [_]u32{ @intCast(fz_ax), @intCast(fz_ay), @intCast(fz_bx), @intCast(fz_by), @intCast(fz_na), @intCast(fz_nb), 0, 0 };
+    const bhgrid = try ctx.allocInputSlice(u32, &hgrid_down);
+    defer bhgrid.release();
+
     for ([_]i32{ 2, 2, 4 }, [_]bool{ false, true, true }) |group, tile_major| {
         const kname = if (group == 4)
             "sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_46x0_g4_snax_tm"
@@ -852,6 +855,7 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
                 .{ .name = "s_x", .dtype = .float16 },
                 .{ .name = "s_trellis", .dtype = .uint16 },
                 .{ .name = "s_svh", .dtype = .float16 },
+                .{ .name = "hgrid_raw", .dtype = .uint32 },
             },
             &.{ .float16, .float32 },
             &.{
@@ -878,13 +882,6 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
                 .{ .name = "S_UNR", .value = .{ .int = 2 } },
                 .{ .name = "S_R32", .value = .{ .int = 1 } },
                 .{ .name = "S_SW", .value = .{ .int = 1 } },
-                .{ .name = "FZ_AX", .value = .{ .int = fz_ax } },
-                .{ .name = "FZ_AY", .value = .{ .int = fz_ay } },
-                .{ .name = "FZ_BX", .value = .{ .int = fz_bx } },
-                .{ .name = "FZ_BY", .value = .{ .int = fz_by } },
-                .{ .name = "FZ_NA", .value = .{ .int = fz_na } },
-                .{ .name = "FZ_NB", .value = .{ .int = fz_nb } },
-                .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
             },
         );
         const pipe = try ctx.pipelineFromResolved(&res);
@@ -906,10 +903,11 @@ fn testExl3FzDownG2Snax(ctx: *Context) !void {
         Context.bindBuffer(pass, bsx, 4);
         Context.bindBuffer(pass, bstd, 5);
         Context.bindBuffer(pass, bssvh, 6);
-        Context.bindBuffer(pass, by, 7);
-        Context.bindBuffer(pass, bsy, 8);
+        Context.bindBuffer(pass, bhgrid, 7);
+        Context.bindBuffer(pass, by, 8);
+        Context.bindBuffer(pass, bsy, 9);
         pass.dispatchGroups(.{ .x = @intCast(fz_na + fz_nb), .y = 1, .z = 1 }, .{ .x = 128, .y = 1, .z = 1 });
-        _ = try ctx.commitAndVerify(pass, &.{ bmid, btd, bslots, bmeta, bsx, bstd, bssvh, by, bsy });
+        _ = try ctx.commitAndVerify(pass, &.{ bmid, btd, bslots, bmeta, bsx, bstd, bssvh, bhgrid, by, bsy });
 
         try ctx.expectStats(math.compareF16Bits(by.payloadConstAs(u16), ref_y, 8e-3, 4e-3), "fz_down_snax Part A y");
         try ctx.expectStats(math.compareF32(bsy.payloadConstAs(f32), ref_sy, 2e-3, 1e-3), "fz_down_snax Part B s_y");

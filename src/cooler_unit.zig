@@ -398,6 +398,7 @@ pub const fns = struct {
     pub const tensor_fast_metal_kernel_new = tensor.mlx_fast_metal_kernel_new;
     pub const tensor_gpuTouch = tensor.gpuTouch;
     pub const tensor_kernelApplyCounted = tensor.kernelApplyCounted;
+    pub const tensor_kernelApplyHorizontal = tensor.kernelApplyHorizontal;
     pub const tensor_kernelApplyInPlace = tensor.kernelApplyInPlace;
     pub const tensor_kernelApplyInto = tensor.kernelApplyInto;
     pub const tensor_kernelNewSource = tensor.kernelNewSource;

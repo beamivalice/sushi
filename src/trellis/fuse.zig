@@ -7,7 +7,26 @@ const mlx = @import("tensor_host").tensor;
 const fuse_src = @import("sushi_trellis_sources").fuse;
 
 pub const IntArg = fuse_src.IntArg;
+pub const HorizontalGridParams = mlx.HorizontalGridParams;
+pub const assertStaticThreads = fuse_src.assertSameThreads;
 pub const Out = struct { shape: []const c_int, dtype: mlx.mlx_dtype };
+
+comptime {
+    if (@sizeOf(HorizontalGridParams) != @sizeOf(fuse_src.HorizontalGrid) or @sizeOf(HorizontalGridParams) != 32) {
+        @compileError("fuse: HorizontalGridParams layout mismatch with fuse_source.HorizontalGrid");
+    }
+    if (@offsetOf(HorizontalGridParams, "ax") != 0 or
+        @offsetOf(HorizontalGridParams, "ay") != 4 or
+        @offsetOf(HorizontalGridParams, "bx") != 8 or
+        @offsetOf(HorizontalGridParams, "by") != 12 or
+        @offsetOf(HorizontalGridParams, "na") != 16 or
+        @offsetOf(HorizontalGridParams, "nb") != 20 or
+        @offsetOf(HorizontalGridParams, "b_first") != 24 or
+        @offsetOf(HorizontalGridParams, "_pad") != 28)
+    {
+        @compileError("fuse: HorizontalGridParams field offset drift");
+    }
+}
 
 /// What a launch needs from its config: threadgroups per grid axis, threads per group, template ints, outputs.
 pub const Launch = struct {
@@ -71,10 +90,26 @@ pub fn config(alloc: std.mem.Allocator, a: Launch, b: Launch, b_first: bool) !ml
 
 /// The input that carries the grid split of a runtime-grid kernel (`sourceRuntime`), in `gridValues` order.
 pub const grid_input = fuse_src.grid_input;
+/// Inline 32-byte `HorizontalGridParams` constant buffer name (`sourceHorizontal`).
+pub const horizontal_grid_input = fuse_src.horizontal_grid_input;
 
 /// The grid split `configRuntime`'s launch needs: A's grid in threadgroups, B's, and whether B's come first.
 pub fn gridValues(a: Launch, b: Launch, b_first: bool) [grid_ints.len]u32 {
     return .{ @intCast(a.tgs[0]), @intCast(a.tgs[1]), @intCast(b.tgs[0]), @intCast(b.tgs[1]), @intCast(a.count()), @intCast(b.count()), @intFromBool(b_first) };
+}
+
+/// 32-byte `HorizontalGridParams` (`ConstParams`) carrying both 3D grid shapes (`na = a.count()`, `nb = b.count()`).
+pub fn horizontalGrid(a: Launch, b: Launch, b_first: bool) HorizontalGridParams {
+    return .{
+        .ax = @intCast(a.tgs[0]),
+        .ay = @intCast(a.tgs[1]),
+        .bx = @intCast(b.tgs[0]),
+        .by = @intCast(b.tgs[1]),
+        .na = @intCast(a.count()),
+        .nb = @intCast(b.count()),
+        .b_first = @intFromBool(b_first),
+        ._pad = 0,
+    };
 }
 
 /// `source` reading the grid split from the `grid_input` array, so one compiled kernel serves every launch width.
@@ -85,6 +120,22 @@ pub fn sourceRuntime(alloc: std.mem.Allocator, a: Part, b: Part) ![:0]u8 {
 /// `insOf` with the grid input last.
 pub fn insOfRuntime(alloc: std.mem.Allocator, a: Part, b: Part) ![]const [*:0]const u8 {
     return fuse_src.insOfRuntime(alloc, a.ins, b.ins);
+}
+
+/// `source` reading the 32-byte `HorizontalGridParams` (`hgrid_raw`) inline constant buffer.
+pub fn sourceHorizontal(alloc: std.mem.Allocator, a: Part, b: Part) ![:0]u8 {
+    return fuse_src.sourceHorizontal(alloc, a.toSourcePart(), b.toSourcePart());
+}
+
+/// `insOf` with the 32-byte `HorizontalGridParams` (`hgrid_raw`) input last.
+pub fn insOfHorizontal(alloc: std.mem.Allocator, a: Part, b: Part) ![]const [*:0]const u8 {
+    return fuse_src.insOfHorizontal(alloc, a.ins, b.ins);
+}
+
+/// `config` without `FZ_AX..FZ_B_FIRST` template ints: grid geometry travels in 32 B `HorizontalGridParams`
+/// (`kernel.ConstParams.of(...)`, 0 grid FCs, single PSO across grid geometries).
+pub fn configHorizontal(alloc: std.mem.Allocator, a: Launch, b: Launch, b_first: bool) !mlx.mlx_fast_metal_kernel_config {
+    return build(alloc, a, b, b_first, false);
 }
 
 /// `config` without the grid template ints: the launch's width is data, not part of the kernel's name.
