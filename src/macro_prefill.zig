@@ -87,13 +87,13 @@ pub fn availHeadroom(cfg: *const ModelConfig, opts: HeadroomOpts) Headroom {
     );
 }
 
-/// RAII scope saving/restoring `ctx.ahead_ids` and `ctx.ple_ahead_warmed` on every exit and
+/// RAII scope saving/restoring `ctx.ahead_ids` and `ctx.ahead_ids_warmed` on every exit and
 /// rolling back `ctx.moe_seq_offset.*` on error unless `commit` was called.
 pub const AheadScope = struct {
     ctx: *ForwardCtx,
     saved_offset: usize,
     saved_ahead: []const i32,
-    saved_ple_warmed: bool,
+    saved_ahead_warmed: bool,
     committed: bool = false,
 
     pub fn begin(ctx: *ForwardCtx) AheadScope {
@@ -101,14 +101,14 @@ pub const AheadScope = struct {
             .ctx = ctx,
             .saved_offset = ctx.moe_seq_offset.*,
             .saved_ahead = ctx.ahead_ids,
-            .saved_ple_warmed = ctx.ple_ahead_warmed,
+            .saved_ahead_warmed = ctx.ahead_ids_warmed,
         };
     }
 
     pub fn setSubchunk(self: *AheadScope, abs_offset: usize, ahead_ids: []const i32) void {
         self.ctx.moe_seq_offset.* = abs_offset;
         self.ctx.ahead_ids = ahead_ids;
-        self.ctx.ple_ahead_warmed = false;
+        self.ctx.ahead_ids_warmed = false;
     }
 
     pub fn commit(self: *AheadScope, final_offset: usize) void {
@@ -118,7 +118,7 @@ pub const AheadScope = struct {
 
     pub fn end(self: *AheadScope) void {
         self.ctx.ahead_ids = self.saved_ahead;
-        self.ctx.ple_ahead_warmed = self.saved_ple_warmed;
+        self.ctx.ahead_ids_warmed = self.saved_ahead_warmed;
         if (!self.committed) self.ctx.moe_seq_offset.* = self.saved_offset;
     }
 };
@@ -333,23 +333,23 @@ test "macro_prefill: poolBytes rounds up to Cooler size classes and AheadScope r
         .capture_hidden = null,
         .vision_embeddings = null,
         .ahead_ids = &orig_ahead,
-        .ple_ahead_warmed = true,
+        .ahead_ids_warmed = true,
     };
 
-    // Uncommitted scope restores offset, ahead_ids, and ple_ahead_warmed.
+    // Uncommitted scope restores offset, ahead_ids, and ahead_ids_warmed.
     {
         var sc = AheadScope.begin(&ctx);
         defer sc.end();
         sc.setSubchunk(1024, &sub_ahead);
         try testing.expectEqual(@as(usize, 1024), offset);
         try testing.expectEqualSlices(i32, &sub_ahead, ctx.ahead_ids);
-        try testing.expect(!ctx.ple_ahead_warmed);
+        try testing.expect(!ctx.ahead_ids_warmed);
     }
     try testing.expectEqual(@as(usize, 512), offset);
     try testing.expectEqualSlices(i32, &orig_ahead, ctx.ahead_ids);
-    try testing.expect(ctx.ple_ahead_warmed);
+    try testing.expect(ctx.ahead_ids_warmed);
 
-    // Committed scope keeps final offset while still restoring ahead_ids and ple_ahead_warmed.
+    // Committed scope keeps final offset while still restoring ahead_ids and ahead_ids_warmed.
     {
         var sc = AheadScope.begin(&ctx);
         defer sc.end();
@@ -358,7 +358,7 @@ test "macro_prefill: poolBytes rounds up to Cooler size classes and AheadScope r
     }
     try testing.expectEqual(@as(usize, 2048), offset);
     try testing.expectEqualSlices(i32, &orig_ahead, ctx.ahead_ids);
-    try testing.expect(ctx.ple_ahead_warmed);
+    try testing.expect(ctx.ahead_ids_warmed);
 }
 
 test "macro_prefill: availHeadroomFor reconciles static_ledger unbilled host bytes and offledger reserve" {
@@ -489,7 +489,7 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
             .capture_hidden = null,
             .vision_embeddings = null,
             .ahead_ids = &next_ahead,
-            .ple_ahead_warmed = true,
+            .ahead_ids_warmed = true,
         };
         try Driver.run(&trace, &ctx, &ids, 2);
         try testing.expect(trace.ended_group);
@@ -498,7 +498,7 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
         try testing.expectEqual(@as(usize, 2), trace.prep_deinits);
         try testing.expectEqual(@as(usize, 105), offset);
         try testing.expectEqualSlices(i32, &next_ahead, ctx.ahead_ids);
-        try testing.expect(ctx.ple_ahead_warmed);
+        try testing.expect(ctx.ahead_ids_warmed);
         // Sub-chunk ahead lens per layer: k=0 -> chunk 1 (2), k=1 -> chunk 2 (1), k=2 -> next_ahead capped to width (2).
         try testing.expectEqualSlices(usize, &.{ 2, 1, 2, 2, 1, 2 }, trace.seen_ahead_lens[0..trace.n_seen_ahead]);
         const expected = [_]u16{
@@ -540,7 +540,7 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
             .capture_hidden = null,
             .vision_embeddings = null,
             .ahead_ids = &next_ahead,
-            .ple_ahead_warmed = true,
+            .ahead_ids_warmed = true,
         };
         try expectError(error.OutOfMemory, Driver.run(&trace, &ctx, &ids, 2));
         try testing.expect(trace.ended_group);
@@ -549,7 +549,7 @@ test "macro_prefill: MacroPrefill driver enforces phase order, ahead_ids chainin
         try testing.expectEqual(@as(usize, 1), trace.prep_deinits);
         try testing.expectEqual(@as(usize, 100), offset);
         try testing.expectEqualSlices(i32, &next_ahead, ctx.ahead_ids);
-        try testing.expect(ctx.ple_ahead_warmed);
+        try testing.expect(ctx.ahead_ids_warmed);
     }
 
     // 3. Rejects single-chunk or oversized-chunk input cleanly.

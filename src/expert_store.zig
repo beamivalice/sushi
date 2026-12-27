@@ -2484,14 +2484,14 @@ test "trellis grouped store slices tp_expert_range across rate groups" {
         .trellis_n = 32,
         .tile_order = .pair_major,
     };
-    var full = try QuantStore.openCatalog(t.allocator, &cat, base_geo, .trellis_k4, false);
+    var full = try QuantStore.openForLayoutFromCatalogWithMode(t.allocator, &cat, base_geo, .trellis_k4, false);
     defer full.deinit();
 
     // Rank 0: [0..4) spans g0 (all 3 experts) + g1 (first 1 expert) -> 2 local groups (3, 1).
     var g0_geo = base_geo;
     g0_geo.experts = 4;
     g0_geo.tp_expert_range = .{ .lo = 0, .hi = 4, .total = 8 };
-    var s0 = try QuantStore.openCatalog(t.allocator, &cat, g0_geo, .trellis_k4, false);
+    var s0 = try QuantStore.openForLayoutFromCatalogWithMode(t.allocator, &cat, g0_geo, .trellis_k4, false);
     defer s0.deinit();
     const lg0 = s0.groupsOf(1).?;
     try t.expectEqual(@as(u8, 2), lg0.count);
@@ -2500,7 +2500,8 @@ test "trellis grouped store slices tp_expert_range across rate groups" {
     try t.expectEqual(@as(u32, 0), lg0.align_bytes);
     for (0..4) |e| {
         for (0..component_count) |ci| {
-            try t.expectEqual(full.spanAt(1, @intCast(e), ci), s0.spanAt(1, @intCast(e), ci));
+            const c: Component = @fromBackingInt(@intCast(ci));
+            try t.expectEqual(full.span(1, @intCast(e), c), s0.span(1, @intCast(e), c));
         }
     }
 
@@ -2508,7 +2509,7 @@ test "trellis grouped store slices tp_expert_range across rate groups" {
     var g1_geo = base_geo;
     g1_geo.experts = 4;
     g1_geo.tp_expert_range = .{ .lo = 4, .hi = 8, .total = 8 };
-    var s1 = try QuantStore.openCatalog(t.allocator, &cat, g1_geo, .trellis_k4, false);
+    var s1 = try QuantStore.openForLayoutFromCatalogWithMode(t.allocator, &cat, g1_geo, .trellis_k4, false);
     defer s1.deinit();
     const lg1 = s1.groupsOf(1).?;
     try t.expectEqual(@as(u8, 1), lg1.count);
@@ -2517,12 +2518,13 @@ test "trellis grouped store slices tp_expert_range across rate groups" {
     try t.expectEqual(@as(u32, 0), lg1.align_bytes);
     for (0..4) |e| {
         for (0..component_count) |ci| {
-            try t.expectEqual(full.spanAt(1, @intCast(4 + e), ci), s1.spanAt(1, @intCast(e), ci));
+            const c: Component = @fromBackingInt(@intCast(ci));
+            try t.expectEqual(full.span(1, @intCast(4 + e), c), s1.span(1, @intCast(e), c));
         }
     }
 
     // Bad range total mismatches checkpoint experts.
     var bad_geo = g0_geo;
     bad_geo.tp_expert_range = .{ .lo = 0, .hi = 4, .total = 16 };
-    try expectError(error.TrellisRouterWidthMismatch, QuantStore.openCatalog(t.allocator, &cat, bad_geo, .trellis_k4, false));
+    try expectError(error.TrellisRouterWidthMismatch, QuantStore.openForLayoutFromCatalogWithMode(t.allocator, &cat, bad_geo, .trellis_k4, false));
 }
