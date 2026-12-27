@@ -59,6 +59,14 @@ Per 4096-row chunk (ms; profiled with per-block sync, ~10% overhead over unprofi
   compilation (695 tok/s on the cold 4k window). Warming `SPEC_WARM_PREFILL_ROWS = 64` rows during spec warmup lifted
   the cold 4k window from 695 → 1,467 tok/s (TTFT 5.97 → 3.05 s) with zero output change.
 
+### Non-NAX 64-row simdmat prefill windows
+
+- On a non-NAX GPU (`!gemmNaxOn()`), f16 prefill GEMMs of an `out_dim % 64 == 0` bank build 64-row sorted
+  windows and run the precompiled `WIN=64` `k4_gemm_simdmat` variant (`GEMM_SIMDMAT_WINDOW_MAX_ROWS`,
+  `prefillGemmWindowRows`), halving the weight-decode passes per column block. Qwen4-35B-A3B STQ-2.25bpw,
+  M4 10-core / 16 GB, 7753-token prompt: prefill 405.6 -> 421.3 and 414.5 -> 421.3 tok/s across two A/B pairs
+  (+2.8% mean), greedy output sha256 identical.
+
 <a id="exl3-gpu-routing-meta"></a>
 ### GPU routing metadata & inverse-indexed finish
 

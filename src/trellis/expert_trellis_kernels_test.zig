@@ -15,6 +15,123 @@ const src_f16 = sources.kernels_source_f16;
 const src_fused = sources.kernels_source_fused;
 const expectError = sources.test_expect.expectError;
 
+test "exl3 simdmat window rows: 64-row windows keep a 64 kernel and small widths stay 16/32" {
+    const t = std.testing;
+    try t.expectEqual(@as(c_int, 16), kernels.simdmatWindowRows(2048, 16));
+    try t.expectEqual(@as(c_int, 16), kernels.simdmatWindowRows(16, 64));
+    try t.expectEqual(@as(c_int, 32), kernels.simdmatWindowRows(17, 64));
+    try t.expectEqual(@as(c_int, 32), kernels.simdmatWindowRows(32, 64));
+    try t.expectEqual(@as(c_int, 64), kernels.simdmatWindowRows(33, 64));
+    try t.expectEqual(@as(c_int, 32), kernels.simdmatWindowRows(2048, 32));
+    try t.expectEqual(@as(c_int, 64), kernels.simdmatWindowRows(2048, 64));
+
+    // Prefill window selector guards: NAX untouched, explicit GEMM_WIN=32 pin respected,
+    // non-mul-64 / <=0 out_dim and simdmat_force=false stay at base.
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(true, 32, false, null, 2048));
+    try t.expectEqual(@as(c_int, 64), kernels.prefillGemmWindowRowsFor(false, 32, false, null, 2048));
+    try t.expectEqual(@as(c_int, 64), kernels.prefillGemmWindowRowsFor(false, 32, false, true, 64));
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(false, 32, true, null, 2048));
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(false, 32, false, false, 2048));
+    try t.expectEqual(@as(c_int, 16), kernels.prefillGemmWindowRowsFor(false, 16, false, null, 2048));
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(false, 32, false, null, 96));
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(false, 32, false, null, 0));
+    try t.expectEqual(@as(c_int, 32), kernels.prefillGemmWindowRowsFor(false, 32, false, null, -64));
+}
+
+test "exl3 sorted GEMM: WIN=64 simdmat covers SMAT_RUN(1..8) bit-identically to WIN=32 (pack & tile_major)" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.isEnabled();
+    defer _ = mlx.engine.setEnabled(prev_eng);
+    _ = mlx.engine.setEnabled(true);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    const saved_smat = kernels.gemm_simdmat_force;
+    defer kernels.gemm_simdmat_force = saved_smat;
+    var env: kernels.SimdOnly = .{};
+    env.force();
+    defer env.restore();
+    kernels.gemm_simdmat_force = true;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x1600_6464);
+    const rnd = prng.random();
+
+    // Expert run lengths covering every SMAT_RUN(1..8) arm plus a 75-row cross-window split (64 + 11).
+    const run_lens = [_]usize{ 1, 9, 17, 25, 33, 41, 49, 57, 64, 75 };
+    const experts: usize = run_lens.len;
+    var rows: usize = 0;
+    for (run_lens) |rl| rows += rl;
+
+    const ids = try alloc.alloc(u32, rows);
+    var pos: usize = 0;
+    for (run_lens, 0..) |rl, eid| {
+        @memset(ids[pos .. pos + rl], @intCast(eid));
+        pos += rl;
+    }
+    const eids = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(rows)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(eids);
+
+    const in_dim: usize = 256;
+    const out_dim: usize = 192; // multiple of 64, not 128
+    const it = in_dim / 16;
+    const ot = out_dim / 16;
+    const n: u32 = 36; // 2.25 bpw (Qwen4-35B-A3B rate)
+    const per = it * ot * n;
+    const pack = try alloc.alloc(u16, experts * per);
+    for (pack) |*v| v.* = @truncate(rnd.int(u32));
+    const major = try alloc.alloc(u16, pack.len);
+    for (0..experts) |e| @import("layout.zig").tileMajor(u16, major[e * per ..][0..per], pack[e * per ..][0..per], it, ot, n);
+    const dims = [_]c_int{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(n) };
+    const tr_pack = try host_side.made(mlx.mlx_array_new_data(pack.ptr, &dims, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr_pack);
+    const tr_major = try host_side.made(mlx.mlx_array_new_data(major.ptr, &dims, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr_major);
+
+    const xh = try alloc.alloc(u16, rows * in_dim);
+    for (xh) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 2.0);
+    const x = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), @intCast(in_dim) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(x);
+
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    for ([_]bool{ true, false }) |aligned| {
+        const tab32 = try kernels.gemmWindowTable(s, eids, @intCast(rows), 32, aligned);
+        defer _ = mlx.mlx_array_free(tab32.starts);
+        defer _ = mlx.mlx_array_free(tab32.nlives);
+        const tab64 = try kernels.gemmWindowTable(s, eids, @intCast(rows), 64, aligned);
+        defer _ = mlx.mlx_array_free(tab64.starts);
+        defer _ = mlx.mlx_array_free(tab64.nlives);
+
+        const want = try kernels.innerGemmSortedTableOrderedFor(s, x, tr_pack, eids, 32, aligned, tab32, .pack, dec);
+        defer _ = mlx.mlx_array_free(want);
+        const got_pack = try kernels.innerGemmSortedTableOrderedFor(s, x, tr_pack, eids, 64, aligned, tab64, .pack, dec);
+        defer _ = mlx.mlx_array_free(got_pack);
+        const got_tm = try kernels.innerGemmSortedTableOrderedFor(s, x, tr_major, eids, 64, aligned, tab64, .tile_major, dec);
+        defer _ = mlx.mlx_array_free(got_tm);
+
+        try mlx.check(mlx.mlx_array_eval(want));
+        try mlx.check(mlx.mlx_array_eval(got_pack));
+        try mlx.check(mlx.mlx_array_eval(got_tm));
+        const n_out = rows * out_dim;
+        const w_f16 = (mlx.mlx_array_data_float16(want) orelse return error.TestUnexpectedResult)[0..n_out];
+        const p_f16 = (mlx.mlx_array_data_float16(got_pack) orelse return error.TestUnexpectedResult)[0..n_out];
+        const m_f16 = (mlx.mlx_array_data_float16(got_tm) orelse return error.TestUnexpectedResult)[0..n_out];
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(w_f16), std.mem.sliceAsBytes(p_f16));
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(w_f16), std.mem.sliceAsBytes(m_f16));
+
+        // Guard: WIN=64 must refuse cleanly when simdmat is forced off (scalar body caps at 32).
+        if (aligned) {
+            kernels.gemm_simdmat_force = false;
+            defer kernels.gemm_simdmat_force = true;
+            try expectError(error.BadTrellisShape, kernels.innerGemmSortedTableOrderedFor(s, x, tr_pack, eids, 64, true, tab64, .pack, dec));
+        }
+    }
+}
+
 test "exl3 packedRate reads n from the last dim and refuses outside K1..K8" {
     const t = std.testing;
     try t.expectEqual(@as(u32, 32), (try kernels.packedRate(32)).n);
