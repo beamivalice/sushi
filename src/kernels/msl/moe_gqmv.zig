@@ -439,7 +439,7 @@ pub const SUSHI_QMV_ROWS_SOURCE =
     \\        }
     \\        sumv[r] = sum;
     \\      }
-    \\      #pragma clang loop unroll(full)
+    \\      #pragma clang loop unroll(disable)
     \\      for (int rr = 0; rr < 4; rr++) {
     \\        const device uint8_t* wl = ws + size_t(rr) * size_t(in_vec_size_w);
     \\        const device uint16_t* w16p = (const device uint16_t*)wl;
