@@ -235,9 +235,13 @@ fn slotIsActive(idx: usize) bool {
     return g_source == .preset and g_store.active != null and g_store.active.? == @as(u8, @intCast(idx));
 }
 
+fn homeOpt() ?[]const u8 {
+    return if (g_home_str.len > 0) g_home_str.get() else null;
+}
+
 fn slotValid(idx: usize) bool {
     if (idx >= logic.max_presets) return false;
-    return logic.validateCustomArgs(g_store.slots[idx].args.get()) == null;
+    return logic.validateCustomArgsWithHome(g_store.slots[idx].args.get(), homeOpt()) == null;
 }
 
 fn totalContentHeight() f64 {
@@ -326,8 +330,7 @@ fn updateCardPreview(i: usize) void {
     const card = &cards[i];
     if (card.preview_label == null) return;
     var pbuf: [640]u8 = undefined;
-    const home_opt: ?[]const u8 = if (g_home_str.len > 0) g_home_str.get() else null;
-    const prev = logic.effectiveCommandPreviewWithHome(&pbuf, g_port, g_lan, g_store.slots[i].args.get(), home_opt);
+    const prev = logic.effectiveCommandPreviewWithHome(&pbuf, g_port, g_lan, g_store.slots[i].args.get(), homeOpt());
     msg(void, card.preview_label, "setStringValue:", .{objc.nsText(prev.text)});
     msg(void, card.preview_label, "setToolTip:", .{objc.nsText(prev.text)});
     msg(void, card.preview_label, "setTextColor:", .{if (prev.is_error) color("systemRedColor") else color("secondaryLabelColor")});
@@ -432,18 +435,22 @@ fn relayout(animate: bool) void {
             const box_h: f64 = 80;
             const box_y = name_y - 10 - box_h; // 60
             msg(void, card.args_box, "setFrame:", .{NSRect{ .x = inner_x, .y = box_y, .w = inner_w, .h = box_h }});
-            msg(void, card.args_scroll, "setFrame:", .{NSRect{ .x = 1, .y = 1, .w = inner_w - 2, .h = box_h - 2 }});
-            const min_h = box_h - 2;
+            const box_content = msg(id, card.args_box, "contentView", .{});
+            const cb = if (box_content != null) msg(NSRect, box_content, "bounds", .{}) else NSRect{ .x = 0, .y = 0, .w = inner_w, .h = box_h };
+            const inset: f64 = if (cb.w >= inner_w - 0.5) 1.0 else 0.0;
+            const scroll_w = @max(cb.w - inset * 2.0, 1.0);
+            const scroll_h = @max(cb.h - inset * 2.0, 1.0);
+            msg(void, card.args_scroll, "setFrame:", .{NSRect{ .x = inset, .y = inset, .w = scroll_w, .h = scroll_h }});
             const cur_frame = msg(NSRect, card.args_text, "frame", .{});
-            msg(void, card.args_text, "setMinSize:", .{NSSize{ .width = 0, .height = min_h }});
-            msg(void, card.args_text, "setFrameSize:", .{NSSize{ .width = inner_w - 2, .height = @max(cur_frame.h, min_h) }});
+            msg(void, card.args_text, "setMinSize:", .{NSSize{ .width = 0, .height = scroll_h }});
+            msg(void, card.args_text, "setFrameSize:", .{NSSize{ .width = scroll_w, .height = @max(cur_frame.h, scroll_h) }});
             const tc = msg(id, card.args_text, "textContainer", .{});
             if (tc != null) {
-                msg(void, tc, "setContainerSize:", .{NSSize{ .width = inner_w - 2, .height = 1e7 }});
+                msg(void, tc, "setContainerSize:", .{NSSize{ .width = scroll_w, .height = 1e7 }});
                 const lm = msg(id, card.args_text, "layoutManager", .{});
                 if (lm != null) msg(void, lm, "ensureLayoutForTextContainer:", .{tc});
             }
-            msg(void, card.args_ghost, "setFrame:", .{NSRect{ .x = 8, .y = 4, .w = inner_w - 14, .h = box_h - 10 }});
+            msg(void, card.args_ghost, "setFrame:", .{NSRect{ .x = inset + 7.0, .y = inset + 3.0, .w = @max(scroll_w - 12.0, 1.0), .h = @max(scroll_h - 8.0, 1.0) }});
 
             const prev_y = box_y - 20; // 40
             msg(void, card.preview_label, "setFrame:", .{NSRect{ .x = inner_x + 2, .y = prev_y, .w = inner_w - 4, .h = 16 }});
@@ -791,7 +798,7 @@ fn actionDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
         return;
     }
 
-    const arg_err = logic.validateCustomArgs(g_store.slots[a.idx].args.get());
+    const arg_err = logic.validateCustomArgsWithHome(g_store.slots[a.idx].args.get(), homeOpt());
     const valid = arg_err == null;
 
     if (slotIsActive(a.idx)) {
@@ -905,7 +912,13 @@ fn applyNameEdit(i: usize, obj: id) void {
     g_store.slots[i].name.set(val);
     if (val.len != g_store.slots[i].name.len) {
         g_suppress_notify = true;
-        msg(void, obj, "setStringValue:", .{objc.nsText(g_store.slots[i].name.get())});
+        const clamped_ns = objc.nsText(g_store.slots[i].name.get());
+        msg(void, obj, "setStringValue:", .{clamped_ns});
+        const ed = msg(id, obj, "currentEditor", .{});
+        if (ed != null) {
+            const u16_len = msg(usize, clamped_ns, "length", .{});
+            msg(void, ed, "setSelectedRange:", .{NSRange{ .location = u16_len, .length = 0 }});
+        }
         g_suppress_notify = false;
     }
     if (cards[i].view != null) msg(void, cards[i].view, "setNeedsDisplay:", .{true});
@@ -1345,6 +1358,20 @@ pub fn handleControlCancelCommandForTest() bool {
 
 pub fn argsTextVerticallyResizableForTest(idx: usize) bool {
     return cards[idx].args_text != null and msg(bool, cards[idx].args_text, "isVerticallyResizable", .{});
+}
+
+pub fn argsScrollFitsContentViewForTest(idx: usize) bool {
+    if (cards[idx].args_box == null or cards[idx].args_scroll == null) return false;
+    const box_content = msg(id, cards[idx].args_box, "contentView", .{});
+    if (box_content == null) return false;
+    const cb = msg(NSRect, box_content, "bounds", .{});
+    const sf = msg(NSRect, cards[idx].args_scroll, "frame", .{});
+    return sf.x >= 0 and sf.y >= 0 and sf.x + sf.w <= cb.w + 0.01 and sf.y + sf.h <= cb.h + 0.01;
+}
+
+pub fn setHomeForTest(home: []const u8) void {
+    g_home_str.set(home);
+    if (g_expanded) |ei| updateCardPreview(ei);
 }
 
 pub fn savePendingForTest() bool {

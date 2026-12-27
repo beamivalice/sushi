@@ -1942,30 +1942,44 @@ pub fn tokenizeCustomArgsWithHome(raw: []const u8, home: ?[]const u8, out_buf: [
     }
 }
 
+fn isConflictingPortToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--port") or std.mem.startsWith(u8, tok, "--port=");
+}
+
+fn isConflictingServeToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "-p") or
+        std.mem.eql(u8, tok, "--prompt") or
+        std.mem.startsWith(u8, tok, "--prompt=") or
+        std.mem.eql(u8, tok, "--help") or
+        std.mem.eql(u8, tok, "-h") or
+        std.mem.eql(u8, tok, "--version") or
+        std.mem.eql(u8, tok, "-v");
+}
+
 pub fn argsHaveConflictingPort(args: []const []const u8) bool {
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--port") or std.mem.startsWith(u8, a, "--port=")) return true;
+        if (isConflictingPortToken(a)) return true;
     }
     return false;
 }
+
+pub fn argsHaveConflictingServeFlag(args: []const []const u8) bool {
+    for (args) |a| {
+        if (isConflictingServeToken(a)) return true;
+    }
+    return false;
+}
+
+/// Shared tokenization capacity matching `buildServerArgv`'s `argv_str` budget so `validateCustomArgsWithHome`,
+/// `effectiveCommandPreviewWithHome`, and `startServer` always agree after `~/` expansion.
+pub const expanded_args_cap: usize = 8192;
 
 /// Validates tokenized preset arguments against flags that conflict with `sushibar`'s managed `sushi --serve`
 /// lifecycle or that `sushi`'s CLI parser refuses (`=`-joined flags).
 pub fn validateTokens(tokens: []const []const u8) ?CustomArgsError {
     for (tokens) |tok| {
-        if (std.mem.eql(u8, tok, "--port") or std.mem.startsWith(u8, tok, "--port=")) {
-            return error.ConflictingPortFlag;
-        }
-        if (std.mem.eql(u8, tok, "-p") or
-            std.mem.eql(u8, tok, "--prompt") or
-            std.mem.startsWith(u8, tok, "--prompt=") or
-            std.mem.eql(u8, tok, "--help") or
-            std.mem.eql(u8, tok, "-h") or
-            std.mem.eql(u8, tok, "--version") or
-            std.mem.eql(u8, tok, "-v"))
-        {
-            return error.ConflictingFlag;
-        }
+        if (isConflictingPortToken(tok)) return error.ConflictingPortFlag;
+        if (isConflictingServeToken(tok)) return error.ConflictingFlag;
         if (std.mem.startsWith(u8, tok, "--") and tok.len > 3) {
             if (std.mem.indexOfScalar(u8, tok[2..], '=')) |eq| {
                 if (eq > 0 and std.ascii.isAlphabetic(tok[2])) {
@@ -1985,9 +1999,13 @@ pub fn validateTokens(tokens: []const []const u8) ?CustomArgsError {
 }
 
 pub fn validateCustomArgs(raw: []const u8) ?CustomArgsError {
-    var tok_buf: [preset_args_max + 64]u8 = undefined;
+    return validateCustomArgsWithHome(raw, null);
+}
+
+pub fn validateCustomArgsWithHome(raw: []const u8, home: ?[]const u8) ?CustomArgsError {
+    var tok_buf: [expanded_args_cap]u8 = undefined;
     var parsed: TokenizedArgs = .{};
-    tokenizeCustomArgs(raw, &tok_buf, &parsed) catch |err| return err;
+    tokenizeCustomArgsWithHome(raw, home, &tok_buf, &parsed) catch |err| return err;
     return validateTokens(parsed.slice());
 }
 
@@ -2035,7 +2053,7 @@ pub fn argsHaveHost(args: []const []const u8) bool {
 }
 
 /// Builds the NUL-terminated argv for `sushi --serve --port <port> [--host 0.0.0.0] [extra...]`.
-/// Omits `--host 0.0.0.0` when `extra` already supplies `--host`; refuses conflicting `--port` flags.
+/// Omits `--host 0.0.0.0` when `extra` already supplies `--host`; refuses conflicting `--port` and serve flags.
 pub fn buildServerArgv(
     sushi: [*:0]const u8,
     port_z: [*:0]const u8,
@@ -2044,7 +2062,7 @@ pub fn buildServerArgv(
     str_buf: []u8,
     out_argv: [][*:0]const u8,
 ) error{ BufferTooSmall, TooManyArgs, ConflictingFlag }![]const [*:0]const u8 {
-    if (argsHaveConflictingPort(extra)) return error.ConflictingFlag;
+    if (argsHaveConflictingPort(extra) or argsHaveConflictingServeFlag(extra)) return error.ConflictingFlag;
     var n: usize = 0;
     const add_lan = lan and !argsHaveHost(extra);
     const base_n: usize = if (add_lan) 6 else 4;
@@ -2113,7 +2131,7 @@ pub fn effectiveCommandPreview(buf: []u8, port: u16, lan: bool, raw_args: []cons
 }
 
 pub fn effectiveCommandPreviewWithHome(buf: []u8, port: u16, lan: bool, raw_args: []const u8, home: ?[]const u8) PreviewResult {
-    var tok_buf: [preset_args_max * 2 + 256]u8 = undefined;
+    var tok_buf: [expanded_args_cap]u8 = undefined;
     var parsed: TokenizedArgs = .{};
     tokenizeCustomArgsWithHome(raw_args, home, &tok_buf, &parsed) catch |err| {
         return .{ .text = customArgsErrorMessage(err), .is_error = true };
@@ -2173,6 +2191,16 @@ pub fn presetsButtonInfo(
     cli_tail: []const []const u8,
     store: *const PresetStore,
 ) PresetsButtonInfo {
+    return presetsButtonInfoWithHome(tip_buf, source, cli_tail, store, null);
+}
+
+pub fn presetsButtonInfoWithHome(
+    tip_buf: []u8,
+    source: ActiveSource,
+    cli_tail: []const []const u8,
+    store: *const PresetStore,
+    home: ?[]const u8,
+) PresetsButtonInfo {
     switch (source) {
         .cli => if (cli_tail.len > 0) {
             var tail_b: [256]u8 = undefined;
@@ -2184,7 +2212,7 @@ pub fn presetsButtonInfo(
             const slot = &store.slots[idx];
             var nb: [64]u8 = undefined;
             const name = slot.displayName(idx, &nb);
-            if (validateCustomArgs(slot.args.get())) |err| {
+            if (validateCustomArgsWithHome(slot.args.get(), home)) |err| {
                 const why = switch (err) {
                     error.UnclosedQuote => "unclosed quote",
                     error.TooManyArgs => "too many args",
@@ -4895,6 +4923,39 @@ test "issue 1366: buildServerArgv, LAN --host dedup, effectiveCommandPreview, an
     try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingFlag), validateCustomArgs("--version"));
     try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{ "--port", "9999" }, &str_buf, &argv_buf));
     try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{"--port=9999"}, &str_buf, &argv_buf));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{"--help"}, &str_buf, &argv_buf));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{ "-p", "hi" }, &str_buf, &argv_buf));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--help"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"-h"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--version"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{ "-p", "hi" }));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--prompt=hi"}));
+    try std.testing.expect(!argsHaveConflictingServeFlag(&.{ "--no-vision", "--kv-quant", "8" }));
+    // Non-flag values containing `=` must not trip EqualsJoinedFlag.
+    try std.testing.expectEqual(@as(?CustomArgsError, null), validateCustomArgs("--alias foo=bar --model /path/a=b --config-overrides '{\"k\":\"v\"}'"));
+
+    // Home-expanded validation and preview share `expanded_args_cap` and stay in lockstep on long `$HOME`.
+    var long_home: [240]u8 = @splat('h');
+    long_home[0] = '/';
+    var many_tilde: [512]u8 = undefined;
+    var mt_w: std.Io.Writer = .fixed(&many_tilde);
+    for (0..36) |k| {
+        if (k > 0) try mt_w.writeByte(' ');
+        try mt_w.writeAll("~/m");
+    }
+    const mt_raw = mt_w.buffered();
+    var mt_prev_buf: [512]u8 = undefined;
+    const mt_err = validateCustomArgsWithHome(mt_raw, &long_home);
+    const mt_prev = effectiveCommandPreviewWithHome(&mt_prev_buf, 12345, false, mt_raw, &long_home);
+    try std.testing.expectEqual(@as(?CustomArgsError, error.BufferTooSmall), mt_err);
+    try std.testing.expect(mt_prev.is_error);
+    var mt_store: PresetStore = .{};
+    mt_store.slots[0].args.set(mt_raw);
+    mt_store.active = 0;
+    var mt_tip: [256]u8 = undefined;
+    const mt_info = presetsButtonInfoWithHome(&mt_tip, .preset, &.{}, &mt_store, &long_home);
+    try std.testing.expect(mt_info.active);
+    try std.testing.expect(std.mem.indexOf(u8, mt_info.tip, "args too long") != null);
 
     // Short preset notes fit comfortably in `note_title_max`.
     for ([_]CustomArgsError{

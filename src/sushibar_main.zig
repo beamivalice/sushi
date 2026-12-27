@@ -245,6 +245,26 @@ fn hasStartingChild() bool {
     return false;
 }
 
+/// Reads the tail (up to `buf.len` bytes) of a startup stderr capture file so a final refusal line
+/// after verbose startup logging is never truncated away.
+fn readServerErrTail(io: std.Io, path: []const u8, buf: []u8) []const u8 {
+    if (buf.len == 0) return "";
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return "";
+    defer file.close(io);
+    const st = file.stat(io) catch return "";
+    if (st.size == 0) return "";
+    const start: u64 = if (st.size > buf.len) st.size - buf.len else 0;
+    const n = file.readPositionalAll(io, buf, start) catch return "";
+    const slice = buf[0..n];
+    if (start > 0) {
+        if (std.mem.indexOfScalar(u8, slice, '\n')) |nl| {
+            const after = slice[nl + 1 ..];
+            if (std.mem.trim(u8, after, " \t\r\n").len > 0) return after;
+        }
+    }
+    return slice;
+}
+
 fn reapStarted() void {
     for (&started) |*st| {
         if (st.pid == 0) continue;
@@ -263,9 +283,7 @@ fn reapStarted() void {
             var err_text: []const u8 = "";
             if (!st.answered) {
                 if (serverErrPath(&eb, st.port)) |ep| {
-                    if (std.Io.Dir.cwd().readFile(g_io, ep, &err_buf)) |got_err| {
-                        err_text = got_err;
-                    } else |_| {}
+                    err_text = readServerErrTail(g_io, ep, &err_buf);
                 }
             }
             removeServerErr(st.port);
@@ -330,7 +348,7 @@ fn startServer() void {
     const p = poller.port();
     const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{p}, 0) catch return;
 
-    var tok_buf: [logic.preset_args_max * 2 + 256]u8 = undefined;
+    var tok_buf: [logic.expanded_args_cap]u8 = undefined;
     var parsed: logic.TokenizedArgs = .{};
     const extra: []const []const u8 = switch (g_launch_source) {
         .cli => g_cli_tail,
@@ -352,7 +370,7 @@ fn startServer() void {
     var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
     const argv = logic.buildServerArgv(sushi.ptr, port_z.ptr, g_lan, extra, &argv_str, &argv_buf) catch |err| {
         const mapped: logic.CustomArgsError = switch (err) {
-            error.ConflictingFlag => error.ConflictingPortFlag,
+            error.ConflictingFlag => if (logic.argsHaveConflictingPort(extra)) error.ConflictingPortFlag else error.ConflictingFlag,
             error.TooManyArgs => error.TooManyArgs,
             error.BufferTooSmall => error.BufferTooSmall,
         };
@@ -530,6 +548,7 @@ fn quitStop() void {
         var pb: [std.fs.max_path_bytes]u8 = undefined;
         const e = proc.verifiedPid(g_io, serverPidPath(&pb, p), poller.server_exe, true) orelse continue;
         markStopping(e.pid);
+        removeServerErr(p);
         proc.terminate(e.pid);
     }
     quit();
@@ -1017,7 +1036,7 @@ fn refresh() void {
     model_action = mb.action;
     button_row.setLoad(.{ .label = mb.label, .symbol = mb.symbol, .tip = mb.tip, .enabled = mb.enabled, .closes_menu = false, .spinner = mb.spinner });
     var preset_tip: [320]u8 = undefined;
-    const pinfo = logic.presetsButtonInfo(&preset_tip, g_launch_source, g_cli_tail, &g_presets);
+    const pinfo = logic.presetsButtonInfoWithHome(&preset_tip, g_launch_source, g_cli_tail, &g_presets, g_home);
     button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
     showWhy(mb.why);
     var lab: [96]u8 = undefined;
@@ -1367,7 +1386,7 @@ fn onPresetsChanged(store: logic.PresetStore, source: logic.ActiveSource) void {
     if (poller.shared.note_kind == .presets) poller.clearNote();
     poller.unlock();
     var preset_tip: [320]u8 = undefined;
-    const pinfo = logic.presetsButtonInfo(&preset_tip, g_launch_source, g_cli_tail, &g_presets);
+    const pinfo = logic.presetsButtonInfoWithHome(&preset_tip, g_launch_source, g_cli_tail, &g_presets, g_home);
     button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
 }
 
@@ -1666,6 +1685,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (logic.argsHaveConflictingPort(cli_tail)) {
         std.debug.print("sushibar: --port must be passed before -- (e.g. sushibar --port 12345 -- ...)\n", .{});
+        std.process.exit(2);
+    }
+    if (logic.argsHaveConflictingServeFlag(cli_tail)) {
+        std.debug.print("sushibar: arguments after -- cannot include -p/--prompt/--help/--version (managed by --serve)\n", .{});
         std.process.exit(2);
     }
     const has_overrides = explicit != null or cli_tail.len > 0;
@@ -1972,6 +1995,7 @@ test "issue 1366 hardening: ESC closes from editors, paste clamps stay synced, v
     presets_view.expandSlotForTest(0);
 
     try std.testing.expect(presets_view.argsTextVerticallyResizableForTest(0));
+    try std.testing.expect(presets_view.argsScrollFitsContentViewForTest(0));
     try std.testing.expect(presets_view.handleCancelCommandForTest());
     try std.testing.expect(presets_view.handleControlCancelCommandForTest());
 
@@ -1990,6 +2014,20 @@ test "issue 1366 hardening: ESC closes from editors, paste clamps stay synced, v
     try std.testing.expectEqual(@as(usize, logic.preset_name_max), Rec.last_store.slots[0].name.len);
     try std.testing.expectEqual(@as(usize, logic.preset_args_max), Rec.last_store.slots[0].args.len);
 
+    // Home-expanded args cap stays consistent between `slotCanActivateForTest` and `previewTextForTest`.
+    var long_home: [240]u8 = @splat('h');
+    long_home[0] = '/';
+    presets_view.setHomeForTest(&long_home);
+    var many_tilde: [512]u8 = undefined;
+    var mt_w: std.Io.Writer = .fixed(&many_tilde);
+    for (0..36) |k| {
+        if (k > 0) try mt_w.writeByte(' ');
+        try mt_w.writeAll("~/m");
+    }
+    presets_view.setSlotTextForTest(0, "LongHome", mt_w.buffered());
+    try std.testing.expect(!presets_view.slotCanActivateForTest(0));
+    try std.testing.expectEqualStrings("Arguments too long", presets_view.previewTextForTest(0));
+
     // Verify `proc.writeFileAtomic` round-trips and replaces cleanly without leaving a `.tmp` sibling behind.
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -2007,6 +2045,24 @@ test "issue 1366 hardening: ESC closes from editors, paste clamps stay synced, v
     var file_count: usize = 0;
     while (try it.next(std.testing.io)) |_| file_count += 1;
     try std.testing.expectEqual(@as(usize, 1), file_count);
+
+    // Verify `readServerErrTail` captures the final refusal line even when >4 KiB of startup logs precede it.
+    var err_fpath_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const err_fpath = try std.fmt.bufPrint(&err_fpath_buf, "{s}/start.err", .{base_dir});
+    var big_err: [6144]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&big_err);
+    for (0..90) |k| {
+        try bw.print("[info] startup discovery progress line {d:0>3} padding-padding-padding\n", .{k});
+    }
+    try bw.writeAll("error: unknown flag --bogus-tail\n");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = err_fpath, .data = bw.buffered() });
+    var tail_buf: [4096]u8 = undefined;
+    const tail = readServerErrTail(std.testing.io, err_fpath, &tail_buf);
+    var fail_note_buf: [poller.note_cap]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Port 12345: error: unknown flag --bogus-tail",
+        logic.startedFailureNote(&fail_note_buf, .{ .pid = 99, .port = 12345, .answered = false }, .{ .code = 2 }, tail),
+    );
 }
 
 test "objc: comptime sel and class caches stay distinct across names" {
