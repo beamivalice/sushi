@@ -93,6 +93,12 @@ fn readConfig(rows: c_int, d: c_int) api.KernelConfig {
     return .{ .grid = .{ rows * threads, 1, 1 }, .group = .{ threads, 1, 1 } };
 }
 
+/// True when the Metal pipeline's granted threadgroup limit fits `readThreads(d)` for the fused
+/// `sushi_mistral5_wide_write_read` kernel (e.g. false on M1 Max where `DUAL=true, D=5632` grants `576 < 768`).
+pub fn fitsWriteRead(granted: usize, d: c_int) bool {
+    return granted >= @as(usize, @intCast(readThreads(d)));
+}
+
 /// Mutates [rows,3*dim] streams with default max_forget = 0.1. Both update tensors are BF16.
 pub fn write(streams: Arr, update: Arr, extra: ?Arr, wr: Arr, ret: Arr) !void {
     return writeWithForget(streams, update, extra, wr, ret, 0.1);
@@ -193,10 +199,15 @@ pub fn writeReadRotated(streams: Arr, p: PendingWrite, max_forget: f32, first: R
     try cfg.addTemplate("EPS2", .{ .int = @bitCast(v.second.eps) });
     try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
     try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
+    const inputs = [_]Arr{ p.update, p.extra orelse p.update, p.wr, p.ret, first.logits, first.weight, v.second.logits, v.second.weight };
+    const k = try kernel(write_read_spec);
+    if (!fitsWriteRead(try api.maxThreads(k, &inputs, &cfg), v.d)) {
+        try writeWithForget(streams, p.update, p.extra, p.wr, p.ret, max_forget);
+        return readWithExtra(streams, first, shortcut, rotate_first, rotate_second, rot_extra);
+    }
     const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, out_slice));
     errdefer api.free(out);
-    const inputs = [_]Arr{ p.update, p.extra orelse p.update, p.wr, p.ret, first.logits, first.weight, v.second.logits, v.second.weight };
-    try api.launchInPlace(try kernel(write_read_spec), &inputs, &cfg, &.{ streams, out });
+    try api.launchInPlace(k, &inputs, &cfg, &.{ streams, out });
     return out;
 }
 
@@ -245,6 +256,15 @@ test "mistral5 wide residual launch and CPU oracle across vector and scalar widt
         try std.testing.expectEqual(@min(64, 4 * writes), wc4.group[0]);
         try std.testing.expectEqual(2 * threads, rc.grid[0]);
         try std.testing.expectEqual(threads, rc.group[0]);
+        try std.testing.expect(fitsWriteRead(@intCast(threads), d));
+        try std.testing.expect(!fitsWriteRead(@intCast(threads - 1), d));
+    }
+    try std.testing.expect(!fitsWriteRead(576, 5632));
+    try std.testing.expect(fitsWriteRead(768, 5632));
+    try std.testing.expect(fitsWriteRead(1024, 5632));
+    try std.testing.expect(fitsWriteRead(576, 2048));
+    for ([_][3]c_int{ .{ 3072, 768, 768 }, .{ 5632, 1408, 768 }, .{ 7, 7, 256 }, .{ 8192, 2048, 768 } }) |case| {
+        const d, _, _ = case;
 
         const n: usize = @intCast(d);
         var x: [3 * max_dim]f32 = undefined;
@@ -473,4 +493,132 @@ test "mistral5 wide_read ROT_EXTRA and write_read_spec resolve cleanly" {
         },
         &resolved,
     ));
+}
+
+test "mistral5 wide write_read falls back to unfused write+read when pipeline maxThreads < 768 (#1607)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const kp = api.kernel_mod.testPtrs();
+    defer {
+        kp.grant_cap.* = std.math.maxInt(usize);
+        kp.grant_cap_name.* = "";
+        kp.refused_threads.* = 0;
+    }
+
+    const rows = 2;
+    const d = 5632;
+    var init_streams: [rows * 3 * d]f32 = undefined;
+    for (&init_streams, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 41 + 7) % 509)) - 254.0) / 29.0;
+    var u_f32: [rows * d]f32 = undefined;
+    var e_f32: [rows * d]f32 = undefined;
+    for (&u_f32, &e_f32, 0..) |*u, *e, i| {
+        u.* = (@as(f32, @floatFromInt((i * 19 + 3) % 251)) - 125.0) / 61.0;
+        e.* = (@as(f32, @floatFromInt((i * 23 + 11) % 257)) - 128.0) / 73.0;
+    }
+    var w0_f32: [d]f32 = undefined;
+    var w1_f32: [d]f32 = undefined;
+    for (&w0_f32, &w1_f32, 0..) |*a, *b, i| {
+        a.* = 0.75 + @as(f32, @floatFromInt(i % 17)) * 0.0625;
+        b.* = 1.25 - @as(f32, @floatFromInt(i % 13)) * 0.03125;
+    }
+
+    const u_src = try api.newData(&u_f32, &.{ rows, d }, .float32);
+    defer api.free(u_src);
+    const update = try api.astype(u_src, .bfloat16);
+    defer api.free(update);
+    const e_src = try api.newData(&e_f32, &.{ rows, d }, .float32);
+    defer api.free(e_src);
+    const extra = try api.astype(e_src, .bfloat16);
+    defer api.free(extra);
+    const w0_src = try api.newData(&w0_f32, &.{d}, .float32);
+    defer api.free(w0_src);
+    const w0 = try api.astype(w0_src, .bfloat16);
+    defer api.free(w0);
+    const w1_src = try api.newData(&w1_f32, &.{d}, .float32);
+    defer api.free(w1_src);
+    const w1 = try api.astype(w1_src, .bfloat16);
+    defer api.free(w1);
+
+    const wr_vals = [_]f32{ -0.4, 0.25, 0.9 };
+    const ret_vals = [_]f32{ 1.2, -0.3, 0.5 };
+    const l0_vals = [_]f32{ 0.3, -0.6, 0.1 };
+    const l1_vals = [_]f32{ -0.2, 0.7, -0.5 };
+    const wr = try api.newData(&wr_vals, &.{3}, .float32);
+    defer api.free(wr);
+    const ret = try api.newData(&ret_vals, &.{3}, .float32);
+    defer api.free(ret);
+    const l0 = try api.newData(&l0_vals, &.{3}, .float32);
+    defer api.free(l0);
+    const l1 = try api.newData(&l1_vals, &.{3}, .float32);
+    defer api.free(l1);
+
+    const first: Read = .{ .logits = l0, .weight = w0, .eps = 1e-5 };
+    const second: Read = .{ .logits = l1, .weight = w1, .eps = 1e-4 };
+
+    const cases = [_]struct {
+        dual: bool,
+        with_extra: bool,
+        rot0: bool,
+        rot1: bool,
+        rot_extra: i32,
+    }{
+        .{ .dual = true, .with_extra = false, .rot0 = false, .rot1 = false, .rot_extra = 0 },
+        .{ .dual = true, .with_extra = true, .rot0 = false, .rot1 = false, .rot_extra = 3 },
+        .{ .dual = true, .with_extra = true, .rot0 = true, .rot1 = false, .rot_extra = 2 },
+        .{ .dual = false, .with_extra = false, .rot0 = false, .rot1 = false, .rot_extra = 0 },
+    };
+
+    for (cases) |tc| {
+        const pending: PendingWrite = .{
+            .update = update,
+            .extra = if (tc.with_extra) extra else null,
+            .wr = wr,
+            .ret = ret,
+        };
+        const sc: ?Read = if (tc.dual) second else null;
+
+        // 1. Reference via explicit unfused writeWithForget + readWithExtra (always 0-ULP oracle).
+        const s_unfused = try api.newData(&init_streams, &.{ rows, 3 * d }, .float32);
+        defer api.free(s_unfused);
+        try writeWithForget(s_unfused, pending.update, pending.extra, pending.wr, pending.ret, 0.1);
+        const y_unfused = try readWithExtra(s_unfused, first, sc, tc.rot0, tc.rot1, tc.rot_extra);
+        defer api.free(y_unfused);
+
+        // 2. Uncapped writeReadRotated (uses fused wide_write_read on Apple9/10 where grant >= 768).
+        kp.grant_cap.* = std.math.maxInt(usize);
+        kp.grant_cap_name.* = "";
+        kp.refused_threads.* = 0;
+        const s_uncapped = try api.newData(&init_streams, &.{ rows, 3 * d }, .float32);
+        defer api.free(s_uncapped);
+        const y_uncapped = if (tc.dual)
+            try writeReadRotated(s_uncapped, pending, 0.1, first, sc, tc.rot0, tc.rot1, tc.rot_extra)
+        else
+            try writeReadout(s_uncapped, pending, first, 0.1);
+        defer api.free(y_uncapped);
+        try std.testing.expectEqual(@as(usize, 0), kp.refused_threads.*);
+
+        // 3. M1 Max simulated cap: grant_cap = 576 on sushi_mistral5_wide_write_read only.
+        kp.grant_cap_name.* = "sushi_mistral5_wide_write_read";
+        kp.grant_cap.* = 576;
+        kp.refused_threads.* = 0;
+        const s_capped = try api.newData(&init_streams, &.{ rows, 3 * d }, .float32);
+        defer api.free(s_capped);
+        const y_capped = if (tc.dual)
+            try writeReadRotated(s_capped, pending, 0.1, first, sc, tc.rot0, tc.rot1, tc.rot_extra)
+        else
+            try writeReadout(s_capped, pending, first, 0.1);
+        defer api.free(y_capped);
+        try std.testing.expectEqual(@as(usize, 0), kp.refused_threads.*);
+
+        try api.synchronize(api.stream());
+        try std.testing.expectEqualSlices(f32, try api.data(f32, s_unfused), try api.data(f32, s_capped));
+        try std.testing.expectEqualSlices(u16, try api.data(u16, y_unfused), try api.data(u16, y_capped));
+        try std.testing.expectEqualSlices(f32, try api.data(f32, s_uncapped), try api.data(f32, s_capped));
+        try std.testing.expectEqualSlices(u16, try api.data(u16, y_uncapped), try api.data(u16, y_capped));
+    }
 }
