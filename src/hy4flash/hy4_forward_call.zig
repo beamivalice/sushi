@@ -185,7 +185,9 @@ pub const Sigs = struct {
     pub const moeFfnFor = fn (types.MoeCtx, usize, Arr, ?types.Back) anyerror!types.Fin;
     pub const moeFfnBatched = fn (?*const types.Pinned, *const [max_layers]types.Layer, *const [max_layers]?trellis.Ragged, types.Quant, api.Stream, usize) bool;
     pub const moeFfnBatch = fn (types.MoeCtx, usize, []const Arr, []Arr) anyerror!void;
-    pub const moeFrontSplit = fn (types.MoeCtx, usize, Arr) anyerror!types.MoeFrontSplit;
+    pub const moeFrontSplit = fn (types.MoeCtx, usize, Arr, bool) anyerror!types.MoeFrontSplit;
+    pub const moeWavePart = fn (types.MoeCtx, usize, Arr, Arr, Arr, Arr, *const trellis.Ragged) anyerror!Arr;
+    pub const moeWaveFinish = fn (types.MoeCtx, usize, Arr, Arr) anyerror!Arr;
     pub const moeBackSplit = fn (types.MoeCtx, usize, Arr, Arr, Arr, *const trellis.Ragged) anyerror!Arr;
 };
 
@@ -734,8 +736,14 @@ pub const moe = struct {
     pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) anyerror!void {
         return call("moeFfnBatch", .{ ctx, l, x, fy });
     }
-    pub fn moeFrontSplit(ctx: MoeCtx, l: usize, x: Arr) anyerror!MoeFrontSplit {
-        return call("moeFrontSplit", .{ ctx, l, x });
+    pub fn moeFrontSplit(ctx: MoeCtx, l: usize, x: Arr, want_lat: bool) anyerror!MoeFrontSplit {
+        return call("moeFrontSplit", .{ ctx, l, x, want_lat });
+    }
+    pub fn moeWavePart(ctx: MoeCtx, l: usize, lat: Arr, slots: Arr, w: Arr, mask: Arr, rb: *const trellis.Ragged) anyerror!Arr {
+        return call("moeWavePart", .{ ctx, l, lat, slots, w, mask, rb });
+    }
+    pub fn moeWaveFinish(ctx: MoeCtx, l: usize, x: Arr, acc: Arr) anyerror!Arr {
+        return call("moeWaveFinish", .{ ctx, l, x, acc });
     }
     pub fn moeBackSplit(ctx: MoeCtx, l: usize, x: Arr, slots: Arr, w: Arr, rb: *const trellis.Ragged) anyerror!Arr {
         return call("moeBackSplit", .{ ctx, l, x, slots, w, rb });

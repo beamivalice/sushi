@@ -461,8 +461,14 @@ pub const fns = struct {
     pub fn moeFfnBatch(ctx: types.MoeCtx, l: usize, x: []const Arr, fy: []Arr) anyerror!void {
         return hy4_moe.ffnBatch(ctx, l, x, fy);
     }
-    pub fn moeFrontSplit(ctx: types.MoeCtx, l: usize, x: Arr) anyerror!types.MoeFrontSplit {
-        return hy4_moe.moeFrontSplit(ctx, l, x);
+    pub fn moeFrontSplit(ctx: types.MoeCtx, l: usize, x: Arr, want_lat: bool) anyerror!types.MoeFrontSplit {
+        return hy4_moe.moeFrontSplit(ctx, l, x, want_lat);
+    }
+    pub fn moeWavePart(ctx: types.MoeCtx, l: usize, lat: Arr, slots: Arr, weights: Arr, mask: Arr, rb: *const trellis.Ragged) anyerror!Arr {
+        return hy4_moe.moeWavePart(ctx, l, lat, slots, weights, mask, rb);
+    }
+    pub fn moeWaveFinish(ctx: types.MoeCtx, l: usize, x: Arr, acc: Arr) anyerror!Arr {
+        return hy4_moe.moeWaveFinish(ctx, l, x, acc);
     }
     pub fn moeBackSplit(ctx: types.MoeCtx, l: usize, x: Arr, slots: Arr, weights: Arr, rb: *const trellis.Ragged) anyerror!Arr {
         return hy4_moe.moeBackSplit(ctx, l, x, slots, weights, rb);

@@ -809,7 +809,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         passes.deinit();
     }
     if (m.experts) |eng| if (!eng.plan.resident and m.quant.expert != null and
-        eng.grouped_union.len == @import("../expert_stream_types.zig").quant.component_count)
+        (eng.geometry.union_within_cache or eng.grouped_union.len == @import("../expert_stream_types.zig").quant.component_count))
     {
         try warmMacroOps(m, gpa, eng, @min(@max(chunk, 1), p.reach), keep_h);
     };
@@ -884,16 +884,32 @@ fn warmMacroOps(
         _ = try o.contiguous(try fwd.head(&o, h1, m.head_mix, hc, c.hc_eps, c.eps));
     }
 
-    // 3. Split streamed STQ MoE (`moeFrontSplit` + `moeBackSplit`) across streamed MoE layers.
+    // 3. Streamed STQ MoE (`moeFrontSplit` + wave-major `moeWavePart`/`moeWaveFinish` or split-union `moeBackSplit`).
+    const use_wave = eng.geometry.union_within_cache;
     const max_occ = wide_chunk * @as(usize, c.top_k);
     const occ = try gpa.alloc(u16, max_occ);
     defer gpa.free(occ);
-    for (occ, 0..) |*d, i| d.* = @intCast(i % c.experts);
 
     const mctx = m.moeCtx();
     for (c.dense_layers..c.layers) |li| {
         if (m.layers[li].ffn != .moe or m.stq_experts[li] != null or eng.residentRoute(@intCast(li)) != null) continue;
         if (li >= eng.layers.len or !eng.layers[li].active or eng.layers[li].grouped == null) continue;
+        const pools = eng.layerPools(@intCast(li));
+        var wave_occ_buf: [1024]u16 = undefined;
+        var wave_occ_len: usize = 0;
+        if (use_wave) {
+            for (0..pools.groupCount()) |g| {
+                const cap = @min(@as(usize, pools.slotsOf(g)), @as(usize, pools.groups.keptOf(g)));
+                const base: usize = pools.groups.base[g];
+                for (0..cap) |off| {
+                    if (wave_occ_len < wave_occ_buf.len) {
+                        wave_occ_buf[wave_occ_len] = @intCast(base + off);
+                        wave_occ_len += 1;
+                    }
+                }
+            }
+            if (wave_occ_len == 0) continue;
+        }
         for (warm_widths, 0..) |rw, wi| {
             if (rw <= min_split or rw > wide_chunk) continue;
             var dup = false;
@@ -904,7 +920,12 @@ fn warmMacroOps(
             if (dup) continue;
             const r_i: c_int = @intCast(rw);
             const n_occ = rw * @as(usize, c.top_k);
-            var prepared = try eng.prepareDrySplit(@intCast(li), occ[0..n_occ]);
+            var prepared = if (use_wave)
+                try eng.prepareDry(@intCast(li), wave_occ_buf[0..wave_occ_len], false)
+            else blk: {
+                for (occ[0..n_occ], 0..) |*d, i| d.* = @intCast(i % c.experts);
+                break :blk try eng.prepareDrySplit(@intCast(li), occ[0..n_occ]);
+            };
             defer prepared.deinit();
             const rb = prepared.ragged orelse continue;
 
@@ -912,16 +933,35 @@ fn warmMacroOps(
             defer if (x_arr.ctx != null) api.free(x_arr);
             var slots_arr = api.none;
             defer if (slots_arr.ctx != null) api.free(slots_arr);
+            var mask_arr = api.none;
+            defer if (mask_arr.ctx != null) api.free(mask_arr);
             {
                 var o: Ops = .{ .s = m.s };
                 defer o.deinit();
                 x_arr = try o.result(try o.zeros(&.{ r_i, dim }, .float32));
                 slots_arr = try o.result(try o.zeros(&.{ r_i, top_k }, .uint32));
+                if (use_wave) mask_arr = try o.result(try o.zeros(&.{ r_i, top_k }, .float32));
             }
-            var front = try hy4_moe.moeFrontSplit(mctx, li, x_arr);
+            var front = try hy4_moe.moeFrontSplit(mctx, li, x_arr, use_wave);
             defer front.deinit();
-            const y_moe = try hy4_moe.moeBackSplit(mctx, li, x_arr, slots_arr, front.weights, rb);
-            api.free(y_moe);
+            if (use_wave) {
+                const part_single = try hy4_moe.moeWavePart(mctx, li, front.lat, slots_arr, front.weights, api.none, rb);
+                defer api.free(part_single);
+                const part_masked = try hy4_moe.moeWavePart(mctx, li, front.lat, slots_arr, front.weights, mask_arr, rb);
+                defer api.free(part_masked);
+                var sum_acc = api.none;
+                defer if (sum_acc.ctx != null) api.free(sum_acc);
+                {
+                    var o: Ops = .{ .s = m.s };
+                    defer o.deinit();
+                    sum_acc = try o.result(try o.binary(.add, part_single, part_masked));
+                }
+                const y_moe = try hy4_moe.moeWaveFinish(mctx, li, x_arr, sum_acc);
+                api.free(y_moe);
+            } else {
+                const y_moe = try hy4_moe.moeBackSplit(mctx, li, x_arr, slots_arr, front.weights, rb);
+                api.free(y_moe);
+            }
         }
     }
 

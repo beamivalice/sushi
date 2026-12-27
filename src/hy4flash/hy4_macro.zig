@@ -1,10 +1,11 @@
-//! Layer-major grouped prefill for single-GPU streamed STQ Hy4.1-Flash loads: `K` chunks of the
-//! load's wide prefill width pass each layer together, so each streamed MoE layer's 512 routed
-//! experts are read from SSD once per group (overlapped behind `K` chunks of attention) instead
+//! Layer-major / wave-major grouped prefill for single-GPU streamed STQ Hy4.1-Flash loads:
+//! `K` chunks of the load's wide prefill width pass each layer together, so each streamed MoE
+//! layer's routed experts are streamed from SSD once per group (in-cache hits-first waves for
+//! `union_within_cache`, or overlapped split-union fill when `grouped_union` is allocated) instead
 //! of once per chunk.
 //!
-//! Lives in `HY4FLASH_UPPER_FILES` (`hy4flash.o`): delegates lower MoE split helpers strictly
-//! through `hy4_forward_call.zig` (`forward_exports.zig`) — never direct `@import("hy4_moe.zig")`.
+//! Lives in `HY4FLASH_UPPER_FILES` (`hy4flash.o`): delegates lower MoE helpers strictly through
+//! `hy4_forward_call.zig` (`forward_exports.zig`) — never direct `@import("hy4_moe.zig")`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const core = @import("../tensor/core.zig");
@@ -47,11 +48,14 @@ pub const MAX_CHUNKS: usize = 4;
 /// Minimum free headroom cushion kept above Hy4.1-Flash macro prefill external ring buffers.
 pub const HEADROOM_MARGIN: u64 = 256 << 20;
 
+/// Maximum routed experts supported by Hy4.1-Flash (`hy4_config.zig`).
+pub const max_experts: usize = 1024;
+
 var macro_logged: bool = false;
 
-/// Minimum allowed trailing partial sub-chunk width so no tiny tail falls below `hy4_moe.use_split`.
+/// Minimum allowed trailing partial sub-chunk width so every macro sub-chunk takes the wide NAX MoE path.
 pub fn minTail() usize {
-    return @intCast(fwd.joinedRowsMax());
+    return @max(@as(usize, @intCast(fwd.joinedRowsMax())), trellis.kernels.DECODE_ROWS_MAX);
 }
 
 pub const Footprint = struct {
@@ -59,7 +63,7 @@ pub const Footprint = struct {
     per_chunk: u64,
 };
 
-/// Exact Cooler pool-class byte footprint of Hy4.1-Flash's external macro prefill rings:
+/// Exact Cooler pool-class byte footprint of Hy4.1-Flash's external split-union macro prefill rings:
 /// - `fixed`: one spare `[W, hc_mult, dim] f32` ping-pong stream ring (`64 KiB/tok` for H=4096, `48 KiB/tok` for H=3072)
 /// - `per_chunk`: stream `[W, hc_mult, dim] f32` + FFN input `x [W, dim] f32` + `post [W, hc_mult] f32` +
 ///   router `picks [W, top_k] u32` + `weights [W, top_k] f32` + optional disk Engram prefetch UMA staging
@@ -78,6 +82,30 @@ pub fn bufferFootprintWithEngram(base_step: usize, dim: u64, hc_mult: u64, top_k
     };
 }
 
+/// Exact Cooler pool-class byte footprint of wave-major (`union_within_cache`) macro prefill rings:
+/// adds one shared FP32 `[W, moe_inter]` accumulator spare (`fixed`) plus per-chunk FP32 `[W, moe_inter]`
+/// routed accumulator and `[W, moe_inter]` latent projection ring (`per_chunk`).
+pub fn bufferFootprintWave(
+    base_step: usize,
+    dim: u64,
+    hc_mult: u64,
+    moe_inter: u64,
+    lat_elem_bytes: u64,
+    top_k: u64,
+    engram_mods: u64,
+    engram_cols: u64,
+    engram_head_dim: u64,
+) Footprint {
+    const base = bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, engram_mods, engram_cols, engram_head_dim);
+    const step: u64 = @intCast(base_step);
+    const acc_buf = macro_prefill.poolBytes(step *| moe_inter *| 4);
+    const lat_buf = macro_prefill.poolBytes(step *| moe_inter *| lat_elem_bytes);
+    return .{
+        .fixed = base.fixed +| acc_buf,
+        .per_chunk = base.per_chunk +| acc_buf +| lat_buf,
+    };
+}
+
 pub fn bufferFootprint(base_step: usize, dim: u64, hc_mult: u64, top_k: u64) Footprint {
     return bufferFootprintWithEngram(base_step, dim, hc_mult, top_k, 0, 0, 0);
 }
@@ -87,6 +115,125 @@ pub fn chunksWithin(avail: u64, ceiling: u64, fixed_bytes: u64, per_chunk_bytes:
     return macro_math.chunksWithinCeiling(avail, ceiling, fixed_bytes, per_chunk_bytes, HEADROOM_MARGIN, max_chunks);
 }
 
+/// Scratch-backed hits-first multi-wave schedule for one rate-grouped MoE layer across `K` chunks.
+pub const WavePlan = struct {
+    n_waves: usize = 0,
+    wave_of: [max_experts]u16 = @splat(std.math.maxInt(u16)),
+    wave_experts: [max_experts]u16 = undefined,
+    wave_offsets: [max_experts + 1]u16 = @splat(0),
+
+    pub fn waveSlice(self: *const WavePlan, wi: usize) []const u16 {
+        const lo: usize = self.wave_offsets[wi];
+        const hi: usize = self.wave_offsets[wi + 1];
+        return self.wave_experts[lo..hi];
+    }
+};
+
+/// Partitions the union of routed experts across `K` chunks into the theoretical minimum number of
+/// in-cache waves respecting every rate group's `pools.slotsOf(g)` capacity, placing cached hits
+/// in Wave 0 (0 SSD reads / 0 evictions whenever pure-hit Wave 0 adds no extra wave).
+pub fn planGroupedWaves(
+    experts: usize,
+    pools: expert_stream.Engine.LayerPools,
+    cached_mask: []const bool,
+    occurrences: []const u16,
+    out: *WavePlan,
+) !void {
+    if (experts == 0 or experts > max_experts or cached_mask.len < experts) return error.Hy4ExpertLayout;
+    var picked: [max_experts]bool = @splat(false);
+    @memset(out.wave_of[0..experts], std.math.maxInt(u16));
+    for (occurrences) |e| {
+        if (e >= experts) return error.Hy4ExpertLayout;
+        picked[e] = true;
+    }
+
+    var hits_buf: [max_experts]u16 = undefined;
+    var misses_buf: [max_experts]u16 = undefined;
+    var max_waves: usize = 0;
+
+    const g_count = pools.groupCount();
+    for (0..g_count) |g| {
+        const base: usize = pools.groups.base[g];
+        const g_len: usize = pools.groups.experts[g];
+        const g_end: usize = @min(base + g_len, experts);
+        var h_n: usize = 0;
+        var m_n: usize = 0;
+        for (base..g_end) |e| {
+            if (!picked[e]) continue;
+            if (cached_mask[e]) {
+                hits_buf[h_n] = @intCast(e);
+                h_n += 1;
+            } else {
+                misses_buf[m_n] = @intCast(e);
+                m_n += 1;
+            }
+        }
+        const total = h_n + m_n;
+        if (total == 0) continue;
+        const cap: usize = pools.slotsOf(g);
+        if (cap == 0) return error.Hy4ExpertLayout;
+        const min_waves = (total + cap - 1) / cap;
+        const hit_waves = if (h_n > 0) (h_n + cap - 1) / cap else 0;
+        const miss_waves = if (m_n > 0) (m_n + cap - 1) / cap else 0;
+        if (h_n > 0 and hit_waves + miss_waves == min_waves) {
+            for (0..h_n) |i| out.wave_of[hits_buf[i]] = @intCast(i / cap);
+            for (0..m_n) |j| out.wave_of[misses_buf[j]] = @intCast(hit_waves + (j / cap));
+        } else {
+            for (0..h_n) |i| out.wave_of[hits_buf[i]] = @intCast(i / cap);
+            for (0..m_n) |j| out.wave_of[misses_buf[j]] = @intCast((h_n + j) / cap);
+        }
+        max_waves = @max(max_waves, min_waves);
+    }
+
+    out.n_waves = max_waves;
+    if (max_waves == 0) {
+        out.wave_offsets[0] = 0;
+        return;
+    }
+
+    var counts: [max_experts]u16 = @splat(0);
+    for (0..experts) |e| {
+        if (!picked[e]) continue;
+        const wi = out.wave_of[e];
+        if (wi >= max_waves) return error.Hy4ExpertLayout;
+        counts[wi] += 1;
+    }
+    var sum: u16 = 0;
+    for (0..max_waves) |wi| {
+        out.wave_offsets[wi] = sum;
+        sum += counts[wi];
+    }
+    out.wave_offsets[max_waves] = sum;
+
+    var cursor: [max_experts]u16 = undefined;
+    @memcpy(cursor[0..max_waves], out.wave_offsets[0..max_waves]);
+    for (0..experts) |e| {
+        if (!picked[e]) continue;
+        const wi = out.wave_of[e];
+        out.wave_experts[cursor[wi]] = @intCast(e);
+        cursor[wi] += 1;
+    }
+}
+
+fn fillCachedMask(gl: *const expert_stream.GroupedLayer, experts: usize, out: []bool) void {
+    @memset(out[0..experts], false);
+    const count = @min(@as(usize, gl.groups.count), gl.caches_made);
+    for (0..count) |g| {
+        const base: usize = gl.groups.base[g];
+        const g_experts: usize = gl.groups.experts[g];
+        const cache = &gl.caches[g];
+        const limit = @min(g_experts, cache.expert_to_slot.len);
+        for (0..limit) |local| {
+            const global = base + local;
+            if (global >= experts) break;
+            const slot = cache.expert_to_slot[local];
+            if (slot >= 0 and @as(usize, @intCast(slot)) < cache.ready.len and cache.ready[@intCast(slot)]) {
+                out[global] = true;
+            }
+        }
+    }
+}
+
 fn layerIsStreamedMoe(m: *const Model, eng: *const expert_stream.Engine, li: usize) bool {
     if (li < m.config.dense_layers or m.layers[li].ffn != .moe) return false;
     if (m.stq_experts[li] != null) return false;
@@ -94,13 +241,29 @@ fn layerIsStreamedMoe(m: *const Model, eng: *const expert_stream.Engine, li: usi
     return true;
 }
 
-/// True when single-GPU streamed STQ Hy4.1-Flash can execute layer-major grouped prefill safely.
+fn uniformLatentDtype(m: *const Model, eng: *const expert_stream.Engine) ?api.Dtype {
+    var dt: ?api.Dtype = null;
+    for (m.config.dense_layers..m.config.layers) |li| {
+        if (!layerIsStreamedMoe(m, eng, li)) continue;
+        const d: api.Dtype = if (m.layers[li].ffn.moe.lat_down.stq != null) .bfloat16 else .float32;
+        if (dt) |prev| {
+            if (prev != d) return null;
+        } else {
+            dt = d;
+        }
+    }
+    return dt;
+}
+
+/// True when single-GPU streamed STQ Hy4.1-Flash can execute layer/wave-major grouped prefill safely.
 pub fn eligible(xfm: *const Trunk, ctx: *const ForwardCtx) bool {
     if (!macro_math.envEnabled("SUSHI_HY4_MACRO_PREFILL", true)) return false;
     if (tp.on() or plan.current().mode != .off or api.engine.dryOn()) return false;
     const eng = xfm.expert_stream orelse return false;
-    if (eng.plan.resident or eng.geometry.drop != null or eng.geometry.union_within_cache or eng.warm_cache_only) return false;
-    if (eng.grouped_union.len != expert_stream.quant.component_count) return false;
+    if (eng.plan.resident or eng.geometry.drop != null or eng.warm_cache_only) return false;
+    const use_wave = eng.geometry.union_within_cache;
+    const use_split_union = !use_wave and eng.grouped_union.len == expert_stream.quant.component_count;
+    if (!use_wave and !use_split_union) return false;
     const m = hy4_state.ofConst(xfm).model orelse return false;
     if (m.tp_shard != null or m.tap != null or m.pinned != null or m.quant.expert == null) return false;
     const p = m.plans orelse return false;
@@ -114,22 +277,32 @@ pub fn eligible(xfm: *const Trunk, ctx: *const ForwardCtx) bool {
     const active_kv = if (ctx.cache.step == 0) ctx.cache.config else req_ptr.kv;
     if (!std.meta.eql(active_kv, p.kv)) return false;
     const c = &m.config;
-    if (c.layers == 0 or c.layers <= c.dense_layers or c.dim == 0 or c.hc_mult == 0 or c.top_k == 0 or c.experts == 0) return false;
+    if (c.layers == 0 or c.layers <= c.dense_layers or c.dim == 0 or c.hc_mult == 0 or c.top_k == 0 or c.experts == 0 or c.experts > max_experts or c.moe_inter == 0) return false;
     var streamed_moe_layers: usize = 0;
     for (c.dense_layers..c.layers) |li| {
         if (!layerIsStreamedMoe(m, eng, li)) continue;
         if (li >= eng.layers.len) return false;
         const ls = &eng.layers[li];
         if (!ls.active or ls.borrowed or ls.aliased or ls.grouped == null) return false;
+        if (use_wave) {
+            const gl = ls.grouped.?;
+            if (gl.groups.count == 0) return false;
+            for (0..gl.groups.count) |g| {
+                if (gl.groups.keptOf(g) > 0 and gl.slots[g] == 0) return false;
+            }
+        }
         streamed_moe_layers += 1;
     }
-    return streamed_moe_layers > 0;
+    if (streamed_moe_layers == 0) return false;
+    if (use_wave and uniformLatentDtype(m, eng) == null) return false;
+    return true;
 }
 
 /// Returns the widened macro prefill chunk ceiling for `xfm`, or `base_step` when ineligible.
 pub fn chunkMaxFor(xfm: *const Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
     if (base_step < 512 or base_step <= minTail() or !eligible(xfm, ctx)) return base_step;
     const m = hy4_state.ofConst(xfm).model.?;
+    const eng = xfm.expert_stream.?;
     const p = m.plans.?;
     if (p.region_rows != base_step or @as(usize, @intCast(Model.ids_rows)) < base_step) return base_step;
     const max_rows = macro_math.envMaxRows("SUSHI_HY4_MACRO_MAX_ROWS", base_step * MAX_CHUNKS, base_step, base_step * MAX_CHUNKS);
@@ -143,7 +316,11 @@ pub fn chunkMaxFor(xfm: *const Trunk, ctx: *const ForwardCtx, base_step: usize) 
     };
     const e_mods: u64 = if (has_disk_engram) if (m.hash) |h| h.n_layers else 0 else 0;
     const e_cols: u64 = if (has_disk_engram) if (m.hash) |h| h.cols() else 0 else 0;
-    const fp = bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, c.engram.head_dim);
+    const fp = if (eng.geometry.union_within_cache) blk: {
+        const lat_dt = uniformLatentDtype(m, eng) orelse return base_step;
+        const lat_eb: u64 = if (lat_dt == .bfloat16) 2 else 4;
+        break :blk bufferFootprintWave(base_step, c.dim, c.hc_mult, c.moe_inter, lat_eb, c.top_k, e_mods, e_cols, c.engram.head_dim);
+    } else bufferFootprintWithEngram(base_step, c.dim, c.hc_mult, c.top_k, e_mods, e_cols, c.engram.head_dim);
     const hr = macro_prefill.availHeadroom(&xfm.config, .{
         .live_host_bytes = m.liveEngramHostBytes(),
         .stamped_host_bytes = xfm.config.engram_host_bytes,
@@ -160,11 +337,15 @@ const Chunk = struct {
     x: RingBuf = .{},
     picks: RingBuf = .{},
     weights: RingBuf = .{},
+    lat: RingBuf = .{},
+    acc: RingBuf = .{},
+    acc_has: bool = false,
     engram_rows: ?Model.EngramRows = null,
     point_slot: ?usize = null,
 
     fn deinit(self: *Chunk, gpa: std.mem.Allocator) void {
-        inline for (.{ &self.h, &self.post, &self.x, &self.picks, &self.weights }) |slot| slot.deinit();
+        inline for (.{ &self.h, &self.post, &self.x, &self.picks, &self.weights, &self.lat, &self.acc }) |slot| slot.deinit();
+        self.acc_has = false;
         if (self.engram_rows) |r| {
             r.deinit(gpa);
             self.engram_rows = null;
@@ -245,14 +426,24 @@ const Hy4Hooks = struct {
     };
     pub const Model = *Trunk;
 
+    pub const PrepMode = enum { none, split_union, wave_single, wave_accumulated };
+
     pub const LayerPrep = struct {
+        mode: PrepMode = .none,
         prepared: ?expert_stream.Prepared = null,
+        engine: ?*expert_stream.Engine = null,
+        s: api.Stream = .{ .ctx = null },
+        sync_on_deinit: bool = false,
 
         pub fn deinit(self: *LayerPrep) void {
             if (self.prepared) |*p| {
+                if (self.sync_on_deinit and self.s.ctx != null) api.synchronize(self.s) catch {};
                 p.deinit();
                 self.prepared = null;
+                if (self.engine) |eng| if (eng.pendingReaders() > 0) eng.drainPendingReaders();
             }
+            self.mode = .none;
+            self.sync_on_deinit = false;
         }
     };
 
@@ -266,14 +457,21 @@ const Hy4Hooks = struct {
         base_pos: usize,
         hc: c_int,
         dim: c_int,
+        moe_inter: c_int,
         top_k: usize,
         n: usize,
+        use_split_union: bool,
+        lat_dt: api.Dtype = .bfloat16,
         ids_u32: []u32 = &.{},
         saved_ahead: []const i32 = &.{},
         chunks: [MAX_CHUNKS]Chunk = @splat(.{}),
         spare: RingBuf = .{},
+        acc_spare: RingBuf = .{},
         occurrences: []u16 = &.{},
         slots: []u32 = &.{},
+        mask_buf: []f32 = &.{},
+        wave_plan: WavePlan = .{},
+        expert_to_slot: [max_experts]u32 = @splat(0),
         engram_pf: ?*engram_mod.Prefetch = null,
         engram_mods: usize = 0,
         engram_consumed: usize = 0,
@@ -297,8 +495,11 @@ const Hy4Hooks = struct {
 
         const hc: c_int = @intCast(c.hc_mult);
         const dim: c_int = @intCast(c.dim);
+        const moe_inter: c_int = @intCast(c.moe_inter);
         const top_k: usize = @intCast(c.top_k);
         const base_pos = req_.pos;
+        const use_split_union = !engine.geometry.union_within_cache and engine.grouped_union.len == expert_stream.quant.component_count;
+        const lat_dt: api.Dtype = if (use_split_union) .bfloat16 else (uniformLatentDtype(m, engine) orelse return error.Hy4ExpertLayout);
 
         // Clear any leftover cross-layer MoE accumulator before macro execution.
         hy4_moe.dropLastMoeAcc(&m.last_moe_acc);
@@ -314,8 +515,11 @@ const Hy4Hooks = struct {
             .base_pos = base_pos,
             .hc = hc,
             .dim = dim,
+            .moe_inter = moe_inter,
             .top_k = top_k,
             .n = spans.len,
+            .use_split_union = use_split_union,
+            .lat_dt = lat_dt,
             .saved_ahead = ctx.ahead_ids,
             .engram_mods = if (m.hash) |h| h.n_layers else 0,
             .prev_pass_phase = prev_phase,
@@ -368,7 +572,11 @@ const Hy4Hooks = struct {
             const phase = core.widePhase();
             defer phase.end();
             const stream_elems: usize = width * @as(usize, @intCast(hc * dim));
+            const lat_elems: usize = width * @as(usize, @intCast(moe_inter));
             st.spare = try RingBuf.alloc(stream_elems, .float32, s);
+            if (!use_split_union) {
+                st.acc_spare = try RingBuf.alloc(lat_elems, .float32, s);
+            }
             for (spans, 0..) |sp, k| {
                 const rows = sp.len;
                 st.chunks[k].off = sp.off;
@@ -378,11 +586,18 @@ const Hy4Hooks = struct {
                 st.chunks[k].x = try RingBuf.alloc(rows * @as(usize, @intCast(dim)), .float32, s);
                 st.chunks[k].picks = try RingBuf.alloc(rows * top_k, .uint32, s);
                 st.chunks[k].weights = try RingBuf.alloc(rows * top_k, .float32, s);
+                if (!use_split_union) {
+                    st.chunks[k].lat = try RingBuf.alloc(rows * @as(usize, @intCast(moe_inter)), lat_dt, s);
+                    st.chunks[k].acc = try RingBuf.alloc(lat_elems, .float32, s);
+                }
             }
         }
 
         st.occurrences = try gpa.alloc(u16, ids.len * top_k);
         st.slots = try gpa.alloc(u32, width * top_k);
+        if (!use_split_union) {
+            st.mask_buf = try gpa.alloc(f32, width * top_k);
+        }
 
         req_.dropPicks();
         if (!m.keep_hidden) m.dropHidden();
@@ -426,6 +641,10 @@ const Hy4Hooks = struct {
         hy4_moe.dropLastMoeAcc(&st.m.last_moe_acc);
         for (st.interior[0..st.n_interior]) |*ip| ip.deinit(st.m.config.layers);
         st.n_interior = 0;
+        if (st.mask_buf.len > 0) {
+            gpa.free(st.mask_buf);
+            st.mask_buf = &.{};
+        }
         if (st.slots.len > 0) {
             gpa.free(st.slots);
             st.slots = &.{};
@@ -435,9 +654,14 @@ const Hy4Hooks = struct {
             st.occurrences = &.{};
         }
         for (st.chunks[0..st.n]) |*ch| ch.deinit(gpa);
+        st.acc_spare.deinit();
         st.spare.deinit();
         const n_ids = st.ids_u32.len;
         if (st.began_forward) {
+            if (!st.committed and st.engine.pendingReaders() > 0) {
+                api.synchronize(st.m.s) catch {};
+                st.engine.drainPendingReaders();
+            }
             st.engine.finishForward(if (st.committed) n_ids else 0);
             st.began_forward = false;
         }
@@ -458,7 +682,7 @@ const Hy4Hooks = struct {
     }
 
     pub fn beginLayer(st: *GroupState, li: usize) !void {
-        if (!layerIsStreamedMoe(st.m, st.engine, li)) return;
+        if (!st.use_split_union or !layerIsStreamedMoe(st.m, st.engine, li)) return;
         if (st.engine.pendingReaders() > 0) try api.synchronize(st.m.s);
         st.engine.drainPendingReaders();
         try st.engine.startPrefillSplit(@intCast(li));
@@ -513,16 +737,18 @@ const Hy4Hooks = struct {
                 defer api.free(kept);
                 try evalLayerState(&.{kept}, &req_.state[li], if (span.is_last) req_.last_picks[li] else null);
             } else {
-                // Streamed STQ MoE layer: run Phase-A routing while SSD split fill runs on FillPool.
-                var split = try hy4_moe.moeFrontSplit(m.moeCtx(), li, front.x);
+                // Streamed STQ MoE layer: Phase-A routing (+ `expertLatent` for wave-major mode).
+                const want_lat = !st.use_split_union;
+                var split = try hy4_moe.moeFrontSplit(m.moeCtx(), li, front.x, want_lat);
                 defer split.deinit();
-                var kept: [5]Arr = @splat(none);
+                var kept: [6]Arr = @splat(none);
                 defer macro_prefill.freeArrays(&kept);
                 kept[0] = try st.spare.store(front.mid, s);
                 kept[1] = try ch.post.store(front.post, s);
                 kept[2] = try ch.x.store(front.x, s);
                 kept[3] = try ch.picks.store(split.picks, s);
                 kept[4] = try ch.weights.store(split.weights, s);
+                if (want_lat) kept[5] = try ch.lat.store(split.lat, s);
                 try evalLayerState(&kept, &req_.state[li], if (span.is_last) req_.last_picks[li] else null);
 
                 const count = span.len * st.top_k;
@@ -546,46 +772,241 @@ const Hy4Hooks = struct {
 
     pub fn prepareLayerExperts(st: *GroupState, li: usize) !LayerPrep {
         if (!layerIsStreamedMoe(st.m, st.engine, li)) return .{};
-        st.split_active = false;
-        const prepared = try st.engine.finishPrefillSplit(st.occurrences);
-        return .{ .prepared = prepared };
+        if (st.use_split_union) {
+            st.split_active = false;
+            const prepared = try st.engine.finishPrefillSplit(st.occurrences);
+            return .{
+                .mode = .split_union,
+                .prepared = prepared,
+                .engine = st.engine,
+                .s = st.m.s,
+                .sync_on_deinit = true,
+            };
+        }
+
+        const m = st.m;
+        const s = m.s;
+        const gl = st.engine.layers[li].grouped orelse return error.Hy4ExpertLayout;
+        const pools = st.engine.layerPools(@intCast(li));
+        var cached_mask: [max_experts]bool = undefined;
+        fillCachedMask(gl, m.config.experts, &cached_mask);
+        try planGroupedWaves(m.config.experts, pools, cached_mask[0..m.config.experts], st.occurrences, &st.wave_plan);
+        if (st.wave_plan.n_waves == 0) return error.Hy4ExpertLayout;
+
+        if (st.engine.pendingReaders() > 0) {
+            try api.synchronize(s);
+            st.engine.drainPendingReaders();
+        }
+
+        // Single-wave fast path: all unique experts across all K chunks fit in cache simultaneously.
+        if (st.wave_plan.n_waves == 1) {
+            const wave0 = st.wave_plan.waveSlice(0);
+            var prepared = try st.engine.prepareHost(@intCast(li), wave0);
+            errdefer {
+                prepared.deinit();
+                if (st.engine.pendingReaders() > 0) st.engine.drainPendingReaders();
+            }
+            if (prepared.remapped.len < wave0.len) return error.Hy4ExpertLayout;
+            for (wave0, prepared.remapped[0..wave0.len]) |e, slot| st.expert_to_slot[e] = slot;
+            return .{
+                .mode = .wave_single,
+                .prepared = prepared,
+                .engine = st.engine,
+                .s = s,
+                .sync_on_deinit = true,
+            };
+        }
+
+        // Multi-wave in-cache path: stream each wave's experts into `layer.slabs` ONCE and execute all
+        // K chunks for that wave, retiring every chunk's GPU readers via `api.eval` before the next
+        // wave can evict any resident slot.
+        for (st.chunks[0..st.n]) |*ch| ch.acc_has = false;
+        const mctx = m.moeCtx();
+        for (0..st.wave_plan.n_waves) |wi| {
+            const wave_ex = st.wave_plan.waveSlice(wi);
+            if (wave_ex.len == 0) continue;
+            if (st.engine.pendingReaders() > 0) st.engine.drainPendingReaders();
+            var prepared = try st.engine.prepareHost(@intCast(li), wave_ex);
+            var wave_done = false;
+            defer {
+                if (!wave_done) api.synchronize(s) catch {};
+                prepared.deinit();
+                if (st.engine.pendingReaders() > 0) st.engine.drainPendingReaders();
+            }
+            const rb = prepared.ragged orelse return error.Hy4ExpertLayout;
+            if (prepared.remapped.len < wave_ex.len) return error.Hy4ExpertLayout;
+            for (wave_ex, prepared.remapped[0..wave_ex.len]) |e, slot| st.expert_to_slot[e] = slot;
+            const fallback_slot = prepared.remapped[0];
+
+            for (st.chunks[0..st.n]) |*ch| {
+                const count = @as(usize, @intCast(ch.rows)) * st.top_k;
+                const skip_slot: u32 = if (@as(usize, @intCast(ch.rows)) > trellis.kernels.DECODE_ROWS_MAX)
+                    @intCast(rb.experts)
+                else
+                    fallback_slot;
+                const chunk_occ = st.occurrences[ch.off * st.top_k ..][0..count];
+                var active: usize = 0;
+                for (chunk_occ, st.slots[0..count], st.mask_buf[0..count]) |e, *sl, *mv| {
+                    if (st.wave_plan.wave_of[e] == wi) {
+                        sl.* = st.expert_to_slot[e];
+                        mv.* = 1.0;
+                        active += 1;
+                    } else {
+                        sl.* = skip_slot;
+                        mv.* = 0.0;
+                    }
+                }
+                if (active == 0) continue;
+
+                var swapped = false;
+                var wide_guard = try st.p.host.beginWideBand(plan.region.wide_band_limit);
+                defer wide_guard.deinit();
+                {
+                    const gscope = try GemmScope.begin();
+                    defer gscope.end();
+                    const lat = try ch.lat.view(&.{ ch.rows, st.moe_inter }, s);
+                    defer api.free(lat);
+                    const weights = try ch.weights.view(&.{ ch.rows, @intCast(st.top_k) }, s);
+                    defer api.free(weights);
+                    const slots_arr = try api.newData(st.slots.ptr, &.{ ch.rows, @intCast(st.top_k) }, .uint32);
+                    defer api.free(slots_arr);
+                    const mask_arr = if (active == count) none else try api.newData(st.mask_buf.ptr, &.{ ch.rows, @intCast(st.top_k) }, .float32);
+                    defer if (mask_arr.ctx != null) api.free(mask_arr);
+
+                    const part = try hy4_moe.moeWavePart(mctx, li, lat, slots_arr, weights, mask_arr, rb);
+                    defer api.free(part);
+                    if (!ch.acc_has) {
+                        const kept = try ch.acc.store(part, s);
+                        defer api.free(kept);
+                        try api.eval(kept);
+                        ch.acc_has = true;
+                    } else {
+                        const prev = try ch.acc.view(&.{ ch.rows, st.moe_inter }, s);
+                        defer api.free(prev);
+                        var o: Ops = .{ .s = s };
+                        defer o.deinit();
+                        const val = try o.binary(.add, prev, part);
+                        const kept = try st.acc_spare.store(val, s);
+                        defer api.free(kept);
+                        try api.eval(kept);
+                        swapped = true;
+                    }
+                }
+                try wide_guard.finish();
+                if (swapped) ch.acc.swap(&st.acc_spare);
+            }
+            wave_done = true;
+        }
+        return .{ .mode = .wave_accumulated };
     }
 
     pub fn postExperts(st: *GroupState, li: usize, k: usize, span: ChunkSpan, prep: *LayerPrep) !void {
-        const prepared = &(prep.prepared orelse return);
-        const rb = prepared.ragged orelse return error.Hy4ExpertLayout;
+        if (prep.mode == .none) return;
         const m = st.m;
         const s = m.s;
         const ch = &st.chunks[k];
         const count = span.len * st.top_k;
-        for (st.slots[0..count], prepared.remapped[span.off * st.top_k ..][0..count]) |*dst, slot| dst.* = slot;
 
-        var wide_guard = try st.p.host.beginWideBand(plan.region.wide_band_limit);
-        defer wide_guard.deinit();
-        {
-            const gscope = try GemmScope.begin();
-            defer gscope.end();
-            const mid = try ch.h.view(&.{ ch.rows, st.hc, st.dim }, s);
-            defer api.free(mid);
-            const post = try ch.post.view(&.{ ch.rows, st.hc }, s);
-            defer api.free(post);
-            const x = try ch.x.view(&.{ ch.rows, st.dim }, s);
-            defer api.free(x);
-            const weights = try ch.weights.view(&.{ ch.rows, @intCast(st.top_k) }, s);
-            defer api.free(weights);
-            const slots_arr = try api.newData(st.slots.ptr, &.{ ch.rows, @intCast(st.top_k) }, .uint32);
-            defer api.free(slots_arr);
+        switch (prep.mode) {
+            .none => return,
+            .split_union => {
+                const prepared = &(prep.prepared orelse return);
+                const rb = prepared.ragged orelse return error.Hy4ExpertLayout;
+                for (st.slots[0..count], prepared.remapped[span.off * st.top_k ..][0..count]) |*dst, slot| dst.* = slot;
 
-            const fy = try hy4_moe.moeBackSplit(m.moeCtx(), li, x, slots_arr, weights, rb);
-            defer api.free(fy);
-            const next_h = try m.layerBack(.{ .mid = mid, .post = post, .x = x }, fy);
-            defer api.free(next_h);
-            const kept = try st.spare.store(next_h, s);
-            defer api.free(kept);
-            try api.eval(kept);
+                var wide_guard = try st.p.host.beginWideBand(plan.region.wide_band_limit);
+                defer wide_guard.deinit();
+                {
+                    const gscope = try GemmScope.begin();
+                    defer gscope.end();
+                    const mid = try ch.h.view(&.{ ch.rows, st.hc, st.dim }, s);
+                    defer api.free(mid);
+                    const post = try ch.post.view(&.{ ch.rows, st.hc }, s);
+                    defer api.free(post);
+                    const x = try ch.x.view(&.{ ch.rows, st.dim }, s);
+                    defer api.free(x);
+                    const weights = try ch.weights.view(&.{ ch.rows, @intCast(st.top_k) }, s);
+                    defer api.free(weights);
+                    const slots_arr = try api.newData(st.slots.ptr, &.{ ch.rows, @intCast(st.top_k) }, .uint32);
+                    defer api.free(slots_arr);
+
+                    const fy = try hy4_moe.moeBackSplit(m.moeCtx(), li, x, slots_arr, weights, rb);
+                    defer api.free(fy);
+                    const next_h = try m.layerBack(.{ .mid = mid, .post = post, .x = x }, fy);
+                    defer api.free(next_h);
+                    const kept = try st.spare.store(next_h, s);
+                    defer api.free(kept);
+                    try api.eval(kept);
+                }
+                try wide_guard.finish();
+                ch.h.swap(&st.spare);
+                if (k + 1 == st.n) prep.sync_on_deinit = false;
+            },
+            .wave_single => {
+                const prepared = &(prep.prepared orelse return);
+                const rb = prepared.ragged orelse return error.Hy4ExpertLayout;
+                for (st.slots[0..count], st.occurrences[span.off * st.top_k ..][0..count]) |*dst, e| dst.* = st.expert_to_slot[e];
+
+                var wide_guard = try st.p.host.beginWideBand(plan.region.wide_band_limit);
+                defer wide_guard.deinit();
+                {
+                    const gscope = try GemmScope.begin();
+                    defer gscope.end();
+                    const mid = try ch.h.view(&.{ ch.rows, st.hc, st.dim }, s);
+                    defer api.free(mid);
+                    const post = try ch.post.view(&.{ ch.rows, st.hc }, s);
+                    defer api.free(post);
+                    const x = try ch.x.view(&.{ ch.rows, st.dim }, s);
+                    defer api.free(x);
+                    const lat = try ch.lat.view(&.{ ch.rows, st.moe_inter }, s);
+                    defer api.free(lat);
+                    const weights = try ch.weights.view(&.{ ch.rows, @intCast(st.top_k) }, s);
+                    defer api.free(weights);
+                    const slots_arr = try api.newData(st.slots.ptr, &.{ ch.rows, @intCast(st.top_k) }, .uint32);
+                    defer api.free(slots_arr);
+
+                    const acc = try hy4_moe.moeWavePart(m.moeCtx(), li, lat, slots_arr, weights, none, rb);
+                    defer api.free(acc);
+                    const fy = try hy4_moe.moeWaveFinish(m.moeCtx(), li, x, acc);
+                    defer api.free(fy);
+                    const next_h = try m.layerBack(.{ .mid = mid, .post = post, .x = x }, fy);
+                    defer api.free(next_h);
+                    const kept = try st.spare.store(next_h, s);
+                    defer api.free(kept);
+                    try api.eval(kept);
+                }
+                try wide_guard.finish();
+                ch.h.swap(&st.spare);
+                if (k + 1 == st.n) prep.sync_on_deinit = false;
+            },
+            .wave_accumulated => {
+                if (!ch.acc_has) return error.Hy4ExpertLayout;
+                var wide_guard = try st.p.host.beginWideBand(plan.region.wide_band_limit);
+                defer wide_guard.deinit();
+                {
+                    const gscope = try GemmScope.begin();
+                    defer gscope.end();
+                    const mid = try ch.h.view(&.{ ch.rows, st.hc, st.dim }, s);
+                    defer api.free(mid);
+                    const post = try ch.post.view(&.{ ch.rows, st.hc }, s);
+                    defer api.free(post);
+                    const x = try ch.x.view(&.{ ch.rows, st.dim }, s);
+                    defer api.free(x);
+                    const acc = try ch.acc.view(&.{ ch.rows, st.moe_inter }, s);
+                    defer api.free(acc);
+
+                    const fy = try hy4_moe.moeWaveFinish(m.moeCtx(), li, x, acc);
+                    defer api.free(fy);
+                    const next_h = try m.layerBack(.{ .mid = mid, .post = post, .x = x }, fy);
+                    defer api.free(next_h);
+                    const kept = try st.spare.store(next_h, s);
+                    defer api.free(kept);
+                    try api.eval(kept);
+                }
+                try wide_guard.finish();
+                ch.h.swap(&st.spare);
+            },
         }
-        try wide_guard.finish();
-        ch.h.swap(&st.spare);
     }
 
     pub fn finishLayer(st: *GroupState, li: usize) void {
@@ -699,7 +1120,7 @@ const Hy4Hooks = struct {
 
 const Driver = macro_prefill.MacroPrefill(Hy4Hooks);
 
-/// Executes `ids` (multiple wide sub-chunks) through Hy4.1-Flash's layer-major grouped prefill.
+/// Executes `ids` (multiple wide sub-chunks) through Hy4.1-Flash's layer/wave-major grouped prefill.
 /// Caller (`arch.forwardMacroPrefillIds`) must have entered `m.enterForward`, checked step/reset,
 /// and reserved `m.reserveFor(reserve_goal)`.
 pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
@@ -707,7 +1128,7 @@ pub fn forward(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     const p = m.plans orelse return error.Hy4ModelMissing;
     const width: usize = p.region_rows;
     if (width == 0 or width <= minTail() or ids.len <= width) return error.TensorShape;
-    // Guard against any trailing sub-chunk `<= minTail()` falling below `hy4_moe.use_split`.
+    // Guard against any trailing sub-chunk `<= minTail()` falling below the wide NAX MoE path.
     const rem = ids.len % width;
     if (rem > 0 and rem <= minTail()) {
         const main_len = ids.len - rem;
@@ -792,7 +1213,7 @@ fn runTailSolo(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32, ahead_ids: []con
 
 const testing = std.testing;
 
-test "hy4 macro: bufferFootprint prices 4*H*f32 streams via poolBytes and chunksWithin narrows under headroom" {
+test "hy4 macro: bufferFootprint prices streams/wave rings via poolBytes and chunksWithin narrows under headroom" {
     const mib: u64 = 1 << 20;
     // H=4096, hc=4, f32 -> 64 KiB/tok raw stream; at W=4096 that's 256 MiB raw.
     const fp4k = bufferFootprint(4096, 4096, 4, 16);
@@ -803,6 +1224,11 @@ test "hy4 macro: bufferFootprint prices 4*H*f32 streams via poolBytes and chunks
     const fp_rel = bufferFootprint(4096, 3072, 4, 16);
     try testing.expect(fp_rel.fixed >= 4096 * 4 * 3072 * 4);
     try testing.expect(fp_rel.per_chunk > fp_rel.fixed);
+
+    // Wave-major footprint adds shared acc_spare (fixed) + per-chunk acc + lat rings.
+    const fp_wave = bufferFootprintWave(4096, 3072, 4, 1536, 2, 16, 0, 0, 0);
+    try testing.expectEqual(fp_rel.fixed + macro_prefill.poolBytes(4096 * 1536 * 4), fp_wave.fixed);
+    try testing.expectEqual(fp_rel.per_chunk + macro_prefill.poolBytes(4096 * 1536 * 4) + macro_prefill.poolBytes(4096 * 1536 * 2), fp_wave.per_chunk);
 
     // Disk Engram staging adds step * mods * cols * (head_dim + 8) per chunk.
     const fp_eng = bufferFootprintWithEngram(4096, 3072, 4, 16, 4, 16, 96);
@@ -820,7 +1246,58 @@ test "hy4 macro: bufferFootprint prices 4*H*f32 streams via poolBytes and chunks
     try testing.expectEqual(@as(usize, MAX_CHUNKS), chunksWithin(0, 0, fp_rel.fixed, fp_rel.per_chunk, MAX_CHUNKS));
 }
 
-test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capture, env, and base_step guards" {
+test "hy4 macro: planGroupedWaves schedules hits-first pure Wave 0, respects per-group slots, and minimizes waves" {
+    var pools: expert_stream.Engine.LayerPools = .{};
+    pools.groups.count = 4;
+    // 4 rate groups of 128 experts each (= 512 total), 104 slots/group (= 416 cached, --weight-budget-gb 64 regime).
+    for (0..4) |g| {
+        pools.groups.base[g] = @intCast(g * 128);
+        pools.groups.experts[g] = 128;
+        pools.slots[g] = 104;
+    }
+
+    var cached: [512]bool = @splat(false);
+    // Mark first 100 experts in each group as cached hits, remaining 28 as misses.
+    for (0..4) |g| {
+        for (0..100) |off| cached[g * 128 + off] = true;
+    }
+    // Union of K chunks picks all 512 experts (with duplicates across chunks).
+    var occ: [1024]u16 = undefined;
+    for (0..1024) |i| occ[i] = @intCast(i % 512);
+
+    var wp: WavePlan = .{};
+    try planGroupedWaves(512, pools, &cached, &occ, &wp);
+    try testing.expectEqual(@as(usize, 2), wp.n_waves);
+    // Wave 0 = all 400 pure hits (ZERO misses -> 0 SSD reads, 0 evictions); Wave 1 = all 112 misses.
+    try testing.expectEqual(@as(usize, 400), wp.waveSlice(0).len);
+    try testing.expectEqual(@as(usize, 112), wp.waveSlice(1).len);
+    for (wp.waveSlice(0)) |e| try testing.expect(cached[e]);
+    for (wp.waveSlice(1)) |e| try testing.expect(!cached[e]);
+
+    // Tight capacity where keeping Wave 0 pure-hits would add an extra wave (cap=60, H=40, M=80 -> min_waves=2).
+    var tight: expert_stream.Engine.LayerPools = .{};
+    tight.groups.count = 1;
+    tight.groups.base[0] = 0;
+    tight.groups.experts[0] = 120;
+    tight.slots[0] = 60;
+    var cached_tight: [120]bool = @splat(false);
+    for (0..40) |i| cached_tight[i] = true;
+    var occ_tight: [120]u16 = undefined;
+    for (0..120) |i| occ_tight[i] = @intCast(i);
+    try planGroupedWaves(120, tight, &cached_tight, &occ_tight, &wp);
+    try testing.expectEqual(@as(usize, 2), wp.n_waves);
+    try testing.expectEqual(@as(usize, 60), wp.waveSlice(0).len);
+    try testing.expectEqual(@as(usize, 60), wp.waveSlice(1).len);
+    // Every cached hit stays in Wave 0 (never evicted before Wave 0 runs!).
+    for (0..40) |e| try testing.expectEqual(@as(u16, 0), wp.wave_of[e]);
+
+    // Single-wave fit when total unique experts per group <= cap.
+    try planGroupedWaves(120, tight, &cached_tight, occ_tight[0..55], &wp);
+    try testing.expectEqual(@as(usize, 1), wp.n_waves);
+    try testing.expectEqual(@as(usize, 55), wp.waveSlice(0).len);
+}
+
+test "hy4 macro: eligible and chunkMaxFor support union_within_cache wave-major and enforce all guards" {
     const kv_quant = @import("../kv_quant.zig");
     const hy4_types = @import("hy4_forward_types.zig");
     const env = struct {
@@ -882,7 +1359,14 @@ test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capt
         };
     }
 
-    var dummy_gl: @typeInfo(@typeInfo(@TypeOf(@as(expert_stream.LayerState, undefined).grouped)).optional.child).pointer.child = undefined;
+    var dummy_gl: expert_stream.GroupedLayer = undefined;
+    dummy_gl.groups = .{};
+    dummy_gl.groups.count = 4;
+    for (0..4) |g| {
+        dummy_gl.groups.base[g] = @intCast(g * 128);
+        dummy_gl.groups.experts[g] = 128;
+        dummy_gl.slots[g] = 104;
+    }
     var eng_layers: [max_layers]expert_stream.LayerState = undefined;
     for (eng_layers[0..c.layers]) |*el| {
         el.* = undefined;
@@ -892,13 +1376,13 @@ test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capt
         el.grouped = &dummy_gl;
         el.resident_map = none;
     }
-    var dummy_union: [expert_stream.quant.component_count]@typeInfo(@TypeOf(@as(expert_stream.Engine, undefined).grouped_union)).pointer.child = undefined;
     var eng: expert_stream.Engine = undefined;
     eng.plan = std.mem.zeroes(@TypeOf(eng.plan));
     eng.plan.resident = false;
     eng.geometry = std.mem.zeroes(@TypeOf(eng.geometry));
+    eng.geometry.union_within_cache = true;
     eng.warm_cache_only = false;
-    eng.grouped_union = &dummy_union;
+    eng.grouped_union = &.{};
     eng.layers = eng_layers[0..c.layers];
 
     const kv = kv_quant.KVQuantConfig.symI8();
@@ -928,10 +1412,20 @@ test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capt
         .vision_embeddings = null,
     };
 
-    // Baseline streamed STQ config is eligible and respects base_step/env guards.
+    // Real Hy4.1-Flash config (`union_within_cache = true`, `grouped_union.len == 0`) is eligible!
     try testing.expect(eligible(&xfm, &ctx));
     try testing.expectEqual(@as(usize, 256), chunkMaxFor(&xfm, &ctx, 256)); // < 512 declines
     try testing.expectEqual(@as(usize, 1024), chunkMaxFor(&xfm, &ctx, 1024)); // != region_rows declines
+
+    // Disabling `union_within_cache` without `grouped_union` declines cleanly.
+    eng.geometry.union_within_cache = false;
+    try testing.expect(!eligible(&xfm, &ctx));
+    eng.geometry.union_within_cache = true;
+
+    // Zero slots in a non-empty rate group declines cleanly.
+    dummy_gl.slots[2] = 0;
+    try testing.expect(!eligible(&xfm, &ctx));
+    dummy_gl.slots[2] = 104;
 
     // Env opt-out disables eligibility immediately.
     _ = env.setenv(key, "0", 1);
@@ -947,10 +1441,6 @@ test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capt
     eng.warm_cache_only = true;
     try testing.expect(!eligible(&xfm, &ctx));
     eng.warm_cache_only = false;
-
-    eng.geometry.union_within_cache = true;
-    try testing.expect(!eligible(&xfm, &ctx));
-    eng.geometry.union_within_cache = false;
 
     ctx.vision_embeddings = sentinel_arr;
     try testing.expect(!eligible(&xfm, &ctx));
@@ -972,54 +1462,132 @@ test "hy4 macro: eligible and chunkMaxFor enforce streamed STQ, KV, vision, capt
     try testing.expect(eligible(&xfm, &ctx));
 }
 
+fn loadTinyStreamedWithBudget(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    fixture_dir: []const u8,
+    root_obj: std.json.ObjectMap,
+    text_obj: std.json.ObjectMap,
+    cache_bytes: u64,
+    w_out: *?trunk_mod.Weights,
+) !Trunk {
+    const hy4_arch = @import("arch.zig");
+    const hy4_load = @import("hy4_load.zig");
+    var cfg: @import("../model.zig").ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .expert_streaming = true,
+        .expert_resident = false,
+        .expert_cache_bytes = cache_bytes,
+        .expert_source_dir = try gpa.dupe(u8, fixture_dir),
+        .stream_mtp_head = false,
+    };
+    var cfg_owned = true;
+    defer if (cfg_owned) cfg.deinit(gpa);
+    try hy4_arch.parseConfig(&cfg, root_obj, text_obj);
+    const own = hy4_config.ofPtr(&cfg) orelse return error.Hy4ConfigMissing;
+    cfg.num_hidden_layers = own.layers;
+    cfg.hidden_size = own.dim;
+    cfg.vocab_size = own.vocab;
+    const spec = try trellis.parseExpertQuant(root_obj);
+    cfg.expert_layout = .trellis_k4;
+    cfg.expert_quant_rate = spec.rate;
+    cfg.expert_quant_codebook = spec.codebook;
+    cfg.expert_quant_window = spec.window;
+    cfg.expert_quant_table = spec.table;
+    cfg.expert_quant_rates = spec.rates;
+    cfg.expert_tile_order = spec.tile_order;
+    cfg.expert_rate_groups = try trellis.pack.widestRateGroupsOfDir(gpa, io, fixture_dir);
+
+    w_out.* = (try hy4_load.weights(io, gpa, fixture_dir, &cfg, false)) orelse return error.Hy4ModelMissing;
+    errdefer if (w_out.*) |*w| {
+        w.deinit();
+        w_out.* = null;
+    };
+    const xfm = try hy4_arch.init(io, gpa, cfg, &(w_out.*.?), api.stream());
+    cfg_owned = false;
+    return xfm;
+}
+
 fn loadTinyStreamedForMacroTest(
     io: std.Io,
     gpa: std.mem.Allocator,
     fixture_dir: []const u8,
     w_out: *?trunk_mod.Weights,
-) !?Trunk {
+) !Trunk {
     const hy4_arch = @import("arch.zig");
-    const hy4_load = @import("hy4_load.zig");
     const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{fixture_dir});
     defer gpa.free(cfg_path);
-    const cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(2 << 20)) catch return null;
+    const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(2 << 20));
     defer gpa.free(cfg_text);
-    var parsed = std.json.parseFromSlice(std.json.Value, gpa, cfg_text, .{}) catch return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, cfg_text, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    if (parsed.value != .object) return error.InvalidModelConfig;
     const root_obj = parsed.value.object;
     const text_obj = if (root_obj.get("text_config")) |tc| (if (tc == .object) tc.object else root_obj) else root_obj;
 
-    var cfg: @import("../model.zig").ModelConfig = .{
-        .model_type = "hy_v4_flash",
-        .expert_streaming = true,
-        .expert_resident = false,
-        .expert_layout = .trellis_k4,
-        .expert_tile_order = .pair_major,
-        .expert_source_dir = try gpa.dupe(u8, fixture_dir),
-        .stream_mtp_head = false,
-        .expert_ssd_budget_bytes = 1 << 20, // force non-resident streamed union
+    // First load with a 64 MiB probe budget; if the tiny fixture fits resident, shrink `expert_cache_bytes`
+    // below `all_bytes` so `slots < experts` forces genuine multi-wave in-cache streaming.
+    var probe_w: ?trunk_mod.Weights = null;
+    var probe = try loadTinyStreamedWithBudget(io, gpa, fixture_dir, root_obj, text_obj, 64 << 20, &probe_w);
+    const probe_eng = probe.expert_stream orelse {
+        hy4_arch.deinit(&probe);
+        probe.config.deinit(gpa);
+        if (probe_w) |*w| w.deinit();
+        return error.Hy4ModelMissing;
     };
-    var cfg_owned = true;
-    defer if (cfg_owned) cfg.deinit(gpa);
-    hy4_arch.parseConfig(&cfg, root_obj, text_obj) catch return null;
-    w_out.* = (try hy4_load.weights(io, gpa, fixture_dir, &cfg, false)) orelse return null;
-    errdefer if (w_out.*) |*w| {
-        w.deinit();
-        w_out.* = null;
+    if (!probe_eng.plan.resident) {
+        w_out.* = probe_w;
+        return probe;
+    }
+    const all_bytes = probe_eng.plan.cache_bytes;
+    hy4_arch.deinit(&probe);
+    probe.config.deinit(gpa);
+    if (probe_w) |*w| w.deinit();
+
+    // Try progressively larger sub-resident fractions so every rate group gets >= 1 slot while `slots < experts`.
+    const fracs = [_]struct { num: u64, den: u64 }{
+        .{ .num = 1, .den = 2 },
+        .{ .num = 5, .den = 8 },
+        .{ .num = 3, .den = 4 },
+        .{ .num = 7, .den = 8 },
     };
-    const xfm = hy4_arch.init(io, gpa, cfg, &(w_out.*.?), api.stream()) catch {
-        if (w_out.*) |*w| {
-            w.deinit();
-            w_out.* = null;
+    for (fracs) |f| {
+        const budget = @max(@as(u64, 1), all_bytes * f.num / f.den);
+        var try_w: ?trunk_mod.Weights = null;
+        var candidate = loadTinyStreamedWithBudget(io, gpa, fixture_dir, root_obj, text_obj, budget, &try_w) catch |err| switch (err) {
+            error.ExpertCacheTooSmall => continue,
+            else => return err,
+        };
+        const c_eng = candidate.expert_stream orelse {
+            hy4_arch.deinit(&candidate);
+            candidate.config.deinit(gpa);
+            if (try_w) |*w| w.deinit();
+            return error.Hy4ModelMissing;
+        };
+        if (!c_eng.plan.resident) {
+            w_out.* = try_w;
+            return candidate;
         }
-        return null;
-    };
-    cfg_owned = false;
-    return xfm;
+        hy4_arch.deinit(&candidate);
+        candidate.config.deinit(gpa);
+        if (try_w) |*w| w.deinit();
+    }
+    return error.ExpertCacheTooSmall;
 }
 
-test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipelines==0, interior cp, DFly2.1 handover & unwind" {
+fn argmaxF32(vals: []const f32) usize {
+    var best_i: usize = 0;
+    var best_v: f32 = -std.math.inf(f32);
+    for (vals, 0..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pipelines==0, interior cp, DFly2.1 handover & unwind" {
     if (std.c.getenv("SUSHI_TEST_SLOTS")) |raw| {
         if (std.mem.eql(u8, std.mem.span(raw), "0")) return error.SkipZigTest;
     }
@@ -1067,13 +1635,14 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
         std.Io.Dir.cwd().access(io, fixture_dir, .{}) catch continue;
         var w_val: ?trunk_mod.Weights = null;
         defer if (w_val) |*w| w.deinit();
-        var xfm_val = (try loadTinyStreamedForMacroTest(io, gpa, fixture_dir, &w_val)) orelse continue;
+        var xfm_val = try loadTinyStreamedForMacroTest(io, gpa, fixture_dir, &w_val);
         defer xfm_val.config.deinit(gpa);
         defer hy4_arch.deinit(&xfm_val);
         const xfm = &xfm_val;
-        const m = hy4_state.ofConst(xfm).model orelse continue;
-        const eng = xfm.expert_stream orelse continue;
-        if (eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) continue;
+        const m = hy4_state.ofConst(xfm).model orelse return error.Hy4ModelMissing;
+        const eng = xfm.expert_stream orelse return error.Hy4ModelMissing;
+        try testing.expect(!eng.plan.resident);
+        try testing.expect(eng.geometry.union_within_cache);
 
         const sub_w: usize = 64;
         const total: usize = sub_w * 3;
@@ -1150,6 +1719,7 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
             .vision_embeddings = null,
             .macro_capture = &cap,
         };
+        try testing.expect(eligible(xfm, &ctx));
 
         const pipes_before = api.engine.pipelinesMade().count;
         const macro_ret = try hy4_arch.forwardMacroPrefillIds(xfm, &ctx, ids_i32[0..total]);
@@ -1159,8 +1729,6 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
         try testing.expectEqual(@as(usize, 2), cap.points.items.len);
         try testing.expectEqual(sub_w, cap.points.items[0].pos);
         try testing.expectEqual(sub_w * 2, cap.points.items[1].pos);
-        // With `cap.to_ssd == false`, interior points are released immediately so `row_store` remains sole
-        // for subsequent D97 arena forwards, while `req.live_points` holds the live RAM restore points.
         try testing.expect(cap.points.items[0].isReleased());
         try testing.expect(cap.points.items[1].isReleased());
         try testing.expectEqual(@as(usize, 2), m.reqConst().live_points.items.len);
@@ -1178,8 +1746,13 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
         };
         defer api.free(macro_logits);
         try api.evalAll(&.{ macro_hidden, macro_logits });
-        try testing.expectEqualSlices(f32, solo_hidden_f32, try api.data(f32, macro_hidden));
-        try testing.expectEqualSlices(f32, solo_logits_f32, try api.data(f32, macro_logits));
+        const macro_hidden_f32 = try api.data(f32, macro_hidden);
+        const macro_logits_f32 = try api.data(f32, macro_logits);
+        try testing.expectEqual(solo_hidden_f32.len, macro_hidden_f32.len);
+        for (solo_hidden_f32, macro_hidden_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+        try testing.expectEqual(solo_logits_f32.len, macro_logits_f32.len);
+        for (solo_logits_f32, macro_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+        try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(macro_logits_f32));
 
         // 3. Interior checkpoint restore parity: rollback to interior live point 0 (`pos = sub_w`) and continue remaining chunks.
         try m.rollbackPoint(&lp0, total);
@@ -1198,7 +1771,9 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
         };
         defer api.free(restored_logits);
         try api.eval(restored_logits);
-        try testing.expectEqualSlices(f32, solo_logits_f32, try api.data(f32, restored_logits));
+        const restored_logits_f32 = try api.data(f32, restored_logits);
+        for (solo_logits_f32, restored_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+        try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(restored_logits_f32));
 
         // 4. Error unwind: negative token ID fails cleanly and leaves zero dangling state/accumulators/ahead prefetch.
         m.reset();
@@ -1214,5 +1789,5 @@ test "hy4 macro: live-GPU solo vs macro bit-exact parity, PlanMiss==0, late_pipe
 
         tested += 1;
     }
-    if (tested == 0) return error.SkipZigTest;
+    try testing.expect(tested > 0);
 }
