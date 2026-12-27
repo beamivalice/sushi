@@ -734,7 +734,7 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
     const budget_beside = expertStreamingBesideBudgetBytes(config);
     if (bills_policy.manualContext(config) > 0) return budget_beside +| streamed_cooler;
     const def_ctx = config.defaultContext();
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const auto_conc_floor: u64 = @min(@as(u64, def_ctx), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
     const chunk: u64 = if (config.static_prefill_chunk != 0)
         config.static_prefill_chunk
@@ -1177,6 +1177,11 @@ pub fn packFromGeometry(
 ) StreamingPack {
     const geometry = config.expertGeometry();
     var streamed = config.*;
+    // Dynamic-slot reserve: when SUSHI_BILL_CONCURRENT is set, plan worst-case KV
+    // for at most that many slots so the expert cache stays resident while the
+    // scheduler may admit up to config.max_concurrent requests on actual headroom.
+    const billed = bills_policy.billedConcurrency(&streamed);
+    if (billed < streamed.max_concurrent) streamed.max_concurrent = @intCast(billed);
     streamed.expert_layout = geom.layout;
     var split = geom.raw_split;
     if (!config.has_vision) split.vision = 0;

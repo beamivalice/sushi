@@ -621,7 +621,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
 pub fn chooseLedgerPrefillChunkDetailed(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkDecision {
     const kv = bills_policy.defaultKvBits(config);
     const room = choiceRoom(choice);
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const narrow = ledgerTermsAt(config, kv, b.min).?;
     const auto_window = ledgerAutoWindow(config);
     const fixed_ctx = ledgerContext(config, 0);
@@ -806,7 +806,7 @@ pub fn streamedWiderChunkHint(
     const wider = next_wider orelse return null;
     const kv = bills_policy.defaultKvBits(config);
     const room = choiceRoom(choice);
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const auto_window = ledgerAutoWindow(config);
     const fixed_ctx = ledgerContext(config, 0);
     const auto_conc_floor: u64 = @min(@as(u64, auto_window), AUTO_CONC_FLOOR_TOKENS);
@@ -959,7 +959,7 @@ pub fn ledgerDesiredBudgetFor(config: *const model_mod.ModelConfig, held_bytes: 
     const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerAutoWindow(config);
     const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
     return held_bytes +| ledgerBesideLoadBytesFor(config, arena_floor_bytes) +|
-        @as(u64, @max(1, config.max_concurrent)) *| per_req;
+        bills_policy.billedConcurrency(config) *| per_req;
 }
 
 /// Static-bill ledger warm request bill at `chunk`-row chunks; null for loads off the ledger.
@@ -1504,7 +1504,7 @@ pub fn oneSessionFor(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling
 
 /// The KV a streamed load plans to hold across `max(1, config.max_concurrent)` concurrent requests.
 pub fn expertStreamingPlannedKvBytes(config: *const model_mod.ModelConfig) u64 {
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const seq: u64 = expertStreamingPlannedSeq(config);
     if (ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
     const kv_bits = bills_policy.defaultKvBits(config);
@@ -1514,7 +1514,7 @@ pub fn expertStreamingPlannedKvBytes(config: *const model_mod.ModelConfig) u64 {
 
 /// Pure `BillingEnv` variant of `expertStreamingPlannedKvBytes`.
 pub fn expertStreamingPlannedKvBytesEnv(config: *const model_mod.ModelConfig, env: bills_policy.BillingEnv) u64 {
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const seq: u64 = expertStreamingPlannedSeqEnv(config, env);
     if (ledgerRequestBeforeLoadEnv(config, seq, env)) |bill| return conc *| bill;
     const kv_bits = bills_policy.defaultKvBitsEnv(config, env);
@@ -1523,7 +1523,7 @@ pub fn expertStreamingPlannedKvBytesEnv(config: *const model_mod.ModelConfig, en
 }
 
 pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const seq: u64 = expertStreamingPlannedSeq(config);
     if (ledgerRequestBeforeLoad(config, seq)) |bill| return conc *| bill;
     const b = chunkBoundsOf(config);
@@ -1537,7 +1537,7 @@ pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
 
 /// Pure `BillingEnv` variant of `expertStreamingServingBytes`.
 pub fn expertStreamingServingBytesEnv(config: *const model_mod.ModelConfig, env: bills_policy.BillingEnv) u64 {
-    const conc: u64 = @max(1, config.max_concurrent);
+    const conc: u64 = bills_policy.billedConcurrency(config);
     const seq: u64 = expertStreamingPlannedSeqEnv(config, env);
     if (ledgerRequestBeforeLoadEnv(config, seq, env)) |bill| return conc *| bill;
     const b = chunkBoundsOfEnv(config, env);

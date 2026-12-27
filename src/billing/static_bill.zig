@@ -311,7 +311,7 @@ pub fn sealFloorBytesImpl(
         arch_media.largestImageEncodeBytes(config) +| config.vision_attach_bytes
     else
         0;
-    return @min(budget, model_bill_bytes +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(served_ctx) +| vision_headroom);
+    return @min(budget, model_bill_bytes +| bills_policy.billedConcurrency(config) *| terms.at(served_ctx) +| vision_headroom);
 }
 
 /// What a seal's refusal of a context says: the context and where it came from, what it needs beside the model bill at
