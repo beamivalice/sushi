@@ -37,9 +37,11 @@ pub const Deleted = struct {
 
 pub const ClearOutcome = enum { cleared, busy, not_loaded };
 
+pub const ClearTier = enum { all, ram, ssd };
 pub const ClearRequest = struct {
     entry: *model_registry_mod.LoadedModel,
     action: enum { clear, set_cap, clear_kvp } = .clear,
+    tier: ClearTier = .all,
     /// `set_cap`: the new operator ceiling; the tier re-derives its budget and evicts down to it.
     cap_bytes: u64 = 0,
     /// `set_cap`: when set, published atomically onto `entry.config.prefix_cache` on the inference thread.

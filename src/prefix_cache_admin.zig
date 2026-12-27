@@ -216,6 +216,17 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "scope must be \"model\", \"namespace\", \"stale\", \"all\" or \"kvp\"", 400);
         return;
     };
+    const tier_name = if (obj.get("tier")) |s| (if (s == .string) s.string else "all") else "all";
+    const tier: @import("prefix_cache_ops_types.zig").ClearTier = if (std.mem.eql(u8, tier_name, "ram"))
+        .ram
+    else if (std.mem.eql(u8, tier_name, "ssd"))
+        .ssd
+    else if (std.mem.eql(u8, tier_name, "all"))
+        .all
+    else {
+        try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "tier must be \"ram\", \"ssd\" or \"all\"", 400);
+        return;
+    };
     const root = cacheRoot(allocator) catch {
         try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "No cache directory", 500);
         return;
@@ -259,7 +270,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
             try http_conn.sendErrorResponse(allocator, stream, if (no_default) "503 Service Unavailable" else "404 Not Found", if (no_default) "no_model" else "model_not_found", if (no_default) http.no_model_message else "Unknown model id", if (no_default) 503 else 404);
             return;
         };
-        const r = sch.prefixAdmin(.{ .entry = entry }) catch {
+        const r = sch.prefixAdmin(.{ .entry = entry, .tier = tier }) catch {
             try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
             return;
         };
@@ -290,7 +301,7 @@ pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, reques
                 try busy.append(allocator, l.id);
                 continue;
             }
-            const r = sch.prefixAdmin(.{ .entry = l.entry }) catch break;
+            const r = sch.prefixAdmin(.{ .entry = l.entry, .tier = tier }) catch break;
             switch (r.outcome) {
                 .cleared => {
                     model_freed +|= r.freed_bytes;
