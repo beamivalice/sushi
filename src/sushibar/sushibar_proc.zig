@@ -87,10 +87,12 @@ pub fn verifiedPid(io: std.Io, path: []const u8, want_exe: []const u8, server: b
 
 pub const SpawnError = error{SpawnFailed};
 
+pub const max_spawn_args = 128;
+
 /// Starts `argv` in a new session with the inherited environment and stdin on /dev/null. Output goes to
 /// /dev/null too, unless `keep_stderr`.
 pub fn spawnDetached(argv: []const [*:0]const u8, keep_stderr: bool) SpawnError!i32 {
-    var args: [8:null]?[*:0]const u8 = @splat(null);
+    var args: [max_spawn_args:null]?[*:0]const u8 = @splat(null);
     if (argv.len > args.len) return error.SpawnFailed;
     for (argv, 0..) |a, i| args[i] = a;
 
@@ -125,7 +127,7 @@ pub fn kill(pid: i32) void {
 /// Fast existence check for a previously verified pid (avoids re-reading pid files and KERN_PROCARGS2).
 pub fn pidExists(pid: i32) bool {
     if (pid <= 0) return false;
-    const rc = std.c.kill(pid, @enumFromInt(0));
+    const rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
     return rc == 0 or std.posix.errno(rc) == .PERM;
 }
 
@@ -340,7 +342,7 @@ pub fn realPath(buf: []u8, path: []const u8) ?[]const u8 {
 
 /// Replaces this process with `argv` (same pid, fds 0-2 kept, every other fd closed). Returns only on failure.
 pub fn execReplace(argv: []const [*:0]const u8) void {
-    var args: [8:null]?[*:0]const u8 = @splat(null);
+    var args: [max_spawn_args:null]?[*:0]const u8 = @splat(null);
     if (argv.len > args.len) return;
     for (argv, 0..) |a, i| args[i] = a;
     var actions: std.c.posix_spawn_file_actions_t = undefined;
