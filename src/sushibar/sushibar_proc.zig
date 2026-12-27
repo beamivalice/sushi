@@ -92,6 +92,12 @@ pub const max_spawn_args = 128;
 /// Starts `argv` in a new session with the inherited environment and stdin on /dev/null. Output goes to
 /// /dev/null too, unless `keep_stderr`.
 pub fn spawnDetached(argv: []const [*:0]const u8, keep_stderr: bool) SpawnError!i32 {
+    return spawnDetachedWithStderr(argv, keep_stderr, null);
+}
+
+/// Starts `argv` in a new session; when `stderr_path` is set, fd 2 writes to that file (truncated) so
+/// startup CLI-parse refusals can be surfaced to the user instead of disappearing into `/dev/null`.
+pub fn spawnDetachedWithStderr(argv: []const [*:0]const u8, keep_stderr: bool, stderr_path: ?[*:0]const u8) SpawnError!i32 {
     var args: [max_spawn_args:null]?[*:0]const u8 = @splat(null);
     if (argv.len > args.len) return error.SpawnFailed;
     for (argv, 0..) |a, i| args[i] = a;
@@ -105,15 +111,30 @@ pub fn spawnDetached(argv: []const [*:0]const u8, keep_stderr: bool) SpawnError!
     if (std.c.posix_spawnattr_setflags(&attr, .{ .SETSID = true, .CLOEXEC_DEFAULT = true }) != 0) return error.SpawnFailed;
 
     const o_rdwr: std.c.O = .{ .ACCMODE = .RDWR };
+    const o_wr: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
     if (std.c.posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", @bitCast(o_rdwr), 0) != 0) return error.SpawnFailed;
     if (std.c.posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", @bitCast(o_rdwr), 0) != 0) return error.SpawnFailed;
-    if (keep_stderr) {
+    if (stderr_path) |ep| {
+        if (std.c.posix_spawn_file_actions_addopen(&actions, 2, ep, @bitCast(o_wr), 0o600) != 0) return error.SpawnFailed;
+    } else if (keep_stderr) {
         if (std.c.posix_spawn_file_actions_addinherit_np(&actions, 2) != 0) return error.SpawnFailed;
     } else if (std.c.posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", @bitCast(o_rdwr), 0) != 0) return error.SpawnFailed;
 
     var pid: std.c.pid_t = 0;
     if (std.c.posix_spawn(&pid, argv[0], &actions, &attr, &args, std.c.environ) != 0) return error.SpawnFailed;
     return pid;
+}
+
+/// Atomically replaces `path` with `data` by writing to a sibling temp file and renaming over `path`.
+pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (path.len == 0 or data.len == 0) return error.InvalidArgument;
+    var tmp_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    var dst_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const tmp_z = std.fmt.bufPrintSentinel(&tmp_buf, "{s}.tmp.{d}", .{ path, selfPid() }, 0) catch return error.NameTooLong;
+    const dst_z = std.fmt.bufPrintSentinel(&dst_buf, "{s}", .{path}, 0) catch return error.NameTooLong;
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_z) catch {};
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_z, .data = data });
+    if (std.c.rename(tmp_z.ptr, dst_z.ptr) != 0) return error.RenameFailed;
 }
 
 pub fn terminate(pid: i32) void {

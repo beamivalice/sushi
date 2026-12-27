@@ -229,6 +229,7 @@ fn buildRowWithWidths(first: usize, looks: []const Look, widths: ?[]const f64) i
         b.view = msg(id, msg(id, cls, "alloc", .{}), "initWithFrame:", .{frame});
         const area = msg(id, msg(id, objc.class("NSTrackingArea"), "alloc", .{}), "initWithRect:options:owner:userInfo:", .{ NSRect{ .x = 0, .y = 0, .w = 0, .h = 0 }, tracking_enter_exit_always_visible, b.view, @as(id, null) });
         msg(void, b.view, "addTrackingArea:", .{area});
+        objc.release(area);
         msg(void, row, "addSubview:", .{b.view});
         b.wheel = msg(id, msg(id, objc.class("NSProgressIndicator"), "alloc", .{}), "initWithFrame:", .{NSRect{ .x = 0, .y = (button_h - symbol_h) / 2, .w = symbol_h, .h = symbol_h }});
         msg(void, b.wheel, "setStyle:", .{@as(isize, 1)});
