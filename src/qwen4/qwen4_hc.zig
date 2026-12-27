@@ -2643,6 +2643,27 @@ pub fn warmDraftPle(self: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []c
     if (n_warm > 0) _ = st.table.warmRowsAsync(warm_ids[0..n_warm]);
 }
 
+/// Non-blocking async PLE warm for the next prefill chunk: `prev` holds the tokens before `ids`
+/// (the next chunk), so their SSD preads overlap this chunk's GPU eval.
+pub fn warmPrefillPle(self: *Trunk, prev: []const u32, ids: []const u32) void {
+    if (ids.len == 0 or hc_d8_plan_api.current().mode == .dry) return;
+    const st = qwen4_state.ofConst(self).model orelse return;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    if (st.table.bits != 16 or st.table.isRamBacked() or st.table.warm_rows == null) return;
+    if (st.hash.ngram_size < 2 or st.hash.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) return;
+    if (st.hash.n_heads == 0 or st.hash.n_heads > qwen4_exp.MAX_HEADS) return;
+    if (st.hash.heads_per_ngram == 0 or st.hash.n_heads != (st.hash.ngram_size - 1) * st.hash.heads_per_ngram) return;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    if (prev.len < ctx_len) return;
+    const nh: usize = st.hash.n_heads;
+    const take = @min(ids.len, qwen4_exp.NgramTable.MAX_WARM_WIDE / nh);
+    if (take == 0) return;
+    const rows = self.allocator.alloc(i64, take * nh) catch return;
+    defer self.allocator.free(rows);
+    st.hash.rowIds(prev[prev.len - ctx_len ..], ids[0..take], rows);
+    _ = st.table.warmRowsAheadAsync(rows);
+}
+
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
     var ids_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i32);
@@ -2671,6 +2692,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const rows_heap = n * nh > rows_stack.len;
     const rows = if (rows_heap) try self.allocator.alloc(i64, n * nh) else rows_stack[0 .. n * nh];
     defer if (rows_heap) self.allocator.free(rows);
+    var next_ctx: [8]u32 = undefined;
+    var prev_len: usize = 0;
     if (ctx.batch_slots) |slots| {
         const S: usize = @intCast(seq_len);
         std.debug.assert(n == slots.len * S);
@@ -2697,6 +2720,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         } else entry.spec_ple_len = 0;
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
         advancePlePrev(entry, prev, ids, ctx_len);
+        next_ctx = entry.ple_prev;
+        prev_len = ctx_len;
     }
     const emb_dim: usize = st.table.dim * nh;
     const raw_bf16 = st.table.bits == 16;
@@ -2715,6 +2740,13 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     if (need_host) {
         f32SliceToBf16Rne(host, pk);
+    }
+    // This chunk's PLE rows are in `pk`; warm the next chunk's rows while the rest of this chunk's
+    // layers run on the GPU. Launched here (not in prefill_job) so this chunk's gather cannot steal it.
+    if (prev_len > 0 and ctx.ahead_ids.len > 0 and !ctx.ple_ahead_warmed) {
+        ctx.ple_ahead_warmed = true;
+        const ahead_u: []const u32 = @ptrCast(ctx.ahead_ids);
+        warmPrefillPle(self, next_ctx[0..prev_len], ahead_u);
     }
 }
 
@@ -2813,6 +2845,17 @@ test "pleClaimSpecCapture: two S>1 entries keep their own prev ++ ids" {
     try t.expectEqualSlices(u32, &.{ 8, 9, 21, 22, 23, 24 }, b.spec_ple_tokens[0..b.spec_ple_len]);
     try t.expect(!claimPleSpecCapture(&a, 40, ctx_len, true));
     try t.expectEqual(@as(u32, 0), a.spec_ple_len);
+
+    // Next-chunk PLE ahead warming must read `entry.ple_prev` (updated by `advancePlePrev`),
+    // NOT the pre-chunk `prev` passed by value into `advancePlePrev`.
+    var c: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    const init_prev: [8]u32 = @splat(99);
+    advancePlePrev(&c, init_prev, &.{ 10, 20, 30, 40 }, 2);
+    try t.expect(c.ple_prev_valid);
+    try t.expectEqualSlices(u32, &.{ 30, 40 }, c.ple_prev[0..2]);
+    // Short chunk (n < ctx_len): shifts old tail left and appends the new token.
+    advancePlePrev(&c, c.ple_prev, &.{50}, 2);
+    try t.expectEqualSlices(u32, &.{ 40, 50 }, c.ple_prev[0..2]);
 }
 
 test "fused hyper-connection read keeps one config set per row count, inject and pending write" {

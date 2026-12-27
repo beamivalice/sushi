@@ -98,6 +98,7 @@ pub const ForwardCtx = struct {
     vision_embeddings: ?mlx.mlx_array,
     vision_splice_offset: usize = 0,
     ahead_ids: []const i32 = &.{},
+    ple_ahead_warmed: bool = false,
     ahead_min_rows: usize = 0,
     prefill_rest: usize = 0,
     holds_point: bool = false,
