@@ -414,46 +414,36 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         }
     }
 
-    // A single clear can target only RAM, only SSD, or both (`tier` from the admin API).
-    const clear_ram = req.tier != .ssd;
-    const clear_disk = req.tier != .ram;
-
     // Release arch-owned parked seats / live state (DSv4.1, Hy4.1) BEFORE `clearDisk` so no flushed point
     // survives on SSD and no stale `"the live state"` hit or `Line.parked` bytes remain in RAM.
-    if (clear_ram and entry.handle != null) {
+    if (entry.handle != null) {
         arch_sched_parked.releaseParked(entry, .{ .bytes = std.math.maxInt(u64) });
         ram_freed +|= arch_parked_before -| arch_sched_parked.parkedStateBytes(entry);
     }
 
     if (hc_opt) |hc| {
-        if (clear_disk) {
-            if (hc.disk) |*d| {
-                const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
-                const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
-                const ns_id = namespaceOfRoot(d.root, d.private_root);
-                entries_removed +|= disk_entries_before;
-                hc.clearDisk();
-                const after = scanNamespace(entry.allocator, io, base, ns_id);
-                disk_freed = disk_before_bytes -| after.bytes;
-            }
+        if (hc.disk) |*d| {
+            const ns_dir = if (d.private_root) std.fs.path.dirname(d.root) orelse d.root else d.root;
+            const base = std.fs.path.dirname(ns_dir) orelse ns_dir;
+            const ns_id = namespaceOfRoot(d.root, d.private_root);
+            entries_removed +|= disk_entries_before;
+            hc.clearDisk();
+            const after = scanNamespace(entry.allocator, io, base, ns_id);
+            disk_freed = disk_before_bytes -| after.bytes;
         }
-        if (clear_ram) {
-            const ram_before = hc.residentBytes();
-            const ram_entries_before = hc.entryCount();
-            hc.clearRamEntries("admin clear");
-            ram_freed +|= ram_before -| hc.residentBytes();
-            entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
-        }
+        const ram_before = hc.residentBytes();
+        const ram_entries_before = hc.entryCount();
+        hc.clearRamEntries("admin clear");
+        ram_freed +|= ram_before -| hc.residentBytes();
+        entries_removed +|= @intCast(ram_entries_before -| hc.entryCount());
         entry.hot_gauge.publish(entry.allocator, io, hc);
         if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
     } else if (ram_freed > 0) {
         if (comptime !@import("build_options").host_tier) @import("tensor.zig").engine.trim();
     }
-    if (clear_ram) {
-        if (entry.vision_encoder) |ve| {
-            vision_freed = ve.emb_cache.clear();
-            if (vision_freed > 0) releaseHostMallocMagazines();
-        }
+    if (entry.vision_encoder) |ve| {
+        vision_freed = ve.emb_cache.clear();
+        if (vision_freed > 0) releaseHostMallocMagazines();
     }
     syncParked(entry);
     emitPrefixCompactSnapshot(entry);

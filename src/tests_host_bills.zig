@@ -91,7 +91,6 @@ test {
     _ = @import("sdpa_split.zig");
     _ = @import("scheduler/slot.zig");
     _ = @import("scheduler/queue_ops.zig");
-    _ = @import("scheduler/suffix_policy.zig");
     _ = @import("prefetch_plan.zig");
     _ = @import("fill_marks.zig");
     _ = @import("timeline_trace.zig");

@@ -69,25 +69,6 @@ pub const BillingEnv = struct {
     }
 };
 
-/// Optional cap on the concurrency used for *memory-bill planning* only, from
-/// `SUSHI_BILL_CONCURRENT`. The scheduler still admits up to `config.max_concurrent`
-/// requests; admission (`static_bill.check`) gates the extra slots on real headroom.
-/// 0 or unset (default) keeps the exact stock behavior.
-var bill_concurrent_cap: std.atomic.Value(u32) = .init(0);
-pub fn billedConcurrency(config: *const model_mod.ModelConfig) u64 {
-    const real: u64 = @max(1, config.max_concurrent);
-    var cap = bill_concurrent_cap.load(.acquire);
-    if (cap == 0) {
-        cap = std.math.maxInt(u32);
-        if (std.c.getenv("SUSHI_BILL_CONCURRENT")) |raw| {
-            const parsed = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
-            if (parsed > 0) cap = parsed;
-        }
-        bill_concurrent_cap.store(cap, .release);
-    }
-    return if (cap == std.math.maxInt(u32)) real else @min(real, cap);
-}
-
 /// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
 pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits {
     return arch_config.billingFor(config);
@@ -305,7 +286,7 @@ pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
 pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
     if (!billingOf(config).holds_off_grid_points or launchCheckpointStride(config) == 0) return 0;
     if (!ssdFirstActive(config, diskTierOn(config), ramTierOn(config))) return 0;
-    return billedConcurrency(config) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
+    return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
 
 /// The most the held points take at any instant, the ledger's host line: the budget, and the one point a commit
@@ -319,7 +300,7 @@ pub fn heldPointsBill(config: *const model_mod.ModelConfig) u64 {
 pub fn heldPointsBudgetEnv(config: *const model_mod.ModelConfig, env: BillingEnv) u64 {
     if (!billingOf(config).holds_off_grid_points or launchCheckpointStrideEnv(config, env) == 0) return 0;
     if (!ssdFirstActive(config, diskTierOnEnv(config, env), ramTierOnEnv(config, env))) return 0;
-    return billedConcurrency(config) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
+    return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
 }
 
 /// Pure `BillingEnv` variant of `heldPointsBill`.

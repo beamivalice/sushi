@@ -67,6 +67,22 @@ pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
     return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
 }
 
+/// Guaranteed lower bound on the next prefill chunk's row count (`ctx.ahead_min_rows`) for CED
+/// architectures (`tailUnread`): bounded by both any per-chunk adaptive-width floor and any
+/// interleave cap floor (`InitOptions.interleave_cap_floor`).
+pub fn aheadMinRows(
+    skip_unread_tails: bool,
+    end: usize,
+    loop_end: usize,
+    ahead_end: usize,
+    width_floor: usize,
+    interleave_cap_floor: usize,
+) usize {
+    if (!skip_unread_tails or end >= loop_end) return 0;
+    const eff_floor = if (interleave_cap_floor > 0) @min(width_floor, interleave_cap_floor) else width_floor;
+    return @min(ahead_end - end, eff_floor);
+}
+
 /// Minimum eligible prompts for both scheduler recruitment and joint forwarding.
 pub const PACKED_GROUP_MIN_ROWS: usize = 2;
 /// The most packed rows that forward in one joint batch: bounded by `prefill_rows.GROUP_MAX_ROWS` (8) so Cooler's
@@ -918,9 +934,9 @@ pub const PrefillJob = struct {
         // The model reads the next forward's Engram rows while this chunk runs: the next chunk, or the final span.
         if (prefix_arch.restorePointModel(xfm)) {
             ctx.prefill_rest = self.prompt_ids.len - end;
-            // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
+            // A narrower width can follow the owner's step-down or an adaptive interleave cap at this boundary.
             const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
-            ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
+            ctx.ahead_min_rows = aheadMinRows(options.skip_unread_tails, end, self.loop_end, ahead_end, floor, options.interleave_cap_floor);
             ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
         }
         defer ctx.ahead_ids = &.{};
@@ -1946,6 +1962,22 @@ test "prefill_job: stepChunkWidth drops to interleave_chunk beside decoders and 
         pos = end;
     }
     try testing.expectEqualSlices(usize, &.{ 8192, 2048, 2048, 8192, 8192 }, &widths);
+}
+
+test "prefill_job: aheadMinRows clamps by interleave_cap_floor to protect CED tailUnread" {
+    const max_u = std.math.maxInt(usize);
+    // Disabled or at/past loop_end -> 0.
+    try testing.expectEqual(@as(usize, 0), aheadMinRows(false, 2048, 8192, 4096, max_u, 128));
+    try testing.expectEqual(@as(usize, 0), aheadMinRows(true, 8192, 8192, 8193, max_u, 128));
+    // Default interleave (floor=0 or 2048): preserves full next chunk width > 128 (CED extendState stays active).
+    try testing.expectEqual(@as(usize, 2048), aheadMinRows(true, 2048, 8192, 4096, max_u, 0));
+    try testing.expectEqual(@as(usize, 2048), aheadMinRows(true, 2048, 8192, 6144, max_u, 2048));
+    // Adaptive interleave floor=128: clamps ahead_min_rows to 128 so DSv4.1 window=128 never skips decoder rings
+    // before a subsequent 128-row adaptive chunk.
+    try testing.expectEqual(@as(usize, 128), aheadMinRows(true, 2048, 8192, 4096, max_u, 128));
+    try testing.expectEqual(@as(usize, 128), aheadMinRows(true, 2048, 8192, 4096, 512, 128));
+    // Remaining chunk narrower than floor still wins.
+    try testing.expectEqual(@as(usize, 64), aheadMinRows(true, 8128, 8192, 8192, max_u, 128));
 }
 
 test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keeps vision splice chunked" {
