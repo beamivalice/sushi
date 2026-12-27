@@ -601,7 +601,6 @@ fn sigmoidBf16ExactSim(u: u16, fast_div_f32_ulps: i32) u16 {
     if ((u & 0x7FFF) > 0x7F80) return 0x7FC0;
     const x = bf16ToF32(u);
     const ax = @abs(x);
-    if (ax > 90.0) return if (x < 0.0) 0x0000 else 0x3F80;
     const e = f32ToBf16Rne(@exp(ax));
     const den = bf16Add(0x3F80, e);
     var inv: f32 = 1.0 / bf16ToF32(den);

@@ -1012,6 +1012,19 @@ pub const qgdn = struct {
         \\    const bfloat sig = sushi_q4_sigmoid_bf16_exact(zv);
         \\    return swish ? (zv * sig) * normed : normed * sig;
         \\}
+        \\inline vec<bfloat, 4> sushi_q4_load_bf4(const device bfloat* p, bool aligned8) {
+        \\    return aligned8 ? *(const device vec<bfloat, 4>*)p : vec<bfloat, 4>(p[0], p[1], p[2], p[3]);
+        \\}
+        \\inline void sushi_q4_store_bf4(device bfloat* p, vec<bfloat, 4> v, bool aligned8) {
+        \\    if (aligned8) {
+        \\        *(device vec<bfloat, 4>*)p = v;
+        \\    } else {
+        \\        p[0] = v.x;
+        \\        p[1] = v.y;
+        \\        p[2] = v.z;
+        \\        p[3] = v.w;
+        \\    }
+        \\}
         \\
     ;
     pub const SIGMOID_BF16_ORACLE_SOURCE: [:0]const u8 =
@@ -1035,8 +1048,12 @@ pub const qgdn = struct {
         \\const bool swish = (SWISH != 0);
         \\if (DV == 128) {
         \\    const ulong loff = ulong(lane) * 4ul;
+        \\    const bool y_al = (reinterpret_cast<ulong>(y) & 7ul) == 0ul;
+        \\    const bool w_al = (reinterpret_cast<ulong>(norm_w) & 7ul) == 0ul;
+        \\    const bool z_al = ((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0) && ((reinterpret_cast<ulong>(z) & 7ul) == 0ul);
+        \\    const bool o_al = (reinterpret_cast<ulong>(out) & 7ul) == 0ul;
         \\    // 1-pass coalesced 8-byte vec<bfloat,4> load register-cached in float4 (0 stack allocas, 0 DRAM reloads).
-        \\    const vec<bfloat, 4> y4 = *(const device vec<bfloat, 4>*)(y + y_row_base + loff);
+        \\    const vec<bfloat, 4> y4 = sushi_q4_load_bf4(y + y_row_base + loff, y_al);
         \\    const float4 xf = float4(y4);
         \\    float sumsq = 0.0f;
         \\    sumsq += xf.x * xf.x;
@@ -1045,35 +1062,41 @@ pub const qgdn = struct {
         \\    sumsq += xf.w * xf.w;
         \\    sumsq = simd_sum(sumsq);
         \\    const float inv = metal::precise::rsqrt(sumsq / 128.0f + eps);
-        \\    const vec<bfloat, 4> w4 = *(const device vec<bfloat, 4>*)(norm_w + loff);
-        \\    vec<bfloat, 4> z4;
-        \\    if (((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0)) {
-        \\        z4 = *(const device vec<bfloat, 4>*)(z + z_row_base + loff);
-        \\    } else {
-        \\        const device bfloat* zp = z + z_row_base + loff;
-        \\        z4 = vec<bfloat, 4>(zp[0], zp[1], zp[2], zp[3]);
-        \\    }
+        \\    const vec<bfloat, 4> w4 = sushi_q4_load_bf4(norm_w + loff, w_al);
+        \\    const vec<bfloat, 4> z4 = sushi_q4_load_bf4(z + z_row_base + loff, z_al);
         \\    vec<bfloat, 4> o4;
         \\    o4.x = sushi_q4_normgate_elem(xf.x, w4.x, z4.x, inv, swish);
         \\    o4.y = sushi_q4_normgate_elem(xf.y, w4.y, z4.y, inv, swish);
         \\    o4.z = sushi_q4_normgate_elem(xf.z, w4.z, z4.z, inv, swish);
         \\    o4.w = sushi_q4_normgate_elem(xf.w, w4.w, z4.w, inv, swish);
-        \\    *(device vec<bfloat, 4>*)(out + y_row_base + loff) = o4;
+        \\    sushi_q4_store_bf4(out + y_row_base + loff, o4, o_al);
         \\} else {
-        \\    // Clean scalar fallback for arbitrary DV != 128.
+        \\    // Clean scalar fallback for arbitrary DV != 128, matching rms_single_row's
+        \\    // 4-contiguous-elements/lane, 128-elements/simdgroup reduction tree bit-for-bit.
         \\    float sumsq = 0.0f;
         \\    const device bfloat* yp = y + y_row_base;
-        \\    for (uint d = lane; d < uint(DV); d += 32u) {
-        \\        const float xv = float(yp[ulong(d)]);
-        \\        sumsq += xv * xv;
+        \\    for (uint chunk = 0u; chunk < uint(DV); chunk += 128u) {
+        \\        const uint d0 = chunk + lane * 4u;
+        \\        float cacc = 0.0f;
+        \\        for (uint i = 0u; i < 4u; ++i) {
+        \\            const uint d = d0 + i;
+        \\            const float xv = (d < uint(DV)) ? float(yp[ulong(d)]) : 0.0f;
+        \\            cacc += xv * xv;
+        \\        }
+        \\        sumsq += simd_sum(cacc);
         \\    }
-        \\    sumsq = simd_sum(sumsq);
         \\    const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
         \\    const device bfloat* zp = z + z_row_base;
         \\    device bfloat* op = out + y_row_base;
-        \\    for (uint d = lane; d < uint(DV); d += 32u) {
-        \\        const ulong du = ulong(d);
-        \\        op[du] = sushi_q4_normgate_elem(float(yp[du]), norm_w[du], zp[du], inv, swish);
+        \\    for (uint chunk = 0u; chunk < uint(DV); chunk += 128u) {
+        \\        const uint d0 = chunk + lane * 4u;
+        \\        for (uint i = 0u; i < 4u; ++i) {
+        \\            const uint d = d0 + i;
+        \\            if (d < uint(DV)) {
+        \\                const ulong du = ulong(d);
+        \\                op[du] = sushi_q4_normgate_elem(float(yp[du]), norm_w[du], zp[du], inv, swish);
+        \\            }
+        \\        }
         \\    }
         \\}
     ;
@@ -1108,7 +1131,10 @@ pub const qgdn = struct {
         \\}
         \\const ulong loff = ulong(lane) * 4ul;
         \\const ulong ybase = (row * hv_u + ulong(head)) * 128ul + loff;
-        \\const vec<bfloat, 4> y4 = *(const device vec<bfloat, 4>*)(y + ybase);
+        \\const bool y_al = (reinterpret_cast<ulong>(y) & 7ul) == 0ul;
+        \\const bool w_al = (reinterpret_cast<ulong>(norm_w) & 7ul) == 0ul;
+        \\const bool z_al = ((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0) && ((reinterpret_cast<ulong>(z) & 7ul) == 0ul);
+        \\const vec<bfloat, 4> y4 = sushi_q4_load_bf4(y + ybase, y_al);
         \\const float4 xf = float4(y4);
         \\float sumsq = 0.0f;
         \\sumsq += xf.x * xf.x;
@@ -1117,15 +1143,9 @@ pub const qgdn = struct {
         \\sumsq += xf.w * xf.w;
         \\sumsq = simd_sum(sumsq);
         \\const float inv = metal::precise::rsqrt(sumsq / 128.0f + eps);
-        \\const vec<bfloat, 4> w4 = *(const device vec<bfloat, 4>*)(norm_w + loff);
+        \\const vec<bfloat, 4> w4 = sushi_q4_load_bf4(norm_w + loff, w_al);
         \\const ulong zbase = row * ulong(ZSTRIDE) + ulong(ZOFF) + ulong(head) * 128ul + loff;
-        \\vec<bfloat, 4> z4;
-        \\if (((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0)) {
-        \\  z4 = *(const device vec<bfloat, 4>*)(z + zbase);
-        \\} else {
-        \\  const device bfloat* zp = z + zbase;
-        \\  z4 = vec<bfloat, 4>(zp[0], zp[1], zp[2], zp[3]);
-        \\}
+        \\const vec<bfloat, 4> z4 = sushi_q4_load_bf4(z + zbase, z_al);
         \\const bool swish = (SWISH != 0);
         \\const bfloat b0 = sushi_q4_normgate_elem(xf.x, w4.x, z4.x, inv, swish);
         \\const bfloat b1 = sushi_q4_normgate_elem(xf.y, w4.y, z4.y, inv, swish);
@@ -1232,17 +1252,21 @@ pub const qhc = struct {
         \\    const uint c4 = thread_position_in_grid.x * 4u;
         \\    if (c4 >= C) return;
         \\    const ulong c4_u = ulong(c4);
+        \\    const bool cat_al = (reinterpret_cast<ulong>(cat) & 7ul) == 0ul;
+        \\    const bool w_al = (reinterpret_cast<ulong>(conv_w) & 7ul) == 0ul;
+        \\    const bool gv_al = (reinterpret_cast<ulong>(gv) & 7ul) == 0ul;
+        \\    const bool out_al = (reinterpret_cast<ulong>(out) & 7ul) == 0ul;
         \\    const device bfloat* p = cat + in_row + c4_u;
         \\    float4 acc = float4(0.0f);
         \\    if (K == 4) {
-        \\        const vec<bfloat, 4> w0 = *(const device vec<bfloat, 4>*)(conv_w + c4_u * 4ul);
-        \\        const vec<bfloat, 4> w1 = *(const device vec<bfloat, 4>*)(conv_w + (c4_u + 1ul) * 4ul);
-        \\        const vec<bfloat, 4> w2 = *(const device vec<bfloat, 4>*)(conv_w + (c4_u + 2ul) * 4ul);
-        \\        const vec<bfloat, 4> w3 = *(const device vec<bfloat, 4>*)(conv_w + (c4_u + 3ul) * 4ul);
-        \\        const float4 x0 = float4(*(const device vec<bfloat, 4>*)p); p += step;
-        \\        const float4 x1 = float4(*(const device vec<bfloat, 4>*)p); p += step;
-        \\        const float4 x2 = float4(*(const device vec<bfloat, 4>*)p); p += step;
-        \\        const float4 x3 = float4(*(const device vec<bfloat, 4>*)p);
+        \\        const vec<bfloat, 4> w0 = sushi_q4_load_bf4(conv_w + c4_u * 4ul, w_al);
+        \\        const vec<bfloat, 4> w1 = sushi_q4_load_bf4(conv_w + (c4_u + 1ul) * 4ul, w_al);
+        \\        const vec<bfloat, 4> w2 = sushi_q4_load_bf4(conv_w + (c4_u + 2ul) * 4ul, w_al);
+        \\        const vec<bfloat, 4> w3 = sushi_q4_load_bf4(conv_w + (c4_u + 3ul) * 4ul, w_al);
+        \\        const float4 x0 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x1 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x2 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x3 = float4(sushi_q4_load_bf4(p, cat_al));
         \\        acc += x0 * float4(float(w0.x), float(w1.x), float(w2.x), float(w3.x));
         \\        acc += x1 * float4(float(w0.y), float(w1.y), float(w2.y), float(w3.y));
         \\        acc += x2 * float4(float(w0.z), float(w1.z), float(w2.z), float(w3.z));
@@ -1253,23 +1277,31 @@ pub const qhc = struct {
         \\        const device bfloat* wp1 = wp0 + k_u;
         \\        const device bfloat* wp2 = wp1 + k_u;
         \\        const device bfloat* wp3 = wp2 + k_u;
-        \\        for (uint k = 0u; k < uint(K); ++k) {
-        \\            const float4 xk = float4(*(const device vec<bfloat, 4>*)p);
-        \\            p += step;
-        \\            acc += xk * float4(float(wp0[k]), float(wp1[k]), float(wp2[k]), float(wp3[k]));
+        \\        if (cat_al) {
+        \\            for (uint k = 0u; k < uint(K); ++k) {
+        \\                const float4 xk = float4(*(const device vec<bfloat, 4>*)p);
+        \\                p += step;
+        \\                acc += xk * float4(float(wp0[k]), float(wp1[k]), float(wp2[k]), float(wp3[k]));
+        \\            }
+        \\        } else {
+        \\            for (uint k = 0u; k < uint(K); ++k) {
+        \\                const float4 xk = float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+        \\                p += step;
+        \\                acc += xk * float4(float(wp0[k]), float(wp1[k]), float(wp2[k]), float(wp3[k]));
+        \\            }
         \\        }
         \\    }
         \\    const vec<bfloat, 4> c4v = vec<bfloat, 4>(acc);
         \\    if (FUSE_ACT_ADD != 0) {
-        \\        const vec<bfloat, 4> g4 = *(const device vec<bfloat, 4>*)(gv + out_row + c4_u);
+        \\        const vec<bfloat, 4> g4 = sushi_q4_load_bf4(gv + out_row + c4_u, gv_al);
         \\        vec<bfloat, 4> res;
         \\        res.x = g4.x + (c4v.x * sushi_q4_sigmoid_bf16_exact(c4v.x));
         \\        res.y = g4.y + (c4v.y * sushi_q4_sigmoid_bf16_exact(c4v.y));
         \\        res.z = g4.z + (c4v.z * sushi_q4_sigmoid_bf16_exact(c4v.z));
         \\        res.w = g4.w + (c4v.w * sushi_q4_sigmoid_bf16_exact(c4v.w));
-        \\        *(device vec<bfloat, 4>*)(out + out_row + c4_u) = res;
+        \\        sushi_q4_store_bf4(out + out_row + c4_u, res, out_al);
         \\    } else {
-        \\        *(device vec<bfloat, 4>*)(out + out_row + c4_u) = c4v;
+        \\        sushi_q4_store_bf4(out + out_row + c4_u, c4v, out_al);
         \\    }
         \\} else {
         \\    const uint c = thread_position_in_grid.x;

@@ -610,11 +610,16 @@ pub fn gdnNormGateFused(
     seq: c_int,
 ) !?mlx.mlx_array {
     if (dv <= 0 or hv <= 0 or batch <= 0 or seq <= 0 or z_off < 0) return null;
+    const value_dim = std.math.mul(c_int, hv, dv) catch return null;
+    const total_rows = std.math.mul(c_int, batch, seq) catch return null;
+    const z_end = std.math.add(c_int, z_off, value_dim) catch return null;
     const prefill = gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
     const batch_decode = seq == 1 and batch >= 1 and batch <= recurMaxBatch();
-    if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
+    if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or total_rows > GDN_FUSED_MAX_ROWS)) return null;
+    if (eps.ctx == null or mlx.mlx_array_dtype(eps) != .float32) return null;
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {
+        if (arr.ctx == null) return null;
         if (mlx.mlx_array_dtype(arr) != .bfloat16) {
             if (!gdn_normgate_declined) {
                 gdn_normgate_declined = true;
@@ -625,10 +630,11 @@ pub fn gdnNormGateFused(
     }
     const ysh = mlx.getShape(y);
     const zsh = mlx.getShape(z);
-    if (ysh.len != 4 or ysh[0] != batch or ysh[1] != seq or ysh[2] != hv or ysh[3] != dv or zsh.len != 3 or zsh[0] != batch or zsh[1] != seq or zsh[2] != z_stride or z_off + hv * dv > z_stride) {
+    const wsh = mlx.getShape(norm_w);
+    if (ysh.len != 4 or ysh[0] != batch or ysh[1] != seq or ysh[2] != hv or ysh[3] != dv or zsh.len != 3 or zsh[0] != batch or zsh[1] != seq or zsh[2] != z_stride or z_end > z_stride or wsh.len != 1 or wsh[0] != dv) {
         if (!gdn_normgate_declined) {
             gdn_normgate_declined = true;
-            log.info("[gdn] fused norm-gate declined: y {any} z {any} z_off={d} z_stride={d} hv={d} dv={d} seq={d}\n", .{ ysh, zsh, z_off, z_stride, hv, dv, seq });
+            log.info("[gdn] fused norm-gate declined: y {any} z {any} w {any} z_off={d} z_stride={d} hv={d} dv={d} seq={d}\n", .{ ysh, zsh, wsh, z_off, z_stride, hv, dv, seq });
         }
         return null;
     }
@@ -637,11 +643,11 @@ pub fn gdnNormGateFused(
         if (gdn_normgate_cfgs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-        const out_shape = [_]c_int{ batch, seq, hv * dv };
+        const out_shape = [_]c_int{ batch, seq, value_dim };
         const head_groups: c_int = @divTrunc(hv + 3, 4);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, .bfloat16));
         // 4 heads per threadgroup (32 lanes x 4 simdgroups = 128 threads/TG), uniform per-SG `head >= HV` guard.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, head_groups * 4, batch * seq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, head_groups * 4, total_rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
         const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off } };
@@ -7998,6 +8004,28 @@ test "qwen4 gdnNormGateFused: 4-heads/TG non-mul-4 hv, unaligned z_off, and dv!=
             try mlx.check(mlx.mlx_reshape(&ref, gated, &[_]c_int{ 1, c.seq, value_dim }, 3, s));
             try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(fused, ref, s));
         }
+    }
+
+    // Exercise 2-byte-aligned row-contiguous sliced `z` base pointer (`z_off == 0`, `z_stride % 4 == 0`,
+    // element offset == 1 into backing buffer) so base pointer alignment guard is directly tested.
+    {
+        const hv: c_int = 3;
+        const dv: c_int = 128;
+        const value_dim = hv * dv;
+        const y = try attn256RandBf16Scaled(rnd, &[_]c_int{ 1, 1, hv, dv }, 8.0, s);
+        defer _ = mlx.mlx_array_free(y);
+        const raw = try attn256RandBf16Scaled(rnd, &[_]c_int{ 1, 1, value_dim + 2 }, 12.0, s);
+        defer _ = mlx.mlx_array_free(raw);
+        const z_unaligned = try sliceLastDim(raw, 1, 1 + value_dim, s);
+        defer _ = mlx.mlx_array_free(z_unaligned);
+        const norm_w = try attn256RandBf16(rnd, &[_]c_int{dv}, s);
+        defer _ = mlx.mlx_array_free(norm_w);
+
+        const fused = (try gdnNormGateFused(s, y, z_unaligned, 0, value_dim, norm_w, eps_arr, false, hv, dv, 1, 1)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(fused);
+        const ref = (try gdnNormGateFused(s, y, raw, 1, value_dim + 2, norm_w, eps_arr, false, hv, dv, 1, 1)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(ref);
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(fused, ref, s));
     }
 }
 

@@ -761,14 +761,6 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "VEC4", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
     },
-    .{
-        .name = "sushi_qwen4_sigmoid_bf16_oracle",
-        .header = if (custom.is_codegen) qgdn.SIGMOID_BF16_HEADER else "",
-        .source = if (custom.is_codegen) qgdn.SIGMOID_BF16_ORACLE_SOURCE else "",
-        .inputs = &.{.{ .name = "in", .ty = fix(.bfloat16) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.bfloat16) }},
-        .params = &.{},
-    },
 
     // ── qwen4_qsa_select.zig (1 NAX + 2 SIMD) ──
     .{
@@ -1639,5 +1631,17 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = attnGateInt8FcFilter,
+    },
+};
+
+/// Test-only Qwen4 kernels (excluded from shipping `sushi.metallib`; compiled into `test_kernels`).
+pub const test_specs: []const KernelSpec = &.{
+    .{
+        .name = "sushi_qwen4_sigmoid_bf16_oracle",
+        .header = if (custom.is_codegen) qgdn.SIGMOID_BF16_HEADER else "",
+        .source = if (custom.is_codegen) qgdn.SIGMOID_BF16_ORACLE_SOURCE else "",
+        .inputs = &.{.{ .name = "in", .ty = fix(.bfloat16) }},
+        .outputs = &.{.{ .name = "out", .ty = fix(.bfloat16) }},
+        .params = &.{},
     },
 };

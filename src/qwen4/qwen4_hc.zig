@@ -849,7 +849,8 @@ pub fn pleConvFused(
     const s_dim = gsh[1];
     const c_dim = gsh[2];
     if (b_dim <= 0 or s_dim <= 0 or c_dim <= 0) return null;
-    const expected_tin = (k_dim - 1) * dilation + s_dim;
+    const span_tail = std.math.mul(c_int, k_dim - 1, dilation) catch return null;
+    const expected_tin = std.math.add(c_int, span_tail, s_dim) catch return null;
     if (csh[0] != b_dim or csh[1] != expected_tin or csh[2] != c_dim) return null;
     if (wsh[0] != c_dim or wsh[1] != k_dim or wsh[2] != 1) return null;
 
@@ -6371,6 +6372,45 @@ test "qwen4 pleConvFused: 0-ULP parity vs stock mlx_conv1d (+ silu + add) across
         const ref_out_u16 = (mlx.mlx_array_data_bfloat16(ref_out) orelse return error.TestUnexpectedResult)[0..n_out];
         const got_out_u16 = (mlx.mlx_array_data_bfloat16(got_out) orelse return error.TestUnexpectedResult)[0..n_out];
         try testing.expectEqualSlices(u16, ref_out_u16, got_out_u16);
+    }
+
+    // Exercise 2-byte-aligned row-contiguous sliced `gv` base pointer (`C % 4 == 0`, `VEC4 == 1`,
+    // element offset == 1 on `[1, 1, 128]` view) to verify base pointer alignment guard.
+    {
+        const c_dim: c_int = 128;
+        const k_dim: c_int = 4;
+        const dil: c_int = 3;
+        const t_in = (k_dim - 1) * dil + 1;
+        const cat = try randBf(rnd, &.{ 1, t_in, c_dim }, s);
+        defer _ = mlx.mlx_array_free(cat);
+        const w = try randBf(rnd, &.{ c_dim, k_dim, 1 }, s);
+        defer _ = mlx.mlx_array_free(w);
+        const gv_wide = try randBf(rnd, &.{ 1, 1, c_dim + 2 }, s);
+        defer _ = mlx.mlx_array_free(gv_wide);
+        var gv_unaligned = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv_unaligned);
+        try mlx.check(mlx.mlx_slice(&gv_unaligned, gv_wide, &[_]c_int{ 0, 0, 1 }, 3, &[_]c_int{ 1, 1, 1 + c_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+        var ref_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_conv);
+        try mlx.check(mlx.mlx_conv1d(&ref_conv, cat, w, 1, 0, dil, c_dim, s));
+        var ref_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_sig);
+        try mlx.check(mlx.mlx_sigmoid(&ref_sig, ref_conv, s));
+        var ref_act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_act);
+        try mlx.check(mlx.mlx_multiply(&ref_act, ref_conv, ref_sig, s));
+        var ref_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_out);
+        try mlx.check(mlx.mlx_add(&ref_out, gv_unaligned, ref_act, s));
+
+        const got_out = (try pleConvFused(s, cat, w, gv_unaligned, k_dim, dil, true)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_out);
+        try mlx.check(mlx.mlx_array_eval(ref_out));
+        try mlx.check(mlx.mlx_array_eval(got_out));
+        const ref_u16 = (mlx.mlx_array_data_bfloat16(ref_out) orelse return error.TestUnexpectedResult)[0..@intCast(c_dim)];
+        const got_u16 = (mlx.mlx_array_data_bfloat16(got_out) orelse return error.TestUnexpectedResult)[0..@intCast(c_dim)];
+        try testing.expectEqualSlices(u16, ref_u16, got_u16);
     }
 }
 
