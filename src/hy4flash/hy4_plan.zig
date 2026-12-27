@@ -818,11 +818,11 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     return true;
 }
 
-/// Dry-warms the Metal pipelines specific to Hy4.1-Flash layer-major grouped prefill (`hy4_macro.zig`):
+/// Dry-warms the Metal pipelines specific to Hy4.1-Flash wave/layer-major grouped prefill (`hy4_macro.zig`):
 /// `fixed_ring.storeFixed` / 2D `fixed_ring.writeFixed` / 2D `api.copyOwned` (`.uint8`, `.float16`,
-/// `.bfloat16`, `.float32`, `.uint32`, `.int32`), standalone `layerBack` (`fwd.expand`), split streamed
-/// STQ MoE (`moeFrontSplit` + `moeBackSplit`), and 1-row `fwd.head` for interior `point_hidden`.
-/// Invoked inside `plan.DryMakesGuard` BEFORE Cooler seals.
+/// `.bfloat16`, `.float32`, `.uint32`, `.int32`), standalone `layerBack` (`fwd.expand`), streamed STQ MoE
+/// (`moeFrontSplit` + wave-major `moeWavePart`/`moeWaveFinish` or split-union `moeBackSplit`), and 1-row
+/// `fwd.head` for interior `point_hidden`. Invoked inside `plan.DryMakesGuard` BEFORE Cooler seals.
 fn warmMacroOps(
     m: *Model,
     gpa: std.mem.Allocator,
@@ -866,10 +866,11 @@ fn warmMacroOps(
     const dim: c_int = @intCast(c.dim);
     const top_k: c_int = @intCast(c.top_k);
     const class = trellis.device.current().class;
+    const min_tail: usize = @max(@as(usize, @intCast(fwd.joinedRowsMax())), trellis.kernels.DECODE_ROWS_MAX);
     const moe_cut = trellis.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
+    const i8_gate = trellis.policy.routedInt8GateWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class, eng.geometry.tile_order == .pair_major, trellis.kernels.int8MoeOverride());
     const bm32_cut = trellis.policy.moeI8Bm32WarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
-    const min_split: usize = @intCast(fwd.joinedRowsMax());
-    const warm_widths = [_]usize{ wide_chunk, moe_cut[0], moe_cut[1], bm32_cut };
+    const warm_widths = [_]usize{ wide_chunk, min_tail + 1, moe_cut[0], moe_cut[1], i8_gate[0], i8_gate[1], bm32_cut };
 
     // 2. Standalone `layerBack` (`fwd.expand`) and 1-row `fwd.head` (interior `point_hidden`).
     {
@@ -880,7 +881,7 @@ fn warmMacroOps(
         const post = try o.zeros(&.{ r_w, hc }, .float32);
         const y = try o.zeros(&.{ r_w, dim }, .float32);
         _ = try fwd.expand(&o, h, post, y);
-        const h1 = try o.zeros(&.{ 1, hc, dim }, .float32);
+        const h1 = try o.slice(h, 0, r_w - 1, r_w);
         _ = try o.contiguous(try fwd.head(&o, h1, m.head_mix, hc, c.hc_eps, c.eps));
     }
 
@@ -911,7 +912,7 @@ fn warmMacroOps(
             if (wave_occ_len == 0) continue;
         }
         for (warm_widths, 0..) |rw, wi| {
-            if (rw <= min_split or rw > wide_chunk) continue;
+            if (rw <= min_tail or rw > wide_chunk) continue;
             var dup = false;
             for (warm_widths[0..wi]) |prev| if (prev == rw) {
                 dup = true;

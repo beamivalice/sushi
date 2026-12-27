@@ -788,6 +788,8 @@ const Hy4Hooks = struct {
         const s = m.s;
         const gl = st.engine.layers[li].grouped orelse return error.Hy4ExpertLayout;
         const pools = st.engine.layerPools(@intCast(li));
+        // Quiesce any background prefetcher job mutating layer `li`'s caches before snapshotting residency.
+        st.engine.prefetchDetachForEncode(@intCast(li));
         var cached_mask: [max_experts]bool = undefined;
         fillCachedMask(gl, m.config.experts, &cached_mask);
         try planGroupedWaves(m.config.experts, pools, cached_mask[0..m.config.experts], st.occurrences, &st.wave_plan);
@@ -1295,6 +1297,36 @@ test "hy4 macro: planGroupedWaves schedules hits-first pure Wave 0, respects per
     try planGroupedWaves(120, tight, &cached_tight, occ_tight[0..55], &wp);
     try testing.expectEqual(@as(usize, 1), wp.n_waves);
     try testing.expectEqual(@as(usize, 55), wp.waveSlice(0).len);
+
+    // Asymmetric mixed-rate groups (e.g. hy4-stq-tiny-mixed: 2 groups of 4, caps 2 and 1 -> min_waves=4).
+    var mixed: expert_stream.Engine.LayerPools = .{};
+    mixed.groups.count = 2;
+    mixed.groups.base[0] = 0;
+    mixed.groups.experts[0] = 4;
+    mixed.slots[0] = 2;
+    mixed.groups.base[1] = 4;
+    mixed.groups.experts[1] = 4;
+    mixed.slots[1] = 1;
+    var cached_mixed: [8]bool = .{ true, false, true, false, false, true, false, false };
+    const occ_mixed = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7, 5, 2, 0 };
+    try planGroupedWaves(8, mixed, &cached_mixed, &occ_mixed, &wp);
+    try testing.expectEqual(@as(usize, 4), wp.n_waves);
+    // Every cached hit stays in Wave 0; every wave respects both group caps (<=2 in g0, <=1 in g1).
+    try testing.expectEqual(@as(u16, 0), wp.wave_of[0]);
+    try testing.expectEqual(@as(u16, 0), wp.wave_of[2]);
+    try testing.expectEqual(@as(u16, 0), wp.wave_of[5]);
+    var seen_total: usize = 0;
+    for (0..wp.n_waves) |wi| {
+        var g0: usize = 0;
+        var g1: usize = 0;
+        for (wp.waveSlice(wi)) |e| {
+            if (e < 4) g0 += 1 else g1 += 1;
+            seen_total += 1;
+        }
+        try testing.expect(g0 <= 2);
+        try testing.expect(g1 <= 1);
+    }
+    try testing.expectEqual(@as(usize, 8), seen_total);
 }
 
 test "hy4 macro: eligible and chunkMaxFor support union_within_cache wave-major and enforce all guards" {
@@ -1587,6 +1619,29 @@ fn argmaxF32(vals: []const f32) usize {
     return best_i;
 }
 
+fn findTinyFixtureDir(io: std.Io, gpa: std.mem.Allocator, ename: [*:0]const u8, sname: []const u8) !?[]u8 {
+    if (std.c.getenv(ename)) |p| {
+        const dir = std.mem.span(p);
+        if (std.Io.Dir.cwd().access(io, dir, .{})) |_| return try gpa.dupe(u8, dir) else |_| {}
+    }
+    const subdirs = [_][]const u8{ "tiny-models", "test-fixtures" };
+    if (std.c.getenv("SUSHI_MODELS_DIR")) |r| {
+        const root = std.mem.span(r);
+        for (subdirs) |sub| {
+            const path = try std.fmt.allocPrint(gpa, "{s}/{s}/{s}", .{ root, sub, sname });
+            if (std.Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| gpa.free(path);
+        }
+    }
+    if (std.c.getenv("HOME")) |h| {
+        const home = std.mem.span(h);
+        for (subdirs) |sub| {
+            const path = try std.fmt.allocPrint(gpa, "{s}/.sushi/models/{s}/{s}", .{ home, sub, sname });
+            if (std.Io.Dir.cwd().access(io, path, .{})) |_| return path else |_| gpa.free(path);
+        }
+    }
+    return null;
+}
+
 test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pipelines==0, interior cp, DFly2.1 handover & unwind" {
     if (std.c.getenv("SUSHI_TEST_SLOTS")) |raw| {
         if (std.mem.eql(u8, std.mem.span(raw), "0")) return error.SkipZigTest;
@@ -1602,18 +1657,11 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
     const sub_names = [_][]const u8{ "hy4-stq-tiny", "hy4-stq-tiny-mixed" };
     var has_fixture = false;
     for (env_names, sub_names) |ename, sname| {
-        var owned_dir: ?[]u8 = null;
-        defer if (owned_dir) |d| gpa.free(d);
-        const fixture_dir: []const u8 = if (std.c.getenv(ename)) |p|
-            std.mem.span(p)
-        else if (std.c.getenv("SUSHI_MODELS_DIR")) |r| blk: {
-            owned_dir = try std.fmt.allocPrint(gpa, "{s}/tiny-models/{s}", .{ std.mem.span(r), sname });
-            break :blk owned_dir.?;
-        } else continue;
-        if (std.Io.Dir.cwd().access(io, fixture_dir, .{})) |_| {
+        if (try findTinyFixtureDir(io, gpa, ename, sname)) |dir| {
+            gpa.free(dir);
             has_fixture = true;
             break;
-        } else |_| {}
+        }
     }
     if (!has_fixture) return error.SkipZigTest;
 
@@ -1623,16 +1671,9 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
     var tested: usize = 0;
 
     for (env_names, sub_names) |ename, sname| {
-        var owned_dir: ?[]u8 = null;
-        defer if (owned_dir) |d| gpa.free(d);
-        const fixture_dir: []const u8 = if (std.c.getenv(ename)) |p|
-            std.mem.span(p)
-        else if (std.c.getenv("SUSHI_MODELS_DIR")) |r| blk: {
-            owned_dir = try std.fmt.allocPrint(gpa, "{s}/tiny-models/{s}", .{ std.mem.span(r), sname });
-            break :blk owned_dir.?;
-        } else continue;
+        const fixture_dir = (try findTinyFixtureDir(io, gpa, ename, sname)) orelse continue;
+        defer gpa.free(fixture_dir);
 
-        std.Io.Dir.cwd().access(io, fixture_dir, .{}) catch continue;
         var w_val: ?trunk_mod.Weights = null;
         defer if (w_val) |*w| w.deinit();
         var xfm_val = try loadTinyStreamedForMacroTest(io, gpa, fixture_dir, &w_val);
@@ -1643,11 +1684,19 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         const eng = xfm.expert_stream orelse return error.Hy4ModelMissing;
         try testing.expect(!eng.plan.resident);
         try testing.expect(eng.geometry.union_within_cache);
+        try testing.expect(eng.layers[1].grouped != null);
+        try testing.expect(eng.layers[1].grouped.?.cache_slots < m.config.experts);
 
-        const sub_w: usize = 64;
+        // Must strictly exceed `minTail()` (`64` on NAX hardware, `16` on non-NAX) so `warmMacroOps`
+        // and `hy4_macro.forward` both exercise the wide wave-major path.
+        const sub_w: usize = @max(@as(usize, 128), minTail() + 64);
         const total: usize = sub_w * 3;
         const reach: usize = total + 16;
         const kv = kv_quant.KVQuantConfig.symI8();
+
+        const keep_was = m.keep_hidden;
+        defer m.keep_hidden = keep_was;
+        m.keep_hidden = true;
 
         const p = try hy4_plan.record(m, gpa, reach, null, kv, null, 0);
         errdefer p.deinit(gpa);
@@ -1659,17 +1708,15 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         }
         _ = try hy4_plan.makeWarmPipelines(m, gpa, sub_w, sub_w);
 
-        var ids_i32: [total + 1]i32 = undefined;
-        var ids_u32: [total + 1]u32 = undefined;
+        const ids_i32 = try gpa.alloc(i32, total + 1);
+        defer gpa.free(ids_i32);
+        const ids_u32 = try gpa.alloc(u32, total + 1);
+        defer gpa.free(ids_u32);
         for (0..total + 1) |i| {
             const tok: u32 = @intCast((i * 17 + 5) % m.config.vocab);
             ids_i32[i] = @intCast(tok);
             ids_u32[i] = tok;
         }
-
-        const keep_was = m.keep_hidden;
-        defer m.keep_hidden = keep_was;
-        m.keep_hidden = true;
 
         // 1. Solo reference: 3 serial chunks + DFly2.1 handover (`last_hidden` + sparse `last_picks`) + readout.
         m.reset();
@@ -1779,9 +1826,10 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         m.reset();
         dummy_kv.step = 0;
         offset = 0;
-        var bad_ids = ids_i32[0..total].*;
+        const bad_ids = try gpa.dupe(i32, ids_i32[0..total]);
+        defer gpa.free(bad_ids);
         bad_ids[sub_w + 3] = -1;
-        try @import("../test_expect.zig").expectError(error.InvalidHy4Input, hy4_arch.forwardMacroPrefillIds(xfm, &ctx, &bad_ids));
+        try @import("../test_expect.zig").expectError(error.InvalidHy4Input, hy4_arch.forwardMacroPrefillIds(xfm, &ctx, bad_ids));
         try testing.expectEqual(@as(usize, 0), m.reqConst().pos);
         try testing.expectEqual(@as(usize, 0), offset);
         try testing.expect(m.last_moe_acc == null);
