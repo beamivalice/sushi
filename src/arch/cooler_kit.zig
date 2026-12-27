@@ -1024,6 +1024,16 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             pub const copy_narrow: usize = Spec.copy_narrow;
             pub const gate_non_exact: bool = if (@hasDecl(Spec, "gate_non_exact")) Spec.gate_non_exact else false;
 
+            pub fn burstArm(xfm: *Trunk, sampling: sampler.SamplingParams) ?@import("../drafter_round.zig").BurstArm {
+                if (comptime @hasDecl(Spec, "burstArm")) return Spec.burstArm(xfm, sampling);
+                return null;
+            }
+
+            pub fn burstAllowsGreedy(xfm: *Trunk) bool {
+                if (comptime @hasDecl(Spec, "burstAllowsGreedy")) return Spec.burstAllowsGreedy(xfm);
+                return false;
+            }
+
             pub fn draft(xfm: *Trunk, ctx: *ForwardCtx, t1: u32) !Draft {
                 return draftMeasured(xfm, ctx, t1, null, null);
             }
