@@ -15,7 +15,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
   - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
   - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
   - `nemochonk-flash:lossless` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
-- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (adaptive: starts at `medium` and walks the per-layer profile target mean from live decode-width hit rates; requires `cache_bias_auto = true`, disabled on `hybrid_probe`).
+- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` uses `CacheBiasScale.unified` (`verylow` `0.20`, `low` `0.40`, `medium` `0.70`, `high` `1.20`, `max` `2.00`) plus `auto` (walks strictly inside `[0.20, 1.20]`, disabled on `hybrid_probe`) via shared `BiasController` with dual-router dispatch (`positive_score_with_bias` `q05`-centered packed `[2*E]` on Nano; `signed_logit_with_bias` shifted `[E]` on Flash) and v4 per-score-kind calibration profiles.
 
 ---
 
@@ -38,7 +38,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 
 ### 1.1 Wide Residuals (`mistral5_wide_res.zig`)
 - Three FP32 residual streams per token (`num_streams = 3`, `max_forget = 0.1`, `dim <= 8192`).
-- **Read:** weighted sum with `sigmoid(read_logit)` across the 3 streams, rounded to **BF16** before RMSNorm (`wide.readRotated` and fused `sushi_mistral5_wide_write_read` optionally fuse a dual mixer+shortcut read, `ROT_EXTRA` bitmask `0..3` extra H128 rotation for `FAST6-G1` decode, or INT8 pre-quantization for `FAST6-G1` NAX prefill).
+- **Read:** weighted sum with `sigmoid(read_logit)` across the 3 streams, rounded to **BF16** before RMSNorm (`wide.readRotated` and fused `sushi_mistral5_wide_write_read` optionally fuse a dual mixer+shortcut read, `ROT_EXTRA` bitmask `0..3` extra H128 rotation for `FAST6-G1` decode, or INT8 pre-quantization for `FAST6-G1` NAX prefill; when `api.maxThreads < readThreads(D)` such as M1 Max `576 < 768` at `D = 5632, DUAL = true`, `writeReadRotated` falls back bit-identically to unfused `wide_write` + `wide_read`).
 - **Write:** `s[k] = s[k] * (1 - max_forget * sigmoid(-retention_logit[k])) + (update + extra) * 2 * sigmoid(write_logit[k])` in FP32.
 - Final readout combines the 3 streams via `wide_residual_readout.read_logit` before `model.norm` and FP32 `lm_head` (`unemb_logits_in_fp32 = true`).
 
@@ -48,7 +48,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 - Softplus log-decay `g = -exp(A_log) * softplus(decay + dt_bias)` clamped by optional `lower_bound` (`-20.0` on Flash); per-update `sigmoid(beta)`. Prefill (`gdp_step_prefill`) uses parallel preload, 16B guarded `conv_filter`, and hoisted `dt_bias`.
 - Mamba2-style gated RMSNorm (`norm_before_gate = false`: multiply by `silu(gate)` before RMSNorm).
 - State per GDP block: FP32 recurrent matrix `[n_heads, 64, 128]` + FP32 3-row conv history `[3, channels]` (`31.65 MB` total on Nano, `65.95 MB` on Flash).
-- Speculative verify trace (`mistral5_gdp_trace.zig`): fused `sushi_m5_gdp_step_trace_fused` writes a `T`-row `hist_seq` (`t=0..T-1`) plus a standalone `post_hist` (`t=T`) buffer and zero-copy swaps `post_hist` into `cache.hist` on full accept (`0` extra VRAM); `rows = 1..4` uses the 4-token tile (`12.1 KiB` TG), while `rows = 5..16` uses the register-resident 8-token `TILE8` specialization (`24.1 KiB` TG, opt-out via `SUSHI_M5_GDP_TRACE_TILE8=0`).
+- Speculative verify trace (`mistral5_gdp_trace.zig`): fused `sushi_m5_gdp_step_trace_fused` writes a `T`-row `hist_seq` (`t=0..T-1`) plus a standalone `post_hist` (`t=T`) buffer and zero-copy swaps `post_hist` into `cache.hist` on full accept (`0` extra VRAM); `rows = 1..4` uses the 4-token tile (`12.1 KiB` TG), while `rows = 5..16` uses the register-resident 8-token `TILE8` specialization (`24.1 KiB` TG, opt-out via `SUSHI_M5_GDP_TRACE_TILE8=0`). Both `sushi_m5_gdp_step1` and `sushi_m5_gdp_step_trace_fused` clamp their `{1024, 512, 256}` threadgroup size upfront to `api.maxThreads` so `< 1024`-grant GPUs (M1/M2) dispatch directly without `ThreadGroupTooLarge` refusals.
 
 ### 1.3 NoPE MQA + DSA Sparse Attention (`mistral5_attn.zig`, `mistral5_index.zig`)
 - Pure NoPE MQA (`n_kv_heads = 1`, `head_dim = 256`, scale `1/16 = 0.0625`).

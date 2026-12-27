@@ -700,13 +700,13 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_gdn_normgate",
-        .source = qgdn.GDN_NORMGATE_SOURCE,
+        .header = if (custom.is_codegen) qgdn.GDN_NORMGATE_HEADER else "",
+        .source = if (custom.is_codegen) qgdn.GDN_NORMGATE_SOURCE else "",
         .inputs = &.{
             .{ .name = "y", .ty = par("T") },
             .{ .name = "z", .ty = par("T") },
             .{ .name = "norm_w", .ty = par("T") },
             .{ .name = "eps", .ty = fix(.float32), .scalar = true },
-            .{ .name = "sigtab", .ty = par("T") },
         },
         .outputs = &.{.{ .name = "out", .ty = par("T") }},
         .params = &.{
@@ -715,19 +715,18 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "DV", .kind = .fc_int },
             .{ .name = "ZSTRIDE", .kind = .fc_int },
             .{ .name = "ZOFF", .kind = .fc_int },
-            .{ .name = "TAB", .kind = .fc_int },
-            .{ .name = "SWISH", .kind = .fc_int },
+            .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
     },
     .{
         .name = "sushi_gdn_normgate_int8",
+        .header = if (custom.is_codegen) qgdn.GDN_NORMGATE_HEADER else "",
         .source = if (custom.is_codegen) qgdn.GDN_NORMGATE_INT8_SOURCE else "",
         .inputs = &.{
             .{ .name = "y", .ty = par("T") },
             .{ .name = "z", .ty = par("T") },
             .{ .name = "norm_w", .ty = par("T") },
             .{ .name = "eps", .ty = fix(.float32), .scalar = true },
-            .{ .name = "sigtab", .ty = par("T") },
         },
         .outputs = &.{
             .{ .name = "xq", .ty = fix(.int8) },
@@ -739,12 +738,28 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "DV", .kind = .fc_int, .ints = &.{128} },
             .{ .name = "ZSTRIDE", .kind = .fc_int },
             .{ .name = "ZOFF", .kind = .fc_int },
-            .{ .name = "TAB", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
             .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = gdnNormGateInt8FcFilter,
+    },
+    .{
+        .name = "sushi_qwen4_ple_conv",
+        .header = if (custom.is_codegen) qhc.PLE_CONV_HEADER else "",
+        .source = if (custom.is_codegen) qhc.PLE_CONV_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "cat", .ty = fix(.bfloat16) },
+            .{ .name = "conv_w", .ty = fix(.bfloat16) },
+            .{ .name = "gv", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.bfloat16) }},
+        .params = &.{
+            .{ .name = "K", .kind = .fc_int },
+            .{ .name = "DILATION", .kind = .fc_int },
+            .{ .name = "FUSE_ACT_ADD", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "VEC4", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
     },
 
     // ── qwen4_qsa_select.zig (1 NAX + 2 SIMD) ──
@@ -1616,5 +1631,17 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "WITH_QSUM", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = attnGateInt8FcFilter,
+    },
+};
+
+/// Test-only Qwen4 kernels (excluded from shipping `sushi.metallib`; compiled into `test_kernels`).
+pub const test_specs: []const KernelSpec = &.{
+    .{
+        .name = "sushi_qwen4_sigmoid_bf16_oracle",
+        .header = if (custom.is_codegen) qgdn.SIGMOID_BF16_HEADER else "",
+        .source = if (custom.is_codegen) qgdn.SIGMOID_BF16_ORACLE_SOURCE else "",
+        .inputs = &.{.{ .name = "in", .ty = fix(.bfloat16) }},
+        .outputs = &.{.{ .name = "out", .ty = fix(.bfloat16) }},
+        .params = &.{},
     },
 };

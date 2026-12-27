@@ -15,6 +15,7 @@ const flag_value = @import("flag_value.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
+const expert_cache_bias = @import("expert_cache_bias.zig");
 
 // ── Shared Defaults & Bounds ──
 
@@ -33,19 +34,16 @@ pub const default_wired_margin_gib: u32 = 0;
 pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
 pub const wired_margin_gib_min: u32 = 0;
 pub const wired_margin_gib_max: u32 = 32;
-/// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
-pub const expert_cache_bias_max: f32 = 2;
+/// The most `--expert-cache-bias` / `expert_cache_bias` takes, as unified dimensionless log-weight tolerance `delta in [0, 2.0]`.
+pub const expert_cache_bias_max: f32 = expert_cache_bias.expert_cache_bias_max;
 
-/// Cross-model `--expert-cache-bias` preset names (`auto` adapts the target mean from live decode hit rates).
-pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "auto" };
+/// Cross-model `--expert-cache-bias` preset names (`auto` adapts the target mean strictly inside `[verylow, high]`).
+pub const cache_bias_choices = expert_cache_bias.cache_bias_choices;
 
 /// Normalizes string spellings for `expert_cache_bias`.
 pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
     return switch (v) {
-        .string => |s| {
-            for (cache_bias_choices) |c| if (std.mem.eql(u8, s, c)) return c;
-            return null;
-        },
+        .string => |s| if (expert_cache_bias.CacheBiasPreset.parse(s)) |p| p.wireName() else null,
         else => null,
     };
 }

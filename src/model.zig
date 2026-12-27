@@ -1179,32 +1179,66 @@ pub const ModelConfig = struct {
         return self.ssdPrefetchPct() > 0;
     }
 
+    /// Typed, injective prefix-cache namespace discriminator for `--expert-cache-bias` (`-cbias3-*`).
+    pub const BiasLayoutKey = @import("expert_bias/preset.zig").BiasLayoutKey;
+
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
     pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
         return model_settings_mod.shared().expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
     }
 
-    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
-    /// or bias is off, `-bias` (strictly negative, in `[-2, 0)`) for auto-calibrated presets (`low|medium|high|max`)
-    /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
-    /// `-(bias + 4)` (strictly below `-4`) for `auto`, whose target mean moves live and must never share
-    /// cached picks with any pinned bracket, otherwise `+bias` (strictly positive) for explicit raw overrides.
+    /// Typed, injective SSD/RAM prefix-cache namespace discriminator for `--expert-cache-bias` (`-cbias3-*`).
+    /// `.off` emits no suffix so lossless SSD/RAM prefix caches keep exact key parity.
+    pub fn expertCacheBiasKey(self: *const ModelConfig) BiasLayoutKey {
+        return BiasLayoutKey.fromConfig(self);
+    }
+
+    /// Deterministic non-zero 64-bit digest of a locked `SUSHI_BIAS_PROFILE` per-layer vector, or `null` when
+    /// no positive finite entry is present. Isolates env-profiled loads (`-cbias3-env<hex16>`) from exact
+    /// lossless caches, named presets, `auto`, raw scalars, and other env profiles.
+    pub fn envBiasProfileHash(values: []const f32) ?u64 {
+        var any_pos = false;
+        var h = std.hash.Wyhash.init(0x656e_7662_6961_7333); // "envbias3"
+        const len_u64: u64 = values.len;
+        h.update(std.mem.asBytes(&len_u64));
+        for (values) |v| {
+            const pos = std.math.isFinite(v) and v > 0.0;
+            if (pos) any_pos = true;
+            const norm: f32 = if (pos) v else 0.0;
+            const bits: u32 = @bitCast(norm);
+            h.update(std.mem.asBytes(&bits));
+        }
+        if (!any_pos) return null;
+        const out = h.final();
+        return if (out == 0) 1 else out;
+    }
+
+    /// Active `SUSHI_BIAS_PROFILE` digest for `self` when `traits.cache_bias == true` (1ns fast return when unset).
+    pub fn activeEnvBiasProfileHash(self: *const ModelConfig, allocator: std.mem.Allocator) ?u64 {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias) return null;
+        if (std.c.getenv("SUSHI_BIAS_PROFILE") == null) return null;
+        const prof = @import("expert_bias/controller.zig").parseEnvProfileFromEnv(allocator) orelse return null;
+        defer allocator.free(prof);
+        return envBiasProfileHash(prof);
+    }
+
+    /// Legacy scalar discriminator retained for `settings_api.zig` / `mistral5/arch.zig` live-edit guards:
+    /// 0 when bias is off or unsupported, `-bias` for named presets (`verylow|low|medium|high|max`),
+    /// `-(bias + 4)` for `auto`, and `+bias` for raw float overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
         const bias = self.expertCacheBias();
         if (!(bias > 0)) return 0;
-        if (traits.cache_bias_auto) {
-            if (self.expertCacheBiasAdaptive()) return -(bias + 4.0);
-            if (self.expertCacheBiasAuto()) return -bias;
-        }
+        if (self.expertCacheBiasAdaptive()) return -(bias + 4.0);
+        if (self.expertCacheBiasAuto()) return -bias;
         return bias;
     }
 
-    /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
-    /// for every active named preset (`low|medium|high|max|auto`), false for `off` and explicit raw float overrides (`.raw`).
+    /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias == true`
+    /// for every active named preset (`verylow|low|medium|high|max|auto`), false for `off` and explicit raw overrides.
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
-        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        if (!@import("arch/config.zig").expertStream(self).cache_bias) return false;
         return switch (self.expertCacheBiasSetting()) {
             .preset => |p| p != .off,
             .raw => false,
@@ -1212,9 +1246,9 @@ pub const ModelConfig = struct {
     }
 
     /// Whether the adaptive target-mean controller runs: only the `auto` preset on arches with
-    /// `traits.cache_bias_auto == true`.
+    /// `traits.cache_bias == true`.
     pub fn expertCacheBiasAdaptive(self: *const ModelConfig) bool {
-        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        if (!@import("arch/config.zig").expertStream(self).cache_bias) return false;
         return switch (self.expertCacheBiasSetting()) {
             .preset => |p| p == .auto,
             .raw => false,

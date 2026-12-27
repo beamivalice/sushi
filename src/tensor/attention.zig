@@ -20,6 +20,7 @@ const Error = core.Error;
 
 /// `mlx::steel::AttnParams` (kernels/steel/attn/params.h).
 const AttnParams = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .hand_verified;
     b: c_int,
     h: c_int,
     d: c_int,

@@ -13,6 +13,7 @@ const timeline = @import("timeline_trace.zig");
 const expectError = @import("test_expect.zig").expectError;
 const split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
+pub const abi = @import("metal_abi.zig");
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -4059,6 +4060,11 @@ pub const Pass = struct {
 
     /// A small constant copied into the command buffer.
     pub fn constant(p: Pass, value: anytype, index: usize) void {
+        comptime {
+            if (!abi.isAllowedConstantType(@TypeOf(value))) {
+                @compileError(abi.constantTypeError(@TypeOf(value)) orelse "metal.Pass.constant: disallowed constant buffer type");
+            }
+        }
         if (comptime split.call_cooler_extern) {
             const v = value;
             return p.bytes(std.mem.asBytes(&v), index);

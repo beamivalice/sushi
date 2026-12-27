@@ -51,7 +51,7 @@ pub const fns = struct {
     }
     pub fn modelStreamCacheBias(op: *const ModelOpaque) f32 {
         const engine = asModelConst(op).stream orelse return 0;
-        return engine.cache_bias;
+        return engine.effectiveTargetDelta();
     }
     pub fn loadCatalogResidentSplit(
         allocator: std.mem.Allocator,

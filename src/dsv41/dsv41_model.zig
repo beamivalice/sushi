@@ -159,6 +159,12 @@ pub fn deinitModel(self: *Model) void {
         self.plans = null;
     }
     self.freeLoop();
+    for (self.layers) |*ly| {
+        if (ly.gate_bias_host.len != 0) self.gpa.free(ly.gate_bias_host);
+        if (ly.gate_bias_non_bos_host.len != 0) self.gpa.free(ly.gate_bias_non_bos_host);
+        ly.gate_bias_host = &.{};
+        ly.gate_bias_non_bos_host = &.{};
+    }
     for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
     self.owned.deinit(self.gpa);
     self.gpa.free(self.layers);

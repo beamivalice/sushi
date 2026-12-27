@@ -72,7 +72,7 @@ Neutrals are warm in light mode and cool in dark mode (`src/webui/styles.css`):
 ## Model settings controls
 
 - **Streaming budgets & live stacked memory-bill bar (`src/webui/js/models.js`, `src/webui/js/admin.js`, `src/webui/styles.css`)**:
-  - **Memory & SSD Streaming** Quick settings expose **Memory budget (GiB)** (`memory_budget_gb`), **Weight budget (GiB)** (`weight_budget_gb`, `0.1..512.0` in `0.1` GiB steps), and `expert_cache_bias`; legacy whole-GiB `ssd_budget_gb` lives in tuning.
+  - **Memory & SSD Streaming** Quick settings expose **Memory budget (GiB)** (`memory_budget_gb`), **Weight budget (GiB)** (`weight_budget_gb`, `0.1..512.0` in `0.1` GiB steps), and `expert_cache_bias` (7-segment bar: `Off | Very low | Low | Medium | High | Max | Auto`, unified across all 4 MoE arches); legacy whole-GiB `ssd_budget_gb` lives in tuning.
   - **Real-time validation (`syncBudgetErrors`)**: enforces `W <= M` across editable inputs and launch-locked flags, refuses setting `weight_budget_gb` alongside `ssd_budget_gb` (`aria-invalid`, Save blocked), and decouples launch locks (`--memory-budget-gb` locks only `memory_budget_gb`, while `--weight-budget-gb` and `--ssd-budget-gb` cross-lock each other).
   - **Migrate to Weight budget (`migrateSsdBudget`)**: when a valid unlocked legacy `ssd_budget_gb` is saved without `weight_budget_gb` and satisfies `W <= M`, offers an atomic 1-click **Migrate to Weight budget** button (`POST /v1/settings` `{ weight_budget_gb: N, ssd_budget_gb: null }`); falls back to **Remove legacy ssd_budget_gb** when `W > M` or `weight_budget_gb` is already set.
   - **Live stacked graphic memory-bill bar (`.budget-split-card`, `computeBudgetSplitSummary`)**: updates live on input/settings changes across four tones (`data-tone`):

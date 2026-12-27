@@ -31,6 +31,13 @@ pub const append_rows_max: c_int = 16;
 pub const hc_rows_max: usize = 8;
 pub const absorb_max_rows: c_int = 8;
 pub const index_rows_max: usize = 16;
+pub const gemv_horiz_max_rows: c_int = 8;
+pub const wide_horiz_max_rows: c_int = 4;
+
+pub const HorizPair = struct {
+    a: Arr,
+    b: Arr,
+};
 
 // ── hy4_latent types ──
 pub const LatentPacked = struct {
@@ -190,6 +197,7 @@ pub const ProjectedJoined = struct {
 
 pub const GatedDst = struct { block: Arr, row: c_int, suh: ?Arr = null };
 pub const IndexIn = struct { r0: c_int, qt: Arr, hw: Arr, k_rot: Arr };
+pub const TokenKeysAndHw = struct { keys: Arr, hw: Arr };
 
 pub const SpanIn = struct {
     gate: Arr,
@@ -198,12 +206,14 @@ pub const SpanIn = struct {
     o_left: ?*OLeft = null,
     dst: ?GatedDst = null,
     index: ?IndexIn = null,
+    hw_pre: ?Arr = null,
     rows_as: ?c_int = null,
     q_raw: ?Arr = null,
     hold: ?*Arr = null,
+    tp_reduce: bool = true,
 };
 
-pub const OLeft = union(enum) { normed, parts: c_int, rows };
+pub const OLeft = union(enum) { normed, parts: c_int, rows, unnormed };
 
 pub const MaskSpec = union(enum) {
     array: Arr,
@@ -347,6 +357,42 @@ pub const VisionTower = struct {
 };
 
 // ── hy4_weights types ──
+/// Pure-type per-rank Hy4.1-Flash TP shard bounds shared across `hy4flash.o` / `hy4flash_forward.o`.
+pub const TpShard = struct {
+    rank: u32,
+    size: u32,
+    sparse_heads_lo: u32,
+    sparse_heads_hi: u32,
+    sliding_heads_lo: u32,
+    sliding_heads_hi: u32,
+    dense_grain_lo: u32,
+    dense_grain_hi: u32,
+    moe_grain_lo: u32,
+    moe_grain_hi: u32,
+    expert_lo: u32,
+    expert_hi: u32,
+
+    pub fn isFollower(self: TpShard) bool {
+        return self.size > 1 and self.rank > 0;
+    }
+
+    pub fn headsLo(self: TpShard, sparse: bool) usize {
+        return if (sparse) self.sparse_heads_lo else self.sliding_heads_lo;
+    }
+
+    pub fn headsHi(self: TpShard, sparse: bool) usize {
+        return if (sparse) self.sparse_heads_hi else self.sliding_heads_hi;
+    }
+
+    pub fn localHeads(self: TpShard, sparse: bool) u32 {
+        return if (sparse) self.sparse_heads_hi - self.sparse_heads_lo else self.sliding_heads_hi - self.sliding_heads_lo;
+    }
+
+    pub fn localExperts(self: TpShard) u32 {
+        return self.expert_hi - self.expert_lo;
+    }
+};
+
 pub const Ffn = union(enum) {
     dense: struct { sw: Swiglu, post_norm: Arr },
     moe: Moe,
@@ -384,6 +430,7 @@ pub const LoadCtx = struct {
     stq_decoded_bytes: *u64,
     decode_eye: *?Arr,
     decode_eye_dim: *usize,
+    tp_shard: ?TpShard = null,
 };
 
 pub const EngramCtx = struct {
@@ -400,6 +447,20 @@ pub const EngramCtx = struct {
 };
 
 // ── hy4_moe types ──
+/// True when router `bias` carries `[E]` plain biases or `[2*E]` packed `[eff_bias, mult]`.
+pub fn biasWidthValid(bias_len: usize, experts: usize) bool {
+    return experts > 0 and (bias_len == experts or bias_len == 2 * experts);
+}
+
+/// Encodes a single dimensionless critical flip-gap `delta_gap >= 0` into a synthetic `[experts]`
+/// row whose `top1 - top2 == delta_gap` for `Engine.biasAutoSample` (1-line switch to
+/// `Engine.biasAutoSampleDelta` once Wave B2a lands).
+pub fn packDeltaGapRow(delta_gap: f32, out_row: []f32) void {
+    std.debug.assert(out_row.len >= 2);
+    out_row[0] = if (std.math.isFinite(delta_gap) and delta_gap > 0.0) delta_gap else 0.0;
+    @memset(out_row[1..], 0.0);
+}
+
 pub const Pinned = struct { layer: u16, prepared: expert_stream.Prepared };
 
 pub const StreamScratch = struct {
@@ -411,6 +472,9 @@ pub const StreamScratch = struct {
     row_ids: std.ArrayList(u32) = .empty,
     mask_v: std.ArrayList(f32) = .empty,
     penalty: std.ArrayList(f32) = .empty,
+    packed_bias: std.ArrayList(f32) = .empty,
+    cached_map: std.ArrayList(i32) = .empty,
+    gap_scores: std.ArrayList(f32) = .empty,
     in_use: bool = false,
 
     pub fn ensure(comptime T: type, list: *std.ArrayList(T), gpa: std.mem.Allocator, n: usize) ![]T {
@@ -429,6 +493,9 @@ pub const StreamScratch = struct {
         self.row_ids.deinit(gpa);
         self.mask_v.deinit(gpa);
         self.penalty.deinit(gpa);
+        self.packed_bias.deinit(gpa);
+        self.cached_map.deinit(gpa);
+        self.gap_scores.deinit(gpa);
         self.* = .{};
     }
 };
@@ -450,9 +517,13 @@ pub const MoeCtx = struct {
     stream_scratch: *StreamScratch,
     last_moe_acc: *?Arr,
     router_bias_host: *const [max_layers]?[]f32,
+    router_bias_b0: *const [max_layers]f32,
     prefetch_lead_rows: u8,
     prefetch_n: u8,
     prefetch_m: u8,
     tap: ?*const Tap,
     routed_nax: bool = true,
+    tp_expert_map: ?Arr = null,
+    tp_expert_lo: u32 = 0,
+    tp_expert_hi: u32 = 0,
 };

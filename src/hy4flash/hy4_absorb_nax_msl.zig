@@ -34,12 +34,14 @@ const setup =
     \\constexpr int BN = 128, BK = 32;
     \\using B = bfloat16_t;
     \\using B4 = metal::vec<B, 4>;
+    \\const int nsg = int(simdgroups_per_threadgroup);
+    \\const int bn = nsg * 32;
     \\const int sg = int(simdgroup_index_in_threadgroup);
     \\const int tid = int(thread_index_in_threadgroup);
     \\const int y_group = int(threadgroup_position_in_grid.y);
     \\const int h = row_major ? y_group % heads : int(threadgroup_position_in_grid.z);
     \\const int m0 = (row_major ? y_group / heads : y_group) * M;
-    \\const int n0 = int(threadgroup_position_in_grid.x) * BN;
+    \\const int n0 = int(threadgroup_position_in_grid.x) * bn;
     \\const int n = n0 + sg * 32;
     \\const auto w = (device B*)(kvb + size_t(h) * ROWS * LAT +
     \\    (transpose_w ? size_t(NOPE + n) * LAT : size_t(n)));
@@ -59,22 +61,37 @@ const product =
     \\for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
     \\const int col = (tid & 7) * 4;
     \\const auto first = x + h * xs[0] + m0 * xs[1];
-    \\const bool full_vectors = m0 + M <= R && xs[2] == 1 && (xs[1] & 3) == 0 &&
+    \\const bool aligned_vec = xs[2] == 1 && (xs[1] & 3) == 0 &&
     \\    (reinterpret_cast<size_t>(first) & 15u) == 0;
+    \\const bool full_vectors = m0 + M <= R && aligned_vec;
+    \\const int row_step = nsg * 4;
     \\for (int k = 0; k < K; k += BK) {
     \\  auto stage = panel + ((k / BK) & 1) * M * BK;
     \\  auto activations = metal::tensor(stage, metal::extents<int, BK, M>{});
     \\  if (full_vectors) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int j = 0; j < M / 16; ++j) {
-    \\      const int r = (tid >> 3) + j * 16;
-    \\      const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
+    \\    if (nsg == 4) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < M / 16; ++j) {
+    \\        const int r = (tid >> 3) + j * 16;
+    \\        const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
+    \\        *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int j = 0; j < M / 8; ++j) {
+    \\        const int r = (tid >> 3) + j * 8;
+    \\        const float4 a = *(const device float4*)(first + r * xs[1] + k + col);
+    \\        *(threadgroup B4*)(stage + r * BK + col) = B4(a);
+    \\      }
+    \\    }
+    \\  } else if (aligned_vec) {
+    \\    for (int r = tid >> 3; r < M; r += row_step) {
+    \\      float4 a(0.f);
+    \\      if (m0 + r < R) a = *(const device float4*)(first + r * xs[1] + k + col);
     \\      *(threadgroup B4*)(stage + r * BK + col) = B4(a);
     \\    }
     \\  } else {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int j = 0; j < M / 16; ++j) {
-    \\      const int r = (tid >> 3) + j * 16;
+    \\    for (int r = tid >> 3; r < M; r += row_step) {
     \\      float4 a(0.f);
     \\      if (m0 + r < R) {
     \\        const auto p = first + r * xs[1] + (k + col) * xs[2];
@@ -100,79 +117,96 @@ const plain =
     \\  auto tile = metal::tensor(y, metal::extents<int, 32, M>{}, metal::array<int, 2>{1, stride});
     \\  acc.store(tile);
     \\} else {
-    \\  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    \\    const auto c = acc.get_multidimensional_index(i);
-    \\    if (m0 + c[1] < R) y[c[1] * stride + c[0]] = acc[i];
-    \\  }
-    \\}
-;
-
-const gate =
-    \\const size_t hv = size_t(HEADS) * VDIM;
-    \\const size_t base = size_t(h) * VDIM + n0;
-    \\for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    \\  const auto c = acc.get_multidimensional_index(i);
-    \\  const int row = m0 + c[1];
-    \\  if (row >= R) continue;
-    \\  const size_t channel = base + sg * 32 + c[0];
-    \\  const float g = sushi_fc_ld(gate, row * gate_strides[0] + channel * gate_strides[1], TG_DT);
-    \\  const float v = acc[i] * hy4_sigmoid(g);
-    \\
-;
-
-// Materialize FP32 before regrouping by channel. MPP does not promise
-// consecutive accumulator indices correspond to adjacent columns.
-const gated_store =
-    \\auto scratch = reinterpret_cast<threadgroup float*>(panel) + sg * M * 32;
-    \\auto tile = metal::tensor(scratch, metal::extents<int, 32, M>{});
-    \\acc.store(tile);
-    \\simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const size_t hv = size_t(HEADS) * VDIM;
-    \\const int col4 = (tid & 7) * 4;
-    \\const size_t channel = size_t(h) * VDIM + n + col4;
-    \\const bool packed = gate_strides[1] == 1 && (gate_strides[0] & 3) == 0 &&
-    \\    (reinterpret_cast<size_t>(gate) & 15u) == 0 && (reinterpret_cast<size_t>(out) & 15u) == 0;
-    \\for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
-    \\  const size_t gi = (m0 + r) * gate_strides[0] + channel * gate_strides[1];
-    \\  const size_t yi = size_t(row0[0] + m0 + r) * hv + channel;
-    \\  const float4 a = *(threadgroup float4*)(scratch + r * 32 + col4);
-    \\  if (packed) {
-    \\    const float4 g = sushi_fc_ld4(gate, gi, TG_DT);
-    \\    float4 v;
-    \\    for (int j = 0; j < 4; ++j) v[j] = a[j] * hy4_sigmoid(g[j]);
-    \\    sushi_fc_st4(out, yi, v, OT_DT);
-    \\  } else {
-    \\    for (int j = 0; j < 4; ++j) {
-    \\      const float g = sushi_fc_ld(gate, gi + j * gate_strides[1], TG_DT);
-    \\      sushi_fc_st(out, yi + j, a[j] * hy4_sigmoid(g), OT_DT);
+    \\  const int col4 = (tid & 7) * 4;
+    \\  auto scratch = reinterpret_cast<threadgroup float*>(panel);
+    \\  for (int p = 0; p < nsg; ++p) {
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    if (sg == p) {
+    \\      auto tile = metal::tensor(scratch, metal::extents<int, 32, M>{});
+    \\      acc.store(tile);
+    \\      simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
+    \\        *(device float4*)(y + size_t(r) * stride + col4) = *(threadgroup float4*)(scratch + r * 32 + col4);
+    \\      }
     \\    }
     \\  }
     \\}
 ;
 
-// Round before changing ownership from 32-column tiles to full Hadamard rows.
-const prepare =
-    \\  rounded[c[1] * BN + sg * 32 + c[0]] = B(v);
+// Materialize FP32 in <= 8 KiB TG SRAM before regrouping by channel:
+// nsg=2 (verify/TP2) runs in 1 pass with 0 extra barriers; nsg=4 (prefill) runs in 2 passes.
+const gated_store =
+    \\const size_t hv = size_t(HEADS) * VDIM;
+    \\const int col4 = (tid & 7) * 4;
+    \\const size_t channel = size_t(h) * VDIM + n + col4;
+    \\const bool packed = gate_strides[1] == 1 && (gate_strides[0] & 3) == 0 &&
+    \\    (reinterpret_cast<size_t>(gate) & 15u) == 0 && (reinterpret_cast<size_t>(out) & 15u) == 0;
+    \\for (int pass = 0; pass < nsg; pass += 2) {
+    \\  if (pass > 0) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (sg >= pass && sg < pass + 2) {
+    \\    auto scratch = reinterpret_cast<threadgroup float*>(panel) + (sg - pass) * M * 32;
+    \\    auto tile = metal::tensor(scratch, metal::extents<int, 32, M>{});
+    \\    acc.store(tile);
+    \\    simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int r = (tid & 31) >> 3; r < M && m0 + r < R; r += 4) {
+    \\      const size_t gi = (m0 + r) * gate_strides[0] + channel * gate_strides[1];
+    \\      const size_t yi = size_t(row0[0] + m0 + r) * hv + channel;
+    \\      const float4 a = *(threadgroup float4*)(scratch + r * 32 + col4);
+    \\      if (packed) {
+    \\        const float4 g = sushi_fc_ld4(gate, gi, TG_DT);
+    \\        float4 v;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int j = 0; j < 4; ++j) v[j] = a[j] * hy4_sigmoid(g[j]);
+    \\        sushi_fc_st4(out, yi, v, OT_DT);
+    \\      } else {
+    \\        for (int j = 0; j < 4; ++j) {
+    \\          const float g = sushi_fc_ld(gate, gi + j * gate_strides[1], TG_DT);
+    \\          sushi_fc_st(out, yi + j, a[j] * hy4_sigmoid(g), OT_DT);
+    \\        }
+    \\      }
+    \\    }
+    \\  }
     \\}
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+;
+
+// Two 32-row passes keep TG SRAM at 8 KiB (4 TG/32 KiB slice) while preserving exact BF16 round + FWHT-128.
+const prepare_two_pass =
+    \\auto rounded = panel;
+    \\const size_t hv = size_t(HEADS) * VDIM;
+    \\const size_t base = size_t(h) * VDIM + n0;
     \\const uint lane = thread_index_in_simdgroup;
     \\const size_t b = base + lane;
     \\const float4 scale(suh[b], suh[b + 32], suh[b + 64], suh[b + 96]);
-    \\for (int r = sg; r < M && m0 + r < R; r += 4) {
-    \\  const auto p = rounded + r * BN + lane;
-    \\  float4 v = float4(p[0], p[32], p[64], p[96]) * scale;
-    \\  for (ushort bit = 1; bit <= 16; bit <<= 1) {
-    \\    const float4 peer = simd_shuffle_xor(v, bit);
-    \\    v = (lane & bit) == 0 ? v + peer : peer - v;
+    \\for (int r_lo = 0; r_lo < M; r_lo += 32) {
+    \\  if (m0 + r_lo >= R) break;
+    \\  if (r_lo > 0) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    \\    const auto c = acc.get_multidimensional_index(i);
+    \\    const int loc_r = c[1] - r_lo;
+    \\    if (loc_r < 0 || loc_r >= 32) continue;
+    \\    const int row = m0 + c[1];
+    \\    if (row >= R) continue;
+    \\    const size_t channel = base + sg * 32 + c[0];
+    \\    const float g = sushi_fc_ld(gate, row * gate_strides[0] + channel * gate_strides[1], TG_DT);
+    \\    rounded[loc_r * BN + sg * 32 + c[0]] = B(acc[i] * hy4_sigmoid(g));
     \\  }
-    \\  const float s0 = v.x + v.y, s1 = v.x - v.y;
-    \\  const float s2 = v.z + v.w, s3 = v.z - v.w;
-    \\  const size_t y = size_t(row0[0] + m0 + r) * hv + b;
-    \\  constexpr float sc = 0.08838834764831845f;
-    \\  out[y] = half((s0 + s2) * sc);
-    \\  out[y + 32] = half((s1 + s3) * sc);
-    \\  out[y + 64] = half((s0 - s2) * sc);
-    \\  out[y + 96] = half((s1 - s3) * sc);
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int lr = sg; lr < 32 && m0 + r_lo + lr < R; lr += 4) {
+    \\    const auto p = rounded + lr * BN + lane;
+    \\    float4 v = float4(p[0], p[32], p[64], p[96]) * scale;
+    \\    for (ushort bit = 1; bit <= 16; bit <<= 1) {
+    \\      const float4 peer = simd_shuffle_xor(v, bit);
+    \\      v = (lane & bit) == 0 ? v + peer : peer - v;
+    \\    }
+    \\    const float s0 = v.x + v.y, s1 = v.x - v.y;
+    \\    const float s2 = v.z + v.w, s3 = v.z - v.w;
+    \\    const size_t y = size_t(row0[0] + m0 + r_lo + lr) * hv + b;
+    \\    constexpr float sc = 0.08838834764831845f;
+    \\    out[y] = half((s0 + s2) * sc);
+    \\    out[y + 32] = half((s1 + s3) * sc);
+    \\    out[y + 64] = half((s0 - s2) * sc);
+    \\    out[y + 96] = half((s1 - s3) * sc);
+    \\  }
     \\}
 ;
 
@@ -187,5 +221,5 @@ const small = tiled(tile_rows, "2 * BK");
 const retire = "threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n";
 pub const q: [:0]const u8 = query ++ small ++ plain;
 pub const v: [:0]const u8 = value ++ small ++ plain;
-pub const gated: [:0]const u8 = value ++ tiled(gated_rows, "2 * BN") ++ retire ++ gated_store;
-pub const prepared: [:0]const u8 = value ++ tiled(tile_rows, "BN") ++ retire ++ "auto rounded = panel;\n" ++ gate ++ prepare;
+pub const gated: [:0]const u8 = value ++ tiled(gated_rows, "BN") ++ retire ++ gated_store;
+pub const prepared: [:0]const u8 = value ++ small ++ retire ++ prepare_two_pass;

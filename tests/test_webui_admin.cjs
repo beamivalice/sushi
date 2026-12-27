@@ -48,7 +48,7 @@ assert.equal(page.adminAgo(now / 1000 - 3 * 86400, now), '3 days ago');
 const bool = { name: 'mtp', type: 'bool' };
 const int = { name: 'ssd_budget_gb', type: 'int', min: 0, max: 100 };
 const prefetch = { name: 'ssd_prefetch', type: 'choice', choices: ['auto'], min: 0, max: 100, allow_int: true };
-const num = { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 };
+const num = { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'verylow', 'low', 'medium', 'high', 'max', 'auto'], min: 0, max: 2 };
 const memBudget = { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 };
 const choice = { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] };
 const path = { name: 'models_dir', type: 'choice' };

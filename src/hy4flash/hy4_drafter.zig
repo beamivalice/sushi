@@ -4,6 +4,8 @@
 //! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const model_mod = @import("../model.zig");
+const tp = @import("../tp_types.zig");
 const group_sched = @import("../group_sched.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const drafter_rows = @import("../drafter_rows.zig");
@@ -18,6 +20,7 @@ const hy4_forward = @import("hy4_forward_call.zig").fwd;
 const hy4_model = @import("hy4_model.zig");
 const hy4_state = @import("hy4_state.zig");
 const hy4_kv = @import("hy4_kv.zig");
+const hy4_tp = @import("hy4_tp.zig");
 const Trunk = trunk_mod.Trunk;
 
 /// Widest verify a round runs: anchor token plus drafts (verify_width = 8 on Hy4.1-flash, capped at 16).
@@ -55,10 +58,21 @@ pub const group_resident: group_policy.CostPriors = .{
     .moe_row_decay = 496.0 / 512.0,
 };
 
+fn soloTpWorld(config: *const model_mod.ModelConfig) tp.TpWorld {
+    if (tp.on()) return tp.TpWorld.checkedFromSize(tp.effSize()) catch .tp2;
+    const rs = hy4_tp.resolvedRankSizeOrSingle(config);
+    if (rs.size <= 1) return .tp1;
+    return tp.TpWorld.checkedFromSize(rs.size) catch .tp2;
+}
+
 /// Resident Hy4.1-flash DFly2.1 verify/draft cost priors; streamed loads return null.
+/// TP1 returns the exact calibrated TP1 literal; TP2+ delegates to `hy4_tp.specProfile`.
+/// Does not touch `xfm.arch_state` (safe for config-only trunks in unit tests).
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
     if (!xfm.config.expert_resident) return null;
-    return drafter_rows.CostPriors{ .plain_ms = 13.3, .step_ms = 1.6, .draft_ms = 1.7 };
+    const world = soloTpWorld(&xfm.config);
+    if (world == .tp1) return drafter_rows.CostPriors{ .plain_ms = 13.3, .step_ms = 1.6, .draft_ms = 1.7 };
+    return hy4_tp.specProfile(&xfm.config, world).solo_priors;
 }
 
 const HeadMod = struct {
@@ -80,7 +94,7 @@ const HeadMod = struct {
 // D97 guards joined groups by aggregate rows, independently of warm-up templates.
 pub const free_narrow_widths = true;
 
-/// Interpolate resident joined verify timings between four and eight slots.
+/// Interpolate resident joined verify timings between four and eight slots (TP1).
 /// The wide kernels pay a fixed launch step before their per-row work.
 pub fn verifyCurve(n: usize) ?group_sched.VerifyCurve {
     if (n < 4 or n > 8) return null;
@@ -91,6 +105,33 @@ pub fn verifyCurve(n: usize) ?group_sched.VerifyCurve {
         .step_ms = 2 + t,
         .at24_ms = 44 + 6 * t,
         .at32_ms = 54 + 6 * t,
+    };
+}
+
+/// TP-world-aware resident joined verify curve: TP1 delegates unchanged to `verifyCurve`,
+/// while TP2+ uses live 2x80c calibrated anchors (`c=4 plain=16.1ms, at16=26.8ms`; `c=8 plain=23.2ms,
+/// at16=29.6ms`, marginal slope `1.05 ms/row`) so cold-start and narrow rounds do not over-price TP2
+/// verification with TP1 latency floors.
+pub fn verifyCurveFor(n: usize, tp_world: tp.TpWorld) ?group_sched.VerifyCurve {
+    if (tp_world == .tp1) return verifyCurve(n);
+    if (n < 4 or n > 8) return null;
+    const t = @as(f64, @floatFromInt(n - 4)) / 4.0;
+    return switch (tp_world) {
+        .tp1 => unreachable,
+        .tp2 => .{
+            .plain_ms = 16.1 + 7.1 * t,
+            .at16_ms = 26.8 + 2.8 * t,
+            .step_ms = 1.6 + 0.6 * t,
+            .at24_ms = 36.0 + 4.2 * t,
+            .at32_ms = 44.4 + 4.2 * t,
+        },
+        .tp4, .tp8 => .{
+            .plain_ms = 12.1 + 5.3 * t,
+            .at16_ms = 20.1 + 2.1 * t,
+            .step_ms = 1.2 + 0.45 * t,
+            .at24_ms = 27.0 + 3.15 * t,
+            .at32_ms = 33.3 + 3.15 * t,
+        },
     };
 }
 
@@ -115,17 +156,34 @@ const Spec = struct {
     pub const VerifyOpenErr = error.Hy4VerifyOpen;
     pub const VerifyNotOpenErr = error.Hy4VerifyNotOpen;
 
-    pub fn tryFastKeepRows(m: *hy4_model.Model, mk: *const hy4_kv.Mark, keep: usize) bool {
-        return m.keepRowsApplies(mk, keep);
+    /// Pure eligibility predicate for O(1) `keepRows` on partial verify accepts.
+    /// Decoupled from `widthExact` so Hy4.1-Flash keeps O(1) `keepRows` (zero 48-layer rollback
+    /// replays, zero extra TP collectives) while `widthExact` stays `false` to lock
+    /// deterministic/greedy-equivalent requests onto a fixed verify width.
+    pub fn fastKeepRowsFor(is_gpu_cooler: bool, has_stq_trunk: bool, has_stq_expert: bool, draft: u32) bool {
+        return is_gpu_cooler and has_stq_trunk and has_stq_expert and draft + 1 <= hy4_config.verify_rows_max;
     }
 
-    pub fn widthExact(xfm: *Trunk) bool {
-        const m = hy4_state.ofConst(xfm).model orelse return false;
-        if (!api.isStream(m.s) or !api.streamIsGpu(m.s)) return false;
-        if (m.quant.trunk == null or m.quant.expert == null) return false;
-        // DFly2.1: verify_width = draft + 1 (8 on Hy4.1-flash) must fit verify_rows_max.
-        if (m.config.dfly.draft + 1 > hy4_config.verify_rows_max) return false;
-        return true;
+    pub fn fastKeepRowsModel(m: *const hy4_model.Model) bool {
+        return Spec.fastKeepRowsFor(
+            api.isStream(m.s) and api.streamIsGpu(m.s),
+            m.quant.trunk != null,
+            m.quant.expert != null,
+            m.config.dfly.draft,
+        );
+    }
+
+    pub fn tryFastKeepRows(m: *hy4_model.Model, mk: *const hy4_kv.Mark, keep: usize) bool {
+        return Spec.fastKeepRowsModel(m) and m.keepRowsApplies(mk, keep);
+    }
+
+    /// Hy4.1-Flash is not width-exact across `rows == 1` vs `rows >= 2`:
+    /// `preferUltraScalarRow1`, `share_bf`/`routed_dt`/`rowF32` (FP32 vs BF16), `raggedGroup`
+    /// (`group=0` vs `group=2`), and `soloAttnRoute` straddling `win_w=512` all split row-1 from
+    /// multi-row verify. Returning `false` locks deterministic/greedy-equivalent requests onto a
+    /// fixed speculative width instead of wall-clock adaptive widths.
+    pub fn widthExact(_: *Trunk) bool {
+        return false;
     }
 
     pub fn vocab(xfm: *Trunk) usize {
@@ -154,6 +212,10 @@ pub const headOf = Kit.headOf;
 pub const groupEligible = Kit.groupEligible;
 pub const copyArm = Kit.Hooks.copyArm;
 pub const copy_narrow = Kit.Hooks.copy_narrow;
+pub const widthExact = Spec.widthExact;
+pub const fastKeepRowsFor = Spec.fastKeepRowsFor;
+pub const fastKeepRowsModel = Spec.fastKeepRowsModel;
+pub const tryFastKeepRows = Spec.tryFastKeepRows;
 pub const draftBlock = Kit.draftBlock;
 pub const draftBatch = Kit.draftBatch;
 pub const beginGroupVerify = Kit.beginGroupVerify;
@@ -163,12 +225,142 @@ pub const nextDrafterRound = Kit.nextDrafterRound;
 pub const drafterResumeAfterForced = Kit.drafterResumeAfterForced;
 
 test "hy4 resident solo draft starts below the short-draft cost threshold" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
     var trunk: Trunk = undefined;
-    trunk.config = .{ .expert_resident = true };
+    trunk.config = .{ .expert_resident = true, .expert_layout = .trellis_k4 };
     const priors = soloCostPriors(&trunk).?;
-    try std.testing.expect(priors.draft_ms < 0.20 * priors.plain_ms);
+    try t.expectApproxEqAbs(@as(f32, 13.3), priors.plain_ms, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 1.6), priors.step_ms, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 1.7), priors.draft_ms, 1e-6);
+    try t.expect(priors.draft_ms < 0.20 * priors.plain_ms);
+
+    // TP2 explicit size and --ibv-devices (with null size) both resolve calibrated TP2 solo priors.
+    trunk.config.tp = .{ .rank = 0, .size = 2 };
+    const tp2_priors = soloCostPriors(&trunk).?;
+    try t.expectApproxEqAbs(@as(f32, 13.29), tp2_priors.plain_ms, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 1.565), tp2_priors.step_ms, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 2.15), tp2_priors.draft_ms, 1e-6);
+    try t.expect(tp2_priors.draft_ms < 0.20 * tp2_priors.plain_ms);
+
+    trunk.config.tp = .{ .rank = null, .size = null, .ibv_devices = "[[null,\"rdma_en2\"],[\"rdma_en2\",null]]" };
+    const tp2_ibv = soloCostPriors(&trunk).?;
+    try t.expectEqual(tp2_priors, tp2_ibv);
+
     trunk.config.expert_resident = false;
-    try std.testing.expect(soloCostPriors(&trunk) == null);
+    try t.expect(soloCostPriors(&trunk) == null);
+}
+
+test "hy4 TP2 verifyCurveFor and allocateFreeWidths abort <20% acceptance and unlock wide verify at 66.3%" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .hidden_size = c.dim,
+        .num_hidden_layers = c.layers,
+        .vocab_size = c.vocab,
+        .expert_resident = true,
+        .expert_layout = .trellis_k4,
+    };
+    hy4_config.set(&cfg, c);
+    const tp2 = hy4_tp.specProfile(&cfg, .tp2).cost_policy;
+
+    // TP1 verifyCurveFor is identical to verifyCurve; TP2/TP4 are strictly lower with 1.05 ms/row marginal slope.
+    for (1..10) |n| try t.expectEqual(verifyCurve(n), verifyCurveFor(n, .tp1));
+    try t.expect(verifyCurveFor(3, .tp2) == null);
+    try t.expect(verifyCurveFor(9, .tp2) == null);
+    for (4..9) |n| {
+        const c1 = verifyCurveFor(n, .tp1).?;
+        const c2 = verifyCurveFor(n, .tp2).?;
+        const c4 = verifyCurveFor(n, .tp4).?;
+        try t.expect(c2.plain_ms < c1.plain_ms and c2.at16_ms < c1.at16_ms and c2.at24_ms < c1.at24_ms and c2.at32_ms < c1.at32_ms);
+        try t.expect(c4.plain_ms < c2.plain_ms);
+        try t.expectApproxEqAbs(@as(f64, 1.05), c2.marginalSlope(n), 1e-9);
+    }
+
+    const mins: [8]usize = @splat(1);
+    const maxs4: [4]usize = @splat(8);
+    const maxs8: [8]usize = @splat(4);
+    const p15 = [_]f32{ 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15 };
+    const p19 = [_]f32{ 0.19, 0.19, 0.19, 0.19, 0.19, 0.19, 0.19 };
+    const p66 = [_]f32{ 0.663, 0.663, 0.663, 0.663, 0.663, 0.663, 0.663 };
+
+    // 1. Cold-start abort safety (<20%) and 66.3% progress at c=4 and c=8.
+    {
+        var cost = group_policy.GroupCost.forLoad(tp2, true);
+        cost.sunk_draft_ms = 2.73;
+        var c4 = verifyCurveFor(4, .tp2).?;
+        c4.spill16_ms = 6.0;
+        var out4: [4]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+
+        const low15_4: [4][]const f32 = @splat(&p15);
+        group_sched.allocateFreeWidths(&cost, 4, 32, mins[0..4], &maxs4, &low15_4, &out4, &census, c4);
+        try t.expectEqual([4]usize{ 1, 1, 1, 1 }, out4);
+
+        const low19_4: [4][]const f32 = @splat(&p19);
+        group_sched.allocateFreeWidths(&cost, 4, 32, mins[0..4], &maxs4, &low19_4, &out4, &census, c4);
+        try t.expectEqual([4]usize{ 1, 1, 1, 1 }, out4);
+
+        const ok66_4: [4][]const f32 = @splat(&p66);
+        group_sched.allocateFreeWidths(&cost, 4, 32, mins[0..4], &maxs4, &ok66_4, &out4, &census, c4);
+        try t.expectEqual([4]usize{ 4, 4, 4, 4 }, out4);
+
+        cost.sunk_draft_ms = 3.00;
+        const c8 = verifyCurveFor(8, .tp2).?;
+        var out8: [8]usize = undefined;
+
+        const low15_8: [8][]const f32 = @splat(&p15);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &low15_8, &out8, &census, c8);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out8);
+
+        const low19_8: [8][]const f32 = @splat(&p19);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &low19_8, &out8, &census, c8);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out8);
+
+        const ok66_8: [8][]const f32 = @splat(&p66);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &ok66_8, &out8, &census, c8);
+        for (out8) |w| try t.expect(w >= 2);
+    }
+
+    // 2. Live TP2 steady state at c=8 (plain=23.2ms, narrow verify(16)=29.54ms -> wide verify(24)=36.5ms):
+    //    pre-wide keeps 66.3% verifying (>=16 rows, zero false plain_gain) and unlocks >16 rows on high-accept bursts;
+    //    post-wide reaches 32 rows at 66.3% while <20% still aborts cleanly to plain.
+    {
+        var cost = group_policy.GroupCost.forLoad(tp2, true);
+        cost.observePlain(8, 23.2);
+        for (0..6) |_| cost.observeVerify(8, 16, 29.54, 0.2, 3.0);
+        cost.sunk_draft_ms = 3.0;
+        const c8 = verifyCurveFor(8, .tp2).?;
+        var out8: [8]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+
+        const ok66_8: [8][]const f32 = @splat(&p66);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &ok66_8, &out8, &census, c8);
+        for (out8) |w| try t.expect(w >= 2);
+
+        const p80 = [_]f32{ 0.80, 0.80, 0.80, 0.80, 0.80, 0.80, 0.80 };
+        const hi80_8: [8][]const f32 = @splat(&p80);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &hi80_8, &out8, &census, c8);
+        var sum_hi: usize = 0;
+        for (out8) |w| sum_hi += w;
+        try t.expect(sum_hi > 16);
+
+        for (0..4) |_| cost.observeVerify(8, 24, 36.5, 0.2, 3.0);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &ok66_8, &out8, &census, c8);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out8);
+
+        const low19_8: [8][]const f32 = @splat(&p19);
+        group_sched.allocateFreeWidths(&cost, 8, 32, &mins, &maxs8, &low19_8, &out8, &census, c8);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out8);
+    }
 }
 
 pub const group_cost_policy: group_policy.CostPolicy = .{
@@ -274,4 +466,26 @@ test "hy4 free verify probes cover feasible totals and peak widths within each k
             }
         }
     }
+}
+
+test "hy4_drafter: widthExact is false and copyArm is null while fastKeepRows stays decoupled for STQ GPU models" {
+    const t = std.testing;
+    var trunk: Trunk = undefined;
+    trunk.arch_state = .{};
+    try t.expect(!widthExact(&trunk));
+    try t.expectEqual(@as(?drafter_round.CopyArm, null), copyArm(&trunk));
+
+    // O(1) keepRows remains enabled on STQ Cooler GPU models (draft + 1 <= verify_rows_max)
+    // even though widthExact is false, preventing 48-layer rollback replays on partial accepts.
+    try t.expect(fastKeepRowsFor(true, true, true, 7));
+    try t.expect(!fastKeepRowsFor(false, true, true, 7));
+    try t.expect(!fastKeepRowsFor(true, false, true, 7));
+    try t.expect(!fastKeepRowsFor(true, true, false, 7));
+    try t.expect(!fastKeepRowsFor(true, true, true, @intCast(hy4_config.verify_rows_max)));
+
+    var m: hy4_model.Model = undefined;
+    m.s = .{};
+    m.quant = .{};
+    m.config = try hy4_config.parseText(hy4_config.release_config);
+    try t.expect(!fastKeepRowsModel(&m));
 }

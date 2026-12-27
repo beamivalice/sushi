@@ -5,6 +5,8 @@
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const common = @import("metallib_trellis_common.zig");
+const metal_abi = @import("../metal_abi.zig");
+const metal_compose = @import("../metal_compose.zig");
 const trellis_mod = @import("sushi_trellis_sources");
 const src_f16 = trellis_mod.kernels_source_f16;
 const src_fused = trellis_mod.kernels_source_fused;
@@ -16,14 +18,293 @@ const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 
-fn pairLaneOrderHalf4(a: std.mem.Allocator, src: []const u8) ![]u8 {
-    // Stage `prepared` in lane order so `sushi_gated_fold_pair` / `sushi_gated_fold_pair_tr`
-    // read one 8B `threadgroup half4` per lane and k-tile (matching `pair_split`) instead of 4 scalar halves.
-    var s0 = try common.replaceOnceAlloc(a, src, "const uint pw = pj * KSPAN + b * 128u;", "const uint pw = pj * KSPAN + b * 128u + " ++ src_f16.LANE_ORDER_SLOT ++ ";");
-    s0 = try common.replaceOnceAlloc(a, s0, "prepared[pw + lane] = half((s0 + s2) * psc);\n      prepared[pw + lane + 32u] = half((s1 + s3) * psc);\n      prepared[pw + lane + 64u] = half((s0 - s2) * psc);\n      prepared[pw + lane + 96u] = half((s1 - s3) * psc);", "prepared[pw] = half((s0 + s2) * psc);\n      prepared[pw + 32u] = half((s1 + s3) * psc);\n      prepared[pw + 64u] = half((s0 - s2) * psc);\n      prepared[pw + 96u] = half((s1 - s3) * psc);");
-    s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
-    s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
-    return s0;
+// ── Sealed `metal_compose` Core+Hook contracts replacing post-hoc MSL string surgery ──
+
+const pair_split_small_kspan_halves: usize = 1280;
+const pair_split_small_half4s: usize = @divExact(pair_split_small_kspan_halves, 4);
+const pair_split_large_half4s: usize = @divExact(common.tg_caps.pair_prepared, 8);
+const pair_split_prep_decl: []const u8 = std.fmt.comptimePrint(
+    "threadgroup half4 prep_s[{d}];\nthreadgroup half4 prep_l[{d}];\nthreadgroup half *prepared = (threadgroup half *)((KSPAN <= {d}u) ? prep_s : prep_l);",
+    .{ pair_split_small_half4s, pair_split_large_half4s, pair_split_small_kspan_halves },
+);
+
+const rg_pair_core: metal_compose.CoreContract = .{
+    .name = "sushi_trellis_rg_pair",
+    .role = .moe_pair,
+    .exec_unit = .simd,
+    .tile = .{
+        .bm = 1,
+        .bn = 16,
+        .bk = 16,
+        .nsg = 4,
+        .threads_per_tg = 128,
+        .tg_bytes_cap = 512 + common.tg_caps.pair_prepared * 2,
+    },
+    .acc_dtype = metal_compose.DTypeMask.of(&.{.f32}),
+    .in_dtypes = metal_compose.DTypeMask.of(&.{ .f16, .bf16, .f32 }),
+    .out_dtypes = metal_compose.DTypeMask.of(&.{.f32}),
+    .prologue_iface = .input_tile_f16,
+    .epilogue_iface = .none,
+    .params_type = null,
+    .inputs_len = 7,
+    .outputs_len = 2,
+    .uses_trellis_fc = true,
+    .fc_budget = .{ .max_ints = 10, .max_bools = 0 },
+};
+
+const rg_pair_split_core: metal_compose.CoreContract = .{
+    .name = "sushi_trellis_rg_pair_split",
+    .role = .moe_pair,
+    .exec_unit = .simd,
+    .tile = .{
+        .bm = 1,
+        .bn = 16,
+        .bk = 16,
+        .nsg = 4,
+        .threads_per_tg = 128,
+        .tg_bytes_cap = 512 + common.tg_caps.pair_prepared,
+    },
+    .acc_dtype = metal_compose.DTypeMask.of(&.{.f32}),
+    .in_dtypes = metal_compose.DTypeMask.of(&.{.bf16}),
+    .out_dtypes = metal_compose.DTypeMask.of(&.{.f32}),
+    .prologue_iface = .input_tile_f16,
+    .epilogue_iface = .none,
+    .params_type = null,
+    .inputs_len = 7,
+    .outputs_len = 2,
+    .uses_trellis_fc = true,
+    .fc_budget = .{ .max_ints = 10, .max_bools = 0 },
+};
+
+const rg_down_core: metal_compose.CoreContract = .{
+    .name = "sushi_trellis_rg_down",
+    .role = .moe_down,
+    .exec_unit = .simd,
+    .tile = .{
+        .bm = 1,
+        .bn = 16,
+        .bk = 16,
+        .nsg = 4,
+        .threads_per_tg = 128,
+        .tg_bytes_cap = 512 + common.tg_caps.down_prepared * 2,
+    },
+    .acc_dtype = metal_compose.DTypeMask.of(&.{.f32}),
+    .in_dtypes = metal_compose.DTypeMask.of(&.{.f32}),
+    .out_dtypes = metal_compose.DTypeMask.of(&.{.f16}),
+    .prologue_iface = .input_tile_f32,
+    .epilogue_iface = .none,
+    .params_type = null,
+    .inputs_len = 8,
+    .outputs_len = 1,
+    .uses_trellis_fc = true,
+    .fc_budget = .{ .max_ints = 10, .max_bools = 0 },
+};
+
+const pair_lane_half4_hook: metal_compose.HookContract = .{
+    .name = "pair_lane_order_half4",
+    .stage = .prologue,
+    .iface = .input_tile_f16,
+    .allowed_roles = metal_compose.RoleMask.of(&.{.moe_pair}),
+    .allowed_exec = metal_compose.ExecMask.of(&.{.simd}),
+    .extra_tg_bytes = 0,
+    .extra_buffers = 0,
+    .extra_fc_ints = 0,
+    .extra_fc_bools = 0,
+    .params_type = null,
+};
+
+const pair_split_lane_half4_hook: metal_compose.HookContract = .{
+    .name = "pair_split_lane_order_half4",
+    .stage = .prologue,
+    .iface = .input_tile_f16,
+    .allowed_roles = metal_compose.RoleMask.of(&.{.moe_pair}),
+    .allowed_exec = metal_compose.ExecMask.of(&.{.simd}),
+    .extra_tg_bytes = 0,
+    .extra_buffers = 0,
+    .extra_fc_ints = 0,
+    .extra_fc_bools = 0,
+    .params_type = null,
+};
+
+const swiglu_fc_clamp_hook: metal_compose.HookContract = .{
+    .name = "swiglu_fc_clamp",
+    .stage = .prologue,
+    .iface = .input_tile_f32,
+    .allowed_roles = metal_compose.RoleMask.of(&.{.moe_down}),
+    .allowed_exec = metal_compose.ExecMask.of(&.{.simd}),
+    .extra_tg_bytes = 0,
+    .extra_buffers = 0,
+    .extra_fc_ints = 1,
+    .extra_fc_bools = 0,
+    .params_type = null,
+};
+
+pub const rg_pair_compose_token = metal_compose.bindComposed(rg_pair_core, pair_lane_half4_hook, null);
+pub const rg_pair_split_compose_token = metal_compose.bindComposed(rg_pair_split_core, pair_split_lane_half4_hook, null);
+pub const rg_down_compose_token = metal_compose.bindComposed(rg_down_core, swiglu_fc_clamp_hook, null);
+
+comptime {
+    metal_compose.verifyComposed(rg_pair_core, pair_lane_half4_hook, null, rg_pair_compose_token);
+    metal_compose.verifyComposed(rg_pair_split_core, pair_split_lane_half4_hook, null, rg_pair_split_compose_token);
+    metal_compose.verifyComposed(rg_down_core, swiglu_fc_clamp_hook, null, rg_down_compose_token);
+}
+
+const pair_prep_policy_msl: []const u8 = metal_compose.emitComposedMsl(rg_pair_core, pair_lane_half4_hook, null, .{
+    .prologue_policy_name = "PairPrepPolicy",
+    .prologue_policy_body =
+    \\    __attribute__((always_inline)) static inline void store_block(
+    \\        threadgroup half *prepared, uint pj, uint kspan, uint b, uint lane,
+    \\        float s0, float s1, float s2, float s3, float psc) {
+    \\      const uint pw = pj * kspan + b * 128u + 
+    ++ src_f16.LANE_ORDER_SLOT ++ ";\n" ++
+        \\      prepared[pw] = half((s0 + s2) * psc);
+        \\      prepared[pw + 32u] = half((s1 + s3) * psc);
+        \\      prepared[pw + 64u] = half((s0 - s2) * psc);
+        \\      prepared[pw + 96u] = half((s1 - s3) * psc);
+        \\    }
+        \\    __attribute__((always_inline)) static inline half4 load_tile(
+        \\        const threadgroup half *tile_ptr, uint lane_quad, uint row0, uint row1, uint row2, uint row3) {
+        \\      (void)row0; (void)row1; (void)row2; (void)row3;
+        \\      return *((const threadgroup half4 *)(tile_ptr + lane_quad * 4u));
+        \\    }
+        \\
+    ,
+});
+
+const pair_split_prep_policy_msl: []const u8 = metal_compose.emitComposedMsl(rg_pair_split_core, pair_split_lane_half4_hook, null, .{
+    .prologue_policy_name = "PairSplitPrepPolicy",
+    .prologue_policy_body =
+    \\    __attribute__((always_inline)) static inline void store_block(
+    \\        threadgroup half *prepared, uint pj, uint kspan, uint b, uint lane,
+    \\        float s0, float s1, float s2, float s3, float psc) {
+    \\      (void)pj; (void)kspan;
+    \\      const uint pw = b * 128u + 
+    ++ src_f16.LANE_ORDER_SLOT ++ ";\n" ++
+        \\      prepared[pw] = half((s0 + s2) * psc);
+        \\      prepared[pw + 32u] = half((s1 + s3) * psc);
+        \\      prepared[pw + 64u] = half((s0 - s2) * psc);
+        \\      prepared[pw + 96u] = half((s1 - s3) * psc);
+        \\    }
+        \\    __attribute__((always_inline)) static inline half4 load_tile(
+        \\        const threadgroup half *tile_ptr, uint lane_quad, uint row0, uint row1, uint row2, uint row3) {
+        \\      (void)row0; (void)row1; (void)row2; (void)row3;
+        \\      return *((const threadgroup half4 *)(tile_ptr + lane_quad * 4u));
+        \\    }
+        \\
+    ,
+});
+
+const swiglu_clamp_policy_msl: []const u8 = metal_compose.emitComposedMsl(rg_down_core, swiglu_fc_clamp_hook, null, .{
+    .prologue_policy_name = "SwigluClampPolicy",
+    .prologue_policy_body =
+    \\    __attribute__((always_inline)) static inline bool pre_enabled() {
+    \\      return FC_I41 > 0 && FC_I41 <= 128;
+    \\    }
+    \\    __attribute__((always_inline)) static inline bool post_enabled() {
+    \\      return FC_I41 > 256;
+    \\    }
+    \\    __attribute__((always_inline)) static inline float post_limit() {
+    \\      return float(FC_I41 - 256);
+    \\    }
+    \\    __attribute__((always_inline)) static inline float clamp_gate(float g, float lim) {
+    \\      return min(g, lim);
+    \\    }
+    \\    __attribute__((always_inline)) static inline float clamp_up(float u, float lim) {
+    \\      return clamp(u, -lim, lim);
+    \\    }
+    \\
+    ,
+});
+
+const pair_composed_source: []const u8 = pair_prep_policy_msl ++ src_fused.pairGemvSource(.{
+    .prep_policy = "PairPrepPolicy",
+});
+
+const pair_split_composed_source: []const u8 = pair_split_prep_policy_msl ++ src_fused.pairGemvSource(.{
+    .split_proj = true,
+    .prep_policy = "PairSplitPrepPolicy",
+    .prep_decl = pair_split_prep_decl,
+});
+
+const down_composed_source: []const u8 = swiglu_clamp_policy_msl ++ src_fused.downFusedSource("SwigluClampPolicy");
+const decode_mid_composed_source: []const u8 = swiglu_clamp_policy_msl ++ src_fused.decodeMidSource(true, "SwigluClampPolicy");
+const decode_mid_linear_composed_source: []const u8 = swiglu_clamp_policy_msl ++ src_fused.decodeMidSource(false, "SwigluClampPolicy");
+
+// ── Sealed `metal_compose.HorizontalSpec` contracts & 32 B `HorizontalGridParams` ──
+// Replaces additive `TG_A + TG_B` (`37,376 B` / `37,888 B` > 32 KiB cliff on `sushi_trellis_fz_{pair,down}*`)
+// with FC-tiered `union TgUnion` (`4,096 B` / `8,192 B` / `12,288 B` specialized, `24,576 B` unspecialized <= 32 KiB;
+// `rows=1` decode `FC_I34==1` drops `8,704/9,216 B -> 8,192 B` = 3 -> 4 TGs/core) and replaces 7 `FZ_*` FCs
+// with inline 32 B `HorizontalGridParams` (`ConstParams`).
+
+const hgrid_slot = common.inSlot("hgrid_raw", common.fix(.uint32));
+
+const hgrid_read_msl: []const u8 =
+    \\const HorizontalGridParams hgrid = *reinterpret_cast<const device HorizontalGridParams*>(hgrid_raw);
+    \\const int FZ_AX = int(hgrid.ax);
+    \\const int FZ_AY = int(hgrid.ay);
+    \\const int FZ_BX = int(hgrid.bx);
+    \\const int FZ_BY = int(hgrid.by);
+    \\const int FZ_NA = int(hgrid.na);
+    \\const int FZ_NB = int(hgrid.nb);
+    \\const int FZ_B_FIRST = int(hgrid.b_first);
+    \\
+;
+
+const hgrid_unpack_msl: []const u8 =
+    metal_abi.mslStruct(metal_compose.HorizontalGridParams, "HorizontalGridParams") ++
+    hgrid_read_msl;
+
+fn fzHorizontalArmA(comptime group: u32) metal_compose.HorizontalArm {
+    const a_floats: u32 = if (group == 0) 4 * 16 * 2 else 4 * 16 * 2 * group;
+    return .{
+        .name = if (group == 0) "fz_g0_a" else std.fmt.comptimePrint("fz_g{d}_a", .{group}),
+        .exec_unit = .simd,
+        .threads_per_tg = 128,
+        .tg_bytes = a_floats * 4,
+        .buffers = 8, // prep/middle, tg, tu, slots, meta, meta_shape, yg, yu (worst-case pair)
+        .tg_struct_decl = std.fmt.comptimePrint("struct Tg {{ alignas(16) float partial[{d}]; }};", .{a_floats}),
+        .body_fn_name = "run_a",
+        .body_source = "",
+    };
+}
+
+fn fzHorizontalArmB(comptime b_kib: u32) metal_compose.HorizontalArm {
+    const b_floats: u32 = b_kib * 256;
+    return .{
+        .name = std.fmt.comptimePrint("fz_b_{d}k", .{b_kib}),
+        .exec_unit = .simd,
+        .threads_per_tg = 128,
+        .tg_bytes = b_kib * 1024,
+        .buffers = 7, // s_xg, s_xu, s_tg, s_tu, s_slots, s_yg, s_yu (worst-case pair)
+        .tg_struct_decl = std.fmt.comptimePrint("struct Tg {{ alignas(16) float partial[{d}]; }};", .{b_floats}),
+        .body_fn_name = "run_b",
+        .body_source = "",
+    };
+}
+
+const fz_hspec_g0_4k = metal_compose.HorizontalSpec(fzHorizontalArmA(0), fzHorizontalArmB(4));
+const fz_hspec_g0_8k = metal_compose.HorizontalSpec(fzHorizontalArmA(0), fzHorizontalArmB(8));
+const fz_hspec_g0_12k = metal_compose.HorizontalSpec(fzHorizontalArmA(0), fzHorizontalArmB(12));
+const fz_hspec_g2_4k = metal_compose.HorizontalSpec(fzHorizontalArmA(2), fzHorizontalArmB(4));
+const fz_hspec_g2_8k = metal_compose.HorizontalSpec(fzHorizontalArmA(2), fzHorizontalArmB(8));
+const fz_hspec_g2_12k = metal_compose.HorizontalSpec(fzHorizontalArmA(2), fzHorizontalArmB(12));
+
+fn fzHorizontalTgHeader(comptime group: u32) []const u8 {
+    return if (group == 0)
+        fz_hspec_g0_4k.mslHeader() ++ "\n" ++ fz_hspec_g0_8k.mslHeader() ++ "\n" ++ fz_hspec_g0_12k.mslHeader()
+    else
+        fz_hspec_g2_4k.mslHeader() ++ "\n" ++ fz_hspec_g2_8k.mslHeader() ++ "\n" ++ fz_hspec_g2_12k.mslHeader();
+}
+
+fn fzHorizontalTgDecls(comptime group: u32) []const u8 {
+    return if (group == 0)
+        "threadgroup " ++ fz_hspec_g0_4k.pair_ns ++ "::TgUnion fz_tg4;\n" ++
+            "threadgroup " ++ fz_hspec_g0_8k.pair_ns ++ "::TgUnion fz_tg8;\n" ++
+            "threadgroup " ++ fz_hspec_g0_12k.pair_ns ++ "::TgUnion fz_tg12;\n"
+    else
+        "threadgroup " ++ fz_hspec_g2_4k.pair_ns ++ "::TgUnion fz_tg4;\n" ++
+            "threadgroup " ++ fz_hspec_g2_8k.pair_ns ++ "::TgUnion fz_tg8;\n" ++
+            "threadgroup " ++ fz_hspec_g2_12k.pair_ns ++ "::TgUnion fz_tg12;\n";
 }
 
 fn alignPairPrepared(a: std.mem.Allocator, base: []const u8) ![]u8 {
@@ -86,8 +367,9 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         },
         else => unreachable,
     } else switch (kind) {
-        .pair, .pair_split => src_fused.PAIR_GEMV_SOURCE,
-        .down => src_fused.DOWN_FUSED_SOURCE,
+        .pair => pair_composed_source,
+        .pair_split => pair_split_composed_source,
+        .down => down_composed_source,
         .pair_prepared => src_fused.PAIR_GEMV_PREPARED_SOURCE,
         .down_prepared => src_fused.DOWN_PREPARED_SOURCE,
     };
@@ -96,36 +378,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     else
         base_str;
 
-    var pre_clean: []const u8 = raw_base;
-    if (kind == .pair_split) {
-        // `pair_split` holds one projection's KSPAN halves (half the `2 * KSPAN` budget of `pair`).
-        // FC-bucketed into a small 1280-half (320 half4) Flash-Next tier (KSPAN = 2560/2) and a
-        // full `tg_caps.pair_prepared / 2`-half (`tg_caps.pair_prepared / 8` half4) tier so Metal
-        // specialization DCEs the unused buffer without overflowing `capPairPrepared`.
-        const small_kspan_halves: usize = 1280;
-        const small_half4s: usize = @divExact(small_kspan_halves, 4);
-        const large_half4s: usize = @divExact(common.tg_caps.pair_prepared, 8);
-        var s0 = try common.replaceOnceAlloc(
-            a,
-            raw_base,
-            "threadgroup half prepared[2u * KSPAN];",
-            std.fmt.comptimePrint(
-                "threadgroup half4 prep_s[{d}];\nthreadgroup half4 prep_l[{d}];\nthreadgroup half *prepared = (threadgroup half *)((KSPAN <= {d}u) ? prep_s : prep_l);",
-                .{ small_half4s, large_half4s, small_kspan_halves },
-            ),
-        );
-        s0 = try common.replaceOnceAlloc(a, s0, "for (uint pj = 0u; pj < 2u; pj++) {", "{\nconst uint pj = proj;");
-        s0 = try common.replaceOnceAlloc(a, s0, "const uint pw = pj * KSPAN + b * 128u;", "const uint pw = b * 128u + " ++ src_f16.LANE_ORDER_SLOT ++ ";");
-        s0 = try common.replaceOnceAlloc(a, s0, "prepared[pw + lane] = half((s0 + s2) * psc);\n      prepared[pw + lane + 32u] = half((s1 + s3) * psc);\n      prepared[pw + lane + 64u] = half((s0 - s2) * psc);\n      prepared[pw + lane + 96u] = half((s1 - s3) * psc);", "prepared[pw] = half((s0 + s2) * psc);\n      prepared[pw + 32u] = half((s1 + s3) * psc);\n      prepared[pw + 64u] = half((s0 - s2) * psc);\n      prepared[pw + 96u] = half((s1 - s3) * psc);");
-        s0 = try common.replaceOnceAlloc(a, s0, "const uint xb = proj * KSPAN;", "const uint xb = 0u;");
-        s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
-        s0 = try common.replaceOnceAlloc(a, s0, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
-        pre_clean = s0;
-    } else if (kind == .pair and group == 0) {
-        pre_clean = try pairLaneOrderHalf4(a, raw_base);
-    }
-
-    var base = try common.fcCleanSource(a, pre_clean);
+    var base = try common.fcCleanSource(a, raw_base);
     if (nsg) {
         base = try common.replaceOptAlloc(a, base, "constexpr uint SGS = uint(NSG);", "const uint SGS = uint(NSG);");
     }
@@ -135,9 +388,6 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     // Unified scalar/PAIR1 mixed-rate header makes `TRELLIS_LANE_FIRST` a function constant (`FC_B11`),
     // so route lane reads through `trellis_lane_fc`/`trellis_lane_word_fc` (constant-folded per `constexpr uint N`).
     base = try common.fcLaneRewrites(a, base);
-    if (kind == .down) {
-        base = try common.addFcClamp(a, base);
-    }
 
     const n_decl = if (group > 0)
         "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n"
@@ -233,7 +483,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
             try out.appendSlice(a, "default: break;\n}\n");
         }
         if (group == 0) try out.appendSlice(a, base[z + 1 ..]);
-        return out.toOwnedSlice(a);
+        const eid_old: []const u8 = if (group > 0) "const uint eid = uint(slots[first]);" else "const uint eid = uint(slots[slot]);";
+        const eid_new: []const u8 = if (group > 0)
+            "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;"
+        else
+            "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;";
+        const raw_split = try out.toOwnedSlice(a);
+        return try common.replaceOnceAlloc(a, raw_split, eid_old, eid_new);
     }
     try out.appendSlice(a, base[0..d]);
     try out.appendSlice(a, base[d + n_decl.len .. anchor_pos]);
@@ -266,7 +522,13 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
         try out.appendSlice(a, "default: break;\n}\n}\n");
     }
     if (group == 0 and !down) try out.appendSlice(a, base[z + 1 ..]);
-    return out.toOwnedSlice(a);
+    const eid_old: []const u8 = if (group > 0) "const uint eid = uint(slots[first]);" else "const uint eid = uint(slots[slot]);";
+    const eid_new: []const u8 = if (group > 0)
+        "const uint eid = uint(slots[first]);\nif (eid >= uint(meta_shape[0]) / 8u) return;"
+    else
+        "const uint eid = uint(slots[slot]);\nif (eid >= uint(meta_shape[0]) / 8u) return;";
+    const raw_res = try out.toOwnedSlice(a);
+    return try common.replaceOnceAlloc(a, raw_res, eid_old, eid_new);
 }
 
 fn buildRidersHeaderFc(a: std.mem.Allocator) ![]u8 {
@@ -350,75 +612,76 @@ fn srcRg(comptime kind: common.RgKind, comptime group: u32, comptime lowreg: boo
 }
 
 fn srcFzPrep(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return common.buildFusedSource(
+    return common.buildFusedSourceGrid(
         a,
         src_fused.PAIR_PREP_SOURCE,
         src_fused.LANE_PREP_UNSORTED_SOURCE,
         &.{ "x", "suhg", "suhu", "slots", "yg", "yu" },
         &.{ "IDIM", "TOPK" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
 fn srcFzPrepSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return common.buildFusedSource(
+    return common.buildFusedSourceGrid(
         a,
         src_fused.PAIR_PREP_SOURCE,
         rg_kernels.SHARED_PREPARE_SOURCE,
         &.{ "x", "suhg", "suhu", "slots", "yg", "yu" },
         &.{ "IDIM", "TOPK" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
 fn srcFzMid(a: std.mem.Allocator, _: usize) ![]const u8 {
-    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    const a_clamped = try common.addFcClamp(a, a_clean);
+    const a_clean = try common.fcCleanSource(a, decode_mid_composed_source);
     const b_clean = try common.fcCleanSource(a, src_fused.DOWN_LANE_MID_SOURCE);
-    return common.buildFusedSource(
+    return common.buildFusedSourceGrid(
         a,
-        a_clamped,
+        a_clean,
         b_clean,
         &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "yd" },
         &.{ "ODIM", "CLAMP_LIMIT" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
 fn srcFzMidSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
-    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    const a_clamped = try common.addFcClamp(a, a_clean);
-    const b_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_LINEAR_SOURCE);
-    const b_clamped = try common.addFcClamp(a, b_clean);
-    return common.buildFusedSource(
+    const a_clean = try common.fcCleanSource(a, decode_mid_composed_source);
+    const b_clean = try common.fcCleanSource(a, decode_mid_linear_composed_source);
+    return common.buildFusedSourceGrid(
         a,
-        a_clamped,
-        b_clamped,
+        a_clean,
+        b_clean,
         &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "prepared" },
         &.{ "IDIM", "NSPLIT" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
 fn srcFzMidLora(a: std.mem.Allocator, _: usize) ![]const u8 {
-    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    const a_clamped = try common.addFcClamp(a, a_clean);
+    const a_clean = try common.fcCleanSource(a, decode_mid_composed_source);
     const b_clean = try common.fcCleanSource(a, rg_kernels.SHARED_MID_LORA_SOURCE);
-    return common.buildFusedSource(
+    return common.buildFusedSourceGrid(
         a,
-        a_clamped,
+        a_clean,
         b_clean,
         &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack", "prepared", "sact" },
         &.{ "IDIM", "CLAMP_LIMIT" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
 fn srcFzMidLoraSnax(a: std.mem.Allocator, _: usize) ![]const u8 {
-    const a_clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    const a_clamped = try common.addFcClamp(a, a_clean);
+    const a_clean = try common.fcCleanSource(a, decode_mid_composed_source);
     const b_clean = try common.fcCleanSource(a, rg_kernels.SHARED_MID_LORA_SNAX_SOURCE);
-    return common.buildFusedSource(
+    return common.buildFusedSourceGrid(
         a,
-        a_clamped,
+        a_clean,
         b_clean,
         &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack", "prepared", "sact" },
         &.{ "IDIM", "NSPLIT", "CLAMP_LIMIT" },
+        hgrid_unpack_msl ++ common.linear_grid,
     );
 }
 
@@ -499,7 +762,7 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
             else
                 &.{ "xg", "xu", "tg", "tu", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "CHUNK", "FOLD", "NHW", "SB1", "SB2", "SB3", "UNR", "R32", "SW" };
-            return common.buildFusedSource(a, a_body, b_full, b_io, b_ints);
+            return common.buildFusedSourceGrid(a, a_body, b_full, b_io, b_ints, hgrid_unpack_msl ++ common.linear_grid);
         }
     }.f;
 }
@@ -546,18 +809,18 @@ fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
             else
                 &.{ "xg", "xu", "tg", "tu", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "ROWS", "GROUPS", "TGRP", "KPH", "NSPLIT", "FOLD", "NHW", "UNR" };
-            return common.buildFusedSource(a, a_body, b_full, b_io, b_ints);
+            return common.buildFusedSourceGrid(a, a_body, b_full, b_io, b_ints, hgrid_unpack_msl ++ common.linear_grid);
         }
     }.f;
 }
 
-fn hdrFzStage() ?custom.SourceFn {
+fn hdrFzStage(comptime group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const ah = try common.buildCodecHeader(a, .{ .mixed_rate = true, .secondary = false });
             const bh = try common.buildCodecHeader(a, .{ .mixed_rate = false, .secondary = true, .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ ah, "\n", bh });
+            return std.mem.concat(a, u8, &.{ ah, "\n", bh, "\n", comptime fzHorizontalTgHeader(group) });
         }
     }.f;
 }
@@ -609,14 +872,32 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false);
-            const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
-            const lane_b = try buildFzPartBArm(a, if (is_down) src_fused.DOWN_LANE_COOP_SOURCE else src_fused.LANE_PAIR_SOURCE, null);
-            const one_b = try buildFzPartBArm(a, if (is_down) src_fused.ONE_ROW_COOP_SOURCE else src_fused.ONE_ROW_PAIR_SOURCE, null);
-            const sr2_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 2);
-            const sr3_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 3);
-            const sr4_b = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 4);
-            // Each FC_I34 (`fc_b_mode`) arm keeps its own `partial` (4/8/8/12/4 KiB) and `outputs`
-            // register array; PSO specialization dead-code-eliminates the 4 inactive arms.
+            var a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
+            const a_partial_old: []const u8 = if (group == 0)
+                "threadgroup float partial[4 * 16 * OTPT_CAP];"
+            else if (is_down)
+                "alignas(16) threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];"
+            else
+                "threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];";
+            const a_partial_new = std.fmt.comptimePrint(
+                "threadgroup float *partial = (FC_I{d} == 3) ? fz_tg12.a.partial : ((FC_I{d} == 1 || FC_I{d} == 2) ? fz_tg8.a.partial : fz_tg4.a.partial);",
+                .{ common.fc_b_mode, common.fc_b_mode, common.fc_b_mode },
+            );
+            a_body = try common.replaceOnceAlloc(a, a_body, a_partial_old, a_partial_new);
+
+            const lane_b_raw = try buildFzPartBArm(a, if (is_down) src_fused.DOWN_LANE_COOP_SOURCE else src_fused.LANE_PAIR_SOURCE, null);
+            const lane_b = try common.replaceOnceAlloc(a, lane_b_raw, "threadgroup float partial[4 * 256];", "threadgroup float *partial = fz_tg4.b.partial;");
+            const one_b_raw = try buildFzPartBArm(a, if (is_down) src_fused.ONE_ROW_COOP_SOURCE else src_fused.ONE_ROW_PAIR_SOURCE, null);
+            const one_b = try common.replaceOnceAlloc(a, one_b_raw, "threadgroup float partial[(outputs >= 4u ? 1u : outputs) * 4u * 256u];", "threadgroup float *partial = fz_tg8.b.partial;");
+            const sr2_b_raw = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 2);
+            const sr2_b = try common.replaceOnceAlloc(a, sr2_b_raw, "threadgroup float partial[(outputs >= 4u ? 1u : outputs) * 4u * 256u];", "threadgroup float *partial = fz_tg8.b.partial;");
+            const sr3_b_raw = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 3);
+            const sr3_b = try common.replaceOnceAlloc(a, sr3_b_raw, "threadgroup float partial[(outputs >= 4u ? 1u : outputs) * 4u * 256u];", "threadgroup float *partial = fz_tg12.b.partial;");
+            const sr4_b_raw = try buildFzPartBArm(a, if (is_down) src_fused.SHARED_ROWS_COOP_SOURCE else src_fused.SHARED_ROWS_PAIR_SOURCE, 4);
+            const sr4_b = try common.replaceOnceAlloc(a, sr4_b_raw, "threadgroup float partial[(outputs >= 4u ? 1u : outputs) * 4u * 256u];", "threadgroup float *partial = fz_tg4.b.partial;");
+            // Each FC_I34 (`fc_b_mode`) arm aliases Part A + Part B into the active FC-tiered `TgUnion`
+            // (4/8/12 KiB); PSO specialization DCEs the two inactive unions, eliminating both the
+            // unspecialized 37,376/37,888 B (>32 KiB) cliff and the rows=1 8,704/9,216 B -> 8,192 B cliff.
             const b_body = try std.fmt.allocPrint(a,
                 \\if (FC_I{d} == 0) {{
                 \\{s}
@@ -635,7 +916,8 @@ fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
             else
                 &.{ "xg", "xu", "tg", "tu", "slots", "yg", "yu" };
             const b_ints: []const []const u8 = &.{ "IDIM", "ODIM", "NHW", "ROWS", "SHARED_ROWS" };
-            const grid = if (group != 0) common.linear_grid else if (is_down) narrow_down_grid else pair_grid;
+            const grid = comptime fzHorizontalTgDecls(group) ++ hgrid_read_msl ++
+                (if (group != 0) common.linear_grid else if (is_down) narrow_down_grid else pair_grid);
             return common.buildFusedSourceGrid(a, a_body, b_body, b_io, b_ints, grid);
         }
     }.f;
@@ -705,10 +987,7 @@ fn aliasFoldTrellisBodies(
             a_out = try common.replaceOnceAlloc(
                 a,
                 a_out,
-                std.fmt.comptimePrint(
-                    "threadgroup half4 prep_s[320];\nthreadgroup half4 prep_l[{d}];\nthreadgroup half *prepared = (threadgroup half *)((KSPAN <= 1280u) ? prep_s : prep_l);",
-                    .{@divExact(common.tg_caps.pair_prepared, 8)},
-                ),
+                pair_split_prep_decl,
                 "threadgroup half *prepared = (threadgroup half *)((threadgroup float *)fz_tg_slab + 4 * 16 * OTPT_CAP);",
             );
         },
@@ -725,7 +1004,7 @@ fn aliasFoldTrellisBodies(
 
 fn singleRateFoldPartASource(comptime kind: common.RgKind) []const u8 {
     return switch (kind) {
-        .pair => src_fused.PAIR_GEMV_SOURCE,
+        .pair => pair_composed_source,
         .down => src_fused.DOWN_FUSED_SOURCE,
         .down_prepared => src_fused.DOWN_PREPARED_SOURCE,
         .pair_prepared, .pair_split => unreachable,
@@ -749,11 +1028,7 @@ fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime wi
             const a_body: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
-                const pre: []const u8 = if (kind == .pair)
-                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
-                else
-                    comptime singleRateFoldPartASource(kind);
-                var raw = try common.fcCleanSource(a, pre);
+                var raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
                 if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
@@ -827,11 +1102,7 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
             const a_raw: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
-                const pre: []const u8 = if (kind == .pair)
-                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
-                else
-                    comptime singleRateFoldPartASource(kind);
-                var raw = try common.fcCleanSource(a, pre);
+                var raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
                 if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
@@ -905,11 +1176,7 @@ fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, compti
             const a_raw: []const u8 = if (mixed)
                 try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
-                const pre: []const u8 = if (kind == .pair)
-                    try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
-                else
-                    comptime singleRateFoldPartASource(kind);
-                var raw = try common.fcCleanSource(a, pre);
+                var raw = try common.fcCleanSource(a, comptime singleRateFoldPartASource(kind));
                 if (kind == .pair) raw = try alignPairPrepared(a, raw);
                 break :blk try common.fcSingleRateNhw(a, raw);
             };
@@ -1046,14 +1313,15 @@ fn fzPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
     const b_p = &[_]ParamSpec{ common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_NHW"), common.fcInt("S_ROWS"), common.ign("S_SHARED_ROWS") };
     return .{
         .name = "sushi_trellis_fz_pair" ++ g_s,
-        .header_fn = hdrFzStage(),
+        .header_fn = hdrFzStage(group),
         .source_fn = srcFzStage(false, group),
         .inputs = &.{
             common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),  common.inSlot("s_slots", common.fix(.uint32)),
+            hgrid_slot,
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float16)), common.outSlot("s_yu", common.fix(.float16)) },
-        .params = a_p ++ b_p ++ &fz_grid_params,
+        .params = a_p ++ b_p,
         .fc_filter = if (group == 0) common.capPairPrepared else null,
     };
 }
@@ -1067,14 +1335,14 @@ fn fzDownSpec(comptime group: u32) KernelSpec {
     const b_p = &[_]ParamSpec{ common.fcInt("S_IDIM"), common.fcInt("S_ODIM"), common.fcInt("S_NHW"), common.fcInt("S_ROWS"), common.ign("S_SHARED_ROWS") };
     return .{
         .name = "sushi_trellis_fz_down" ++ g_s,
-        .header_fn = hdrFzStage(),
+        .header_fn = hdrFzStage(group),
         .source_fn = srcFzStage(true, group),
         .inputs = &.{
             common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("meta", common.fix(.uint32)),
-            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_slots", common.fix(.uint32)),
+            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_slots", common.fix(.uint32)), hgrid_slot,
         },
         .outputs = &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float16)) },
-        .params = a_p ++ b_p ++ &fz_grid_params,
+        .params = a_p ++ b_p,
         .fc_filter = if (group == 0) common.capDownPrepared else null,
     };
 }
@@ -1141,16 +1409,17 @@ fn foldAffineSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime w
 const fz_simd_specs_base = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
-        // 1. DSv41 fused prep & mid
+        // 1. DSv41 fused prep & mid (32 B HorizontalGridParams via ConstParams, 0 grid FCs)
         .{
             .name = "sushi_trellis_fz_prep",
             .source_fn = custom.codegenFn(srcFzPrep),
             .inputs = &.{
                 common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
+                hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prep", common.fix(.float16)), common.outSlot("s_yg", common.fix(.float16)), common.outSlot("s_yu", common.fix(.float16)) },
-            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
         },
         .{
             .name = "sushi_trellis_fz_prep_snax",
@@ -1158,9 +1427,10 @@ const fz_simd_specs_base = blk: {
             .inputs = &.{
                 common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
+                hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prep", common.fix(.float16)), common.outSlot("s_yg", common.fix(.float16)), common.outSlot("s_yu", common.fix(.float16)) },
-            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
         },
         .{
             .name = "sushi_trellis_fz_mid",
@@ -1168,9 +1438,10 @@ const fz_simd_specs_base = blk: {
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),   common.inSlot("iu", common.fix(.float32)),   common.inSlot("svhg", common.fix(.float16)),   common.inSlot("svhu", common.fix(.float16)),   common.inSlot("suhd", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_ig", common.fix(.float16)), common.inSlot("s_iu", common.fix(.float16)), common.inSlot("s_svhg", common.fix(.float16)), common.inSlot("s_svhu", common.fix(.float16)), common.inSlot("s_suhd", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
+                hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_yd", common.fix(.float16)) },
-            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_ODIM"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_ODIM"), common.fcInt("S_CLAMP_LIMIT") },
         },
         .{
             .name = "sushi_trellis_fz_mid_snax",
@@ -1178,9 +1449,10 @@ const fz_simd_specs_base = blk: {
             .inputs = &.{
                 common.inSlot("ig", common.fix(.float32)),   common.inSlot("iu", common.fix(.float32)),   common.inSlot("svhg", common.fix(.float16)),   common.inSlot("svhu", common.fix(.float16)),   common.inSlot("suhd", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_ig", common.fix(.float32)), common.inSlot("s_iu", common.fix(.float32)), common.inSlot("s_svhg", common.fix(.float16)), common.inSlot("s_svhu", common.fix(.float16)), common.inSlot("s_suhd", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
+                hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)) },
-            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT") },
         },
         .{
             .name = "sushi_trellis_fz_mid_lora",
@@ -1189,10 +1461,10 @@ const fz_simd_specs_base = blk: {
                 common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_ig", common.fix(.float16)),                        common.inSlot("s_iu", common.fix(.float16)),                        common.inSlot("s_svhg", common.fix(.float16)),                     common.inSlot("s_svhu", common.fix(.float16)),                        common.inSlot("s_suhd", common.fix(.float16)),                        common.inSlot("s_mid_g", common.fix(.float32)),
                 common.inSlot("s_mid_u", common.fix(.float32)),                     common.inSlot("s_b_g", common.par("WT")),                           common.inSlot("s_b_u", common.par("WT")),                          .{ .name = "s_scale_g", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_scale_u", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_flags", .ty = common.fix(.int32), .scalar = true },
-                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true },
+                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true }, hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)), common.outSlot("s_sact", common.fix(.bfloat16)) },
-            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_CLAMP_LIMIT") },
         },
         .{
             .name = "sushi_trellis_fz_mid_lora_snax",
@@ -1201,10 +1473,10 @@ const fz_simd_specs_base = blk: {
                 common.inSlot("ig", common.fix(.float32)),                          common.inSlot("iu", common.fix(.float32)),                          common.inSlot("svhg", common.fix(.float16)),                       common.inSlot("svhu", common.fix(.float16)),                          common.inSlot("suhd", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),
                 common.inSlot("s_ig", common.fix(.float32)),                        common.inSlot("s_iu", common.fix(.float32)),                        common.inSlot("s_svhg", common.fix(.float16)),                     common.inSlot("s_svhu", common.fix(.float16)),                        common.inSlot("s_suhd", common.fix(.float16)),                        common.inSlot("s_mid_g", common.fix(.float32)),
                 common.inSlot("s_mid_u", common.fix(.float32)),                     common.inSlot("s_b_g", common.par("WT")),                           common.inSlot("s_b_u", common.par("WT")),                          .{ .name = "s_scale_g", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_scale_u", .ty = common.fix(.float32), .scalar = true }, .{ .name = "s_flags", .ty = common.fix(.int32), .scalar = true },
-                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true },
+                .{ .name = "s_mg_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_mu_pack", .ty = common.fix(.int32), .scalar = true }, .{ .name = "s_r_pack", .ty = common.fix(.int32), .scalar = true }, hgrid_slot,
             },
             .outputs = &.{ common.outSlot("prepared", common.fix(.float16)), common.outSlot("s_prepared", common.fix(.float16)), common.outSlot("s_sact", common.fix(.bfloat16)) },
-            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
+            .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT"), common.fcInt("S_CLAMP_LIMIT") },
         },
         // 2. DSv41 fused pair & down (group 0 & 2; Part A via FC_B11, Part B mode & scalar/pair1 via FCs)
         fzPairSpec(0, false),
@@ -1394,10 +1666,10 @@ fn fzPairSmatSpec(comptime group: u32) KernelSpec {
         .source_fn = srcFzSmatStage(false, group),
         .inputs = &.{
             common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
-            common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),
+            common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),  hgrid_slot,
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
-        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .params = a_p ++ &b_p,
         .fc_filter = if (group == 0) common.capPairPrepared else null,
     };
 }
@@ -1417,10 +1689,10 @@ fn fzDownSmatSpec(comptime group: u32) KernelSpec {
         .source_fn = srcFzSmatStage(true, group),
         .inputs = &.{
             common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
-            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)),
+            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), hgrid_slot,
         },
         .outputs = &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float32)) },
-        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .params = a_p ++ &b_p,
         .fc_filter = if (group == 0) common.capDownPrepared else null,
     };
 }
@@ -1444,10 +1716,10 @@ fn fzPairSnaxSpec(comptime group: u32) KernelSpec {
         .source_fn = srcFzSnaxStage(false, group),
         .inputs = &.{
             common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
-            common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),
+            common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),  hgrid_slot,
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)), common.outSlot("s_yg", common.fix(.float32)), common.outSlot("s_yu", common.fix(.float32)) },
-        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .params = a_p ++ &b_p,
         .fc_filter = if (use_nsg) capPairDevicePreparedNsg else null,
     };
 }
@@ -1471,10 +1743,10 @@ fn fzDownSnaxSpec(comptime group: u32) KernelSpec {
         .source_fn = srcFzSnaxStage(true, group),
         .inputs = &.{
             common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)),  common.inSlot("meta", common.fix(.uint32)),
-            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_svh", common.fix(.float16)),
+            common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_svh", common.fix(.float16)), hgrid_slot,
         },
         .outputs = &.{ common.outSlot("y", common.fix(.float16)), common.outSlot("s_y", common.fix(.float32)) },
-        .params = a_p ++ &b_p ++ &fz_grid_params,
+        .params = a_p ++ &b_p,
         .fc_filter = if (use_nsg) capDownDevicePreparedNsg else null,
     };
 }
@@ -1509,3 +1781,44 @@ const fz_nax_specs_base = blk: {
 pub const fz_simd_specs = common.foldResidentFusedSpecs(&fz_simd_specs_base, false);
 
 pub const fz_nax_specs = common.foldResidentFusedSpecs(&fz_nax_specs_base, false);
+
+comptime {
+    @setEvalBranchQuota(500000);
+    if (fz_hspec_g0_4k.union_tg_bytes != 4096 or fz_hspec_g0_8k.union_tg_bytes != 8192 or fz_hspec_g0_12k.union_tg_bytes != 12288 or
+        fz_hspec_g2_4k.union_tg_bytes != 4096 or fz_hspec_g2_8k.union_tg_bytes != 8192 or fz_hspec_g2_12k.union_tg_bytes != 12288)
+    {
+        @compileError("metallib_trellis_rg: unexpected HorizontalSpec union_tg_bytes");
+    }
+    if (!rg_pair_compose_token.isValid() or !rg_pair_split_compose_token.isValid() or !rg_down_compose_token.isValid()) {
+        @compileError("metallib_trellis_rg: invalid metal_compose token");
+    }
+    if (!std.mem.eql(u8, rg_pair_compose_token.prologue_name, "pair_lane_order_half4") or
+        !std.mem.eql(u8, rg_pair_split_compose_token.prologue_name, "pair_split_lane_order_half4") or
+        !std.mem.eql(u8, rg_down_compose_token.prologue_name, "swiglu_fc_clamp") or
+        rg_down_compose_token.total_fc_ints != 1)
+    {
+        @compileError("metallib_trellis_rg: unexpected metal_compose token metadata");
+    }
+    if (custom.is_codegen) {
+        if (std.mem.indexOf(u8, pair_composed_source, "struct PairPrepPolicy") == null or
+            std.mem.indexOf(u8, pair_composed_source, "PairPrepPolicy::store_block(") == null or
+            std.mem.indexOf(u8, pair_composed_source, "PairPrepPolicy::load_tile(") == null)
+        {
+            @compileError("metallib_trellis_rg: missing PairPrepPolicy hook wiring");
+        }
+        if (std.mem.indexOf(u8, pair_split_composed_source, "struct PairSplitPrepPolicy") == null or
+            std.mem.indexOf(u8, pair_split_composed_source, "PairSplitPrepPolicy::store_block(") == null or
+            std.mem.indexOf(u8, pair_split_composed_source, "PairSplitPrepPolicy::load_tile(") == null)
+        {
+            @compileError("metallib_trellis_rg: missing PairSplitPrepPolicy hook wiring");
+        }
+        if (std.mem.indexOf(u8, down_composed_source, "struct SwigluClampPolicy") == null or
+            std.mem.indexOf(u8, down_composed_source, "SwigluClampPolicy::clamp_gate(") == null or
+            std.mem.indexOf(u8, down_composed_source, "SwigluClampPolicy::clamp_up(") == null or
+            std.mem.indexOf(u8, decode_mid_composed_source, "SwigluClampPolicy::clamp_gate(") == null or
+            std.mem.indexOf(u8, decode_mid_linear_composed_source, "SwigluClampPolicy::clamp_up(") == null)
+        {
+            @compileError("metallib_trellis_rg: missing SwigluClampPolicy hook wiring");
+        }
+    }
+}

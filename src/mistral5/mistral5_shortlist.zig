@@ -185,8 +185,7 @@ fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
 }
 
-fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
-    const n: c_int = @intCast(out.len);
+fn pickRowsLaunch(scores: A, ids: ?A, n: c_int) !DevicePick {
     var cfg: api.KernelConfig = .{ .grid = .{ 256, n, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{n}, .uint32);
     try cfg.addOutput(&.{n}, .float32);
@@ -194,12 +193,20 @@ fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
     const dummy = if (ids == null) try api.newData(&@as(u32, 0), &.{1}, .uint32) else api.none;
     defer api.free(dummy);
     const result = try api.launch2(try mlp.kernel(specs[6]), &.{ scores, ids orelse dummy }, &cfg);
-    defer api.free(result[0]);
-    defer api.free(result[1]);
-    try api.evalAll(&result);
-    const tokens = try api.hostResult(u32, result[0], vocab);
-    const conf = try api.hostResult(f32, result[1], null);
+    return .{ .id = result[0], .conf = result[1] };
+}
+
+fn readPicks(dp: DevicePick, vocab: u32, out: []Pick) !void {
+    defer dp.deinit();
+    try api.evalAll(&.{ dp.id, dp.conf });
+    const tokens = try api.hostResult(u32, dp.id, vocab);
+    const conf = try api.hostResult(f32, dp.conf, null);
+    if (tokens.len != out.len or conf.len != out.len) return error.TensorShape;
     for (out, tokens, conf) |*p, id, c| p.* = .{ .id = id, .conf = c };
+}
+
+fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
+    return readPicks(try pickRowsLaunch(scores, ids, @intCast(out.len)), vocab, out);
 }
 
 /// Precompiles batched shortlist draft kernels (`coarse2_topk_batch` CAP=4/8,
@@ -266,16 +273,15 @@ pub fn warmBatchPipelines(
     }
 }
 
-pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
+/// Device-only batched draft pick returning `[n] uint32` token ids and `[n] float32` confidences
+/// (`1 <= n <= max_slots`) without calling `evalAll`, allowing multi-step single-CB execution.
+pub fn pickDraftBatchDevice(m: *Model, h: A) !DevicePick {
     const o = m.weights.output;
     const v: c_int = @intCast(m.config.vocab_size);
     const d: c_int = @intCast(m.config.dim);
     const n = try mlp.rows(h, d);
-    if (n != out.len or n > max_slots) return error.TensorShape;
-    if (n == 1) {
-        out[0] = try readPick(try pickDraftDevice(m, h), m.config.vocab_size);
-        return;
-    }
+    if (n <= 0 or n > max_slots) return error.TensorShape;
+    if (n == 1) return pickDraftDevice(m, h);
     if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
             // Share one rotation. FAST6-G1 retains F32 for exact reranking; BF16 reranks the plain rows.
@@ -292,12 +298,19 @@ pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
             defer api.free(ids);
             const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, n);
             defer api.free(scores);
-            return pickRows(scores, ids, m.config.vocab_size, out);
+            return pickRowsLaunch(scores, ids, n);
         }
     }
     const logits = try m.lmHead(h);
     defer api.free(logits);
-    return pickRows(logits, null, m.config.vocab_size, out);
+    return pickRowsLaunch(logits, null, n);
+}
+
+pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n != out.len or n > max_slots) return error.TensorShape;
+    return readPicks(try pickDraftBatchDevice(m, h), m.config.vocab_size, out);
 }
 
 fn pack(row: [32]f32) u32 {
@@ -438,6 +451,14 @@ pub fn checkGpu() !void {
     defer api.free(many);
     var picks: [8]Pick = undefined;
     try pickDraftBatch(&m, many, &picks);
+    {
+        var dev_picks: [8]Pick = undefined;
+        try readPicks(try pickDraftBatchDevice(&m, many), m.config.vocab_size, &dev_picks);
+        for (picks, dev_picks) |sync_p, dev_p| {
+            try std.testing.expectEqual(sync_p.id, dev_p.id);
+            try std.testing.expectEqual(sync_p.conf, dev_p.conf);
+        }
+    }
     for (picks, 0..) |p, i| {
         const row = try @import("mistral5_model.zig").rows(many, i, i + 1);
         defer api.free(row);
@@ -497,6 +518,14 @@ pub fn checkGpu() !void {
     const queries = try api.newData(&opposite, &.{ 2, 128 }, .bfloat16);
     defer api.free(queries);
     try pickDraftBatch(&m, queries, picks[0..2]);
+    {
+        var dev_g1: [2]Pick = undefined;
+        try readPicks(try pickDraftBatchDevice(&m, queries), m.config.vocab_size, &dev_g1);
+        for (picks[0..2], dev_g1) |sync_p, dev_p| {
+            try std.testing.expectEqual(sync_p.id, dev_p.id);
+            try std.testing.expectEqual(sync_p.conf, dev_p.conf);
+        }
+    }
     try std.testing.expectEqual(549, picks[0].id);
     try std.testing.expectEqual(1573, picks[1].id);
     const solo = try pickDraft(&m, x);

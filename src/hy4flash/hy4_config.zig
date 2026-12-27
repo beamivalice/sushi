@@ -210,14 +210,26 @@ pub const Engram = struct {
 pub const engram_cache_ways: u64 = engram_store.RowCache.WAYS;
 /// Minimum manual `--engram-cache-rows` / `engram_cache_rows` tier (256K rows/table).
 pub const engram_cache_rows_min: u64 = 256 << 10;
-/// Auto reserves ~0.84 GiB across the four release BF16 tables on >=48 GiB hosts.
+/// Auto reserves ~0.84 GiB across the four release BF16 tables on >=48 GiB hosts (TP1).
 pub const engram_cache_rows_auto: u64 = 1 << 20;
+/// TP2+ auto tier on >=128 GiB hosts/budgets (~1.66 GiB sym_i8_row / ~3.13 GiB BF16 across 4 tables).
+pub const engram_cache_rows_tp_mid: u64 = 4 << 20;
+/// TP2+ auto tier on >=192 GiB hosts/budgets (~3.33 GiB sym_i8_row / ~6.27 GiB BF16 across 4 tables).
+pub const engram_cache_rows_tp_large: u64 = 8 << 20;
 pub const engram_cache_rows_max: u64 = 8 << 20;
 
-pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
+pub fn engramCacheRowsCapForTpWithEnv(ram_bytes: u64, tp_size: u32, env: engram_store.EnvOverrides) u64 {
     if (env.cache_rows) |forced| return forced;
     if (ram_bytes != 0 and ram_bytes < 48 << 30) return 0;
+    if (tp_size >= 2) {
+        if (ram_bytes >= 192 << 30) return engram_cache_rows_tp_large;
+        if (ram_bytes >= 128 << 30) return engram_cache_rows_tp_mid;
+    }
     return engram_cache_rows_auto;
+}
+
+pub fn engramCacheRowsCapWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
+    return engramCacheRowsCapForTpWithEnv(ram_bytes, 1, env);
 }
 
 pub fn engramCacheRowsCap(ram_bytes: u64) u64 {
@@ -768,6 +780,46 @@ fn obj(o: std.json.ObjectMap, key: []const u8) Error!std.json.ObjectMap {
 pub fn samplingDefaults(config: *@import("../model.zig").ModelConfig) void {
     if (config.gen_temperature == null) config.gen_temperature = 0.9;
     if (config.gen_top_p == null) config.gen_top_p = 1.0;
+}
+
+/// Default decoupled LRU parked-seat pool size when RAM prefix retention is byte-budgeted.
+pub const default_lru_seats: usize = 16;
+
+/// Reads `SUSHI_PREFIX_CACHE_SEATS` from the process environment (null when unset).
+pub fn prefixCacheSeatsEnv() ?[]const u8 {
+    return if (std.c.getenv("SUSHI_PREFIX_CACHE_SEATS")) |p| std.mem.sliceTo(p, 0) else null;
+}
+
+/// Parses `SUSHI_PREFIX_CACHE_SEATS`: unset/empty/invalid -> `default_lru_seats` (16);
+/// `<= 0` -> `0` (disables decoupling); overflow clamps cleanly instead of falling back.
+pub fn parsePrefixCacheSeats(raw: ?[]const u8) usize {
+    const slice = raw orelse return default_lru_seats;
+    const s = std.mem.trim(u8, slice, " \t\r\n");
+    if (s.len == 0) return default_lru_seats;
+    if (std.fmt.parseInt(i64, s, 10)) |v| {
+        return if (v <= 0) 0 else @intCast(v);
+    } else |err| switch (err) {
+        error.Overflow => return if (s[0] == '-') 0 else std.math.maxInt(usize),
+        error.InvalidCharacter => return default_lru_seats,
+    }
+}
+
+/// Seat pool size for a served Hy4.1-Flash load: decouples from `max_concurrent` only on
+/// single-node multi-slot loads with a byte-budgeted RAM prefix cache (`--prefix-cache-mem > 0`),
+/// so SSD-only and uncapped RAM modes keep `max_concurrent` as their sole seat ceiling.
+pub fn resolvedSeatCount(
+    config: *const @import("../model.zig").ModelConfig,
+    max_concurrent: usize,
+    tp_active: bool,
+    max_seats: usize,
+    env_raw: ?[]const u8,
+) usize {
+    const clamped_conc = @min(max_seats, max_concurrent);
+    if (tp_active or clamped_conc <= 1) return clamped_conc;
+    const ram = config.prefix_cache.plan.ram;
+    if (!ram.enabled or ram.bytes == 0) return clamped_conc;
+    const want = parsePrefixCacheSeats(env_raw);
+    return @min(max_seats, @max(clamped_conc, want));
 }
 
 /// The live `tencent/Hy4.1-flash/config.json`, unmodified.

@@ -895,29 +895,40 @@ fn compilePairPipeline(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, key: [
 }
 
 fn getPairBeamKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, beam: u32) Error!metal.Pipeline {
-    const is_warp = pair_kernel.warpBeamEligible(n, beam);
+    return getPairBeamKernelFor(allocator, ctx, n, beam, .{ .codebook = .pair1, .window = .w16 });
+}
+
+fn getPairBeamKernelFor(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, beam: u32, dec: format.Decode) Error!metal.Pipeline {
+    const is_warp = pair_kernel.warpBeamEligibleFor(n, beam, dec);
     var name_buf: [64]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_{s}_n{d}_b{d}", .{ @tagName(pair_search.i8_aware), if (is_warp) "wbeam" else "beam", n, beam }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_{s}_n{d}_b{d}_w{d}_{d}", .{ @tagName(pair_search.i8_aware), if (is_warp) "wbeam" else "beam", n, beam, dec.window.bits(), dec.table orelse 255 }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
-    const src = (if (is_warp) pair_kernel.warpBeamSource(allocator, n, beam) else pair_kernel.beamSource(allocator, n, beam)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    const src = (if (is_warp) pair_kernel.warpBeamSourceDecode(allocator, n, beam, dec) else pair_kernel.beamSource(allocator, n, beam)) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
-    const hdr = try pair_kernel.header(allocator, n);
+    const hdr = try pair_kernel.headerDecode(allocator, n, dec);
     defer allocator.free(hdr);
     return compilePairPipeline(allocator, ctx, key, hdr, src);
 }
 
 pub var pair_fp16_override: ?bool = null;
-/// Override for PAIR1 Split-Fallback Fixed-Point WAVA warmup steps (`null` = auto Lean-certified
-/// `4 * H_full(W, n)` when pin_pass == default_pin_pass: W16 24/16/12/8, W18 16/12; `0` = exact
-/// 2-pass TB; `8..64` = forced warmup W).
+/// PAIR1 WAVA warmup override. Null follows the selected table policy, 0 forces
+/// two passes and 8..64 selects an explicit warmup in pair steps.
 pub var pair_wava_override: ?u32 = null;
 /// Override for PAIR1 zero-traceback `scale128` fast scale probe in `globalScaleBatch` (`null` = auto).
 pub var pair_scale_fast_override: ?bool = null;
-/// Override for PAIR1 Polar 24x24 Sphere-Pruned Viterbi + FP-WAVA at `n = 56..64` (`null` = auto).
+/// Override for PAIR1 Sphere-Pruned Viterbi + FP-WAVA (W16 Polar 24x24 at `n = 48..64`,
+/// W18 circular 2D-grid at `n = 48..80`; `null` = auto).
 pub var pair_sphere_override: ?bool = null;
 
 pub fn pairUseSphere(n: u32) bool {
     if (!pair_kernel.sphereEligible(n)) return false;
+    if (pair_sphere_override) |v| return v;
+    if (std.c.getenv("SUSHI_ENCODER_PAIR1_SPHERE") != null) return envEnabled("SUSHI_ENCODER_PAIR1_SPHERE");
+    return true;
+}
+
+pub fn pairUseW18Sphere(rate: format.Rate, dec: format.Decode) bool {
+    if (!pair_kernel.w18SphereEligible(rate.n, dec)) return false;
     if (pair_sphere_override) |v| return v;
     if (std.c.getenv("SUSHI_ENCODER_PAIR1_SPHERE") != null) return envEnabled("SUSHI_ENCODER_PAIR1_SPHERE");
     return true;
@@ -968,28 +979,41 @@ fn pairUseFp16() bool {
     return (parseEnvU32("SUSHI_ENCODER_PAIR1_FP16") orelse 0) != 0;
 }
 
-/// Lean-certified `4 * H_full(W, n)` FP-WAVA warmup schedule:
-/// - W16: 24 (n <= 30), 16 (n = 32..42), 12 (n = 44..62), 8 (n = 64).
-/// - W18: 16 (n = 44..46, H_full = 4), 12 (n = 48..64, H_full = 3).
+/// FP-WAVA default warmup: 32 pair steps (8-step aligned, beats 2-pass pin32 across all W16 and W18 rates).
 pub fn defaultPairWavaWarm(n: u32, window: format.Window) u32 {
-    return switch (window.effectiveForRate(.{ .n = n })) {
-        .w18 => if (n <= 46) 16 else 12,
-        else => if (n <= 30) 24 else if (n <= 42) 16 else if (n <= 62) 12 else 8,
-    };
+    _ = n;
+    _ = window;
+    return 32;
 }
 
 pub fn activePairWavaWindow(n: u32, window: format.Window, pin_pass: u32) u32 {
-    const eff = window.effectiveForRate(.{ .n = n });
+    return pairWavaWarm(n, window, pin_pass, true);
+}
+
+// A new table must keep producing the same packs unless the caller opts in.
+// Only the W18 kernels support the wider table rows in WAVA and pinned recovery.
+fn pairWavaFor(rate: format.Rate, dec: format.Decode, pin_pass: u32) u32 {
+    const dense = dec.needsDensePair(rate);
+    if (dense and dec.window.effectiveForRate(rate) != .w18) return 0;
+    return pairWavaWarm(rate.n, dec.window, pin_pass, !dense);
+}
+
+fn pairWavaWarm(n: u32, window: format.Window, pin_pass: u32, auto: bool) u32 {
     if (pair_wava_override) |v| return if (v >= 8 and v <= 64) v else 0;
     if (pin_pass != encode.default_pin_pass) return 0;
-    if (std.c.getenv("SUSHI_ENCODER_PAIR1_WAVA")) |raw| {
-        const s = std.mem.span(raw);
+    const value = if (std.c.getenv("SUSHI_ENCODER_PAIR1_WAVA")) |raw| std.mem.span(raw) else null;
+    return pairWavaSetting(n, window, auto, value);
+}
+
+fn pairWavaSetting(n: u32, window: format.Window, auto: bool, value: ?[]const u8) u32 {
+    if (value) |s| {
         if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false")) return 0;
         if (std.fmt.parseInt(u32, s, 10)) |w| {
             if (w >= 8 and w <= 64) return w;
+            if (w == 1) return defaultPairWavaWarm(n, window);
         } else |_| {}
     }
-    return defaultPairWavaWarm(n, eff);
+    return if (auto) defaultPairWavaWarm(n, window) else 0;
 }
 
 pub fn activePairWava(n: u32, pin_pass: u32) u32 {
@@ -1278,29 +1302,37 @@ fn getPairWavaBp4N24Kernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, wa
 }
 
 fn getPairWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, warm_steps: u32) Error!metal.Pipeline {
+    return getPairWavaKernelFor(allocator, ctx, n, plan_in, warm_steps, .{ .codebook = .pair1, .window = plan_in.window });
+}
+
+fn getPairWavaKernelFor(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, warm_steps: u32, dec: format.Decode) Error!metal.Pipeline {
     var plan = plan_in;
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
     const fp16 = plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_w{d}_n{d}_g{d}_t{d}_r{d}_w{d}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, warm_steps, if (fp16) "_h16" else "" }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fpwava_w{d}_n{d}_g{d}_t{d}_r{d}_w{d}{s}_{d}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.tiles, plan.threads, plan.table_rows, warm_steps, if (fp16) "_h16" else "", dec.table orelse 255 }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
-    const src = pair_kernel.fpWavaSourceEx(allocator, n, plan, warm_steps, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    const src = pair_kernel.fpWavaSourceDecode(allocator, n, plan, warm_steps, fp16, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
-    const hdr = try pair_kernel.headerWindow(allocator, n, plan.window);
+    const hdr = try pair_kernel.headerDecode(allocator, n, dec);
     defer allocator.free(hdr);
     return compilePairWavaPipeline(true, allocator, ctx, key, hdr, src);
 }
 
 fn getPairFallbackKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan) Error!metal.Pipeline {
+    return getPairFallbackKernelFor(allocator, ctx, n, plan_in, .{ .codebook = .pair1, .window = plan_in.window });
+}
+
+fn getPairFallbackKernelFor(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, plan_in: pair_kernel.Plan, dec: format.Decode) Error!metal.Pipeline {
     var plan = plan_in;
     plan.window = plan_in.window.effectiveForRate(.{ .n = n });
     const fp16 = plan.window == .w16 and pairUseFp16();
     var name_buf: [80]u8 = undefined;
-    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fb128_w{d}_n{d}_t{d}_r{d}{s}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.threads, plan.table_rows, if (fp16) "_h16" else "" }) catch unreachable;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_fb128_w{d}_n{d}_t{d}_r{d}{s}_{d}", .{ @tagName(pair_search.i8_aware), plan.window.bits(), n, plan.threads, plan.table_rows, if (fp16) "_h16" else "", dec.table orelse 255 }) catch unreachable;
     if (ctx.getCached(key)) |p| return p;
-    const src = pair_kernel.fallbackPinnedSourceEx(allocator, n, plan, fp16) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    const src = pair_kernel.fallbackPinnedSourceDecode(allocator, n, plan, fp16, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
     defer allocator.free(src);
-    const hdr = try pair_kernel.headerWindow(allocator, n, plan.window);
+    const hdr = try pair_kernel.headerDecode(allocator, n, dec);
     defer allocator.free(hdr);
     return compilePairWavaPipeline(true, allocator, ctx, key, hdr, src);
 }
@@ -1353,14 +1385,14 @@ const SphereTables = struct {
     lookup_cap: usize,
 };
 
-var sphere_tables: [3 * 5]?SphereTables = @splat(null);
+var sphere_tables: [3 * pair_kernel.sphere_num_rates]?SphereTables = @splat(null);
 
-/// Process-lifetime non-evicting GPU cache of Polar 24x24 lookup tables for `n = 56, 58, 60, 62, 64`.
+/// Process-lifetime non-evicting GPU cache of Polar 24x24 lookup tables for `n = 48..64`.
 /// Protected by `cache_mu`; duplicate allocations from concurrent init races are released through
 /// `ctx.releaseTracked` (Metal 4 stall-quarantine safe).
 fn getSphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!SphereTables {
     if (!pair_kernel.sphereEligible(rate.n)) return error.RateUnsupported;
-    const idx: usize = @as(usize, @backingInt(pair_search.i8_aware)) * 5 + (rate.n - 56) / 2;
+    const idx: usize = @as(usize, @backingInt(pair_search.i8_aware)) * pair_kernel.sphere_num_rates + (rate.n - pair_kernel.sphere_min_n) / 2;
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
@@ -1409,27 +1441,101 @@ fn getSphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: form
     return built;
 }
 
-var pair_tables: [3 * 21]?metal.Buffer = @splat(null);
+fn getPairW18SphereWavaKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, warm_steps: u32, dec: format.Decode) Error!metal.Pipeline {
+    var name_buf: [96]u8 = undefined;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_w18sphere_wava_n{d}_w{d}_{d}", .{ @tagName(pair_search.i8_aware), n, warm_steps, dec.table orelse 255 }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
+    const src = pair_kernel.w18SphereWavaSource(allocator, n, warm_steps, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    defer allocator.free(src);
+    const hdr = try pair_kernel.w18SphereHeader(allocator, n, dec);
+    defer allocator.free(hdr);
+    return compilePairWavaPipeline(false, allocator, ctx, key, hdr, src);
+}
 
-/// Both weights of every codeword at `rate` as one half2 word, built on the host from `format.decodePair`.
-fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
-    const idx = @as(usize, @backingInt(pair_search.i8_aware)) * 21 + (rate.n - 24) / 2;
+fn getPairW18SphereScaleKernel(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, n: u32, dec: format.Decode) Error!metal.Pipeline {
+    var name_buf: [96]u8 = undefined;
+    const key = std.fmt.bufPrint(&name_buf, "pair1_{s}_w18sphere_scale128_n{d}_{d}", .{ @tagName(pair_search.i8_aware), n, dec.table orelse 255 }) catch unreachable;
+    if (ctx.getCached(key)) |p| return p;
+    const src = pair_kernel.w18SphereScaleSource(allocator, n, dec) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.RateUnsupported;
+    defer allocator.free(src);
+    const hdr = try pair_kernel.w18SphereHeader(allocator, n, dec);
+    defer allocator.free(hdr);
+    return compilePairPipeline(allocator, ctx, key, hdr, src);
+}
+
+const W18SphereTables = struct {
+    grid_buf: metal.Buffer,
+    grid_cap: usize,
+};
+
+fn w18TableSlot(dec: format.Decode) usize {
+    return if (dec.isPair1W18V3()) 2 else if (dec.isPair1V2()) 1 else 0;
+}
+
+// Separate cache slots for all 3 distinct W18 tables: pair1-w16-v1 (0), pair1-v2 (1), pair1-w18-v3 (2).
+var w18_sphere_tables: [3][3][pair_kernel.w18_sphere_num_rates]?W18SphereTables = @splat(@splat(@splat(null)));
+
+/// Process-lifetime non-evicting GPU cache of W18 circular 2D-grid lookup buffers (`n = 48..80`).
+fn getW18SphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode) Error!W18SphereTables {
+    if (!pair_kernel.w18SphereEligible(rate.n, dec)) return error.RateUnsupported;
+    const tab_slot: usize = w18TableSlot(dec);
+    const mode_slot: usize = @backingInt(pair_search.i8_aware);
+    const rate_slot: usize = (rate.n - pair_kernel.w18_sphere_min_n) / 2;
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-        if (pair_tables[idx]) |t| return t;
+        if (w18_sphere_tables[tab_slot][mode_slot][rate_slot]) |t| return t;
     }
-    const words = try pair_kernel.decodeTableWords(allocator, rate, pair_search.i8_aware);
-    defer allocator.free(words);
-    const buf = try ctx.dev.alloc(words.len * @sizeOf(u32));
-    @memcpy(buf.bytes()[0 .. words.len * @sizeOf(u32)], std.mem.sliceAsBytes(words));
+
+    const bytes = try pair_kernel.buildW18SphereGrid(allocator, rate, dec, pair_search.i8_aware);
+    defer allocator.free(bytes);
+
+    const grid_buf = try ctx.allocTracked(bytes.len);
+    errdefer ctx.releaseTracked(grid_buf, bytes.len);
+    @memcpy(grid_buf.bytes()[0..bytes.len], bytes);
+
+    const built = W18SphereTables{ .grid_buf = grid_buf, .grid_cap = bytes.len };
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-    if (pair_tables[idx]) |existing| {
-        buf.release();
+    if (w18_sphere_tables[tab_slot][mode_slot][rate_slot]) |existing| {
+        ctx.releaseTracked(grid_buf, bytes.len);
         return existing;
     }
-    pair_tables[idx] = buf;
+    w18_sphere_tables[tab_slot][mode_slot][rate_slot] = built;
+    return built;
+}
+
+var pair_tables: [3][21]?metal.Buffer = @splat(@splat(null));
+// W18 v1, v2, and v3 differ across n = 48..64. Keep table identity, scoring mode, and rate in the cache key.
+var wide_tables: [3][3][25]?metal.Buffer = @splat(@splat(@splat(null)));
+
+fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
+    return cachedPairTable(allocator, ctx, rate, .{ .codebook = .pair1, .window = .w16 });
+}
+
+fn cachedPairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode) Error!metal.Buffer {
+    const mode = pair_search.i8_aware;
+    const slot = if (dec.window == .w18)
+        &wide_tables[w18TableSlot(dec)][@backingInt(mode)][(rate.n - 32) / 2]
+    else
+        &pair_tables[@backingInt(mode)][(rate.n - 24) / 2];
+    {
+        _ = std.c.pthread_mutex_lock(&cache_mu);
+        defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+        if (slot.*) |t| return t;
+    }
+    const words = try pair_kernel.decodeTableWordsFor(allocator, rate, dec, mode);
+    defer allocator.free(words);
+    const bytes = std.mem.sliceAsBytes(words);
+    const buf = try ctx.allocTracked(bytes.len);
+    @memcpy(buf.bytes()[0..bytes.len], bytes);
+    _ = std.c.pthread_mutex_lock(&cache_mu);
+    defer _ = std.c.pthread_mutex_unlock(&cache_mu);
+    if (slot.*) |existing| {
+        ctx.releaseTracked(buf, bytes.len);
+        return existing;
+    }
+    slot.* = buf;
     return buf;
 }
 
@@ -1447,17 +1553,26 @@ fn pairPlan(n: u32) pair_kernel.Plan {
     return plan;
 }
 
+// Keep the one-tile kernel when sharing lookups would leave too few groups to fill the GPU.
+const min_wide_groups = 48;
+
+fn widePairPlan(n: u32, dense: bool, count: usize, cap: u32) pair_kernel.Plan {
+    const plan = pair_kernel.denseWidePlan(n);
+    if (dense and count >= min_wide_groups * plan.tiles and cap >= 32 * plan.tiles) return plan;
+    return .{ .window = .w18, .threads = if (n < 40) 1024 else if (n > 72) 256 else 512, .tiles = 1, .table_rows = 0 };
+}
+
 fn pairTileGroup(rate: format.Rate, dec: format.Decode) usize {
     if (dec.codebook == .spec1 and spec1_kernel.wavaEligible(rate, dec)) {
         if (spec1UsePull(rate, dec)) return @as(usize, spec1_kernel.pullTilesPerTg(rate, dec.window));
         const plan = spec1_kernel.planFor(rate, dec.window, device_threads);
         return @max(@as(usize, 1), @as(usize, plan.tiles));
     }
-    if (dec.codebook != .pair1 or dec.window.effectiveForRate(rate) == .w18 or dec.needsDensePair(rate)) return 1;
+    if (dec.codebook != .pair1) return 1;
     const beam = activePairBeam(rate.n);
-    if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
-        return if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warpBeamTiles(beam) else 1;
-    }
+    if (pair_kernel.warpBeamEligibleFor(rate.n, beam, dec)) return pair_kernel.warpBeamTiles(beam);
+    if (dec.window.effectiveForRate(rate) == .w18) return if (dec.needsDensePair(rate)) pair_kernel.denseWidePlan(rate.n).tiles else 1;
+    if (dec.needsDensePair(rate)) return 1;
     const plan = pairPlan(rate.n);
     return @max(@as(usize, 1), @as(usize, plan.tiles));
 }
@@ -1700,15 +1815,13 @@ pub const Search = struct {
 
         const ctx = try metal_ctx.default();
         const dense = dec.needsDensePair(rate);
-        const beam = if (dec.window == .w18 or dense) 0 else activePairBeam(rate.n);
-        if (beam > 0 and pair_kernel.anyBeamEligible(rate.n, beam)) {
-            const need_threads = if (pair_kernel.warpBeamEligible(rate.n, beam)) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
-            if (need_threads <= cap) {
-                return submitPairBeam(allocator, ctx, pool, rate, dec, tiles, pre_permuted, beam, ring_slot, pin_pass, tensors);
-            }
+        const beam = activePairBeam(rate.n);
+        if (cap >= pair_kernel.warp_beam_threads and pair_kernel.warpBeamEligibleFor(rate.n, beam, dec)) {
+            return submitPairBeam(allocator, ctx, pool, rate, dec, tiles, pre_permuted, beam, ring_slot, pin_pass, tensors);
         }
+        const n_tiles = tiles.len / tile_len;
         var plan: pair_kernel.Plan = if (dec.window == .w18)
-            .{ .window = .w18, .threads = if (rate.n < 40) 1024 else if (rate.n > 72) 256 else 512, .tiles = 1, .table_rows = 0 }
+            widePairPlan(rate.n, dense, n_tiles, cap)
         else if (dense)
             .{ .threads = 1024, .tiles = 1, .table_rows = 0 }
         else
@@ -1717,27 +1830,30 @@ pub const Search = struct {
         while (plan.threads > cap and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
         if (plan.threads > cap or !pair_kernel.isValidDensePlan(rate.n, plan, dec)) return error.GeometryUnsupported;
 
-        const wava_warm = if (dense) 0 else activePairWavaWindow(rate.n, dec.window, pin_pass);
+        const wava_warm = pairWavaFor(rate, dec, pin_pass);
         if (wava_warm > 0) {
             if (dec.window == .w16 and pair_plan_override == null and cap >= pair_kernel.sphere_threads and pairUseSphere(rate.n)) {
                 return submitPairSphere(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors);
+            }
+            if (dec.window == .w18 and pair_plan_override == null and cap >= pair_kernel.w18SphereThreads(rate.n) and pairUseW18Sphere(rate, dec)) {
+                return submitPairW18Sphere(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors, cap);
             }
             return submitPairWava(allocator, ctx, pool, rate, dec, tiles, pre_permuted, plan, wava_warm, ring_slot, pin_pass, tensors, .{ .indirect = pairUseIndirectFb() });
         }
 
         var pipe = try getPairKernel(allocator, ctx, rate.n, dec, plan, pin_pass / 2);
-        if (plan.threads > pipe.max_threads) {
+        while (plan.threads > pipe.max_threads) {
             const pmax: u32 = @intCast(@min(pipe.max_threads, device_threads));
+            if (dec.window == .w18) plan = widePairPlan(rate.n, dense, n_tiles, pmax);
             while (plan.threads > pmax and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
             if (plan.threads > pmax or !pair_kernel.isValidDensePlan(rate.n, plan, dec)) return error.GeometryUnsupported;
             pipe = try getPairKernel(allocator, ctx, rate.n, dec, plan, pin_pass / 2);
         }
 
         const shape = pair_kernel.shapeOf(rate.n, plan);
-        const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
-        const n_tiles: usize = tiles.len / tile_len;
+        const dq_buf = if (plan.table_rows > 0) try cachedPairTable(allocator, ctx, rate, dec) else try dummyBuf(ctx);
         const group: usize = plan.tiles;
-        const total_rows: usize = (n_tiles + group - 1) / group * group;
+        const total_rows = try paddedPairRows(n_tiles, group);
         const per_tile_bytes: usize = pair_search.pairs * @as(usize, shape.sm) * 2;
         const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
         const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
@@ -1922,7 +2038,7 @@ pub const Search = struct {
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = back_buf,
             .fb_costs_buf = dummy,
-            .fb_max_batch = inline_cap,
+            .fb_max_batch = if (inline_cap > 0) inline_cap else @max(@as(usize, 1), @min(launch_rows, max_scratch_bytes / fb_tile_bytes)),
             .fb_has_tile_base = true,
             .fb_idx_stride = pair_search.pairs,
             .fb_alloc_edges = inline_cap == 0,
@@ -1960,6 +2076,228 @@ pub const Search = struct {
             if (indirect) |fb| search.dispatchFallback(pass, fb);
             search.committed = pass.commitWithTiming(trace_on);
             // Sphere failure indices are chunk-local. Drain before resetting metadata.
+            if (!is_last) try search.waitEval(null, true, true);
+            start += count;
+        }
+        return search;
+    }
+
+    fn submitPairW18Sphere(
+        allocator: std.mem.Allocator,
+        ctx: *metal_ctx.Ctx,
+        pool: ?*Pool,
+        rate: format.Rate,
+        dec: format.Decode,
+        tiles: []const f32,
+        pre_permuted: bool,
+        dense_plan_in: pair_kernel.Plan,
+        warm_steps: u32,
+        ring_slot: ?*RingSlot,
+        pin_pass: u32,
+        tensors: u64,
+        cap: u32,
+    ) Error!Search {
+        const sp_threads = pair_kernel.w18SphereThreads(rate.n);
+        const pipe = try getPairW18SphereWavaKernel(allocator, ctx, rate.n, warm_steps, dec);
+        if (sp_threads > pipe.max_threads) return error.GeometryUnsupported;
+
+        var fb_plan = if (dec.needsDensePair(rate)) pair_kernel.denseWidePlan(rate.n) else dense_plan_in;
+        fb_plan.tiles = 1;
+        if (!pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) {
+            fb_plan = dense_plan_in;
+            fb_plan.tiles = 1;
+        }
+        while (fb_plan.threads > cap and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
+        if (fb_plan.threads > cap or !pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) {
+            fb_plan = dense_plan_in;
+            fb_plan.tiles = 1;
+            while (fb_plan.threads > cap and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
+        }
+        var fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, fb_plan, dec);
+        const fb_max_thr: u32 = @intCast(@min(fb_pipe.max_threads, cap));
+        if (fb_plan.threads > fb_max_thr) {
+            while (fb_plan.threads > fb_max_thr and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
+            if (fb_plan.threads > fb_max_thr or !pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) return error.GeometryUnsupported;
+            fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, fb_plan, dec);
+        }
+
+        const tables = try getW18SphereTables(allocator, ctx, rate, dec);
+        const lut_buf = try cachedPairTable(allocator, ctx, rate, dec);
+        const dummy = try dummyBuf(ctx);
+        const sm = pair_kernel.w18SphereSm(rate.n);
+        const elem_bytes = pair_kernel.w18SphereBackElemBytes(rate.n);
+        const n_tiles: usize = tiles.len / tile_len;
+        const per_tile_bytes: usize = pair_search.pairs * @as(usize, sm) * @as(usize, elem_bytes);
+        const max_batch: usize = @max(@as(usize, 1), @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes));
+        const launch_rows: usize = @min(n_tiles, max_batch);
+
+        const in_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const q_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+        const idx_bytes: usize = n_tiles * pair_search.pairs * @sizeOf(u16);
+        const fb_tile_bytes = pair_kernel.fp_wava_rows * @as(usize, sm) * 2;
+        const wava_bytes = launch_rows * per_tile_bytes;
+        const inline_cap = if (pairUseIndirectFb()) inlineCapacity(launch_rows, wava_bytes, fb_tile_bytes) else 0;
+        const back_bytes = @max(wava_bytes, inline_cap * fb_tile_bytes);
+        const fail_meta_bytes: usize = (1 + launch_rows * 2) * @sizeOf(u32);
+
+        var in_buf: metal.Buffer = undefined;
+        var q_buf: metal.Buffer = undefined;
+        var idx_buf: metal.Buffer = undefined;
+        var back_buf: metal.Buffer = undefined;
+        var fail_meta_buf: metal.Buffer = undefined;
+
+        var owns_bufs = true;
+        var owns_fail_meta = false;
+        var in_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (in_entry) |e| ctx.releasePooled(e);
+        var q_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (q_entry) |e| ctx.releasePooled(e);
+        var idx_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (idx_entry) |e| ctx.releasePooled(e);
+        var edges_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (edges_entry) |e| ctx.releasePooled(e);
+        var costs_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (costs_entry) |e| ctx.releasePooled(e);
+        var fail_meta_entry: ?metal_ctx.PoolEntry = null;
+        errdefer if (fail_meta_entry) |e| ctx.releasePooled(e);
+
+        if (ring_slot) |slot| {
+            owns_bufs = false;
+            const need_in = @max(in_bytes, 16);
+            if (slot.in_tiles.buf != null and slot.in_tiles.cap < need_in) {
+                const old_buf = slot.in_tiles.buf.?;
+                const old_cap = slot.in_tiles.cap;
+                const new_buf = try ctx.allocTracked(need_in);
+                const new_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, new_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = new_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else {
+                    @memcpy(new_f32[0 .. n_tiles * tile_len], tiles);
+                }
+                ctx.releaseTracked(old_buf, old_cap);
+                slot.in_tiles.buf = new_buf;
+                slot.in_tiles.cap = need_in;
+                in_buf = new_buf;
+            } else {
+                in_buf = try slot.in_tiles.ensure(ctx, in_bytes);
+                const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
+                if (!pre_permuted) {
+                    var perm: [tile_len]usize = undefined;
+                    format.tensorCorePerm(&perm);
+                    var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                    runChunks(pool, n_tiles, &gather, Permute.gather);
+                } else if (in_f32.ptr != tiles.ptr) {
+                    @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
+                }
+            }
+            q_buf = try slot.out_q.ensure(ctx, q_bytes);
+            idx_buf = try slot.out_idx.ensure(ctx, idx_bytes);
+            back_buf = try slot.temp_edges.ensure(ctx, back_bytes);
+            fail_meta_buf = try slot.fail_meta.ensure(ctx, fail_meta_bytes);
+        } else {
+            in_entry = try ctx.acquirePooled(in_bytes);
+            q_entry = try ctx.acquirePooled(q_bytes);
+            idx_entry = try ctx.acquirePooled(idx_bytes);
+            edges_entry = try ctx.acquirePooled(back_bytes);
+            costs_entry = try ctx.acquirePooled(16);
+            fail_meta_entry = try ctx.acquirePooled(fail_meta_bytes);
+            owns_fail_meta = true;
+
+            in_buf = in_entry.?.buf;
+            q_buf = q_entry.?.buf;
+            idx_buf = idx_entry.?.buf;
+            back_buf = edges_entry.?.buf;
+            fail_meta_buf = fail_meta_entry.?.buf;
+
+            const in_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, in_buf.bytes()[0..in_bytes]));
+            if (!pre_permuted) {
+                var perm: [tile_len]usize = undefined;
+                format.tensorCorePerm(&perm);
+                var gather = Permute{ .src = tiles, .dst = in_f32[0 .. n_tiles * tile_len], .perm = &perm };
+                runChunks(pool, n_tiles, &gather, Permute.gather);
+            } else {
+                @memcpy(in_f32[0 .. n_tiles * tile_len], tiles);
+            }
+        }
+
+        const fail_meta_u32: []u32 = @alignCast(std.mem.bytesAsSlice(u32, fail_meta_buf.bytes()[0..fail_meta_bytes]));
+        const trace_on = timeline.enabled();
+        const q_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, q_buf.bytes()[0..q_bytes]));
+        const idx_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, idx_buf.bytes()[0..idx_bytes]));
+        var search = Search{
+            .ctx = ctx,
+            .rate = rate,
+            .n_tiles = n_tiles,
+            .pair = true,
+            .owns_bufs = owns_bufs,
+            .in_entry = in_entry orelse undefined,
+            .q_entry = q_entry orelse undefined,
+            .idx_entry = idx_entry orelse undefined,
+            .edges_entry = edges_entry orelse undefined,
+            .costs_entry = costs_entry orelse undefined,
+            .q_ptr = q_f32.ptr,
+            .idx_ptr = idx_u16.ptr,
+            .trace = if (trace_on) .{
+                .enabled = true,
+                .start_ns = 0,
+                .kernel = "pair1_w18_sphere_wava",
+                .fb_kernel = "pair1_fb128",
+                .dec = dec,
+                .pin_pass = pin_pass,
+                .tensors = tensors,
+                .tiles = 0,
+            } else .{},
+            .owns_fail_meta = owns_fail_meta,
+            .fail_meta_entry = fail_meta_entry orelse undefined,
+            .fail_meta_buf = fail_meta_buf,
+            .fail_meta_ptr = fail_meta_u32.ptr,
+            .fb_inline_cap = inline_cap,
+            .fb_pipe = fb_pipe,
+            .fb_threads = fb_plan.threads,
+            .fb_in_buf = in_buf,
+            .fb_dq_buf = if (fb_plan.table_rows > 0) lut_buf else dummy,
+            .fb_q_buf = q_buf,
+            .fb_idx_buf = idx_buf,
+            .fb_edges_buf = back_buf,
+            .fb_costs_buf = dummy,
+            .fb_max_batch = if (inline_cap > 0) inline_cap else @max(@as(usize, 1), @min(launch_rows, max_scratch_bytes / fb_tile_bytes)),
+            .fb_has_tile_base = true,
+            .fb_idx_stride = pair_search.pairs,
+            .fb_alloc_edges = inline_cap == 0,
+            .fb_edge_bytes_per_tile = fb_tile_bytes,
+        };
+        const indirect = try search.prepareIndirect(ring_slot);
+        errdefer if (search.fb_indirect_entry) |e| ctx.releasePooled(e);
+
+        var start: usize = 0;
+        while (start < n_tiles) {
+            const count = @min(max_batch, n_tiles - start);
+            const is_last = (start + count >= n_tiles);
+            fail_meta_u32[0] = 0;
+
+            search.fb_start = start;
+            search.fb_rows = count;
+            search.fb_inline_cap = @min(count, inline_cap);
+            search.fail_meta_ptr = fail_meta_u32.ptr;
+            search.trace.enabled = trace_on;
+            search.trace.tiles = count;
+            search.trace.start_ns = if (trace_on) timeline.nowNs() else 0;
+            const pass = ctx.begin();
+            if (indirect != null and pass.isMetal4()) pass.waitFence(.{ .raw = null });
+            pass.pipeline(pipe);
+            pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
+            pass.buffer(tables.grid_buf, 0, 1);
+            pass.buffer(q_buf, start * tile_len * @sizeOf(f32), 2);
+            pass.buffer(idx_buf, start * pair_search.pairs * @sizeOf(u16), 3);
+            pass.buffer(back_buf, 0, 4);
+            pass.buffer(lut_buf, 0, 5);
+            pass.buffer(fail_meta_buf, 0, 6);
+            pass.dispatchGroups(.{ .x = count }, .{ .x = sp_threads });
+            if (indirect) |fb| search.dispatchFallback(pass, fb);
+            search.committed = pass.commitWithTiming(trace_on);
             if (!is_last) try search.waitEval(null, true, true);
             start += count;
         }
@@ -2459,19 +2797,20 @@ pub const Search = struct {
         var pipe = if (use_bp4)
             try getPairWavaBp4N24Kernel(allocator, ctx, warm_steps)
         else
-            try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
-        var fb_pipe = try getPairFallbackKernel(allocator, ctx, rate.n, plan);
-        const min_max_thr: u32 = @intCast(@min(@min(pipe.max_threads, fb_pipe.max_threads), device_threads));
-        if (plan.threads > min_max_thr) {
+            try getPairWavaKernelFor(allocator, ctx, rate.n, plan, warm_steps, dec);
+        var fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, plan, dec);
+        while (plan.threads > @min(pipe.max_threads, fb_pipe.max_threads)) {
+            const min_max_thr: u32 = @intCast(@min(@min(pipe.max_threads, fb_pipe.max_threads), device_threads));
+            if (plan.window == .w18 and min_max_thr < 32 * plan.tiles) plan.tiles = 1;
             while (plan.threads > min_max_thr and plan.threads / 2 >= 32 * plan.tiles) plan.threads /= 2;
-            if (plan.threads > min_max_thr or !pair_kernel.isValidPlan(rate.n, plan)) return error.GeometryUnsupported;
+            if (plan.threads > min_max_thr or !pair_kernel.isValidDensePlan(rate.n, plan, dec)) return error.GeometryUnsupported;
             use_bp4 = false;
-            pipe = try getPairWavaKernel(allocator, ctx, rate.n, plan, warm_steps);
-            fb_pipe = try getPairFallbackKernel(allocator, ctx, rate.n, plan);
+            pipe = try getPairWavaKernelFor(allocator, ctx, rate.n, plan, warm_steps, dec);
+            fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, plan, dec);
         }
 
         const shape = pair_kernel.shapeOf(rate.n, plan);
-        const dq_buf = if (plan.table_rows > 0) try pairTable(allocator, ctx, rate) else try dummyBuf(ctx);
+        const dq_buf = if (plan.table_rows > 0) try cachedPairTable(allocator, ctx, rate, dec) else try dummyBuf(ctx);
         const n_tiles: usize = tiles.len / tile_len;
         const group: usize = plan.tiles;
         const total_rows = try paddedPairRows(n_tiles, group);
@@ -2487,7 +2826,9 @@ pub const Search = struct {
         const inline_cap = if (limits.indirect) @min(limits.prefix, inlineCapacity(total_rows, wava_bytes, fb_edge_bytes)) else 0;
         const edges_bytes = @max(wava_bytes, @max(inline_cap, 1) * fb_edge_bytes);
         const fb_max_batch = edges_bytes / fb_edge_bytes;
-        const costs_bytes: usize = if (shape.pins_device) @max(launch_rows, fb_max_batch) * @sizeOf(u32) else 16;
+        var fallback = plan;
+        fallback.tiles = 1;
+        const costs_bytes: usize = if (shape.pins_device or pair_kernel.shapeOf(rate.n, fallback).pins_device) @max(launch_rows, fb_max_batch) * @sizeOf(u32) else 16;
         // Worst-case 100% non-closing tiles across the entire lane: 1 atomic count + 2 u32s (global tile, o0) per tile.
         const fail_meta_bytes: usize = (1 + total_rows * 2) * @sizeOf(u32);
 
@@ -2668,25 +3009,29 @@ pub const Search = struct {
         pin_pass: u32,
         tensors: u64,
     ) Error!Search {
-        const is_warp = pair_kernel.warpBeamEligible(rate.n, beam);
-        const pipe = try getPairBeamKernel(allocator, ctx, rate.n, beam);
+        const is_warp = pair_kernel.warpBeamEligibleFor(rate.n, beam, dec);
+        const pipe = try getPairBeamKernelFor(allocator, ctx, rate.n, beam, dec);
         const tg_threads: u32 = if (is_warp) pair_kernel.warp_beam_threads else pair_kernel.beam_threads;
         if (tg_threads > pipe.max_threads) return error.GeometryUnsupported;
-        const dq_buf = try pairTable(allocator, ctx, rate);
+        const dq_buf = if (!is_warp or pair_kernel.warpBeamUsesTable(rate, beam, dec))
+            try cachedPairTable(allocator, ctx, rate, dec)
+        else
+            try dummyBuf(ctx);
         const sm = pair_kernel.beamSm(rate.n);
         const n_tiles: usize = tiles.len / tile_len;
         const group: usize = if (is_warp) pair_kernel.warpBeamTiles(beam) else 1;
-        const total_rows: usize = (n_tiles + group - 1) / group * group;
+        const total_rows = try paddedPairRows(n_tiles, group);
         const edge_elems: usize = if (is_warp) 128 * @as(usize, beam) else 128 * @as(usize, beam) + @as(usize, pair_kernel.beamTailLen(rate.n)) * @as(usize, sm);
         const par_elems: usize = 128 * @as(usize, beam);
-        const per_tile_bytes: usize = edge_elems * 2 + par_elems;
+        const word_bytes: usize = if (dec.window == .w18) @sizeOf(u32) else @sizeOf(u16);
+        const per_tile_bytes = edge_elems * word_bytes + par_elems;
         const max_batch: usize = @max(group, @min(launch_tiles_cap, max_scratch_bytes / per_tile_bytes) / group * group);
         const launch_rows: usize = (@min(n_tiles, max_batch) + group - 1) / group * group;
 
         const in_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const q_bytes: usize = total_rows * tile_len * @sizeOf(f32);
         const idx_bytes: usize = total_rows * pair_search.pairs * @sizeOf(u16);
-        const edges_bytes: usize = launch_rows * edge_elems * @sizeOf(u16);
+        const edges_bytes: usize = launch_rows * edge_elems * word_bytes;
         const costs_bytes: usize = launch_rows * par_elems;
 
         return dispatchPrepared(ctx, pool, rate, dec, if (is_warp) "pair1_wbeam" else "pair1_beam", pin_pass, tensors, pipe, dq_buf, tiles, n_tiles, total_rows, max_batch, group, tg_threads, pair_search.pairs, in_bytes, q_bytes, idx_bytes, edges_bytes, costs_bytes, pre_permuted, true, ring_slot);
@@ -3208,6 +3553,53 @@ fn scaleBatch(
             };
             const scale_job = ScaleJob{ .sm = sm, .gs = gs, .scl = scl, .cnt = cnt, .n = n };
             runParallel(pl, n_probes, &scale_job, ScaleJob.work);
+            if (d.codebook == .pair1 and d.window.effectiveForRate(r) == .w18 and activePairBeam(r.n) == 0 and pairWavaFor(r, d, pp) > 0 and pair_plan_override == null and pairUseFastScale(pp) and pairUseW18Sphere(r, d)) {
+                const eff_dec = d.effectiveForRate(r);
+                const mctx = try metal_ctx.default();
+                const tg_threads = pair_kernel.w18SphereThreads(r.n);
+                const pipe = try getPairW18SphereScaleKernel(a, mctx, r.n, eff_dec);
+                if (tg_threads <= pipe.max_threads) {
+                    const dummy = try dummyBuf(mctx);
+                    const tables = try getW18SphereTables(a, mctx, r, eff_dec);
+                    const lut_buf = try cachedPairTable(a, mctx, r, eff_dec);
+                    const n_tiles: usize = n_probes * n_samp;
+                    const max_batch: usize = launch_tiles_cap;
+                    const in_bytes: usize = n_tiles * tile_len * @sizeOf(f32);
+                    const in_buf = try slot.in_tiles.ensure(mctx, in_bytes);
+                    const sse_bytes: usize = n_tiles * @sizeOf(f32);
+                    const sse_buf = try slot.out_q.ensure(mctx, sse_bytes);
+
+                    const trace_on = timeline.enabled();
+                    const trace_start_ns: u64 = if (trace_on) timeline.nowNs() else 0;
+                    const pass = mctx.begin();
+                    pass.pipeline(pipe);
+                    var start: usize = 0;
+                    while (start < n_tiles) {
+                        const count_b = @min(max_batch, n_tiles - start);
+                        if (start > 0 and !pass.isMetal4()) pass.memoryBarrier();
+                        pass.buffer(in_buf, start * tile_len * @sizeOf(f32), 0);
+                        pass.buffer(tables.grid_buf, 0, 1);
+                        pass.buffer(sse_buf, start * @sizeOf(f32), 2);
+                        pass.buffer(dummy, 0, 3);
+                        pass.buffer(dummy, 0, 4);
+                        pass.buffer(lut_buf, 0, 5);
+                        pass.dispatchGroups(.{ .x = count_b }, .{ .x = tg_threads });
+                        start += count_b;
+                    }
+                    const span = try waitProbe(pass.commitWithTiming(trace_on), tail, trace_on, trace_start_ns);
+                    if (trace_on) emitBentoSearch(r, d, "pair1_w18_sphere_scale", span, cnt, n_tiles, pp);
+
+                    const tile_sse: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, sse_buf.bytes()[0..sse_bytes]));
+                    for (0..n_probes) |p_idx| {
+                        const g = @as(f64, gs[p_idx]);
+                        const base_tile = p_idx * n_samp;
+                        var sse: f64 = 0;
+                        for (tile_sse[base_tile .. base_tile + n_samp]) |v| sse += @as(f64, v);
+                        sc[p_idx] = sse / (g * g * @as(f64, @floatFromInt(n_samp * tile_len)));
+                    }
+                    return;
+                }
+            }
             if (d.codebook == .pair1 and d.window.effectiveForRate(r) == .w16 and !d.needsDensePair(r) and activePairBeam(r.n) == 0 and pairUseFastScale(pp)) {
                 const mctx = try metal_ctx.default();
                 const use_sphere = pair_plan_override == null and pairUseSphere(r.n);
@@ -4612,7 +5004,7 @@ fn startSearch(
 
     // Small batches underfill the GPU when split. Overlap larger W16 WAVA lanes
     // only when each can dispatch its own fallback without a host round trip.
-    const wava_single_lane = dec.codebook == .pair1 and !dec.needsDensePair(rate) and activePairWavaWindow(rate.n, dec.window, pin_pass) > 0 and
+    const wava_single_lane = dec.codebook == .pair1 and pairWavaFor(rate, dec, pin_pass) > 0 and
         (dec.window.effectiveForRate(rate) == .w18 or pair_kernel.anyBeamEligible(rate.n, activePairBeam(rate.n)) or
             !pairUseIndirectFb() or parseEnvU32("SUSHI_ENCODER_PAIR1_LANES") == 1);
     const n_split = if (wava_single_lane or count * out_tiles <= 2048) @as(usize, 1) else @max(1, @min(ldlq_lanes, count));
@@ -7147,7 +7539,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
 
     // Prewarm sphere WAVA, sphere scale, exact TB32, and fallback pipelines in parallel.
     {
-        const sph_rates = [_]u32{ 56, 58, 60, 62, 64 };
+        const sph_rates = [_]u32{ 48, 50, 52, 54, 56, 58, 60, 62, 64 };
         const ctx = try metal_ctx.default();
         const Warm = struct {
             ctx: *metal_ctx.Ctx,
@@ -7163,7 +7555,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
                         1 => _ = getPairKernel(std.heap.c_allocator, self.ctx, n, .{ .codebook = .pair1 }, plan, encode.default_pin_pass / 2) catch {},
                         2 => _ = getPairFallbackKernel(std.heap.c_allocator, self.ctx, n, plan) catch {},
                         else => {
-                            if (n == 56 or n == 60 or n == 64) {
+                            if (n == 48 or n == 56 or n == 60 or n == 64) {
                                 _ = getPairSphereScaleKernel(std.heap.c_allocator, self.ctx, n) catch {};
                                 _ = getPairWavaKernel(std.heap.c_allocator, self.ctx, n, plan, defaultPairWavaWarm(n, .w16)) catch {};
                             }
@@ -7183,7 +7575,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         for (wthreads[0..wspawned]) |th| th.join();
     }
 
-    // 1. 64 mixed Gaussian + heavy-tail MoE tiles across ALL sphere rates n = 56, 58, 60, 62, 64.
+    // 1. 64 mixed Gaussian + heavy-tail MoE tiles across ALL sphere rates n = 48..64.
     {
         const n_tiles: usize = 64;
         const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
@@ -7197,7 +7589,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
                 tiles[ti * tile_len + i] = v;
             }
         }
-        for ([_]u32{ 56, 58, 60, 62, 64 }) |n| {
+        for ([_]u32{ 48, 50, 52, 54, 56, 58, 60, 62, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             const gp = try t.allocator.alloc(u16, n_tiles * n);
             defer t.allocator.free(gp);
@@ -7240,7 +7632,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
     // 2. Ragged tile counts + extreme outliers (+25, +195, -195, +1000, NaN, +Inf, -Inf) trigger exact dense fallback -> 0 BadTB!
     {
         var prng = std.Random.DefaultPrng.init(0x5F3E_BAD7);
-        for ([_]u32{ 56, 60, 64 }) |n| {
+        for ([_]u32{ 48, 56, 60, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             for ([_]usize{ 1, 3, 7 }) |nt| {
                 const tiles = try t.allocator.alloc(f32, nt * tile_len);
@@ -7271,7 +7663,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         }
     }
 
-    // 3. Sphere fast scale128 matches exact TB32 scale across n = 56, 60, 64.
+    // 3. Sphere fast scale128 matches exact TB32 scale across n = 48, 56, 60, 64.
     {
         const rows: usize = 256;
         const cols: usize = 256;
@@ -7280,7 +7672,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         var prng = std.Random.DefaultPrng.init(0x5F3E_5CA1);
         for (inner) |*v| v.* = prng.random().floatNorm(f32);
         const inners = [_][]const f32{inner};
-        for ([_]u32{ 56, 60, 64 }) |n| {
+        for ([_]u32{ 48, 56, 60, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             var g_sph: [1]f32 = undefined;
             var g_ref: [1]f32 = undefined;
@@ -8172,19 +8564,22 @@ test "metal_search: PAIR1-W18 FP-WAVA + W18 fallback emit 0 BadTB, match TB32 MS
     const dec_w18 = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const dec_mix = format.Decode{ .codebook = .pair1, .window = .w16_18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
-    // Verify Lean-certified warmup schedule across W16 and W18.
-    try t.expectEqual(@as(u32, 24), defaultPairWavaWarm(24, .w16));
-    try t.expectEqual(@as(u32, 16), defaultPairWavaWarm(32, .w16));
-    try t.expectEqual(@as(u32, 16), defaultPairWavaWarm(42, .w16));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(44, .w16));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(62, .w16));
-    try t.expectEqual(@as(u32, 8), defaultPairWavaWarm(64, .w16));
-    try t.expectEqual(@as(u32, 16), defaultPairWavaWarm(44, .w18));
-    try t.expectEqual(@as(u32, 16), defaultPairWavaWarm(46, .w18));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(48, .w18));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(64, .w18));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(44, .w16_18));
-    try t.expectEqual(@as(u32, 12), defaultPairWavaWarm(48, .w16_18));
+    for (0..25) |i| {
+        const n: u32 = @intCast(32 + 2 * i);
+        try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(n, .w18));
+    }
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(24, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(32, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(42, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(44, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(62, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(64, .w16));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(44, .w18));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(46, .w18));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(48, .w18));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(64, .w18));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(44, .w16_18));
+    try t.expectEqual(@as(u32, 32), defaultPairWavaWarm(48, .w16_18));
 
     // 1. 32 mixed Gaussian + heavy-tail tiles across W18 rates n = 44, 48, 56, 64: 0 BadTB + MSE parity vs exact 2-pass pin_pass=64.
     {
@@ -8547,7 +8942,7 @@ test "pair_kernel: W16 BP4 and W18 wide WAVA stay active with FP16 requested" {
     pair_wava_override = 24;
     try t.expectEqual(24, activePairWavaWindow(24, .w16_18, encode.default_pin_pass));
     try t.expect(useBp4(24, pairPlan(24)));
-    for ([_]u32{ 24, 26, 28, 30 }) |n| try t.expectEqual(24, defaultPairWavaWarm(n, .w16));
+    for ([_]u32{ 24, 26, 28, 30 }) |n| try t.expectEqual(32, defaultPairWavaWarm(n, .w16));
     const bp = try pair_kernel.fpWavaBp4N24Source(t.allocator, 24);
     defer t.allocator.free(bp);
     try t.expect(std.mem.indexOf(u8, bp, "tile_base + grp") != null);
@@ -9057,4 +9452,321 @@ test "metal_search: pair1-w18-v3 uses a bounded row and matches CPU across a tab
         try t.expectEqualSlices(u16, want[0..n], got[0..n]);
         try t.expectEqualSlices(f32, &reference, &recon);
     }
+}
+
+test "metal_search: W18 table search respects the thread cap and small batches" {
+    const t = std.testing;
+    const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w18-v3") };
+    for (0..25) |k| {
+        const n: u32 = @intCast(32 + k * 2);
+        const plan = pair_kernel.denseWidePlan(n);
+        const count = min_wide_groups * plan.tiles;
+        try t.expect(pair_kernel.isValidDensePlan(n, plan, dec));
+        try t.expectEqual(plan, widePairPlan(n, true, count, plan.threads));
+        try t.expectEqual(1, widePairPlan(n, true, count - 1, plan.threads).tiles);
+        try t.expectEqual(1, widePairPlan(n, true, count, 32 * plan.tiles - 1).tiles);
+        try t.expectEqual(1, widePairPlan(n, false, count, plan.threads).tiles);
+    }
+}
+
+test "metal_search: W18 table search accounts for each cached table once" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const ctx = try metal_ctx.default();
+    const rate = format.Rate{ .n = 34 };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w18-v3") };
+    const old = pair_search.i8_aware;
+    defer pair_search.i8_aware = old;
+    pair_search.i8_aware = .pure;
+    const before = ctx.pool.snapshot().live_bytes;
+    const first = try cachedPairTable(t.allocator, ctx, rate, dec);
+    const again = try cachedPairTable(t.allocator, ctx, rate, dec);
+    try t.expectEqual(first.bytes().ptr, again.bytes().ptr);
+    try t.expectEqual(before + (1 << 20), ctx.pool.snapshot().live_bytes);
+}
+
+test "metal_search: W18 table search matches pinned CPU across groups, modes and table changes" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const v3 = tables.indexOf("pair1-w18-v3");
+    const v2 = tables.indexOf("pair1-v2");
+    const old = pair_search.i8_aware;
+    defer pair_search.i8_aware = old;
+    var prng = std.Random.DefaultPrng.init(0x4477ab);
+    const max_count = min_wide_groups * 8 + 1;
+    const tiles = try t.allocator.alloc(f32, max_count * tile_len);
+    defer t.allocator.free(tiles);
+    for (tiles) |*x| x.* = prng.random().floatNorm(f32);
+    const recon = try t.allocator.alloc(f32, tiles.len);
+    defer t.allocator.free(recon);
+    const packed_words = try t.allocator.alloc(u16, max_count * 80);
+    defer t.allocator.free(packed_words);
+    const Case = struct { n: u32, table: u8, mode: pair_search.Pair1I8Aware };
+    for ([_]Case{
+        .{ .n = 48, .table = v2, .mode = .blend },
+        .{ .n = 48, .table = v3, .mode = .blend },
+        .{ .n = 48, .table = v3, .mode = .pure },
+        .{ .n = 48, .table = v3, .mode = .off },
+        .{ .n = 38, .table = v3, .mode = .blend },
+        .{ .n = 42, .table = v3, .mode = .blend },
+        .{ .n = 58, .table = v3, .mode = .blend },
+        .{ .n = 78, .table = v2, .mode = .blend },
+    }) |case| {
+        const rate = format.Rate{ .n = case.n };
+        const dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = case.table };
+        pair_search.i8_aware = case.mode;
+        const group = pairTileGroup(rate, dec);
+        const count = min_wide_groups * group + 1;
+        const pin = 32;
+        try encodeTiles(t.allocator, rate, dec, tiles[0 .. count * tile_len], packed_words[0 .. count * case.n], recon[0 .. count * tile_len], pin);
+        var cpu = try encode.Encoder.initPinned(t.allocator, rate, dec, pin);
+        defer cpu.deinit();
+        // Sample the last full lane and the only live lane of the padded group.
+        for ([_]usize{ count - 2, count - 1 }) |j| {
+            var want: [80]u16 = undefined;
+            var reference: [tile_len]f32 = undefined;
+            const base = j * tile_len;
+            _ = try cpu.encodeTile(tiles[base..][0..tile_len], want[0..case.n], &reference);
+            try t.expectEqualSlices(u16, want[0..case.n], packed_words[j * case.n ..][0..case.n]);
+            try t.expectEqualSlices(f32, &reference, recon[base..][0..tile_len]);
+        }
+    }
+}
+
+test "metal_search_cpu: W18 shortcuts require an explicit setting on the new tables" {
+    const t = std.testing;
+    for ([_]?[]const u8{ null, "", "0", "false", "2", "7", "65", "invalid" }) |value| {
+        try t.expectEqual(0, pairWavaSetting(32, .w18, false, value));
+    }
+    try t.expectEqual(32, pairWavaSetting(32, .w18, false, "1"));
+    try t.expectEqual(8, pairWavaSetting(48, .w16_18, false, "8"));
+    try t.expectEqual(64, pairWavaSetting(80, .w18, false, "64"));
+    try t.expectEqual(32, pairWavaSetting(44, .w18, true, null));
+    try t.expectEqual(32, pairWavaSetting(48, .w16, true, null));
+}
+
+test "metal_search: W18 shortcuts close the trellis and reconstruct the packed weights" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const prior_mode = pair_search.i8_aware;
+    const prior_beam = pair_beam_override;
+    const prior_wava = pair_wava_override;
+    const prior_fp16 = pair_fp16_override;
+    defer {
+        pair_search.i8_aware = prior_mode;
+        pair_beam_override = prior_beam;
+        pair_wava_override = prior_wava;
+        pair_fp16_override = prior_fp16;
+    }
+    pair_fp16_override = true;
+    const ctx = try metal_ctx.default();
+    const count = min_wide_groups * 8 + 1;
+    const tiles = try t.allocator.alloc(f32, count * tile_len);
+    defer t.allocator.free(tiles);
+    const recon = try t.allocator.alloc(f32, tiles.len);
+    defer t.allocator.free(recon);
+    const codes = try t.allocator.alloc(u16, count * 80);
+    defer t.allocator.free(codes);
+    var prng = std.Random.DefaultPrng.init(0x18beaf);
+    for (tiles) |*x| x.* = prng.random().floatNorm(f32);
+    @memset(tiles[0..tile_len], 0);
+    tiles[tile_len] = std.math.nan(f32);
+    tiles[tile_len + 1] = -std.math.inf(f32);
+    tiles[tile_len + 2] = 270;
+    const Case = struct { n: u32, beam: u32, mode: pair_search.Pair1I8Aware, v2: bool = false };
+    for ([_]Case{
+        .{ .n = 32, .beam = 16, .mode = .blend },
+        .{ .n = 42, .beam = 32, .mode = .pure },
+        .{ .n = 48, .beam = 64, .mode = .blend, .v2 = true },
+        .{ .n = 48, .beam = 64, .mode = .blend },
+        .{ .n = 58, .beam = 32, .mode = .off },
+        .{ .n = 74, .beam = 16, .mode = .blend, .v2 = true },
+        .{ .n = 80, .beam = 128, .mode = .pure },
+    }) |case| {
+        const rate = format.Rate{ .n = case.n };
+        const dec = format.Decode{ .codebook = .pair1, .window = if (case.v2) .w16_18 else .w18, .table = if (case.v2) tables.indexOf("pair1-v2") else tables.indexOf("pair1-w18-v3") };
+        pair_search.i8_aware = case.mode;
+        const objective = pair_search.Objective.initDecode(rate, dec, case.mode);
+        for ([_]u32{ 0, case.beam }) |beam| {
+            pair_wava_override = 24;
+            pair_beam_override = beam;
+            const nt = if (beam == 0) min_wide_groups * pair_kernel.denseWidePlan(case.n).tiles + 1 else @as(u32, 9);
+            var search = try Search.submit(t.allocator, null, rate, dec, tiles[0 .. nt * tile_len], true, encode.default_pin_pass);
+            defer search.deinit();
+            try t.expectEqual(beam == 0, search.fail_meta_ptr != null);
+            if (beam != 0) try t.expect(pair_kernel.warpBeamEligibleFor(case.n, beam, dec));
+            try search.collect(null, codes[0 .. nt * case.n], recon[0 .. nt * tile_len]);
+            for (0..nt) |j| {
+                var decoded: [tile_len]u16 = undefined;
+                format.decodeTile(codes[j * case.n ..][0..case.n], rate, dec, &decoded);
+                for (0..tile_len / 2) |k| {
+                    const bits = objective.weights(decoded[2 * k ..][0..2].*);
+                    for (bits, 0..) |x, i| try t.expectEqual(format.f16BitsToF32(x), recon[j * tile_len + 2 * k + i]);
+                }
+            }
+
+            if (beam != 0) continue;
+            // A small batch uses the hash path when sphere is off. Verify dense WAVA
+            // parity between hash and grouped paths, and verify W18 sphere quality & closure.
+            const short = 17;
+            const subset = tiles[0 .. short * tile_len];
+            var words: [short * 80]u16 = undefined;
+            const prev_sphere = pair_sphere_override;
+            defer pair_sphere_override = prev_sphere;
+            pair_sphere_override = false;
+            var dense_ref_codes: [short * 80]u16 = undefined;
+            {
+                var ref_s = try Search.submit(t.allocator, null, rate, dec, subset, true, encode.default_pin_pass);
+                defer ref_s.deinit();
+                try ref_s.collect(null, dense_ref_codes[0 .. short * case.n], null);
+            }
+            {
+                var other = try Search.submitPairWava(t.allocator, ctx, null, rate, dec.effectiveForRate(rate), subset, false, pair_kernel.denseWidePlan(case.n), 24, null, encode.default_pin_pass, 1, .{ .indirect = false, .launch = 8 });
+                defer other.deinit();
+                try other.collect(null, words[0 .. short * case.n], null);
+                try t.expectEqualSlices(u16, dense_ref_codes[0 .. short * case.n], words[0 .. short * case.n]);
+            }
+            pair_sphere_override = prev_sphere;
+            // Check the quality of the low and high ends against two-pass search.
+            if (case.n == 32 or case.n == 48 or case.n == 80) {
+                const ref = try t.allocator.alloc(f32, nt * tile_len);
+                defer t.allocator.free(ref);
+                pair_wava_override = 0;
+                try encodeTiles(t.allocator, rate, dec, tiles[0 .. nt * tile_len], codes[0 .. nt * case.n], ref, encode.default_pin_pass);
+                var reference: f64 = 0;
+                var wava: f64 = 0;
+                for (2 * tile_len..ref.len) |i| {
+                    const x: f64 = tiles[i];
+                    reference += (x - ref[i]) * (x - ref[i]);
+                    wava += (x - recon[i]) * (x - recon[i]);
+                }
+                try t.expect(wava < 1.005 * reference);
+            }
+        }
+    }
+}
+
+test "metal_search: W18 circular 2D-grid sphere covers n=48..80, fast scale, and quality" {
+    try metal_ctx.requireGpu();
+    const t = std.testing;
+    const tables = @import("sushi_trellis").codebook_tables;
+    const prior_mode = pair_search.i8_aware;
+    const prior_beam = pair_beam_override;
+    const prior_wava = pair_wava_override;
+    const prior_sphere = pair_sphere_override;
+    const prior_scale = pair_scale_fast_override;
+    defer {
+        pair_search.i8_aware = prior_mode;
+        pair_beam_override = prior_beam;
+        pair_wava_override = prior_wava;
+        pair_sphere_override = prior_sphere;
+        pair_scale_fast_override = prior_scale;
+    }
+    pair_beam_override = 0;
+    pair_wava_override = 24;
+    pair_sphere_override = true;
+    pair_scale_fast_override = true;
+    pair_search.i8_aware = .off;
+
+    const nt: usize = 64;
+    const tiles = try t.allocator.alloc(f32, nt * tile_len);
+    defer t.allocator.free(tiles);
+    const recon = try t.allocator.alloc(f32, tiles.len);
+    defer t.allocator.free(recon);
+    const dense_recon = try t.allocator.alloc(f32, tiles.len);
+    defer t.allocator.free(dense_recon);
+    const codes = try t.allocator.alloc(u16, nt * 80);
+    defer t.allocator.free(codes);
+    var prng = std.Random.DefaultPrng.init(0x518518);
+    for (tiles) |*x| x.* = prng.random().floatNorm(f32);
+    @memset(tiles[0..tile_len], 0);
+    tiles[tile_len] = std.math.nan(f32);
+    tiles[tile_len + 1] = std.math.inf(f32);
+    tiles[tile_len + 2] = -300.0;
+
+    const v3_dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-w18-v3") };
+    var n: u32 = pair_kernel.w18_sphere_min_n;
+    while (n <= pair_kernel.w18_sphere_max_n) : (n += 2) {
+        const rate = format.Rate{ .n = n };
+        pair_sphere_override = true;
+        try encodeTiles(t.allocator, rate, v3_dec, tiles, codes[0 .. nt * n], recon, encode.default_pin_pass);
+        const obj = pair_search.Objective.initDecode(rate, v3_dec, .off);
+        for (0..nt) |j| {
+            var decoded: [tile_len]u16 = undefined;
+            format.decodeTile(codes[j * n ..][0..n], rate, v3_dec, &decoded);
+            for (0..tile_len / 2) |k| {
+                const bits = obj.weights(decoded[2 * k ..][0..2].*);
+                for (bits, 0..) |x, i| try t.expectEqual(format.f16BitsToF32(x), recon[j * tile_len + 2 * k + i]);
+            }
+        }
+        // Quality parity vs renormalized dense WAVA-24 on normal tiles (2..nt) at key rates.
+        if (n == 48 or n == 56 or n == 64 or n == 72 or n == 80) {
+            pair_sphere_override = false;
+            try encodeTiles(t.allocator, rate, v3_dec, tiles, codes[0 .. nt * n], dense_recon, encode.default_pin_pass);
+            var sp_mse: f64 = 0;
+            var dn_mse: f64 = 0;
+            for (2 * tile_len..tiles.len) |i| {
+                const x: f64 = tiles[i];
+                sp_mse += (x - recon[i]) * (x - recon[i]);
+                dn_mse += (x - dense_recon[i]) * (x - dense_recon[i]);
+            }
+            try t.expect(sp_mse <= 1.003 * dn_mse);
+        }
+    }
+
+    // Verify 3-way W18 table cache isolation (pair1-w16-v1 vs pair1-v2 vs pair1-w18-v3)
+    // under the SAME i8_aware mode across .off, .blend, .pure and nt = 1 at n = 48, 64.
+    const v1_w18_dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-w16-v1") };
+    const v2_auto_dec = format.Decode{ .codebook = .pair1, .window = .w16_18, .table = tables.indexOf("pair1-v2") };
+    for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
+        pair_search.i8_aware = mode;
+        for ([_]u32{ 48, 64 }) |nr| {
+            const rate = format.Rate{ .n = nr };
+            for ([_]format.Decode{ v1_w18_dec, v2_auto_dec, v3_dec }) |dec_case| {
+                const eff = dec_case.effectiveForRate(rate);
+                const obj = pair_search.Objective.initDecode(rate, eff, mode);
+                for ([_]usize{ 1, 8 }) |cnt| {
+                    pair_sphere_override = true;
+                    try encodeTiles(t.allocator, rate, dec_case, tiles[0 .. cnt * tile_len], codes[0 .. cnt * nr], recon[0 .. cnt * tile_len], encode.default_pin_pass);
+                    for (0..cnt) |j| {
+                        var decoded: [tile_len]u16 = undefined;
+                        format.decodeTile(codes[j * nr ..][0..nr], rate, eff, &decoded);
+                        for (0..tile_len / 2) |k| {
+                            const bits = obj.weights(decoded[2 * k ..][0..2].*);
+                            for (bits, 0..) |x, i| try t.expectEqual(format.f16BitsToF32(x), recon[j * tile_len + 2 * k + i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pair_search.i8_aware = .off;
+
+    // Verify W18 sphere fast scale matches slow scale within 2% (including extreme outlier/NaN/Inf tiles).
+    const inner = try t.allocator.alloc(f32, 128 * 128);
+    defer t.allocator.free(inner);
+    for (inner) |*x| x.* = prng.random().floatNorm(f32);
+    const inners = [_][]const f32{inner};
+    var g_fast = [_]f32{0};
+    var g_slow = [_]f32{0};
+    pair_sphere_override = true;
+    pair_scale_fast_override = true;
+    try globalScaleBatch(t.allocator, null, .{ .n = 64 }, v3_dec, encode.default_pin_pass, &inners, 128, 128, &g_fast);
+    pair_scale_fast_override = false;
+    try globalScaleBatch(t.allocator, null, .{ .n = 64 }, v3_dec, encode.default_pin_pass, &inners, 128, 128, &g_slow);
+    try t.expect(g_fast[0] > 0 and g_slow[0] > 0);
+    try t.expect(@abs(g_fast[0] - g_slow[0]) / g_slow[0] < 0.02);
+
+    // Outlier resilience on w18SphereScaleSource (NaN, ±Inf, ±1000 must stay finite & positive).
+    inner[0] = 1000.0;
+    inner[1] = -1000.0;
+    inner[2] = std.math.nan(f32);
+    inner[3] = std.math.inf(f32);
+    inner[4] = -std.math.inf(f32);
+    pair_sphere_override = true;
+    pair_scale_fast_override = true;
+    try globalScaleBatch(t.allocator, null, .{ .n = 64 }, v3_dec, encode.default_pin_pass, &inners, 128, 128, &g_fast);
+    try t.expect(std.math.isFinite(g_fast[0]) and g_fast[0] > 0.1 and g_fast[0] < 3.0);
 }

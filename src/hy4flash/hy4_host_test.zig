@@ -913,3 +913,405 @@ test "hy4 kernel_contracts: Chain.steelValuesFits agrees 1:1 with sushi_hy4_stee
     };
     try testing.expect(!catalog.resolve("sushi_hy4_steel_values", &sv_ins, &.{.float32}, &solo_w16_targs, &res));
 }
+
+test "hy4.1 expert_bias: ExpertBiasSpec, unified scale, auto parity, packed [2*E] math, and gap calibration" {
+    const hy4_arch = @import("arch.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const eb_preset = @import("../expert_bias/preset.zig");
+    const eb_contract = @import("../expert_bias/contract.zig");
+    const eb_math = @import("../expert_bias/math.zig");
+    const eb_auto = @import("../expert_bias/bias_auto.zig");
+
+    // 1. Sealed ExpertBiasSpec + expert_bias_token + CacheBiasScale.unified + expertStream auto parity.
+    comptime eb_contract.verifyBound(hy4_arch.ExpertBiasSpec, hy4_arch.expert_bias_token);
+    try testing.expect(hy4_arch.expert_bias_token.isValid());
+    try testing.expectEqualStrings("hy4flash", hy4_arch.expert_bias_token.arch);
+    try testing.expectEqual(eb_preset.CacheBiasScale.unified, hy4_arch.cache_bias_scale);
+    try testing.expectEqual(eb_preset.CacheBiasScale.unified, hy4_arch.expert_bias_token.preset_scale);
+
+    const stq_cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4 };
+    const bf16_cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+    try testing.expectEqual(eb_contract.RouterScoreKind.positive_score_with_bias, hy4_arch.ExpertBiasSpec.routerScoreKind(&stq_cfg).?);
+    try testing.expectEqual(@as(?eb_contract.RouterScoreKind, null), hy4_arch.ExpertBiasSpec.routerScoreKind(&bf16_cfg));
+    const stq_traits = hy4_arch.expertStream(&stq_cfg);
+    try testing.expect(stq_traits.cache_bias);
+    const bf16_traits = hy4_arch.expertStream(&bf16_cfg);
+    try testing.expect(!bf16_traits.cache_bias);
+
+    // 2. hy4_route biasWidthValid accepts [E] and [2*E] and rejects invalid widths.
+    try testing.expect(hy4_types.biasWidthValid(512, 512));
+    try testing.expect(hy4_types.biasWidthValid(1024, 512));
+    try testing.expect(!hy4_types.biasWidthValid(0, 0));
+    try testing.expect(!hy4_types.biasWidthValid(0, 512));
+    try testing.expect(!hy4_types.biasWidthValid(511, 512));
+    try testing.expect(!hy4_types.biasWidthValid(513, 512));
+    try testing.expect(!hy4_types.biasWidthValid(1536, 512));
+
+    // 3. Hy4 bias distribution with -0.4567 negative outlier (L30) + -INFINITY dropped expert:
+    //    q05 anchor ignores outlier & -INFINITY, and packed [2*E] fma(s, mult, eff_bias) matches applyScoreBias.
+    const n_exp = 21;
+    var base_bias: [n_exp]f32 = undefined;
+    var scores: [n_exp]f32 = undefined;
+    var cached_map: [n_exp]i32 = undefined;
+    for (0..n_exp) |e| {
+        base_bias[e] = 0.01 + 0.002 * @as(f32, @floatFromInt(e));
+        scores[e] = 0.15 + 0.03 * @as(f32, @floatFromInt(e));
+        cached_map[e] = if (e % 3 == 0) @intCast(e) else -1;
+    }
+    base_bias[0] = -0.4567;
+    base_bias[n_exp - 1] = -std.math.inf(f32);
+    var scratch: [n_exp]f32 = undefined;
+    const b0 = eb_math.biasAnchorQ05(&base_bias, &scratch);
+    try testing.expectApproxEqAbs(@as(f32, 0.012), b0, 1e-6);
+
+    var packed_buf: [2 * n_exp]f32 = undefined;
+    const delta = eb_preset.CacheBiasScale.unified.resolve(.medium);
+    eb_math.fillPackedBias(&cached_map, &base_bias, b0, delta, &packed_buf);
+    try testing.expect(std.math.isNegativeInf(packed_buf[n_exp - 1]));
+    try testing.expectEqual(@as(f32, 1.0), packed_buf[2 * n_exp - 1]);
+    for (0..n_exp) |e| {
+        const eff_b = packed_buf[e];
+        const mult = packed_buf[n_exp + e];
+        const got = @mulAdd(f32, scores[e], mult, eff_b);
+        const want = eb_math.applyScoreBias(scores[e], base_bias[e], b0, cached_map[e] >= 0, delta, .positive_score_with_bias);
+        if (std.math.isFinite(base_bias[e])) {
+            try testing.expectApproxEqAbs(want, got, 1e-6);
+        } else {
+            try testing.expect(std.math.isNegativeInf(got));
+            try testing.expect(std.math.isNegativeInf(want));
+        }
+    }
+
+    // 4. BiasController.recordSamples (invoked by Engine.biasAutoSampleDelta) with `.positive_score_with_bias`
+    //    records exact criticalDeltaGap directly from Hy4 sigmoid scores + outlier bias + -INFINITY dropped expert.
+    const eb_ctrl = @import("../expert_bias/controller.zig");
+    const delta_gap = eb_math.criticalDeltaGap(&scores, &base_bias, b0, .positive_score_with_bias).?;
+    try testing.expect(delta_gap > 0.0 and delta_gap <= eb_math.max_critical_delta);
+    var ctrl = eb_ctrl.BiasController.init(testing.allocator, .{
+        .layers = 2,
+        .experts = n_exp,
+        .score_kind = .positive_score_with_bias,
+        .target_delta = eb_preset.CacheBiasScale.unified.medium,
+        .label = "auto",
+        .auto_calibrate = true,
+        .adaptive = true,
+        .load_env_profile = false,
+        .use_disk_cache = false,
+    });
+    defer ctrl.deinit();
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 1), ctrl.calibrator.?.counts[1]);
+    try testing.expectApproxEqAbs(delta_gap, ctrl.calibrator.?.samples[1 * eb_auto.samples_per_layer], 1e-6);
+
+    // Warmup suppression (`setWarmup` / `Engine.setBiasWarmup`) blocks synthetic gap samples cleanly.
+    ctrl.setWarmup(true);
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 1), ctrl.calibrator.?.counts[1]);
+    ctrl.setWarmup(false);
+    ctrl.recordSamples(1, &scores, &base_bias, b0, n_exp);
+    try testing.expectEqual(@as(u16, 2), ctrl.calibrator.?.counts[1]);
+
+    // Legacy packDeltaGapRow helper still sanitizes zero/negative/non-finite inputs cleanly to 0.0.
+    var gap_row: [n_exp]f32 = undefined;
+    hy4_types.packDeltaGapRow(delta_gap, &gap_row);
+    var cal = try eb_auto.Calibrator.init(testing.allocator, 2, n_exp);
+    defer cal.deinit();
+    cal.addGaps(1, &gap_row, n_exp);
+    try testing.expectEqual(@as(u16, 1), cal.counts[1]);
+    try testing.expectApproxEqAbs(delta_gap, cal.samples[1 * eb_auto.samples_per_layer], 1e-6);
+    for ([_]f32{ 0.0, -0.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |edge| {
+        hy4_types.packDeltaGapRow(edge, &gap_row);
+        for (gap_row) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    }
+}
+
+test "hy4.1 ledger: TP2-aware Engram RowCache scales to 4M/8M on high-RAM hosts while preserving TP1 and explicit overrides" {
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const flag_value = @import("../flag_value.zig");
+    const gib: u64 = 1 << 30;
+    const c_bf16 = try hy4_config.parseText(hy4_config.release_config);
+    const c_i8 = try parseEdited("\"dtype\": \"bfloat16\",", "\"dtype\": \"bfloat16\", \"engram_tables\": \"sym_i8_row\",");
+
+    // Pure cap function: TP1 invariant (1M >=48 GiB), TP2 scales 1M -> 4M (>=128 GiB) -> 8M (>=192 GiB).
+    try testing.expectEqual(@as(u64, 0), hy4_config.engramCacheRowsCapForTpWithEnv(47 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(0, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(96 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(128 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(191 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(192 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 2, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 1, .{}));
+    try testing.expectEqual(@as(u64, 512 << 10), hy4_config.engramCacheRowsCapForTpWithEnv(256 * gib, 2, .{ .cache_rows = 512 << 10 }));
+
+    // Ledger integration: TP1 stays 1M; TP2 on 256 GiB (uncapped or 192 GiB ram_budget) gets 8M;
+    // TP2 with 128 GiB budget gets 4M; explicit --engram-cache-rows always overrides.
+    var cfg: model.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .host_total_mem_bytes = 256 * gib,
+    };
+    hy4_config.set(&cfg, c_bf16);
+
+    cfg.tp = .{ .rank = 0, .size = 1 };
+    try testing.expectEqual(@as(u64, 1 << 20), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c_bf16.engram, 1 << 20), hy4_ledger.engramCacheBytes(&cfg));
+
+    cfg.tp = .{ .rank = 0, .size = 2 };
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(hy4_config.engramCacheBytesWithCap(c_bf16.engram, 8 << 20), hy4_ledger.engramCacheBytes(&cfg));
+
+    // 192 GiB ram_budget on a 256 GiB studio keeps the 8M TP2 tier.
+    cfg.expert_memory_budget_tenths = 1920;
+    try testing.expectEqual(@as(u64, 8 << 20), hy4_ledger.engramCacheRows(&cfg));
+
+    // Tighter 128 GiB budget steps down to 4M; 40 GiB budget disables cache cleanly.
+    cfg.expert_memory_budget_tenths = 1280;
+    try testing.expectEqual(@as(u64, 4 << 20), hy4_ledger.engramCacheRows(&cfg));
+    cfg.expert_memory_budget_tenths = 400;
+    try testing.expectEqual(@as(u64, 0), hy4_ledger.engramCacheRows(&cfg));
+
+    // Explicit --engram-cache-rows overrides TP2 auto tier, and sym_i8_row bills 98 B/row accurately at 8M.
+    cfg.expert_memory_budget_tenths = 0;
+    hy4_config.set(&cfg, c_i8);
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(8 << 20, 98, 0), hy4_ledger.engramCacheBytes(&cfg));
+    cfg.overrides.engram_cache_rows = flag_value.EngramRows.parse("256K").?;
+    try testing.expectEqual(@as(u64, 256 << 10), hy4_ledger.engramCacheRows(&cfg));
+    try testing.expectEqual(4 * engram_store.RowCache.bytesFor(256 << 10, 98, 0), hy4_ledger.engramCacheBytes(&cfg));
+}
+
+test "hy4.1 horizontal fronts: HorizontalSpec metadata, HorizontalGridParams math, metallib resolve parity, and env gate" {
+    const msl = @import("msl.zig");
+    const hy4_metallib = @import("metallib.zig");
+    const hy4_row = @import("hy4_row.zig");
+    const custom = @import("../tensor/metallib_custom.zig");
+    const metal_compose = @import("../metal_compose.zig");
+
+    // 1. Comptime HorizontalSpec contracts for both fused decode fronts.
+    try testing.expectEqual(metal_compose.ExecUnit.simd, msl.horiz.gemv_spec.exec_unit);
+    try testing.expectEqual(@as(u16, 64), msl.horiz.gemv_spec.threads_per_tg);
+    try testing.expectEqual(@as(u32, 0), msl.horiz.gemv_spec.union_tg_bytes);
+    try testing.expectEqual(@as(u8, 6), msl.horiz.gemv_spec.total_buffers);
+    try testing.expectEqual(@as(u8, 5), msl.horiz.gemv_spec.params_slot);
+
+    try testing.expectEqual(metal_compose.ExecUnit.simd, msl.horiz.wide_spec.exec_unit);
+    try testing.expectEqual(@as(u16, 256), msl.horiz.wide_spec.threads_per_tg);
+    try testing.expectEqual(@as(u32, 512), msl.horiz.wide_spec.union_tg_bytes);
+    try testing.expectEqual(@as(u8, 6), msl.horiz.wide_spec.total_buffers);
+    try testing.expectEqual(@as(u8, 5), msl.horiz.wide_spec.params_slot);
+
+    const gemv_hdr = comptime msl.horiz.gemv_spec.mslHeader();
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "struct HorizontalGridParams") != null);
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "namespace hz_hy4_gemv_a__hy4_gemv_b") != null);
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "union TgUnion") != null);
+
+    const wide_hdr = comptime msl.horiz.wide_spec.mslHeader();
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "struct HorizontalGridParams") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "namespace hz_hy4_wide_a__hy4_wide_b") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "float tgp[8 * 4 * 4]") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "static_assert(sizeof(TgUnion) <= 512") != null);
+
+    // 2. HorizontalGridParams 32 B grid math across production Hy4.1-Flash shapes.
+    try testing.expectEqual(@as(usize, 32), @sizeOf(metal_compose.HorizontalGridParams));
+    const qa_kva = hy4_row.gemvHorizGrid(1024, 576, false);
+    try testing.expectEqual(@as(u32, 256), qa_kva.ax);
+    try testing.expectEqual(@as(u32, 144), qa_kva.bx);
+    try testing.expectEqual(@as(u32, 400), qa_kva.totalThreadgroups());
+    try testing.expectEqual(@as(u32, 0), qa_kva.b_first);
+
+    const gate_up = hy4_row.gemvHorizGrid(1536, 1536, true);
+    try testing.expectEqual(@as(u32, 384), gate_up.ax);
+    try testing.expectEqual(@as(u32, 384), gate_up.bx);
+    try testing.expectEqual(@as(u32, 768), gate_up.totalThreadgroups());
+    try testing.expectEqual(@as(u32, 1), gate_up.b_first);
+
+    const tk_hw = hy4_row.wideHorizGrid(128, 16, false);
+    try testing.expectEqual(@as(u32, 32), tk_hw.ax);
+    try testing.expectEqual(@as(u32, 4), tk_hw.bx);
+    try testing.expectEqual(@as(u32, 36), tk_hw.totalThreadgroups());
+
+    // 3. Row bucket selection + metallib_custom.resolveSpecs exact fnName & FC-slot parity.
+    for ([_]struct { r: c_int, rb: c_int }{
+        .{ .r = 1, .rb = 1 },
+        .{ .r = 2, .rb = 4 },
+        .{ .r = 4, .rb = 4 },
+        .{ .r = 5, .rb = 8 },
+        .{ .r = 8, .rb = 8 },
+    }) |tc| {
+        try testing.expectEqual(tc.rb, hy4_row.gemvHorizBucket(tc.r));
+        var resolved: custom.Resolved = .{};
+        const inputs = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const outs = [_]custom.Dtype{ .bfloat16, .bfloat16 };
+        const targs = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = tc.rb } },
+            .{ .name = "R", .value = .{ .int = tc.r } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &inputs, &outs, &targs, &resolved));
+        try testing.expectEqualStrings(hy4_row.gemvHorizFnName(tc.r), resolved.fnName());
+        try testing.expectEqual(@as(usize, 4), resolved.n_ints);
+        try testing.expectEqual(@as(i32, tc.r), resolved.ints[0].value);
+        try testing.expectEqual(@as(i32, @backingInt(custom.Dtype.float32)), resolved.ints[1].value);
+        try testing.expectEqual(@as(i32, @backingInt(custom.Dtype.bfloat16)), resolved.ints[2].value);
+        try testing.expectEqual(@as(i32, 3072), resolved.ints[3].value);
+    }
+
+    for ([_]struct { r: c_int, rb: c_int }{
+        .{ .r = 1, .rb = 1 },
+        .{ .r = 2, .rb = 4 },
+        .{ .r = 4, .rb = 4 },
+    }) |tc| {
+        try testing.expectEqual(tc.rb, hy4_row.wideHorizBucket(tc.r));
+        var resolved: custom.Resolved = .{};
+        const inputs = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const outs = [_]custom.Dtype{ .float32, .float32 };
+        const targs = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = tc.rb } },
+            .{ .name = "R", .value = .{ .int = tc.r } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &inputs, &outs, &targs, &resolved));
+        try testing.expectEqualStrings(hy4_row.wideHorizFnName(tc.r), resolved.fnName());
+        try testing.expectEqual(@as(usize, 2), resolved.n_ints);
+        try testing.expectEqual(@as(i32, tc.r), resolved.ints[0].value);
+        try testing.expectEqual(@as(i32, 3072), resolved.ints[1].value);
+    }
+
+    // 3b. fc_filter rejects invalid R (> RB, 0, > max) and non-aligned K.
+    {
+        var bad_res: custom.Resolved = .{};
+        const g_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const g_out = [_]custom.Dtype{ .bfloat16, .bfloat16 };
+        const bad_r_gt_rb = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_r_gt_rb, &bad_res));
+        const bad_k_gemv = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3076 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_k_gemv, &bad_res));
+
+        const w_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const w_out = [_]custom.Dtype{ .float32, .float32 };
+        const bad_r_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_r_wide, &bad_res));
+        const bad_k_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "K", .value = .{ .int = 3070 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_k_wide, &bad_res));
+    }
+
+    // 4. SUSHI_HY4_HORIZ_FRONT env gate (default ON; 0/false/off/no disables) + Cooler addRecipeEnv digest parity.
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const key: [*:0]const u8 = "SUSHI_HY4_HORIZ_FRONT";
+    const saved = if (std.c.getenv(key)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| testing.allocator.free(v);
+    defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+
+    _ = env.unsetenv(key);
+    try testing.expect(hy4_row.horizFrontOn());
+    try testing.expect(cooler_pipelines.hy4HorizFrontOn());
+    var d_def: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_def);
+    const h_def = d_def.hex();
+
+    _ = env.setenv(key, "1", 1);
+    try testing.expect(hy4_row.horizFrontOn());
+    try testing.expect(cooler_pipelines.hy4HorizFrontOn());
+    var d_on: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_on);
+    try testing.expectEqualStrings(&h_def, &d_on.hex());
+
+    _ = env.setenv(key, "0", 1);
+    try testing.expect(!hy4_row.horizFrontOn());
+    try testing.expect(!cooler_pipelines.hy4HorizFrontOn());
+    var d_off0: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_off0);
+    const h_off0 = d_off0.hex();
+    try testing.expect(!std.mem.eql(u8, &h_def, &h_off0));
+
+    for ([_][*:0]const u8{ "false", "FALSE", "off", "no" }) |off_val| {
+        _ = env.setenv(key, off_val, 1);
+        try testing.expect(!hy4_row.horizFrontOn());
+        try testing.expect(!cooler_pipelines.hy4HorizFrontOn());
+        var d_off: manifest.Digest = .{};
+        cooler_pipelines.addRecipeEnv(&d_off);
+        try testing.expectEqualStrings(&h_off0, &d_off.hex());
+    }
+}
+
+test "hy4.1 seats: parsePrefixCacheSeats and resolvedSeatCount gate decoupling on byte-budgeted RAM cache" {
+    const arch_config = @import("../arch/config.zig");
+    const max_seats = @import("../arch/prefix_controller.zig").max;
+
+    // 1. Env parser: unset/empty/invalid -> default 16; <=0 & negative overflow -> 0; positive overflow -> maxInt.
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats(null));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats(""));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("   \t "));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("abc"));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("-abc"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("0"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("-1"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("-999999999999999999999999999"));
+    try testing.expectEqual(@as(usize, 24), hy4_config.parsePrefixCacheSeats(" 24\t"));
+    try testing.expectEqual(std.math.maxInt(usize), hy4_config.parsePrefixCacheSeats("999999999999999999999999999"));
+
+    // 2. SSD-only (RAM off) and uncapped RAM (bytes == 0) never decouple past max_concurrent.
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash" };
+    try testing.expect(arch_config.decouplesLruSeats(&cfg));
+    try testing.expectEqual(@as(u32, 512), arch_config.interleaveChunk(&cfg));
+    cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .default };
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "32"));
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 0, .source = .flag };
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+
+    // 3. Byte-budgeted RAM (`--prefix-cache-mem > 0`): decouples on single-node multi-slot only.
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    try testing.expectEqual(@as(usize, 1), hy4_config.resolvedSeatCount(&cfg, 1, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, true, max_seats, null));
+    try testing.expectEqual(@as(usize, 16), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "0"));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "-5"));
+    try testing.expectEqual(@as(usize, 8), hy4_config.resolvedSeatCount(&cfg, 8, false, max_seats, "4"));
+    try testing.expectEqual(@as(usize, 20), hy4_config.resolvedSeatCount(&cfg, 20, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 24), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "24"));
+    try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999"));
+    try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999999999999999999999999999"));
+}

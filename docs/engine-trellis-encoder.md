@@ -58,12 +58,55 @@ steps per tile) with a 16-bit (or 18-bit) window state:
   host decoder weights.
 
 The host stores the winning branch in a `u16` because K5 has 1,024 choices. The predecessor is `cw >> kc` even
-when consecutive steps add more bits than the window holds. At W18, `n = 32..38` needs 16,384 states. One f16 cost row fills 32 KiB. Each lane reads its predecessors
-before the group overwrites that row. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
-Metal search with f32 scoring. For these rows, the CPU and GPU bound search targets to ±11 and
+when consecutive steps add more bits than the window holds. W18 v3 and the v2 rows at `n = 16..24` and `48..80` use the two-pass
+Metal search with f32 scoring by default. For these rows, the CPU and GPU bound search targets to ±11 and
 map NaN to zero. With decoded weights below four in magnitude, the worst path costs at most
 `256 × (11 + 4)² = 57,600` before rounding. This keeps a spike from saturating every f16 path.
 Reported reconstruction error still uses the original input.
+
+### Dense W18 search
+
+Bento builds one 1 MiB lookup table per W18 rate, table version and scoring mode on first use. Each of the
+262,144 entries holds the pair of half weights used for scoring. Four or eight tiles share each load.
+The search still evaluates every candidate in f32 and saves the same f16 path costs for traceback.
+This applies to explicit v3 and to v2 when it uses the dense W18 search. Batches below 48 full
+threadgroups keep the one-tile hash kernel. It also handles devices with too few lanes for the group.
+
+| `n` | Tiles | Threads | Cost rows |
+|---|---:|---:|---|
+| 32 to 46 | 4 | 1,024 | Read and write traceback scratch directly |
+| 48 to 54 | 4 | 512 | One row per tile in threadgroup memory |
+| 56 to 62 | 8 | 512 | One row per tile in threadgroup memory |
+| 64 to 80 | 8 | 256 | Two rows per tile in threadgroup memory |
+
+At K2, a single tile has 16,384 states. Even one row takes 32 KiB. Using the existing traceback
+buffer lets four tiles share a lookup. A device memory barrier makes the previous step visible before
+the next step reads it. For a single row in threadgroup memory, a barrier protects the reads before
+any lane overwrites a cost. The tile stride and padding follow the same plan through packing.
+
+### Optional W18 shortcuts
+
+For `pair1-w18-v3` at K2 through K5 and mixed-window `pair1-v2` at K3 through K5, Bento keeps
+the two-pass result unless you enable a shortcut. Both shortcuts can change the packed weights.
+The decoder and file format stay the same. Legacy rows keep their existing settings.
+
+* Set `SUSHI_ENCODER_PAIR1_WAVA=1` (32-pair default warm-up) or `8..64` for an explicit warm-up.
+  The wrap-around Viterbi algorithm scores candidates in FP32, stores FP16 path costs and retries
+  tiles that fail to close with a pinned pass. At `n = 48..80` (K3 through K5), W18 WAVA uses a
+  cached ~2 MiB circular 2D-grid sphere kernel (1 tile/TG, all-TG state, per-rate radius
+  `0.56..0.21`, every-step FP16 cost renormalization, and fast 128-step sphere scale probes)
+  unless `SUSHI_ENCODER_PAIR1_SPHERE=0` or a custom plan override is set. At `n = 32..46` (and
+  when sphere is off), dense W18 WAVA re-centers FP16 costs every 8 steps on the same lookup
+  table and batch thresholds as two-pass search. With `0` or a nondefault pin length, Bento skips WAVA.
+* Set `SUSHI_ENCODER_PAIR1_BEAM` to 16, 32, 64 or 128 to keep a limited set of paths. Beam
+  takes precedence over WAVA. `SUSHI_ENCODER_PAIR1_BEAM_COLD` overrides the width through K2.5.
+  At K3 and above, widths 16 and 32 share the dense lookup table. W18 keeps all 18 bits of each
+  codeword in a 32-bit traceback entry. Narrow beams can raise error
+  substantially. At high rates a wide beam can take longer than two passes.
+
+Both paths use the selected codebook and scoring mode. `SUSHI_ENCODER_PAIR1_FP16` only affects W16.
+
+### W16 search
 
 Below `n = 24`, a single row of 16,384 half costs fills 32 KiB of threadgroup memory. A barrier ensures every
 thread has read its predecessors before overwriting the row.
@@ -80,12 +123,16 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 | `40..46` | `4, 256, 256` (table) | `vw = 4` across 4 tiles |
 | `48..64` | `4, 128, 0` (hash) | Hash directly without table reads |
 
-**FP-WAVA, indirect fallback, and BP4:**
-- FP-WAVA records non-closing tiles and their pins in a lane-wide list (global IDs for dense chunks, local IDs for
-  sphere chunks). In the same command buffer, `pair1_prep_fb_indirect` caps dispatch to available scratch and
-  `pair1_fb128` recovers that prefix; the host drains any overflow in bounded batches. A failed wait or recovery fails
-  the search permanently. Env overrides: `SUSHI_ENCODER_PAIR1_INDIRECT_FB=0` (host recovery),
-  `SUSHI_ENCODER_PAIR1_LANES=1` (single WAVA lane).
+**FP-WAVA, sphere pruning, indirect fallback, and BP4:**
+- FP-WAVA defaults to a 32-pair warm-up (`defaultPairWavaWarm = 32`) on both W16 and W18, re-centering dense
+  FP16 costs every 8 steps (`((step + roll) & 7) == 0`). On W16 `n = 48..64` (`K = 3.0..4.0`), Polar 24×24
+  sphere pruning runs 4 tiles/TG with zero TG barriers and every-step cost renormalization (`n = 48..62`
+  pull-SOA with `M = 8/10/14` for `k = 6/7/8`; `n = 64` scatter with `K = 2048`), plus matching 128-step
+  fast scale probes. Non-closing tiles and their pins are recorded in a lane-wide list (global IDs for dense
+  chunks, local IDs for sphere chunks). In the same command buffer, `pair1_prep_fb_indirect` caps dispatch to
+  available scratch and `pair1_fb128` recovers that prefix; the host drains any overflow in bounded batches.
+  A failed wait or recovery fails the search permanently. Env overrides: `SUSHI_ENCODER_PAIR1_INDIRECT_FB=0`
+  (host recovery), `SUSHI_ENCODER_PAIR1_LANES=1` (single WAVA lane).
 - With `SUSHI_ENCODER_PAIR1_FP16=1`, W16 `n24` can store 4-bit parents (BP4) on 1024-thread groups (`0..7` =
   predecessor, `8` = dead hop routed to pinned recovery). W18 keeps wide traceback and FP32 scoring. Re-centering fences
   device writes before replacing the preceding row, and traceback waits on the last stored row.

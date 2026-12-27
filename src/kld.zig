@@ -322,8 +322,8 @@ pub const USAGE =
     \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
-    \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), and Mistral 5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
+    \\  --expert-pick-tolerance <n>  compare only, LOSSY (deprecated; prefer --expert-cache-bias): swap a missed streamed expert for a cached one within n (0..0.6)
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen 4, Mistral 5 (Nano/Flash), and Hy4.1 Flash: preset (off|verylow|low|medium|high|max|auto) or raw log-weight tolerance delta (0..2) at decode widths. Every active preset auto-calibrates per layer from router flip gaps (v4 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` starts at `medium` (0.70) and walks strictly inside [verylow (0.20), high (1.20)] from live decode hit rates
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
@@ -1540,6 +1540,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         return;
     }
     if (opts.ssd_budget_bytes > 0) log.warnYellow("warning: --ssd-budget-gb is an alias for --weight-budget-gb; prefer --weight-budget-gb");
+    if (opts.pick_tolerance > 0) log.warnYellow("warning: --expert-pick-tolerance is deprecated; prefer --expert-cache-bias <off|verylow|low|medium|high|max|auto|0..2>");
     if (loopComboRefusal(opts.loop)) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);
@@ -1786,6 +1787,8 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
     try testing.expectEqual(@as(f32, 0.3), routed.pick_tolerance);
     const biased = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "0.2" });
     try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .{ .raw = 0.2 }), biased.cache_bias);
+    const preset_verylow = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "verylow" });
+    try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .{ .preset = .verylow }), preset_verylow.cache_bias);
     const preset_biased = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "medium" });
     try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .{ .preset = .medium }), preset_biased.cache_bias);
     const omitted_bias = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" });

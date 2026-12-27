@@ -2400,22 +2400,30 @@ fn scatterAppend(jobs: []const Scatter, values: ?api.Arr) !void {
     const width: usize = @intCast(dt.shape[dt.ndim - 1]);
     const heads: usize = if (kv) @intCast(dt.shape[1]) else 1;
     const v = try core.ready(values orelse jobs[0].src);
-    var meta: [81]u32 = @splat(0);
-    meta[80] = @intCast(v.strides[v.ndim - 2]);
+    var meta: arch_msl.qstate.ScatterMetaParams = .{
+        .val_row_stride = @intCast(v.strides[v.ndim - 2]),
+    };
     for (jobs, 0..) |j, i| {
         const t = try core.ready(j.src);
         const d = try core.ready(j.dst);
         if (kv) _ = try core.ready(j.value);
-        meta[i * 10 ..][0..10].* = .{
-            @intCast(width),                 @intCast(j.at),                  @intCast(j.drop),       @intCast(t.shape[t.ndim - 2]),
-            @intCast(j.slot * t.strides[0]), @intCast(t.strides[t.ndim - 2]), @intCast(t.strides[1]), if (kv) @intCast(d.strides[1]) else 0,
-            @intCast(v.strides[0]),          @intCast(v.strides[1]),
+        meta.jobs[i] = .{
+            .width = @intCast(width),
+            .at = @intCast(j.at),
+            .drop = @intCast(j.drop),
+            .rows = @intCast(t.shape[t.ndim - 2]),
+            .src_slot_off = @intCast(j.slot * t.strides[0]),
+            .src_row_stride = @intCast(t.strides[t.ndim - 2]),
+            .src_head_stride = @intCast(t.strides[1]),
+            .dst_head_stride = if (kv) @intCast(d.strides[1]) else 0,
+            .val_slot_stride = @intCast(v.strides[0]),
+            .val_head_stride = @intCast(v.strides[1]),
         };
     }
     const pipeline = try api.kernel_mod.precompiledPipeline(scatter_spec);
     const p = try core.pass();
     p.pipeline(pipeline);
-    p.bytes(std.mem.asBytes(&meta), 0);
+    p.constant(meta, 0);
     core.bind(p, v, 1);
     for (0..8) |i| {
         const j = jobs[@min(i, jobs.len - 1)];

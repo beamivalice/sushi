@@ -1706,9 +1706,9 @@ test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resid
     }
 }
 
-/// The SSD namespace of a Mistral 5 load: includes `-cbias<hex>` whenever cache bias is active
+/// The SSD namespace of a Mistral 5 load: includes `-cbias3-*` whenever cache bias is active
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
-/// raw scalar, and each auto-calibrated bracket stay strictly isolated.
+/// raw scalar, every named preset (`verylow..max`), and `auto` stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
     const tp_size: u32 = if (tp.effSize() > 1)
         tp.effSize()
@@ -1809,4 +1809,42 @@ test "mistral5 prefix: diskLayoutKey preserves cacheLayoutNamespace prefix under
     const plain_key = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
     defer a.free(plain_key);
     try t.expectEqualStrings("mistral5-gdp-dsa-v3-tp2", plain_key);
+}
+
+test "mistral5 prefix: cbias3 diskLayoutKey isolates off, raw, presets, and auto" {
+    const t = std.testing;
+    const a = t.allocator;
+    const model_settings = @import("../model_settings.zig");
+    const saved_flag = model_settings.shared().expert_cache_bias_flag;
+    defer model_settings.shared().expert_cache_bias_flag = saved_flag;
+    const saved_pick = @import("../expert_plan_types.zig").shared().pick_tolerance;
+    defer @import("../expert_plan_types.zig").shared().pick_tolerance = saved_pick;
+    @import("../expert_plan_types.zig").shared().pick_tolerance = 0;
+
+    var cfg: @import("../model.zig").ModelConfig = .{
+        .model_type = "mistral5",
+        .expert_layout = .mxfp4_w12,
+    };
+    var dummy_xfm: trunk.Trunk = undefined;
+
+    model_settings.shared().expert_cache_bias_flag = .off;
+    try t.expectEqual(@as(?[]u8, null), try diskLayoutKey(a, &cfg, "", &dummy_xfm));
+
+    model_settings.shared().expert_cache_bias_flag = .{ .preset = .verylow };
+    const k_vlow = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
+    defer a.free(k_vlow);
+    try t.expect(std.mem.startsWith(u8, k_vlow, "mistral5-gdp-dsa-v3-cbias3-p1-"));
+
+    model_settings.shared().expert_cache_bias_flag = .{ .preset = .auto };
+    const k_auto = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
+    defer a.free(k_auto);
+    try t.expect(std.mem.startsWith(u8, k_auto, "mistral5-gdp-dsa-v3-cbias3-a"));
+
+    model_settings.shared().expert_cache_bias_flag = .{ .raw = 0.70 };
+    const k_raw = (try diskLayoutKey(a, &cfg, "", &dummy_xfm)).?;
+    defer a.free(k_raw);
+    try t.expect(std.mem.startsWith(u8, k_raw, "mistral5-gdp-dsa-v3-cbias3-r"));
+
+    try t.expect(!std.mem.eql(u8, k_vlow, k_auto));
+    try t.expect(!std.mem.eql(u8, k_auto, k_raw));
 }

@@ -1744,6 +1744,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
         .{ .name = "s_tg", .dtype = .uint16 },
         .{ .name = "s_tu", .dtype = .uint16 },
         .{ .name = "s_slots", .dtype = .uint32 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const fz_outs = [_]Dtype{ .float32, .float32, .float16, .float16 };
     const fz_args = [_]RuntimeTarg{
@@ -1760,13 +1761,6 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
         .{ .name = "S_NHW", .value = .{ .int = 64 } },
         .{ .name = "S_ROWS", .value = .{ .int = 4 } },
         .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 8 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 8 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 4 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 4 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 64 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 16 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
     };
     const fz_masks = parseClassRateMasks("64x64", CodecMeta.fromDecode(spec1_dec, true)).?;
     var fz_str: Resolved = .{};
@@ -1795,6 +1789,7 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
         .{ .name = "s_xu", .dtype = .float16 },
         .{ .name = "s_tg", .dtype = .uint16 },
         .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const fz_smat_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
     const fz_smat_args = [_]RuntimeTarg{
@@ -1816,13 +1811,6 @@ test "exl3 typed resolvers match legacy string-name resolution byte-for-byte wit
         .{ .name = "S_FOLD", .value = .{ .int = 0 } },
         .{ .name = "S_NHW", .value = .{ .int = 80 } },
         .{ .name = "S_UNR", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 144 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 48 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 18 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 8 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 144 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     var fz_smat_str: Resolved = .{};
     var fz_smat_typ: Resolved = .{};
@@ -2091,6 +2079,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         .{ .name = "s_tg", .dtype = .uint16 },
         .{ .name = "s_tu", .dtype = .uint16 },
         .{ .name = "s_slots", .dtype = .uint32 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const fz_outs = [_]Dtype{ .float32, .float32, .float16, .float16 };
     const fz_args = [_]RuntimeTarg{
@@ -2106,13 +2095,6 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         .{ .name = "S_NHW", .value = .{ .int = 64 } },
         .{ .name = "S_ROWS", .value = .{ .int = 4 } },
         .{ .name = "S_SHARED_ROWS", .value = .{ .int = 4 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 72 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 32 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 144 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 9216 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 288 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     const fz_masks = ClassRateMasks{
         .g = rateBit(&common.served_scalar_rates, 64).?,
@@ -2248,6 +2230,7 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
             .{ .name = "s_xu", .dtype = .float16 },
             .{ .name = "s_tg", .dtype = .uint16 },
             .{ .name = "s_tu", .dtype = .uint16 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
         };
         const fz_smat_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
         const fz_smat_args = [_]RuntimeTarg{
@@ -2268,13 +2251,6 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
             .{ .name = "S_FOLD", .value = .{ .int = 0 } },
             .{ .name = "S_NHW", .value = .{ .int = 80 } },
             .{ .name = "S_UNR", .value = .{ .int = 2 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 144 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 48 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 18 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 8 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 144 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .smat, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
@@ -2304,13 +2280,6 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
             .{ .name = "S_UNR", .value = .{ .int = 2 } },
             .{ .name = "S_R32", .value = .{ .int = 1 } },
             .{ .name = "S_SW", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 144 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 48 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 18 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 8 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 144 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .snax, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
@@ -2346,6 +2315,7 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
         .{ .name = "s_xu", .dtype = .float16 },
         .{ .name = "s_tg", .dtype = .uint16 },
         .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const pair_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
     const down_in = [_]RuntimeInput{
@@ -2356,6 +2326,7 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
         .{ .name = "s_x", .dtype = .float16 },
         .{ .name = "s_trellis", .dtype = .uint16 },
         .{ .name = "s_svh", .dtype = .float16 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const down_outs = [_]Dtype{ .float16, .float32 };
 
@@ -2384,13 +2355,6 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
         .{ .name = "S_UNR", .value = .{ .int = 2 } },
         .{ .name = "S_R32", .value = .{ .int = 1 } },
         .{ .name = "S_SW", .value = .{ .int = 1 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 72 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 6 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 18 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 864 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 144 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     var res: Resolved = .{};
     try t.expect(resolve("sushi_trellis_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_args, &res));
@@ -2430,13 +2394,6 @@ test "metallib_trellis: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_
         .{ .name = "S_UNR", .value = .{ .int = 2 } },
         .{ .name = "S_R32", .value = .{ .int = 1 } },
         .{ .name = "S_SW", .value = .{ .int = 1 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 160 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 6 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 40 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 960 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 160 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     try t.expect(resolve("sushi_trellis_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_args, &res));
     const d_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ d_g0_args;

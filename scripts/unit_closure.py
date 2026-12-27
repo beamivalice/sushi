@@ -56,7 +56,10 @@ COMMON_LEAVES = (
     "src/transient_peak.zig",
     "src/uncached_read.zig",
     "src/folder_identity.zig",
+    "src/metal_abi.zig",
+    "src/metal_compose.zig",
     "src/metal_minify.zig",
+    "src/macro_prefill_math.zig",
     "src/trellis_spec.zig",
     "src/engine_digest_abi.zig",
     "src/version_abi.zig",
@@ -72,6 +75,11 @@ COMMON_LEAVES = (
     "src/tensor_types.zig",
     "src/metal_types.zig",
     "src/kv_offload/types.zig",
+    "src/expert_bias/preset.zig",
+    "src/expert_bias/math.zig",
+    "src/expert_bias/contract.zig",
+    "src/expert_bias/bias_auto.zig",
+    "src/expert_bias/controller.zig",
 )
 
 ALL_ARCH_FOLDERS = ("qwen4", "dsv41", "mistral5", "hy4flash")
@@ -526,6 +534,7 @@ QWEN4_FORWARD_FILES = {
     "src/qwen4/qwen4_mtp.zig",
     "src/qwen4/qwen4_mtp_batch.zig",
     "src/qwen4/qwen4_hc.zig",
+    "src/qwen4/qwen4_macro.zig",
     "src/qwen4/qwen4_hc_pick.zig",
     "src/qwen4/qwen4_gdn.zig",
     "src/qwen4/gdn_decode.zig",
@@ -1221,14 +1230,14 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "max_files": 76,
-        "target_note": "<= 76 files (zero-host MSL + kernel_contracts + trellis/sources)",
+        "max_files": 78,
+        "target_note": "<= 78 files (zero-host MSL + metal_abi + metal_compose + kernel_contracts + trellis/sources)",
     },
     "metallib_resolve": {
         "root": "src/metallib_resolve_unit.zig",
         "allow": _allow_metallib_resolve,
-        "max_files": 85,
-        "target_note": "<= 85 files (zero-host metallib resolver unit)",
+        "max_files": 86,
+        "target_note": "<= 86 files (zero-host metallib resolver unit)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",

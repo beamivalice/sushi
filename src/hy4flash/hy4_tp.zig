@@ -12,8 +12,9 @@ pub const Config = model_mod.ModelConfig;
 pub const OwnConfig = hy4_config.Config;
 pub const bucket0_bytes: usize = 16384;
 
-/// Per-rank Hy4.1-Flash TP shard geometry (128-element Hadamard grain sharding for 3-matrix SwiGLU MoEs
-/// & dense layer 0, plus MLA head sharding across sparse 32-head and sliding 64-head layers).
+/// Per-rank Hy4.1-Flash TP shard geometry (128-element Hadamard grain sharding for dense layer 0 & shared
+/// experts, MLA head sharding across sparse 32-head and sliding 64-head layers, and expert-ID sharding
+/// across the 512 routed MoE experts).
 pub const ShardSpec = struct {
     world: tp.TpWorld,
     rank: u32,
@@ -27,6 +28,8 @@ pub const ShardSpec = struct {
     moe_grain_lo: u32,
     moe_grain_hi: u32,
     moe_k_offset: tp.KGrainOffset,
+    expert_lo: u32,
+    expert_hi: u32,
 
     pub fn localSparseHeads(self: ShardSpec) u32 {
         return self.sparse_heads_hi - self.sparse_heads_lo;
@@ -43,6 +46,27 @@ pub const ShardSpec = struct {
     pub fn localMoeInter(self: ShardSpec) u32 {
         return (self.moe_grain_hi - self.moe_grain_lo) * 128;
     }
+
+    pub fn localExperts(self: ShardSpec) u32 {
+        return self.expert_hi - self.expert_lo;
+    }
+
+    pub fn toForwardShard(self: ShardSpec) @import("hy4_forward_types.zig").TpShard {
+        return .{
+            .rank = self.rank,
+            .size = self.world.ranks(),
+            .sparse_heads_lo = self.sparse_heads_lo,
+            .sparse_heads_hi = self.sparse_heads_hi,
+            .sliding_heads_lo = self.sliding_heads_lo,
+            .sliding_heads_hi = self.sliding_heads_hi,
+            .dense_grain_lo = self.dense_grain_lo,
+            .dense_grain_hi = self.dense_grain_hi,
+            .moe_grain_lo = self.moe_grain_lo,
+            .moe_grain_hi = self.moe_grain_hi,
+            .expert_lo = self.expert_lo,
+            .expert_hi = self.expert_hi,
+        };
+    }
 };
 
 /// Validates Hy4.1-Flash TP geometry and derives the per-rank `ShardSpec` across TP2/TP4/TP8.
@@ -53,12 +77,17 @@ pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
     if (c.sliding_heads == 0 or c.sliding_heads % size != 0) return error.SushiTpGeometry;
     if (c.moe_inter == 0 or c.moe_inter % 128 != 0) return error.SushiTpGeometry;
     if (c.dense_layers > 0 and (c.dense_inter == 0 or c.dense_inter % 128 != 0)) return error.SushiTpGeometry;
+    if (c.dense_layers < c.layers and (c.experts == 0 or c.experts % size != 0)) return error.SushiTpGeometry;
 
     const sparse_r = try tp.grainRange(c.sparse_heads, rank, size);
     const sliding_r = try tp.grainRange(c.sliding_heads, rank, size);
     const moe_r = try tp.grainRange(c.moe_inter / 128, rank, size);
     const dense_r = if (c.dense_layers > 0)
         try tp.grainRange(c.dense_inter / 128, rank, size)
+    else
+        tp.slice_plan.GrainRange{ .lo = 0, .hi = 0 };
+    const expert_r = if (c.dense_layers < c.layers)
+        try tp.grainRange(c.experts, rank, size)
     else
         tp.slice_plan.GrainRange{ .lo = 0, .hi = 0 };
 
@@ -77,7 +106,26 @@ pub fn shardForOwn(c: *const OwnConfig, rank: u32, size: u32) !ShardSpec {
         .moe_grain_lo = moe_r.lo,
         .moe_grain_hi = moe_r.hi,
         .moe_k_offset = tp.KGrainOffset.checkedFromElements(moe_k_lo) catch return error.SushiTpGeometry,
+        .expert_lo = expert_r.lo,
+        .expert_hi = expert_r.hi,
     };
+}
+
+/// Resolves effective TP `(rank, size)` via CLI overrides, `MLX_RANK`/`MLX_WORLD_SIZE`, and `--ibv-devices`.
+pub fn resolvedRankSize(config: *const Config) !tp.slice_plan.RankSize {
+    return tp.slice_plan.resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices);
+}
+
+/// Non-failable `resolvedRankSize` for pure-host classification and digest sites (defaults to single-rank on error).
+pub fn resolvedRankSizeOrSingle(config: *const Config) tp.slice_plan.RankSize {
+    return resolvedRankSize(config) catch .{ .rank = 0, .size = 1 };
+}
+
+/// Returns this rank's `ShardSpec` when TP is active (`size > 1`), or `null` for TP1.
+pub fn activeShard(c: *const OwnConfig, config: *const Config) !?ShardSpec {
+    const rs = try resolvedRankSize(config);
+    if (rs.size <= 1) return null;
+    return try shardForOwn(c, rs.rank, rs.size);
 }
 
 /// Validates and constructs Hy4.1-Flash's model-agnostic per-rank `TpShardSpec` (`tp_shard_spec` vtable hook).
@@ -93,7 +141,7 @@ pub fn tpShardSpec(config: *const Config, rank: u32, size: u32) !?tp.TpShardSpec
         .size = world,
         .wire = wire,
         .attn_heads = .{ .lo = sh.sparse_heads_lo, .hi = sh.sparse_heads_hi, .total = c.sparse_heads },
-        .moe_sharding = .{ .inter_grain = .{ .grain_elements = 128, .codec = codecOf(config) } },
+        .moe_sharding = .{ .expert_id = .{ .expert_alignment = 1, .codec = codecOf(config) } },
         .drafter_locality = TpModelSpec.drafter_locality,
         .head_locality = TpModelSpec.head_locality,
         .vocab = tp.ShardRange.full(c.vocab),
@@ -218,11 +266,15 @@ pub noinline fn tpConfigDigest(self: *const Config, h: *std.crypto.hash.sha2.Sha
     envelope_hash.hashStruct(h, payload);
 }
 
+/// Calibrated resident Hy4.1-Flash STQ TP1 grouped cost policy (shared with `hy4_sched.zig`):
+/// aligns `row_ms` (`1.35 ms/row`) with measured M5U within-verify marginal scaling (`1.25-1.45 ms/row`,
+/// matching `verifyCurve`) so `GroupCost` wide observations isolate only the true kernel step into
+/// `cliff_ms` rather than dumping slope mismatch into a fake `T=16` cliff wall.
 pub const default_group_cost_policy: tp.contract.CostPolicy = .{
     .resident = .{
-        .base_ms = 20.0,
-        .row_ms = 0.7,
-        .draft_ms = 3.2,
+        .base_ms = 14.5,
+        .row_ms = 1.35,
+        .draft_ms = 2.7,
         .cliff_rows = 16,
         .outlier_cap_mult = 1.5,
         .plain_row_drift = 0.08,
@@ -232,7 +284,7 @@ pub const default_group_cost_policy: tp.contract.CostPolicy = .{
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
-    .stale_plain_rounds = 16,
+    .stale_plain_rounds = 8,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
 };
 
@@ -249,8 +301,9 @@ pub fn codecOf(config: *const Config) tp.CodecKind {
 }
 
 /// Exhaustive Hy4.1-Flash solo latency priors over `CodecKind × (G17 / SIMD) × TpWorld`.
-/// DFly2.1 drafter & LM head are `.rank0_local`, so `draft_ms` stays invariant across `tp_world`
-/// while `plain_ms` / `step_ms` scale down cleanly with TP.
+/// DFly2.1 drafter & LM head are `.rank0_local`: TP1 preserves the calibrated solo baseline
+/// (`draft_ms = 1.7`), while TP2+ carries the live 2x80c `insight spec` calibration (`draft_ms = 2.15`,
+/// invariant across distributed worlds) as `plain_ms` / `step_ms` scale down with TP.
 pub fn soloCostPriorsForWorld(
     codec: tp.CodecKind,
     has_g17: bool,
@@ -266,13 +319,14 @@ pub fn soloCostPriorsForWorld(
     return switch (codec) {
         .stq_trellis, .stq_pair1 => switch (tp_world) {
             .tp1 => .{ .plain_ms = 13.3, .step_ms = 1.60, .draft_ms = 1.7 },
-            .tp2 => .{ .plain_ms = 8.6, .step_ms = 0.95, .draft_ms = 1.7 },
-            .tp4, .tp8 => .{ .plain_ms = 6.2, .step_ms = 0.58, .draft_ms = 1.7 },
+            // Calibrated against live 2x80c Hy4.1-Flash STQ TP2 `insight spec` trace.
+            .tp2 => .{ .plain_ms = 13.29, .step_ms = 1.565, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .plain_ms = 9.5, .step_ms = 1.05, .draft_ms = 2.15 },
         },
         .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
             .tp1 => .{ .plain_ms = 15.5, .step_ms = 1.90, .draft_ms = 1.7 },
-            .tp2 => .{ .plain_ms = 10.0, .step_ms = 1.15, .draft_ms = 1.7 },
-            .tp4, .tp8 => .{ .plain_ms = 7.1, .step_ms = 0.70, .draft_ms = 1.7 },
+            .tp2 => .{ .plain_ms = 14.8, .step_ms = 1.75, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .plain_ms = 10.6, .step_ms = 1.18, .draft_ms = 2.15 },
         },
     };
 }
@@ -297,16 +351,23 @@ pub fn specProfileForDevice(
         p.resident.draft_ms = 4.2;
         break :blk p;
     } else blk: {
-        const base_row: struct { base_ms: f64, row_ms: f64 } = switch (tp_world) {
-            .tp1 => .{ .base_ms = 20.0, .row_ms = 0.70 },
-            .tp2 => .{ .base_ms = 12.8, .row_ms = 0.45 },
-            .tp4, .tp8 => .{ .base_ms = 9.2, .row_ms = 0.30 },
+        // TP2 resident priors align with live 2x80c Hy4.1-Flash STQ TP2 measurements:
+        // c=4 plain=16.1ms (plainAt(4)=16.0ms), draft=2.15ms (<0.20*plainAt(4)),
+        // within-verify marginal slope ~1.05 ms/row (matching TP2 VerifyCurve.marginalSlope).
+        const resident_timing: struct { base_ms: f64, row_ms: f64, draft_ms: f64 } = switch (tp_world) {
+            .tp1 => .{
+                .base_ms = default_group_cost_policy.resident.base_ms,
+                .row_ms = default_group_cost_policy.resident.row_ms,
+                .draft_ms = default_group_cost_policy.resident.draft_ms,
+            },
+            .tp2 => .{ .base_ms = 11.8, .row_ms = 1.05, .draft_ms = 2.15 },
+            .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 0.80, .draft_ms = 2.15 },
         };
         break :blk .{
             .resident = .{
-                .base_ms = base_row.base_ms,
-                .row_ms = base_row.row_ms,
-                .draft_ms = 3.2,
+                .base_ms = resident_timing.base_ms,
+                .row_ms = resident_timing.row_ms,
+                .draft_ms = resident_timing.draft_ms,
                 .cliff_rows = 16,
                 .cliff_rows_2 = 32,
                 .rdma_zero_credit_max_rows = rdma_max_rows,
@@ -318,7 +379,7 @@ pub fn specProfileForDevice(
             .plain_row_drift = default_group_cost_policy.plain_row_drift,
             .require_measured_plain = true,
             .guard_sparse_verify = true,
-            .stale_plain_rounds = 16,
+            .stale_plain_rounds = default_group_cost_policy.stale_plain_rounds,
             .row_alpha = default_group_cost_policy.row_alpha,
         };
     };
@@ -340,7 +401,7 @@ pub fn specProfile(config: *const Config, tp_world: tp.TpWorld) tp.TpSpecDescrip
 pub const TpModelSpec = struct {
     pub const arch_name: []const u8 = "hy4flash";
     pub const moe_sharding: tp.contract.MoeSharding = .{
-        .inter_grain = .{ .grain_elements = 128, .codec = .stq_trellis },
+        .expert_id = .{ .expert_alignment = 1, .codec = .stq_trellis },
     };
     pub const drafter_locality: tp.contract.Locality = .rank0_local;
     pub const head_locality: tp.contract.Locality = .rank0_local;
@@ -391,8 +452,8 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
     try t.expectEqual(tp.Locality.rank0_local, tp_arch_token.head_locality);
     try t.expect(tp_arch_token.spec_capable);
     switch (tp_arch_token.moe_sharding) {
-        .inter_grain => |g| {
-            try t.expectEqual(@as(u32, 128), g.grain_elements);
+        .expert_id => |g| {
+            try t.expectEqual(@as(u32, 1), g.expert_alignment);
             try t.expectEqual(tp.CodecKind.stq_trellis, g.codec);
         },
         else => return error.TestUnexpectedResult,
@@ -436,14 +497,28 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
         try t.expect(d2.solo_priors.plain_ms > d4.solo_priors.plain_ms);
         try t.expect(d1.solo_priors.step_ms > d2.solo_priors.step_ms);
         try t.expect(d2.solo_priors.step_ms > d4.solo_priors.step_ms);
-        try t.expectEqual(d1.solo_priors.draft_ms, d2.solo_priors.draft_ms);
         try t.expectEqual(d2.solo_priors.draft_ms, d4.solo_priors.draft_ms);
         try t.expect(d1.cost_policy.resident.base_ms > d2.cost_policy.resident.base_ms);
         try t.expect(d2.cost_policy.resident.base_ms > d4.cost_policy.resident.base_ms);
+        try t.expect(d1.cost_policy.resident.row_ms > d2.cost_policy.resident.row_ms);
+        try t.expect(d2.cost_policy.resident.row_ms > d4.cost_policy.resident.row_ms);
+        try t.expectEqual(default_group_cost_policy.resident.base_ms, d1.cost_policy.resident.base_ms);
+        try t.expectEqual(default_group_cost_policy.resident.row_ms, d1.cost_policy.resident.row_ms);
+        try t.expectEqual(default_group_cost_policy.resident.draft_ms, d1.cost_policy.resident.draft_ms);
+        try t.expectApproxEqAbs(@as(f64, 14.5), d1.cost_policy.resident.base_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.35), d1.cost_policy.resident.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 2.7), d1.cost_policy.resident.draft_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 11.8), d2.cost_policy.resident.base_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 1.05), d2.cost_policy.resident.row_ms, 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 2.15), d2.cost_policy.resident.draft_ms, 1e-9);
         if (lc.want_codec == .stq_trellis) {
             try t.expectApproxEqAbs(@as(f32, 13.3), d1.solo_priors.plain_ms, 1e-6);
             try t.expectApproxEqAbs(@as(f32, 1.6), d1.solo_priors.step_ms, 1e-6);
             try t.expectApproxEqAbs(@as(f32, 1.7), d1.solo_priors.draft_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 13.29), d2.solo_priors.plain_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 1.565), d2.solo_priors.step_ms, 1e-6);
+            try t.expectApproxEqAbs(@as(f32, 2.15), d2.solo_priors.draft_ms, 1e-6);
+            try t.expect(d2.solo_priors.draft_ms < 0.20 * d2.solo_priors.plain_ms);
         }
     }
 
@@ -460,12 +535,68 @@ test "hy4 TpModelSpec comptime contract, WireGeometry Bucket 0, and specProfile 
     }
 }
 
-test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
+test "hy4 TP2 calibrated cost policy prevents fake T=16 cliff inflation and stays below short-draft clamp" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const group_policy = @import("../group_spec_policy.zig");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+
+    const mc = try releaseModelConfig();
+    const tp2_policy = TpModelSpec.specProfile(&mc, .tp2).cost_policy;
+    var cal = group_policy.GroupCost.forLoad(tp2_policy, true);
+    var stale_pol = tp2_policy;
+    stale_pol.resident.row_ms = 0.45;
+    var stale = group_policy.GroupCost.forLoad(stale_pol, true);
+
+    // Cold-start TP2 draft_ms stays below the 0.20 * plainAt(4) short-draft clamp threshold.
+    try t.expect(!cal.allowShortDraftClamp(4));
+    try t.expectApproxEqAbs(@as(f64, 16.0), cal.plainAt(4), 1e-9);
+
+    // Under live 2x80c TP2 c=8 timings (plain=23.2ms, verify(24)=36.5ms, draft=3.0ms),
+    // calibrated row_ms=1.05 isolates only the true ~2ms kernel step instead of >7ms fake cliff.
+    cal.observePlain(8, 23.2);
+    stale.observePlain(8, 23.2);
+    for (0..6) |_| {
+        cal.observeVerify(8, 24, 36.5, 0.2, 3.0);
+        stale.observeVerify(8, 24, 36.5, 0.2, 3.0);
+    }
+    try t.expect(cal.cliff_ms < 3.5);
+    try t.expect(stale.cliff_ms > 7.0);
+    try t.expect(cal.cliff_ms + 4.0 < stale.cliff_ms);
+
+    // Predraft profitability and piecewise allocator accept live 66.3% TP2 acceptance and abort <20% acceptance.
+    const max_d: [8]usize = @splat(5);
+    const priors_66: [8]f32 = @splat(0.663);
+    const priors_15: [8]f32 = @splat(0.15);
+    const priors_19: [8]f32 = @splat(0.19);
+    try t.expect(group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_66, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+    try t.expect(!group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_15, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+    try t.expect(!group_policy.predraftBatchProfitable(&cal, 8, 64, &priors_19, &max_d, group_policy.GroupSchedState.predraft_draft_margin));
+
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+    const p66 = [_]f32{ 0.663, 0.663, 0.663 };
+    const p15 = [_]f32{ 0.15, 0.15, 0.15 };
+    const p19 = [_]f32{ 0.19, 0.19, 0.19 };
+    const probs_66: [8][]const f32 = @splat(&p66);
+    const probs_15: [8][]const f32 = @splat(&p15);
+    const probs_19: [8][]const f32 = @splat(&p19);
+    var out: [8]usize = undefined;
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_66, &out);
+    for (out) |w| try t.expect(w >= 2);
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_15, &out);
+    try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
+    group_policy.allocateGroupWidthsPiecewise(&cal, 8, 32, &mins, &maxs, &probs_19, &out);
+    try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
+}
+
+test "hy4 MoeSharding expert_id shard geometry across TP2/TP4 and codec_slice KGrainOffset" {
     const t = std.testing;
     const mc = try releaseModelConfig();
     const c = hy4_config.ofPtr(&mc).?;
 
-    // TP2: 12 MoE grains (1536 el) -> 6 grains/rank (768 el); 108 dense grains (13824 el) -> 54/rank (6912 el).
+    // TP2: 256 experts/rank, 16 sparse / 32 sliding heads, 6 shared grains (768 el), 54 dense grains (6912 el).
     const s0 = try shardForOwn(c, 0, 2);
     const s1 = try shardForOwn(c, 1, 2);
     try t.expectEqual(@as(u32, 16), s0.localSparseHeads());
@@ -479,31 +610,45 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     try t.expectEqual(@as(u32, 0), s0.moe_k_offset.grains());
     try t.expectEqual(@as(u32, 6), s1.moe_k_offset.grains());
     try t.expectEqual(@as(u64, 768), s1.moe_k_offset.elements());
+    try t.expectEqual(@as(u32, 0), s0.expert_lo);
+    try t.expectEqual(@as(u32, 256), s0.expert_hi);
+    try t.expectEqual(@as(u32, 256), s0.localExperts());
+    try t.expectEqual(@as(u32, 256), s1.expert_lo);
+    try t.expectEqual(@as(u32, 512), s1.expert_hi);
+    try t.expectEqual(@as(u32, 256), s1.localExperts());
 
-    // TP4: 12 MoE grains -> 3 grains/rank (384 el); 108 dense grains -> 27/rank (3456 el); 32 sparse -> 8/rank; 64 sliding -> 16/rank.
+    // TP4: 128 experts/rank, 8 sparse / 16 sliding heads, 3 shared grains (384 el), 27 dense grains (3456 el).
     var total_moe: u32 = 0;
     var total_dense: u32 = 0;
     var total_sparse: u32 = 0;
     var total_sliding: u32 = 0;
+    var total_experts: u32 = 0;
     for (0..4) |r| {
         const s = try shardForOwn(c, @intCast(r), 4);
         try t.expectEqual(@as(u32, @intCast(r * 3)), s.moe_k_offset.grains());
         try t.expectEqual(@as(u32, @intCast(r * 27)), s.dense_k_offset.grains());
+        try t.expectEqual(@as(u32, @intCast(r * 128)), s.expert_lo);
+        try t.expectEqual(@as(u32, @intCast((r + 1) * 128)), s.expert_hi);
         total_moe += s.localMoeInter();
         total_dense += s.localDenseInter();
         total_sparse += s.localSparseHeads();
         total_sliding += s.localSlidingHeads();
+        total_experts += s.localExperts();
         const sp = (try tpShardSpec(&mc, @intCast(r), 4)).?;
         try sp.validateWithToken(tp_arch_token);
         try t.expectEqual(tp.TpWorld.tp4, sp.size);
         try t.expectEqual(@as(u32, @intCast(r)), sp.rank);
         try t.expectEqual(r == 0, sp.drafterActiveOnRank());
         try t.expect(!sp.headShardActive());
+        const er = try sp.expertRange(c.experts);
+        try t.expectEqual(s.expert_lo, er.lo);
+        try t.expectEqual(s.expert_hi, er.hi);
     }
     try t.expectEqual(@as(u32, 1536), total_moe);
     try t.expectEqual(@as(u32, 13824), total_dense);
     try t.expectEqual(@as(u32, 32), total_sparse);
     try t.expectEqual(@as(u32, 64), total_sliding);
+    try t.expectEqual(@as(u32, 512), total_experts);
     try t.expectEqual(@as(?tp.TpShardSpec, null), try tpShardSpec(&mc, 0, 1));
 
     var mc_tp = mc;
@@ -514,9 +659,10 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     try sp_tp.validateWithToken(tp_arch_token);
     try expectError(error.SushiTpUnsupportedArch, mc_tp.tpSlicePlan());
     const geom = try mc_tp.checkedExpertGeometry();
-    try t.expectEqual(@as(u16, @intCast(c.experts)), geom.experts);
-    try t.expectEqual(@as(u32, 768), geom.intermediate);
-    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, .{ .lo = 6, .hi = 12, .grains = 12 }), geom.tp_moe_slice);
+    try t.expectEqual(@as(u16, 256), geom.experts);
+    try t.expectEqual(@as(u32, c.moe_inter), geom.intermediate);
+    try t.expectEqual(@as(?@import("../expert_quant.zig").TpMoeSlice, null), geom.tp_moe_slice);
+    try t.expectEqual(@as(?@import("../expert_geometry.zig").TpExpertRange, .{ .lo = 256, .hi = 512, .total = 512 }), geom.tp_expert_range);
 
     // codec_slice descriptors validate exact byte shapes and typed KGrainOffset for rank 1 MoE/dense down_proj.
     const bf16_moe = try describeWeightSlice(.bf16, .k_cols, c.dim, c.moe_inter, s1.moe_grain_lo, s1.moe_grain_hi);
@@ -537,6 +683,9 @@ test "hy4 MoeSharding inter_grain shard geometry across TP2/TP4 and codec_slice 
     var bad_heads = c.*;
     bad_heads.sparse_heads = 30;
     try expectError(error.SushiTpGeometry, shardForOwn(&bad_heads, 0, 4));
+    var bad_exp = c.*;
+    bad_exp.experts = 510;
+    try expectError(error.SushiTpGeometry, shardForOwn(&bad_exp, 0, 4));
 }
 
 test "hy4 tpConfigDigest determinism, field sensitivity, and tail canonicalization" {
@@ -613,7 +762,10 @@ test "hy4 FollowerContract dispatches warm, prefill, verify, forward_rows, drop_
     defer follower.deinit();
 
     const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    // `stop_on_warm == true` is the `followUntilWarmDone` completion sentinel and must not re-run warmup.
     try fc.on_warm(fc.ctx, true);
+    try t.expectEqual(@as(usize, 0), mock.warm_n);
+    try fc.on_warm(fc.ctx, false);
     try t.expectEqual(@as(usize, 1), mock.warm_n);
 
     try fc.on_prefill(fc.ctx, (tp.Header{ .rows = 4, .pos = 0 }).withReqId(7), &.{ 1, 2, 3, 4 }, null);
@@ -641,4 +793,142 @@ test "hy4 FollowerContract dispatches warm, prefill, verify, forward_rows, drop_
 
     try expectError(error.SushiTpInvalidPayload, fc.on_prefill(fc.ctx, (tp.Header{ .rows = 3 }).withReqId(1), &.{1}, null));
     try expectError(error.SushiTpInvalidPayload, fc.on_forward_rows(fc.ctx, .{}, &.{}));
+}
+
+test "hy4 CoolerFollower batched run_rows and single-slot verify begin_group/finish_group lifecycle" {
+    const t = std.testing;
+    const Mock = struct {
+        rows_calls: usize = 0,
+        rows_segs: usize = 0,
+        rows_total_tokens: usize = 0,
+        begin_n: usize = 0,
+        finish_n: usize = 0,
+        last_accepted: u32 = 0,
+        drop_group_n: usize = 0,
+        tokens_n: usize = 0,
+
+        fn warmup(_: *anyopaque) !void {}
+        fn reset(_: *anyopaque) !void {}
+        fn runTokens(raw: *anyopaque, _: u64, ids: []const u32, _: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.tokens_n += ids.len;
+        }
+        fn verifyTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32) !void {
+            try beginGroup(raw, rid, ids);
+            try runTokens(raw, rid, ids, pos);
+        }
+        fn runRows(raw: *anyopaque, segs: []const tp.ForwardRowSeg) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.rows_calls += 1;
+            m.rows_segs += segs.len;
+            for (segs) |sg| m.rows_total_tokens += sg.ids.len;
+        }
+        fn beginGroup(raw: *anyopaque, _: u64, _: []const u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.begin_n += 1;
+        }
+        fn finishGroup(raw: *anyopaque, _: u64, accepted: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.finish_n += 1;
+            m.last_accepted = accepted;
+        }
+        fn dropGroup(raw: *anyopaque, _: u64) void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.drop_group_n += 1;
+        }
+        fn dropReq(_: *anyopaque, _: u64) void {}
+    };
+
+    var mock: Mock = .{};
+    var follower: Hy4Follower = .{
+        .gpa = t.allocator,
+        .ctx = @ptrCast(&mock),
+        .ops = .{
+            .warmup = Mock.warmup,
+            .reset_cache = Mock.reset,
+            .run_tokens = Mock.runTokens,
+            .verify_tokens = Mock.verifyTokens,
+            .run_rows = Mock.runRows,
+            .drop_req = Mock.dropReq,
+            .begin_group = Mock.beginGroup,
+            .finish_group = Mock.finishGroup,
+            .drop_group = Mock.dropGroup,
+        },
+    };
+    defer follower.deinit();
+
+    const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    // 2 concurrent segments in ONE forward_rows RPC must invoke run_rows ONCE (single collective batch).
+    const r1 = tp.packU64(101);
+    const r2 = tp.packU64(202);
+    try fc.on_forward_rows(fc.ctx, .{}, &.{ 2, r1[0], r1[1], 1, 42, r2[0], r2[1], 2, 7, 8 });
+    try t.expectEqual(@as(usize, 1), mock.rows_calls);
+    try t.expectEqual(@as(usize, 2), mock.rows_segs);
+    try t.expectEqual(@as(usize, 3), mock.rows_total_tokens);
+    try t.expectEqual(@as(usize, 0), mock.tokens_n);
+    try t.expectEqual(@as(?u32, 1), follower.active_reqs.get(101));
+    try t.expectEqual(@as(?u32, 2), follower.active_reqs.get(202));
+
+    // Single-slot verify invokes begin_group before run_tokens, then on_end invokes finish_group and advances pos.
+    try fc.on_verify(fc.ctx, (tp.Header{ .rows = 4, .pos = 1 }).withReqId(101), 101, &.{ 10, 11, 12, 13 });
+    try t.expectEqual(@as(usize, 1), mock.begin_n);
+    try t.expectEqual(@as(usize, 4), mock.tokens_n);
+    try t.expectEqual(@as(?u32, 5), follower.active_reqs.get(101));
+    try fc.on_end.?(fc.ctx, 101, 2);
+    try t.expectEqual(@as(usize, 1), mock.finish_n);
+    try t.expectEqual(@as(u32, 2), mock.last_accepted);
+    try t.expectEqual(@as(?u32, 4), follower.active_reqs.get(101)); // mark_pos(1) + 1 + accepted(2) == 4
+}
+
+test "hy4 CoolerFollower forwards prefill reserve_tokens across chunked prefills and resets cleanly" {
+    const t = std.testing;
+    const Rec = struct { rid: u64, pos: u32, rows: usize, reserve_tokens: u32 };
+    const Mock = struct {
+        prefills: [4]Rec = undefined,
+        prefill_n: usize = 0,
+        run_tokens_n: usize = 0,
+
+        fn warmup(_: *anyopaque) !void {}
+        fn reset(_: *anyopaque) !void {}
+        fn runTokens(raw: *anyopaque, _: u64, ids: []const u32, _: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.run_tokens_n += ids.len;
+        }
+        fn prefillTokens(raw: *anyopaque, rid: u64, ids: []const u32, pos: u32, reserve_tokens: u32) !void {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.prefills[m.prefill_n] = .{ .rid = rid, .pos = pos, .rows = ids.len, .reserve_tokens = reserve_tokens };
+            m.prefill_n += 1;
+        }
+        fn dropReq(_: *anyopaque, _: u64) void {}
+    };
+
+    var mock: Mock = .{};
+    var follower: Hy4Follower = .{
+        .gpa = t.allocator,
+        .ctx = @ptrCast(&mock),
+        .ops = .{
+            .warmup = Mock.warmup,
+            .reset_cache = Mock.reset,
+            .run_tokens = Mock.runTokens,
+            .prefill_tokens = Mock.prefillTokens,
+            .drop_req = Mock.dropReq,
+        },
+    };
+    defer follower.deinit();
+
+    const fc = tp.FollowerContract.from(Hy4Follower, &follower);
+    const h0 = (tp.Header{ .rows = 4, .flags = tp.rpc.prefill_flag_reset }).withReqId(55).withPrefillReserveTokens(16384);
+    try fc.on_prefill(fc.ctx, h0, &.{ 1, 2, 3, 4 }, null);
+    const h1 = (tp.Header{ .rows = 4, .flags = 0 }).withReqId(55).withPrefillReserveTokens(16384);
+    try fc.on_prefill(fc.ctx, h1, &.{ 5, 6, 7, 8 }, null);
+    // Cold reset on same rid restarts pos at 0 with new reserve_tokens.
+    const h2 = (tp.Header{ .rows = 2, .flags = tp.rpc.prefill_flag_reset }).withReqId(55).withPrefillReserveTokens(4096);
+    try fc.on_prefill(fc.ctx, h2, &.{ 9, 10 }, null);
+
+    try t.expectEqual(@as(usize, 3), mock.prefill_n);
+    try t.expectEqual(@as(usize, 0), mock.run_tokens_n);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 0, .rows = 4, .reserve_tokens = 16384 }, mock.prefills[0]);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 4, .rows = 4, .reserve_tokens = 16384 }, mock.prefills[1]);
+    try t.expectEqual(Rec{ .rid = 55, .pos = 0, .rows = 2, .reserve_tokens = 4096 }, mock.prefills[2]);
+    try t.expectEqual(@as(?u32, 2), follower.active_reqs.get(55));
 }

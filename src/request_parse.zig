@@ -268,6 +268,8 @@ fn parseWholeNumberString(s: []const u8) ?i64 {
     return @intCast(value);
 }
 
+pub const utf8Prefix = log.utf8Prefix;
+
 pub fn fieldFault(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch "a request field has an invalid value";
 }
@@ -278,7 +280,7 @@ pub fn responsesToolChoiceShape(buf: []u8, tc: std.json.Value) ?[]const u8 {
         .string => |s| {
             const ok = std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "required");
             if (ok) return null;
-            return fieldFault(buf, "'tool_choice' must be auto, none, required or a function object; got \"{s}\"", .{s[0..@min(s.len, 32)]});
+            return fieldFault(buf, "'tool_choice' must be auto, none, required or a function object; got \"{s}\"", .{log.utf8Prefix(s, 32)});
         },
         .object => |o| return functionChoiceFault(o),
         else => return "'tool_choice' must be auto, none, required or a function object",
@@ -484,9 +486,9 @@ fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_o
     const holder = if (nested_ok) functionHolder(tool) else tool;
     const name = holder.get("name") orelse return fieldFault(buf, "'{s}' has no function name", .{path});
     if (name != .string or name.string.len == 0) return fieldFault(buf, "'{s}' needs a function name that is a non-empty string", .{path});
-    if (!toolNameCarriable(name.string)) return fieldFault(buf, "'{s}' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ path, name.string[0..@min(name.string.len, 64)] });
+    if (!toolNameCarriable(name.string)) return fieldFault(buf, "'{s}' names the function \"{s}\", which the model cannot call: a name holds no whitespace, quote or angle bracket and is at most 128 bytes", .{ path, log.utf8Prefix(name.string, 64) });
     const gop = seen.getOrPutAssumeCapacity(name.string);
-    if (gop.found_existing) return fieldFault(buf, "'{s}' repeats the function name \"{s}\"", .{ path, name.string[0..@min(name.string.len, 64)] });
+    if (gop.found_existing) return fieldFault(buf, "'{s}' repeats the function name \"{s}\"", .{ path, log.utf8Prefix(name.string, 64) });
     for ([_][]const u8{ "parameters", "input_schema" }) |pk| {
         const p = holder.get(pk) orelse continue;
         if (p != .object and p != .null) return fieldFault(buf, "'{s}.{s}' must be a JSON schema object", .{ path, pk });
@@ -499,14 +501,14 @@ fn functionFault(buf: []u8, path: []const u8, tool: std.json.ObjectMap, nested_o
 fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, seen: *std.StringHashMap(void)) ?[]const u8 {
     const name = ns.get("name") orelse return fieldFault(buf, "'tools[{d}].name' is required: a namespace tool is named", .{i});
     if (name != .string or name.string.len == 0) return fieldFault(buf, "'tools[{d}].name' must be a non-empty string", .{i});
-    const members = ns.get("tools") orelse return fieldFault(buf, "'tools[{d}].tools' is required: the namespace \"{s}\" holds an array of function tools", .{ i, name.string[0..@min(name.string.len, 64)] });
-    if (members != .array or members.array.items.len == 0) return fieldFault(buf, "'tools[{d}].tools' must be a non-empty array of function tools (the namespace \"{s}\")", .{ i, name.string[0..@min(name.string.len, 64)] });
+    const members = ns.get("tools") orelse return fieldFault(buf, "'tools[{d}].tools' is required: the namespace \"{s}\" holds an array of function tools", .{ i, log.utf8Prefix(name.string, 64) });
+    if (members != .array or members.array.items.len == 0) return fieldFault(buf, "'tools[{d}].tools' must be a non-empty array of function tools (the namespace \"{s}\")", .{ i, log.utf8Prefix(name.string, 64) });
     for (members.array.items, 0..) |m, j| {
         var path_buf: [48]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "tools[{d}].tools[{d}]", .{ i, j }) catch "tools";
         if (m != .object) return fieldFault(buf, "'{s}' must be an object", .{path});
         const t = toolType(m.object) orelse return fieldFault(buf, "'{s}.type' must be \"function\": a namespace serves function tools only", .{path});
-        if (!std.mem.eql(u8, t, "function")) return fieldFault(buf, "'{s}' is a \"{s}\" tool: a namespace serves function tools only", .{ path, t[0..@min(t.len, 64)] });
+        if (!std.mem.eql(u8, t, "function")) return fieldFault(buf, "'{s}' is a \"{s}\" tool: a namespace serves function tools only", .{ path, log.utf8Prefix(t, 64) });
         if (functionFault(buf, path, m.object, false, seen)) |why| return why;
     }
     return null;
@@ -515,7 +517,7 @@ fn namespaceFault(buf: []u8, i: usize, ns: std.json.ObjectMap, seen: *std.String
 /// A Responses tool this server does not run, as a message naming it. A hosted web search is the one a client can
 /// switch off, so its message says how for Codex.
 fn hostedToolFault(buf: []u8, i: usize, t: []const u8) []const u8 {
-    const shown = t[0..@min(t.len, 64)];
+    const shown = log.utf8Prefix(t, 64);
     if (std.mem.startsWith(u8, t, "web_search")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server runs no hosted web search; turn it off in the client (Codex: web_search = \"disabled\" in config.toml)", .{ i, shown });
     return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves function tools, and namespaces of function tools, only", .{ i, shown });
 }
@@ -572,7 +574,7 @@ pub fn toolsFault(buf: []u8, tools: std.json.Value, shape: ToolsShape) ?[]const 
             // server can hand a model, and it runs none of them: only a custom tool is served.
             .messages => {
                 if (t != .string) return fieldFault(buf, "'tools[{d}].type' must be a string", .{i});
-                if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, t.string[0..@min(t.string.len, 64)] });
+                if (!std.mem.eql(u8, t.string, "custom")) return fieldFault(buf, "'tools[{d}]' is a \"{s}\" tool: this server serves custom tools only (a name, a description and an input_schema)", .{ i, log.utf8Prefix(t.string, 64) });
             },
         };
         if (functionFault(buf, path, tool.object, true, &seen)) |why| return why;

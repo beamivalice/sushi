@@ -259,7 +259,7 @@ pub const ReplyStream = struct {
 
         log.debug("  checking {d} bytes of streamed text for tool calls\n", .{self.text_buf.items.len});
         if (log.isDebug() and self.text_buf.items.len > 0) {
-            log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ self.text_buf.items.len, self.text_buf.items[0..@min(self.text_buf.items.len, 4000)] });
+            log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ self.text_buf.items.len, log.utf8Prefix(self.text_buf.items, 4000) });
             if (std.c.getenv("SUSHI_RAW_DUMP_FILE")) |dump_path| {
                 reply_mod.appendRawToolDump(std.mem.span(dump_path), self.cfg.tools_json, self.text_buf.items);
             }

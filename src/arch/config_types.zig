@@ -77,6 +77,15 @@ pub const Facts = struct {
     interleave_chunk: u32 = 0,
     /// Under tensor parallelism, only rank 0 loads the vision tower and broadcasts projected vision rows.
     tp_vision_rank0_only: bool = false,
+    tp_vision_unsupported: bool = false,
+    tp_prefix_cache_unsupported: bool = false,
+    /// Architecture enforces a per-layer `trimFreeAbove` working-set cap inside wide prefill
+    /// forwards (`chunk_rows >= 64`), allowing `PrefillJob` to skip the narrow inter-chunk
+    /// off-ledger pool wipe between consecutive wide chunks.
+    trims_pool_per_layer_wide: bool = false,
+    /// When RAM prefix retention is byte-budgeted (`--prefix-cache-mem > 0`) on single-node
+    /// multi-slot loads, decouple the LRU parked-seat pool size from `max_concurrent`.
+    decouples_lru_seats: bool = false,
 };
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major.
@@ -132,7 +141,6 @@ pub const ExpertStreamTraits = struct {
     tile_major: bool = false,
     stq_experts: bool = false,
     cache_bias: bool = false,
-    cache_bias_auto: bool = false,
     resident_only: bool = false,
 };
 

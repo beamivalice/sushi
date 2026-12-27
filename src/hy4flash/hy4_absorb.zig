@@ -235,11 +235,11 @@ fn joinedNaxEnabled() bool {
 }
 
 fn useJoinedNax(g: Geometry, rows: c_int) bool {
-    return rows >= 12 and joinedNaxEnabled() and naxAvailable(g);
+    return rows > max_rows and joinedNaxEnabled() and naxAvailable(g);
 }
 
 fn useNax(g: Geometry, rows: c_int) bool {
-    return rows >= 32 and naxAvailable(g);
+    return rows >= 16 and naxAvailable(g);
 }
 
 fn naxAvailable(g: Geometry) bool {
@@ -271,6 +271,20 @@ fn wideKernel(comptime kind: SgKind, nax: bool) !api.Kernel {
         .v_gated => getKernel(slot, "sushi_hy4_absorb_v_nax_gated", &.{ "kvb", "u", "gate", "row0" }, nax_msl.gated, nax_msl.gated_header, false),
         .v_prepared_into => getKernel(slot, "sushi_hy4_absorb_v_nax_prepared_into", &.{ "kvb", "u", "gate", "suh", "row0" }, nax_msl.prepared, nax_msl.gated_header, false),
     };
+}
+
+fn naxGroupX(kind: SgKind, g: Geometry, rows: c_int) c_int {
+    const cols = if (kind == .q) g.latent else g.v;
+    const tile: c_int = if (kind == .v_gated) nax_msl.gated_rows else nax_msl.tile_rows;
+    const tiles = @divTrunc(rows - 1, tile) + 1;
+    // Narrow BN=64 (2 SGs/TG) doubles TG parallelism on small-R verify & TP2 (16/32 heads)
+    // while keeping v_gated epilogue single-pass in 8 KiB TG SRAM.
+    const narrow = switch (kind) {
+        .v_gated => rows <= nax_msl.gated_rows,
+        .q, .v => rows <= nax_msl.tile_rows and @divExact(cols, 128) * tiles * g.heads < 160,
+        .v_prepared_into => false,
+    };
+    return if (narrow) 64 else 128;
 }
 
 fn buildSg(k: SgKey) !kcfg.Config {
@@ -324,7 +338,7 @@ fn buildSg(k: SgKey) !kcfg.Config {
         const tiles = @divTrunc(k.rows - 1, tile) + 1;
         // Flatten heads into Y for row-major queries so the shader can select the store stride without another FC.
         cfg.grid = if (k.row_major) .{ cols, tiles * g.heads, 1 } else .{ cols, tiles, g.heads };
-        cfg.group = .{ 128, 1, 1 };
+        cfg.group = .{ naxGroupX(k.kind, g, k.rows), 1, 1 };
     }
     return cfg;
 }
@@ -695,9 +709,9 @@ test "hy4 absorb: multi-row queryLatentRows (strided transposed input) and multi
     const g: Geometry = .{ .heads = 64, .nope = 192, .v = 256, .latent = 512 };
     const qk = g.nope + 64;
     const max_t: c_int = 16;
-    try testing.expect(!useJoinedNax(g, 11));
-    try testing.expectEqual(nax_absorb_on and joinedNaxEnabled() and nax_gate.verifyQmmNaxAvailable(), useJoinedNax(g, 12));
-    const ts = [_]c_int{ 4, 8, 12, 16 };
+    try testing.expect(!useJoinedNax(g, 8));
+    try testing.expectEqual(nax_absorb_on and joinedNaxEnabled() and nax_gate.verifyQmmNaxAvailable(), useJoinedNax(g, 9));
+    const ts = [_]c_int{ 4, 8, 9, 12, 16 };
     var prng = std.Random.DefaultPrng.init(0x51a7);
     const rnd = prng.random();
     const w_bits = try randomBf16(gpa, rnd, @intCast(g.heads * (g.nope + g.v) * g.latent));
@@ -800,8 +814,9 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
     const gpa = testing.allocator;
 
     const head_groups = [_]struct { heads: c_int, ts: []const c_int }{
-        .{ .heads = 64, .ts = &.{ 12, 61 } },
-        .{ .heads = 32, .ts = &.{128} },
+        .{ .heads = 64, .ts = &.{ 12, 16, 61 } },
+        .{ .heads = 32, .ts = &.{ 16, 128 } },
+        .{ .heads = 16, .ts = &.{ 16, 61 } },
     };
     for (head_groups, 0..) |hg, hi| {
         const g: Geometry = .{ .heads = hg.heads, .nope = 192, .v = 256, .latent = 512 };
@@ -873,7 +888,7 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
             try expectSameBytesNoEval(dst_got, dst_want);
             try expectSameBytesNoEval(prep_got, prep_want);
 
-            if ((t == 61 or t == 128) and nax_gate.verifyQmmNaxAvailable()) {
+            if ((t == 16 or t == 61 or t == 128) and nax_gate.verifyQmmNaxAvailable()) {
                 nax_absorb_on = true;
                 defer nax_absorb_on = false;
                 try testing.expect(useNax(g, t));
@@ -898,4 +913,35 @@ test "hy4 absorb wide SG: queryLatentWideSg, valueOutWideSg, valueOutWideSgGated
             }
         }
     }
+}
+
+test "hy4 absorb NAX dispatch: narrow BN=64 grid doubles TGs on verify & TP2 16/32 heads and lowers joined/wide thresholds" {
+    const g64: Geometry = .{ .heads = 64, .nope = 192, .v = 256, .latent = 512 };
+    const g32: Geometry = .{ .heads = 32, .nope = 192, .v = 256, .latent = 512 };
+    const g16: Geometry = .{ .heads = 16, .nope = 192, .v = 256, .latent = 512 };
+
+    // v_gated: BN=64 (group_x=64, 4 TGs/head) for R <= 32 across TP1 & TP2, BN=128 (group_x=128) for prefill R > 32.
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.v_gated, g64, 9));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.v_gated, g64, 32));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.v_gated, g32, 16));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.v_gated, g16, 16));
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.v_gated, g64, 33));
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.v_gated, g16, 64));
+
+    // q: BN=128 when H=64 already gives 256 TGs; BN=64 when H <= 32 (TP1 sparse / TP2 sliding & sparse) & R <= 64.
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.q, g64, 16));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.q, g32, 16));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.q, g16, 16));
+    try testing.expectEqual(@as(c_int, 64), naxGroupX(.q, g16, 64));
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.q, g32, 65));
+
+    // v_prepared_into always requires 128-wide Hadamard (4 SGs).
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.v_prepared_into, g16, 16));
+    try testing.expectEqual(@as(c_int, 128), naxGroupX(.v_prepared_into, g64, 64));
+
+    // Joined NAX activates at R > max_rows (9..11 avoid 2x GEMV weight reads); wide NAX activates at R >= 16.
+    try testing.expect(!useJoinedNax(g64, max_rows));
+    try testing.expect(!useNax(g64, 15));
+    try testing.expectEqual(naxAvailable(g16) and joinedNaxEnabled(), useJoinedNax(g16, max_rows + 1));
+    try testing.expectEqual(naxAvailable(g16), useNax(g16, 16));
 }

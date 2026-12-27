@@ -129,9 +129,23 @@ pub fn fetchRemoteConfig(arena: Allocator, io: std.Io, repo: []const u8) ?[]cons
     };
 }
 
+const BodyResult = union(enum) { ok: []const u8, unauthorized, failed };
+
 fn getBody(arena: Allocator, io: std.Io, url: []const u8) ?[]const u8 {
     const token = resolveHfToken(arena, io, HfEnv.fromProcess()) catch null;
-    return getBodyWithToken(arena, io, url, token);
+    return getBodyWithFallback(arena, io, url, token);
+}
+
+fn getBodyWithFallback(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) ?[]const u8 {
+    return switch (getBodyWithTokenResult(arena, io, url, token)) {
+        .ok => |body| body,
+        // If an expired/invalid HF token gets HTTP 401, retry once anonymously so public pack checks still succeed.
+        .unauthorized => if (token != null) switch (getBodyWithTokenResult(arena, io, url, null)) {
+            .ok => |body| body,
+            else => null,
+        } else null,
+        .failed => null,
+    };
 }
 
 fn defaultPortForScheme(scheme: []const u8) ?u16 {
@@ -153,16 +167,23 @@ fn sameOrigin(a: std.Uri, b: std.Uri) bool {
 }
 
 fn getBodyWithToken(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) ?[]const u8 {
-    const origin_uri = std.Uri.parse(url) catch return null;
-    if (defaultPortForScheme(origin_uri.scheme) == null) return null;
-    const bearer = if (token) |t| std.fmt.allocPrint(arena, "Bearer {s}", .{t}) catch return null else null;
+    return switch (getBodyWithTokenResult(arena, io, url, token)) {
+        .ok => |body| body,
+        .unauthorized, .failed => null,
+    };
+}
+
+fn getBodyWithTokenResult(arena: Allocator, io: std.Io, url: []const u8, token: ?[]const u8) BodyResult {
+    const origin_uri = std.Uri.parse(url) catch return .failed;
+    if (defaultPortForScheme(origin_uri.scheme) == null) return .failed;
+    const bearer = if (token) |t| std.fmt.allocPrint(arena, "Bearer {s}", .{t}) catch return .failed else null;
     var client: std.http.Client = .{ .allocator = arena, .io = io };
     defer client.deinit();
     var cur_url: []const u8 = url;
     var hops: usize = 0;
     while (true) {
-        const cur_uri = std.Uri.parse(cur_url) catch return null;
-        if (defaultPortForScheme(cur_uri.scheme) == null) return null;
+        const cur_uri = std.Uri.parse(cur_url) catch return .failed;
+        if (defaultPortForScheme(cur_uri.scheme) == null) return .failed;
         const send_auth = bearer != null and sameOrigin(origin_uri, cur_uri);
         var req = client.request(.GET, cur_uri, .{
             .keep_alive = false,
@@ -172,24 +193,25 @@ fn getBodyWithToken(arena: Allocator, io: std.Io, url: []const u8, token: ?[]con
                 .accept_encoding = .{ .override = "identity" },
                 .authorization = if (send_auth) .{ .override = bearer.? } else .omit,
             },
-        }) catch return null;
+        }) catch return .failed;
         defer req.deinit();
-        req.sendBodiless() catch return null;
+        req.sendBodiless() catch return .failed;
         var head_buf: [8 * 1024]u8 = undefined;
-        var response = req.receiveHead(&head_buf) catch return null;
+        var response = req.receiveHead(&head_buf) catch return .failed;
         if (response.head.status.class() == .redirect) {
-            if (hops >= 5) return null;
-            const loc = response.head.location orelse return null;
-            cur_url = (http_head.resolveUrl(arena, cur_url, loc) catch return null) orelse return null;
+            if (hops >= 5) return .failed;
+            const loc = response.head.location orelse return .failed;
+            cur_url = (http_head.resolveUrl(arena, cur_url, loc) catch return .failed) orelse return .failed;
             hops += 1;
             continue;
         }
-        if (response.head.status != .ok) return null;
+        if (response.head.status == .unauthorized and send_auth) return .unauthorized;
+        if (response.head.status != .ok) return .failed;
         var transfer_buf: [64]u8 = undefined;
         const reader = response.reader(&transfer_buf);
         var body = std.ArrayList(u8).empty;
-        reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return null;
-        return body.items;
+        reader.appendRemaining(arena, &body, .limited(4 * 1024 * 1024)) catch return .failed;
+        return .{ .ok = body.items };
     }
 }
 
@@ -991,4 +1013,87 @@ test "pack update: due, remoteRevision, and watch sleep handle extreme i64 times
     try testing.expectEqualStrings("2.5", cached_near_max.revision.?);
     try testing.expectEqual(day_s - 100, cached_near_max.wait_s);
     try testing.expectEqual(@as(usize, 2), test_fetches);
+}
+
+test "issue #1601: pack update retries anonymously when HF token gets HTTP 401 on a public repo" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = testing.io;
+
+    const srv_addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    var server = try srv_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const Stub = struct {
+        s: *std.Io.net.Server,
+        io_ctx: std.Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        hits: std.atomic.Value(u32) = .init(0),
+        anon_hits: std.atomic.Value(u32) = .init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var stream = self.s.accept(self.io_ctx) catch break;
+                defer stream.close(self.io_ctx);
+                if (self.stop.load(.acquire)) break;
+                var rbuf: [2048]u8 = undefined;
+                var reader = stream.reader(self.io_ctx, &rbuf);
+                var req_buf: [2048]u8 = undefined;
+                var len: usize = 0;
+                while (len < req_buf.len) {
+                    const line = reader.interface.takeDelimiter('\n') catch break orelse break;
+                    const take = @min(line.len, req_buf.len - len);
+                    @memcpy(req_buf[len..][0..take], line[0..take]);
+                    len += take;
+                    if (line.len == 0 or (line.len == 1 and line[0] == '\r')) break;
+                }
+                if (len == 0) continue;
+                _ = self.hits.fetchAdd(1, .monotonic);
+                const req = req_buf[0..len];
+                const has_auth = std.mem.indexOf(u8, req, "Bearer expired-tok") != null;
+                const has_any_auth = std.mem.indexOf(u8, req, "Authorization:") != null or
+                    std.mem.indexOf(u8, req, "authorization:") != null;
+                if (!has_any_auth) _ = self.anon_hits.fetchAdd(1, .monotonic);
+                const resp: []const u8 = if (std.mem.indexOf(u8, req, "/redir-start") != null)
+                    "HTTP/1.1 302 Found\r\nLocation: /beamster/Pub/resolve/main/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (has_auth)
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else if (std.mem.indexOf(u8, req, "/beamster/Priv/") != null)
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"pack_revision\":{\"id\":1}}";
+                var wbuf: [256]u8 = undefined;
+                var writer = stream.writer(self.io_ctx, &wbuf);
+                writer.interface.writeAll(resp) catch {};
+                writer.interface.flush() catch {};
+            }
+        }
+    };
+
+    var stub: Stub = .{ .s = &server, .io_ctx = io };
+    const th = try std.Thread.spawn(.{}, Stub.run, .{&stub});
+    defer {
+        stub.stop.store(true, .release);
+        const wake = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
+        if (std.Io.net.IpAddress.connect(&wake, io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        th.join();
+    }
+
+    // 1. Direct 401 with expired token -> automatic anonymous retry succeeds on public repo without Authorization header.
+    const pub_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Pub/resolve/main/config.json", .{port});
+    const got_pub = getBodyWithFallback(a, io, pub_url, "expired-tok") orelse return error.TestExpectedBody;
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":1}}", got_pub);
+    try testing.expectEqual(@as(u32, 2), stub.hits.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), stub.anon_hits.load(.monotonic));
+
+    // 2. Same-origin 302 -> 401 with expired token -> automatic anonymous retry succeeds.
+    const redir_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-start", .{port});
+    const got_redir = getBodyWithFallback(a, io, redir_url, "expired-tok") orelse return error.TestExpectedBody;
+    try testing.expectEqualStrings("{\"pack_revision\":{\"id\":1}}", got_redir);
+
+    // 3. Private repo (401 auth -> 403 anon) returns null cleanly.
+    const priv_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/beamster/Priv/resolve/main/config.json", .{port});
+    try testing.expectEqual(@as(?[]const u8, null), getBodyWithFallback(a, io, priv_url, "expired-tok"));
 }

@@ -234,6 +234,7 @@ An EXL3-class pack is benched only for a PR or release item about it. Deferred w
 - **Function-constant-first:** numeric/mode knobs (rates, dims, rows, flags) are `fc_int`/`fc_bool`; `.ct_*` only for
   buffer/dtype signatures, `constexpr` tile/MPP descriptors or threadgroup capacity buckets
   ([engine-kernels](docs/engine-kernels.md)).
+- Every streamed MoE arch with `cache_bias` binds `ExpertBiasSpec` (`src/expert_bias/`), uses `CacheBiasScale.unified` (`off|verylow|low|medium|high|max|auto`, `delta in [0, 2.0]`, `auto` strictly in `[verylow, high]`), v4 calibration, and `-cbias3-` prefix isolation ([flags](docs/flags.md)).
 - The engine reads only aggregate machine load and its own I/O timings, states them only in a visible log line, and
   never names another program ([server-lifecycle](docs/server-lifecycle.md)).
 

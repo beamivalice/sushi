@@ -9,6 +9,7 @@ const msl = if (custom.is_codegen) @import("msl.zig") else struct {};
 const hy4_attn = if (custom.is_codegen) msl.attn else struct {};
 const hy4_hc = if (custom.is_codegen) msl.hc else struct {};
 const hy4_row = if (custom.is_codegen) msl.row else struct {};
+const hy4_horiz = if (custom.is_codegen) msl.horiz else struct {};
 const hy4_norm = if (custom.is_codegen) msl.norm else struct {};
 const hy4_rope = if (custom.is_codegen) msl.rope else struct {};
 const hy4_absorb = if (custom.is_codegen) msl.absorb else struct {};
@@ -34,6 +35,66 @@ const bool_f32: []const Dtype = &.{ .bool_, .float32 };
 const map_dts: []const Dtype = &.{ .int32, .uint32, .float32, .bfloat16 };
 
 const hcMixFcFilter = kernel_contracts.HcMixNorm.identityMixFcFilterFn(custom.RuntimeTarg);
+
+fn gemvHorizFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const rb = findIntTarg(targs, "RB") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return r >= 1 and r <= rb and r <= 8 and k > 0 and @rem(k, 128) == 0;
+}
+
+fn wideHorizFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const rb = findIntTarg(targs, "RB") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return r >= 1 and r <= rb and r <= 4 and k > 0 and @rem(k, 4) == 0;
+}
+
+pub const gemv_horiz_spec: KernelSpec = .{
+    .name = "sushi_hy4_gemv_horiz",
+    .header = if (custom.is_codegen) hy4_horiz.gemv_spec.mslHeader() else "",
+    .source = if (custom.is_codegen) hy4_horiz.gemv_source else "",
+    .inputs = &.{
+        .{ .name = "w_a", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "w_b", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "x", .ty = .{ .param = "XT" } },
+        .{ .name = "hgrid_raw", .ty = .{ .fixed = .uint32 } },
+    },
+    .outputs = &.{
+        .{ .name = "out_a", .ty = .{ .param = "OT" } },
+        .{ .name = "out_b", .ty = .{ .param = "OT" } },
+    },
+    .params = &.{
+        .{ .name = "RB", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
+        .{ .name = "R", .kind = .fc_int },
+        .{ .name = "XT", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+        .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+        .{ .name = "K", .kind = .fc_int },
+    },
+    .fc_filter = gemvHorizFcFilter,
+};
+
+pub const wide_horiz_spec: KernelSpec = .{
+    .name = "sushi_hy4_row_horiz_wide",
+    .header = if (custom.is_codegen) hy4_horiz.wide_spec.mslHeader() else "",
+    .source = if (custom.is_codegen) hy4_horiz.wide_source else "",
+    .inputs = &.{
+        .{ .name = "w_a", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "w_b", .ty = .{ .fixed = .bfloat16 } },
+        .{ .name = "x", .ty = .{ .fixed = .float32 } },
+        .{ .name = "hgrid_raw", .ty = .{ .fixed = .uint32 } },
+    },
+    .outputs = &.{
+        .{ .name = "out_a", .ty = .{ .fixed = .float32 } },
+        .{ .name = "out_b", .ty = .{ .fixed = .float32 } },
+    },
+    .params = &.{
+        .{ .name = "RB", .kind = .ct_int, .ints = &.{ 1, 4 } },
+        .{ .name = "R", .kind = .fc_int },
+        .{ .name = "K", .kind = .fc_int },
+    },
+    .fc_filter = wideHorizFcFilter,
+};
 
 fn idxSlot(n: []const u8) InputSlot {
     return .{ .name = n, .ty = .{ .fixed = .uint32 }, .allow_i32_as_u32 = true };
@@ -594,6 +655,10 @@ const base_specs: []const KernelSpec = &.{
             .{ .name = "N", .kind = .fc_int },
         },
     },
+
+    // ── hy4_row horizontal fronts (metal_compose.HorizontalSpec + HorizontalGridParams) ──
+    gemv_horiz_spec,
+    wide_horiz_spec,
 
     // ── hy4_norm ────────────────────────────────────────────────────────────────
     .{

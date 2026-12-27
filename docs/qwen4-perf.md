@@ -59,6 +59,29 @@ Per 4096-row chunk (ms; profiled with per-block sync, ~10% overhead over unprofi
   compilation (695 tok/s on the cold 4k window). Warming `SPEC_WARM_PREFILL_ROWS = 64` rows during spec warmup lifted
   the cold 4k window from 695 → 1,467 tok/s (TTFT 5.97 → 3.05 s) with zero output change.
 
+<a id="non-nax-simdmat-64"></a>
+### Non-NAX 64-row simdmat prefill windows
+
+- On a non-NAX GPU (`!gemmNaxOn()`), f16 prefill GEMMs of an `out_dim % 64 == 0` bank build 64-row sorted
+  windows and run the precompiled `WIN=64` `k4_gemm_simdmat` variant (`GEMM_SIMDMAT_WINDOW_MAX_ROWS`,
+  `prefillGemmWindowRows`), halving the weight-decode passes per column block. Qwen4-35B-A3B STQ-2.25bpw,
+  M4 10-core / 16 GB, 7753-token prompt: prefill 405.6 -> 421.3 and 414.5 -> 421.3 tok/s across two A/B pairs
+  (+2.8% mean), greedy output sha256 identical.
+
+<a id="ple-prefill-prefetch"></a>
+### PLE next-chunk prefill prefetch (non-NAX, 16 GB)
+
+- On small-RAM hosts the bf16 n-gram PLE table (38.1 GB for Qwen4-35B-A3B) stays on the external SSD with
+  `F_NOCACHE`, so each 2048-row prefill chunk's gather is ~1.5–1.75 s of random 256-byte preads.
+- `pleFillFromIds` now starts the next chunk's row warm right after the current chunk's gather
+  (`NgramTable.warmRowsAheadAsync`), so those SSD reads run on `BatchPool.read_pool` while the rest of the current
+  chunk's layers execute on the GPU. The next matching gather waits for the warm job (`wait_full`) instead of cancelling
+  it and harvests every resolved row from the staging buffer.
+- M4 10-core GPU, 16 GB, 4064-token prompt (`--no-vision --kv-quant 4 --ctx-size 65536 --kv-offload off
+  --mtp-max-depth 2 --prefix-cache-disk 0`): second chunk 6.10 → 4.34 s (-1.76 s); prefill 341.6 → 401.4 tok/s
+  (+17.5%); greedy outputs byte-identical on 5028- and 5902-token prompts; peak memory unchanged. Host test
+  `ngram warmRowsAsync` covers the wide heap-staged warm + wait/harvest path.
+
 <a id="exl3-gpu-routing-meta"></a>
 ### GPU routing metadata & inverse-indexed finish
 

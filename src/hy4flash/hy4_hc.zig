@@ -319,6 +319,7 @@ pub const Census = struct {
 
     pub fn deinit(self: *Census) void {
         self.noted.deinit(gpa);
+        self.noted = .empty;
     }
 
     fn note(self: *Census, pipe: Pipe, inputs: []const Arr) !void {

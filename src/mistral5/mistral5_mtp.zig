@@ -549,6 +549,304 @@ fn isContiguousRange(indices: []const usize) bool {
     return true;
 }
 
+const BatchSlot = struct {
+    ids: [max_rows]u32 = undefined,
+    conf: [depth]f32 = undefined,
+    cum_p: f32 = 1,
+    count: usize = 0,
+    cap: usize,
+};
+
+fn sortActiveDescByCap(order: []usize, slots: []const BatchSlot) void {
+    // Insertion sort is stable: equal caps keep exact original slot order.
+    for (1..order.len) |i| {
+        const key = order[i];
+        const key_cap = slots[key].cap;
+        var j = i;
+        while (j > 0 and slots[order[j - 1]].cap < key_cap) : (j -= 1) {
+            order[j] = order[j - 1];
+        }
+        order[j] = key;
+    }
+}
+
+fn activeCountAtStep(order: []const usize, slots: []const BatchSlot, step: usize) usize {
+    var count: usize = 0;
+    for (order) |slot_idx| {
+        if (slots[slot_idx].cap > step) count += 1 else break;
+    }
+    return count;
+}
+
+/// Encodes all multi-slot draft steps (`0..max_cap`) into a single Cooler command buffer with
+/// per-slot GPU early-stop (`encodeStepGate`) and batch-wide GPU indirect-dispatch gating
+/// (`encodeBatchContinueGate` / direct single-slot tail gate), replacing `max_cap` host-sync
+/// CBs with 1 CB + 1 final readback. Returns `false` when unavailable (dry mode or offload).
+fn runBatchIndirect(
+    m: *Model,
+    reqs: []const *Request,
+    order: []const usize,
+    slots: *[max_slots]BatchSlot,
+) !bool {
+    const n0 = order.len;
+    if (n0 < 2 or api.core_mod.dryOn()) return false;
+    const max_cap = slots[order[0]].cap;
+    if (max_cap < 2 or max_cap > depth) return false;
+    for (order) |slot_idx| {
+        if (reqs[slot_idx].offload_rt != null) return false;
+        if (slots[slot_idx].ids[0] >= m.config.vocab_size) return error.InvalidMistral5Input;
+    }
+
+    const words_per_step: usize = @as(usize, mtp_gate.max_gate_slots) * 3;
+    const total_words: usize = (max_cap - 1) * words_per_step;
+    var full_stack: [(depth - 1) * mtp_gate.max_gate_slots * 3]u32 = undefined;
+    const full_cpu = full_stack[0..total_words];
+    @memset(full_cpu, 0);
+
+    const cond_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(cond_buf);
+    const full_buf = try api.newData(full_cpu.ptr, &.{@intCast(total_words)}, .uint32);
+    defer api.free(full_buf);
+    const dummy_full = try api.zeros(&.{1}, .uint32);
+    defer api.free(dummy_full);
+    const dummy_cond = try api.zeros(&.{1}, .uint32);
+    defer api.free(dummy_cond);
+    const zero_tok = try api.zeros(&.{1}, .uint32);
+    defer api.free(zero_tok);
+
+    var tok_zero: [depth]u32 = @splat(0);
+    var conf_zero: [depth]f32 = @splat(0);
+    const scratch_tok = try api.newData(&tok_zero, &.{@intCast(max_cap)}, .uint32);
+    defer api.free(scratch_tok);
+    const scratch_conf = try api.newData(&conf_zero, &.{@intCast(max_cap)}, .float32);
+    defer api.free(scratch_conf);
+
+    var state_bufs: [max_slots]Arr = @splat(api.none);
+    defer for (state_bufs[0..n0]) |a| api.free(a);
+    var tokens_outs: [max_slots]Arr = @splat(api.none);
+    defer for (tokens_outs[0..n0]) |a| api.free(a);
+    var confs_outs: [max_slots]Arr = @splat(api.none);
+    defer for (confs_outs[0..n0]) |a| api.free(a);
+
+    const state_init = [mtp_gate.step_state_words]u32{ 1, 0, @bitCast(@as(f32, 1.0)), 0 };
+    var init_ids: [max_slots]u32 = undefined;
+    var init_rows: [max_slots]Arr = undefined;
+    for (order, 0..) |slot_idx, j| {
+        const cap_j = slots[slot_idx].cap;
+        state_bufs[j] = try api.newData(&state_init, &.{mtp_gate.step_state_words}, .uint32);
+        tokens_outs[j] = try api.newData(&tok_zero, &.{@intCast(cap_j)}, .uint32);
+        confs_outs[j] = try api.newData(&conf_zero, &.{@intCast(cap_j)}, .float32);
+        init_ids[j] = slots[slot_idx].ids[0];
+        init_rows[j] = reqs[slot_idx].hidden;
+    }
+
+    var prev_tok = try api.newData(&init_ids, &.{@intCast(n0)}, .uint32);
+    defer api.free(prev_tok);
+
+    try api.beginNoKick();
+    defer api.endNoKick();
+
+    var hidden = try api.concat(init_rows[0..n0], 0);
+    defer api.free(hidden);
+
+    const thr = earlyStopThresholds();
+    var prev_n: usize = n0;
+    var bad_total: u32 = 0;
+    for (0..max_cap) |step| {
+        const n_step = activeCountAtStep(order, slots, step);
+        const n_next = if (step + 1 < max_cap) activeCountAtStep(order, slots, step + 1) else 0;
+
+        var gate_open = false;
+        defer if (gate_open) {
+            _ = api.endDispatchGate();
+        };
+        if (step > 0) {
+            const gidx = step - 1;
+            const full_dst = full_cpu[gidx * words_per_step ..][0..words_per_step];
+            gate_open = try api.beginDispatchGate(cond_buf, gidx * words_per_step * @sizeOf(u32), full_dst, mtp_gate.max_gate_slots);
+            if (!gate_open) return false;
+        }
+
+        var live: [max_slots]*Request = undefined;
+        for (order[0..n_step], 0..) |slot_idx, j| live[j] = reqs[slot_idx];
+        const tok_slice = if (n_step < prev_n) try api.slice(prev_tok, &.{0}, &.{@intCast(n_step)}, &.{1}) else api.none;
+        defer api.free(tok_slice);
+        const h_slice = if (n_step < prev_n) try model_mod.rows(hidden, 0, n_step) else api.none;
+        defer api.free(h_slice);
+
+        const emb = try m.embedIndices(if (n_step < prev_n) tok_slice else prev_tok);
+        defer api.free(emb);
+        const next_h = try predictBatch(m, live[0..n_step], step, emb, if (n_step < prev_n) h_slice else hidden);
+        api.free(hidden);
+        hidden = next_h;
+        const dp = try shortlist.pickDraftBatchDevice(m, hidden);
+        api.free(prev_tok);
+        prev_tok = dp.id;
+        defer api.free(dp.conf);
+        prev_n = n_step;
+
+        if (gate_open) {
+            const res = api.endDispatchGate();
+            gate_open = false;
+            bad_total +|= res.bad;
+        }
+
+        const single_next = n_next == 1;
+        for (0..n_step) |j| {
+            const tok_j = if (n_step == 1) dp.id else try api.slice(dp.id, &.{@intCast(j)}, &.{@intCast(j + 1)}, &.{1});
+            defer if (n_step != 1) api.free(tok_j);
+            const conf_j = if (n_step == 1) dp.conf else try api.slice(dp.conf, &.{@intCast(j)}, &.{@intCast(j + 1)}, &.{1});
+            defer if (n_step != 1) api.free(conf_j);
+            const direct_gate = single_next and j == 0;
+            try mtp_gate.encodeStepGate(
+                tok_j,
+                conf_j,
+                if (direct_gate) full_buf else dummy_full,
+                if (direct_gate) cond_buf else dummy_cond,
+                state_bufs[j],
+                tokens_outs[j],
+                confs_outs[j],
+                @intCast(step),
+                @intCast(slots[order[j]].cap),
+                @intCast(m.config.vocab_size),
+                if (direct_gate) @intCast(words_per_step) else 0,
+                thr.cum_p,
+                thr.step_p,
+            );
+        }
+        if (n_next >= 2) {
+            try mtp_gate.encodeBatchContinueGate(
+                state_bufs[0..n_next],
+                full_buf,
+                cond_buf,
+                zero_tok,
+                scratch_tok,
+                scratch_conf,
+                @intCast(step),
+                @intCast(max_cap),
+                @intCast(words_per_step),
+            );
+        }
+    }
+
+    try api.writeSharedWords(full_buf, 0, full_cpu);
+
+    if (bad_total > 0 and !fallback_warned) {
+        fallback_warned = true;
+        @import("../log.zig").warn("[mistral5-mtp] indirect gate encountered {d} non-indirectable dispatch(es); using direct dispatch for this round\n", .{bad_total});
+    }
+
+    var eval_buf: [max_slots * 3]Arr = undefined;
+    for (0..n0) |j| {
+        eval_buf[j * 3 + 0] = state_bufs[j];
+        eval_buf[j * 3 + 1] = tokens_outs[j];
+        eval_buf[j * 3 + 2] = confs_outs[j];
+    }
+    try api.evalAll(eval_buf[0 .. n0 * 3]);
+
+    for (order, 0..) |slot_idx, j| {
+        const cap_j = slots[slot_idx].cap;
+        const state_host = try api.hostResult(u32, state_bufs[j], null);
+        const k_j: usize = state_host[1];
+        if (k_j == 0 or k_j > cap_j) return error.TensorShape;
+        const tok_host = try api.hostResult(u32, tokens_outs[j], @intCast(m.config.vocab_size));
+        for (tok_host[0..k_j]) |id| if (id >= m.config.vocab_size) return error.InvalidMistral5Input;
+        const conf_host = try api.hostResult(f32, confs_outs[j], null);
+        const slot = &slots[slot_idx];
+        @memcpy(slot.ids[1 .. k_j + 1], tok_host[0..k_j]);
+        @memcpy(slot.conf[0..k_j], conf_host[0..k_j]);
+        slot.count = k_j;
+    }
+    return true;
+}
+
+/// Encodes all multi-slot draft steps (`0..max_cap`) into a single CB when early-stop is disabled
+/// (`SUSHI_MISTRAL5_MTP_ROWS`), eliminating per-step `evalAll` host syncs with zero gate dispatches.
+fn runBatchFixed(
+    m: *Model,
+    reqs: []const *Request,
+    order: []const usize,
+    slots: *[max_slots]BatchSlot,
+) !bool {
+    const n0 = order.len;
+    if (n0 < 2 or api.core_mod.dryOn()) return false;
+    const max_cap = slots[order[0]].cap;
+    if (max_cap < 2 or max_cap > depth) return false;
+    for (order) |slot_idx| {
+        if (reqs[slot_idx].offload_rt != null) return false;
+        if (slots[slot_idx].ids[0] >= m.config.vocab_size) return error.InvalidMistral5Input;
+    }
+
+    var init_ids: [max_slots]u32 = undefined;
+    var init_rows: [max_slots]Arr = undefined;
+    for (order, 0..) |slot_idx, j| {
+        init_ids[j] = slots[slot_idx].ids[0];
+        init_rows[j] = reqs[slot_idx].hidden;
+    }
+
+    var step_ids: [depth]Arr = @splat(api.none);
+    defer for (step_ids[0..max_cap]) |a| api.free(a);
+    var step_confs: [depth]Arr = @splat(api.none);
+    defer for (step_confs[0..max_cap]) |a| api.free(a);
+    var step_n: [depth]usize = undefined;
+
+    const init_tok = try api.newData(&init_ids, &.{@intCast(n0)}, .uint32);
+    defer api.free(init_tok);
+
+    {
+        try api.beginNoKick();
+        defer api.endNoKick();
+
+        var hidden = try api.concat(init_rows[0..n0], 0);
+        defer api.free(hidden);
+
+        var prev_tok = init_tok;
+        var prev_n: usize = n0;
+        for (0..max_cap) |step| {
+            const n_step = activeCountAtStep(order, slots, step);
+            step_n[step] = n_step;
+            var live: [max_slots]*Request = undefined;
+            for (order[0..n_step], 0..) |slot_idx, j| live[j] = reqs[slot_idx];
+            const tok_slice = if (n_step < prev_n) try api.slice(prev_tok, &.{0}, &.{@intCast(n_step)}, &.{1}) else api.none;
+            defer api.free(tok_slice);
+            const h_slice = if (n_step < prev_n) try model_mod.rows(hidden, 0, n_step) else api.none;
+            defer api.free(h_slice);
+
+            const emb = try m.embedIndices(if (n_step < prev_n) tok_slice else prev_tok);
+            defer api.free(emb);
+            const next_h = try predictBatch(m, live[0..n_step], step, emb, if (n_step < prev_n) h_slice else hidden);
+            api.free(hidden);
+            hidden = next_h;
+            const dp = try shortlist.pickDraftBatchDevice(m, hidden);
+            step_ids[step] = dp.id;
+            step_confs[step] = dp.conf;
+            prev_tok = dp.id;
+            prev_n = n_step;
+        }
+    }
+
+    var eval_buf: [depth * 2]Arr = undefined;
+    for (0..max_cap) |step| {
+        eval_buf[step * 2 + 0] = step_ids[step];
+        eval_buf[step * 2 + 1] = step_confs[step];
+    }
+    try api.evalAll(eval_buf[0 .. max_cap * 2]);
+
+    for (0..max_cap) |step| {
+        const n_step = step_n[step];
+        const tok_host = try api.hostResult(u32, step_ids[step], @intCast(m.config.vocab_size));
+        const conf_host = try api.hostResult(f32, step_confs[step], null);
+        if (tok_host.len != n_step or conf_host.len != n_step) return error.TensorShape;
+        for (order[0..n_step], 0..) |slot_idx, j| {
+            const slot = &slots[slot_idx];
+            slot.ids[step + 1] = tok_host[j];
+            slot.conf[step] = conf_host[j];
+            slot.count = step + 1;
+        }
+    }
+    return true;
+}
+
 /// Each live row advances by one position. Only the uncommitted head cache is written.
 pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limits: []const usize, drafts_out: []Draft) !void {
     if (reqs.len == 0 or reqs.len > max_slots or reqs.len != pendings.len or reqs.len != limits.len or reqs.len != drafts_out.len) return error.InvalidMistral5Input;
@@ -556,14 +854,7 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
         drafts_out[0] = try draft(m, reqs[0], pendings[0], limits[0]);
         return;
     }
-    const Slot = struct {
-        ids: [max_rows]u32 = undefined,
-        conf: [depth]f32 = undefined,
-        cum_p: f32 = 1,
-        count: usize = 0,
-        cap: usize,
-    };
-    var slots: [max_slots]Slot = undefined;
+    var slots: [max_slots]BatchSlot = undefined;
     var active: [max_slots]usize = undefined;
     var n: usize = 0;
     for (reqs, pendings, limits, 0..) |r, id, limit, i| {
@@ -574,6 +865,16 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
         n += 1;
     }
     const early = earlyStopEnabled();
+    if (n >= 2 and indirectEnabled()) {
+        var order: [max_slots]usize = undefined;
+        @memcpy(order[0..n], active[0..n]);
+        sortActiveDescByCap(order[0..n], &slots);
+        const completed = if (early)
+            try runBatchIndirect(m, reqs, order[0..n], &slots)
+        else
+            try runBatchFixed(m, reqs, order[0..n], &slots);
+        if (completed) n = 0;
+    }
     var hidden = api.none;
     defer api.free(hidden);
     var step: usize = 0;
@@ -862,6 +1163,154 @@ test "mistral5 draft contiguous range check detects edge-compacted batches" {
     try std.testing.expect(!isContiguousRange(&.{ 2, 1 }));
 }
 
+test "mistral5 draft batch cap ordering preserves ties and yields contiguous step prefixes" {
+    const t = std.testing;
+    // Equal caps keep exact original order.
+    {
+        var slots: [max_slots]BatchSlot = @splat(.{ .cap = 0 });
+        for (0..4) |i| slots[i].cap = 4;
+        var order = [_]usize{ 0, 1, 2, 3 };
+        sortActiveDescByCap(&order, &slots);
+        try t.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, &order);
+        for (0..4) |step| try t.expectEqual(@as(usize, 4), activeCountAtStep(&order, &slots, step));
+        try t.expectEqual(@as(usize, 0), activeCountAtStep(&order, &slots, 4));
+    }
+    // Mixed caps sort descending and shrink strictly from the tail.
+    {
+        var slots: [max_slots]BatchSlot = @splat(.{ .cap = 0 });
+        for ([_]usize{ 2, 4, 3, 6 }, 0..) |cap, i| slots[i].cap = cap;
+        var order = [_]usize{ 0, 1, 2, 3 };
+        sortActiveDescByCap(&order, &slots);
+        try t.expectEqualSlices(usize, &.{ 3, 1, 2, 0 }, &order);
+        const want_counts = [_]usize{ 4, 4, 3, 2, 1, 1, 0 };
+        for (want_counts, 0..) |want, step| {
+            try t.expectEqual(want, activeCountAtStep(&order, &slots, step));
+        }
+    }
+    // Stability across ties with a zero-cap slot excluded.
+    {
+        var slots: [max_slots]BatchSlot = @splat(.{ .cap = 0 });
+        for ([_]usize{ 3, 0, 5, 3, 5, 1 }, 0..) |cap, i| slots[i].cap = cap;
+        var order = [_]usize{ 0, 2, 3, 4, 5 };
+        sortActiveDescByCap(&order, &slots);
+        try t.expectEqualSlices(usize, &.{ 2, 4, 0, 3, 5 }, &order);
+        try t.expectEqual(@as(usize, 5), activeCountAtStep(&order, &slots, 0));
+        try t.expectEqual(@as(usize, 4), activeCountAtStep(&order, &slots, 1));
+        try t.expectEqual(@as(usize, 4), activeCountAtStep(&order, &slots, 2));
+        try t.expectEqual(@as(usize, 2), activeCountAtStep(&order, &slots, 3));
+        try t.expectEqual(@as(usize, 2), activeCountAtStep(&order, &slots, 4));
+        try t.expectEqual(@as(usize, 0), activeCountAtStep(&order, &slots, 5));
+    }
+}
+
+test "mistral5 draft batch indirect gate simulation matches step-by-step early stop across mixed caps and cutoffs" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const simStep = struct {
+        fn run(
+            state: *[4]u32,
+            toks_out: []u32,
+            confs_out: []f32,
+            tok: u32,
+            conf: f32,
+            k: u32,
+            max_steps: u32,
+            vocab_size: u32,
+            cum_p_thr: f32,
+            step_p_thr: f32,
+        ) void {
+            const was_alive = state[0];
+            var next_go: u32 = 0;
+            if (was_alive != 0 and k < max_steps) {
+                toks_out[k] = tok;
+                confs_out[k] = conf;
+                state[1] = k + 1;
+                if (k + 1 < max_steps) {
+                    const p: f32 = 1.0 / (1.0 + @exp(-conf));
+                    const cp: f32 = @as(f32, @bitCast(state[2])) * p;
+                    state[2] = @bitCast(cp);
+                    const bad_tok = vocab_size != 0 and tok >= vocab_size;
+                    const stop = bad_tok or std.math.isNan(conf) or cp < cum_p_thr or (k >= 1 and p < step_p_thr);
+                    next_go = if (stop) 0 else 1;
+                }
+                state[0] = next_go;
+            }
+        }
+    }.run;
+
+    const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax_scope.end();
+    const thr = earlyStopThresholds();
+
+    // 4 slots with mixed caps {2, 6, 4, 5} and mixed confidence profiles:
+    // slot 0: high conf (hits cap 2)
+    // slot 1: stops at step 1 via step_p (0.95 then 0.20)
+    // slot 2: NaN at step 0 (freezes at count 1)
+    // slot 3: high conf throughout (reaches cap 5 alone on tail step 4)
+    const caps = [_]usize{ 2, 6, 4, 5 };
+    const conf_seq = [4][depth]f32{
+        .{ 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0 },
+        .{ @log(0.95 / 0.05), @log(0.20 / 0.80), 4.0, 4.0, 4.0, 4.0, 4.0 },
+        .{ std.math.nan(f32), 4.0, 4.0, 4.0, 4.0, 4.0, 4.0 },
+        .{ 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5 },
+    };
+
+    var slots: [max_slots]BatchSlot = @splat(.{ .cap = 0 });
+    var order = [_]usize{ 0, 1, 2, 3 };
+    for (caps, 0..) |c, i| slots[i].cap = c;
+    sortActiveDescByCap(&order, &slots);
+    const max_cap = slots[order[0]].cap;
+
+    var states: [4][4]u32 = @splat(.{ 1, 0, @bitCast(@as(f32, 1.0)), 0 });
+    var toks: [4][depth]u32 = @splat(@splat(0));
+    var confs: [4][depth]f32 = @splat(@splat(0));
+    var batch_go = true;
+    var executed_steps: usize = 0;
+
+    for (0..max_cap) |step| {
+        const n_step = activeCountAtStep(&order, &slots, step);
+        const n_next = if (step + 1 < max_cap) activeCountAtStep(&order, &slots, step + 1) else 0;
+        if (batch_go) executed_steps += 1;
+        for (0..n_step) |j| {
+            const slot_idx = order[j];
+            // Simulate poisoned/stale outputs when a step was skipped by the GPU gate.
+            const tok_in: u32 = if (batch_go) @intCast(100 + slot_idx * 10 + step) else 999_999;
+            const conf_in: f32 = if (batch_go) conf_seq[slot_idx][step] else std.math.nan(f32);
+            simStep(&states[j], &toks[j], &confs[j], tok_in, conf_in, @intCast(step), @intCast(caps[slot_idx]), 1000, thr.cum_p, thr.step_p);
+        }
+        if (n_next == 1) {
+            batch_go = states[0][0] != 0;
+        } else if (n_next >= 2) {
+            var alives: [4]u32 = undefined;
+            for (0..n_next) |j| alives[j] = states[j][0];
+            batch_go = mtp_gate.batchContinueDecision(alives[0..n_next]);
+        }
+    }
+
+    // Slot 1 (cap 6, order[0]) stopped at step 1, while slot 3 (cap 5, order[1]) stayed alive through step 4;
+    // step 5 had only order[0] (already stopped) -> skipped by the gate!
+    try t.expectEqual(@as(usize, 5), executed_steps);
+
+    // Compare every slot against independent CPU `shouldStop` reference.
+    for (order, 0..) |slot_idx, j| {
+        var cum_p: f32 = 1.0;
+        var want_k: usize = 0;
+        for (0..caps[slot_idx]) |step| {
+            want_k = step + 1;
+            if (want_k < caps[slot_idx] and shouldStop(&cum_p, conf_seq[slot_idx][step], step)) break;
+        }
+        try t.expectEqual(want_k, states[j][1]);
+        for (0..want_k) |step| {
+            try t.expectEqual(@as(u32, @intCast(100 + slot_idx * 10 + step)), toks[j][step]);
+            if (std.math.isNan(conf_seq[slot_idx][step])) {
+                try t.expect(std.math.isNan(confs[j][step]));
+            } else {
+                try t.expectEqual(conf_seq[slot_idx][step], confs[j][step]);
+            }
+        }
+    }
+}
+
 test "mistral5 primeKvTailWidth keeps KV tail within warmed FAST6-G1 regimes" {
     for ([_]c_int{ 4608, 8704 }) |n_total| {
         for ([_]c_int{ 1, 2, 3, 9, 17, 65, 512 }) |t| {
@@ -1118,10 +1567,31 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
         copy.cache = try r.cache.clone();
         copy.hidden = try api.retain(r.hidden);
     }
+    var sync_copies: [4]Request = @splat(empty);
+    defer for (&sync_copies) |*r| r.deinit();
+    var sync_reqs: [4]*Request = undefined;
+    for (&sync_copies, reqs, 0..) |*copy, r, i| {
+        copy.cache = try r.cache.clone();
+        copy.hidden = try api.retain(r.hidden);
+        sync_reqs[i] = copy;
+    }
+
+    const saved_indirect = indirect_env_cached;
+    defer indirect_env_cached = saved_indirect;
+
+    // 1. Single-CB indirect `draftBatch` vs step-by-step sync `draftBatch` and solo `chain`/`runIndirect`.
+    indirect_env_cached = true;
     var got: [4]Draft = undefined;
     try draftBatch(&m, &reqs, &ids, &limits, &got);
     defer for (&got) |*g| g.deinit();
-    for (reqs, ids, limits, got, lengths, &copies) |r, id, limit, g, n, *copy| {
+
+    indirect_env_cached = false;
+    var sync_got: [4]Draft = undefined;
+    try draftBatch(&m, &sync_reqs, &ids, &limits, &sync_got);
+    defer for (&sync_got) |*g| g.deinit();
+
+    indirect_env_cached = true;
+    for (reqs, ids, limits, got, sync_got, lengths, &copies) |r, id, limit, g, sg, n, *copy| {
         try std.testing.expectEqual(n, r.cache.pos);
         const ref_cap = try draftCapacity(&m, copy, limit);
         var direct: Session = .{ .m = &m, .req = copy, .pos = n - 1, .hidden = try api.retain(copy.hidden), .sample = null };
@@ -1135,25 +1605,85 @@ test "mistral5 draft batch matches independent mixed positions and limits" {
         try std.testing.expectEqualSlices(f32, ref.conf, gated.conf);
         try std.testing.expectEqual(n, r.cache.pos);
         try std.testing.expectEqualSlices(u32, ref.ids, g.ids);
+        try std.testing.expectEqualSlices(u32, sg.ids, g.ids);
         try std.testing.expectEqual(limit, g.conf.len);
         try std.testing.expectEqual(ref.conf.len, g.conf.len);
+        try std.testing.expectEqual(sg.conf.len, g.conf.len);
         for (ref.conf, g.conf) |want, actual| try std.testing.expect(@abs(want - actual) < 1e-4);
+        for (sg.conf, g.conf) |want, actual| try std.testing.expect(@abs(want - actual) < 1e-4);
+    }
+
+    // 2. Fixed-depth single-CB path (`runBatchFixed`) matches step-by-step sync bit-for-bit on mixed caps.
+    {
+        var fixed_slots: [max_slots]BatchSlot = undefined;
+        var fixed_order: [4]usize = .{ 0, 1, 2, 3 };
+        for (reqs, ids, limits, 0..) |r, id, limit, i| {
+            fixed_slots[i] = .{ .cap = try draftCapacity(&m, r, limit) };
+            fixed_slots[i].ids[0] = id;
+        }
+        sortActiveDescByCap(&fixed_order, &fixed_slots);
+        try std.testing.expect(try runBatchFixed(&m, &reqs, &fixed_order, &fixed_slots));
+        for (got, 0..) |g, i| {
+            try std.testing.expectEqual(g.conf.len, fixed_slots[i].count);
+            try std.testing.expectEqualSlices(u32, g.ids, fixed_slots[i].ids[0 .. fixed_slots[i].count + 1]);
+            for (g.conf, fixed_slots[i].conf[0..fixed_slots[i].count]) |want, actual| {
+                try std.testing.expect(@abs(want - actual) < 1e-4);
+            }
+        }
     }
 
     if (earlyStopEnabled()) {
-        m.weights.mtp.?.norm = try api.zeros(&.{128}, .bfloat16);
-        defer api.free(m.weights.mtp.?.norm);
+        // 3. Moderate norm exercises mixed partial per-slot early-stop while sibling slots continue.
+        const saved_norm = m.weights.mtp.?.norm;
+        defer m.weights.mtp.?.norm = saved_norm;
+        {
+            const mid_bits: [128]u16 = @splat(@truncate(@as(u32, @bitCast(@as(f32, 8.0))) >> 16));
+            const mid_norm = try api.newData(&mid_bits, &.{128}, .bfloat16);
+            defer api.free(mid_norm);
+            m.weights.mtp.?.norm = mid_norm;
+
+            indirect_env_cached = true;
+            var mixed: [4]Draft = undefined;
+            try draftBatch(&m, &reqs, &ids, &limits, &mixed);
+            defer for (&mixed) |*g| g.deinit();
+
+            indirect_env_cached = false;
+            var mixed_sync: [4]Draft = undefined;
+            try draftBatch(&m, &sync_reqs, &ids, &limits, &mixed_sync);
+            defer for (&mixed_sync) |*g| g.deinit();
+
+            for (mixed, mixed_sync) |g, sg| {
+                try std.testing.expectEqualSlices(u32, sg.ids, g.ids);
+                try std.testing.expectEqual(sg.conf.len, g.conf.len);
+                for (sg.conf, g.conf) |want, actual| try std.testing.expect(@abs(want - actual) < 1e-4);
+            }
+        }
+
+        // 4. Zero norm forces all active slots to stop at step 0 across mixed caps & a zero-cap slot.
+        const zero_norm = try api.zeros(&.{128}, .bfloat16);
+        defer api.free(zero_norm);
+        m.weights.mtp.?.norm = zero_norm;
         const stop_cap = try draftCapacity(&m, reqs[2], 4);
         var gated = (try runIndirect(&m, reqs[2], ids[2], stop_cap)) orelse return error.TestUnexpectedNull;
         defer gated.deinit();
         try std.testing.expectEqual(@as(usize, 1), gated.conf.len);
         try std.testing.expectEqual(lengths[2], reqs[2].cache.pos);
+
+        indirect_env_cached = true;
         var stopped: [3]Draft = undefined;
         try draftBatch(&m, reqs[0..3], ids[0..3], &.{ 3, 0, 4 }, &stopped);
         defer for (&stopped) |*g| g.deinit();
-        for (stopped, ids[0..3], [_]usize{ 1, 0, 1 }) |g, pending, count| {
+
+        indirect_env_cached = false;
+        var stopped_sync: [3]Draft = undefined;
+        try draftBatch(&m, sync_reqs[0..3], ids[0..3], &.{ 3, 0, 4 }, &stopped_sync);
+        defer for (&stopped_sync) |*g| g.deinit();
+
+        for (stopped, stopped_sync, ids[0..3], [_]usize{ 1, 0, 1 }) |g, sg, pending, count| {
             try std.testing.expectEqual(pending, g.ids[0]);
             try std.testing.expectEqual(count, g.conf.len);
+            try std.testing.expectEqualSlices(u32, sg.ids, g.ids);
+            try std.testing.expectEqualSlices(f32, sg.conf, g.conf);
         }
     }
 }

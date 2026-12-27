@@ -3848,3 +3848,22 @@ test "dsv41 bill: Class.s pack-order requestBill and chunkCap stay monotonic acr
         try t.expect(borrowRefusal(&cfg, seq, avail, 0, 16, 0) == null);
     }
 }
+
+test "dsv41 arch: ExpertBiasSpec contract, sealed token, unified scale, and trellis_k4 routerScoreKind" {
+    const t = std.testing;
+    const arch = @import("arch.zig");
+    const contract = @import("../expert_bias/contract.zig");
+    const preset = @import("../expert_bias/preset.zig");
+
+    comptime contract.verifyBound(arch.ExpertBiasSpec, arch.expert_bias_token);
+    try t.expect(arch.expert_bias_token.isValid());
+    try t.expectEqualStrings("dsv41", arch.expert_bias_token.arch);
+    try t.expectEqual(preset.CacheBiasScale.unified, arch.cache_bias_scale);
+    try t.expectEqual(preset.CacheBiasScale.unified, arch.expert_bias_token.preset_scale);
+
+    var cfg_stq = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4 };
+    try t.expectEqual(contract.RouterScoreKind.positive_score_with_bias, arch.ExpertBiasSpec.routerScoreKind(&cfg_stq).?);
+
+    var cfg_mxfp4 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+    try t.expectEqual(@as(?contract.RouterScoreKind, null), arch.ExpertBiasSpec.routerScoreKind(&cfg_mxfp4));
+}

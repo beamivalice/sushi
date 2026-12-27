@@ -82,11 +82,16 @@ pub fn Rounds(comptime A: type) type {
         /// The fixed width a request's drafter rounds verify at, or null for the adaptive policy. Where a row's bytes
         /// move with the verify width, a request whose text repeats must not take its width from measured ms, or its
         /// text would follow the timings: a greedy one on a layout that is not width-exact (`layout_exact`, the arch's
-        /// `widthExact`: the route keeps greedy rows exact on an STQ layout), and a seeded sampled one where its draws
-        /// are not (`exact_rows`: on the engine and that layout). An unseeded sampled request repeats nothing and keeps
-        /// the policy.
+        /// `widthExact`: the route keeps greedy rows exact on an STQ layout), and a seeded or greedy-equivalent
+        /// (`top_k == 1`, `top_p <= 1e-4`, `min_p >= 1.0`) sampled one where its draws are not (`exact_rows`: on the
+        /// engine and that layout). An unseeded genuinely stochastic request repeats nothing and keeps the policy.
         pub fn drafterFixedRows(sampling: sampler.SamplingParams, range: drafter_rows.Range, exact_rows: bool, layout_exact: bool) ?usize {
-            const exact = if (sampler.isGreedyTemperature(sampling.temperature)) layout_exact else if (sampling.seed != null) exact_rows else true;
+            const exact = if (sampler.isGreedyTemperature(sampling.temperature))
+                layout_exact
+            else if (sampling.seed != null or spec_commit_core.isGreedyEquivalent(sampling))
+                exact_rows
+            else
+                true;
             if (exact) return null;
             return std.math.clamp(drafter_fixed_rows, range.min_rows, range.max_rows);
         }
@@ -4296,4 +4301,35 @@ test "drafter_round: survCutoff and verifyMaskTau preserve bit-exact greedy pari
         try testing.expectEqual(draw_before + 1, gen.sampling.draw);
         try testing.expect(gen.next_token_id != 7);
     }
+}
+
+test "drafter_round: drafterFixedRows locks greedy-equivalent filters (top_p<=1e-4, top_k=1, min_p>=1.0) and seeded requests on non-width-exact layouts" {
+    const t = std.testing;
+    const Stub = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const copy_narrow: usize = 7;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_DRAFTER_ROWS";
+    };
+    const R = Rounds(Stub);
+    const range: drafter_rows.Range = .{ .min_rows = 2, .max_rows = 8 };
+
+    // On a non-width-exact layout (exact_rows=false, layout_exact=false), greedy, seeded, AND
+    // unseeded greedy-equivalent filters (top_p=1e-6, top_p=0.0, top_k=1, min_p=1.0) lock to fixed width 3.
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 0.0 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .seed = 42 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 1e-6 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 0.0 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 1e-4 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .top_k = 1 }, range, false, false));
+    try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(.{ .temperature = 1.0, .min_p = 1.0 }, range, false, false));
+
+    // Unseeded genuinely stochastic requests keep adaptive widths (`null`) even on non-width-exact layouts.
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.0 }, range, false, false));
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 1e-3 }, range, false, false));
+
+    // On a width-exact Cooler layout (exact_rows=true, layout_exact=true), all remain adaptive (`null`).
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 0.0 }, range, true, true));
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 1e-6 }, range, true, true));
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_k = 1 }, range, true, true));
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .min_p = 1.0 }, range, true, true));
 }

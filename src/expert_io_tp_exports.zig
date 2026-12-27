@@ -684,9 +684,22 @@ pub const Impl = struct {
         }
     }
 
+    pub fn es_rankPicksBiased(score_raw: u8, logits: []const f32, bias: []const f32, cached_map: ?[]const i32, delta: f32, b0: f32, out: []u16, best: []f32) void {
+        const mode: es_prefetch_mod.PickScore = @fromBackingInt(@intCast(score_raw));
+        switch (mode) {
+            .sigmoid => es_prefetch_mod.rankPicksBiased(.sigmoid, logits, bias, cached_map, delta, b0, out, best),
+            .sqrt_softplus => es_prefetch_mod.rankPicksBiased(.sqrt_softplus, logits, bias, cached_map, delta, b0, out, best),
+        }
+    }
+
     pub fn es_initPrefetchBiases(gpa: std.mem.Allocator, s: Stream, sources_ptr: *const anyopaque, count: usize, out: []?[]f32) anyerror!void {
         const sources: [*]const es_prefetch_ctl.BiasSource = @ptrCast(@alignCast(sources_ptr));
         return es_prefetch_ctl.initPrefetchBiases(gpa, s, sources[0..count], out);
+    }
+
+    pub fn es_initPrefetchBiasesWithAnchors(gpa: std.mem.Allocator, s: Stream, sources_ptr: *const anyopaque, count: usize, out: []?[]f32, out_b0: ?[]f32) anyerror!void {
+        const sources: [*]const es_prefetch_ctl.BiasSource = @ptrCast(@alignCast(sources_ptr));
+        return es_prefetch_ctl.initPrefetchBiasesWithAnchors(gpa, s, sources[0..count], out, out_b0);
     }
 
     pub fn es_freePrefetchBiases(gpa: std.mem.Allocator, biases: []?[]f32) void {
@@ -773,6 +786,15 @@ pub const Impl = struct {
         asEng(eng).biasAutoSample(layer, values, experts);
     }
 
+    pub fn es_biasAutoSampleDelta(eng: *anyopaque, layer: usize, scores: []const f32, bias: ?[]const f32, b0: f32, experts: usize) void {
+        asEng(eng).biasAutoSampleDelta(layer, scores, bias, b0, experts);
+    }
+
+    pub fn es_reconfigureCacheBias(eng: *anyopaque, opts_ptr: *const anyopaque) anyerror!void {
+        const opts: *const expert_stream.BiasReconfigureOptions = @ptrCast(@alignCast(opts_ptr));
+        return asEng(eng).reconfigureCacheBias(opts.*);
+    }
+
     pub fn es_borrowLayer(eng: *anyopaque, li: u16) anyerror!u64 {
         return asEng(eng).borrowLayer(li);
     }
@@ -780,6 +802,14 @@ pub const Impl = struct {
     pub fn es_breakdown(eng: *const anyopaque, out: *anyopaque) void {
         const dst: *es_metrics.Breakdown = @ptrCast(@alignCast(out));
         dst.* = asEngConst(eng).breakdown();
+    }
+
+    pub fn es_cacheMapHost(eng: *anyopaque, layer_index: u16) anyerror!?[]const i32 {
+        return asEng(eng).cacheMapHost(layer_index);
+    }
+
+    pub fn es_fillPackedBiasHost(eng: *anyopaque, layer_index: u16, base_bias: []const f32, b0: f32, out_packed: []f32) anyerror!bool {
+        return asEng(eng).fillPackedBiasHost(layer_index, base_bias, b0, out_packed);
     }
 
     pub fn es_cachePenalty(eng: *anyopaque, layer_index: u16) anyerror!?Arr {
@@ -885,6 +915,10 @@ pub const Impl = struct {
         return asEngConst(eng).layerBias(layer_index);
     }
 
+    pub fn es_layerDelta(eng: *const anyopaque, layer_index: usize) f32 {
+        return asEngConst(eng).layerDelta(layer_index);
+    }
+
     pub fn es_layerPools(eng: *const anyopaque, layer_index: u16, out: *anyopaque) void {
         const dst: *es_spec.LayerPools = @ptrCast(@alignCast(out));
         dst.* = asEngConst(eng).layerPools(layer_index);
@@ -925,6 +959,10 @@ pub const Impl = struct {
 
     pub fn es_prefetchDetachForEncode(eng: *anyopaque, layer: u16) void {
         asEng(eng).prefetchDetachForEncode(layer);
+    }
+
+    pub fn es_prefetchCacheMap(eng: *anyopaque, layer_index: u16, delta_out: *f32) ?[]const i32 {
+        return asEng(eng).prefetchCacheMap(layer_index, delta_out);
     }
 
     pub fn es_prefetchPenalty(eng: *anyopaque, layer_index: u16, out: []f32) bool {
@@ -1020,6 +1058,10 @@ pub const Impl = struct {
 
     pub fn es_setWarming(eng: *anyopaque, on: bool) void {
         asEng(eng).setWarming(on);
+    }
+
+    pub fn es_setBiasWarmup(eng: *anyopaque, on: bool) void {
+        asEng(eng).setBiasWarmup(on);
     }
 
     pub fn es_slotsPerLayer(eng: *const anyopaque) u16 {

@@ -24,9 +24,13 @@ pub const Scales = struct {
 };
 
 /// Loader validates H in 32..7168 (step 32), offsets, scale streams and
-/// escape coverage. max_h is the largest live width, also the scratch pitch.
+/// escape coverage. `max_h` is the largest live width in this bank; when `canonical_h` is
+/// set (`>= max_h`, `<= 7168`, multiple of 32), scratch tensors and `PITCH` share one
+/// model-wide pitch across MoE layers (eliminating per-layer pool-class misses) while `grid.x`
+/// still tiles strictly over `max_h`.
 pub const RaggedBank = struct {
     max_h: c_int,
+    canonical_h: c_int = 0,
     expert_h: Arr,
     w1_data: Arr,
     w2_data: Arr,
@@ -36,6 +40,13 @@ pub const RaggedBank = struct {
     ws2_offs: Arr,
     ws1: Scales,
     ws2: Scales,
+
+    pub fn hiddenPitch(self: RaggedBank) c_int {
+        if (self.canonical_h >= self.max_h and self.canonical_h <= 7168 and @rem(self.canonical_h, 32) == 0) {
+            return self.canonical_h;
+        }
+        return self.max_h;
+    }
 };
 
 const mlp = @import("mistral5_mlp.zig");
@@ -69,6 +80,8 @@ fn check(a: Arr, dt: api.Dtype, n: usize) !void {
 
 fn validateBank(bank: RaggedBank, e: usize, l: usize) !void {
     if (bank.max_h < 32 or bank.max_h > 7168 or @rem(bank.max_h, 32) != 0) return error.TensorShape;
+    if (bank.canonical_h != 0 and (bank.canonical_h < bank.max_h or bank.canonical_h > 7168 or @rem(bank.canonical_h, 32) != 0))
+        return error.TensorShape;
     for ([_]Arr{ bank.expert_h, bank.w1_offs16, bank.w2_offs16, bank.ws1_offs, bank.ws2_offs }) |a| try check(a, .uint32, e);
     for ([_]Arr{ bank.w1_data, bank.w2_data }) |a| {
         if (api.dtype(a) != .uint8 or api.size(a) < e * l * 16 or api.size(a) % 16 != 0) return error.TensorShape;
@@ -108,16 +121,18 @@ const Plan = struct {
     }
 
     fn gridConfig(p: Plan, up: bool, nax: bool, y: c_int) !api.KernelConfig {
-        const n = if (up) p.bank.max_h else p.l;
+        const pitch = p.bank.hiddenPitch();
+        const n_work = if (up) p.bank.max_h else p.l;
+        const out_n = if (up) pitch else p.l;
         const threads: c_int = if (p.routes != null) 256 else 64;
         const tile: c_int = if (p.routes != null) 64 else @divExact(128, p.decodeLanes(up));
-        var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
+        var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n_work + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
         try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
         try cfg.addTemplate("CLAMP", .{ .int = @bitCast(p.limit) });
         try cfg.addTemplate("L", .{ .int = p.l });
-        try cfg.addTemplate("PITCH", .{ .int = p.bank.max_h });
-        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, n) else try cfg.addOutput(&.{ p.rows, n }, .float32);
+        try cfg.addTemplate("PITCH", .{ .int = pitch });
+        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, out_n) else try cfg.addOutput(&.{ p.rows, out_n }, .float32);
         return cfg;
     }
 
@@ -456,7 +471,7 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
 }
 
 test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight rows on W2" {
-    var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
+    var p = Plan{ .bank = std.mem.zeroes(RaggedBank), .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
     try std.testing.expectEqual(@as(c_int, 8), p.decodeLanes(true));
     try std.testing.expectEqual(@as(c_int, 16), p.decodeLanes(false));
@@ -468,7 +483,7 @@ test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight 
 }
 
 pub fn testFlashNonNaxRaggedTiles() !void {
-    var p = Plan{ .bank = undefined, .ids = undefined, .l = 1536, .topk = 10, .rows = 10, .limit = 16 };
+    var p = Plan{ .bank = std.mem.zeroes(RaggedBank), .ids = undefined, .l = 1536, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 7168;
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
@@ -486,6 +501,33 @@ pub fn testFlashNonNaxRaggedTiles() !void {
     }
     try std.testing.expect(p.l <= 2048 and @rem(p.l, 32) == 0);
     try std.testing.expect(p.bank.max_h <= 7168 and @rem(p.bank.max_h, 32) == 0);
+}
+
+test "mistral5 ragged canonical_h unifies scratch pitch without inflating grid.x" {
+    var bank = std.mem.zeroes(RaggedBank);
+    bank.max_h = 5376;
+    try std.testing.expectEqual(@as(c_int, 5376), bank.hiddenPitch());
+    bank.canonical_h = 7168;
+    try std.testing.expectEqual(@as(c_int, 7168), bank.hiddenPitch());
+    // Out-of-range or misaligned canonical_h falls back safely to max_h.
+    bank.canonical_h = 5000;
+    try std.testing.expectEqual(@as(c_int, 5376), bank.hiddenPitch());
+    bank.canonical_h = 7200;
+    try std.testing.expectEqual(@as(c_int, 5376), bank.hiddenPitch());
+
+    bank.canonical_h = 7168;
+    var p = Plan{ .bank = bank, .ids = undefined, .l = 1536, .topk = 10, .rows = 40960, .limit = 16, .routes = .{ undefined, undefined } };
+    const up_cfg = try p.gridConfig(true, true, 64);
+    // Grid covers only bank.max_h (5376 / 64 = 84 tiles), not canonical_h (112 tiles).
+    try std.testing.expectEqual([3]c_int{ 84 * 256, 64, 1 }, up_cfg.grid);
+    // NAX up outputs use canonical_h (7168) so every layer shares the same pool size classes.
+    try std.testing.expectEqual(@as(c_int, 7168), up_cfg.out_shapes[0][1]);
+    try std.testing.expectEqual(@as(c_int, 7168 / 32), up_cfg.out_shapes[1][1]);
+    try std.testing.expectEqual(@as(c_int, 7168), up_cfg.targs[4].value.int);
+    const dn_cfg = try p.gridConfig(false, true, 64);
+    try std.testing.expectEqual([3]c_int{ 24 * 256, 64, 1 }, dn_cfg.grid);
+    try std.testing.expectEqual(@as(c_int, 1536), dn_cfg.out_shapes[2][1]);
+    try std.testing.expectEqual(@as(c_int, 7168), dn_cfg.targs[4].value.int);
 }
 
 test "mistral5 Flash ragged decode and non-NAX smat tile exact widths" {

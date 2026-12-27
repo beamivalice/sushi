@@ -23,7 +23,7 @@ Served STQ/EXL3 packs and the BF16 checkpoint run exclusively on **Sushi Cooler*
 
 | File | Role |
 |---|---|
-| `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_qsa*.zig` | Trunk coordinator (`forwardQwen4With`, decode/verify/batched rows, packed multi-prompt prefill `forwardQwen4PrefillRows`) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/stand-ins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` → `qwen4_qsa_select` / `qwen4_qsa_gather` → `qwen4_qsa_attn` → `qwen4_qsa`, cross-tier tests in `qwen4_qsa_test.zig`) |
+| `src/qwen4/qwen4_forward.zig` / `qwen4_common.zig` / `qwen4_attn_kernels.zig` / `qwen4_attn.zig` / `qwen4_moe.zig` / `qwen4_mtp.zig` / `qwen4_plan_exec.zig` / `qwen4_plan.zig` / `qwen4_hc.zig` / `qwen4_macro.zig` / `qwen4_qsa*.zig` | Trunk coordinator (`forwardQwen4With`, decode/verify/batched rows, packed multi-prompt prefill `forwardQwen4PrefillRows`) over strict acyclic leaves (enforced by `qwen4-forward-leaf-import` lint): diagnostics/stand-ins/trace/closures/YaRN (`qwen4_common.zig`), QK-norm+RoPE Metal kernels & SDPA splits (`qwen4_attn_kernels.zig`), gated full attention & joined projections (`qwen4_attn.zig`), MTP/dense MoE & deferred streamed rollback (`qwen4_moe.zig`), plan execution handle (`qwen4_plan_exec.zig`), native MTP head & draft rerank (`qwen4_mtp.zig`), hyper-connections + PLE (`qwen4_hc.zig`), and the 4-tier acyclic QSA DAG (`qwen4_qsa_state` → `qwen4_qsa_select` / `qwen4_qsa_gather` → `qwen4_qsa_attn` → `qwen4_qsa`, cross-tier tests in `qwen4_qsa_test.zig`) |
 | `src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig` / `src/model_handle.zig` | Shared `Trunk`, `ForwardCtx`, arch dispatch; Trellis MoE = `moeTrellis`; `KVCache` (`src/kv_cache.zig`), `SSMCache` (`src/ssm_cache.zig`) |
 | `src/qwen4/qwen4_state.zig` | `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts/pooled rope, GDN constants, compiled closures, persistent SSM group; `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture) |
 | `src/qwen4/qwen4_exp.zig` | Host PLE: n-gram hash (splitmix multipliers, per-head primes, EOS-segment shifts) + direct `F_NOCACHE=1` `ngram_table.bin` / sharded BF16 row gather (2/3/4/5/6/8-bit or raw BF16) over shared `engram_store.BatchPool` and `RowCache` |
@@ -49,6 +49,11 @@ Served STQ/EXL3 packs and the BF16 checkpoint run exclusively on **Sushi Cooler*
   prefix) decodes serially; a streamed load carries it only under `--vision` ([engine-expert-streaming](engine-expert-streaming.md#vision)).
 - **Deferred PLE leaf**: filled before anything evaluates the graph build ([engine-mtp](engine-mtp.md#ple-defer)) so
   host token reads never serialize graph construction with the GPU.
+- **Grouped layer-major prefill (`qwen4_macro.zig`)**: on single-GPU streamed STQ loads, runs up to 4 chunks of the
+  load's wide region through each layer together, so the layer's routed union is read from the SSD once per group
+  (`[qwen4-macro]`). Bit-identical to the chunks one by one, MTP history and the restore points inside the group
+  included (`ForwardCtx.macro_capture`). Narrows with live headroom; two-Mac loads, vision, KV offload, LoopCD,
+  dropped experts, imatrix and prefill beside a decoding row keep plain chunks.
 - **Decode & prefill kernels**:
   - Fused HC read is latency-bound (`hcWrite` defers into the next read); on M1/SIMD 8-bit HC decode routes to
     `sushi_hc_read_{n8,d8,u8}` ([qwen4-perf](qwen4-perf.md#qwen4-hc-fast8)). HC + GDN prefill fusions take chunk width

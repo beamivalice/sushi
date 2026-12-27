@@ -10,6 +10,7 @@ const mlx = @import("../tensor.zig");
 const log = @import("../log.zig");
 const quant = @import("../expert_store.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const slabs_mod = @import("slabs.zig");
@@ -24,7 +25,7 @@ const GroupedLayer = slabs_mod.GroupedLayer;
 const Prefetcher = prefetch_mod.Prefetcher;
 const ProbeReading = prefetch_mod.ProbeReading;
 const PickScore = prefetch_mod.PickScore;
-const rankPicks = prefetch_mod.rankPicks;
+const rankPicksBiased = prefetch_mod.rankPicksBiased;
 const VisitSchedule = prefetch_mod.VisitSchedule;
 const VisitSpecCache = prefetch_mod.VisitSpecCache;
 const probe_widths = prefetch_mod.probe_widths;
@@ -45,7 +46,20 @@ pub fn initPrefetchBiases(
     sources: []const BiasSource,
     out: []?[]f32,
 ) !void {
+    return initPrefetchBiasesWithAnchors(gpa, s, sources, out, null);
+}
+
+/// Evaluates per-layer router bias tensors into host `[]f32` slices in `out` and, when `out_b0` is
+/// provided, computes each layer's robust `q05` anchor `b0 = expert_bias.math.biasAnchorQ05(...)` once.
+pub fn initPrefetchBiasesWithAnchors(
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    sources: []const BiasSource,
+    out: []?[]f32,
+    out_b0: ?[]f32,
+) !void {
     std.debug.assert(sources.len == out.len);
+    if (out_b0) |b0s| std.debug.assert(b0s.len == out.len);
     const layer_ids = try gpa.alloc(usize, sources.len);
     defer gpa.free(layer_ids);
     const bfs = try gpa.alloc(mlx.mlx_array, sources.len);
@@ -58,11 +72,14 @@ pub fn initPrefetchBiases(
     for (sources, 0..) |src, l| {
         if (out[l] != null) continue;
         switch (src) {
-            .skip => {},
+            .skip => {
+                if (out_b0) |b0s| b0s[l] = 0.0;
+            },
             .zeros => |n| {
                 const z = try gpa.alloc(f32, n);
                 @memset(z, 0);
                 out[l] = z;
+                if (out_b0) |b0s| b0s[l] = 0.0;
             },
             .tensor => |arr| {
                 var casted = mlx.mlx_array_new();
@@ -81,9 +98,19 @@ pub fn initPrefetchBiases(
     const vec = mlx.mlx_vector_array_new_data(bfs.ptr, count);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_eval(vec));
+    var scratch_stack: [1024]f32 = undefined;
     for (layer_ids[0..count], bfs[0..count]) |l, bf| {
         const raw = try mlx.hostResult(f32, bf, null);
-        out[l] = try gpa.dupe(f32, raw);
+        const duped = try gpa.dupe(f32, raw);
+        out[l] = duped;
+        if (out_b0) |b0s| {
+            const scratch = if (duped.len <= scratch_stack.len)
+                scratch_stack[0..duped.len]
+            else
+                try gpa.alloc(f32, duped.len);
+            defer if (duped.len > scratch_stack.len) gpa.free(scratch);
+            b0s[l] = expert_bias_math.biasAnchorQ05(duped, scratch);
+        }
     }
 }
 
@@ -229,9 +256,42 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             self.visit_spec.deinit(self.allocator);
         }
 
+        fn cachedBiasAnchor(self: *Engine, layer_index: usize, bias: []const f32) f32 {
+            if (bias.len == 0) return 0.0;
+            const key_ptr = @intFromPtr(bias.ptr);
+            if (layer_index < self.prefetch_b0_ptrs.len and self.prefetch_b0_ptrs[layer_index] == key_ptr) {
+                return self.prefetch_b0_vals[layer_index];
+            }
+            var scratch_stack: [1024]f32 = undefined;
+            const scratch = if (bias.len <= scratch_stack.len)
+                scratch_stack[0..bias.len]
+            else
+                self.allocator.alloc(f32, bias.len) catch return 0.0;
+            defer if (bias.len > scratch_stack.len) self.allocator.free(scratch);
+            const b0 = expert_bias_math.biasAnchorQ05(bias, scratch);
+            if (layer_index < self.layers.len) {
+                if (self.prefetch_b0_ptrs.len != self.layers.len) {
+                    const ptrs = self.allocator.alloc(usize, self.layers.len) catch return b0;
+                    const vals = self.allocator.alloc(f32, self.layers.len) catch {
+                        self.allocator.free(ptrs);
+                        return b0;
+                    };
+                    @memset(ptrs, 0);
+                    @memset(vals, 0.0);
+                    if (self.prefetch_b0_ptrs.len != 0) self.allocator.free(self.prefetch_b0_ptrs);
+                    if (self.prefetch_b0_vals.len != 0) self.allocator.free(self.prefetch_b0_vals);
+                    self.prefetch_b0_ptrs = ptrs;
+                    self.prefetch_b0_vals = vals;
+                }
+                self.prefetch_b0_ptrs[layer_index] = key_ptr;
+                self.prefetch_b0_vals[layer_index] = b0;
+            }
+            return b0;
+        }
+
         /// Ranks speculative router predictions `pred_logits` on the host using `mode` + `bias` + optional
-        /// cache-bias penalty and submits the resulting prefetch job for `pred_layer`. Best-effort: drops
-        /// any newly latched MLX error on host readback.
+        /// unified `expert_bias` (`cached_map`, `delta`, `b0`) and submits the resulting prefetch job for
+        /// `pred_layer`. Best-effort: drops any newly latched MLX error on host readback.
         pub fn issueRankedPrefetch(
             self: *Engine,
             comptime mode: PickScore,
@@ -252,14 +312,18 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             const e_num = bias.len;
             const max_rows: usize = Prefetcher.rows_max;
             if (rows == 0 or rows > max_rows or logits.len != rows * e_num) return;
-            var pen_stack: [1024]f32 = undefined;
-            const pen: ?[]const f32 = if (e_num <= pen_stack.len and prefetchPenalty(self, @intCast(pred_layer), pen_stack[0..e_num])) pen_stack[0..e_num] else null;
+            var delta: f32 = 0.0;
+            const cached_map: ?[]const i32 = blk: {
+                const m = prefetchCacheMap(self, @intCast(pred_layer), &delta) orelse break :blk null;
+                break :blk if (m.len == e_num and delta > 0.0) m else null;
+            };
+            const b0: f32 = if (cached_map != null) cachedBiasAnchor(self, pred_layer, bias) else 0.0;
             const cand_max: usize = Prefetcher.cand_max;
-            const n: usize = @min(if (pen != null) @min(@as(usize, prefetch_n), top_k) else @as(usize, prefetch_n), cand_max, e_num);
+            const n: usize = @min(if (cached_map != null) @min(@as(usize, prefetch_n), top_k) else @as(usize, prefetch_n), cand_max, e_num);
             if (n == 0) return;
             var cand: [max_rows * cand_max]u16 = undefined;
             var score: [max_rows * cand_max]f32 = undefined;
-            for (0..rows) |r| rankPicks(mode, logits[r * e_num ..][0..e_num], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+            for (0..rows) |r| rankPicksBiased(mode, logits[r * e_num ..][0..e_num], bias, cached_map, delta, b0, cand[r * n ..][0..n], score[r * n ..][0..n]);
             prefetch(self, @intCast(pred_layer), cand[0 .. rows * n], score[0 .. rows * n], rows, n, prefetch_m);
         }
 
@@ -378,30 +442,45 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             pf.quiesce();
         }
 
+        /// Non-blocking cache-map + unified delta snapshot for speculative prefetch ranking: falls back to
+        /// the last committed `spec_host` snapshot while a prefetch job owns `layer_index`, preserving exact
+        /// `spec.zig` `biasedLayer` eligibility checks without stalling the prefetcher.
+        pub fn prefetchCacheMap(self: *Engine, layer_index: u16, delta_out: *f32) ?[]const i32 {
+            delta_out.* = 0.0;
+            const delta = self.layerDelta(layer_index);
+            if (!(delta > 0.0) or self.plan.resident or layer_index >= self.layers.len) return null;
+            const plan_mod = @import("../expert_plan.zig");
+            if (plan_mod.shared().pick_tolerance > 0) return null;
+            if (self.prefetcher) |pf| {
+                if (pf.isLayerBusy(layer_index)) {
+                    const layer = &self.layers[layer_index];
+                    if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return null;
+                    if (layer.grouped != null) {
+                        if (layer.slabs.len != quant.component_count) return null;
+                    } else {
+                        if (layer.slabs.len != self.store.componentCount()) return null;
+                    }
+                    if (layer.spec_host.len > 0) {
+                        delta_out.* = delta;
+                        return layer.spec_host;
+                    }
+                    return null;
+                }
+            }
+            const map = (self.cacheMapHost(layer_index) catch return null) orelse return null;
+            delta_out.* = self.layerDelta(layer_index);
+            return if (delta_out.* > 0.0) map else null;
+        }
+
         /// Pick-score penalty (`--expert-cache-bias`) for prefetch ranking; falls back to the last committed
         /// `spec_host` snapshot while a prefetch job owns the layer so speculative ranking stays bias-consistent
         /// (matching `spec.zig`'s `biasedLayer` eligibility checks).
         pub fn prefetchPenalty(self: *Engine, layer_index: u16, out: []f32) bool {
-            if (!(self.cache_bias > 0) or self.plan.resident or layer_index >= self.layers.len) return false;
-            const plan_mod = @import("../expert_plan.zig");
-            if (plan_mod.shared().pick_tolerance > 0) return false;
-            if (self.prefetcher) |pf| {
-                if (pf.isLayerBusy(layer_index)) {
-                    const layer = &self.layers[layer_index];
-                    if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return false;
-                    if (layer.grouped != null) {
-                        if (layer.slabs.len != quant.component_count) return false;
-                    } else {
-                        if (layer.slabs.len != self.store.componentCount()) return false;
-                    }
-                    if (layer.spec_host.len == out.len and layer.spec_host.len > 0) {
-                        plan_mod.biasPenalty(layer.spec_host, self.layerBias(layer_index), out);
-                        return true;
-                    }
-                    return false;
-                }
-            }
-            return self.cachePenaltyHost(layer_index, out) catch false;
+            var delta: f32 = 0.0;
+            const map = prefetchCacheMap(self, layer_index, &delta) orelse return false;
+            if (map.len != out.len) return false;
+            @import("../expert_plan.zig").biasPenalty(map, delta, out);
+            return true;
         }
 
         pub fn expertReadBytes(self: *const Engine, layer: u16, expert: u16) u64 {

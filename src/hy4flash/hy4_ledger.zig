@@ -342,8 +342,14 @@ pub fn engramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
     return if (total > 0) @min(total, budget) else budget;
 }
 
+fn tpWorldSize(config: *const model_mod.ModelConfig) u32 {
+    const tp_slice = @import("../tp/slice_plan.zig");
+    const rs = tp_slice.resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch return 1;
+    return rs.size;
+}
+
 pub fn engramCacheRows(config: *const model_mod.ModelConfig) u64 {
-    return hy4_config.engramCacheRowsCapWithEnv(engramCacheRamBytes(config), config.engramOptions().pins);
+    return hy4_config.engramCacheRowsCapForTpWithEnv(engramCacheRamBytes(config), tpWorldSize(config), config.engramOptions().pins);
 }
 
 pub fn engramCacheBytes(config: *const model_mod.ModelConfig) u64 {

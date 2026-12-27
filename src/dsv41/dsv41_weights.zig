@@ -22,6 +22,7 @@ const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const exl3 = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
 const store_mod = @import("dsv41_store.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -457,8 +458,6 @@ pub const Trace = types.Trace;
 
 /// Diagnostic: each layer's input stream, the block's intermediates and the logits, kept without turning any arm off
 /// (`trace` turns the fused paths off). The width-exactness harness compares a row across verify widths with it.
-
-
 /// Host wall time of a wide chunk per stage, each stage evaluated before the next is built (so graph building counts
 /// with the GPU work it queues). `routed` includes the expert fill the `[expert-stream]` line splits out.
 pub const Profile = types.Profile;
@@ -1049,6 +1048,21 @@ pub fn maskDropped(lc: *LoadCtx, bias: A, drop: *const expert_usage.Drop, layer:
     return o;
 }
 
+pub fn cacheHostBias(gpa: std.mem.Allocator, bias: A, out_host: *[]f32, out_b0: *f32) !void {
+    const duped = try gpa.dupe(f32, try sc_mod.hostF32(bias));
+    errdefer gpa.free(duped);
+    var scratch_stack: [1024]f32 = undefined;
+    const scratch = if (duped.len <= scratch_stack.len)
+        scratch_stack[0..duped.len]
+    else
+        try gpa.alloc(f32, duped.len);
+    defer if (duped.len > scratch_stack.len) gpa.free(scratch);
+    const b0 = expert_bias_math.biasAnchorQ05(duped, scratch);
+    if (out_host.*.len != 0) gpa.free(out_host.*);
+    out_host.* = duped;
+    out_b0.* = b0;
+}
+
 pub fn applyNonBos(values: []f32, ids: []const u16) void {
     // A permanently dropped expert must stay unreachable.
     for (ids) |id| if (values[id] != -std.math.inf(f32)) {
@@ -1059,6 +1073,7 @@ pub fn applyNonBos(values: []f32, ids: []const u16) void {
 pub fn applyNonBosLayer(lc: *LoadCtx, ly: *Layer, ids: []const u16) !void {
     if (ids.len == 0) return;
     ly.gate_bias_non_bos = try maskNonBos(lc, ly.gate_bias, ids);
+    try cacheHostBias(lc.gpa, ly.gate_bias_non_bos, &ly.gate_bias_non_bos_host, &ly.gate_bias_non_bos_b0);
     if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
 }
 
@@ -1134,16 +1149,24 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
     const vl_key = try lkey(&vl_name, pfx, id, "ffn.gate.bias_vl");
     if (!stage and w.get(vl_key) != null)
         ly.gate_bias_vl = try lc.ownReshape(try loadDense(lc, w, vl_key, .float32), &.{ 1, ci(experts) });
+    errdefer {
+        if (ly.gate_bias_host.len != 0) lc.gpa.free(ly.gate_bias_host);
+        if (ly.gate_bias_non_bos_host.len != 0) lc.gpa.free(ly.gate_bias_non_bos_host);
+    }
     if (lc.drop) |d| {
         if (!stage) {
             ly.gate_bias = try maskDropped(lc, ly.gate_bias, d, li, experts);
             if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl = try maskDropped(lc, ly.gate_bias_vl, d, li, experts);
         }
     }
+    if (!stage) {
+        try cacheHostBias(lc.gpa, ly.gate_bias, &ly.gate_bias_host, &ly.gate_bias_b0);
+    }
     if (!stage and c.non_bos_mask.has_any) {
         const ids = c.non_bos_mask.layerSlice(li);
         if (ids.len != 0) {
             ly.gate_bias_non_bos = try maskNonBos(lc, ly.gate_bias, ids);
+            try cacheHostBias(lc.gpa, ly.gate_bias_non_bos, &ly.gate_bias_non_bos_host, &ly.gate_bias_non_bos_b0);
             if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
         }
     }
@@ -1733,7 +1756,7 @@ pub fn logMemory(gpa: std.mem.Allocator, owned: []const A, dspark: ?*const Dspar
     const a = memoryAudit(gpa, owned, dspark) catch |e| return log.warn("[dsv41-mem] audit failed: {s}\n", .{@errorName(e)});
     log.info("[dsv41-mem] owned {d:.2} GB in {d} regions (built here: DSpark storage {d:.2}, f32 widenings {d:.2}, shared stacks {d:.2}), MLX-owned weights {d:.2} GB in {d} arrays ({d} of 1 MiB or more), in the engine's pool {d:.4} GB in {d} arrays, refused {d}\n", .{
         gb(model_mod.shared().owned_bytes.load(.monotonic)), model_weights.ownedRegionCount(), gb(built.ragged), gb(built.widened), gb(built.stacks),
-        gb(a.mlx_bytes),                            a.mlx_arrays,                     a.mlx_large,      gb(a.pool_bytes),  a.pool_arrays,
+        gb(a.mlx_bytes),                                     a.mlx_arrays,                     a.mlx_large,      gb(a.pool_bytes),  a.pool_arrays,
         model_mod.shared().refused_imports.load(.monotonic),
     });
 }

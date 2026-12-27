@@ -4149,7 +4149,7 @@ pub const moe = struct {
         \\template<uint NKEYS,bool VEC128,bool COHERENT>
         \\inline __attribute__((always_inline)) void m5_route_row_impl(const device float* row_l,const device float* bias,
         \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
-        \\    float routed_scale,bool bias_on_logits,uint e_lo,uint e_hi,uint lane){
+        \\    float routed_scale,bool bias_on_logits,bool has_mult,uint e_lo,uint e_hi,uint lane){
         \\    float keys[NKEYS];
         \\    if(VEC128) {
         \\        // Coalesced float4 loads (1x..4x 16B per lane) + hardware fast::exp for 128/256/512 experts.
@@ -4162,7 +4162,18 @@ pub const moe = struct {
         \\                    : float4(m5_coh_read_f32(row_l,e),m5_coh_read_f32(row_l,e+1u),m5_coh_read_f32(row_l,e+2u),m5_coh_read_f32(row_l,e+3u)))
         \\                : *reinterpret_cast<const device float4*>(row_l+e);
         \\            float4 b=*reinterpret_cast<const device float4*>(bias+e);
-        \\            float4 k=bias_on_logits ? (v+b) : (1.f/(1.f+exp(-v))+b);
+        \\            float4 k;
+        \\            if(bias_on_logits) {
+        \\                k=v+b;
+        \\            } else {
+        \\                float4 s=1.f/(1.f+exp(-v));
+        \\                if(has_mult) {
+        \\                    float4 m=*reinterpret_cast<const device float4*>(bias+size_t(n)+e);
+        \\                    k=metal::fma(s,m,b);
+        \\                } else {
+        \\                    k=s+b;
+        \\                }
+        \\            }
         \\            #pragma unroll
         \\            for(uint c=0;c<4u;c++) keys[g*4u+c]=isnan(k[c])?INFINITY:k[c];
         \\        }
@@ -4172,7 +4183,15 @@ pub const moe = struct {
         \\            uint e=i*32u+lane;
         \\            const size_t es=size_t(e);
         \\            float v=e<n?(COHERENT?m5_coh_read_f32(row_l,es):row_l[es]):0.f;
-        \\            float key=e<n?(bias_on_logits?v:1.f/(1.f+exp(-v)))+bias[es]:-INFINITY;
+        \\            float key=-INFINITY;
+        \\            if(e<n) {
+        \\                if(bias_on_logits) {
+        \\                    key=v+bias[es];
+        \\                } else {
+        \\                    float s=1.f/(1.f+exp(-v));
+        \\                    key=has_mult ? metal::fma(s,bias[size_t(n)+es],bias[es]) : (s+bias[es]);
+        \\                }
+        \\            }
         \\            keys[i]=isnan(key)?INFINITY:key;
         \\        }
         \\    }
@@ -4215,11 +4234,11 @@ pub const moe = struct {
         \\template<bool COHERENT=false>
         \\inline __attribute__((always_inline)) void m5_route_row(const device float* row_l,const device float* bias,
         \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
-        \\    float routed_scale,bool bias_on_logits,uint e_lo,uint e_hi,uint lane){
-        \\    if(n==512u) m5_route_row_impl<16u,true,COHERENT>(row_l,bias,ids_out,weights_out,512u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
-        \\    else if(n==256u) m5_route_row_impl<8u,true,COHERENT>(row_l,bias,ids_out,weights_out,256u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
-        \\    else if(n==128u) m5_route_row_impl<4u,true,COHERENT>(row_l,bias,ids_out,weights_out,128u,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
-        \\    else m5_route_row_impl<16u,false,COHERENT>(row_l,bias,ids_out,weights_out,n,topk,routed_scale,bias_on_logits,e_lo,e_hi,lane);
+        \\    float routed_scale,bool bias_on_logits,bool has_mult,uint e_lo,uint e_hi,uint lane){
+        \\    if(n==512u) m5_route_row_impl<16u,true,COHERENT>(row_l,bias,ids_out,weights_out,512u,topk,routed_scale,bias_on_logits,has_mult,e_lo,e_hi,lane);
+        \\    else if(n==256u) m5_route_row_impl<8u,true,COHERENT>(row_l,bias,ids_out,weights_out,256u,topk,routed_scale,bias_on_logits,has_mult,e_lo,e_hi,lane);
+        \\    else if(n==128u) m5_route_row_impl<4u,true,COHERENT>(row_l,bias,ids_out,weights_out,128u,topk,routed_scale,bias_on_logits,has_mult,e_lo,e_hi,lane);
+        \\    else m5_route_row_impl<16u,false,COHERENT>(row_l,bias,ids_out,weights_out,n,topk,routed_scale,bias_on_logits,has_mult,e_lo,e_hi,lane);
         \\}
     ;
 
@@ -4439,8 +4458,9 @@ pub const moe = struct {
     pub const router_source =
         \\uint lane=thread_index_in_simdgroup, t=threadgroup_position_in_grid.y;
         \\uint n=uint(NUM_EXPERTS), topk=uint(TOPK);
+        \\const bool has_mult=!BIAS_ON_LOGITS && (uint(bias_shape[0])==2u*n);
         \\m5_route_row(logits+size_t(t)*n,bias,ids+size_t(t)*topk,weights+size_t(t)*topk,
-        \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
+        \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
     ;
 
     // Bit-exact fused gate_logits + router for T*E <= (counter_page_words - counter_words).
@@ -4516,11 +4536,12 @@ pub const moe = struct {
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(!is_last_s || sg>=n) return;
         \\metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
+        \\const bool has_mult=!BIAS_ON_LOGITS && (uint(bias_shape[0])==2u*E);
         \\m5_route_row<true>(scratch+size_t(t+sg)*E,bias,ids+size_t(t+sg)*topk,weights+size_t(t+sg)*topk,
-        \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
+        \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
         \\if(second) {
         \\    m5_route_row<true>(scratch+size_t(t+sg+4u)*E,bias,ids+size_t(t+sg+4u)*topk,weights+size_t(t+sg+4u)*topk,
-        \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,uint(E_LO),uint(E_HI),lane);
+        \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,has_mult,uint(E_LO),uint(E_HI),lane);
         \\}
     ;
 

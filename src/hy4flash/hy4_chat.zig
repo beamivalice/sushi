@@ -178,3 +178,43 @@ test "Hy4.1's template writes its answer straight after the closed thought" {
     defer a.free(sep);
     try std.testing.expectEqualStrings("", sep);
 }
+
+test "Hy4.1's prose continuation uses raw_last_assistant while thought-bearing continuations keep reasoning" {
+    const chat = @import("../chat.zig");
+    const a = std.testing.allocator;
+    var config = try releaseConfig(a);
+    defer config.dropCompiled();
+
+    // Prose continuation without reasoning_content: raw_last_assistant=true omits empty
+    // `<think:opensource></think:opensource>` and `<｜hy_end:opensource｜>` so mid-word prefill continues cleanly.
+    const partial = "Sure. The city you are asking about is Par";
+    const prose_msgs = [_]chat.Message{
+        .{ .role = "user", .content = "What is the capital of France?" },
+        .{ .role = "assistant", .content = partial },
+    };
+    const prose = try chat.renderChatTemplate(a, &prose_msgs, &config, null, null, true, "high", true);
+    defer a.free(prose);
+    const want_suffix = "<\u{ff5c}hy_start:opensource\u{ff5c}>assistant<\u{ff5c}hy_middle:opensource\u{ff5c}>" ++ partial;
+    try std.testing.expect(std.mem.endsWith(u8, prose, want_suffix));
+    try std.testing.expect(std.mem.indexOf(u8, prose, "<think:opensource></think:opensource>") == null);
+
+    // Thought-bearing continuation MUST keep `<think:opensource>...</think:opensource>` (raw_last_assistant stays false).
+    const thought_msgs = [_]chat.Message{
+        .{ .role = "user", .content = "What is the capital of France?" },
+        .{ .role = "assistant", .content = partial, .reasoning_content = "France's capital is Paris." },
+    };
+    const with_thought = try chat.renderChatTemplate(a, &thought_msgs, &config, null, null, true, "high", true);
+    defer a.free(with_thought);
+    const want_thought_suffix = "<\u{ff5c}hy_start:opensource\u{ff5c}>assistant<\u{ff5c}hy_middle:opensource\u{ff5c}><think:opensource>France's capital is Paris.</think:opensource>" ++ partial;
+    try std.testing.expect(std.mem.endsWith(u8, with_thought, want_thought_suffix));
+
+    // Thought-only continuation (e.g. thought_resume with empty content) keeps the thought closed cleanly.
+    const thought_only_msgs = [_]chat.Message{
+        .{ .role = "user", .content = "What is the capital of France?" },
+        .{ .role = "assistant", .content = "", .reasoning_content = "France's capital is Paris." },
+    };
+    const thought_only = try chat.renderChatTemplate(a, &thought_only_msgs, &config, null, null, true, "high", true);
+    defer a.free(thought_only);
+    const want_only_suffix = "<\u{ff5c}hy_start:opensource\u{ff5c}>assistant<\u{ff5c}hy_middle:opensource\u{ff5c}><think:opensource>France's capital is Paris.</think:opensource>";
+    try std.testing.expect(std.mem.endsWith(u8, thought_only, want_only_suffix));
+}

@@ -506,14 +506,14 @@ test "mlx.routed_ops and shared tensor/types ABI match across mlx, storage, and 
     }
 }
 
-test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (565 entries) and abiSigHex discrimination" {
+test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (567 entries) and abiSigHex discrimination" {
     const cooler_call = @import("cooler_call.zig");
     const cooler_unit = @import("cooler_unit.zig");
 
     comptime cooler_unit.verifyExports();
     const sym_decls = comptime std.meta.declarations(cooler_call.symbol_names);
     const fn_decls = comptime std.meta.declarations(cooler_unit.fns);
-    try std.testing.expectEqual(@as(usize, 565), sym_decls.len);
+    try std.testing.expectEqual(@as(usize, 567), sym_decls.len);
     try std.testing.expectEqual(sym_decls.len, fn_decls.len);
 
     // `unit_call.abiSigHex` is deterministic and discriminates param count, param layout, return
@@ -523,6 +523,33 @@ test "cooler_call: 1-to-1 symbol_names parity with cooler_unit.fns (565 entries)
     try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) void), &unit_call.abiSigHex(fn (u32, u32) void)));
     try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) u32), &unit_call.abiSigHex(fn (u32) anyerror!u32)));
     try std.testing.expect(!std.mem.eql(u8, &unit_call.abiSigHex(fn (u32) u32), &unit_call.abiSigHex(fn (u32) u64)));
+}
+
+test "cooler_call: validateHorizontalGridParams guards zero-div and OOB threadgroup counts" {
+    const Grid = mlx.HorizontalGridParams;
+
+    // Valid 2-arm (b_first=0 and b_first=1) and 1-arm-empty grids.
+    const ok_both = Grid.init(8, 2, 4, 1, false);
+    try mlx.engine.validateHorizontalGridParams(&ok_both, 20 * 128, 128);
+    const ok_bfirst = Grid.init(8, 2, 4, 1, true);
+    try mlx.engine.validateHorizontalGridParams(&ok_bfirst, 20 * 128, 128);
+    const ok_only_a: Grid = .{ .ax = 4, .ay = 1, .bx = 0, .by = 0, .na = 4, .nb = 0, .b_first = 0 };
+    try mlx.engine.validateHorizontalGridParams(&ok_only_a, 4 * 128, 128);
+    const ok_only_b: Grid = .{ .ax = 0, .ay = 0, .bx = 4, .by = 1, .na = 0, .nb = 4, .b_first = 1 };
+    try mlx.engine.validateHorizontalGridParams(&ok_only_b, 4 * 128, 128);
+
+    // Reject empty grid, zero-divisor dimensions, and OOB threadgroup count > na + nb.
+    const empty: Grid = .{};
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&empty, 128, 128));
+    const bad_ax: Grid = .{ .ax = 0, .ay = 2, .bx = 4, .by = 1, .na = 4, .nb = 4, .b_first = 0 };
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&bad_ax, 8 * 128, 128));
+    const bad_ay: Grid = .{ .ax = 2, .ay = 0, .bx = 4, .by = 1, .na = 4, .nb = 4, .b_first = 0 };
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&bad_ay, 8 * 128, 128));
+    const bad_bx: Grid = .{ .ax = 2, .ay = 2, .bx = 0, .by = 1, .na = 4, .nb = 4, .b_first = 0 };
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&bad_bx, 8 * 128, 128));
+    const bad_by: Grid = .{ .ax = 2, .ay = 2, .bx = 4, .by = 0, .na = 4, .nb = 4, .b_first = 0 };
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&bad_by, 8 * 128, 128));
+    try expectError(error.TensorShape, mlx.engine.validateHorizontalGridParams(&ok_both, 21 * 128, 128));
 }
 
 test "err_name: centralized Known binary-search lookup round-trips every Known error and handles edge cases" {

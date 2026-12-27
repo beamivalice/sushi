@@ -154,10 +154,39 @@ pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?trellis.for
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
 
+/// `<base>` sliced along `axis` to `[lo..hi)` (128-element Hadamard grain bounds) for TP sharding.
+pub fn loadSliced(
+    w: *const model_weights.Weights,
+    base: []const u8,
+    dec: ?trellis.format.Decode,
+    axis: trunk_stq.SliceAxis,
+    lo: usize,
+    hi: usize,
+    owned: *std.ArrayList(Arr),
+    gpa: std.mem.Allocator,
+    s: api.Stream,
+) !?Bank {
+    const t = (try trunk_stq.loadSliced(w, base, dec, axis, lo, hi, owned, gpa, s)) orelse return null;
+    return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
+}
+
 /// The routed experts of MoE layer `l` as the pack stores them (`model.layers.{l}.mlp.switch_mlp.{gate,up,down}_proj.gN`,
 /// the trellis `trellis_pm`, pair-major), rate groups in order (up to 4-group PAIR1), as one tile-major ragged bank, or
 /// null for a layer without them (a BF16 pack).
 pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.mem.Allocator) !?trellis.Ragged {
+    return loadExpertsRange(w, l, s, gpa, null);
+}
+
+/// `loadExperts` restricted to global expert-ID range `range` (`[lo, hi)`) for TP expert-ID sharding.
+/// When `range != null`, unsharded source group tensors are dropped from `w` as each group is copied.
+pub fn loadExpertsRange(
+    w: *model_weights.Weights,
+    l: usize,
+    s: api.Stream,
+    gpa: std.mem.Allocator,
+    range: ?@import("../owned_weights.zig").ExpertRange,
+) !?trellis.Ragged {
+    const owned_w = @import("../owned_weights.zig");
     var banks: [trellis.group_layout.max_groups]trellis.Bank = undefined;
     var n: usize = 0;
     while (n < banks.len) : (n += 1) {
@@ -183,7 +212,25 @@ pub fn loadExperts(w: *model_weights.Weights, l: usize, s: api.Stream, gpa: std.
         banks[n] = .{ .gate = projs[0], .up = projs[1], .down = projs[2] };
     }
     if (n == 0) return null;
-    var rb = try @import("../owned_weights.zig").raggedOwned(s, banks[0..n], .pair_major, null);
+    if (range) |r| {
+        const DropCtx = struct { w: *model_weights.Weights, l: usize };
+        var dctx: DropCtx = .{ .w = w, .l = l };
+        const release: owned_w.Release = .{
+            .ctx = @ptrCast(&dctx),
+            .run = struct {
+                fn run(raw: ?*anyopaque, g: usize) void {
+                    const c: *DropCtx = @ptrCast(@alignCast(raw.?));
+                    for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
+                        var buf: [128]u8 = undefined;
+                        const name = std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{ c.l, proj, g, leaf }) catch continue;
+                        c.w.drop(name);
+                    };
+                }
+            }.run,
+        };
+        return try owned_w.raggedOwnedRange(s, banks[0..n], .pair_major, release, r);
+    }
+    var rb = try owned_w.raggedOwned(s, banks[0..n], .pair_major, null);
     errdefer rb.deinit();
     if (rb.view_count != n) return rb;
     for (0..n) |g| for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {

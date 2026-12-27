@@ -281,25 +281,104 @@ fn pipelineByValue(def: *Def, inputs: []const *Tensor, cfg: *const Config) !meta
     return pipeline;
 }
 
+fn appendInstanceKey(w: *std.ArrayList(u8), a: ?std.mem.Allocator, inputs: []const *Tensor, cfg: *const Config) !void {
+    for (cfg.targs[0..cfg.n_targs]) |arg| {
+        if (a) |alloc| {
+            try w.appendSlice(alloc, arg.name[0..arg.name_len]);
+            try w.append(alloc, 0);
+            switch (arg.value) {
+                .int => |v| try w.print(alloc, "i{d}", .{v}),
+                .boolean => |v| try w.print(alloc, "b{d}", .{@intFromBool(v)}),
+                .dtype => |d| try w.print(alloc, "t{d}", .{@backingInt(d)}),
+            }
+            try w.append(alloc, 0);
+        } else {
+            try w.appendSliceBounded(arg.name[0..arg.name_len]);
+            try w.appendBounded(0);
+            var num_buf: [32]u8 = undefined;
+            const val_s = switch (arg.value) {
+                .int => |v| std.fmt.bufPrint(&num_buf, "i{d}", .{v}) catch return error.OutOfMemory,
+                .boolean => |v| std.fmt.bufPrint(&num_buf, "b{d}", .{@intFromBool(v)}) catch return error.OutOfMemory,
+                .dtype => |d| std.fmt.bufPrint(&num_buf, "t{d}", .{@backingInt(d)}) catch return error.OutOfMemory,
+            };
+            try w.appendSliceBounded(val_s);
+            try w.appendBounded(0);
+        }
+    }
+    if (a) |alloc| {
+        try w.append(alloc, 1);
+        for (inputs) |in| {
+            try w.append(alloc, @intCast(@backingInt(in.dtype)));
+            try w.append(alloc, passing(in));
+        }
+        for (cfg.out_dtypes[0..cfg.n_out]) |d| try w.append(alloc, @intCast(@backingInt(d)));
+    } else {
+        try w.appendBounded(1);
+        for (inputs) |in| {
+            try w.appendBounded(@intCast(@backingInt(in.dtype)));
+            try w.appendBounded(passing(in));
+        }
+        for (cfg.out_dtypes[0..cfg.n_out]) |d| try w.appendBounded(@intCast(@backingInt(d)));
+    }
+}
+
+/// Strictly read-only, zero-alloc resolution of `(def, inputs, cfg)` against the precompiled
+/// metallib catalog (never mutates error state or compiles).
+fn resolveForPeek(def: *const Def, inputs: []const *Tensor, cfg: *const Config, resolved: *custom.Resolved) bool {
+    if (def.atomic_outputs) return false;
+    if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len) return false;
+    if (inputs.len > max_inputs or cfg.n_out > max_outputs or cfg.n_targs > max_template_args) return false;
+    var rt_in: [max_inputs]custom.RuntimeInput = undefined;
+    for (inputs, 0..) |in, i| {
+        rt_in[i] = .{
+            .name = def.inputs[i],
+            .dtype = custom.Dtype.fromInt(@backingInt(in.dtype)) orelse return false,
+            .scalar = in.ndim == 0,
+        };
+    }
+    var rt_out: [max_outputs]custom.Dtype = undefined;
+    for (cfg.out_dtypes[0..cfg.n_out], 0..) |d, i| {
+        rt_out[i] = custom.Dtype.fromInt(@backingInt(d)) orelse return false;
+    }
+    var rt_targs: [max_template_args]custom.RuntimeTarg = undefined;
+    for (cfg.targs[0..cfg.n_targs], 0..) |*arg, i| {
+        rt_targs[i] = .{
+            .name = arg.name[0..arg.name_len],
+            .value = switch (arg.value) {
+                .int => |v| .{ .int = v },
+                .boolean => |v| .{ .boolean = v },
+                .dtype => |d| .{ .dtype = custom.Dtype.fromInt(@backingInt(d)) orelse return false },
+            },
+        };
+    }
+    return resolve_abi.resolve(def.name, rt_in[0..inputs.len], rt_out[0..cfg.n_out], rt_targs[0..cfg.n_targs], resolved);
+}
+
+/// Read-only probe of already-compiled or manifest-preloaded pipelines (`cfg.last`, `def.recent`,
+/// `def.instances`, and `stock.peekCached`) with zero heap allocation and zero Metal compilation,
+/// so `dryNoPipeline()` recordings after warmup or manifest reload observe the exact GPU
+/// `max_threads` grant used during live replay.
+fn cachedPipeline(def: *const Def, inputs: []const *Tensor, cfg: *const Config) ?metal.Pipeline {
+    if (stock.isNoting()) return null;
+    if (cfg.last) |*l| if (l.def == def.id and l.n_in == inputs.len and sigMatches(&l.sig, inputs)) return l.pipeline;
+    for (def.recent[0..def.recent_count]) |*r| if (r.answers(inputs, cfg)) return r.pipeline;
+    if (def.instances.count() > 0) {
+        var stack_buf: [1024]u8 = undefined;
+        var w: std.ArrayList(u8) = .initBuffer(&stack_buf);
+        if (appendInstanceKey(&w, null, inputs, cfg)) |_| {
+            if (def.instances.get(w.items)) |p| return p;
+        } else |_| {}
+    }
+    var resolved: custom.Resolved = .{};
+    if (!resolveForPeek(def, inputs, cfg, &resolved)) return null;
+    const key = if (resolved.n_flags == 0 and resolved.n_ints == 0) resolved.fnName() else resolved.hashKey();
+    return stock.peekCached(key);
+}
+
 fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pipeline {
     key_builds += 1;
     key_buf.clearRetainingCapacity();
-    for (cfg.targs[0..cfg.n_targs]) |arg| {
-        try key_buf.appendSlice(gpa, arg.name[0..arg.name_len]);
-        try key_buf.append(gpa, 0);
-        switch (arg.value) {
-            .int => |v| try key_buf.print(gpa, "i{d}", .{v}),
-            .boolean => |v| try key_buf.print(gpa, "b{d}", .{@intFromBool(v)}),
-            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@backingInt(d)}),
-        }
-        try key_buf.append(gpa, 0);
-    }
-    try key_buf.append(gpa, 1);
-    for (inputs) |in| {
-        try key_buf.append(gpa, @intCast(@backingInt(in.dtype)));
-        try key_buf.append(gpa, passing(in));
-    }
-    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@backingInt(d)));
+    try appendInstanceKey(&key_buf, gpa, inputs, cfg);
     if (stock.noting == null) {
         if (def.instances.get(key_buf.items)) |p| return p;
     }
@@ -384,6 +463,7 @@ pub var grant_cap_name: []const u8 = "";
 pub const TestPtrs = struct {
     grant_cap: *usize,
     grant_cap_name: *[]const u8,
+    refused_threads: *usize,
 };
 
 pub fn testPtrs() TestPtrs {
@@ -393,7 +473,7 @@ pub fn testPtrs() TestPtrs {
         const Fn = @TypeOf(testPtrs);
         return uc.callTyped("sushi_cooler_test_kernel_ptrs_" ++ uc.abiSigHex(Fn), Fn, .{});
     }
-    return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name };
+    return .{ .grant_cap = &grant_cap, .grant_cap_name = &grant_cap_name, .refused_threads = &refused_threads };
 }
 
 /// The threadgroup limit of the pipeline a launch refused for.
@@ -441,6 +521,83 @@ pub const OutSpec = struct {
     dtype: Dtype,
 };
 
+const ConstSeal = opaque {};
+const const_seal: *const ConstSeal = @ptrFromInt(0x5355_5348_495F_4350); // "SUSHI_CP"
+
+/// D97-safe inline constant parameter payload for `LaunchOpts.const_params` (zero heap allocation,
+/// zero FC slots, unforgeable opaque seal requiring construction via `ConstParams.of` / `ofAt`
+/// which comptime-enforces `metal.abi.isAllowedConstantType` and `metal.abi.validateStruct`).
+pub const ConstParams = struct {
+    pub const max_bytes: usize = 512;
+
+    _const_seal: *const ConstSeal,
+    buf: [max_bytes]u8 = undefined,
+    len: u16,
+    /// Explicit Metal buffer index, or `null` to bind sequentially right after the last output tensor.
+    slot: ?u8,
+
+    /// Packs `value` into an inline constant buffer bound sequentially after all tensor/shape slots.
+    pub fn of(value: anytype) ConstParams {
+        return ofAt(value, null);
+    }
+
+    /// Packs `value` into an inline constant buffer bound at `slot` (or sequential when `slot == null`).
+    pub fn ofAt(value: anytype, slot: ?u8) ConstParams {
+        const T = @TypeOf(value);
+        comptime {
+            if (!metal.abi.isAllowedConstantType(T)) {
+                @compileError(metal.abi.constantTypeError(T) orelse "kernel.ConstParams: disallowed constant buffer type");
+            }
+            if (@sizeOf(T) > max_bytes) {
+                @compileError(std.fmt.comptimePrint(
+                    "kernel.ConstParams: `{s}` size {d} exceeds ConstParams.max_bytes ({d})",
+                    .{ @typeName(T), @sizeOf(T), max_bytes },
+                ));
+            }
+            if (@typeInfo(T) == .@"struct") {
+                metal.abi.validateStruct(T);
+            }
+        }
+        var cp: ConstParams = .{
+            ._const_seal = const_seal,
+            .len = @intCast(@sizeOf(T)),
+            .slot = slot,
+        };
+        const v = value;
+        @memcpy(cp.buf[0..@sizeOf(T)], std.mem.asBytes(&v));
+        return cp;
+    }
+
+    pub fn isValid(self: *const ConstParams) bool {
+        return self._const_seal == const_seal and self.len > 0 and self.len <= max_bytes;
+    }
+
+    pub fn slice(self: *const ConstParams) []const u8 {
+        std.debug.assert(self.isValid());
+        return self.buf[0..self.len];
+    }
+};
+
+/// Validates constant-param slot placement against `tensor_slots` (inputs + shape descriptors + outputs)
+/// and returns total high-water buffer slots (must stay `<= metal.max_buffer_slots`).
+pub fn bindingSlotsWithConst(tensor_slots: usize, const_params: ?ConstParams) LaunchError!usize {
+    const cp = const_params orelse {
+        if (tensor_slots > metal.max_buffer_slots)
+            return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+        return tensor_slots;
+    };
+    if (!cp.isValid()) return error.TensorShape;
+    const cp_slot: usize = if (cp.slot) |s| blk: {
+        if (s < tensor_slots)
+            return core.refusing("LaunchOpts.const_params slot collides with a bound tensor/shape slot", error.TensorUnsupported);
+        break :blk s;
+    } else tensor_slots;
+    const total = cp_slot + 1;
+    if (total > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    return total;
+}
+
 /// Direct precompiled `sushi.metallib` kernel launch descriptor: resolves straight to `stock` with typed
 /// function constants, bypassing `Def` allocation, MSL string duplication, and string-name reverse parsing.
 pub const Precompiled = struct {
@@ -477,6 +634,8 @@ pub const LaunchOpts = struct {
     grid: [3]c_int,
     group: [3]c_int,
     outs: []const OutSpec = &.{},
+    /// Optional D97-safe inline constant struct bound via `Pass.bytes` (zero arena alloc, zero FCs).
+    const_params: ?ConstParams = null,
 };
 
 pub fn canonicalizeFcs(
@@ -588,11 +747,16 @@ pub fn launchPrecompiledCounted(spec: Precompiled, inputs: []const *Tensor, opts
 
 /// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`.
 pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor) LaunchError!void {
+    return launchPrecompiledInPlaceWithConst(spec, inputs, grid, group, dsts, null);
+}
+
+/// Direct typed in-place launch of a precompiled `sushi.metallib` function into caller-owned `dsts`
+/// with an optional D97-safe inline `ConstParams` buffer.
+pub fn launchPrecompiledInPlaceWithConst(spec: Precompiled, inputs: []const *Tensor, grid: [3]c_int, group: [3]c_int, dsts: []*Tensor, const_params: ?ConstParams) LaunchError!void {
     if (inputs.len > max_inputs or dsts.len > max_outputs) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
     try validateLaunchDims(grid, group);
-    if (bindingSlotsFor(spec.shape_infos, inputs, dsts.len) > metal.max_buffer_slots)
-        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    _ = try bindingSlotsWithConst(bindingSlotsFor(spec.shape_infos, inputs, dsts.len), const_params);
 
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
@@ -617,7 +781,7 @@ pub fn launchPrecompiledInPlace(spec: Precompiled, inputs: []const *Tensor, grid
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, dsts, .fresh, grid, group, if (const_params) |*cp| cp else null);
 }
 
 fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: LaunchOpts, outputs: []*Tensor, how: Outputs) LaunchError!void {
@@ -626,8 +790,7 @@ fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: Launc
     if ((how == .into or how == .counted) and opts.outs.len == 0) return error.TensorShape;
     if (spec.shape_infos.len != 0 and spec.shape_infos.len != inputs.len) return error.TensorShape;
     try validateLaunchDims(opts.grid, opts.group);
-    if (bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len) > metal.max_buffer_slots)
-        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
+    _ = try bindingSlotsWithConst(bindingSlotsFor(spec.shape_infos, inputs, opts.outs.len), opts.const_params);
 
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
@@ -656,7 +819,7 @@ fn launchPrecompiledWith(spec: Precompiled, inputs: []const *Tensor, opts: Launc
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], spec.shape_infos, outputs, how, opts.grid, opts.group, if (opts.const_params) |*cp| cp else null);
 }
 
 fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max_inputs]*Tensor, copied: *[max_inputs]bool, n_bound: *usize) LaunchError!void {
@@ -669,14 +832,33 @@ fn bindInputs(inputs: []const *Tensor, ensure_row_contiguous: bool, bound: *[max
     }
 }
 
+fn grantedThreads(name: []const u8, pipeline: metal.Pipeline) usize {
+    return if (comptime build_options.test_seams)
+        (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
+    else
+        pipeline.max_threads;
+}
+
+/// Maximum threads per threadgroup granted to `def`'s pipeline for `(inputs, cfg)`.
+pub fn maxThreads(def: *Def, inputs: []const *Tensor, cfg: *Config) LaunchError!usize {
+    if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len) return error.TensorShape;
+    if (inputs.len > max_inputs or cfg.n_out > max_outputs) return error.TensorShape;
+    if (core.dryNoPipeline()) {
+        if (cachedPipeline(def, inputs, cfg)) |p| return grantedThreads(def.name, p);
+        return grantedThreads(def.name, core.dry_pipeline);
+    }
+    const made = pipelineOf(def, inputs, cfg) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => |other| @as(LaunchError, @errorCast(other)),
+    };
+    return grantedThreads(def.name, made);
+}
+
 fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int) LaunchError!void {
     if (group[0] <= 0 or group[1] <= 0 or group[2] <= 0) return error.TensorShape;
     const t01 = std.math.mul(usize, @intCast(group[0]), @intCast(group[1])) catch return error.ThreadGroupTooLarge;
     const threads = std.math.mul(usize, t01, @intCast(group[2])) catch return error.ThreadGroupTooLarge;
-    const granted = if (comptime build_options.test_seams)
-        (if (std.mem.startsWith(u8, name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads)
-    else
-        pipeline.max_threads;
+    const granted = grantedThreads(name, pipeline);
     if (threads > granted) {
         refused_limit = granted;
         refused_threads = threads;
@@ -685,7 +867,14 @@ fn checkThreadGroup(name: []const u8, pipeline: metal.Pipeline, group: [3]c_int)
     }
 }
 
-fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int) LaunchError!void {
+fn bindConstParams(p: metal.Pass, const_params: ?*const ConstParams, next_index: usize) void {
+    if (const_params) |cp| {
+        const slot_idx: usize = if (cp.slot) |s| s else next_index;
+        p.bytes(cp.slice(), slot_idx);
+    }
+}
+
+fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos: []const [3]bool, outputs: []const *Tensor, how: Outputs, grid_i: [3]c_int, group_i: [3]c_int, const_params: ?*const ConstParams) LaunchError!void {
     const p = try core.pass();
     p.pipeline(pipeline);
     var index: usize = 0;
@@ -719,6 +908,7 @@ fn bindAndDispatch(pipeline: metal.Pipeline, bound: []const *Tensor, shape_infos
         if ((how == .into and i == 0) or how == .disjoint) core.bindOutDisjoint(p, out, index) else core.bindOut(p, out, index);
         index += 1;
     }
+    bindConstParams(p, const_params, index);
     const grid: metal.Size = .{ .x = @intCast(grid_i[0]), .y = @intCast(grid_i[1]), .z = @intCast(grid_i[2]) };
     core.dispatch(p, grid, .{
         .x = @min(@as(usize, @intCast(group_i[0])), grid.x),
@@ -762,7 +952,7 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
         core.countUpdate(in_place);
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, dsts, .fresh, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, dsts, .fresh, cfg.grid, cfg.group, null);
 }
 
 /// `launch` whose last output (u32 [core.counter_page_words]) is the engine's counter page, read and written: counted
@@ -814,6 +1004,167 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
         made += 1;
     }
 
-    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group);
+    try bindAndDispatch(pipeline, bound[0..n_bound], if (def.has_shape_infos) def.shape_infos else &.{}, outputs, how, cfg.grid, cfg.group, null);
 }
 
+test "kernel.ConstParams: metal_abi packing, slot accounting <= 31, collision refusal, and dry recorder bind" {
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    const GridP = extern struct {
+        pub const metal_abi: metal.abi.ParamsTag = .generated;
+        ax: u32,
+        ay: u32,
+        bx: u32,
+        by: u32,
+        na: u32,
+        nb: u32,
+        b_first: u32,
+        _pad: u32 = 0,
+    };
+
+    const val: GridP = .{ .ax = 12, .ay = 1, .bx = 5, .by = 1, .na = 12, .nb = 5, .b_first = 0 };
+    const cp = ConstParams.of(val);
+    try t.expect(cp.isValid());
+    try t.expectEqual(@as(u16, 32), cp.len);
+    try t.expectEqual(@as(?u8, null), cp.slot);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), cp.slice());
+
+    // Sequential slot accounting: 30 tensor slots + 1 const_params = 31 OK; 31 + 1 = 32 rejected.
+    try t.expectEqual(@as(usize, 31), try bindingSlotsWithConst(30, cp));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(31, cp));
+    try t.expectEqual(@as(usize, 31), try bindingSlotsWithConst(31, null));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(32, null));
+
+    // Explicit slot accounting: >= tensor_slots and < 31 OK; colliding or >= 31 rejected.
+    const cp_slot10 = ConstParams.ofAt(val, 10);
+    try t.expectEqual(@as(usize, 11), try bindingSlotsWithConst(10, cp_slot10));
+    try t.expectEqual(@as(usize, 11), try bindingSlotsWithConst(8, cp_slot10));
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(11, cp_slot10));
+    const cp_slot31 = ConstParams.ofAt(val, 31);
+    try expectError(error.TensorUnsupported, bindingSlotsWithConst(4, cp_slot31));
+
+    // Scalar ConstParams works too.
+    const cp_u32 = ConstParams.of(@as(u32, 0xCAFE_BABE));
+    try t.expectEqual(@as(u16, 4), cp_u32.len);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&@as(u32, 0xCAFE_BABE)), cp_u32.slice());
+
+    // Pure-CPU dry-recorder bind (zero GPU/Metal device calls): records exact bytes into expected slots.
+    var rec: metal.Recorder = .{};
+    defer rec.arena.deinit(std.heap.c_allocator);
+    const pass: metal.Pass = .{ .cmd = null, .encoder = null, .rec = &rec };
+    bindConstParams(pass, &cp, 7);
+    bindConstParams(pass, &cp_slot10, 7);
+    try t.expectEqual(@as(u32, (@as(u32, 1) << 7) | (@as(u32, 1) << 10)), rec.bytes_set);
+    try t.expectEqual(@as(u32, 32), rec.bytes_at[7].len);
+    try t.expectEqual(@as(u32, 32), rec.bytes_at[10].len);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), rec.arena.items[rec.bytes_at[7].at..][0..rec.bytes_at[7].len]);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&val), rec.arena.items[rec.bytes_at[10].at..][0..rec.bytes_at[10].len]);
+
+    // LaunchOpts defaults `const_params` to null so existing callers stay source-compatible.
+    const opts: LaunchOpts = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    try t.expect(opts.const_params == null);
+    const opts_with_cp: LaunchOpts = .{ .grid = .{ 17, 1, 1 }, .group = .{ 128, 1, 1 }, .const_params = cp };
+    try t.expect(opts_with_cp.const_params != null);
+}
+
+test "kernel.cachedPipeline honors cached pipeline max_threads without compiling" {
+    const t = std.testing;
+    const def = try Def.createPrecompiled("sushi_test_cached_grant", &.{"x"}, &.{"out"}, &.{}, true);
+    defer def.destroy();
+
+    var backing: [16]u8 = @splat(0);
+    var store: core.Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &backing,
+        .len = 16,
+        .origin = .{ .dry = null },
+    };
+    var in_tensor: Tensor = .{ .store = &store, .offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 1, 8, 0, 0, 0, 0, 0, 0 }, .strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 } };
+    const inputs = [_]*Tensor{&in_tensor};
+
+    var cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+    try cfg.addOutput(&.{ 1, 8 }, .bfloat16);
+    try cfg.addTemplate("D", .{ .int = 5632 });
+    try cfg.addTemplate("DUAL", .{ .boolean = true });
+
+    // Uncached: returns null so dryNoPipeline falls back to core.dry_pipeline.
+    try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &cfg));
+
+    // Cached in def.instances (simulating a warmed M1 Max pipeline with max_threads = 576).
+    var key_stack: [1024]u8 = undefined;
+    var w: std.ArrayList(u8) = .initBuffer(&key_stack);
+    try appendInstanceKey(&w, null, &inputs, &cfg);
+    try def.instances.put(gpa, try gpa.dupe(u8, w.items), .{ .raw = null, .max_threads = 576 });
+
+    const hit = cachedPipeline(def, &inputs, &cfg) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 576), grantedThreads(def.name, hit));
+
+    // Different template arg misses the cache cleanly instead of returning a stale grant.
+    var other_cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+    try other_cfg.addOutput(&.{ 1, 8 }, .bfloat16);
+    try other_cfg.addTemplate("D", .{ .int = 5632 });
+    try other_cfg.addTemplate("DUAL", .{ .boolean = false });
+    try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &other_cfg));
+
+    // Long instance key exceeding the 1024-byte stack buffer returns null gracefully (no panic/alloc).
+    var long_cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+    try long_cfg.addOutput(&.{ 1, 8 }, .bfloat16);
+    var long_name: [48]u8 = @splat('K');
+    for (0..24) |i| {
+        long_name[0] = @intCast('A' + i);
+        try long_cfg.addTemplate(&long_name, .{ .int = @intCast(100000 + i) });
+    }
+    try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &long_cfg));
+
+    // When stock.noting is active, cachedPipeline must decline even with a cached instance.
+    if (!@import("../unit_split.zig").call_cooler_extern) {
+        var notes: stock.Notes = .{};
+        defer notes.deinit();
+        stock.noting = &notes;
+        defer stock.noting = null;
+        try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &cfg));
+    }
+
+    // Manifest-preloaded stock pipeline (warm restart with skipped served warm, def.instances empty):
+    // cachedPipeline resolves the real metallib hashKey read-only without recording or compiling.
+    if (!@import("../unit_split.zig").call_cooler_extern) {
+        const wr_def = try Def.createPrecompiled(
+            "sushi_mistral5_wide_write_read",
+            &.{ "update", "extra", "wr", "ret", "logits", "weight", "logits2", "weight2" },
+            &.{ "streams", "out" },
+            &.{},
+            true,
+        );
+        defer wr_def.destroy();
+        var t_bf: Tensor = .{ .store = &store, .offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 1, 8, 0, 0, 0, 0, 0, 0 }, .strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 } };
+        var t_f32: Tensor = .{ .store = &store, .offset = 0, .dtype = .float32, .ndim = 1, .shape = .{ 3, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+        const wr_inputs = [_]*Tensor{ &t_bf, &t_bf, &t_f32, &t_f32, &t_f32, &t_bf, &t_f32, &t_bf };
+        var wr_cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+        try wr_cfg.addOutput(&.{ 1, 24 }, .float32);
+        try wr_cfg.addOutput(&.{ 4, 1, 8 }, .bfloat16);
+        try wr_cfg.addTemplate("ROTATE0", .{ .boolean = false });
+        try wr_cfg.addTemplate("ROTATE1", .{ .boolean = false });
+        try wr_cfg.addTemplate("D", .{ .int = 5632 });
+        try wr_cfg.addTemplate("MAX_FORGET", .{ .int = @bitCast(@as(f32, 0.1)) });
+        try wr_cfg.addTemplate("EXTRA", .{ .boolean = true });
+        try wr_cfg.addTemplate("EPS", .{ .int = @bitCast(@as(f32, 1e-5)) });
+        try wr_cfg.addTemplate("EPS2", .{ .int = @bitCast(@as(f32, 1e-5)) });
+        try wr_cfg.addTemplate("DUAL", .{ .boolean = true });
+        try wr_cfg.addTemplate("ROT_EXTRA", .{ .int = 3 });
+
+        var resolved: custom.Resolved = .{};
+        try t.expect(resolveForPeek(wr_def, &wr_inputs, &wr_cfg, &resolved));
+        const stock_key = if (resolved.n_flags == 0 and resolved.n_ints == 0) resolved.fnName() else resolved.hashKey();
+        try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(wr_def, &wr_inputs, &wr_cfg));
+
+        const reg = @import("pipeline_registry.zig");
+        const gen_before = reg.generationCount();
+        try t.expect(try stock.preload(.{ .kind = .stock_flags, .function = resolved.fnName(), .key = stock_key }, .{ .raw = null, .max_threads = 576 }));
+        defer stock.forget(stock_key);
+
+        const preloaded_hit = cachedPipeline(wr_def, &wr_inputs, &wr_cfg) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 576), grantedThreads(wr_def.name, preloaded_hit));
+        try t.expectEqual(gen_before, reg.generationCount());
+    }
+}

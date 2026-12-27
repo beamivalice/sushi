@@ -56,6 +56,17 @@ pub const Weights = struct {
 };
 pub const Result = struct { routed: A, shared: A };
 
+pub fn routerBiasShapeFits(shape: []const c_int, n_exp: c_int, bias_on_score: bool) bool {
+    if (shape.len != 1 or n_exp <= 0) return false;
+    return shape[0] == n_exp or (bias_on_score and shape[0] == 2 * n_exp);
+}
+
+fn checkRouterBias(bias: A, n_exp: c_int, bias_on_score: bool) !void {
+    if (api.dtype(bias) != .float32 or !routerBiasShapeFits(api.getShape(bias), n_exp, bias_on_score)) {
+        return error.TensorShape;
+    }
+}
+
 pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     const dims = api.getShape(logits);
     if (dims.len != 2 or dims[0] <= 0 or dims[1] <= 0 or dims[1] > max_experts or api.dtype(logits) != .float32) return error.TensorShape;
@@ -65,7 +76,7 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
         (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
-    try mlp.check(bias, .float32, &.{n_exp});
+    try checkRouterBias(bias, n_exp, opts.bias_on_score);
     const topk: c_int = @intCast(opts.top_k);
     var cfg: api.KernelConfig = .{ .grid = .{ 32, dims[0], 1 }, .group = .{ 32, 1, 1 } };
     try cfg.addOutput(&.{ dims[0], topk }, .uint32);
@@ -292,7 +303,7 @@ pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
     if ((opts.expert_hi == 0 and opts.expert_lo != 0) or
         (opts.expert_hi > 0 and (opts.expert_lo >= opts.expert_hi or opts.expert_hi > @as(u32, @intCast(n_exp)))))
         return error.TensorShape;
-    try mlp.check(bias, .float32, &.{n_exp});
+    try checkRouterBias(bias, n_exp, opts.bias_on_score);
     const t = try mlp.rows(shortcut, dims[1]);
     if (!gateRouterFits(t, n_exp)) {
         const logits = try gateLogits(shortcut, gate);

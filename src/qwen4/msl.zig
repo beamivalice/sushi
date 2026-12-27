@@ -1,6 +1,7 @@
 //! Pure leaf containing Qwen4 MSL kernel source constants.
 //! Imports ONLY `std`, `../kernels/msl/{affine_int8,fp8_int8,attn}.zig`, and `../tensor/metallib_custom.zig`.
 const std = @import("std");
+const metal_abi_mod = @import("../metal_abi.zig");
 const custom = @import("../tensor/metallib_custom.zig");
 const affine_int8 = @import("../kernels/msl/affine_int8.zig");
 const fp8_int8 = @import("../kernels/msl/fp8_int8.zig");
@@ -997,91 +998,174 @@ pub const qgdn = struct {
         \\    }
         \\}
     ;
-    pub const GDN_NORMGATE_SOURCE =
-        \\uint lane = thread_position_in_threadgroup.x;
-        \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
-        \\uint row = thread_position_in_grid.y;
-        \\uint head = threadgroup_position_in_grid.z;
-        \\uint base = (row * uint(HV) + head) * uint(DV) + lane * 4;
-        \\float xs[4];
-        \\float sumsq = 0.0f;
-        \\for (uint i = 0; i < 4; ++i) {
-        \\    xs[i] = float(y[base + i]);
-        \\    sumsq += xs[i] * xs[i];
+    /// Exact 0-ULP Stock-MLX `sigmoid(bfloat)` under `-fmetal-math-mode=safe`.
+    /// Branchless, AIR-identical (`insight air --equiv` `EQUIV`) to Cooler's `sushi_sigmoid(bfloat)`
+    /// (`src/tensor/metallib_spec.zig`): uses `metal::precise::exp`, `bfloat` intermediate rounding,
+    /// and native `fdiv bfloat` with 0 `fast_exp`, 0 `nnan`, 0 `ninf`, and 0 branches/divergence.
+    pub const SIGMOID_BF16_HEADER: [:0]const u8 =
+        \\inline bfloat sushi_q4_sigmoid_bf16_exact(bfloat x) {
+        \\    const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + bfloat(metal::precise::exp(metal::abs(float(x)))));
+        \\    return (x < bfloat(0.0f)) ? y : (bfloat(1.0f) - y);
         \\}
-        \\sumsq = simd_sum(sumsq);
-        \\float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-        \\uint zbase = row * uint(ZSTRIDE) + uint(ZOFF) + head * uint(DV) + lane * 4;
-        \\for (uint i = 0; i < 4; ++i) {
-        \\    const T normed = norm_w[lane * 4 + i] * T(xs[i] * inv);
-        \\    const T zv = z[zbase + i];
-        \\    T sig;
-        \\    if (TAB) sig = sigtab[as_type<ushort>(zv)];
-        \\    else { T sy = T(1) / (T(1) + metal::exp(metal::abs(zv))); sig = zv < T(0) ? sy : T(1) - sy; }
-        \\    // swish gate: silu(z) * normed (qwen3.5); sigmoid gate: normed * sigmoid(z) (qwen4_exp, KDA)
-        \\    out[base + i] = SWISH ? (zv * sig) * normed : normed * sig;
+        \\inline bfloat sushi_q4_normgate_elem(float xv, bfloat wv, bfloat zv, float inv, bool swish) {
+        \\    const bfloat normed = wv * bfloat(xv * inv);
+        \\    const bfloat sig = sushi_q4_sigmoid_bf16_exact(zv);
+        \\    return swish ? (zv * sig) * normed : normed * sig;
+        \\}
+        \\inline bfloat sushi_q4_add_silu_bf16(bfloat g, bfloat c) {
+        \\    #pragma clang fp contract(off)
+        \\    const bfloat act = c * sushi_q4_sigmoid_bf16_exact(c);
+        \\    return g + act;
+        \\}
+        \\inline vec<bfloat, 4> sushi_q4_load_bf4(const device bfloat* p, bool aligned8) {
+        \\    return aligned8 ? *(const device vec<bfloat, 4>*)p : vec<bfloat, 4>(p[0], p[1], p[2], p[3]);
+        \\}
+        \\inline void sushi_q4_store_bf4(device bfloat* p, vec<bfloat, 4> v, bool aligned8) {
+        \\    if (aligned8) {
+        \\        *(device vec<bfloat, 4>*)p = v;
+        \\    } else {
+        \\        p[0] = v.x;
+        \\        p[1] = v.y;
+        \\        p[2] = v.z;
+        \\        p[3] = v.w;
+        \\    }
+        \\}
+        \\
+    ;
+    pub const SIGMOID_BF16_ORACLE_SOURCE: [:0]const u8 =
+        \\const ulong idx = ulong(thread_position_in_grid.x);
+        \\if (idx < 65536ul) {
+        \\    out[idx] = sushi_q4_sigmoid_bf16_exact(in[idx]);
+        \\}
+    ;
+    pub const GDN_NORMGATE_HEADER: [:0]const u8 = SIGMOID_BF16_HEADER;
+    pub const GDN_NORMGATE_SOURCE: [:0]const u8 =
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\// 4 heads per threadgroup (4 simdgroups x 32 lanes); uniform per-simdgroup guard.
+        \\const uint head = threadgroup_position_in_grid.y * 4u + sg;
+        \\if (head >= uint(HV)) return;
+        \\const ulong row = ulong(threadgroup_position_in_grid.z);
+        \\const ulong hv_u = ulong(HV);
+        \\const ulong dv_u = ulong(DV);
+        \\const ulong y_row_base = (row * hv_u + ulong(head)) * dv_u;
+        \\const ulong z_row_base = row * ulong(ZSTRIDE) + ulong(ZOFF) + ulong(head) * dv_u;
+        \\const bool swish = (SWISH != 0);
+        \\if (DV == 128) {
+        \\    const ulong loff = ulong(lane) * 4ul;
+        \\    const bool y_al = (reinterpret_cast<ulong>(y) & 7ul) == 0ul;
+        \\    const bool w_al = (reinterpret_cast<ulong>(norm_w) & 7ul) == 0ul;
+        \\    const bool z_al = ((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0) && ((reinterpret_cast<ulong>(z) & 7ul) == 0ul);
+        \\    const bool o_al = (reinterpret_cast<ulong>(out) & 7ul) == 0ul;
+        \\    // 1-pass coalesced 8-byte vec<bfloat,4> load register-cached in float4 (0 stack allocas, 0 DRAM reloads).
+        \\    const vec<bfloat, 4> y4 = sushi_q4_load_bf4(y + y_row_base + loff, y_al);
+        \\    const float4 xf = float4(y4);
+        \\    float sumsq = 0.0f;
+        \\    sumsq += xf.x * xf.x;
+        \\    sumsq += xf.y * xf.y;
+        \\    sumsq += xf.z * xf.z;
+        \\    sumsq += xf.w * xf.w;
+        \\    sumsq = simd_sum(sumsq);
+        \\    const float inv = metal::precise::rsqrt(sumsq / 128.0f + eps);
+        \\    const vec<bfloat, 4> w4 = sushi_q4_load_bf4(norm_w + loff, w_al);
+        \\    const vec<bfloat, 4> z4 = sushi_q4_load_bf4(z + z_row_base + loff, z_al);
+        \\    vec<bfloat, 4> o4;
+        \\    o4.x = sushi_q4_normgate_elem(xf.x, w4.x, z4.x, inv, swish);
+        \\    o4.y = sushi_q4_normgate_elem(xf.y, w4.y, z4.y, inv, swish);
+        \\    o4.z = sushi_q4_normgate_elem(xf.z, w4.z, z4.z, inv, swish);
+        \\    o4.w = sushi_q4_normgate_elem(xf.w, w4.w, z4.w, inv, swish);
+        \\    sushi_q4_store_bf4(out + y_row_base + loff, o4, o_al);
+        \\} else {
+        \\    // Clean scalar fallback for arbitrary DV != 128, matching rms_single_row's
+        \\    // 4-contiguous-elements/lane, 128-elements/simdgroup reduction tree bit-for-bit.
+        \\    float sumsq = 0.0f;
+        \\    const device bfloat* yp = y + y_row_base;
+        \\    for (uint chunk = 0u; chunk < uint(DV); chunk += 128u) {
+        \\        const uint d0 = chunk + lane * 4u;
+        \\        float cacc = 0.0f;
+        \\        for (uint i = 0u; i < 4u; ++i) {
+        \\            const uint d = d0 + i;
+        \\            const float xv = (d < uint(DV)) ? float(yp[ulong(d)]) : 0.0f;
+        \\            cacc += xv * xv;
+        \\        }
+        \\        sumsq += simd_sum(cacc);
+        \\    }
+        \\    const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
+        \\    const device bfloat* zp = z + z_row_base;
+        \\    device bfloat* op = out + y_row_base;
+        \\    for (uint chunk = 0u; chunk < uint(DV); chunk += 128u) {
+        \\        const uint d0 = chunk + lane * 4u;
+        \\        for (uint i = 0u; i < 4u; ++i) {
+        \\            const uint d = d0 + i;
+        \\            if (d < uint(DV)) {
+        \\                const ulong du = ulong(d);
+        \\                op[du] = sushi_q4_normgate_elem(float(yp[du]), norm_w[du], zp[du], inv, swish);
+        \\            }
+        \\        }
+        \\    }
         \\}
     ;
     pub const GDN_NORMGATE_INT8_SOURCE: [:0]const u8 =
-        \\const uint lane = thread_position_in_threadgroup.x;
-        \\// Thread row (not threadgroup row): the launch runs two rows per threadgroup at prefill widths.
-        \\const int row = int(thread_position_in_grid.y);
-        \\const int head = int(threadgroup_position_in_grid.z);
-        \\const int M = y_shape[0] * y_shape[1];
-        \\const int K = HV * DV;
-        \\const int gph = (GS == 128) ? 1 : ((GS == 64) ? 2 : 4);
-        \\const int KG = HV * gph;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\// 4 heads per threadgroup (4 simdgroups x 32 lanes); uniform per-simdgroup guard.
+        \\const uint head = threadgroup_position_in_grid.y * 4u + sg;
+        \\if (head >= uint(HV)) return;
+        \\const ulong row = ulong(threadgroup_position_in_grid.z);
+        \\const ulong M = ulong(y_shape[0]) * ulong(y_shape[1]);
+        \\const ulong hv_u = ulong(HV);
+        \\const ulong K = hv_u * 128ul;
+        \\const uint gph = (GS == 128) ? 1u : ((GS == 64) ? 2u : 4u);
+        \\const ulong KG = hv_u * ulong(gph);
         \\const uint lane_mask = (GS == 128) ? 31u : ((GS == 64) ? 15u : 7u);
-        \\const int g_local = (GS == 128) ? 0 : ((GS == 64) ? int(lane >> 4) : int(lane >> 3));
-        \\const int g = head * gph + g_local;
-        \\const int64_t xq_off = int64_t(row) * K + int64_t(head) * DV + int(lane) * 4;
+        \\const uint g_local = (GS == 128) ? 0u : ((GS == 64) ? (lane >> 4) : (lane >> 3));
+        \\const ulong g = ulong(head) * ulong(gph) + ulong(g_local);
+        \\const ulong xq_off = row * K + ulong(head) * 128ul + ulong(lane) * 4ul;
         \\if (row >= M) {
-        \\  ((device uint*)xq)[xq_off / 4] = 0u;
+        \\  ((device uint*)xq)[xq_off >> 2] = 0u;
         \\  if ((lane & lane_mask) == 0u) {
         \\    if (WITH_QSUM != 0) {
-        \\      device float* row_xs = xs + int64_t(row) * (2 * KG);
+        \\      device float* row_xs = xs + row * (2ul * KG);
         \\      row_xs[g] = 0.0f;
         \\      row_xs[KG + g] = 0.0f;
         \\    } else {
-        \\      xs[int64_t(row) * KG + g] = 0.0f;
+        \\      xs[row * KG + g] = 0.0f;
         \\    }
         \\  }
         \\  return;
         \\}
-        \\const int64_t ybase = (int64_t(row) * HV + head) * DV + int(lane) * 4;
-        \\float xbuf[4];
+        \\const ulong loff = ulong(lane) * 4ul;
+        \\const ulong ybase = (row * hv_u + ulong(head)) * 128ul + loff;
+        \\const bool y_al = (reinterpret_cast<ulong>(y) & 7ul) == 0ul;
+        \\const bool w_al = (reinterpret_cast<ulong>(norm_w) & 7ul) == 0ul;
+        \\const bool z_al = ((ZOFF & 3) == 0) && ((ZSTRIDE & 3) == 0) && ((reinterpret_cast<ulong>(z) & 7ul) == 0ul);
+        \\const vec<bfloat, 4> y4 = sushi_q4_load_bf4(y + ybase, y_al);
+        \\const float4 xf = float4(y4);
         \\float sumsq = 0.0f;
-        \\#pragma clang loop unroll(full)
-        \\for (int i = 0; i < 4; ++i) {
-        \\  xbuf[i] = float(y[ybase + i]);
-        \\  sumsq += xbuf[i] * xbuf[i];
-        \\}
+        \\sumsq += xf.x * xf.x;
+        \\sumsq += xf.y * xf.y;
+        \\sumsq += xf.z * xf.z;
+        \\sumsq += xf.w * xf.w;
         \\sumsq = simd_sum(sumsq);
-        \\const float inv = metal::precise::rsqrt(sumsq / float(DV) + eps);
-        \\const int64_t zbase = int64_t(row) * ZSTRIDE + ZOFF + int64_t(head) * DV + int(lane) * 4;
-        \\T bv[4];
-        \\ushort raw_b[4];
-        \\uint max_ab = 0u;
-        \\int has_nan = 0;
-        \\#pragma clang loop unroll(full)
-        \\for (int i = 0; i < 4; ++i) {
-        \\  const T normed = norm_w[lane * 4 + i] * T(xbuf[i] * inv);
-        \\  const T zv = z[zbase + i];
-        \\  T sig;
-        \\  if (TAB != 0) {
-        \\    sig = sigtab[as_type<ushort>(zv)];
-        \\  } else {
-        \\    const T sy = T(1) / (T(1) + metal::exp(metal::abs(zv)));
-        \\    sig = zv < T(0) ? sy : T(1) - sy;
-        \\  }
-        \\  const T val = (SWISH != 0) ? (zv * sig) * normed : normed * sig;
-        \\  bv[i] = val;
-        \\  const ushort rb = as_type<ushort>(val);
-        \\  raw_b[i] = rb;
-        \\  const uint ab = uint(rb & 0x7FFFu);
-        \\  has_nan |= int(ab > 0x7F80u);
-        \\  max_ab = max(max_ab, ab);
-        \\}
+        \\const float inv = metal::precise::rsqrt(sumsq / 128.0f + eps);
+        \\const vec<bfloat, 4> w4 = sushi_q4_load_bf4(norm_w + loff, w_al);
+        \\const ulong zbase = row * ulong(ZSTRIDE) + ulong(ZOFF) + ulong(head) * 128ul + loff;
+        \\const vec<bfloat, 4> z4 = sushi_q4_load_bf4(z + zbase, z_al);
+        \\const bool swish = (SWISH != 0);
+        \\const bfloat b0 = sushi_q4_normgate_elem(xf.x, w4.x, z4.x, inv, swish);
+        \\const bfloat b1 = sushi_q4_normgate_elem(xf.y, w4.y, z4.y, inv, swish);
+        \\const bfloat b2 = sushi_q4_normgate_elem(xf.z, w4.z, z4.z, inv, swish);
+        \\const bfloat b3 = sushi_q4_normgate_elem(xf.w, w4.w, z4.w, inv, swish);
+        \\const ushort r0 = as_type<ushort>(b0);
+        \\const ushort r1 = as_type<ushort>(b1);
+        \\const ushort r2 = as_type<ushort>(b2);
+        \\const ushort r3 = as_type<ushort>(b3);
+        \\const uint ab0 = uint(r0 & 0x7FFFu);
+        \\const uint ab1 = uint(r1 & 0x7FFFu);
+        \\const uint ab2 = uint(r2 & 0x7FFFu);
+        \\const uint ab3 = uint(r3 & 0x7FFFu);
+        \\int has_nan = int(ab0 > 0x7F80u) | int(ab1 > 0x7F80u) | int(ab2 > 0x7F80u) | int(ab3 > 0x7F80u);
+        \\uint max_ab = max(max(ab0, ab1), max(ab2, ab3));
         \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(1)));
         \\has_nan |= simd_shuffle_xor(has_nan, ushort(1));
         \\max_ab = max(max_ab, simd_shuffle_xor(max_ab, ushort(2)));
@@ -1100,46 +1184,33 @@ pub const qgdn = struct {
         \\const bool finite_grp = !nan_grp && (max_ab < 0x7F80u);
         \\const bool tiny_grp = finite_grp && (max_ab > 0u) && (max_ab < 0x0E00u);
         \\float amax = 0.0f;
-        \\float fv_arr[4];
+        \\float4 fv;
         \\if (tiny_grp) {
         \\  amax = (max_ab < 0x0080u)
         \\      ? (as_type<float>(0x1D000000u) * float(max_ab))
         \\      : as_type<float>((max_ab + 0x2000u) << 16);
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 4; ++i) {
-        \\    const ushort rb = raw_b[i];
-        \\    const uint ab = uint(rb & 0x7FFFu);
-        \\    const uint sign32 = uint(rb & 0x8000u) << 16;
-        \\    fv_arr[i] = (ab < 0x0080u)
-        \\        ? (as_type<float>(sign32 | 0x1D000000u) * float(ab))
-        \\        : as_type<float>((uint(rb) + 0x2000u) << 16);
-        \\  }
+        \\  fv.x = (ab0 < 0x0080u) ? (as_type<float>((uint(r0 & 0x8000u) << 16) | 0x1D000000u) * float(ab0)) : as_type<float>((uint(r0) + 0x2000u) << 16);
+        \\  fv.y = (ab1 < 0x0080u) ? (as_type<float>((uint(r1 & 0x8000u) << 16) | 0x1D000000u) * float(ab1)) : as_type<float>((uint(r1) + 0x2000u) << 16);
+        \\  fv.z = (ab2 < 0x0080u) ? (as_type<float>((uint(r2 & 0x8000u) << 16) | 0x1D000000u) * float(ab2)) : as_type<float>((uint(r2) + 0x2000u) << 16);
+        \\  fv.w = (ab3 < 0x0080u) ? (as_type<float>((uint(r3 & 0x8000u) << 16) | 0x1D000000u) * float(ab3)) : as_type<float>((uint(r3) + 0x2000u) << 16);
         \\} else {
         \\  amax = (max_ab == 0u) ? 0.0f : as_type<float>(max_ab << 16);
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 4; ++i) {
-        \\    fv_arr[i] = float(bv[i]);
-        \\  }
+        \\  fv = float4(float(b0), float(b1), float(b2), float(b3));
         \\}
         \\const float qinv = (finite_grp && amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        \\char4 q4;
-        \\int qsum = 0;
+        \\int q0, q1, q2, q3;
         \\if (finite_grp) {
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 4; ++i) {
-        \\    const int qv = clamp(int(rint(fv_arr[i] * qinv)), -127, 127);
-        \\    q4[i] = static_cast<char>(qv);
-        \\    qsum += qv;
-        \\  }
+        \\  q0 = clamp(int(rint(fv.x * qinv)), -127, 127);
+        \\  q1 = clamp(int(rint(fv.y * qinv)), -127, 127);
+        \\  q2 = clamp(int(rint(fv.z * qinv)), -127, 127);
+        \\  q3 = clamp(int(rint(fv.w * qinv)), -127, 127);
         \\} else {
-        \\  #pragma clang loop unroll(full)
-        \\  for (int i = 0; i < 4; ++i) {
-        \\    const float f = fv_arr[i];
-        \\    const int qv = nan_grp ? 0 : (isinf(f) ? (f > 0.0f ? 127 : -127) : 0);
-        \\    q4[i] = static_cast<char>(qv);
-        \\    qsum += qv;
-        \\  }
+        \\  q0 = nan_grp ? 0 : (isinf(fv.x) ? (fv.x > 0.0f ? 127 : -127) : 0);
+        \\  q1 = nan_grp ? 0 : (isinf(fv.y) ? (fv.y > 0.0f ? 127 : -127) : 0);
+        \\  q2 = nan_grp ? 0 : (isinf(fv.z) ? (fv.z > 0.0f ? 127 : -127) : 0);
+        \\  q3 = nan_grp ? 0 : (isinf(fv.w) ? (fv.w > 0.0f ? 127 : -127) : 0);
         \\}
+        \\int qsum = q0 + q1 + q2 + q3;
         \\if (WITH_QSUM != 0) {
         \\  qsum += simd_shuffle_xor(qsum, ushort(1));
         \\  qsum += simd_shuffle_xor(qsum, ushort(2));
@@ -1147,15 +1218,16 @@ pub const qgdn = struct {
         \\  if (GS >= 64) qsum += simd_shuffle_xor(qsum, ushort(8));
         \\  if (GS == 128) qsum += simd_shuffle_xor(qsum, ushort(16));
         \\}
-        \\((device uint*)xq)[xq_off / 4] = as_type<uint>(q4);
+        \\const char4 q4 = char4(static_cast<char>(q0), static_cast<char>(q1), static_cast<char>(q2), static_cast<char>(q3));
+        \\((device uint*)xq)[xq_off >> 2] = as_type<uint>(q4);
         \\if ((lane & lane_mask) == 0u) {
         \\  const float scale = nan_grp ? NAN : (tiny_grp ? -(amax / 127.0f) : (amax / 127.0f));
         \\  if (WITH_QSUM != 0) {
-        \\    device float* row_xs = xs + int64_t(row) * (2 * KG);
+        \\    device float* row_xs = xs + row * (2ul * KG);
         \\    row_xs[g] = scale;
         \\    row_xs[KG + g] = nan_grp ? NAN : float(qsum);
         \\  } else {
-        \\    xs[int64_t(row) * KG + g] = scale;
+        \\    xs[row * KG + g] = scale;
         \\  }
         \\}
     ;
@@ -1163,6 +1235,98 @@ pub const qgdn = struct {
 
 // ── src/qwen4/qwen4_hc.zig ──
 pub const qhc = struct {
+    pub const PLE_CONV_HEADER: [:0]const u8 = qgdn.SIGMOID_BF16_HEADER;
+    /// Fused dilated depthwise causal conv1d over `cat [B, T_in, C]` with weights `conv_w [C, K, 1]`,
+    /// optional fused `gv + silu(conv)` (`FUSE_ACT_ADD != 0`).
+    /// - 8-byte aligned `vec<bfloat, 4>` fast path (`VEC4 != 0`, `C % 4 == 0`), fully unrolled for `K == 4`
+    ///   with 0 `mul i64` inside tap loops, 0 stack allocas, and 0-ULP bit-exact parity vs stock `mlx_conv1d + silu + add`.
+    /// - Clean scalar fallback (`VEC4 == 0`, arbitrary `C` and `K`) with pointer-increment `p += step` (0 `mul i64` in loop).
+    pub const PLE_CONV_SOURCE: [:0]const u8 =
+        \\const uint B = uint(gv_shape[0]);
+        \\const uint S = uint(gv_shape[1]);
+        \\const uint C = uint(gv_shape[2]);
+        \\const uint T_in = uint(cat_shape[1]);
+        \\const uint s = thread_position_in_grid.y;
+        \\const uint b = thread_position_in_grid.z;
+        \\if (s >= S || b >= B || K <= 0 || DILATION <= 0) return;
+        \\const ulong c_u = ulong(C);
+        \\const ulong step = ulong(DILATION) * c_u;
+        \\const ulong in_row = (ulong(b) * ulong(T_in) + ulong(s)) * c_u;
+        \\const ulong out_row = (ulong(b) * ulong(S) + ulong(s)) * c_u;
+        \\if (VEC4 != 0) {
+        \\    const uint c4 = thread_position_in_grid.x * 4u;
+        \\    if (c4 >= C) return;
+        \\    const ulong c4_u = ulong(c4);
+        \\    const bool cat_al = (reinterpret_cast<ulong>(cat) & 7ul) == 0ul;
+        \\    const bool w_al = (reinterpret_cast<ulong>(conv_w) & 7ul) == 0ul;
+        \\    const bool gv_al = (reinterpret_cast<ulong>(gv) & 7ul) == 0ul;
+        \\    const bool out_al = (reinterpret_cast<ulong>(out) & 7ul) == 0ul;
+        \\    const device bfloat* p = cat + in_row + c4_u;
+        \\    float4 acc = float4(0.0f);
+        \\    if (K == 4) {
+        \\        const vec<bfloat, 4> w0 = sushi_q4_load_bf4(conv_w + c4_u * 4ul, w_al);
+        \\        const vec<bfloat, 4> w1 = sushi_q4_load_bf4(conv_w + (c4_u + 1ul) * 4ul, w_al);
+        \\        const vec<bfloat, 4> w2 = sushi_q4_load_bf4(conv_w + (c4_u + 2ul) * 4ul, w_al);
+        \\        const vec<bfloat, 4> w3 = sushi_q4_load_bf4(conv_w + (c4_u + 3ul) * 4ul, w_al);
+        \\        const float4 x0 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x1 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x2 = float4(sushi_q4_load_bf4(p, cat_al)); p += step;
+        \\        const float4 x3 = float4(sushi_q4_load_bf4(p, cat_al));
+        \\        acc += x0 * float4(float(w0.x), float(w1.x), float(w2.x), float(w3.x));
+        \\        acc += x1 * float4(float(w0.y), float(w1.y), float(w2.y), float(w3.y));
+        \\        acc += x2 * float4(float(w0.z), float(w1.z), float(w2.z), float(w3.z));
+        \\        acc += x3 * float4(float(w0.w), float(w1.w), float(w2.w), float(w3.w));
+        \\    } else {
+        \\        const ulong k_u = ulong(K);
+        \\        const device bfloat* wp0 = conv_w + c4_u * k_u;
+        \\        const device bfloat* wp1 = wp0 + k_u;
+        \\        const device bfloat* wp2 = wp1 + k_u;
+        \\        const device bfloat* wp3 = wp2 + k_u;
+        \\        if (cat_al) {
+        \\            for (uint k = 0u; k < uint(K); ++k) {
+        \\                const float4 xk = float4(*(const device vec<bfloat, 4>*)p);
+        \\                p += step;
+        \\                acc += xk * float4(float(wp0[k]), float(wp1[k]), float(wp2[k]), float(wp3[k]));
+        \\            }
+        \\        } else {
+        \\            for (uint k = 0u; k < uint(K); ++k) {
+        \\                const float4 xk = float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+        \\                p += step;
+        \\                acc += xk * float4(float(wp0[k]), float(wp1[k]), float(wp2[k]), float(wp3[k]));
+        \\            }
+        \\        }
+        \\    }
+        \\    const vec<bfloat, 4> c4v = vec<bfloat, 4>(acc);
+        \\    if (FUSE_ACT_ADD != 0) {
+        \\        const vec<bfloat, 4> g4 = sushi_q4_load_bf4(gv + out_row + c4_u, gv_al);
+        \\        vec<bfloat, 4> res;
+        \\        res.x = sushi_q4_add_silu_bf16(g4.x, c4v.x);
+        \\        res.y = sushi_q4_add_silu_bf16(g4.y, c4v.y);
+        \\        res.z = sushi_q4_add_silu_bf16(g4.z, c4v.z);
+        \\        res.w = sushi_q4_add_silu_bf16(g4.w, c4v.w);
+        \\        sushi_q4_store_bf4(out + out_row + c4_u, res, out_al);
+        \\    } else {
+        \\        sushi_q4_store_bf4(out + out_row + c4_u, c4v, out_al);
+        \\    }
+        \\} else {
+        \\    const uint c = thread_position_in_grid.x;
+        \\    if (c >= C) return;
+        \\    const ulong cu = ulong(c);
+        \\    const device bfloat* p = cat + in_row + cu;
+        \\    const device bfloat* wp = conv_w + cu * ulong(K);
+        \\    float acc = 0.0f;
+        \\    for (uint k = 0u; k < uint(K); ++k) {
+        \\        acc += float(*p) * float(wp[k]);
+        \\        p += step;
+        \\    }
+        \\    const bfloat cv = bfloat(acc);
+        \\    if (FUSE_ACT_ADD != 0) {
+        \\        out[out_row + cu] = sushi_q4_add_silu_bf16(gv[out_row + cu], cv);
+        \\    } else {
+        \\        out[out_row + cu] = cv;
+        \\    }
+        \\}
+    ;
     pub const HC_MIX_INT8_HEADER: [:0]const u8 = affine_int8.QUANT_HEADER ++ fp8_int8.QUANT_HEADER;
     pub const HC_MIX_INT8_SOURCE: [:0]const u8 =
         \\const int M = normed_shape[0] * normed_shape[1];
@@ -4059,6 +4223,26 @@ pub const qsel = struct {
 
 // ── src/qwen4/qwen4_qsa_state.zig ──
 pub const qstate = struct {
+    pub const ScatterJobParams = extern struct {
+        pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+        width: u32 = 0,
+        at: u32 = 0,
+        drop: u32 = 0,
+        rows: u32 = 0,
+        src_slot_off: u32 = 0,
+        src_row_stride: u32 = 0,
+        src_head_stride: u32 = 0,
+        dst_head_stride: u32 = 0,
+        val_slot_stride: u32 = 0,
+        val_head_stride: u32 = 0,
+    };
+
+    pub const ScatterMetaParams = extern struct {
+        pub const metal_abi: metal_abi_mod.ParamsTag = .generated;
+        jobs: [8]ScatterJobParams = @splat(.{}),
+        val_row_stride: u32 = 0,
+    };
+
     pub const scatter_kernel = custom.KernelSpec{
         .name = "sushi_qwen4_scatter_append",
         .inputs = &blk: {
@@ -4076,26 +4260,29 @@ pub const qstate = struct {
             for (&outs, 0..) |*o, i| o.* = .{ .name = std.fmt.comptimePrint("d{d}", .{i}), .ty = .{ .fixed = .uint16 } };
             break :blk @as([8]custom.OutputSlot, outs);
         },
+        .header = metal_abi_mod.mslStruct(ScatterJobParams, "ScatterJobParams") ++
+            metal_abi_mod.mslStruct(ScatterMetaParams, "ScatterMetaParams"),
         .source =
         \\uint3 g = thread_position_in_grid;
         \\uint i = g.z;
-        \\const device uint *m = meta + 10*i;
+        \\const device ScatterMetaParams *mp = reinterpret_cast<const device ScatterMetaParams*>(meta);
+        \\const device ScatterJobParams &m = mp->jobs[i];
         \\const device ushort *sources[] = {s0,s1,s2,s3,s4,s5,s6,s7};
         \\device ushort *keys[] = {d0,d1,d2,d3,d4,d5,d6,d7};
         \\const device ushort *vs[] = {v0,v1,v2,v3,v4,v5,v6,v7};
         \\uint col = g.x * 4;
-        \\uint width = m[0], at = m[1], drop = m[2], rows = m[3];
-        \\device ushort *dst = keys[i] + g.y*m[7] + col;
-        \\const device ushort *src = sources[i] + m[4] + g.y*m[6] + col;
+        \\uint width = m.width, at = m.at, drop = m.drop, rows = m.rows;
+        \\device ushort *dst = keys[i] + g.y*m.dst_head_stride + col;
+        \\const device ushort *src = sources[i] + m.src_slot_off + g.y*m.src_head_stride + col;
         \\// Each lane owns four columns across the whole ring, including the overlap.
         \\if (drop) for (uint r=0; r<at; ++r)
         \\    *reinterpret_cast<device ushort4*>(dst+r*width) = *reinterpret_cast<const device ushort4*>(dst+(r+drop)*width);
         \\for (uint r=0; r<rows; ++r) {
-        \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m[5]);
-        \\    if (m[7]) {
-        \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m[7] + col;
-        \\        const device ushort *v = values + i*m[8] + g.y*m[9] + col;
-        \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*meta[80]);
+        \\    *reinterpret_cast<device ushort4*>(dst+(at+r)*width) = *reinterpret_cast<const device ushort4*>(src+r*m.src_row_stride);
+        \\    if (m.dst_head_stride) {
+        \\        device ushort *vd = const_cast<device ushort*>(vs[i]) + g.y*m.dst_head_stride + col;
+        \\        const device ushort *v = values + i*m.val_slot_stride + g.y*m.val_head_stride + col;
+        \\        *reinterpret_cast<device ushort4*>(vd+(at+r)*width) = *reinterpret_cast<const device ushort4*>(v+r*mp->val_row_stride);
         \\    }
         \\}
         ,

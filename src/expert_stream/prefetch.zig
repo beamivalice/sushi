@@ -11,6 +11,7 @@ const err_name = @import("../err_name.zig");
 const quant = @import("../expert_store.zig");
 const expert_drop = @import("../expert_drop.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");
+const expert_bias_math = @import("../expert_bias/math.zig");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const store_mod = @import("store.zig");
@@ -1613,13 +1614,33 @@ pub const Prefetcher = struct {
 
 /// Router activation used to rank speculative expert-prefetch candidates on the host.
 pub const PickScore = enum {
-    /// `sigmoid(logit) + bias + penalty`.
+    /// `sigmoid(logit) + bias`.
     sigmoid,
-    /// `sqrt(softplus(logit)) + bias + penalty` (with `softplus(x) = x` for `x > 20`).
+    /// `sqrt(softplus(logit)) + bias` (numerically stable across all finite `x`, matching `dsv41/msl.zig`).
     sqrt_softplus,
 };
 
-/// Ranks the `out.len` highest-scoring experts of `logits` (plus `bias` and optional cache-bias
+inline fn activationScore(comptime mode: PickScore, x: f32) f32 {
+    return switch (mode) {
+        .sigmoid => 1.0 / (1.0 + std.math.exp(-x)),
+        .sqrt_softplus => expert_bias_math.stableSoftplusSqrt(x),
+    };
+}
+
+inline fn insertRankedPick(e: usize, score: f32, filled: *usize, out: []u16, best: []f32) void {
+    if (std.math.isNan(score)) return;
+    if (filled.* == out.len and score <= best[filled.* - 1]) return;
+    var at_i = if (filled.* < out.len) filled.* else filled.* - 1;
+    while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
+        best[at_i] = best[at_i - 1];
+        out[at_i] = out[at_i - 1];
+    }
+    best[at_i] = score;
+    out[at_i] = @intCast(e);
+    if (filled.* < out.len) filled.* += 1;
+}
+
+/// Ranks the `out.len` highest-scoring experts of `logits` (plus `bias` and optional additive cache-bias
 /// `penalty`) descending into `out` and `best`. Skips NaN scores and fills any unfilled tail slots
 /// with `maxInt(u16)` / `-inf` (skipped as held by `Prefetcher.Host.rankedWanted`).
 pub fn rankPicks(
@@ -1633,26 +1654,82 @@ pub fn rankPicks(
     if (out.len == 0) return;
     var filled: usize = 0;
     for (logits, bias, 0..) |x, b, e| {
-        const base: f32 = switch (mode) {
-            .sigmoid => 1.0 / (1.0 + std.math.exp(-x)),
-            .sqrt_softplus => @sqrt(if (x > 20) x else std.math.log1p(std.math.exp(x))),
-        };
+        const base = activationScore(mode, x);
         const score = base + b + (if (penalty) |p| p[e] else 0);
-        if (std.math.isNan(score)) continue;
-        if (filled == out.len and score <= best[filled - 1]) continue;
-        var at_i = if (filled < out.len) filled else filled - 1;
-        while (at_i > 0 and best[at_i - 1] < score) : (at_i -= 1) {
-            best[at_i] = best[at_i - 1];
-            out[at_i] = out[at_i - 1];
-        }
-        best[at_i] = score;
-        out[at_i] = @intCast(e);
-        if (filled < out.len) filled += 1;
+        insertRankedPick(e, score, &filled, out, best);
     }
     for (filled..out.len) |i| {
         out[i] = std.math.maxInt(u16);
         best[i] = -std.math.inf(f32);
     }
+}
+
+/// Ranks the `out.len` highest-scoring experts of `logits` + `bias` under the unified `expert_bias`
+/// `q05`-centered multiplicative score bias (`applyScoreBias(..., .positive_score_with_bias)`):
+/// matches the fused `[2 * E]` DSv4.1 and Hy4.1 router kernels bit-for-bit when `cached_map != null`
+/// and `delta > 0`, and falls back to exact `activationScore(mode, x) + b` when unbiased.
+pub fn rankPicksBiased(
+    comptime mode: PickScore,
+    logits: []const f32,
+    bias: []const f32,
+    cached_map: ?[]const i32,
+    delta: f32,
+    b0: f32,
+    out: []u16,
+    best: []f32,
+) void {
+    if (out.len == 0) return;
+    const use_bias = cached_map != null and std.math.isFinite(delta) and delta > 0.0;
+    var filled: usize = 0;
+    for (logits, bias, 0..) |x, b, e| {
+        const base = activationScore(mode, x);
+        const score = if (use_bias)
+            expert_bias_math.applyScoreBias(base, b, b0, cached_map.?[e] >= 0, delta, .positive_score_with_bias)
+        else
+            base + b;
+        insertRankedPick(e, score, &filled, out, best);
+    }
+    for (filled..out.len) |i| {
+        out[i] = std.math.maxInt(u16);
+        best[i] = -std.math.inf(f32);
+    }
+}
+
+test "prefetcher: rankPicksBiased matches fillPackedBias for sigmoid and sqrt_softplus and stableSoftplusSqrt has no x=20 cliff" {
+    const t = std.testing;
+    const logits = [_]f32{ 19.99, 20.01, -3.5, 1.2, 0.5, 2.0 };
+    const bias = [_]f32{ 57.52, 57.64, 57.60, 57.55, -0.4567, -std.math.inf(f32) };
+    const cmap = [_]i32{ -1, -1, 0, -1, -1, -1 };
+    var scratch: [6]f32 = undefined;
+    const b0 = expert_bias_math.biasAnchorQ05(&bias, &scratch);
+    const delta: f32 = 0.70;
+
+    var packed_buf: [12]f32 = undefined;
+    expert_bias_math.fillPackedBias(&cmap, &bias, b0, delta, &packed_buf);
+
+    inline for ([_]PickScore{ .sigmoid, .sqrt_softplus }) |mode| {
+        var out: [6]u16 = undefined;
+        var best: [6]f32 = undefined;
+        rankPicksBiased(mode, &logits, &bias, &cmap, delta, b0, &out, &best);
+
+        // Verify exact score parity with `[2 * E]` packed fma (`s * mult + eff_bias`) and -inf stays last.
+        for (0..5) |rank| {
+            const e = out[rank];
+            const s = activationScore(mode, logits[e]);
+            const want = s * packed_buf[6 + e] + packed_buf[e];
+            try t.expectApproxEqAbs(want, best[rank], 1e-4);
+            if (rank > 0) try t.expect(best[rank - 1] >= best[rank]);
+        }
+        try t.expectEqual(@as(u16, 5), out[5]);
+        try t.expect(std.math.isNegativeInf(best[5]));
+    }
+
+    // Continuity across x=20 where old `if (x > 20) x else log1p(exp(x))` had a branch discontinuity.
+    var out_c: [2]u16 = undefined;
+    var best_c: [2]f32 = undefined;
+    rankPicksBiased(.sqrt_softplus, &.{ 19.9999, 20.0001 }, &.{ 0.0, 0.0 }, null, 0.0, 0.0, &out_c, &best_c);
+    try t.expectEqualSlices(u16, &.{ 1, 0 }, &out_c);
+    try t.expect(@abs(best_c[0] - best_c[1]) < 1e-4);
 }
 
 test "prefetcher: rankPicks ranks sigmoid and sqrt_softplus descending, skips NaNs, and fills sentinels" {

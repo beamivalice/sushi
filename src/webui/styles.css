@@ -598,8 +598,8 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .tri button { height: 26px; padding: 0 var(--s2); white-space: nowrap; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; cursor: pointer; }
 .tri button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--border-strong); }
 .tri.locked button { cursor: default; }
-.set .ctl .seg:not(.ui-seg) { display: flex; gap: 0; }
-.set .ctl .seg:not(.ui-seg) button { flex: 1 1 auto; height: 26px; padding: 0 5px; font-size: var(--fs-xs); }
+.set .ctl .seg:not(.ui-seg) { display: flex; flex-wrap: wrap; max-width: 100%; gap: 2px; }
+.set .ctl .seg:not(.ui-seg) button { flex: 1 1 auto; height: 26px; padding: 0 6px; font-size: var(--fs-xs); }
 .set .ctl .seg.engram { flex-wrap: wrap; max-width: 100%; }
 .set .ctl .seg.locked button { cursor: default; }
 .chk { display: flex; align-items: center; gap: var(--s2); }

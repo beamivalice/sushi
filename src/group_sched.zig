@@ -616,7 +616,22 @@ pub const VerifyCurve = struct {
     spill32_ms: f64 = 0,
 
     pub fn narrowSlope(row_ms: f64) f64 {
-        return @min(row_ms, 2.1);
+        return @min(row_ms, 1.25);
+    }
+
+    /// Empirical per-row marginal slope derived from this curve's narrow and wide segments,
+    /// excluding fixed launch steps (`step_ms` / `spill*_ms`).
+    pub fn marginalSlope(self: VerifyCurve, n: usize) f64 {
+        var hi: f64 = 0.0;
+        if (n < 16) {
+            const s = (self.at16_ms - self.plain_ms) / @as(f64, @floatFromInt(16 - n));
+            if (std.math.isFinite(s) and s > hi) hi = s;
+        }
+        const mid = (self.at24_ms - self.at16_ms - self.step_ms) / 8.0;
+        if (std.math.isFinite(mid) and mid > hi) hi = mid;
+        const wide = (self.at32_ms - self.at24_ms) / 8.0;
+        if (std.math.isFinite(wide) and wide > hi) hi = wide;
+        return if (hi > 0.0) @max(hi, 0.5) else 1.25;
     }
 
     fn spillMs(self: VerifyCurve, total: usize) f64 {
@@ -635,6 +650,105 @@ pub const VerifyCurve = struct {
     }
 };
 
+/// Decomposes a resident `GroupCost`'s plain-to-verify average slope (`row_ms`) into a fixed
+/// verify-entry intercept (`v_entry`, paid whenever `total > n`) plus a marginal per-row slope
+/// (`eff_row`, paid per additional row inside an already-verifying batch).
+///
+/// `GroupCost.observeVerify` fits `row_ms = (verify_ms - plain_ms[n]) / effExtra(n, total)`,
+/// folding fixed verify-path entry overhead (grouped verify attention mask, `keep_hidden`,
+/// verdict eval, kernel arm transition) into `row_ms`. Moving that offset into `v_entry` preserves
+/// whole-batch verify-vs-plain abort fidelity (`<20%` acceptance and slow hardware still abort to
+/// plain) while eliminating false `plain_gain` prunes on profitable rows and artificial `T=16->17`
+/// cliff discontinuities.
+const SplitVerifyModel = struct {
+    v_entry: f64 = 0.0,
+    eff_row: f64 = 0.0,
+    eff_wide: f64 = 0.0,
+    eff_wide2: f64 = 0.0,
+    wide_intercept: f64 = 0.0,
+
+    /// Cap fixed verify-entry overhead as a share of `plain_ms[n]` so genuinely steep per-row
+    /// hardware (`row_ms >> slope_cap`) keeps high marginal slope and aborts unprofitable rows.
+    const max_entry_plain_frac: f64 = 0.35;
+
+    fn init(cost: *const group_policy.GroupCost, n: usize, curve: ?VerifyCurve) SplitVerifyModel {
+        var out: SplitVerifyModel = .{
+            .eff_row = cost.row_ms,
+            .eff_wide = cost.wide_row_ms,
+            .eff_wide2 = cost.wide2_row_ms,
+            .wide_intercept = cost.cliff_ms,
+        };
+        if (cost.stream_mode) return out;
+
+        const slope_cap_opt: ?f64 = if (curve) |c|
+            c.marginalSlope(n)
+        else if (n < cost.cliff_rows and cost.row_samples > 0 and cost.wide_slope_samples > 0 and
+            std.math.isFinite(cost.wide_row_ms) and cost.wide_row_ms > 0.0 and cost.wide_row_ms < cost.row_ms)
+            cost.wide_row_ms
+        else
+            null;
+
+        const slope_cap = slope_cap_opt orelse return out;
+        if (!std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return out;
+
+        if (cost.row_samples > 0 and cost.row_ms > slope_cap) {
+            const dense_min = n + group_policy.GroupCost.minDenseExtraRows(n);
+            const ref_total: usize = if (n < cost.cliff_rows)
+                @max(dense_min, (dense_min +| cost.cliff_rows) / 2)
+            else
+                dense_min;
+            const eff_ref = cost.effExtraRows(n, ref_total);
+            const base_plain = cost.plainAt(n);
+            if (std.math.isFinite(eff_ref) and eff_ref > 0.0 and std.math.isFinite(base_plain) and base_plain > 0.0) {
+                const raw_v = (cost.row_ms - slope_cap) * eff_ref;
+                out.v_entry = @min(raw_v, max_entry_plain_frac * base_plain);
+                out.eff_row = @max(slope_cap, cost.row_ms - out.v_entry / eff_ref);
+            } else {
+                out.eff_row = @min(cost.row_ms, slope_cap);
+            }
+        } else {
+            out.eff_row = @min(cost.row_ms, slope_cap);
+        }
+
+        if (cost.wide_slope_samples == 0) {
+            if (curve != null and n >= 5 and n <= 8) {
+                out.eff_wide = @min(cost.wide_row_ms, out.eff_row);
+            }
+            // Never let an unmeasured wide prior undercut a measured narrow marginal slope (`out.eff_row`),
+            // or crossing `cliff_rows` on slow hardware would appear cheaper than staying <= `cliff_rows`.
+            if (cost.row_samples > 0) {
+                out.eff_wide = @max(out.eff_wide, out.eff_row);
+            }
+        }
+        if (cost.wide2_slope_samples == 0 and cost.row_samples > 0) {
+            out.eff_wide2 = if (cost.wide_slope_samples > 0)
+                @max(out.eff_wide2, out.eff_row, out.eff_wide)
+            else
+                @max(out.eff_wide2, out.eff_row);
+        }
+        // `cliff_ms` learned from wide rounds already includes `v_entry + step`; floor by `v_entry`
+        // so crossing `cliff_rows` before wide calibration never undercuts narrow verify latency.
+        out.wide_intercept = @max(cost.cliff_ms, out.v_entry);
+        return out;
+    }
+
+    fn expectedMs(self: SplitVerifyModel, priced: *const group_policy.GroupCost, n: usize, total: usize) f64 {
+        const base = priced.plainAt(n);
+        if (total <= n) return base;
+        const extra = priced.effExtraRows(n, total);
+        const c1_crossed = priced.cliff_rows > 0 and n <= priced.cliff_rows and total > priced.cliff_rows;
+        const c2_crossed = priced.hasSecondCliff() and n <= priced.cliff_rows_2 and total > priced.cliff_rows_2;
+        if (c2_crossed) {
+            const step = if (c1_crossed) self.wide_intercept + priced.cliff2_ms else @max(priced.cliff2_ms, self.v_entry);
+            return base + step + self.eff_wide2 * extra;
+        }
+        if (c1_crossed) {
+            return base + self.wide_intercept + self.eff_wide * extra;
+        }
+        return base + self.v_entry + self.eff_row * extra;
+    }
+};
+
 // Survival is non-increasing per slot, so the largest next marginal gives the
 // best allocation at each total. Compare every total across the kernel cliff.
 pub fn allocateFreeWidths(
@@ -650,25 +764,24 @@ pub fn allocateFreeWidths(
 ) void {
     census.* = .{};
     if (n == 0 or n > max_rows) return;
+    var min_sum: usize = 0;
+    for (0..n) |i| min_sum +|= @max(@as(usize, 1), @min(mins[i], maxs[i]));
+    const eff_cap = @min(cap, @max(min_sum, cost.effectiveRowCap(n, cap)));
     var priced = allocationCost(cost, n);
     if (curve) |c| {
-        priced.row_ms = VerifyCurve.narrowSlope(priced.row_ms);
-        // Before a wide fit, the cost model copies the narrow slope into both
-        // regimes. Keep that same bound across sixteen rows for large groups.
-        if (n >= 5 and n <= 8 and priced.wide_slope_samples == 0)
-            priced.wide_row_ms = VerifyCurve.narrowSlope(priced.wide_row_ms);
         if (!(cost.plain_ms[n] > 0)) {
             const paid = cost.sunk_draft_ms;
             priced.plain_ms[n] = c.plain_ms + if (std.math.isFinite(paid) and paid > 0) paid else 0;
         }
     }
+    const split = SplitVerifyModel.init(cost, n, curve);
     const base = priced.plainAt(n);
     var tokens: f64 = @floatFromInt(n);
     var trial: [max_rows]usize = undefined;
     var survival: [max_rows]f64 = @splat(1);
     var total: usize = 0;
     for (0..n) |i| {
-        const room = cap -| total -| (n - i - 1);
+        const room = eff_cap -| total -| (n - i - 1);
         trial[i] = @max(1, @min(mins[i], maxs[i], room));
         total += trial[i];
         for (0..VerifyRows.fromUsize(trial[i]).drafts().asUsize()) |j| {
@@ -681,23 +794,34 @@ pub fn allocateFreeWidths(
     var best_total: usize = total;
     while (true) {
         // The learned wide slope includes all rows since plain. Floor the
-        // whole prediction so the cliff is never charged twice.
+        // whole prediction so the cliff is never charged twice; once wide
+        // latency is empirically measured (`wide_samples >= 2`), trust it
+        // across the 17..32 wide arm (still honoring `spill32_ms` past 32).
+        const est_ms = split.expectedMs(&priced, n, total);
         const rate = if (curve) |c| blk: {
-            const est_ms = priced.expectedMs(n, total);
             const curve_ms = base + c.extraMs(n, total) + c.spillMs(total);
-            const denom = @max(
-                if (std.math.isFinite(est_ms)) est_ms else 0,
-                if (std.math.isFinite(curve_ms)) curve_ms else 0,
-                @as(f64, 1e-3),
-            );
+            const wide_measured = priced.cliff_rows > 0 and n <= priced.cliff_rows and
+                total > priced.cliff_rows and total <= 32 and priced.wide_samples >= 2 and
+                std.math.isFinite(est_ms) and est_ms > 0.0;
+            const denom = if (wide_measured)
+                @max(if (std.math.isFinite(est_ms)) est_ms else 0, @as(f64, 1e-3))
+            else
+                @max(
+                    if (std.math.isFinite(est_ms)) est_ms else 0,
+                    if (std.math.isFinite(curve_ms)) curve_ms else 0,
+                    @as(f64, 1e-3),
+                );
             break :blk tokens / denom;
-        } else group_policy.expectedAllocationRate(&priced, n, trial[0..n], probs);
+        } else if (std.math.isFinite(est_ms) and est_ms > 0.0)
+            tokens / @max(est_ms, 1e-3)
+        else
+            0.0;
         if (std.math.isFinite(rate) and rate > best_rate) {
             best_rate = rate;
             best_total = total;
             @memcpy(rows[0..n], trial[0..n]);
         }
-        if (total >= cap) break;
+        if (total >= eff_cap) break;
         var next: ?usize = null;
         var gain: f64 = 0;
         for (0..n) |i| {
@@ -716,7 +840,7 @@ pub fn allocateFreeWidths(
         total += 1;
     }
     // Pin the winning widths when replaying the physical-cap census.
-    if (best_total == cap) allocateTemplateWidths(cost, n, cap, rows, maxs, probs, trial[0..n], census);
+    if (best_total == eff_cap) allocateTemplateWidths(cost, n, eff_cap, rows, maxs, probs, trial[0..n], census);
 }
 
 pub fn allocateTemplateWidths(
@@ -1437,15 +1561,26 @@ pub fn finalizePiecewiseWidths(
     var allocation = gs.cost;
     const paid = std.math.isFinite(allocation.sunk_draft_ms) and allocation.sunk_draft_ms > 0;
     if (paid and n > 0 and n <= max_rows) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
-    group_policy.allocateGroupWidthsPiecewise(
-        &allocation,
-        n,
-        cap,
-        min_rows_slot,
-        max_rows_slot,
-        prob_slices,
-        final_rows,
-    );
+    // When a resident piecewise model has learned a shallower pair-fitted wide slope than its narrow
+    // plain-to-verify average (`wide_row_ms < row_ms`), narrow `row_ms` includes fixed verify-entry
+    // overhead; use `allocateFreeWidths`'s intercept split so profitable narrow rounds do not false-abort.
+    if (!allocation.stream_mode and n < allocation.cliff_rows and allocation.row_samples > 0 and
+        allocation.wide_slope_samples > 0 and std.math.isFinite(allocation.wide_row_ms) and
+        allocation.wide_row_ms > 0.0 and allocation.wide_row_ms < allocation.row_ms)
+    {
+        var split_census: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&gs.cost, n, cap, min_rows_slot, max_rows_slot, prob_slices, final_rows, &split_census, null);
+    } else {
+        group_policy.allocateGroupWidthsPiecewise(
+            &allocation,
+            n,
+            cap,
+            min_rows_slot,
+            max_rows_slot,
+            prob_slices,
+            final_rows,
+        );
+    }
     var any_verify = false;
     for (final_rows[0..n]) |w| {
         if (w >= 2) {
@@ -3801,4 +3936,274 @@ test "group_sched: allocateFreeWidths and allocationCost guard n bounds and non-
     const empty_tpls: [0][max_rows]u16 = .{};
     try testing.expect(pickTemplate(0, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
     try testing.expect(pickTemplate(max_rows + 1, 16, &empty_tpls, &.{}, &.{}, &.{}, &cost, &.{}, false, true).index == null);
+}
+
+test "group_sched: SplitVerifyModel stops false plain_gain aborts on 65% acceptance while still aborting <20% and huge-cliff rounds" {
+    const t = std.testing;
+    const hy4_policy: group_policy.CostPolicy = .{
+        .resident = .{
+            .base_ms = 14.5,
+            .row_ms = 1.35,
+            .draft_ms = 2.7,
+            .cliff_rows = 16,
+            .outlier_cap_mult = 1.5,
+            .plain_row_drift = 0.08,
+            .moe_row_decay = 496.0 / 512.0,
+        },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    const curve4: VerifyCurve = .{ .plain_ms = 21.4, .at16_ms = 33.0, .step_ms = 2.0, .at24_ms = 44.0, .at32_ms = 54.0, .spill16_ms = 6.0, .spill32_ms = 9.57 };
+    const curve8: VerifyCurve = .{ .plain_ms = 31.2, .at16_ms = 37.0, .step_ms = 3.0, .at24_ms = 50.0, .at32_ms = 60.0, .spill16_ms = 0.0, .spill32_ms = 9.57 };
+
+    // 1. Realistic 65% acceptance / apr ~1.5 with draft=2.6ms, plain=18..28ms, verify=27..45ms:
+    //    even after narrow verify observations inflate row_ms to ~2.0 ms/row (from fixed verify-entry overhead),
+    //    neither c=4 nor c=8 false-aborts medium/65% slots to plain_gain, and c=8 crosses T=16 cleanly.
+    {
+        var cost = group_policy.GroupCost.forLoad(hy4_policy, true);
+        cost.observePlain(4, 20.2);
+        for (0..8) |_| cost.observeVerify(4, 12, 32.8, 0.2, 2.6);
+        try t.expect(cost.row_ms > 1.7);
+        cost.sunk_draft_ms = 2.6;
+
+        const mins4: [4]usize = @splat(1);
+        const maxs4: [4]usize = @splat(6);
+        const p65 = [_]f32{ 0.65, 0.60, 0.55, 0.45, 0.35 };
+        const p50 = [_]f32{ 0.50, 0.45, 0.35, 0.25, 0.20 };
+        const probs4 = [_][]const f32{ &p65, &p65, &p65, &p50 };
+        var rows4: [4]usize = undefined;
+        var census4: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&cost, 4, 64, &mins4, &maxs4, &probs4, &rows4, &census4, curve4);
+        for (rows4) |w| try t.expect(w >= 2); // zero false plain_gain on 50..65% slots at c=4
+
+        // Transition to c=8: plain=26.5ms, narrow verify(16)=38ms, wide verify(24)=45ms.
+        cost.observePlain(8, 26.5);
+        for (0..4) |_| cost.observeVerify(8, 16, 38.0, 0.2, 2.6);
+        for (0..4) |_| cost.observeVerify(8, 24, 45.0, 0.2, 2.6);
+        try t.expect(cost.wide_samples >= 2);
+        cost.sunk_draft_ms = 2.6;
+
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(6);
+        const p80 = [_]f32{ 0.85, 0.80, 0.72, 0.60, 0.45 };
+        const probs8 = [_][]const f32{ &p80, &p80, &p80, &p65, &p65, &p65, &p65, &p50 };
+        var rows8: [8]usize = undefined;
+        var census8: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&cost, 8, 64, &mins8, &maxs8, &probs8, &rows8, &census8, curve8);
+        var tot8: usize = 0;
+        for (rows8) |w| {
+            try t.expect(w >= 2); // zero false plain_gain across all 8 slots
+            tot8 += w;
+        }
+        try t.expect(tot8 > 16); // crosses T=16 cleanly once live wide latency is measured
+    }
+
+    // 2. Genuine low-acceptance (<20%) rounds MUST STILL abort cleanly to plain decode (w == 1 for all slots)
+    //    at both c=4 and c=8 (with and without VerifyCurve).
+    {
+        var cost = group_policy.GroupCost.forLoad(hy4_policy, true);
+        cost.observePlain(4, 20.2);
+        for (0..6) |_| cost.observeVerify(4, 12, 32.8, 0.2, 2.6);
+        cost.observePlain(8, 26.5);
+        for (0..4) |_| cost.observeVerify(8, 24, 45.0, 0.2, 2.6);
+        cost.sunk_draft_ms = 2.6;
+
+        const p15 = [_]f32{ 0.15, 0.12, 0.10, 0.08, 0.05 };
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(6);
+        const probs8_lo: [8][]const f32 = @splat(&p15);
+        var rows4: [4]usize = undefined;
+        var rows8: [8]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+
+        allocateFreeWidths(&cost, 4, 64, mins8[0..4], maxs8[0..4], probs8_lo[0..4], &rows4, &census, curve4);
+        try t.expectEqual([4]usize{ 1, 1, 1, 1 }, rows4);
+
+        allocateFreeWidths(&cost, 8, 64, &mins8, &maxs8, &probs8_lo, &rows8, &census, curve8);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, rows8);
+
+        allocateFreeWidths(&cost, 8, 64, &mins8, &maxs8, &probs8_lo, &rows8, &census, null);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, rows8);
+    }
+
+    // 3. Genuine huge verify cliff (+30 ms at T=16->17) MUST stay <= 16, and genuinely slow per-row
+    //    hardware (4.5 ms/row) MUST retain steep marginal slope (> 3.0 ms/row) via the entry cap.
+    {
+        var cliff_cost = group_policy.GroupCost.forLoad(hy4_policy, true);
+        cliff_cost.observePlain(8, 26.5);
+        for (0..4) |_| cliff_cost.observeVerify(8, 16, 38.0, 0.2, 2.6);
+        cliff_cost.cliff_ms = 34.5;
+        cliff_cost.wide_samples = 4;
+        cliff_cost.sunk_draft_ms = 2.6;
+
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(6);
+        const p65 = [_]f32{ 0.65, 0.60, 0.55, 0.45, 0.35 };
+        const probs8: [8][]const f32 = @splat(&p65);
+        var rows8: [8]usize = undefined;
+        var census: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&cliff_cost, 8, 64, &mins8, &maxs8, &probs8, &rows8, &census, curve8);
+        var tot: usize = 0;
+        for (rows8) |w| tot += w;
+        try t.expect(tot <= 16);
+
+        // Slow hardware (4.9 ms/row measured): entry cap bounds v_entry <= 0.35 * plain_ms so eff_row stays steep.
+        var slow_cost = group_policy.GroupCost.forLoad(hy4_policy, true);
+        slow_cost.observePlain(4, 24.0);
+        slow_cost.row_ms = 4.9;
+        slow_cost.row_samples = 8;
+        const split_slow = SplitVerifyModel.init(&slow_cost, 4, curve4);
+        try t.expect(split_slow.v_entry <= 0.35 * 24.0 + 1e-9);
+        try t.expect(split_slow.eff_row > 3.0);
+        slow_cost.sunk_draft_ms = 2.6;
+        var slow_rows: [4]usize = undefined;
+        allocateFreeWidths(&slow_cost, 4, 64, mins8[0..4], maxs8[0..4], probs8[0..4], &slow_rows, &census, curve4);
+        try t.expectEqual([4]usize{ 1, 1, 1, 1 }, slow_rows);
+    }
+
+    // 4. Per-model autonomy: steeper VerifyCurve preserves its own marginalSlope (> 1.25), and
+    //    finalizePiecewiseWidths uses SplitVerifyModel when wide_slope_samples > 0 while respecting
+    //    rdma_zero_credit_max_rows and aborting <20% rounds cleanly.
+    {
+        const steep_curve: VerifyCurve = .{ .plain_ms = 20.0, .at16_ms = 44.0, .step_ms = 4.0, .at24_ms = 72.0, .at32_ms = 96.0 };
+        try t.expectApproxEqAbs(@as(f64, 3.0), steep_curve.marginalSlope(4), 1e-9);
+
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(.{
+            .resident = .{
+                .base_ms = 11.0,
+                .row_ms = 1.35,
+                .draft_ms = 2.6,
+                .cliff_rows = 16,
+                .cliff_rows_2 = 32,
+                .rdma_zero_credit_max_rows = 34,
+                .moe_row_decay = 378.0 / 384.0,
+            },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+        }, true);
+        gs.cost.observePlain(8, 24.0);
+        gs.cost.row_ms = 2.3;
+        gs.cost.row_samples = 8;
+        gs.cost.wide_row_ms = 1.15;
+        gs.cost.wide_slope_samples = 4;
+        gs.cost.wide_samples = 6;
+        gs.cost.cliff_ms = 24.0; // real cliff forces narrow T<=16
+        gs.cost.sunk_draft_ms = 2.6;
+
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(4);
+        const p65 = [_]f32{ 0.65, 0.55, 0.45 };
+        const probs_hi: [8][]const f32 = @splat(&p65);
+        var final_rows: [8]usize = @splat(1);
+        const dec_hi = finalizePiecewiseWidths(&gs, 8, 64, false, &mins8, &maxs8, &probs_hi, &final_rows, .{});
+        try t.expectEqual(FinalizeWidthsDecision.proceed, dec_hi);
+        var tot_hi: usize = 0;
+        for (final_rows) |w| {
+            try t.expect(w >= 2); // narrow v_entry split prevents false plain_gain abort at 65%
+            tot_hi += w;
+        }
+        try t.expect(tot_hi <= 16);
+
+        // With low cliff, RDMA zero-credit cap (34) is still enforced cleanly.
+        gs.cost.cliff_ms = 4.0;
+        gs.cost.cliff2_ms = 0.5;
+        gs.cost.wide2_row_ms = 1.1;
+        const p95 = [_]f32{ 0.95, 0.95, 0.95, 0.95, 0.95 };
+        const maxs8_6: [8]usize = @splat(6);
+        const probs_95: [8][]const f32 = @splat(&p95);
+        const dec_rdma = finalizePiecewiseWidths(&gs, 8, 64, false, &mins8, &maxs8_6, &probs_95, &final_rows, .{});
+        try t.expectEqual(FinalizeWidthsDecision.proceed, dec_rdma);
+        var tot_rdma: usize = 0;
+        for (final_rows) |w| tot_rdma += w;
+        try t.expectEqual(@as(usize, 34), tot_rdma);
+
+        // Low-acceptance (<20%) still aborts to plain_fallback cleanly.
+        const p15 = [_]f32{ 0.15, 0.10, 0.08 };
+        const probs_lo: [8][]const f32 = @splat(&p15);
+        const dec_lo = finalizePiecewiseWidths(&gs, 8, 64, false, &mins8, &maxs8, &probs_lo, &final_rows, .{});
+        try t.expect(dec_lo == .plain_fallback);
+    }
+
+    // 5. Mistral-5 Flash (cliff_rows = 4, cliff_rows_2 = 32): n >= cliff_rows must not overwrite
+    //    measured cliff_ms with stale cross-concurrency row_ms, must not hijack c=8's 9..32 slope
+    //    with c<=4's wide_row_ms, and must not double-charge v_entry on c2_crossed && !c1_crossed.
+    {
+        var gs_m5: group_policy.GroupSchedState = .{};
+        gs_m5.ensure(.{
+            .resident = .{
+                .base_ms = 10.5,
+                .row_ms = 1.9,
+                .draft_ms = 1.5,
+                .cliff_rows = 4,
+                .cliff_rows_2 = 32,
+                .rdma_zero_credit_max_rows = 48,
+            },
+            .streamed = .{ .base_ms = 30.0, .row_ms = 5.0, .draft_ms = 3.0, .cliff_rows = 16 },
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+        }, true);
+        // Stale narrow row_ms from c=2, measured low cliff_ms=1.5 and wide_row_ms=1.4 from c=4.
+        gs_m5.cost.observePlain(4, 18.0);
+        gs_m5.cost.row_ms = 4.0;
+        gs_m5.cost.row_samples = 6;
+        gs_m5.cost.wide_row_ms = 1.4;
+        gs_m5.cost.wide_slope_samples = 4;
+        gs_m5.cost.wide_samples = 6;
+        gs_m5.cost.cliff_ms = 1.5;
+        gs_m5.cost.sunk_draft_ms = 1.5;
+
+        // At n == cliff_rows (n = 4): SplitVerifyModel must stay pass-through (v_entry = 0,
+        // wide_intercept == cliff_ms = 1.5, NOT overwritten to 0.35 * 18 = 6.3 ms!).
+        const split_n4 = SplitVerifyModel.init(&gs_m5.cost, 4, null);
+        try t.expectEqual(@as(f64, 0.0), split_n4.v_entry);
+        try t.expectApproxEqAbs(@as(f64, 1.5), split_n4.wide_intercept, 1e-12);
+        try t.expectApproxEqAbs(@as(f64, 1.4), split_n4.eff_wide, 1e-12);
+
+        // At n > cliff_rows (n = 8, total > 32): c1_crossed is false; c=8's own row_ms (2.2) is NOT
+        // hijacked by c=4's wide_row_ms (1.4), and c2_crossed does not double-charge v_entry.
+        gs_m5.cost.observePlain(8, 25.0);
+        gs_m5.cost.row_ms = 2.2;
+        gs_m5.cost.cliff2_ms = 6.0;
+        gs_m5.cost.wide2_row_ms = 1.8;
+        const split_n8 = SplitVerifyModel.init(&gs_m5.cost, 8, null);
+        try t.expectEqual(@as(f64, 0.0), split_n8.v_entry);
+        try t.expectApproxEqAbs(@as(f64, 2.2), split_n8.eff_row, 1e-12);
+        try t.expectApproxEqAbs(@as(f64, 25.0 + 6.0 + 1.8 * 28.0), split_n8.expectedMs(&gs_m5.cost, 8, 36), 1e-9);
+
+        // Even if a caller supplies a VerifyCurve at n=8 with cliff_rows=4, cliff_rows_2=32 (c2_crossed && !c1_crossed),
+        // step uses @max(cliff2_ms, v_entry) rather than v_entry + cliff2_ms (no v_entry double-charge).
+        const split_c2 = SplitVerifyModel.init(&gs_m5.cost, 8, curve8);
+        try t.expect(split_c2.v_entry > 0.0);
+        try t.expectApproxEqAbs(
+            25.0 + @max(@as(f64, 6.0), split_c2.v_entry) + split_c2.eff_wide2 * 28.0,
+            split_c2.expectedMs(&gs_m5.cost, 8, 36),
+            1e-9,
+        );
+        // Unmeasured wide2_slope_samples == 0 with wide_slope_samples > 0 floors eff_wide2 >= max(eff_row, eff_wide).
+        gs_m5.cost.wide_row_ms = 2.6;
+        gs_m5.cost.wide2_row_ms = 1.0;
+        const split_w2 = SplitVerifyModel.init(&gs_m5.cost, 8, curve8);
+        try t.expect(split_w2.eff_wide2 >= 2.6 - 1e-12);
+
+        // Non-finite est_ms under wide_samples >= 2 falls back to curve_ms instead of producing a bogus 1000x rate.
+        var nan_cost = group_policy.GroupCost.forLoad(hy4_policy, true);
+        nan_cost.observePlain(8, 26.5);
+        nan_cost.wide_samples = 4;
+        nan_cost.wide_slope_samples = 2;
+        nan_cost.wide_row_ms = std.math.nan(f64);
+        nan_cost.sunk_draft_ms = 2.6;
+        const mins8: [8]usize = @splat(1);
+        const maxs8: [8]usize = @splat(4);
+        const p15 = [_]f32{ 0.15, 0.10, 0.08 };
+        const probs_lo: [8][]const f32 = @splat(&p15);
+        var rows8: [8]usize = undefined;
+        var census8: group_policy.AllocCensus = .{};
+        allocateFreeWidths(&nan_cost, 8, 64, &mins8, &maxs8, &probs_lo, &rows8, &census8, curve8);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, rows8);
+    }
 }

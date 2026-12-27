@@ -125,6 +125,10 @@ pub fn interleaveChunk(config: *const model.ModelConfig) u32 {
     return if (facts(config)) |f| f.interleave_chunk else 0;
 }
 
+pub fn decouplesLruSeats(config: *const model.ModelConfig) bool {
+    return if (facts(config)) |f| f.decouples_lru_seats else false;
+}
+
 pub fn staticChunkDefault(config: *const model.ModelConfig) u32 {
     const f = facts(config) orelse return 0;
     return if (f.static_chunk_default != 0) f.static_chunk_default else f.static_chunk_max;
@@ -587,4 +591,13 @@ test "inferModelType honors runtime arch registration and omits unregistered arc
             try std.testing.expectEqual(@as(?[]const u8, null), inferModelType(parsed.value.object));
         }
     }
+}
+
+test "trims_pool_per_layer_wide is enabled strictly for arches with per-layer wide trimFreeAbove" {
+    for (vtable.all()) |vt| {
+        const want = std.mem.eql(u8, vt.name, "mistral5");
+        try std.testing.expectEqual(want, vt.config.facts.trims_pool_per_layer_wide);
+    }
+    const unknown: model.ModelConfig = .{ .model_type = "unknown_dense" };
+    try std.testing.expect(!fact(&unknown, "trims_pool_per_layer_wide"));
 }

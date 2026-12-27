@@ -95,7 +95,10 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     const enable_ssm_cps = effective_stride > 0;
     const has_ssm_layers = config.full_attention_interval > 0;
     const disk_ok = !has_ssm_layers or enable_ssm_cps;
-    const cache_applies = plan_any and
+    const tp_slice = @import("../tp/slice_plan.zig");
+    const tp_rs: tp_slice.RankSize = tp_slice.resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch .{ .rank = 0, .size = 1 };
+    const tp_prefix_blocked = tp_rs.size > 1 and @import("../arch/config.zig").fact(config, "tp_prefix_cache_unsupported");
+    const cache_applies = !tp_prefix_blocked and plan_any and
         prefix_arch.shouldUse(config, enable_ssm_cps);
     // The SSD tier comes up BEFORE anything is sized for it: whether this model has one decides its
     // RAM semantics (SSD-first or not), its bills and its checkpoint capture. A tier that was wanted

@@ -206,12 +206,20 @@ const Reader = struct {
         return self.bankRange(p, m, 0, m.num_experts);
     }
 
-    pub fn bankRange(self: *Reader, p: []const u8, _: cfg.MoeConfig, e_lo: usize, e_hi: usize) !ragged.RaggedBank {
+    pub fn bankRange(self: *Reader, p: []const u8, m: cfg.MoeConfig, e_lo: usize, e_hi: usize) !ragged.RaggedBank {
         const expert_h = try self.field(p, "expert_h");
         const heights = try api.data(u32, expert_h);
         if (e_lo >= e_hi or heights.len != e_hi - e_lo) return error.InvalidWeightShape;
+        const max_h_u32 = std.mem.max(u32, heights);
+        const max_h: c_int = @intCast(max_h_u32);
+        const aligned_h = std.mem.alignForward(u64, m.expert_hidden_dim, 32);
+        const canonical_h: c_int = if (aligned_h >= max_h_u32 and aligned_h <= 7168)
+            @intCast(aligned_h)
+        else
+            max_h;
         return .{
-            .max_h = @intCast(std.mem.max(u32, heights)),
+            .max_h = max_h,
+            .canonical_h = canonical_h,
             .expert_h = expert_h,
             .w1_data = try self.field(p, "w1_data"),
             .w2_data = try self.field(p, "w2_data"),

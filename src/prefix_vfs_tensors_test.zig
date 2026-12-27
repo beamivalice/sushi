@@ -1279,3 +1279,294 @@ test "tensor files on the vfs: Reader handles deduped shared extents into two di
     try got_a.expect("t", a);
     try got_b.expect("t", a);
 }
+
+fn buildRawSafetensorsImage(a: std.mem.Allocator, keys: []const []const u8, bodies: []const []const u8) ![]u8 {
+    const disk_format = @import("disk_format.zig");
+    const shapes = try a.alloc([1]c_int, bodies.len);
+    defer a.free(shapes);
+    for (bodies, shapes) |b, *sh| sh.* = .{@intCast(b.len)};
+    const Src = struct {
+        keys: []const []const u8,
+        bodies: []const []const u8,
+        shapes: []const [1]c_int,
+        pub fn len(self: @This()) usize {
+            return self.keys.len;
+        }
+        pub fn desc(self: @This(), i: usize) !disk_format.TensorDesc {
+            return .{
+                .key = self.keys[i],
+                .dtype = "U8",
+                .shape = &self.shapes[i],
+                .nbytes = self.bodies[i].len,
+            };
+        }
+    };
+    const head = try disk_format.encodeHeader(a, Src{ .keys = keys, .bodies = bodies, .shapes = shapes }, &.{});
+    defer a.free(head);
+    var total: usize = head.len;
+    for (bodies) |b| total += b.len;
+    const out = try a.alloc(u8, total);
+    @memcpy(out[0..head.len], head);
+    var off: usize = head.len;
+    for (bodies) |b| {
+        @memcpy(out[off..][0..b.len], b);
+        off += b.len;
+    }
+    return out;
+}
+
+test "Reader parallel: parseRestoreWorkers clamps invalid, zero, negative, valid, and overflow values" {
+    try testing.expectEqual(@as(usize, 8), vt.Reader.parseRestoreWorkers(null));
+    try testing.expectEqual(@as(usize, 8), vt.Reader.parseRestoreWorkers(""));
+    try testing.expectEqual(@as(usize, 8), vt.Reader.parseRestoreWorkers("  \t\n"));
+    try testing.expectEqual(@as(usize, 8), vt.Reader.parseRestoreWorkers("abc"));
+    try testing.expectEqual(@as(usize, 8), vt.Reader.parseRestoreWorkers("-abc"));
+    try testing.expectEqual(@as(usize, 1), vt.Reader.parseRestoreWorkers("0"));
+    try testing.expectEqual(@as(usize, 1), vt.Reader.parseRestoreWorkers("1"));
+    try testing.expectEqual(@as(usize, 1), vt.Reader.parseRestoreWorkers("-1"));
+    try testing.expectEqual(@as(usize, 1), vt.Reader.parseRestoreWorkers("-999999999999999999999999999"));
+    try testing.expectEqual(@as(usize, 4), vt.Reader.parseRestoreWorkers(" 4\t"));
+    try testing.expectEqual(@as(usize, 32), vt.Reader.parseRestoreWorkers("32"));
+    try testing.expectEqual(@as(usize, 32), vt.Reader.parseRestoreWorkers("128"));
+    try testing.expectEqual(@as(usize, 32), vt.Reader.parseRestoreWorkers("999999999999999999999999999"));
+}
+
+test "Reader parallel: multi-file multi-run restore across >256 tensors and >16 packs matches serial bit-exact" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    // 20 files x 15 tensors = 300 distinct tensors (> WORKER_DST_CAP = 256) spread across >16 packs
+    // (small pack_limit = 8 KiB exercises PackFiles LRU eviction and uncached FD fallback concurrently).
+    const n_files: usize = 20;
+    const per_file: usize = 15;
+    const n_tensors = n_files * per_file;
+    var key_arena = std.heap.ArenaAllocator.init(ta);
+    defer key_arena.deinit();
+    const ka = key_arena.allocator();
+    const all_keys = try ka.alloc([]const u8, n_tensors);
+    const all_bodies = try ka.alloc([]const u8, n_tensors);
+    for (0..n_tensors) |i| {
+        all_keys[i] = try std.fmt.allocPrint(ka, "t_{d:0>3}", .{i});
+        const len: usize = 256 + (i % 7) * 64;
+        const body = try ka.alloc(u8, len);
+        for (body, 0..) |*b, j| b.* = @truncate((i *% 131 +% j *% 17) ^ 0xa5);
+        all_bodies[i] = body;
+    }
+
+    {
+        const vfs = try Vfs.open(ta, tio, vroot, .{ .pack_limit = 8 << 10 });
+        defer vfs.close();
+        for (0..n_files) |fi| {
+            const path = try std.fmt.allocPrint(ka, "f{d:0>2}.safetensors", .{fi});
+            const img = try buildRawSafetensorsImage(ta, all_keys[fi * per_file ..][0..per_file], all_bodies[fi * per_file ..][0..per_file]);
+            defer ta.free(img);
+            const tk = try vt.stageSafetensorsBytes(vfs, path, .replace, img, .kv);
+            _ = try vfs.publish(tk);
+        }
+    }
+
+    var serial_verified: u64 = 0;
+    for ([_]usize{ 1, 4, 8, 32 }) |workers| {
+        const vfs = try Vfs.open(ta, tio, vroot, .{ .pack_limit = 8 << 10 });
+        defer vfs.close();
+        var arena = std.heap.ArenaAllocator.init(ta);
+        defer arena.deinit();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        for (0..n_files) |fi| {
+            const path = try std.fmt.allocPrint(ka, "f{d:0>2}.safetensors", .{fi});
+            _ = try r.add(path, arena.allocator(), got.sink());
+        }
+        try testing.expectEqual(n_tensors, r.items.items.len);
+        const initial_left = r.left;
+        try testing.expect(initial_left > 0);
+        while (try r.stepWithWorkers(std.math.maxInt(u64), workers)) {}
+        try testing.expectEqual(@as(u64, 0), r.left);
+        try testing.expect(r.runs > 1);
+        for (all_keys, all_bodies) |k, want| {
+            const actual = got.map.get(k) orelse return error.TestExpectedEqual;
+            try testing.expectEqualSlices(u8, want, actual);
+        }
+        r.deinit();
+        // Reset r so defer r.deinit() is a no-op after verifying unpinFile's verify_count.
+        r = vt.Reader.init(vfs);
+        if (workers == 1) {
+            serial_verified = vfs.verify_count;
+            try testing.expect(serial_verified >= n_tensors);
+        } else {
+            try testing.expectEqual(serial_verified, vfs.verify_count);
+        }
+    }
+
+    // Bounded multi-step parallel restore (max_bytes smaller than total): each step makes strict progress.
+    {
+        const vfs = try Vfs.open(ta, tio, vroot, .{ .pack_limit = 8 << 10 });
+        defer vfs.close();
+        var arena = std.heap.ArenaAllocator.init(ta);
+        defer arena.deinit();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        for (0..n_files) |fi| {
+            const path = try std.fmt.allocPrint(ka, "f{d:0>2}.safetensors", .{fi});
+            _ = try r.add(path, arena.allocator(), got.sink());
+        }
+        var steps: usize = 0;
+        var prev_left = r.left;
+        while (try r.stepWithWorkers(16 << 10, 8)) {
+            steps += 1;
+            try testing.expect(r.left < prev_left);
+            prev_left = r.left;
+        }
+        try testing.expect(steps >= 4);
+        try testing.expectEqual(@as(u64, 0), r.left);
+        for (all_keys, all_bodies) |k, want| {
+            try testing.expectEqualSlices(u8, want, got.map.get(k) orelse return error.TestExpectedEqual);
+        }
+    }
+}
+
+test "Reader parallel: >256 outer slices in a single row-mapped block exercises heap fallback in executeRunRange" {
+    const disk_format = @import("disk_format.zig");
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    // Row-mapped tensor [outer=300, rows=4, inner=8] U8 on axis=1 (`code = 2`), split into 2 row groups
+    // of 2 rows each. Each item has `outer = 300 > WORKER_DST_CAP (256)`, forcing:
+    //  1) planner splits the two contiguous blocks into 2 runs (`300 + 300 > 256`),
+    //  2) both parallel workers take the `heap_dsts` fallback (`n_dsts == 300 > 256`) and scatter strided rows.
+    const outer: usize = 300;
+    const rows: usize = 4;
+    const inner: usize = 8;
+    const nbytes = outer * rows * inner;
+    const want = try ta.alloc(u8, nbytes);
+    defer ta.free(want);
+    for (want, 0..) |*b, i| b.* = @truncate((i *% 53 +% 11) ^ 0x3c);
+
+    const Src = struct {
+        pub fn len(_: @This()) usize {
+            return 1;
+        }
+        pub fn desc(_: @This(), _: usize) !disk_format.TensorDesc {
+            return .{ .key = "wide_row", .dtype = "U8", .shape = &.{ outer, rows, inner }, .nbytes = nbytes };
+        }
+    };
+    const head = try disk_format.encodeHeader(ta, Src{}, &.{});
+    const g0 = try ta.alloc(u8, outer * 2 * inner);
+    const g1 = try ta.alloc(u8, outer * 2 * inner);
+    for (0..outer) |o| {
+        const row_stride = rows * inner;
+        @memcpy(g0[o * 2 * inner ..][0 .. 2 * inner], want[o * row_stride ..][0 .. 2 * inner]);
+        @memcpy(g1[o * 2 * inner ..][0 .. 2 * inner], want[o * row_stride + 2 * inner ..][0 .. 2 * inner]);
+    }
+    const row_tag: u32 = (1 + 1) << 24;
+    const segs = try ta.alloc(prefix_vfs.Segment, 3);
+    segs[0] = .{ .bytes = g0, .tensor = row_tag, .group = 0 };
+    segs[1] = .{ .bytes = g1, .tensor = row_tag, .group = 1 };
+    segs[2] = .{ .bytes = head };
+
+    {
+        const vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        const tk = try vfs.hold("wide.safetensors", .replace, .{ .kind = .kv, .segments = segs });
+        _ = try vfs.publish(tk);
+    }
+
+    const vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    var got: Taken = .{};
+    defer got.deinit();
+    var r = vt.Reader.init(vfs);
+    defer r.deinit();
+    _ = try r.add("wide.safetensors", arena.allocator(), got.sink());
+    try testing.expectEqual(@as(usize, 2), r.items.items.len);
+    try testing.expect(!try r.stepWithWorkers(std.math.maxInt(u64), 4));
+    try testing.expectEqual(@as(u64, 2), r.runs);
+    try testing.expectEqual(@as(u64, 0), r.left);
+    try testing.expectEqualSlices(u8, want, got.map.get("wide_row") orelse return error.TestExpectedEqual);
+}
+
+test "Reader parallel: corrupt block mid-batch cancels workers, leaves corrupt block unverified, and reports TensorError" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    const n_files: usize = 8;
+    var key_arena = std.heap.ArenaAllocator.init(ta);
+    defer key_arena.deinit();
+    const ka = key_arena.allocator();
+    const keys = try ka.alloc([]const u8, n_files);
+    const bodies = try ka.alloc([]const u8, n_files);
+    const paths = try ka.alloc([]const u8, n_files);
+    for (0..n_files) |i| {
+        keys[i] = try std.fmt.allocPrint(ka, "k_{d}", .{i});
+        paths[i] = try std.fmt.allocPrint(ka, "c_{d}.safetensors", .{i});
+        const buf = try ka.alloc(u8, 4096);
+        for (buf, 0..) |*b, j| b.* = @truncate((i *% 29 +% j) ^ 0x55);
+        bodies[i] = buf;
+    }
+
+    {
+        const vfs = try Vfs.open(ta, tio, vroot, .{ .pack_limit = 6 << 10 });
+        defer vfs.close();
+        for (0..n_files) |i| {
+            const img = try buildRawSafetensorsImage(ta, keys[i .. i + 1], bodies[i .. i + 1]);
+            defer ta.free(img);
+            const tk = try vt.stageSafetensorsBytes(vfs, paths[i], .replace, img, .kv);
+            _ = try vfs.publish(tk);
+        }
+    }
+
+    const vfs = try Vfs.open(ta, tio, vroot, .{ .pack_limit = 6 << 10 });
+    defer vfs.close();
+
+    // Flip a byte in file #4's data block (non-header extent).
+    const corrupt_pl: Vfs.Placed = blk: {
+        const pf = try vfs.pinFile(ta, paths[4]);
+        defer vfs.unpinFile(ta, pf, &.{});
+        for (pf.placed) |pl| {
+            if (pl.tensor != prefix_vfs.UNTAGGED) break :blk pl;
+        }
+        return error.TestExpectedEqual;
+    };
+    try vfs.testFlipPlacedByte(corrupt_pl);
+
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    // Run twice to prove the failed block was NOT marked verified on the first Reader's deinit/unpinFile.
+    for (0..2) |_| {
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        for (paths) |p| _ = try r.add(p, arena.allocator(), got.sink());
+        try expectError(error.TensorError, r.stepWithWorkers(std.math.maxInt(u64), 8));
+        try testing.expectEqualStrings(paths[4], r.failed orelse "");
+    }
+
+    // Repair the flipped byte and verify parallel restore now succeeds bit-exact.
+    try vfs.testFlipPlacedByte(corrupt_pl);
+    var got_ok: Taken = .{};
+    defer got_ok.deinit();
+    var r_ok = vt.Reader.init(vfs);
+    defer r_ok.deinit();
+    for (paths) |p| _ = try r_ok.add(p, arena.allocator(), got_ok.sink());
+    try testing.expect(!try r_ok.stepWithWorkers(std.math.maxInt(u64), 8));
+    try testing.expectEqual(@as(u64, 0), r_ok.left);
+    for (keys, bodies) |k, want| {
+        try testing.expectEqualSlices(u8, want, got_ok.map.get(k) orelse return error.TestExpectedEqual);
+    }
+}

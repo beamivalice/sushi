@@ -675,6 +675,7 @@ pub const Pool = struct {
 
     fn evictFor(self: *Pool, bytes: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, reuse: ?*Reuse) bool {
         var class: usize = classes;
+        var evicted: usize = 0;
         scan: while (stats.pool_bytes > bytes and class > 0) {
             class -= 1;
             const list = &self.free[class];
@@ -724,10 +725,13 @@ pub const Pool = struct {
                 stats.pool_bytes -= classBytes(class);
                 stats.pool_free -= classBytes(class);
                 stats.pool_evictions += 1;
+                evicted += 1;
             }
         }
-        metal.commitResident();
-        peaks.publishPool(stats);
+        if (evicted > 0) {
+            metal.commitResident();
+            peaks.publishPool(stats);
+        }
         return stats.pool_bytes <= bytes or (reuse != null and reuse.?.index != null);
     }
 
@@ -837,7 +841,7 @@ pub const Pool = struct {
     /// Keeps hot small/medium size-class buffers reusable across layers without letting dead giant
     /// one-shot buffers pile up in `IOAccelerator`; overridable via `SUSHI_OFFLEDGER_POOL_KEEP_MB` (`0` = trim to 0 B).
     pub const default_offledger_pool_keep_bytes: u64 = 384 << 20;
-    pub const max_offledger_pool_keep_mb: u64 = 4096;
+    pub const max_offledger_pool_keep_mb: u64 = 8192;
 
     /// Pure parser for `SUSHI_OFFLEDGER_POOL_KEEP_MB` (returns bytes; `0` disables warm keep).
     pub fn parseOffledgerPoolKeepBytes(raw: ?[]const u8) u64 {
@@ -1052,4 +1056,53 @@ test "Pool.trimFreeAbove evicts largest completed buffers first, keeps warm smal
     try t.expectEqual(@as(u64, 0), stats.pool_free);
     try t.expectEqual(in_use, stats.pool_bytes);
     try t.expectEqual(@as(u64, 4), stats.pool_evictions);
+}
+
+test "Pool.evict skips metal.commitResident when all buffers above target are still in-flight" {
+    const t = std.testing;
+    if (comptime !build_options.test_seams) return;
+    const c_big = classOf(4 * 1024 * 1024);
+    const b_big = classBytes(c_big);
+
+    const st = try gpa.create(Store);
+    st.* = .{
+        .buffer = .{ .raw = null, .gpu_addr = 0 },
+        .ptr = undefined,
+        .at = 0,
+        .len = b_big,
+        .origin = .{ .pool = @intCast(c_big) },
+        .seq = .from(5),
+        .refs = 0,
+    };
+    var pool: Pool = .{ .pool_limit = 64 << 20 };
+    defer for (&pool.free) |*list| {
+        for (list.items) |s| gpa.destroy(s);
+        list.deinit(gpa);
+    };
+    try pool.free[c_big].append(gpa, st);
+
+    var sched: Scheduler = .{ .seq = .from(6), .done = .from(2) };
+    var stats: Stats = .{ .pool_bytes = b_big, .pool_free = b_big };
+    var peaks: PeakTracker = .{};
+
+    const CommitCounter = struct {
+        var calls: usize = 0;
+        fn onCommit() void {
+            calls += 1;
+        }
+    };
+    CommitCounter.calls = 0;
+    const prev_hook = metal.setCommitResidentHookForTest(CommitCounter.onCommit);
+    defer _ = metal.setCommitResidentHookForTest(prev_hook);
+
+    // In-flight buffer cannot be evicted -> 0 evictions and 0 residency commits.
+    pool.trimFreeAbove(0, &sched, null, &stats, &peaks);
+    try t.expectEqual(@as(u64, 0), stats.pool_evictions);
+    try t.expectEqual(@as(usize, 0), CommitCounter.calls);
+
+    // Once pass 5 finishes, eviction releases the buffer and triggers exactly 1 residency commit.
+    sched.done = .from(5);
+    pool.trimFreeAbove(0, &sched, null, &stats, &peaks);
+    try t.expectEqual(@as(u64, 1), stats.pool_evictions);
+    try t.expectEqual(@as(usize, 1), CommitCounter.calls);
 }

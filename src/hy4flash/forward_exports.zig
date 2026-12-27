@@ -39,6 +39,9 @@ pub const fns = struct {
     pub fn fwdCoreKernelOn() bool {
         return hy4_forward.core_kernel_on;
     }
+    pub fn fwdHorizFrontOn() bool {
+        return hy4_forward.horizFrontOn();
+    }
     pub fn fwdWidenBlockBytes() u64 {
         return hy4_forward.widen_block_bytes;
     }
@@ -122,6 +125,9 @@ pub const fns = struct {
     pub fn fwdExpandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: types.OLeft, attn_w: types.Attn, o_eps: f32, w: types.Mix, hc_n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Expanded {
         return hy4_forward.expandWhole(o, h, post, y, o_left, attn_w, o_eps, w, hc_n, magnitude, eps, norm_eps, norm_w);
     }
+    pub fn fwdFinishSingleBack(o: *Ops, combined: Arr, norm_w: Arr, norm_eps: f32, back: ?types.Back) anyerror!types.Fin {
+        return hy4_forward.finishSingleBack(o, combined, norm_w, norm_eps, back);
+    }
     pub fn fwdHead(o: *Ops, h: Arr, w: types.Mix, n: c_int, eps: f32, norm_eps: f32) anyerror!Arr {
         return hy4_forward.head(o, h, w, n, eps, norm_eps);
     }
@@ -146,6 +152,9 @@ pub const fns = struct {
     pub fn fwdMixNorm(o: *Ops, h: Arr, w: types.Mix, n: c_int, magnitude: f32, eps: f32, norm_eps: f32, norm_w: Arr) anyerror!types.Mixed {
         return hy4_forward.mixNorm(o, h, w, n, magnitude, eps, norm_eps, norm_w);
     }
+    pub fn fwdMoeStqLocalBf16(o: *Ops, x: Arr, m: types.Moe, g: types.MoeGeometry, dec: trellis.format.Decode, rb: *const trellis.Ragged, slot_map: ?Arr, routed_nax: bool) anyerror!Arr {
+        return hy4_forward.moeStqLocalBf16(o, x, m, g, dec, rb, slot_map, routed_nax);
+    }
     pub fn fwdNorm(o: *Ops, x: Arr, w: Arr, eps: f32) anyerror!Arr {
         return hy4_forward.norm(o, x, w, eps);
     }
@@ -154,6 +163,9 @@ pub const fns = struct {
     }
     pub fn fwdOutput(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, span: ?c_int) anyerror!Arr {
         return hy4_forward.output(o, gated, w, g, span);
+    }
+    pub fn fwdOutputLocal(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, span: ?c_int) anyerror!Arr {
+        return hy4_forward.outputLocal(o, gated, w, g, span);
     }
     pub fn fwdOutputWhole(o: *Ops, gated: Arr, w: types.Attn, g: types.AttnGeometry, o_left: ?*types.OLeft) anyerror!Arr {
         return hy4_forward.outputWhole(o, gated, w, g, o_left);
@@ -191,8 +203,14 @@ pub const fns = struct {
     pub fn fwdSwiglu(o: *Ops, x: Arr, w: types.Swiglu, at: ?types.At) anyerror!Arr {
         return hy4_forward.swiglu(o, x, w, at);
     }
+    pub fn fwdSwigluLocalBf16(o: *Ops, x: Arr, w: types.Swiglu) anyerror!Arr {
+        return hy4_forward.swigluLocalBf16(o, x, w);
+    }
     pub fn fwdTokenKeys(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.tokenKeys(o, x, w, g);
+    }
+    pub fn fwdTokenKeysAndHeadWeights(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!types.TokenKeysAndHw {
+        return hy4_forward.tokenKeysAndHeadWeights(o, x, w, g);
     }
 
     // ── hy4_stq ──
@@ -343,6 +361,18 @@ pub const fns = struct {
     pub fn rowAppliesStored(s: api.Stream, x: Arr, w: Arr) bool {
         return hy4_row.appliesStored(s, x, w);
     }
+    pub fn rowAppliesWideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesWideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowF32WideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) anyerror!types.HorizPair {
+        return hy4_row.rowF32WideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowAppliesThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesThruHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowRowsThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) anyerror!types.HorizPair {
+        return hy4_row.rowsThruHoriz(s, x, w_a, w_b, odt);
+    }
 
     // ── hy4_vision ──
     pub fn visionTowerInit(gpa: std.mem.Allocator, v: hy4_config.Vision, w: *const model_weights.Weights) anyerror!types.VisionTower {
@@ -403,6 +433,19 @@ pub const fns = struct {
     }
     pub fn weightsFreePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
         hy4_weights.freePrefetchBias(gpa, router_bias_host);
+    }
+    pub fn weightsFuseStqPair(
+        gpa: std.mem.Allocator,
+        s: api.Stream,
+        stq_owned: *std.ArrayList(Arr),
+        w: *model_weights.Weights,
+        a: *types.Lin,
+        b: *types.Lin,
+        base_a: []const u8,
+        base_b: []const u8,
+        min_rows_cap: c_int,
+    ) anyerror!?trellis.trunk.Shared {
+        return hy4_weights.fuseStqPair(gpa, s, stq_owned, w, a, b, base_a, base_b, min_rows_cap);
     }
 
     // ── hy4_moe ──

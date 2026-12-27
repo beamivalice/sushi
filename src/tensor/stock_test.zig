@@ -1445,6 +1445,16 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         .{ .name = "s_x", .dtype = .float16, .scalar = false },
         .{ .name = "s_trellis", .dtype = .uint16, .scalar = false },
         .{ .name = "s_slots", .dtype = .uint32, .scalar = false },
+        .{ .name = "hgrid_raw", .dtype = .uint32, .scalar = false },
+    };
+    const fz_down_smat_ins = [_]catalog.RuntimeInput{
+        .{ .name = "middle", .dtype = .float16, .scalar = false },
+        .{ .name = "trellis", .dtype = .uint16, .scalar = false },
+        .{ .name = "slots", .dtype = .uint32, .scalar = false },
+        .{ .name = "meta", .dtype = .uint32, .scalar = false },
+        .{ .name = "s_x", .dtype = .float16, .scalar = false },
+        .{ .name = "s_trellis", .dtype = .uint16, .scalar = false },
+        .{ .name = "hgrid_raw", .dtype = .uint32, .scalar = false },
     };
     const fz_down_snax_ins = [_]catalog.RuntimeInput{
         .{ .name = "middle", .dtype = .float16, .scalar = false },
@@ -1454,6 +1464,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         .{ .name = "s_x", .dtype = .float16, .scalar = false },
         .{ .name = "s_trellis", .dtype = .uint16, .scalar = false },
         .{ .name = "s_svh", .dtype = .float16, .scalar = false },
+        .{ .name = "hgrid_raw", .dtype = .uint32, .scalar = false },
     };
     const gated_down_ins = [_]catalog.RuntimeInput{
         .{ .name = "ig", .dtype = .float32, .scalar = false },
@@ -1536,13 +1547,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     .{ .name = "S_NHW", .value = .{ .int = bn } },
                     .{ .name = "S_ROWS", .value = .{ .int = 6 } },
                     .{ .name = "S_SHARED_ROWS", .value = .{ .int = m.sr } },
-                    .{ .name = "FZ_AX", .value = .{ .int = 160 } },
-                    .{ .name = "FZ_AY", .value = .{ .int = 6 } },
-                    .{ .name = "FZ_BX", .value = .{ .int = 160 } },
-                    .{ .name = "FZ_BY", .value = .{ .int = 2 } },
-                    .{ .name = "FZ_NA", .value = .{ .int = 960 } },
-                    .{ .name = "FZ_NB", .value = .{ .int = 320 } },
-                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
                 };
                 try testing.expect(catalog.resolve(nm, &fz_down_ins, &.{ .float16, .float16 }, &targs, &res));
                 try testing.expect(have.contains(res.fnName()));
@@ -1573,15 +1577,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     .{ .name = "S_FOLD", .value = .{ .int = 0 } },
                     .{ .name = "S_NHW", .value = .{ .int = bn } },
                     .{ .name = "S_UNR", .value = .{ .int = unr } },
-                    .{ .name = "FZ_AX", .value = .{ .int = 160 } },
-                    .{ .name = "FZ_AY", .value = .{ .int = 48 } },
-                    .{ .name = "FZ_BX", .value = .{ .int = 40 } },
-                    .{ .name = "FZ_BY", .value = .{ .int = 4 } },
-                    .{ .name = "FZ_NA", .value = .{ .int = 7680 } },
-                    .{ .name = "FZ_NB", .value = .{ .int = 160 } },
-                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
                 };
-                try testing.expect(catalog.resolve(nm, fz_down_snax_ins[0..6], &.{ .float16, .float32 }, &targs, &res));
+                try testing.expect(catalog.resolve(nm, &fz_down_smat_ins, &.{ .float16, .float32 }, &targs, &res));
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
                 if (bn == ab.b_rates[0] or (unr == 2 and bn == ab.b_rates[ab.b_rates.len - 1])) {
@@ -1617,13 +1614,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                         .{ .name = "S_UNR", .value = .{ .int = unr } },
                         .{ .name = "S_R32", .value = .{ .int = 1 } },
                         .{ .name = "S_SW", .value = .{ .int = 1 } },
-                        .{ .name = "FZ_AX", .value = .{ .int = 160 } },
-                        .{ .name = "FZ_AY", .value = .{ .int = 18 } },
-                        .{ .name = "FZ_BX", .value = .{ .int = 40 } },
-                        .{ .name = "FZ_BY", .value = .{ .int = 2 } },
-                        .{ .name = "FZ_NA", .value = .{ .int = 2880 } },
-                        .{ .name = "FZ_NB", .value = .{ .int = 80 } },
-                        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
                     };
                     try testing.expect(catalog.resolve(nm, &fz_down_snax_ins, &.{ .float16, .float32 }, &targs, &res));
                     try testing.expect(have.contains(res.fnName()));
@@ -1948,13 +1938,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "S_NHW", .value = .{ .int = 32 } },
             .{ .name = "S_ROWS", .value = .{ .int = 6 } },
             .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 1 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         // S_NHW=32 mismatches name _n64
         try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
@@ -2020,13 +2003,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "S_UNR", .value = .{ .int = 2 } },
             .{ .name = "S_R32", .value = .{ .int = 1 } },
             .{ .name = "S_SW", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 1 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         // S_ROWS=17 > ROW_CAP(16)
         try testing.expect(!catalog.resolve("sushi_trellis_fz_down_pair1_w16_smcg_w16_n32_32x0_g0_snax", &fz_down_snax_ins, &.{ .float16, .float32 }, &bad_snax, &res));
@@ -2049,6 +2025,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "s_xu", .dtype = .float16, .scalar = false },
             .{ .name = "s_tg", .dtype = .uint16, .scalar = false },
             .{ .name = "s_tu", .dtype = .uint16, .scalar = false },
+            .{ .name = "hgrid_raw", .dtype = .uint32, .scalar = false },
         };
         var bad_pair_snax = [_]catalog.RuntimeTarg{
             .{ .name = "OTPT", .value = .{ .int = 1 } },
@@ -2073,13 +2050,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "S_UNR", .value = .{ .int = 2 } },
             .{ .name = "S_R32", .value = .{ .int = 1 } },
             .{ .name = "S_SW", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 1 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 1 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         try testing.expect(!catalog.resolve("sushi_trellis_fz_pair_pair1_w16_smcg_w16_n32_32x32_g0_snax", &fz_pair_snax_ins, &.{ .float32, .float32, .float32, .float32 }, &bad_pair_snax, &res));
         // Odd KT (`S_IDIM / S_NSPLIT / 16 = 9`) with `S_UNR = 2` on fz_pair_snax must be rejected.
@@ -2145,19 +2115,13 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "s_svhu", .dtype = .float16, .scalar = false },
             .{ .name = "s_suhd", .dtype = .float16, .scalar = false },
             .{ .name = "s_slots", .dtype = .uint32, .scalar = false },
+            .{ .name = "hgrid_raw", .dtype = .uint32, .scalar = false },
         };
         const fz_mid_targs = [_]catalog.RuntimeTarg{
             .{ .name = "IDIM", .value = .{ .int = 1536 } },
             .{ .name = "NSPLIT", .value = .{ .int = 2 } },
             .{ .name = "S_ODIM", .value = .{ .int = 1536 } },
             .{ .name = "S_CLAMP_LIMIT", .value = .{ .int = 10 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 12 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 8 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 12 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 96 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 12 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_tm", &fz_mid_ins, &.{ .float16, .float16 }, &fz_mid_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
@@ -2170,13 +2134,6 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "NSPLIT", .value = .{ .int = 2 } },
             .{ .name = "S_IDIM", .value = .{ .int = 1536 } },
             .{ .name = "S_NSPLIT", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 12 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 24 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 12 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 3 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 288 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 36 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm", &fz_mid_snax_ins, &.{ .float16, .float16 }, &fz_mid_snax_targs, &res));
         try testing.expectEqual(@as(usize, 0), res.n_flags);
@@ -2214,19 +2171,13 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             .{ .name = "s_suhg", .dtype = .float16 },
             .{ .name = "s_suhu", .dtype = .float16 },
             .{ .name = "s_slots", .dtype = .uint32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
         };
         const fz_prep_targs = [_]catalog.RuntimeTarg{
             .{ .name = "IDIM", .value = .{ .int = 5120 } },
             .{ .name = "TOPK", .value = .{ .int = 6 } },
             .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
             .{ .name = "S_TOPK", .value = .{ .int = 1 } },
-            .{ .name = "FZ_AX", .value = .{ .int = 40 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 18 } },
-            .{ .name = "FZ_BX", .value = .{ .int = 40 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 3 } },
-            .{ .name = "FZ_NA", .value = .{ .int = 720 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 120 } },
-            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
         };
         try testing.expect(catalog.resolve("sushi_trellis_fz_prep_snax", &fz_prep_ins, &.{ .float16, .float16, .float16 }, &fz_prep_targs, &res));
         try pso_batch.addResolved(testing.allocator, &res, 640);
@@ -2249,6 +2200,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     // 2. Live GPU bit-for-bit decode verification on converted fused Part B (SIMD lane/one/shared_rows + NAX snax)
     //    and single-rate Part A (`gated_fold_down`).
     const kernel_mod = @import("kernel.zig");
+    const route_mod = @import("route.zig");
+    const HorizontalGridParams = @import("../metal_compose.zig").HorizontalGridParams;
     const trellis_mod = @import("sushi_trellis");
     const format = trellis_mod.format;
 
@@ -2291,8 +2244,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     const rnd = prng.random();
     var tr_buf: [64 * 128]u16 = undefined;
     var want_tiles: [8][format.TILE_VALUES]u16 = undefined;
-    const fz_in_names = &[_][]const u8{ "middle", "trellis", "slots", "meta", "s_x", "s_trellis", "s_slots" };
-    const fz_snax_in_names = &[_][]const u8{ "middle", "trellis", "slots", "meta", "s_x", "s_trellis", "s_svh" };
+    const fz_in_names = &[_][]const u8{ "middle", "trellis", "slots", "meta", "s_x", "s_trellis", "s_slots", "hgrid_raw" };
+    const fz_smat_in_names = &[_][]const u8{ "middle", "trellis", "slots", "meta", "s_x", "s_trellis", "hgrid_raw" };
+    const fz_snax_in_names = &[_][]const u8{ "middle", "trellis", "slots", "meta", "s_x", "s_trellis", "s_svh", "hgrid_raw" };
 
     const FzCase = struct { a_tag: []const u8, a_cls: []const u8, b_tag: []const u8, b_dig: []const u8, dec: format.Decode, rates: []const u32, full_modes: bool = false };
     const fz_cases = [_]FzCase{
@@ -2342,15 +2296,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try cfg.addTemplate("S_NHW", .{ .int = n_c });
                 try cfg.addTemplate("S_ROWS", .{ .int = 16 });
                 try cfg.addTemplate("S_SHARED_ROWS", .{ .int = 2 });
-                try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_AY", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BY", .{ .int = 16 });
-                try cfg.addTemplate("FZ_NA", .{ .int = 0 });
-                try cfg.addTemplate("FZ_NB", .{ .int = 16 });
-                try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = 16, .na = 0, .nb = 16, .b_first = 1 };
                 var outs: [2]*Tensor = undefined;
-                try kernel_mod.launch(def, &.{ x_lane16, tr_1, slots16_t, meta_dummy_t, x_lane16, tr_1, slots16_t }, &cfg, &outs);
+                try route_mod.launchHorizontal(def, &.{ x_lane16, tr_1, slots16_t, meta_dummy_t, x_lane16, tr_1, slots16_t }, &cfg, &hgrid, &outs);
                 defer core.release(outs[0]);
                 defer core.release(outs[1]);
                 const got = try readU16(outs[1]);
@@ -2374,15 +2322,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try cfg.addTemplate("S_NHW", .{ .int = n_c });
                 try cfg.addTemplate("S_ROWS", .{ .int = 1 });
                 try cfg.addTemplate("S_SHARED_ROWS", .{ .int = 2 });
-                try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_AY", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BY", .{ .int = 1 });
-                try cfg.addTemplate("FZ_NA", .{ .int = 0 });
-                try cfg.addTemplate("FZ_NB", .{ .int = 1 });
-                try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = 1, .na = 0, .nb = 1, .b_first = 1 };
                 var outs: [2]*Tensor = undefined;
-                try kernel_mod.launch(def, &.{ x_lane1, tr_2, slots16_t, meta_dummy_t, x_lane1, tr_2, slots16_t }, &cfg, &outs);
+                try route_mod.launchHorizontal(def, &.{ x_lane1, tr_2, slots16_t, meta_dummy_t, x_lane1, tr_2, slots16_t }, &cfg, &hgrid, &outs);
                 defer core.release(outs[0]);
                 defer core.release(outs[1]);
                 const got = try readU16(outs[1]);
@@ -2407,15 +2349,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try cfg.addTemplate("S_NHW", .{ .int = n_c });
                 try cfg.addTemplate("S_ROWS", .{ .int = 6 });
                 try cfg.addTemplate("S_SHARED_ROWS", .{ .int = sr.sr });
-                try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_AY", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                try cfg.addTemplate("FZ_BY", .{ .int = sr.by });
-                try cfg.addTemplate("FZ_NA", .{ .int = 0 });
-                try cfg.addTemplate("FZ_NB", .{ .int = sr.by });
-                try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = @intCast(sr.by), .na = 0, .nb = @intCast(sr.by), .b_first = 1 };
                 var outs: [2]*Tensor = undefined;
-                try kernel_mod.launch(def, &.{ x_lane6, tr_1, slots16_t, meta_dummy_t, x_lane6, tr_1, slots16_t }, &cfg, &outs);
+                try route_mod.launchHorizontal(def, &.{ x_lane6, tr_1, slots16_t, meta_dummy_t, x_lane6, tr_1, slots16_t }, &cfg, &hgrid, &outs);
                 defer core.release(outs[0]);
                 defer core.release(outs[1]);
                 const got = try readU16(outs[1]);
@@ -2432,7 +2368,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const s_rows_list: []const i32 = if (run_all_modes) &.{ 11, 16 } else &.{11};
                 for (unrs) |unr| for (s_rows_list) |s_rows| {
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
-                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names[0..6], &.{ "y", "s_y" }, "", "", true, false);
+                    const def = try kernel_mod.Def.create(kn, fz_smat_in_names, &.{ "y", "s_y" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ 1, 16 }, .float16);
                     try cfg.addOutput(&.{ s_rows, 128 }, .float32);
@@ -2451,15 +2387,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_FOLD", .{ .int = 0 });
                     try cfg.addTemplate("S_NHW", .{ .int = n_c });
                     try cfg.addTemplate("S_UNR", .{ .int = unr });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 0 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = 1, .na = 0, .nb = 1, .b_first = 1 };
                     var outs: [2]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_smat }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_smat }, &cfg, &hgrid, &outs);
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     const got = try readF32(outs[1]);
@@ -2508,15 +2438,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_UNR", .{ .int = unr });
                     try cfg.addTemplate("S_R32", .{ .int = 1 });
                     try cfg.addTemplate("S_SW", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 0 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = 1, .na = 0, .nb = 1, .b_first = 1 };
                     var outs: [2]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_nax, svh128_t }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_nax, svh128_t }, &cfg, &hgrid, &outs);
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     const got = try readF32(outs[1]);
@@ -2641,7 +2565,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             // Part A = scalar (`TRELLIS_LANE_FIRST=0`), Part B = PAIR1 (`FC_B15=true`)
             .{ .a_tag = "spec1_w15_t37f72431", .a_dec = format.Decode.tabled(.spec1, .w15), .a_n_g = 34, .a_n_u = 80, .b_tag = "pair1_w16", .b_dig = "", .b_dec = .{ .codebook = .pair1, .window = .w16 }, .b_n = 42 },
         };
-        const fz_pair_in_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots" };
+        const fz_pair_in_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots", "hgrid_raw" };
 
         var tr_ag_buf: [8 * 128]u16 = undefined;
         var tr_au_buf: [8 * 128]u16 = undefined;
@@ -2698,15 +2622,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_NHW", .{ .int = @as(c_int, @intCast(cc.b_n)) });
                     try cfg.addTemplate("S_ROWS", .{ .int = 16 });
                     try cfg.addTemplate("S_SHARED_ROWS", .{ .int = 2 });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = b_first });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 16, .bx = 1, .by = 16, .na = 16, .nb = 16, .b_first = @intCast(b_first) };
                     var outs: [2]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ x_lane16, tr_ag, slots16_t, meta_t, x_lane16, tr_bg, slots16_t }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ x_lane16, tr_ag, slots16_t, meta_t, x_lane16, tr_bg, slots16_t }, &cfg, &hgrid, &outs);
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     try expectMatmulU16(&want_ag, try readU16(outs[0]));
@@ -2733,15 +2651,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_NHW", .{ .int = @as(c_int, @intCast(cc.b_n)) });
                     try cfg.addTemplate("S_ROWS", .{ .int = 16 });
                     try cfg.addTemplate("S_SHARED_ROWS", .{ .int = 2 });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 32 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 32 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = b_first });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 16, .bx = 1, .by = 16, .na = 32, .nb = 32, .b_first = @intCast(b_first) };
                     var outs: [4]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ prep_lane32_t, tr_ag, tr_au, slots16_t, meta_t, x_lane16, x_lane16, tr_bg, tr_bu, slots16_t }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ prep_lane32_t, tr_ag, tr_au, slots16_t, meta_t, x_lane16, x_lane16, tr_bg, tr_bu, slots16_t }, &cfg, &hgrid, &outs);
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     defer core.release(outs[2]);
@@ -2788,15 +2700,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_UNR", .{ .int = 2 });
                     try cfg.addTemplate("S_R32", .{ .int = 1 });
                     try cfg.addTemplate("S_SW", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = b_first });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 16, .bx = 1, .by = 1, .na = 16, .nb = 1, .b_first = @intCast(b_first) };
                     var outs: [2]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ x_lane16, tr_ag, slots16_t, meta_t, x_plain16, tr_bg_nax, svh128_t }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ x_lane16, tr_ag, slots16_t, meta_t, x_plain16, tr_bg_nax, svh128_t }, &cfg, &hgrid, &outs);
                     defer core.release(outs[0]);
                     defer core.release(outs[1]);
                     try expectMatmulU16(&want_ag, try readU16(outs[0]));
@@ -2822,7 +2728,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     @memcpy(bu_nax_slice[0..cc.b_n], bu_slice[0..cc.b_n]);
                     const tr_bu_nax = try core.fromHost(std.mem.sliceAsBytes(bu_nax_slice), .uint16, &.{ 8, 8, @as(c_int, @intCast(cc.b_n)) });
                     defer core.release(tr_bu_nax);
-                    const fz_pair_snax_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu" };
+                    const fz_pair_snax_names = &[_][]const u8{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "hgrid_raw" };
                     const kn = try std.fmt.bufPrint(&nbuf, "sushi_trellis_fz_pair_{s}_s{s}_n{d}{s}_{d}x{d}_g0_snax", .{ cc.a_tag, cc.b_tag, cc.b_n, cc.b_dig, cc.a_n_g, cc.a_n_u });
                     const def = try kernel_mod.Def.create(kn, fz_pair_snax_names, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
                     var cfg: kernel_mod.Config = .{ .grid = .{ (32 + 2) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
@@ -2852,15 +2758,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                     try cfg.addTemplate("S_UNR", .{ .int = 2 });
                     try cfg.addTemplate("S_R32", .{ .int = 1 });
                     try cfg.addTemplate("S_SW", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_AY", .{ .int = 16 });
-                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
-                    try cfg.addTemplate("FZ_NA", .{ .int = 32 });
-                    try cfg.addTemplate("FZ_NB", .{ .int = 2 });
-                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = b_first });
+                    const hgrid: HorizontalGridParams = .{ .ax = 1, .ay = 16, .bx = 1, .by = 1, .na = 32, .nb = 2, .b_first = @intCast(b_first) };
                     var outs: [4]*Tensor = undefined;
-                    try kernel_mod.launch(def, &.{ prep_lane32_t, tr_ag, tr_au, slots16_t, meta_t, x_plain16, x_plain16, tr_bg_nax, tr_bu_nax }, &cfg, &outs);
+                    try route_mod.launchHorizontal(def, &.{ prep_lane32_t, tr_ag, tr_au, slots16_t, meta_t, x_plain16, x_plain16, tr_bg_nax, tr_bu_nax }, &cfg, &hgrid, &outs);
                     defer for (outs) |o| core.release(o);
                     const got_ag = try readF32(outs[0]);
                     const got_au = try readF32(outs[1]);
@@ -3043,7 +2943,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             defer core.release(sl1_t);
             const mid_def = try kernel_mod.Def.create(
                 "sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_clamp10_snax_tm",
-                &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "s_ig", "s_iu", "s_svhg", "s_svhu", "s_suhd", "s_slots" },
+                &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots", "s_ig", "s_iu", "s_svhg", "s_svhu", "s_suhd", "s_slots", "hgrid_raw" },
                 &.{ "prepared", "s_prepared" },
                 "",
                 "",
@@ -3057,15 +2957,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             try mcfg.addTemplate("NSPLIT", .{ .int = 1 });
             try mcfg.addTemplate("S_IDIM", .{ .int = 128 });
             try mcfg.addTemplate("S_NSPLIT", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_AX", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_AY", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_BX", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_BY", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_NA", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_NB", .{ .int = 1 });
-            try mcfg.addTemplate("FZ_B_FIRST", .{ .int = 0 });
+            const mhgrid: HorizontalGridParams = .{ .ax = 1, .ay = 1, .bx = 1, .by = 1, .na = 1, .nb = 1, .b_first = 0 };
             var mout: [2]*Tensor = undefined;
-            try kernel_mod.launch(mid_def, &.{ ig_t, iu_t, svh128_t, svh128_t, svh128_t, sl1_t, ig_t, iu_t, svh128_t, svh128_t, svh128_t, sl1_t }, &mcfg, &mout);
+            try route_mod.launchHorizontal(mid_def, &.{ ig_t, iu_t, svh128_t, svh128_t, svh128_t, sl1_t, ig_t, iu_t, svh128_t, svh128_t, svh128_t, sl1_t }, &mcfg, &mhgrid, &mout);
             defer core.release(mout[0]);
             defer core.release(mout[1]);
             const got_lane = try readU16(mout[0]);
@@ -3092,7 +2986,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             defer core.release(suhu1_t);
             const pdef = try kernel_mod.Def.create(
                 "sushi_trellis_fz_prep_snax",
-                &.{ "x", "suhg", "suhu", "slots", "s_x", "s_suhg", "s_suhu", "s_slots" },
+                &.{ "x", "suhg", "suhu", "slots", "s_x", "s_suhg", "s_suhu", "s_slots", "hgrid_raw" },
                 &.{ "prep", "s_yg", "s_yu" },
                 "",
                 "",
@@ -3107,15 +3001,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
             try pcfg.addTemplate("TOPK", .{ .int = 1 });
             try pcfg.addTemplate("S_IDIM", .{ .int = 128 });
             try pcfg.addTemplate("S_TOPK", .{ .int = 1 });
-            try pcfg.addTemplate("FZ_AX", .{ .int = 1 });
-            try pcfg.addTemplate("FZ_AY", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_BX", .{ .int = 1 });
-            try pcfg.addTemplate("FZ_BY", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_NA", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_NB", .{ .int = 3 });
-            try pcfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+            const phgrid: HorizontalGridParams = .{ .ax = 1, .ay = 3, .bx = 1, .by = 3, .na = 3, .nb = 3, .b_first = 1 };
             var pout: [3]*Tensor = undefined;
-            try kernel_mod.launch(pdef, &.{ xb_t, suhg1_t, suhu1_t, sl3_t, xb_t, suhg1_t, suhu1_t, sl3_t }, &pcfg, &pout);
+            try route_mod.launchHorizontal(pdef, &.{ xb_t, suhg1_t, suhu1_t, sl3_t, xb_t, suhg1_t, suhu1_t, sl3_t }, &pcfg, &phgrid, &pout);
             defer for (pout) |o| core.release(o);
             const got_a = try readU16(pout[0]);
             const got_bg = try readU16(pout[1]);
@@ -3243,18 +3131,14 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "middle", .dtype = .float16 }, .{ .name = "trellis", .dtype = .uint16 },
         .{ .name = "slots", .dtype = .uint32 },   .{ .name = "meta", .dtype = .uint32 },
         .{ .name = "s_x", .dtype = .float16 },    .{ .name = "s_trellis", .dtype = .uint16 },
-        .{ .name = "s_slots", .dtype = .uint32 },
+        .{ .name = "s_slots", .dtype = .uint32 }, .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const fz_down_targs = [_]catalog.RuntimeTarg{
-        .{ .name = "OTPT", .value = .{ .int = 1 } },       .{ .name = "NSPLIT", .value = .{ .int = 1 } },
-        .{ .name = "IDIM", .value = .{ .int = 2304 } },    .{ .name = "ODIM", .value = .{ .int = 5120 } },
-        .{ .name = "FUNNEL", .value = .{ .int = 1 } },     .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
-        .{ .name = "S_ODIM", .value = .{ .int = 5120 } },  .{ .name = "S_NHW", .value = .{ .int = 48 } },
-        .{ .name = "S_ROWS", .value = .{ .int = 6 } },     .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 160 } },    .{ .name = "FZ_AY", .value = .{ .int = 6 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 160 } },    .{ .name = "FZ_BY", .value = .{ .int = 2 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 960 } },    .{ .name = "FZ_NB", .value = .{ .int = 320 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+        .{ .name = "OTPT", .value = .{ .int = 1 } },      .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 2304 } },   .{ .name = "ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },    .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 5120 } }, .{ .name = "S_NHW", .value = .{ .int = 48 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 6 } },    .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
     };
     try checkPair(&pso_batch, "sushi_trellis_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g0_tm", &fz_down_ins, &.{ .float16, .float16 }, &fz_down_targs, 0, &.{ 1, 2 }, &.{ 0, 3 }, 640);
 
@@ -3263,7 +3147,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
             .{ .name = "middle", .dtype = .float16 }, .{ .name = "trellis", .dtype = .uint16 },
             .{ .name = "slots", .dtype = .uint32 },   .{ .name = "meta", .dtype = .uint32 },
             .{ .name = "s_x", .dtype = .float16 },    .{ .name = "s_trellis", .dtype = .uint16 },
-            .{ .name = "s_svh", .dtype = .float16 },
+            .{ .name = "s_svh", .dtype = .float16 },  .{ .name = "hgrid_raw", .dtype = .uint32 },
         };
         const fz_snax_targs = [_]catalog.RuntimeTarg{
             .{ .name = "GROUP", .value = .{ .int = 2 } },     .{ .name = "OTPT", .value = .{ .int = 1 } },
@@ -3277,10 +3161,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
             .{ .name = "S_NHW", .value = .{ .int = 48 } },    .{ .name = "S_SB1", .value = .{ .int = 5120 } },
             .{ .name = "S_SB2", .value = .{ .int = 5120 } },  .{ .name = "S_SB3", .value = .{ .int = 5120 } },
             .{ .name = "S_UNR", .value = .{ .int = 2 } },     .{ .name = "S_R32", .value = .{ .int = 1 } },
-            .{ .name = "S_SW", .value = .{ .int = 1 } },      .{ .name = "FZ_AX", .value = .{ .int = 160 } },
-            .{ .name = "FZ_AY", .value = .{ .int = 6 } },     .{ .name = "FZ_BX", .value = .{ .int = 160 } },
-            .{ .name = "FZ_BY", .value = .{ .int = 2 } },     .{ .name = "FZ_NA", .value = .{ .int = 960 } },
-            .{ .name = "FZ_NB", .value = .{ .int = 320 } },   .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+            .{ .name = "S_SW", .value = .{ .int = 1 } },
         };
         try checkPair(&pso_batch, "sushi_trellis_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
     }
@@ -4196,19 +4077,13 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "s_svhu", .dtype = .float16 },
         .{ .name = "s_suhd", .dtype = .float16 },
         .{ .name = "s_slots", .dtype = .uint32 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
     const fz_mid_p_targs = [_]catalog.RuntimeTarg{
         .{ .name = "IDIM", .value = .{ .int = 256 } },
         .{ .name = "NSPLIT", .value = .{ .int = 2 } },
         .{ .name = "S_ODIM", .value = .{ .int = 256 } },
         .{ .name = "S_CLAMP_LIMIT", .value = .{ .int = 263 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 8 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 2 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 16 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 2 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_tm", &fz_mid_p_ins, &.{ .float16, .float16 }, &fz_mid_p_targs, &res));
     var saw_fz_pclamp7 = false;
@@ -4225,13 +4100,6 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "NSPLIT", .value = .{ .int = 2 } },
         .{ .name = "S_IDIM", .value = .{ .int = 256 } },
         .{ .name = "S_NSPLIT", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AX", .value = .{ .int = 2 } },
-        .{ .name = "FZ_AY", .value = .{ .int = 24 } },
-        .{ .name = "FZ_BX", .value = .{ .int = 2 } },
-        .{ .name = "FZ_BY", .value = .{ .int = 4 } },
-        .{ .name = "FZ_NA", .value = .{ .int = 48 } },
-        .{ .name = "FZ_NB", .value = .{ .int = 8 } },
-        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
     };
     try testing.expect(catalog.resolve("sushi_trellis_fz_mid_pair1_w16_sspec1_w15_n80_t37f72431_pclamp7_snax_tm", &fz_mid_psnax_ins, &.{ .float16, .float16 }, &fz_mid_psnax_targs, &res));
     var saw_fz_snax_pclamp7 = false;
@@ -10002,7 +9870,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
     defer core.release(rg_tu);
 
     const meta_words = [_]u32{
-        40, 56, 40, 0, 0,                                    0,                                    0, 0,
+        40, 56, 40, 0, 0,                          0,                          0, 0,
         64, 40, 64, 1, @intCast(it * ot * 40 / 2), @intCast(it * ot * 56 / 2), 0, 0,
     };
     const meta_t = try core.fromHost(std.mem.sliceAsBytes(&meta_words), .uint32, &.{@intCast(meta_words.len)});
@@ -10059,6 +9927,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
         .{ .name = "s_tg", .dtype = .uint16 },
         .{ .name = "s_tu", .dtype = .uint16 },
         .{ .name = "s_slots", .dtype = .uint32 },
+        .{ .name = "hgrid_raw", .dtype = .uint32 },
     };
 
     // 1. Single-rate `pair_gemv_prepared_grouped_g2` across OTPT={1,2} and m={1,2}.
@@ -10129,7 +9998,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
 
         var fz_nbuf: [160]u8 = undefined;
         const fz_name = try std.fmt.bufPrint(&fz_nbuf, "sushi_trellis_fz_pair_pair1_w16_spair1_w16_n64_40x56_64x40_g2_shared_rows{s}", .{tm_s});
-        const fz_def = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
+        const fz_def = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots", "hgrid_raw" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
 
         for ([_]c_int{ 1, 2 }) |otpt| {
             const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
@@ -10190,6 +10059,8 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
 
                 // 2b. fz_pair_g2
                 {
+                    const route_mod = @import("route.zig");
+                    const HorizontalGridParams = @import("../metal_compose.zig").HorizontalGridParams;
                     const fz_na = tiles_x * mc.nslots * nsplit * 2;
                     const fz_nb: c_int = 4;
                     const fz_targs = [_]catalog.RuntimeTarg{
@@ -10205,13 +10076,15 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         .{ .name = "S_NHW", .value = .{ .int = 64 } },
                         .{ .name = "S_ROWS", .value = .{ .int = 2 } },
                         .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
-                        .{ .name = "FZ_AX", .value = .{ .int = tiles_x } },
-                        .{ .name = "FZ_AY", .value = .{ .int = mc.nslots } },
-                        .{ .name = "FZ_BX", .value = .{ .int = @intCast(ot) } },
-                        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
-                        .{ .name = "FZ_NA", .value = .{ .int = fz_na } },
-                        .{ .name = "FZ_NB", .value = .{ .int = fz_nb } },
-                        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                    };
+                    const hgrid: HorizontalGridParams = .{
+                        .ax = @intCast(tiles_x),
+                        .ay = @intCast(mc.nslots),
+                        .bx = @intCast(ot),
+                        .by = 1,
+                        .na = @intCast(fz_na),
+                        .nb = @intCast(fz_nb),
+                        .b_first = 0,
                     };
                     var cfg: kernel_mod.Config = .{ .grid = .{ (fz_na + fz_nb) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
                     try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
@@ -10230,7 +10103,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try kernel_mod.launch(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &outs_g13);
+                        try route_mod.launchHorizontal(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g13);
                     }
                     defer for (outs_g13) |o| core.release(o);
                     {
@@ -10241,7 +10114,7 @@ test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU
                         try testing.expect(have.contains(res.fnName()));
                         try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
                         if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
-                        try kernel_mod.launch(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &outs_g17);
+                        try route_mod.launchHorizontal(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &hgrid, &outs_g17);
                     }
                     defer for (outs_g17) |o| core.release(o);
 

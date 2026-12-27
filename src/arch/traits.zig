@@ -176,6 +176,9 @@ pub const RuntimeTraits = struct {
     forward_ids: ?*const fn (*TrunkOpaque, []const i32) err_name.Result(?mlx.mlx_array) = null,
     macro_prefill_chunk_max: ?*const fn (*TrunkOpaque, *const ForwardCtx, usize) usize = null,
     forward_macro_prefill_ids: ?*const fn (*TrunkOpaque, *ForwardCtx, []const i32) err_name.Result(mlx.mlx_array) = null,
+    /// The macro forward fills `ctx.macro_capture`: a draft head's prompt history and the restore points inside a
+    /// group ride it, so neither narrows the group.
+    macro_prefill_captures: bool = false,
     glue_begin: ?*const fn (*TrunkOpaque) err_name.Result(bool) = null,
     glue_keep: ?*const fn (*TrunkOpaque, *mlx.mlx_array) err_name.Result(void) = null,
     glue_end: ?*const fn (*TrunkOpaque) err_name.Result(void) = null,

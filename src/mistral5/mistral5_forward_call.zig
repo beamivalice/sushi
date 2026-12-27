@@ -80,7 +80,7 @@ pub const Sigs = struct {
     pub const modelInit = fn (std.mem.Allocator, *const ModelConfig, *trunk.Weights, api.Stream) anyerror!*ModelOpaque;
     pub const modelAllocator = fn (*const ModelOpaque) std.mem.Allocator;
     pub const modelShard = fn (*const ModelOpaque) types.ShardInfo;
-    pub const modelConfigureStream = fn (*ModelOpaque, f32, ?[]const u8, bool, bool) bool;
+    pub const modelConfigureStream = fn (*ModelOpaque, f32, ?[]const u8, bool, bool, bool) bool;
     pub const modelStreamWarmState = fn (*ModelOpaque, bool) bool;
     pub const modelStream = fn (*const ModelOpaque) api.Stream;
     pub const modelConfig = fn (*const ModelOpaque) *const cfg_mod.Config;
@@ -169,8 +169,8 @@ pub fn modelShard(m: *const ModelOpaque) types.ShardInfo {
 pub fn modelDeinit(m: *ModelOpaque) void {
     call("modelDeinit", .{m});
 }
-pub fn modelConfigureStream(m: *ModelOpaque, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
-    return call("modelConfigureStream", .{ m, bias, label, auto, adaptive });
+pub fn modelConfigureStream(m: *ModelOpaque, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, allow_env_locked: bool) bool {
+    return call("modelConfigureStream", .{ m, bias, label, auto, adaptive, allow_env_locked });
 }
 pub fn modelHasStream(m: *const ModelOpaque) bool {
     return callPolicy("modelHasStream", .{m});

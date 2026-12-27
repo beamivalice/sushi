@@ -150,7 +150,7 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
             try testing.expectEqual(exact.prefill, biased.prefill);
             try testing.expect(biased.decode != exact.decode);
             try testing.expect(biased.decode_fills < exact.decode_fills);
-            try testing.expect(std.mem.indexOf(u8, biased.key orelse return error.TestUnexpectedResult, "-cbias") != null);
+            try testing.expect(std.mem.indexOf(u8, biased.key orelse return error.TestUnexpectedResult, "-cbias3-") != null);
         }
     }.run);
 }
@@ -194,6 +194,8 @@ test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact names
 
     const keys = [_][]const u8{ picked, both, other, biased };
     try testing.expect(std.mem.indexOf(u8, picked, "-pick") != null);
+    try testing.expect(std.mem.indexOf(u8, both, "-cbias3-r") != null);
+    try testing.expect(std.mem.indexOf(u8, biased, "-cbias3-r") != null);
     for (keys, 0..) |x, i| for (keys[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 }
 

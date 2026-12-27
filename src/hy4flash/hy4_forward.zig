@@ -27,8 +27,20 @@ noinline fn tpSumBf16(o: *Ops, x: Arr) !Arr {
     return tp.sum(o, try o.cast(x, .bfloat16));
 }
 
+/// Sums two partial tensors into one BF16 tensor for TP AllReduce with minimal dispatches:
+/// - BF16 + BF16: 1 dispatch (`bin_add_bf16`, zero f32 round-trip casts).
+/// - F32 + F32: 2 dispatches (`bin_add_f32` + `cast_bf16`, preserving f32 sum precision).
+/// - Mixed: 2 dispatches (`cast_bf16` + `bin_add_bf16`).
+pub fn sumPairBf16Local(o: *Ops, a: Arr, b: Arr) !Arr {
+    const ad = api.dtype(a);
+    const bd = api.dtype(b);
+    if (ad == .bfloat16 and bd == .bfloat16) return o.binary(.add, a, b);
+    if (ad == .float32 and bd == .float32) return o.cast(try o.binary(.add, a, b), .bfloat16);
+    return o.binary(.add, try o.cast(a, .bfloat16), try o.cast(b, .bfloat16));
+}
+
 noinline fn tpSumPairBf16(o: *Ops, a: Arr, b: Arr) !Arr {
-    return tp.sum(o, try o.cast(try o.binary(.add, try o.cast(a, .float32), try o.cast(b, .float32)), .bfloat16));
+    return tp.sum(o, try sumPairBf16Local(o, a, b));
 }
 /// A trunk linear: the stored weight, or an STQ pack's trellis bank (`hy4_stq`).
 pub const Lin = types.Lin;
@@ -186,6 +198,7 @@ pub fn expandWhole(o: *Ops, h: Arr, post: Arr, y: Arr, o_left: OLeft, attn: Attn
     return switch (o_left) {
         .parts => |osplit| expandMixNormParts(o, h, post, y, osplit, attn, o_eps, w, magnitude, eps, norm_eps, norm_w),
         .rows => expandMixNormRows(o, h, post, y, attn, o_eps, w, magnitude, eps, norm_eps, norm_w),
+        .unnormed => expandNormMixNorm(o, h, post, y, attn.post_norm, o_eps, w, hc, magnitude, eps, norm_eps, norm_w),
         .normed => expandMixNorm(o, h, post, y, w, hc, magnitude, eps, norm_eps, norm_w),
     };
 }
@@ -592,6 +605,11 @@ fn swigluStored(o: *Ops, x: Arr, w: Swiglu, at: ?At) !Arr {
     return linearStored(o, try swigluActAs(o, x, w, if (at == null) linearInputDtype(w.down) else .float32, at), w.down);
 }
 
+/// `swiglu` local partial in BF16 (pre-AllReduce) for 2-microbatch TP prefill.
+pub fn swigluLocalBf16(o: *Ops, x: Arr, w: Swiglu) !Arr {
+    return o.cast(try swigluStored(o, x, w, null), .bfloat16);
+}
+
 /// `norm(swiglu(x, w), norm_w, eps)`: the dense layer's FFN and its `post_fc2_norm` (`linearNormed`).
 pub fn swigluNormed(o: *Ops, x: Arr, w: Swiglu, norm_w: Arr, eps: f32, at: ?At) !Arr {
     if (tp.on()) {
@@ -615,8 +633,19 @@ fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: api.Dtype, at: ?At) !Arr {
     };
     const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1 and at == null;
     const stored = narrow and storedCheap(x, w.gate) and storedCheap(x, w.up);
-    const g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
-    const u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
+    var g: Arr = undefined;
+    var u: Arr = undefined;
+    if (w.gate.stq == null and w.up.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.gate.w, w.up.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.gate.w, w.up.w, if (stored) .bfloat16 else .float32);
+        g = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        u = try o.own(pair.b);
+    } else {
+        g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
+        u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
+    }
     const act = if (hy4_chain.swigluApplies(o.s, g, u))
         try o.own(try hy4_chain.swigluAs(o.s, g, u, if (narrow) out_dt else .float32))
     else
@@ -648,6 +677,15 @@ pub fn routeMapped(o: *Ops, x: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) 
         if (try router_pf_nax.matmulRowMajor(o.s, x, w.weight, 64)) |nax| try o.own(nax) else try linearF32(o, x, w.weight)
     else
         try linearF32(o, x, w.weight);
+    return routeMappedFromLogits(o, logits, w, k, scale, map);
+}
+
+/// Routes precomputed `[T, E]` f32 `logits` using `w.bias` (`[E]` plain or `[2*E]` packed `[eff_bias, mult]`).
+pub fn routeFromLogits(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
+    return (try routeMappedFromLogits(o, logits, w, k, scale, null)).routed;
+}
+
+pub fn routeMappedFromLogits(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32, map: ?Arr) !MappedRoute {
     if (hy4_route.applies(o.s, logits, w.bias, k)) {
         const p = try hy4_route.pick(o.s, logits, w.bias, k, scale, map);
         if (p.slots) |sl| try ownAll(o, &.{ p.picks, p.weights, sl }) else try ownAll(o, &.{ p.picks, p.weights });
@@ -667,7 +705,13 @@ pub fn cacheBiased(o: *Ops, w: Router, pen: ?Arr) !Router {
 
 fn routeFrom(o: *Ops, logits: Arr, w: Router, k: c_int, scale: f32) !Routed {
     const scores = try o.unary(.sigmoid, logits);
-    const choice = try o.binary(.add, scores, try o.cast(w.bias, .float32));
+    const e_dim = api.getShape(logits)[1];
+    const bias_f32 = try o.cast(w.bias, .float32);
+    const choice = if (api.size(w.bias) == @as(usize, @intCast(e_dim)) * 2) blk: {
+        const eff_bias = try o.slice(bias_f32, 0, 0, e_dim);
+        const mult = try o.slice(bias_f32, 0, e_dim, e_dim * 2);
+        break :blk try o.binary(.add, try o.binary(.mul, scores, mult), eff_bias);
+    } else try o.binary(.add, scores, bias_f32);
     const order = try o.own(try api.argpartitionAxis(try o.unary(.negative, choice), k - 1, -1));
     const picks = try o.slice(order, 1, 0, k);
     const picked = try o.own(try api.takeAlongAxis(scores, picks, -1));
@@ -756,12 +800,62 @@ pub fn moeFinish(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?At) 
 pub fn moeFinishWithShared(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, shared: Arr, at: ?At) !Arr {
     try At.input(at, .lat_up_in, routed);
     const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1;
-    const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    const tp_stored = tp.on() and at == null and api.streamIsGpu(o.s);
+    const up = if ((narrow and storedCheap(routed, w.lat_up)) or tp_stored) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
     if (tp.on()) {
         const combined = try tpSumPairBf16(o, up, shared);
         return normAs(o, combined, null, w.combine, g.eps, .float32);
     }
     return normAs(o, up, shared, w.combine, g.eps, .float32);
+}
+
+/// Fused single-tensor combine/post-FFN norm + stream write-back (`expand`) + optional next-layer
+/// `mixNorm`: used after TP AllReduce in `moeFinishBack` and when landing 2-microbatch FFN flights.
+/// Runs `hy4_hc.expandNormMixNorm` (1 launch, 4-row tiled on wide prefill, wide 8-TG on decode/verify)
+/// when `back.next` is set, or `hy4_norm.rowsExpand` (1 launch) when `back.next` is null.
+pub fn finishSingleBack(o: *Ops, combined: Arr, norm_w: Arr, norm_eps: f32, back: ?Back) !Fin {
+    if (back) |b| if (hcKernels(o)) {
+        const h = try o.contiguous(try o.cast(b.h, .float32));
+        const post = try o.contiguous(try o.cast(b.post, .float32));
+        if (b.next) |nx| {
+            const hw: hck.HcWeights = .{ .fn_w = nx.mix.fn_, .scale = nx.mix.scale, .base = nx.mix.base };
+            if (back_mix_on and hy4_hc.expandNormApplies(o.s, h, post, combined, norm_w, hw, nx.norm_w)) {
+                const k = try o.own(try hy4_hc.identityEps(nx.norm_eps, nx.eps, nx.magnitude));
+                const ex = try ownExpanded(o, try hy4_hc.expandNormMixNorm(o.s, h, post, try o.contiguous(combined), norm_w, norm_eps, hw, k, nx.norm_w));
+                return .{ .y = ex.m, .expanded = true, .next = ex.mixed };
+            }
+        }
+        if (hy4_norm.expandApplies(o.s, combined, null, norm_w, h, post))
+            return .{ .y = try o.own(try hy4_norm.rowsExpand(o.s, combined, null, norm_w, norm_eps, h, post)), .expanded = true };
+    };
+    return .{ .y = try normAs(o, combined, null, norm_w, norm_eps, .float32), .expanded = false };
+}
+
+/// Computes resident STQ MoE local partial `bf16(lat_up(routed) + shared)` (pre-AllReduce)
+/// for 2-microbatch TP prefill (`t >= 128`, resident experts, no tap).
+pub fn moeStqLocalBf16(
+    o: *Ops,
+    x: Arr,
+    m: Moe,
+    g: MoeGeometry,
+    dec: @import("sushi_trellis").format.Decode,
+    rb: *const @import("sushi_trellis").Ragged,
+    slot_map: ?Arr,
+    routed_nax: bool,
+) !Arr {
+    const share_bf = api.getShape(x)[0] > 1 and linearInputDtype(m.lat_down) == .bfloat16 and
+        linearInputDtype(m.shared.gate) == .bfloat16 and linearInputDtype(m.shared.up) == .bfloat16;
+    const x_bf = if (share_bf) try o.cast(x, .bfloat16) else x;
+    const router_x = if (api.getShape(x)[0] >= 64 and api.dtype(m.router.weight) == .bfloat16) x_bf else x;
+    const rm = try routeMapped(o, router_x, m.router, g.top_k, g.scale, slot_map);
+    const r = rm.routed;
+    const lat = try expertLatent(o, x_bf, m.lat_down, null);
+    const picks = rm.slots orelse r.picks;
+    const routed_dt: api.Dtype = if (api.getShape(x)[0] > 1 and linearInputDtype(m.lat_up) == .bfloat16) .bfloat16 else .float32;
+    const routed = try o.own(try hy4_stq.routedAsWith(o.s, dec, g.swiglu_limit, rb, lat, picks, r.weights, routed_dt, routed_nax));
+    const shared = try swigluStored(o, x_bf, m.shared, null);
+    const up = try linearStored(o, routed, m.lat_up);
+    return sumPairBf16Local(o, up, shared);
 }
 
 /// The next layer's attention mix and norm (`mixNorm`'s operands), which a layer's write-back may run in its launch.
@@ -810,11 +904,12 @@ pub fn moeFinishBack(o: *Ops, x: Arr, w: Moe, g: MoeGeometry, routed: Arr, at: ?
             }
         };
     };
-    const shared = if (narrow and storedCheap(x, w.shared.down)) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
-    const up = if (narrow and storedCheap(routed, w.lat_up)) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
+    const tp_stored = tp.on() and at == null and api.streamIsGpu(o.s);
+    const shared = if ((narrow and storedCheap(x, w.shared.down)) or tp_stored) try swigluStored(o, x, w.shared, at) else try swiglu(o, x, w.shared, at);
+    const up = if ((narrow and storedCheap(routed, w.lat_up)) or tp_stored) try linearStored(o, routed, w.lat_up) else try linear(o, routed, w.lat_up);
     if (tp.on()) {
         const combined = try tpSumPairBf16(o, up, shared);
-        return .{ .y = try normAs(o, combined, null, w.combine, g.eps, .float32), .expanded = false };
+        return finishSingleBack(o, combined, w.combine, g.eps, back);
     }
     if (back) |b| if (hcKernels(o)) {
         const h = try o.contiguous(try o.cast(b.h, .float32));
@@ -1166,11 +1261,24 @@ pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_
 fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, k_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
     const t = api.getShape(x)[0];
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    const use_front = k_dt == .bfloat16;
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and (t == 1 or use_front) and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const odt: api.Dtype = if (t > 1) .bfloat16 else .float32;
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, odt);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
+    }
     const qb_raw = if (t > 1 and api.streamIsGpu(o.s) and storedCheap(q_resid, w.q_b)) try linearStored(o, q_resid, w.q_b) else try linear(o, q_resid, w.q_b);
     const q = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 }); // [H, T, qk]
-    const use_front = k_dt == .bfloat16;
-    const ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
     // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
     if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
         try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst, g.rotary);
@@ -1215,9 +1323,21 @@ fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: [
     const t = api.getShape(x)[0];
     if (positions.len != @as(usize, @intCast(t))) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, .float32);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = try linear(o, x, w.kv_a);
+    }
     const qb_raw = try linear(o, q_resid, w.q_b);
-    const ckv = try linear(o, x, w.kv_a);
     const q_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
     const use_front = hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope);
     if (use_front and hy4_rope.applies(o.s, q_raw, g.rope)) {
@@ -1264,9 +1384,21 @@ pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeom
     const t = api.getShape(x)[0];
     if (positions.len != t) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, .float32);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = try linear(o, x, w.kv_a);
+    }
     const qb_raw = try linear(o, q_resid, w.q_b);
-    const ckv = try linear(o, x, w.kv_a);
     const out = try gpa.alloc(Projected, @intCast(t));
     errdefer gpa.free(out);
     const q_all_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
@@ -1372,7 +1504,7 @@ pub fn attendDrafter(o: *Ops, in: SpanIn, q: Arr, c: Arr, k_pe: Arr, w: Attn, g:
         return api.none;
     }
     const u_lat = try o.binary(.mm, p, c32);
-    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+    return gatedOutWith(o, in.gate, u_lat, ab.w_v, w, g, null, in.whole, in.o_left, in.dst, in.rows_as, in.hold, false);
 }
 
 /// What an attention span reads beside its queries and keys: its rows' gate product as stored (`linearStored` of
@@ -1936,6 +2068,11 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
 /// units (`hy4_attn`) rather than as the op chain. A test seam: the two agree to f32 rounding, not byte for byte.
 pub var core_kernel_on = true;
 
+/// True when Hy4.1-Flash horizontal decode fronts (`sushi_hy4_gemv_horiz`, `sushi_hy4_row_horiz_wide`) are enabled.
+pub fn horizFrontOn() bool {
+    return hy4_row.horizFrontOn();
+}
+
 /// Maximum row count served by the direct BF16 / inline-KV8 steel decode & verify attention path.
 pub const direct_rows_max: c_int = hy4_absorb.joined_max_rows;
 
@@ -2016,22 +2153,31 @@ fn singleLatent(o: *Ops, ql: Arr, qp: Arr, keys: hy4_chain.DirectKeys, keep: ?Ar
 
 /// A logical range (p0_mod = -1) ends at the absolute position n. Physical ranges keep the steel chain.
 pub fn attendDirectGated(o: *Ops, in: SpanIn, q: Arr, keys: hy4_chain.DirectKeys, keep_mask: ?Arr, w: Attn, g: AttnGeometry, at: ?At) !Arr {
+    const split = in.q_raw != null and api.getShape(q)[2] == g.rope;
     if (keys.mode == .range and keys.p0_mod == -1) {
-        const split = in.q_raw != null and api.getShape(q)[2] == g.rope;
         const q32 = if (split) q else try o.contiguous(try o.cast(q, .float32));
         const ql = try absorbQueryRows(o, in.q_raw orelse q32, w, g);
         const qp = if (split) q else try o.contiguous(try o.transpose(try o.slice(q32, 2, g.nope, g.nope + g.rope), &.{ 1, 0, 2 }));
         const u = try singleLatent(o, ql, qp, keys, keep_mask, w.sinks);
         return gatedOut(o, in.gate, u, null, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
     }
-    const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
-    const s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
+    var s: Arr = undefined;
+    var w_v: ?Arr = null;
+    if (split) {
+        // Split KV8 queries already hold row-major rotated `q` [T, H, rope] and unrotated `q_raw` [H, T, qk].
+        const ql = try absorbQueryRows(o, in.q_raw.?, w, g);
+        s = try o.own(try hy4_chain.steelDirectScores(o.s, ql, q, keys, false));
+    } else {
+        const ab = try absorbWith(o, q, w, g, in.kv_b32, in.rows_as, in.q_raw, true);
+        s = try o.own(try hy4_chain.steelDirectScores(o.s, ab.q_lat, ab.q_pe, keys, true));
+        w_v = ab.w_v;
+    }
     const p = if (keep_mask) |km|
         try o.own(try hy4_chain.sinkSoftmaxMaskSingle(o.s, s, km, w.sinks, scaleOf(g), false))
     else
         try o.own(try hy4_chain.sinkSoftmaxCausalSingle(o.s, s, w.sinks, scaleOf(g), keys.n - 1, 0, false));
     const u_lat = try o.own(try hy4_chain.steelDirectValues(o.s, p, keys, g.latent, true));
-    return gatedOut(o, in.gate, u_lat, ab.w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
+    return gatedOut(o, in.gate, u_lat, w_v, w, g, at, in.whole, in.o_left, in.dst, in.rows_as, in.hold);
 }
 
 /// Whether `hy4_attn` serves a span of `rows` rows of a layer with `w` and `g`: a wide span only, so a decode row and a
@@ -2177,6 +2323,10 @@ pub fn absorbValueGatedRows(o: *Ops, u_rows: Arr, gate_rows: Arr, w: Attn, g: At
 
 /// The attended latent [H, T, latent] out through `W_v`, gated by `σ` of its rows' `gate` (as stored), as `W_o` reads it.
 fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr) !Arr {
+    return gatedOutWith(o, gate_rows, u_lat, w_v, w, g, at, whole, o_left, dst, rows_as, hold, true);
+}
+
+fn gatedOutWith(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeometry, at: ?At, whole: bool, o_left: ?*OLeft, dst: ?GatedDst, rows_as: ?c_int, hold: ?*Arr, tp_reduce: bool) !Arr {
     const t = api.getShape(u_lat)[1];
     const ag = absorbGeometry(g);
     const wide_sg = w_v == null and !hy4_absorb.applies(o.s, w.kv_b, ag, t);
@@ -2214,13 +2364,21 @@ fn gatedOut(o: *Ops, gate_rows: Arr, u_lat: Arr, w_v: ?Arr, w: Attn, g: AttnGeom
         return gated;
     }
     // The chunk's only span: W_o and its norm in one launch here, the bytes `output` gives its rows.
-    if (whole) return outputWhole(o, gated, w, g, o_left);
+    if (whole) return outputWholeWith(o, gated, w, g, o_left, tp_reduce);
     return linearInput(o, gated, w.o);
 }
 
 pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft) !Arr {
-    if (tp.on()) {
+    return outputWholeWith(o, gated, w, g, o_left, true);
+}
+
+fn outputWholeWith(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLeft, tp_reduce: bool) !Arr {
+    if (tp_reduce and tp.on()) {
         const y = try tpSumBf16(o, try linearStored(o, gated, w.o));
+        if (o_left) |ol| {
+            ol.* = .unnormed;
+            return y;
+        }
         return norm(o, y, w.post_norm, g.eps);
     }
     if (o_left) |ol| if (w.o.stq) |b| {
@@ -2239,11 +2397,20 @@ pub fn outputWhole(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, o_left: ?*OLef
 /// The gated attention rows (`attendGated`, as `W_o` reads them) through `W_o` and `post_proj_norm`, in f32; with `span`
 /// each row as its own attention span's launch would give it (`linearSpans`).
 pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
+    return outputWith(o, gated, w, g, span, true);
+}
+
+/// Rank-local `output` without TP AllReduce (used by rank-0-local DFly2.1 drafter).
+pub fn outputLocal(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr {
+    return outputWith(o, gated, w, g, span, false);
+}
+
+fn outputWith(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int, tp_reduce: bool) !Arr {
     var y = if (span) |r| blk: {
         const s = try linearSpans(o, gated, w.o, r);
         break :blk if (api.streamIsGpu(o.s)) s else try o.cast(s, .float32);
     } else try linear(o, gated, w.o);
-    if (tp.on()) y = try tpSumBf16(o, y);
+    if (tp_reduce and tp.on()) y = try tpSumBf16(o, y);
     return norm(o, y, w.post_norm, g.eps);
 }
 
@@ -2330,6 +2497,24 @@ const PrefillInput = struct {
 pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
     var input = PrefillInput{ .x = x };
     return norm(o, try input.project(o, w.token_key, null), w.token_key_norm, g.eps);
+}
+
+/// Computes `RMS(W_k·x)` [T, d] AND `W_hw·x` [T, H] f32 in one unioned-SRAM horizontal dispatch
+/// (`sushi_hy4_row_horiz_wide`) when both shapes fit `hy4_row.appliesWideHoriz`, falling back cleanly
+/// to separate projections otherwise.
+pub fn tokenKeysAndHeadWeights(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !types.TokenKeysAndHw {
+    if (hy4_row.appliesWideHoriz(o.s, x, w.token_key, w.head_weight)) {
+        const pair = try hy4_row.rowF32WideHoriz(o.s, try o.contiguous(x), w.token_key, w.head_weight);
+        const tk_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        const hw = try o.own(pair.b);
+        return .{ .keys = try norm(o, tk_raw, w.token_key_norm, g.eps), .hw = hw };
+    }
+    const keys = try tokenKeys(o, x, w, g);
+    const hw = try o.cast(try linearF32(o, x, w.head_weight), .float32);
+    return .{ .keys = keys, .hw = hw };
 }
 
 /// The pooled key of each complete group of `ratio` token keys (`pool_groups`): per group and channel
@@ -3026,5 +3211,511 @@ test "hy4_forward: ownAll frees remaining handles without double-free on GraphTo
         }
         try testing.expectEqual(dr_before, api.core_mod.doubleReleases());
         for (arrs) |a| try testing.expect(!api.core_mod.of(a).live);
+    }
+}
+
+test "hy4 TP2 mathematical equivalence: rank0 + rank1 == full for STQ slice, MLA attention, and expert-ID MoE" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const model_weights = @import("../model_weights.zig");
+    const owned_w = @import("../owned_weights.zig");
+    const trunk_stq = @import("../trunk_stq.zig");
+    const trellis = @import("sushi_trellis");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x4741_7032);
+    const rnd = prng.random();
+    const dec_trunk = trellis.format.Decode.tabled(.spec1, .w15);
+
+    // 1. STQ trunk row-slice & col-slice equivalence:
+    //    concat(row0(x), row1(x)) == full(x) and col0(x0) + col1(x1) == full(x).
+    {
+        const bank_raw = try trunk_stq.TestBank.init(alloc, rnd, 256, 256, 48);
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        const ts = try bank_raw.tensors();
+        inline for (.{ "trellis", "suh", "svh" }, 0..) |suf, i| {
+            try w.map.put(try std.fmt.allocPrint(w.allocator, "p." ++ suf, .{}), ts[i]);
+        }
+        var owned_arrs: std.ArrayList(Arr) = .empty;
+        defer {
+            for (owned_arrs.items) |a| api.free(a);
+            owned_arrs.deinit(testing.allocator);
+        }
+        const b_full = (try hy4_stq.load(&w, "p", dec_trunk, &owned_arrs, testing.allocator, s)).?;
+        const b_r0 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .rows, 0, 128, &owned_arrs, testing.allocator, s)).?;
+        const b_r1 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .rows, 128, 256, &owned_arrs, testing.allocator, s)).?;
+        const b_c0 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .cols, 0, 128, &owned_arrs, testing.allocator, s)).?;
+        const b_c1 = (try hy4_stq.loadSliced(&w, "p", dec_trunk, .cols, 128, 256, &owned_arrs, testing.allocator, s)).?;
+
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const x = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -512, 4 * 256), &.{ 4, 256 }), try o.scalar(1e-3, .float32));
+        const x0 = try o.slice(x, 1, 0, 128);
+        const x1 = try o.slice(x, 1, 128, 256);
+
+        const y_full = try hy4_stq.apply(&o, x, b_full);
+        const y_row = try o.concat(&.{ try hy4_stq.apply(&o, x, b_r0), try hy4_stq.apply(&o, x, b_r1) }, 1);
+        const y_col = try o.binary(.add, try hy4_stq.apply(&o, x0, b_c0), try hy4_stq.apply(&o, x1, b_c1));
+        try api.evalAll(&.{ y_full, y_row, y_col });
+        const f_dat = try api.data(f32, y_full);
+        const r_dat = try api.data(f32, y_row);
+        const c_dat = try api.data(f32, y_col);
+        for (f_dat, r_dat, c_dat) |fv, rv, cv| {
+            const scale = @max(@as(f32, 1.0), @abs(fv));
+            try testing.expectApproxEqAbs(fv, rv, 1e-3 * scale);
+            try testing.expectApproxEqAbs(fv, cv, 1e-2 * scale);
+        }
+    }
+
+    // 2. MLA Attention head sharding (H=4 -> 2/rank) with replicated latent KV & post-norm after AllReduce sum.
+    {
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const H: c_int = 4;
+        const nope: c_int = 16;
+        const rope_d: c_int = 16;
+        const qk: c_int = nope + rope_d;
+        const v_d: c_int = 16;
+        const lat: c_int = 32;
+        const dim: c_int = 64;
+        const ql: c_int = 32;
+
+        const q_a_w = try o.cast(try o.reshape(try arangeFrom(&o, -300, ql * dim), &.{ ql, dim }), .bfloat16);
+        const one = try o.scalar(1.0, .float32);
+        const q_a_n = try o.cast(try o.binary(.add, try o.zeros(&.{ql}, .float32), one), .bfloat16);
+        const q_b_w = try o.cast(try o.reshape(try arangeFrom(&o, -400, H * qk * ql), &.{ H * qk, ql }), .bfloat16);
+        const kv_a_w = try o.cast(try o.reshape(try arangeFrom(&o, -200, (lat + rope_d) * dim), &.{ lat + rope_d, dim }), .bfloat16);
+        const kv_a_n = try o.cast(try o.binary(.add, try o.zeros(&.{lat}, .float32), one), .bfloat16);
+        const kv_b_w = try o.cast(try o.reshape(try arangeFrom(&o, -500, H * (nope + v_d) * lat), &.{ H * (nope + v_d), lat }), .bfloat16);
+        const gate_w = try o.cast(try o.reshape(try arangeFrom(&o, -250, H * v_d * dim), &.{ H * v_d, dim }), .bfloat16);
+        const o_w = try o.cast(try o.reshape(try arangeFrom(&o, -350, dim * H * v_d), &.{ dim, H * v_d }), .bfloat16);
+        const post_n = try o.cast(try o.binary(.add, try o.zeros(&.{dim}, .float32), one), .bfloat16);
+        const sinks = try o.reshape(try arangeFrom(&o, -2, H), &.{H});
+        try api.evalAll(&.{ q_a_w, q_a_n, q_b_w, kv_a_w, kv_a_n, kv_b_w, gate_w, o_w, post_n, sinks });
+
+        const attn_full: Attn = .{
+            .q_a = Lin.dense(q_a_w),
+            .q_a_norm = q_a_n,
+            .q_b = Lin.dense(q_b_w),
+            .kv_a = Lin.dense(kv_a_w),
+            .kv_a_norm = kv_a_n,
+            .kv_b = kv_b_w,
+            .gate = Lin.dense(gate_w),
+            .o = Lin.dense(o_w),
+            .post_norm = post_n,
+            .sinks = sinks,
+        };
+        const g_full: AttnGeometry = .{ .heads = H, .nope = nope, .rope = rope_d, .v = v_d, .latent = lat, .theta = 1e4, .eps = 1e-6 };
+        const g_half: AttnGeometry = .{ .heads = H / 2, .nope = nope, .rope = rope_d, .v = v_d, .latent = lat, .theta = 1e4, .eps = 1e-6 };
+
+        var attn_ranks: [2]Attn = undefined;
+        var owned_slices: [10]Arr = undefined;
+        var sl_n: usize = 0;
+        defer for (owned_slices[0..sl_n]) |a| api.free(a);
+        for (0..2) |rk| {
+            const h0: usize = rk * @as(usize, @intCast(H / 2));
+            const h1: usize = h0 + @as(usize, @intCast(H / 2));
+            const qb = try owned_w.sliceOwned(q_b_w, 0, h0 * @as(usize, @intCast(qk)), h1 * @as(usize, @intCast(qk)), s);
+            owned_slices[sl_n] = qb;
+            sl_n += 1;
+            const kvb = try owned_w.sliceOwned(kv_b_w, 0, h0 * @as(usize, @intCast(nope + v_d)), h1 * @as(usize, @intCast(nope + v_d)), s);
+            owned_slices[sl_n] = kvb;
+            sl_n += 1;
+            const gw = try owned_w.sliceOwned(gate_w, 0, h0 * @as(usize, @intCast(v_d)), h1 * @as(usize, @intCast(v_d)), s);
+            owned_slices[sl_n] = gw;
+            sl_n += 1;
+            const ow = try owned_w.sliceOwned(o_w, 1, h0 * @as(usize, @intCast(v_d)), h1 * @as(usize, @intCast(v_d)), s);
+            owned_slices[sl_n] = ow;
+            sl_n += 1;
+            const sk = try owned_w.sliceOwned(sinks, 0, h0, h1, s);
+            owned_slices[sl_n] = sk;
+            sl_n += 1;
+            attn_ranks[rk] = .{
+                .q_a = attn_full.q_a,
+                .q_a_norm = attn_full.q_a_norm,
+                .q_b = Lin.dense(qb),
+                .kv_a = attn_full.kv_a,
+                .kv_a_norm = attn_full.kv_a_norm,
+                .kv_b = kvb,
+                .gate = Lin.dense(gw),
+                .o = Lin.dense(ow),
+                .post_norm = attn_full.post_norm,
+                .sinks = sk,
+            };
+        }
+
+        for ([_]c_int{ 1, 4 }) |rows| {
+            const x = try o.reshape(try arangeFrom(&o, -120, rows * dim), &.{ rows, dim });
+            const p_f = try project(&o, x, attn_full, g_full, 0);
+            const g_f = try linear(&o, x, attn_full.gate);
+            const y_f = try attendGatedCausal(&o, .{ .gate = g_f, .whole = true }, p_f.q, p_f.c, p_f.k_pe, attn_full, g_full, 0, 0, null);
+
+            var partials: [2]Arr = undefined;
+            for (0..2) |rk| {
+                const pr = try project(&o, x, attn_ranks[rk], g_half, 0);
+                const gr = try linear(&o, x, attn_ranks[rk].gate);
+                const gated_r = try attendGatedCausal(&o, .{ .gate = gr, .whole = false }, pr.q, pr.c, pr.k_pe, attn_ranks[rk], g_half, 0, 0, null);
+                partials[rk] = try linear(&o, gated_r, attn_ranks[rk].o);
+            }
+            const summed = try o.binary(.add, partials[0], partials[1]);
+            const y_tp = try norm(&o, summed, attn_full.post_norm, g_full.eps);
+            try api.evalAll(&.{ y_f, y_tp });
+            const fd = try api.data(f32, y_f);
+            const td = try api.data(f32, y_tp);
+            for (fd, td) |fv, tv| try testing.expectApproxEqAbs(fv, tv, 1e-2 * @max(@as(f32, 1.0), @abs(fv)));
+        }
+    }
+
+    // 3. Expert-ID sharded multi-group PAIR1 STQ routed MoE (g0=3 @ 48, g1=3 @ 64, split [0..2) + [2..6))
+    //    with sentinel skipping across BOTH decode (t=1, 4) and prefill (t=32).
+    {
+        const dec_exp = trellis.format.Decode.tabled(.pair1, .w16);
+        const hidden_d: usize = 128;
+        const inter_d: usize = 128;
+        const n_exp: usize = 6;
+        const top_k: c_int = 4;
+
+        const makePmGroup = struct {
+            fn build(r: std.Random, e: usize, n_pack: usize) !trellis.Bank {
+                const it = hidden_d / 16;
+                const ot = inter_d / 16;
+                const mkProj = struct {
+                    fn one(rng: std.Random, ex: usize, it_: usize, ot_: usize, n_: usize) !trellis.Proj {
+                        const t_cnt = ex * (ot_ / 2) * it_ * 2 * n_;
+                        const t_buf = try testing.allocator.alloc(u16, t_cnt);
+                        defer testing.allocator.free(t_buf);
+                        for (t_buf) |*v| v.* = rng.int(u16);
+                        const su_buf = try testing.allocator.alloc(u16, ex * it_ * 16);
+                        defer testing.allocator.free(su_buf);
+                        const sv_buf = try testing.allocator.alloc(u16, ex * ot_ * 16);
+                        defer testing.allocator.free(sv_buf);
+                        const scale_bits: u16 = @bitCast(@as(f16, 0.25));
+                        @memset(su_buf, scale_bits);
+                        @memset(sv_buf, scale_bits);
+                        const tr = try api.newData(t_buf.ptr, &.{ @intCast(ex), @intCast(ot_ / 2), @intCast(it_), 2, @intCast(n_) }, .uint16);
+                        errdefer api.free(tr);
+                        const su = try api.newData(su_buf.ptr, &.{ @intCast(ex), @intCast(it_ * 16) }, .float16);
+                        errdefer api.free(su);
+                        const sv = try api.newData(sv_buf.ptr, &.{ @intCast(ex), @intCast(ot_ * 16) }, .float16);
+                        try api.evalAll(&.{ tr, su, sv });
+                        return .{ .trellis = tr, .suh = su, .svh = sv };
+                    }
+                }.one;
+                return .{
+                    .gate = try mkProj(r, e, it, ot, n_pack),
+                    .up = try mkProj(r, e, it, ot, n_pack),
+                    .down = try mkProj(r, e, ot, it, n_pack),
+                };
+            }
+        }.build;
+
+        var banks = [_]trellis.Bank{
+            try makePmGroup(rnd, 3, 48),
+            try makePmGroup(rnd, 3, 64),
+        };
+        defer for (banks) |b| for ([_]Arr{ b.gate.trellis, b.gate.suh, b.gate.svh, b.up.trellis, b.up.suh, b.up.svh, b.down.trellis, b.down.suh, b.down.svh }) |a| api.free(a);
+
+        var rb_full = try owned_w.raggedOwned(s, &banks, .pair_major, null);
+        defer rb_full.deinit();
+        // Split across the g0/g1 boundary ([0..2) inside g0; [2..6) spans 1 expert of g0 + all 3 of g1).
+        var rb_r0 = try owned_w.raggedOwnedRange(s, &banks, .pair_major, null, .{ .lo = 0, .hi = 2 });
+        defer rb_r0.deinit();
+        var rb_r1 = try owned_w.raggedOwnedRange(s, &banks, .pair_major, null, .{ .lo = 2, .hi = 6 });
+        defer rb_r1.deinit();
+        try testing.expectEqual(@as(usize, 2), rb_r0.experts);
+        try testing.expectEqual(@as(usize, 4), rb_r1.experts);
+        try testing.expectEqual(@as(usize, 1), rb_r0.count);
+        try testing.expectEqual(@as(usize, 2), rb_r1.count);
+
+        for ([_]c_int{ 1, 4, 32 }) |rows| {
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const lat = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -200, rows * @as(c_int, @intCast(hidden_d))), &.{ rows, @intCast(hidden_d) }), try o.scalar(1e-3, .float32));
+            const n_slots: usize = @intCast(rows * top_k);
+            const p_full_h = try alloc.alloc(u32, n_slots);
+            const p_r0_h = try alloc.alloc(u32, n_slots);
+            const p_r1_h = try alloc.alloc(u32, n_slots);
+            const w_h = try alloc.alloc(f32, n_slots);
+            for (0..@as(usize, @intCast(rows))) |r_i| {
+                for (0..@as(usize, @intCast(top_k))) |k_i| {
+                    const idx = r_i * @as(usize, @intCast(top_k)) + k_i;
+                    const eid: u32 = @intCast((r_i + k_i) % n_exp);
+                    p_full_h[idx] = eid;
+                    p_r0_h[idx] = if (eid < 2) eid else 2;
+                    p_r1_h[idx] = if (eid >= 2) eid - 2 else 4;
+                    w_h[idx] = 0.25;
+                }
+            }
+            const p_full = try o.own(try api.newData(p_full_h.ptr, &.{ rows, top_k }, .uint32));
+            const p_r0 = try o.own(try api.newData(p_r0_h.ptr, &.{ rows, top_k }, .uint32));
+            const p_r1 = try o.own(try api.newData(p_r1_h.ptr, &.{ rows, top_k }, .uint32));
+            const w_arr = try o.own(try api.newData(w_h.ptr, &.{ rows, top_k }, .float32));
+
+            const out_full = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_full, lat, p_full, w_arr));
+            const out_r0 = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_r0, lat, p_r0, w_arr));
+            const out_r1 = try o.own(try hy4_stq.routed(s, dec_exp, 10.0, &rb_r1, lat, p_r1, w_arr));
+            const out_sum = try o.binary(.add, out_r0, out_r1);
+            try api.evalAll(&.{ out_full, out_sum });
+            const fd = try api.data(f32, out_full);
+            const sd = try api.data(f32, out_sum);
+            for (fd, sd) |fv, sv| try testing.expectApproxEqAbs(fv, sv, 2e-2 * @max(@as(f32, 1.0), @abs(fv)));
+        }
+    }
+}
+
+test "hy4 TP2 OLeft.unnormed and microbatch split invariants (CPU)" {
+    const testing = std.testing;
+    const ol: OLeft = .unnormed;
+    try testing.expect(ol == .unnormed);
+    try testing.expectEqual(@as(usize, 2304), tp.flight.twoMicrobatchSplit(4616));
+    try testing.expectEqual(@as(usize, 2048), tp.flight.twoMicrobatchSplit(4096));
+    try testing.expect(tp.flight.shouldTwoMicrobatch(4616, tp.flight.default_two_microbatch_min_rows));
+    try testing.expect(!tp.flight.shouldTwoMicrobatch(255, tp.flight.default_two_microbatch_min_rows));
+}
+
+test "hy4 TP2 fused sumPairBf16Local and finishSingleBack match reference with minimal dispatches" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    for ([_]c_int{ 1, 6, 32 }) |t| {
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const d: c_int = 128;
+        const a_f32 = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -200, t * d), &.{ t, d }), try o.scalar(0.013, .float32));
+        const b_f32 = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -150, t * d), &.{ t, d }), try o.scalar(0.017, .float32));
+        const a_bf = try o.cast(a_f32, .bfloat16);
+        const b_bf = try o.cast(b_f32, .bfloat16);
+        const ref_bf = try o.cast(try o.binary(.add, try o.cast(a_bf, .float32), try o.cast(b_bf, .float32)), .bfloat16);
+        const ref_f32 = try o.cast(try o.binary(.add, a_f32, b_f32), .bfloat16);
+        try api.evalAll(&.{ a_f32, b_f32, a_bf, b_bf, ref_bf, ref_f32 });
+
+        // BF16 + BF16 must take exactly 1 dispatch (`bin_add_bf16`) and match f32 round-trip bits.
+        const d0 = api.engine.stats().dispatches;
+        const got_bf = try sumPairBf16Local(&o, a_bf, b_bf);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - d0);
+        try testing.expectEqual(api.Dtype.bfloat16, api.dtype(got_bf));
+
+        // F32 + F32 must take 2 dispatches (`bin_add_f32` + `cast_bf16`) and preserve exact f32 sum bits.
+        const d1 = api.engine.stats().dispatches;
+        const got_f32 = try sumPairBf16Local(&o, a_f32, b_f32);
+        try testing.expectEqual(@as(u64, 2), api.engine.stats().dispatches - d1);
+
+        try api.evalAll(&.{ got_bf, got_f32 });
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, ref_bf)), std.mem.sliceAsBytes(try api.data(u16, got_bf)));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(u16, ref_f32)), std.mem.sliceAsBytes(try api.data(u16, got_f32)));
+
+        // `finishSingleBack` with `back.next` (expandNormMixNorm) and without `back.next` (rowsExpand)
+        // must each execute in 1 fused dispatch and match reference `norm + expand + mixNorm`.
+        const h = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -500, t * 4 * d), &.{ t, 4, d }), try o.scalar(0.01, .float32));
+        const post = try o.binary(.add, try o.zeros(&.{ t, 4 }, .float32), try o.scalar(0.5, .float32));
+        const nw = try o.cast(try o.binary(.add, try o.zeros(&.{d}, .float32), try o.scalar(0.75, .float32)), .bfloat16);
+        const next_mix: NextMix = .{
+            .mix = .{
+                .fn_ = try o.binary(.mul, try o.reshape(try arangeFrom(&o, -300, 8 * 4 * d), &.{ 8, 4 * d }), try o.scalar(0.002, .float32)),
+                .base = try o.zeros(&.{8}, .float32),
+                .scale = try o.ones(&.{2}, .float32),
+            },
+            .n = 4,
+            .magnitude = 2.0,
+            .eps = 1e-6,
+            .norm_eps = 1e-6,
+            .norm_w = nw,
+        };
+        const ref_y = try norm(&o, got_bf, nw, 1e-6);
+        const ref_m = try expand(&o, h, post, ref_y);
+        const ref_nx = try mixNorm(&o, ref_m, next_mix.mix, 4, 2.0, 1e-6, 1e-6, nw);
+        try api.evalAll(&.{ h, post, nw, next_mix.mix.fn_, next_mix.mix.base, next_mix.mix.scale, ref_m, ref_nx.post, ref_nx.x });
+
+        const d2 = api.engine.stats().dispatches;
+        const fin_next = try finishSingleBack(&o, got_bf, nw, 1e-6, .{ .h = h, .post = post, .next = next_mix });
+        try testing.expect(fin_next.expanded);
+        try testing.expect(fin_next.next != null);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - d2);
+
+        const d3 = api.engine.stats().dispatches;
+        const fin_last = try finishSingleBack(&o, got_bf, nw, 1e-6, .{ .h = h, .post = post, .next = null });
+        try testing.expect(fin_last.expanded);
+        try testing.expect(fin_last.next == null);
+        try testing.expectEqual(@as(u64, 1), api.engine.stats().dispatches - d3);
+
+        try api.evalAll(&.{ fin_next.y, fin_next.next.?.post, fin_next.next.?.x, fin_last.y });
+        for (try api.data(f32, ref_m), try api.data(f32, fin_next.y)) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+        for (try api.data(f32, ref_m), try api.data(f32, fin_last.y)) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+        for (try api.data(f32, ref_nx.post), try api.data(f32, fin_next.next.?.post)) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+        for (try api.data(f32, ref_nx.x), try api.data(f32, fin_next.next.?.x)) |a, b| try testing.expectApproxEqAbs(a, b, 1e-5);
+    }
+}
+
+test "hy4 TP2 wide census probes both .expand and .expand_norm so dry solo/joined recording never hits Hy4HcWideUnprobed" {
+    try api.requireGpu();
+    const testing = std.testing;
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const expectError = @import("../test_expect.zig").expectError;
+    const was_eng = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const d: c_int = 128;
+    const hc: c_int = 4;
+    const saved_grants = try hy4_hc.encodeGrants(testing.allocator, hc, d);
+    defer testing.allocator.free(saved_grants);
+    defer {
+        hy4_hc.forgetGrants();
+        _ = hy4_hc.decodeGrants(saved_grants) catch {};
+    }
+    const planned_was = tp.shared().planned_size;
+    tp.setPlannedSize(2);
+    defer tp.setPlannedSize(planned_was);
+
+    var w_ops: Ops = .{ .s = s };
+    defer w_ops.deinit();
+    const nw = try w_ops.zeros(&.{d}, .bfloat16);
+    const w_mix: Mix = .{
+        .fn_ = try w_ops.zeros(&.{ 2 * hc, hc * d }, .float32),
+        .base = try w_ops.zeros(&.{2 * hc}, .float32),
+        .scale = try w_ops.ones(&.{2}, .float32),
+    };
+    const attn: Attn = .{
+        .q_a = Lin.dense(api.none),
+        .q_a_norm = api.none,
+        .q_b = Lin.dense(api.none),
+        .kv_a = Lin.dense(api.none),
+        .kv_a_norm = api.none,
+        .kv_b = api.none,
+        .gate = Lin.dense(api.none),
+        .o = Lin.dense(try w_ops.zeros(&.{ d, d }, .bfloat16)),
+        .post_norm = nw,
+        .sinks = api.none,
+    };
+    const ag: AttnGeometry = .{
+        .heads = 2,
+        .nope = 32,
+        .rope = 32,
+        .latent = 32,
+        .v = 64,
+        .theta = 10000.0,
+        .eps = 1e-6,
+    };
+    try api.evalAll(&.{ nw, w_mix.fn_, w_mix.base, w_mix.scale, attn.o.w });
+
+    // 1. Reproduce the #604 failure mode: censusing only `.expand_norm` leaves `.expand` unprobed,
+    //    so a subsequent dry recording of `expandWhole(.normed)` returns `Hy4HcWideUnprobed`.
+    hy4_hc.forgetGrants();
+    {
+        hy4_hc.beginCensus();
+        var done = false;
+        defer if (!done) hy4_hc.abortCensus();
+        {
+            defer hy4_hc.stopCensus();
+            var rec = plan.Recorder.begin(testing.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = testing.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const h = try o.zeros(&.{ 1, hc, d }, .float32);
+            const post = try o.zeros(&.{ 1, hc }, .float32);
+            const gated = try o.zeros(&.{ 1, d }, .bfloat16);
+            var o_left: OLeft = .normed;
+            const y = try outputWhole(&o, gated, attn, ag, &o_left);
+            try testing.expect(o_left == .unnormed);
+            _ = try expandWhole(&o, h, post, y, o_left, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        }
+        try hy4_hc.probeAndEndCensus(s);
+        done = true;
+    }
+    {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const h = try o.zeros(&.{ 2, hc, d }, .float32);
+        const post = try o.zeros(&.{ 2, hc }, .float32);
+        const y_f32 = try o.zeros(&.{ 2, d }, .float32);
+        try expectError(error.Hy4HcWideUnprobed, expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw));
+    }
+
+    // 2. Dual-form census (matching `Model.censusExpandWideForms`) latches `.plain`, `.expand` (f32),
+    //    and `.expand_norm` (bf16 & f32) so dry solo & joined TP2 recordings never hit `Hy4HcWideUnprobed`.
+    hy4_hc.forgetGrants();
+    {
+        hy4_hc.beginCensus();
+        var done = false;
+        defer if (!done) hy4_hc.abortCensus();
+        {
+            defer hy4_hc.stopCensus();
+            var rec = plan.Recorder.begin(testing.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = testing.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            const h = try o.zeros(&.{ 1, hc, d }, .float32);
+            const post = try o.zeros(&.{ 1, hc }, .float32);
+            const y_f32 = try o.zeros(&.{ 1, d }, .float32);
+            const y_bf16 = try o.zeros(&.{ 1, d }, .bfloat16);
+            _ = try mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandNormMixNorm(&o, h, post, y_bf16, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+            _ = try expandNormMixNorm(&o, h, post, y_f32, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        }
+        try hy4_hc.probeAndEndCensus(s);
+        done = true;
+    }
+
+    for ([_]c_int{ 1, 2, 4, 8 }) |rows| {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const h = try o.zeros(&.{ rows, hc, d }, .float32);
+        const post = try o.zeros(&.{ rows, hc }, .float32);
+        const gated = try o.zeros(&.{ rows, d }, .bfloat16);
+        const y_f32 = try o.zeros(&.{ rows, d }, .float32);
+        const y_bf16 = try o.zeros(&.{ rows, d }, .bfloat16);
+        _ = try mixNorm(&o, h, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        var o_left: OLeft = .normed;
+        const y_tp = try outputWhole(&o, gated, attn, ag, &o_left);
+        try testing.expect(o_left == .unnormed);
+        _ = try expandWhole(&o, h, post, y_tp, o_left, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        _ = try expandWhole(&o, h, post, y_f32, .normed, attn, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        _ = try expandNormMixNorm(&o, h, post, y_f32, nw, ag.eps, w_mix, hc, 2.0, 1e-6, 1e-6, nw);
+        const fin = try finishSingleBack(&o, y_bf16, nw, ag.eps, .{
+            .h = h,
+            .post = post,
+            .next = .{ .mix = w_mix, .n = hc, .magnitude = 2.0, .eps = 1e-6, .norm_eps = 1e-6, .norm_w = nw },
+        });
+        try testing.expect(fin.expanded and fin.next != null);
     }
 }

@@ -257,6 +257,80 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     return try model_weights.wrapOwned(&region, shape[0..ndim], dtype);
 }
 
+/// Copies `x`'s slice `[lo..hi)` along `axis` into a row-contiguous owned region (or contiguous MLX array
+/// when smaller than `importFloor`). Used by TP weight sharding so each rank keeps only its local slice.
+pub fn sliceOwned(x: A, axis: usize, lo: usize, hi: usize, s: mlx.mlx_stream) !A {
+    const sh = mlx.getShape(x);
+    if (axis >= sh.len or sh.len > 6) return error.OwnedSourceLayout;
+    const dim: usize = std.math.cast(usize, sh[axis]) orelse return error.OwnedSourceLayout;
+    if (lo >= hi or hi > dim) return error.OwnedSourceLayout;
+    const item = mlx.mlx_array_itemsize(x);
+    const dtype = mlx.mlx_array_dtype(x);
+    var outer: usize = 1;
+    for (sh[0..axis]) |d| outer *= std.math.cast(usize, d) orelse return error.OwnedSourceLayout;
+    var inner_elems: usize = 1;
+    for (sh[axis + 1 ..]) |d| inner_elems *= std.math.cast(usize, d) orelse return error.OwnedSourceLayout;
+    const slice_d = hi - lo;
+    const total_elems = outer * slice_d * inner_elems;
+    const total_bytes = total_elems * item;
+
+    if (total_bytes >= model_weights.importFloor(mlx.engine.ownWeights())) {
+        const full_bytes = mlx.mlx_array_size(x) * item;
+        const src = try hostBytes(x, full_bytes);
+        var region: ?*model_weights.MappedRegion = try model_weights.ownedRegion(total_bytes);
+        errdefer if (region) |r| model_weights.destroyRegion(r);
+        const dst = region.?.ptr[0..total_bytes];
+        const inner_bytes = inner_elems * item;
+        const src_stride = dim * inner_bytes;
+        const dst_stride = slice_d * inner_bytes;
+        const lo_bytes = lo * inner_bytes;
+        if (outer == 1) {
+            parallelMemcpy(dst, src[lo_bytes..][0..dst_stride]);
+        } else {
+            const Ctx = struct { dst: []u8, src: []const u8, src_stride: usize, dst_stride: usize, lo_bytes: usize };
+            const min_rows = if (dst_stride == 0) outer + 1 else @max(@as(usize, 1), (16 << 20) / dst_stride);
+            const rows_per_worker = if (dst_stride == 0) 1 else @max(@as(usize, 1), (4 << 20) / dst_stride);
+            parallelFor(outer, min_rows, rows_per_worker, Ctx{
+                .dst = dst,
+                .src = src,
+                .src_stride = src_stride,
+                .dst_stride = dst_stride,
+                .lo_bytes = lo_bytes,
+            }, struct {
+                fn run(c: Ctx, r_lo: usize, r_hi: usize) void {
+                    for (r_lo..r_hi) |r| {
+                        @memcpy(c.dst[r * c.dst_stride ..][0..c.dst_stride], c.src[r * c.src_stride + c.lo_bytes ..][0..c.dst_stride]);
+                    }
+                }
+            }.run);
+        }
+        var out_shape: [6]c_int = undefined;
+        for (sh, 0..) |d, i| out_shape[i] = if (i == axis) @intCast(slice_d) else d;
+        return try model_weights.wrapOwned(&region, out_shape[0..sh.len], dtype);
+    }
+
+    var start: [6]c_int = @splat(0);
+    var stop: [6]c_int = undefined;
+    var strides: [6]c_int = @splat(1);
+    for (sh, 0..) |d, i| stop[i] = d;
+    start[axis] = @intCast(lo);
+    stop[axis] = @intCast(hi);
+    var sliced = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sliced);
+    try mlx.check(mlx.mlx_slice(&sliced, x, &start, sh.len, &stop, sh.len, &strides, sh.len, s));
+    var cont = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cont);
+    try mlx.check(mlx.mlx_contiguous(&cont, sliced, false, s));
+    try mlx.check(mlx.mlx_array_eval(cont));
+    return cont;
+}
+
+/// Half-open global expert-ID range `[lo, hi)` for TP expert-ID sharding.
+pub const ExpertRange = struct {
+    lo: usize,
+    hi: usize,
+};
+
 /// Called after group `g`'s source arrays are copied, so the caller can free them before the next group.
 pub const Release = struct {
     ctx: ?*anyopaque,
@@ -273,17 +347,30 @@ fn gridOf(order: exl3.format.TileOrder, shape: []const c_int) ?exl3.group_layout
 /// The ragged bank `exl3.Ragged.init` builds from `banks`, with its nine storage arrays in owned regions: each
 /// projection's trellis and scales are the groups' bytes back to back. `order` is how the trellis arrays are shaped.
 pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.format.TileOrder, release: ?Release) !exl3.Ragged {
+    return raggedOwnedRange(s, banks, order, release, null);
+}
+
+/// `raggedOwned` restricted to global expert-ID slice `range` (`[lo, hi)`), intersecting each rate group `g0..gN`
+/// cleanly and copying only the overlapping rows directly into local-sized owned regions.
+pub fn raggedOwnedRange(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.format.TileOrder, release: ?Release, range: ?ExpertRange) !exl3.Ragged {
     const max_groups = exl3.group_layout.max_groups;
     if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
+    if (range) |r| if (r.lo >= r.hi) return error.BadTrellisShape;
     const g0 = gridOf(order, mlx.getShape(banks[0].gate.trellis)) orelse return error.BadTrellisShape;
     const hidden: usize = @intCast(g0.it * 16);
     const inter: usize = @intCast(g0.ot * 16);
     var pools: [max_groups]exl3.rate_groups.Pool = undefined;
+    var sub_los: [max_groups]usize = @splat(0);
+    var sub_es: [max_groups]usize = @splat(0);
     var trellis_bytes: [3]usize = @splat(0);
     var rows: usize = 0;
+    var out_groups: usize = 0;
+    var global_at: usize = 0;
     for (banks, 0..) |bank, g| {
         const e = mlx.getShape(bank.gate.trellis)[0];
-        pools[g] = .{ .slots = @intCast(e), .rates = undefined };
+        const eu: usize = std.math.cast(usize, e) orelse return error.BadTrellisShape;
+        var rates: [3]u32 = undefined;
+        var per_exp_trellis: [3]usize = undefined;
         for ([3]exl3.Proj{ bank.gate, bank.up, bank.down }, 0..) |p, pi| {
             const in: usize = if (pi == 2) inter else hidden;
             const out: usize = if (pi == 2) hidden else inter;
@@ -294,10 +381,29 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
             if (sh[0] != e or grid.it * 16 != in or grid.ot * 16 != out or mlx.mlx_array_dtype(p.trellis) != .uint16 or
                 ss.len != 2 or ss[0] != e or ss[1] != in or sv.len != 2 or sv[0] != e or sv[1] != out or
                 mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadTrellisShape;
-            pools[g].rates[pi] = (exl3.format.kFromPackedDim(@intCast(grid.n)) orelse return error.BadTrellisShape).n;
-            trellis_bytes[pi] += mlx.mlx_array_size(p.trellis) * 2;
+            rates[pi] = (exl3.format.kFromPackedDim(@intCast(grid.n)) orelse return error.BadTrellisShape).n;
+            const total_t = mlx.mlx_array_size(p.trellis) * 2;
+            if (eu == 0 or total_t % eu != 0) return error.BadTrellisShape;
+            per_exp_trellis[pi] = total_t / eu;
         }
-        rows += @intCast(e);
+        const g_lo = global_at;
+        const g_hi = global_at + eu;
+        global_at = g_hi;
+        const take_lo = if (range) |r| @max(g_lo, r.lo) else g_lo;
+        const take_hi = if (range) |r| @min(g_hi, r.hi) else g_hi;
+        if (take_lo < take_hi) {
+            const sub_lo = take_lo - g_lo;
+            const sub_e = take_hi - take_lo;
+            sub_los[g] = sub_lo;
+            sub_es[g] = sub_e;
+            pools[out_groups] = .{ .slots = @intCast(sub_e), .rates = rates };
+            out_groups += 1;
+            for (0..3) |pi| trellis_bytes[pi] += sub_e * per_exp_trellis[pi];
+            rows += sub_e;
+        }
+    }
+    if (range) |r| {
+        if (r.hi > global_at or rows != r.hi - r.lo or out_groups == 0) return error.BadTrellisShape;
     }
 
     var regions: [9]?*model_weights.MappedRegion = @splat(null);
@@ -311,12 +417,20 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
     }
     var at: [9]usize = @splat(0);
     for (banks, 0..) |bank, g| {
-        for ([3]exl3.Proj{ bank.gate, bank.up, bank.down }, 0..) |p, pi| {
-            for ([3]A{ p.trellis, p.suh, p.svh }, 0..) |a, part| {
-                const slot = part * 3 + pi;
-                const bytes = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
-                parallelMemcpy(regions[slot].?.ptr[at[slot]..][0..bytes], try hostBytes(a, bytes));
-                at[slot] += bytes;
+        const sub_e = sub_es[g];
+        if (sub_e > 0) {
+            const eu: usize = @intCast(mlx.getShape(bank.gate.trellis)[0]);
+            const sub_lo = sub_los[g];
+            for ([3]exl3.Proj{ bank.gate, bank.up, bank.down }, 0..) |p, pi| {
+                for ([3]A{ p.trellis, p.suh, p.svh }, 0..) |a, part| {
+                    const slot = part * 3 + pi;
+                    const full_bytes = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
+                    const row_bytes = full_bytes / eu;
+                    const copy_bytes = sub_e * row_bytes;
+                    const src = try hostBytes(a, full_bytes);
+                    parallelMemcpy(regions[slot].?.ptr[at[slot]..][0..copy_bytes], src[sub_lo * row_bytes ..][0..copy_bytes]);
+                    at[slot] += copy_bytes;
+                }
             }
         }
         if (release) |r| r.run(r.ctx, g);
@@ -334,7 +448,7 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
         arrays[3 + pi] = try model_weights.wrapOwned(&regions[3 + pi], &.{ rc, in }, .float16);
         arrays[6 + pi] = try model_weights.wrapOwned(&regions[6 + pi], &.{ rc, out }, .float16);
     }
-    var rb = try exl3.Ragged.initPools(s, @intCast(hidden), @intCast(inter), pools[0..banks.len], arrays[0..3].*, arrays[3..6].*, arrays[6..9].*);
+    var rb = try exl3.Ragged.initPools(s, @intCast(hidden), @intCast(inter), pools[0..out_groups], arrays[0..3].*, arrays[3..6].*, arrays[6..9].*);
     rb.tile_major = order == .pair_major;
     return rb;
 }

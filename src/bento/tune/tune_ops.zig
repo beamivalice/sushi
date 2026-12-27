@@ -3962,6 +3962,7 @@ fn encodeRaggedMm(batch: *Batch, x_buf: Bound, a_buf: Bound, starts_buf: Bound, 
 }
 
 const Params = extern struct {
+    pub const metal_abi: metal.abi.ParamsTag = .generated;
     n: u64 = 0,
     k: u64 = 0,
     rows: u64 = 0,
@@ -3974,6 +3975,7 @@ const Params = extern struct {
     rot: u32 = 0,
     lo: u32 = 0,
     hi: u32 = 0,
+    _pad: u32 = 0,
 };
 const Arg = struct { size: usize = 0, src: ?[]const u8 = null, dst: ?[]u8 = null, bound: ?Bound = null };
 fn read(x: anytype) Arg {
@@ -4311,12 +4313,7 @@ const Batch = struct {
 const shader: [:0]const u8 = metal_common.common_msl_prelude ++
     \\#include <metal_simdgroup_matrix>
     \\
-    \\struct Params {
-    \\    ulong n, k, rows, groups, length;
-    \\    uint flag;
-    \\    float value;
-    \\    uint mask, mult, rot, lo, hi;
-    \\};
+++ metal.abi.mslStruct(Params, "Params") ++
     \\#define GRID constant Params& p [[buffer(8)]], uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]
     \\#define INDEX (ulong(group)*128 + lane)
     \\#define IN(i,name) device const float* name [[buffer(i)]]
@@ -6689,13 +6686,13 @@ fn gemmEdgeParity(gpu: *Ops, cpu: *Ops) !void {
     // Covering set hitting every edge M (1,7,16,17,32,33,64,65), N (16,64,65,128), and K (3,32,128)
     // across every 16x64 / 32x64 / 64x64 tile-tier transition and all 8 (ta, tb, add) + 2 bf16 modes.
     const shapes = [_][3]usize{
-        .{ 1, 16, 3 },   .{ 1, 65, 32 },  .{ 1, 128, 128 },
-        .{ 7, 64, 3 },   .{ 7, 65, 128 }, .{ 16, 16, 32 },
-        .{ 16, 64, 128 }, .{ 17, 16, 3 }, .{ 17, 65, 32 },
-        .{ 17, 128, 128 }, .{ 32, 64, 3 }, .{ 32, 128, 32 },
-        .{ 33, 16, 128 }, .{ 33, 64, 32 }, .{ 33, 65, 3 },
-        .{ 64, 16, 32 }, .{ 64, 65, 128 }, .{ 64, 128, 3 },
-        .{ 65, 16, 3 },  .{ 65, 64, 128 }, .{ 65, 65, 32 },
+        .{ 1, 16, 3 },     .{ 1, 65, 32 },   .{ 1, 128, 128 },
+        .{ 7, 64, 3 },     .{ 7, 65, 128 },  .{ 16, 16, 32 },
+        .{ 16, 64, 128 },  .{ 17, 16, 3 },   .{ 17, 65, 32 },
+        .{ 17, 128, 128 }, .{ 32, 64, 3 },   .{ 32, 128, 32 },
+        .{ 33, 16, 128 },  .{ 33, 64, 32 },  .{ 33, 65, 3 },
+        .{ 64, 16, 32 },   .{ 64, 65, 128 }, .{ 64, 128, 3 },
+        .{ 65, 16, 3 },    .{ 65, 64, 128 }, .{ 65, 65, 32 },
         .{ 65, 128, 128 },
     };
     for (shapes) |sh| {

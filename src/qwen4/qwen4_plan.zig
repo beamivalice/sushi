@@ -1167,6 +1167,53 @@ const DryWarmSession = struct {
             }
         }.exec);
     }
+
+    fn warmMacroOps(self: *DryWarmSession) !void {
+        const passes = try self.run_stage.runDriven(self.xfm, struct {
+            fn f(xfm: *Trunk, stage: *plan.DryStage, driver: *plan.Driver) !void {
+                try stage.recordOne(driver, .zeros, xfm, struct {
+                    fn exec(tr: *Trunk) !void {
+                        const s = tr.s;
+                        const fixed_ring = plan_host.fixed_ring;
+                        const mlx_pages = @import("../tensor_pages.zig");
+                        const chains = @import("../tensor/chains.zig");
+                        var i32_buf: ?Arr = (try mlx_pages.ringBuffer(&.{ 4, 1 }, .int32, s)).array;
+                        defer fixed_ring.freeOne(&i32_buf);
+                        var z_i32 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(z_i32);
+                        try mlx.check(mlx.mlx_zeros(&z_i32, &[_]c_int{ 1, 2, 2 }, 3, .int32, s));
+                        const kept_i32 = try fixed_ring.storeFixed(&i32_buf, z_i32, 4, s);
+                        defer _ = mlx.mlx_array_free(kept_i32);
+
+                        var bf_buf: ?Arr = (try mlx_pages.ringBuffer(&.{ 4, 1 }, .bfloat16, s)).array;
+                        defer fixed_ring.freeOne(&bf_buf);
+                        var z_bf = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(z_bf);
+                        try mlx.check(mlx.mlx_zeros(&z_bf, &[_]c_int{ 1, 2, 2 }, 3, .bfloat16, s));
+                        const kept_bf = try fixed_ring.storeFixed(&bf_buf, z_bf, 4, s);
+                        defer _ = mlx.mlx_array_free(kept_bf);
+
+                        for ([_]c_int{ 2, 1 }) |rows| {
+                            var a = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(a);
+                            var b = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(b);
+                            var c = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(c);
+                            try mlx.check(mlx.mlx_zeros(&a, &[_]c_int{ 1, rows, 4, 4 }, 4, .bfloat16, s));
+                            try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{ 1, rows, 1, 4 }, 4, .bfloat16, s));
+                            try mlx.check(mlx.mlx_zeros(&c, &[_]c_int{ 1, rows, 4, 1 }, 4, .bfloat16, s));
+                            if (try mlx.engine.fusedChain(chains.multiply_add, s, &.{ a, b, c })) |next| {
+                                _ = mlx.mlx_array_free(next);
+                            }
+                        }
+                    }
+                }.exec);
+            }
+        }.f);
+        self.probes_ran += 1;
+        self.passes_ran += passes;
+    }
 };
 
 fn dryWarmEligible(xfm: *Trunk) ?*Plans {
@@ -1853,6 +1900,12 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             }
         }
     }
+
+    // 6. Streamed STQ grouped prefill (`qwen4_macro.zig`) stores i32 router picks into fixed rings
+    //    (`sushi_ops_copy_into_i32`) and writes post-MoE streams via standalone `hcWrite` (`multiply_add`).
+    if (xfm.expert_stream) |eng| if (!eng.plan.resident and cfg.expert_layout == .trellis_k4) {
+        try session.warmMacroOps();
+    };
 
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[qwen4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelineCount() - made0, session.probes_ran, session.passes_ran, ms });
@@ -3208,6 +3261,13 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.plan = .{ .slots_per_layer = 32, .expert_bytes = 0, .cache_bytes = 0, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0, .resident = false };
     eng.geometry = .{ .layers = 2, .experts = 64, .hidden = 64, .intermediate = 64 };
     eng.cache_bias = 0;
+    eng.cache_bias_per_layer = null;
+    eng.bias_ctrl = .{
+        .allocator = t.allocator,
+        .layers = 2,
+        .experts = 64,
+        .score_kind = .pre_softmax_logit,
+    };
     eng.borrow_from = std.math.maxInt(u16);
     xfm.expert_stream = &eng;
     const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('3') };
@@ -3219,6 +3279,19 @@ test "qwen4 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     eng.cache_bias = 0.5;
     const k_bias = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
     try t.expect(!std.mem.eql(u8, &k_base, &k_bias));
+    // All positive deltas (`verylow`..`max`) share `cache_bias_mode = 1` (zero reseal).
+    eng.cache_bias = 0.20;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    eng.cache_bias = 2.00;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    // Locked `SUSHI_BIAS_PROFILE` with `cache_bias == 0` maps to `k_bias` too.
+    eng.cache_bias = 0;
+    var env_prof = [_]f32{ 0.3, 0.8 };
+    eng.bias_ctrl.env_profile_locked = true;
+    eng.cache_bias_per_layer = &env_prof;
+    try t.expectEqualSlices(u8, &k_bias, &envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false));
+    eng.bias_ctrl.env_profile_locked = false;
+    eng.cache_bias_per_layer = null;
 
     eng.cache_bias = 0;
     expert_plan.shared().pick_tolerance = 0.1;

@@ -17,6 +17,36 @@ pub const shared_int_prefix = "S_";
 pub const grid_ints = [_][:0]const u8{ "FZ_AX", "FZ_AY", "FZ_BX", "FZ_BY", "FZ_NA", "FZ_NB", "FZ_B_FIRST" };
 /// The input that carries the grid split of a runtime-grid kernel (`sourceRuntime`), in `gridValues` order.
 pub const grid_input = "fz_grid";
+/// Inline 32-byte `HorizontalGridParams` constant buffer name (`metal_compose.HorizontalGridParams`).
+pub const horizontal_grid_input = "hgrid_raw";
+
+/// Mirror of `metal_compose.HorizontalGridParams` (32 bytes, 8 x u32) for zero-`tensor_host` source helpers.
+pub const HorizontalGrid = extern struct {
+    ax: u32 = 0,
+    ay: u32 = 0,
+    bx: u32 = 0,
+    by: u32 = 0,
+    na: u32 = 0,
+    nb: u32 = 0,
+    b_first: u32 = 0,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(HorizontalGrid) != 32) @compileError("fuse_source.HorizontalGrid must be 32 bytes");
+}
+
+/// Comptime promotion of `error.FuseThreadsDiffer` for horizontally fused stages whose threadgroup sizes are static.
+pub fn assertSameThreads(comptime a_threads: u16, comptime b_threads: u16) void {
+    comptime {
+        if (a_threads == 0 or (a_threads % 32) != 0) {
+            @compileError(std.fmt.comptimePrint("fuse_source: invalid threadgroup width {d} (must be non-zero multiple of 32)", .{a_threads}));
+        }
+        if (a_threads != b_threads) {
+            @compileError(std.fmt.comptimePrint("fuse_source: FuseThreadsDiffer: arm A ({d}) != arm B ({d})", .{ a_threads, b_threads }));
+        }
+    }
+}
 
 fn isIdentStart(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c == '_';
@@ -82,7 +112,11 @@ fn renameA(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
 fn branch(out: *std.ArrayList(u8), alloc: std.mem.Allocator, ax: []const u8, ay: []const u8, body: []const u8, is_a: bool) !void {
     try out.print(alloc, "{{\nconst uint fz_l = {s};\nconst uint3 fz_tgp = uint3(fz_l % uint({s}), (fz_l / uint({s})) % uint({s}), fz_l / uint({s} * {s}));\n", .{
         if (is_a) "(FZ_B_FIRST != 0 ? fz_lin - uint(FZ_NB) : fz_lin)" else "(FZ_B_FIRST != 0 ? fz_lin : fz_lin - uint(FZ_NA))",
-        ax, ax, ay, ax, ay,
+        ax,
+        ax,
+        ay,
+        ax,
+        ay,
     });
     try out.appendSlice(alloc, body);
     try out.appendSlice(alloc, "\n}\n");
@@ -147,4 +181,45 @@ pub fn insOfRuntime(alloc: std.mem.Allocator, a_ins: []const [*:0]const u8, b_in
     @memcpy(out[0..base.len], base);
     out[base.len] = grid_input;
     return out;
+}
+
+/// `source` reading the 32-byte `HorizontalGridParams` constant buffer (`hgrid_raw`) instead of
+/// `FZ_AX..FZ_B_FIRST` function constants (`0` grid FCs, `0` arena bytes, single PSO across grid widths).
+pub fn sourceHorizontal(alloc: std.mem.Allocator, a: SourcePart, b: SourcePart) ![:0]u8 {
+    const body = try source(alloc, a, b);
+    defer alloc.free(body);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (grid_ints, 0..) |name, i| try out.print(alloc, "const int {s} = int({s}[{d}]);\n", .{ name, horizontal_grid_input, i });
+    try out.appendSlice(alloc, body);
+    return out.toOwnedSliceSentinel(alloc, 0);
+}
+
+/// `insOf` with the 32-byte `HorizontalGridParams` (`hgrid_raw`) input last.
+pub fn insOfHorizontal(alloc: std.mem.Allocator, a_ins: []const [*:0]const u8, b_ins: []const [*:0]const u8) ![]const [*:0]const u8 {
+    const base = try insOf(alloc, a_ins, b_ins);
+    const out = try alloc.alloc([*:0]const u8, base.len + 1);
+    @memcpy(out[0..base.len], base);
+    out[base.len] = horizontal_grid_input;
+    return out;
+}
+
+test "fuse_source: HorizontalGrid 32 B layout, assertSameThreads, and sourceHorizontal" {
+    const t = std.testing;
+    comptime assertSameThreads(32, 32);
+    comptime assertSameThreads(128, 128);
+    try t.expectEqual(@as(usize, 32), @sizeOf(HorizontalGrid));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ins = try insOfHorizontal(a, &.{"x"}, &.{"y"});
+    try t.expectEqual(@as(usize, 3), ins.len);
+    try t.expectEqualStrings("hgrid_raw", std.mem.span(ins[2]));
+    const src = try sourceHorizontal(
+        a,
+        .{ .ints = &.{}, .body = "out[0] = x[0];", .ins = &.{"x"}, .outs = &.{"out"} },
+        .{ .ints = &.{}, .body = "out[0] = y[0];", .ins = &.{"y"}, .outs = &.{"out"} },
+    );
+    try t.expect(std.mem.indexOf(u8, src, "const int FZ_AX = int(hgrid_raw[0]);") != null);
+    try t.expect(std.mem.indexOf(u8, src, "const int FZ_B_FIRST = int(hgrid_raw[6]);") != null);
 }

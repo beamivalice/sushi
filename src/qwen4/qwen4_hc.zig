@@ -805,6 +805,86 @@ pub fn pleGate(self: *Trunk, gate: mlx.mlx_array, hidden: c_int) !mlx.mlx_array 
     return g_sig;
 }
 
+pub const PLE_CONV_HEADER = arch_msl.qhc.PLE_CONV_HEADER;
+pub const PLE_CONV_SOURCE = arch_msl.qhc.PLE_CONV_SOURCE;
+
+var ple_conv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const PleConvCfgKey = struct { b: c_int, s: c_int, c: c_int, k: c_int, dilation: c_int, fuse_act_add: bool };
+var ple_conv_cfgs = trunk.QsaCfgCache(PleConvCfgKey, 1){};
+
+fn getPleConvKernel() !mlx.mlx_fast_metal_kernel {
+    if (ple_conv_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "cat", "conv_w", "gv" };
+    const output_names = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_qwen4_ple_conv", in_vec, out_vec, PLE_CONV_SOURCE, PLE_CONV_HEADER, true, false);
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    ple_conv_kernel = kernel;
+    return kernel;
+}
+
+/// Fused dilated depthwise causal conv1d (`cat [B, T_in, C]`, `conv_w [C, K, 1]`) with optional fused
+/// `gv + silu(conv)` (`fuse_act_add = true`). 8-byte aligned `vec<bfloat, 4>` fast path (`C % 4 == 0`,
+/// fully unrolled `K == 4`, 0 `mul i64` in loops) + clean scalar fallback; 0-ULP bit-exact to stock ops.
+pub fn pleConvFused(
+    s: mlx.mlx_stream,
+    cat: mlx.mlx_array,
+    conv_w: mlx.mlx_array,
+    gv: mlx.mlx_array,
+    k_dim: c_int,
+    dilation: c_int,
+    fuse_act_add: bool,
+) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or k_dim <= 0 or dilation <= 0) return null;
+    if (cat.ctx == null or conv_w.ctx == null or gv.ctx == null) return null;
+    if (mlx.mlx_array_dtype(cat) != .bfloat16 or mlx.mlx_array_dtype(conv_w) != .bfloat16 or mlx.mlx_array_dtype(gv) != .bfloat16) return null;
+    const csh = mlx.getShape(cat);
+    const wsh = mlx.getShape(conv_w);
+    const gsh = mlx.getShape(gv);
+    if (csh.len != 3 or wsh.len != 3 or gsh.len != 3) return null;
+    const b_dim = gsh[0];
+    const s_dim = gsh[1];
+    const c_dim = gsh[2];
+    if (b_dim <= 0 or s_dim <= 0 or c_dim <= 0) return null;
+    const span_tail = std.math.mul(c_int, k_dim - 1, dilation) catch return null;
+    const expected_tin = std.math.add(c_int, span_tail, s_dim) catch return null;
+    if (csh[0] != b_dim or csh[1] != expected_tin or csh[2] != c_dim) return null;
+    if (wsh[0] != c_dim or wsh[1] != k_dim or wsh[2] != 1) return null;
+
+    const key = PleConvCfgKey{ .b = b_dim, .s = s_dim, .c = c_dim, .k = k_dim, .dilation = dilation, .fuse_act_add = fuse_act_add };
+    const cfg = blk: {
+        if (ple_conv_cfgs.get(key)) |hit| break :blk hit[0];
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const vec4 = @rem(c_dim, 4) == 0;
+        const c_units: c_int = if (vec4) @divExact(c_dim, 4) else c_dim;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ b_dim, s_dim, c_dim }, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, c_units, s_dim, b_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(c_units, 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DILATION", dilation));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FUSE_ACT_ADD", @intFromBool(fuse_act_add)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "VEC4", @intFromBool(vec4)));
+        ple_conv_cfgs.put(key, .{c});
+        break :blk c;
+    };
+    const kernel = try getPleConvKernel();
+    const inputs_arr = [_]mlx.mlx_array{ cat, conv_w, gv };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
+    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    return out;
+}
+
 pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
     const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
     defer _ = mlx.mlx_array_free(emb);
@@ -883,91 +963,94 @@ pub fn pleForwardFromEmb(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, 
     };
     defer _ = mlx.mlx_array_free(gv);
 
-    const conv_act = blk_act: {
-        const conv = blk_conv: {
-            // Dilated depthwise causal conv over [state | gvn].
-            const dilation: c_int = @intCast(cfg.ngram_size);
-            const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
-            const cat = blk_cat: {
-                const gvn = blk_gvn: {
-                    const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
-                    defer _ = mlx.mlx_array_free(gvn4);
-                    var g = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(g);
-                    try mlx.check(mlx.mlx_reshape(&g, gvn4, &flat_shape, 3, self.s));
-                    break :blk_gvn g;
-                };
-                defer _ = mlx.mlx_array_free(gvn);
-                var prev_state = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(prev_state);
-                if (entry.aux_state.ctx != null) {
-                    try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
-                } else {
-                    const zshape = [_]c_int{ batch, state_len, hc * hidden };
-                    try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
-                }
-                const parts = [_]mlx.mlx_array{ prev_state, gvn };
-                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-                defer _ = mlx.mlx_vector_array_free(vec);
-                var c = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(c);
-                try mlx.check(mlx.mlx_concatenate_axis(&c, vec, 1, self.s));
-                break :blk_cat c;
-            };
-            defer _ = mlx.mlx_array_free(cat);
-            var c_out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(c_out);
-            const cat_dt = mlx.mlx_array_dtype(cat);
-            if (cat_dt != mlx.mlx_array_dtype(pw.conv_w)) {
-                var conv_w_cast = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(conv_w_cast);
-                try mlx.check(mlx.mlx_astype(&conv_w_cast, pw.conv_w, cat_dt, self.s));
-                try mlx.check(mlx.mlx_conv1d(&c_out, cat, conv_w_cast, 1, 0, dilation, hc * hidden, self.s));
-            } else {
-                try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
-            }
-            // New state = the last state_len rows of the concat (materialized —
-            // a view outliving `cat` pins the whole buffer).
-            {
-                const total: c_int = state_len + seq_len;
-                const start = [_]c_int{ 0, total - state_len, 0 };
-                const stop = [_]c_int{ batch, total, hc * hidden };
-                const strides = [_]c_int{ 1, 1, 1 };
-                var view = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(view);
-                try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
-                if (entry.ple_fixed[0] != null) {
-                    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-                    entry.aux_state = .{ .ctx = null };
-                    entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
-                } else {
-                    if (mlx.engine.arenaActive()) {
-                        mlx.engine.setRefusal("qwen4_hc.pleForward: ple_fixed missing during an active arena execution");
-                        return error.FixedBlocksHeld;
-                    }
-                    const owned = try materializedOwnedCopy(self.s, view);
-                    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-                    entry.aux_state = owned;
-                }
-            }
-            if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
-                if (entry.spec_ple_fixed == null and mlx.engine.arenaActive()) {
-                    mlx.engine.setRefusal("qwen4_hc.pleForward: spec_ple_fixed missing during an active arena execution");
-                    return error.FixedBlocksHeld;
-                }
-                if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
-                entry.spec_ple_input = .{ .ctx = null };
-                if (entry.spec_ple_fixed != null) {
-                    entry.spec_ple_input = try fixed_ring.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
-                } else {
-                    entry.spec_ple_input = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
-                }
-            }
-            break :blk_conv c_out;
+    // Dilated depthwise causal conv over [state | gvn] + SiLU + residual add (`gv + silu(conv)`).
+    const dilation: c_int = @intCast(cfg.ngram_size);
+    const k_dim: c_int = @intCast(cfg.ple_conv_kernel);
+    const state_len: c_int = (k_dim - 1) * dilation;
+    const cat = blk_cat: {
+        const gvn = blk_gvn: {
+            const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
+            defer _ = mlx.mlx_array_free(gvn4);
+            var g = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(g);
+            try mlx.check(mlx.mlx_reshape(&g, gvn4, &flat_shape, 3, self.s));
+            break :blk_gvn g;
         };
-        defer _ = mlx.mlx_array_free(conv);
-        break :blk_act try self.silu(conv);
+        defer _ = mlx.mlx_array_free(gvn);
+        var prev_state = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prev_state);
+        if (entry.aux_state.ctx != null) {
+            try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
+        } else {
+            const zshape = [_]c_int{ batch, state_len, hc * hidden };
+            try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
+        }
+        const parts = [_]mlx.mlx_array{ prev_state, gvn };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var c = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_concatenate_axis(&c, vec, 1, self.s));
+        break :blk_cat c;
+    };
+    defer _ = mlx.mlx_array_free(cat);
+
+    // Update PLE state and optional spec-capture input from `cat` identically for fused and fallback paths.
+    {
+        const total: c_int = state_len + seq_len;
+        const start = [_]c_int{ 0, total - state_len, 0 };
+        const stop = [_]c_int{ batch, total, hc * hidden };
+        const strides = [_]c_int{ 1, 1, 1 };
+        var view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
+        if (entry.ple_fixed[0] != null) {
+            if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+            entry.aux_state = .{ .ctx = null };
+            entry.aux_state = try fixed_ring.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
+        } else {
+            if (mlx.engine.arenaActive()) {
+                mlx.engine.setRefusal("qwen4_hc.pleForward: ple_fixed missing during an active arena execution");
+                return error.FixedBlocksHeld;
+            }
+            const owned = try materializedOwnedCopy(self.s, view);
+            if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+            entry.aux_state = owned;
+        }
+    }
+    if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
+        if (entry.spec_ple_fixed == null and mlx.engine.arenaActive()) {
+            mlx.engine.setRefusal("qwen4_hc.pleForward: spec_ple_fixed missing during an active arena execution");
+            return error.FixedBlocksHeld;
+        }
+        if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
+        entry.spec_ple_input = .{ .ctx = null };
+        if (entry.spec_ple_fixed != null) {
+            entry.spec_ple_input = try fixed_ring.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
+        } else {
+            entry.spec_ple_input = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        }
+    }
+
+    if (try pleConvFused(self.s, cat, pw.conv_w, gv, k_dim, dilation, true)) |fused_out| {
+        if (qwen4_common.shared().qwen4_trace) |tr| qwen4_common.Qwen4Trace.set(&tr.ple_out, fused_out);
+        return fused_out;
+    }
+
+    const conv_act = blk_act: {
+        var c_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_out);
+        const cat_dt = mlx.mlx_array_dtype(cat);
+        if (cat_dt != mlx.mlx_array_dtype(pw.conv_w)) {
+            var conv_w_cast = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(conv_w_cast);
+            try mlx.check(mlx.mlx_astype(&conv_w_cast, pw.conv_w, cat_dt, self.s));
+            try mlx.check(mlx.mlx_conv1d(&c_out, cat, conv_w_cast, 1, 0, dilation, hc * hidden, self.s));
+        } else {
+            try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+        }
+        break :blk_act try self.silu(c_out);
     };
     defer _ = mlx.mlx_array_free(conv_act);
     var out = mlx.mlx_array_new();
@@ -2627,6 +2710,27 @@ pub fn warmDraftPle(self: *Trunk, ctxs: []const *ForwardCtx, tokens: []const []c
     if (n_warm > 0) _ = st.table.warmRowsAsync(warm_ids[0..n_warm]);
 }
 
+/// Non-blocking async PLE warm for the next prefill chunk: `prev` holds the tokens before `ids`
+/// (the next chunk), so their SSD preads overlap this chunk's GPU eval.
+pub fn warmPrefillPle(self: *Trunk, prev: []const u32, ids: []const u32) void {
+    if (ids.len == 0 or hc_d8_plan_api.current().mode == .dry) return;
+    const st = qwen4_state.ofConst(self).model orelse return;
+    const qwen4_exp = @import("qwen4_exp.zig");
+    if (st.table.bits != 16 or st.table.isRamBacked() or st.table.warm_rows == null) return;
+    if (st.hash.ngram_size < 2 or st.hash.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) return;
+    if (st.hash.n_heads == 0 or st.hash.n_heads > qwen4_exp.MAX_HEADS) return;
+    if (st.hash.heads_per_ngram == 0 or st.hash.n_heads != (st.hash.ngram_size - 1) * st.hash.heads_per_ngram) return;
+    const ctx_len: usize = st.hash.ngram_size - 1;
+    if (prev.len < ctx_len) return;
+    const nh: usize = st.hash.n_heads;
+    const take = @min(ids.len, qwen4_exp.NgramTable.MAX_WARM_WIDE / nh);
+    if (take == 0) return;
+    const rows = self.allocator.alloc(i64, take * nh) catch return;
+    defer self.allocator.free(rows);
+    st.hash.rowIds(prev[prev.len - ctx_len ..], ids[0..take], rows);
+    _ = st.table.warmRowsAheadAsync(rows);
+}
+
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
     var ids_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i32);
@@ -2655,6 +2759,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const rows_heap = n * nh > rows_stack.len;
     const rows = if (rows_heap) try self.allocator.alloc(i64, n * nh) else rows_stack[0 .. n * nh];
     defer if (rows_heap) self.allocator.free(rows);
+    var next_ctx: [8]u32 = undefined;
+    var prev_len: usize = 0;
     if (ctx.batch_slots) |slots| {
         const S: usize = @intCast(seq_len);
         std.debug.assert(n == slots.len * S);
@@ -2681,6 +2787,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         } else entry.spec_ple_len = 0;
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
         advancePlePrev(entry, prev, ids, ctx_len);
+        next_ctx = entry.ple_prev;
+        prev_len = ctx_len;
     }
     const emb_dim: usize = st.table.dim * nh;
     const raw_bf16 = st.table.bits == 16;
@@ -2699,6 +2807,13 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     if (diagEnvOnCached(&qwen4_common.qwen4_profile_fwd_env, "QWEN4_PROFILE_FWD")) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     if (need_host) {
         f32SliceToBf16Rne(host, pk);
+    }
+    // This chunk's PLE rows are in `pk`; warm the next chunk's rows while the rest of this chunk's
+    // layers run on the GPU. Launched here (not in prefill_job) so this chunk's gather cannot steal it.
+    if (prev_len > 0 and ctx.ahead_ids.len > 0 and !ctx.ple_ahead_warmed) {
+        ctx.ple_ahead_warmed = true;
+        const ahead_u: []const u32 = @ptrCast(ctx.ahead_ids);
+        warmPrefillPle(self, next_ctx[0..prev_len], ahead_u);
     }
 }
 
@@ -2797,6 +2912,17 @@ test "pleClaimSpecCapture: two S>1 entries keep their own prev ++ ids" {
     try t.expectEqualSlices(u32, &.{ 8, 9, 21, 22, 23, 24 }, b.spec_ple_tokens[0..b.spec_ple_len]);
     try t.expect(!claimPleSpecCapture(&a, 40, ctx_len, true));
     try t.expectEqual(@as(u32, 0), a.spec_ple_len);
+
+    // Next-chunk PLE ahead warming must read `entry.ple_prev` (updated by `advancePlePrev`),
+    // NOT the pre-chunk `prev` passed by value into `advancePlePrev`.
+    var c: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    const init_prev: [8]u32 = @splat(99);
+    advancePlePrev(&c, init_prev, &.{ 10, 20, 30, 40 }, 2);
+    try t.expect(c.ple_prev_valid);
+    try t.expectEqualSlices(u32, &.{ 30, 40 }, c.ple_prev[0..2]);
+    // Short chunk (n < ctx_len): shifts old tail left and appends the new token.
+    advancePlePrev(&c, c.ple_prev, &.{50}, 2);
+    try t.expectEqualSlices(u32, &.{ 40, 50 }, c.ple_prev[0..2]);
 }
 
 test "fused hyper-connection read keeps one config set per row count, inject and pending write" {
@@ -6281,4 +6407,201 @@ test "warmDraftPle and arch_handle.warmDraftTokens: guards, skip_ple, ple_prev_v
     arch_handle.warmDraftTokens(&xfm, &.{ &ctx_cold, &ctx_ok }, &.{ &t3, &big_toks });
     try testing.expectEqual(@as(u64, 1), warm_slot.starts.load(.monotonic));
     qstate.table.drainWarmRows();
+}
+
+test "qwen4 pleConvFused: 0-ULP parity vs stock mlx_conv1d (+ silu + add) across K, dilation, vec4/scalar C" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x91E0_C047);
+    const rnd = prng.random();
+
+    const randBf = struct {
+        fn make(r: std.Random, shape: []const c_int, stream: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 6.0;
+            const f = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var bf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, f, .bfloat16, stream));
+            return bf;
+        }
+    }.make;
+
+    const Case = struct { b: c_int, seq: c_int, c: c_int, k: c_int, dil: c_int };
+    const cases = [_]Case{
+        // Vec4 fast path (K == 4 unrolled + K == 2, 3 loop) and scalar fallback (C == 6).
+        .{ .b = 1, .seq = 1, .c = 128, .k = 4, .dil = 3 },
+        .{ .b = 2, .seq = 8, .c = 256, .k = 4, .dil = 3 },
+        .{ .b = 1, .seq = 32, .c = 1024, .k = 4, .dil = 3 },
+        .{ .b = 1, .seq = 5, .c = 128, .k = 2, .dil = 2 },
+        .{ .b = 2, .seq = 4, .c = 6, .k = 3, .dil = 2 },
+        .{ .b = 1, .seq = 7, .c = 10, .k = 4, .dil = 1 },
+    };
+    for (cases) |tc| {
+        const t_in = (tc.k - 1) * tc.dil + tc.seq;
+        const cat = try randBf(rnd, &.{ tc.b, t_in, tc.c }, s);
+        defer _ = mlx.mlx_array_free(cat);
+        const w = try randBf(rnd, &.{ tc.c, tc.k, 1 }, s);
+        defer _ = mlx.mlx_array_free(w);
+        const gv = try randBf(rnd, &.{ tc.b, tc.seq, tc.c }, s);
+        defer _ = mlx.mlx_array_free(gv);
+
+        var ref_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_conv);
+        try mlx.check(mlx.mlx_conv1d(&ref_conv, cat, w, 1, 0, tc.dil, tc.c, s));
+
+        // 1. Pure conv1d parity (`fuse_act_add = false`).
+        const got_conv = (try pleConvFused(s, cat, w, gv, tc.k, tc.dil, false)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_conv);
+        const n_out: usize = @intCast(tc.b * tc.seq * tc.c);
+        try mlx.check(mlx.mlx_array_eval(ref_conv));
+        try mlx.check(mlx.mlx_array_eval(got_conv));
+        const ref_conv_u16 = (mlx.mlx_array_data_bfloat16(ref_conv) orelse return error.TestUnexpectedResult)[0..n_out];
+        const got_conv_u16 = (mlx.mlx_array_data_bfloat16(got_conv) orelse return error.TestUnexpectedResult)[0..n_out];
+        try testing.expectEqualSlices(u16, ref_conv_u16, got_conv_u16);
+
+        // 2. Fused `gv + silu(conv)` parity (`fuse_act_add = true`).
+        var ref_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_sig);
+        try mlx.check(mlx.mlx_sigmoid(&ref_sig, ref_conv, s));
+        var ref_act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_act);
+        try mlx.check(mlx.mlx_multiply(&ref_act, ref_conv, ref_sig, s));
+        var ref_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_out);
+        try mlx.check(mlx.mlx_add(&ref_out, gv, ref_act, s));
+
+        const got_out = (try pleConvFused(s, cat, w, gv, tc.k, tc.dil, true)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_out);
+        try mlx.check(mlx.mlx_array_eval(ref_out));
+        try mlx.check(mlx.mlx_array_eval(got_out));
+        const ref_out_u16 = (mlx.mlx_array_data_bfloat16(ref_out) orelse return error.TestUnexpectedResult)[0..n_out];
+        const got_out_u16 = (mlx.mlx_array_data_bfloat16(got_out) orelse return error.TestUnexpectedResult)[0..n_out];
+        try testing.expectEqualSlices(u16, ref_out_u16, got_out_u16);
+    }
+
+    // Exercise 2-byte-aligned row-contiguous sliced `gv` base pointer (`C % 4 == 0`, `VEC4 == 1`,
+    // element offset == 1 on `[1, 1, 128]` view) to verify base pointer alignment guard.
+    {
+        const c_dim: c_int = 128;
+        const k_dim: c_int = 4;
+        const dil: c_int = 3;
+        const t_in = (k_dim - 1) * dil + 1;
+        const cat = try randBf(rnd, &.{ 1, t_in, c_dim }, s);
+        defer _ = mlx.mlx_array_free(cat);
+        const w = try randBf(rnd, &.{ c_dim, k_dim, 1 }, s);
+        defer _ = mlx.mlx_array_free(w);
+        const gv_wide = try randBf(rnd, &.{ 1, 1, c_dim + 2 }, s);
+        defer _ = mlx.mlx_array_free(gv_wide);
+        var gv_unaligned = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv_unaligned);
+        try mlx.check(mlx.mlx_slice(&gv_unaligned, gv_wide, &[_]c_int{ 0, 0, 1 }, 3, &[_]c_int{ 1, 1, 1 + c_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+        var ref_conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_conv);
+        try mlx.check(mlx.mlx_conv1d(&ref_conv, cat, w, 1, 0, dil, c_dim, s));
+        var ref_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_sig);
+        try mlx.check(mlx.mlx_sigmoid(&ref_sig, ref_conv, s));
+        var ref_act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_act);
+        try mlx.check(mlx.mlx_multiply(&ref_act, ref_conv, ref_sig, s));
+        var ref_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_out);
+        try mlx.check(mlx.mlx_add(&ref_out, gv_unaligned, ref_act, s));
+
+        const got_out = (try pleConvFused(s, cat, w, gv_unaligned, k_dim, dil, true)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_out);
+        try mlx.check(mlx.mlx_array_eval(ref_out));
+        try mlx.check(mlx.mlx_array_eval(got_out));
+        const ref_u16 = (mlx.mlx_array_data_bfloat16(ref_out) orelse return error.TestUnexpectedResult)[0..@intCast(c_dim)];
+        const got_u16 = (mlx.mlx_array_data_bfloat16(got_out) orelse return error.TestUnexpectedResult)[0..@intCast(c_dim)];
+        try testing.expectEqualSlices(u16, ref_u16, got_u16);
+    }
+}
+
+test "qwen4 ple_conv microbench (SUSHI_QWEN4_MICROBENCH=1)" {
+    if (!@import("../io_util.zig").diagEnvOn("SUSHI_QWEN4_MICROBENCH")) return;
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var prng = std.Random.DefaultPrng.init(0x91E0_B34C);
+    const rnd = prng.random();
+    const c_dim: c_int = 10240; // hc=4 * hidden=2560 (Qwen4 Flash-Next)
+    const k_dim: c_int = 4;
+    const dilation: c_int = 3;
+
+    const randBf = struct {
+        fn make(r: std.Random, shape: []const c_int, stream: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 4.0;
+            const f = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var bf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, f, .bfloat16, stream));
+            return bf;
+        }
+    }.make;
+
+    const w = try randBf(rnd, &.{ c_dim, k_dim, 1 }, s);
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_array_eval(w));
+
+    const rows_list = [_]c_int{ 1, 8, 32, 512, 2048 };
+    for (rows_list) |m| {
+        const t_in = (k_dim - 1) * dilation + m;
+        const cat = try randBf(rnd, &.{ 1, t_in, c_dim }, s);
+        defer _ = mlx.mlx_array_free(cat);
+        const gv = try randBf(rnd, &.{ 1, m, c_dim }, s);
+        defer _ = mlx.mlx_array_free(gv);
+        try mlx.check(mlx.mlx_array_eval(cat));
+        try mlx.check(mlx.mlx_array_eval(gv));
+
+        const reps: usize = if (m <= 32) 64 else 16;
+        {
+            const w0 = (try pleConvFused(s, cat, w, gv, k_dim, dilation, true)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(w0);
+            try mlx.check(mlx.mlx_array_eval(w0));
+        }
+        // Interleaved A/B/B/A timings (A = stock conv1d+silu+add, B = fused sushi_qwen4_ple_conv).
+        var a_ns: u64 = 0;
+        var b_ns: u64 = 0;
+        for ([_]u8{ 0, 1, 1, 0 }) |arm| {
+            const t0 = @import("../io_util.zig").Stopwatch.init(io);
+            for (0..reps) |_| {
+                if (arm == 0) {
+                    var c0 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(c0);
+                    try mlx.check(mlx.mlx_conv1d(&c0, cat, w, 1, 0, dilation, c_dim, s));
+                    var sig = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sig);
+                    try mlx.check(mlx.mlx_sigmoid(&sig, c0, s));
+                    var act = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(act);
+                    try mlx.check(mlx.mlx_multiply(&act, c0, sig, s));
+                    var out = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_add(&out, gv, act, s));
+                    try mlx.check(mlx.mlx_array_eval(out));
+                } else {
+                    const out = (try pleConvFused(s, cat, w, gv, k_dim, dilation, true)) orelse return error.TestUnexpectedResult;
+                    defer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_array_eval(out));
+                }
+            }
+            const dt = t0.read();
+            if (arm == 0) a_ns += dt else b_ns += dt;
+        }
+        const a_us = @as(f64, @floatFromInt(a_ns)) / @as(f64, @floatFromInt(2 * reps)) / 1000.0;
+        const b_us = @as(f64, @floatFromInt(b_ns)) / @as(f64, @floatFromInt(2 * reps)) / 1000.0;
+        @import("../log.zig").info("[qwen4-ubench] ple_conv m={d:4} stock={d:7.2}us fused={d:7.2}us speedup={d:5.2}x\n", .{ m, a_us, b_us, a_us / @max(b_us, 0.001) });
+    }
 }

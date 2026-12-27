@@ -15,6 +15,7 @@ const kv_cache = @import("kv_cache.zig");
 const model_handle = @import("model_handle.zig");
 pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
+pub const MacroCapture = model_handle.MacroCapture;
 const mlx_util = @import("tensor_util.zig");
 pub const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix_aux.zig");

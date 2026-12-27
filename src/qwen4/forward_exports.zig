@@ -17,6 +17,7 @@ const fwd_call = @import("qwen4_forward_call.zig");
 const policy_exports = @import("forward_host_policy_exports.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_macro = @import("qwen4_macro.zig");
 const qwen4_mtp = @import("qwen4_mtp.zig");
 const qwen4_mtp_batch = @import("qwen4_mtp_batch.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
@@ -48,6 +49,12 @@ pub const fns = struct {
     }
     pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, rows: []const *model_handle.PrefilledRow) anyerror!void {
         return qwen4_forward.forwardQwen4PrefillRows(self, token_rows, ctxs, rows);
+    }
+    pub fn macroPrefillChunkMax(self: *const Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
+        return qwen4_macro.chunkMaxFor(self, ctx, base_step);
+    }
+    pub fn forwardMacroPrefill(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) anyerror!void {
+        return qwen4_macro.forward(self, ctx, ids);
     }
     pub fn forwardQwen4VerifyRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array, out_last: []mlx.mlx_array, out_all: []mlx.mlx_array) anyerror!void {
         return qwen4_forward.forwardQwen4VerifyRows(self, token_rows, ctxs, out_logits, out_last, out_all);

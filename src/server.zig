@@ -24,6 +24,7 @@ const host_http_call = @import("host_http_call.zig");
 const server_api_infer_call = @import("server_api_infer_call.zig");
 const server_api_admin_call = @import("server_api_admin_call.zig");
 const server_api_types = @import("server_api_types.zig");
+const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
@@ -200,6 +201,18 @@ pub fn serverServices() services_mod.Services {
         },
         .shutdown_flag = &runtime_state.shared().shutdown_requested,
     };
+}
+
+fn startupMtpLogLine(config: *const model_mod.ModelConfig, mtp_flag: ?bool, default_force_mtp: bool) ?[]const u8 {
+    if (arch_flags.mtpOffLine(config)) |line| return line;
+    const choice = model_settings.MtpChoice.resolve(mtp_flag, config.overrides.mtp, model_settings.default_mtp);
+    if (!config.expert_resident and load_settings.mtpDefaultOffUnderStreaming(choice, config.expert_streaming, config.stream_mtp_head)) {
+        return "MTP: off under expert streaming (--mtp keeps the head resident)";
+    }
+    if (default_force_mtp) {
+        return "MTP: forced ON for MoE targets (--mtp; default for new requests)";
+    }
+    return null;
 }
 
 pub fn serve(
@@ -382,7 +395,11 @@ pub fn serve(
             log.info("Prefix cache: SSD ONLY (RAM retention off)\n", .{});
         } else if (bills_policy.resolvedPrefixCacheMemFor(config) > 0) {
             const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMemFor(config))) / (1024.0 * 1024.0);
-            log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            if (arch_config.decouplesLruSeats(config) and config.max_concurrent > 1 and !@import("tp_types.zig").on()) {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, LRU byte-budgeted seats decoupled from max_concurrent={d})\n", .{ cap_mb, config.max_concurrent });
+            } else {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            }
         } else {
             log.info("Hot prefix cache: ENABLED (mem-cap=unlimited, {d} conversations = max_concurrent)\n", .{config.max_concurrent});
         }
@@ -452,12 +469,8 @@ pub fn serve(
     }
     var default_max_tokens_buf: [request_parse.MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("default max_tokens for omitted requests: {s}\n", .{request_policy.describeMaxTokens(&default_max_tokens_buf, request_policy.filledMaxTokens(config), request_policy.maxTokensOrigin(null, request_policy.launchMaxTokensDefault(), config.defaultMaxTokens()))});
-    if (arch_flags.mtpOffLine(config)) |line| {
+    if (startupMtpLogLine(config, load_params.mtp, runtime_state.shared().server_config.default_force_mtp)) |line| {
         log.info("{s}\n", .{line});
-    } else if (config.expert_streaming and !config.stream_mtp_head) {
-        log.info("MTP: off under expert streaming (--mtp keeps the head resident)\n", .{});
-    } else if (runtime_state.shared().server_config.default_force_mtp) {
-        log.info("MTP: forced ON for MoE targets (--mtp; default for new requests)\n", .{});
     }
     const launch_use = arch_flags.LaunchFlagUse{ .qwen_gdn_16 = !model_mod.shared().qwen_gdn_f32, .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().* };
     var boot_lines: [arch_flags.max_options]?[]const u8 = undefined;
@@ -3523,4 +3536,44 @@ test "POST /v1/models/delete: validates request, enforces origin/HF/root guards 
         try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
         try t.expect(reg.peek("ByPathPack") == null);
     }
+}
+
+test "server: startupMtpLogLine suppresses streaming-off hint on resident loads and explicit --no-mtp" {
+    const t = std.testing;
+    // 1. SSD-streamed load with default MTP (mtp_flag=null) and head not kept -> logs streaming-off hint.
+    const streamed_default: model_mod.ModelConfig = .{
+        .expert_streaming = true,
+        .expert_resident = false,
+        .stream_mtp_head = false,
+    };
+    try t.expectEqualStrings(
+        "MTP: off under expert streaming (--mtp keeps the head resident)",
+        startupMtpLogLine(&streamed_default, null, false).?,
+    );
+
+    // 2. Resident load (e.g. Hy4.1-Flash 512/512) with --no-mtp -> must NOT log streaming-off hint.
+    const resident_no_mtp: model_mod.ModelConfig = .{
+        .expert_streaming = true,
+        .expert_resident = true,
+        .stream_mtp_head = false,
+    };
+    try t.expectEqual(@as(?[]const u8, null), startupMtpLogLine(&resident_no_mtp, false, false));
+    try t.expectEqual(@as(?[]const u8, null), startupMtpLogLine(&resident_no_mtp, null, false));
+
+    // 3. SSD-streamed load with explicit --no-mtp or model-settings mtp=false -> must NOT log streaming-off hint.
+    try t.expectEqual(@as(?[]const u8, null), startupMtpLogLine(&streamed_default, false, false));
+    var streamed_setting_off = streamed_default;
+    streamed_setting_off.overrides.mtp = false;
+    try t.expectEqual(@as(?[]const u8, null), startupMtpLogLine(&streamed_setting_off, null, false));
+
+    // 4. Explicit --mtp (default_force_mtp=true) with head kept -> logs forced-ON hint.
+    const streamed_forced_on: model_mod.ModelConfig = .{
+        .expert_streaming = true,
+        .expert_resident = false,
+        .stream_mtp_head = true,
+    };
+    try t.expectEqualStrings(
+        "MTP: forced ON for MoE targets (--mtp; default for new requests)",
+        startupMtpLogLine(&streamed_forced_on, true, true).?,
+    );
 }

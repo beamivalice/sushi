@@ -7,6 +7,7 @@
 const std = @import("std");
 const api = @import("../tensor/api.zig");
 const model_weights = @import("../model_weights.zig");
+const owned_weights = @import("../owned_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const engram_mod = @import("../engram_types.zig");
 const trunk_stq = @import("../trunk_stq.zig");
@@ -94,6 +95,92 @@ pub fn lin(ctx: LoadCtx, w: *const model_weights.Weights, comptime fmt: []const 
     return linByName(ctx, w, try std.fmt.bufPrint(&buf, fmt, args));
 }
 
+fn linSliced(ctx: LoadCtx, w: *model_weights.Weights, axis: trunk_stq.SliceAxis, lo: usize, hi: usize, comptime fmt: []const u8, args: anytype) !fwd.Lin {
+    var buf: [160]u8 = undefined;
+    const base = try std.fmt.bufPrint(&buf, fmt, args);
+    if (try hy4_stq.loadSliced(w, base, ctx.quant.trunk, axis, lo, hi, ctx.stq_owned, ctx.gpa, ctx.s)) |b| {
+        trunk_stq.drop(w, base);
+        return .{ .w = none, .stq = b };
+    }
+    var wb: [168]u8 = undefined;
+    const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+    const full = try getByName(w, wname);
+    const sl = try keepStq(ctx, try owned_weights.sliceOwned(full, if (axis == .rows) 0 else 1, lo, hi, ctx.s));
+    w.drop(wname);
+    return fwd.Lin.dense(sl);
+}
+
+fn slice1d(ctx: LoadCtx, w: *model_weights.Weights, lo: usize, hi: usize, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    const full = try getByName(w, name);
+    const sl = try keepStq(ctx, try owned_weights.sliceOwned(full, 0, lo, hi, ctx.s));
+    w.drop(name);
+    return sl;
+}
+
+fn sliceAxis0(ctx: LoadCtx, w: *model_weights.Weights, lo: usize, hi: usize, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    const name = try std.fmt.bufPrint(&buf, fmt, args);
+    const full = try getByName(w, name);
+    const sl = try keepStq(ctx, try owned_weights.sliceOwned(full, 0, lo, hi, ctx.s));
+    w.drop(name);
+    return sl;
+}
+
+fn denseOfSlicedRows(ctx: LoadCtx, w: *model_weights.Weights, lo: usize, hi: usize, comptime fmt: []const u8, args: anytype) !Arr {
+    var buf: [160]u8 = undefined;
+    const base = try std.fmt.bufPrint(&buf, fmt, args);
+    if (lo % 128 == 0 and hi % 128 == 0) {
+        var views: std.ArrayList(Arr) = .empty;
+        defer {
+            for (views.items) |v| api.free(v);
+            views.deinit(ctx.gpa);
+        }
+        if (try hy4_stq.loadSliced(w, base, ctx.quant.trunk, .rows, lo, hi, &views, ctx.gpa, ctx.s)) |b| {
+            const in_dim: usize = @intCast(b.inDim());
+            if (ctx.decode_eye.* == null or ctx.decode_eye_dim.* != in_dim) {
+                if (ctx.decode_eye.*) |old| api.free(old);
+                ctx.decode_eye.* = null;
+                ctx.decode_eye_dim.* = 0;
+                ctx.decode_eye.* = try hy4_stq.makeIdentityBf16(ctx.gpa, ctx.s, in_dim);
+                ctx.decode_eye_dim.* = in_dim;
+            }
+            const dense = try keepStq(ctx, try hy4_stq.decodeDenseWithEye(ctx.s, b, ctx.decode_eye.*.?));
+            ctx.stq_decoded_bytes.* += api.size(dense) * api.itemsize(dense);
+            trunk_stq.drop(w, base);
+            return dense;
+        }
+    }
+    var views: std.ArrayList(Arr) = .empty;
+    defer {
+        for (views.items) |v| api.free(v);
+        views.deinit(ctx.gpa);
+    }
+    if (try hy4_stq.load(w, base, ctx.quant.trunk, &views, ctx.gpa, ctx.s)) |b| {
+        const in_dim: usize = @intCast(b.inDim());
+        if (ctx.decode_eye.* == null or ctx.decode_eye_dim.* != in_dim) {
+            if (ctx.decode_eye.*) |old| api.free(old);
+            ctx.decode_eye.* = null;
+            ctx.decode_eye_dim.* = 0;
+            ctx.decode_eye.* = try hy4_stq.makeIdentityBf16(ctx.gpa, ctx.s, in_dim);
+            ctx.decode_eye_dim.* = in_dim;
+        }
+        const full = try hy4_stq.decodeDenseWithEye(ctx.s, b, ctx.decode_eye.*.?);
+        defer api.free(full);
+        const sl = try keepStq(ctx, try owned_weights.sliceOwned(full, 0, lo, hi, ctx.s));
+        ctx.stq_decoded_bytes.* += api.size(sl) * api.itemsize(sl);
+        trunk_stq.drop(w, base);
+        return sl;
+    }
+    var wb: [168]u8 = undefined;
+    const wname = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+    const full = try getByName(w, wname);
+    const sl = try keepStq(ctx, try owned_weights.sliceOwned(full, 0, lo, hi, ctx.s));
+    w.drop(wname);
+    return sl;
+}
+
 pub fn denseOfByName(ctx: LoadCtx, w: *model_weights.Weights, base: []const u8) !Arr {
     var views: std.ArrayList(Arr) = .empty;
     defer {
@@ -150,21 +237,40 @@ pub fn resolveLayer(ctx: LoadCtx, w: *model_weights.Weights, l: usize) !Layer {
     const c = ctx.config;
     const sparse = c.kinds[l] == .sparse;
     const p = "model.layers.{d}.self_attn.";
+    const qk_dim: usize = c.qkDim();
+    const kv_b_head: usize = c.nope_dim + c.v_dim;
+    const v_dim: usize = c.v_dim;
+    const local_heads: u32 = if (ctx.tp_shard) |sh| sh.localHeads(sparse) else c.heads(l);
     var layer: Layer = .{
         .attn = .{
             .q_a = try lin(ctx, w, p ++ "q_a_proj", .{l}),
             .q_a_norm = try get(w, p ++ "q_a_layernorm.weight", .{l}),
-            .q_b = try lin(ctx, w, p ++ "q_b_proj", .{l}),
+            .q_b = if (ctx.tp_shard) |sh|
+                try linSliced(ctx, w, .rows, sh.headsLo(sparse) * qk_dim, sh.headsHi(sparse) * qk_dim, p ++ "q_b_proj", .{l})
+            else
+                try lin(ctx, w, p ++ "q_b_proj", .{l}),
             .kv_a = try lin(ctx, w, p ++ "kv_a_proj_with_mqa", .{l}),
             .kv_a_norm = try get(w, p ++ "kv_a_layernorm.weight", .{l}),
-            .kv_b = try denseOf(ctx, w, p ++ "kv_b_proj", .{l}),
-            .gate = try lin(ctx, w, p ++ "linear_gate", .{l}),
-            .o = try lin(ctx, w, p ++ "o_proj", .{l}),
+            .kv_b = if (ctx.tp_shard) |sh|
+                try denseOfSlicedRows(ctx, w, sh.headsLo(sparse) * kv_b_head, sh.headsHi(sparse) * kv_b_head, p ++ "kv_b_proj", .{l})
+            else
+                try denseOf(ctx, w, p ++ "kv_b_proj", .{l}),
+            .gate = if (ctx.tp_shard) |sh|
+                try linSliced(ctx, w, .rows, sh.headsLo(sparse) * v_dim, sh.headsHi(sparse) * v_dim, p ++ "linear_gate", .{l})
+            else
+                try lin(ctx, w, p ++ "linear_gate", .{l}),
+            .o = if (ctx.tp_shard) |sh|
+                try linSliced(ctx, w, .cols, sh.headsLo(sparse) * v_dim, sh.headsHi(sparse) * v_dim, p ++ "o_proj", .{l})
+            else
+                try lin(ctx, w, p ++ "o_proj", .{l}),
             .post_norm = try get(w, p ++ "post_proj_norm.weight", .{l}),
-            .sinks = try get(w, p ++ "learnable_sink_param", .{l}),
+            .sinks = if (ctx.tp_shard) |sh|
+                try slice1d(ctx, w, sh.headsLo(sparse), sh.headsHi(sparse), p ++ "learnable_sink_param", .{l})
+            else
+                try get(w, p ++ "learnable_sink_param", .{l}),
         },
         .geometry = .{
-            .heads = @intCast(c.heads(l)),
+            .heads = @intCast(local_heads),
             .nope = @intCast(c.nope_dim),
             .rope = @intCast(c.rope_dim),
             .v = @intCast(c.v_dim),
@@ -195,21 +301,44 @@ pub fn resolveLayer(ctx: LoadCtx, w: *model_weights.Weights, l: usize) !Layer {
     }
     const mp = "model.layers.{d}.mlp.";
     layer.ffn = if (l < c.dense_layers) .{ .dense = .{
-        .sw = .{ .gate = try lin(ctx, w, mp ++ "gate_proj", .{l}), .up = try lin(ctx, w, mp ++ "up_proj", .{l}), .down = try lin(ctx, w, mp ++ "down_proj", .{l}) },
+        .sw = if (ctx.tp_shard) |sh| .{
+            .gate = try linSliced(ctx, w, .rows, @as(usize, sh.dense_grain_lo) * 128, @as(usize, sh.dense_grain_hi) * 128, mp ++ "gate_proj", .{l}),
+            .up = try linSliced(ctx, w, .rows, @as(usize, sh.dense_grain_lo) * 128, @as(usize, sh.dense_grain_hi) * 128, mp ++ "up_proj", .{l}),
+            .down = try linSliced(ctx, w, .cols, @as(usize, sh.dense_grain_lo) * 128, @as(usize, sh.dense_grain_hi) * 128, mp ++ "down_proj", .{l}),
+        } else .{
+            .gate = try lin(ctx, w, mp ++ "gate_proj", .{l}),
+            .up = try lin(ctx, w, mp ++ "up_proj", .{l}),
+            .down = try lin(ctx, w, mp ++ "down_proj", .{l}),
+        },
         .post_norm = try get(w, mp ++ "post_fc2_norm.weight", .{l}),
     } } else .{
         .moe = .{
             .router = .{ .weight = try get(w, mp ++ "gate.weight", .{l}), .bias = try get(w, mp ++ "gate.e_score_correction_bias", .{l}) },
-            .gate_up = if (ctx.streamed or ctx.quant.expert != null) none else try get(w, mp ++ "experts.gate_up_proj", .{l}),
-            .down = if (ctx.streamed or ctx.quant.expert != null) none else try get(w, mp ++ "experts.down_proj", .{l}),
+            .gate_up = if (ctx.streamed or ctx.quant.expert != null) none else if (ctx.tp_shard) |sh|
+                try sliceAxis0(ctx, w, sh.expert_lo, sh.expert_hi, mp ++ "experts.gate_up_proj", .{l})
+            else
+                try get(w, mp ++ "experts.gate_up_proj", .{l}),
+            .down = if (ctx.streamed or ctx.quant.expert != null) none else if (ctx.tp_shard) |sh|
+                try sliceAxis0(ctx, w, sh.expert_lo, sh.expert_hi, mp ++ "experts.down_proj", .{l})
+            else
+                try get(w, mp ++ "experts.down_proj", .{l}),
             .lat_down = try lin(ctx, w, mp ++ "routed_expert_down_proj", .{l}),
             .lat_up = try lin(ctx, w, mp ++ "routed_expert_up_proj", .{l}),
-            .shared = .{ .gate = try lin(ctx, w, mp ++ "shared_experts.gate_proj", .{l}), .up = try lin(ctx, w, mp ++ "shared_experts.up_proj", .{l}), .down = try lin(ctx, w, mp ++ "shared_experts.down_proj", .{l}) },
+            .shared = if (ctx.tp_shard) |sh| .{
+                .gate = try linSliced(ctx, w, .rows, @as(usize, sh.moe_grain_lo) * 128, @as(usize, sh.moe_grain_hi) * 128, mp ++ "shared_experts.gate_proj", .{l}),
+                .up = try linSliced(ctx, w, .rows, @as(usize, sh.moe_grain_lo) * 128, @as(usize, sh.moe_grain_hi) * 128, mp ++ "shared_experts.up_proj", .{l}),
+                .down = try linSliced(ctx, w, .cols, @as(usize, sh.moe_grain_lo) * 128, @as(usize, sh.moe_grain_hi) * 128, mp ++ "shared_experts.down_proj", .{l}),
+            } else .{
+                .gate = try lin(ctx, w, mp ++ "shared_experts.gate_proj", .{l}),
+                .up = try lin(ctx, w, mp ++ "shared_experts.up_proj", .{l}),
+                .down = try lin(ctx, w, mp ++ "shared_experts.down_proj", .{l}),
+            },
             .combine = try get(w, mp ++ "combine_output_norm.weight", .{l}),
         },
     };
     if (l >= c.dense_layers and ctx.quant.expert != null and !ctx.streamed) {
-        ctx.stq_experts[l] = try hy4_stq.loadExperts(w, l, ctx.s, ctx.gpa) orelse {
+        const exp_range: ?owned_weights.ExpertRange = if (ctx.tp_shard) |sh| .{ .lo = sh.expert_lo, .hi = sh.expert_hi } else null;
+        ctx.stq_experts[l] = try hy4_stq.loadExpertsRange(w, l, ctx.s, ctx.gpa, exp_range) orelse {
             std.log.err("hy_v4_flash: the pack stamps expert_quant and layer {d} has no expert group", .{l});
             return error.Hy4ExpertLayout;
         };
@@ -352,4 +481,99 @@ pub fn initPrefetchBias(
 
 pub fn freePrefetchBias(gpa: std.mem.Allocator, router_bias_host: *[max_layers]?[]f32) void {
     @import("../expert_stream_types.zig").freePrefetchBiases(gpa, router_bias_host);
+}
+
+fn disownStq(owned: *std.ArrayList(Arr), a: Arr) void {
+    for (owned.items, 0..) |held, i| if (held.ctx == a.ctx) {
+        api.free(owned.swapRemove(i));
+        return;
+    };
+}
+
+/// Stacks two one-bank STQ linears `(a, b)` sharing input width, rate, and codebook into an owned
+/// `trellis.trunk.Shared` bank (`owned_weights.stack` into `MappedRegion`s when `>= importFloor`,
+/// falling back to GPU concat only for small scale vectors), replaces `a.stq`/`b.stq` with slices
+/// of the stacked bank in `stq_owned`, and drops both source banks from `w` (`trunk_stq.drop`) so
+/// transient source pages unmap immediately with zero duplication.
+pub fn fuseStqPair(
+    gpa: std.mem.Allocator,
+    s: api.Stream,
+    stq_owned: *std.ArrayList(Arr),
+    w: *model_weights.Weights,
+    a: *fwd.Lin,
+    b: *fwd.Lin,
+    base_a: []const u8,
+    base_b: []const u8,
+    min_rows_cap: c_int,
+) !?trellis.trunk.Shared {
+    if (!api.streamIsGpu(s)) return null;
+    const ga = a.stq orelse return null;
+    const ub = b.stq orelse return null;
+    if (!std.meta.eql(ga.dec, ub.dec)) return null;
+    if (trellis.project_rows.rowsMax(.{ .exact = true, .wide = true }) < min_rows_cap) return null;
+    if (!trellis.trunk.isStq(ga.w) or !trellis.trunk.isStq(ub.w)) return null;
+    const t0_sh = api.getShape(ga.w);
+    const t1_sh = api.getShape(ub.w);
+    if (t0_sh.len != 4 or t1_sh.len != 4) return null;
+    const t0: [4]c_int = t0_sh[0..4].*;
+    const t1: [4]c_int = t1_sh[0..4].*;
+    if (t0[0] != 1 or t1[0] != 1 or t1[1] != t0[1] or t1[3] != t0[3]) return null;
+    if (@rem(t0[2] * 16, 128) != 0 or @rem(t1[2] * 16, 128) != 0) return null;
+
+    const cols = [trellis.linear.SHARED_MAX + 1]c_int{ 0, t0[2] * 16, (t0[2] + t1[2]) * 16, 0, 0 };
+    const bounds = [3]c_int{ cols[1], cols[2], cols[2] };
+    const parts = [3][2]Arr{
+        .{ ga.w, ub.w },
+        .{ ga.suh, ub.suh },
+        .{ ga.svh, ub.svh },
+    };
+    const kinds = [3]owned_weights.StackKind{ .trellis, .rows, .cols };
+    const axes = [3]c_int{ 2, 0, 1 };
+
+    const wide = api.engine.widePhase();
+    defer wide.end();
+
+    var cat: [3]Arr = @splat(none);
+    var made: usize = 0;
+    errdefer for (cat[0..made]) |arr| api.free(arr);
+    for (0..3) |k| {
+        if (try owned_weights.stack(&parts[k], kinds[k])) |stacked| {
+            cat[k] = stacked;
+            made += 1;
+            continue;
+        }
+        cat[k] = try api.concat(&parts[k], axes[k]);
+        made += 1;
+        try api.eval(cat[k]);
+    }
+
+    const geo = try trellis.linear.Geo.get(cat[0], bounds, .{ .exact = true });
+    var views: [2]trellis.trunk.Triple = undefined;
+    var viewed: usize = 0;
+    errdefer for (views[0..viewed]) |v| for ([_]Arr{ v.w, v.s, v.b }) |arr| if (arr.ctx != null) api.free(arr);
+    const in = t0[1] * 16;
+    for (0..2) |i| {
+        const c0 = cols[i];
+        const c1 = cols[i + 1];
+        views[i] = .{ .w = none, .s = none, .b = none };
+        viewed += 1;
+        views[i].w = try api.slice(cat[0], &.{ 0, 0, @divExact(c0, 16), 0 }, &.{ 1, t0[1], @divExact(c1, 16), t0[3] }, &.{ 1, 1, 1, 1 });
+        views[i].s = try api.slice(cat[1], &.{ @intCast(i), 0 }, &.{ @intCast(i + 1), in }, &.{ 1, 1 });
+        views[i].b = try api.slice(cat[2], &.{ 0, c0 }, &.{ 1, c1 }, &.{ 1, 1 });
+    }
+
+    try stq_owned.ensureUnusedCapacity(gpa, 9);
+    for ([_]Arr{ ga.w, ga.suh, ga.svh, ub.w, ub.suh, ub.svh }) |old| disownStq(stq_owned, old);
+    stq_owned.appendSliceAssumeCapacity(&.{ views[0].w, views[0].s, views[0].b, views[1].w, views[1].s, views[1].b });
+    stq_owned.appendSliceAssumeCapacity(&cat);
+    a.stq = .{ .w = views[0].w, .suh = views[0].s, .svh = views[0].b, .dec = ga.dec };
+    b.stq = .{ .w = views[1].w, .suh = views[1].s, .svh = views[1].b, .dec = ub.dec };
+    trunk_stq.drop(w, base_a);
+    trunk_stq.drop(w, base_b);
+    return .{
+        .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] },
+        .cols = cols,
+        .count = 2,
+        .geo = geo,
+    };
 }

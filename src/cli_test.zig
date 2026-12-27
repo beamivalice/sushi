@@ -2454,3 +2454,640 @@ test "format corpus: one-shot thinking reaches served templates and effort budge
         }
     }
 }
+
+test "issue #1601: classifyHfStatus and sushi list catalogRow/writeCatalog distinguish token_rejected vs not_found" {
+    // (a) Expired token 401 -> anonymous 200 succeeds on public repo.
+    try testing.expectEqual(cli.HfStatus.ok, cli.classifyHfStatus(true, 401, 200));
+    // (b) Expired token 401 -> anonymous 401/403/404 surfaces token_rejected (never not_found).
+    try testing.expectEqual(cli.HfStatus.token_rejected, cli.classifyHfStatus(true, 401, 401));
+    try testing.expectEqual(cli.HfStatus.token_rejected, cli.classifyHfStatus(true, 401, 403));
+    try testing.expectEqual(cli.HfStatus.token_rejected, cli.classifyHfStatus(true, 401, 404));
+    // (b2) Expired token 401 -> anonymous transient failure stays failed.
+    try testing.expectEqual(cli.HfStatus.failed, cli.classifyHfStatus(true, 401, 503));
+    try testing.expectEqual(cli.HfStatus.failed, cli.classifyHfStatus(true, 401, null));
+    // (c) No token + 404 still reports not_found ("not yet published").
+    try testing.expectEqual(cli.HfStatus.not_found, cli.classifyHfStatus(false, 404, null));
+    try testing.expectEqual(cli.HfStatus.not_found, cli.classifyHfStatus(false, 401, null));
+    try testing.expectEqual(cli.HfStatus.ok, cli.classifyHfStatus(false, 200, null));
+    try testing.expectEqual(cli.HfStatus.failed, cli.classifyHfStatus(false, 502, null));
+
+    // (d) `sushi list` formatting: token_rejected renders "(HTTP 401: token rejected)", never "(not yet published)".
+    const a_pub: cli.Alias = .{ .name = "demo", .tag = "pub", .repo = "beamster/Pub", .tier_gb = 16 };
+    const a_priv: cli.Alias = .{ .name = "demo", .tag = "priv", .repo = "beamster/Priv", .tier_gb = 16 };
+    const a_miss: cli.Alias = .{ .name = "demo", .tag = "miss", .repo = "beamster/Miss", .tier_gb = 16 };
+    const rows = [_]CatalogRow{
+        catalogRow(a_pub, .{ .size = 2 << 30 }, false),
+        catalogRow(a_priv, .token_rejected, false),
+        catalogRow(a_miss, .not_found, false),
+    };
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeCatalog(&w, 64, &rows);
+    const out = w.buffered();
+    var saw_pub = false;
+    var saw_priv = false;
+    var saw_miss = false;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "demo:pub")) {
+            saw_pub = true;
+            try testing.expect(std.mem.indexOf(u8, line, "not yet published") == null);
+            try testing.expect(std.mem.indexOf(u8, line, "token rejected") == null);
+        } else if (std.mem.startsWith(u8, line, "demo:priv")) {
+            saw_priv = true;
+            try testing.expect(std.mem.indexOf(u8, line, "(HTTP 401: token rejected)") != null);
+            try testing.expect(std.mem.indexOf(u8, line, "(not yet published)") == null);
+        } else if (std.mem.startsWith(u8, line, "demo:miss")) {
+            saw_miss = true;
+            try testing.expect(std.mem.indexOf(u8, line, "(not yet published)") != null);
+            try testing.expect(std.mem.indexOf(u8, line, "token rejected") == null);
+        }
+    }
+    try testing.expect(saw_pub and saw_priv and saw_miss);
+}
+
+test "issue #1601: expired HF_TOKEN retries anonymously for public pull/list, surfaces HTTP 401 for private, preserves 404 without token" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(srv.fd);
+
+    const endpoint = try std.fmt.allocPrintSentinel(a, "http://127.0.0.1:{d}", .{srv.port}, 0);
+    defer a.free(endpoint);
+    const prev_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_tok_path: ?[:0]u8 = if (std.c.getenv("HF_TOKEN_PATH")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_hf_home: ?[:0]u8 = if (std.c.getenv("HF_HOME")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (prev_ep) |z| {
+            _ = setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_HF_ENDPOINT");
+        if (prev_tok) |z| {
+            _ = setenv("HF_TOKEN", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN");
+        if (prev_tok_path) |z| {
+            _ = setenv("HF_TOKEN_PATH", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN_PATH");
+        if (prev_hf_home) |z| {
+            _ = setenv("HF_HOME", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_HOME");
+        hooks.resetHfTokenWarned();
+    }
+    _ = setenv("SUSHI_HF_ENDPOINT", endpoint.ptr, 1);
+
+    const AuthStub = struct {
+        fd: c_int,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        auth_401_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        anon_pub_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn run(self: *@This()) void {
+            const unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const tree_body = "[{\"type\":\"file\",\"path\":\"config.json\",\"size\":2},{\"type\":\"file\",\"path\":\"model.safetensors\",\"size\":5}]";
+            var tree_buf: [512]u8 = undefined;
+            const tree_resp = std.fmt.bufPrint(
+                &tree_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ tree_body.len, tree_body },
+            ) catch return;
+            const cfg_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            const w_resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345";
+            const blobs_body = "{\"siblings\":[{\"rfilename\":\"config.json\",\"size\":2},{\"rfilename\":\"model.safetensors\",\"size\":5}]}";
+            var blobs_buf: [512]u8 = undefined;
+            const blobs_resp = std.fmt.bufPrint(
+                &blobs_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ blobs_body.len, blobs_body },
+            ) catch return;
+            const meta_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"sha\":\"commit1601\"}";
+
+            while (!self.stop.load(.acquire)) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) break;
+                defer _ = std.c.close(c);
+                var req_buf: [2048]u8 = undefined;
+                const n = std.c.read(c, &req_buf, req_buf.len);
+                if (n <= 0) continue;
+                const req = req_buf[0..@intCast(n)];
+                const has_expired_tok = std.mem.indexOf(u8, req, "Bearer expired-tok") != null;
+                const is_dl_only_401 = std.mem.indexOf(u8, req, "beamster/DlOnly401") != null;
+                const resp: []const u8 = if (has_expired_tok and (!is_dl_only_401 or std.mem.indexOf(u8, req, "/resolve/main/") != null)) blk: {
+                    _ = self.auth_401_hits.fetchAdd(1, .monotonic);
+                    break :blk unauth;
+                } else if (std.mem.indexOf(u8, req, "beamster/PubRepo") != null or is_dl_only_401) blk: {
+                    _ = self.anon_pub_hits.fetchAdd(1, .monotonic);
+                    if (std.mem.indexOf(u8, req, "/tree/main") != null) break :blk tree_resp;
+                    if (std.mem.indexOf(u8, req, "/resolve/main/config.json") != null) break :blk cfg_resp;
+                    if (std.mem.indexOf(u8, req, "/resolve/main/model.safetensors") != null) break :blk w_resp;
+                    if (std.mem.indexOf(u8, req, "blobs=true") != null) break :blk blobs_resp;
+                    if (std.mem.indexOf(u8, req, "/api/models/beamster/") != null) break :blk meta_resp;
+                    break :blk not_found;
+                } else if (std.mem.indexOf(u8, req, "beamster/PrivRepo") != null)
+                    forbidden
+                else
+                    not_found;
+                var off: usize = 0;
+                while (off < resp.len) {
+                    const w = std.c.write(c, resp[off..].ptr, resp.len - off);
+                    if (w <= 0) break;
+                    off += @intCast(w);
+                }
+            }
+        }
+    };
+
+    var stub: AuthStub = .{ .fd = srv.fd };
+    const th = try std.Thread.spawn(.{}, AuthStub.run, .{&stub});
+    defer {
+        stub.stop.store(true, .release);
+        var addr: std.posix.sockaddr.in = .{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, srv.port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        const wake = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            _ = std.c.connect(wake, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        th.join();
+    }
+
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        lines: std.ArrayList(u8) = .empty,
+
+        fn report(raw: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.lines.appendSlice(self.alloc, line) catch {};
+            self.lines.append(self.alloc, '\n') catch {};
+        }
+        fn event(_: *anyopaque, _: cli.PullEvent) bool {
+            return true;
+        }
+        fn reset(self: *@This()) void {
+            self.lines.clearRetainingCapacity();
+        }
+        fn deinit(self: *@This()) void {
+            self.lines.deinit(self.alloc);
+        }
+    };
+
+    var cap: Capture = .{ .alloc = a };
+    defer cap.deinit();
+    const reporter: Reporter = .{ .impl = @ptrCast(&cap), .reportFn = &Capture.report, .eventFn = &Capture.event };
+
+    // Case A: Expired HF_TOKEN on public repo -> pullRepo retries anonymously, warns once, downloads all files.
+    hooks.resetHfTokenWarned();
+    _ = setenv("HF_TOKEN", "expired-tok", 1);
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try pullRepo(a, io, .{ .repo = "beamster/PubRepo" }, dest, reporter, false, 1);
+        const cfg_got = try tmp.dir.readFileAlloc(io, "config.json", a, .limited(64));
+        defer a.free(cfg_got);
+        const w_got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(64));
+        defer a.free(w_got);
+        try testing.expectEqualStrings("{}", cfg_got);
+        try testing.expectEqualStrings("12345", w_got);
+        try testing.expect(stub.auth_401_hits.load(.monotonic) >= 1);
+        try testing.expect(stub.anon_pub_hits.load(.monotonic) >= 3);
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_warning) != null);
+        // Warning emitted at most once.
+        try testing.expectEqual(
+            std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_warning),
+            std.mem.lastIndexOf(u8, cap.lines.items, cli.hf_token_rejected_warning),
+        );
+
+        // `sushi list` size lookup on public repo with expired token retries anonymously and sets anon_only.
+        var anon_only = false;
+        const size_out = hooks.fetchSizeForTest(a, io, "beamster/PubRepo", &anon_only, reporter);
+        try testing.expectEqual(FetchOutcome{ .size = 7 }, size_out);
+        try testing.expect(anon_only);
+    }
+
+    // Case A2: File-download endpoint itself returns 401 on expired token (even if tree returned 200) ->
+    // single-stream curlDownload retries anonymously and downloads all files cleanly.
+    cap.reset();
+    hooks.resetHfTokenWarned();
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try pullRepo(a, io, .{ .repo = "beamster/DlOnly401" }, dest, reporter, false, 1);
+        const w_got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(64));
+        defer a.free(w_got);
+        try testing.expectEqualStrings("12345", w_got);
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_warning) != null);
+    }
+
+    // Case B: Expired HF_TOKEN on private/gated repo (anonymous -> 403) -> surfaces HTTP 401 token-rejected error,
+    // NEVER misleading "not yet published".
+    cap.reset();
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try expectError(error.PullFailed, pullRepo(a, io, .{ .repo = "beamster/PrivRepo" }, dest, reporter, false, 1));
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_error) != null);
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, "not be published yet") == null);
+
+        var anon_only = false;
+        try testing.expectEqual(FetchOutcome.token_rejected, hooks.fetchSizeForTest(a, io, "beamster/PrivRepo", &anon_only, reporter));
+        try testing.expect(!anon_only);
+    }
+
+    // Case C: No token + missing repo (404) -> still reports "not be published yet" and `.not_found`.
+    cap.reset();
+    _ = unsetenv("HF_TOKEN");
+    {
+        var empty_home = testing.tmpDir(.{});
+        defer empty_home.cleanup();
+        const empty_root = try empty_home.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(empty_root);
+        const missing_tok = try std.fmt.allocPrintSentinel(a, "{s}/no-token", .{empty_root}, 0);
+        defer a.free(missing_tok);
+        _ = setenv("HF_TOKEN_PATH", missing_tok.ptr, 1);
+
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try expectError(error.PullFailed, pullRepo(a, io, .{ .repo = "beamster/UnpubRepo" }, dest, reporter, false, 1));
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, "it may not be published yet") != null);
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, "token was rejected") == null);
+
+        var anon_only = false;
+        try testing.expectEqual(FetchOutcome.not_found, hooks.fetchSizeForTest(a, io, "beamster/UnpubRepo", &anon_only, reporter));
+    }
+}
+
+test "issue #1601: curlGetWithAuth and curlGetPage do not double-free on 401 retry failure, handle 302->401, and strip Authorization on cross-origin redirect" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const origin_srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(origin_srv.fd);
+    const cdn_srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(cdn_srv.fd);
+
+    const prev_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (prev_tok) |z| {
+            _ = setenv("HF_TOKEN", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN");
+        hooks.resetHfTokenWarned();
+    }
+    _ = setenv("HF_TOKEN", "expired-tok", 1);
+
+    const CdnStub = struct {
+        fd: c_int,
+        stop: std.atomic.Value(bool) = .init(false),
+        hits: std.atomic.Value(u32) = .init(0),
+        saw_auth: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const ok = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ncdn";
+            while (!self.stop.load(.acquire)) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) break;
+                defer _ = std.c.close(c);
+                var req_buf: [2048]u8 = undefined;
+                const n = std.c.read(c, &req_buf, req_buf.len);
+                if (n <= 0) continue;
+                const req = req_buf[0..@intCast(n)];
+                _ = self.hits.fetchAdd(1, .monotonic);
+                if (std.mem.indexOf(u8, req, "Authorization:") != null or
+                    std.mem.indexOf(u8, req, "authorization:") != null or
+                    std.mem.indexOf(u8, req, "expired-tok") != null)
+                {
+                    self.saw_auth.store(true, .release);
+                }
+                _ = std.c.write(c, ok.ptr, ok.len);
+            }
+        }
+    };
+
+    const OriginStub = struct {
+        fd: c_int,
+        origin_port: u16,
+        cdn_port: u16,
+        stop: std.atomic.Value(bool) = .init(false),
+        origin_saw_auth_on_redir: std.atomic.Value(bool) = .init(false),
+        anon_retry_saw_auth: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var next_buf: [256]u8 = undefined;
+            const unauth_with_link = std.fmt.bufPrint(
+                &next_buf,
+                "HTTP/1.1 401 Unauthorized\r\nLink: <http://127.0.0.1:{d}/page2>; rel=\"next\"\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad-token",
+                .{self.origin_port},
+            ) catch return;
+            var redir_cdn_buf: [256]u8 = undefined;
+            const redir_cdn = std.fmt.bufPrint(
+                &redir_cdn_buf,
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                .{self.cdn_port},
+            ) catch return;
+            const bad_proto = "HTTP/1.1 302 Found\r\nLocation: unsupported://fail\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const redir_same = "HTTP/1.1 302 Found\r\nLocation: /same-401\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const ok_same = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+            while (!self.stop.load(.acquire)) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) break;
+                defer _ = std.c.close(c);
+                var req_buf: [2048]u8 = undefined;
+                const n = std.c.read(c, &req_buf, req_buf.len);
+                if (n <= 0) continue;
+                const req = req_buf[0..@intCast(n)];
+                const has_tok = std.mem.indexOf(u8, req, "Bearer expired-tok") != null;
+                const has_any_auth = std.mem.indexOf(u8, req, "Authorization:") != null or
+                    std.mem.indexOf(u8, req, "authorization:") != null;
+                const resp: []const u8 = if (std.mem.indexOf(u8, req, "GET /retry-fail ") != null)
+                    (if (has_tok) unauth_with_link else bad_proto)
+                else if (std.mem.indexOf(u8, req, "GET /redir-cdn ") != null) blk: {
+                    if (has_tok) self.origin_saw_auth_on_redir.store(true, .release);
+                    break :blk redir_cdn;
+                } else if (std.mem.indexOf(u8, req, "GET /redir-401 ") != null)
+                    redir_same
+                else if (std.mem.indexOf(u8, req, "GET /same-401 ") != null) blk: {
+                    if (has_tok) break :blk unauth_with_link;
+                    if (has_any_auth) self.anon_retry_saw_auth.store(true, .release);
+                    break :blk ok_same;
+                } else ok_same;
+                _ = std.c.write(c, resp.ptr, resp.len);
+            }
+        }
+    };
+
+    const wakePort = struct {
+        fn wake(port: u16) void {
+            var addr: std.posix.sockaddr.in = .{
+                .family = std.posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, 0x7f000001),
+                .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            };
+            const s = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+            if (s >= 0) {
+                _ = std.c.connect(s, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+                _ = std.c.close(s);
+            }
+        }
+    }.wake;
+
+    var cdn: CdnStub = .{ .fd = cdn_srv.fd };
+    const t_cdn = try std.Thread.spawn(.{}, CdnStub.run, .{&cdn});
+    defer {
+        cdn.stop.store(true, .release);
+        wakePort(cdn_srv.port);
+        t_cdn.join();
+    }
+    var origin: OriginStub = .{ .fd = origin_srv.fd, .origin_port = origin_srv.port, .cdn_port = cdn_srv.port };
+    const t_origin = try std.Thread.spawn(.{}, OriginStub.run, .{&origin});
+    defer {
+        origin.stop.store(true, .release);
+        wakePort(origin_srv.port);
+        t_origin.join();
+    }
+
+    var dummy: u8 = 0;
+    const quiet_rep: Reporter = .{
+        .impl = &dummy,
+        .reportFn = struct {
+            fn f(_: *anyopaque, _: []const u8) void {}
+        }.f,
+    };
+
+    // 1. Authenticated 401 -> anonymous curl failure MUST NOT double-free first.body / first.next_link.
+    const fail_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/retry-fail", .{origin_srv.port});
+    defer a.free(fail_url);
+    try expectError(error.FetchFailed, hooks.curlGetWithAuthForTest(a, io, fail_url, true, true, quiet_rep));
+    try expectError(error.FetchFailed, hooks.curlGetPageForTest(a, io, fail_url, true, quiet_rep));
+
+    // 2. Cross-origin (distinct port) redirect via curl -L -H @file MUST strip Authorization on CDN hop.
+    const cdn_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-cdn", .{origin_srv.port});
+    defer a.free(cdn_url);
+    const got_cdn = try hooks.curlGetWithAuthForTest(a, io, cdn_url, true, true, quiet_rep);
+    defer a.free(got_cdn.body);
+    try testing.expectEqualStrings("cdn", got_cdn.body);
+    try testing.expect(origin.origin_saw_auth_on_redir.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), cdn.hits.load(.monotonic));
+    try testing.expect(!cdn.saw_auth.load(.acquire));
+
+    // 3. Same-origin 302 -> 401 retries anonymously without sending any Authorization header.
+    const redir401_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/redir-401", .{origin_srv.port});
+    defer a.free(redir401_url);
+    const got_r401 = try hooks.curlGetWithAuthForTest(a, io, redir401_url, true, true, quiet_rep);
+    defer a.free(got_r401.body);
+    try testing.expectEqual(cli.HfStatus.ok, got_r401.kind);
+    try testing.expect(got_r401.anon_fallback);
+    try testing.expectEqualStrings("ok", got_r401.body);
+    try testing.expect(!origin.anon_retry_saw_auth.load(.acquire));
+}
+
+test "issue #1601: parallel ranged pull retries anonymously on HTTP 401 and surfaces HTTP 401 on private repo" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const srv = try bindLoopbackForReplTest();
+    defer _ = std.c.close(srv.fd);
+
+    const endpoint = try std.fmt.allocPrintSentinel(a, "http://127.0.0.1:{d}", .{srv.port}, 0);
+    defer a.free(endpoint);
+    const prev_ep: ?[:0]u8 = if (std.c.getenv("SUSHI_HF_ENDPOINT")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_tok: ?[:0]u8 = if (std.c.getenv("HF_TOKEN")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_min: ?[:0]u8 = if (std.c.getenv("SUSHI_PULL_PARALLEL_MIN_BYTES")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    const prev_chunk: ?[:0]u8 = if (std.c.getenv("SUSHI_PULL_CHUNK_BYTES")) |e| try a.dupeSentinel(u8, std.mem.span(e), 0) else null;
+    defer {
+        if (prev_ep) |z| {
+            _ = setenv("SUSHI_HF_ENDPOINT", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_HF_ENDPOINT");
+        if (prev_tok) |z| {
+            _ = setenv("HF_TOKEN", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("HF_TOKEN");
+        if (prev_min) |z| {
+            _ = setenv("SUSHI_PULL_PARALLEL_MIN_BYTES", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_PULL_PARALLEL_MIN_BYTES");
+        if (prev_chunk) |z| {
+            _ = setenv("SUSHI_PULL_CHUNK_BYTES", z.ptr, 1);
+            a.free(z);
+        } else _ = unsetenv("SUSHI_PULL_CHUNK_BYTES");
+        hooks.resetHfTokenWarned();
+    }
+    _ = setenv("SUSHI_HF_ENDPOINT", endpoint.ptr, 1);
+    _ = setenv("HF_TOKEN", "expired-tok", 1);
+    _ = setenv("SUSHI_PULL_PARALLEL_MIN_BYTES", "2", 1);
+    _ = setenv("SUSHI_PULL_CHUNK_BYTES", "2", 1);
+
+    const payload = "ABCDEFGH";
+    const RangeStub = struct {
+        fd: c_int,
+        stop: std.atomic.Value(bool) = .init(false),
+        auth_401_hits: std.atomic.Value(u32) = .init(0),
+        anon_206_hits: std.atomic.Value(u32) = .init(0),
+
+        fn parseRange(req: []const u8, total: usize) ?struct { s: usize, e: usize } {
+            const needle = "Range: bytes=";
+            const pos = std.mem.indexOf(u8, req, needle) orelse return null;
+            const rest = req[pos + needle.len ..];
+            const end_line = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
+            const val = rest[0..end_line];
+            const dash = std.mem.indexOfScalar(u8, val, '-') orelse return null;
+            const s = std.fmt.parseInt(usize, val[0..dash], 10) catch return null;
+            const e = std.fmt.parseInt(usize, val[dash + 1 ..], 10) catch return null;
+            if (s > e or e >= total) return null;
+            return .{ .s = s, .e = e };
+        }
+
+        fn run(self: *@This()) void {
+            const unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            const tree_body = "[{\"type\":\"file\",\"path\":\"model.safetensors\",\"size\":8}]";
+            var tree_buf: [256]u8 = undefined;
+            const tree_resp = std.fmt.bufPrint(
+                &tree_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ tree_body.len, tree_body },
+            ) catch return;
+            const meta_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"sha\":\"par1601ok\"}";
+
+            while (!self.stop.load(.acquire)) {
+                const c = std.c.accept(self.fd, null, null);
+                if (c < 0) break;
+                defer _ = std.c.close(c);
+                var req_buf: [2048]u8 = undefined;
+                const n = std.c.read(c, &req_buf, req_buf.len);
+                if (n <= 0) continue;
+                const req = req_buf[0..@intCast(n)];
+                const has_tok = std.mem.indexOf(u8, req, "Bearer expired-tok") != null;
+                if (std.mem.indexOf(u8, req, "/tree/main") != null) {
+                    _ = std.c.write(c, tree_resp.ptr, tree_resp.len);
+                    continue;
+                }
+                if (std.mem.indexOf(u8, req, "/api/models/beamster/") != null) {
+                    _ = std.c.write(c, meta_resp.ptr, meta_resp.len);
+                    continue;
+                }
+                if (has_tok) {
+                    _ = self.auth_401_hits.fetchAdd(1, .monotonic);
+                    _ = std.c.write(c, unauth.ptr, unauth.len);
+                    continue;
+                }
+                if (std.mem.indexOf(u8, req, "beamster/ParPriv") != null) {
+                    _ = std.c.write(c, forbidden.ptr, forbidden.len);
+                    continue;
+                }
+                if (parseRange(req, payload.len)) |r| {
+                    _ = self.anon_206_hits.fetchAdd(1, .monotonic);
+                    const slice = payload[r.s .. r.e + 1];
+                    var hbuf: [256]u8 = undefined;
+                    const resp = std.fmt.bufPrint(
+                        &hbuf,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                        .{ r.s, r.e, payload.len, slice.len, slice },
+                    ) catch continue;
+                    _ = std.c.write(c, resp.ptr, resp.len);
+                } else {
+                    _ = std.c.write(c, forbidden.ptr, forbidden.len);
+                }
+            }
+        }
+    };
+
+    var stub: RangeStub = .{ .fd = srv.fd };
+    const th = try std.Thread.spawn(.{}, RangeStub.run, .{&stub});
+    defer {
+        stub.stop.store(true, .release);
+        var addr: std.posix.sockaddr.in = .{
+            .family = std.posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, srv.port),
+            .addr = std.mem.nativeToBig(u32, 0x7f000001),
+            .zero = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        const wake = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            _ = std.c.connect(wake, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        th.join();
+    }
+
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        lines: std.ArrayList(u8) = .empty,
+        mu: std.c.pthread_mutex_t = .{},
+
+        fn report(raw: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            self.lines.appendSlice(self.alloc, line) catch {};
+            self.lines.append(self.alloc, '\n') catch {};
+        }
+        fn event(_: *anyopaque, _: cli.PullEvent) bool {
+            return true;
+        }
+        fn reset(self: *@This()) void {
+            self.lines.clearRetainingCapacity();
+        }
+        fn deinit(self: *@This()) void {
+            self.lines.deinit(self.alloc);
+        }
+    };
+
+    var cap: Capture = .{ .alloc = a };
+    defer cap.deinit();
+    const reporter: Reporter = .{ .impl = @ptrCast(&cap), .reportFn = &Capture.report, .eventFn = &Capture.event };
+
+    // 1. Public parallel pull: workers hit 401 on auth, retry anonymously with 206, assemble full file, warn once.
+    hooks.resetHfTokenWarned();
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try pullRepo(a, io, .{ .repo = "beamster/ParPub" }, dest, reporter, false, 2);
+        const got = try tmp.dir.readFileAlloc(io, "model.safetensors", a, .limited(64));
+        defer a.free(got);
+        try testing.expectEqualStrings(payload, got);
+        try testing.expect(stub.auth_401_hits.load(.monotonic) >= 1);
+        try testing.expect(stub.anon_206_hits.load(.monotonic) >= 4);
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_warning) != null);
+        try testing.expectEqual(
+            std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_warning),
+            std.mem.lastIndexOf(u8, cap.lines.items, cli.hf_token_rejected_warning),
+        );
+    }
+
+    // 2. Private parallel pull: workers hit 401 -> anon 403 -> TokenRejected error surfaced cleanly.
+    cap.reset();
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dest = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dest);
+
+        try expectError(error.PullFailed, pullRepo(a, io, .{ .repo = "beamster/ParPriv" }, dest, reporter, false, 2));
+        try testing.expect(std.mem.indexOf(u8, cap.lines.items, cli.hf_token_rejected_error) != null);
+    }
+}

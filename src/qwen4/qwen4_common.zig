@@ -61,6 +61,8 @@ pub var verify_fault_after_ple_row: ?usize = null;
 pub var qwen4_batched_ladder_engaged = false;
 /// One-shot `[batched-prefill]` engaged line for packed multi-prompt prefill (`forwardQwen4PrefillRows`).
 pub var qwen4_packed_prefill_logged: bool = false;
+/// One-shot `[qwen4-macro]` engaged line (`qwen4_macro.forward`).
+pub var qwen4_macro_logged: bool = false;
 
 /// Cross-unit shared Qwen4 trace, standin, env-cache, and verify-row counters (`qwen4_forward.o` <-> `qwen4_attn.o`).
 pub const SharedState = struct {

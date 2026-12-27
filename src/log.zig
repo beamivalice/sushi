@@ -73,6 +73,38 @@ pub const default_max_bytes: u64 = 32 * 1024 * 1024;
 const line_buf_len = 16 * 1024;
 const truncation_marker = "…[sushi: log line truncated]\n";
 
+/// Returns the largest byte index `<= @min(s.len, max_bytes)` that does not
+/// split a multi-byte UTF-8 codepoint (and drops any incomplete trailing
+/// sequence or stray continuation bytes at the cut boundary).
+pub fn utf8Floor(s: []const u8, max_bytes: usize) usize {
+    const cut = @min(s.len, max_bytes);
+    if (cut == 0) return 0;
+    var start = cut - 1;
+    while (start > 0 and (s[start] & 0xC0) == 0x80) : (start -= 1) {}
+    const lead = s[start];
+    if (lead < 0x80) {
+        return if (start == cut - 1) cut else start + 1;
+    }
+    const seq_len = std.unicode.utf8ByteSequenceLength(lead) catch return start;
+    if (cut - start >= seq_len and std.unicode.utf8ValidateSlice(s[start .. start + seq_len])) {
+        return start + seq_len;
+    }
+    return start;
+}
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a multi-byte
+/// UTF-8 codepoint.
+pub fn utf8Prefix(s: []const u8, max_bytes: usize) []const u8 {
+    return s[0..utf8Floor(s, max_bytes)];
+}
+
+/// Logs an 80-byte request preview (`  > "..."`) truncated on a valid UTF-8
+/// codepoint boundary so multi-byte characters are never split.
+pub fn infoPreview(content: []const u8) void {
+    const preview = utf8Prefix(content, 80);
+    info("  > \"{s}{s}\"\n", .{ preview, if (preview.len < content.len) "..." else "" });
+}
+
 fn lockSink(st: *LogState) void {
     _ = std.c.pthread_mutex_lock(&st.sink_mutex);
 }
@@ -763,7 +795,7 @@ fn emitErased(print: *const fn (*std.Io.Writer, *const anyopaque) std.Io.Writer.
     if (print(&w, args)) |_| {
         writeToSink(w.buffered());
     } else |_| {
-        const kept = w.buffered().len;
+        const kept = utf8Floor(w.buffered(), w.buffered().len);
         @memcpy(buf[kept..][0..truncation_marker.len], truncation_marker);
         writeToSink(buf[0 .. kept + truncation_marker.len]);
     }
@@ -821,7 +853,7 @@ pub fn warnYellow(text: []const u8) void {
     if (w.print("{s}\n", .{text})) |_| {
         writeToSink(w.buffered());
     } else |_| {
-        const kept = w.buffered().len;
+        const kept = utf8Floor(w.buffered(), w.buffered().len);
         @memcpy(buf[kept..][0..truncation_marker.len], truncation_marker);
         writeToSink(buf[0 .. kept + truncation_marker.len]);
     }
@@ -853,12 +885,12 @@ pub inline fn atLevel(level: Level, comptime fmt: []const u8, args: anytype) voi
 /// Appends `text` to `out[n..]` as one double-quoted, escaped literal of at most `cap` source bytes,
 /// never cut inside a multi-byte sequence. Returns the new length; `n` when the literal does not fit.
 pub fn appendQuoted(out: []u8, n: usize, text: []const u8, cap: usize) usize {
-    var end = @min(text.len, cap);
-    while (end > 0 and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+    const end = utf8Floor(text, cap);
     var w = n;
     if (w + 2 > out.len) return n;
     out[w] = '"';
     w += 1;
+    const body_start = w;
     for (text[0..end]) |c| {
         var one = [_]u8{if (c < 0x20) ' ' else c};
         const esc: []const u8 = switch (c) {
@@ -869,7 +901,10 @@ pub fn appendQuoted(out: []u8, n: usize, text: []const u8, cap: usize) usize {
             '\t' => "\\t",
             else => one[0..1],
         };
-        if (w + esc.len + 1 > out.len) break;
+        if (w + esc.len + 1 > out.len) {
+            w = body_start + utf8Floor(out[body_start..w], w - body_start);
+            break;
+        }
         @memcpy(out[w..][0..esc.len], esc);
         w += esc.len;
     }
@@ -1396,4 +1431,172 @@ test "erased formatter: exotic specifiers fall back to emitErased and match std.
     const body = trunc[std.mem.indexOfScalar(u8, trunc, ' ').? + 1 ..];
     try testing.expectEqual(@as(usize, line_buf_len), body.len);
     try testing.expect(std.mem.endsWith(u8, body, truncation_marker));
+
+    // >16KB truncation on multi-byte UTF-8 never splits a codepoint before `truncation_marker`.
+    const utf8_path = try std.fmt.bufPrint(&path_buf, "{s}/trunc-utf8.log", .{dir});
+    try openFile(utf8_path, 0);
+    const body_cap = line_buf_len - truncation_marker.len;
+    var utf8_overlong: [line_buf_len + 64]u8 = @splat('a');
+    // Place 3-byte "。" (E3 80 82) starting at `body_cap - 1` so raw cut splits after E3.
+    @memcpy(utf8_overlong[body_cap - 1 ..][0..3], "。");
+    info("{s}\n", .{utf8_overlong[0..]});
+    closeFile();
+    const utf8_trunc = try tmp.dir.readFileAlloc(testing.io, "trunc-utf8.log", testing.allocator, .limited(line_buf_len * 2));
+    defer testing.allocator.free(utf8_trunc);
+    const utf8_body = utf8_trunc[std.mem.indexOfScalar(u8, utf8_trunc, ' ').? + 1 ..];
+    try testing.expect(std.unicode.utf8ValidateSlice(utf8_body));
+    try testing.expect(std.mem.endsWith(u8, utf8_body, truncation_marker));
+    try testing.expectEqual(@as(usize, body_cap - 1 + truncation_marker.len), utf8_body.len);
+
+    // >16KB truncation via `warnYellow` also trims 2-byte split of "。" (E3 80) and 3-byte split of "🍣" (F0 9F 8D).
+    const wy_path = try std.fmt.bufPrint(&path_buf, "{s}/trunc-wy-utf8.log", .{dir});
+    try openFile(wy_path, 0);
+    var wy_overlong: [line_buf_len + 64]u8 = @splat('b');
+    @memcpy(wy_overlong[body_cap - 2 ..][0..3], "。");
+    warnYellow(&wy_overlong);
+    var emoji_overlong: [line_buf_len + 64]u8 = @splat('c');
+    @memcpy(emoji_overlong[body_cap - 3 ..][0..4], "🍣");
+    warnYellow(&emoji_overlong);
+    closeFile();
+    const wy_trunc = try tmp.dir.readFileAlloc(testing.io, "trunc-wy-utf8.log", testing.allocator, .limited(line_buf_len * 4));
+    defer testing.allocator.free(wy_trunc);
+    try testing.expect(std.unicode.utf8ValidateSlice(wy_trunc));
+    var wy_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, wy_trunc, "\n"), '\n');
+    const wy_l1 = wy_lines.next().?;
+    const wy_l2 = wy_lines.next().?;
+    try testing.expect(wy_lines.next() == null);
+    const wy_b1 = wy_l1[std.mem.indexOfScalar(u8, wy_l1, ' ').? + 1 ..];
+    const wy_b2 = wy_l2[std.mem.indexOfScalar(u8, wy_l2, ' ').? + 1 ..];
+    try testing.expectEqual(@as(usize, body_cap - 2 + truncation_marker.len - 1), wy_b1.len);
+    try testing.expectEqual(@as(usize, body_cap - 3 + truncation_marker.len - 1), wy_b2.len);
+}
+
+test "utf8Prefix: never splits multi-byte UTF-8 codepoints across ASCII, 2/3/4-byte, #1605 80-byte boundary, and malformed edges" {
+    // Empty and pure ASCII.
+    try testing.expectEqualStrings("", utf8Prefix("", 0));
+    try testing.expectEqualStrings("", utf8Prefix("", 80));
+    try testing.expectEqualStrings("", utf8Prefix("hello", 0));
+    try testing.expectEqualStrings("he", utf8Prefix("hello", 2));
+    try testing.expectEqualStrings("hello", utf8Prefix("hello", 5));
+    try testing.expectEqualStrings("hello", utf8Prefix("hello", 80));
+
+    // 2-byte UTF-8 ("é" = C3 A9).
+    try testing.expectEqualStrings("", utf8Prefix("é", 0));
+    try testing.expectEqualStrings("", utf8Prefix("é", 1));
+    try testing.expectEqualStrings("é", utf8Prefix("é", 2));
+    try testing.expectEqualStrings("a", utf8Prefix("aé", 2));
+    try testing.expectEqualStrings("aé", utf8Prefix("aé", 3));
+
+    // 3-byte UTF-8 ("。" = E3 80 82) at max_bytes = 0/1/2/3.
+    try testing.expectEqualStrings("", utf8Prefix("。", 0));
+    try testing.expectEqualStrings("", utf8Prefix("。", 1));
+    try testing.expectEqualStrings("", utf8Prefix("。", 2));
+    try testing.expectEqualStrings("。", utf8Prefix("。", 3));
+
+    // Exact #1605 repro: 79 ASCII bytes + "。" (bytes 79, 80, 81) truncated at 80 bytes.
+    const pad79: [79]u8 = @splat('a');
+    const issue1605 = pad79 ++ "。tail".*;
+    const got79 = utf8Prefix(&issue1605, 79);
+    const got80 = utf8Prefix(&issue1605, 80);
+    const got81 = utf8Prefix(&issue1605, 81);
+    const got82 = utf8Prefix(&issue1605, 82);
+    try testing.expectEqualStrings(&pad79, got79);
+    try testing.expectEqualStrings(&pad79, got80);
+    try testing.expectEqualStrings(&pad79, got81);
+    try testing.expectEqualStrings(&(pad79 ++ "。".*), got82);
+    for ([_][]const u8{ got79, got80, got81, got82 }) |out| {
+        try testing.expect(std.unicode.utf8ValidateSlice(out));
+    }
+
+    // 4-byte emoji ("🍣" = F0 9F 8D A3) at 0/1/2/3/4 and straddling byte 80.
+    try testing.expectEqualStrings("", utf8Prefix("🍣", 0));
+    try testing.expectEqualStrings("", utf8Prefix("🍣", 1));
+    try testing.expectEqualStrings("", utf8Prefix("🍣", 2));
+    try testing.expectEqualStrings("", utf8Prefix("🍣", 3));
+    try testing.expectEqualStrings("🍣", utf8Prefix("🍣", 4));
+    const pad77: [77]u8 = @splat('b');
+    const emoji80 = pad77 ++ "🍣!".*;
+    try testing.expectEqualStrings(&pad77, utf8Prefix(&emoji80, 77));
+    try testing.expectEqualStrings(&pad77, utf8Prefix(&emoji80, 78));
+    try testing.expectEqualStrings(&pad77, utf8Prefix(&emoji80, 79));
+    try testing.expectEqualStrings(&pad77, utf8Prefix(&emoji80, 80));
+    try testing.expectEqualStrings(&(pad77 ++ "🍣".*), utf8Prefix(&emoji80, 81));
+
+    // Exhaustive sweep: every cut of a mixed 1/2/3/4-byte valid UTF-8 string stays valid UTF-8.
+    const mixed = "Hi é こんにちは。🍣世界!";
+    for (0..mixed.len + 3) |lim| {
+        const out = utf8Prefix(mixed, lim);
+        try testing.expect(out.len <= @min(mixed.len, lim));
+        try testing.expect(std.unicode.utf8ValidateSlice(out));
+    }
+
+    // Malformed high-byte and stray continuation edge cases never panic or emit half-sequences.
+    try testing.expectEqualStrings("a", utf8Prefix("a\xff", 2));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xc0\xaf", 3));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xe0\x80\x80", 4));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xed\xa0\x80", 4));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xf4\x90\x80\x80", 5));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xe3\x80", 3));
+    try testing.expectEqualStrings("a", utf8Prefix("a\xf0\x9f\x8d", 4));
+    try testing.expectEqualStrings("", utf8Prefix("\x80\x80\x80\x80\x80", 5));
+    const stray100: [100]u8 = @splat(0x80);
+    try testing.expectEqualStrings("", utf8Prefix(&stray100, stray100.len));
+    try testing.expectEqualStrings("a", utf8Prefix("a\x80\x80\x80\x80\x80", 6));
+    try testing.expectEqualStrings("é", utf8Prefix("é\x80\x80", 4));
+    try testing.expectEqualStrings("é", utf8Prefix("é\xe3", 3));
+
+    // `appendQuoted` never splits multi-byte UTF-8 on either `cap` OR tight `out` buffer overflow.
+    const quoted_src = "a\"。🍣!";
+    var qbuf: [32]u8 = undefined;
+    for (0..qbuf.len + 1) |out_len| {
+        const written = appendQuoted(qbuf[0..out_len], 0, quoted_src, 96);
+        try testing.expect(written <= out_len);
+        const slice = qbuf[0..written];
+        try testing.expect(std.unicode.utf8ValidateSlice(slice));
+        if (out_len < 2) {
+            try testing.expectEqual(@as(usize, 0), written);
+        } else {
+            try testing.expect(slice.len >= 2 and slice[0] == '"' and slice[slice.len - 1] == '"');
+        }
+    }
+    const q_dangling = appendQuoted(&qbuf, 0, "ab\xe3", 96);
+    try testing.expectEqualStrings("\"ab\"", qbuf[0..q_dangling]);
+    const q_tight = appendQuoted(qbuf[0..6], 0, "ab。", 96);
+    try testing.expectEqualStrings("\"ab\"", qbuf[0..q_tight]);
+
+    // End-to-end `infoPreview` into a log file sink: exact #1605 79-ASCII + "。" boundary.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    var path_buf: [512]u8 = undefined;
+    const prev_path = try std.fmt.bufPrint(&path_buf, "{s}/preview.log", .{dir});
+
+    const original = getLevel();
+    defer setLevel(original);
+    setLevel(.info);
+    const original_stderr = state_cell.get().stderr_enabled;
+    state_cell.get().stderr_enabled = false;
+    defer state_cell.get().stderr_enabled = original_stderr;
+    const original_origin = state_cell.get().clock_origin_ms;
+    defer {
+        closeFile();
+        test_seam_cells.state().log_clock_ms = null;
+        state_cell.get().clock_origin_ms = original_origin;
+    }
+    state_cell.get().clock_origin_ms = null;
+    test_seam_cells.state().log_clock_ms = 1_000;
+
+    try openFile(prev_path, 0);
+    infoPreview(&issue1605);
+    const pad77c: [77]u8 = @splat('c');
+    const exact80 = pad77c ++ "。".*;
+    infoPreview(&exact80);
+    closeFile();
+
+    const logged = try tmp.dir.readFileAlloc(testing.io, "preview.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(logged);
+    try testing.expect(std.unicode.utf8ValidateSlice(logged));
+    const want = "0.000   > \"" ++ pad79 ++ "...\"\n0.000   > \"" ++ exact80 ++ "\"\n";
+    try testing.expectEqualStrings(want, logged);
 }

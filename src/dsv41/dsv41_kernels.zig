@@ -462,13 +462,42 @@ pub fn gateLogits(sc: *Scope, x: A, w: A) !A {
 /// `logits` (f32 `[L, E]`, the router's pre-score output) rides along for a streamed layer's lossy pick.
 pub const Routes = types.Routes;
 
+/// Pure shape/dtype validator for DSv4.1 router `bias` tensors: accepts f32 `[E]`, `[2*E]`,
+/// `[1, E]`, `[1, 2*E]`, `[rows, E]`, or `[rows, 2*E]` (packed `[eff_bias, mult]`).
+pub fn isValidRouteBiasShape(
+    dtype: mlx.mlx_dtype,
+    ndim: usize,
+    d0: usize,
+    d1: usize,
+    rows: usize,
+    experts: usize,
+) bool {
+    if (dtype != .float32 or experts == 0) return false;
+    return switch (ndim) {
+        1 => d0 == experts or d0 == 2 * experts,
+        2 => (d0 == 1 or d0 == rows) and (d1 == experts or d1 == 2 * experts),
+        else => false,
+    };
+}
+
+fn validateRouteBias(bias: A, rows: usize, experts: usize) !void {
+    const b_ndim = mlx.mlx_array_ndim(bias);
+    const d0: usize = if (b_ndim >= 1) dim(bias, 0) else 0;
+    const d1: usize = if (b_ndim >= 2) dim(bias, 1) else 0;
+    if (!isValidRouteBiasShape(mlx.mlx_array_dtype(bias), b_ndim, d0, d1, rows, experts)) {
+        return error.TensorShape;
+    }
+}
+
 /// The `k` experts of each row of `logits` `[L, E]` (E <= 1024, k <= `ROUTE_MAX_K`): picked by sqrt-softplus score
-/// plus `bias` (`[1, E]` or `[L, E]`, f32), best first, an equal score to the lower expert; weighted by the unbiased
-/// score, normalized when `norm`, times `scale`. A row holds at least `k` finite biased scores.
+/// plus `bias` (`[E]`, `[1, E]`, `[L, E]`, or packed `[2*E]`/`[1, 2*E]`/`[L, 2*E]` f32 `[eff_bias, mult]`),
+/// best first, an equal score to the lower expert; weighted by the unbiased score, normalized when `norm`, times `scale`.
+/// A row holds at least `k` finite biased scores.
 pub fn route(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32) !Routes {
     const L = dim(logits, 0);
     const E = dim(logits, 1);
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
+    try validateRouteBias(bias, L, E);
     const tg = (E + 31) / 32 * 32;
     var o: [2]A = undefined;
     try launch(sc, &route_def, &.{ logits, bias, try f32Const(sc, &.{scale}) }, &.{
@@ -488,6 +517,7 @@ pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f
     const L = dim(logits, 0);
     const E = dim(logits, 1);
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
+    try validateRouteBias(bias, L, E);
     const tg = (E + 31) / 32 * 32;
     var o: [5]A = undefined;
     try launch(sc, &route_split_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps }, &.{
@@ -505,6 +535,7 @@ pub fn routeSplitSlots(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, sca
     const L = dim(logits, 0);
     const E = dim(logits, 1);
     if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
+    try validateRouteBias(bias, L, E);
     const tg = (E + 31) / 32 * 32;
     var o: [6]A = undefined;
     try launch(sc, &route_split_slots_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps, map }, &.{
@@ -4337,13 +4368,7 @@ pub fn segFfnIn(
     const D = dim(x, 2);
     const E = dim(gate_w, 0);
     std.debug.assert(segFfnInServes(sc.s, R, D, E, top_k, HC, (2 + HC) * HC, x, norm_w, gate_w));
-    const b_ndim = mlx.mlx_array_ndim(bias);
-    const b_ok = mlx.mlx_array_dtype(bias) == .float32 and switch (b_ndim) {
-        1 => dim(bias, 0) == E,
-        2 => (dim(bias, 0) == 1 or dim(bias, 0) == R) and dim(bias, 1) == E,
-        else => false,
-    };
-    if (!b_ok) return error.TensorShape;
+    try validateRouteBias(bias, R, E);
     if (R >= 2 and hcStageFastFits(x, hw) and R * E <= 992 * 4) {
         const st = if (y) |yv|
             try hcStageFastEx(sc, x, yv, sa.post, sa.comb, sa.pre, norm_w, hw, eps)
@@ -4477,13 +4502,7 @@ pub fn segGateRouteSplit(
     const D = dim(h2, 1);
     const E = dim(gate_w, 0);
     std.debug.assert(segGateRouteSplitServes(sc.s, R, D, E, top_k, hc, h2, gate_w));
-    const b_ndim = mlx.mlx_array_ndim(bias);
-    const b_ok = mlx.mlx_array_dtype(bias) == .float32 and switch (b_ndim) {
-        1 => dim(bias, 0) == E,
-        2 => (dim(bias, 0) == 1 or dim(bias, 0) == R) and dim(bias, 1) == E,
-        else => false,
-    };
-    if (!b_ok) return error.TensorShape;
+    try validateRouteBias(bias, R, E);
     const G = if (D % 1024 == 0) (E + 1) / 2 else (E + 3) / 4;
     const has_map = map.ctx != null;
     const map_in = if (has_map) map else try sc.ints(&.{0}, &.{1});
