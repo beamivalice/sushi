@@ -700,8 +700,8 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "trellis/sources/project_rows_source.zig", "8e19d923d5fa8ddac8973def4801fbb392d349bfc2353cbe38af7eb707df38d7" },
     .{ "trellis/sources/kernels_source_i8.zig", "75373504c83d8d8d6c026faf6e41503e505508424965862315e61d7612f2e398" },
-    .{ "trellis/sources/rate_groups_kernels.zig", "1e7007a909adde21443b139ac349ae7cf011aef176ec7b376fee1d6132a543e5" },
-    .{ "tensor/metallib_trellis_rg.zig", "c0b7d1555b5ee8603fbbaf029dd8e3e0f5625a2d295fac73cd1a7b48da258ef3" },
+    .{ "trellis/sources/rate_groups_kernels.zig", "4eb3db966b0919c3119012fe5a579934df21377067c85fbe4c0ed17125a9a697" },
+    .{ "tensor/metallib_trellis_rg.zig", "b8499fcb61762730a4d2f65d7da5b1066d2114a968a9f8de16e7b8d2cf33cbfa" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
