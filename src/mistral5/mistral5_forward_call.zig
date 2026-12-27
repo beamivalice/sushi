@@ -108,6 +108,8 @@ pub const Sigs = struct {
     pub const modelLmHead = fn (*ModelOpaque, Arr) anyerror!Arr;
     pub const modelForward = fn (*ModelOpaque, *Request, []const u32, ?VisionRows, Mode) anyerror!Arr;
     pub const modelForwardTrunk = fn (*Trunk, *ForwardCtx, Arr) anyerror!Arr;
+    pub const modelMacroPrefillChunkMax = fn (*Trunk, *const ForwardCtx, usize) usize;
+    pub const modelForwardMacroPrefillIds = fn (*Trunk, *ForwardCtx, []const i32) anyerror!void;
     pub const modelForwardVerifyGreedy = fn (*ModelOpaque, *Request, []const u32, ?Arr) anyerror!Arr;
     pub const modelVerifyPlain = fn (*ModelOpaque, *Request, u32) anyerror!Arr;
     pub const modelVerifyPlainGreedy = fn (*ModelOpaque, *Request, u32, ?Arr) anyerror!Arr;
@@ -255,6 +257,12 @@ pub fn modelForward(m: *ModelOpaque, r: *Request, ids: []const u32, vision: ?Vis
 }
 pub fn forwardTrunk(xfm: *Trunk, ctx: *ForwardCtx, ids: Arr) anyerror!Arr {
     return call("modelForwardTrunk", .{ xfm, ctx, ids });
+}
+pub fn macroPrefillChunkMax(xfm: *Trunk, ctx: *const ForwardCtx, base_step: usize) usize {
+    return call("modelMacroPrefillChunkMax", .{ xfm, ctx, base_step });
+}
+pub fn forwardMacroPrefillIds(xfm: *Trunk, ctx: *ForwardCtx, ids: []const i32) anyerror!void {
+    return call("modelForwardMacroPrefillIds", .{ xfm, ctx, ids });
 }
 pub fn modelForwardVerifyGreedy(m: *ModelOpaque, r: *Request, ids: []const u32, suppress: ?Arr) anyerror!Arr {
     return call("modelForwardVerifyGreedy", .{ m, r, ids, suppress });

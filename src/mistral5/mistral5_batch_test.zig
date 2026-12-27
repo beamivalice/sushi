@@ -893,3 +893,197 @@ test "mistral5 expert_bias: BiasController v4 key separation (Nano vs Flash), fi
         }
     }
 }
+
+test "mistral5 macro prefill eligibility guards reject resident, TP, kv-offload, vision, verify, and env opt-out" {
+    const t = std.testing;
+    const macro = @import("mistral5_macro.zig");
+    const stream_mod = @import("mistral5_stream.zig");
+    const W = @import("mistral5_weights.zig");
+    const api = @import("../tensor/api.zig");
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const prev_env = if (std.c.getenv("SUSHI_MISTRAL5_MACRO_PREFILL")) |p|
+        try t.allocator.dupeSentinel(u8, std.mem.span(p), 0)
+    else
+        null;
+    defer {
+        if (prev_env) |v| {
+            _ = c_env.setenv("SUSHI_MISTRAL5_MACRO_PREFILL", v, 1);
+            t.allocator.free(v);
+        } else _ = c_env.unsetenv("SUSHI_MISTRAL5_MACRO_PREFILL");
+    }
+    _ = c_env.unsetenv("SUSHI_MISTRAL5_MACRO_PREFILL");
+
+    var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = false };
+    xfm.arch_state = .{};
+    xfm.imatrix = null;
+
+    var blocks = [_]W.BlockW{.{
+        .attention_connection = .{ .read_logit = api.none, .write_logit = api.none, .retention_logit = api.none },
+        .attention_norm = api.none,
+        .attention = .{ .gdp = undefined },
+        .ffn = .{ .moe = .{
+            .shortcut_moe_pre_norm = null,
+            .shortcut_read_logit = null,
+            .gate = .{ .weight = api.none },
+            .router_biases = api.none,
+            .routed_expert_down_proj = .{ .weight = api.none },
+            .routed_expert_norm = api.none,
+            .routed_expert_up_proj = .{ .weight = api.none },
+            .shared_experts = .{ .w1 = .{ .weight = api.none }, .w2 = .{ .weight = api.none } },
+            .bank = .{ .streamed = 0 },
+        } },
+    }};
+
+    var dummy_stream: stream_mod.StreamEngine = undefined;
+    var dummy_offload: @import("mistral5_offload.zig").Runtime = undefined;
+    var m: model.Model = undefined;
+    m.shard = .{};
+    m.stream = &dummy_stream;
+    m.kv_offload = null;
+    m.config = .{
+        .dim = 3072,
+        .n_sublayers = 2,
+        .n_blocks = 1,
+        .head_dim = 256,
+        .hidden_dim = 3072,
+        .n_heads = 16,
+        .n_kv_heads = 1,
+        .norm_eps = 1e-5,
+        .vocab_size = 262144,
+        .max_pos = 1024,
+        .clamp_scale = 16.0,
+        .unemb_fp32 = true,
+        .wide_res = .{},
+        .gdp = .{},
+        .dsa = .{},
+        .moe = .{ .num_experts = 128, .top_k = 8, .latent_dim = 768, .expert_hidden_dim = 1024 },
+        .mtp = null,
+    };
+    m.weights = .{
+        .tok_embeddings = .{ .weight = api.none },
+        .output = .{ .weight = api.none },
+        .norm = api.none,
+        .read_logit = api.none,
+        .blocks = &blocks,
+        .has_vision = false,
+    };
+
+    var r: model.Request = .{};
+    var cache = try @import("../trunk.zig").KVCache.init(t.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+    var ctx: @import("../trunk.zig").ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    try t.expect(macro.eligible(&xfm, &m, &r, &ctx));
+
+    // Resident load or null StreamEngine disables macro prefill.
+    m.stream = null;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    m.stream = &dummy_stream;
+    xfm.config.expert_resident = true;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    xfm.config.expert_resident = false;
+
+    // TP2 disables macro prefill.
+    m.shard.size = 2;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    m.shard.size = 1;
+
+    // `--kv-offload on` (model or request offload runtime) disables macro prefill.
+    r.offload_rt = @ptrCast(&dummy_offload);
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    r.offload_rt = null;
+    m.kv_offload = &dummy_offload;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    m.kv_offload = null;
+
+    // Verify, vision, hidden capture, and non-streamed MoE disable macro prefill.
+    r.verify = .{ .mark_pos = 0, .hidden = api.none, .n = 1 };
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    r.verify = null;
+    ctx.vision_embeddings = api.none;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    ctx.vision_embeddings = null;
+    var cap_h: api.Arr = api.none;
+    ctx.capture_hidden = &cap_h;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    ctx.capture_hidden = null;
+    ctx.capture_ssm_seq = true;
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    ctx.capture_ssm_seq = false;
+    blocks[0].ffn.moe.bank = .{ .dense = .{ .w1 = api.none, .w1_scale = api.none, .w2 = api.none, .w2_scale = api.none } };
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    blocks[0].ffn.moe.bank = .{ .streamed = 0 };
+
+    // Env opt-out disables macro prefill.
+    _ = c_env.setenv("SUSHI_MISTRAL5_MACRO_PREFILL", "0", 1);
+    try t.expect(!macro.eligible(&xfm, &m, &r, &ctx));
+    _ = c_env.setenv("SUSHI_MISTRAL5_MACRO_PREFILL", "1", 1);
+    try t.expect(macro.eligible(&xfm, &m, &r, &ctx));
+}
+
+test "mistral5 macro prefill bufferFootprint and chunksForBudget price wide streams and latent rings" {
+    const t = std.testing;
+    const macro = @import("mistral5_macro.zig");
+    const macro_prefill = @import("../macro_prefill.zig");
+
+    // Flash-422B: dim=5632, latent_dim=1536, top_k=10, base_step=512.
+    const fp_flash = macro.bufferFootprint(512, 5632, 1536, 10);
+    try t.expectEqual(@as(u64, 0), fp_flash.fixed);
+    const want_flash =
+        macro_prefill.poolBytes(512 * 3 * 5632 * 4) +
+        macro_prefill.poolBytes(512 * 1536 * 2) +
+        macro_prefill.poolBytes(512 * 1536 * 4) +
+        macro_prefill.poolBytes(512 * 10 * 4) +
+        macro_prefill.poolBytes(512 * 10 * 4);
+    try t.expectEqual(want_flash, fp_flash.per_chunk);
+
+    // Nano-95B: dim=3072, latent_dim=768, top_k=8, base_step=512.
+    const fp_nano = macro.bufferFootprint(512, 3072, 768, 8);
+    try t.expectEqual(@as(u64, 0), fp_nano.fixed);
+    try t.expect(fp_nano.per_chunk < fp_flash.per_chunk);
+
+    const scratch: u64 = 128 << 20;
+    const ceiling: u64 = 32 << 30;
+    // base_step < MIN_BASE_STEP (512) never widens.
+    try t.expectEqual(@as(usize, 1), macro.chunksForBudget(ceiling, ceiling, 256, 5632, 1536, 10, scratch));
+    // Budget transitions cleanly across 1, 2, 3, MAX_CHUNKS (4).
+    const base_need = scratch + macro.HEADROOM_MARGIN;
+    try t.expectEqual(@as(usize, 1), macro.chunksForBudget(base_need + fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
+    try t.expectEqual(@as(usize, 2), macro.chunksForBudget(base_need + 2 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
+    try t.expectEqual(@as(usize, 3), macro.chunksForBudget(base_need + 3 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
+    try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(base_need + 8 * fp_flash.per_chunk, ceiling, 512, 5632, 1536, 10, scratch));
+    // Uncapped ceiling (0) returns MAX_CHUNKS.
+    try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(0, 0, 512, 5632, 1536, 10, scratch));
+    // Insufficient headroom below scratch + margin falls back to 1.
+    try t.expectEqual(@as(usize, 1), macro.chunksForBudget(scratch, ceiling, 512, 5632, 1536, 10, scratch));
+}
+
+test "mistral5_stream collectGroupedHitsFirst deduplicates across chunks with cached hits first" {
+    const t = std.testing;
+    const stream_mod = @import("mistral5_stream.zig");
+    const c0 = [_]u32{ 4, 2, 7, 4 };
+    const c1 = [_]u32{ 2, 5, 1 };
+    const c2 = [_]u32{ 7, 3, 5, 1 };
+    const chunks = [_][]const u32{ &c0, &c1, &c2 };
+    const cached = [_]bool{ false, true, false, false, false, false, false, true };
+    var seen: [8]bool = @splat(false);
+    var out: [8]u16 = undefined;
+    const n = try stream_mod.collectGroupedHitsFirst(&chunks, 8, &cached, &seen, &out);
+    try t.expectEqualSlices(u16, &.{ 7, 1, 4, 2, 5, 3 }, out[0..n]);
+
+    // Rejects out-of-range expert ID in any chunk.
+    const bad = [_]u32{ 1, 8 };
+    try expectError(error.ExpertOutOfRange, stream_mod.collectGroupedHitsFirst(&.{ &c0, &bad }, 8, &cached, &seen, &out));
+}

@@ -136,7 +136,7 @@ fn flushPendingStreams(streams: Arr, slot: *?wide.PendingWrite, max_forget: f32)
     try wide.writeWithForget(streams, owned.update, owned.extra, owned.wr, owned.ret, max_forget);
 }
 
-fn writeStreams(streams: Arr, pending: ?*?wide.PendingWrite, c: W.WideConnW, update: Arr, extra: ?Arr, max_forget: f32) !void {
+pub fn writeStreams(streams: Arr, pending: ?*?wide.PendingWrite, c: W.WideConnW, update: Arr, extra: ?Arr, max_forget: f32) !void {
     if (wide.fused_write_read_enabled) {
         if (pending) |slot| {
             try flushPendingStreams(streams, slot, max_forget);
@@ -555,7 +555,117 @@ pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink:
     return run(m, r, null, embeddings, sink);
 }
 
-fn readoutStreams(streams: Arr, pending: *?wide.PendingWrite, final: wide.Read, max_forget: f32) !Arr {
+/// Runs a non-MoE layer (`.none` or `.dense`) for one sub-chunk of wave-major macro prefill,
+/// mutating `streams` in place with `pending = null` and writing mixer cache at `pos_override`.
+pub fn runMacroNonMoeLayer(m: *model.Model, r: *model.Request, streams: Arr, li: usize, slot: usize, pos_override: usize) !void {
+    const spec = m.config.layerSlice()[li];
+    std.debug.assert(spec.ffn != .moe);
+    var o: Ops = .{ .s = m.s };
+    defer o.deinit();
+    var b: Block = .{
+        .o = &o,
+        .r = r,
+        .c = &m.config,
+        .stream = m.stream,
+        .shard = m.shard,
+        .streams = streams,
+        .w = &m.weights.blocks[li],
+        .slot = slot,
+        .pos_override = pos_override,
+        .pending = null,
+    };
+    try b.mix();
+    if (spec.ffn == .dense) try b.dense();
+}
+
+pub const MacroMoePhaseA = struct {
+    latent: Arr,
+    route_ids: Arr,
+    route_weights: Arr,
+
+    pub fn deinit(self: *MacroMoePhaseA) void {
+        api.free(self.latent);
+        api.free(self.route_ids);
+        api.free(self.route_weights);
+        self.* = .{ .latent = api.none, .route_ids = api.none, .route_weights = api.none };
+    }
+};
+
+/// Phase A of one MoE layer for a macro sub-chunk: reads the pre-mixer `shortcut` from `streams`,
+/// executes `mix()` (mutating `streams` in place and updating GDP/DSA cache at `pos_override`),
+/// routes experts, and projects `shortcut` through `routed_expert_down_proj` into `[len, latent_dim]` BF16.
+pub fn runMacroMoePhaseA(m: *model.Model, r: *model.Request, streams: Arr, li: usize, slot: usize, pos_override: usize) !MacroMoePhaseA {
+    const w_block = &m.weights.blocks[li];
+    const w = w_block.ffn.moe;
+    var o: Ops = .{ .s = m.s };
+    defer o.deinit();
+    var b: Block = .{
+        .o = &o,
+        .r = r,
+        .c = &m.config,
+        .stream = m.stream,
+        .shard = m.shard,
+        .streams = streams,
+        .w = w_block,
+        .slot = slot,
+        .pos_override = pos_override,
+        .pending = null,
+    };
+    const shortcut = try b.readShortcut();
+    try b.mix();
+
+    const route_opts: moe_mod.RouteOpts = .{
+        .bias_on_score = m.config.moe.bias_on_score,
+        .routed_scale = m.config.moe.routed_scale,
+        .top_k = m.config.moe.top_k,
+        .clamp_scale = m.config.clamp_scale,
+    };
+    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const routes = try moe_mod.router(logits, w.router_biases, route_opts);
+    errdefer {
+        api.free(routes[0]);
+        api.free(routes[1]);
+    }
+    const latent_view = if (b.shortcut_rot) |sr|
+        try linearMaybeRotated(&o, sr, w.routed_expert_down_proj, true)
+    else
+        try linear(&o, shortcut, w.routed_expert_down_proj);
+    const latent = try Ops.share(latent_view);
+    return .{
+        .latent = latent,
+        .route_ids = routes[0],
+        .route_weights = routes[1],
+    };
+}
+
+/// Phase B of one MoE layer for a macro sub-chunk: applies `mixNormRotated(..., topk=0)` +
+/// `routed_expert_up_proj` to the wave-reduced FP32 `routed_sum`, runs `sharedPartial` against
+/// the post-mixer `streams`, and writes `(routed_out, shared_out)` into `streams` in place.
+pub fn runMacroMoePhaseB(m: *model.Model, r: *model.Request, streams: Arr, li: usize, routed_sum: Arr, route_weights: Arr) !void {
+    const w_block = &m.weights.blocks[li];
+    const w = w_block.ffn.moe;
+    const lat_c: c_int = @intCast(m.config.moe.latent_dim);
+    var o: Ops = .{ .s = m.s };
+    defer o.deinit();
+    var b: Block = .{
+        .o = &o,
+        .r = r,
+        .c = &m.config,
+        .stream = m.stream,
+        .shard = m.shard,
+        .streams = streams,
+        .w = w_block,
+        .slot = 0,
+        .pending = null,
+    };
+    const rot_up = w.bank != .streamed and canFuseRotate(routed_sum, w.routed_expert_up_proj);
+    const y = try o.own(try moe_mod.mixNormRotated(routed_sum, route_weights, w.routed_expert_norm, m.config.norm_eps, lat_c, 0, rot_up));
+    const routed_out = try linearMaybeRotated(&o, y, w.routed_expert_up_proj, rot_up);
+    const shared_out = try b.sharedPartial();
+    try b.write(w_block.ffn_connection.?, routed_out, shared_out);
+}
+
+pub fn readoutStreams(streams: Arr, pending: *?wide.PendingWrite, final: wide.Read, max_forget: f32) !Arr {
     if (pending.*) |p| {
         pending.* = null;
         var owned = p;
@@ -594,12 +704,12 @@ fn shouldSplitFfnAr(t_rows: usize, min_rows: u32) bool {
     return min_rows > 0 and t_rows >= min_rows;
 }
 
-const MoeHidden = struct {
+pub const MoeHidden = struct {
     pair1_h: u32 = 0,
     ragged_h: u32 = 0,
 };
 
-fn maxMoeHidden(blocks: []const W.BlockW, c: *const cfg.Config) MoeHidden {
+pub fn maxMoeHidden(blocks: []const W.BlockW, c: *const cfg.Config) MoeHidden {
     var out: MoeHidden = .{};
     var has_streamed = false;
     for (blocks) |b| {
@@ -640,7 +750,7 @@ fn maxMoeHidden(blocks: []const W.BlockW, c: *const cfg.Config) MoeHidden {
 /// `MTLDevice.newBufferWithLength:`.
 /// Strictly preserves explicit `SUSHI_OFFLEDGER_POOL_KEEP_MB=0`, never clamps an explicit
 /// `SUSHI_OFFLEDGER_POOL_KEEP_MB` down below itself, and respects live `pool_limit`.
-fn layerPoolKeepBytes(
+pub fn layerPoolKeepBytes(
     base_keep: u64,
     total_rows: usize,
     cache_pos: usize,
