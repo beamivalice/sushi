@@ -557,7 +557,7 @@ fn warmMoeAndGdpPipelines(
             defer api.free(mixed);
             try api.evalAll(&.{mixed});
         }
-        // Warm unfused wide residual write (EXTRA=false/true) and readout for wave-major macro prefill (`late_pipelines == 0`).
+        // Warm unfused wide residual write (EXTRA=false/true) and read (DUAL=false/true) for wave-major macro prefill (`late_pipelines == 0`).
         if (c.dim > 0 and c.dim <= @as(u32, @intCast(@import("mistral5_wide_res.zig").max_dim))) {
             const wide = @import("mistral5_wide_res.zig");
             const d_c: c_int = @intCast(c.dim);
@@ -569,11 +569,14 @@ fn warmMoeAndGdpPipelines(
             defer api.free(lg);
             const nw = try api.zeros(&.{d_c}, .bfloat16);
             defer api.free(nw);
+            const rd: wide.Read = .{ .logits = lg, .weight = nw, .eps = c.norm_eps };
             try wide.writeWithForget(st, u, null, lg, lg, c.wide_res.max_forget);
             try wide.writeWithForget(st, u, u, lg, lg, c.wide_res.max_forget);
-            const ro = try wide.wideResidualReadout(st, .{ .logits = lg, .weight = nw, .eps = c.norm_eps });
+            const ro = try wide.wideResidualReadout(st, rd);
             defer api.free(ro);
-            try api.evalAll(&.{ st, ro });
+            const rd_dual = try wide.read(st, rd, rd);
+            defer api.free(rd_dual);
+            try api.evalAll(&.{ st, ro, rd_dual });
         }
     }
 

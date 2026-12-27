@@ -2035,6 +2035,10 @@ pub const StreamEngine = struct {
         const nax_rows: usize = @intCast(lossless.naxMinRows());
         const has_nax = @import("sushi_device").current().has(.matrix_g17);
         var in_wave: [512]bool = @splat(false);
+        var hit_wave_in_flight = false;
+        errdefer if (hit_wave_in_flight) {
+            api.synchronize(api.stream()) catch {};
+        };
 
         for (0..num_waves) |w| {
             const hit_wave = split and w == 0;
@@ -2123,9 +2127,11 @@ pub const StreamEngine = struct {
 
             if (hit_wave) {
                 try asyncEvalActive(out_sums);
+                hit_wave_in_flight = true;
             } else if (w + 1 < num_waves) {
                 // Retire EVERY active chunk's readers (including hit_wave) before the next block can evict any slot.
                 try evalActive(out_sums);
+                hit_wave_in_flight = false;
             }
         }
 

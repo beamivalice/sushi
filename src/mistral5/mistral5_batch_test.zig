@@ -1068,6 +1068,34 @@ test "mistral5 macro prefill bufferFootprint and chunksForBudget price wide stre
     try t.expectEqual(macro.MAX_CHUNKS, macro.chunksForBudget(0, 0, 512, 5632, 1536, 10, scratch));
     // Insufficient headroom below scratch + margin falls back to 1.
     try t.expectEqual(@as(usize, 1), macro.chunksForBudget(scratch, ceiling, 512, 5632, 1536, 10, scratch));
+
+    // `offledgerScratchReserve` must return the real non-zero 1-chunk scratch reserve (never 0 via `base_keep == 0`).
+    const flash_cfg: @import("mistral5_config.zig").Config = .{
+        .dim = 5632,
+        .n_sublayers = 92,
+        .n_blocks = 52,
+        .head_dim = 256,
+        .hidden_dim = 22528,
+        .n_heads = 32,
+        .n_kv_heads = 1,
+        .norm_eps = 1e-5,
+        .vocab_size = 262144,
+        .max_pos = 1048576,
+        .clamp_scale = 16.0,
+        .unemb_fp32 = true,
+        .wide_res = .{},
+        .gdp = .{ .n_v_heads = 64, .n_qk_heads = 64 },
+        .dsa = .{},
+        .num_gdp_blocks = 40,
+        .num_dsa_blocks = 12,
+        .num_moe_blocks = 52,
+        .moe = .{ .num_experts = 512, .top_k = 10, .latent_dim = 1536, .expert_hidden_dim = 7168 },
+        .mtp = null,
+    };
+    const r512 = macro.offledgerScratchReserve(&flash_cfg, .{ .pair1_h = 7168 }, 512, 0);
+    const r2048 = macro.offledgerScratchReserve(&flash_cfg, .{ .pair1_h = 7168 }, 2048, 0);
+    try t.expect(r512 > (256 << 20));
+    try t.expect(r2048 > r512);
 }
 
 test "mistral5_stream collectGroupedHitsFirst deduplicates across chunks with cached hits first" {

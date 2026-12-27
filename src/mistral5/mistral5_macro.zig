@@ -90,8 +90,9 @@ pub fn bufferFootprint(base_step: usize, dim: u64, latent_dim: u64, top_k: u64) 
 }
 
 /// Transient 1-chunk off-ledger scratch reserve deducted from live headroom before sizing `K`.
+/// Passes `base_keep = 1` (never `0`, which `tp_kit.poolKeepForPrefill` treats as explicit `KEEP_MB=0`).
 pub fn offledgerScratchReserve(c: *const cfg.Config, moe_h: fwd.MoeHidden, base_step: usize, cache_pos: usize) u64 {
-    return fwd.layerPoolKeepBytes(0, base_step, cache_pos, c, moe_h, false, null);
+    return fwd.layerPoolKeepBytes(1, base_step, cache_pos, c, moe_h, false, null);
 }
 
 /// Pure headroom-to-group-size calculation (exported for pure-CPU host tests).
@@ -348,7 +349,8 @@ const Mistral5Hooks = struct {
                 const g = &r.cache.gdpSlice()[slot];
                 try api.evalAll(&.{ ch.streams, pa.latent, pa.route_ids, pa.route_weights, g.hist, g.state });
             } else {
-                try api.evalAll(&.{ ch.streams, pa.latent, pa.route_ids, pa.route_weights });
+                const d = &r.cache.dsaSlice()[slot];
+                try api.evalAll(&.{ ch.streams, pa.latent, pa.route_ids, pa.route_weights, d.kv, d.index });
             }
             const host_ids = try api.data(u32, pa.route_ids);
             const count = span.len * st.top_k;
@@ -366,7 +368,8 @@ const Mistral5Hooks = struct {
                 const g = &r.cache.gdpSlice()[slot];
                 try api.evalAll(&.{ ch.streams, g.hist, g.state });
             } else {
-                try api.eval(ch.streams);
+                const d = &r.cache.dsaSlice()[slot];
+                try api.evalAll(&.{ ch.streams, d.kv, d.index });
             }
         }
 
@@ -483,6 +486,13 @@ const Mistral5Hooks = struct {
                     }
                 }
             }
+            // Materialize MTP handover hidden + MTP KV/index before `endGroup` frees chunk streams and trims the pool.
+            const mtp_slot = &r.cache.dsaSlice()[r.spec.dsa_count];
+            if (r.hidden.ctx != null) {
+                try api.evalAll(&.{ r.hidden, mtp_slot.kv, mtp_slot.index });
+            } else {
+                try api.evalAll(&.{ mtp_slot.kv, mtp_slot.index });
+            }
         }
 
         try r.cache.advance(st.ids_u32.len);
@@ -521,7 +531,11 @@ pub fn forwardWithWidth(xfm: *Trunk, m: *model.Model, r: *state.Request, ctx: *F
     });
     defer _ = mlx.engine.setPassPhase(prev_pp);
 
-    errdefer if (r.verify == null) r.reset();
+    errdefer {
+        // Retire any in-flight GPU work referencing `r.cache` or `StreamEngine` slabs before reset.
+        api.synchronize(m.s) catch {};
+        if (r.verify == null) r.reset();
+    }
     try Driver.run(.{ .m = m, .r = r, .rest = model.primeRest(ctx) }, ctx, ids, width);
     ctx.cache.step = r.cache.pos;
     core.close();
@@ -1095,7 +1109,7 @@ test "mistral5_macro: StreamEngine.routedLatentGrouped multi-wave parity vs solo
         var grp_outs: [3]Arr = @splat(api.none);
         defer for (grp_outs) |a| api.free(a);
         for (0..3) |k| {
-            grp_outs[k] = try moe_mod.mixNormRotated(grp_sums[k], route_wts[k], norm, 1e-5, @intCast(p1_L), 0, true);
+            grp_outs[k] = try moe_mod.mixNormRotated(grp_sums[k], route_wts[k], norm, 1e-5, @intCast(p1_L), 0, false);
         }
         try api.evalAll(&grp_outs);
         eng_grp.finishForward();
