@@ -400,13 +400,26 @@ test "promptTailOpensThink detects template-injected opener" {
     try testing.expect(!promptTailOpensThink(""));
 }
 
-test "promptThinkTailClass resolves bare and plain tails" {
+test "promptThinkTailClass resolves bare, opensource, and plain tails" {
     try testing.expectEqual(ThinkTailClass.bare, promptThinkTailClass("<|im_start|>assistant\n<think>\n"));
-    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think:opensource>"));
+    try testing.expectEqual(ThinkTailClass.bare, promptThinkTailClass("<think:opensource>"));
+    try testing.expectEqual(ThinkTailClass.bare, promptThinkTailClass("<｜hy_middle:opensource｜><think:opensource>\n"));
+    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think:opensource></think:opensource>"));
+    try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think:custom>"));
     try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<|im_start|>assistant\n"));
     try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<|start|>assistant"));
     try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass(""));
     try testing.expectEqual(ThinkTailClass.none, promptThinkTailClass("<think"));
+
+    const hy4_open = "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>";
+    try testing.expect(promptTailOpensThink(hy4_open));
+    try testing.expect(!promptTailOpensThink(hy4_open ++ "</think:opensource>"));
+    try testing.expect(!promptTailOpensThink("<think:custom>"));
+    const span = think_tags.tailThinkOpener(hy4_open).?;
+    try testing.expectEqualStrings("<think:opensource>", hy4_open[span.start..span.end]);
+    try testing.expectEqualStrings("</think:opensource>", think_tags.contentChannelTail(hy4_open));
+    try testing.expectEqualStrings("</think:opensource>", think_tags.noThinkTailSuffix(hy4_open, false).?);
+    try testing.expectEqual(@as(?[]const u8, null), think_tags.noThinkTailSuffix(hy4_open, true));
 }
 
 test "endsWithPartialThinkOpen holds back partial opener tails (pi GGUF leak repro)" {

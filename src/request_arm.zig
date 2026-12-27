@@ -82,6 +82,18 @@ pub fn atomicTokenId(allocator: std.mem.Allocator, tok: *const Tokenizer, text: 
 /// closer is committed and the answer follows.
 pub const THINK_BOUND_EARLY_STOP = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 
+const OPENSOURCE_THINK_OPENER = "<think:opensource>";
+const OPENSOURCE_THINK_CLOSER = "</think:opensource>";
+/// Argument-generation headroom reserved after `</think>` + forced tool-call prefix when
+/// `CallForce` starts inside a thinking phase under bounded `max_tokens`.
+pub const CALL_FORCE_ARG_RESERVE: u32 = 144;
+/// Minimum argument headroom kept before dropping the verbose `THINK_BOUND_EARLY_STOP` prose
+/// in favor of a compact `[closer, sep...]` thought close on small `max_tokens`.
+pub const CALL_FORCE_MIN_ARG_RESERVE: u32 = 32;
+/// Minimum remaining thinking room required to keep the verbose `THINK_BOUND_EARLY_STOP`
+/// sentence alongside `CALL_FORCE_ARG_RESERVE` (avoids burning ~24 tokens on prose for <64 tokens).
+const CALL_FORCE_FULL_CLOSE_MIN_THINK: u32 = 64;
+
 /// Arm a decode-time thinking bound for this request, or null when nothing
 /// bounds it (`budget < 0`, where `-1` is the "no cap" sentinel while HTTP
 /// ingress rejects `<= -2`; thinking off; markers not atomic). `forced` is
@@ -125,6 +137,127 @@ fn thinkBoundForced(allocator: std.mem.Allocator, tok: *const Tokenizer, chat_co
     forced[stop_ids.len] = closer;
     @memcpy(forced[stop_ids.len + 1 ..], sep_ids);
     return forced;
+}
+
+/// Compact thought-close sequence (`[closer, sep...]`, omitting `THINK_BOUND_EARLY_STOP`) used
+/// when `max_tokens` is too small to spare ~24 tokens on the early-stop prose sentence while
+/// still leaving headroom for a forced tool call and its arguments.
+fn thinkBoundForcedCompact(allocator: std.mem.Allocator, tok: *const Tokenizer, chat_config: *const chat_mod.ChatConfig, closer: u32) !?[]u32 {
+    const sep = (try chat_mod.answerSeparator(allocator, chat_config)) orelse return null;
+    defer allocator.free(sep);
+    const sep_ids = try tok.encode(allocator, sep);
+    defer allocator.free(sep_ids);
+    const forced = try allocator.alloc(u32, 1 + sep_ids.len);
+    forced[0] = closer;
+    @memcpy(forced[1..], sep_ids);
+    return forced;
+}
+
+/// Auto-arm or clamp `think_bound` against `effective_max_tokens` whenever `call_force` starts in
+/// `.thinking` or `.open`. Without a cap, uncapped thinking (e.g. Hy4.1-Flash `effort = .high`,
+/// `cap = null`) or an effort cap exceeding `max_tokens` (e.g. `.low` 2048 under `max_tokens = 256`)
+/// consumes the entire completion budget before `CallForce` ever emits the forced tool call.
+///
+/// Any explicit user-set `reasoning_budget_tokens` that is already `<=` the computed auto-budget
+/// is preserved intact.
+pub fn clampThinkBoundForCallForce(
+    allocator: std.mem.Allocator,
+    think_bound: *?decode_constraints.ThinkBound,
+    call_force: *const decode_constraints.CallForce,
+    model_loaded: bool,
+    chat_config_opt: ?*const chat_mod.ChatConfig,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    enable_thinking: bool,
+    effective_max_tokens: u32,
+) void {
+    if (call_force.phase != .thinking and call_force.phase != .open) return;
+    if (!model_loaded or effective_max_tokens == 0) return;
+    const chat_config = chat_config_opt orelse return;
+    const closer = call_force.closer_id orelse blk: {
+        const think = reply_tags.thinkTokens(tok);
+        break :blk (if (think) |t| t.close else atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER)) orelse return;
+    };
+    const open_pad: u32 = if (call_force.phase == .open) 1 else 0;
+    var max_name_len: usize = 0;
+    for (call_force.names) |s| max_name_len = @max(max_name_len, s.len);
+    const call_len: u32 = @intCast(@min(call_force.forced.len +| max_name_len, std.math.maxInt(u32)));
+
+    // Compute exact full vs compact close lengths so `forcedBoundaryCanContinue` and call+arg
+    // headroom hold on both real BPE tokenizers and byte-level test tokenizers.
+    const compact_forced = (thinkBoundForcedCompact(allocator, tok, chat_config, closer) catch return) orelse return;
+    var keep_compact = false;
+    defer if (!keep_compact) allocator.free(compact_forced);
+
+    const existing_full_len: ?usize = if (think_bound.*) |tb| tb.forced.len else null;
+    var full_forced_owned: ?[]u32 = null;
+    defer if (full_forced_owned) |f| allocator.free(f);
+    const full_close_len: u32 = if (existing_full_len) |n|
+        @intCast(@min(n, std.math.maxInt(u32)))
+    else blk: {
+        const built = (thinkBoundForced(allocator, tok, chat_config, closer) catch return) orelse return;
+        full_forced_owned = built;
+        break :blk @intCast(@min(built.len, std.math.maxInt(u32)));
+    };
+    const compact_close_len: u32 = @intCast(@min(compact_forced.len, std.math.maxInt(u32)));
+
+    // `forcedBoundaryCanContinue(completion_tokens, max_tokens, forced.len + 1)` requires
+    // `open_pad + budget + forced.len + 2 <= effective_max_tokens`.
+    const max_u64: u64 = effective_max_tokens;
+    const full_reserve: u64 = @as(u64, open_pad) + full_close_len + 2 + call_len + CALL_FORCE_ARG_RESERVE;
+    const use_full = max_u64 >= full_reserve + CALL_FORCE_FULL_CLOSE_MIN_THINK;
+    const auto_budget: u32 = if (use_full)
+        @intCast(max_u64 - full_reserve)
+    else blk: {
+        const compact_floor: u64 = @as(u64, open_pad) + compact_close_len + 2 + call_len + CALL_FORCE_MIN_ARG_RESERVE;
+        const compact_desired: u64 = @as(u64, open_pad) + compact_close_len + 2 + call_len + CALL_FORCE_ARG_RESERVE;
+        const compact_reserve: u64 = @min(compact_desired, @max(max_u64 / 2, compact_floor));
+        break :blk @intCast(max_u64 -| compact_reserve);
+    };
+
+    if (think_bound.*) |*tb| {
+        const clamped = @min(tb.budget, auto_budget);
+        const fits_existing = use_full or
+            decode_constraints.forcedBoundaryCanContinue(open_pad +| clamped, effective_max_tokens, tb.forced.len + 1) and
+                @as(u64, open_pad) +| clamped +| tb.forced.len +| 2 +| call_len +| CALL_FORCE_MIN_ARG_RESERVE <= effective_max_tokens;
+        if (!fits_existing and compact_forced.len < tb.forced.len) {
+            allocator.free(tb.forced);
+            tb.forced = compact_forced;
+            keep_compact = true;
+        }
+        if (clamped < tb.budget) {
+            log.info("  [tool-choice] clamped reasoning budget {d} -> {d} for max_tokens={d}\n", .{ tb.budget, clamped, effective_max_tokens });
+            tb.budget = clamped;
+        }
+        return;
+    }
+
+    const active_thinking = enable_thinking or call_force.phase == .thinking;
+    if (!active_thinking) return;
+    const think = reply_tags.thinkTokens(tok);
+    const opener = if (think) |t| t.open else atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
+    const opened = promptOpensThink(allocator, tok, prompt_ids);
+    if (opener == null and !opened) return;
+    const chosen_forced: []u32 = if (use_full) blk: {
+        const owned = full_forced_owned orelse return;
+        full_forced_owned = null;
+        break :blk owned;
+    } else blk: {
+        keep_compact = true;
+        break :blk compact_forced;
+    };
+    log.info("  [tool-choice] auto-armed reasoning budget {d} for max_tokens={d} ({s} close)\n", .{
+        auto_budget,
+        effective_max_tokens,
+        if (use_full) "full" else "compact",
+    });
+    think_bound.* = .{
+        .budget = auto_budget,
+        .opener_id = opener,
+        .closer_id = closer,
+        .forced = chosen_forced,
+        .in_think = opened,
+    };
 }
 
 fn thinkBoundWithBudget(
@@ -260,25 +393,76 @@ const NameIds = struct {
     }
 };
 
+/// True when a tail token closes a call immediately with zero arguments (e.g. `</tool_call:opensource>`
+/// or `\n</tool_call>`), as opposed to opening arguments (`<arg_key:opensource>`, `[CALL_ID]`, `[ARGS]`).
+fn isEmptyCallCloseTail(tail: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, tail, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "</");
+}
+
+/// True when the declared tool named `tool_name` in parsed `tools_json` specifies at least one
+/// non-empty `required` parameter name in `parameters.required` or Anthropic `input_schema.required`.
+fn toolHasRequiredParams(parsed_tools: ?std.json.Value, tool_name: []const u8) bool {
+    const parsed = parsed_tools orelse return false;
+    if (parsed != .array) return false;
+    for (parsed.array.items) |entry| {
+        if (entry != .object) continue;
+        const func = if (entry.object.get("function")) |f| (if (f == .object) f.object else entry.object) else entry.object;
+        const name_val = func.get("name") orelse continue;
+        if (name_val != .string or !std.mem.eql(u8, name_val.string, tool_name)) continue;
+        const schema_val = blk: {
+            if (func.get("parameters")) |p| if (p == .object) break :blk p;
+            if (func.get("input_schema")) |s| if (s == .object) break :blk s;
+            return false;
+        };
+        const req = schema_val.object.get("required") orelse return false;
+        if (req != .array) return false;
+        for (req.array.items) |item| {
+            if (item == .string and item.string.len > 0) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 /// `only`, else every declared function name, each followed by each of `tails`, tokenized.
+/// Skips empty-call close tails (`</...`) for tools whose schema declares non-empty `required`
+/// parameters so forced tool calls cannot prematurely close with zero arguments.
 fn nameIds(allocator: std.mem.Allocator, tok: *const Tokenizer, only: ?[]const u8, tools_json: []const u8, tails: []const []const u8) !NameIds {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const declared: []const []const u8 = if (only) |n| &.{n} else try tool_calls_mod.declaredToolNames(arena, tools_json);
-    const per_name = try arena.alloc([]u32, declared.len * tails.len);
+    const parsed_tools: ?std.json.Value = if (tails.len > 1)
+        std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch null
+    else
+        null;
+    var per_name = try std.ArrayList([]u32).initCapacity(arena, declared.len * tails.len);
     var total: usize = 0;
-    for (declared, 0..) |n, i| for (tails, 0..) |tail, j| {
-        const encoded = try chat_mod.encodeCallText(allocator, tok, "", n, tail);
-        defer allocator.free(encoded);
-        per_name[i * tails.len + j] = try arena.dupe(u32, encoded);
-        total += encoded.len;
-    };
+    for (declared) |n| {
+        const has_required = tails.len > 1 and toolHasRequiredParams(parsed_tools, n);
+        var added_for_tool: usize = 0;
+        for (tails) |tail| {
+            if (has_required and isEmptyCallCloseTail(tail)) continue;
+            const encoded = try chat_mod.encodeCallText(allocator, tok, "", n, tail);
+            defer allocator.free(encoded);
+            per_name.appendAssumeCapacity(try arena.dupe(u32, encoded));
+            total += encoded.len;
+            added_for_tool += 1;
+        }
+        // Safety fallback: if every tail looked like a closer, keep all tails rather than dropping the tool.
+        if (added_for_tool == 0) for (tails) |tail| {
+            const encoded = try chat_mod.encodeCallText(allocator, tok, "", n, tail);
+            defer allocator.free(encoded);
+            per_name.appendAssumeCapacity(try arena.dupe(u32, encoded));
+            total += encoded.len;
+        };
+    }
     const flat = try allocator.alloc(u32, total);
     errdefer allocator.free(flat);
-    const slices = try allocator.alloc([]const u32, per_name.len);
+    const slices = try allocator.alloc([]const u32, per_name.items.len);
     var at: usize = 0;
-    for (per_name, slices) |ids, *slice| {
+    for (per_name.items, slices) |ids, *slice| {
         @memcpy(flat[at..][0..ids.len], ids);
         slice.* = flat[at..][0..ids.len];
         at += ids.len;
@@ -312,7 +496,11 @@ pub fn resolveReasoningProtocol(
             if (!proto.setCloser("[/THINK]")) return false;
         },
         .bare => {
-            if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
+            const closer_text = if (std.mem.endsWith(u8, trimmed, OPENSOURCE_THINK_OPENER))
+                OPENSOURCE_THINK_CLOSER
+            else
+                think_tags.BARE_THINK_CLOSER;
+            if (!proto.setCloser(closer_text)) return false;
         },
         .none => {
             // A turn the template opens and then fills leaves the opener behind text (e.g.
@@ -778,7 +966,9 @@ test "a reminder turn's rendered prompt resolves the bare think protocol, and a 
     defer cc.dropCompiled();
     try pack.tok.bindChatConfig(&cc, pack.stops, &.{});
     const variant = "<｜hy_middle:opensource｜>assistant\n<think:opensource>";
-    try std.testing.expect(!think_tags.promptTailOpensThink(variant));
+    try std.testing.expect(think_tags.promptTailOpensThink(variant));
+    try std.testing.expectEqual(think_tags.ThinkTailClass.bare, think_tags.promptThinkTailClass(variant));
+    try std.testing.expectEqualStrings("</think:opensource>", think_tags.noThinkTailSuffix(variant, false).?);
     const msgs = [_]chat_mod.Message{
         .{ .role = "user", .content = "a" },
         .{ .role = "latest_reminder", .content = "Date: 2026-11-30, 09:41 UTC" },
@@ -816,4 +1006,201 @@ test "L-84: finishDetailsField emits timeout beside length and gates it off non-
     try std.testing.expectEqualStrings("", finishDetailsField("tool_calls", "timeout"));
     try std.testing.expectEqualStrings("", finishDetailsField("client_disconnect", "timeout"));
     try std.testing.expectEqualStrings("", finishDetailsField("length", "repetition_loop"));
+}
+
+test "request_arm: clampThinkBoundForCallForce bounds thinking across max_tokens and preserves smaller explicit budgets" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const hy4_tpl =
+        \\{%- if tools -%}<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>{{ tools | tojson }}<｜hy_end:opensource｜>{%- endif -%}
+        \\{%- for m in messages -%}
+        \\{%- if m.role == 'user' -%}<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{{ m.content }}<｜hy_end:opensource｜>
+        \\{%- elif m.role == 'assistant' -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>
+        \\{%- if m.reasoning_content is string -%}<think:opensource>{{ m.reasoning_content }}</think:opensource>{%- else -%}<think:opensource></think:opensource>{%- endif -%}
+        \\{%- if m.content -%}{{ m.content }}{%- endif -%}
+        \\{%- if m.tool_calls -%}<tool_calls:opensource>{%- for call in m.tool_calls -%}{%- set tc = call.function if call.function else call -%}
+        \\<tool_call:opensource>{{ tc.name }}{%- for k, v in tc.arguments.items() -%}<arg_key:opensource>{{ k }}</arg_key:opensource><arg_value:opensource>{{ v }}</arg_value:opensource>{%- endfor -%}</tool_call:opensource>{%- endfor -%}</tool_calls:opensource>{%- endif -%}<｜hy_end:opensource｜>
+        \\{%- endif -%}{%- endfor -%}
+        \\{%- if add_generation_prompt -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>{%- if not enable_thinking -%}</think:opensource>{%- endif -%}{%- endif -%}
+    ;
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "<｜hy_start:opensource｜>",
+        "<｜hy_middle:opensource｜>",
+        "<｜hy_end:opensource｜>",
+        "<think:opensource>",
+        "</think:opensource>",
+        "<tool_calls:opensource>",
+        "</tool_calls:opensource>",
+        "<tool_call:opensource>",
+        "</tool_call:opensource>",
+        "<arg_key:opensource>",
+        "</arg_key:opensource>",
+        "<arg_value:opensource>",
+        "</arg_value:opensource>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tokenizer_mod.aliasOpensourceTags(&tok);
+    try tok.indexSpecials();
+
+    var cc = chat_mod.ChatConfig{
+        .chat_template = hy4_tpl,
+        .bos_token = "<｜hy_start:opensource｜>",
+        .eos_token = "<｜hy_end:opensource｜>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "Weather in Paris?" }};
+    const rendered = try chat_mod.renderChatTemplate(a, &msgs, &cc, tools, null, true, null, false);
+    defer a.free(rendered);
+    const prompt_ids = try tok.encode(a, rendered);
+    defer a.free(prompt_ids);
+
+    var cf = armCallForce(a, &tok, &cc, prompt_ids, true, .required, tools) orelse return error.ForceNotArmed;
+    defer cf.deinit(a);
+    try std.testing.expectEqual(decode_constraints.CallForce.Phase.thinking, cf.phase);
+
+    // Required-param tool must NOT admit premature `</tool_call:opensource>` empty-close tail.
+    try std.testing.expectEqual(@as(usize, 1), cf.names.len);
+    const only_name = try tok.decode(a, cf.names[0]);
+    defer a.free(only_name);
+    try std.testing.expect(std.mem.endsWith(u8, only_name, "<arg_key>"));
+
+    // Auto-arming under bounded max_tokens (64, 256, 512, 1024) always reserves forced-close + call + arg headroom.
+    var prev_budget: u32 = 0;
+    for ([_]u32{ 64, 256, 512, 1024 }) |max_toks| {
+        var tb: ?decode_constraints.ThinkBound = null;
+        defer if (tb) |b| a.free(b.forced);
+        clampThinkBoundForCallForce(a, &tb, &cf, true, &cc, &tok, prompt_ids, true, max_toks);
+        const armed = tb orelse return error.ThinkBoundNotArmed;
+        try std.testing.expect(armed.in_think);
+        try std.testing.expect(armed.budget >= prev_budget);
+        try std.testing.expect(decode_constraints.forcedBoundaryCanContinue(armed.budget, max_toks, armed.forced.len + 1));
+        try std.testing.expect(armed.budget + armed.forced.len + cf.forced.len + cf.names[0].len < max_toks);
+        prev_budget = armed.budget;
+    }
+
+    // Explicit smaller user reasoning_budget_tokens is preserved intact; larger effort cap is clamped down.
+    {
+        var small_tb = armThinkBound(a, true, &cc, &tok, prompt_ids, true, 12);
+        defer if (small_tb) |b| a.free(b.forced);
+        clampThinkBoundForCallForce(a, &small_tb, &cf, true, &cc, &tok, prompt_ids, true, 512);
+        try std.testing.expectEqual(@as(u32, 12), small_tb.?.budget);
+    }
+    {
+        var large_tb = armThinkBound(a, true, &cc, &tok, prompt_ids, true, 2048);
+        defer if (large_tb) |b| a.free(b.forced);
+        clampThinkBoundForCallForce(a, &large_tb, &cf, true, &cc, &tok, prompt_ids, true, 256);
+        try std.testing.expect(large_tb.?.budget < 256);
+        try std.testing.expect(decode_constraints.forcedBoundaryCanContinue(large_tb.?.budget, 256, large_tb.?.forced.len + 1));
+    }
+
+    // Thinking-off prompt (phase == .answer) leaves think_bound untouched.
+    const rendered_off = try chat_mod.renderChatTemplate(a, &msgs, &cc, tools, null, false, null, false);
+    defer a.free(rendered_off);
+    const ids_off = try tok.encode(a, rendered_off);
+    defer a.free(ids_off);
+    var cf_off = armCallForce(a, &tok, &cc, ids_off, false, .required, tools) orelse return error.ForceNotArmed;
+    defer cf_off.deinit(a);
+    try std.testing.expectEqual(decode_constraints.CallForce.Phase.answer, cf_off.phase);
+    var tb_off: ?decode_constraints.ThinkBound = null;
+    clampThinkBoundForCallForce(a, &tb_off, &cf_off, true, &cc, &tok, ids_off, false, 256);
+    try std.testing.expect(tb_off == null);
+
+    // Extreme small max_tokens edge cases: 0 is a no-op; 1 and 16 arm compact budget 0 without leaks;
+    // existing full-close ThinkBound swaps cleanly to compact close when tight max_tokens cannot fit full prose.
+    {
+        var tb0: ?decode_constraints.ThinkBound = null;
+        clampThinkBoundForCallForce(a, &tb0, &cf, true, &cc, &tok, prompt_ids, true, 0);
+        try std.testing.expect(tb0 == null);
+
+        for ([_]u32{ 1, 16 }) |tiny| {
+            var tb_tiny: ?decode_constraints.ThinkBound = null;
+            defer if (tb_tiny) |b| a.free(b.forced);
+            clampThinkBoundForCallForce(a, &tb_tiny, &cf, true, &cc, &tok, prompt_ids, true, tiny);
+            try std.testing.expect(tb_tiny != null);
+            try std.testing.expectEqual(@as(u32, 0), tb_tiny.?.budget);
+            try std.testing.expectEqual(@as(usize, 1), tb_tiny.?.forced.len);
+        }
+
+        var tb_tight = armThinkBound(a, true, &cc, &tok, prompt_ids, true, 2048);
+        defer if (tb_tight) |b| a.free(b.forced);
+        const orig_forced_len = tb_tight.?.forced.len;
+        try std.testing.expect(orig_forced_len > 1);
+        clampThinkBoundForCallForce(a, &tb_tight, &cf, true, &cc, &tok, prompt_ids, true, 64);
+        try std.testing.expectEqual(@as(usize, 1), tb_tight.?.forced.len);
+        try std.testing.expect(decode_constraints.forcedBoundaryCanContinue(tb_tight.?.budget, 64, tb_tight.?.forced.len + 1));
+    }
+
+    // `.open` phase (template does not pre-open `<think>` in prompt): accounts for `open_pad = 1`
+    // and arms `in_think = false` with atomic `opener_id`.
+    {
+        const open_tpl =
+            \\{%- for m in messages -%}
+            \\{%- if m.role == 'user' -%}<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{{ m.content }}<｜hy_end:opensource｜>
+            \\{%- elif m.role == 'assistant' -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>
+            \\{%- if m.reasoning_content is string -%}<think>{{ m.reasoning_content }}</think>{%- endif -%}
+            \\{%- if m.content -%}{{ m.content }}{%- endif -%}
+            \\{%- if m.tool_calls -%}<tool_calls:opensource>{%- for call in m.tool_calls -%}{%- set tc = call.function if call.function else call -%}
+            \\<tool_call:opensource>{{ tc.name }}{%- for k, v in tc.arguments.items() -%}<arg_key:opensource>{{ k }}</arg_key:opensource><arg_value:opensource>{{ v }}</arg_value:opensource>{%- endfor -%}</tool_call:opensource>{%- endfor -%}</tool_calls:opensource>{%- endif -%}<｜hy_end:opensource｜>
+            \\{%- endif -%}{%- endfor -%}
+            \\{%- if add_generation_prompt -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>{%- endif -%}
+        ;
+        var open_cc = chat_mod.ChatConfig{
+            .chat_template = open_tpl,
+            .bos_token = "<｜hy_start:opensource｜>",
+            .eos_token = "<｜hy_end:opensource｜>",
+            .add_bos_token = false,
+            .allocator = a,
+        };
+        try open_cc.compile();
+        defer open_cc.dropCompiled();
+        const open_rendered = try chat_mod.renderChatTemplate(a, &msgs, &open_cc, tools, null, true, null, false);
+        defer a.free(open_rendered);
+        const open_ids = try tok.encode(a, open_rendered);
+        defer a.free(open_ids);
+        var cf_open = armCallForce(a, &tok, &open_cc, open_ids, true, .required, tools) orelse return error.ForceNotArmed;
+        defer cf_open.deinit(a);
+        try std.testing.expectEqual(decode_constraints.CallForce.Phase.open, cf_open.phase);
+        var tb_open: ?decode_constraints.ThinkBound = null;
+        defer if (tb_open) |b| a.free(b.forced);
+        clampThinkBoundForCallForce(a, &tb_open, &cf_open, true, &open_cc, &tok, open_ids, true, 256);
+        const armed = tb_open orelse return error.ThinkBoundNotArmed;
+        try std.testing.expect(!armed.in_think);
+        try std.testing.expect(armed.opener_id != null);
+        try std.testing.expect(decode_constraints.forcedBoundaryCanContinue(1 + armed.budget, 256, armed.forced.len + 1));
+    }
+
+    // `nameIds` required-param filtering: handles OpenAI parameters.required, Anthropic input_schema.required,
+    // empty/missing required, malformed JSON, mixed tool lists, and all-closer fallback without returning empty.
+    {
+        const mixed_tools =
+            \\[{"type":"function","function":{"name":"req_openai","parameters":{"type":"object","required":["city"]}}},
+            \\ {"name":"req_anthropic","input_schema":{"type":"object","required":["query"]}},
+            \\ {"type":"function","function":{"name":"empty_req","parameters":{"type":"object","required":[]}}},
+            \\ {"type":"function","function":{"name":"no_params"}}]
+        ;
+        const tails = [_][]const u8{ "<arg_key:opensource>", "</tool_call:opensource>" };
+        var ids = try nameIds(a, &tok, null, mixed_tools, &tails);
+        defer ids.deinit(a);
+        // req_openai (1) + req_anthropic (1) + empty_req (2) + no_params (2) = 6 slices
+        try std.testing.expectEqual(@as(usize, 6), ids.slices.len);
+
+        // Malformed tools_json with explicit `only` falls back cleanly to keeping all tails.
+        var bad = try nameIds(a, &tok, "req_openai", "{not-json", &tails);
+        defer bad.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), bad.slices.len);
+
+        // Safety fallback: if EVERY tail starts with `</`, keep all tails rather than dropping the tool.
+        const only_closers = [_][]const u8{ "</tool_call:opensource>", "\n</tool_call:opensource>" };
+        var fallback = try nameIds(a, &tok, "req_openai", mixed_tools, &only_closers);
+        defer fallback.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), fallback.slices.len);
+    }
 }
