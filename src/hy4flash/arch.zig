@@ -765,6 +765,12 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
         @import("../log.zig").err("hy_v4_flash: multimodal vision splice is not yet supported under TP2\n", .{});
         return error.InvalidHy4Input;
     }
+    const model_opt = hy4_state.ofConst(xfm).model;
+    const saved_ahead: []const i32 = if (model_opt) |m| m.pending_ahead_ids else &.{};
+    if (model_opt) |m| m.pending_ahead_ids = ctx.ahead_ids;
+    defer if (model_opt) |m| {
+        m.pending_ahead_ids = saved_ahead;
+    };
     const c = hy4_state.ctxOfConst(ctx);
     if (c.request) |r| {
         try r.ensureMropeTable();
@@ -1797,4 +1803,391 @@ test "hy4 arch: PlanHost parallel reserve leads prefill before reserveFor and ma
     try expectError(error.OutOfMemory, cooler_kit.runPrefillWithParallelReserve(Hooks, .{ .st = &tp1 }, 16384));
     try testing.expect(tp1.lost_err == null);
     try testing.expectEqualSlices(Event, &.{.reserve}, tp1.events[0..tp1.n_events]);
+}
+
+test "hy4 engram ahead: postChunkHistoryTail matches full post-chunk history and rejects stale pre-chunk context" {
+    const testing = std.testing;
+    const hy4_model = @import("hy4_model.zig");
+    const engram_types = @import("../engram_types.zig");
+    const c = try config_file.parseText(config_file.release_config);
+    var m = testDummyModel(c);
+    var tok_map = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    m.token_map = &tok_map;
+    var geom: engram_types.Geometry = .{
+        .n = 2,
+        .seed = 42,
+        .max_ngram = 3,
+        .vocab_size = 32,
+        .heads = 2,
+        .head_dim = 16,
+        .pad_id = c.engram.pad_id,
+        .compressed_vocab = 32,
+    };
+    geom.layers[0] = 1;
+    geom.layers[1] = 11;
+    geom.hash_ids[0] = 1;
+    geom.hash_ids[1] = 11;
+    geom.rows[0] = 240;
+    geom.rows[1] = 240;
+    var explicit_primes: [engram_types.max_modules][engram_types.MAX_COLS]u64 = @splat(@splat(0));
+    for (0..2) |mi| {
+        explicit_primes[mi][0] = 53;
+        explicit_primes[mi][1] = 59;
+        explicit_primes[mi][2] = 61;
+        explicit_primes[mi][3] = 67;
+    }
+    const hash = try engram_types.Hash.initWithPrimes(geom, c.engram.pad_id, &explicit_primes);
+    const env = m.kvEnv();
+    const stride = hash.n_layers * hash.cols();
+
+    // Cover pre_hist lengths 0, 1, 2, 5 and cur_ids lengths 1, 2, 4 including an image_id (-> DEAD) boundary.
+    const pre_full = [_]u32{ 10, 11, 12, 13, 14 };
+    const ahead_raw = [_]u32{ 2, 5, 7, 9 };
+    var ahead_comp: [ahead_raw.len]u32 = undefined;
+    for (ahead_raw, &ahead_comp) |id, *dst| dst.* = env.historyId(id);
+
+    const cases = [_]struct { pre_n: usize, cur: []const u32 }{
+        .{ .pre_n = 0, .cur = &.{1} },
+        .{ .pre_n = 0, .cur = &.{ 1, 2 } },
+        .{ .pre_n = 1, .cur = &.{3} },
+        .{ .pre_n = 2, .cur = &.{ 4, 6 } },
+        .{ .pre_n = 5, .cur = &.{ 1, 3, 5, 8 } },
+        .{ .pre_n = 5, .cur = &.{ 1, c.image_id, 4 } },
+        .{ .pre_n = 5, .cur = &.{ 1, 4, c.image_id } },
+    };
+    for (cases) |tc| {
+        const pre = pre_full[0..tc.pre_n];
+        var full_post: [16]u32 = undefined;
+        @memcpy(full_post[0..pre.len], pre);
+        for (tc.cur, 0..) |id, i| full_post[pre.len + i] = env.historyId(id);
+        const full_slice = full_post[0 .. pre.len + tc.cur.len];
+
+        var tail_buf: [engram_types.max_ngram]u32 = undefined;
+        const tail = hy4_model.Model.postChunkHistoryTail(env, pre, tc.cur, &tail_buf);
+
+        var want: [ahead_raw.len * 8]u32 = undefined;
+        var got: [ahead_raw.len * 8]u32 = undefined;
+        var stale: [ahead_raw.len * 8]u32 = undefined;
+        hash.rows(full_slice, &ahead_comp, want[0 .. ahead_raw.len * stride]);
+        hash.rows(tail, &ahead_comp, got[0 .. ahead_raw.len * stride]);
+        hash.rows(pre, &ahead_comp, stale[0 .. ahead_raw.len * stride]);
+
+        try testing.expectEqualSlices(u32, want[0 .. ahead_raw.len * stride], got[0 .. ahead_raw.len * stride]);
+        // Boundary token 0 must differ from stale pre-chunk history (proving post-chunk context is used).
+        try testing.expect(!std.mem.eql(u32, want[0..stride], stale[0..stride]));
+    }
+}
+
+test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_idx, guards, and seat/deinit cleanup (zero GPU)" {
+    const testing = std.testing;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_types = @import("hy4_forward_types.zig");
+    const engram_types = @import("../engram_types.zig");
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+
+    const c = try config_file.parseText(config_file.release_config);
+    var geom: engram_types.Geometry = .{
+        .n = 2,
+        .seed = 42,
+        .max_ngram = 3,
+        .vocab_size = 32,
+        .heads = 2,
+        .head_dim = 16,
+        .pad_id = c.engram.pad_id,
+        .compressed_vocab = 32,
+    };
+    geom.layers[0] = 1;
+    geom.layers[1] = 11;
+    geom.hash_ids[0] = 1;
+    geom.hash_ids[1] = 11;
+    geom.rows[0] = 240;
+    geom.rows[1] = 240;
+    var explicit_primes: [engram_types.max_modules][engram_types.MAX_COLS]u64 = @splat(@splat(0));
+    for (0..2) |mi| {
+        explicit_primes[mi][0] = 53;
+        explicit_primes[mi][1] = 59;
+        explicit_primes[mi][2] = 61;
+        explicit_primes[mi][3] = 67;
+    }
+    const hash = try engram_types.Hash.initWithPrimes(geom, c.engram.pad_id, &explicit_primes);
+    const cols: usize = hash.cols();
+    const mods: usize = hash.n_layers;
+    const stride = mods * cols;
+    const n_rows: usize = 240;
+    const w_row: usize = geom.head_dim * 2; // BF16 bytes per row
+
+    // Create a small per-test isolated backing file for 2 disk-backed Engram tables so real ReadPool preads run on CPU.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const table_bytes = n_rows * w_row;
+    const file_buf = try testing.allocator.alloc(u8, 2 * table_bytes);
+    defer testing.allocator.free(file_buf);
+    for (0..2) |mi| {
+        for (0..n_rows) |ri| {
+            const base = mi * table_bytes + ri * w_row;
+            for (0..w_row) |bi| {
+                file_buf[base + bi] = @truncate((mi * 97 + ri * 13 + bi * 3) & 0xFF);
+            }
+        }
+    }
+    try td.dir.writeFile(io, .{ .sub_path = "engram.bin", .data = file_buf });
+    const backing_file = try td.dir.openFile(io, "engram.bin", .{});
+    defer backing_file.close(io);
+    const fd = backing_file.handle;
+
+    var m = testDummyModel(c);
+    m.gpa = testing.allocator;
+    m.hash = hash;
+    m.own = .{ .gpa = testing.allocator };
+    defer {
+        m.dropAhead();
+        if (m.engram_pool) |pool| {
+            pool.destroy();
+            m.engram_pool = null;
+        }
+        m.own.deinit();
+        for (m.seats) |*seat| seat.req.deinit();
+        testing.allocator.free(m.seats);
+    }
+
+    const mkDiskTable = struct {
+        fn f(fdesc: std.posix.fd_t, mi: usize, tb: usize, nr: usize, hd: u32, wr: usize) engram_types.Table {
+            return .{
+                .fd = fdesc,
+                .rows = @intCast(nr),
+                .head_dim = hd,
+                .w_off = @intCast(mi * tb),
+                .s_off = 0,
+                .sdim = 0,
+                .w_row = @intCast(wr),
+            };
+        }
+    }.f;
+
+    // Attach 2 disk Engram modules at layers 1 and 11 (mirroring Hy4.1-Flash layout).
+    var ew0 = std.mem.zeroes(hy4_types.EngramW);
+    ew0.module = 0;
+    ew0.disk = mkDiskTable(fd, 0, table_bytes, n_rows, geom.head_dim, w_row);
+    var ew1 = std.mem.zeroes(hy4_types.EngramW);
+    ew1.module = 1;
+    ew1.disk = mkDiskTable(fd, 1, table_bytes, n_rows, geom.head_dim, w_row);
+    m.layers[1].engram = &ew0;
+    m.layers[11].engram = &ew1;
+
+    const cur_ids = [_]u32{ 11, 22, 33, 44 };
+    const ahead_i32 = [_]i32{ 55, 66, 77, 88, 99, 111 };
+    const ahead_u32 = [_]u32{ 55, 66, 77, 88, 99, 111 };
+    var tail_buf: [engram_types.max_ngram]u32 = undefined;
+    const post_hist = hy4_model.Model.postChunkHistoryTail(m.kvEnv(), &.{}, &cur_ids, &tail_buf);
+    var ahead_pf_ids: [ahead_u32.len * 8]u32 = undefined;
+    {
+        var comp: [ahead_u32.len]u32 = undefined;
+        for (ahead_u32, &comp) |id, *dst| dst.* = m.historyId(id);
+        hash.rows(post_hist, &comp, ahead_pf_ids[0 .. ahead_u32.len * stride]);
+    }
+    const want_pf = ahead_pf_ids[0 .. ahead_u32.len * stride];
+
+    // 1. Guard: engram_pool == null -> strict no-op, zero I/O.
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead == null);
+
+    // Enable real persistent ReadPool.
+    m.engram_pool = try engram_types.ReadPool.create(testing.allocator);
+    m.layers[1].engram.?.disk.?.pool = m.engram_pool;
+    m.layers[11].engram.?.disk.?.pool = m.engram_pool;
+
+    // 2. Guard: RAM-backed Engram (disk == null) -> strict no-op.
+    const saved_disk1 = m.layers[11].engram.?.disk;
+    m.layers[11].engram.?.disk = null;
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead == null);
+    m.layers[11].engram.?.disk = saved_disk1;
+
+    // 3. Guard: tap != null, tp_shard != null, negative id -> strict no-op.
+    var dummy_tap: hy4_types.Tap = undefined;
+    m.tap = &dummy_tap;
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead == null);
+    m.tap = null;
+
+    m.tp_shard = std.mem.zeroes(hy4_types.TpShard);
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead == null);
+    m.tp_shard = null;
+
+    const bad_ids = [_]i32{ 5, -1, 7 };
+    m.startAheadEngramAt(4, post_hist, &bad_ids, bad_ids.len, false);
+    try testing.expect(m.engram_ahead == null);
+
+    // 4. Guard: dry recording (`dryOn() == true`) -> strict no-op for both start and adopt.
+    {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+        try testing.expect(m.engram_ahead == null);
+        try testing.expect(m.adoptOrStartEngramPrefetch(4, want_pf, ahead_u32.len, true) == null);
+    }
+
+    // 5. Exact match adoption: adopts carried prefetch, increments counter, returns exact disk bytes.
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    const adopted = m.adoptOrStartEngramPrefetch(4, want_pf, ahead_u32.len, true) orelse return error.TestExpectedAdopted;
+    defer adopted.finish();
+    try testing.expect(m.engram_ahead == null);
+    try testing.expectEqual(@as(u64, 1), m.engram_ahead_used);
+    for (0..mods) |mi| {
+        const raw = try adopted.take(4, mi, 0);
+        defer raw.deinit(testing.allocator);
+        for (0..ahead_u32.len) |ti| {
+            for (0..cols) |ci| {
+                const row_id = want_pf[(ti * mods + mi) * cols + ci];
+                const got_row = raw.w[(ti * cols + ci) * w_row ..][0..w_row];
+                const exp_row = file_buf[mi * table_bytes + row_id * w_row ..][0..w_row];
+                try testing.expectEqualSlices(u8, exp_row, got_row);
+            }
+        }
+    }
+
+    // 6. Longer-prefix adoption (carried 6 tokens, next chunk takes first 4 tokens) + exact disk bytes.
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    {
+        const adopted_pref = m.adoptOrStartEngramPrefetch(4, want_pf[0 .. 4 * stride], 4, true) orelse return error.TestExpectedAdopted;
+        defer adopted_pref.finish();
+        try testing.expect(m.engram_ahead == null);
+        try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+        for (0..mods) |mi| {
+            const raw = try adopted_pref.take(4, mi, 0);
+            defer raw.deinit(testing.allocator);
+            for (0..4) |ti| {
+                for (0..cols) |ci| {
+                    const row_id = want_pf[(ti * mods + mi) * cols + ci];
+                    const got_row = raw.w[(ti * cols + ci) * w_row ..][0..w_row];
+                    const exp_row = file_buf[mi * table_bytes + row_id * w_row ..][0..w_row];
+                    try testing.expectEqualSlices(u8, exp_row, got_row);
+                }
+            }
+        }
+    }
+
+    // 7a. Interleaved narrow decode/verify (`total <= verify_rows_max`) mismatch MUST preserve carried
+    //     `m.engram_ahead` untouched (no blocking `pf.finish()` stall and concurrent prefill still hits).
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    const saved_ptr = m.engram_ahead orelse return error.TestExpectedAhead;
+    // Mismatched position (another slot's decode): preserves carried prefetch.
+    if (m.adoptOrStartEngramPrefetch(99, want_pf[0..stride], 1, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
+    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    // Mismatched row ids (another slot's verify): preserves carried prefetch.
+    var wrong_pf: [ahead_u32.len * 8]u32 = undefined;
+    @memcpy(wrong_pf[0..want_pf.len], want_pf);
+    wrong_pf[0] ^= 1;
+    if (m.adoptOrStartEngramPrefetch(4, wrong_pf[0 .. 4 * stride], 4, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
+    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    // Narrow `allow_adopt = false` (e.g. concurrent slot's DFly2.1 verify): preserves carried prefetch.
+    if (m.adoptOrStartEngramPrefetch(4, want_pf[0 .. 4 * stride], 4, false)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
+    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    // Resuming the prefill slot still adopts the preserved carried prefetch!
+    {
+        const resumed = m.adoptOrStartEngramPrefetch(4, want_pf, ahead_u32.len, true) orelse return error.TestExpectedAdopted;
+        defer resumed.finish();
+        try testing.expect(resumed == saved_ptr);
+        try testing.expect(m.engram_ahead == null);
+        try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+    }
+
+    // 7b. Wide chunk (`total > verify_rows_max`) mismatch or `allow_adopt = false` drops stale carried prefetch cleanly.
+    const wide_n: usize = @intCast(config_file.verify_rows_max + 1);
+    const wide_pf = try testing.allocator.alloc(u32, wide_n * stride);
+    defer testing.allocator.free(wide_pf);
+    for (wide_pf, 0..) |*dst, idx| dst.* = @intCast((idx * 7 + 3) % n_rows);
+
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    if (m.adoptOrStartEngramPrefetch(99, wide_pf, wide_n, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == null);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    if (m.adoptOrStartEngramPrefetch(4, wide_pf, wide_n, false)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == null);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+
+    // 8. Multi-span layer-major (`span = 2` over 6 tokens -> 3 chunks) verifies explicit `chunk_idx` (`k = 0, 1, 2`)
+    //    AND verifies solo adoption refuses narrower span (`spanLen() = 2 < total = 6`, wide mismatch drops).
+    m.startAheadEngramAt(10, post_hist, &ahead_i32, 2, true);
+    try testing.expect(m.engram_ahead != null);
+    try testing.expect(m.engram_ahead.?.matchesSpan(10, want_pf, 2));
+    {
+        const macro_pf = m.engram_ahead.?;
+        m.engram_ahead = null;
+        defer macro_pf.finish();
+        for (0..mods) |mi| {
+            for (0..3) |chunk_idx| {
+                const raw = try macro_pf.take(10, mi, chunk_idx);
+                defer raw.deinit(testing.allocator);
+                for (0..2) |local_t| {
+                    const ti = chunk_idx * 2 + local_t;
+                    for (0..cols) |ci| {
+                        const row_id = want_pf[(ti * mods + mi) * cols + ci];
+                        const got_row = raw.w[(local_t * cols + ci) * w_row ..][0..w_row];
+                        const exp_row = file_buf[mi * table_bytes + row_id * w_row ..][0..w_row];
+                        try testing.expectEqualSlices(u8, exp_row, got_row);
+                    }
+                }
+            }
+        }
+    }
+    m.startAheadEngramAt(10, post_hist, &ahead_i32, 2, true);
+    try testing.expect(m.engram_ahead != null);
+    // Refuses narrower span even when `(at, ids)` match: narrow call does not adopt; wide call drops.
+    if (m.adoptOrStartEngramPrefetch(10, want_pf, ahead_u32.len, true)) |fresh| fresh.finish();
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+    if (m.adoptOrStartEngramPrefetch(10, wide_pf, wide_n, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == null);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+
+    // 9. Dry `reset()` preserves live `m.engram_ahead`; live lifecycle cleanup (`reset`, `takeSeat`, `parkSeat`, `dropSeat`)
+    //    all cancel & clear `m.engram_ahead`.
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    const live_before_dry = m.engram_ahead orelse return error.TestExpectedAhead;
+    {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        m.reset();
+    }
+    try testing.expect(m.engram_ahead == live_before_dry);
+    m.reset();
+    try testing.expect(m.engram_ahead == null);
+
+    try m.setSeats(2);
+    var slot_req = try hy4_model.Request.init(testing.allocator, 0);
+    defer slot_req.deinit();
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    m.takeSeat(&slot_req, 0);
+    try testing.expect(m.engram_ahead == null);
+
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    m.parkSeat(&slot_req);
+    try testing.expect(m.engram_ahead == null);
+
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    m.dropSeat(1);
+    try testing.expect(m.engram_ahead == null);
 }
