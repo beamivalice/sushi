@@ -12,6 +12,7 @@ const header_view = @import("sushibar/header_view.zig");
 const port_field = @import("sushibar/port_field.zig");
 const button_row = @import("sushibar/button_row.zig");
 const log_view = @import("sushibar/log_view.zig");
+const presets_view = @import("sushibar/presets_view.zig");
 const port_row = @import("sushibar/port_row.zig");
 const main_bar = @import("sushibar/main_bar.zig");
 const bar_button = @import("sushibar/bar_button.zig");
@@ -21,17 +22,18 @@ const render_gallery = @import("sushibar/render_gallery.zig");
 const Str = logic.FixedStr;
 
 const usage =
-    \\usage: sushibar [--port <n>]
+    \\usage: sushibar [--port <n>] [-- <sushi-args...>]
     \\
     \\Puts sushi in the menu bar: the generation speed in tok/s as the title, and a menu to start and stop a server,
-    \\switch the port, bind the started servers to the LAN or this Mac alone, update sushi, and open
-    \\the dashboard, chat, models and settings pages.
+    \\switch the port, bind the started servers to the LAN or this Mac alone, configure launch presets, update sushi,
+    \\and open the dashboard, chat, models and settings pages.
     \\It detaches from the terminal.
     \\
-    \\  --port <n>   Port of the server to watch and start (default: the port last chosen
-    \\               in the menu, else the default port: `server.port` in
-    \\               ~/.sushi/model-settings.json, else {d})
-    \\  --help       This text
+    \\  --port <n>          Port of the server to watch and start (default: the port last chosen
+    \\                      in the menu, else the default port: `server.port` in
+    \\                      ~/.sushi/model-settings.json, else {d})
+    \\  -- <sushi-args...>  Extra arguments appended verbatim when sushibar starts `sushi --serve`
+    \\  --help              This text
     \\
 ;
 
@@ -107,6 +109,11 @@ var g_default_port: u16 = logic.default_port;
 var g_saved: logic.SavedPorts = .{};
 /// The "Listen on LAN" switch: Start binds `lan_host` while it is on. The main thread's.
 var g_lan: bool = false;
+/// 5 saved launch preset slots (`sushibar.json`), plus active launch-arg source and optional CLI `--` tail.
+var g_presets: logic.PresetStore = .{};
+var g_launch_source: logic.ActiveSource = .default;
+var g_cli_tail: []const []const u8 = &.{};
+var g_cli_tail_z: []const [:0]const u8 = &.{};
 var g_home: []const u8 = "";
 var g_sushi_found = false;
 var g_sibling_brew = false;
@@ -135,8 +142,10 @@ fn notifyMain() void {
 
 fn writeSaved(p: u16) void {
     var text: [logic.saved_max_bytes]u8 = undefined;
+    const data = logic.formatSavedWithPresets(&text, p, g_saved.items(), g_last_model.get(), g_lan, g_presets);
+    if (data.len == 0) return;
     io_util.makeDirPath(g_io, std.fs.path.dirname(g_saved_path) orelse ".") catch {};
-    std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = g_saved_path, .data = logic.formatSaved(&text, p, g_saved.items(), g_last_model.get(), g_lan) }) catch {};
+    std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = g_saved_path, .data = data }) catch {};
 }
 
 fn readDefaultPort() u16 {
@@ -291,9 +300,36 @@ fn startServer() void {
     var port_buf: [8:0]u8 = undefined;
     const p = poller.port();
     const port_z = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{p}, 0) catch return;
-    const argv_loopback = [_][*:0]const u8{ sushi.ptr, "--serve", "--port", port_z.ptr };
-    const argv_lan = [_][*:0]const u8{ sushi.ptr, "--serve", "--port", port_z.ptr, "--host", logic.lan_host };
-    const argv: []const [*:0]const u8 = if (g_lan) &argv_lan else &argv_loopback;
+
+    var tok_buf: [logic.preset_args_max + 64]u8 = undefined;
+    var parsed: logic.TokenizedArgs = .{};
+    const extra: []const []const u8 = switch (g_launch_source) {
+        .cli => g_cli_tail,
+        .preset => blk: {
+            const slot = g_presets.activePreset() orelse break :blk &.{};
+            if (!slot.hasArgs()) break :blk &.{};
+            logic.tokenizeCustomArgs(slot.args.get(), &tok_buf, &parsed) catch |err| {
+                const msg_txt = switch (err) {
+                    error.UnclosedQuote => "Launch preset has an unclosed quote — open Launch Presets to fix",
+                    error.TooManyArgs => "Launch preset has too many arguments (max 64)",
+                    error.BufferTooSmall => "Launch preset arguments are too long",
+                };
+                return poller.setProblem(msg_txt);
+            };
+            break :blk parsed.slice();
+        },
+        .default => &.{},
+    };
+
+    var argv_str: [8192]u8 = undefined;
+    var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
+    const argv = logic.buildServerArgv(sushi.ptr, port_z.ptr, g_lan, extra, &argv_str, &argv_buf) catch |err| {
+        const msg_txt = switch (err) {
+            error.TooManyArgs => "could not start sushi: too many launch arguments",
+            error.BufferTooSmall => "could not start sushi: launch arguments are too long",
+        };
+        return poller.setProblem(msg_txt);
+    };
     const pid = proc.spawnDetached(argv, false) catch return poller.setProblem("could not start sushi");
     poller.setNote("");
     poller.pollSoon();
@@ -861,6 +897,7 @@ fn refresh() void {
 
     if (relaunch) relaunchSelf(p);
     syncTimers(now);
+    presets_view.syncRuntime(p, g_lan, view.link != .offline);
 
     // Skip all menu-interior AppKit updates while the menu is closed (rebuilt right before opening in menuWillOpen:).
     const need_menu = poller.menu_open.load(.acquire) or test_polls > 0;
@@ -930,6 +967,9 @@ fn refresh() void {
     });
     model_action = mb.action;
     button_row.setLoad(.{ .label = mb.label, .symbol = mb.symbol, .tip = mb.tip, .enabled = mb.enabled, .closes_menu = false, .spinner = mb.spinner });
+    var preset_tip: [320]u8 = undefined;
+    const pinfo = logic.presetsButtonInfo(&preset_tip, g_launch_source, g_cli_tail, &g_presets);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
     showWhy(mb.why);
     var lab: [96]u8 = undefined;
     setText(port_mi, "setTitle:", std.fmt.bufPrint(&lab, "Port {d}", .{p}) catch "Port");
@@ -989,7 +1029,7 @@ fn refresh() void {
     }
 }
 
-/// The sibling's version changed: run the new sushibar in this process, on the same port.
+/// The sibling's version changed: run the new sushibar in this process, on the same port and preserving any CLI `--` tail.
 fn relaunchSelf(p: u16) void {
     poller.lock();
     poller.shared.relaunch = false;
@@ -999,7 +1039,20 @@ fn relaunchSelf(p: u16) void {
     var sb: [poller.path_cap]u8 = undefined;
     // The path sushibar was started by, so a Homebrew link lands on the new keg; brew's opt link if that is gone.
     const exe = if (poller.reachable(g_self_exe)) g_self_exe else poller.siblingNow(&sb, poller.bar_exe) orelse g_self_exe;
-    proc.execReplace(&.{ exe.ptr, "--port", pz.ptr });
+    var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
+    argv_buf[0] = exe.ptr;
+    argv_buf[1] = "--port";
+    argv_buf[2] = pz.ptr;
+    var n: usize = 3;
+    if (g_cli_tail_z.len > 0 and n + 1 + g_cli_tail_z.len <= argv_buf.len) {
+        argv_buf[n] = "--";
+        n += 1;
+        for (g_cli_tail_z) |arg| {
+            argv_buf[n] = arg.ptr;
+            n += 1;
+        }
+    }
+    proc.execReplace(argv_buf[0..n]);
     poller.setProblem("Updated, but sushibar could not restart itself: quit and run it again");
 }
 
@@ -1245,6 +1298,25 @@ fn showLogAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
     if (log_timer == null) log_timer = objc.addTimer(0.5, menu_target, "logTick:");
 }
 
+fn onPresetsChanged(store: logic.PresetStore, source: logic.ActiveSource) void {
+    g_presets = store;
+    g_launch_source = source;
+    writeSaved(poller.port());
+    var preset_tip: [320]u8 = undefined;
+    const pinfo = logic.presetsButtonInfo(&preset_tip, g_launch_source, g_cli_tail, &g_presets);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = pinfo.tip, .dot = pinfo.active, .closes_menu = true });
+}
+
+fn showPresetsAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
+    const p = poller.port();
+    poller.lock();
+    const running = poller.shared.port == p and poller.shared.view.link != .offline;
+    poller.unlock();
+    presets_view.open(g_presets, g_launch_source, g_cli_tail, p, g_lan, running, .{
+        .on_change = &onPresetsChanged,
+    });
+}
+
 /// Follows the log while its window is open, and stops itself once the window closes.
 fn logTick(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
     if (!log_view.isVisible()) return stopLogTimer();
@@ -1309,6 +1381,7 @@ fn runMenuBar() noreturn {
         .{ .selector = "controlTextDidChange:", .imp = @ptrCast(&textChangedAction), .types = "v@:@" },
         .{ .selector = "updateButton:", .imp = @ptrCast(&updateButtonAction), .types = "v@:@" },
         .{ .selector = "showLog:", .imp = @ptrCast(&showLogAction), .types = "v@:@" },
+        .{ .selector = "showPresets:", .imp = @ptrCast(&showPresetsAction), .types = "v@:@" },
         .{ .selector = "logTick:", .imp = @ptrCast(&logTick), .types = "v@:@" },
         .{ .selector = "openModels:", .imp = @ptrCast(&openModelsAction), .types = "v@:@" },
         .{ .selector = "openRelease:", .imp = @ptrCast(&openReleaseNotes), .types = "v@:@" },
@@ -1483,6 +1556,7 @@ pub fn main(init: std.process.Init) !void {
     const args = list.items[1..];
 
     var explicit: ?u16 = null;
+    var cli_tail: []const []const u8 = &.{};
     switch (logic.parseArgs(args)) {
         .help => {
             out(g_io, usage, .{logic.default_port});
@@ -1497,7 +1571,10 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("sushibar: {s}: {s}\n", .{ r.arg, why });
             std.process.exit(2);
         },
-        .run => |p| explicit = p,
+        .run => |r| {
+            explicit = r.port;
+            cli_tail = r.server_tail;
+        },
     }
     if (env("SUSHIBAR_RENDER_HEADER")) |dir| render_gallery.run(g_io, gpa, dir);
     if (!logic.guiSession(env("SSH_CONNECTION"), env("SSH_TTY")))
@@ -1515,6 +1592,23 @@ pub fn main(init: std.process.Init) !void {
     const saved = logic.parseSaved(saved_text);
     g_saved = saved.ports;
     g_lan = saved.lan;
+    g_presets = saved.presets;
+    if (cli_tail.len > 0) {
+        const owned_tail = try gpa.alloc([]const u8, cli_tail.len);
+        const owned_tail_z = try gpa.alloc([:0]const u8, cli_tail.len);
+        for (cli_tail, 0..) |tok, i| {
+            const z = try gpa.dupeSentinel(u8, tok, 0);
+            owned_tail[i] = z;
+            owned_tail_z[i] = z;
+        }
+        g_cli_tail = owned_tail;
+        g_cli_tail_z = owned_tail_z;
+        g_launch_source = .cli;
+    } else if (g_presets.active != null) {
+        g_launch_source = .preset;
+    } else {
+        g_launch_source = .default;
+    }
     g_last_model.set(saved.model());
     poller.storePort(logic.choosePort(explicit, saved.port, g_default_port));
 
@@ -1645,12 +1739,84 @@ test "a problem note or why line never widens the menu past header_view.width an
 test "the Load button tooltip keeps a long model name whole" {
     const row = button_row.createServerRow();
     defer objc.release(row);
+    const subviews = objc.msg(objc.id, row, "subviews", .{});
+    try std.testing.expectEqual(@as(usize, 3), objc.msg(usize, subviews, "count", .{}));
     const name: [150]u8 = @splat('m');
     var tip_b: [200]u8 = undefined;
     const tip = try std.fmt.bufPrint(&tip_b, "Load {s}\u{2014}é", .{&name});
     button_row.setLoad(.{ .label = "Load", .symbol = "arrow.down.circle", .tip = tip, .closes_menu = false });
-    const load = objc.msg(objc.id, objc.msg(objc.id, row, "subviews", .{}), "objectAtIndex:", .{@as(usize, 1)});
+    const load = objc.msg(objc.id, subviews, "objectAtIndex:", .{@as(usize, 1)});
     try std.testing.expectEqualStrings(tip, testToolTip(load));
+
+    // Presets `⋯` button sits at index 2 with 32 pt width, custom tooltip, and orange dot support.
+    const presets_btn = objc.msg(objc.id, subviews, "objectAtIndex:", .{@as(usize, 2)});
+    const pframe = objc.msg(objc.NSRect, presets_btn, "frame", .{});
+    try std.testing.expectEqual(@as(f64, 32), pframe.w);
+    button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = "Launch Presets — Coding: --no-vision", .dot = true, .closes_menu = true });
+    try std.testing.expectEqualStrings("Launch Presets — Coding: --no-vision", testToolTip(presets_btn));
+}
+
+test "issue 1366: presets_view creates, expands, edits, validates, auto-saves, and tears down cleanly" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+
+    const Rec = struct {
+        var changes: usize = 0;
+        var last_store: logic.PresetStore = .{};
+        var last_source: logic.ActiveSource = .default;
+        fn onChange(store: logic.PresetStore, source: logic.ActiveSource) void {
+            changes += 1;
+            last_store = store;
+            last_source = source;
+        }
+    };
+    Rec.changes = 0;
+    Rec.last_store = .{};
+    Rec.last_source = .default;
+
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+
+    presets_view.openForTest(.{}, .default, &.{}, 12345, false, .{ .on_change = &Rec.onChange });
+    defer presets_view.teardownForTest();
+
+    // Expand Slot 0 empty -> ghost placeholder is visible.
+    presets_view.expandSlotForTest(0);
+    try std.testing.expectEqual(@as(?usize, 0), presets_view.expandedForTest());
+    try std.testing.expect(!presets_view.ghostHiddenForTest(0));
+
+    // Typing args hides ghost text immediately, updates live preview, and triggers auto-save callback.
+    presets_view.setSlotTextForTest(0, "Coding 512k", "sushi serve --model /tmp/m --no-vision");
+    try std.testing.expect(presets_view.ghostHiddenForTest(0));
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
+    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --model /tmp/m --no-vision", presets_view.previewTextForTest(0));
+    try std.testing.expectEqual(@as(usize, 1), Rec.changes);
+    try std.testing.expectEqualStrings("Coding 512k", Rec.last_store.slots[0].name.get());
+
+    // Unclosed quote shows inline validation error AND blocks slot activation (radio + "Use This Slot").
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model \"/oops");
+    try std.testing.expect(std.mem.indexOf(u8, presets_view.previewTextForTest(0), "Unclosed quote") != null);
+    try std.testing.expect(!presets_view.slotCanActivateForTest(0));
+    const changes_before_blocked = Rec.changes;
+    presets_view.activateSlotForTest(0);
+    try std.testing.expectEqual(changes_before_blocked, Rec.changes);
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, null), Rec.last_store.active);
+
+    // Fixing the quote re-enables activation; clearing resets to default & brings back ghost text.
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model-dir \"/tmp/my models\" --no-vision");
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
+    presets_view.activateSlotForTest(0);
+    try std.testing.expectEqual(logic.ActiveSource.preset, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, 0), Rec.last_store.active);
+
+    presets_view.clearSlotForTest(0);
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, null), Rec.last_store.active);
+    try std.testing.expect(!presets_view.ghostHiddenForTest(0));
+
+    presets_view.selectDefaultForTest();
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
 }
 
 test "objc: comptime sel and class caches stay distinct across names" {

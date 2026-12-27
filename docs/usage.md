@@ -12,7 +12,7 @@ brew install beamivalice/tap/sushi
 curl -L https://github.com/beamivalice/sushi/releases/latest/download/sushi-bin-macos-arm64.tar.gz | tar xz
 ```
 
-The release tarball ships `sushi`, `bento` (standalone zero-MLX Zig+Metal STQ converter — see `bento --help` and [usage-stq](usage-stq.md)), and `sushibar` (menu bar app). Run `sushibar [--port N]` to detach from the terminal: it shows live generation speed in tok/s while generating, a status card with a 5-minute speed graph, Start/Stop and Load/Unload buttons, a port switcher (`--port` > `server.port` in Settings > `12345`), page shortcuts (⌘1–⌘4), and Log, Update, and Quit buttons (hold ⌥ for Quit & Stop). Servers started with `--api-key` or `--api-key-env` are polled with their own key.
+The release tarball ships `sushi`, `bento` (standalone zero-MLX Zig+Metal STQ converter — see `bento --help` and [usage-stq](usage-stq.md)), and `sushibar` (menu bar app). Run `sushibar [--port N] [-- <sushi-args...>]` to detach from the terminal: it shows live generation speed in tok/s while generating, a status card with a 5-minute speed graph, Start/Stop, Load/Unload, and `⋯` Launch Presets (5 nameable custom-arg slots saved in `~/.sushi/sushibar.json`, plus verbatim CLI `--` overrides), a port switcher (`--port` > `server.port` in Settings > `12345`), page shortcuts (⌘1–⌘4), and Log, Update, and Quit buttons (hold ⌥ for Quit & Stop). Servers started with `--api-key` or `--api-key-env` are polled with their own key.
 
 Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine sushi-macos-arm64`. For GPU memory and maximum context per Mac, see [README, Memory](../README.md#memory).
 

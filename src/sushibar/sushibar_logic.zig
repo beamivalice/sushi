@@ -9,6 +9,20 @@ const json_text = @import("../text/json_text.zig");
 const expectError = @import("../test_expect.zig").expectError;
 pub const default_port = default_port_mod.port;
 
+/// Drops any incomplete or stray trailing UTF-8 sequence so truncated slices stay valid UTF-8 for AppKit.
+fn trimIncompleteUtf8(s: []const u8) []const u8 {
+    if (s.len == 0) return s;
+    var i = s.len - 1;
+    var cont: usize = 0;
+    while ((s[i] & 0xC0) == 0x80) {
+        cont += 1;
+        if (i == 0 or cont >= 4) return s[0..i];
+        i -= 1;
+    }
+    const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch return s[0..i];
+    return if (i + seq_len > s.len) s[0..i] else s[0 .. i + seq_len];
+}
+
 /// Fixed-capacity UTF-8 string that truncates cleanly on a character boundary so `objc.nsText` never receives
 /// invalid UTF-8 and returns `nil`.
 pub fn FixedStr(comptime N: usize) type {
@@ -17,9 +31,9 @@ pub fn FixedStr(comptime N: usize) type {
         len: usize = 0,
 
         pub fn set(self: *@This(), s: []const u8) void {
-            self.len = @min(s.len, N);
-            while (self.len < s.len and self.len > 0 and (s[self.len] & 0xC0) == 0x80) self.len -= 1;
-            @memcpy(self.buf[0..self.len], s[0..self.len]);
+            const cut = trimIncompleteUtf8(s[0..@min(s.len, N)]);
+            self.len = cut.len;
+            @memcpy(self.buf[0..self.len], cut);
         }
 
         pub fn get(self: *const @This()) []const u8 {
@@ -29,18 +43,28 @@ pub fn FixedStr(comptime N: usize) type {
 }
 
 pub const Reason = enum { unknown_argument, missing_value, bad_port };
+pub const RunArgs = struct {
+    port: ?u16 = null,
+    /// Arguments after `--`, forwarded verbatim to `sushi --serve`.
+    server_tail: []const []const u8 = &.{},
+};
 pub const Command = union(enum) {
-    run: ?u16,
+    run: RunArgs,
     help,
     refused: struct { arg: []const u8, reason: Reason },
 };
 
 pub fn parseArgs(args: []const []const u8) Command {
     var port: ?u16 = null;
+    var tail: []const []const u8 = &.{};
     var refusal: ?Command = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (std.mem.eql(u8, a, "--")) {
+            tail = args[i + 1 ..];
+            break;
+        }
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .help;
         if (refusal != null) continue;
         if (std.mem.eql(u8, a, "--port")) {
@@ -61,7 +85,7 @@ pub fn parseArgs(args: []const []const u8) Command {
             };
         } else refusal = .{ .refused = .{ .arg = a, .reason = .unknown_argument } };
     }
-    return refusal orelse .{ .run = port };
+    return refusal orelse .{ .run = .{ .port = port, .server_tail = tail } };
 }
 
 fn parsePort(text: []const u8) ?u16 {
@@ -1695,14 +1719,383 @@ pub fn modelTooLongNote(buf: []u8, port: u16) []const u8 {
     return std.fmt.bufPrint(buf, "Port {d}: the model id is over {d} bytes, so Load cannot bring it back", .{ port, max_model }) catch "The model id is too long to remember";
 }
 
-/// `sushibar.json`: the watched port, the ports added to the menu, the model the watched server last had loaded
-/// and whether Start binds the LAN.
+// ── Launch presets & custom server arguments (#1366) ─────────────────────
+
+pub const max_presets: usize = 5;
+pub const preset_name_max: usize = 48;
+pub const preset_args_max: usize = 1024;
+pub const max_custom_tokens: usize = 64;
+
+pub const Preset = struct {
+    name: FixedStr(preset_name_max) = .{},
+    args: FixedStr(preset_args_max) = .{},
+
+    pub fn isEmpty(self: *const Preset) bool {
+        return std.mem.trim(u8, self.name.get(), " \t\r\n").len == 0 and
+            std.mem.trim(u8, self.args.get(), " \t\r\n").len == 0;
+    }
+
+    pub fn hasArgs(self: *const Preset) bool {
+        return std.mem.trim(u8, self.args.get(), " \t\r\n").len > 0;
+    }
+
+    pub fn displayName(self: *const Preset, index: usize, buf: []u8) []const u8 {
+        const trimmed = std.mem.trim(u8, self.name.get(), " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+        return std.fmt.bufPrint(buf, "Slot {d}", .{index + 1}) catch "Slot";
+    }
+};
+
+pub const ActiveSource = enum { default, cli, preset };
+
+pub const PresetStore = struct {
+    slots: [max_presets]Preset = @splat(.{}),
+    active: ?u8 = null,
+
+    pub fn anyConfigured(self: *const PresetStore) bool {
+        if (self.active != null) return true;
+        for (self.slots) |slot| if (!slot.isEmpty()) return true;
+        return false;
+    }
+
+    pub fn activePreset(self: *const PresetStore) ?*const Preset {
+        const idx = self.active orelse return null;
+        if (idx >= max_presets) return null;
+        return &self.slots[idx];
+    }
+};
+
+pub const TokenizeError = error{ UnclosedQuote, TooManyArgs, BufferTooSmall };
+
+pub const TokenizedArgs = struct {
+    tokens: [max_custom_tokens][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const TokenizedArgs) []const []const u8 {
+        return self.tokens[0..self.len];
+    }
+};
+
+fn isSpaceOrTab(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
+fn isWhitespace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn isSushiBinToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "sushi") or std.mem.endsWith(u8, tok, "/sushi");
+}
+
+/// Tokenizes user-entered custom launch arguments:
+/// - Handles whitespace & newlines (multi-line flags), `#` full-line comments, single quotes `'...'`,
+///   double quotes `"..."` (with `\"` / `\\` escapes), and backslash-escaped spaces/chars outside quotes.
+/// - Returns `error.UnclosedQuote` if a single or double quote is left open.
+/// - Strips a leading `sushi` (or `.../sushi`) token and any immediately following `serve` / `--serve`
+///   token so users can paste full commands or bare flags interchangeably.
+pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) TokenizeError!void {
+    out.len = 0;
+    var pos: usize = 0;
+    var i: usize = 0;
+    var at_line_start = true;
+
+    while (i < raw.len) {
+        // Skip whitespace and full-line `#` comments.
+        while (i < raw.len) {
+            const c = raw[i];
+            if (c == '\n') {
+                at_line_start = true;
+                i += 1;
+            } else if (c == '\r' or isSpaceOrTab(c)) {
+                i += 1;
+            } else if (at_line_start and c == '#') {
+                while (i < raw.len and raw[i] != '\n') : (i += 1) {}
+            } else {
+                break;
+            }
+        }
+        if (i >= raw.len) break;
+
+        at_line_start = false;
+        const tok_start = pos;
+        var has_token = false;
+
+        while (i < raw.len) {
+            const c = raw[i];
+            if (isWhitespace(c)) break;
+            if (c == '\'') {
+                has_token = true;
+                i += 1;
+                var closed = false;
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] == '\'') {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if (pos >= out_buf.len) return error.BufferTooSmall;
+                    out_buf[pos] = raw[i];
+                    pos += 1;
+                }
+                if (!closed) return error.UnclosedQuote;
+            } else if (c == '"') {
+                has_token = true;
+                i += 1;
+                var closed = false;
+                while (i < raw.len) {
+                    if (raw[i] == '"') {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if (raw[i] == '\\' and i + 1 < raw.len and (raw[i + 1] == '"' or raw[i + 1] == '\\')) {
+                        if (pos >= out_buf.len) return error.BufferTooSmall;
+                        out_buf[pos] = raw[i + 1];
+                        pos += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if (pos >= out_buf.len) return error.BufferTooSmall;
+                    out_buf[pos] = raw[i];
+                    pos += 1;
+                    i += 1;
+                }
+                if (!closed) return error.UnclosedQuote;
+            } else if (c == '\\' and i + 1 < raw.len) {
+                const next = raw[i + 1];
+                if (next == '\n') {
+                    // Shell line continuation (`\` + newline).
+                    i += 2;
+                    continue;
+                }
+                if (next == '\r' and i + 2 < raw.len and raw[i + 2] == '\n') {
+                    i += 3;
+                    continue;
+                }
+                has_token = true;
+                if (pos >= out_buf.len) return error.BufferTooSmall;
+                out_buf[pos] = next;
+                pos += 1;
+                i += 2;
+            } else {
+                has_token = true;
+                if (pos >= out_buf.len) return error.BufferTooSmall;
+                out_buf[pos] = c;
+                pos += 1;
+                i += 1;
+            }
+        }
+
+        if (has_token) {
+            if (out.len >= max_custom_tokens) return error.TooManyArgs;
+            out.tokens[out.len] = out_buf[tok_start..pos];
+            out.len += 1;
+        }
+    }
+
+    // Smart prefix stripping: `sushi [serve|--serve]` or `/path/to/sushi [serve|--serve]`.
+    if (out.len > 0 and isSushiBinToken(out.tokens[0])) {
+        var drop: usize = 1;
+        if (out.len > 1 and (std.mem.eql(u8, out.tokens[1], "serve") or std.mem.eql(u8, out.tokens[1], "--serve"))) {
+            drop = 2;
+        }
+        const rem = out.len - drop;
+        for (0..rem) |k| out.tokens[k] = out.tokens[k + drop];
+        out.len = rem;
+    }
+}
+
+pub fn validateCustomArgs(raw: []const u8) ?TokenizeError {
+    var tok_buf: [preset_args_max + 64]u8 = undefined;
+    var parsed: TokenizedArgs = .{};
+    tokenizeCustomArgs(raw, &tok_buf, &parsed) catch |err| return err;
+    return null;
+}
+
+pub fn argsHaveHost(args: []const []const u8) bool {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--host") or std.mem.startsWith(u8, a, "--host=")) return true;
+    }
+    return false;
+}
+
+/// Builds the NUL-terminated argv for `sushi --serve --port <port> [--host 0.0.0.0] [extra...]`.
+/// Omits `--host 0.0.0.0` when `extra` already supplies `--host` / `--host=...`.
+pub fn buildServerArgv(
+    sushi: [*:0]const u8,
+    port_z: [*:0]const u8,
+    lan: bool,
+    extra: []const []const u8,
+    str_buf: []u8,
+    out_argv: [][*:0]const u8,
+) error{ BufferTooSmall, TooManyArgs }![]const [*:0]const u8 {
+    var n: usize = 0;
+    const add_lan = lan and !argsHaveHost(extra);
+    const base_n: usize = if (add_lan) 6 else 4;
+    if (base_n + extra.len > out_argv.len) return error.TooManyArgs;
+
+    out_argv[0] = sushi;
+    out_argv[1] = "--serve";
+    out_argv[2] = "--port";
+    out_argv[3] = port_z;
+    n = 4;
+    if (add_lan) {
+        out_argv[4] = "--host";
+        out_argv[5] = lan_host;
+        n = 6;
+    }
+
+    var pos: usize = 0;
+    for (extra) |tok| {
+        if (pos + tok.len + 1 > str_buf.len) return error.BufferTooSmall;
+        @memcpy(str_buf[pos..][0..tok.len], tok);
+        str_buf[pos + tok.len] = 0;
+        out_argv[n] = @ptrCast(str_buf[pos..].ptr);
+        pos += tok.len + 1;
+        n += 1;
+    }
+    return out_argv[0..n];
+}
+
+fn writeShellToken(w: *std.Io.Writer, tok: []const u8) !void {
+    var needs_quote = tok.len == 0;
+    for (tok) |c| {
+        if (isWhitespace(c) or c == '"' or c == '\'' or c == '\\') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        try w.writeAll(tok);
+        return;
+    }
+    try w.writeByte('"');
+    for (tok) |c| {
+        if (c == '"' or c == '\\') try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
+pub fn formatCliTail(buf: []u8, tail: []const []const u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for (tail, 0..) |tok, i| {
+        if (i > 0) w.writeByte(' ') catch break;
+        writeShellToken(&w, tok) catch break;
+    }
+    return trimIncompleteUtf8(w.buffered());
+}
+
+pub const PreviewResult = struct {
+    text: []const u8,
+    is_error: bool = false,
+};
+
+/// Formats the live single-line effective command preview for a preset slot, or a concise validation error.
+pub fn effectiveCommandPreview(buf: []u8, port: u16, lan: bool, raw_args: []const u8) PreviewResult {
+    var tok_buf: [preset_args_max + 64]u8 = undefined;
+    var parsed: TokenizedArgs = .{};
+    tokenizeCustomArgs(raw_args, &tok_buf, &parsed) catch |err| switch (err) {
+        error.UnclosedQuote => return .{ .text = "Unclosed quote — close \" or '", .is_error = true },
+        error.TooManyArgs => return .{ .text = "Too many arguments (max 64)", .is_error = true },
+        error.BufferTooSmall => return .{ .text = "Arguments too long", .is_error = true },
+    };
+    const extra = parsed.slice();
+    var w: std.Io.Writer = .fixed(buf);
+    w.print("→ sushi --serve --port {d}", .{port}) catch return .{ .text = "→ sushi --serve" };
+    if (lan and !argsHaveHost(extra)) {
+        w.print(" --host {s}", .{lan_host}) catch {};
+    }
+    for (extra) |tok| {
+        w.writeByte(' ') catch break;
+        writeShellToken(&w, tok) catch break;
+    }
+    return .{ .text = trimIncompleteUtf8(w.buffered()), .is_error = false };
+}
+
+/// Formats a compact 1-line preview of a preset's raw args (collapsing newlines/whitespace) for collapsed cards.
+pub fn compactArgsPreview(buf: []u8, raw_args: []const u8) []const u8 {
+    var tok_buf: [preset_args_max + 64]u8 = undefined;
+    var parsed: TokenizedArgs = .{};
+    tokenizeCustomArgs(raw_args, &tok_buf, &parsed) catch {
+        // On syntax error, still show trimmed single-line raw text so the user sees what is in the slot.
+        var n: usize = 0;
+        var prev_space = true;
+        for (raw_args) |c| {
+            if (isWhitespace(c)) {
+                if (!prev_space and n < buf.len) {
+                    buf[n] = ' ';
+                    n += 1;
+                    prev_space = true;
+                }
+            } else if (n < buf.len) {
+                buf[n] = c;
+                n += 1;
+                prev_space = false;
+            }
+        }
+        while (n > 0 and buf[n - 1] == ' ') n -= 1;
+        return trimIncompleteUtf8(buf[0..n]);
+    };
+    return formatCliTail(buf, parsed.slice());
+}
+
+pub const PresetsButtonInfo = struct {
+    active: bool = false,
+    tip: []const u8 = "Launch Presets — Custom sushi server arguments",
+};
+
+/// Active orange-dot state and descriptive tooltip for the `⋯` button beside `Load`.
+pub fn presetsButtonInfo(
+    tip_buf: []u8,
+    source: ActiveSource,
+    cli_tail: []const []const u8,
+    store: *const PresetStore,
+) PresetsButtonInfo {
+    switch (source) {
+        .cli => if (cli_tail.len > 0) {
+            var tail_b: [256]u8 = undefined;
+            const tail_str = formatCliTail(&tail_b, cli_tail);
+            const tip = std.fmt.bufPrint(tip_buf, "Launch Presets — CLI override: -- {s}", .{tail_str}) catch "Launch Presets — CLI override active";
+            return .{ .active = true, .tip = tip };
+        },
+        .preset => if (store.active) |idx| if (idx < max_presets) {
+            const slot = &store.slots[idx];
+            var nb: [64]u8 = undefined;
+            const name = slot.displayName(idx, &nb);
+            if (validateCustomArgs(slot.args.get())) |err| {
+                const why = switch (err) {
+                    error.UnclosedQuote => "unclosed quote",
+                    error.TooManyArgs => "too many args",
+                    error.BufferTooSmall => "args too long",
+                };
+                const tip = std.fmt.bufPrint(tip_buf, "Launch Presets — {s} (error: {s})", .{ name, why }) catch "Launch Presets — Active preset has invalid arguments";
+                return .{ .active = true, .tip = tip };
+            }
+            var ab: [256]u8 = undefined;
+            const args_s = compactArgsPreview(&ab, slot.args.get());
+            if (args_s.len > 0) {
+                const tip = std.fmt.bufPrint(tip_buf, "Launch Presets — {s}: {s}", .{ name, args_s }) catch "Launch Presets — Custom preset active";
+                return .{ .active = true, .tip = tip };
+            }
+            const tip = std.fmt.bufPrint(tip_buf, "Launch Presets — {s} (no extra args)", .{name}) catch "Launch Presets — Custom sushi server arguments";
+            return .{ .active = false, .tip = tip };
+        },
+        .default => {},
+    }
+    return .{ .active = false, .tip = "Launch Presets — Custom sushi server arguments" };
+}
+
+/// `sushibar.json`: the watched port, the ports added to the menu, the model the watched server last had loaded,
+/// whether Start binds the LAN, and the 5 saved launch presets.
 pub const Saved = struct {
     port: ?u16 = null,
     ports: SavedPorts = .{},
     lan: bool = false,
     model_buf: [max_model]u8 = undefined,
     model_len: usize = 0,
+    presets: PresetStore = .{},
 
     pub fn model(self: *const Saved) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -1710,13 +2103,15 @@ pub const Saved = struct {
 };
 
 /// A file from before added ports holds the one key `port`; one from before the model has no `model`; one from
-/// before the LAN switch has no `lan`.
+/// before the LAN switch has no `lan`; one from before launch presets has no `presets`/`active_preset`.
 pub fn parseSaved(text: []const u8) Saved {
     const WireSaved = struct {
         port: ?std.json.Value = null,
         ports: ?std.json.Value = null,
         model: ?std.json.Value = null,
         lan: ?std.json.Value = null,
+        presets: ?std.json.Value = null,
+        active_preset: ?std.json.Value = null,
     };
     var scratch: [saved_max_bytes * 2]u8 = undefined;
     var arena: std.heap.FixedBufferAllocator = .init(&scratch);
@@ -1734,17 +2129,46 @@ pub fn parseSaved(text: []const u8) Saved {
     if (doc.lan) |l| if (l == .bool) {
         out.lan = l.bool;
     };
+    if (doc.presets) |plist| if (plist == .array) {
+        const count = @min(plist.array.items.len, max_presets);
+        for (plist.array.items[0..count], 0..) |item, i| {
+            if (item != .object) continue;
+            if (item.object.get("name")) |nv| if (nv == .string) out.presets.slots[i].name.set(nv.string);
+            if (item.object.get("args")) |av| if (av == .string) out.presets.slots[i].args.set(av.string);
+        }
+    };
+    if (doc.active_preset) |ap| if (ap == .integer and ap.integer >= 0 and ap.integer < max_presets) {
+        out.presets.active = @intCast(ap.integer);
+    };
     return out;
 }
-pub const saved_max_bytes = 8192;
+pub const saved_max_bytes = 36864;
 
 pub fn formatSaved(buf: []u8, watched: u16, ports: []const u16, model: []const u8, lan: bool) []const u8 {
+    return formatSavedWithPresets(buf, watched, ports, model, lan, .{});
+}
+
+pub fn formatSavedWithPresets(buf: []u8, watched: u16, ports: []const u16, model: []const u8, lan: bool, presets: PresetStore) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.print("{{\"port\":{d},\"ports\":[", .{watched}) catch return "";
     for (ports, 0..) |p, i| w.print("{s}{d}", .{ if (i > 0) "," else "", p }) catch return "";
     w.writeAll("]") catch return "";
     if (model.len > 0) w.print(",\"model\":{f}", .{json_text.Str{ .s = model }}) catch return "";
     if (lan) w.writeAll(",\"lan\":true") catch return "";
+    if (presets.anyConfigured()) {
+        w.writeAll(",\"presets\":[") catch return "";
+        for (presets.slots, 0..) |slot, i| {
+            if (i > 0) w.writeByte(',') catch return "";
+            w.print("{{\"name\":{f},\"args\":{f}}}", .{
+                json_text.Str{ .s = slot.name.get() },
+                json_text.Str{ .s = slot.args.get() },
+            }) catch return "";
+        }
+        w.writeByte(']') catch return "";
+        if (presets.active) |idx| if (idx < max_presets) {
+            w.print(",\"active_preset\":{d}", .{idx}) catch return "";
+        };
+    }
     w.writeAll("}\n") catch return "";
     return w.buffered();
 }
@@ -3164,14 +3588,36 @@ test "menu: update group labels" {
 }
 
 test "args: no argument runs on the server's default port" {
-    try std.testing.expectEqual(Command{ .run = null }, parseArgs(&.{}));
+    const r = parseArgs(&.{}).run;
+    try std.testing.expectEqual(@as(?u16, null), r.port);
+    try std.testing.expectEqual(@as(usize, 0), r.server_tail.len);
 }
 
-test "args: --port takes a value or an =form, --help wins" {
-    try std.testing.expectEqual(Command{ .run = @as(?u16, 18801) }, parseArgs(&.{ "--port", "18801" }));
-    try std.testing.expectEqual(Command{ .run = @as(?u16, 18802) }, parseArgs(&.{"--port=18802"}));
+test "args: --port takes a value or an =form, --help wins, and -- forwards tail verbatim" {
+    const r1 = parseArgs(&.{ "--port", "18801" }).run;
+    try std.testing.expectEqual(@as(?u16, 18801), r1.port);
+    try std.testing.expectEqual(@as(usize, 0), r1.server_tail.len);
+    const r2 = parseArgs(&.{"--port=18802"}).run;
+    try std.testing.expectEqual(@as(?u16, 18802), r2.port);
     try std.testing.expectEqual(Command.help, parseArgs(&.{"--help"}));
     try std.testing.expectEqual(Command.help, parseArgs(&.{ "--port", "1", "-h" }));
+
+    // Everything after `--` is forwarded verbatim, including `--help` or unknown flags.
+    const r3 = parseArgs(&.{ "--port", "18803", "--", "--idle-evict-secs", "1800", "--no-vision", "--help" }).run;
+    try std.testing.expectEqual(@as(?u16, 18803), r3.port);
+    try std.testing.expectEqual(@as(usize, 4), r3.server_tail.len);
+    try std.testing.expectEqualStrings("--idle-evict-secs", r3.server_tail[0]);
+    try std.testing.expectEqualStrings("1800", r3.server_tail[1]);
+    try std.testing.expectEqualStrings("--no-vision", r3.server_tail[2]);
+    try std.testing.expectEqualStrings("--help", r3.server_tail[3]);
+
+    // Bare `--` with no tail succeeds with empty tail.
+    const r4 = parseArgs(&.{"--"}).run;
+    try std.testing.expectEqual(@as(?u16, null), r4.port);
+    try std.testing.expectEqual(@as(usize, 0), r4.server_tail.len);
+
+    // Bad flag before `--` is still refused.
+    try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{ "--port", "0", "--", "--no-vision" }).refused.reason);
 }
 
 test "args: a bad value or an unknown argument is refused by name" {
@@ -4235,4 +4681,167 @@ test "V1-37: sushibar parsePort rejects underscores and leading plus" {
     try std.testing.expectEqual(Reason.bad_port, parseArgs(&.{"--port=+80"}).refused.reason);
     try std.testing.expect(parsePortText("8_0") == null);
     try std.testing.expect(parsePortText("+80") == null);
+}
+
+test "issue 1366: tokenizeCustomArgs handles quotes, escapes, newlines, comments, prefix stripping, and unclosed quotes" {
+    var buf: [1024]u8 = undefined;
+    var out: TokenizedArgs = .{};
+
+    // Multi-line flags with `#` full-line comments, single/double quotes, escapes, and leading `sushi serve`.
+    const raw =
+        \\# my coding server
+        \\sushi serve --model-dir "/Users/me/My Models" --kv-quant '8'
+        \\  --idle-evict-secs 1800 --system-prompt "say \"hi\" \\ now"
+        \\  --model path\ with\ space
+    ;
+    try tokenizeCustomArgs(raw, &buf, &out);
+    const toks = out.slice();
+    try std.testing.expectEqual(@as(usize, 10), toks.len);
+    try std.testing.expectEqualStrings("--model-dir", toks[0]);
+    try std.testing.expectEqualStrings("/Users/me/My Models", toks[1]);
+    try std.testing.expectEqualStrings("--kv-quant", toks[2]);
+    try std.testing.expectEqualStrings("8", toks[3]);
+    try std.testing.expectEqualStrings("--idle-evict-secs", toks[4]);
+    try std.testing.expectEqualStrings("1800", toks[5]);
+    try std.testing.expectEqualStrings("--system-prompt", toks[6]);
+    try std.testing.expectEqualStrings("say \"hi\" \\ now", toks[7]);
+    try std.testing.expectEqualStrings("--model", toks[8]);
+    try std.testing.expectEqualStrings("path with space", toks[9]);
+
+    // Leading `/opt/homebrew/bin/sushi --serve` also strips cleanly.
+    try tokenizeCustomArgs("/opt/homebrew/bin/sushi --serve --no-vision", &buf, &out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("--no-vision", out.tokens[0]);
+
+    // Bare `sushi --no-vision` strips `sushi` without eating `--no-vision`.
+    try tokenizeCustomArgs("sushi --no-vision", &buf, &out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("--no-vision", out.tokens[0]);
+
+    // Unclosed double or single quote returns `error.UnclosedQuote` (and validateCustomArgs reports it).
+    try expectError(error.UnclosedQuote, tokenizeCustomArgs("--model \"/unclosed", &buf, &out));
+    try expectError(error.UnclosedQuote, tokenizeCustomArgs("--model '/unclosed", &buf, &out));
+    try std.testing.expectEqual(@as(?TokenizeError, null), validateCustomArgs("--model /tmp/m --no-vision"));
+    try std.testing.expectEqual(@as(?TokenizeError, error.UnclosedQuote), validateCustomArgs("--model \"/unclosed"));
+}
+
+test "issue 1366: buildServerArgv, LAN --host dedup, effectiveCommandPreview, and presets persistence" {
+    var str_buf: [512]u8 = undefined;
+    var argv_buf: [32][*:0]const u8 = undefined;
+
+    // LAN on without custom --host appends --host 0.0.0.0 before extra args.
+    const a1 = try buildServerArgv("/bin/sushi", "12345", true, &.{ "--no-vision", "--kv-quant", "8" }, &str_buf, &argv_buf);
+    try std.testing.expectEqual(@as(usize, 9), a1.len);
+    try std.testing.expectEqualStrings("--host", std.mem.span(a1[4]));
+    try std.testing.expectEqualStrings("0.0.0.0", std.mem.span(a1[5]));
+    try std.testing.expectEqualStrings("--no-vision", std.mem.span(a1[6]));
+    try std.testing.expectEqualStrings("8", std.mem.span(a1[8]));
+
+    // LAN on WITH custom --host suppresses duplicate --host 0.0.0.0.
+    const a2 = try buildServerArgv("/bin/sushi", "12345", true, &.{ "--host", "192.168.1.5", "--no-vision" }, &str_buf, &argv_buf);
+    try std.testing.expectEqual(@as(usize, 7), a2.len);
+    try std.testing.expectEqualStrings("--host", std.mem.span(a2[4]));
+    try std.testing.expectEqualStrings("192.168.1.5", std.mem.span(a2[5]));
+
+    const a3 = try buildServerArgv("/bin/sushi", "12345", true, &.{"--host=::"}, &str_buf, &argv_buf);
+    try std.testing.expectEqual(@as(usize, 5), a3.len);
+    try std.testing.expectEqualStrings("--host=::", std.mem.span(a3[4]));
+
+    // Overflow errors stay distinct between argv slots and string capacity.
+    var small_argv: [5][*:0]const u8 = undefined;
+    try expectError(error.TooManyArgs, buildServerArgv("/bin/sushi", "12345", false, &.{ "a", "b" }, &str_buf, &small_argv));
+    var small_str: [4]u8 = undefined;
+    try expectError(error.BufferTooSmall, buildServerArgv("/bin/sushi", "12345", false, &.{"--no-vision"}, &small_str, &argv_buf));
+
+    // Live effectiveCommandPreview shows full command or friendly error on unclosed quote.
+    var prev_buf: [512]u8 = undefined;
+    const p_ok = effectiveCommandPreview(&prev_buf, 12345, false, "sushi serve --model-dir \"/my models\" --no-vision");
+    try std.testing.expect(!p_ok.is_error);
+    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --model-dir \"/my models\" --no-vision", p_ok.text);
+    const p_err = effectiveCommandPreview(&prev_buf, 12345, false, "--model \"/oops");
+    try std.testing.expect(p_err.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, p_err.text, "Unclosed quote") != null);
+
+    // PresetStore round-trips cleanly through `formatSavedWithPresets` / `parseSaved` and preserves backward compat.
+    var store: PresetStore = .{};
+    store.slots[0].name.set("Coding 512k");
+    store.slots[0].args.set("--idle-evict-secs 1800\n--no-vision");
+    store.slots[3].name.set("LAN \"Quoted\"");
+    store.slots[3].args.set("sushi serve --model-dir '/Volumes/SSD/Models'");
+    store.active = 3;
+
+    var jbuf: [saved_max_bytes]u8 = undefined;
+    const json = formatSavedWithPresets(&jbuf, 12345, &.{18802}, "Qwen-Test", true, store);
+    const parsed = parseSaved(json);
+    try std.testing.expectEqual(@as(?u16, 12345), parsed.port);
+    try std.testing.expect(parsed.lan);
+    try std.testing.expectEqualStrings("Qwen-Test", parsed.model());
+    try std.testing.expectEqual(@as(?u8, 3), parsed.presets.active);
+    try std.testing.expectEqualStrings("Coding 512k", parsed.presets.slots[0].name.get());
+    try std.testing.expectEqualStrings("--idle-evict-secs 1800\n--no-vision", parsed.presets.slots[0].args.get());
+    try std.testing.expectEqualStrings("LAN \"Quoted\"", parsed.presets.slots[3].name.get());
+    try std.testing.expectEqualStrings("sushi serve --model-dir '/Volumes/SSD/Models'", parsed.presets.slots[3].args.get());
+
+    // Old sushibar.json without presets loads cleanly with 5 empty slots & active == null.
+    const old = parseSaved("{\"port\":12345,\"ports\":[18802],\"model\":\"M\",\"lan\":true}\n");
+    try std.testing.expectEqual(@as(?u8, null), old.presets.active);
+    try std.testing.expect(!old.presets.anyConfigured());
+
+    // Out-of-range active_preset is safely ignored.
+    const bad_ap = parseSaved("{\"port\":12345,\"active_preset\":99}\n");
+    try std.testing.expectEqual(@as(?u8, null), bad_ap.presets.active);
+
+    // Presets button indicator & tooltip reflect source precedence and surface invalid-quote errors.
+    var tip_b: [256]u8 = undefined;
+    const i_def = presetsButtonInfo(&tip_b, .default, &.{}, &store);
+    try std.testing.expect(!i_def.active);
+    const i_cli = presetsButtonInfo(&tip_b, .cli, &.{ "--no-vision", "--kv-quant", "8" }, &store);
+    try std.testing.expect(i_cli.active);
+    try std.testing.expect(std.mem.indexOf(u8, i_cli.tip, "CLI override") != null);
+    const i_pre = presetsButtonInfo(&tip_b, .preset, &.{}, &store);
+    try std.testing.expect(i_pre.active);
+    try std.testing.expect(std.mem.indexOf(u8, i_pre.tip, "LAN \"Quoted\"") != null);
+
+    var bad_store = store;
+    bad_store.slots[3].args.set("--model \"/unclosed");
+    const i_bad = presetsButtonInfo(&tip_b, .preset, &.{}, &bad_store);
+    try std.testing.expect(i_bad.active);
+    try std.testing.expect(std.mem.indexOf(u8, i_bad.tip, "unclosed quote") != null);
+}
+
+test "issue 1366: worst-case escaped PresetStore fits saved_max_bytes and preview truncation preserves valid UTF-8" {
+    // Fill all 5 slots + model with control chars (6x JSON expansion `\u0001`): must fit & round-trip without returning "".
+    var worst: PresetStore = .{};
+    const full_name: [preset_name_max]u8 = @splat(0x01);
+    const full_args: [preset_args_max]u8 = @splat(0x02);
+    const full_model: [max_model]u8 = @splat(0x03);
+    for (0..max_presets) |i| {
+        worst.slots[i].name.set(&full_name);
+        worst.slots[i].args.set(&full_args);
+    }
+    worst.active = 4;
+
+    var jbuf: [saved_max_bytes]u8 = undefined;
+    const encoded = formatSavedWithPresets(&jbuf, 65535, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, &full_model, true, worst);
+    try std.testing.expect(encoded.len > 0);
+    const decoded = parseSaved(encoded);
+    try std.testing.expectEqual(@as(?u8, 4), decoded.presets.active);
+    try std.testing.expectEqualStrings(&full_model, decoded.model());
+    for (0..max_presets) |i| {
+        try std.testing.expectEqualStrings(&full_name, decoded.presets.slots[i].name.get());
+        try std.testing.expectEqualStrings(&full_args, decoded.presets.slots[i].args.get());
+    }
+
+    // Tight buffer returns "" instead of emitting truncated JSON.
+    var tiny: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("", formatSavedWithPresets(&tiny, 12345, &.{}, "", false, worst));
+
+    // Tight display buffers never cut a multi-byte UTF-8 sequence mid-codepoint (would make NSString return nil).
+    const utf8_tok = "🍣—café";
+    for (1..20) |cap| {
+        var b: [20]u8 = undefined;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(formatCliTail(b[0..cap], &.{ "--model", utf8_tok })));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(compactArgsPreview(b[0..cap], "--model \"🍣—café")));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(effectiveCommandPreview(b[0..cap], 12345, false, "--model 🍣—café").text));
+    }
 }

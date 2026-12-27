@@ -25,8 +25,8 @@ const symbol_gap: f64 = 5;
 const tracking_enter_exit_always_visible: usize = 0x1 | 0x80 | 0x200;
 
 /// `accent` fills the button in the brand orange; `spinner` shows a spinning wheel where the symbol would be;
-/// `selector` replaces the button's own action.
-pub const Look = struct { label: []const u8, symbol: []const u8, tip: []const u8 = "", accent: bool = false, enabled: bool = true, closes_menu: bool = true, spinner: bool = false, selector: ?[*:0]const u8 = null };
+/// `dot` draws a brand-orange indicator dot at the top-right corner; `selector` replaces the button's own action.
+pub const Look = struct { label: []const u8, symbol: []const u8, tip: []const u8 = "", accent: bool = false, enabled: bool = true, closes_menu: bool = true, spinner: bool = false, dot: bool = false, selector: ?[*:0]const u8 = null };
 
 const brand_orange = [3]f64{ 0xEE, 0x5A, 0x2F };
 
@@ -41,6 +41,7 @@ const Btn = struct {
     enabled: bool = true,
     closes_menu: bool = true,
     spinner: bool = false,
+    dot: bool = false,
     wheel: id = null,
     hover: bool = false,
     pressed: bool = false,
@@ -52,13 +53,15 @@ const update_i = 1;
 const quit_i = 2;
 const start_i = 3;
 const load_i = 4;
+const presets_i = 5;
 
-var btns = [5]Btn{
+var btns = [6]Btn{
     .{ .selector = "showLog:" },
     .{ .selector = "updateButton:" },
     .{ .selector = "quit:" },
     .{ .selector = "toggle:" },
     .{ .selector = "loadModel:" },
+    .{ .selector = "showPresets:" },
 };
 var target: id = null;
 var menu: id = null;
@@ -105,11 +108,21 @@ fn drawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const c = ink(b);
     const img = if (b.spinner) null else objc.symbolImage(b.symbol, c);
     const lay = layout(b, c, bounds.w, img);
-    if (img != null) msg(void, img, "drawInRect:", .{NSRect{ .x = lay.icon_x, .y = (bounds.h - symbol_h) / 2, .w = lay.icon_w, .h = symbol_h }});
-    msg(void, b.label, "drawAtPoint:withAttributes:", .{ objc.NSPoint{ .x = lay.text_x, .y = (bounds.h - lay.text_h) / 2 }, lay.attrs });
+    if (img != null) msg(void, img, "drawInRect:", .{NSRect{ .x = lay.icon_x, .y = (bounds.h - lay.icon_h) / 2, .w = lay.icon_w, .h = lay.icon_h }});
+    if (lay.has_text) msg(void, b.label, "drawAtPoint:withAttributes:", .{ objc.NSPoint{ .x = lay.text_x, .y = (bounds.h - lay.text_h) / 2 }, lay.attrs });
+    if (b.dot) {
+        const dot_d: f64 = 5.5;
+        msg(void, orange(), "setFill", .{});
+        msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithOvalInRect:", .{NSRect{
+            .x = bounds.w - dot_d - 3.0,
+            .y = bounds.h - dot_d - 3.0,
+            .w = dot_d,
+            .h = dot_d,
+        }}), "fill", .{});
+    }
 }
 
-const Layout = struct { icon_x: f64, icon_w: f64, text_x: f64, text_h: f64, attrs: id };
+const Layout = struct { icon_x: f64, icon_w: f64, icon_h: f64, text_x: f64, text_h: f64, has_text: bool, attrs: id };
 
 /// The icon (the symbol, or the spinner's place) and the label, centred together.
 fn layout(b: *const Btn, c: id, w: f64, img: id) Layout {
@@ -117,12 +130,24 @@ fn layout(b: *const Btn, c: id, w: f64, img: id) Layout {
     var keys = [_]id{ NSFontAttributeName, NSForegroundColorAttributeName };
     var vals = [_]id{ font, c };
     const attrs = msg(id, objc.class("NSDictionary"), "dictionaryWithObjects:forKeys:count:", .{ @as([*]id, &vals), @as([*]id, &keys), @as(usize, 2) });
-    const tsize = msg(objc.NSSize, b.label, "sizeWithAttributes:", .{attrs});
+    const has_text = b.label != null and msg(usize, b.label, "length", .{}) > 0;
+    const tsize = if (has_text) msg(objc.NSSize, b.label, "sizeWithAttributes:", .{attrs}) else objc.NSSize{ .width = 0, .height = 0 };
     const isize_ = if (img != null) msg(objc.NSSize, img, "size", .{}) else objc.NSSize{ .width = 0, .height = 0 };
-    const iw: f64 = if (b.spinner) symbol_h else if (isize_.height > 0) isize_.width * symbol_h / isize_.height else 0;
-    const total = iw + (if (iw > 0) symbol_gap else 0) + tsize.width;
+    var iw: f64 = 0;
+    var ih: f64 = symbol_h;
+    if (b.spinner) {
+        iw = symbol_h;
+        ih = symbol_h;
+    } else if (isize_.height > 0 and isize_.width > 0) {
+        const max_w: f64 = if (has_text) symbol_h * 1.4 else 16.0;
+        const scale = @min(symbol_h / isize_.height, max_w / isize_.width);
+        iw = isize_.width * scale;
+        ih = isize_.height * scale;
+    }
+    const gap_w: f64 = if (iw > 0 and has_text) symbol_gap else 0;
+    const total = iw + gap_w + tsize.width;
     const x = (w - total) / 2;
-    return .{ .icon_x = x, .icon_w = iw, .text_x = x + iw + (if (iw > 0) symbol_gap else 0), .text_h = tsize.height, .attrs = attrs };
+    return .{ .icon_x = x, .icon_w = iw, .icon_h = ih, .text_x = x + iw + gap_w, .text_h = tsize.height, .has_text = has_text, .attrs = attrs };
 }
 
 fn redraw(b: *const Btn) void {
@@ -189,14 +214,18 @@ fn buttonClass() id {
     return button_class;
 }
 
-/// One row view holding `looks.len` equal buttons that are `btns[first..]`.
-fn buildRow(first: usize, looks: []const Look) id {
+/// One row view holding `looks.len` buttons that are `btns[first..]`; `widths` sets explicit per-button widths
+/// or null divides the row evenly.
+fn buildRowWithWidths(first: usize, looks: []const Look, widths: ?[]const f64) id {
     const cls = buttonClass();
     const row = msg(id, msg(id, objc.class("NSView"), "alloc", .{}), "initWithFrame:", .{NSRect{ .x = 0, .y = 0, .w = width, .h = height }});
     const n: f64 = @floatFromInt(looks.len);
-    const bw = (width - 2 * pad - (n - 1) * gap) / n;
+    const even_bw = (width - 2 * pad - (n - 1) * gap) / n;
+    var x: f64 = pad;
     for (btns[first..][0..looks.len], looks, 0..) |*b, look, i| {
-        const frame = NSRect{ .x = pad + @as(f64, @floatFromInt(i)) * (bw + gap), .y = (height - button_h) / 2, .w = bw, .h = button_h };
+        const bw = if (widths) |ws| ws[i] else even_bw;
+        const frame = NSRect{ .x = x, .y = (height - button_h) / 2, .w = bw, .h = button_h };
+        x += bw + gap;
         b.view = msg(id, msg(id, cls, "alloc", .{}), "initWithFrame:", .{frame});
         const area = msg(id, msg(id, objc.class("NSTrackingArea"), "alloc", .{}), "initWithRect:options:owner:userInfo:", .{ NSRect{ .x = 0, .y = 0, .w = 0, .h = 0 }, tracking_enter_exit_always_visible, b.view, @as(id, null) });
         msg(void, b.view, "addTrackingArea:", .{area});
@@ -215,19 +244,20 @@ fn buildRow(first: usize, looks: []const Look) id {
 
 /// Log, Update and Quit.
 pub fn createFooter() id {
-    return buildRow(log_i, &.{
+    return buildRowWithWidths(log_i, &.{
         .{ .label = "Log", .symbol = "doc.text", .tip = "Show the server log" },
         .{ .label = "Check", .symbol = "arrow.triangle.2.circlepath", .tip = "Check for Updates" },
         .{ .label = "Quit", .symbol = "power", .tip = "Quit sushibar (⌘Q)" },
-    });
+    }, null);
 }
 
-/// Start/Stop and Load/Unload.
+/// Start/Stop, Load/Unload, and `⋯` Launch Presets (`118 + 6 + 118 + 6 + 32 = 280 pt` + `2×10 pad = 300 pt`).
 pub fn createServerRow() id {
-    return buildRow(start_i, &.{
+    return buildRowWithWidths(start_i, &.{
         .{ .label = "Start Server", .symbol = "play.fill", .closes_menu = false },
         .{ .label = "Load", .symbol = "arrow.down.circle", .enabled = false, .closes_menu = false },
-    });
+        .{ .label = "", .symbol = "ellipsis", .tip = "Launch Presets — Custom sushi server arguments", .closes_menu = true },
+    }, &.{ 118, 118, 32 });
 }
 
 fn lookSignature(look: Look) u64 {
@@ -238,7 +268,7 @@ fn lookSignature(look: Look) u64 {
     w.update("\x00");
     w.update(look.tip);
     w.update("\x00");
-    w.update(std.mem.asBytes(&.{ @intFromBool(look.accent), @intFromBool(look.enabled), @intFromBool(look.spinner) }));
+    w.update(std.mem.asBytes(&.{ @intFromBool(look.accent), @intFromBool(look.enabled), @intFromBool(look.spinner), @intFromBool(look.dot) }));
     return w.final();
 }
 
@@ -250,10 +280,11 @@ fn set(i: usize, look: Look) void {
     if (b.look_sig == sig) return;
     b.look_sig = sig;
     const new_text = @intFromBool(objc.keepText(&b.label, look.label)) | @intFromBool(objc.keepText(&b.symbol, look.symbol)) | @intFromBool(objc.keepText(&b.tip, look.tip));
-    if (new_text == 0 and b.accent == look.accent and b.enabled == look.enabled and b.spinner == look.spinner) return;
+    if (new_text == 0 and b.accent == look.accent and b.enabled == look.enabled and b.spinner == look.spinner and b.dot == look.dot) return;
     b.accent = look.accent;
     b.enabled = look.enabled;
     b.spinner = look.spinner;
+    b.dot = look.dot;
     placeWheel(b);
     msg(void, b.view, "setToolTip:", .{b.tip});
     objc.fadeNext(b.view, 0.18);
@@ -283,6 +314,10 @@ pub fn setStart(look: Look) void {
 
 pub fn setLoad(look: Look) void {
     set(load_i, look);
+}
+
+pub fn setPresets(look: Look) void {
+    set(presets_i, look);
 }
 
 /// A menu that closed under the pointer sends no exit: the highlight is dropped once the row is off screen.

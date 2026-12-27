@@ -9,6 +9,7 @@ const header_view = @import("header_view.zig");
 const port_field = @import("port_field.zig");
 const button_row = @import("button_row.zig");
 const log_view = @import("log_view.zig");
+const presets_view = @import("presets_view.zig");
 const port_row = @import("port_row.zig");
 const bar_button = @import("bar_button.zig");
 
@@ -233,6 +234,7 @@ fn renderButtonsAndLog(io: std.Io, dir: []const u8) void {
         if (!button_row.renderPng(row, pz.ptr, dark, 2, null, "")) std.debug.print("sushibar: could not render {s}\n", .{pz});
     }
     renderServerRow(dir);
+    renderPresetsWindows(dir);
     renderPortRows(dir);
     const sample =
         \\2026-11-04 09:12:01 [info] Logging to /Users/me/.sushi/logs/sushi-11250.log (rotates at 100 MB)
@@ -262,13 +264,15 @@ fn renderButtonsAndLog(io: std.Io, dir: []const u8) void {
     renderFollowedLog(io, dir);
 }
 
-/// Start/Stop beside Load/Unload for each state the pair can be in, with the line under them.
+/// Start/Stop beside Load/Unload and `⋯` Launch Presets for each state, with the line under them.
 fn renderServerRow(dir: []const u8) void {
     const row = button_row.createServerRow();
     const m = "Example-Flash-1017-Sushi-STQ-1.75bpw";
-    const Case = struct { name: []const u8, s: logic.Server, m: logic.ModelIn, stopping: bool = false, hover: ?usize = null, pressed: ?usize = null };
+    const Case = struct { name: []const u8, s: logic.Server, m: logic.ModelIn, stopping: bool = false, hover: ?usize = null, pressed: ?usize = null, preset_dot: bool = false };
     const cases = [_]Case{
         .{ .name = "stopped", .s = .{ .link = .offline }, .m = .{ .link = .offline, .last_model = m } },
+        .{ .name = "stopped-preset-active", .s = .{ .link = .offline }, .m = .{ .link = .offline, .last_model = m }, .preset_dot = true },
+        .{ .name = "stopped-hover-presets", .s = .{ .link = .offline }, .m = .{ .link = .offline, .last_model = m }, .hover = 5, .preset_dot = true },
         .{ .name = "stopped-no-last", .s = .{ .link = .offline }, .m = .{ .link = .offline } },
         .{ .name = "starting", .s = .{ .link = .offline, .ours_alive = true }, .m = .{ .link = .offline, .starting = true, .last_model = m } },
         .{ .name = "ready-to-load", .s = .{ .link = .up, .ours_alive = true }, .m = .{ .link = .up, .last_model = m } },
@@ -287,10 +291,48 @@ fn renderServerRow(dir: []const u8) void {
         const mb = logic.modelButton(&tip, c.m);
         button_row.setStart(.{ .label = tg.label, .symbol = tg.symbol, .tip = tg.tip, .enabled = tg.enabled, .closes_menu = false });
         button_row.setLoad(.{ .label = mb.label, .symbol = mb.symbol, .tip = mb.tip, .enabled = mb.enabled, .closes_menu = false, .spinner = mb.spinner });
+        button_row.setPresets(.{ .label = "", .symbol = "ellipsis", .tip = "Launch Presets", .dot = c.preset_dot, .closes_menu = true });
         for ([_]bool{ false, true }) |dark| {
             var path: [std.fs.max_path_bytes:0]u8 = undefined;
             const pz = std.fmt.bufPrintSentinel(&path, "{s}/serverrow-{s}-{s}.png", .{ dir, c.name, if (dark) "dark" else "light" }, 0) catch continue;
             if (!button_row.renderPng(row, pz.ptr, dark, c.hover, c.pressed, mb.why)) std.debug.print("sushibar: could not render {s}\n", .{pz});
+        }
+    }
+}
+
+/// Launch Presets utility window in light & dark modes across collapsed/default, empty-ghost, active-expanded,
+/// and CLI-override + validation states.
+fn renderPresetsWindows(dir: []const u8) void {
+    var populated: logic.PresetStore = .{};
+    populated.slots[0].name.set("Coding 512k");
+    populated.slots[0].args.set("sushi serve --model-dir /Volumes/SSD/Models --idle-evict-secs 1800\n--no-vision --kv-quant 8");
+    populated.slots[1].name.set("Idle Evict");
+    populated.slots[1].args.set("--idle-evict-secs 900 --max-concurrent 4");
+    populated.active = 0;
+
+    var with_err = populated;
+    with_err.slots[2].name.set("Draft Typo");
+    with_err.slots[2].args.set("--model \"/Volumes/My Model");
+
+    const Case = struct { name: []const u8, opts: presets_view.RenderOpts };
+    const cases = [_]Case{
+        .{ .name = "default-collapsed", .opts = .{ .store = .{}, .source = .default, .expanded = null, .port = 12345 } },
+        .{ .name = "expanded-empty-ghost", .opts = .{ .store = .{}, .source = .default, .expanded = 0, .port = 12345 } },
+        .{ .name = "expanded-active", .opts = .{ .store = populated, .source = .preset, .expanded = 0, .port = 12345, .server_running = true } },
+        .{ .name = "cli-override-and-error", .opts = .{
+            .store = with_err,
+            .source = .cli,
+            .cli_tail = &.{ "--idle-evict-secs", "1800", "--no-vision" },
+            .expanded = 2,
+            .port = 12345,
+            .lan = true,
+        } },
+    };
+    for (cases) |c| {
+        for ([_]bool{ false, true }) |dark| {
+            var path: [std.fs.max_path_bytes:0]u8 = undefined;
+            const pz = std.fmt.bufPrintSentinel(&path, "{s}/presets-{s}-{s}.png", .{ dir, c.name, if (dark) "dark" else "light" }, 0) catch continue;
+            if (!presets_view.renderPng(pz.ptr, dark, c.opts)) std.debug.print("sushibar: could not render {s}\n", .{pz});
         }
     }
 }

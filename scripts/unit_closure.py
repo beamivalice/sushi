@@ -1225,9 +1225,9 @@ UNITS = {
     "sushibar": {
         "root": "src/sushibar_main.zig",
         "allow": _allow_sushibar,
-        "max_files": 22,
+        "max_files": 23,
         "max_scc": 1,
-        "target_note": "<= 22 files (Wave 2A+2B)",
+        "target_note": "<= 23 files (Wave 2A+2B + presets_view.zig)",
     },
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
