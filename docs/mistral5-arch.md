@@ -38,7 +38,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 
 ### 1.1 Wide Residuals (`mistral5_wide_res.zig`)
 - Three FP32 residual streams per token (`num_streams = 3`, `max_forget = 0.1`, `dim <= 8192`).
-- **Read:** weighted sum with `sigmoid(read_logit)` across the 3 streams, rounded to **BF16** before RMSNorm (`wide.readRotated` and fused `sushi_mistral5_wide_write_read` optionally fuse a dual mixer+shortcut read, `ROT_EXTRA` bitmask `0..3` extra H128 rotation for `FAST6-G1` decode, or INT8 pre-quantization for `FAST6-G1` NAX prefill).
+- **Read:** weighted sum with `sigmoid(read_logit)` across the 3 streams, rounded to **BF16** before RMSNorm (`wide.readRotated` and fused `sushi_mistral5_wide_write_read` optionally fuse a dual mixer+shortcut read, `ROT_EXTRA` bitmask `0..3` extra H128 rotation for `FAST6-G1` decode, or INT8 pre-quantization for `FAST6-G1` NAX prefill; when `api.maxThreads < readThreads(D)` such as M1 Max `576 < 768` at `D = 5632, DUAL = true`, `writeReadRotated` falls back bit-identically to unfused `wide_write` + `wide_read`).
 - **Write:** `s[k] = s[k] * (1 - max_forget * sigmoid(-retention_logit[k])) + (update + extra) * 2 * sigmoid(write_logit[k])` in FP32.
 - Final readout combines the 3 streams via `wide_residual_readout.read_logit` before `model.norm` and FP32 `lm_head` (`unemb_logits_in_fp32 = true`).
 

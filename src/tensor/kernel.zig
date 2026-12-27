@@ -281,25 +281,65 @@ fn pipelineByValue(def: *Def, inputs: []const *Tensor, cfg: *const Config) !meta
     return pipeline;
 }
 
+fn appendInstanceKey(w: *std.ArrayList(u8), a: ?std.mem.Allocator, inputs: []const *Tensor, cfg: *const Config) !void {
+    for (cfg.targs[0..cfg.n_targs]) |arg| {
+        if (a) |alloc| {
+            try w.appendSlice(alloc, arg.name[0..arg.name_len]);
+            try w.append(alloc, 0);
+            switch (arg.value) {
+                .int => |v| try w.print(alloc, "i{d}", .{v}),
+                .boolean => |v| try w.print(alloc, "b{d}", .{@intFromBool(v)}),
+                .dtype => |d| try w.print(alloc, "t{d}", .{@backingInt(d)}),
+            }
+            try w.append(alloc, 0);
+        } else {
+            try w.appendSliceBounded(arg.name[0..arg.name_len]);
+            try w.appendBounded(0);
+            var num_buf: [32]u8 = undefined;
+            const val_s = switch (arg.value) {
+                .int => |v| std.fmt.bufPrint(&num_buf, "i{d}", .{v}) catch return error.OutOfMemory,
+                .boolean => |v| std.fmt.bufPrint(&num_buf, "b{d}", .{@intFromBool(v)}) catch return error.OutOfMemory,
+                .dtype => |d| std.fmt.bufPrint(&num_buf, "t{d}", .{@backingInt(d)}) catch return error.OutOfMemory,
+            };
+            try w.appendSliceBounded(val_s);
+            try w.appendBounded(0);
+        }
+    }
+    if (a) |alloc| {
+        try w.append(alloc, 1);
+        for (inputs) |in| {
+            try w.append(alloc, @intCast(@backingInt(in.dtype)));
+            try w.append(alloc, passing(in));
+        }
+        for (cfg.out_dtypes[0..cfg.n_out]) |d| try w.append(alloc, @intCast(@backingInt(d)));
+    } else {
+        try w.appendBounded(1);
+        for (inputs) |in| {
+            try w.appendBounded(@intCast(@backingInt(in.dtype)));
+            try w.appendBounded(passing(in));
+        }
+        for (cfg.out_dtypes[0..cfg.n_out]) |d| try w.appendBounded(@intCast(@backingInt(d)));
+    }
+}
+
+/// Read-only probe of already-compiled pipelines (`cfg.last`, `def.recent`, `def.instances`) with
+/// zero heap allocation and zero Metal compilation, so `dryNoPipeline()` recordings after warmup
+/// observe the exact GPU `max_threads` grant used during live replay.
+fn cachedPipeline(def: *const Def, inputs: []const *Tensor, cfg: *const Config) ?metal.Pipeline {
+    if (stock.noting != null) return null;
+    if (cfg.last) |*l| if (l.def == def.id and l.n_in == inputs.len and sigMatches(&l.sig, inputs)) return l.pipeline;
+    for (def.recent[0..def.recent_count]) |*r| if (r.answers(inputs, cfg)) return r.pipeline;
+    if (def.instances.count() == 0) return null;
+    var stack_buf: [1024]u8 = undefined;
+    var w: std.ArrayList(u8) = .initBuffer(&stack_buf);
+    appendInstanceKey(&w, null, inputs, cfg) catch return null;
+    return def.instances.get(w.items);
+}
+
 fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pipeline {
     key_builds += 1;
     key_buf.clearRetainingCapacity();
-    for (cfg.targs[0..cfg.n_targs]) |arg| {
-        try key_buf.appendSlice(gpa, arg.name[0..arg.name_len]);
-        try key_buf.append(gpa, 0);
-        switch (arg.value) {
-            .int => |v| try key_buf.print(gpa, "i{d}", .{v}),
-            .boolean => |v| try key_buf.print(gpa, "b{d}", .{@intFromBool(v)}),
-            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@backingInt(d)}),
-        }
-        try key_buf.append(gpa, 0);
-    }
-    try key_buf.append(gpa, 1);
-    for (inputs) |in| {
-        try key_buf.append(gpa, @intCast(@backingInt(in.dtype)));
-        try key_buf.append(gpa, passing(in));
-    }
-    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@backingInt(d)));
+    try appendInstanceKey(&key_buf, gpa, inputs, cfg);
     if (stock.noting == null) {
         if (def.instances.get(key_buf.items)) |p| return p;
     }
@@ -764,7 +804,10 @@ fn grantedThreads(name: []const u8, pipeline: metal.Pipeline) usize {
 pub fn maxThreads(def: *Def, inputs: []const *Tensor, cfg: *Config) LaunchError!usize {
     if (inputs.len != def.inputs.len or cfg.n_out != def.outputs.len) return error.TensorShape;
     if (inputs.len > max_inputs or cfg.n_out > max_outputs) return error.TensorShape;
-    if (core.dryNoPipeline()) return grantedThreads(def.name, core.dry_pipeline);
+    if (core.dryNoPipeline()) {
+        if (cachedPipeline(def, inputs, cfg)) |p| return grantedThreads(def.name, p);
+        return grantedThreads(def.name, core.dry_pipeline);
+    }
     const made = pipelineOf(def, inputs, cfg) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => |other| @as(LaunchError, @errorCast(other)),
@@ -983,4 +1026,45 @@ test "kernel.ConstParams: metal_abi packing, slot accounting <= 31, collision re
     try t.expect(opts.const_params == null);
     const opts_with_cp: LaunchOpts = .{ .grid = .{ 17, 1, 1 }, .group = .{ 128, 1, 1 }, .const_params = cp };
     try t.expect(opts_with_cp.const_params != null);
+}
+
+test "kernel.cachedPipeline honors cached pipeline max_threads without compiling" {
+    const t = std.testing;
+    const def = try Def.createPrecompiled("sushi_test_cached_grant", &.{"x"}, &.{"out"}, &.{}, true);
+    defer def.destroy();
+
+    var backing: [16]u8 = @splat(0);
+    var store: core.Store = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = &backing,
+        .len = 16,
+        .origin = .{ .dry = null },
+    };
+    var in_tensor: Tensor = .{ .store = &store, .offset = 0, .dtype = .bfloat16, .ndim = 2, .shape = .{ 1, 8, 0, 0, 0, 0, 0, 0 }, .strides = .{ 8, 1, 0, 0, 0, 0, 0, 0 } };
+    const inputs = [_]*Tensor{&in_tensor};
+
+    var cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+    try cfg.addOutput(&.{ 1, 8 }, .bfloat16);
+    try cfg.addTemplate("D", .{ .int = 5632 });
+    try cfg.addTemplate("DUAL", .{ .boolean = true });
+
+    // Uncached: returns null so dryNoPipeline falls back to core.dry_pipeline.
+    try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &cfg));
+
+    // Cached in def.instances (simulating a warmed M1 Max pipeline with max_threads = 576).
+    var key_stack: [1024]u8 = undefined;
+    var w: std.ArrayList(u8) = .initBuffer(&key_stack);
+    try appendInstanceKey(&w, null, &inputs, &cfg);
+    try def.instances.put(gpa, try gpa.dupe(u8, w.items), .{ .raw = null, .max_threads = 576 });
+
+    const hit = cachedPipeline(def, &inputs, &cfg) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 576), grantedThreads(def.name, hit));
+
+    // Different template arg misses the cache cleanly instead of returning a stale grant.
+    var other_cfg: Config = .{ .grid = .{ 768, 1, 1 }, .group = .{ 768, 1, 1 } };
+    try other_cfg.addOutput(&.{ 1, 8 }, .bfloat16);
+    try other_cfg.addTemplate("D", .{ .int = 5632 });
+    try other_cfg.addTemplate("DUAL", .{ .boolean = false });
+    try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(def, &inputs, &other_cfg));
 }
