@@ -1635,7 +1635,10 @@ pub const Model = struct {
             if (pooled) |all| {
                 const ig = self.indexerGeometry();
                 const cut = @max(0, ig.group_topk * ig.ratio - p0);
-                const sel = try fwd.recalledAt(o, try o.slice(x, 0, cut, rows), try o.slice(p.q_resid, 0, cut, rows), all, L.indexer.?, ig, p0 + cut, n);
+                const sel = if (in.hw_pre) |hw_all| blk_hw: {
+                    const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, cut, rows), L.indexer.?.query);
+                    break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, cut, rows), all, ig, p0 + cut, n);
+                } else try fwd.recalledAt(o, try o.slice(x, 0, cut, rows), try o.slice(p.q_resid, 0, cut, rows), all, L.indexer.?, ig, p0 + cut, n);
                 if (self.keep_hidden) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(rows));
                 keys.rows = sel.rows;
                 mask = sel.keep;
@@ -1646,7 +1649,7 @@ pub const Model = struct {
         }
         const q_split = p.q_raw != null and api.getShape(p.q)[2] == L.geometry.rope;
         const qs = try o.slice(p.q, if (q_split) 0 else 1, r0, r1);
-        const sin: fwd.SpanIn = .{ .gate = try o.slice(in.gate, 0, r0, r1), .kv_b32 = in.kv_b32, .whole = in.whole, .o_left = in.o_left, .dst = if (in.dst) |d| .{ .block = d.block, .row = r0, .suh = d.suh } else null, .index = in.index, .rows_as = in.rows_as, .q_raw = if (p.q_raw) |r| try o.slice(r, 1, r0, r1) else null, .hold = in.hold };
+        const sin: fwd.SpanIn = .{ .gate = try o.slice(in.gate, 0, r0, r1), .kv_b32 = in.kv_b32, .whole = in.whole, .o_left = in.o_left, .dst = if (in.dst) |d| .{ .block = d.block, .row = r0, .suh = d.suh } else null, .index = in.index, .hw_pre = in.hw_pre, .rows_as = in.rows_as, .q_raw = if (p.q_raw) |r| try o.slice(r, 1, r0, r1) else null, .hold = in.hold };
         if (core_keys) |ck| if (rows > fwd.verify_rows_max) return self.attendSpanCore(o, l, x, p, sin, qs, pooled, ck, win.base, r0, r1, n, p0, tap);
         if (L.indexer) |iw| {
             const ig = self.indexerGeometry();
@@ -1656,15 +1659,20 @@ pub const Model = struct {
             if (last <= thr) return fwd.attendGatedCausal(o, sin, qs, try hy4_kv.latentRange(kv, o, &keys, 0, last), try o.slice(keys.k_pe.?, 0, 0, last), L.attn, L.geometry, at, 0, tap);
             if (at < thr) {
                 const cut = thr - at;
-                const sel = try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
+                const sel = if (sin.hw_pre) |hw_all| blk_hw: {
+                    const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0 + cut, r1), iw.query);
+                    break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0 + cut, r1), all, ig, thr, n);
+                } else try fwd.recalledAt(o, try o.slice(x, 0, r0 + cut, r1), try o.slice(p.q_resid, 0, r0 + cut, r1), all, iw, ig, thr, n);
                 if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, cut, env.journals(n - p0));
                 const flat = try o.reshape(sel.rows, &.{(rows - cut) * fwd.selectedWidth(sel.rows)});
                 return fwd.attendStraddleGated(o, sin, qs, cut, try hy4_kv.latentRange(kv, o, &keys, 0, thr), try o.slice(keys.k_pe.?, 0, 0, thr), at, try hy4_kv.latentAt(kv, o, &keys, flat), try o.take(keys.k_pe.?, flat, 0), sel.keep, L.attn, L.geometry, tap);
             }
             const sel = if (sin.index != null and r0 >= sin.index.?.r0)
                 try fwd.recalledPrepared(o, sin.index.?, r0, r1, api.getShape(all)[0], ig, at, n)
-            else
-                try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
+            else if (sin.hw_pre) |hw_all| blk_hw: {
+                const q_rows = try fwd.linearF32(o, try o.slice(p.q_resid, 0, r0, r1), iw.query);
+                break :blk_hw try fwd.recalledFromProjected(o, q_rows, try o.slice(hw_all, 0, r0, r1), all, ig, at, n);
+            } else try fwd.recalledAt(o, try o.slice(x, 0, r0, r1), try o.slice(p.q_resid, 0, r0, r1), all, iw, ig, at, n);
             if (self.keep_hidden and last == n) try hy4_kv.keepPicks(self.s, req_.kvMut(), o, l, sel.rows, sel.keep, 0, env.journals(n - p0));
             if (direct_layer) {
                 const dk: hy4_chain.DirectKeys = .{
@@ -2178,6 +2186,7 @@ pub const Model = struct {
         var x_bf: ?Arr = null;
         var p: fwd.Projected = undefined;
         var pooled: ?Arr = null;
+        var hw_pre: ?Arr = null;
         // A sliding layer's new rows at the stored width, written to its ring once the spans have read the window.
         var fresh: SlidingRing = .{};
         var ring_c: ?Arr = null;
@@ -2327,9 +2336,16 @@ pub const Model = struct {
             }
             if (L.indexer) |iw| {
                 const ig = self.indexerGeometry();
-                const keys = keys_row orelse try fwd.tokenKeys(&o, xx, iw, ig);
+                const need_recall = n > ig.group_topk * ig.ratio;
+                const keys = if (keys_row) |kr|
+                    kr
+                else if (need_recall and t <= 4 and fwd.horizFrontOn()) blk_th: {
+                    const th = try fwd.tokenKeysAndHeadWeights(&o, xx, iw, ig);
+                    hw_pre = try attn_held.own(try o.result(th.hw));
+                    break :blk_th th.keys;
+                } else try fwd.tokenKeys(&o, xx, iw, ig);
                 try hy4_kv.poolClosed(&o, st, keys, iw, ig, if (env.journals(t)) &req_.key_journal[l] else null);
-                if (n > ig.group_topk * ig.ratio) pooled = try attn_held.slice(st.sparse.pooled.?.buf(0), 0, 0, @intCast(st.sparse.pooled.?.used));
+                if (need_recall) pooled = try attn_held.slice(st.sparse.pooled.?.buf(0), 0, 0, @intCast(st.sparse.pooled.?.used));
             }
             if (joined) |j| {
                 h = j.h;
@@ -2403,6 +2419,7 @@ pub const Model = struct {
             in.kv_b32 = if (t > 1 and !fwd.absorbServes(self.s, L.attn.kv_b, L.geometry, t) and !((core_keys != null or direct_layer) and fwd.coreAbsorbServes(self.s, L.attn.kv_b, L.geometry, t))) try attn_held.own(try o.result(try o.cast(L.attn.kv_b, .float32))) else null;
             in.whole = mode == .sync and t <= span;
             in.index = null;
+            in.hw_pre = hw_pre;
             in.hold = if (joined) |j| j.gated else null;
             if (L.indexer) |iw| if (pooled) |all| if (!in.whole) {
                 const ig = self.indexerGeometry();

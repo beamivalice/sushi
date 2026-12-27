@@ -39,6 +39,9 @@ pub const fns = struct {
     pub fn fwdCoreKernelOn() bool {
         return hy4_forward.core_kernel_on;
     }
+    pub fn fwdHorizFrontOn() bool {
+        return hy4_forward.horizFrontOn();
+    }
     pub fn fwdWidenBlockBytes() u64 {
         return hy4_forward.widen_block_bytes;
     }
@@ -206,6 +209,9 @@ pub const fns = struct {
     pub fn fwdTokenKeys(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!Arr {
         return hy4_forward.tokenKeys(o, x, w, g);
     }
+    pub fn fwdTokenKeysAndHeadWeights(o: *Ops, x: Arr, w: types.Indexer, g: types.IndexerGeometry) anyerror!types.TokenKeysAndHw {
+        return hy4_forward.tokenKeysAndHeadWeights(o, x, w, g);
+    }
 
     // ── hy4_stq ──
     pub fn stqApplyPreparedStored(o: *Ops, prepared: Arr, b: types.Bank) anyerror!Arr {
@@ -354,6 +360,18 @@ pub const fns = struct {
     // ── hy4_row ──
     pub fn rowAppliesStored(s: api.Stream, x: Arr, w: Arr) bool {
         return hy4_row.appliesStored(s, x, w);
+    }
+    pub fn rowAppliesWideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesWideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowF32WideHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) anyerror!types.HorizPair {
+        return hy4_row.rowF32WideHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowAppliesThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr) bool {
+        return hy4_row.appliesThruHoriz(s, x, w_a, w_b);
+    }
+    pub fn rowRowsThruHoriz(s: api.Stream, x: Arr, w_a: Arr, w_b: Arr, odt: api.Dtype) anyerror!types.HorizPair {
+        return hy4_row.rowsThruHoriz(s, x, w_a, w_b, odt);
     }
 
     // ── hy4_vision ──

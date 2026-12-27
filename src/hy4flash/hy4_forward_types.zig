@@ -31,6 +31,13 @@ pub const append_rows_max: c_int = 16;
 pub const hc_rows_max: usize = 8;
 pub const absorb_max_rows: c_int = 8;
 pub const index_rows_max: usize = 16;
+pub const gemv_horiz_max_rows: c_int = 8;
+pub const wide_horiz_max_rows: c_int = 4;
+
+pub const HorizPair = struct {
+    a: Arr,
+    b: Arr,
+};
 
 // ── hy4_latent types ──
 pub const LatentPacked = struct {
@@ -190,6 +197,7 @@ pub const ProjectedJoined = struct {
 
 pub const GatedDst = struct { block: Arr, row: c_int, suh: ?Arr = null };
 pub const IndexIn = struct { r0: c_int, qt: Arr, hw: Arr, k_rot: Arr };
+pub const TokenKeysAndHw = struct { keys: Arr, hw: Arr };
 
 pub const SpanIn = struct {
     gate: Arr,
@@ -198,6 +206,7 @@ pub const SpanIn = struct {
     o_left: ?*OLeft = null,
     dst: ?GatedDst = null,
     index: ?IndexIn = null,
+    hw_pre: ?Arr = null,
     rows_as: ?c_int = null,
     q_raw: ?Arr = null,
     hold: ?*Arr = null,

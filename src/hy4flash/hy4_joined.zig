@@ -226,16 +226,29 @@ pub fn extendRows(self: *Model, segs: []const Seg) !Arr {
             const project = if (self.tap == null) &fwd.projectRowsJoined else &fwd.projectRowsJoinedFull;
             const proj = try project(&o, x_joined, L.attn, L.geometry, rope_pos[0..n], .bfloat16, .float32);
             const gate_joined = try fwd.linearSpans(&o, x_joined, L.attn.gate, self.span_rows);
-            const keys_joined: ?Arr = if (L.indexer) |iw| try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry()) else null;
+            const fast_joined = proj.q_pe_rows != null and self.tap == null;
+            var keys_joined: ?Arr = null;
+            var idx_hw_joined: ?Arr = null;
+            if (L.indexer) |iw| {
+                if (fast_joined and fwd.horizFrontOn()) {
+                    const th = try fwd.tokenKeysAndHeadWeights(&o, x_joined, iw, self.indexerGeometry());
+                    keys_joined = th.keys;
+                    idx_hw_joined = th.hw;
+                } else {
+                    keys_joined = try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry());
+                }
+            }
             const can_join = n >= 2 and L.indexer == null and self.tap == null and same_kv and kv.scheme != .off and
                 hy4_latent.appendFits(self.s, 1, @intCast(c.kv_lora), @intCast(c.rope_dim), kv.group_size, kv.bits, win_w);
             const all_past = all_past_pos or self.warm_grouped;
             const joined_attn = can_join and plan.choose(@src(), bool, all_past);
             var gated_joined: Arr = undefined;
-            if (proj.q_pe_rows != null and self.tap == null) {
+            if (fast_joined) {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
-                const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
+                if (idx_hw_joined == null) {
+                    idx_hw_joined = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
+                }
                 const u_joined = if (fusedFits(self, l, n, n, same_kv, kv))
                     try fusedAttention(self, &o, &bindings, l, segs, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk: {
@@ -572,17 +585,30 @@ pub fn extendGroups(self: *Model, groups: []const Group) !Arr {
             const project = if (self.tap == null) &fwd.projectRowsJoined else &fwd.projectRowsJoinedFull;
             const proj = try project(&o, x_joined, L.attn, L.geometry, flat_pos[0..total], .bfloat16, .float32);
             const gate_joined = try fwd.linearSpans(&o, x_joined, L.attn.gate, self.span_rows);
-            const keys_joined: ?Arr = if (L.indexer) |iw| try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry()) else null;
+            const fast_joined = proj.q_pe_rows != null and self.tap == null;
+            var keys_joined: ?Arr = null;
+            var idx_hw_joined: ?Arr = null;
+            if (L.indexer) |iw| {
+                if (fast_joined and fwd.horizFrontOn()) {
+                    const th = try fwd.tokenKeysAndHeadWeights(&o, x_joined, iw, self.indexerGeometry());
+                    keys_joined = th.keys;
+                    idx_hw_joined = th.hw;
+                } else {
+                    keys_joined = try fwd.tokenKeys(&o, x_joined, iw, self.indexerGeometry());
+                }
+            }
             const can_join = total >= 2 and L.indexer == null and self.tap == null and same_kv and kv.scheme != .off and
                 hy4_latent.appendFits(self.s, max_t, @intCast(c.kv_lora), @intCast(c.rope_dim), kv.group_size, kv.bits, win_w) and
                 hy4_latent.ringWindowsFits(self.s, @intCast(c.kv_lora), @intCast(c.rope_dim), kv.group_size, kv.bits);
             const all_past = all_past_pos or self.warm_grouped;
             const joined_attn = can_join and plan.choose(@src(), bool, all_past);
             var gated_joined: Arr = undefined;
-            if (proj.q_pe_rows != null and self.tap == null) {
+            if (fast_joined) {
                 const q_lat_rows = try fwd.absorbQueryRows(&o, proj.q_raw.?, L.attn, L.geometry);
                 const idx_q_joined: ?Arr = if (L.indexer) |iw| try fwd.linearF32(&o, proj.q_resid, iw.query) else null;
-                const idx_hw_joined: ?Arr = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
+                if (idx_hw_joined == null) {
+                    idx_hw_joined = if (L.indexer) |iw| try o.cast(try fwd.linearF32(&o, x_joined, iw.head_weight), .float32) else null;
+                }
                 const u_joined: Arr = if (fusedFits(self, l, n, total, same_kv, kv))
                     try fusedAttention(self, &o, &bindings, l, groups, p0[0..n], proj, q_lat_rows, keys_joined, idx_q_joined, idx_hw_joined)
                 else blk_attn: {

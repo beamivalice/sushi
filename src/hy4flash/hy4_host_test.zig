@@ -1077,3 +1077,201 @@ test "hy4.1 ledger: TP2-aware Engram RowCache scales to 4M/8M on high-RAM hosts 
     try testing.expectEqual(@as(u64, 256 << 10), hy4_ledger.engramCacheRows(&cfg));
     try testing.expectEqual(4 * engram_store.RowCache.bytesFor(256 << 10, 98, 0), hy4_ledger.engramCacheBytes(&cfg));
 }
+
+test "hy4.1 horizontal fronts: HorizontalSpec metadata, HorizontalGridParams math, metallib resolve parity, and env gate" {
+    const msl = @import("msl.zig");
+    const hy4_metallib = @import("metallib.zig");
+    const hy4_row = @import("hy4_row.zig");
+    const custom = @import("../tensor/metallib_custom.zig");
+    const metal_compose = @import("../metal_compose.zig");
+
+    // 1. Comptime HorizontalSpec contracts for both fused decode fronts.
+    try testing.expectEqual(metal_compose.ExecUnit.simd, msl.horiz.gemv_spec.exec_unit);
+    try testing.expectEqual(@as(u16, 64), msl.horiz.gemv_spec.threads_per_tg);
+    try testing.expectEqual(@as(u32, 0), msl.horiz.gemv_spec.union_tg_bytes);
+    try testing.expectEqual(@as(u8, 6), msl.horiz.gemv_spec.total_buffers);
+    try testing.expectEqual(@as(u8, 5), msl.horiz.gemv_spec.params_slot);
+
+    try testing.expectEqual(metal_compose.ExecUnit.simd, msl.horiz.wide_spec.exec_unit);
+    try testing.expectEqual(@as(u16, 256), msl.horiz.wide_spec.threads_per_tg);
+    try testing.expectEqual(@as(u32, 512), msl.horiz.wide_spec.union_tg_bytes);
+    try testing.expectEqual(@as(u8, 6), msl.horiz.wide_spec.total_buffers);
+    try testing.expectEqual(@as(u8, 5), msl.horiz.wide_spec.params_slot);
+
+    const gemv_hdr = comptime msl.horiz.gemv_spec.mslHeader();
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "struct HorizontalGridParams") != null);
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "namespace hz_hy4_gemv_a__hy4_gemv_b") != null);
+    try testing.expect(std.mem.indexOf(u8, gemv_hdr, "union TgUnion") != null);
+
+    const wide_hdr = comptime msl.horiz.wide_spec.mslHeader();
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "struct HorizontalGridParams") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "namespace hz_hy4_wide_a__hy4_wide_b") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "float tgp[8 * 4 * 4]") != null);
+    try testing.expect(std.mem.indexOf(u8, wide_hdr, "static_assert(sizeof(TgUnion) <= 512") != null);
+
+    // 2. HorizontalGridParams 32 B grid math across production Hy4.1-Flash shapes.
+    try testing.expectEqual(@as(usize, 32), @sizeOf(metal_compose.HorizontalGridParams));
+    const qa_kva = hy4_row.gemvHorizGrid(1024, 576, false);
+    try testing.expectEqual(@as(u32, 256), qa_kva.ax);
+    try testing.expectEqual(@as(u32, 144), qa_kva.bx);
+    try testing.expectEqual(@as(u32, 400), qa_kva.totalThreadgroups());
+    try testing.expectEqual(@as(u32, 0), qa_kva.b_first);
+
+    const gate_up = hy4_row.gemvHorizGrid(1536, 1536, true);
+    try testing.expectEqual(@as(u32, 384), gate_up.ax);
+    try testing.expectEqual(@as(u32, 384), gate_up.bx);
+    try testing.expectEqual(@as(u32, 768), gate_up.totalThreadgroups());
+    try testing.expectEqual(@as(u32, 1), gate_up.b_first);
+
+    const tk_hw = hy4_row.wideHorizGrid(128, 16, false);
+    try testing.expectEqual(@as(u32, 32), tk_hw.ax);
+    try testing.expectEqual(@as(u32, 4), tk_hw.bx);
+    try testing.expectEqual(@as(u32, 36), tk_hw.totalThreadgroups());
+
+    // 3. Row bucket selection + metallib_custom.resolveSpecs exact fnName & FC-slot parity.
+    for ([_]struct { r: c_int, rb: c_int }{
+        .{ .r = 1, .rb = 1 },
+        .{ .r = 2, .rb = 4 },
+        .{ .r = 4, .rb = 4 },
+        .{ .r = 5, .rb = 8 },
+        .{ .r = 8, .rb = 8 },
+    }) |tc| {
+        try testing.expectEqual(tc.rb, hy4_row.gemvHorizBucket(tc.r));
+        var resolved: custom.Resolved = .{};
+        const inputs = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const outs = [_]custom.Dtype{ .bfloat16, .bfloat16 };
+        const targs = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = tc.rb } },
+            .{ .name = "R", .value = .{ .int = tc.r } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &inputs, &outs, &targs, &resolved));
+        try testing.expectEqualStrings(hy4_row.gemvHorizFnName(tc.r), resolved.fnName());
+        try testing.expectEqual(@as(usize, 4), resolved.n_ints);
+        try testing.expectEqual(@as(i32, tc.r), resolved.ints[0].value);
+        try testing.expectEqual(@as(i32, @backingInt(custom.Dtype.float32)), resolved.ints[1].value);
+        try testing.expectEqual(@as(i32, @backingInt(custom.Dtype.bfloat16)), resolved.ints[2].value);
+        try testing.expectEqual(@as(i32, 3072), resolved.ints[3].value);
+    }
+
+    for ([_]struct { r: c_int, rb: c_int }{
+        .{ .r = 1, .rb = 1 },
+        .{ .r = 2, .rb = 4 },
+        .{ .r = 4, .rb = 4 },
+    }) |tc| {
+        try testing.expectEqual(tc.rb, hy4_row.wideHorizBucket(tc.r));
+        var resolved: custom.Resolved = .{};
+        const inputs = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const outs = [_]custom.Dtype{ .float32, .float32 };
+        const targs = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = tc.rb } },
+            .{ .name = "R", .value = .{ .int = tc.r } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &inputs, &outs, &targs, &resolved));
+        try testing.expectEqualStrings(hy4_row.wideHorizFnName(tc.r), resolved.fnName());
+        try testing.expectEqual(@as(usize, 2), resolved.n_ints);
+        try testing.expectEqual(@as(i32, tc.r), resolved.ints[0].value);
+        try testing.expectEqual(@as(i32, 3072), resolved.ints[1].value);
+    }
+
+    // 3b. fc_filter rejects invalid R (> RB, 0, > max) and non-aligned K.
+    {
+        var bad_res: custom.Resolved = .{};
+        const g_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const g_out = [_]custom.Dtype{ .bfloat16, .bfloat16 };
+        const bad_r_gt_rb = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_r_gt_rb, &bad_res));
+        const bad_k_gemv = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "K", .value = .{ .int = 3076 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_gemv_horiz", &g_in, &g_out, &bad_k_gemv, &bad_res));
+
+        const w_in = [_]custom.RuntimeInput{
+            .{ .name = "w_a", .dtype = .bfloat16 },
+            .{ .name = "w_b", .dtype = .bfloat16 },
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "hgrid_raw", .dtype = .uint32 },
+        };
+        const w_out = [_]custom.Dtype{ .float32, .float32 };
+        const bad_r_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 5 } },
+            .{ .name = "K", .value = .{ .int = 3072 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_r_wide, &bad_res));
+        const bad_k_wide = [_]custom.RuntimeTarg{
+            .{ .name = "RB", .value = .{ .int = 4 } },
+            .{ .name = "R", .value = .{ .int = 4 } },
+            .{ .name = "K", .value = .{ .int = 3070 } },
+        };
+        try testing.expect(!custom.resolveSpecs(hy4_metallib.specs, "sushi_hy4_row_horiz_wide", &w_in, &w_out, &bad_k_wide, &bad_res));
+    }
+
+    // 4. SUSHI_HY4_HORIZ_FRONT env gate (default ON; 0/false/off/no disables) + Cooler addRecipeEnv digest parity.
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const key: [*:0]const u8 = "SUSHI_HY4_HORIZ_FRONT";
+    const saved = if (std.c.getenv(key)) |v| try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| testing.allocator.free(v);
+    defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+
+    _ = env.unsetenv(key);
+    try testing.expect(hy4_row.horizFrontOn());
+    try testing.expect(cooler_pipelines.hy4HorizFrontOn());
+    var d_def: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_def);
+    const h_def = d_def.hex();
+
+    _ = env.setenv(key, "1", 1);
+    try testing.expect(hy4_row.horizFrontOn());
+    try testing.expect(cooler_pipelines.hy4HorizFrontOn());
+    var d_on: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_on);
+    try testing.expectEqualStrings(&h_def, &d_on.hex());
+
+    _ = env.setenv(key, "0", 1);
+    try testing.expect(!hy4_row.horizFrontOn());
+    try testing.expect(!cooler_pipelines.hy4HorizFrontOn());
+    var d_off0: manifest.Digest = .{};
+    cooler_pipelines.addRecipeEnv(&d_off0);
+    const h_off0 = d_off0.hex();
+    try testing.expect(!std.mem.eql(u8, &h_def, &h_off0));
+
+    for ([_][*:0]const u8{ "false", "FALSE", "off", "no" }) |off_val| {
+        _ = env.setenv(key, off_val, 1);
+        try testing.expect(!hy4_row.horizFrontOn());
+        try testing.expect(!cooler_pipelines.hy4HorizFrontOn());
+        var d_off: manifest.Digest = .{};
+        cooler_pipelines.addRecipeEnv(&d_off);
+        try testing.expectEqualStrings(&h_off0, &d_off.hex());
+    }
+}

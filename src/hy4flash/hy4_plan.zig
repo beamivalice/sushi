@@ -1103,6 +1103,7 @@ fn fwdFlagsMask() u32 {
     const flags = [_]bool{
         fwd.backMixOn(),
         fwd.coreKernelOn(),
+        fwd.horizFrontOn(),
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));

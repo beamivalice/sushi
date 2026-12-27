@@ -633,8 +633,19 @@ fn swigluActAs(o: *Ops, x: Arr, w: Swiglu, out_dt: api.Dtype, at: ?At) !Arr {
     };
     const narrow = api.streamIsGpu(o.s) and api.getShape(x)[0] > 1 and at == null;
     const stored = narrow and storedCheap(x, w.gate) and storedCheap(x, w.up);
-    const g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
-    const u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
+    var g: Arr = undefined;
+    var u: Arr = undefined;
+    if (w.gate.stq == null and w.up.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.gate.w, w.up.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.gate.w, w.up.w, if (stored) .bfloat16 else .float32);
+        g = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        u = try o.own(pair.b);
+    } else {
+        g = if (stored) try linearStored(o, x, w.gate) else try linear(o, x, w.gate);
+        u = if (stored) try linearStored(o, x, w.up) else try linear(o, x, w.up);
+    }
     const act = if (hy4_chain.swigluApplies(o.s, g, u))
         try o.own(try hy4_chain.swigluAs(o.s, g, u, if (narrow) out_dt else .float32))
     else
@@ -1250,11 +1261,24 @@ pub fn projectAsQInto(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_
 fn projectWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, pos0: c_int, c_dt: api.Dtype, k_dt: api.Dtype, q_dt: api.Dtype, into: ?hy4_front.Into) !Projected {
     const t = api.getShape(x)[0];
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    const use_front = k_dt == .bfloat16;
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and (t == 1 or use_front) and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const odt: api.Dtype = if (t > 1) .bfloat16 else .float32;
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, odt);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
+    }
     const qb_raw = if (t > 1 and api.streamIsGpu(o.s) and storedCheap(q_resid, w.q_b)) try linearStored(o, q_resid, w.q_b) else try linear(o, q_resid, w.q_b);
     const q = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 }); // [H, T, qk]
-    const use_front = k_dt == .bfloat16;
-    const ckv = if (t > 1 and use_front and api.streamIsGpu(o.s) and storedCheap(x, w.kv_a)) try linearStored(o, x, w.kv_a) else try linear(o, x, w.kv_a); // [T, latent + rope]
     // The latent's norm and its key's rotation in one launch, writing directly into the ring/store when provided.
     if (into) |dst| if (use_front and c_dt == .bfloat16 and hy4_front.intoApplies(o.s, ckv, w.kv_a_norm, g.latent, g.rope, dst)) {
         try hy4_front.runInto(o.s, try o.contiguous(ckv), w.kv_a_norm, g.latent, g.rope, g.theta, g.eps, pos0, dst, g.rotary);
@@ -1299,9 +1323,21 @@ fn projectRowsJoinedWith(o: *Ops, x: Arr, w: Attn, g: AttnGeometry, positions: [
     const t = api.getShape(x)[0];
     if (positions.len != @as(usize, @intCast(t))) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, .float32);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = try linear(o, x, w.kv_a);
+    }
     const qb_raw = try linear(o, q_resid, w.q_b);
-    const ckv = try linear(o, x, w.kv_a);
     const q_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
     const use_front = hy4_front.applies(o.s, ckv, w.kv_a_norm, g.latent, g.rope);
     if (use_front and hy4_rope.applies(o.s, q_raw, g.rope)) {
@@ -1348,9 +1384,21 @@ pub fn projectRows(gpa: std.mem.Allocator, o: *Ops, x: Arr, w: Attn, g: AttnGeom
     const t = api.getShape(x)[0];
     if (positions.len != t) return error.Hy4RowsPositionsLen;
     const qk = g.nope + g.rope;
-    const q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+    var q_resid: Arr = undefined;
+    var ckv: Arr = undefined;
+    if (w.q_a.stq == null and w.kv_a.stq == null and hy4_row.appliesThruHoriz(o.s, x, w.q_a.w, w.kv_a.w)) {
+        const pair = try hy4_row.rowsThruHoriz(o.s, try o.contiguous(x), w.q_a.w, w.kv_a.w, .float32);
+        const qa_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        ckv = try o.own(pair.b);
+        q_resid = try normAs(o, qa_raw, null, w.q_a_norm, g.eps, q_dt);
+    } else {
+        q_resid = try linearNormedAs(o, x, w.q_a, w.q_a_norm, g.eps, q_dt);
+        ckv = try linear(o, x, w.kv_a);
+    }
     const qb_raw = try linear(o, q_resid, w.q_b);
-    const ckv = try linear(o, x, w.kv_a);
     const out = try gpa.alloc(Projected, @intCast(t));
     errdefer gpa.free(out);
     const q_all_raw = try o.transpose(try o.reshape(qb_raw, &.{ t, g.heads, qk }), &.{ 1, 0, 2 });
@@ -2020,6 +2068,11 @@ pub fn attendJoinedGated(gpa: std.mem.Allocator, o: *Ops, out: []Arr, qs: []cons
 /// units (`hy4_attn`) rather than as the op chain. A test seam: the two agree to f32 rounding, not byte for byte.
 pub var core_kernel_on = true;
 
+/// True when Hy4.1-Flash horizontal decode fronts (`sushi_hy4_gemv_horiz`, `sushi_hy4_row_horiz_wide`) are enabled.
+pub fn horizFrontOn() bool {
+    return hy4_row.horizFrontOn();
+}
+
 /// Maximum row count served by the direct BF16 / inline-KV8 steel decode & verify attention path.
 pub const direct_rows_max: c_int = hy4_absorb.joined_max_rows;
 
@@ -2444,6 +2497,24 @@ const PrefillInput = struct {
 pub fn tokenKeys(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !Arr {
     var input = PrefillInput{ .x = x };
     return norm(o, try input.project(o, w.token_key, null), w.token_key_norm, g.eps);
+}
+
+/// Computes `RMS(W_k·x)` [T, d] AND `W_hw·x` [T, H] f32 in one unioned-SRAM horizontal dispatch
+/// (`sushi_hy4_row_horiz_wide`) when both shapes fit `hy4_row.appliesWideHoriz`, falling back cleanly
+/// to separate projections otherwise.
+pub fn tokenKeysAndHeadWeights(o: *Ops, x: Arr, w: Indexer, g: IndexerGeometry) !types.TokenKeysAndHw {
+    if (hy4_row.appliesWideHoriz(o.s, x, w.token_key, w.head_weight)) {
+        const pair = try hy4_row.rowF32WideHoriz(o.s, try o.contiguous(x), w.token_key, w.head_weight);
+        const tk_raw = o.own(pair.a) catch |e| {
+            api.free(pair.b);
+            return e;
+        };
+        const hw = try o.own(pair.b);
+        return .{ .keys = try norm(o, tk_raw, w.token_key_norm, g.eps), .hw = hw };
+    }
+    const keys = try tokenKeys(o, x, w, g);
+    const hw = try o.cast(try linearF32(o, x, w.head_weight), .float32);
+    return .{ .keys = keys, .hw = hw };
 }
 
 /// The pooled key of each complete group of `ratio` token keys (`pool_groups`): per group and channel

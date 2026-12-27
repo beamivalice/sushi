@@ -42,6 +42,7 @@ pub const KernelEnv = enum {
     trellis_shared_smat_min_rows,
     m5u_kernel_opt,
     trellis_m5u_k6_trunk,
+    hy4_horiz_front,
     force_gpu_family_fallback,
     router_pf_nax,
     enable_tf32,
@@ -63,6 +64,7 @@ pub const recipe_env = std.EnumArray(KernelEnv, RecipeEnv).init(.{
     .trellis_shared_smat_min_rows = .{ .canonical = "SUSHI_TRELLIS_SHARED_SMAT_MIN_ROWS", .legacy = "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS" },
     .m5u_kernel_opt = .{ .canonical = "SUSHI_M5U_KERNEL_OPT" },
     .trellis_m5u_k6_trunk = .{ .canonical = "SUSHI_TRELLIS_M5U_K6_TRUNK" },
+    .hy4_horiz_front = .{ .canonical = "SUSHI_HY4_HORIZ_FRONT" },
     .force_gpu_family_fallback = .{ .canonical = "SUSHI_FORCE_GPU_FAMILY_FALLBACK" },
     .router_pf_nax = .{ .canonical = "SUSHI_ROUTER_PF_NAX" },
     .enable_tf32 = .{ .canonical = "SUSHI_ENABLE_TF32", .legacy = "MLX_ENABLE_TF32" },
@@ -76,11 +78,22 @@ pub fn getEnv(comptime k: KernelEnv) ?[:0]const u8 {
     return if (val) |v| std.mem.span(v) else null;
 }
 
+/// Normalized boolean for `SUSHI_HY4_HORIZ_FRONT` (default ON; `"0"/"false"/"off"/"no"` opts out).
+pub fn hy4HorizFrontOn() bool {
+    const v = getEnv(.hy4_horiz_front) orelse return true;
+    if (v.len == 0) return true;
+    if (std.mem.eql(u8, v, "0") or
+        std.ascii.eqlIgnoreCase(v, "false") or
+        std.ascii.eqlIgnoreCase(v, "off") or
+        std.ascii.eqlIgnoreCase(v, "no")) return false;
+    return true;
+}
+
 const gpu_arch_digest_key = "SUSHI_METAL_GPU_ARCH";
 
 pub fn addRecipeEnv(d: *manifest.Digest) void {
     inline for (std.enums.values(KernelEnv)) |k| {
-        if (k == .trellis_m5u_k6_trunk or k == .m5u_kernel_opt) continue;
+        if (k == .trellis_m5u_k6_trunk or k == .m5u_kernel_opt or k == .hy4_horiz_front) continue;
         if (getEnv(k)) |v| d.add(std.mem.span(comptime recipe_env.get(k).canonical), v);
     }
     if (device.gpuArchEnv()) |arch| d.add(gpu_arch_digest_key, arch);
@@ -90,6 +103,7 @@ pub fn addRecipeEnv(d: *manifest.Digest) void {
     d.addInt("routed_nax_off", @intFromBool(@import("sushi_trellis").kernels.routedNaxOff()));
     d.addInt("m5u_kernel_opt", @intFromBool(@import("sushi_trellis").policy.m5uOptEnvBool(std.c.getenv("SUSHI_M5U_KERNEL_OPT")) orelse true));
     d.addInt("m5u_k6_trunk", @intFromBool(@import("sushi_trellis").policy.m5uK6TrunkOn()));
+    d.addInt("hy4_horiz_front", @intFromBool(hy4HorizFrontOn()));
 }
 
 /// Adds the KV quantization triple (`scheme`, `bits`, `group_size`) to a pipeline scope or warm-marker digest.

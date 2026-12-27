@@ -2,6 +2,7 @@
 //! Imports ONLY `std`, `../kernels/msl/metal_def.zig`, `../metal_keys.zig`, `../kernels/msl/sparse.zig`,
 //! and `sushi_trellis_sources`.
 const std = @import("std");
+const metal_compose = @import("../metal_compose.zig");
 const metal_def = @import("../kernels/msl/metal_def.zig");
 const metal_keys = @import("../metal_keys.zig");
 const sparse = @import("../kernels/msl/sparse.zig");
@@ -1908,6 +1909,396 @@ pub const row = struct {
         \\#endif
         \\    }
         \\  }
+        \\}
+    ;
+};
+
+// ── Horizontal Decode Fronts (metal_compose.HorizontalSpec + 32 B HorizontalGridParams) ──
+pub const horiz = struct {
+    const gemv_body: [:0]const u8 =
+        \\__attribute__((always_inline)) static inline float2 gemv_step_row(
+        \\    float2 acc,
+        \\    const device uint8_t* x,
+        \\    int r,
+        \\    int R,
+        \\    int K,
+        \\    int bn,
+        \\    int xt_dt,
+        \\    float w00, float w01, float w02, float w03,
+        \\    float w10, float w11, float w12, float w13
+        \\) {
+        \\  if (r < R) {
+        \\    const float4 xv = sushi_fc_ld4(x, (size_t)r * (size_t)K + (size_t)bn, xt_dt);
+        \\    const float c0 = static_cast<float>(static_cast<bfloat16_t>(xv[0]));
+        \\    const float c1 = static_cast<float>(static_cast<bfloat16_t>(xv[1]));
+        \\    const float c2 = static_cast<float>(static_cast<bfloat16_t>(xv[2]));
+        \\    const float c3 = static_cast<float>(static_cast<bfloat16_t>(xv[3]));
+        \\    acc.x += w00 * c0;
+        \\    acc.x += w01 * c1;
+        \\    acc.x += w02 * c2;
+        \\    acc.x += w03 * c3;
+        \\    acc.y += w10 * c0;
+        \\    acc.y += w11 * c1;
+        \\    acc.y += w12 * c2;
+        \\    acc.y += w13 * c3;
+        \\  }
+        \\  return acc;
+        \\}
+        \\__attribute__((always_inline)) static inline void gemv_finish_row(
+        \\    float2 acc,
+        \\    device uint8_t* out,
+        \\    uint lane,
+        \\    int r,
+        \\    int R,
+        \\    int N,
+        \\    int out_row,
+        \\    int ot_dt
+        \\) {
+        \\  if (r < R) {
+        \\    acc += simd_shuffle_down(acc, 16);
+        \\    acc += simd_shuffle_down(acc, 8);
+        \\    acc += simd_shuffle_down(acc, 4);
+        \\    acc += simd_shuffle_down(acc, 2);
+        \\    acc += simd_shuffle_down(acc, 1);
+        \\    if (lane == 0u) {
+        \\      const bfloat16_t b0 = static_cast<bfloat16_t>(acc.x);
+        \\      const bfloat16_t b1 = static_cast<bfloat16_t>(acc.y);
+        \\      sushi_fc_st(out, (size_t)r * (size_t)N + out_row + 0, static_cast<float>(b0), ot_dt);
+        \\      sushi_fc_st(out, (size_t)r * (size_t)N + out_row + 1, static_cast<float>(b1), ot_dt);
+        \\    }
+        \\  }
+        \\}
+        \\template <int RB> struct Runner;
+        \\template <> struct Runner<1> {
+        \\  __attribute__((always_inline)) static inline void run(const device bfloat16_t* w, const device uint8_t* x, device uint8_t* out, uint2 bid, uint lane, uint sg, int R, int K, int N, int xt_dt, int ot_dt) {
+        \\    using B4 = metal::vec<bfloat16_t, 4>;
+        \\    constexpr int BLOCK_N = 128;
+        \\    const int out_row = (int(bid.x) * 2 + int(sg)) * 2;
+        \\    const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
+        \\    float2 a0 = float2(0.0f);
+        \\    int bn = int(lane) * 4;
+        \\    const int n_iter = K / BLOCK_N;
+        \\    for (int i = 0; i < n_iter; ++i) {
+        \\      const B4 m0 = *(const device B4*)(mat + bn);
+        \\      const B4 m1 = *(const device B4*)(mat + (size_t)K + bn);
+        \\      const float w00 = static_cast<float>(m0[0]), w01 = static_cast<float>(m0[1]), w02 = static_cast<float>(m0[2]), w03 = static_cast<float>(m0[3]);
+        \\      const float w10 = static_cast<float>(m1[0]), w11 = static_cast<float>(m1[1]), w12 = static_cast<float>(m1[2]), w13 = static_cast<float>(m1[3]);
+        \\      a0 = gemv_step_row(a0, x, 0, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      bn += BLOCK_N;
+        \\    }
+        \\    gemv_finish_row(a0, out, lane, 0, R, N, out_row, ot_dt);
+        \\  }
+        \\};
+        \\template <> struct Runner<4> {
+        \\  __attribute__((always_inline)) static inline void run(const device bfloat16_t* w, const device uint8_t* x, device uint8_t* out, uint2 bid, uint lane, uint sg, int R, int K, int N, int xt_dt, int ot_dt) {
+        \\    using B4 = metal::vec<bfloat16_t, 4>;
+        \\    constexpr int BLOCK_N = 128;
+        \\    const int out_row = (int(bid.x) * 2 + int(sg)) * 2;
+        \\    const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
+        \\    float2 a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+        \\    int bn = int(lane) * 4;
+        \\    const int n_iter = K / BLOCK_N;
+        \\    for (int i = 0; i < n_iter; ++i) {
+        \\      const B4 m0 = *(const device B4*)(mat + bn);
+        \\      const B4 m1 = *(const device B4*)(mat + (size_t)K + bn);
+        \\      const float w00 = static_cast<float>(m0[0]), w01 = static_cast<float>(m0[1]), w02 = static_cast<float>(m0[2]), w03 = static_cast<float>(m0[3]);
+        \\      const float w10 = static_cast<float>(m1[0]), w11 = static_cast<float>(m1[1]), w12 = static_cast<float>(m1[2]), w13 = static_cast<float>(m1[3]);
+        \\      a0 = gemv_step_row(a0, x, 0, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a1 = gemv_step_row(a1, x, 1, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a2 = gemv_step_row(a2, x, 2, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a3 = gemv_step_row(a3, x, 3, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      bn += BLOCK_N;
+        \\    }
+        \\    gemv_finish_row(a0, out, lane, 0, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a1, out, lane, 1, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a2, out, lane, 2, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a3, out, lane, 3, R, N, out_row, ot_dt);
+        \\  }
+        \\};
+        \\template <> struct Runner<8> {
+        \\  __attribute__((always_inline)) static inline void run(const device bfloat16_t* w, const device uint8_t* x, device uint8_t* out, uint2 bid, uint lane, uint sg, int R, int K, int N, int xt_dt, int ot_dt) {
+        \\    using B4 = metal::vec<bfloat16_t, 4>;
+        \\    constexpr int BLOCK_N = 128;
+        \\    const int out_row = (int(bid.x) * 2 + int(sg)) * 2;
+        \\    const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
+        \\    float2 a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f), a4(0.0f), a5(0.0f), a6(0.0f), a7(0.0f);
+        \\    int bn = int(lane) * 4;
+        \\    const int n_iter = K / BLOCK_N;
+        \\    for (int i = 0; i < n_iter; ++i) {
+        \\      const B4 m0 = *(const device B4*)(mat + bn);
+        \\      const B4 m1 = *(const device B4*)(mat + (size_t)K + bn);
+        \\      const float w00 = static_cast<float>(m0[0]), w01 = static_cast<float>(m0[1]), w02 = static_cast<float>(m0[2]), w03 = static_cast<float>(m0[3]);
+        \\      const float w10 = static_cast<float>(m1[0]), w11 = static_cast<float>(m1[1]), w12 = static_cast<float>(m1[2]), w13 = static_cast<float>(m1[3]);
+        \\      a0 = gemv_step_row(a0, x, 0, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a1 = gemv_step_row(a1, x, 1, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a2 = gemv_step_row(a2, x, 2, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a3 = gemv_step_row(a3, x, 3, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a4 = gemv_step_row(a4, x, 4, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a5 = gemv_step_row(a5, x, 5, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a6 = gemv_step_row(a6, x, 6, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      a7 = gemv_step_row(a7, x, 7, R, K, bn, xt_dt, w00, w01, w02, w03, w10, w11, w12, w13);
+        \\      bn += BLOCK_N;
+        \\    }
+        \\    gemv_finish_row(a0, out, lane, 0, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a1, out, lane, 1, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a2, out, lane, 2, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a3, out, lane, 3, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a4, out, lane, 4, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a5, out, lane, 5, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a6, out, lane, 6, R, N, out_row, ot_dt);
+        \\    gemv_finish_row(a7, out, lane, 7, R, N, out_row, ot_dt);
+        \\  }
+        \\};
+        \\template <int RB>
+        \\__attribute__((always_inline)) static inline void run(const device bfloat16_t* w, const device uint8_t* x, device uint8_t* out, uint2 bid, uint lane, uint sg, int R, int K, int N, int xt_dt, int ot_dt) {
+        \\  Runner<RB>::run(w, x, out, bid, lane, sg, R, K, N, xt_dt, ot_dt);
+        \\}
+    ;
+
+    pub const gemv_arm_a: metal_compose.HorizontalArm = .{
+        .name = "hy4_gemv_a",
+        .exec_unit = .simd,
+        .threads_per_tg = 64,
+        .tg_bytes = 0,
+        .buffers = 2,
+        .tg_struct_decl = "",
+        .body_fn_name = "run",
+        .body_source = gemv_body,
+    };
+
+    pub const gemv_arm_b: metal_compose.HorizontalArm = .{
+        .name = "hy4_gemv_b",
+        .exec_unit = .simd,
+        .threads_per_tg = 64,
+        .tg_bytes = 0,
+        .buffers = 3,
+        .tg_struct_decl = "",
+        .body_fn_name = "run",
+        .body_source = gemv_body,
+    };
+
+    pub const gemv_spec = metal_compose.HorizontalSpec(gemv_arm_a, gemv_arm_b);
+
+    pub const gemv_source: [:0]const u8 =
+        \\using namespace hz_hy4_gemv_a__hy4_gemv_b;
+        \\const HorizontalGridParams hgrid = *reinterpret_cast<const device HorizontalGridParams*>(hgrid_raw);
+        \\const uint tgid = threadgroup_position_in_grid.x;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const bool run_b = hgrid.b_first ? (tgid < hgrid.nb) : (tgid >= hgrid.na);
+        \\if (!run_b) {
+        \\  const uint local_tg = hgrid.b_first ? (tgid - hgrid.nb) : tgid;
+        \\  if (hgrid.ax == 0u || local_tg >= hgrid.na) return;
+        \\  const uint2 bid = uint2(local_tg % hgrid.ax, local_tg / hgrid.ax);
+        \\  h_a::run<RB>(w_a, x, out_a, bid, lane, sg, R, K, int(hgrid.ax) * 4, XT_DT, OT_DT);
+        \\} else {
+        \\  const uint local_tg = hgrid.b_first ? tgid : (tgid - hgrid.na);
+        \\  if (hgrid.bx == 0u || local_tg >= hgrid.nb) return;
+        \\  const uint2 bid = uint2(local_tg % hgrid.bx, local_tg / hgrid.bx);
+        \\  h_b::run<RB>(w_b, x, out_b, bid, lane, sg, R, K, int(hgrid.bx) * 4, XT_DT, OT_DT);
+        \\}
+    ;
+
+    const wide_tg_decl: []const u8 = "struct Tg { float tgp[8 * 4 * 4]; };\n";
+    const wide_body: [:0]const u8 =
+        \\__attribute__((always_inline)) static inline float4 wide_step_row(
+        \\    float4 acc,
+        \\    const device float* x,
+        \\    int r,
+        \\    int R,
+        \\    int K,
+        \\    int bn,
+        \\    bool in_bounds,
+        \\    metal::vec<bfloat16_t, 4> m0,
+        \\    metal::vec<bfloat16_t, 4> m1,
+        \\    metal::vec<bfloat16_t, 4> m2,
+        \\    metal::vec<bfloat16_t, 4> m3
+        \\) {
+        \\  if (r < R) {
+        \\    const float4 cv = in_bounds ? *(const device float4*)(x + (size_t)r * (size_t)K + (size_t)bn) : float4(0.0f);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int tn = 0; tn < 4; ++tn) {
+        \\      acc.x += static_cast<float>(m0[tn]) * cv[tn];
+        \\      acc.y += static_cast<float>(m1[tn]) * cv[tn];
+        \\      acc.z += static_cast<float>(m2[tn]) * cv[tn];
+        \\      acc.w += static_cast<float>(m3[tn]) * cv[tn];
+        \\    }
+        \\  }
+        \\  return acc;
+        \\}
+        \\__attribute__((always_inline)) static inline float4 wide_reduce_stage(
+        \\    float4 acc,
+        \\    threadgroup float* mine,
+        \\    uint lane,
+        \\    int r,
+        \\    int R
+        \\) {
+        \\  if (r < R) {
+        \\    acc += simd_shuffle_down(acc, 16);
+        \\    acc += simd_shuffle_down(acc, 8);
+        \\    acc += simd_shuffle_down(acc, 4);
+        \\    acc += simd_shuffle_down(acc, 2);
+        \\    acc += simd_shuffle_down(acc, 1);
+        \\    if (lane == 0u) {
+        \\      mine[r * 4 + 0] = acc.x;
+        \\      mine[r * 4 + 1] = acc.y;
+        \\      mine[r * 4 + 2] = acc.z;
+        \\      mine[r * 4 + 3] = acc.w;
+        \\    }
+        \\  }
+        \\  return acc;
+        \\}
+        \\template <int RB>
+        \\__attribute__((always_inline)) static inline void wide_store_row(
+        \\    float4 acc,
+        \\    threadgroup float* tgp,
+        \\    device float* out,
+        \\    int r,
+        \\    int R,
+        \\    int N,
+        \\    int out_row
+        \\) {
+        \\  if (r < R) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int sgn = 1; sgn < 8; ++sgn) {
+        \\      acc.x += tgp[sgn * (RB * 4) + r * 4 + 0];
+        \\      acc.y += tgp[sgn * (RB * 4) + r * 4 + 1];
+        \\      acc.z += tgp[sgn * (RB * 4) + r * 4 + 2];
+        \\      acc.w += tgp[sgn * (RB * 4) + r * 4 + 3];
+        \\    }
+        \\    out[(size_t)r * (size_t)N + out_row + 0] = acc.x;
+        \\    out[(size_t)r * (size_t)N + out_row + 1] = acc.y;
+        \\    out[(size_t)r * (size_t)N + out_row + 2] = acc.z;
+        \\    out[(size_t)r * (size_t)N + out_row + 3] = acc.w;
+        \\  }
+        \\}
+        \\template <int RB> struct Runner;
+        \\template <> struct Runner<1> {
+        \\  __attribute__((always_inline)) static inline void run(threadgroup Tg& tg, const device bfloat16_t* w, const device float* x, device float* out, uint2 bid, uint lane, uint sg, int R, int K, int N) {
+        \\    using B4 = metal::vec<bfloat16_t, 4>;
+        \\    constexpr int BLOCK_N = 1024;
+        \\    float4 a0 = float4(0.0f);
+        \\    const int out_row = int(bid.x) * 4;
+        \\    const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
+        \\    int bn = (32 * int(sg) + int(lane)) * 4;
+        \\    const int n_iter = K / BLOCK_N;
+        \\    const int leftover = K - BLOCK_N * n_iter;
+        \\    for (int i = 0; i < n_iter; ++i) {
+        \\      const B4 m0 = *(const device B4*)(mat + (size_t)bn);
+        \\      const B4 m1 = *(const device B4*)(mat + (size_t)K + (size_t)bn);
+        \\      const B4 m2 = *(const device B4*)(mat + (size_t)2 * (size_t)K + (size_t)bn);
+        \\      const B4 m3 = *(const device B4*)(mat + (size_t)3 * (size_t)K + (size_t)bn);
+        \\      a0 = wide_step_row(a0, x, 0, R, K, bn, true, m0, m1, m2, m3);
+        \\      bn += BLOCK_N;
+        \\    }
+        \\    if (leftover > 0) {
+        \\      const bool in_bounds = bn < K;
+        \\      const B4 m0 = in_bounds ? *(const device B4*)(mat + (size_t)bn) : B4(0);
+        \\      const B4 m1 = in_bounds ? *(const device B4*)(mat + (size_t)K + (size_t)bn) : B4(0);
+        \\      const B4 m2 = in_bounds ? *(const device B4*)(mat + (size_t)2 * (size_t)K + (size_t)bn) : B4(0);
+        \\      const B4 m3 = in_bounds ? *(const device B4*)(mat + (size_t)3 * (size_t)K + (size_t)bn) : B4(0);
+        \\      a0 = wide_step_row(a0, x, 0, R, K, bn, in_bounds, m0, m1, m2, m3);
+        \\    }
+        \\    threadgroup float* mine = tg.tgp + sg * 4;
+        \\    a0 = wide_reduce_stage(a0, mine, lane, 0, R);
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0u && lane == 0u) wide_store_row<1>(a0, tg.tgp, out, 0, R, N, out_row);
+        \\  }
+        \\};
+        \\template <> struct Runner<4> {
+        \\  __attribute__((always_inline)) static inline void run(threadgroup Tg& tg, const device bfloat16_t* w, const device float* x, device float* out, uint2 bid, uint lane, uint sg, int R, int K, int N) {
+        \\    using B4 = metal::vec<bfloat16_t, 4>;
+        \\    constexpr int BLOCK_N = 1024;
+        \\    float4 a0(0.0f), a1(0.0f), a2(0.0f), a3(0.0f);
+        \\    const int out_row = int(bid.x) * 4;
+        \\    const device bfloat16_t* mat = w + (size_t)out_row * (size_t)K;
+        \\    int bn = (32 * int(sg) + int(lane)) * 4;
+        \\    const int n_iter = K / BLOCK_N;
+        \\    const int leftover = K - BLOCK_N * n_iter;
+        \\    for (int i = 0; i < n_iter; ++i) {
+        \\      const B4 m0 = *(const device B4*)(mat + (size_t)bn);
+        \\      const B4 m1 = *(const device B4*)(mat + (size_t)K + (size_t)bn);
+        \\      const B4 m2 = *(const device B4*)(mat + (size_t)2 * (size_t)K + (size_t)bn);
+        \\      const B4 m3 = *(const device B4*)(mat + (size_t)3 * (size_t)K + (size_t)bn);
+        \\      a0 = wide_step_row(a0, x, 0, R, K, bn, true, m0, m1, m2, m3);
+        \\      a1 = wide_step_row(a1, x, 1, R, K, bn, true, m0, m1, m2, m3);
+        \\      a2 = wide_step_row(a2, x, 2, R, K, bn, true, m0, m1, m2, m3);
+        \\      a3 = wide_step_row(a3, x, 3, R, K, bn, true, m0, m1, m2, m3);
+        \\      bn += BLOCK_N;
+        \\    }
+        \\    if (leftover > 0) {
+        \\      const bool in_bounds = bn < K;
+        \\      const B4 m0 = in_bounds ? *(const device B4*)(mat + (size_t)bn) : B4(0);
+        \\      const B4 m1 = in_bounds ? *(const device B4*)(mat + (size_t)K + (size_t)bn) : B4(0);
+        \\      const B4 m2 = in_bounds ? *(const device B4*)(mat + (size_t)2 * (size_t)K + (size_t)bn) : B4(0);
+        \\      const B4 m3 = in_bounds ? *(const device B4*)(mat + (size_t)3 * (size_t)K + (size_t)bn) : B4(0);
+        \\      a0 = wide_step_row(a0, x, 0, R, K, bn, in_bounds, m0, m1, m2, m3);
+        \\      a1 = wide_step_row(a1, x, 1, R, K, bn, in_bounds, m0, m1, m2, m3);
+        \\      a2 = wide_step_row(a2, x, 2, R, K, bn, in_bounds, m0, m1, m2, m3);
+        \\      a3 = wide_step_row(a3, x, 3, R, K, bn, in_bounds, m0, m1, m2, m3);
+        \\    }
+        \\    threadgroup float* mine = tg.tgp + sg * 16;
+        \\    a0 = wide_reduce_stage(a0, mine, lane, 0, R);
+        \\    a1 = wide_reduce_stage(a1, mine, lane, 1, R);
+        \\    a2 = wide_reduce_stage(a2, mine, lane, 2, R);
+        \\    a3 = wide_reduce_stage(a3, mine, lane, 3, R);
+        \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\    if (sg == 0u && lane == 0u) {
+        \\      wide_store_row<4>(a0, tg.tgp, out, 0, R, N, out_row);
+        \\      wide_store_row<4>(a1, tg.tgp, out, 1, R, N, out_row);
+        \\      wide_store_row<4>(a2, tg.tgp, out, 2, R, N, out_row);
+        \\      wide_store_row<4>(a3, tg.tgp, out, 3, R, N, out_row);
+        \\    }
+        \\  }
+        \\};
+        \\template <int RB>
+        \\__attribute__((always_inline)) static inline void run(threadgroup Tg& tg, const device bfloat16_t* w, const device float* x, device float* out, uint2 bid, uint lane, uint sg, int R, int K, int N) {
+        \\  Runner<RB>::run(tg, w, x, out, bid, lane, sg, R, K, N);
+        \\}
+    ;
+
+    pub const wide_arm_a: metal_compose.HorizontalArm = .{
+        .name = "hy4_wide_a",
+        .exec_unit = .simd,
+        .threads_per_tg = 256,
+        .tg_bytes = 512,
+        .buffers = 2,
+        .tg_struct_decl = wide_tg_decl,
+        .body_fn_name = "run",
+        .body_source = wide_body,
+    };
+
+    pub const wide_arm_b: metal_compose.HorizontalArm = .{
+        .name = "hy4_wide_b",
+        .exec_unit = .simd,
+        .threads_per_tg = 256,
+        .tg_bytes = 512,
+        .buffers = 3,
+        .tg_struct_decl = wide_tg_decl,
+        .body_fn_name = "run",
+        .body_source = wide_body,
+    };
+
+    pub const wide_spec = metal_compose.HorizontalSpec(wide_arm_a, wide_arm_b);
+
+    pub const wide_source: [:0]const u8 =
+        \\using namespace hz_hy4_wide_a__hy4_wide_b;
+        \\threadgroup TgUnion tg;
+        \\const HorizontalGridParams hgrid = *reinterpret_cast<const device HorizontalGridParams*>(hgrid_raw);
+        \\const uint tgid = threadgroup_position_in_grid.x;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const bool run_b = hgrid.b_first ? (tgid < hgrid.nb) : (tgid >= hgrid.na);
+        \\if (!run_b) {
+        \\  const uint local_tg = hgrid.b_first ? (tgid - hgrid.nb) : tgid;
+        \\  if (hgrid.ax == 0u || local_tg >= hgrid.na) return;
+        \\  const uint2 bid = uint2(local_tg % hgrid.ax, local_tg / hgrid.ax);
+        \\  h_a::run<RB>(tg.a, w_a, x, out_a, bid, lane, sg, R, K, int(hgrid.ax) * 4);
+        \\} else {
+        \\  const uint local_tg = hgrid.b_first ? tgid : (tgid - hgrid.na);
+        \\  if (hgrid.bx == 0u || local_tg >= hgrid.nb) return;
+        \\  const uint2 bid = uint2(local_tg % hgrid.bx, local_tg / hgrid.bx);
+        \\  h_b::run<RB>(tg.b, w_b, x, out_b, bid, lane, sg, R, K, int(hgrid.bx) * 4);
         \\}
     ;
 };
