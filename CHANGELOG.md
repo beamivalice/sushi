@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **Hosts can run Hy4.1-Flash again**: the release `libsushi_engine.dylib` builds `hy4flash`, so a host such as mlx-serve no longer has `hy_v4_flash` packs refused.
 - Bento supports optional FP32 WAVA and beam search for PAIR1 W18, with unchanged defaults for v2 and v3.
 - Bento speeds up dense PAIR1 W18 encoding by sharing a lookup table across tiles and keeping the same packed output.
 - Bento and Sushi now support `pair1-w18-v3` for routed experts from K2 through K5, including mixed rates.
