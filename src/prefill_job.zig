@@ -22,6 +22,7 @@ const arch_config = @import("arch/config.zig");
 const arch_cooler = @import("arch/handle.zig");
 const sampler = @import("sampler.zig");
 const prefill_plan = @import("prefill_plan.zig");
+const macro_math = @import("macro_prefill_math.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const drafter = @import("arch/drafter.zig");
@@ -880,11 +881,11 @@ pub const PrefillJob = struct {
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
         if (is_macro_chunk) {
-            const rem_tail = (end - self.pos) % base_step;
-            const min_tail: usize = @max(if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0, exl3.kernels.DECODE_ROWS_MAX);
-            if (rem_tail > 0 and rem_tail <= min_tail) {
-                end = self.pos + ((end - self.pos) / base_step) * base_step;
-            }
+            const min_tail = macro_math.minTailRows(
+                if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0,
+                exl3.kernels.DECODE_ROWS_MAX,
+            );
+            end = macro_math.clampMacroTail(self.pos, end, base_step, min_tail);
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
         // The next chunk's token ids are also what PLE prefill warming reads ahead of this chunk's eval.
@@ -1978,24 +1979,26 @@ fn macroSpansPoints(
     cp_grid: usize,
     abs_pos: usize,
 ) bool {
-    if (!macro_captures or step_chunk <= base_step or has_arch_request or base_step == 0) return false;
-    if (!want_ssm_cp) return true;
-    return ssm_cp_stride > 0 and ssm_cp_stride % base_step == 0 and
-        (cp_grid == 0 or cp_grid % base_step == 0) and
-        abs_pos % base_step == 0;
+    return macro_math.macroSpansPoints(macro_captures, step_chunk, base_step, has_arch_request, want_ssm_cp, ssm_cp_stride, cp_grid, abs_pos);
 }
 
-test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and arch_request" {
-    // Non-capturing or non-widened paths never span points.
+test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and macro_captures" {
+    // Non-capturing or non-widened paths never span points (whether SSM or arch_request).
     try testing.expect(!macroSpansPoints(false, 8192, 2048, false, true, 2048, 2048, 0));
+    try testing.expect(!macroSpansPoints(false, 8192, 2048, true, true, 4096, 4096, 0));
     try testing.expect(!macroSpansPoints(true, 2048, 2048, false, true, 2048, 2048, 0));
-    try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 0));
+    // Capturing arch_request models (hy4flash, mistral5) span aligned checkpoint boundaries.
+    try testing.expect(macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 0));
+    try testing.expect(macroSpansPoints(true, 16384, 4096, true, true, 4096, 4096, 4096));
     // Without SSM checkpointing, capturing macro spans cleanly.
     try testing.expect(macroSpansPoints(true, 8192, 2048, false, false, 0, 0, 137));
+    try testing.expect(macroSpansPoints(true, 8192, 2048, true, false, 0, 0, 137));
     // Aligned stride, cp_grid, and abs_pos allow spanning; misaligned cp_grid, zero stride, or off-grid pos decline.
     try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 4096));
     try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 4096, 4096, 2048));
     try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 0, 2048, 0));
     try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 3072, 0));
     try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 1000));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 3072, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 1000));
 }

@@ -9,8 +9,8 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const log = @import("../log.zig");
 const tp = @import("../tp_types.zig");
 const trunk = @import("../trunk.zig");
-const bills_machine = @import("../billing/machine.zig");
-const bills_policy = @import("../billing/policy.zig");
+const macro_prefill = @import("../macro_prefill.zig");
+const macro_math = @import("../macro_prefill_math.zig");
 const transient_peak = @import("../transient_peak.zig");
 const expert_stream = @import("../expert_stream_types.zig");
 const exl3 = @import("sushi_trellis");
@@ -38,24 +38,18 @@ fn ci(v: usize) c_int {
 }
 
 pub fn enabled() bool {
-    const v = std.c.getenv("SUSHI_DSV41_MACRO_PREFILL") orelse return true;
-    const sl = std.mem.span(v);
-    return !std.mem.eql(u8, sl, "0") and !std.mem.eql(u8, sl, "false") and !std.mem.eql(u8, sl, "off");
+    return macro_math.envEnabled("SUSHI_DSV41_MACRO_PREFILL", true);
 }
 
 pub fn macroMaxRows() usize {
-    if (std.c.getenv("SUSHI_DSV41_MACRO_MAX")) |v| {
-        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return 16384;
-        if (n >= 4096 and n <= 32768) return n;
-    }
-    return 16384;
+    return macro_math.envMaxRows("SUSHI_DSV41_MACRO_MAX", 16384, 4096, 32768);
 }
 
 /// Minimum allowed trailing partial sub-batch width in macro prefill: must exceed both
 /// `DECODE_ROWS_MAX` (wide MoE) and `window` (so chunked CED also engages `cedRows` on the
 /// trailing chunk and shares the exact same `sh.floor = p0 + N - window`).
 pub fn minTailRows(window: usize) usize {
-    return @max(window, exl3.kernels.DECODE_ROWS_MAX);
+    return macro_math.minTailRows(window, exl3.kernels.DECODE_ROWS_MAX);
 }
 
 /// Number of consecutive sub-batches starting at `sub_lens[0]` (`1..@min(sub_lens.len, 16)`)
@@ -179,7 +173,7 @@ const WarmLayerSig = struct {
             if (ly.shared[j].stq) |sq| {
                 const tsh = mlx.getShape(sq.p.trellis);
                 if (tsh.len == 4) shared_rates[j] = tsh[3];
-                if (j == 0) shared_dec_cb = @intFromEnum(sq.dec.codebook);
+                if (j == 0) shared_dec_cb = @backingInt(sq.dec.codebook);
             }
         }
         return .{
@@ -507,16 +501,14 @@ pub fn engramHostBytes(m: *const Model) u64 {
 
 /// Live Engram host RAM (`RowCache` + packed resident `ScaleBuf`) not yet covered by `Line.host`.
 pub fn unbilledEngramHostBytes(live_engram_bytes: u64, billed_host_line: u64, stamped_engram_bytes: ?u64) u64 {
-    if (billed_host_line == 0) return live_engram_bytes;
-    const billed = @min(billed_host_line, stamped_engram_bytes orelse 0);
-    return live_engram_bytes -| billed;
+    return macro_math.unbilledHostBytes(live_engram_bytes, billed_host_line, stamped_engram_bytes);
 }
 
 /// Deducts any unbilled Engram host RAM from `static_ledger` headroom only; `headroomNow` already
 /// reflects faulted `RowCache` and `ScaleBuf` pages via `os_free`, and `Line.host` already bills
 /// `engram_host_bytes` on sealed static-ledger loads.
 pub fn macroAvailFor(live_avail: u64, ledger_room: ?u64, unbilled_engram_bytes: u64) u64 {
-    return if (ledger_room) |r| @min(live_avail, r -| unbilled_engram_bytes) else live_avail;
+    return macro_math.availWithLedger(live_avail, ledger_room, unbilled_engram_bytes, 0);
 }
 
 /// Returns the widened macro prefill chunk size for `xfm` when layer-major macro-streamed prefill is eligible,
@@ -542,19 +534,10 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     }
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
-    var ceiling = bills_machine.ceilingNow().working_set;
-    const live_avail = bills_policy.headroomNow(&xfm.config, 0).bound();
-    var ledger_room: ?u64 = null;
-    var billed_host: u64 = 0;
-    if (xfm.config.static_ledger) |l| {
-        const snap = l.snapshot();
-        if (snap.budget > 0) {
-            ledger_room = snap.budget -| snap.committed;
-            billed_host = snap.of(.host);
-            if (ceiling == 0) ceiling = snap.budget;
-        }
-    }
-    const avail = macroAvailFor(live_avail, ledger_room, unbilledEngramHostBytes(engramHostBytes(m), billed_host, xfm.config.engram_host_bytes));
+    const hr = macro_prefill.availHeadroom(&xfm.config, .{
+        .live_host_bytes = engramHostBytes(m),
+        .stamped_host_bytes = xfm.config.engram_host_bytes,
+    });
     const spec: ScratchSpec = .{
         .dim = m.cfg.dim,
         .hc = m.cfg.hc_mult,
@@ -570,7 +553,7 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
         .wide_scratch_bytes = p.layout().g,
         .wide_host_bytes = p.layout().h,
     };
-    const k = capSubBatchesForHeadroom(cap / base_step, spec, ceiling, avail);
+    const k = capSubBatchesForHeadroom(cap / base_step, spec, hr.ceiling, hr.avail);
     return if (k < 2) base_step else k * base_step;
 }
 
