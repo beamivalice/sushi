@@ -87,6 +87,7 @@ pub const config_facts: arch_config.Facts = .{
     .tp_vision_rank0_only = true,
     .tp_vision_unsupported = true,
     .tp_prefix_cache_unsupported = true,
+    .decouples_lru_seats = true,
 };
 
 fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
@@ -151,15 +152,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         .tp_shard = if (tp_shard) |sh| sh.toForwardShard() else null,
     });
     shell.config.engram_host_bytes = st.model.?.engram_host_bytes;
-    const seat_count: usize = blk: {
-        if (tp_shard != null or config.max_concurrent <= 1) break :blk config.max_concurrent;
-        const max_seats = @import("../arch/prefix_controller.zig").max;
-        const want: usize = if (std.c.getenv("SUSHI_PREFIX_CACHE_SEATS")) |p|
-            std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.sliceTo(p, 0), " \t"), 10) catch 16
-        else
-            16;
-        break :blk @min(max_seats, @max(config.max_concurrent, want));
-    };
+    const max_seats = @import("../arch/prefix_controller.zig").max;
+    const seat_count = config_file.resolvedSeatCount(&config, config.max_concurrent, tp_shard != null, max_seats, config_file.prefixCacheSeatsEnv());
     try st.model.?.setSeats(seat_count);
     if (seat_count > config.max_concurrent) {
         @import("../log.zig").info("[hy4-prefix] LRU seat pool: {d} hot seats decoupled from max_concurrent={d} (capped by --prefix-cache-mem)\n", .{ seat_count, config.max_concurrent });
@@ -869,7 +863,9 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
         const cap: u32 = if (p.joined == 0) 1 else @intCast(@min(p.joined, config_file.max_concurrent_slots));
         if (n > cap) return false;
     }
-    m.setSeats(n) catch return false;
+    const max_seats = @import("../arch/prefix_controller.zig").max;
+    const seats = config_file.resolvedSeatCount(&xfm.config, n, m.tp_shard != null, max_seats, config_file.prefixCacheSeatsEnv());
+    m.setSeats(seats) catch return false;
     return true;
 }
 
@@ -1435,6 +1431,20 @@ test "arch: reconfigSeats enforces 1..max_concurrent_slots, joined plan bounds, 
     try testing.expect(!reconfigSeats(&xfm, 2));
     try testing.expectEqual(@as(usize, 4), m.seats.len);
     m.seats[0].req.pos = 0;
+
+    // With byte-budgeted RAM prefix cache enabled (`--prefix-cache-mem > 0`), reconfigSeats
+    // preserves the decoupled LRU seat pool while still enforcing `n <= plan.joined`.
+    xfm.config.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    plan.joined = 8;
+    try testing.expect(!reconfigSeats(&xfm, 9));
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(config_file.resolvedSeatCount(&xfm.config, 4, false, @import("../arch/prefix_controller.zig").max, config_file.prefixCacheSeatsEnv()), m.seats.len);
+    try testing.expect(reconfigSeats(&xfm, 1));
+    try testing.expectEqual(@as(usize, 1), m.seats.len);
+    // Uncapped RAM (`bytes == 0`) or disabled RAM never decouples past `n`.
+    xfm.config.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 0, .source = .flag };
+    try testing.expect(reconfigSeats(&xfm, 4));
+    try testing.expectEqual(@as(usize, 4), m.seats.len);
 }
 
 test "arch: V3-04 trunkRatesHash, envelopeKeyFor, and archWarmMarkerFor cover all trunk banks, lm_head_stq, and embed" {

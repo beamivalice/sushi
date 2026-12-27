@@ -782,6 +782,46 @@ pub fn samplingDefaults(config: *@import("../model.zig").ModelConfig) void {
     if (config.gen_top_p == null) config.gen_top_p = 1.0;
 }
 
+/// Default decoupled LRU parked-seat pool size when RAM prefix retention is byte-budgeted.
+pub const default_lru_seats: usize = 16;
+
+/// Reads `SUSHI_PREFIX_CACHE_SEATS` from the process environment (null when unset).
+pub fn prefixCacheSeatsEnv() ?[]const u8 {
+    return if (std.c.getenv("SUSHI_PREFIX_CACHE_SEATS")) |p| std.mem.sliceTo(p, 0) else null;
+}
+
+/// Parses `SUSHI_PREFIX_CACHE_SEATS`: unset/empty/invalid -> `default_lru_seats` (16);
+/// `<= 0` -> `0` (disables decoupling); overflow clamps cleanly instead of falling back.
+pub fn parsePrefixCacheSeats(raw: ?[]const u8) usize {
+    const slice = raw orelse return default_lru_seats;
+    const s = std.mem.trim(u8, slice, " \t\r\n");
+    if (s.len == 0) return default_lru_seats;
+    if (std.fmt.parseInt(i64, s, 10)) |v| {
+        return if (v <= 0) 0 else @intCast(v);
+    } else |err| switch (err) {
+        error.Overflow => return if (s[0] == '-') 0 else std.math.maxInt(usize),
+        error.InvalidCharacter => return default_lru_seats,
+    }
+}
+
+/// Seat pool size for a served Hy4.1-Flash load: decouples from `max_concurrent` only on
+/// single-node multi-slot loads with a byte-budgeted RAM prefix cache (`--prefix-cache-mem > 0`),
+/// so SSD-only and uncapped RAM modes keep `max_concurrent` as their sole seat ceiling.
+pub fn resolvedSeatCount(
+    config: *const @import("../model.zig").ModelConfig,
+    max_concurrent: usize,
+    tp_active: bool,
+    max_seats: usize,
+    env_raw: ?[]const u8,
+) usize {
+    const clamped_conc = @min(max_seats, max_concurrent);
+    if (tp_active or clamped_conc <= 1) return clamped_conc;
+    const ram = config.prefix_cache.plan.ram;
+    if (!ram.enabled or ram.bytes == 0) return clamped_conc;
+    const want = parsePrefixCacheSeats(env_raw);
+    return @min(max_seats, @max(clamped_conc, want));
+}
+
 /// The live `tencent/Hy4.1-flash/config.json`, unmodified.
 pub const release_file = @embedFile("fixtures/hy_v4_flash.json");
 

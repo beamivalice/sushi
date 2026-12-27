@@ -59,6 +59,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_METAL4_ERR_FEEDBACK` | `src/metal.zig` (`metal4ErrorFeedbackEnabled`) | Default on: attaches commit error-feedback handler to latch non-hanging GPU faults; `0`/`off`/`false`/`no` disables for A/B overhead checks | once |
 | `SUSHI_OFFLEDGER_POOL_KEEP_MB` | `src/tensor/pool.zig` (`offledgerPoolKeepBytes`), `src/mistral5/mistral5_forward.zig`, `src/prefill_job.zig`, `src/generate.zig` | Warm Cooler free-pool cap in MiB retained during active off-ledger (`mistral5`) prefill/decode chunks (`0..8192`, default `384`; `0` trims completed free buffers to `0 B`; full `trim()` still runs at request end / idle) | per call |
 | `SUSHI_PREFIX_DISK_WRITE_THROUGH` | `src/prefix_policy.zig` (`DISK_WRITE_THROUGH_ENV`) | Default off (lazy on-eviction SSD persistence when RAM cache is active); `1`/`true`/`yes`/`on` forces eager write-through to the SSD prefix tier | load |
+| `SUSHI_RESTORE_WORKERS` | `src/prefix_vfs_tensors.zig` (`Reader`) | Worker threads for parallel VFS pack-order scatter reads (`1..32`, default `8`; `<=1` runs single-threaded with zero thread spawn) | per step |
 | `SUSHI_KV_OFFLOAD_RAM_MB` | `src/server_state.zig` (`kvOffloadRamOverrideBytes`) | Internal bench knob: `<n>` pins the KV offload slab pool to `n` MiB (still raised to the static admission minimum); unset/`0` lets D97 auto-size | load |
 | `SUSHI_KV_OFFLOAD_DIRECT_LUT` | `src/dsv41/dsv41_offload.zig`, `src/mistral5/mistral5_offload.zig`, `src/qwen4/qwen4_offload.zig` | Default on: allows direct-LUT KV offload path; `0` (or `false` on Qwen4) forces Split-CB mode | per call |
 | `SUSHI_QSA_LOOKAHEAD_K`, `SUSHI_QSA_LOOKAHEAD_ROWS` | `src/qwen4/qwen4_offload.zig` | Qwen4 QSA offload lookahead depth (`0..3`, default `0`) and minimum row count (`1..16`, default `1`) | per call |
@@ -123,6 +124,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_M5_NAX_MIN_ROWS` | `src/mistral5/mistral5_lossless_kernels.zig` (`naxMinRows`), `src/mistral5/arch.zig` | Row threshold (`8..64`, default `25`) to switch Mistral 5 ragged MoE batches onto the sorted INT8 NAX path (keyed in pipeline digest) | once |
 | `SUSHI_M5_P1_UP_NSG`, `SUSHI_M5_P1_DOWN_NSG`, `SUSHI_M5_P1_SPLITK` | `src/mistral5/mistral5_pair1_moe.zig` (`decodeSgs`, `decodeSplitK`), `src/mistral5/arch.zig` | Override Mistral 5 PAIR1 OT2 decode `NSG` (`4`/`8`/`16`, defaults `4` up / `16` down for `K >= 1024`) and legacy split-K (`1` enables `decode_splits`, default single-pass `1`; keyed in pipeline digest) | once |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `src/qwen4/qwen4_qsa_select.zig` | QSA block-score sheet budget in MiB (default `256`); mirrored by the memory bill and logged when moved | once |
+| `SUSHI_PREFIX_CACHE_SEATS` | `src/hy4flash/arch.zig`, `src/hy4flash/hy4_config.zig` | Decoupled LRU parked-seat pool size for single-node multi-slot Hy4.1-Flash when `--prefix-cache-mem > 0` (default `16`, clamped to `[max_concurrent, 64]`; `0` disables decoupling) | load |
 
 ### Tensor Parallel & JACCL transport
 

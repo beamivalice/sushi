@@ -703,6 +703,7 @@ pub const Reader = struct {
     }
 
     const MAX_PARALLEL_READERS: usize = 8;
+    const MAX_RESTORE_WORKERS_CAP: usize = 32;
     const MAX_PARALLEL_RUN_BYTES: u64 = 8 << 20;
     const WORKER_DST_CAP: usize = 256;
 
@@ -714,12 +715,24 @@ pub const Reader = struct {
         bytes: u64,
     };
 
-    fn restoreWorkerCount() usize {
-        if (std.c.getenv("SUSHI_RESTORE_WORKERS")) |p| {
-            const s = std.mem.trim(u8, std.mem.sliceTo(p, 0), " \t");
-            if (std.fmt.parseInt(usize, s, 10)) |v| return @max(@as(usize, 1), @min(v, 32)) else |_| {}
+    /// Parses `SUSHI_RESTORE_WORKERS` into `[1, 32]` (default `8` when unset, empty, or invalid;
+    /// `<= 1` and negative values/underflow clamp to `1`; positive overflow clamps to `32`).
+    pub fn parseRestoreWorkers(raw: ?[]const u8) usize {
+        const slice = raw orelse return MAX_PARALLEL_READERS;
+        const s = std.mem.trim(u8, slice, " \t\r\n");
+        if (s.len == 0) return MAX_PARALLEL_READERS;
+        if (std.fmt.parseInt(i64, s, 10)) |v| {
+            if (v <= 1) return 1;
+            return @min(@as(usize, @intCast(v)), MAX_RESTORE_WORKERS_CAP);
+        } else |err| switch (err) {
+            error.Overflow => return if (s[0] == '-') 1 else MAX_RESTORE_WORKERS_CAP,
+            error.InvalidCharacter => return MAX_PARALLEL_READERS,
         }
-        return MAX_PARALLEL_READERS;
+    }
+
+    fn restoreWorkerCount() usize {
+        const raw: ?[]const u8 = if (std.c.getenv("SUSHI_RESTORE_WORKERS")) |p| std.mem.sliceTo(p, 0) else null;
+        return parseRestoreWorkers(raw);
     }
 
     fn executeRunRange(vfs: *Vfs, items: []const Item, run: PlannedRun, bad_out: *usize) !void {
@@ -728,7 +741,12 @@ pub const Reader = struct {
         defer if (heap_dsts) |hd| std.heap.c_allocator.free(hd);
 
         var n_dsts: usize = 0;
-        for (items[run.start..run.end]) |it| n_dsts += it.outer;
+        for (items[run.start..run.end]) |it| {
+            n_dsts = std.math.add(usize, n_dsts, it.outer) catch {
+                bad_out.* = run.start;
+                return error.VfsCorrupt;
+            };
+        }
         const dsts: [][]u8 = if (n_dsts <= stack_dsts.len)
             stack_dsts[0..n_dsts]
         else blk: {
@@ -763,13 +781,22 @@ pub const Reader = struct {
         return self.stepOr(max_bytes) catch |e| loadError(self.failed orelse "a planned read", e);
     }
 
+    /// Like `step`, with an explicit worker count (clamped to `1..32`) for deterministic testing without env mutation.
+    pub fn stepWithWorkers(self: *Reader, max_bytes: u64, max_workers: usize) !bool {
+        const clamped = @max(@as(usize, 1), @min(max_workers, MAX_RESTORE_WORKERS_CAP));
+        return self.stepOrWithWorkers(max_bytes, clamped) catch |e| loadError(self.failed orelse "a planned read", e);
+    }
+
     fn stepOr(self: *Reader, max_bytes: u64) !bool {
+        return self.stepOrWithWorkers(max_bytes, restoreWorkerCount());
+    }
+
+    fn stepOrWithWorkers(self: *Reader, max_bytes: u64, max_workers: usize) !bool {
         const items = self.items.items;
         if (!self.sorted) {
             std.mem.sortUnstable(Item, items, {}, Item.before);
             self.sorted = true;
         }
-        const max_workers = restoreWorkerCount();
         // When single-threaded or only a tiny slice remains, keep the zero-spawn sequential path.
         if (max_workers <= 1 or self.at + 1 >= items.len) {
             var budget = max_bytes;
@@ -813,15 +840,15 @@ pub const Reader = struct {
                 const ib = it.bytes();
                 if (j > scan) {
                     if (ib > budget -| run_bytes) break;
-                    if (run_bytes + ib > MAX_PARALLEL_RUN_BYTES) break;
-                    if (run_dsts + it.outer > WORKER_DST_CAP) break;
+                    if (ib > MAX_PARALLEL_RUN_BYTES -| run_bytes) break;
+                    if (it.outer > WORKER_DST_CAP -| run_dsts) break;
                 }
                 end_off = std.math.add(u64, end_off, ib) catch {
                     self.failed = items[j].src.path;
                     return error.VfsCorrupt;
                 };
                 run_bytes += ib;
-                run_dsts += it.outer;
+                run_dsts +|= it.outer;
             }
             try runs.append(self.vfs.allocator, .{
                 .pack = first.pack,
@@ -850,7 +877,7 @@ pub const Reader = struct {
             return self.at < items.len;
         }
 
-        const n_workers = @min(runs.items.len, @min(max_workers, 32));
+        const n_workers = @min(runs.items.len, @min(max_workers, MAX_RESTORE_WORKERS_CAP));
         const Ctx = struct {
             vfs: *Vfs,
             items: []const Item,
@@ -863,9 +890,11 @@ pub const Reader = struct {
 
             fn recordError(c: *@This(), bad: usize, err: anyerror) void {
                 c.failed.store(true, .release);
-                while (c.err_mutex.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+                while (c.err_mutex.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                    std.atomic.spinLoopHint();
+                }
                 defer c.err_mutex.store(false, .release);
-                if (c.first_err == null) {
+                if (c.first_err == null or bad < c.first_bad) {
                     c.first_err = err;
                     c.first_bad = bad;
                 }
@@ -885,7 +914,7 @@ pub const Reader = struct {
         };
 
         var ctx: Ctx = .{ .vfs = self.vfs, .items = items, .runs = runs.items };
-        var threads: [31]std.Thread = undefined;
+        var threads: [MAX_RESTORE_WORKERS_CAP - 1]std.Thread = undefined;
         var spawned: usize = 0;
         {
             defer for (threads[0..spawned]) |t| t.join();
