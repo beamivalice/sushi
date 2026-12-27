@@ -52,6 +52,7 @@ test {
     _ = @import("cli_error.zig");
     _ = @import("metal_abi.zig");
     _ = @import("metal_compose.zig");
+    _ = @import("macro_prefill_math.zig");
     _ = @import("tensor/kernel.zig");
     _ = @import("engine_abi.zig");
     _ = @import("http.zig");

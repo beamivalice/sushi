@@ -2,18 +2,15 @@
 //! layer together, so the layer's routed experts are read from the SSD once per group instead of once per chunk.
 const std = @import("std");
 const mlx = @import("../tensor.zig");
-const mlx_pages = @import("../tensor_pages.zig");
 const core = @import("../tensor/core.zig");
-const pool_class = @import("../tensor/pool_class.zig");
-const bills_policy = @import("../billing/policy.zig");
-const fixed_ring = @import("../tensor/plan/fixed_ring.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const macro_prefill = @import("../macro_prefill.zig");
+const macro_math = @import("../macro_prefill_math.zig");
 const forward_diag = @import("../forward_diag.zig");
 const moe_stream_compute = @import("../moe_stream_compute.zig");
 const trunk_mod = @import("../trunk.zig");
 const trunk_moe = @import("../trunk_moe.zig");
 const tp = @import("../tp_types.zig");
-const gdn_decode = @import("gdn_decode.zig");
 const qwen4_attn = @import("qwen4_attn_call.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
@@ -26,6 +23,8 @@ const log = @import("../log.zig");
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const Arr = mlx.mlx_array;
+const RingBuf = macro_prefill.RingBuf;
+const ChunkSpan = macro_math.ChunkSpan;
 const none: Arr = .{ .ctx = null };
 
 /// Chunks one group holds. Each keeps about 100 MB of hidden state at 2,048 rows, billed against the expert cache.
@@ -65,19 +64,17 @@ pub fn eligible(self: *const Trunk, ctx: *const ForwardCtx) bool {
 
 /// The widest group whose buffers (one spare stream, `per_chunk` each) leave the margin free in `avail`.
 fn chunksWithin(avail: u64, stream: u64, per_chunk: u64) usize {
-    var k: usize = MAX_CHUNKS;
-    while (k > 1 and stream +| (@as(u64, k) *| per_chunk) +| HEADROOM_MARGIN > avail) k -= 1;
-    return k;
+    return macro_math.chunksWithin(avail, stream, per_chunk, HEADROOM_MARGIN, MAX_CHUNKS);
 }
 
 fn bufferFootprint(base_step: usize, hidden_size: u64, hc_count: u64, top_k: u64) struct { stream: u64, per_chunk: u64 } {
     const step: u64 = @intCast(base_step);
     const row = 2 *| hidden_size;
-    const stream = pool_class.poolBytes(@intCast(step *| row *| hc_count));
-    const mixed = pool_class.poolBytes(@intCast(step *| row));
-    const inj = pool_class.poolBytes(@intCast(step *| 2 *| hc_count));
-    const ids = pool_class.poolBytes(@intCast(step *| 4 *| top_k));
-    const scores = pool_class.poolBytes(@intCast(step *| 2 *| top_k));
+    const stream = macro_prefill.poolBytes(step *| row *| hc_count);
+    const mixed = macro_prefill.poolBytes(step *| row);
+    const inj = macro_prefill.poolBytes(step *| 2 *| hc_count);
+    const ids = macro_prefill.poolBytes(step *| 4 *| top_k);
+    const scores = macro_prefill.poolBytes(step *| 2 *| top_k);
     return .{
         .stream = stream,
         .per_chunk = stream +| mixed +| inj +| ids +| scores,
@@ -90,46 +87,24 @@ pub fn chunkMaxFor(self: *const Trunk, ctx: *const ForwardCtx, base_step: usize)
     if (p.region_rows != base_step or p.ids_cap < @as(c_int, @intCast(@min(base_step, std.math.maxInt(c_int))))) return base_step;
     const cfg = &self.config;
     const fp = bufferFootprint(base_step, cfg.hidden_size, cfg.hc_count, cfg.num_experts_per_tok);
-    var avail = bills_policy.headroomNow(cfg, 0).bound();
-    if (cfg.static_ledger) |l| {
-        const snap = l.snapshot();
-        if (snap.budget > 0) avail = @min(avail, snap.budget -| snap.committed);
-    }
-    return base_step * chunksWithin(avail, fp.stream, fp.per_chunk);
+    const hr = macro_prefill.availHeadroom(cfg, .{});
+    return base_step * chunksWithin(hr.avail, fp.stream, fp.per_chunk);
 }
 
 const Chunk = struct {
     off: usize,
     rows: c_int,
     gen: u64,
-    h: ?Arr = null,
-    mixed: ?Arr = null,
-    inj: ?Arr = null,
-    ids: ?Arr = null,
-    scores: ?Arr = null,
+    h: RingBuf = .{},
+    mixed: RingBuf = .{},
+    inj: RingBuf = .{},
+    ids: RingBuf = .{},
+    scores: RingBuf = .{},
 
     fn deinit(self: *Chunk) void {
-        inline for (.{ &self.h, &self.mixed, &self.inj, &self.ids, &self.scores }) |slot| {
-            if (slot.*) |a| _ = mlx.mlx_array_free(a);
-            slot.* = null;
-        }
+        inline for (.{ &self.h, &self.mixed, &self.inj, &self.ids, &self.scores }) |slot| slot.deinit();
     }
 };
-
-fn freeAll(arrs: []Arr) void {
-    for (arrs) |*a| {
-        if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
-        a.* = none;
-    }
-}
-
-fn ring(n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !Arr {
-    return (try mlx_pages.ringBuffer(&.{ @intCast(n), 1 }, dt, s)).array;
-}
-
-fn store(slot: *?Arr, value: Arr, s: mlx.mlx_stream) !Arr {
-    return fixed_ring.storeFixed(slot, value, @intCast(mlx.mlx_array_size(value)), s);
-}
 
 fn evalAll(arrs: []const Arr, entry: ?*trunk_mod.SSMCacheEntry, kv: ?*const trunk_mod.KVCache, li: usize) !void {
     const vec = mlx.mlx_vector_array_new();
@@ -152,189 +127,255 @@ fn idsOf(self: *Trunk, ids: []const i32) !Arr {
     return try mlx.newData(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, .int32);
 }
 
-/// Runs `ids` (more rows than the wide region holds) as one group. No logits: every row is a prefill row.
-pub fn forward(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
-    if (plan_api.current().mode != .off) return error.TensorUnsupported;
-    const gpa = self.allocator;
-    const s = self.s;
-    const cfg = &self.config;
-    const ml = self.moe_layers.?;
-    const engine = self.expert_stream.?;
-    const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
-    if (entries.len < ml.len) return error.MissingSsmEntries;
-    const width: usize = @intCast(qwen4_state.ofConst(self).plans.?.region_rows);
-    const start = ctx.moe_seq_offset.*;
-    errdefer ctx.moe_seq_offset.* = start;
-    const saved_ahead = ctx.ahead_ids;
-    const saved_ple_warmed = ctx.ple_ahead_warmed;
-    defer {
-        ctx.ahead_ids = saved_ahead;
-        ctx.ple_ahead_warmed = saved_ple_warmed;
-    }
-    const n = (ids.len + width - 1) / width;
-    if (n < 2 or n > MAX_CHUNKS) return error.TensorShape;
-    const hc: c_int = @intCast(cfg.hc_count);
-    const dim: c_int = @intCast(cfg.hidden_size);
-    const top_k: usize = @intCast(cfg.num_experts_per_tok);
+const Qwen4Hooks = struct {
+    pub const config: macro_prefill.DriverConfig = .{
+        .max_chunks = MAX_CHUNKS,
+        .headroom_margin = HEADROOM_MARGIN,
+        .pool_trim = .trim_all,
+    };
+    pub const Model = *Trunk;
+    const EnginePtr = @typeInfo(@FieldType(Trunk, "expert_stream")).optional.child;
+    const Engine = @typeInfo(EnginePtr).pointer.child;
+    const Prepared = @typeInfo(@TypeOf(Engine.prepareHost)).@"fn".return_type.?;
+    const PreparedInner = @typeInfo(Prepared).error_union.payload;
 
-    if (plan_api.current().mode == .off) try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, start + ids.len), null);
-    engine.beginForward();
-    if (!qwen4_common.qwen4_macro_logged) {
-        qwen4_common.qwen4_macro_logged = true;
-        log.info("[qwen4-macro] engaged: {d} rows in {d} chunks of {d}\n", .{ ids.len, n, width });
-    }
+    const Bank = @typeInfo(@TypeOf(moe_stream_compute.slabMoeWeights)).@"fn".return_type.?;
 
-    // Registered before allocating external macro buffers so LIFO cleanup frees all ring buffers before trimming Cooler's pool.
-    defer core.trim();
-    var chunks: [MAX_CHUNKS]Chunk = undefined;
-    for (chunks[0..n], 0..) |*c, k| {
-        self.fwd_gen +%= 1;
-        const off = k * width;
-        c.* = .{ .off = off, .rows = @intCast(@min(width, ids.len - off)), .gen = self.fwd_gen };
-    }
-    const final_gen = self.fwd_gen;
-    errdefer self.fwd_gen = final_gen;
-    var spare: ?Arr = null;
-    defer {
-        for (chunks[0..n]) |*c| c.deinit();
-        if (spare) |a| _ = mlx.mlx_array_free(a);
-    }
-    const act = mlx.mlx_dtype.bfloat16;
-    {
-        const phase = core.widePhase();
-        defer phase.end();
-        const stream: usize = width * @as(usize, @intCast(hc * dim));
-        spare = try ring(stream, act, s);
-        for (chunks[0..n]) |*c| {
-            const rows: usize = @intCast(c.rows);
-            c.h = try ring(stream, act, s);
-            c.mixed = try ring(rows * @as(usize, @intCast(dim)), act, s);
-            c.inj = try ring(rows * @as(usize, @intCast(hc)), act, s);
-            c.ids = try ring(rows * top_k, .int32, s);
-            c.scores = try ring(rows * top_k, act, s);
+    pub const LayerPrep = struct {
+        prepared: PreparedInner,
+        bank: Bank,
+
+        pub fn deinit(self: *LayerPrep) void {
+            self.prepared.deinit();
         }
-    }
-
-    for (chunks[0..n]) |*c| {
-        const token_ids = try idsOf(self, ids[c.off..][0..@intCast(c.rows)]);
-        defer _ = mlx.mlx_array_free(token_ids);
-        try qwen4_hc.handOverIdsWriter(s, token_ids);
-        var ex = try qwen4_plan.beginExec(self, true);
-        errdefer qwen4_plan.abortExec(&ex);
-        {
-            const emb = try self.embedding(token_ids);
-            defer _ = mlx.mlx_array_free(emb);
-            var h = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(h);
-            try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, s));
-            const kept = try store(&c.h, h, s);
-            defer _ = mlx.mlx_array_free(kept);
-            try evalAll(&.{kept}, null, null, 0);
-        }
-        try qwen4_plan.endExec(&ex);
-    }
-
-    if (ctx.macro_capture) |cap| if (cap.point_grid > 0) for (chunks[1..n]) |*c| {
-        if ((cap.base + c.off) % cap.point_grid == 0) try addPoint(cap, cap.base + c.off, ml.len);
     };
 
-    const picks = try gpa.alloc(u16, ids.len * top_k);
-    defer gpa.free(picks);
-    const slots = try gpa.alloc(i32, width * top_k);
-    defer gpa.free(slots);
+    pub const GroupState = struct {
+        self: *Trunk,
+        ctx: *ForwardCtx,
+        ids: []const i32,
+        ml: []trunk_mod.MoeLayerWeights,
+        engine: EnginePtr,
+        entries: []trunk_mod.SSMCacheEntry,
+        hc: c_int,
+        dim: c_int,
+        top_k: usize,
+        n: usize,
+        final_gen: ?u64 = null,
+        chunks: [MAX_CHUNKS]Chunk = @splat(.{ .off = 0, .rows = 0, .gen = 0 }),
+        spare: RingBuf = .{},
+        picks: []u16 = &.{},
+        slots: []i32 = &.{},
+    };
 
-    for (ml, 0..) |*lw, li| {
-        const mw = &lw.mlp.moe;
-        for (chunks[0..n], 0..) |*c, k| {
-            ctx.moe_seq_offset.* = start + c.off;
-            ctx.ahead_ids = subchunkAheadIds(ids, chunks[0..n], k, saved_ahead, width);
-            ctx.ple_ahead_warmed = false;
-            self.fwd_gen = c.gen;
-            var ex = try qwen4_plan.beginExec(self, true);
-            errdefer qwen4_plan.abortExec(&ex);
-            {
-                var h = try gdn_decode.viewFixed(c.h.?, &.{ 1, c.rows, hc * dim }, s);
-                defer _ = mlx.mlx_array_free(h);
-                var pending: ?qwen4_hc.HcPending = null;
-                defer if (pending) |*pd| pd.deinit();
-                try attend(self, ctx, lw, li, c, ids, &h, &pending);
-                var kept: [5]Arr = @splat(none);
-                defer freeAll(&kept);
-                {
-                    var pre = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, 1, c.rows, &pending);
-                    defer pre.deinit();
-                    const route = try trunk_moe.moeWideRoute(self, pre.mixed, mw);
-                    defer {
-                        _ = mlx.mlx_array_free(route.inds);
-                        _ = mlx.mlx_array_free(route.norm_scores);
-                    }
-                    var id32 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(id32);
-                    try mlx.check(mlx.mlx_astype(&id32, route.inds, .int32, s));
-                    kept[0] = try store(&spare, h, s);
-                    kept[1] = try store(&c.mixed, pre.mixed, s);
-                    kept[2] = try store(&c.inj, pre.inj, s);
-                    kept[3] = try store(&c.ids, id32, s);
-                    kept[4] = try store(&c.scores, route.norm_scores, s);
-                }
-                try evalAll(&kept, &entries[li], ctx.cache, li);
-                const host = mlx.mlx_array_data_int32(kept[3]) orelse return error.ExpertIdsUnreadable;
-                const count = @as(usize, @intCast(c.rows)) * top_k;
-                for (picks[c.off * top_k ..][0..count], host[0..count]) |*p, id| {
-                    if (id < 0 or id >= cfg.num_experts) return error.ExpertOutOfRange;
-                    p.* = @intCast(id);
-                }
-            }
-            try qwen4_plan.endExec(&ex);
-            std.mem.swap(?Arr, &c.h, &spare);
-            if (ctx.macro_capture) |cap| try capturePoint(cap, &entries[li], li, cap.base + c.off + @as(usize, @intCast(c.rows)), s);
+    pub fn beginGroup(self: *Trunk, ctx: *ForwardCtx, ids: []const i32, spans: []const ChunkSpan, width: usize) !GroupState {
+        const gpa = self.allocator;
+        const s = self.s;
+        const cfg = &self.config;
+        const ml = self.moe_layers.?;
+        const engine = self.expert_stream.?;
+        const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
+        if (entries.len < ml.len) return error.MissingSsmEntries;
+
+        const start = ctx.moe_seq_offset.*;
+        const hc: c_int = @intCast(cfg.hc_count);
+        const dim: c_int = @intCast(cfg.hidden_size);
+        const top_k: usize = @intCast(cfg.num_experts_per_tok);
+
+        try qwen4_store.reserveFor(self, ctx.cache, entries, @max(ctx.cache.end_tokens, start + ids.len), null);
+        engine.beginForward();
+        if (!qwen4_common.qwen4_macro_logged) {
+            qwen4_common.qwen4_macro_logged = true;
+            log.info("[qwen4-macro] engaged: {d} rows in {d} chunks of {d}\n", .{ ids.len, spans.len, width });
         }
 
-        var prepared = blk: {
+        var st: GroupState = .{
+            .self = self,
+            .ctx = ctx,
+            .ids = ids,
+            .ml = ml,
+            .engine = engine,
+            .entries = entries,
+            .hc = hc,
+            .dim = dim,
+            .top_k = top_k,
+            .n = spans.len,
+        };
+        errdefer endGroup(&st);
+
+        for (spans, 0..) |sp, k| {
+            self.fwd_gen +%= 1;
+            st.chunks[k] = .{ .off = sp.off, .rows = @intCast(sp.len), .gen = self.fwd_gen };
+        }
+        st.final_gen = self.fwd_gen;
+
+        const act = mlx.mlx_dtype.bfloat16;
+        {
             const phase = core.widePhase();
             defer phase.end();
-            break :blk try engine.prepareHost(@intCast(li), picks);
-        };
-        defer prepared.deinit();
-        const bank = if (prepared.ragged) |r|
-            moe_stream_compute.raggedMoeWeights(mw, &prepared.quant_raw, r)
-        else
-            moe_stream_compute.slabMoeWeights(mw, &prepared.quant_raw);
+            const stream: usize = width * @as(usize, @intCast(hc * dim));
+            st.spare = try RingBuf.alloc(stream, act, s);
+            for (st.chunks[0..st.n]) |*c| {
+                const rows: usize = @intCast(c.rows);
+                c.h = try RingBuf.alloc(stream, act, s);
+                c.mixed = try RingBuf.alloc(rows * @as(usize, @intCast(dim)), act, s);
+                c.inj = try RingBuf.alloc(rows * @as(usize, @intCast(hc)), act, s);
+                c.ids = try RingBuf.alloc(rows * top_k, .int32, s);
+                c.scores = try RingBuf.alloc(rows * top_k, act, s);
+            }
+        }
 
-        for (chunks[0..n]) |*c| {
+        for (st.chunks[0..st.n]) |*c| {
+            const token_ids = try idsOf(self, ids[c.off..][0..@intCast(c.rows)]);
+            defer _ = mlx.mlx_array_free(token_ids);
+            try qwen4_hc.handOverIdsWriter(s, token_ids);
             var ex = try qwen4_plan.beginExec(self, true);
             errdefer qwen4_plan.abortExec(&ex);
             {
-                const count = @as(usize, @intCast(c.rows)) * top_k;
-                for (slots[0..count], prepared.remapped[c.off * top_k ..][0..count]) |*d, slot| d.* = slot;
-                const shape = [_]c_int{ 1, c.rows, @intCast(top_k) };
-                var v: [5]Arr = @splat(none);
-                defer freeAll(&v);
-                v[0] = try gdn_decode.viewFixed(c.h.?, &.{ 1, c.rows, hc * dim }, s);
-                v[1] = try gdn_decode.viewFixed(c.mixed.?, &.{ 1, c.rows, dim }, s);
-                v[2] = try gdn_decode.viewFixed(c.inj.?, &.{ 1, c.rows, hc, 1 }, s);
-                v[3] = try mlx.newData(slots.ptr, &shape, .int32);
-                v[4] = try gdn_decode.viewFixed(c.scores.?, &shape, s);
-                const y = try self.moeMLP2WithRouter(v[1], v[1], &bank, null, false, null, .{ .inds = v[3], .norm_scores = v[4] });
-                defer _ = mlx.mlx_array_free(y);
-                const next = try qwen4_hc.hcWrite(self, v[0], y, v[2], 1, c.rows);
-                v[0] = none;
-                defer _ = mlx.mlx_array_free(next);
-                const kept = try store(&spare, next, s);
+                const emb = try self.embedding(token_ids);
+                defer _ = mlx.mlx_array_free(emb);
+                var h = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(h);
+                try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, s));
+                const kept = try c.h.store(h, s);
                 defer _ = mlx.mlx_array_free(kept);
                 try evalAll(&.{kept}, null, null, 0);
             }
             try qwen4_plan.endExec(&ex);
-            std.mem.swap(?Arr, &c.h, &spare);
         }
+
+        if (ctx.macro_capture) |cap| {
+            for (spans) |sp| {
+                if (sp.is_point) try addPoint(cap, sp.absEnd(), ml.len);
+            }
+        }
+
+        st.picks = try gpa.alloc(u16, ids.len * top_k);
+        st.slots = try gpa.alloc(i32, width * top_k);
+        return st;
     }
-    engine.finishForward(@intCast(ids.len));
-    ctx.moe_seq_offset.* = start + ids.len;
-    const cap = ctx.macro_capture orelse return;
-    if (cap.want_hidden) for (chunks[0..n]) |*c| {
-        try cap.hidden.ensureUnusedCapacity(cap.allocator, 1);
-        cap.hidden.appendAssumeCapacity(try gdn_decode.viewFixed(c.h.?, &.{ 1, c.rows, hc * dim }, s));
-    };
+
+    pub fn endGroup(st: *GroupState) void {
+        const gpa = st.self.allocator;
+        if (st.slots.len > 0) gpa.free(st.slots);
+        if (st.picks.len > 0) gpa.free(st.picks);
+        for (st.chunks[0..st.n]) |*c| c.deinit();
+        st.spare.deinit();
+        if (st.final_gen) |g| st.self.fwd_gen = g;
+    }
+
+    pub fn layerCount(st: *const GroupState) usize {
+        return st.ml.len;
+    }
+
+    pub fn preExperts(st: *GroupState, li: usize, k: usize, span: ChunkSpan) !void {
+        const self = st.self;
+        const s = self.s;
+        const lw = &st.ml[li];
+        const mw = &lw.mlp.moe;
+        const c = &st.chunks[k];
+        self.fwd_gen = c.gen;
+        var ex = try qwen4_plan.beginExec(self, true);
+        errdefer qwen4_plan.abortExec(&ex);
+        {
+            var h = try c.h.view(&.{ 1, c.rows, st.hc * st.dim }, s);
+            defer _ = mlx.mlx_array_free(h);
+            var pending: ?qwen4_hc.HcPending = null;
+            defer if (pending) |*pd| pd.deinit();
+            try attend(self, st.ctx, lw, li, c, st.ids, &h, &pending);
+            var kept: [5]Arr = @splat(none);
+            defer macro_prefill.freeArrays(&kept);
+            {
+                var pre = try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, 1, c.rows, &pending);
+                defer pre.deinit();
+                const route = try trunk_moe.moeWideRoute(self, pre.mixed, mw);
+                defer {
+                    _ = mlx.mlx_array_free(route.inds);
+                    _ = mlx.mlx_array_free(route.norm_scores);
+                }
+                var id32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(id32);
+                try mlx.check(mlx.mlx_astype(&id32, route.inds, .int32, s));
+                kept[0] = try st.spare.store(h, s);
+                kept[1] = try c.mixed.store(pre.mixed, s);
+                kept[2] = try c.inj.store(pre.inj, s);
+                kept[3] = try c.ids.store(id32, s);
+                kept[4] = try c.scores.store(route.norm_scores, s);
+            }
+            try evalAll(&kept, &st.entries[li], st.ctx.cache, li);
+            const host = mlx.mlx_array_data_int32(kept[3]) orelse return error.ExpertIdsUnreadable;
+            const count = @as(usize, @intCast(c.rows)) * st.top_k;
+            for (st.picks[c.off * st.top_k ..][0..count], host[0..count]) |*p, id| {
+                if (id < 0 or id >= self.config.num_experts) return error.ExpertOutOfRange;
+                p.* = @intCast(id);
+            }
+        }
+        try qwen4_plan.endExec(&ex);
+        c.h.swap(&st.spare);
+        if (st.ctx.macro_capture) |cap| if (span.is_point) try capturePoint(cap, &st.entries[li], li, span.absEnd(), s);
+    }
+
+    pub fn prepareLayerExperts(st: *GroupState, li: usize) !LayerPrep {
+        const mw = &st.ml[li].mlp.moe;
+        var prepared = blk: {
+            const phase = core.widePhase();
+            defer phase.end();
+            break :blk try st.engine.prepareHost(@intCast(li), st.picks);
+        };
+        errdefer prepared.deinit();
+        const bank = if (prepared.ragged) |r|
+            moe_stream_compute.raggedMoeWeights(mw, &prepared.quant_raw, r)
+        else
+            moe_stream_compute.slabMoeWeights(mw, &prepared.quant_raw);
+        return .{ .prepared = prepared, .bank = bank };
+    }
+
+    pub fn postExperts(st: *GroupState, _: usize, k: usize, _: ChunkSpan, prep: *LayerPrep) !void {
+        const self = st.self;
+        const s = self.s;
+        const c = &st.chunks[k];
+        var ex = try qwen4_plan.beginExec(self, true);
+        errdefer qwen4_plan.abortExec(&ex);
+        {
+            const count = @as(usize, @intCast(c.rows)) * st.top_k;
+            for (st.slots[0..count], prep.prepared.remapped[c.off * st.top_k ..][0..count]) |*d, slot| d.* = slot;
+            const shape = [_]c_int{ 1, c.rows, @intCast(st.top_k) };
+            var v: [5]Arr = @splat(none);
+            defer macro_prefill.freeArrays(&v);
+            v[0] = try c.h.view(&.{ 1, c.rows, st.hc * st.dim }, s);
+            v[1] = try c.mixed.view(&.{ 1, c.rows, st.dim }, s);
+            v[2] = try c.inj.view(&.{ 1, c.rows, st.hc, 1 }, s);
+            v[3] = try mlx.newData(st.slots.ptr, &shape, .int32);
+            v[4] = try c.scores.view(&shape, s);
+            const y = try self.moeMLP2WithRouter(v[1], v[1], &prep.bank, null, false, null, .{ .inds = v[3], .norm_scores = v[4] });
+            defer _ = mlx.mlx_array_free(y);
+            const next = try qwen4_hc.hcWrite(self, v[0], y, v[2], 1, c.rows);
+            v[0] = none;
+            defer _ = mlx.mlx_array_free(next);
+            const kept = try st.spare.store(next, s);
+            defer _ = mlx.mlx_array_free(kept);
+            try evalAll(&.{kept}, null, null, 0);
+        }
+        try qwen4_plan.endExec(&ex);
+        c.h.swap(&st.spare);
+    }
+
+    pub fn finishGroup(st: *GroupState, capture: ?*trunk_mod.MacroCapture) !void {
+        st.engine.finishForward(@intCast(st.ids.len));
+        const cap = capture orelse return;
+        if (cap.want_hidden) for (st.chunks[0..st.n]) |*c| {
+            try cap.hidden.ensureUnusedCapacity(cap.allocator, 1);
+            cap.hidden.appendAssumeCapacity(try c.h.view(&.{ 1, c.rows, st.hc * st.dim }, st.self.s));
+        };
+    }
+};
+
+const Driver = macro_prefill.MacroPrefill(Qwen4Hooks);
+
+/// Runs `ids` (more rows than the wide region holds) as one group. No logits: every row is a prefill row.
+pub fn forward(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
+    const width: usize = @intCast(qwen4_state.ofConst(self).plans.?.region_rows);
+    return Driver.run(self, ctx, ids, width);
 }
 
 fn addPoint(cap: *trunk_mod.MacroCapture, pos: usize, n_layers: usize) !void {
@@ -353,12 +394,13 @@ fn capturePoint(cap: *trunk_mod.MacroCapture, entry: *const trunk_mod.SSMCacheEn
     };
 }
 
-/// Next sub-chunk's token IDs for PLE ahead-warming inside a macro-chunk: interior sub-chunks
-/// warm `chunks[k + 1]`, while the final sub-chunk caps `saved_ahead` to one `width`-row sub-chunk
-/// so the next macro-chunk's sub-chunk 0 harvests 100% of warmed rows with zero wasted SSD preads.
+/// Next sub-chunk's token IDs for PLE ahead-warming inside a macro-chunk: delegates to `macro_prefill_math.subchunkAheadIds`.
 fn subchunkAheadIds(ids: []const i32, chunks: []const Chunk, k: usize, saved_ahead: []const i32, width: usize) []const i32 {
-    if (k + 1 < chunks.len) return ids[chunks[k + 1].off..][0..@intCast(chunks[k + 1].rows)];
-    return saved_ahead[0..@min(saved_ahead.len, width)];
+    var spans: [MAX_CHUNKS]ChunkSpan = undefined;
+    for (chunks, 0..) |c, i| {
+        spans[i] = .{ .off = c.off, .len = @intCast(c.rows), .abs_pos = c.off, .is_last = i + 1 == chunks.len, .is_point = false };
+    }
+    return macro_math.subchunkAheadIds(ids, spans[0..chunks.len], k, saved_ahead, width);
 }
 
 /// PLE and attention of one layer over one chunk, deferring the stream write into `pending` for `hc_mlp`'s read.

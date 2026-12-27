@@ -87,6 +87,7 @@ test {
     _ = @import("billing/residency_test.zig");
     _ = @import("sched_policy.zig");
     _ = @import("prefill_rows.zig");
+    _ = @import("macro_prefill.zig");
     _ = @import("sdpa_split.zig");
     _ = @import("scheduler/slot.zig");
     _ = @import("scheduler/queue_ops.zig");
