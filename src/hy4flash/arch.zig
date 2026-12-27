@@ -1848,6 +1848,7 @@ test "hy4 engram ahead: postChunkHistoryTail matches full post-chunk history and
 
     const cases = [_]struct { pre_n: usize, cur: []const u32 }{
         .{ .pre_n = 0, .cur = &.{1} },
+        .{ .pre_n = 0, .cur = &.{ 1, 2 } },
         .{ .pre_n = 1, .cur = &.{3} },
         .{ .pre_n = 2, .cur = &.{ 4, 6 } },
         .{ .pre_n = 5, .cur = &.{ 1, 3, 5, 8 } },
@@ -1916,13 +1917,10 @@ test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_
     const n_rows: usize = 240;
     const w_row: usize = geom.head_dim * 2; // BF16 bytes per row
 
-    // Create a small temporary backing file for 2 disk-backed Engram tables so real ReadPool preads run on CPU.
-    const tmp_path: [:0]const u8 = "/tmp/sushi_hy4_engram_ahead_test.bin";
-    const fd = try std.posix.openatZ(std.posix.AT.FDCWD, tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
-    defer {
-        std.Io.Threaded.closeFd(fd);
-        _ = std.c.unlink(tmp_path);
-    }
+    // Create a small per-test isolated backing file for 2 disk-backed Engram tables so real ReadPool preads run on CPU.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
     const table_bytes = n_rows * w_row;
     const file_buf = try testing.allocator.alloc(u8, 2 * table_bytes);
     defer testing.allocator.free(file_buf);
@@ -1934,12 +1932,10 @@ test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_
             }
         }
     }
-    var written: usize = 0;
-    while (written < file_buf.len) {
-        const rc = std.c.write(fd, file_buf.ptr + written, file_buf.len - written);
-        if (rc <= 0) return error.WriteFailed;
-        written += @intCast(rc);
-    }
+    try td.dir.writeFile(io, .{ .sub_path = "engram.bin", .data = file_buf });
+    const backing_file = try td.dir.openFile(io, "engram.bin", .{});
+    defer backing_file.close(io);
+    const fd = backing_file.handle;
 
     var m = testDummyModel(c);
     m.gpa = testing.allocator;
@@ -2058,38 +2054,76 @@ test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_
         }
     }
 
-    // 6. Longer-prefix adoption (carried 6 tokens, next chunk takes first 4 tokens).
+    // 6. Longer-prefix adoption (carried 6 tokens, next chunk takes first 4 tokens) + exact disk bytes.
     m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
     try testing.expect(m.engram_ahead != null);
-    const adopted_pref = m.adoptOrStartEngramPrefetch(4, want_pf[0 .. 4 * stride], 4, true) orelse return error.TestExpectedAdopted;
-    defer adopted_pref.finish();
-    try testing.expect(m.engram_ahead == null);
-    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    {
+        const adopted_pref = m.adoptOrStartEngramPrefetch(4, want_pf[0 .. 4 * stride], 4, true) orelse return error.TestExpectedAdopted;
+        defer adopted_pref.finish();
+        try testing.expect(m.engram_ahead == null);
+        try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+        for (0..mods) |mi| {
+            const raw = try adopted_pref.take(4, mi, 0);
+            defer raw.deinit(testing.allocator);
+            for (0..4) |ti| {
+                for (0..cols) |ci| {
+                    const row_id = want_pf[(ti * mods + mi) * cols + ci];
+                    const got_row = raw.w[(ti * cols + ci) * w_row ..][0..w_row];
+                    const exp_row = file_buf[mi * table_bytes + row_id * w_row ..][0..w_row];
+                    try testing.expectEqualSlices(u8, exp_row, got_row);
+                }
+            }
+        }
+    }
 
-    // 7. Mismatch / interleaved decode / vision (`allow_adopt = false`) drops carried prefetch cleanly.
+    // 7a. Interleaved narrow decode/verify (`total <= verify_rows_max`) mismatch MUST preserve carried
+    //     `m.engram_ahead` untouched (no blocking `pf.finish()` stall and concurrent prefill still hits).
     m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
-    try testing.expect(m.engram_ahead != null);
-    if (m.adoptOrStartEngramPrefetch(99, want_pf, ahead_u32.len, true)) |fresh| fresh.finish();
-    try testing.expect(m.engram_ahead == null);
+    const saved_ptr = m.engram_ahead orelse return error.TestExpectedAhead;
+    // Mismatched position (another slot's decode): preserves carried prefetch.
+    if (m.adoptOrStartEngramPrefetch(99, want_pf[0..stride], 1, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
     try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
-
-    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
-    try testing.expect(m.engram_ahead != null);
+    // Mismatched row ids (another slot's verify): preserves carried prefetch.
     var wrong_pf: [ahead_u32.len * 8]u32 = undefined;
     @memcpy(wrong_pf[0..want_pf.len], want_pf);
     wrong_pf[0] ^= 1;
-    if (m.adoptOrStartEngramPrefetch(4, wrong_pf[0..want_pf.len], ahead_u32.len, true)) |fresh| fresh.finish();
-    try testing.expect(m.engram_ahead == null);
+    if (m.adoptOrStartEngramPrefetch(4, wrong_pf[0 .. 4 * stride], 4, true)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
     try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    // Narrow `allow_adopt = false` (e.g. concurrent slot's DFly2.1 verify): preserves carried prefetch.
+    if (m.adoptOrStartEngramPrefetch(4, want_pf[0 .. 4 * stride], 4, false)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == saved_ptr);
+    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    // Resuming the prefill slot still adopts the preserved carried prefetch!
+    {
+        const resumed = m.adoptOrStartEngramPrefetch(4, want_pf, ahead_u32.len, true) orelse return error.TestExpectedAdopted;
+        defer resumed.finish();
+        try testing.expect(resumed == saved_ptr);
+        try testing.expect(m.engram_ahead == null);
+        try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+    }
+
+    // 7b. Wide chunk (`total > verify_rows_max`) mismatch or `allow_adopt = false` drops stale carried prefetch cleanly.
+    const wide_n: usize = @intCast(config_file.verify_rows_max + 1);
+    const wide_pf = try testing.allocator.alloc(u32, wide_n * stride);
+    defer testing.allocator.free(wide_pf);
+    for (wide_pf, 0..) |*dst, idx| dst.* = @intCast((idx * 7 + 3) % n_rows);
 
     m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
     try testing.expect(m.engram_ahead != null);
-    if (m.adoptOrStartEngramPrefetch(4, want_pf, ahead_u32.len, false)) |fresh| fresh.finish();
+    if (m.adoptOrStartEngramPrefetch(99, wide_pf, wide_n, true)) |fresh| fresh.finish();
     try testing.expect(m.engram_ahead == null);
-    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+
+    m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
+    try testing.expect(m.engram_ahead != null);
+    if (m.adoptOrStartEngramPrefetch(4, wide_pf, wide_n, false)) |fresh| fresh.finish();
+    try testing.expect(m.engram_ahead == null);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
 
     // 8. Multi-span layer-major (`span = 2` over 6 tokens -> 3 chunks) verifies explicit `chunk_idx` (`k = 0, 1, 2`)
-    //    AND verifies solo adoption refuses narrower span (`spanLen() = 2 < total = 6`).
+    //    AND verifies solo adoption refuses narrower span (`spanLen() = 2 < total = 6`, wide mismatch drops).
     m.startAheadEngramAt(10, post_hist, &ahead_i32, 2, true);
     try testing.expect(m.engram_ahead != null);
     try testing.expect(m.engram_ahead.?.matchesSpan(10, want_pf, 2));
@@ -2115,13 +2149,27 @@ test "hy4 engram ahead: adoption, prefix/mismatch/cancel drop, multi-span chunk_
     }
     m.startAheadEngramAt(10, post_hist, &ahead_i32, 2, true);
     try testing.expect(m.engram_ahead != null);
+    // Refuses narrower span even when `(at, ids)` match: narrow call does not adopt; wide call drops.
     if (m.adoptOrStartEngramPrefetch(10, want_pf, ahead_u32.len, true)) |fresh| fresh.finish();
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
+    if (m.adoptOrStartEngramPrefetch(10, wide_pf, wide_n, true)) |fresh| fresh.finish();
     try testing.expect(m.engram_ahead == null);
-    try testing.expectEqual(@as(u64, 2), m.engram_ahead_used);
+    try testing.expectEqual(@as(u64, 3), m.engram_ahead_used);
 
-    // 9. Lifecycle cleanup: reset, takeSeat, parkSeat, dropSeat all cancel & clear `m.engram_ahead`.
+    // 9. Dry `reset()` preserves live `m.engram_ahead`; live lifecycle cleanup (`reset`, `takeSeat`, `parkSeat`, `dropSeat`)
+    //    all cancel & clear `m.engram_ahead`.
     m.startAheadEngramAt(4, post_hist, &ahead_i32, ahead_i32.len, false);
-    try testing.expect(m.engram_ahead != null);
+    const live_before_dry = m.engram_ahead orelse return error.TestExpectedAhead;
+    {
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        m.reset();
+    }
+    try testing.expect(m.engram_ahead == live_before_dry);
     m.reset();
     try testing.expect(m.engram_ahead == null);
 

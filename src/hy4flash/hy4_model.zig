@@ -881,7 +881,7 @@ pub const Model = struct {
 
     /// Drops the request's state: the next `forward` starts at position 0.
     pub fn reset(self: *Model) void {
-        self.dropAhead();
+        if (!api.engine.dryOn() and plan.current().mode == .off) self.dropAhead();
         fixed_ring.freeOne(&self.last_moe_acc);
         const r = self.req();
         const was_bound = self.bound;
@@ -1053,7 +1053,7 @@ pub const Model = struct {
         const engram_pf = if (pf_ids) |p|
             self.adoptOrStartEngramPrefetch(req_.pos, p, ids.len, allow_ahead)
         else blk: {
-            if (!api.engine.dryOn() and plan.current().mode == .off) self.dropAhead();
+            if (!api.engine.dryOn() and plan.current().mode == .off and ids.len > fwd.verify_rows_max) self.dropAhead();
             break :blk null;
         };
         defer if (engram_pf) |pf| pf.finish();
@@ -1061,8 +1061,8 @@ pub const Model = struct {
         var ahead_started = false;
         const engram_mods: usize = if (self.hash) |h| h.n_layers else 0;
         var engram_consumed: usize = 0;
-        if (ahead_ids.len > 0 and (engram_pf == null or engram_pf.?.finished())) {
-            self.startAheadEngramForCurrent(req_.history.items, ids, ahead_ids);
+        if (ahead_ids.len > 0 and engram_mods > 0 and (engram_pf == null or engram_pf.?.finished())) {
+            self.startAheadEngramForCurrent(req_.pos, req_.history.items, ids, ahead_ids);
             ahead_started = true;
         }
         var hs = try self.embedStreamsWith(ids, image);
@@ -1101,12 +1101,12 @@ pub const Model = struct {
             ahead = next.next;
             api.free(hs);
             hs = next.hs;
-            if (self.layers[l].engram != null) {
-                engram_consumed += 1;
-                if (!ahead_started and ahead_ids.len > 0 and engram_consumed == engram_mods) {
-                    self.startAheadEngramForCurrent(req_.history.items, ids, ahead_ids);
-                    ahead_started = true;
-                }
+            if (self.layers[l].engram != null) engram_consumed += 1;
+            if (!ahead_started and ahead_ids.len > 0 and engram_mods > 0 and
+                ((engram_pf != null and engram_pf.?.finished()) or engram_consumed == engram_mods))
+            {
+                self.startAheadEngramForCurrent(req_.pos, req_.history.items, ids, ahead_ids);
+                ahead_started = true;
             }
             if (tp_reclaim and (l + 1) % tp_reclaim_stride == 0 and l + 1 < self.config.layers) {
                 if (ahead) |a| {
@@ -1467,7 +1467,7 @@ pub const Model = struct {
         buf: *[engram_mod.max_ngram]u32,
     ) []const u32 {
         const max_tail: usize = engram_mod.max_ngram - 1;
-        const total = pre_hist.len + cur_ids.len;
+        const total = pre_hist.len +| cur_ids.len;
         const take = @min(total, max_tail);
         const cur_take = @min(cur_ids.len, take);
         const pre_take = take - cur_take;
@@ -1517,32 +1517,35 @@ pub const Model = struct {
         const cols = self.hash.?.cols();
         if (allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
         const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids }};
-        return engram_mod.Prefetch.startWithPool(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, total) catch null;
+        // Priority jumps ahead of any queued normal-priority `engram_ahead` job on `engram_pool`
+        // and enables parallel NVMe fan-out (`imminent = true`) for Table 0 / narrow decode ticks.
+        return engram_mod.Prefetch.startPriority(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, total) catch null;
     }
 
     /// Adopts carried `self.engram_ahead` when it matches `(at, pf_ids)` with a compatible span width
-    /// (`>= total` for single-span solo consumption); otherwise cancels and frees any stale carried
-    /// prefetch cleanly and starts a fresh prefetch for the current chunk.
+    /// (`>= total` for single-span solo consumption). On non-match, wide chunks (`> verify_rows_max`)
+    /// or non-ahead modes (`tap`/`tp`) cancel and free the stale carried prefetch cleanly, while
+    /// narrow interleaved solo decode/verify ticks (`<= verify_rows_max`) preserve `engram_ahead`
+    /// untouched (avoiding a blocking `pf.finish()` stall and keeping concurrent prefill lookahead
+    /// alive) and launch their own priority prefetch ahead of it on `engram_pool`.
     pub fn adoptOrStartEngramPrefetch(self: *Model, at: usize, pf_ids: []const u32, total: usize, allow_adopt: bool) ?*engram_mod.Prefetch {
         if (total == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
-        const carried = self.engram_ahead;
-        self.engram_ahead = null;
-        var adopted = false;
-        defer if (carried) |pf| if (!adopted) pf.finish();
-        if (allow_adopt and self.tap == null and self.tp_shard == null and !tp_mod.on()) {
-            if (carried) |pf| if (!pf.isSharded() and pf.spanLen() >= total and pf.matches(at, pf_ids)) {
-                adopted = true;
+        const ahead_ok = self.tap == null and self.tp_shard == null and !tp_mod.on();
+        if (allow_adopt and ahead_ok) {
+            if (self.engram_ahead) |pf| if (!pf.isSharded() and pf.spanLen() >= total and pf.matches(at, pf_ids)) {
+                self.engram_ahead = null;
                 self.engram_ahead_used += 1;
                 return pf;
             };
         }
+        if (!ahead_ok or total > fwd.verify_rows_max) self.dropAhead();
         return self.startEngramPrefetchAt(at, pf_ids, total);
     }
 
-    fn startAheadEngramForCurrent(self: *Model, pre_hist: []const u32, cur_ids: []const u32, ahead_ids: []const i32) void {
+    fn startAheadEngramForCurrent(self: *Model, cur_pos: usize, pre_hist: []const u32, cur_ids: []const u32, ahead_ids: []const i32) void {
         var tail_buf: [engram_mod.max_ngram]u32 = undefined;
         const post_hist = postChunkHistoryTail(self.kvEnv(), pre_hist, cur_ids, &tail_buf);
-        self.startAheadEngramAt(pre_hist.len + cur_ids.len, post_hist, ahead_ids, ahead_ids.len, false);
+        self.startAheadEngramAt(cur_pos + cur_ids.len, post_hist, ahead_ids, ahead_ids.len, false);
     }
 
     /// Launches async background Engram prefetch on `self.engram_pool` for `ahead_ids` starting at
