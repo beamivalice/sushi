@@ -1194,7 +1194,8 @@ pub const NgramTable = struct {
             defer self.mu.unlock(io);
             const start = std.Io.Timestamp.now(io, .awake);
             while (!self.ended.load(.acquire)) {
-                const elapsed: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+                const elapsed_i = start.untilNow(io, .awake).nanoseconds;
+                const elapsed: u64 = if (elapsed_i <= 0) 0 else @intCast(elapsed_i);
                 if (elapsed >= timeout_ns) return false;
                 self.cv.waitTimeout(io, &self.mu, .{ .duration = .{
                     .raw = .fromNanoseconds(@intCast(timeout_ns - elapsed)),
@@ -1254,6 +1255,39 @@ pub const NgramTable = struct {
             }
         }
 
+        fn hasRow(self: *const WarmRowsJob, row_id: i64) bool {
+            var lo: usize = 0;
+            var hi: usize = self.n_miss;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const v = self.miss_rows[mid];
+                if (v == row_id) return true;
+                if (v < row_id) lo = mid + 1 else hi = mid;
+            }
+            return false;
+        }
+
+        /// True when `row_ids` actually overlaps this prefill-ahead job so waiting for completion
+        /// pays off; returns false for interleaved narrow decodes behind a wide prefill job or for
+        /// disjoint prompts (e.g. after a mid-prefill cancel).
+        fn shouldWaitFull(self: *const WarmRowsJob, row_ids: []const i64) bool {
+            if (!self.wait_full or self.n_miss == 0 or row_ids.len == 0) return false;
+            if (self.n_miss > MAX_WARM_ROWS and row_ids.len <= MAX_WARM_ROWS) return false;
+            const target: usize = if (self.n_miss > MAX_WARM_ROWS) 2 else 1;
+            const max_probes: usize = 512;
+            const n = row_ids.len;
+            const probes = @min(n, max_probes);
+            var hits: usize = 0;
+            for (0..probes) |p| {
+                const idx = if (probes == n) p else (p * n) / probes;
+                if (self.hasRow(row_ids[idx])) {
+                    hits += 1;
+                    if (hits >= target) return true;
+                }
+            }
+            return false;
+        }
+
         fn findReady(self: *const WarmRowsJob, row_id: i64) ?[]const u8 {
             var lo: usize = 0;
             var hi: usize = self.n_miss;
@@ -1311,14 +1345,16 @@ pub const NgramTable = struct {
             }
         }
 
-        fn takeForGather(self: *WarmRowsSlot) ?*WarmRowsJob {
+        fn takeForGather(self: *WarmRowsSlot, row_ids: []const i64) ?*WarmRowsJob {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             const j = self.job;
             self.job = null;
             self.mu.unlock(io);
             if (j) |job| {
-                const done = if (job.wait_full)
+                const done = if (job.ended.load(.acquire))
+                    true
+                else if (job.shouldWaitFull(row_ids))
                     job.waitEndedTimeout(GATHER_TIMEOUT_NS) or job.stopAndWait(GATHER_TIMEOUT_NS)
                 else
                     job.stopAndWait(GATHER_TIMEOUT_NS);
@@ -1440,7 +1476,13 @@ pub const NgramTable = struct {
             return false;
         };
         for (ready) |*r| r.* = .init(0);
-        const raw = slot.gpa.alloc(u8, n_miss * need) catch {
+        const raw_bytes = std.math.mul(usize, n_miss, need) catch {
+            slot.gpa.free(miss_rows);
+            slot.gpa.free(ready);
+            slot.gpa.destroy(job);
+            return false;
+        };
+        const raw = slot.gpa.alloc(u8, raw_bytes) catch {
             slot.gpa.free(miss_rows);
             slot.gpa.free(ready);
             slot.gpa.destroy(job);
@@ -1732,7 +1774,7 @@ pub const NgramTable = struct {
         }
         const need = self.rowBytes();
         // Harvest any rows pre-warmed asynchronously (e.g. during GPU `mtp_draft`).
-        const warm_job: ?*WarmRowsJob = if (self.warm_rows) |w| w.takeForGather() else null;
+        const warm_job: ?*WarmRowsJob = if (self.warm_rows) |w| w.takeForGather(row_ids) else null;
         defer if (warm_job) |j| j.release();
         var rem_rows_heap: ?[]i64 = null;
         defer if (rem_rows_heap) |b| allocator.free(b);
@@ -4545,15 +4587,71 @@ test "ngram warmRowsAsync harvests warmed rows bit-identically across partial, f
         try testing.expectEqualSlices(u16, ref_u16[0 .. narrow_q.len * Bf16GatherFixture.DIM], got_full);
     }
 
-    // 5. Prefill-ahead warm: wide query (> MAX_WARM_ROWS, heap-staged) and the immediately following
-    // gather waits for completion and harvests every row instead of cancelling the job.
+    // 5. Prefill-ahead warm: genuinely wide query (> MAX_WARM_ROWS = 256, with 257 unique rows
+    // exercising both `wide_heap` in `warmRowsAsyncMode` and `rem_rows_heap` in `gatherBf16Checked`),
+    // where the immediately following gather waits for completion and harvests every row.
+    const wide_n: usize = NgramTable.MAX_WARM_ROWS + 64;
+    const wide_q = try a.alloc(i64, wide_n);
+    defer a.free(wide_q);
+    for (0..Bf16GatherFixture.ROWS) |i| wide_q[i] = @intCast(i);
+    for (Bf16GatherFixture.ROWS..wide_n) |i| wide_q[i] = @intCast((i *% 17) % Bf16GatherFixture.ROWS);
+    const wide_ref = try a.alloc(u16, wide_n * Bf16GatherFixture.DIM);
+    defer a.free(wide_ref);
+    try f.table.gatherBf16Checked(a, wide_q, wide_ref);
+    if (f.table.row_cache) |rc| {
+        rc.destroy();
+        f.table.row_cache = null;
+    }
+    const wide_got = try a.alloc(u16, wide_n * Bf16GatherFixture.DIM);
+    defer a.free(wide_got);
+
     const runs_before_ahead = f.table.pool.?.runs.load(.monotonic);
     const hits_before_ahead = f.table.warm_rows.?.hits.load(.monotonic);
-    try testing.expect(f.table.warmRowsAheadAsync(query));
-    try f.table.gatherBf16Checked(a, query, got_partial);
-    try testing.expectEqualSlices(u16, ref_u16, got_partial);
-    try testing.expect(f.table.warm_rows.?.hits.load(.monotonic) > hits_before_ahead);
+    try testing.expect(f.table.warmRowsAheadAsync(wide_q));
+    try f.table.gatherBf16Checked(a, wide_q, wide_got);
+    try testing.expectEqualSlices(u16, wide_ref, wide_got);
+    try testing.expectEqual(hits_before_ahead + wide_n, f.table.warm_rows.?.hits.load(.monotonic));
     try testing.expectEqual(runs_before_ahead, f.table.pool.?.runs.load(.monotonic));
+
+    // 6. Wide prefill-ahead safety: (a) `shouldWaitFull` rejects interleaved narrow decodes and
+    // disjoint wide prompts while accepting matching wide chunks and narrow tails; (b) in-flight
+    // wide drain (simulating mid-prefill cancel / teardown) leaves zero leaks or dangling jobs.
+    {
+        var probe_miss: [NgramTable.MAX_WARM_ROWS + 1]i64 = undefined;
+        for (0..probe_miss.len) |i| probe_miss[i] = @intCast(i);
+        const wide_job: NgramTable.WarmRowsJob = .{
+            .gpa = a,
+            .table = &f.table,
+            .row_bytes = Bf16GatherFixture.DIM * 2,
+            .n_miss = probe_miss.len,
+            .wait_full = true,
+            .miss_rows = &probe_miss,
+        };
+        try testing.expect(wide_job.shouldWaitFull(wide_q));
+        try testing.expect(!wide_job.shouldWaitFull(narrow_q)); // narrow decode never stalls behind wide prefill
+        const disjoint_q = try a.alloc(i64, wide_n);
+        defer a.free(disjoint_q);
+        for (disjoint_q, 0..) |*r, i| r.* = @intCast(1000 + i);
+        try testing.expect(!wide_job.shouldWaitFull(disjoint_q));
+        const tail_job: NgramTable.WarmRowsJob = .{
+            .gpa = a,
+            .table = &f.table,
+            .row_bytes = Bf16GatherFixture.DIM * 2,
+            .n_miss = 4,
+            .wait_full = true,
+            .miss_rows = probe_miss[0..4],
+        };
+        try testing.expect(tail_job.shouldWaitFull(&.{ 0, 1, 2, 3 }));
+        try testing.expect(!tail_job.shouldWaitFull(&.{ 99, 100 }));
+    }
+    try testing.expect(f.table.warmRowsAheadAsync(wide_q));
+    f.table.drainWarmRows();
+    try testing.expect(f.table.warm_rows.?.job == null);
+
+    // Interleaved narrow gather after wide ahead warm completes cleanly and returns exact bytes.
+    try testing.expect(f.table.warmRowsAheadAsync(wide_q));
+    try f.table.gatherBf16Checked(a, narrow_q, got_full);
+    try testing.expectEqualSlices(u16, ref_u16[0 .. narrow_q.len * Bf16GatherFixture.DIM], got_full);
 }
 
 test "qwen4 bounds: NgramHash rejects excessive prime searches and signed row overflow" {

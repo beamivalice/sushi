@@ -166,7 +166,11 @@ pub fn forward(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
     const start = ctx.moe_seq_offset.*;
     errdefer ctx.moe_seq_offset.* = start;
     const saved_ahead = ctx.ahead_ids;
-    defer ctx.ahead_ids = saved_ahead;
+    const saved_ple_warmed = ctx.ple_ahead_warmed;
+    defer {
+        ctx.ahead_ids = saved_ahead;
+        ctx.ple_ahead_warmed = saved_ple_warmed;
+    }
     const n = (ids.len + width - 1) / width;
     if (n < 2 or n > MAX_CHUNKS) return error.TensorShape;
     const hc: c_int = @intCast(cfg.hc_count);
@@ -243,7 +247,8 @@ pub fn forward(self: *Trunk, ctx: *ForwardCtx, ids: []const i32) !void {
         const mw = &lw.mlp.moe;
         for (chunks[0..n], 0..) |*c, k| {
             ctx.moe_seq_offset.* = start + c.off;
-            ctx.ahead_ids = if (k + 1 < n) ids[chunks[k + 1].off..][0..@intCast(chunks[k + 1].rows)] else saved_ahead;
+            ctx.ahead_ids = subchunkAheadIds(ids, chunks[0..n], k, saved_ahead, width);
+            ctx.ple_ahead_warmed = false;
             self.fwd_gen = c.gen;
             var ex = try qwen4_plan.beginExec(self, true);
             errdefer qwen4_plan.abortExec(&ex);
@@ -346,6 +351,14 @@ fn capturePoint(cap: *trunk_mod.MacroCapture, entry: *const trunk_mod.SSMCacheEn
         defer one.deinit(cap.allocator);
         std.mem.swap(trunk_mod.SSMCacheEntrySnapshot, &point.layers[li], &one.layers[0]);
     };
+}
+
+/// Next sub-chunk's token IDs for PLE ahead-warming inside a macro-chunk: interior sub-chunks
+/// warm `chunks[k + 1]`, while the final sub-chunk caps `saved_ahead` to one `width`-row sub-chunk
+/// so the next macro-chunk's sub-chunk 0 harvests 100% of warmed rows with zero wasted SSD preads.
+fn subchunkAheadIds(ids: []const i32, chunks: []const Chunk, k: usize, saved_ahead: []const i32, width: usize) []const i32 {
+    if (k + 1 < chunks.len) return ids[chunks[k + 1].off..][0..@intCast(chunks[k + 1].rows)];
+    return saved_ahead[0..@min(saved_ahead.len, width)];
 }
 
 /// PLE and attention of one layer over one chunk, deferring the stream write into `pending` for `hc_mlp`'s read.
@@ -509,4 +522,18 @@ test "qwen4 macro: eligible and chunkMaxFor reject stream_f32, captures, missing
     const fp = bufferFootprint(2048, 2560, 4, 10);
     try std.testing.expect(fp.stream >= 2048 * 2 * 2560 * 4);
     try std.testing.expect(fp.per_chunk >= fp.stream + 2048 * (2 * 2560 + 2 * 4 + 6 * 10));
+
+    // subchunkAheadIds threads each interior sub-chunk to the next and caps the final sub-chunk's
+    // saved_ahead to one `width`-row sub-chunk (preventing 4x wasted PLE preads across macro boundaries).
+    const ids_m = [_]i32{ 10, 11, 12, 13, 14, 15 };
+    const chunks_m = [_]Chunk{
+        .{ .off = 0, .rows = 2, .gen = 1 },
+        .{ .off = 2, .rows = 2, .gen = 2 },
+        .{ .off = 4, .rows = 2, .gen = 3 },
+    };
+    const next_macro = [_]i32{ 20, 21, 22, 23, 24, 25 };
+    try std.testing.expectEqualSlices(i32, &.{ 12, 13 }, subchunkAheadIds(&ids_m, &chunks_m, 0, &next_macro, 2));
+    try std.testing.expectEqualSlices(i32, &.{ 14, 15 }, subchunkAheadIds(&ids_m, &chunks_m, 1, &next_macro, 2));
+    try std.testing.expectEqualSlices(i32, &.{ 20, 21 }, subchunkAheadIds(&ids_m, &chunks_m, 2, &next_macro, 2));
+    try std.testing.expectEqualSlices(i32, &.{99}, subchunkAheadIds(&ids_m, &chunks_m, 2, &.{99}, 2));
 }

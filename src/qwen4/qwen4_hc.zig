@@ -2720,7 +2720,7 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         } else entry.spec_ple_len = 0;
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
         advancePlePrev(entry, prev, ids, ctx_len);
-        next_ctx = prev;
+        next_ctx = entry.ple_prev;
         prev_len = ctx_len;
     }
     const emb_dim: usize = st.table.dim * nh;
@@ -2845,6 +2845,17 @@ test "pleClaimSpecCapture: two S>1 entries keep their own prev ++ ids" {
     try t.expectEqualSlices(u32, &.{ 8, 9, 21, 22, 23, 24 }, b.spec_ple_tokens[0..b.spec_ple_len]);
     try t.expect(!claimPleSpecCapture(&a, 40, ctx_len, true));
     try t.expectEqual(@as(u32, 0), a.spec_ple_len);
+
+    // Next-chunk PLE ahead warming must read `entry.ple_prev` (updated by `advancePlePrev`),
+    // NOT the pre-chunk `prev` passed by value into `advancePlePrev`.
+    var c: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    const init_prev: [8]u32 = @splat(99);
+    advancePlePrev(&c, init_prev, &.{ 10, 20, 30, 40 }, 2);
+    try t.expect(c.ple_prev_valid);
+    try t.expectEqualSlices(u32, &.{ 30, 40 }, c.ple_prev[0..2]);
+    // Short chunk (n < ctx_len): shifts old tail left and appends the new token.
+    advancePlePrev(&c, c.ple_prev, &.{50}, 2);
+    try t.expectEqualSlices(u32, &.{ 40, 50 }, c.ple_prev[0..2]);
 }
 
 test "fused hyper-connection read keeps one config set per row count, inject and pending write" {
