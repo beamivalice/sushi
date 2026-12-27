@@ -176,7 +176,7 @@ pub fn handleCompletions(
     const req_id = request_admission.takeRequestId();
     log.info("POST /v1/completions (max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}) req={d}\n", .{ request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), sampling.temperature, sampling.top_p, sampling.top_k, is_stream, req_id });
     switch (prompt) {
-        .text => |s| log.info("  > \"{s}{s}\"\n", .{ s[0..@min(s.len, 80)], if (s.len > 80) "..." else "" }),
+        .text => |s| log.infoPreview(s),
         .ids => |ids| log.info("  > [{d} token ids]\n", .{ids.len}),
         else => unreachable,
     }
