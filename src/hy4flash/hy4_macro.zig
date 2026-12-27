@@ -1540,10 +1540,163 @@ fn loadTinyStreamedWithBudget(
     return xfm;
 }
 
+fn normalizeLegacyTinyFixtureJson(arena: std.mem.Allocator, root_obj: *std.json.ObjectMap) !void {
+    // Legacy tiny fixtures (`hy4-stq-tiny` / `hy4-stq-tiny-mixed`) ship BF16 Engram tables
+    // (`engram_tables: "bf16"`) and full Hy4.1 backbone/STQ weights, but stamp pre-#1484/#1500
+    // JSON flags (`engram_fp8_embedding: true`, scaled `mrope_section: [4,2,2]`, DFly1.0 `slot0`
+    // metadata unused under `stream_mtp_head = false`). Mutate `root_obj` BEFORE looking up
+    // `text_config` so `root_obj.put` reallocations cannot invalidate the interior `text_obj` pointer.
+    if (root_obj.get("dfly_mtp_fusion")) |f| if (f == .string and std.mem.eql(u8, f.string, "slot0")) {
+        try root_obj.put(arena, "dfly_block_size", .{ .integer = 6 });
+        try root_obj.put(arena, "dfly_sample_from_anchor", .{ .bool = true });
+        try root_obj.put(arena, "dfly_mtp_fusion", .{ .string = "fuse012" });
+        try root_obj.put(arena, "dfly_use_mtp_fuse012", .{ .bool = true });
+        try root_obj.put(arena, "dfly_attn_causal", .{ .bool = true });
+        try root_obj.put(arena, "dfly_attn_post_proj_norm", .{ .bool = true });
+        try root_obj.put(arena, "dfly_enable_confidence_head", .{ .bool = true });
+        try root_obj.put(arena, "dfly_confidence_head_with_lc", .{ .bool = true });
+        try root_obj.put(arena, "dfly_enable_logit_correction", .{ .bool = true });
+        try root_obj.put(arena, "dfly_logit_correction_rank", .{ .integer = 16 });
+        try root_obj.put(arena, "dfly_logit_correction_intermediate_size", .{ .integer = 32 });
+        try root_obj.put(arena, "dfly_logit_correction_num_slots", .{ .integer = 5 });
+        try root_obj.put(arena, "dfly_enable_lm_head_fp32", .{ .bool = false });
+        try root_obj.put(arena, "dfly_has_own_lm_head", .{ .bool = false });
+        try root_obj.put(arena, "dfly_enable_ihc", .{ .bool = false });
+        try root_obj.put(arena, "dfly_enable_hidden_correction", .{ .bool = false });
+        try root_obj.put(arena, "dfly_mlp_type", .{ .string = "dense" });
+        try root_obj.put(arena, "dfly_intermediate_size", .{ .integer = 256 });
+        try root_obj.put(arena, "dfly_rms_norm_eps", .{ .float = 1e-5 });
+    };
+    const text_obj: *std.json.ObjectMap = if (root_obj.getPtr("text_config")) |tc|
+        (if (tc.* == .object) &tc.object else root_obj)
+    else
+        root_obj;
+    if (text_obj.get("engram_fp8_embedding")) |v| if (v == .bool and v.bool) {
+        if (root_obj.get("engram_tables")) |et| if (et == .string and std.mem.eql(u8, et.string, "bf16")) {
+            try text_obj.put(arena, "engram_fp8_embedding", .{ .bool = false });
+        };
+    };
+    if (text_obj.get("qk_rope_head_dim")) |rd| if (rd == .integer and rd.integer != 64) {
+        if (text_obj.getPtr("rope_parameters")) |rp| if (rp.* == .object) {
+            for ([_][]const u8{ "sliding_attention", "deepseek_sparse_attention" }) |kind| {
+                if (rp.object.getPtr(kind)) |kobj| if (kobj.* == .object) {
+                    _ = kobj.object.swapRemove("mrope_section");
+                };
+            }
+        };
+    };
+}
+
+fn extractSingleTensorSafetensors(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    src_path: []const u8,
+    tensor_key: []const u8,
+    dst_dir: std.Io.Dir,
+    dst_name: []const u8,
+) !void {
+    const f = try std.Io.Dir.openFileAbsolute(io, src_path, .{});
+    defer f.close(io);
+    var len_buf: [8]u8 = undefined;
+    if ((try f.readPositionalAll(io, &len_buf, 0)) != 8) return error.InvalidModelConfig;
+    const hdr_len = std.mem.readInt(u64, &len_buf, .little);
+    if (hdr_len == 0 or hdr_len > (16 << 20)) return error.InvalidModelConfig;
+    const hdr_raw = try gpa.alloc(u8, @intCast(hdr_len));
+    defer gpa.free(hdr_raw);
+    if ((try f.readPositionalAll(io, hdr_raw, 8)) != hdr_raw.len) return error.InvalidModelConfig;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, hdr_raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidModelConfig;
+    const entry_val = parsed.value.object.get(tensor_key) orelse return error.InvalidModelConfig;
+    if (entry_val != .object) return error.InvalidModelConfig;
+    const dt_val = entry_val.object.get("dtype") orelse return error.InvalidModelConfig;
+    const sh_val = entry_val.object.get("shape") orelse return error.InvalidModelConfig;
+    const off_val = entry_val.object.get("data_offsets") orelse return error.InvalidModelConfig;
+    if (dt_val != .string or sh_val != .array or off_val != .array or off_val.array.items.len != 2) return error.InvalidModelConfig;
+    const lo: u64 = @intCast(off_val.array.items[0].integer);
+    const hi: u64 = @intCast(off_val.array.items[1].integer);
+    if (hi < lo) return error.InvalidModelConfig;
+    const payload = try gpa.alloc(u8, @intCast(hi - lo));
+    defer gpa.free(payload);
+    if ((try f.readPositionalAll(io, payload, 8 + hdr_len + lo)) != payload.len) return error.InvalidModelConfig;
+
+    var out_hdr: std.Io.Writer.Allocating = .init(gpa);
+    defer out_hdr.deinit();
+    try out_hdr.writer.print("{{\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ tensor_key, dt_val.string });
+    for (sh_val.array.items, 0..) |d, i| {
+        if (i > 0) try out_hdr.writer.writeByte(',');
+        try out_hdr.writer.print("{d}", .{d.integer});
+    }
+    try out_hdr.writer.print("],\"data_offsets\":[0,{d}]}}}}", .{payload.len});
+    const out_raw = try gpa.alloc(u8, 8 + out_hdr.written().len + payload.len);
+    defer gpa.free(out_raw);
+    std.mem.writeInt(u64, out_raw[0..8], out_hdr.written().len, .little);
+    @memcpy(out_raw[8..][0..out_hdr.written().len], out_hdr.written());
+    @memcpy(out_raw[8 + out_hdr.written().len ..][0..payload.len], payload);
+    try dst_dir.writeFile(io, .{ .sub_path = dst_name, .data = out_raw });
+}
+
+/// Stages a legacy Nov-22 tiny fixture (`dfly_mtp_fusion: "slot0"`, which ships removed DFly1.0
+/// `hidden_correction.*` keys in `model-dfly.safetensors` and inside `engram-model.safetensors`'s
+/// full-model header) into a temporary symlink directory with `model.dfly_layers.*` stripped from
+/// `model.safetensors.index.json` and a clean 1-tensor `engram-model.safetensors`, so canonical
+/// `hy4_load.weights` loads all backbone, Engram, and streamed STQ expert shards cleanly without
+/// mutating the fixture on disk.
+fn stageWithoutLegacyDfly(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    fixture_dir: []const u8,
+    tmp: *std.testing.TmpDir,
+) ![:0]u8 {
+    var src = try std.Io.Dir.openDirAbsolute(io, fixture_dir, .{ .iterate = true });
+    defer src.close(io);
+    var it = src.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, "model.safetensors.index.json")) continue;
+        if (std.mem.eql(u8, entry.name, "model-dfly.safetensors")) continue;
+        if (std.mem.eql(u8, entry.name, "engram-model.safetensors")) continue;
+        const target = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ fixture_dir, entry.name });
+        defer gpa.free(target);
+        try tmp.dir.symLink(io, target, entry.name, .{ .is_directory = entry.kind == .directory });
+    }
+    const idx_path = try std.fmt.allocPrint(gpa, "{s}/model.safetensors.index.json", .{fixture_dir});
+    defer gpa.free(idx_path);
+    const idx_text = try std.Io.Dir.cwd().readFileAlloc(io, idx_path, gpa, .limited(4 << 20));
+    defer gpa.free(idx_text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, idx_text, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidModelConfig;
+    const wm_val = parsed.value.object.getPtr("weight_map") orelse return error.InvalidModelConfig;
+    if (wm_val.* != .object) return error.InvalidModelConfig;
+    var out_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    try out_buf.writer.writeAll("{\"metadata\":{},\"weight_map\":{");
+    var first = true;
+    var engram_key: ?[]const u8 = null;
+    var wit = wm_val.object.iterator();
+    while (wit.next()) |kv| {
+        if (std.mem.startsWith(u8, kv.key_ptr.*, "model.dfly_layers.")) continue;
+        if (kv.value_ptr.* != .string) continue;
+        if (std.mem.eql(u8, kv.value_ptr.string, "engram-model.safetensors")) engram_key = kv.key_ptr.*;
+        if (!first) try out_buf.writer.writeByte(',');
+        first = false;
+        try out_buf.writer.print("\"{s}\":\"{s}\"", .{ kv.key_ptr.*, kv.value_ptr.string });
+    }
+    try out_buf.writer.writeAll("}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = out_buf.written() });
+    if (engram_key) |ek| {
+        const eng_src = try std.fmt.allocPrint(gpa, "{s}/engram-model.safetensors", .{fixture_dir});
+        defer gpa.free(eng_src);
+        try extractSingleTensorSafetensors(io, gpa, eng_src, ek, tmp.dir, "engram-model.safetensors");
+    }
+    return tmp.dir.realPathFileAlloc(io, ".", gpa);
+}
+
 fn loadTinyStreamedForMacroTest(
     io: std.Io,
     gpa: std.mem.Allocator,
     fixture_dir: []const u8,
+    tmp_out: *?std.testing.TmpDir,
     w_out: *?trunk_mod.Weights,
 ) !Trunk {
     const hy4_arch = @import("arch.zig");
@@ -1554,27 +1707,41 @@ fn loadTinyStreamedForMacroTest(
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, cfg_text, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidModelConfig;
-    const root_obj = parsed.value.object;
+    const root_ptr = &parsed.value.object;
+    const is_legacy_dfly = if (root_ptr.get("dfly_mtp_fusion")) |f| (f == .string and std.mem.eql(u8, f.string, "slot0")) else false;
+    try normalizeLegacyTinyFixtureJson(parsed.arena.allocator(), root_ptr);
+    const root_obj = root_ptr.*;
     const text_obj = if (root_obj.get("text_config")) |tc| (if (tc == .object) tc.object else root_obj) else root_obj;
 
-    // First load with a 64 MiB probe budget; if the tiny fixture fits resident, shrink `expert_cache_bytes`
-    // below `all_bytes` so `slots < experts` forces genuine multi-wave in-cache streaming.
-    var probe_w: ?trunk_mod.Weights = null;
-    var probe = try loadTinyStreamedWithBudget(io, gpa, fixture_dir, root_obj, text_obj, 64 << 20, &probe_w);
+    var staged_dir: ?[:0]u8 = null;
+    defer if (staged_dir) |d| gpa.free(d);
+    const load_dir: []const u8 = if (is_legacy_dfly) blk: {
+        tmp_out.* = std.testing.tmpDir(.{});
+        staged_dir = try stageWithoutLegacyDfly(io, gpa, fixture_dir, &(tmp_out.*.?));
+        break :blk staged_dir.?;
+    } else fixture_dir;
+
+    // First load with a 64 MiB probe budget directly into caller-owned `w_out` (so `st.loader_weights`
+    // never dangles onto a popped stack local); if the tiny fixture fits resident, shrink
+    // `expert_cache_bytes` below `all_bytes` so `slots < experts` forces genuine multi-wave streaming.
+    var probe = try loadTinyStreamedWithBudget(io, gpa, load_dir, root_obj, text_obj, 64 << 20, w_out);
     const probe_eng = probe.expert_stream orelse {
         hy4_arch.deinit(&probe);
         probe.config.deinit(gpa);
-        if (probe_w) |*w| w.deinit();
+        if (w_out.*) |*w| {
+            w.deinit();
+            w_out.* = null;
+        }
         return error.Hy4ModelMissing;
     };
-    if (!probe_eng.plan.resident) {
-        w_out.* = probe_w;
-        return probe;
-    }
+    if (!probe_eng.plan.resident) return probe;
     const all_bytes = probe_eng.plan.cache_bytes;
     hy4_arch.deinit(&probe);
     probe.config.deinit(gpa);
-    if (probe_w) |*w| w.deinit();
+    if (w_out.*) |*w| {
+        w.deinit();
+        w_out.* = null;
+    }
 
     // Try progressively larger sub-resident fractions so every rate group gets >= 1 slot while `slots < experts`.
     const fracs = [_]struct { num: u64, den: u64 }{
@@ -1585,24 +1752,26 @@ fn loadTinyStreamedForMacroTest(
     };
     for (fracs) |f| {
         const budget = @max(@as(u64, 1), all_bytes * f.num / f.den);
-        var try_w: ?trunk_mod.Weights = null;
-        var candidate = loadTinyStreamedWithBudget(io, gpa, fixture_dir, root_obj, text_obj, budget, &try_w) catch |err| switch (err) {
+        var candidate = loadTinyStreamedWithBudget(io, gpa, load_dir, root_obj, text_obj, budget, w_out) catch |err| switch (err) {
             error.ExpertCacheTooSmall => continue,
             else => return err,
         };
         const c_eng = candidate.expert_stream orelse {
             hy4_arch.deinit(&candidate);
             candidate.config.deinit(gpa);
-            if (try_w) |*w| w.deinit();
+            if (w_out.*) |*w| {
+                w.deinit();
+                w_out.* = null;
+            }
             return error.Hy4ModelMissing;
         };
-        if (!c_eng.plan.resident) {
-            w_out.* = try_w;
-            return candidate;
-        }
+        if (!c_eng.plan.resident) return candidate;
         hy4_arch.deinit(&candidate);
         candidate.config.deinit(gpa);
-        if (try_w) |*w| w.deinit();
+        if (w_out.*) |*w| {
+            w.deinit();
+            w_out.* = null;
+        }
     }
     return error.ExpertCacheTooSmall;
 }
@@ -1674,9 +1843,11 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         const fixture_dir = (try findTinyFixtureDir(io, gpa, ename, sname)) orelse continue;
         defer gpa.free(fixture_dir);
 
+        var staged_tmp: ?std.testing.TmpDir = null;
+        defer if (staged_tmp) |*t| t.cleanup();
         var w_val: ?trunk_mod.Weights = null;
         defer if (w_val) |*w| w.deinit();
-        var xfm_val = try loadTinyStreamedForMacroTest(io, gpa, fixture_dir, &w_val);
+        var xfm_val = try loadTinyStreamedForMacroTest(io, gpa, fixture_dir, &staged_tmp, &w_val);
         defer xfm_val.config.deinit(gpa);
         defer hy4_arch.deinit(&xfm_val);
         const xfm = &xfm_val;
@@ -1697,15 +1868,17 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         const keep_was = m.keep_hidden;
         defer m.keep_hidden = keep_was;
         m.keep_hidden = true;
+        const serves_was = m.serves_requests;
+        defer m.serves_requests = serves_was;
+        m.serves_requests = false;
 
         const p = try hy4_plan.record(m, gpa, reach, null, kv, null, 0);
-        errdefer p.deinit(gpa);
-        try hy4_plan.makeArena(m, p, sub_w);
-        m.plans = p;
         defer {
-            m.plans = null;
+            if (m.plans == p) m.plans = null;
             p.deinit(gpa);
         }
+        try hy4_plan.makeArena(m, p, sub_w);
+        m.plans = p;
         _ = try hy4_plan.makeWarmPipelines(m, gpa, sub_w, sub_w);
 
         const ids_i32 = try gpa.alloc(i32, total + 1);
@@ -1729,18 +1902,22 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
             if (out.ctx != null) api.free(out);
         }
         try testing.expect(m.hasHandover(m.reqConst()));
-        const solo_hidden = try api.copyOwned(m.reqConst().last_hidden.?);
-        defer api.free(solo_hidden);
-        const solo_logits = blk: {
-            eng.beginForward();
-            defer eng.finishForward(1);
-            break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
+        const solo_hidden_f32, const solo_logits_f32 = blk_solo: {
+            const solo_hidden = try api.copyOwned(m.reqConst().last_hidden.?);
+            defer api.free(solo_hidden);
+            const solo_logits = blk: {
+                eng.beginForward();
+                defer eng.finishForward(1);
+                break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
+            };
+            defer api.free(solo_logits);
+            try api.evalAll(&.{ solo_hidden, solo_logits });
+            const h_dup = try gpa.dupe(f32, try api.data(f32, solo_hidden));
+            errdefer gpa.free(h_dup);
+            const l_dup = try gpa.dupe(f32, try api.data(f32, solo_logits));
+            break :blk_solo .{ h_dup, l_dup };
         };
-        defer api.free(solo_logits);
-        try api.evalAll(&.{ solo_hidden, solo_logits });
-        const solo_hidden_f32 = try gpa.dupe(f32, try api.data(f32, solo_hidden));
         defer gpa.free(solo_hidden_f32);
-        const solo_logits_f32 = try gpa.dupe(f32, try api.data(f32, solo_logits));
         defer gpa.free(solo_logits_f32);
 
         // 2. Macro prefill: 3x`sub_w` with interior checkpoint capture + PlanMiss == 0 / late_pipelines == 0.
@@ -1784,22 +1961,24 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
         try testing.expect(m.hasHandover(m.reqConst()));
 
         const lp0 = m.reqConst().live_points.items[0];
-        const macro_hidden = try api.copyOwned(m.reqConst().last_hidden.?);
-        defer api.free(macro_hidden);
-        const macro_logits = blk: {
-            eng.beginForward();
-            defer eng.finishForward(1);
-            break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
-        };
-        defer api.free(macro_logits);
-        try api.evalAll(&.{ macro_hidden, macro_logits });
-        const macro_hidden_f32 = try api.data(f32, macro_hidden);
-        const macro_logits_f32 = try api.data(f32, macro_logits);
-        try testing.expectEqual(solo_hidden_f32.len, macro_hidden_f32.len);
-        for (solo_hidden_f32, macro_hidden_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
-        try testing.expectEqual(solo_logits_f32.len, macro_logits_f32.len);
-        for (solo_logits_f32, macro_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
-        try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(macro_logits_f32));
+        {
+            const macro_hidden = try api.copyOwned(m.reqConst().last_hidden.?);
+            defer api.free(macro_hidden);
+            const macro_logits = blk: {
+                eng.beginForward();
+                defer eng.finishForward(1);
+                break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
+            };
+            defer api.free(macro_logits);
+            try api.evalAll(&.{ macro_hidden, macro_logits });
+            const macro_hidden_f32 = try api.data(f32, macro_hidden);
+            const macro_logits_f32 = try api.data(f32, macro_logits);
+            try testing.expectEqual(solo_hidden_f32.len, macro_hidden_f32.len);
+            for (solo_hidden_f32, macro_hidden_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+            try testing.expectEqual(solo_logits_f32.len, macro_logits_f32.len);
+            for (solo_logits_f32, macro_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+            try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(macro_logits_f32));
+        }
 
         // 3. Interior checkpoint restore parity: rollback to interior live point 0 (`pos = sub_w`) and continue remaining chunks.
         try m.rollbackPoint(&lp0, total);
@@ -1811,16 +1990,18 @@ test "hy4 macro: live-GPU solo vs wave-major macro parity, PlanMiss==0, late_pip
             const out = try hy4_plan.run(m, ids_u32[ci * sub_w ..][0..sub_w], null, .none);
             if (out.ctx != null) api.free(out);
         }
-        const restored_logits = blk: {
-            eng.beginForward();
-            defer eng.finishForward(1);
-            break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
-        };
-        defer api.free(restored_logits);
-        try api.eval(restored_logits);
-        const restored_logits_f32 = try api.data(f32, restored_logits);
-        for (solo_logits_f32, restored_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
-        try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(restored_logits_f32));
+        {
+            const restored_logits = blk: {
+                eng.beginForward();
+                defer eng.finishForward(1);
+                break :blk try hy4_plan.run(m, ids_u32[total .. total + 1], null, .last);
+            };
+            defer api.free(restored_logits);
+            try api.eval(restored_logits);
+            const restored_logits_f32 = try api.data(f32, restored_logits);
+            for (solo_logits_f32, restored_logits_f32) |a, b| try testing.expectApproxEqAbs(a, b, 1e-3);
+            try testing.expectEqual(argmaxF32(solo_logits_f32), argmaxF32(restored_logits_f32));
+        }
 
         // 4. Error unwind: negative token ID fails cleanly and leaves zero dangling state/accumulators/ahead prefetch.
         m.reset();
