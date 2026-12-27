@@ -382,11 +382,17 @@ pub const LoadTransaction = struct {
             const verify_drafts: u32 = if (arch_handle.verifyRowsMax(self.config)) |rows| @intCast(rows - 1) else depth_bounds.MAX_DEPTH;
             entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
             xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
-            if (entry.mtp != null and !arch_config.fact(self.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
-                depth_bounds.floorFor(depth_bounds.shared().active, entry.mtp_depth),
-                entry.mtp_depth,
-                if (depth_bounds.shared().active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
-            });
+            if (entry.mtp) |mtp_head| if (!arch_config.fact(self.config, "no_mtp_head")) {
+                const bounds = depth_bounds.shared().active;
+                log.info("[mtp] depth range {d}..{d} ({s})\n", .{
+                    depth_bounds.floorFor(bounds, entry.mtp_depth),
+                    entry.mtp_depth,
+                    if (bounds.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
+                });
+                if (bounds.lookup_max != 0 and !mtp_head.usesDrafterRounds()) log.info("[mtp] lookup max depth {d} (--mtp-lookup-max-depth)\n", .{
+                    depth_bounds.lookupCap(verify_drafts, bounds),
+                });
+            };
         }
         entry.vision_encoder = self.vision_ptr;
         entry.drafter_block_size = args.drafter_block_size;

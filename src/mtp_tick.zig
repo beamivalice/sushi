@@ -2811,6 +2811,16 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
         // Lookup disabled -> 0.
         gen.opts.lookup_disabled = true;
         try testing.expectEqual(@as(u32, 0), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        gen.opts.lookup_disabled = false;
+
+        // --mtp-max-depth 2 caps grouped lookup at 2; --mtp-lookup-max-depth 7 lifts it back up to 7 (still bounded by rowCap/slack).
+        const saved_bounds = depth_bounds.shared().active;
+        defer depth_bounds.shared().active = saved_bounds;
+        depth_bounds.shared().active = .{ .max = 2 };
+        try testing.expectEqual(@as(u32, 2), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        depth_bounds.shared().active = .{ .max = 2, .lookup_max = 7 };
+        try testing.expectEqual(@as(u32, 7), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
+        try testing.expectEqual(@as(u32, 5), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 3));
     }
 }
 

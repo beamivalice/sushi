@@ -92,7 +92,7 @@ For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates t
 <a id="depth-range"></a>
 ## Depth range (`src/mtp_depth_bounds.zig`)
 
-- `--mtp-min-depth N` / `--mtp-max-depth N` (`1..8`; `min > max` exits at startup) bound EV plans, windowed controllers, grouped widths, width trials, and prompt-lookup lengths.
+- `--mtp-min-depth N` / `--mtp-max-depth N` / `--mtp-lookup-max-depth N` (`1..8`; `min > max` or `min > lookup_max` exits at startup) bound EV plans, windowed controllers, grouped widths, width trials, and prompt-lookup lengths (`--mtp-lookup-max-depth` overrides `--mtp-max-depth` for strong prompt-lookup copies).
 - Defaults: min 1, max from cost profile (8 on eligible M5 NAX, else 6, lower on measured silicon rows, 3 if `SUSHI_MTP_ADAPTIVE=0`). Explicit `max` caps trusted-width climbs; arch verify row caps still win over `min`.
 - `min == max` pins a fixed depth (disables EV plan, EV seed, depth demotion, sticky disable, and cost-table persistence; emits `acc_idx=` on `[mtp-trace]`).
 
@@ -100,7 +100,7 @@ For resident solo drafts, Chonk gates each next step on the GPU and Qwen gates t
 ## Prompt lookup inside the round (`src/mtp_lookup.zig`)
 
 - Enabled by default for `qwen4` (`--no-mtp-lookup` disables): matches last 3 committed tokens + `t1` agreeing `>= 8` tokens back in prompt/output without running a head forward. Matches under 32 tokens require agreement past a line break so unified diffs do not false-trigger.
-- Drafts at most `min(8, mtpVerifyDraftsMax, --mtp-max-depth)` tokens (declined below `--mtp-min-depth`, in planner/batched-head rounds, or during adaptive serial).
+- Drafts at most `min(8, mtpVerifyDraftsMax, --mtp-lookup-max-depth | --mtp-max-depth)` tokens for strong copies (`suffix >= 32`); weaker matches stay capped at `--mtp-max-depth` when set (trimmed before `gate` pricing; declined below `--mtp-min-depth`, during planner calibration probes, or during adaptive serial).
 - Priced from `MtpCostSource` against the request's drafted-per-round EMA; lookup rounds never pollute EV/regime/cost-table state, apply pending `MtpHistStash`, and leave the next MTP round untimed. Greedy output is byte-identical to serial; sampled keeps target distribution (point-mass proposal accepted with probability `p`).
 - Logs `[mtp] prompt-lookup drafts engaged` and `[spec-stats] ... lookup=rounds/drafted/landed`. Driver: `tests/bench_mtp_lookup.sh`.
 

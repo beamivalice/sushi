@@ -735,7 +735,8 @@ pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
 }
 
 /// The widest drafts a round of the load verifies, which its warm compiles: the MTP head's depth cap `depth_cap`, or
-/// a prompt-lookup chain's (`--mtp-max-depth` holds both), never past the rows a verify keeps at their decode bits.
+/// a prompt-lookup chain's (`--mtp-lookup-max-depth` when set, else `--mtp-max-depth`), never past the rows a verify
+/// keeps at their decode bits.
 pub fn mtpWarmVerifyCap(config: *const model_mod.ModelConfig, depth_cap: u32) u32 {
     const lookup = depth_bounds.lookupCap(mtpLookupDraftCap(config), depth_bounds.shared().active);
     return @min(@max(depth_cap, lookup), mtpVerifyDraftsMax(config));
@@ -3116,6 +3117,22 @@ test "MTP depth bounds: the windowed controller never leaves min..max and never 
     }
     try testing.expectEqual(@as(u32, 3), cold.mtp_depth_current);
     try testing.expect(!cold.spec_disabled_runtime);
+}
+
+test "mtpWarmVerifyCap: widens verify warm to --mtp-lookup-max-depth without exceeding verifyRowsMax" {
+    const before = depth_bounds.shared().active;
+    defer depth_bounds.shared().active = before;
+    const cfg: model_mod.ModelConfig = .{ .model_type = "warm-verify-cap-test" };
+    const vmax = mtpVerifyDraftsMax(&cfg);
+
+    depth_bounds.shared().active = .{ .max = 2 };
+    try testing.expectEqual(@as(u32, 2), mtpWarmVerifyCap(&cfg, 2));
+
+    depth_bounds.shared().active = .{ .max = 2, .lookup_max = 7 };
+    try testing.expectEqual(@min(@as(u32, 7), vmax), mtpWarmVerifyCap(&cfg, 2));
+
+    depth_bounds.shared().active = .{ .max = 6, .lookup_max = 2 };
+    try testing.expectEqual(@min(@as(u32, 6), vmax), mtpWarmVerifyCap(&cfg, 6));
 }
 
 test "mtpRegimeExplorePeriod: zero ms and non-finite inputs return bounded period without panicking" {

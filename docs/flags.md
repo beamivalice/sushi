@@ -81,8 +81,9 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | Flag | Default / range | Effect & settings twin | Status |
 |---|---|---|---|
 | `--mtp` / `--no-mtp` | arch-dependent | Force native MTP / speculative head on or off (conflict if both given). On by default for Qwen4, DeepSeek-V4.1 (DSpark), Mistral 5 (native MTP), and Hy4.1-Flash (DFly2.1). Streamed packs that cannot serve their head refuse `--mtp`. Pins `<model>.mtp`. | keep |
-| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, Hy4.1-Flash `7`, DSv4.1 `dspark.block`). Must be `<= --mtp-max-depth`. | keep |
+| `--mtp-min-depth <n>` | `1` (`1..8`) | Minimum tokens drafted per MTP round. Loads refuse values above the arch cap (`mtpDepthCap`: Qwen4 `8`, Mistral 5 `7`, Hy4.1-Flash `7`, DSv4.1 `dspark.block`). Must be `<= --mtp-max-depth` and `<= --mtp-lookup-max-depth`. | keep |
 | `--mtp-max-depth <n>` | adaptive (`1..8`) | Maximum tokens drafted per MTP round (EV planner up to `8` on eligible M5 NAX, else `6`; `SUSHI_MTP_ADAPTIVE=0` caps at `3`). Subject to the same arch `mtpDepthCap`. | keep |
+| `--mtp-lookup-max-depth <n>` | follows `--mtp-max-depth` (`1..8`) | Maximum tokens drafted by a prompt-lookup copy round on autoregressive MTP (`qwen4`), independent of `--mtp-max-depth`. Strong copy matches (`suffix >= 32`) draft up to `min(mtpLookupDraftCap, n)`; weaker matches stay at `--mtp-max-depth`. Must be `>= --mtp-min-depth`. | keep |
 | `--max-mtp-ctx <n>` | `0` (no ceiling) | Disable MTP speculative decoding past `n` context tokens (inclusive; outranks request `enable_mtp: true`). | owner call |
 | `--no-mtp-lookup` | off (lookup on) | Disable prompt-lookup drafts inside MTP rounds. | cut |
 

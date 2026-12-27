@@ -507,6 +507,7 @@ test "flag value: LaunchFlag single source covers value flags, aliases, and key-
     try t.expect(isLaunchValueFlag("--cache-transfer-key-file"));
     try t.expect(isLaunchValueFlag("--ablation-profiles-dir"));
     try t.expect(isLaunchValueFlag("--ablation-key-file"));
+    try t.expect(isLaunchValueFlag("--mtp-lookup-max-depth"));
     try t.expect(isLaunchValueFlag("-p"));
     try t.expect(!isLaunchValueFlag("-h"));
     try t.expect(!isLaunchValueFlag("--loop"));

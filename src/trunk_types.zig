@@ -84,14 +84,6 @@ pub const CaptureLayers = struct {
     hc_mean: u32 = 0,
 };
 
-/// Host-side PLE gather source for a single-slot greedy MTP verify: the known
-/// `t1` plus the lazy draft token arrays, so the gather can start before every
-/// draft pass completes.
-pub const PleAhead = struct {
-    t1: u32,
-    drafts: []const mlx.mlx_array,
-};
-
 pub const ForwardCtx = struct {
     cache: *KVCache,
     moe_seq_offset: *usize,
@@ -118,7 +110,6 @@ pub const ForwardCtx = struct {
     batch_slots: ?[]const *ForwardCtx = null,
     batch_rope_offsets: ?mlx.mlx_array = null,
     lazy_ids: bool = false,
-    gather_ahead: ?PleAhead = null,
     enable_thinking: ?bool = null,
     prefilled: ?*PrefilledRow = null,
     /// What a macro prefill keeps per sub-batch (`RuntimeTraits.macro_prefill_captures`); null keeps nothing.

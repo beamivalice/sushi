@@ -483,15 +483,17 @@ pub fn tryParseLaunchArgs(
                 .no_mtp => out.mtp_override.apply(false),
                 .mtp => out.mtp_override.apply(true),
                 .mtp_min_depth, .mtp_max_depth, .mtp_lookup_max_depth => {
-                    const is_min = flag == .mtp_min_depth;
                     i += 1;
                     const text = args[i];
                     const n = depth_bounds.parseDepth(text, mtp_mod.MAX_DEPTH) catch {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "{s}: expected an integer in 1..{d}; got '{s}'", .{ arg, mtp_mod.MAX_DEPTH, text }) };
                     };
-                    if (flag == .mtp_lookup_max_depth) {
-                        depth_bounds.shared().active.lookup_max = n;
-                    } else if (is_min) depth_bounds.shared().active.min = n else depth_bounds.shared().active.max = n;
+                    switch (flag) {
+                        .mtp_min_depth => depth_bounds.shared().active.min = n,
+                        .mtp_max_depth => depth_bounds.shared().active.max = n,
+                        .mtp_lookup_max_depth => depth_bounds.shared().active.lookup_max = n,
+                        else => unreachable,
+                    }
                 },
                 .max_mtp_ctx => {
                     i += 1;
@@ -944,8 +946,9 @@ pub fn tryValidateAndFinalize(
         .kv_offload = parsed.kv_offload_flag,
         .kv_offload_dir = parsed.kv_offload_dir_flag,
     });
-    depth_bounds.validate(depth_bounds.shared().active) catch {
-        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.max }) };
+    depth_bounds.validate(depth_bounds.shared().active) catch |err| switch (err) {
+        error.MinAboveMax => return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.max }) },
+        error.MinAboveLookupMax => return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp-min-depth {d} is above --mtp-lookup-max-depth {d}", .{ depth_bounds.shared().active.min, depth_bounds.shared().active.lookup_max }) },
     };
     var margin_buf: [bills_machine.WIRED_MARGIN_REFUSAL_MAX]u8 = undefined;
     if (bills_machine.wiredMarginRefusal(&margin_buf, bills_machine.ceilingNow())) |why| {
@@ -1442,6 +1445,7 @@ test "launch flags: in-process parser refuses missing values (including key-file
         "--prefill-chunk-max",
         "--loop-depth",
         "--mtp-min-depth",
+        "--mtp-lookup-max-depth",
     };
     for (missing_flags) |flag| {
         try std.testing.expect(takesValue(flag));
@@ -1646,23 +1650,60 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
 
     const base_ctx = ValidationContext{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
 
-    // --mtp-lookup-max-depth parses into the lookup-only cap without touching MTP bounds.
+    // --mtp-lookup-max-depth parses into the lookup-only cap without touching MTP bounds and validates against --mtp-min-depth.
     {
         const saved_bounds = depth_bounds.shared().active;
-        defer depth_bounds.shared().active = saved_bounds;
+        const saved_lookup_disabled = generate_mod.shared().mtp_lookup_disabled;
+        defer {
+            depth_bounds.shared().active = saved_bounds;
+            generate_mod.shared().mtp_lookup_disabled = saved_lookup_disabled;
+        }
         depth_bounds.shared().active = .{};
-        switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7" }, 1)) {
+        var parsed = switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7" }, 1)) {
+            .ok => |p| p,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(u32, 2), depth_bounds.shared().active.max);
+        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
+        try std.testing.expectEqual(@as(u32, 1), depth_bounds.shared().active.min);
+        switch (tryValidateAndFinalize(a, io, &parsed, base_ctx)) {
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqual(@as(u32, 2), depth_bounds.shared().active.max);
-        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
-        try std.testing.expect(refusedParse: {
-            switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-lookup-max-depth", "0" }, 1)) {
-                .refused => break :refusedParse true,
-                else => break :refusedParse false,
+        for ([_][]const u8{ "0", "9", "-1", "abc" }) |bad| {
+            switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-lookup-max-depth", bad }, 1)) {
+                .refused => |d| try std.testing.expectEqual(ParseDiagnostic.Kind.bad_value, d.kind),
+                else => return error.TestUnexpectedResult,
             }
-        });
+        }
+        // --mtp-min-depth above --mtp-lookup-max-depth is refused at validation.
+        for ([_][]const []const u8{
+            &.{ "sushi", "--mtp-min-depth", "4", "--mtp-lookup-max-depth", "2" },
+            &.{ "sushi", "--mtp-min-depth", "4", "--mtp-max-depth", "6", "--mtp-lookup-max-depth", "2" },
+        }) |argv| {
+            depth_bounds.shared().active = .{};
+            var bad_p = switch (tryParseLaunchArgs(a, io, argv, 1)) {
+                .ok => |p| p,
+                else => return error.TestUnexpectedResult,
+            };
+            switch (tryValidateAndFinalize(a, io, &bad_p, base_ctx)) {
+                .refused => |d| try std.testing.expect(std.mem.indexOf(u8, d.message(), "--mtp-min-depth 4 is above --mtp-lookup-max-depth 2") != null),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        // Pinned neural depth with wider lookup cap and A/B --no-mtp-lookup override both validate cleanly.
+        depth_bounds.shared().active = .{};
+        generate_mod.shared().mtp_lookup_disabled = false;
+        var pinned_p = switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--mtp-min-depth", "2", "--mtp-max-depth", "2", "--mtp-lookup-max-depth", "7", "--no-mtp-lookup" }, 1)) {
+            .ok => |p| p,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(?u32, 2), depth_bounds.shared().active.pinned());
+        try std.testing.expectEqual(@as(u32, 7), depth_bounds.shared().active.lookup_max);
+        switch (tryValidateAndFinalize(a, io, &pinned_p, base_ctx)) {
+            .ok => {},
+            else => return error.TestUnexpectedResult,
+        }
     }
 
     // --mtp / --no-mtp conflicts in both orders.
