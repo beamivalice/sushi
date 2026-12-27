@@ -857,11 +857,23 @@ pub const PrefillJob = struct {
         const pack_end: ?usize = if (self.packed_row != null and self.ctx.prefilled != null) self.loop_end else null;
         // The macro chunk reads the splice offset the chunk starts at, and only a chunked vision prefill tracks it.
         if (self.has_vision) ctx.vision_splice_offset = self.vision_rows_consumed;
-        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and !self.mtp_active)
+        const macro_captures = arch_cooler.macroPrefillCaptures(xfm);
+        const step_chunk = if (pack_end == null and cap == 0 and (!self.has_vision or self.vision_chunked) and (!self.mtp_active or (macro_captures and self.mtp_start_pos <= self.pos)))
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
-        var end = if (pack_end) |pe| pe else if (self.arch_request) |req|
+        // A capturing group takes its interior restore points itself, so from a grid position it runs past them.
+        const spans_points = macroSpansPoints(
+            macro_captures,
+            step_chunk,
+            base_step,
+            self.arch_request != null,
+            self.want_ssm_cp,
+            self.ssm_cp_stride,
+            self.cp_grid,
+            self.pos + self.ssm_cp_offset,
+        );
+        var end = if (pack_end) |pe| pe else if (spans_points) @min(self.pos + step_chunk, self.loop_end) else if (self.arch_request) |req|
             prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
                 prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
@@ -917,6 +929,15 @@ pub const PrefillJob = struct {
         ctx.skip_lm_head = true;
         defer ctx.skip_lm_head = false;
         const chunk_mtp = self.mtp_active and end > self.mtp_start_pos;
+        var macro: trunk.MacroCapture = .{
+            .allocator = allocator,
+            .want_hidden = chunk_mtp,
+            .point_grid = if (self.want_ssm_cp) self.cp_grid else 0,
+            .base = self.pos + self.ssm_cp_offset,
+        };
+        defer macro.deinit();
+        ctx.macro_capture = if (use_macro_host and macro_captures) &macro else null;
+        defer ctx.macro_capture = null;
         const chunk_logits = if (use_macro_host)
             (try arch_cooler.forwardMacroPrefillIds(xfm, ctx, self.ids_i32[self.pos..end])) orelse unreachable
         else if (chunk_mtp) blk: {
@@ -953,6 +974,16 @@ pub const PrefillJob = struct {
                 .delta = positions.delta,
                 .base = self.mtp_position_base,
             } else null;
+            var at = self.pos;
+            for (macro.hidden.items) |hid| {
+                const rows: usize = @intCast(mlx.getShape(hid)[1]);
+                try options.mtp.?.appendHistory(xfm, &self.mtp_cache.?, self.prompt_ids[at + 1 ..][0..rows], hid, @intCast(self.mtp_cache.?.step()), mtp_mrope_ctx, allocator);
+                at += rows;
+                if (at < end and macro.point_grid > 0 and (at + self.ssm_cp_offset) % macro.point_grid == 0) {
+                    self.mtp_cache.?.activate();
+                    arch_state.markHeadCheckpointLogged(xfm, at + self.ssm_cp_offset -| self.mtp_position_base);
+                }
+            }
             var sliced_hidden = mlx.mlx_array_new();
             defer if (sliced_hidden.ctx != null) {
                 _ = mlx.mlx_array_free(sliced_hidden);
@@ -965,7 +996,7 @@ pub const PrefillJob = struct {
                 try mlx.check(mlx.mlx_slice(&sliced_hidden, chunk_hidden_all, &s0, 3, &s1, 3, &st, 3, xfm.s));
                 break :blk sliced_hidden;
             } else chunk_hidden_all;
-            try options.mtp.?.appendHistory(
+            if (!use_macro_host) try options.mtp.?.appendHistory(
                 xfm,
                 &self.mtp_cache.?,
                 self.prompt_ids[self.pos + skip + 1 .. end + 1],
@@ -1006,6 +1037,9 @@ pub const PrefillJob = struct {
             // A chunk that left nothing to materialize asks for no eval.
             if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
         }
+        // Release macro sub-chunk hidden views right after eval so their ~400 MB ring buffers return to the pool
+        // BEFORE inter-chunk/final pool trim runs below (rather than stranding past `forwardChunk` return).
+        macro.clearHidden();
         if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) {
             if (xfm.config.static_ledger == null and mlx.engine.isStream(xfm.outStream())) {
                 // Keep a bounded warm free pool across active off-ledger prefill/decode
@@ -1042,6 +1076,16 @@ pub const PrefillJob = struct {
         // the thread: Metal returns zeros before it aborts, so a later read let the
         // write-through index garbage and a co-tenant decode eat the latch.
         try mlx.checkError();
+
+        while (macro.points.items.len > 0) {
+            try self.ssm_checkpoints.ensureUnusedCapacity(allocator, 1);
+            self.ssm_checkpoints.appendAssumeCapacity(macro.points.orderedRemove(0));
+            self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
+            const freed = prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
+            if (freed and mlx.engine.isStream(xfm.outStream())) {
+                if (xfm.config.static_ledger == null) mlx.engine.trimFreeAbove(mlx.engine.offledgerPoolKeepBytes()) else mlx.engine.trim();
+            }
+        }
 
         // Phase 1: snapshot SSM state at stride-aligned boundaries.
         // We snapshot AFTER the eval above so the underlying buffers
@@ -1918,4 +1962,37 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(!text_vc.vision_chunked);
     try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
     try testing.expect(text_vc.adapt_chunked);
+}
+
+/// Whether a capturing macro prefill group may run past interior checkpoint boundaries (capturing them itself).
+fn macroSpansPoints(
+    macro_captures: bool,
+    step_chunk: usize,
+    base_step: usize,
+    has_arch_request: bool,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    cp_grid: usize,
+    abs_pos: usize,
+) bool {
+    if (!macro_captures or step_chunk <= base_step or has_arch_request or base_step == 0) return false;
+    if (!want_ssm_cp) return true;
+    return ssm_cp_stride > 0 and ssm_cp_stride % base_step == 0 and
+        (cp_grid == 0 or cp_grid % base_step == 0) and
+        abs_pos % base_step == 0;
+}
+
+test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and arch_request" {
+    // Non-capturing or non-widened paths never span points.
+    try testing.expect(!macroSpansPoints(false, 8192, 2048, false, true, 2048, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 2048, 2048, false, true, 2048, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 0));
+    // Without SSM checkpointing, capturing macro spans cleanly.
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, false, 0, 0, 137));
+    // Aligned stride, cp_grid, and abs_pos allow spanning; misaligned cp_grid, zero stride, or off-grid pos decline.
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 4096));
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 4096, 4096, 2048));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 0, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 3072, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 1000));
 }

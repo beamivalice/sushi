@@ -1167,6 +1167,53 @@ const DryWarmSession = struct {
             }
         }.exec);
     }
+
+    fn warmMacroOps(self: *DryWarmSession) !void {
+        const passes = try self.run_stage.runDriven(self.xfm, struct {
+            fn f(xfm: *Trunk, stage: *plan.DryStage, driver: *plan.Driver) !void {
+                try stage.recordOne(driver, .zeros, xfm, struct {
+                    fn exec(tr: *Trunk) !void {
+                        const s = tr.s;
+                        const fixed_ring = plan_host.fixed_ring;
+                        const mlx_pages = @import("../tensor_pages.zig");
+                        const chains = @import("../tensor/chains.zig");
+                        var i32_buf: ?Arr = (try mlx_pages.ringBuffer(&.{ 4, 1 }, .int32, s)).array;
+                        defer fixed_ring.freeOne(&i32_buf);
+                        var z_i32 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(z_i32);
+                        try mlx.check(mlx.mlx_zeros(&z_i32, &[_]c_int{ 1, 2, 2 }, 3, .int32, s));
+                        const kept_i32 = try fixed_ring.storeFixed(&i32_buf, z_i32, 4, s);
+                        defer _ = mlx.mlx_array_free(kept_i32);
+
+                        var bf_buf: ?Arr = (try mlx_pages.ringBuffer(&.{ 4, 1 }, .bfloat16, s)).array;
+                        defer fixed_ring.freeOne(&bf_buf);
+                        var z_bf = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(z_bf);
+                        try mlx.check(mlx.mlx_zeros(&z_bf, &[_]c_int{ 1, 2, 2 }, 3, .bfloat16, s));
+                        const kept_bf = try fixed_ring.storeFixed(&bf_buf, z_bf, 4, s);
+                        defer _ = mlx.mlx_array_free(kept_bf);
+
+                        for ([_]c_int{ 2, 1 }) |rows| {
+                            var a = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(a);
+                            var b = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(b);
+                            var c = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(c);
+                            try mlx.check(mlx.mlx_zeros(&a, &[_]c_int{ 1, rows, 4, 4 }, 4, .bfloat16, s));
+                            try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{ 1, rows, 1, 4 }, 4, .bfloat16, s));
+                            try mlx.check(mlx.mlx_zeros(&c, &[_]c_int{ 1, rows, 4, 1 }, 4, .bfloat16, s));
+                            if (try mlx.engine.fusedChain(chains.multiply_add, s, &.{ a, b, c })) |next| {
+                                _ = mlx.mlx_array_free(next);
+                            }
+                        }
+                    }
+                }.exec);
+            }
+        }.f);
+        self.probes_ran += 1;
+        self.passes_ran += passes;
+    }
 };
 
 fn dryWarmEligible(xfm: *Trunk) ?*Plans {
@@ -1853,6 +1900,12 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             }
         }
     }
+
+    // 6. Streamed STQ grouped prefill (`qwen4_macro.zig`) stores i32 router picks into fixed rings
+    //    (`sushi_ops_copy_into_i32`) and writes post-MoE streams via standalone `hcWrite` (`multiply_add`).
+    if (xfm.expert_stream) |eng| if (!eng.plan.resident and cfg.expert_layout == .trellis_k4) {
+        try session.warmMacroOps();
+    };
 
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[qwen4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelineCount() - made0, session.probes_ran, session.passes_ran, ms });
