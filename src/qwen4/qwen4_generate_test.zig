@@ -2213,15 +2213,16 @@ test "qwen4 macro: a grouped prefill leaves the hidden, state and restore points
     defer turn.end();
     try testing.expect(!xfm.expert_stream.?.plan.resident);
 
-    const width: usize = @intCast(qwen4_state.ofConst(xfm).plans.?.region_rows);
+    const plans = qwen4_state.ofConst(xfm).plans.?;
+    const width: usize = @intCast(plans.region_rows);
     const n = 2 * width + width / 2 + 3;
     const ids = try a.alloc(i32, n);
     defer a.free(ids);
     for (ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % 50000);
 
-    const solo = try support.Qwen4TestSlot.init(a, ld.config.num_hidden_layers);
+    const solo = try support.Qwen4TestSlot.initWith(a, ld.config.num_hidden_layers, plans.kv);
     defer solo.deinit(a);
-    const grouped = try support.Qwen4TestSlot.init(a, ld.config.num_hidden_layers);
+    const grouped = try support.Qwen4TestSlot.initWith(a, ld.config.num_hidden_layers, plans.kv);
     defer grouped.deinit(a);
     try testing.expectEqual(4 * width, qwen4_forward_call.macroPrefillChunkMax(xfm, &grouped.ctx, width));
 

@@ -863,8 +863,16 @@ pub const PrefillJob = struct {
         else
             base_step;
         // A capturing group takes its interior restore points itself, so from a grid position it runs past them.
-        const spans_points = macro_captures and step_chunk > base_step and
-            (!self.want_ssm_cp or (self.ssm_cp_stride % base_step == 0 and (self.pos + self.ssm_cp_offset) % base_step == 0));
+        const spans_points = macroSpansPoints(
+            macro_captures,
+            step_chunk,
+            base_step,
+            self.arch_request != null,
+            self.want_ssm_cp,
+            self.ssm_cp_stride,
+            self.cp_grid,
+            self.pos + self.ssm_cp_offset,
+        );
         var end = if (pack_end) |pe| pe else if (spans_points) @min(self.pos + step_chunk, self.loop_end) else if (self.arch_request) |req|
             prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
                 prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
@@ -1029,6 +1037,9 @@ pub const PrefillJob = struct {
             // A chunk that left nothing to materialize asks for no eval.
             if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
         }
+        // Release macro sub-chunk hidden views right after eval so their ~400 MB ring buffers return to the pool
+        // BEFORE inter-chunk/final pool trim runs below (rather than stranding past `forwardChunk` return).
+        macro.clearHidden();
         if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) {
             if (xfm.config.static_ledger == null and mlx.engine.isStream(xfm.outStream())) {
                 // Keep a bounded warm free pool across active off-ledger prefill/decode
@@ -1951,4 +1962,37 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(!text_vc.vision_chunked);
     try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
     try testing.expect(text_vc.adapt_chunked);
+}
+
+/// Whether a capturing macro prefill group may run past interior checkpoint boundaries (capturing them itself).
+fn macroSpansPoints(
+    macro_captures: bool,
+    step_chunk: usize,
+    base_step: usize,
+    has_arch_request: bool,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    cp_grid: usize,
+    abs_pos: usize,
+) bool {
+    if (!macro_captures or step_chunk <= base_step or has_arch_request or base_step == 0) return false;
+    if (!want_ssm_cp) return true;
+    return ssm_cp_stride > 0 and ssm_cp_stride % base_step == 0 and
+        (cp_grid == 0 or cp_grid % base_step == 0) and
+        abs_pos % base_step == 0;
+}
+
+test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and arch_request" {
+    // Non-capturing or non-widened paths never span points.
+    try testing.expect(!macroSpansPoints(false, 8192, 2048, false, true, 2048, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 2048, 2048, false, true, 2048, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, true, true, 2048, 2048, 0));
+    // Without SSM checkpointing, capturing macro spans cleanly.
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, false, 0, 0, 137));
+    // Aligned stride, cp_grid, and abs_pos allow spanning; misaligned cp_grid, zero stride, or off-grid pos decline.
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 4096));
+    try testing.expect(macroSpansPoints(true, 8192, 2048, false, true, 4096, 4096, 2048));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 0, 2048, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 3072, 0));
+    try testing.expect(!macroSpansPoints(true, 8192, 2048, false, true, 2048, 2048, 1000));
 }

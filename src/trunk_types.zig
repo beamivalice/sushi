@@ -127,8 +127,13 @@ pub const MacroCapture = struct {
     base: usize,
     points: std.ArrayList(ssm_cache.SSMCheckpoint) = .empty,
 
-    pub fn deinit(self: *MacroCapture) void {
+    pub fn clearHidden(self: *MacroCapture) void {
         for (self.hidden.items) |a| _ = mlx.mlx_array_free(a);
+        self.hidden.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *MacroCapture) void {
+        self.clearHidden();
         self.hidden.deinit(self.allocator);
         for (self.points.items) |*p| p.deinit(self.allocator);
         self.points.deinit(self.allocator);
