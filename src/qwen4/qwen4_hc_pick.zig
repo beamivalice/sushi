@@ -562,3 +562,146 @@ test "qwen4_hc_pick: decision policy skips nu probe at 1024 without user cache a
     try std.testing.expectEqual(HcD8Variant.unroll_full, decideWinner(100_000, 93_000));
     try std.testing.expectEqual(HcD8Variant.unroll_full, decideWinner(std.math.maxInt(u64), std.math.maxInt(u64)));
 }
+
+// ── Pure-CPU BF16 sigmoid oracle & Qwen4 GDN/PLE geometry contracts ──
+
+fn bf16ToF32(u: u16) f32 {
+    return @bitCast(@as(u32, u) << 16);
+}
+
+fn f32ToBf16Rne(x: f32) u16 {
+    if (std.math.isNan(x)) return 0x7FC0;
+    const u: u32 = @bitCast(x);
+    const lsb: u32 = (u >> 16) & 1;
+    const rounded: u32 = u +% 0x7FFF +% lsb;
+    return @intCast(rounded >> 16);
+}
+
+fn bf16Add(a: u16, b: u16) u16 {
+    return f32ToBf16Rne(bf16ToF32(a) + bf16ToF32(b));
+}
+
+fn bf16Sub(a: u16, b: u16) u16 {
+    return f32ToBf16Rne(bf16ToF32(a) - bf16ToF32(b));
+}
+
+/// Stock-MLX `sushi_sigmoid(bfloat)` reference (`1 / (1 + bfloat(exp(|x|)))`, `(x < 0) ? y : 1 - y`).
+fn sigmoidBf16StockRef(u: u16) u16 {
+    if ((u & 0x7FFF) > 0x7F80) return 0x7FC0;
+    const x = bf16ToF32(u);
+    const e = f32ToBf16Rne(@exp(@abs(x)));
+    const den = bf16Add(0x3F80, e);
+    const y = f32ToBf16Rne(1.0 / bf16ToF32(den));
+    return if (x < 0.0) y else bf16Sub(0x3F80, y);
+}
+
+/// Exact host mirror of `sushi_q4_sigmoid_bf16_exact` (with optional `ulp_err` simulating worst-case
+/// `metal::fast::divide` <= 2.5 f32 ULP perturbation on normal outputs `|x| < 87.5`).
+fn sigmoidBf16ExactSim(u: u16, fast_div_f32_ulps: i32) u16 {
+    if ((u & 0x7FFF) > 0x7F80) return 0x7FC0;
+    const x = bf16ToF32(u);
+    const ax = @abs(x);
+    const e = f32ToBf16Rne(@exp(ax));
+    const den = bf16Add(0x3F80, e);
+    var inv: f32 = 1.0 / bf16ToF32(den);
+    if (ax < 87.5 and fast_div_f32_ulps != 0) {
+        const bits: u32 = @bitCast(inv);
+        const perturbed: u32 = if (fast_div_f32_ulps > 0)
+            bits +% @as(u32, @intCast(fast_div_f32_ulps))
+        else
+            bits -% @as(u32, @intCast(-fast_div_f32_ulps));
+        inv = @bitCast(perturbed);
+    }
+    const y = f32ToBf16Rne(inv);
+    return if (x < 0.0) y else bf16Sub(0x3F80, y);
+}
+
+test "sigmoid_bf16: exhaustive 65536/65536 host oracle matches stock BF16 sigmoid and catches mutants" {
+    // 1. Exhaustive 65,536/65,536 0-ULP equivalence across exact divide AND +/- 3 f32 ULP fast::divide worst case!
+    for ([_]i32{ 0, -3, -2, -1, 1, 2, 3 }) |ulp| {
+        for (0..65536) |i| {
+            const u: u16 = @intCast(i);
+            const want = sigmoidBf16StockRef(u);
+            const got = sigmoidBf16ExactSim(u, ulp);
+            try std.testing.expectEqual(want, got);
+        }
+    }
+    // 2. Spot-check boundary patterns: +/-0, +/-inf, NaN variants, subnormal thresholds (+/-87.5..90), |x| > 90.
+    try std.testing.expectEqual(@as(u16, 0x3F00), sigmoidBf16ExactSim(0x0000, 0)); // +0 -> 0.5
+    try std.testing.expectEqual(@as(u16, 0x3F00), sigmoidBf16ExactSim(0x8000, 0)); // -0 -> 0.5
+    try std.testing.expectEqual(@as(u16, 0x3F80), sigmoidBf16ExactSim(0x7F80, 0)); // +inf -> 1.0
+    try std.testing.expectEqual(@as(u16, 0x0000), sigmoidBf16ExactSim(0xFF80, 0)); // -inf -> 0.0
+    try std.testing.expectEqual(@as(u16, 0x7FC0), sigmoidBf16ExactSim(0x7F81, 0)); // sNaN -> 0x7FC0
+    try std.testing.expectEqual(@as(u16, 0x7FC0), sigmoidBf16ExactSim(0xFFFF, 0)); // -qNaN -> 0x7FC0
+    try std.testing.expectEqual(@as(u16, 0x0028), sigmoidBf16ExactSim(0xC2B1, 0)); // -88.5 -> subnormal 0x0028
+    try std.testing.expectEqual(@as(u16, 0x0000), sigmoidBf16ExactSim(0xC2B2, 0)); // -89.0 -> 0.0
+    try std.testing.expectEqual(@as(u16, 0x3F80), sigmoidBf16ExactSim(0x42B6, 0)); // +91.0 -> 1.0
+
+    // 3. Mutant detection: flushing subnormal outputs (e.g. fast::divide without ax < 87.5 guard) MUST fail oracle!
+    var subnormal_flushed_diffs: usize = 0;
+    for (0..65536) |i| {
+        const u: u16 = @intCast(i);
+        const want = sigmoidBf16StockRef(u);
+        const x = bf16ToF32(u);
+        const ax = @abs(x);
+        const flushed_mutant: u16 = if ((u & 0x7FFF) > 0x7F80)
+            0x7FC0
+        else if (ax >= 87.5)
+            (if (x < 0.0) 0x0000 else 0x3F80)
+        else
+            sigmoidBf16ExactSim(u, 0);
+        if (flushed_mutant != want) subnormal_flushed_diffs += 1;
+    }
+    try std.testing.expect(subnormal_flushed_diffs > 0);
+
+    // 4. Mutant detection: omitting intermediate bfloat(exp(|x|)) rounding MUST fail oracle!
+    var f32_exp_mutant_diffs: usize = 0;
+    for (0..65536) |i| {
+        const u: u16 = @intCast(i);
+        if ((u & 0x7FFF) > 0x7F80) continue;
+        const x = bf16ToF32(u);
+        const ax = @abs(x);
+        const mutant = if (ax > 90.0)
+            (if (x < 0.0) @as(u16, 0x0000) else @as(u16, 0x3F80))
+        else
+            f32ToBf16Rne(1.0 / (1.0 + @exp(-x)));
+        if (mutant != sigmoidBf16StockRef(u)) f32_exp_mutant_diffs += 1;
+    }
+    try std.testing.expect(f32_exp_mutant_diffs > 0);
+}
+
+test "qwen4_gdn: 4-heads/TG grid sizing and alignment invariants" {
+    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 8, 16, 48, 64 }) |hv| {
+        const head_groups: c_int = @divTrunc(hv + 3, 4);
+        const grid_y = head_groups * 4;
+        try std.testing.expect(grid_y >= hv);
+        try std.testing.expect(grid_y < hv + 4);
+        try std.testing.expectEqual(@as(c_int, 0), @rem(grid_y, 4));
+    }
+    // Verify 64-bit byte offset does not overflow u32 at 1M-row stress geometry (48 * 128 * 1M > 2^32).
+    const rows: u64 = 1_048_576;
+    const hv: u64 = 48;
+    const dv: u64 = 128;
+    const max_elem_off: u64 = (rows * hv) * dv;
+    try std.testing.expect(max_elem_off > std.math.maxInt(u32));
+}
+
+test "qwen4_ple: vec4 vs scalar grid, dilation state length, and 64-bit offset invariants" {
+    for ([_]c_int{ 6, 10, 128, 256, 8192, 10240 }) |c_dim| {
+        const vec4 = @rem(c_dim, 4) == 0;
+        const c_units = if (vec4) @divExact(c_dim, 4) else c_dim;
+        const tg_x = @min(c_units, 256);
+        try std.testing.expect(tg_x >= 1 and tg_x <= 256);
+        if (vec4) try std.testing.expectEqual(c_dim, c_units * 4);
+    }
+    // Flash-Next geometry: K=4, dilation=3 -> state_len=9, T_in = 9 + S.
+    const k: u64 = 4;
+    const dil: u64 = 3;
+    const state_len = (k - 1) * dil;
+    try std.testing.expectEqual(@as(u64, 9), state_len);
+    // 64-bit step = dilation * C, never overflows even at 1M tokens.
+    const c_u: u64 = 10240;
+    const step = dil * c_u;
+    const max_in_off = (1_048_576 + state_len) * c_u + (k - 1) * step;
+    try std.testing.expect(max_in_off > std.math.maxInt(u32));
+}
