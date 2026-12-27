@@ -126,6 +126,10 @@ pub const MacroCapture = struct {
     point_grid: usize,
     /// Absolute position of the group's first row.
     base: usize,
+    /// True when the caller immediately persists `points` via an SSD write-through hook (which releases
+    /// zero-copy row views before the next forward); false means RAM-only, so restore-point models must
+    /// release row views immediately to keep growable row stores sole under D97 arenas.
+    to_ssd: bool = false,
     points: std.ArrayList(ssm_cache.SSMCheckpoint) = .empty,
 
     pub fn clearHidden(self: *MacroCapture) void {

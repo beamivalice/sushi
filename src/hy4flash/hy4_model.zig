@@ -1506,6 +1506,49 @@ pub const Model = struct {
         return true;
     }
 
+    /// Live Engram host RAM (`RowCache` + packed resident `ScaleBuf`) for static-ledger headroom reconciliation.
+    pub fn liveEngramHostBytes(self: *const Model) u64 {
+        var total: u64 = 0;
+        for (self.engram_store) |*e| {
+            if (e.disk) |*d| {
+                if (d.cache) |cache| {
+                    total +|= engram_mod.RowCache.bytesFor(cache.keys.len, cache.wl, cache.sl);
+                }
+                total +|= d.residentScaleBytes();
+            }
+        }
+        return total;
+    }
+
+    /// Adopts a carried multi-span layer-major Engram prefetch matching `(at, pf_ids, eff_span)`, or drops
+    /// any stale carried prefetch and launches a fresh priority layer-major prefetch across all `K` chunks.
+    pub fn adoptOrStartEngramPrefetchMacro(
+        self: *Model,
+        at: usize,
+        pf_ids: []const u32,
+        total: usize,
+        span: usize,
+    ) ?*engram_mod.Prefetch {
+        if (total == 0 or span == 0 or api.engine.dryOn() or plan.current().mode != .off) return null;
+        if (self.tap != null or self.tp_shard != null or tp_mod.on()) {
+            self.dropAhead();
+            return null;
+        }
+        const eff_span = @min(total, span);
+        if (self.engram_ahead) |pf| if (!pf.isSharded() and pf.matchesSpan(at, pf_ids, eff_span)) {
+            self.engram_ahead = null;
+            self.engram_ahead_used += 1;
+            return pf;
+        };
+        self.dropAhead();
+        var tables_buf: [16]*const engram_mod.Table = undefined;
+        const mods = self.collectDiskEngramTables(&tables_buf) orelse return null;
+        const cols = self.hash.?.cols();
+        if (allEngramCached(tables_buf[0..mods], pf_ids, total, cols)) return null;
+        const spec = [_]engram_mod.Prefetch.Spec{.{ .at = at, .len = total, .ids = pf_ids }};
+        return engram_mod.Prefetch.startLayerMajor(self.engram_pool, self.gpa, tables_buf[0..mods], &spec, cols, eff_span, true) catch null;
+    }
+
     pub fn startEngramPrefetch(self: *Model, pf_ids: []const u32, total: usize) ?*engram_mod.Prefetch {
         return self.startEngramPrefetchAt(0, pf_ids, total);
     }
@@ -1712,7 +1755,7 @@ pub const Model = struct {
         return self.engramRowsAfterWithPf(self.gpa, history, ids, null);
     }
 
-    fn engramRowsAfterWithPf(self: *Model, temp: std.mem.Allocator, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
+    pub fn engramRowsAfterWithPf(self: *Model, temp: std.mem.Allocator, history: []const u32, ids: []const u32, pf_ids_out: ?*?[]u32) !?EngramRows {
         const hash = self.hash orelse return null;
         const env = self.kvEnv();
         const cols = hash.cols();
@@ -2804,6 +2847,7 @@ pub const Model = struct {
             const y_f32 = try o.zeros(&.{ 1, d }, .float32);
             const y_bf16 = try o.zeros(&.{ 1, d }, .bfloat16);
             _ = try fwd.mixNorm(&o, h, L.mix_attn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.input_norm);
+            _ = try fwd.expand(&o, h, post, y_f32);
             _ = try fwd.expandWhole(&o, h, post, y_f32, .normed, L.attn, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             _ = try fwd.expandNormMixNorm(&o, h, post, y_bf16, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);
             _ = try fwd.expandNormMixNorm(&o, h, post, y_f32, L.attn.post_norm, L.geometry.eps, L.mix_ffn, hc, c.hc_magnitude, c.hc_eps, c.eps, L.post_norm);

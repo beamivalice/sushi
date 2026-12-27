@@ -888,10 +888,28 @@ pub const PrefillJob = struct {
             end = macro_math.clampMacroTail(self.pos, end, base_step, min_tail);
         }
         const use_macro_host = step_chunk > base_step and (end - self.pos) > base_step;
-        // The next chunk's token ids are also what PLE prefill warming reads ahead of this chunk's eval.
+        // The next chunk's token ids are also what PLE/Engram prefill warming reads ahead of this chunk's eval.
+        // When the next group also spans checkpoint boundaries, compute the same spanned + tail-clamped end
+        // so cross-group layer-major Engram prefetch matches the next macro group's exact length.
         const ahead_step = if (use_macro_host) step_chunk else base_step;
         const ahead_end = if (end < self.loop_end)
-            prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+            nextMacroAheadEnd(
+                xfm.config.static_prefill_chunk != 0,
+                use_macro_host,
+                macro_captures,
+                end,
+                self.loop_end,
+                ahead_step,
+                base_step,
+                self.arch_request != null,
+                self.want_ssm_cp,
+                self.ssm_cp_stride,
+                self.cp_grid,
+                self.ssm_cp_offset,
+                self.width_is_adaptive,
+                if (xfm.config.has_sliding_window) @as(usize, xfm.config.sliding_window) else 0,
+                exl3.kernels.DECODE_ROWS_MAX,
+            )
         else
             self.prompt_ids.len;
         ctx.ahead_ids = self.ids_i32[end..ahead_end];
@@ -938,6 +956,7 @@ pub const PrefillJob = struct {
             .want_hidden = chunk_mtp,
             .point_grid = if (self.want_ssm_cp) self.cp_grid else 0,
             .base = self.pos + self.ssm_cp_offset,
+            .to_ssd = options.write_through_hook != null,
         };
         defer macro.deinit();
         ctx.macro_capture = if (use_macro_host and macro_captures) &macro else null;
@@ -1980,6 +1999,43 @@ fn macroSpansPoints(
     abs_pos: usize,
 ) bool {
     return macro_math.macroSpansPoints(macro_captures, step_chunk, base_step, has_arch_request, want_ssm_cp, ssm_cp_stride, cp_grid, abs_pos);
+}
+
+fn nextMacroAheadEnd(
+    static_prefill: bool,
+    use_macro_host: bool,
+    macro_captures: bool,
+    end: usize,
+    loop_end: usize,
+    ahead_step: usize,
+    base_step: usize,
+    has_arch_request: bool,
+    want_ssm_cp: bool,
+    ssm_cp_stride: usize,
+    cp_grid: usize,
+    ssm_cp_offset: usize,
+    width_is_adaptive: bool,
+    sliding_window: usize,
+    decode_rows_max: usize,
+) usize {
+    if (use_macro_host and macroSpansPoints(macro_captures, ahead_step, base_step, has_arch_request, want_ssm_cp, ssm_cp_stride, cp_grid, end + ssm_cp_offset)) {
+        var next_end = @min(end + ahead_step, loop_end);
+        if (next_end - end > base_step) {
+            next_end = macro_math.clampMacroTail(end, next_end, base_step, macro_math.minTailRows(sliding_window, decode_rows_max));
+        }
+        return next_end;
+    }
+    return prefill_plan.chunkEndFor(static_prefill, end, loop_end, ahead_step, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive);
+}
+
+test "prefill_job: nextMacroAheadEnd matches next spanned macro group across checkpoint grid" {
+    // Hy4.1-Flash 32K+ prefill: base_step=4096, step_chunk=16384, ssm_cp_stride=4096, cp_grid=8192.
+    // Next macro group starting at 16384 spans to 32768 (not clamped to checkpoint boundary 20480!).
+    try testing.expectEqual(@as(usize, 32768), nextMacroAheadEnd(true, true, true, 16384, 40000, 16384, 4096, false, true, 4096, 8192, 0, false, 512, 16));
+    // Trailing tiny tail <= min_tail (512) clamps to exact multiple of base_step (16384 + 8192 = 24576).
+    try testing.expectEqual(@as(usize, 24576), nextMacroAheadEnd(true, true, true, 16384, 24576 + 200, 16384, 4096, false, true, 4096, 8192, 0, false, 512, 16));
+    // Non-macro chunk still clamps to ssm_cp_stride via chunkEndFor.
+    try testing.expectEqual(@as(usize, 20480), nextMacroAheadEnd(true, false, true, 16384, 40000, 4096, 4096, false, true, 4096, 8192, 0, false, 512, 16));
 }
 
 test "prefill_job: macroSpansPoints gates interior capture on grid alignment, stride, and macro_captures" {

@@ -760,6 +760,32 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?api.Arr {
     return planHost().forwardIds(xfm, ids);
 }
 
+pub fn macroPrefillChunkMax(xfm: Model, ctx: *const trunk.ForwardCtx, base_step: usize) usize {
+    return @import("hy4_macro.zig").chunkMaxFor(xfm, ctx, base_step);
+}
+
+pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i32) !api.Arr {
+    const st = hy4_state.of(xfm);
+    const m = st.model orelse return error.Hy4ModelMissing;
+    const scope = m.enterForward(hy4_state.requestOf(ctx));
+    defer scope.endForward();
+    const r = m.req();
+    if (ctx.cache.step == 0) {
+        hy4_state.dropVerifyReq(m, r, false);
+        try HostSpec.resetColdRequest(m, r, ctx.cache.config);
+    }
+    if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
+    const reserve_goal: usize = if (ctx.cache.end_tokens > 0)
+        @max(ctx.cache.end_tokens, r.pos + ids.len)
+    else if (m.plans != null and r.pos + ids.len > r.reach)
+        @max(r.reach, r.pos + ids.len)
+    else
+        0;
+    if (reserve_goal > 0) try m.reserveFor(reserve_goal);
+    try @import("hy4_macro.zig").forward(xfm, ctx, ids);
+    return api.none;
+}
+
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: api.Arr) !api.Arr {
     if (ctx.vision_embeddings != null and tp_mod.on()) {
         @import("../log.zig").err("hy_v4_flash: multimodal vision splice is not yet supported under TP2\n", .{});
@@ -895,6 +921,9 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .sample_end = sampleEnd,
     .sample_fail = sampleFail,
     .forward_ids = forwardIds,
+    .macro_prefill_chunk_max = macroPrefillChunkMax,
+    .forward_macro_prefill_ids = forwardMacroPrefillIds,
+    .macro_prefill_captures = true,
     .serve_load_lines = flags.serve.loadLines,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,

@@ -85,6 +85,78 @@ pub fn ffnBatched(
         api.streamIsGpu(s);
 }
 
+/// Phase-A router (+ optional `expertLatent`) split for layer-major streamed STQ macro prefill (`hy4_macro.zig`):
+/// computes contiguous `[T, top_k]` uint32 global expert picks, float32 routing weights, and optionally
+/// `expertLatent(x)` matching wide `moeStqStreamed` bit-for-bit. Caller frees via `MoeFrontSplit.deinit()`.
+pub fn moeFrontSplit(ctx: MoeCtx, l: usize, x: Arr, want_lat: bool) !types.MoeFrontSplit {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    if (ctx.layers[l].ffn != .moe) return error.Hy4ExpertLayout;
+    const m = ctx.layers[l].ffn.moe;
+    const g = moeGeometry(ctx.config);
+    var o: Ops = .{ .s = ctx.s };
+    defer o.deinit();
+    const r = try fwd.route(&o, x, m.router, g.top_k, g.scale);
+    const picks_c = if (api.dtype(r.picks) == .uint32) try o.contiguous(r.picks) else try o.contiguous(try o.cast(r.picks, .uint32));
+    const weights_c = try o.contiguous(r.weights);
+    const lat_c: ?Arr = if (want_lat) try o.contiguous(try fwd.expertLatent(&o, x, m.lat_down, null)) else null;
+    const picks = try o.result(picks_c);
+    errdefer api.free(picks);
+    const weights = try o.result(weights_c);
+    errdefer api.free(weights);
+    const lat = if (lat_c) |lc| try o.result(lc) else api.none;
+    return .{ .picks = picks, .weights = weights, .lat = lat };
+}
+
+/// One wave's routed STQ contribution for wave-major macro prefill (`hy4_macro.zig`):
+/// multiplies `weights` by `mask` when `mask.ctx != null`, then executes `hy4_stq.routedAsWith`
+/// into FP32 `[T, moe_inter]` matching wide `moeStqStreamed`'s in-cache `planStqBatches` branch.
+pub fn moeWavePart(ctx: MoeCtx, l: usize, lat: Arr, slots: Arr, weights: Arr, mask: Arr, rb: *const trellis.Ragged) !Arr {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    if (ctx.layers[l].ffn != .moe) return error.Hy4ExpertLayout;
+    const g = moeGeometry(ctx.config);
+    const dec = ctx.quant.expert orelse return error.Hy4ExpertLayout;
+    var o: Ops = .{ .s = ctx.s };
+    defer o.deinit();
+    const eff_w = if (mask.ctx != null) try o.binary(.mul, weights, mask) else weights;
+    return hy4_stq.routedAsWith(o.s, dec, g.swiglu_limit, rb, lat, slots, eff_w, .float32, ctx.routed_nax);
+}
+
+/// Phase-B shared expert + `moeFinishWithShared` completion for wave-major macro prefill (`hy4_macro.zig`):
+/// consumes accumulated routed FP32 `[T, moe_inter]` and returns contiguous `[T, dim]` FFN output.
+pub fn moeWaveFinish(ctx: MoeCtx, l: usize, x: Arr, acc: Arr) !Arr {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    if (ctx.layers[l].ffn != .moe) return error.Hy4ExpertLayout;
+    const m = ctx.layers[l].ffn.moe;
+    const g = moeGeometry(ctx.config);
+    var o: Ops = .{ .s = ctx.s };
+    defer o.deinit();
+    const shared = try fwd.moeShared(&o, x, m, null);
+    const y = try o.contiguous(try fwd.moeFinishWithShared(&o, x, m, g, acc, shared, null));
+    return o.result(y);
+}
+
+/// Phase-B routed + shared MoE completion for layer-major streamed STQ macro prefill (`hy4_macro.zig`):
+/// executes `expertLatent` + `moeShared` + `hy4_stq.routed` + `moeFinishWithShared` in the exact
+/// op order and dtypes of wide `moeStqStreamed`'s `use_split` branch (0-ULP bit-exact parity).
+pub fn moeBackSplit(ctx: MoeCtx, l: usize, x: Arr, slots: Arr, weights: Arr, rb: *const trellis.Ragged) !Arr {
+    const exact = api.engine.exactF32();
+    defer exact.end();
+    if (ctx.layers[l].ffn != .moe) return error.Hy4ExpertLayout;
+    const m = ctx.layers[l].ffn.moe;
+    const g = moeGeometry(ctx.config);
+    const dec = ctx.quant.expert orelse return error.Hy4ExpertLayout;
+    var o: Ops = .{ .s = ctx.s };
+    defer o.deinit();
+    const lat = try fwd.expertLatent(&o, x, m.lat_down, null);
+    const shared = try fwd.moeShared(&o, x, m, null);
+    const acc = try o.own(try hy4_stq.routed(o.s, dec, g.swiglu_limit, rb, lat, slots, weights));
+    const y = try o.contiguous(try fwd.moeFinishWithShared(&o, x, m, g, acc, shared, null));
+    return o.result(y);
+}
+
 /// Phase 4 over several pieces of layer `l` at once (`ffnBatched`), each piece's `fy[i]` the bytes `ffnOne` gives it.
 pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) !void {
     const exact = api.engine.exactF32();

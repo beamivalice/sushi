@@ -128,6 +128,7 @@ pub const handover = P.handover;
 pub const rollbackLive = P.rollbackLive;
 pub const captureKept = P.captureKept;
 pub const capture = P.capture;
+pub const pack = P.pack;
 pub const reserveRequest = P.reserveRequest;
 pub const restore = P.restore;
 pub const restoreEntry = P.restoreEntry;

@@ -808,9 +808,166 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         passes_ran += passes.traces.len;
         passes.deinit();
     }
+    if (m.experts) |eng| if (!eng.plan.resident and m.quant.expert != null and
+        (eng.geometry.union_within_cache or eng.grouped_union.len == @import("../expert_stream_types.zig").quant.component_count))
+    {
+        try warmMacroOps(m, gpa, eng, @min(@max(chunk, 1), p.reach), keep_h);
+    };
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ api.engine.pipelinesMade().count - made0, specs.len, passes_ran, ms });
     return true;
+}
+
+/// Dry-warms the Metal pipelines specific to Hy4.1-Flash wave/layer-major grouped prefill (`hy4_macro.zig`):
+/// `fixed_ring.storeFixed` / 2D `fixed_ring.writeFixed` / 2D `api.copyOwned` (`.uint8`, `.float16`,
+/// `.bfloat16`, `.float32`, `.uint32`, `.int32`), standalone `layerBack` (`fwd.expand`), streamed STQ MoE
+/// (`moeFrontSplit` + wave-major `moeWavePart`/`moeWaveFinish` or split-union `moeBackSplit`), and 1-row
+/// `fwd.head` for interior `point_hidden`. Invoked inside `plan.DryMakesGuard` BEFORE Cooler seals.
+fn warmMacroOps(
+    m: *Model,
+    gpa: std.mem.Allocator,
+    eng: *@import("../expert_stream_types.zig").Engine,
+    wide_chunk: usize,
+    _: bool,
+) !void {
+    const macro_prefill = @import("../macro_prefill.zig");
+    const fixed_ring = plan_host.fixed_ring;
+    const tensor_pages = @import("../tensor_pages.zig");
+    const hy4_moe = @import("hy4_forward_call.zig").moe;
+    const Ops = @import("../tensor_ops.zig").Ops;
+    const c = &m.config;
+    if (wide_chunk == 0 or c.layers <= c.dense_layers or c.dim == 0 or c.hc_mult == 0 or c.top_k == 0) return;
+
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    var rec_open = true;
+    errdefer if (rec_open) core.endRecording() catch {};
+
+    const scope = try GemmScope.begin();
+    defer scope.end();
+
+    // 1. Fixed ring copy_into + 2D interior checkpoint copy/writeFixed pipelines across all ring/KV dtypes.
+    try macro_prefill.warmStoreFixedOps(m.s, &.{ .float32, .bfloat16, .uint32, .int32, .uint8, .float16 });
+    for ([_]api.Dtype{ .uint8, .float16, .bfloat16, .float32 }) |dt| {
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const z2 = try o.zeros(&.{ 2, 4 }, dt);
+        const cp = try api.copyOwned(z2);
+        defer api.free(cp);
+        var rb: ?api.Arr = (try tensor_pages.ringBuffer(&.{ 2, 4 }, dt, m.s)).array;
+        defer fixed_ring.freeOne(&rb);
+        try fixed_ring.writeFixed(&rb, z2, &.{ 2, 4 }, m.s);
+    }
+
+    const hc: c_int = @intCast(c.hc_mult);
+    const dim: c_int = @intCast(c.dim);
+    const top_k: c_int = @intCast(c.top_k);
+    const class = trellis.device.current().class;
+    const min_tail: usize = @max(@as(usize, @intCast(fwd.joinedRowsMax())), trellis.kernels.DECODE_ROWS_MAX);
+    const moe_cut = trellis.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
+    const i8_gate = trellis.policy.routedInt8GateWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class, eng.geometry.tile_order == .pair_major, trellis.kernels.int8MoeOverride());
+    const bm32_cut = trellis.policy.moeI8Bm32WarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), class);
+    const warm_widths = [_]usize{ wide_chunk, min_tail + 1, moe_cut[0], moe_cut[1], i8_gate[0], i8_gate[1], bm32_cut };
+
+    // 2. Standalone `layerBack` (`fwd.expand`) and 1-row `fwd.head` (interior `point_hidden`).
+    {
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const r_w: c_int = @intCast(wide_chunk);
+        const h = try o.zeros(&.{ r_w, hc, dim }, .float32);
+        const post = try o.zeros(&.{ r_w, hc }, .float32);
+        const y = try o.zeros(&.{ r_w, dim }, .float32);
+        _ = try fwd.expand(&o, h, post, y);
+        const h1 = try o.slice(h, 0, r_w - 1, r_w);
+        _ = try o.contiguous(try fwd.head(&o, h1, m.head_mix, hc, c.hc_eps, c.eps));
+    }
+
+    // 3. Streamed STQ MoE (`moeFrontSplit` + wave-major `moeWavePart`/`moeWaveFinish` or split-union `moeBackSplit`).
+    const use_wave = eng.geometry.union_within_cache;
+    const max_occ = wide_chunk * @as(usize, c.top_k);
+    const occ = try gpa.alloc(u16, max_occ);
+    defer gpa.free(occ);
+
+    const mctx = m.moeCtx();
+    for (c.dense_layers..c.layers) |li| {
+        if (m.layers[li].ffn != .moe or m.stq_experts[li] != null or eng.residentRoute(@intCast(li)) != null) continue;
+        if (li >= eng.layers.len or !eng.layers[li].active or eng.layers[li].grouped == null) continue;
+        const pools = eng.layerPools(@intCast(li));
+        var wave_occ_buf: [1024]u16 = undefined;
+        var wave_occ_len: usize = 0;
+        if (use_wave) {
+            for (0..pools.groupCount()) |g| {
+                const cap = @min(@as(usize, pools.slotsOf(g)), @as(usize, pools.groups.keptOf(g)));
+                const base: usize = pools.groups.base[g];
+                for (0..cap) |off| {
+                    if (wave_occ_len < wave_occ_buf.len) {
+                        wave_occ_buf[wave_occ_len] = @intCast(base + off);
+                        wave_occ_len += 1;
+                    }
+                }
+            }
+            if (wave_occ_len == 0) continue;
+        }
+        for (warm_widths, 0..) |rw, wi| {
+            if (rw <= min_tail or rw > wide_chunk) continue;
+            var dup = false;
+            for (warm_widths[0..wi]) |prev| if (prev == rw) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            const r_i: c_int = @intCast(rw);
+            const n_occ = rw * @as(usize, c.top_k);
+            var prepared = if (use_wave)
+                try eng.prepareDry(@intCast(li), wave_occ_buf[0..wave_occ_len], false)
+            else blk: {
+                for (occ[0..n_occ], 0..) |*d, i| d.* = @intCast(i % c.experts);
+                break :blk try eng.prepareDrySplit(@intCast(li), occ[0..n_occ]);
+            };
+            defer prepared.deinit();
+            const rb = prepared.ragged orelse continue;
+
+            var x_arr = api.none;
+            defer if (x_arr.ctx != null) api.free(x_arr);
+            var slots_arr = api.none;
+            defer if (slots_arr.ctx != null) api.free(slots_arr);
+            var mask_arr = api.none;
+            defer if (mask_arr.ctx != null) api.free(mask_arr);
+            {
+                var o: Ops = .{ .s = m.s };
+                defer o.deinit();
+                x_arr = try o.result(try o.zeros(&.{ r_i, dim }, .float32));
+                slots_arr = try o.result(try o.zeros(&.{ r_i, top_k }, .uint32));
+                if (use_wave) mask_arr = try o.result(try o.zeros(&.{ r_i, top_k }, .float32));
+            }
+            var front = try hy4_moe.moeFrontSplit(mctx, li, x_arr, use_wave);
+            defer front.deinit();
+            if (use_wave) {
+                const part_single = try hy4_moe.moeWavePart(mctx, li, front.lat, slots_arr, front.weights, api.none, rb);
+                defer api.free(part_single);
+                const part_masked = try hy4_moe.moeWavePart(mctx, li, front.lat, slots_arr, front.weights, mask_arr, rb);
+                defer api.free(part_masked);
+                var sum_acc = api.none;
+                defer if (sum_acc.ctx != null) api.free(sum_acc);
+                {
+                    var o: Ops = .{ .s = m.s };
+                    defer o.deinit();
+                    sum_acc = try o.result(try o.binary(.add, part_single, part_masked));
+                }
+                const y_moe = try hy4_moe.moeWaveFinish(mctx, li, x_arr, sum_acc);
+                api.free(y_moe);
+            } else {
+                const y_moe = try hy4_moe.moeBackSplit(mctx, li, x_arr, slots_arr, front.weights, rb);
+                api.free(y_moe);
+            }
+        }
+    }
+
+    rec_open = false;
+    try core.endRecording();
 }
 
 /// Runs a forward on the shared arena: narrow decode/verify/replay uses `.narrow`; wider prefill chunks, image
