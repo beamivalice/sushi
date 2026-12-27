@@ -916,7 +916,7 @@ pub var pair_fp16_override: ?bool = null;
 pub var pair_wava_override: ?u32 = null;
 /// Override for PAIR1 zero-traceback `scale128` fast scale probe in `globalScaleBatch` (`null` = auto).
 pub var pair_scale_fast_override: ?bool = null;
-/// Override for PAIR1 Sphere-Pruned Viterbi + FP-WAVA (W16 Polar 24x24 at `n = 56..64`,
+/// Override for PAIR1 Sphere-Pruned Viterbi + FP-WAVA (W16 Polar 24x24 at `n = 48..64`,
 /// W18 circular 2D-grid at `n = 48..80`; `null` = auto).
 pub var pair_sphere_override: ?bool = null;
 
@@ -1468,18 +1468,23 @@ const W18SphereTables = struct {
     grid_cap: usize,
 };
 
-var w18_sphere_tables: [2][3][pair_kernel.w18_sphere_num_rates]?W18SphereTables = @splat(@splat(@splat(null)));
+fn w18TableSlot(dec: format.Decode) usize {
+    return if (dec.isPair1W18V3()) 2 else if (dec.isPair1V2()) 1 else 0;
+}
+
+// Separate cache slots for all 3 distinct W18 tables: pair1-w16-v1 (0), pair1-v2 (1), pair1-w18-v3 (2).
+var w18_sphere_tables: [3][3][pair_kernel.w18_sphere_num_rates]?W18SphereTables = @splat(@splat(@splat(null)));
 
 /// Process-lifetime non-evicting GPU cache of W18 circular 2D-grid lookup buffers (`n = 48..80`).
 fn getW18SphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode) Error!W18SphereTables {
     if (!pair_kernel.w18SphereEligible(rate.n, dec)) return error.RateUnsupported;
-    const v3_slot: usize = @intFromBool(dec.isPair1W18V3());
+    const tab_slot: usize = w18TableSlot(dec);
     const mode_slot: usize = @backingInt(pair_search.i8_aware);
     const rate_slot: usize = (rate.n - pair_kernel.w18_sphere_min_n) / 2;
     {
         _ = std.c.pthread_mutex_lock(&cache_mu);
         defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-        if (w18_sphere_tables[v3_slot][mode_slot][rate_slot]) |t| return t;
+        if (w18_sphere_tables[tab_slot][mode_slot][rate_slot]) |t| return t;
     }
 
     const bytes = try pair_kernel.buildW18SphereGrid(allocator, rate, dec, pair_search.i8_aware);
@@ -1492,17 +1497,17 @@ fn getW18SphereTables(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: f
     const built = W18SphereTables{ .grid_buf = grid_buf, .grid_cap = bytes.len };
     _ = std.c.pthread_mutex_lock(&cache_mu);
     defer _ = std.c.pthread_mutex_unlock(&cache_mu);
-    if (w18_sphere_tables[v3_slot][mode_slot][rate_slot]) |existing| {
+    if (w18_sphere_tables[tab_slot][mode_slot][rate_slot]) |existing| {
         ctx.releaseTracked(grid_buf, bytes.len);
         return existing;
     }
-    w18_sphere_tables[v3_slot][mode_slot][rate_slot] = built;
+    w18_sphere_tables[tab_slot][mode_slot][rate_slot] = built;
     return built;
 }
 
 var pair_tables: [3][21]?metal.Buffer = @splat(@splat(null));
-// W18 v2 and v3 differ at K3. Keep the table identity, scoring mode and rate in the cache key.
-var wide_tables: [2][3][25]?metal.Buffer = @splat(@splat(@splat(null)));
+// W18 v1, v2, and v3 differ across n = 48..64. Keep table identity, scoring mode, and rate in the cache key.
+var wide_tables: [3][3][25]?metal.Buffer = @splat(@splat(@splat(null)));
 
 fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate) Error!metal.Buffer {
     return cachedPairTable(allocator, ctx, rate, .{ .codebook = .pair1, .window = .w16 });
@@ -1511,7 +1516,7 @@ fn pairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rat
 fn cachedPairTable(allocator: std.mem.Allocator, ctx: *metal_ctx.Ctx, rate: format.Rate, dec: format.Decode) Error!metal.Buffer {
     const mode = pair_search.i8_aware;
     const slot = if (dec.window == .w18)
-        &wide_tables[@intFromBool(dec.isPair1W18V3())][@backingInt(mode)][(rate.n - 32) / 2]
+        &wide_tables[w18TableSlot(dec)][@backingInt(mode)][(rate.n - 32) / 2]
     else
         &pair_tables[@backingInt(mode)][(rate.n - 24) / 2];
     {
@@ -2033,7 +2038,7 @@ pub const Search = struct {
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = back_buf,
             .fb_costs_buf = dummy,
-            .fb_max_batch = inline_cap,
+            .fb_max_batch = if (inline_cap > 0) inline_cap else @max(@as(usize, 1), @min(launch_rows, max_scratch_bytes / fb_tile_bytes)),
             .fb_has_tile_base = true,
             .fb_idx_stride = pair_search.pairs,
             .fb_alloc_edges = inline_cap == 0,
@@ -2097,13 +2102,21 @@ pub const Search = struct {
         if (sp_threads > pipe.max_threads) return error.GeometryUnsupported;
 
         var fb_plan = if (dec.needsDensePair(rate)) pair_kernel.denseWidePlan(rate.n) else dense_plan_in;
-        if (!pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) fb_plan = dense_plan_in;
-        while (fb_plan.threads > cap and fb_plan.threads / 2 >= 32 * fb_plan.tiles) fb_plan.threads /= 2;
-        if (fb_plan.threads > cap or !pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) fb_plan = dense_plan_in;
+        fb_plan.tiles = 1;
+        if (!pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) {
+            fb_plan = dense_plan_in;
+            fb_plan.tiles = 1;
+        }
+        while (fb_plan.threads > cap and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
+        if (fb_plan.threads > cap or !pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) {
+            fb_plan = dense_plan_in;
+            fb_plan.tiles = 1;
+            while (fb_plan.threads > cap and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
+        }
         var fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, fb_plan, dec);
         const fb_max_thr: u32 = @intCast(@min(fb_pipe.max_threads, cap));
         if (fb_plan.threads > fb_max_thr) {
-            while (fb_plan.threads > fb_max_thr and fb_plan.threads / 2 >= 32 * fb_plan.tiles) fb_plan.threads /= 2;
+            while (fb_plan.threads > fb_max_thr and fb_plan.threads / 2 >= 32) fb_plan.threads /= 2;
             if (fb_plan.threads > fb_max_thr or !pair_kernel.isValidDensePlan(rate.n, fb_plan, dec)) return error.GeometryUnsupported;
             fb_pipe = try getPairFallbackKernelFor(allocator, ctx, rate.n, fb_plan, dec);
         }
@@ -2250,7 +2263,7 @@ pub const Search = struct {
             .fb_idx_buf = idx_buf,
             .fb_edges_buf = back_buf,
             .fb_costs_buf = dummy,
-            .fb_max_batch = inline_cap,
+            .fb_max_batch = if (inline_cap > 0) inline_cap else @max(@as(usize, 1), @min(launch_rows, max_scratch_bytes / fb_tile_bytes)),
             .fb_has_tile_base = true,
             .fb_idx_stride = pair_search.pairs,
             .fb_alloc_edges = inline_cap == 0,
@@ -7526,7 +7539,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
 
     // Prewarm sphere WAVA, sphere scale, exact TB32, and fallback pipelines in parallel.
     {
-        const sph_rates = [_]u32{ 56, 58, 60, 62, 64 };
+        const sph_rates = [_]u32{ 48, 50, 52, 54, 56, 58, 60, 62, 64 };
         const ctx = try metal_ctx.default();
         const Warm = struct {
             ctx: *metal_ctx.Ctx,
@@ -7542,7 +7555,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
                         1 => _ = getPairKernel(std.heap.c_allocator, self.ctx, n, .{ .codebook = .pair1 }, plan, encode.default_pin_pass / 2) catch {},
                         2 => _ = getPairFallbackKernel(std.heap.c_allocator, self.ctx, n, plan) catch {},
                         else => {
-                            if (n == 56 or n == 60 or n == 64) {
+                            if (n == 48 or n == 56 or n == 60 or n == 64) {
                                 _ = getPairSphereScaleKernel(std.heap.c_allocator, self.ctx, n) catch {};
                                 _ = getPairWavaKernel(std.heap.c_allocator, self.ctx, n, plan, defaultPairWavaWarm(n, .w16)) catch {};
                             }
@@ -7562,7 +7575,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         for (wthreads[0..wspawned]) |th| th.join();
     }
 
-    // 1. 64 mixed Gaussian + heavy-tail MoE tiles across ALL sphere rates n = 56, 58, 60, 62, 64.
+    // 1. 64 mixed Gaussian + heavy-tail MoE tiles across ALL sphere rates n = 48..64.
     {
         const n_tiles: usize = 64;
         const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
@@ -7619,7 +7632,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
     // 2. Ragged tile counts + extreme outliers (+25, +195, -195, +1000, NaN, +Inf, -Inf) trigger exact dense fallback -> 0 BadTB!
     {
         var prng = std.Random.DefaultPrng.init(0x5F3E_BAD7);
-        for ([_]u32{ 56, 60, 64 }) |n| {
+        for ([_]u32{ 48, 56, 60, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             for ([_]usize{ 1, 3, 7 }) |nt| {
                 const tiles = try t.allocator.alloc(f32, nt * tile_len);
@@ -7650,7 +7663,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         }
     }
 
-    // 3. Sphere fast scale128 matches exact TB32 scale across n = 56, 60, 64.
+    // 3. Sphere fast scale128 matches exact TB32 scale across n = 48, 56, 60, 64.
     {
         const rows: usize = 256;
         const cols: usize = 256;
@@ -7659,7 +7672,7 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
         var prng = std.Random.DefaultPrng.init(0x5F3E_5CA1);
         for (inner) |*v| v.* = prng.random().floatNorm(f32);
         const inners = [_][]const f32{inner};
-        for ([_]u32{ 56, 60, 64 }) |n| {
+        for ([_]u32{ 48, 56, 60, 64 }) |n| {
             const rate = format.Rate{ .n = n };
             var g_sph: [1]f32 = undefined;
             var g_ref: [1]f32 = undefined;
@@ -9703,7 +9716,35 @@ test "metal_search: W18 circular 2D-grid sphere covers n=48..80, fast scale, and
         }
     }
 
-    // Verify W18 sphere fast scale matches slow scale within 2%.
+    // Verify 3-way W18 table cache isolation (pair1-w16-v1 vs pair1-v2 vs pair1-w18-v3)
+    // under the SAME i8_aware mode across .off, .blend, .pure and nt = 1 at n = 48, 64.
+    const v1_w18_dec = format.Decode{ .codebook = .pair1, .window = .w18, .table = tables.indexOf("pair1-w16-v1") };
+    const v2_auto_dec = format.Decode{ .codebook = .pair1, .window = .w16_18, .table = tables.indexOf("pair1-v2") };
+    for ([_]pair_search.Pair1I8Aware{ .off, .blend, .pure }) |mode| {
+        pair_search.i8_aware = mode;
+        for ([_]u32{ 48, 64 }) |nr| {
+            const rate = format.Rate{ .n = nr };
+            for ([_]format.Decode{ v1_w18_dec, v2_auto_dec, v3_dec }) |dec_case| {
+                const eff = dec_case.effectiveForRate(rate);
+                const obj = pair_search.Objective.initDecode(rate, eff, mode);
+                for ([_]usize{ 1, 8 }) |cnt| {
+                    pair_sphere_override = true;
+                    try encodeTiles(t.allocator, rate, dec_case, tiles[0 .. cnt * tile_len], codes[0 .. cnt * nr], recon[0 .. cnt * tile_len], encode.default_pin_pass);
+                    for (0..cnt) |j| {
+                        var decoded: [tile_len]u16 = undefined;
+                        format.decodeTile(codes[j * nr ..][0..nr], rate, eff, &decoded);
+                        for (0..tile_len / 2) |k| {
+                            const bits = obj.weights(decoded[2 * k ..][0..2].*);
+                            for (bits, 0..) |x, i| try t.expectEqual(format.f16BitsToF32(x), recon[j * tile_len + 2 * k + i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pair_search.i8_aware = .off;
+
+    // Verify W18 sphere fast scale matches slow scale within 2% (including extreme outlier/NaN/Inf tiles).
     const inner = try t.allocator.alloc(f32, 128 * 128);
     defer t.allocator.free(inner);
     for (inner) |*x| x.* = prng.random().floatNorm(f32);
@@ -9717,4 +9758,15 @@ test "metal_search: W18 circular 2D-grid sphere covers n=48..80, fast scale, and
     try globalScaleBatch(t.allocator, null, .{ .n = 64 }, v3_dec, encode.default_pin_pass, &inners, 128, 128, &g_slow);
     try t.expect(g_fast[0] > 0 and g_slow[0] > 0);
     try t.expect(@abs(g_fast[0] - g_slow[0]) / g_slow[0] < 0.02);
+
+    // Outlier resilience on w18SphereScaleSource (NaN, ±Inf, ±1000 must stay finite & positive).
+    inner[0] = 1000.0;
+    inner[1] = -1000.0;
+    inner[2] = std.math.nan(f32);
+    inner[3] = std.math.inf(f32);
+    inner[4] = -std.math.inf(f32);
+    pair_sphere_override = true;
+    pair_scale_fast_override = true;
+    try globalScaleBatch(t.allocator, null, .{ .n = 64 }, v3_dec, encode.default_pin_pass, &inners, 128, 128, &g_fast);
+    try t.expect(std.math.isFinite(g_fast[0]) and g_fast[0] > 0.1 and g_fast[0] < 3.0);
 }

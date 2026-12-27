@@ -912,7 +912,8 @@ pub fn fpWavaSourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, wa
             }
         }
     };
-    const bar_meta: []const u8 = if (shape.pins_device or shape.inScratch())
+    const periodic_rn = true;
+    const bar_meta: []const u8 = if (shape.pins_device or shape.inScratch() or periodic_rn)
         "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"
     else
         "threadgroup_barrier(mem_flags::mem_threadgroup);";
@@ -950,7 +951,6 @@ pub fn fpWavaSourceDecode(allocator: std.mem.Allocator, n: u32, policy: Plan, wa
         try c.firstBodyEx(vv[0], vv[1], false, false);
         try c.w(" }} break;\n", .{});
     }
-    const periodic_rn = true;
     try c.w(
         \\        }}
         \\    }}
@@ -3582,7 +3582,7 @@ pub fn buildW18SphereGrid(
     rate: format.Rate,
     dec: format.Decode,
     mode: pair_search.Pair1I8Aware,
-) ![]u8 {
+) ![]align(8) u8 {
     if (!w18SphereEligible(rate.n, dec)) return error.RateUnsupported;
     const p = dec.pairForRate(rate) orelse return error.RateUnsupported;
     const objective = pair_search.Objective.initDecode(rate, dec, mode);
@@ -3628,7 +3628,7 @@ pub fn buildW18SphereGrid(
     // Align W18GridEntry array to 8 bytes (even u32 count).
     const grid_off_u32: usize = (header_u32 + off_u32 + 1) & ~@as(usize, 1);
     const total_bytes: usize = grid_off_u32 * @sizeOf(u32) + n_cw * @sizeOf(W18GridEntry);
-    const out = try allocator.alloc(u8, total_bytes);
+    const out = try allocator.alignedAlloc(u8, .@"8", total_bytes);
     errdefer allocator.free(out);
     @memset(out[0 .. grid_off_u32 * @sizeOf(u32)], 0);
 
@@ -3801,8 +3801,9 @@ pub fn w18SphereWavaSource(allocator: std.mem.Allocator, n: u32, warm_steps: u32
         \\                const float d0 = float(ge.w.x) - t0;
         \\                const float d1 = float(ge.w.y) - t1;
         \\                const float c = fma(d1, d1, fma(d0, d0, pv));
-        \\                if (c < INF) {{
-        \\                    const uint packed = (uint(as_type<ushort>(half(c))) << 16u) | (ge.cw >> sb);
+        \\                const ushort cb = as_type<ushort>(half(c));
+        \\                if (cb < 0x7BFFu) {{
+        \\                    const uint packed = (uint(cb) << 16u) | (ge.cw >> sb);
         \\                    atomic_fetch_min_explicit(&next_best[ge.cw & emask], packed, memory_order_relaxed);
         \\                    local_hit = 1u;
         \\                }}
@@ -4007,7 +4008,8 @@ pub fn w18SphereScaleSource(allocator: std.mem.Allocator, n: u32, dec: format.De
         \\        const uint sb = 18u - kn;
         \\        const uint edges = 1u << sb;
         \\        const uint emask = edges - 1u;
-        \\        const float2 tv = w18_sphere_target(in_t[step]);
+        \\        const float2 raw_t = in_t[step];
+        \\        const float2 tv = select(clamp(raw_t, float2(-120.0f), float2(120.0f)), float2(0.0f), isnan(raw_t) || isinf(raw_t));
         \\        const float t0 = tv.x, t1 = tv.y;
         \\        const float st0 = clamp(t0, -g_max, g_max);
         \\        const float st1 = clamp(t1, -g_max, g_max);
@@ -4043,8 +4045,9 @@ pub fn w18SphereScaleSource(allocator: std.mem.Allocator, n: u32, dec: format.De
         \\                const float d0 = float(ge.w.x) - t0;
         \\                const float d1 = float(ge.w.y) - t1;
         \\                const float c = fma(d1, d1, fma(d0, d0, pv));
-        \\                if (c < INF) {{
-        \\                    const uint packed = (uint(as_type<ushort>(half(c))) << 16u);
+        \\                const ushort cb = as_type<ushort>(half(c));
+        \\                if (cb < 0x7BFFu) {{
+        \\                    const uint packed = (uint(cb) << 16u);
         \\                    atomic_fetch_min_explicit(&next_best[ge.cw & emask], packed, memory_order_relaxed);
         \\                    local_hit = 1u;
         \\                }}
@@ -4157,4 +4160,30 @@ test "pair_kernel: W18 circular 2D-grid sphere geometry, grid build, and source"
         try t.expectEqual(w[1], e.h1);
     }
     for (seen) |c| try t.expectEqual(@as(u8, 1), c);
+
+    // Verify fpWavaSourceDecode emits a device-memory barrier before periodic re-centering writes
+    // even when !pins_device and !inScratch() (W16 n=48 and W18 1-tile n=48).
+    const w16_n48 = try fpWavaSourceDecode(
+        t.allocator,
+        48,
+        .{ .window = .w16, .threads = 128, .tiles = 1, .table_rows = 0 },
+        32,
+        false,
+        .{ .codebook = .pair1, .window = .w16 },
+    );
+    defer t.allocator.free(w16_n48);
+    const w18_n48 = try fpWavaSourceDecode(
+        t.allocator,
+        48,
+        .{ .window = .w18, .threads = 512, .tiles = 1, .table_rows = 0 },
+        32,
+        false,
+        v3_dec,
+    );
+    defer t.allocator.free(w18_n48);
+    for ([_][]const u8{ w16_n48, w18_n48 }) |src| {
+        const mc_pos = std.mem.indexOf(u8, src, "const float mc =") orelse return error.TestUnexpectedResult;
+        const dev_bar = std.mem.lastIndexOf(u8, src[0..mc_pos], "mem_flags::mem_device") orelse return error.TestUnexpectedResult;
+        try t.expect(dev_bar < mc_pos);
+    }
 }
