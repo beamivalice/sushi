@@ -569,29 +569,32 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
 // `rms_single_row`'s reduction (per-lane 4-element partials, simd_sum,
 // precise rsqrt, `w * T(x * inv)`) and MLX's sigmoid, so it is bit-identical.
 // z is read at (ZOFF, ZSTRIDE) so a wider projection row can hand it over.
+pub const GDN_NORMGATE_HEADER = arch_msl.qgdn.GDN_NORMGATE_HEADER;
 pub const GDN_NORMGATE_SOURCE = arch_msl.qgdn.GDN_NORMGATE_SOURCE;
 
 var gdn_normgate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var gdn_normgate_engaged: bool = false;
 var gdn_normgate_declined: bool = false;
-const GdnNormGateCfgKey = struct { hv: c_int, seq: c_int, batch: c_int, zs: c_int, zo: c_int, swish: bool };
+const GdnNormGateCfgKey = struct { hv: c_int, dv: c_int, seq: c_int, batch: c_int, zs: c_int, zo: c_int, swish: bool };
 var gdn_normgate_cfgs = QsaCfgCache(GdnNormGateCfgKey, 1){};
 
 fn getGdnNormGateKernel() !mlx.mlx_fast_metal_kernel {
     if (gdn_normgate_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps", "sigtab" };
+    const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps" };
     const output_names = [_][*:0]const u8{"out"};
     const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_gdn_normgate", in_vec, out_vec, GDN_NORMGATE_SOURCE, "", true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_gdn_normgate", in_vec, out_vec, GDN_NORMGATE_SOURCE, GDN_NORMGATE_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gdn_normgate_kernel = kernel;
     return kernel;
 }
 
-/// `rms_norm(y) * silu(z)` flattened to [B, S, Hv*Dv]. Null → composed chain.
+/// `rms_norm(y) * silu(z)` (or `* sigmoid(z)`) flattened to [B, S, Hv*Dv]. Null → composed chain.
+/// 4 heads per threadgroup (4 simdgroups x 32 lanes), 1-pass vec<bfloat,4> register-cached y for DV=128
+/// + clean scalar fallback for DV!=128, and register-local 0-ULP `sigmoid_bf16_exact` (no 128 KB LUT).
 pub fn gdnNormGateFused(
     s: mlx.mlx_stream,
     y: mlx.mlx_array, // [B, S, Hv, Dv] bf16
@@ -606,7 +609,7 @@ pub fn gdnNormGateFused(
     batch: c_int,
     seq: c_int,
 ) !?mlx.mlx_array {
-    if (dv != 128) return null;
+    if (dv <= 0 or hv <= 0 or batch <= 0 or seq <= 0 or z_off < 0) return null;
     const prefill = gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
     const batch_decode = seq == 1 and batch >= 1 and batch <= recurMaxBatch();
@@ -629,25 +632,26 @@ pub fn gdnNormGateFused(
         }
         return null;
     }
-    const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish };
+    const key = GdnNormGateCfgKey{ .hv = hv, .dv = dv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish };
     const gdn_normgate_cfg = blk: {
         if (gdn_normgate_cfgs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const out_shape = [_]c_int{ batch, seq, hv * dv };
+        const head_groups: c_int = @divTrunc(hv + 3, 4);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &out_shape, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, batch * seq, hv));
-        // Two rows per threadgroup at prefill widths: one simdgroup each, the same sums, more groups in flight.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, if (prefill) 2 else 1, 1));
+        // 4 heads per threadgroup (32 lanes x 4 simdgroups = 128 threads/TG), uniform per-SG `head >= HV` guard.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, head_groups * 4, batch * seq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", .bfloat16));
-        const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off }, .{ "TAB", @as(c_int, @intFromBool(seq >= 17)) } };
+        const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off } };
         inline for (ints) |kv| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SWISH", @intFromBool(swish)));
         gdn_normgate_cfgs.put(key, .{config});
         break :blk config;
     };
     const kernel = try getGdnNormGateKernel();
-    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, if (seq >= 17) try @import("../hc_prefill.zig").sigmoidTable(s) else y };
+    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -659,15 +663,14 @@ pub fn gdnNormGateFused(
     try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
     if (!gdn_normgate_engaged) {
         gdn_normgate_engaged = true;
-        log.info("[gdn] fused norm-gate engaged: Hv={d} S={d} gate={s}\n", .{ hv, seq, if (swish) "swish" else "sigmoid" });
+        log.info("[gdn] fused norm-gate engaged: Hv={d} Dv={d} S={d} gate={s}\n", .{ hv, dv, seq, if (swish) "swish" else "sigmoid" });
     }
     return out;
 }
 
 /// Fused GDN norm-gate -> symmetric `int8` (`GS in {32, 64, 128}`, `WITH_QSUM in {0, 1}`).
-/// Mirrors `GDN_NORMGATE_SOURCE`'s exact per-head RMSNorm and gate rounding, then quantizes
-/// directly into `QuantizedActivation` `(xq, xs)` with zero-padded `rpad` tail rows, eliminating
-/// the `[B, S, Hv*128]` BF16 buffer and standalone `quantizeRows` pass before `la.out`.
+/// Mirrors `GDN_NORMGATE_SOURCE`'s exact per-head RMSNorm and register-local `sigmoid_bf16_exact`,
+/// then quantizes directly into `QuantizedActivation` `(xq, xs)` with zero-padded `rpad` tail rows.
 pub const GDN_NORMGATE_INT8_SOURCE = arch_msl.qgdn.GDN_NORMGATE_INT8_SOURCE;
 
 pub var gdn_normgate_int8_calls: u64 = 0;
@@ -679,13 +682,13 @@ var gdn_normgate_int8_cfgs = QsaCfgCache(GdnNormGateInt8CfgKey, 1){};
 
 fn getGdnNormGateInt8Kernel() !mlx.mlx_fast_metal_kernel {
     if (gdn_normgate_int8_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps", "sigtab" };
+    const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps" };
     const output_names = [_][*:0]const u8{ "xq", "xs" };
     const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_gdn_normgate_int8", in_vec, out_vec, GDN_NORMGATE_INT8_SOURCE, "", true, false);
+    const kernel = mlx.mlx_fast_metal_kernel_new("sushi_gdn_normgate_int8", in_vec, out_vec, GDN_NORMGATE_INT8_SOURCE, GDN_NORMGATE_HEADER, true, false);
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     gdn_normgate_int8_kernel = kernel;
     return kernel;
@@ -732,7 +735,6 @@ pub fn gdnNormGatePreQuant(
     };
     const with_qsum = plan == .affine_g64 or plan == .affine_g128;
     const kg: c_int = @divExact(k, @as(c_int, @intCast(gs)));
-    const use_tab = seq >= 17;
 
     const key = GdnNormGateInt8CfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .plan = plan };
     const cfg = blk: {
@@ -746,16 +748,16 @@ pub fn gdnNormGatePreQuant(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, rpad, k }, 3, .int8));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, rpad, kg }, 3, .float32));
         }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, rpad, hv));
-        // Two rows per threadgroup at prefill widths: one simdgroup each, the same sums, more groups in flight.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, if (use_tab) 2 else 1, 1));
+        const head_groups: c_int = @divTrunc(hv + 3, 4);
+        // 4 heads per threadgroup (32 lanes x 4 simdgroups = 128 threads/TG), uniform per-SG `head >= HV` guard.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, head_groups * 4, rpad));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 4, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
         const ints = .{
             .{ "HV", hv },
             .{ "DV", dv },
             .{ "ZSTRIDE", z_stride },
             .{ "ZOFF", z_off },
-            .{ "TAB", @as(c_int, @intFromBool(use_tab)) },
             .{ "SWISH", @as(c_int, @intFromBool(swish)) },
             .{ "GS", @as(c_int, @intCast(gs)) },
             .{ "WITH_QSUM", @as(c_int, @intFromBool(with_qsum)) },
@@ -766,7 +768,7 @@ pub fn gdnNormGatePreQuant(
     };
 
     const kernel = try getGdnNormGateInt8Kernel();
-    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, if (use_tab) try @import("../hc_prefill.zig").sigmoidTable(s) else y };
+    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     var outputs_vec = mlx.mlx_vector_array_new();
@@ -7869,5 +7871,204 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                 }
             }
         }
+    }
+}
+
+test "qwen4 sigmoid_bf16_exact: exhaustive 65536/65536 BF16 0-ULP parity vs stock mlx_sigmoid" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var all_bits: [65536]u16 = undefined;
+    for (&all_bits, 0..) |*dst, i| dst.* = @intCast(i);
+    const x = try mlx.newData(&all_bits, &.{65536}, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+
+    var ref = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ref);
+    try mlx.check(mlx.mlx_sigmoid(&ref, x, s));
+
+    const in_names = [_][*:0]const u8{"in"};
+    const out_names = [_][*:0]const u8{"out"};
+    const in_vec = mlx.mlx_vector_string_new_data(&in_names, 1);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&out_names, 1);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const k = mlx.mlx_fast_metal_kernel_new(
+        "sushi_qwen4_sigmoid_bf16_oracle",
+        in_vec,
+        out_vec,
+        arch_msl.qgdn.SIGMOID_BF16_ORACLE_SOURCE,
+        arch_msl.qgdn.SIGMOID_BF16_HEADER,
+        true,
+        false,
+    );
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{65536}, 1, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 65536, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    const inputs_arr = [_]mlx.mlx_array{x};
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, 1);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, k, inputs_vec, cfg, s));
+    var got = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_vector_array_get(&got, outputs_vec, 0));
+
+    try mlx.check(mlx.mlx_array_eval(ref));
+    try mlx.check(mlx.mlx_array_eval(got));
+    const ref_u16 = (mlx.mlx_array_data_bfloat16(ref) orelse return error.InvalidDtype)[0..65536];
+    const got_u16 = (mlx.mlx_array_data_bfloat16(got) orelse return error.InvalidDtype)[0..65536];
+    for (0..65536) |i| {
+        const u: u16 = @intCast(i);
+        const is_nan = (u & 0x7FFF) > 0x7F80;
+        if (is_nan) {
+            try std.testing.expect((got_u16[i] & 0x7FFF) > 0x7F80);
+            try std.testing.expect((ref_u16[i] & 0x7FFF) > 0x7F80);
+        } else {
+            try std.testing.expectEqual(ref_u16[i], got_u16[i]);
+        }
+    }
+}
+
+test "qwen4 gdnNormGateFused: 4-heads/TG non-mul-4 hv, unaligned z_off, and dv!=128 scalar fallback match composed 0-ULP" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    gdn_decode_fused_override = true;
+    defer gdn_decode_fused_override = null;
+    gdn_prefill_fused_override = true;
+    defer gdn_prefill_fused_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0x94D0_1730);
+    const rnd = prng.random();
+    const eps: f32 = 1e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+
+    const Case = struct { hv: c_int, dv: c_int, seq: c_int, z_off: c_int };
+    const cases = [_]Case{
+        .{ .hv = 1, .dv = 128, .seq = 1, .z_off = 0 },
+        .{ .hv = 3, .dv = 128, .seq = 4, .z_off = 3 },
+        .{ .hv = 5, .dv = 128, .seq = 20, .z_off = 8 },
+        .{ .hv = 6, .dv = 64, .seq = 3, .z_off = 4 },
+    };
+    for (cases) |c| {
+        const value_dim = c.hv * c.dv;
+        const z_stride = c.z_off + value_dim + 7;
+        const y_shape = [_]c_int{ 1, c.seq, c.hv, c.dv };
+        const z_shape = [_]c_int{ 1, c.seq, z_stride };
+        const w_shape = [_]c_int{c.dv};
+        const y = try attn256RandBf16Scaled(rnd, &y_shape, 8.0, s);
+        defer _ = mlx.mlx_array_free(y);
+        const raw = try attn256RandBf16Scaled(rnd, &z_shape, 12.0, s);
+        defer _ = mlx.mlx_array_free(raw);
+        const norm_w = try attn256RandBf16(rnd, &w_shape, s);
+        defer _ = mlx.mlx_array_free(norm_w);
+
+        var normed = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(normed);
+        try mlx.check(mlx.mlx_fast_rms_norm(&normed, y, norm_w, eps, s));
+        const z_flat = try sliceLastDim(raw, c.z_off, c.z_off + value_dim, s);
+        defer _ = mlx.mlx_array_free(z_flat);
+        var z_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_heads);
+        try mlx.check(mlx.mlx_reshape(&z_heads, z_flat, &y_shape, 4, s));
+        var sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig);
+        try mlx.check(mlx.mlx_sigmoid(&sig, z_heads, s));
+
+        for ([_]bool{ false, true }) |swish| {
+            const fused = (try gdnNormGateFused(s, y, raw, c.z_off, z_stride, norm_w, eps_arr, swish, c.hv, c.dv, 1, c.seq)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(fused);
+            var gated = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gated);
+            if (swish) {
+                var act = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(act);
+                try mlx.check(mlx.mlx_multiply(&act, z_heads, sig, s));
+                try mlx.check(mlx.mlx_multiply(&gated, act, normed, s));
+            } else {
+                try mlx.check(mlx.mlx_multiply(&gated, normed, sig, s));
+            }
+            var ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_reshape(&ref, gated, &[_]c_int{ 1, c.seq, value_dim }, 3, s));
+            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(fused, ref, s));
+        }
+    }
+}
+
+test "qwen4 gdn_norm_gate microbench (SUSHI_QWEN4_MICROBENCH=1)" {
+    if (!@import("../io_util.zig").diagEnvOn("SUSHI_QWEN4_MICROBENCH")) return;
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const io = std.testing.io;
+    gdn_decode_fused_override = true;
+    defer gdn_decode_fused_override = null;
+    gdn_prefill_fused_override = true;
+    defer gdn_prefill_fused_override = null;
+
+    var prng = std.Random.DefaultPrng.init(0x6D0B_ECE1);
+    const rnd = prng.random();
+    const hv: c_int = 48;
+    const dv: c_int = 128;
+    const value_dim = hv * dv;
+    const eps: f32 = 1e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const norm_w = try attn256RandBf16(rnd, &[_]c_int{dv}, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    const rows_list = [_]c_int{ 1, 8, 32, 512, 2048 };
+    for (rows_list) |m| {
+        const y = try attn256RandBf16Scaled(rnd, &[_]c_int{ 1, m, hv, dv }, 4.0, s);
+        defer _ = mlx.mlx_array_free(y);
+        const z = try attn256RandBf16Scaled(rnd, &[_]c_int{ 1, m, value_dim }, 4.0, s);
+        defer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_array_eval(y));
+        try mlx.check(mlx.mlx_array_eval(z));
+
+        const reps: usize = if (m <= 32) 64 else 16;
+        // Warmup both arms.
+        {
+            const w0 = (try gdnNormGateFused(s, y, z, 0, value_dim, norm_w, eps_arr, false, hv, dv, 1, m)) orelse return error.FusedDeclined;
+            defer _ = mlx.mlx_array_free(w0);
+            try mlx.check(mlx.mlx_array_eval(w0));
+        }
+        // Interleaved A/B/B/A timings (A = composed rms_norm+sigmoid+mul, B = upgraded sushi_gdn_normgate).
+        var a_ns: u64 = 0;
+        var b_ns: u64 = 0;
+        for ([_]u8{ 0, 1, 1, 0 }) |arm| {
+            const t0 = @import("../io_util.zig").Stopwatch.init(io);
+            for (0..reps) |_| {
+                if (arm == 0) {
+                    var n = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(n);
+                    try mlx.check(mlx.mlx_fast_rms_norm(&n, y, norm_w, eps, s));
+                    var zh = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(zh);
+                    try mlx.check(mlx.mlx_reshape(&zh, z, &[_]c_int{ 1, m, hv, dv }, 4, s));
+                    var sig = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sig);
+                    try mlx.check(mlx.mlx_sigmoid(&sig, zh, s));
+                    var g = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(g);
+                    try mlx.check(mlx.mlx_multiply(&g, n, sig, s));
+                    try mlx.check(mlx.mlx_array_eval(g));
+                } else {
+                    const out = (try gdnNormGateFused(s, y, z, 0, value_dim, norm_w, eps_arr, false, hv, dv, 1, m)) orelse return error.FusedDeclined;
+                    defer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_array_eval(out));
+                }
+            }
+            const dt = t0.read();
+            if (arm == 0) a_ns += dt else b_ns += dt;
+        }
+        const a_us = @as(f64, @floatFromInt(a_ns)) / @as(f64, @floatFromInt(2 * reps)) / 1000.0;
+        const b_us = @as(f64, @floatFromInt(b_ns)) / @as(f64, @floatFromInt(2 * reps)) / 1000.0;
+        log.info("[qwen4-ubench] gdn_norm_gate m={d:4} composed={d:7.2}us fused={d:7.2}us speedup={d:5.2}x\n", .{ m, a_us, b_us, a_us / @max(b_us, 0.001) });
     }
 }
