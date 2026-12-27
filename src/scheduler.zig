@@ -564,6 +564,9 @@ const PrefillBridge = struct {
     fn hasActiveDecoders(sch_raw: *SchedOpaque) bool {
         return Scheduler_hasActiveDecoders(@ptrCast(@alignCast(sch_raw)));
     }
+    fn activeDecoderCount(sch_raw: *SchedOpaque) u32 {
+        return Scheduler_activeDecoderCount(@ptrCast(@alignCast(sch_raw)));
+    }
     fn thoughtGrid(slot_raw: *SlotOpaque, gen: *const Generator) ?u32 {
         const s: *const Slot = @ptrCast(@alignCast(slot_raw));
         return sched.thoughtGrid(s, gen);
@@ -602,6 +605,7 @@ pub const prefill_hooks: prefill_driver.PrefillHooks = .{
     .growth_commit_at = PrefillBridge.growthCommitAt,
     .adaptive_chunk_width_for = PrefillBridge.adaptiveChunkWidthFor,
     .has_active_decoders = PrefillBridge.hasActiveDecoders,
+    .active_decoders = PrefillBridge.activeDecoderCount,
     .thought_grid = PrefillBridge.thoughtGrid,
     .arm_arch_thought_point = PrefillBridge.armArchThoughtPoint,
     .arm_arch_decode_end_point = PrefillBridge.armArchDecodeEndPoint,
@@ -631,6 +635,9 @@ fn Scheduler_ranOther(sch: *Scheduler) void {
 }
 fn Scheduler_hasActiveDecoders(sch: *Scheduler) bool {
     return hasActiveDecoders(sch);
+}
+fn Scheduler_activeDecoderCount(sch: *Scheduler) u32 {
+    return queue_ops_mod.activeDecoderCount(sch);
 }
 
 pub fn finalizeSlotOnce(sch: *Scheduler, slot: *Slot, mode: FinalizeMode) void {
