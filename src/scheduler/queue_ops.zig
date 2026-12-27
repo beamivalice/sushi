@@ -483,6 +483,17 @@ pub fn hasActiveDecoders(sch: *Scheduler) bool {
     return false;
 }
 
+/// Number of decoders currently joining ticks (drives adaptive prefill chunk sizing).
+pub fn activeDecoderCount(sch: *Scheduler) u32 {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var n: u32 = 0;
+    for (sch.decoding.items) |s| {
+        if (s.joinsTick()) n += 1;
+    }
+    return n;
+}
+
 /// Caller holds `queue_mu`.
 pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) TeardownTake {
     var n: usize = 0;

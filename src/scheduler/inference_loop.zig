@@ -631,6 +631,8 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     } else if (!waiting.left) {
         if (loop.decode_idle == null) loop.decode_idle = io_util.Stopwatch.init(sch.io);
         if (pickBurstPrefillSlot(sch, loop.decode_idle.?.read())) |burst| {
+            if (burst.full_prompt.len > sched_policy.BURST_PREFILL_TOKENS)
+                log.debug("[suffix-batch] scheduled peer for joined decode\n", .{});
             notePrefillPicked(sch, burst);
             tryOpenPackedGroup(sch, loop, burst, false);
             var ran = runPrefillSlot(sch, loop, burst);
@@ -695,6 +697,24 @@ fn notePrefillPicked(sch: *Scheduler, chosen: *Slot) void {
     for (sch.prefilling.items) |slot| slot.setPrefillPassed(if (slot == chosen) 0 else slot.prefillPassed() +| 1);
 }
 
+const suffix_policy = @import("suffix_policy.zig");
+
+// Extend the standard burst pass to repeated short suffixes. Complete each
+// independent restore/first span on its own seat, then use the normal joined
+// decode tick. Do not admit another peer after the burst fairness deadline.
+fn burstWidth(sch: *Scheduler, slot: *Slot) usize {
+    const n = slot.full_prompt.len;
+    if (n <= sched_policy.BURST_PREFILL_TOKENS or n > 65664 or slot.model.prefix_cache == null or
+        slot.media_start != null or slot.media_chain.len > 0 or slot.vision_key != 0 or
+        sch.decoding.items.len >= 4 or !suffix_policy.enabled("SUSHI_SUFFIX_BATCH")) return n;
+    for (sch.decoding.items) |peer| {
+        if (slot.model != peer.model or !peer.joinsTick() or peer.has_tools != slot.has_tools or
+            peer.vision_key != 0 or peer.media_start != null or peer.media_chain.len != 0) continue;
+        if (suffix_policy.remaining(slot.full_prompt, peer.full_prompt, peer.cached_tokens)) |width| return width;
+    }
+    return n;
+}
+
 /// The earliest unstarted short prompt of the queued burst, if any (`sched_policy.burstPrefillWins`).
 /// Defers to any cancelled prefill, any in-flight SSD restore (`lookup != null`), any started prefill
 /// that has already waited `MAX_FRESH_PREFILL_PASSES` units (`SchedProgress.starvation_trace`), or any
@@ -713,7 +733,7 @@ pub fn pickBurstPrefillSlot(sch: *Scheduler, decode_wait_ns: ?u64) ?*Slot {
             if (d.isRestoring() or whole or slot.prefillPassed() >= sched_policy.MAX_FRESH_PREFILL_PASSES) return null;
             continue;
         }
-        if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, decode_wait_ns)) continue;
+        if (!sched_policy.burstPrefillWins(true, burstWidth(sch, slot), decode_wait_ns)) continue;
         if (best == null or slot.request_id < best.?.request_id) best = slot;
     }
     return best;
@@ -727,7 +747,7 @@ fn burstGroupSize(sch: *Scheduler, lead: *Slot) usize {
     for (sch.prefilling.items) |slot| {
         if (slot == lead or slot.model != lead.model) continue;
         if (slot.prefillDriver() != null or slot.cancelled.load(.acquire)) continue;
-        if (!sched_policy.burstPrefillWins(true, slot.full_prompt.len, null)) continue;
+        if (!sched_policy.burstPrefillWins(true, burstWidth(sch, slot), null)) continue;
         n += 1;
     }
     return @min(n, prefill_rows.GROUP_MAX_ROWS);

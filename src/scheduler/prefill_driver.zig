@@ -215,6 +215,7 @@ pub const PrefillHooks = struct {
     growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64,
     adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool,
     has_active_decoders: *const fn (sch: *SchedOpaque) bool,
+    active_decoders: *const fn (sch: *SchedOpaque) u32,
     thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32,
     arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
     arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
@@ -288,6 +289,7 @@ pub const PrefillHooks = struct {
             pub const growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64 = defaultGrowthCommit;
             pub const adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth;
             pub const has_active_decoders: *const fn (sch: *SchedOpaque) bool = noopBoolSch;
+            pub const active_decoders: *const fn (sch: *SchedOpaque) u32 = noopU32Sch;
             pub const thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32 = noopThoughtGrid;
             pub const arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
             pub const arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
@@ -327,6 +329,8 @@ pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "prefill
 inline fn shared() *SharedState {
     return state_cell.get();
 }
+
+fn noopU32Sch(_: *SchedOpaque) u32 { return 0; }
 
 pub fn prefillInterleaveEnabled() bool {
     const s = shared();
@@ -610,10 +614,30 @@ pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix
 }
 
 /// Chunk width cap while another stream is decoding (0 = keep prefill's own width).
+var adaptive_interleave_cached: std.atomic.Value(u8) = .init(0);
+fn adaptiveInterleaveEnabled() bool {
+    const cached = adaptive_interleave_cached.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const raw = std.c.getenv("SUSHI_ADAPTIVE_INTERLEAVE");
+    const on = raw != null and !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
+    adaptive_interleave_cached.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+pub fn adaptiveInterleaveCap(base_cap: usize, active_decoders: u32) usize {
+    if (active_decoders <= 1) return base_cap;
+    if (active_decoders <= 4) return @min(base_cap, 512);
+    if (active_decoders <= 8) return @min(base_cap, 256);
+    return @min(base_cap, 128);
+}
+
 pub fn interleaveCap(host: *const PrefillHost, slot: *const PrefillSlot) usize {
     const cfg = slot.model.config orelse return 0;
     if (cfg.interleave_prefill_chunk == 0 or !prefillInterleaveEnabled()) return 0;
-    return if (host.hooks.has_active_decoders(host.raw)) cfg.interleave_prefill_chunk else 0;
+    if (!host.hooks.has_active_decoders(host.raw)) return 0;
+    const base_cap: usize = cfg.interleave_prefill_chunk;
+    if (!adaptiveInterleaveEnabled()) return base_cap;
+    return adaptiveInterleaveCap(base_cap, host.hooks.active_decoders(host.raw));
 }
 
 /// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
@@ -2425,4 +2449,17 @@ test "prefill_driver: hooks and slot callbacks have zero production defaults" {
             }
         }
     }
+}
+
+test "prefill_driver: adaptiveInterleaveCap scales chunk width by active decoders" {
+    try std.testing.expectEqual(@as(usize, 1024), adaptiveInterleaveCap(1024, 0));
+    try std.testing.expectEqual(@as(usize, 1024), adaptiveInterleaveCap(1024, 1));
+    try std.testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(1024, 2));
+    try std.testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(1024, 4));
+    try std.testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(1024, 5));
+    try std.testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(1024, 8));
+    try std.testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(1024, 9));
+    try std.testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(1024, 16));
+    try std.testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(256, 4));
+    try std.testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(256, 12));
 }

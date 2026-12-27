@@ -221,7 +221,10 @@ pub fn prefillDecodeShare() f32 {
 pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
     if (!prefillInterleaveEnabled()) return 0;
     const st = runtime_state.shared();
-    return sched_policy.effectiveDecodeShare(st.prefill_decode_share, st.prefill_decode_share_explicit, n_dec, n_pref);
+    const base = sched_policy.effectiveDecodeShare(st.prefill_decode_share, st.prefill_decode_share_explicit, n_dec, n_pref);
+    const policy = @import("suffix_policy.zig");
+    if (n_pref != 0 and n_dec >= 4 and n_dec <= 8 and policy.enabled("SUSHI_DYNAMIC_SHARE")) return policy.share(base, n_dec, n_pref);
+    return base;
 }
 
 pub fn submitTestScheduler(allocator: std.mem.Allocator, max_concurrent: u32) Scheduler {
