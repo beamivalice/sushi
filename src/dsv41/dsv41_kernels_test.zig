@@ -2001,23 +2001,24 @@ test "dsv41 hc expand: the kernel gives the op chain's stream, bit for bit" {
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
     defer sc.deinit();
     try probeHc(sc.a, sc.s, 4, 5120, 20);
-    // The kernel reproduces a TF32-class matmul; where the GPU's is true f32 (relative error under 1e-5 of a stream
-    // element) the load keeps the chain and there is nothing to compare.
-    const tf32_class = blk: {
-        const x = try sc.astype(try randn(&sc, &.{ 1, 4, 64 }, .float32, 185, 1.5), .float32);
-        const comb = try randn(&sc, &.{ 1, 4, 4 }, .float32, 186, 0.5);
-        const got = try hostOf(&sc, try w_mod.hcExpandOps(&sc, x, try sc.zeros(&.{ 1, 64 }, .float32), try sc.zeros(&.{ 1, 4 }, .float32), comb));
-        const xs = try hostOf(&sc, x);
-        const cs = try hostOf(&sc, comb);
-        var worst: f64 = 0;
-        for (0..4) |k| for (0..64) |c| {
-            var t: f64 = 0;
-            for (0..4) |j| t += @as(f64, cs[j * 4 + k]) * xs[j * 64 + c];
-            worst = @max(worst, @abs(got[k * 64 + c] - t) / @max(@abs(t), 1e-3));
-        };
-        break :blk worst > 1e-5;
-    };
-    if (!tf32_class) return;
+    // A small residual can magnify cancellation in a random dot product. One nonzero
+    // term distinguishes TF32 rounding from f32 without any reduction-order error.
+    const exact: f32 = 1.0 + 0x1p-13;
+    const xs: [256]f32 = @splat(exact);
+    const probe_x = try sc.floats(&xs, &.{ 1, 4, 64 });
+    const probe_y = try sc.zeros(&.{ 1, 64 }, .float32);
+    const probe_post = try sc.zeros(&.{ 1, 4 }, .float32);
+    const identity = try sc.floats(&.{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }, &.{ 1, 4, 4 });
+    const probe = try hostOf(&sc, try w_mod.hcExpandOps(&sc, probe_x, probe_y, probe_post, identity));
+    const expected: f32 = if (hooks.hcExpandTf32()) 1.0 else exact;
+    for (probe) |v| try testing.expectEqual(expected, v);
+    if (!hooks.hcExpandTf32()) {
+        if (hooks.hcExpandFp32()) {
+            const fused = try hcExpandFused(&sc, probe_x, probe_y, probe_post, identity);
+            try expectBitEqual("hc expand fp32 identity", try hostOf(&sc, fused), probe);
+        }
+        return;
+    }
     for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| for ([_]c_int{ 5120, 4096, 1000, 40 }) |D| for ([_]c_int{ 1, 3, 16, 17, 33, 100, 1000, 2048, 4096 }) |L| {
         var cs = Scope.plain(testing.allocator, mlx.gpuStream());
         defer cs.deinit();

@@ -1242,6 +1242,14 @@ test "affine_int8_nax: 4/5/6/8-bit dense parity across bf16/f16, gs=64/128, and 
 }
 
 test "affine_int8_nax: sorted-gather row floors (#1678 decode band) gate takesGather" {
+    const device = @import("sushi_device");
+    {
+        const simd = device.forceMatrix(false);
+        defer simd.end();
+        try testing.expect(!takesGather(64, 4, 4, 64, true));
+    }
+    const nax = device.forceMatrix(true);
+    defer nax.end();
     const floors = GatherFloors{};
     try testing.expectEqual(@as(usize, 64), floors.min_total);
     try testing.expectEqual(GATHER_MIN_AVG_ROWS, floors.min_avg);
