@@ -516,7 +516,7 @@ fn hy4FollowerOps() hy4_tp.RuntimeOps {
                 const keep: usize = 1 + @as(usize, accepted);
                 const verify_len: usize = fr.req.pos -| mk.pos;
                 if (keep < verify_len) {
-                    if (drafter.widthExact(xfm) and m.keepRowsApplies(mk, keep)) {
+                    if (drafter.tryFastKeepRows(m, mk, keep)) {
                         try m.keepRows(mk, keep);
                     } else {
                         const replay = fr.verify_ids.items[0..@min(keep, fr.verify_ids.items.len)];

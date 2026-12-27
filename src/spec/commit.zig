@@ -256,16 +256,27 @@ pub fn drawUniform(root: u64, draw: u64, salt: u64) f32 {
     return (@as(f32, @floatFromInt(bits)) + 0.5) * 1.1920928955078125e-7;
 }
 
+/// Minimum `top_p` treated as genuinely stochastic: at or below `1e-4` (including `0.0` and `1e-6`),
+/// nucleus filtering collapses almost every step to the single argmax token (greedy-equivalent).
+pub const greedy_top_p_threshold: f32 = 1e-4;
+
+/// True when sampling filters collapse (or practically collapse) sampling to greedy argmax:
+/// greedy/non-finite temperature, `top_k == 1`, `top_p <= 1e-4`, or `min_p >= 1.0`.
+pub fn isGreedyEquivalent(sampling: sampler.SamplingParams) bool {
+    return sampler.isGreedyTemperature(sampling.temperature) or
+        sampling.top_k == 1 or
+        sampling.top_p <= greedy_top_p_threshold or
+        sampling.min_p >= 1.0;
+}
+
 /// True when a block-drafter round should draft stochastically from `Q` and verify with exact
 /// rejection sampling (unseeded non-greedy, non-degenerate filters, no penalties or grammar).
 /// Seeded requests keep position-keyed draws for cross-width deterministic replay.
 pub fn stochasticSpecEligible(sampling: sampler.SamplingParams) bool {
-    if (sampler.isGreedyTemperature(sampling.temperature)) return false;
-    if (!std.math.isFinite(sampling.temperature)) return false;
+    if (isGreedyEquivalent(sampling)) return false;
     if (sampling.seed != null) return false;
-    if (sampling.top_k == 1) return false;
-    if (std.math.isNan(sampling.top_p) or sampling.top_p <= 0.0) return false;
-    if (std.math.isNan(sampling.min_p) or sampling.min_p >= 1.0) return false;
+    if (std.math.isNan(sampling.top_p)) return false;
+    if (std.math.isNan(sampling.min_p)) return false;
     if (sampler.penaltyActive(sampling)) return false;
     if (sampling.constraint != null) return false;
     if (sampling.call_force != null) return false;
@@ -2416,4 +2427,34 @@ test "repro: spec/commit tiny nonzero residual below 1e-12 samples positive resi
         }
         try std.testing.expectEqual(@as(u32, 0), sampleResidualFromRows(&p_sparse, &p_logits, &p_sparse, &p_logits, null, 0.5));
     }
+}
+
+test "spec/commit: isGreedyEquivalent and stochasticSpecEligible classify top_k=1, top_p<=1e-4, and min_p>=1.0 as greedy-equivalent" {
+    const t = std.testing;
+    // Greedy / greedy-equivalent configs.
+    try t.expect(isGreedyEquivalent(.{ .temperature = 0.0 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 0.005 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .top_k = 1 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .top_p = 0.0 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .top_p = 1e-6 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .top_p = 1e-4 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .min_p = 1.0 }));
+    try t.expect(isGreedyEquivalent(.{ .temperature = 1.0, .min_p = 1.5 }));
+
+    // Stochastic configs remain non-greedy and eligible for stochastic spec when unseeded.
+    const stoch: sampler.SamplingParams = .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.0 };
+    try t.expect(!isGreedyEquivalent(stoch));
+    try t.expect(stochasticSpecEligible(stoch));
+    try t.expect(!isGreedyEquivalent(.{ .temperature = 1.0, .top_p = 1e-3 }));
+    try t.expect(stochasticSpecEligible(.{ .temperature = 1.0, .top_p = 1e-3 }));
+
+    // Greedy-equivalent filters and NaNs are ineligible for stochastic rejection sampling.
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .top_p = 1e-6 }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .top_p = 1e-4 }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .top_p = 0.0 }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .top_k = 1 }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .min_p = 1.0 }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .top_p = std.math.nan(f32) }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .min_p = std.math.nan(f32) }));
+    try t.expect(!stochasticSpecEligible(.{ .temperature = 1.0, .seed = 42 }));
 }
