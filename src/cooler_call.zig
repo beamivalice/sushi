@@ -380,6 +380,7 @@ pub const symbol_names = struct {
     pub const tensor_fast_metal_kernel_new = {};
     pub const tensor_gpuTouch = {};
     pub const tensor_kernelApplyCounted = {};
+    pub const tensor_kernelApplyHorizontal = {};
     pub const tensor_kernelApplyInPlace = {};
     pub const tensor_kernelApplyInto = {};
     pub const tensor_kernelNewSource = {};

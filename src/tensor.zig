@@ -947,12 +947,34 @@ pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel
     };
 }
 
+/// 32-byte horizontal multi-kernel grid geometry passed inline via `kernel.ConstParams.of(...)`
+/// (zero arena allocation, zero FC slots, single PSO across all grid widths).
+pub const HorizontalGridParams = @import("metal_compose.zig").HorizontalGridParams;
+
 pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) c_int {
     if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_fast_metal_kernel_apply", @TypeOf(mlx_fast_metal_kernel_apply), .{ outputs, cls, inputs, config, s });
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.mlx_fast_metal_kernel_apply(outputs, cls, inputs, config, s),
         .leak => engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream inside a forward of the engine"),
         .mlx => engine.refuse("mlx_fast_metal_kernel_apply", "mlx disabled in this build"),
+    };
+}
+
+/// Applies a horizontally fused kernel with inline 32-byte `HorizontalGridParams` bound via
+/// `kernel.ConstParams.of(...)` (`Pass.bytes`, zero arena allocation, zero grid FCs).
+pub fn kernelApplyHorizontal(
+    outputs: *mlx_vector_array,
+    cls: mlx_fast_metal_kernel,
+    inputs: mlx_vector_array,
+    config: mlx_fast_metal_kernel_config,
+    s: mlx_stream,
+    grid: *const HorizontalGridParams,
+) c_int {
+    if (comptime unit_split.call_cooler_extern) return cooler_call.callTyped("tensor_kernelApplyHorizontal", @TypeOf(kernelApplyHorizontal), .{ outputs, cls, inputs, config, s, grid });
+    return switch (engine.side(.{ inputs, config, s })) {
+        .engine => if (faultAtEntry()) 1 else engine.kernelApplyHorizontal(outputs, cls, inputs, config, s, grid),
+        .leak => engine.refuse("kernelApplyHorizontal", "an MLX stream inside a forward of the engine"),
+        .mlx => engine.refuse("kernelApplyHorizontal", "mlx disabled in this build"),
     };
 }
 

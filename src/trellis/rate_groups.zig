@@ -961,7 +961,11 @@ pub const FuseKey = struct {
     nsg: u32 = 4,
 };
 
-const FusedStage = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config };
+const FusedStage = struct {
+    kernel: mlx.mlx_fast_metal_kernel,
+    cfg: mlx.mlx_fast_metal_kernel_config,
+    hgrid: ?fuse.HorizontalGridParams = null,
+};
 
 var fused_stages: std.AutoHashMapUnmanaged(FuseKey, FusedStage) = .empty;
 
@@ -1351,7 +1355,12 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
         a.body = try std.mem.replaceOwned(u8, alloc, a.body, "threadgroups_per_grid.y", "FZ_AY");
     }
     const b = try sharedPart(alloc, k, if (coded) try headerOf(alloc, k.sdec) else "");
-    const full = try fuse.source(alloc, a, b);
+    if (!coded) {
+        comptime fuse.assertStaticThreads(32, 32);
+    } else if (!k.shared_nax) {
+        comptime fuse.assertStaticThreads(128, 128);
+    }
+    const full = try fuse.sourceHorizontal(alloc, a, b);
     const resident = k.inter_stride != 0 and k.stage != .prep;
     var rules = rg_kernels.ResidentRules.mixed(if (k.stage == .pair) .pair_prepared else .down_prepared, k.group, !k.tile_major, k.tile_major);
     if (k.stage == .mid) rules = .{ .down = true, .mid = true };
@@ -1378,12 +1387,12 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, a, b), try fuse.outsOf(alloc, a, b), src, head);
+    const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOfHorizontal(alloc, a, b), try fuse.outsOf(alloc, a, b), src, head);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    const cfg = try fuse.config(alloc, a.launch, b.launch, k.b_first);
+    const cfg = try fuse.configHorizontal(alloc, a.launch, b.launch, k.b_first);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     if (resident) try addResidentArgs(cfg, @divExact(k.inter_stride, 16), @divExact(k.inter_lo, 16));
-    return .{ .kernel = kernel, .cfg = cfg };
+    return .{ .kernel = kernel, .cfg = cfg, .hgrid = fuse.horizontalGrid(a.launch, b.launch, k.b_first) };
 }
 
 const STAGE_MRU_CAP = 8;
@@ -1424,10 +1433,33 @@ fn stageFor(k_in: FuseKey) !*const FusedStage {
     return &mru[pos].stage;
 }
 
+fn applyHorizontalOuts(
+    s: mlx.mlx_stream,
+    kernel: mlx.mlx_fast_metal_kernel,
+    inputs: []const mlx.mlx_array,
+    cfg: mlx.mlx_fast_metal_kernel_config,
+    hgrid: *const fuse.HorizontalGridParams,
+    n_out: usize,
+) !mlx.mlx_vector_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    kernels.fused_dispatches += 1;
+    const inputs_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    errdefer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.kernelApplyHorizontal(&outputs_vec, kernel, inputs_vec, cfg, s, hgrid));
+    if (mlx.mlx_vector_array_size(outputs_vec) != n_out) return error.MetalKernelBadOutputCount;
+    return outputs_vec;
+}
+
 fn applyStage(s: mlx.mlx_stream, f: *const FusedStage, a: []const mlx.mlx_array, b: []const mlx.mlx_array, n_out: usize) !mlx.mlx_vector_array {
     var all: [32]mlx.mlx_array = undefined;
     @memcpy(all[0..a.len], a);
     @memcpy(all[a.len..][0..b.len], b);
+    if (f.hgrid) |*hg| {
+        return applyHorizontalOuts(s, f.kernel, all[0 .. a.len + b.len], f.cfg, hg, n_out);
+    }
     return kernels.applyOuts(s, f.kernel, all[0 .. a.len + b.len], f.cfg, n_out);
 }
 
@@ -1471,15 +1503,20 @@ fn buildMidLoraStage(gpa: std.mem.Allocator, k: MidLoraKey) !FusedStage {
         .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack" },
         .outs = &.{ "prepared", "sact" },
     };
-    const src = try fuse.source(alloc, a, b);
+    comptime fuse.assertStaticThreads(32, 32);
+    const src = try fuse.sourceHorizontal(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
     try name.appendSlice(alloc, if (k.shared_nax) "sushi_trellis_fz_mid_lora_snax" else "sushi_trellis_fz_mid_lora");
     if (k.limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(k.limit)}) else try name.print(alloc, "_clamp{d}", .{k.limit});
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
-    const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, a, b), try fuse.outsOf(alloc, a, b), src, "");
+    const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOfHorizontal(alloc, a, b), try fuse.outsOf(alloc, a, b), src, "");
     errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
-    return .{ .kernel = kernel, .cfg = try fuse.config(alloc, a.launch, b.launch, k.b_first) };
+    return .{
+        .kernel = kernel,
+        .cfg = try fuse.configHorizontal(alloc, a.launch, b.launch, k.b_first),
+        .hgrid = fuse.horizontalGrid(a.launch, b.launch, k.b_first),
+    };
 }
 
 fn midLoraStageFor(k: MidLoraKey) !*const FusedStage {
@@ -3400,7 +3437,7 @@ const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shar
 /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
 const PrefillGeo = struct { inter_stride: c_int = 0, inter_lo: c_int = 0, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int, tok_prep: bool = false };
 
-const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
+const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: fuse.HorizontalGridParams };
 
 var resident_mid_kernels: [6]?mlx.mlx_fast_metal_kernel = @splat(null);
 
@@ -3567,18 +3604,15 @@ fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
     const cfg = try fuse.configRuntime(alloc, p.a.launch, p.b.launch, false);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     if (resident) try addResidentArgs(cfg, g.inter_stride, g.inter_lo);
-    return .{ .kernel = kernel, .cfg = cfg, .grid = fuse.gridValues(p.a.launch, p.b.launch, false) };
+    return .{ .kernel = kernel, .cfg = cfg, .grid = fuse.horizontalGrid(p.a.launch, p.b.launch, false) };
 }
 
 fn applyPrefillFused(s: mlx.mlx_stream, f: PrefillFused, a: []const mlx.mlx_array, b: []const mlx.mlx_array, n_out: usize) !mlx.mlx_vector_array {
     defer _ = mlx.mlx_fast_metal_kernel_config_free(f.cfg);
-    const grid = try host_side.made(mlx.mlx_array_new_data(&f.grid, &[_]c_int{f.grid.len}, 1, .uint32));
-    defer _ = mlx.mlx_array_free(grid);
     var all: [32]mlx.mlx_array = undefined;
     @memcpy(all[0..a.len], a);
     @memcpy(all[a.len..][0..b.len], b);
-    all[a.len + b.len] = grid;
-    return kernels.applyOuts(s, f.kernel, all[0 .. a.len + b.len + 1], f.cfg, n_out);
+    return applyHorizontalOuts(s, f.kernel, all[0 .. a.len + b.len], f.cfg, &f.grid, n_out);
 }
 
 fn zerosU32(s: mlx.mlx_stream, rows: c_int) !mlx.mlx_array {

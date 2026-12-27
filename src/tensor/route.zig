@@ -11,6 +11,9 @@ const timeline = @import("../timeline_trace.zig");
 const pool_class = @import("pool_class.zig");
 const ops = @import("ops.zig");
 pub const kernel = @import("kernel.zig");
+const custom = @import("metallib_custom.zig");
+const resolve_abi = @import("../metallib_resolve_abi.zig");
+const metal_compose = @import("../metal_compose.zig");
 const stock = @import("stock.zig");
 const sorting = @import("sort.zig");
 const scan = @import("scan.zig");
@@ -190,7 +193,7 @@ pub fn turnIdle() bool {
 /// `kept_lights`: how many of those kept loads sealed without a warm (`test_skip_warm`).
 pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
     if (comptime split.call_cooler_extern) {
-        const res = cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{w, kept, kept_lights});
+        const res = cooler_call.callTyped("route_leftByTest", @TypeOf(leftByTest), .{ w, kept, kept_lights });
         return res;
     }
     var left = false;
@@ -305,7 +308,7 @@ var depth: usize = 0;
 /// model's (`BudgetSlot.gate`), open for a turn of no model, and every turn's end gives back the gate it found.
 pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
     if (comptime split.call_cooler_extern) {
-        const t = cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{own, slot});
+        const t = cooler_call.callTyped("route_turnToModel", @TypeOf(turnToModel), .{ own, slot });
         return t;
     }
     if (holds == 0) return .{};
@@ -383,7 +386,7 @@ pub var own_weights: bool = false;
 /// The mapping at `ptr` as a tensor of the engine's (`core.wrapMapped`); a null handle, the reason latched, when it
 /// cannot be wrapped.
 pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMapped", @TypeOf(wrapMapped), .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMapped", @TypeOf(wrapMapped), .{ ptr, dims, dtype, payload, release });
     const t = core.wrapMapped(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped", e);
         return .{};
@@ -394,7 +397,7 @@ pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload
 /// Like `wrapMapped`, for pages already backed by another Metal buffer (`core.wrapMappedAliased`); a null handle, the
 /// reason latched, when it cannot be wrapped.
 pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliased", @TypeOf(wrapMappedAliased), .{ ptr, dims, dtype, payload, release });
     const t = core.wrapMappedAliased(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_aliased", e);
         return .{};
@@ -404,7 +407,7 @@ pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, 
 
 /// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
 pub fn wrapMappedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedFillable", @TypeOf(wrapMappedFillable), .{ ptr, dims, dtype, payload, release });
     const t = core.wrapMappedFillable(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_fillable", e);
         return .{};
@@ -414,7 +417,7 @@ pub fn wrapMappedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype,
 
 /// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be filled under `fill_marks`.
 pub fn wrapMappedAliasedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapMappedAliasedFillable", @TypeOf(wrapMappedAliasedFillable), .{ ptr, dims, dtype, payload, release });
     const t = core.wrapMappedAliasedFillable(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_aliased_fillable", e);
         return .{};
@@ -425,7 +428,7 @@ pub fn wrapMappedAliasedFillable(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx
 /// `core.wrapOwned`: a state owner's mapping, written in place while it is sole; a null handle, the reason latched, when
 /// it cannot be wrapped.
 pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapOwned", @TypeOf(wrapOwned), .{ptr, dims, dtype, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapOwned", @TypeOf(wrapOwned), .{ ptr, dims, dtype, payload, release });
     const t = core.wrapOwned(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_owned", e);
         return .{};
@@ -435,7 +438,7 @@ pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload:
 
 /// `core.moveToMapped` of tensor `a`; false (the error latched) when the engine refused it.
 pub fn moveToMapped(a: A, ptr: [*]u8, len: usize, payload: ?*anyopaque, release: core.MappedRelease) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_moveToMapped", @TypeOf(moveToMapped), .{a, ptr, len, payload, release});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_moveToMapped", @TypeOf(moveToMapped), .{ a, ptr, len, payload, release });
     core.moveToMapped(core.of(a), ptr, len, payload, release) catch |e| {
         _ = fail("move_to_mapped", e);
         return false;
@@ -566,7 +569,7 @@ pub fn mlx_array_free(a: A) c_int {
 }
 
 pub fn mlx_array_set(dst: *A, src: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_set", @TypeOf(mlx_array_set), .{dst, src});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_set", @TypeOf(mlx_array_set), .{ dst, src });
     if (!core.isOurs(src)) {
         if (core.isOurs(dst.*)) {
             core.release(core.of(dst.*));
@@ -580,7 +583,7 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
 }
 
 pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: mlx.mlx_dtype) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_new_data", @TypeOf(mlx_array_new_data), .{host, dims, dim, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_array_new_data", @TypeOf(mlx_array_new_data), .{ host, dims, dim, dtype });
     if (dim < 0 or dim > core.max_dims) {
         _ = fail("array_new_data", error.TensorShape);
         return .{};
@@ -613,7 +616,7 @@ pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_
 
 /// An array of ours over a buffer no pass binds, and its bytes for the caller to fill before any op reads it.
 pub fn hostFilled(dtype: mlx.mlx_dtype, dims: []const c_int, bytes: *[]u8) ?A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hostFilled", @TypeOf(hostFilled), .{dtype, dims, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_hostFilled", @TypeOf(hostFilled), .{ dtype, dims, bytes });
     const t = core.freshHost(dtype, dims) catch |e| {
         _ = fail("host_array", e);
         return null;
@@ -828,7 +831,7 @@ pub fn sole(a: A) core.Error!bool {
 /// is non-null on a different store so callers syncing a live view with its backing buffer re-sync
 /// cleanly without destroying `view` first.
 pub fn soleWithView(a: A, view: A) core.Error!bool {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_soleWithView", @TypeOf(soleWithView), .{a, view});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_soleWithView", @TypeOf(soleWithView), .{ a, view });
     if (view.ctx == null or a.ctx == view.ctx) return sole(a);
     if (!core.isOurs(a) or !core.isOurs(view)) return false;
     const sa = core.of(a).store;
@@ -903,7 +906,7 @@ pub const allocExternalSlab = core.allocExternalSlab;
 pub const freeExternalSlab = core.freeExternalSlab;
 
 pub fn wrapExternalSlab(slab: *ExternalSlab, offset: usize, dims: []const c_int, dtype: mlx.mlx_dtype) A {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapExternalSlab", @TypeOf(wrapExternalSlab), .{slab, offset, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_wrapExternalSlab", @TypeOf(wrapExternalSlab), .{ slab, offset, dims, dtype });
     const t = core.wrapExternalSlabTensor(slab, offset, dtype, dims) catch |e| {
         _ = fail("wrap_external_slab", e);
         return .{};
@@ -937,7 +940,7 @@ pub fn budget(bytes: u64) core.Error!void {
 /// `budget` of a forward wider than a verify block of the model of `slot`, whatever turn it runs in: the cap stays
 /// that model's until its next narrow forward lifts it (`liftWide`), whatever turns run between.
 pub fn budgetWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_budgetWide", @TypeOf(budgetWide), .{slot, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_budgetWide", @TypeOf(budgetWide), .{ slot, bytes });
     slot.cap = bytes;
     slot.wide = true;
     budget_slot = slot;
@@ -948,7 +951,7 @@ pub fn budgetWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
 /// that model's or none, the free buffers past `bytes` go and no cap stays; the slot keeps no wide cap, so no later
 /// turn of the model installs it again. The slot is cleared only once the trim has run.
 pub fn liftWide(slot: *BudgetSlot, bytes: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_liftWide", @TypeOf(liftWide), .{slot, bytes});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_liftWide", @TypeOf(liftWide), .{ slot, bytes });
     if (!slot.wide) return;
     if (budget_slot == slot or budget_slot == null) {
         try core.budget(bytes);
@@ -984,7 +987,7 @@ pub fn room(lens: []const usize) void {
 /// `room` for one tensor of `dims` and `dtype` about to be made: a request's cache buffer a forward grows, which
 /// admission bills as the request's commit, not the forward's cap as its scratch.
 pub fn roomFor(dims: []const c_int, dtype: mlx.mlx_dtype) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_roomFor", @TypeOf(roomFor), .{dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_roomFor", @TypeOf(roomFor), .{ dims, dtype });
     var bytes: usize = core.itemSize(dtype);
     for (dims) |d| bytes *= @intCast(d);
     room(&.{bytes});
@@ -1275,13 +1278,13 @@ pub fn sync() core.Error!void {
 
 /// Hands the open pass to the GPU signaling `gpu_done_ev` for RDMA overlap without draining the host thread.
 pub fn submitForRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_submitForRdma", @TypeOf(submitForRdma), .{src, dst, rdma_seq});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_submitForRdma", @TypeOf(submitForRdma), .{ src, dst, rdma_seq });
     if (enabled) try core.submitForRdma(src, dst, rdma_seq);
 }
 
 /// Records RDMA watermarks after a host-synchronized `hostRead` of `src` (wide/unaligned fallback).
 pub fn recordHostSyncedRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_recordHostSyncedRdma", @TypeOf(recordHostSyncedRdma), .{src, dst, rdma_seq});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_recordHostSyncedRdma", @TypeOf(recordHostSyncedRdma), .{ src, dst, rdma_seq });
     if (enabled) core.recordHostSyncedRdma(src, dst, rdma_seq);
 }
 
@@ -1359,7 +1362,7 @@ pub fn mlx_copy(res: *A, a: A, _: S) c_int {
 
 /// A copy of `a` in a buffer of its own, where `mlx_copy` gives a share of `a`'s.
 pub fn copyOwned(res: *A, a: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_copyOwned", @TypeOf(copyOwned), .{res, a});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_copyOwned", @TypeOf(copyOwned), .{ res, a });
     return op1("copy_owned", res, a, ops.contiguousCopy, .{});
 }
 
@@ -1892,25 +1895,25 @@ fn matmulOf(a: *Tensor, b: *Tensor) core.Error!*Tensor {
 /// `mlx_matmul` of two matrices on the engine, its kernel and tile chosen as for `rows_as` rows of `a`
 /// (`matmul.matmulRowsAs`).
 pub fn matmulRowsAs(res: *A, a: A, b: A, rows_as: usize) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulRowsAs", @TypeOf(matmulRowsAs), .{res, a, b, rows_as});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulRowsAs", @TypeOf(matmulRowsAs), .{ res, a, b, rows_as });
     return op2("matmul", res, a, b, @import("matmul.zig").matmulRowsAs, .{rows_as});
 }
 
 pub fn matmulGrouped(res: *A, a: A, b: A, transposed_b: bool) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulGrouped", @TypeOf(matmulGrouped), .{res, a, b, transposed_b});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulGrouped", @TypeOf(matmulGrouped), .{ res, a, b, transposed_b });
     return op2("matmul", res, a, b, @import("matmul.zig").matmulGrouped, .{transposed_b});
 }
 
 /// A new engine buffer of `dims`, unwritten (no dispatch): the result a block's rows fill through `matmulInto`.
 pub fn freshArray(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_freshArray", @TypeOf(freshArray), .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_freshArray", @TypeOf(freshArray), .{ res, dims, dtype });
     return put(res, core.fresh(dtype, dims) catch |e| return fail("fresh", e));
 }
 
 /// Writes `update` into engine-owned `dst.*` at `[start, stop)` (unit strides) in place and settles immediately so
 /// pending group scratch does not accumulate across groups. Engine-only: refuses non-engine destinations.
 pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int) anyerror!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_writeSlice", @TypeOf(writeSlice), .{dst, update, start, stop});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_writeSlice", @TypeOf(writeSlice), .{ dst, update, start, stop });
     if (!core.isOurs(dst.*)) return core.refusing("a slice write into a non-engine destination", error.TensorUnsupported);
     const up = blk: {
         var next = mlx.mlx_array_new();
@@ -1928,7 +1931,7 @@ pub fn writeSlice(dst: *A, update: A, start: []const c_int, stop: []const c_int)
 
 /// `matmul(a, b)` into `dst` (`matmul.matmulInto`).
 pub fn matmulInto(a: A, b: A, dst: A) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulInto", @TypeOf(matmulInto), .{a, b, dst});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_matmulInto", @TypeOf(matmulInto), .{ a, b, dst });
     const ta = core.take(a) catch |e| return fail("matmulInto", e);
     defer core.release(ta);
     const tb = core.take(b) catch |e| return fail("matmulInto", e);
@@ -2379,7 +2382,7 @@ pub fn mlx_put_along_axis(res: *A, a: A, indices: A, values: A, axis: c_int, _: 
 
 /// `mlx_put_along_axis` written into `a`'s own bytes (`ops.putAlongInPlace`): its caller holds the only handle of `a`.
 pub fn putAlongInPlace(a: A, indices: A, values: A, axis: c_int) core.Error!void {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_putAlongInPlace", @TypeOf(putAlongInPlace), .{a, indices, values, axis});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_putAlongInPlace", @TypeOf(putAlongInPlace), .{ a, indices, values, axis });
     const t = try core.take(a);
     defer core.release(t);
     const idx = try core.take(indices);
@@ -2435,13 +2438,13 @@ pub fn mlx_zeros(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, 
 
 /// A buffer whose rows the caller writes before it reads them (`ops.reserve`): `mlx_zeros` without the fill.
 pub fn reserve(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_reserve", @TypeOf(reserve), .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_reserve", @TypeOf(reserve), .{ res, dims, dtype });
     return put(res, ops.reserve(dims, dtype) catch |e| return fail("reserve", e));
 }
 
 /// `mlx_zeros` written on the GPU (`ops.zerosOnGpu`), off the host ring.
 pub fn zerosOnGpu(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_zerosOnGpu", @TypeOf(zerosOnGpu), .{res, dims, dtype});
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_zerosOnGpu", @TypeOf(zerosOnGpu), .{ res, dims, dtype });
     return put(res, ops.zerosOnGpu(dims, dtype) catch |e| return fail("zeros_gpu", e));
 }
 
@@ -2618,6 +2621,194 @@ var spare_configs: std.ArrayList(*kernel.Config) = .empty;
 
 pub fn mlx_fast_metal_kernel_apply(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, _: S) c_int {
     return applyAs("kernel_apply", outputs, k, inputs, c, .fresh);
+}
+
+fn horizontalSigMatches(sig: *const [2 * kernel.max_inputs]u8, ins: []const *Tensor) bool {
+    for (ins, 0..) |in, i| {
+        const pass_tag: u8 = if (in.ndim == 0) 0 else 1;
+        if (sig[2 * i] != @as(u8, @intCast(@backingInt(in.dtype))) or sig[2 * i + 1] != pass_tag) return false;
+    }
+    return true;
+}
+
+fn fillHorizontalSig(sig: *[2 * kernel.max_inputs]u8, ins: []const *Tensor) void {
+    for (ins, 0..) |in, i| {
+        sig[2 * i] = @intCast(@backingInt(in.dtype));
+        sig[2 * i + 1] = if (in.ndim == 0) 0 else 1;
+    }
+}
+
+pub fn launchHorizontal(
+    def: *kernel.Def,
+    ins: []const *Tensor,
+    cfg: *kernel.Config,
+    grid_params: *const metal_compose.HorizontalGridParams,
+    outs: []*Tensor,
+) kernel.LaunchError!void {
+    if (ins.len + 1 != def.inputs.len or cfg.n_out != def.outputs.len or def.inputs.len > kernel.max_inputs or cfg.n_out > kernel.max_outputs) {
+        return error.TensorShape;
+    }
+    inline for (0..3) |i| {
+        if (cfg.grid[i] <= 0 or cfg.group[i] <= 0) return error.TensorShape;
+    }
+    const cp = kernel.ConstParams.of(grid_params.*);
+    var tensor_slots: usize = cfg.n_out;
+    for (ins, 0..) |in, i| {
+        tensor_slots += 1;
+        if (!def.has_shape_infos or in.ndim == 0 or i >= def.shape_infos.len) continue;
+        for (def.shape_infos[i]) |want| {
+            if (want) tensor_slots += 1;
+        }
+    }
+    _ = try kernel.bindingSlotsWithConst(tensor_slots, cp);
+
+    var bound: [kernel.max_inputs]*Tensor = undefined;
+    var copied: [kernel.max_inputs]bool = @splat(false);
+    var n_bound: usize = 0;
+    defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
+        if (c) core.release(t);
+    };
+    for (ins) |in| {
+        if (def.ensure_row_contiguous and !in.rowContiguous()) {
+            bound[n_bound] = try ops.contiguousCopy(in);
+            copied[n_bound] = true;
+        } else bound[n_bound] = in;
+        n_bound += 1;
+    }
+
+    const pipeline: metal.Pipeline = blk: {
+        if (core.dryNoPipeline()) break :blk core.dry_pipeline;
+        if (stock.noting == null) {
+            if (cfg.last) |last| {
+                if (last.def == def.id and last.n_in == ins.len and horizontalSigMatches(&last.sig, bound[0..n_bound])) {
+                    break :blk if (core.dryOn()) core.dry_pipeline else last.pipeline;
+                }
+            }
+        }
+        var rt_in: [kernel.max_inputs]custom.RuntimeInput = undefined;
+        for (bound[0..n_bound], 0..) |in, i| {
+            rt_in[i] = .{
+                .name = def.inputs[i],
+                .dtype = custom.Dtype.fromInt(@backingInt(in.dtype)) orelse return core.refusing("a horizontal kernel input dtype not supported on Cooler", error.TensorDtype),
+                .scalar = in.ndim == 0,
+            };
+        }
+        rt_in[n_bound] = .{
+            .name = def.inputs[n_bound],
+            .dtype = .uint32,
+            .scalar = false,
+        };
+        var rt_out: [kernel.max_outputs]custom.Dtype = undefined;
+        for (cfg.out_dtypes[0..cfg.n_out], 0..) |d, i| {
+            rt_out[i] = custom.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a horizontal kernel output dtype not supported on Cooler", error.TensorDtype);
+        }
+        var rt_targs: [kernel.max_template_args]custom.RuntimeTarg = undefined;
+        for (cfg.targs[0..cfg.n_targs], 0..) |*arg, i| {
+            rt_targs[i] = .{
+                .name = arg.name[0..arg.name_len],
+                .value = switch (arg.value) {
+                    .int => |v| .{ .int = v },
+                    .boolean => |v| .{ .boolean = v },
+                    .dtype => |d| .{ .dtype = custom.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a horizontal kernel template dtype not supported on Cooler", error.TensorDtype) },
+                },
+            };
+        }
+        var resolved: custom.Resolved = .{};
+        if (!resolve_abi.resolve(def.name, rt_in[0 .. n_bound + 1], rt_out[0..cfg.n_out], rt_targs[0..cfg.n_targs], &resolved)) {
+            log.err("[engine] horizontal kernel not in sushi.metallib: {s}\n", .{def.name});
+            return error.MetalCompile;
+        }
+        var flags_buf: [custom.max_fc_bools]metal.Flag = undefined;
+        var ints_buf: [custom.max_fc_ints]metal.IntConstant = undefined;
+        const spec = kernel.Precompiled.fromResolved(&resolved, &flags_buf, &ints_buf, def.ensure_row_contiguous);
+        const made = try kernel.precompiledPipeline(spec);
+        if (stock.noting == null and !core.dryOn()) {
+            var last: @TypeOf(cfg.last.?) = .{
+                .def = def.id,
+                .n_in = @intCast(n_bound),
+                .sig = undefined,
+                .pipeline = made,
+            };
+            fillHorizontalSig(&last.sig, bound[0..n_bound]);
+            cfg.last = last;
+        }
+        break :blk made;
+    };
+
+    const t01 = std.math.mul(usize, @intCast(cfg.group[0]), @intCast(cfg.group[1])) catch return error.ThreadGroupTooLarge;
+    const tg_threads = std.math.mul(usize, t01, @intCast(cfg.group[2])) catch return error.ThreadGroupTooLarge;
+    if (!core.dryOn() and tg_threads > pipeline.max_threads) {
+        log.err("[kernel] ThreadGroupTooLarge: {s} requested {d} threads/tg > max {d}\n", .{ def.name, tg_threads, pipeline.max_threads });
+        return error.ThreadGroupTooLarge;
+    }
+
+    var made_outs: usize = 0;
+    errdefer for (outs[0..made_outs]) |t| core.release(t);
+    for (0..cfg.n_out) |i| {
+        outs[i] = try core.freshOut(cfg.out_dtypes[i], cfg.out_shapes[i][0..cfg.out_ndims[i]]);
+        made_outs += 1;
+    }
+
+    const p = try core.pass();
+    p.pipeline(pipeline);
+    var index: usize = 0;
+    for (bound[0..n_bound], 0..) |in, i| {
+        core.bind(p, in, index);
+        index += 1;
+        if (!def.has_shape_infos or in.ndim == 0 or i >= def.shape_infos.len) continue;
+        if (def.shape_infos[i][0]) {
+            p.bytes(std.mem.sliceAsBytes(in.shape[0..in.ndim]), index);
+            index += 1;
+        }
+        if (def.shape_infos[i][1]) {
+            var strides: [core.max_dims]i64 = undefined;
+            for (in.strides[0..in.ndim], 0..) |st, ki| strides[ki] = @intCast(st);
+            p.bytes(std.mem.sliceAsBytes(strides[0..in.ndim]), index);
+            index += 1;
+        }
+        if (def.shape_infos[i][2]) {
+            p.constant(@as(c_int, in.ndim), index);
+            index += 1;
+        }
+    }
+    // Inline 32 B HorizontalGridParams via ConstParams (`Pass.bytes`, zero arena allocation).
+    p.bytes(cp.slice(), index);
+    index += 1;
+    for (outs) |out| {
+        core.bindOut(p, out, index);
+        index += 1;
+    }
+    const grid: metal.Size = .{ .x = @intCast(cfg.grid[0]), .y = @intCast(cfg.grid[1]), .z = @intCast(cfg.grid[2]) };
+    core.dispatch(p, grid, .{
+        .x = @min(@as(usize, @intCast(cfg.group[0])), grid.x),
+        .y = @min(@as(usize, @intCast(cfg.group[1])), grid.y),
+        .z = @min(@as(usize, @intCast(cfg.group[2])), grid.z),
+    });
+}
+
+/// Applies a horizontally fused kernel with inline 32-byte `HorizontalGridParams` bound via
+/// `kernel.ConstParams.of(...)` (`Pass.bytes`, zero arena allocation, zero grid FCs).
+pub fn kernelApplyHorizontal(
+    outputs: *V,
+    k: mlx.mlx_fast_metal_kernel,
+    inputs: V,
+    c: mlx.mlx_fast_metal_kernel_config,
+    _: S,
+    grid_params: *const metal_compose.HorizontalGridParams,
+) c_int {
+    if (!isKernel(k)) return fail("kernel_apply_horizontal", core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
+    if (!isConfig(c)) return fail("kernel_apply_horizontal", core.refusing("the config was made before the engine was on", error.TensorUnsupported));
+    const def = kernelOf(k);
+    const cfg = configOf(c);
+    const ins = takeAll(inputs) catch |e| return fail("kernel_apply_horizontal", e);
+    defer releaseAll(ins);
+    var out_buf: [kernel.max_outputs]*Tensor = undefined;
+    const outs = out_buf[0..cfg.n_out];
+    launchHorizontal(def, ins, cfg, grid_params, outs) catch |e| {
+        var buf: [96]u8 = undefined;
+        return fail(std.fmt.bufPrint(&buf, "kernel_apply_horizontal {s}", .{def.name}) catch "kernel_apply_horizontal", e);
+    };
+    return putVec("kernel_apply_horizontal", outputs, outs);
 }
 
 /// `mlx_fast_metal_kernel_apply` with its one output written over `into`, a tensor of ours (`kernel.launchInto`); an
