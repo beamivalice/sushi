@@ -1275,3 +1275,43 @@ test "hy4.1 horizontal fronts: HorizontalSpec metadata, HorizontalGridParams mat
         try testing.expectEqualStrings(&h_off0, &d_off.hex());
     }
 }
+
+test "hy4.1 seats: parsePrefixCacheSeats and resolvedSeatCount gate decoupling on byte-budgeted RAM cache" {
+    const arch_config = @import("../arch/config.zig");
+    const max_seats = @import("../arch/prefix_controller.zig").max;
+
+    // 1. Env parser: unset/empty/invalid -> default 16; <=0 & negative overflow -> 0; positive overflow -> maxInt.
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats(null));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats(""));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("   \t "));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("abc"));
+    try testing.expectEqual(@as(usize, 16), hy4_config.parsePrefixCacheSeats("-abc"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("0"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("-1"));
+    try testing.expectEqual(@as(usize, 0), hy4_config.parsePrefixCacheSeats("-999999999999999999999999999"));
+    try testing.expectEqual(@as(usize, 24), hy4_config.parsePrefixCacheSeats(" 24\t"));
+    try testing.expectEqual(std.math.maxInt(usize), hy4_config.parsePrefixCacheSeats("999999999999999999999999999"));
+
+    // 2. SSD-only (RAM off) and uncapped RAM (bytes == 0) never decouple past max_concurrent.
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash" };
+    try testing.expect(arch_config.decouplesLruSeats(&cfg));
+    try testing.expectEqual(@as(u32, 512), arch_config.interleaveChunk(&cfg));
+    cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .default };
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "32"));
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 0, .source = .flag };
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+
+    // 3. Byte-budgeted RAM (`--prefix-cache-mem > 0`): decouples on single-node multi-slot only.
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    try testing.expectEqual(@as(usize, 1), hy4_config.resolvedSeatCount(&cfg, 1, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, true, max_seats, null));
+    try testing.expectEqual(@as(usize, 16), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "0"));
+    try testing.expectEqual(@as(usize, 4), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "-5"));
+    try testing.expectEqual(@as(usize, 8), hy4_config.resolvedSeatCount(&cfg, 8, false, max_seats, "4"));
+    try testing.expectEqual(@as(usize, 20), hy4_config.resolvedSeatCount(&cfg, 20, false, max_seats, null));
+    try testing.expectEqual(@as(usize, 24), hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "24"));
+    try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999"));
+    try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999999999999999999999999999"));
+}

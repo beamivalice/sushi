@@ -83,6 +83,9 @@ pub const Facts = struct {
     /// forwards (`chunk_rows >= 64`), allowing `PrefillJob` to skip the narrow inter-chunk
     /// off-ledger pool wipe between consecutive wide chunks.
     trims_pool_per_layer_wide: bool = false,
+    /// When RAM prefix retention is byte-budgeted (`--prefix-cache-mem > 0`) on single-node
+    /// multi-slot loads, decouple the LRU parked-seat pool size from `max_concurrent`.
+    decouples_lru_seats: bool = false,
 };
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major.

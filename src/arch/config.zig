@@ -125,6 +125,10 @@ pub fn interleaveChunk(config: *const model.ModelConfig) u32 {
     return if (facts(config)) |f| f.interleave_chunk else 0;
 }
 
+pub fn decouplesLruSeats(config: *const model.ModelConfig) bool {
+    return if (facts(config)) |f| f.decouples_lru_seats else false;
+}
+
 pub fn staticChunkDefault(config: *const model.ModelConfig) u32 {
     const f = facts(config) orelse return 0;
     return if (f.static_chunk_default != 0) f.static_chunk_default else f.static_chunk_max;

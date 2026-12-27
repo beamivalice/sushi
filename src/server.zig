@@ -24,6 +24,7 @@ const host_http_call = @import("host_http_call.zig");
 const server_api_infer_call = @import("server_api_infer_call.zig");
 const server_api_admin_call = @import("server_api_admin_call.zig");
 const server_api_types = @import("server_api_types.zig");
+const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
@@ -394,7 +395,11 @@ pub fn serve(
             log.info("Prefix cache: SSD ONLY (RAM retention off)\n", .{});
         } else if (bills_policy.resolvedPrefixCacheMemFor(config) > 0) {
             const cap_mb = @as(f64, @floatFromInt(bills_policy.resolvedPrefixCacheMemFor(config))) / (1024.0 * 1024.0);
-            log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            if (arch_config.decouplesLruSeats(config) and config.max_concurrent > 1 and !@import("tp_types.zig").on()) {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, LRU byte-budgeted seats decoupled from max_concurrent={d})\n", .{ cap_mb, config.max_concurrent });
+            } else {
+                log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB, {d} conversations = max_concurrent)\n", .{ cap_mb, config.max_concurrent });
+            }
         } else {
             log.info("Hot prefix cache: ENABLED (mem-cap=unlimited, {d} conversations = max_concurrent)\n", .{config.max_concurrent});
         }
