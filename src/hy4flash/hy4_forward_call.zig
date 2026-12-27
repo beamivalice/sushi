@@ -185,6 +185,8 @@ pub const Sigs = struct {
     pub const moeFfnFor = fn (types.MoeCtx, usize, Arr, ?types.Back) anyerror!types.Fin;
     pub const moeFfnBatched = fn (?*const types.Pinned, *const [max_layers]types.Layer, *const [max_layers]?trellis.Ragged, types.Quant, api.Stream, usize) bool;
     pub const moeFfnBatch = fn (types.MoeCtx, usize, []const Arr, []Arr) anyerror!void;
+    pub const moeFrontSplit = fn (types.MoeCtx, usize, Arr) anyerror!types.MoeFrontSplit;
+    pub const moeBackSplit = fn (types.MoeCtx, usize, Arr, Arr, Arr, *const trellis.Ragged) anyerror!Arr;
 };
 
 pub inline fn call(comptime name: []const u8, args: std.meta.ArgsTuple(@field(Sigs, name))) @typeInfo(@field(Sigs, name)).@"fn".return_type.? {
@@ -711,6 +713,7 @@ pub const moe = struct {
     pub const Pinned = types.Pinned;
     pub const StreamScratch = types.StreamScratch;
     pub const StqBatches = types.StqBatches;
+    pub const MoeFrontSplit = types.MoeFrontSplit;
     pub const MoeCtx = types.MoeCtx;
 
     pub fn dropLastMoeAcc(last_moe_acc: *?Arr) void {
@@ -730,5 +733,11 @@ pub const moe = struct {
     }
     pub fn ffnBatch(ctx: MoeCtx, l: usize, x: []const Arr, fy: []Arr) anyerror!void {
         return call("moeFfnBatch", .{ ctx, l, x, fy });
+    }
+    pub fn moeFrontSplit(ctx: MoeCtx, l: usize, x: Arr) anyerror!MoeFrontSplit {
+        return call("moeFrontSplit", .{ ctx, l, x });
+    }
+    pub fn moeBackSplit(ctx: MoeCtx, l: usize, x: Arr, slots: Arr, w: Arr, rb: *const trellis.Ragged) anyerror!Arr {
+        return call("moeBackSplit", .{ ctx, l, x, slots, w, rb });
     }
 };

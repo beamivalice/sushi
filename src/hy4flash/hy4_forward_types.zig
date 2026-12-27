@@ -505,6 +505,18 @@ pub const StqBatches = struct {
     groups: []u32,
 };
 
+/// Phase-A router output of a wide streamed STQ MoE layer for layer-major macro prefill.
+pub const MoeFrontSplit = struct {
+    picks: Arr,
+    weights: Arr,
+
+    pub fn deinit(self: *MoeFrontSplit) void {
+        if (self.picks.ctx != null) api.free(self.picks);
+        if (self.weights.ctx != null) api.free(self.weights);
+        self.* = .{ .picks = api.none, .weights = api.none };
+    }
+};
+
 pub const MoeCtx = struct {
     gpa: std.mem.Allocator,
     config: hy4_config.Config,

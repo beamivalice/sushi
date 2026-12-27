@@ -461,6 +461,12 @@ pub const fns = struct {
     pub fn moeFfnBatch(ctx: types.MoeCtx, l: usize, x: []const Arr, fy: []Arr) anyerror!void {
         return hy4_moe.ffnBatch(ctx, l, x, fy);
     }
+    pub fn moeFrontSplit(ctx: types.MoeCtx, l: usize, x: Arr) anyerror!types.MoeFrontSplit {
+        return hy4_moe.moeFrontSplit(ctx, l, x);
+    }
+    pub fn moeBackSplit(ctx: types.MoeCtx, l: usize, x: Arr, slots: Arr, weights: Arr, rb: *const trellis.Ragged) anyerror!Arr {
+        return hy4_moe.moeBackSplit(ctx, l, x, slots, weights, rb);
+    }
 };
 
 pub fn exportAll() void {

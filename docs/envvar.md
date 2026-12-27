@@ -126,6 +126,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_M5_P1_UP_NSG`, `SUSHI_M5_P1_DOWN_NSG`, `SUSHI_M5_P1_SPLITK` | `src/mistral5/mistral5_pair1_moe.zig` (`decodeSgs`, `decodeSplitK`), `src/mistral5/arch.zig` | Override Mistral 5 PAIR1 OT2 decode `NSG` (`4`/`8`/`16`, defaults `4` up / `16` down for `K >= 1024`) and legacy split-K (`1` enables `decode_splits`, default single-pass `1`; keyed in pipeline digest) | once |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `src/qwen4/qwen4_qsa_select.zig` | QSA block-score sheet budget in MiB (default `256`); mirrored by the memory bill and logged when moved | once |
 | `SUSHI_PREFIX_CACHE_SEATS` | `src/hy4flash/arch.zig`, `src/hy4flash/hy4_config.zig` | Decoupled LRU parked-seat pool size for single-node multi-slot Hy4.1-Flash when `--prefix-cache-mem > 0` (default `16`, clamped to `[max_concurrent, 64]`; `0` disables decoupling) | load |
+| `SUSHI_HY4_MACRO_PREFILL`, `SUSHI_HY4_MACRO_MAX_ROWS` | `src/hy4flash/hy4_macro.zig` (`eligible`, `chunkMaxFor`) | Default on: enables layer-major grouped prefill for single-GPU streamed Hy4.1-Flash STQ loads (`0`/`false`/`off` disables); `SUSHI_HY4_MACRO_MAX_ROWS` caps grouped rows within `[base_step, 4*base_step]` | per chunk |
 
 ### Tensor Parallel & JACCL transport
 

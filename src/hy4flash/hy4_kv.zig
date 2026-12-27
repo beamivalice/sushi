@@ -813,6 +813,75 @@ pub fn keepLivePoint(env: KvEnv, req_: ReqMut) !void {
     req_.live_points.appendAssumeCapacity(try point(env, req_));
 }
 
+/// Records a live point at `pos` from per-layer small-state snapshots (`arrays[l][0..3]` sliding rings,
+/// `arrays[l][4]` sparse open rows) and optional 1-row `hidden` handover (`hy4_macro.zig` interior points).
+pub fn keepLivePointFrom(
+    env: KvEnv,
+    req_: ReqMut,
+    pos: usize,
+    arrays: []const [point_arrays]?Arr,
+    hidden: ?Arr,
+) !void {
+    const n = env.config.layers;
+    if (arrays.len != n) return error.Hy4PointMismatch;
+    if (req_.live_points.items.len == live_point_cap) {
+        const old = req_.live_points.orderedRemove(0);
+        req_.releasePoint(&old);
+    }
+    try req_.live_points.ensureUnusedCapacity(req_.gpa orelse env.gpa, 1);
+    const slot = try freeSlot(env, req_.asConst());
+    req_.point_takes.* +%= 1;
+    if (req_.point_takes.* == 0) req_.point_takes.* = 1;
+    var p: Point = .{ .pos = pos, .slot = slot, .take = req_.point_takes.* };
+    const g: c_int = @intCast(env.config.indexer.group);
+    const blocks = &req_.point_fixed[slot];
+    for (arrays, blocks[0..n], 0..) |row, *dst_slots, l| {
+        if (env.layers[l].indexer != null) {
+            if (row[4]) |open_arr| {
+                const sh = api.getShape(open_arr);
+                if (sh.len != 2 or g <= 1 or sh[0] < 0 or sh[0] > g - 1 or sh[1] < 0) return error.Hy4PointMismatch;
+                if (sh[0] > 0) {
+                    try fixed_ring.writeFixed(&dst_slots[4], open_arr, &.{ g - 1, sh[1] }, env.s);
+                    p.open[l] = @intCast(sh[0]);
+                    p.held[l] |= 1 << 4;
+                }
+            }
+            continue;
+        }
+        for (0..3) |i| if (row[i]) |src| {
+            try fixed_ring.writeFixed(&dst_slots[i], src, api.getShape(src), env.s);
+            p.held[l] |= @as(u8, 1) << @intCast(i);
+        };
+    }
+    if (hidden) |h| {
+        try fixed_ring.writeFixed(&req_.point_hidden[slot], h, api.getShape(h), env.s);
+        p.hidden = true;
+    }
+    req_.point_take[slot] = p.take;
+    req_.live_points.appendAssumeCapacity(p);
+}
+
+/// Captures one layer's small state (`sl.c`/`k_pe`/`c_scales` for sliding; `sp.open` for sparse) as
+/// owned copies so the layer's rings/open_buf remain sole across subsequent macro prefill sub-chunks.
+pub fn captureLayerSmall(env: KvEnv, st: *const LayerState, out: *[point_arrays]?Arr) !void {
+    out.* = @splat(null);
+    errdefer {
+        for (out) |*a| if (a.*) |x| {
+            api.free(x);
+            a.* = null;
+        };
+    }
+    switch (st.*) {
+        .empty => {},
+        .sliding => |sl| inline for (.{ "c", "k_pe", "c_scales" }, .{ 0, 1, 2 }) |f, i| {
+            out[i] = try copyOf(@field(sl, f), env.s);
+        },
+        .sparse => |sp| {
+            out[4] = try copyOf(sp.open, env.s);
+        },
+    }
+}
+
 /// The state where it stands as a point: its small state copied into a free `Points` slot, in place, the rows its
 /// stores' own. Every slot held is `Hy4PointsFull`: the caps that fill them let one go first.
 pub fn point(env: KvEnv, req_: ReqMut) !Point {

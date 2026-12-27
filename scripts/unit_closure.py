@@ -716,6 +716,7 @@ HY4FLASH_UPPER_FILES = {
     "src/hy4flash/hy4_sched.zig",
     "src/hy4flash/hy4_prefix.zig",
     "src/hy4flash/hy4_plan.zig",
+    "src/hy4flash/hy4_macro.zig",
     "src/hy4flash/hy4_sample_plan.zig",
     "src/hy4flash/hy4_drafter.zig",
     "src/hy4flash/hy4_media.zig",

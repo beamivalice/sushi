@@ -1315,3 +1315,52 @@ test "hy4.1 seats: parsePrefixCacheSeats and resolvedSeatCount gate decoupling o
     try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999"));
     try testing.expectEqual(max_seats, hy4_config.resolvedSeatCount(&cfg, 4, false, max_seats, "999999999999999999999999999"));
 }
+
+test "hy4.1 macro: 4*H*4 poolBytes footprint, chunksWithin headroom, minTail clamp, and macroSpansPoints" {
+    const macro_math = @import("../macro_prefill_math.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+    const c = try hy4_config.parseText(hy4_config.release_config);
+    const mib: u64 = 1 << 20;
+    const margin: u64 = 256 * mib;
+
+    // 1. Exact Cooler pool-class pricing of `[W, 4, H] f32` stream + `x` + `post` + `picks`/`weights` rings.
+    const footprint = struct {
+        fn calc(step: u64, dim: u64, hc: u64, top_k: u64) struct { fixed: u64, per_chunk: u64 } {
+            const stream = pool_class.poolBytes(@intCast(step *| hc *| dim *| 4));
+            const x_buf = pool_class.poolBytes(@intCast(step *| dim *| 4));
+            const post_buf = pool_class.poolBytes(@intCast(step *| hc *| 4));
+            const picks_buf = pool_class.poolBytes(@intCast(step *| top_k *| 4));
+            const weights_buf = pool_class.poolBytes(@intCast(step *| top_k *| 4));
+            return .{ .fixed = stream, .per_chunk = stream +| x_buf +| post_buf +| picks_buf +| weights_buf };
+        }
+    }.calc;
+
+    const fp_h4096 = footprint(4096, 4096, 4, 16);
+    try testing.expect(fp_h4096.fixed >= 4096 * 4 * 4096 * 4); // >= 256 MiB (64 KiB/tok)
+    const fp_rel = footprint(4096, c.dim, c.hc_mult, c.top_k);
+    try testing.expect(fp_rel.fixed >= 4096 * 4 * 3072 * 4); // >= 192 MiB (48 KiB/tok)
+
+    const ceil: u64 = 64 * 1024 * mib;
+    const need4 = fp_rel.fixed + 4 * fp_rel.per_chunk;
+    try testing.expectEqual(@as(usize, 4), macro_math.chunksWithinCeiling(margin + need4, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 3), macro_math.chunksWithinCeiling(margin + need4 - 1, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 1), macro_math.chunksWithinCeiling(margin, ceil, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+    try testing.expectEqual(@as(usize, 4), macro_math.chunksWithinCeiling(0, 0, fp_rel.fixed, fp_rel.per_chunk, margin, 4));
+
+    // 2. minTail clamping prevents tiny trailing sub-batches from falling below hy4_moe.use_split / window.
+    const min_tail_joined: usize = @intCast(@import("hy4_forward_call.zig").fwd.joinedRowsMax());
+    const min_tail_win = macro_math.minTailRows(c.window, min_tail_joined);
+    try testing.expect(min_tail_joined >= 16);
+    try testing.expectEqual(@as(usize, 512), min_tail_win);
+    try testing.expectEqual(@as(usize, 8192), macro_math.clampMacroTail(0, 8192 + min_tail_joined, 4096, min_tail_joined));
+    try testing.expectEqual(@as(usize, 8192 + min_tail_joined + 1), macro_math.clampMacroTail(0, 8192 + min_tail_joined + 1, 4096, min_tail_joined));
+    try testing.expectEqual(@as(usize, 8192), macro_math.clampMacroTail(0, 8192 + 512, 4096, min_tail_win));
+    try testing.expectEqual(@as(usize, 8192 + 513), macro_math.clampMacroTail(0, 8192 + 513, 4096, min_tail_win));
+
+    // 3. macroSpansPoints allows Hy4.1-Flash (`macro_captures = true`) to span aligned checkpoint grids.
+    try testing.expect(macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 8192, 0));
+    try testing.expect(macro_math.macroSpansPoints(true, 16384, 4096, true, true, 4096, 8192, 4096));
+    try testing.expect(!macro_math.macroSpansPoints(false, 16384, 4096, false, true, 4096, 8192, 0));
+    try testing.expect(!macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 6144, 0));
+    try testing.expect(!macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 8192, 1024));
+}
