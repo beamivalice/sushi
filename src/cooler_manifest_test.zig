@@ -558,7 +558,7 @@ test "cooler contract: two packs whose served warms have one shape and one bill 
     }
 }
 
-const mtp_settings = .{ LookupSetting, MaxMtpCtxSetting, MtpMaxDepthSetting };
+const mtp_settings = .{ LookupSetting, MaxMtpCtxSetting, MtpMaxDepthSetting, MtpLookupMaxDepthSetting };
 
 /// Every MTP setting a warm reads at its `written` value, or at `loaded` for the one `flipped` names.
 fn setMtpSettings(comptime flipped: ?type) void {
@@ -616,6 +616,18 @@ const MtpMaxDepthSetting = struct {
     }
 };
 
+/// `--mtp-lookup-max-depth 7`: the manifest's process ran with it, the loading one without an explicit lookup cap.
+const MtpLookupMaxDepthSetting = struct {
+    const written: u32 = 7;
+    const loaded: u32 = 0;
+    fn get() u32 {
+        return @import("mtp_depth_bounds.zig").shared().active.lookup_max;
+    }
+    fn set(v: u32) void {
+        @import("mtp_depth_bounds.zig").shared().active.lookup_max = v;
+    }
+};
+
 test "cooler contract: a manifest's served-warm marker written under one MTP setting is not taken under another the warm reads" {
     try contract.qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, _: []const u32) !void {
@@ -623,10 +635,11 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             const cooler_warm = @import("cooler_warm.zig");
             const settings = @import("settings_resolve.zig");
             const reg = mlx.engine.pipeline_registry;
-            const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get() };
+            const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get(), MtpLookupMaxDepthSetting.get() };
             defer LookupSetting.set(saved[0]);
             defer MaxMtpCtxSetting.set(saved[1]);
             defer MtpMaxDepthSetting.set(saved[2]);
+            defer MtpLookupMaxDepthSetting.set(saved[3]);
             // Pin the smallest valid chunk rung (`512`) while keeping MTP active: `warmMarker` hashes all three MTP
             // settings identically regardless of chunk size, avoiding 4096-row chunk + interleave warm overhead.
             const was_launch = settings.shared().launch;
@@ -712,10 +725,11 @@ test "cooler contract: a Cooler load whose manifest holds a served warm of anoth
             // Placed after the MTP-setting test above so the scope-mismatch check reuses its cached chunk=512
             // manifest via `SeedCache` (falling back to a real cold warm when filtered standalone).
             const opts: WarmOpts = .{ .chunk = 512, .mtp_written = true };
-            const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get() };
+            const saved = .{ LookupSetting.get(), MaxMtpCtxSetting.get(), MtpMaxDepthSetting.get(), MtpLookupMaxDepthSetting.get() };
             defer LookupSetting.set(saved[0]);
             defer MaxMtpCtxSetting.set(saved[1]);
             defer MtpMaxDepthSetting.set(saved[2]);
+            defer MtpLookupMaxDepthSetting.set(saved[3]);
             setMtpSettings(null);
             const was_launch = settings.shared().launch;
             settings.shared().launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };

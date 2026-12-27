@@ -1,4 +1,4 @@
-//! `--mtp-min-depth` / `--mtp-max-depth`: the range every MTP draft-depth decision stays inside.
+//! `--mtp-min-depth` / `--mtp-max-depth` / `--mtp-lookup-max-depth`: the range every MTP draft-depth decision stays inside.
 //! Re-exports canonical types and pure helpers from `src/spec/types.zig` alongside the process-wide `active` bounds.
 const std = @import("std");
 const runtime_cells = @import("runtime_cells.zig");
@@ -55,19 +55,26 @@ test "mtp depth bounds: parseDepth takes 1..max_depth and nothing else" {
     try expectError(error.NotADepth, parseDepth("three", 8));
 }
 
-test "mtp depth bounds: min above an explicit max is refused, min alone is not" {
+test "mtp depth bounds: min above an explicit max or lookup_max is refused, min alone is not" {
     try validate(.{ .min = 2, .max = 7 });
     try validate(.{ .min = 4, .max = 4 });
     try validate(.{ .min = 7, .max = 0 });
+    try validate(.{ .min = 2, .max = 2, .lookup_max = 7 });
+    try validate(.{ .min = 2, .lookup_max = 2 });
     try expectError(error.MinAboveMax, validate(.{ .min = 5, .max = 4 }));
+    try expectError(error.MinAboveLookupMax, validate(.{ .min = 4, .lookup_max = 2 }));
+    try expectError(error.MinAboveLookupMax, validate(.{ .min = 4, .max = 6, .lookup_max = 2 }));
 }
 
 test "mtp depth bounds: only equal explicit flags pin a depth" {
     try std.testing.expectEqual(@as(?u32, 3), (Bounds{ .min = 3, .max = 3 }).pinned());
+    try std.testing.expectEqual(@as(?u32, 2), (Bounds{ .min = 2, .max = 2, .lookup_max = 7 }).pinned());
     try std.testing.expectEqual(@as(?u32, null), (Bounds{ .min = 2, .max = 7 }).pinned());
     try std.testing.expectEqual(@as(?u32, null), (Bounds{ .min = 3, .max = 0 }).pinned());
+    try std.testing.expectEqual(@as(?u32, null), (Bounds{ .lookup_max = 7 }).pinned());
     try std.testing.expectEqual(@as(?u32, null), (Bounds{}).pinned());
     try std.testing.expect(!(Bounds{}).explicit());
+    try std.testing.expect(!(Bounds{ .lookup_max = 7 }).explicit());
     try std.testing.expect((Bounds{ .min = 2 }).explicit());
     try std.testing.expect((Bounds{ .max = 5 }).explicit());
 }
@@ -113,9 +120,14 @@ test "mtp depth bounds: the grouped planner's widths stay in range, a plain tick
     try std.testing.expectEqual(@as(u32, 0), plannerWidth(0, 0, pin));
 }
 
-test "mtp depth bounds: a lookup draft is held to an explicit max only" {
+test "mtp depth bounds: a lookup draft is held to lookup_max when set, else explicit max" {
     try std.testing.expectEqual(@as(u32, 8), lookupCap(8, .{}));
     try std.testing.expectEqual(@as(u32, 8), lookupCap(8, .{ .min = 3 }));
     try std.testing.expectEqual(@as(u32, 4), lookupCap(8, .{ .max = 4 }));
     try std.testing.expectEqual(@as(u32, 7), lookupCap(7, .{ .max = 8 }));
+    try std.testing.expectEqual(@as(u32, 7), lookupCap(7, .{ .max = 2, .lookup_max = 7 }));
+    try std.testing.expectEqual(@as(u32, 7), lookupCap(7, .{ .max = 2, .lookup_max = 8 }));
+    try std.testing.expectEqual(@as(u32, 5), lookupCap(7, .{ .max = 2, .lookup_max = 5 }));
+    try std.testing.expectEqual(@as(u32, 3), lookupCap(8, .{ .max = 6, .lookup_max = 3 }));
+    try std.testing.expectEqual(@as(u32, 5), lookupCap(8, .{ .lookup_max = 5 }));
 }

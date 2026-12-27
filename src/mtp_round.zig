@@ -334,32 +334,71 @@ pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_look
     return self.ensureLookupIndex(allocator);
 }
 
+/// Pure lookup-draft selection shared by solo and grouped MTP lookup chains: applies
+/// `--mtp-lookup-max-depth` (wide cap for strong copies) vs `--mtp-max-depth` (weak cap for
+/// shorter matches) *before* `mtp_lookup.gate` prices the round, then enforces `--mtp-min-depth`
+/// against the hardware/group verify budget.
+pub fn mtpSelectLookupDraft(
+    match: ?mtp_lookup.Match,
+    base_draft_cap: u32,
+    bounds: depth_bounds.Bounds,
+    group_max_width: ?u32,
+    remaining: u32,
+    lookup_ema: f32,
+    round_ema: f32,
+    streak: bool,
+    costs: mtp_lookup.Costs,
+) ?struct { k: u32, suffix: u32, draft: []const u32 } {
+    if (remaining == 0) return null;
+    const base_cap = depth_bounds.lookupCap(base_draft_cap, bounds);
+    const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
+    if (lookup_cap == 0) return null;
+    const weak_cap = if (bounds.max != 0) @min(base_draft_cap, bounds.max) else lookup_cap;
+    const capped = mtp_lookup.capMatch(match, lookup_cap, weak_cap) orelse return null;
+    const k = mtp_lookup.gate(capped, remaining, lookup_ema, round_ema, streak, costs);
+    const floor_cap = if (group_max_width) |w| @min(base_draft_cap, w) else base_draft_cap;
+    if (k == 0 or k < depth_bounds.floorFor(bounds, floor_cap)) return null;
+    return .{ .k = k, .suffix = capped.suffix, .draft = capped.draft[0..k] };
+}
+
 fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32, group_max_width: ?u32) !?MtpPreDraft {
     const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     if (remaining == 0) return null;
-    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.shared().active);
+    const bounds = depth_bounds.shared().active;
+    const base_draft_cap = mtp_policy.mtpLookupDraftCap(&self.xfm.config);
+    const base_cap = depth_bounds.lookupCap(base_draft_cap, bounds);
     const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
     if (lookup_cap == 0) return null;
-    const got = idx.matchBest(t1, lookup_cap);
+    const got = idx.matchBest(t1, lookup_cap) orelse return null;
     const kv = self.mtpKvLen();
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
     const price_width = if (group_max_width != null) plan.m_lo else mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
-    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.shared().active, lookup_cap)) return null;
+    const sel = mtpSelectLookupDraft(
+        got,
+        base_draft_cap,
+        bounds,
+        group_max_width,
+        remaining,
+        self.mtp_lookup.ema,
+        self.mtp_lookup.round_ema,
+        self.mtp_lookup.streak,
+        mtpLookupCostsFor(src, price_width),
+    ) orelse return null;
+    const k = sel.k;
     const Once = struct {
         var logged = false;
     };
     if (!Once.logged) {
         Once.logged = true;
-        log.info("[mtp] prompt-lookup drafts engaged: k={d} suffix={d}\n", .{ k, got.?.suffix });
+        log.info("[mtp] prompt-lookup drafts engaged: k={d} suffix={d}\n", .{ k, sel.suffix });
     }
     // No MTP chain consumes the stash this round; left pending, it would grow
     // across lookup rounds into one oversized head forward.
     try self.mtpApplyStash();
     const drafts = try allocator.alloc(u32, k);
     errdefer allocator.free(drafts);
-    @memcpy(drafts, got.?.draft[0..k]);
+    @memcpy(drafts, sel.draft);
     var draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
     var made: usize = 0;
     errdefer for (draft_arrs[0..made]) |arr| {
@@ -3408,6 +3447,64 @@ test "MTP depth bounds: a lookup draft is never wider than an explicit max" {
     const cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&.{ .model_type = "lookup-cap-test" }), .{ .max = 3 });
     const got = idx.match(1, cap) orelse return error.NoMatch;
     try testing.expectEqual(@as(usize, 3), got.draft.len);
+}
+
+test "mtpSelectLookupDraft: lookup_max widens strong copies, prices weak matches at --mtp-max-depth, and enforces floors and group caps" {
+    var d: [16]u32 = undefined;
+    for (&d, 0..) |*x, i| x.* = @intCast(100 + i);
+    const strong = mtp_lookup.Match{ .draft = d[0..8], .suffix = mtp_lookup.STRONG_SUFFIX, .crosses_line = true };
+    const weak = mtp_lookup.Match{ .draft = d[0..8], .suffix = mtp_lookup.MIN_SUFFIX + 4, .crosses_line = true };
+
+    var simd_costs = mtp_lookup.Costs{ .mtp = 1.0 + 2.0 * (0.44 + 0.04), .lookup = undefined };
+    for (&simd_costs.lookup, 0..) |*x, k| x.* = 1.0 + @as(f32, @floatFromInt(k)) * 0.44;
+
+    const wide_bounds: depth_bounds.Bounds = .{ .max = 2, .lookup_max = 7 };
+    const narrow_bounds: depth_bounds.Bounds = .{ .max = 2 };
+
+    // Strong match drafts up to lookup_max (7); SIMD hardware cap (base_draft_cap = 7) bounds lookup_max = 8 to 7.
+    try testing.expectEqual(@as(u32, 7), mtpSelectLookupDraft(strong, 7, wide_bounds, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expectEqual(@as(u32, 7), mtpSelectLookupDraft(strong, 7, .{ .max = 2, .lookup_max = 8 }, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+    // Weak match stays at --mtp-max-depth (2).
+    try testing.expectEqual(@as(u32, 2), mtpSelectLookupDraft(weak, 7, wide_bounds, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+
+    // Pricing parity (false-negative regression): when ema=1.5, gate at k=4 would lose to MTP (2.5/2.76 < 2.2/1.96),
+    // but capping weak matches to 2 BEFORE gate prices k=2 (2.5/1.88 > 2.2/1.96), matching --mtp-max-depth 2 alone.
+    const narrow_fn = mtpSelectLookupDraft(.{ .draft = d[0..2], .suffix = weak.suffix, .crosses_line = true }, 7, narrow_bounds, null, 100, 1.5, 1.2, false, simd_costs);
+    const wide_fn = mtpSelectLookupDraft(weak, 7, wide_bounds, null, 100, 1.5, 1.2, false, simd_costs);
+    try testing.expectEqual(@as(u32, 2), narrow_fn.?.k);
+    try testing.expectEqual(@as(u32, 2), wide_fn.?.k);
+
+    // Pricing parity (false-positive regression): when k=7 beats MTP (6.0/2.50 > 2.9/1.56) but k=2 loses (3.0/1.65 < 2.9/1.56),
+    // capping weak matches BEFORE gate rejects the weak match, matching --mtp-max-depth 2 alone.
+    var custom_costs = simd_costs;
+    custom_costs.mtp = 1.56;
+    custom_costs.lookup[2] = 1.65;
+    custom_costs.lookup[7] = 2.50;
+    try testing.expect(mtpSelectLookupDraft(.{ .draft = d[0..2], .suffix = weak.suffix, .crosses_line = true }, 7, narrow_bounds, null, 100, 5.0, 1.9, false, custom_costs) == null);
+    try testing.expect(mtpSelectLookupDraft(weak, 7, wide_bounds, null, 100, 5.0, 1.9, false, custom_costs) == null);
+    try testing.expectEqual(@as(u32, 7), mtpSelectLookupDraft(strong, 7, wide_bounds, null, 100, 5.0, 1.9, false, custom_costs).?.k);
+
+    // Grouped width bounds strong matches without letting weak matches exceed --mtp-max-depth; tight group width caps both.
+    try testing.expectEqual(@as(u32, 5), mtpSelectLookupDraft(strong, 7, wide_bounds, 5, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expectEqual(@as(u32, 2), mtpSelectLookupDraft(weak, 7, wide_bounds, 5, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expectEqual(@as(u32, 1), mtpSelectLookupDraft(strong, 7, wide_bounds, 1, 100, 7.0, 1.3, true, simd_costs).?.k);
+
+    // Lowering lookup_max below --mtp-max-depth caps both strong and weak matches.
+    try testing.expectEqual(@as(u32, 2), mtpSelectLookupDraft(strong, 7, .{ .max = 6, .lookup_max = 2 }, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expectEqual(@as(u32, 2), mtpSelectLookupDraft(weak, 7, .{ .max = 6, .lookup_max = 2 }, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+
+    // Floor interactions: pinned 2 + lookup_max 7 declines k=1 and accepts weak k=2 / strong k=7;
+    // in-memory min > lookup_max is declined rather than bypassing min; group budget < min still honors group budget.
+    const pinned_wide: depth_bounds.Bounds = .{ .min = 2, .max = 2, .lookup_max = 7 };
+    try testing.expect(mtpSelectLookupDraft(weak, 7, pinned_wide, null, 1, 7.0, 1.3, true, simd_costs) == null);
+    try testing.expectEqual(@as(u32, 2), mtpSelectLookupDraft(weak, 7, pinned_wide, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expectEqual(@as(u32, 7), mtpSelectLookupDraft(strong, 7, pinned_wide, null, 100, 7.0, 1.3, true, simd_costs).?.k);
+    try testing.expect(mtpSelectLookupDraft(strong, 7, .{ .min = 4, .lookup_max = 2 }, null, 100, 7.0, 1.3, true, simd_costs) == null);
+    try testing.expectEqual(@as(u32, 3), mtpSelectLookupDraft(strong, 7, .{ .min = 4, .max = 6, .lookup_max = 7 }, 3, 100, 7.0, 1.3, true, simd_costs).?.k);
+
+    // Null match or exhausted remaining budget returns null.
+    try testing.expect(mtpSelectLookupDraft(null, 7, wide_bounds, null, 100, 7.0, 1.3, true, simd_costs) == null);
+    try testing.expect(mtpSelectLookupDraft(strong, 7, wide_bounds, null, 0, 7.0, 1.3, true, simd_costs) == null);
 }
 
 test "a round keeps its drafts' proposal probabilities only for sampled drafts not drawn at positions, and the planner's price key says the same" {

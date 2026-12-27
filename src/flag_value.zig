@@ -117,6 +117,7 @@ pub const LaunchFlag = enum {
     mtp,
     mtp_min_depth,
     mtp_max_depth,
+    mtp_lookup_max_depth,
     max_mtp_ctx,
     log_level,
     log_file,
@@ -213,6 +214,7 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .mtp => .{ .name = "--mtp", .takes_value = false },
         .mtp_min_depth => .{ .name = "--mtp-min-depth", .takes_value = true },
         .mtp_max_depth => .{ .name = "--mtp-max-depth", .takes_value = true },
+        .mtp_lookup_max_depth => .{ .name = "--mtp-lookup-max-depth", .takes_value = true },
         .max_mtp_ctx => .{ .name = "--max-mtp-ctx", .takes_value = true },
         .log_level => .{ .name = "--log-level", .takes_value = true },
         .log_file => .{ .name = "--log-file", .takes_value = true },
@@ -505,6 +507,7 @@ test "flag value: LaunchFlag single source covers value flags, aliases, and key-
     try t.expect(isLaunchValueFlag("--cache-transfer-key-file"));
     try t.expect(isLaunchValueFlag("--ablation-profiles-dir"));
     try t.expect(isLaunchValueFlag("--ablation-key-file"));
+    try t.expect(isLaunchValueFlag("--mtp-lookup-max-depth"));
     try t.expect(isLaunchValueFlag("-p"));
     try t.expect(!isLaunchValueFlag("-h"));
     try t.expect(!isLaunchValueFlag("--loop"));

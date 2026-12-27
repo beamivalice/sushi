@@ -1031,6 +1031,23 @@ pub const BurstController = struct {
     }
 };
 
+/// Draft cap for a match: a strong copy match may use the wide lookup cap, every shorter match
+/// stays at the weak cap (the neural MTP cap when one is set), so wide verify rows are spent only
+/// on confirmed copies.
+pub fn capForMatch(wide_cap: u32, weak_cap: u32, suffix: u32) u32 {
+    return if (suffix >= STRONG_SUFFIX) wide_cap else @min(wide_cap, weak_cap);
+}
+
+/// Trims `m`'s draft slice to `capForMatch(wide_cap, weak_cap, m.suffix)` before `gate`, so weak
+/// matches are priced at the draft count they will actually verify.
+pub fn capMatch(m: ?Match, wide_cap: u32, weak_cap: u32) ?Match {
+    var got = m orelse return null;
+    const cap = capForMatch(wide_cap, weak_cap, got.suffix);
+    if (cap == 0) return null;
+    if (got.draft.len > cap) got.draft = got.draft[0..cap];
+    return got;
+}
+
 /// Draft length for a match, or 0 to run MTP: an ordinary match must agree across a line
 /// break (a strong one need not); sized to what lookups have been landing, or
 /// to the cap right after one landed every draft (`streak`), and taken only when it
@@ -1104,6 +1121,19 @@ test "lookup gate: short matches, weak lookups and exhausted budgets run MTP" {
     // Within one line only an agreement past STRONG_SUFFIX drafts.
     try testing.expectEqual(@as(u32, 0), gate(.{ .draft = &d, .suffix = STRONG_SUFFIX - 1, .crosses_line = false }, 100, 8, 0, true, w6));
     try testing.expectEqual(MAX_DRAFT_STRONG, gate(.{ .draft = &d, .suffix = STRONG_SUFFIX, .crosses_line = false }, 100, 8, 0, true, w6));
+    try testing.expectEqual(@as(u32, 7), capForMatch(7, 2, STRONG_SUFFIX));
+    try testing.expectEqual(@as(u32, 2), capForMatch(7, 2, STRONG_SUFFIX - 1));
+    try testing.expectEqual(@as(u32, 2), capForMatch(2, 2, STRONG_SUFFIX));
+    try testing.expectEqual(@as(u32, 2), capForMatch(2, 6, STRONG_SUFFIX));
+    try testing.expectEqual(@as(u32, 2), capForMatch(2, 6, STRONG_SUFFIX - 1));
+    try testing.expectEqual(@as(u32, 0), capForMatch(0, 2, STRONG_SUFFIX));
+    try testing.expectEqual(@as(u32, 0), capForMatch(7, 0, STRONG_SUFFIX - 1));
+    try testing.expect(capMatch(null, 7, 2) == null);
+    try testing.expect(capMatch(strong, 0, 2) == null);
+    try testing.expect(capMatch(ordinary, 7, 0) == null);
+    try testing.expectEqual(@as(usize, 7), capMatch(strong, 7, 2).?.draft.len);
+    try testing.expectEqual(@as(usize, 2), capMatch(ordinary, 7, 2).?.draft.len);
+    try testing.expectEqual(@as(usize, 3), capMatch(.{ .draft = d[0..3], .suffix = STRONG_SUFFIX }, 7, 2).?.draft.len);
     try testing.expectEqual(@as(u32, 0), gate(strong, 100, 3.5, 4.6, false, w6));
     try testing.expectEqual(@as(u32, 0), gate(ordinary, 100, 4.0, 5.3, false, w6));
     try testing.expectEqual(@as(u32, 0), gate(strong, 0, 8, 0, true, w6));

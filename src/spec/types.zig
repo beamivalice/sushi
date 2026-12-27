@@ -154,7 +154,7 @@ pub fn headPositionDrift(pos_base: i64, seq_offset: usize, next_pos_offset: i64)
     return next_pos_offset - (pos_base + @as(i64, @intCast(seq_offset)));
 }
 
-// ── Depth bounds (`--mtp-min-depth` / `--mtp-max-depth`) ──
+// ── Depth bounds (`--mtp-min-depth` / `--mtp-max-depth` / `--mtp-lookup-max-depth`) ──
 
 /// Hard draft-depth ceiling shared across launch flags, `--help`, and `mtp.MAX_DEPTH` (MLX-free for host tests).
 pub const default_max_depth: u32 = 8;
@@ -167,8 +167,9 @@ pub fn parseDepth(text: []const u8, max_depth: u32) error{NotADepth}!u32 {
     return n;
 }
 
-pub fn validateBounds(b: Bounds) error{MinAboveMax}!void {
+pub fn validateBounds(b: Bounds) error{ MinAboveMax, MinAboveLookupMax }!void {
     if (b.max != 0 and b.min > b.max) return error.MinAboveMax;
+    if (b.lookup_max != 0 and b.min > b.lookup_max) return error.MinAboveLookupMax;
 }
 
 /// A cap the planner chose on its own, lifted to the explicit floor.
@@ -196,9 +197,11 @@ pub fn plannerWidth(width: u32, cap: u32, b: Bounds) u32 {
     return @min(@max(width, b.min), cap);
 }
 
-/// The widest prompt-lookup draft: its own cap, held to an explicit `--mtp-max-depth`.
+/// The widest prompt-lookup draft: its own cap, held to `--mtp-lookup-max-depth` when set, else to an explicit
+/// `--mtp-max-depth`.
 pub fn lookupCap(base: u32, b: Bounds) u32 {
-    return if (b.max != 0) @min(base, b.max) else base;
+    const limit = if (b.lookup_max != 0) b.lookup_max else b.max;
+    return if (limit != 0) @min(base, limit) else base;
 }
 
 // ── Exact speculative rejection-sampling acceptance ──
