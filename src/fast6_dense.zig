@@ -653,7 +653,7 @@ fn planGemvG1(nax: bool, input_dtype: mlx.mlx_dtype, rows: c_int, n: c_int, k: c
         (nax and rows == 1 and n <= 5632 and k >= n and k >= 4096);
     const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
         k >= 8 * 64 and !use_splitk and @mod(n, 8) == 0 and nax;
-    const use_sg8x8_f16 = !nax and rows >= 2 and rows <= 8 and k >= 4 * 64;
+    const use_sg8x8_f16 = !nax and input_dtype != .float32 and rows >= 2 and rows <= 8 and k >= 4 * 64;
     const sg8x8_f16_bn_tiles: c_int = if (n >= 4096) 2 else 1;
     const sg8x8_f16_splits: c_int = if (n <= 2048 and k >= 8 * 64) 8 else 4;
     const bm_v: c_int = @min(rows, 8);
@@ -2773,7 +2773,7 @@ test "fast6_dense: non-NAX sg8x8_f16 matches CPU ref for M=1..8 and tail N" {
             defer al.free(got);
             const ref = try cpuFast6G1RefRotated(al, inp.f32_host, wt, m, c.dt);
             defer al.free(ref);
-            const tol: f32 = if (c.out_dt == .bfloat16) 8.0e-3 else 1.5e-3;
+            const tol: f32 = if (c.dt == .float32) 1.0e-4 else if (c.out_dt == .bfloat16) 8.0e-3 else 1.5e-3;
             try testing.expect(cpuRelL2(ref, got) < tol);
         }
     }
@@ -2973,6 +2973,11 @@ test "fast6_dense: planGemvG1 NAX and non-NAX routing across narrow, deep-K, war
     try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .bfloat16, 1, 1024, 5632).kind);
     try testing.expectEqual(GemvG1Kind.bm1, planGemvG1(false, .bfloat16, 1, 5632, 5632).kind);
     try testing.expectEqual(GemvG1Kind.bm1_nr2, planGemvG1(false, .bfloat16, 1, 15440, 5632).kind);
+    // Non-NAX M=2..8 keeps bf16/f16 on sg8x8_f16, while f32 avoids FP16 narrowing via splitk/gemv.
+    try testing.expectEqual(GemvG1Kind.splitk, planGemvG1(false, .float32, 3, 512, 2048).kind);
+    try testing.expectEqual(GemvG1Kind.gemv, planGemvG1(false, .float32, 3, 2048, 512).kind);
+    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .bfloat16, 3, 512, 2048).kind);
+    try testing.expectEqual(GemvG1Kind.sg8x8_f16, planGemvG1(false, .float16, 3, 2048, 512).kind);
 }
 
 test "fast6_dense: K_OFFSET metallib bindings resolve omitted and explicit grain offsets" {

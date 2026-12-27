@@ -4360,8 +4360,13 @@ pub const Pass = struct {
 
             const m4 = slot.state;
             _ = std.c.pthread_mutex_lock(&m4.commit_mu);
-            for (slot.wait_events[0..slot.wait_event_n]) |we| {
-                send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
+            if (slot.wait_event_n > 0) {
+                if (m4.ev_val > 0) {
+                    send(void, m4.queue, "waitForEvent:value:", .{ m4.done_event.raw, m4.ev_val });
+                }
+                for (slot.wait_events[0..slot.wait_event_n]) |we| {
+                    send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
+                }
             }
             m4.ev_val += 1;
             const ev_val = m4.ev_val;
@@ -5145,6 +5150,77 @@ test "shared event signals from a concurrent pass and gates a dependent pass wit
     try c2.wait();
     const cs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c.bytes()[0 .. n * 4]));
     for (cs, 0..) |v, i| try t.expectEqual((@as(f32, @floatFromInt(i + 1)) * 3.0 + 1.0) * 2.0, v);
+}
+
+test "Metal 4 external waitSharedEvent on already-signaled event preserves prior commit ordering without host drain" {
+    const t = std.testing;
+    const dev = device() catch return error.SkipZigTest;
+    const state = try loadTestScale(dev);
+    defer state.release();
+    const ext_ev = try dev.sharedEvent();
+    defer ext_ev.release();
+    ext_ev.setSignaledValue(1);
+
+    const n = 65536;
+    const a = try dev.alloc(n * 4);
+    defer a.release();
+    const b = try dev.alloc(n * 4);
+    defer b.release();
+    const c = try dev.alloc(n * 4);
+    defer c.release();
+    const as: []f32 = @alignCast(std.mem.bytesAsSlice(f32, a.bytes()[0 .. n * 4]));
+    for (as, 0..) |*v, i| v.* = @floatFromInt((i % 97) + 1);
+
+    var rec: Recorder = .{};
+    defer {
+        rec.cmds.deinit(std.heap.c_allocator);
+        rec.binds.deinit(std.heap.c_allocator);
+        rec.byte_recs.deinit(std.heap.c_allocator);
+        rec.arena.deinit(std.heap.c_allocator);
+        rec.order.deinit(std.heap.c_allocator);
+        rec.counts.deinit(std.heap.c_allocator);
+    }
+
+    for (0..32) |round| {
+        const s_a: f32 = @floatFromInt(round + 2);
+        const s_b: f32 = 3.0;
+
+        // CB_a writes B (first zeroing B, then writing s_a * A) and commits with no host drain.
+        const p_a = dev.begin();
+        p_a.pipeline(state);
+        p_a.buffer(a, 0, 0);
+        p_a.constant(@as(f32, 0.0), 1);
+        p_a.buffer(b, 0, 2);
+        p_a.constant(@as(u32, n), 3);
+        p_a.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 256 });
+        p_a.buffer(a, 0, 0);
+        p_a.constant(s_a, 1);
+        p_a.buffer(b, 0, 2);
+        p_a.constant(@as(u32, n), 3);
+        p_a.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 256 });
+        const c_a = p_a.commit();
+
+        // CB_b carries an already-signaled waitSharedEvent(ext_ev, 1) and reads B -> C immediately.
+        var p_b = dev.beginConcurrent(&rec);
+        p_b.waitSharedEvent(ext_ev, 1);
+        if (p_b.isMetal4()) {
+            p_b.ensureEncoder();
+            p_b.waitFence(.{ .raw = null });
+        }
+        p_b.pipeline(state);
+        p_b.buffer(b, 0, 0);
+        p_b.constant(s_b, 1);
+        p_b.buffer(c, 0, 2);
+        p_b.constant(@as(u32, n), 3);
+        p_b.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 256 });
+        _ = p_b.replay();
+        const c_b = p_b.commit();
+
+        try c_a.wait();
+        try c_b.wait();
+        const cs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c.bytes()[0 .. n * 4]));
+        for (cs, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt((i % 97) + 1)) * s_a * s_b, v);
+    }
 }
 
 test "selector ABI gate: canonicalEncodingMatches strips frame offsets and parameter qualifiers and verifyObjcMethod refuses missing or mistyped selectors" {
