@@ -13,7 +13,6 @@ const Tags = reply_tags.Tags;
 const ThinkOpen = tool_reading.ThinkOpen;
 const nextThinkOpenIn = tool_reading.nextThinkOpenIn;
 const nextThinkOpen = tool_reading.nextThinkOpen;
-const thinkOpenTagLenAt = reply_tags.thinkOpenTagLenAt;
 const thinkCloseTagLenAt = reply_tags.thinkCloseTagLenAt;
 const thinkOpenLenAt = reply_tags.thinkOpenLenAt;
 const leadLenAt = reply_tags.leadLenAt;
@@ -754,13 +753,14 @@ fn endsWithThinkCloseTag(reading: Reading, text: []const u8) ?usize {
     return if (std.mem.endsWith(u8, text[0..lt], lead)) lead.len + l else null;
 }
 
-/// Tag length when a rendered PROMPT's `text` ENDS with a complete think-open tag.
+/// Tag length when a rendered PROMPT's `text` ENDS with a complete think-open tag
+/// (`<think>`, `<think:opensource>`, or `[THINK]`).
 fn endsWithThinkOpenTag(text: []const u8) ?usize {
     if (text.len == 0) return null;
     if (std.mem.endsWith(u8, text, reply_tags.bracket_open)) return reply_tags.bracket_open.len;
     if (text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
-    const l = thinkOpenTagLenAt(text[lt..]) orelse return null;
+    const l = reply_tags.callTagLenAt(text[lt..], "<think") orelse return null;
     return if (lt + l == text.len) l else null;
 }
 
@@ -1230,6 +1230,8 @@ pub fn isChannelMarkerToken(reading: Reading, tt: []const u8) bool {
 
 pub const BARE_THINK_OPENER = "<think>";
 pub const BARE_THINK_CLOSER = "</think>";
+pub const OPENSOURCE_THINK_OPENER = "<think:opensource>";
+pub const OPENSOURCE_THINK_CLOSER = "</think:opensource>";
 
 /// A token an encoder writes DIRECTLY after a turn's think opener, and whether the block is still open behind it.
 /// DeepSeek-V4.1's turn tail is `<｜Assistant｜><think>` plus one of these: its `latest_reminder` turn stands inside
@@ -1275,7 +1277,8 @@ pub const ThinkTailClass = abi.ThinkTailClass;
 pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
     const trimmed_tail = std.mem.trimEnd(u8, tail, "\n\r\t ");
     if (std.mem.endsWith(u8, trimmed_tail, "[THINK]")) return .bracket;
-    return if (std.mem.endsWith(u8, trimmed_tail, BARE_THINK_OPENER)) .bare else .none;
+    if (std.mem.endsWith(u8, trimmed_tail, BARE_THINK_OPENER) or std.mem.endsWith(u8, trimmed_tail, OPENSOURCE_THINK_OPENER)) return .bare;
+    return .none;
 }
 
 /// Suffix that COMMITS the no-think channel in the rendered prompt, or null.
@@ -1307,6 +1310,7 @@ pub fn tailThinkOpener(rendered: []const u8) ?struct { start: usize, end: usize 
 /// cases would drift apart.
 pub fn contentChannelTail(rendered: []const u8) []const u8 {
     const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64..], "\n\r\t ");
+    if (std.mem.endsWith(u8, tail, OPENSOURCE_THINK_OPENER)) return OPENSOURCE_THINK_CLOSER;
     return switch (promptThinkTailClass(tail)) {
         .bracket => reply_tags.bracket_close,
         .bare => BARE_THINK_CLOSER,

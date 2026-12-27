@@ -532,13 +532,26 @@ pub fn admitAndArm(
     if (params.chat_config) |cc| {
         out.none_end = try request_policy.noneEndFor(allocator, params.lm.handle != null, params.tok, cc, params.tool_choice, params.eos_slice);
         out.think_bound = request_arm.armThinkBound(allocator, params.lm.handle != null, params.lm.chat_config, params.tok, prompt_ids, params.enable_thinking, params.reasoning_budget);
-        if (out.think_bound) |*tb| out.sampling.think_bound = tb;
-        out.surface_budget = if (out.think_bound != null) -1 else params.reasoning_budget;
         out.call_force = if (params.has_tools and params.lm.handle != null and !params.continue_final)
             request_arm.armCallForce(allocator, params.tok, cc, prompt_ids, params.enable_thinking, params.tool_choice, params.tools_json)
         else
             null;
-        if (out.call_force) |*cf| out.sampling.call_force = cf;
+        if (out.call_force) |*cf| {
+            request_arm.clampThinkBoundForCallForce(
+                allocator,
+                &out.think_bound,
+                cf,
+                params.lm.handle != null,
+                params.lm.chat_config orelse cc,
+                params.tok,
+                prompt_ids,
+                params.enable_thinking,
+                out.effective_max_tokens,
+            );
+            out.sampling.call_force = cf;
+        }
+        if (out.think_bound) |*tb| out.sampling.think_bound = tb;
+        out.surface_budget = if (out.think_bound != null) -1 else params.reasoning_budget;
     } else {
         out.none_end = .{ .eos_ids = params.eos_slice, .owned = false };
         out.surface_budget = params.reasoning_budget;
@@ -840,5 +853,148 @@ test "resolveSpecFlags: lookup_only never leaks across other streamed MoE archs"
         try testing.expect(!lm.mtp.?.isLookupOnly());
         const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
         try testing.expect(!flags.enable_mtp);
+    }
+}
+
+test "request_ingress.admitAndArm auto-clamps ThinkBound for forced tool_choice under bounded max_tokens" {
+    const a = testing.allocator;
+    const saved_ctx = server_state.shared().server_config.max_context_size;
+    defer server_state.shared().server_config.max_context_size = saved_ctx;
+    server_state.shared().server_config.max_context_size = 4096;
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const lm = try reg.registerStub("hy4-stub", "/m/hy4-stub", 1);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "<｜hy_start:opensource｜>",
+        "<｜hy_middle:opensource｜>",
+        "<｜hy_end:opensource｜>",
+        "<think:opensource>",
+        "</think:opensource>",
+        "<tool_calls:opensource>",
+        "</tool_calls:opensource>",
+        "<tool_call:opensource>",
+        "</tool_call:opensource>",
+        "<arg_key:opensource>",
+        "</arg_key:opensource>",
+        "<arg_value:opensource>",
+        "</arg_value:opensource>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tokenizer_mod.aliasOpensourceTags(&tok);
+    try tok.indexSpecials();
+
+    const opensource_tpl =
+        \\{%- if tools -%}<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>{{ tools | tojson }}<｜hy_end:opensource｜>{%- endif -%}
+        \\{%- for m in messages -%}
+        \\{%- if m.role == 'user' -%}<｜hy_start:opensource｜>user<｜hy_middle:opensource｜>{{ m.content }}<｜hy_end:opensource｜>
+        \\{%- elif m.role == 'assistant' -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>
+        \\{%- if m.reasoning_content is string -%}<think:opensource>{{ m.reasoning_content }}</think:opensource>{%- else -%}<think:opensource></think:opensource>{%- endif -%}
+        \\{%- if m.content -%}{{ m.content }}{%- endif -%}
+        \\{%- if m.tool_calls -%}<tool_calls:opensource>{%- for call in m.tool_calls -%}{%- set tc = call.function if call.function else call -%}
+        \\<tool_call:opensource>{{ tc.name }}{%- for k, v in tc.arguments.items() -%}<arg_key:opensource>{{ k }}</arg_key:opensource><arg_value:opensource>{{ v }}</arg_value:opensource>{%- endfor -%}</tool_call:opensource>{%- endfor -%}</tool_calls:opensource>{%- endif -%}<｜hy_end:opensource｜>
+        \\{%- endif -%}{%- endfor -%}
+        \\{%- if add_generation_prompt -%}<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>{%- if not enable_thinking -%}</think:opensource>{%- endif -%}{%- endif -%}
+    ;
+    var cc = chat_mod.ChatConfig{
+        .chat_template = opensource_tpl,
+        .bos_token = "<｜hy_start:opensource｜>",
+        .eos_token = "<｜hy_end:opensource｜>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+
+    var dummy_handle: u8 = 0;
+    lm.handle = @ptrCast(&dummy_handle);
+    lm.chat_config = &cc;
+    defer {
+        lm.handle = null;
+        lm.chat_config = null;
+    }
+
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "Weather in Paris?" }};
+    const rendered = try chat_mod.renderChatTemplate(a, &msgs, &cc, tools, null, true, null, false);
+    defer a.free(rendered);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .num_attention_heads = 0 };
+
+    // 1. Uncapped reasoning_budget (-1) with tool_choice="required" auto-arms ThinkBound inside max_tokens.
+    for ([_]u32{ 64, 256, 512, 1024 }) |max_toks| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try tok.encode(a, rendered);
+        defer a.free(ids);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/chat/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .chat_config = &cc,
+            .prompt_ids = &ids,
+            .max_tokens = max_toks,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = max_toks,
+            .log_admitted = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .tool_choice = .required,
+            .enable_thinking = true,
+            .reasoning_budget = -1,
+        }, &armed);
+        try testing.expect(ok);
+        try testing.expect(armed.call_force != null);
+        try testing.expect(armed.think_bound != null);
+        try testing.expect(armed.sampling.think_bound != null);
+        try testing.expectEqual(@as(i32, -1), armed.surface_budget);
+        const tb = armed.think_bound.?;
+        try testing.expect(decode_constraints.forcedBoundaryCanContinue(tb.budget, max_toks, tb.forced.len + 1));
+    }
+
+    // 2. Explicit smaller reasoning_budget_tokens (16) is preserved rather than overwritten upward.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var ids = try tok.encode(a, rendered);
+        defer a.free(ids);
+        var armed: ArmedRequest = .{};
+        defer armed.deinit(a);
+        const ok = try admitAndArm(a, &wire.conn, .{
+            .route = "/v1/chat/completions",
+            .lm = lm,
+            .tok = &tok,
+            .config = &cfg,
+            .chat_config = &cc,
+            .prompt_ids = &ids,
+            .max_tokens = 512,
+            .client_max_tokens = true,
+            .sampling = .{},
+            .eos_slice = &.{},
+            .enable_drafter = false,
+            .enable_mtp = false,
+            .req_id = 999,
+            .log_admitted = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .tool_choice = .required,
+            .enable_thinking = true,
+            .reasoning_budget = 16,
+        }, &armed);
+        try testing.expect(ok);
+        try testing.expectEqual(@as(u32, 16), armed.think_bound.?.budget);
     }
 }

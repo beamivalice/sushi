@@ -359,6 +359,7 @@ const TemplateProfile = struct {
     scale_style: bool = false,
     reads_preserve_thinking: bool = false,
     reads_preserved_thinking: bool = false,
+    reads_raw_last_assistant: bool = false,
     reads_tools: bool = false,
     compares_tool: bool = false,
     reads_effort: bool = false,
@@ -387,6 +388,7 @@ const TemplateProfile = struct {
             .scale_style = scale_style,
             .reads_preserve_thinking = f.reads("preserve_thinking"),
             .reads_preserved_thinking = f.reads("preserved_thinking"),
+            .reads_raw_last_assistant = f.reads("raw_last_assistant"),
             .reads_tools = asks.tools(f),
             .compares_tool = asks.toolRole(f),
             .reads_effort = asks.effort(f),
@@ -923,7 +925,7 @@ pub fn renderChatSpans(
 
     if (prefill) |partial| {
         const turn = messages[messages.len - 1];
-        if (try renderContinuation(allocator, render_tpl, &settings, effective_tools_json, effective_messages, turn, partial, chat_config)) |cont| return cont;
+        if (try renderContinuation(allocator, render_tpl, &settings, compiled.profile.reads_raw_last_assistant, effective_tools_json, effective_messages, turn, partial, chat_config)) |cont| return cont;
         if (thought_only) return error.ContinuationDropsThought;
     }
 
@@ -1032,6 +1034,7 @@ fn renderContinuation(
     allocator: std.mem.Allocator,
     tmpl: *const Tpl,
     settings: *const Settings,
+    reads_raw_last_assistant: bool,
     tools: ?[]const u8,
     history: []const Message,
     turn: Message,
@@ -1044,8 +1047,18 @@ fn renderContinuation(
     // A probe stands in for the absent text so the template writes the turn up to where its content starts.
     const probe = "\u{E000}sushi-content\u{E000}";
     turns[history.len] = .{ .role = "assistant", .content = if (partial.len == 0) probe else partial, .reasoning_content = turn.reasoning_content };
+    // Templates exposing `raw_last_assistant` (e.g. Hy4.1-Flash) define it specifically for prose
+    // assistant-prefill continuations: it omits the empty think wrapper and closing turn token so
+    // the model continues mid-sentence seamlessly without self-correcting. Never enable it when
+    // `turn.reasoning_content` is present (including thought-only continuations), because the
+    // `raw_last_assistant` branch emits `content_body` directly and would drop `reasoning_content`.
+    const has_thought = std.mem.trim(u8, turn.reasoning_content orelse "", " \t\r\n").len > 0;
+    var cont_settings = settings.*;
+    if (reads_raw_last_assistant and partial.len > 0 and !has_thought) {
+        cont_settings.raw_last_assistant = true;
+    }
     var failure: EngineFailure = .{};
-    const context = RenderContext{ .messages = turns, .image_atom = chat_config.image_placeholder, .tools = tools, .settings = settings };
+    const context = RenderContext{ .messages = turns, .image_atom = chat_config.image_placeholder, .tools = tools, .settings = &cont_settings };
     const engine_out = try renderEngine(allocator, tmpl, &context, false, &failure) orelse return null;
     defer freeSpans(allocator, engine_out);
     const rendered = try collapseDoubledThinkTags(allocator, engine_out);
@@ -1955,6 +1968,8 @@ const Settings = struct {
     preserve_thinking: ?bool = null,
     /// Alternate spelling of `preserve_thinking`; set only for a template that reads that name.
     preserved_thinking: ?bool = null,
+    /// Continuation/prefill flag (`hy4_chat_template.jinja`): set only for prose continuations without reasoning.
+    raw_last_assistant: ?bool = null,
 
     const Effort = union(enum) { word: []const u8, budget: i64 };
 
@@ -1967,7 +1982,8 @@ const Settings = struct {
         }
         const keep: u8 = if (self.preserve_thinking) |k| @intFromBool(k) else 2;
         const kept: u8 = if (self.preserved_thinking) |k| @intFromBool(k) else 2;
-        try buf.print(allocator, "{d}{d}{d}", .{ @intFromBool(self.enable_thinking), keep, kept });
+        const raw_last: u8 = if (self.raw_last_assistant) |k| @intFromBool(k) else 2;
+        try buf.print(allocator, "{d}{d}{d}{d}", .{ @intFromBool(self.enable_thinking), keep, kept, raw_last });
         switch (self.reasoning_effort) {
             .word => |w| try buf.print(allocator, "{d}:{s}", .{ w.len, w }),
             .budget => |n| try buf.print(allocator, "#{d};", .{n}),
