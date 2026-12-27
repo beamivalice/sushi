@@ -1075,6 +1075,7 @@ pub const Model = struct {
     own: Request,
     greedy_head: bool = true,
     macro_base_step: usize = 0,
+    macro_logged: bool = false,
     sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
     restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
 
