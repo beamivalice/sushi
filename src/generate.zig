@@ -813,6 +813,10 @@ pub const Generator = struct {
         /// DeepSeek: a prefill chunk whose decoder tail nothing reads leaves state only. False runs every tail, the
         /// full passes the tests compare against.
         skip_unread_tails: bool = true,
+        /// Narrowest non-zero chunk width `PrefillJob.step(cap)` may receive on a later chunk of this prefill
+        /// (0 = uncapped). Bounds `ctx.ahead_min_rows` so CED `tailUnread` never skips decoder window rings ahead of
+        /// a chunk that interleave (e.g. `SUSHI_ADAPTIVE_INTERLEAVE`) can shrink to `<= sliding_window`.
+        interleave_cap_floor: usize = 0,
         /// The owner re-prices the width at chunk boundaries (`PrefillJob.repriceWidth`), so a chunk may run narrower
         /// than the one before it. NOT the arch gate (`serve` prices process-wide); read `adaptive_chunk_width`.
         width_priced: bool = false,

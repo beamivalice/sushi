@@ -483,6 +483,17 @@ pub fn hasActiveDecoders(sch: *Scheduler) bool {
     return false;
 }
 
+/// Number of decoders currently joining ticks (drives adaptive prefill chunk sizing).
+pub fn activeDecoderCount(sch: *Scheduler) u32 {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    var n: u32 = 0;
+    for (sch.decoding.items) |s| {
+        if (s.joinsTick()) n += 1;
+    }
+    return n;
+}
+
 /// Caller holds `queue_mu`.
 pub fn takeTeardownLocked(sch: *Scheduler, batch: []*Slot) TeardownTake {
     var n: usize = 0;
@@ -1422,4 +1433,82 @@ test "queue_ops: syncParked keeps VisionEmbCache bytes on the ledger (parked_hos
     syncParked(&model);
     try testing.expectEqual(@as(u64, cached_bytes), l.of(.parked_host));
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
+}
+
+test "queue_ops: activeDecoderCount matches hasActiveDecoders across models and slot exclusions" {
+    const testing = std.testing;
+
+    var model_a = LoadedModel{
+        .allocator = testing.allocator,
+        .id = "model-a",
+        .path = "/tmp/model-a",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var model_b = model_a;
+    model_b.id = "model-b";
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+
+    // Empty decoding list: count is 0 and hasActiveDecoders is false.
+    try testing.expectEqual(@as(u32, 0), activeDecoderCount(&sch));
+    try testing.expect(!hasActiveDecoders(&sch));
+
+    var s_active_a = Slot.initForTest(testing.io, testing.allocator, &model_a);
+    var s_active_b = Slot.initForTest(testing.io, testing.allocator, &model_b);
+    var s_cancelled = Slot.initForTest(testing.io, testing.allocator, &model_a);
+    s_cancelled.cancelled.store(true, .release);
+    var s_detached = Slot.initForTest(testing.io, testing.allocator, &model_a);
+    s_detached.detached.store(true, .release);
+    var s_finished = Slot.initForTest(testing.io, testing.allocator, &model_a);
+    s_finished.finished = true;
+    var s_errored = Slot.initForTest(testing.io, testing.allocator, &model_a);
+    s_errored.error_code = "OutOfMemory";
+    var s_deferred = Slot.initForTest(testing.io, testing.allocator, &model_b);
+    s_deferred.exec_phase = .{ .decoding = .{ .deferred_finish = .{ .reason = "stop" } } };
+
+    // Only non-joining slots present: count stays 0 and hasActiveDecoders stays false.
+    try sch.decoding.appendSlice(testing.allocator, &.{
+        &s_cancelled,
+        &s_detached,
+        &s_finished,
+        &s_errored,
+        &s_deferred,
+    });
+    try testing.expectEqual(@as(u32, 0), activeDecoderCount(&sch));
+    try testing.expect(!hasActiveDecoders(&sch));
+
+    // Add 1 active decoder on model_a -> count 1, hasActiveDecoders true.
+    try sch.decoding.append(testing.allocator, &s_active_a);
+    try testing.expectEqual(@as(u32, 1), activeDecoderCount(&sch));
+    try testing.expect(hasActiveDecoders(&sch));
+
+    // Add a second active decoder on a distinct model_b -> multi-model shared GPU counts both.
+    try sch.decoding.append(testing.allocator, &s_active_b);
+    try testing.expectEqual(@as(u32, 2), activeDecoderCount(&sch));
+    try testing.expect(hasActiveDecoders(&sch));
+
+    // Cancelling s_active_a drops count 2 -> 1; finishing s_active_b drops 1 -> 0.
+    s_active_a.cancelled.store(true, .release);
+    try testing.expectEqual(@as(u32, 1), activeDecoderCount(&sch));
+    try testing.expect(hasActiveDecoders(&sch));
+
+    s_active_b.finished = true;
+    try testing.expectEqual(@as(u32, 0), activeDecoderCount(&sch));
+    try testing.expect(!hasActiveDecoders(&sch));
 }

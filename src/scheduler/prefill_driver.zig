@@ -215,6 +215,7 @@ pub const PrefillHooks = struct {
     growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64,
     adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool,
     has_active_decoders: *const fn (sch: *SchedOpaque) bool,
+    active_decoders: *const fn (sch: *SchedOpaque) u32,
     thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32,
     arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
     arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void,
@@ -258,6 +259,9 @@ pub const PrefillHooks = struct {
             fn noopBoolSch(_: *SchedOpaque) bool {
                 return false;
             }
+            fn noopU32Sch(_: *SchedOpaque) u32 {
+                return 0;
+            }
             fn noopThoughtGrid(_: *SlotOpaque, _: *const Generator) ?u32 {
                 return null;
             }
@@ -288,6 +292,7 @@ pub const PrefillHooks = struct {
             pub const growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64 = defaultGrowthCommit;
             pub const adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth;
             pub const has_active_decoders: *const fn (sch: *SchedOpaque) bool = noopBoolSch;
+            pub const active_decoders: *const fn (sch: *SchedOpaque) u32 = noopU32Sch;
             pub const thought_grid: *const fn (slot: *SlotOpaque, gen: *const Generator) ?u32 = noopThoughtGrid;
             pub const arm_arch_thought_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
             pub const arm_arch_decode_end_point: *const fn (slot: *SlotOpaque, gen: *Generator, checkpoints_on: bool) void = noopArmPoint;
@@ -320,8 +325,10 @@ pub const PrefillHost = struct {
 
 /// Kill switch for prefill-side interleaving (`SUSHI_PREFILL_INTERLEAVE=0`: a prefill that started
 /// runs to its end before another, at its own width, and streams tick once after each). Default ON.
+/// `adaptive_interleave_cached` caches the opt-in `SUSHI_ADAPTIVE_INTERLEAVE` toggle (default OFF).
 pub const SharedState = struct {
     prefill_interleave_cached: std.atomic.Value(u8) = .init(0),
+    adaptive_interleave_cached: std.atomic.Value(u8) = .init(0),
 };
 pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "prefill_driver_state", .{});
 inline fn shared() *SharedState {
@@ -609,11 +616,69 @@ pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix
     if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed prefill\n", .{recovered});
 }
 
+/// Parses an opt-in boolean env value (`"1"`, `"true"`, `"yes"`, `"on"`, trimmed, case-insensitive -> true; else false).
+pub fn parseAdaptiveInterleaveEnv(val: ?[]const u8) bool {
+    const raw = val orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    return std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "on");
+}
+
+/// Opt-in adaptive prefill interleave (`SUSHI_ADAPTIVE_INTERLEAVE=1|true|yes|on`). Default OFF.
+pub fn adaptiveInterleaveEnabled() bool {
+    const s = shared();
+    const cached = s.adaptive_interleave_cached.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const raw: ?[]const u8 = if (std.c.getenv("SUSHI_ADAPTIVE_INTERLEAVE")) |v| std.mem.span(v) else null;
+    const on = parseAdaptiveInterleaveEnv(raw);
+    s.adaptive_interleave_cached.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+pub fn swapAdaptiveInterleaveForTest(next: ?bool) ?bool {
+    const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
+    const prev = shared().adaptive_interleave_cached.swap(encoded, .acq_rel);
+    return switch (prev) {
+        0 => null,
+        1 => false,
+        else => true,
+    };
+}
+
+/// Minimum non-zero cap returned by `adaptiveInterleaveCap` (at `>= 9` active decoders).
+pub const ADAPTIVE_INTERLEAVE_MIN_CAP: usize = 128;
+
+pub fn adaptiveInterleaveCap(base_cap: usize, active_decoders: u32) usize {
+    if (active_decoders <= 1) return base_cap;
+    if (active_decoders <= 4) return @min(base_cap, 512);
+    if (active_decoders <= 8) return @min(base_cap, 256);
+    return @min(base_cap, ADAPTIVE_INTERLEAVE_MIN_CAP);
+}
+
+/// Narrowest non-zero chunk cap `interleaveCap` may impose on a future chunk of this prefill
+/// (`0` = interleave does not cap this load). Bounds `PrefillJob.InitOptions.interleave_cap_floor`
+/// so CED architectures (DeepSeek-V4.1 `tailUnread`) never skip decoder tails ahead of a chunk
+/// that adaptive interleave can shrink to `<= sliding_window`.
+pub fn interleaveCapFloor(base_cap: usize, interleave_on: bool, adaptive_on: bool) usize {
+    if (base_cap == 0 or !interleave_on) return 0;
+    if (!adaptive_on) return base_cap;
+    return adaptiveInterleaveCap(base_cap, std.math.maxInt(u32));
+}
+
 /// Chunk width cap while another stream is decoding (0 = keep prefill's own width).
 pub fn interleaveCap(host: *const PrefillHost, slot: *const PrefillSlot) usize {
     const cfg = slot.model.config orelse return 0;
     if (cfg.interleave_prefill_chunk == 0 or !prefillInterleaveEnabled()) return 0;
-    return if (host.hooks.has_active_decoders(host.raw)) cfg.interleave_prefill_chunk else 0;
+    const base_cap: usize = cfg.interleave_prefill_chunk;
+    if (!adaptiveInterleaveEnabled()) {
+        return if (host.hooks.has_active_decoders(host.raw)) base_cap else 0;
+    }
+    const decoders = host.hooks.active_decoders(host.raw);
+    if (decoders == 0) return 0;
+    return adaptiveInterleaveCap(base_cap, decoders);
 }
 
 /// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
@@ -1468,6 +1533,10 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                         null,
                     .width_priced = pricing_opt != null,
                     .adaptive_chunk_width = host.hooks.adaptive_chunk_width_for(host.admission, sp.width.cfg),
+                    .interleave_cap_floor = if (slot.model.config) |c|
+                        interleaveCapFloor(c.interleave_prefill_chunk, prefillInterleaveEnabled(), adaptiveInterleaveEnabled())
+                    else
+                        0,
                     .top_logprobs = slot.top_logprobs,
                     .packed_group = host.packed_group,
                     .packed_recruit = host.packed_recruit,
@@ -2425,4 +2494,255 @@ test "prefill_driver: hooks and slot callbacks have zero production defaults" {
             }
         }
     }
+}
+
+test "prefill_driver: parseAdaptiveInterleaveEnv is strictly opt-in" {
+    try testing.expect(!parseAdaptiveInterleaveEnv(null));
+    try testing.expect(!parseAdaptiveInterleaveEnv(""));
+    try testing.expect(!parseAdaptiveInterleaveEnv("   \t\n"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("0"));
+    try testing.expect(!parseAdaptiveInterleaveEnv(" 0 "));
+    try testing.expect(!parseAdaptiveInterleaveEnv("false"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("FALSE"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("off"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("no"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("2"));
+    try testing.expect(!parseAdaptiveInterleaveEnv("enabled"));
+
+    try testing.expect(parseAdaptiveInterleaveEnv("1"));
+    try testing.expect(parseAdaptiveInterleaveEnv(" 1 "));
+    try testing.expect(parseAdaptiveInterleaveEnv("true"));
+    try testing.expect(parseAdaptiveInterleaveEnv("TRUE"));
+    try testing.expect(parseAdaptiveInterleaveEnv("True"));
+    try testing.expect(parseAdaptiveInterleaveEnv("yes"));
+    try testing.expect(parseAdaptiveInterleaveEnv("YES"));
+    try testing.expect(parseAdaptiveInterleaveEnv("on"));
+    try testing.expect(parseAdaptiveInterleaveEnv(" ON\n"));
+}
+
+test "prefill_driver: adaptiveInterleaveCap and interleaveCapFloor scale by active decoders and clamp to base_cap" {
+    try testing.expectEqual(@as(usize, 2048), adaptiveInterleaveCap(2048, 0));
+    try testing.expectEqual(@as(usize, 2048), adaptiveInterleaveCap(2048, 1));
+    try testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(2048, 2));
+    try testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(2048, 4));
+    try testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(2048, 5));
+    try testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(2048, 8));
+    try testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(2048, 9));
+    try testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(2048, 16));
+
+    // Narrow base_cap is never widened.
+    try testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(512, 1));
+    try testing.expectEqual(@as(usize, 512), adaptiveInterleaveCap(512, 4));
+    try testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(512, 5));
+    try testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(512, 9));
+    try testing.expectEqual(@as(usize, 256), adaptiveInterleaveCap(256, 4));
+    try testing.expectEqual(@as(usize, 128), adaptiveInterleaveCap(256, 12));
+    try testing.expectEqual(@as(usize, 64), adaptiveInterleaveCap(64, 16));
+    try testing.expectEqual(@as(usize, 0), adaptiveInterleaveCap(0, 16));
+
+    // `interleaveCapFloor` reports the narrowest future cap for CED `ahead_min_rows` safety.
+    try testing.expectEqual(@as(usize, 0), interleaveCapFloor(0, true, false));
+    try testing.expectEqual(@as(usize, 0), interleaveCapFloor(0, true, true));
+    try testing.expectEqual(@as(usize, 0), interleaveCapFloor(2048, false, false));
+    try testing.expectEqual(@as(usize, 0), interleaveCapFloor(2048, false, true));
+    try testing.expectEqual(@as(usize, 2048), interleaveCapFloor(2048, true, false));
+    try testing.expectEqual(@as(usize, 128), interleaveCapFloor(2048, true, true));
+    try testing.expectEqual(@as(usize, 128), interleaveCapFloor(512, true, true));
+    try testing.expectEqual(@as(usize, 64), interleaveCapFloor(64, true, true));
+}
+
+test "prefill_driver: interleaveCap enforces single lock, adaptive toggle, decoder tiers, and base_cap clamping" {
+    const prev_interleave = swapPrefillInterleaveForTest(true);
+    defer _ = swapPrefillInterleaveForTest(prev_interleave);
+    const prev_adaptive = swapAdaptiveInterleaveForTest(false);
+    defer _ = swapAdaptiveInterleaveForTest(prev_adaptive);
+
+    const Probe = struct {
+        decoders: u32 = 0,
+        has_calls: usize = 0,
+        count_calls: usize = 0,
+
+        fn resetCalls(self: *@This()) void {
+            self.has_calls = 0;
+            self.count_calls = 0;
+        }
+        fn hasActive(raw: *SchedOpaque) bool {
+            const p: *@This() = @ptrCast(@alignCast(raw));
+            p.has_calls += 1;
+            return p.decoders > 0;
+        }
+        fn activeCount(raw: *SchedOpaque) u32 {
+            const p: *@This() = @ptrCast(@alignCast(raw));
+            p.count_calls += 1;
+            return p.decoders;
+        }
+    };
+
+    var probe: Probe = .{};
+    const hooks = PrefillHooks.forTest(.{
+        .has_active_decoders = Probe.hasActive,
+        .active_decoders = Probe.activeCount,
+    });
+    var queue_mu: std.Io.Mutex = .init;
+    var inflight_tokens = std.atomic.Value(u64).init(0);
+    var inflight_expected = std.atomic.Value(u64).init(0);
+    const host: PrefillHost = .{
+        .raw = @ptrCast(&probe),
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &hooks,
+    };
+
+    var cfg = model_mod.ModelConfig{ .interleave_prefill_chunk = 2048 };
+    var model: LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "interleave-cap-test",
+        .path = "/tmp/interleave-cap-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
+    var moe_seq_offset: usize = 0;
+    var ctx: model_handle.ForwardCtx = undefined;
+    var decode_state: ?Generator = null;
+    var mrope: slot_mod.MropeSpec = .{};
+    var admission: slot_mod.AdmissionHold = .{};
+    var vision_embeddings: ?mlx.mlx_array = null;
+    var ring_cps: prefix_cache_mod.SlotRingCps = .{};
+    var restored_entry: u64 = 0;
+    var restored_whole = false;
+    var restored_disk: ?kv_disk_cache.RestoredRows = null;
+    var prefill_computed: u32 = 0;
+    var cached_tokens: u32 = 0;
+    var prompt_tokens: u32 = 0;
+    var restore_ns: ?u64 = null;
+    var prefill_progress: slot_mod.PrefillProgress = .{};
+    var cancelled = std.atomic.Value(bool).init(false);
+    var state: sched_policy.SlotState = .pending_prefill;
+    var handover_token: ?u32 = null;
+    var media_refusal: ?services_mod.MediaRefusal = null;
+    var memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null;
+    var dummy_slot: u8 = 0;
+    const prefixView = struct {
+        fn call(_: *SlotOpaque) prefix_ops.PrefixSlot {
+            unreachable;
+        }
+    }.call;
+    const slot = PrefillSlot.forTest(.{
+        .raw = @ptrCast(&dummy_slot),
+        .allocator = testing.allocator,
+        .model = &model,
+        .cache = &cache,
+        .moe_seq_offset = &moe_seq_offset,
+        .ctx = &ctx,
+        .decode_state = &decode_state,
+        .mrope = &mrope,
+        .admission = &admission,
+        .vision_embeddings = &vision_embeddings,
+        .ring_cps = &ring_cps,
+        .restored_entry = &restored_entry,
+        .restored_whole = &restored_whole,
+        .restored_disk = &restored_disk,
+        .prefill_computed = &prefill_computed,
+        .cached_tokens = &cached_tokens,
+        .prompt_tokens = &prompt_tokens,
+        .restore_ns = &restore_ns,
+        .prefill_progress = &prefill_progress,
+        .cancelled = &cancelled,
+        .state = &state,
+        .handover_token = &handover_token,
+        .media_refusal = &media_refusal,
+        .memory_context_refusal = &memory_context_refusal,
+        .prefix_view = prefixView,
+    });
+
+    // 1. Null config, zero interleave_prefill_chunk, or interleave kill-switch off return 0 with zero hook calls.
+    model.config = null;
+    probe.decoders = 4;
+    probe.resetCalls();
+    try testing.expectEqual(@as(usize, 0), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 0), probe.has_calls);
+    try testing.expectEqual(@as(usize, 0), probe.count_calls);
+
+    model.config = &cfg;
+    cfg.interleave_prefill_chunk = 0;
+    try testing.expectEqual(@as(usize, 0), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 0), probe.has_calls);
+    try testing.expectEqual(@as(usize, 0), probe.count_calls);
+
+    cfg.interleave_prefill_chunk = 2048;
+    _ = swapPrefillInterleaveForTest(false);
+    try testing.expectEqual(@as(usize, 0), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 0), probe.has_calls);
+    try testing.expectEqual(@as(usize, 0), probe.count_calls);
+    _ = swapPrefillInterleaveForTest(true);
+
+    // 2. Adaptive OFF (default): calls only `has_active_decoders` once, returning 0 or base_cap.
+    _ = swapAdaptiveInterleaveForTest(false);
+    try testing.expect(!adaptiveInterleaveEnabled());
+    probe.decoders = 0;
+    probe.resetCalls();
+    try testing.expectEqual(@as(usize, 0), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 1), probe.has_calls);
+    try testing.expectEqual(@as(usize, 0), probe.count_calls);
+
+    for ([_]u32{ 1, 2, 4, 5, 8, 9, 16 }) |n| {
+        probe.decoders = n;
+        probe.resetCalls();
+        try testing.expectEqual(@as(usize, 2048), interleaveCap(&host, &slot));
+        try testing.expectEqual(@as(usize, 1), probe.has_calls);
+        try testing.expectEqual(@as(usize, 0), probe.count_calls);
+    }
+
+    // 3. Adaptive ON: calls only `active_decoders` once (single queue_mu lock, zero `has_active_decoders` calls).
+    _ = swapAdaptiveInterleaveForTest(true);
+    try testing.expect(adaptiveInterleaveEnabled());
+    const expected_2048 = [_]struct { n: u32, cap: usize }{
+        .{ .n = 0, .cap = 0 },
+        .{ .n = 1, .cap = 2048 },
+        .{ .n = 2, .cap = 512 },
+        .{ .n = 4, .cap = 512 },
+        .{ .n = 5, .cap = 256 },
+        .{ .n = 8, .cap = 256 },
+        .{ .n = 9, .cap = 128 },
+        .{ .n = 16, .cap = 128 },
+    };
+    for (expected_2048) |tc| {
+        probe.decoders = tc.n;
+        probe.resetCalls();
+        try testing.expectEqual(tc.cap, interleaveCap(&host, &slot));
+        try testing.expectEqual(@as(usize, 0), probe.has_calls);
+        try testing.expectEqual(@as(usize, 1), probe.count_calls);
+    }
+
+    // 4. Adaptive ON respects narrow `base_cap` clamping (never widens past `interleave_prefill_chunk`).
+    cfg.interleave_prefill_chunk = 256;
+    probe.decoders = 4;
+    probe.resetCalls();
+    try testing.expectEqual(@as(usize, 256), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 0), probe.has_calls);
+    try testing.expectEqual(@as(usize, 1), probe.count_calls);
+
+    probe.decoders = 9;
+    probe.resetCalls();
+    try testing.expectEqual(@as(usize, 128), interleaveCap(&host, &slot));
+    try testing.expectEqual(@as(usize, 0), probe.has_calls);
+    try testing.expectEqual(@as(usize, 1), probe.count_calls);
 }
