@@ -2638,6 +2638,24 @@ fn fillHorizontalSig(sig: *[2 * kernel.max_inputs]u8, ins: []const *Tensor) void
     }
 }
 
+/// Validates 32-byte `HorizontalGridParams` against launch grid geometry before GPU dispatch so
+/// `emitFuseBranch` can never divide by zero (`ax==0`/`ay==0`/`bx==0`/`by==0`) or launch OOB TGs (`> na + nb`).
+pub fn validateHorizontalGridParams(
+    grid_params: *const metal_compose.HorizontalGridParams,
+    grid_x: c_int,
+    group_x: c_int,
+) kernel.LaunchError!void {
+    if (grid_x <= 0 or group_x <= 0) return error.TensorShape;
+    if (grid_params.na == 0 and grid_params.nb == 0) return error.TensorShape;
+    if (grid_params.na > 0 and (grid_params.ax == 0 or grid_params.ay == 0)) return error.TensorShape;
+    if (grid_params.nb > 0 and (grid_params.bx == 0 or grid_params.by == 0)) return error.TensorShape;
+    const gx: u64 = @intCast(grid_x);
+    const tx: u64 = @intCast(group_x);
+    const tgs_x = @divTrunc(gx + tx - 1, tx);
+    const total_tgs = @as(u64, grid_params.na) + @as(u64, grid_params.nb);
+    if (tgs_x > total_tgs) return error.TensorShape;
+}
+
 pub fn launchHorizontal(
     def: *kernel.Def,
     ins: []const *Tensor,
@@ -2645,11 +2663,15 @@ pub fn launchHorizontal(
     grid_params: *const metal_compose.HorizontalGridParams,
     outs: []*Tensor,
 ) kernel.LaunchError!void {
-    if (ins.len + 1 != def.inputs.len or cfg.n_out != def.outputs.len or def.inputs.len > kernel.max_inputs or cfg.n_out > kernel.max_outputs) {
+    if (ins.len + 1 != def.inputs.len or cfg.n_out != def.outputs.len or outs.len != cfg.n_out or def.inputs.len > kernel.max_inputs or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }
     inline for (0..3) |i| {
         if (cfg.grid[i] <= 0 or cfg.group[i] <= 0) return error.TensorShape;
+    }
+    try validateHorizontalGridParams(grid_params, cfg.grid[0], cfg.group[0]);
+    if (def.has_shape_infos and ins.len < def.shape_infos.len and (def.shape_infos[ins.len][0] or def.shape_infos[ins.len][1] or def.shape_infos[ins.len][2])) {
+        return core.refusing("horizontal kernel inline grid slot cannot bind shape/stride/ndim descriptors", error.TensorUnsupported);
     }
     const cp = kernel.ConstParams.of(grid_params.*);
     var tensor_slots: usize = cfg.n_out;
@@ -2678,10 +2700,10 @@ pub fn launchHorizontal(
 
     const pipeline: metal.Pipeline = blk: {
         if (core.dryNoPipeline()) break :blk core.dry_pipeline;
-        if (stock.noting == null) {
+        if (stock.noting == null and !core.dryOn()) {
             if (cfg.last) |last| {
                 if (last.def == def.id and last.n_in == ins.len and horizontalSigMatches(&last.sig, bound[0..n_bound])) {
-                    break :blk if (core.dryOn()) core.dry_pipeline else last.pipeline;
+                    break :blk last.pipeline;
                 }
             }
         }
