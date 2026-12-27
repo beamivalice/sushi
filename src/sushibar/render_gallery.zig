@@ -305,14 +305,14 @@ fn renderServerRow(dir: []const u8) void {
 fn renderPresetsWindows(dir: []const u8) void {
     var populated: logic.PresetStore = .{};
     populated.slots[0].name.set("Coding 512k");
-    populated.slots[0].args.set("sushi serve --models /Volumes/SSD/Models --idle-evict-secs 1800\n--no-vision --kv-quant 8");
+    populated.slots[0].args.set("sushi serve --model-dir /Volumes/SSD/Models --idle-evict-secs 1800\n--no-vision --kv-quant 8");
     populated.slots[1].name.set("Idle Evict");
     populated.slots[1].args.set("--idle-evict-secs 900 --max-concurrent 4");
     populated.active = 0;
 
     var with_err = populated;
     with_err.slots[2].name.set("Draft Typo");
-    with_err.slots[2].args.set("--models \"/Volumes/My Models");
+    with_err.slots[2].args.set("--model \"/Volumes/My Model");
 
     const Case = struct { name: []const u8, opts: presets_view.RenderOpts };
     const cases = [_]Case{

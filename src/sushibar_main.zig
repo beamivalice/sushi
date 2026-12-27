@@ -113,6 +113,7 @@ var g_lan: bool = false;
 var g_presets: logic.PresetStore = .{};
 var g_launch_source: logic.ActiveSource = .default;
 var g_cli_tail: []const []const u8 = &.{};
+var g_cli_tail_z: []const [:0]const u8 = &.{};
 var g_home: []const u8 = "";
 var g_sushi_found = false;
 var g_sibling_brew = false;
@@ -141,8 +142,10 @@ fn notifyMain() void {
 
 fn writeSaved(p: u16) void {
     var text: [logic.saved_max_bytes]u8 = undefined;
+    const data = logic.formatSavedWithPresets(&text, p, g_saved.items(), g_last_model.get(), g_lan, g_presets);
+    if (data.len == 0) return;
     io_util.makeDirPath(g_io, std.fs.path.dirname(g_saved_path) orelse ".") catch {};
-    std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = g_saved_path, .data = logic.formatSavedWithPresets(&text, p, g_saved.items(), g_last_model.get(), g_lan, g_presets) }) catch {};
+    std.Io.Dir.cwd().writeFile(g_io, .{ .sub_path = g_saved_path, .data = data }) catch {};
 }
 
 fn readDefaultPort() u16 {
@@ -318,10 +321,15 @@ fn startServer() void {
         .default => &.{},
     };
 
-    var argv_str: [logic.preset_args_max + 2048]u8 = undefined;
+    var argv_str: [8192]u8 = undefined;
     var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
-    const argv = logic.buildServerArgv(sushi.ptr, port_z.ptr, g_lan, extra, &argv_str, &argv_buf) catch
-        return poller.setProblem("could not start sushi: too many launch arguments");
+    const argv = logic.buildServerArgv(sushi.ptr, port_z.ptr, g_lan, extra, &argv_str, &argv_buf) catch |err| {
+        const msg_txt = switch (err) {
+            error.TooManyArgs => "could not start sushi: too many launch arguments",
+            error.BufferTooSmall => "could not start sushi: launch arguments are too long",
+        };
+        return poller.setProblem(msg_txt);
+    };
     const pid = proc.spawnDetached(argv, false) catch return poller.setProblem("could not start sushi");
     poller.setNote("");
     poller.pollSoon();
@@ -1032,21 +1040,15 @@ fn relaunchSelf(p: u16) void {
     // The path sushibar was started by, so a Homebrew link lands on the new keg; brew's opt link if that is gone.
     const exe = if (poller.reachable(g_self_exe)) g_self_exe else poller.siblingNow(&sb, poller.bar_exe) orelse g_self_exe;
     var argv_buf: [proc.max_spawn_args][*:0]const u8 = undefined;
-    var tail_str: [4096]u8 = undefined;
     argv_buf[0] = exe.ptr;
     argv_buf[1] = "--port";
     argv_buf[2] = pz.ptr;
     var n: usize = 3;
-    if (g_cli_tail.len > 0 and n + 1 + g_cli_tail.len <= argv_buf.len) {
+    if (g_cli_tail_z.len > 0 and n + 1 + g_cli_tail_z.len <= argv_buf.len) {
         argv_buf[n] = "--";
         n += 1;
-        var pos: usize = 0;
-        for (g_cli_tail) |arg| {
-            if (pos + arg.len + 1 > tail_str.len) break;
-            @memcpy(tail_str[pos..][0..arg.len], arg);
-            tail_str[pos + arg.len] = 0;
-            argv_buf[n] = @ptrCast(tail_str[pos..].ptr);
-            pos += arg.len + 1;
+        for (g_cli_tail_z) |arg| {
+            argv_buf[n] = arg.ptr;
             n += 1;
         }
     }
@@ -1593,8 +1595,14 @@ pub fn main(init: std.process.Init) !void {
     g_presets = saved.presets;
     if (cli_tail.len > 0) {
         const owned_tail = try gpa.alloc([]const u8, cli_tail.len);
-        for (cli_tail, 0..) |tok, i| owned_tail[i] = try gpa.dupe(u8, tok);
+        const owned_tail_z = try gpa.alloc([:0]const u8, cli_tail.len);
+        for (cli_tail, 0..) |tok, i| {
+            const z = try gpa.dupeSentinel(u8, tok, 0);
+            owned_tail[i] = z;
+            owned_tail_z[i] = z;
+        }
         g_cli_tail = owned_tail;
+        g_cli_tail_z = owned_tail_z;
         g_launch_source = .cli;
     } else if (g_presets.active != null) {
         g_launch_source = .preset;
@@ -1778,17 +1786,26 @@ test "issue 1366: presets_view creates, expands, edits, validates, auto-saves, a
     try std.testing.expect(!presets_view.ghostHiddenForTest(0));
 
     // Typing args hides ghost text immediately, updates live preview, and triggers auto-save callback.
-    presets_view.setSlotTextForTest(0, "Coding 512k", "sushi serve --models /tmp/m --no-vision");
+    presets_view.setSlotTextForTest(0, "Coding 512k", "sushi serve --model /tmp/m --no-vision");
     try std.testing.expect(presets_view.ghostHiddenForTest(0));
-    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --models /tmp/m --no-vision", presets_view.previewTextForTest(0));
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
+    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --model /tmp/m --no-vision", presets_view.previewTextForTest(0));
     try std.testing.expectEqual(@as(usize, 1), Rec.changes);
     try std.testing.expectEqualStrings("Coding 512k", Rec.last_store.slots[0].name.get());
 
-    // Unclosed quote shows inline validation error in preview line.
-    presets_view.setSlotTextForTest(0, "Coding 512k", "--models \"/oops");
+    // Unclosed quote shows inline validation error AND blocks slot activation (radio + "Use This Slot").
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model \"/oops");
     try std.testing.expect(std.mem.indexOf(u8, presets_view.previewTextForTest(0), "Unclosed quote") != null);
+    try std.testing.expect(!presets_view.slotCanActivateForTest(0));
+    const changes_before_blocked = Rec.changes;
+    presets_view.activateSlotForTest(0);
+    try std.testing.expectEqual(changes_before_blocked, Rec.changes);
+    try std.testing.expectEqual(logic.ActiveSource.default, Rec.last_source);
+    try std.testing.expectEqual(@as(?u8, null), Rec.last_store.active);
 
-    // Activating slot updates source & persists active index; clearing resets to default & brings back ghost text.
+    // Fixing the quote re-enables activation; clearing resets to default & brings back ghost text.
+    presets_view.setSlotTextForTest(0, "Coding 512k", "--model-dir \"/tmp/my models\" --no-vision");
+    try std.testing.expect(presets_view.slotCanActivateForTest(0));
     presets_view.activateSlotForTest(0);
     try std.testing.expectEqual(logic.ActiveSource.preset, Rec.last_source);
     try std.testing.expectEqual(@as(?u8, 0), Rec.last_store.active);

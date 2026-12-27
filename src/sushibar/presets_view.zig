@@ -38,8 +38,8 @@ const align_left: isize = 0;
 
 const ghost_lines =
     "Add flags or paste a full command, e.g.:\n" ++
-    "sushi serve --models /path/to/models --idle-evict-secs 1800\n" ++
-    "--no-vision --kv-quant 8 --max-concurrent 4";
+    "sushi serve --model /path/to/model --idle-evict-secs 1800\n" ++
+    "--model-dir /path/to/models --no-vision --kv-quant 8";
 
 pub const Callbacks = struct {
     on_change: *const fn (store: logic.PresetStore, source: logic.ActiveSource) void,
@@ -157,19 +157,24 @@ fn measureText(s: []const u8, f: id) NSSize {
     return msg(NSSize, ns, "sizeWithAttributes:", .{a});
 }
 
-fn drawRadio(cx: f64, cy: f64, active: bool, hovered: bool) void {
+fn drawRadio(cx: f64, cy: f64, active: bool, hovered: bool, enabled: bool) void {
     const d: f64 = 15.0;
     const outer = NSRect{ .x = cx - d / 2, .y = cy - d / 2, .w = d, .h = d };
     const path = msg(id, objc.class("NSBezierPath"), "bezierPathWithOvalInRect:", .{outer});
     if (active) {
-        msg(void, orange(), "setFill", .{});
+        msg(void, if (enabled) orange() else color("systemRedColor"), "setFill", .{});
         msg(void, path, "fill", .{});
         const id_d: f64 = 5.5;
         const inner = NSRect{ .x = cx - id_d / 2, .y = cy - id_d / 2, .w = id_d, .h = id_d };
         msg(void, color("whiteColor"), "setFill", .{});
         msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithOvalInRect:", .{inner}), "fill", .{});
     } else {
-        const stroke_c = if (hovered) color("secondaryLabelColor") else alpha(color("labelColor"), 0.28);
+        const stroke_c = if (!enabled)
+            alpha(color("labelColor"), 0.14)
+        else if (hovered)
+            color("secondaryLabelColor")
+        else
+            alpha(color("labelColor"), 0.28);
         msg(void, stroke_c, "setStroke", .{});
         msg(void, path, "setLineWidth:", .{@as(f64, 1.4)});
         msg(void, path, "stroke", .{});
@@ -219,6 +224,11 @@ fn slotIsActive(idx: usize) bool {
     return g_source == .preset and g_store.active != null and g_store.active.? == @as(u8, @intCast(idx));
 }
 
+fn slotValid(idx: usize) bool {
+    if (idx >= logic.max_presets) return false;
+    return logic.validateCustomArgs(g_store.slots[idx].args.get()) == null;
+}
+
 fn totalContentHeight() f64 {
     var h: f64 = pad_top + header_h + header_gap;
     if (g_has_cli_tail) h += cli_h + cli_gap;
@@ -255,7 +265,11 @@ fn updateCardPreview(i: usize) void {
         msg(void, card.args_ghost, "setNeedsDisplay:", .{true});
     }
     if (card.clear_btn != null) msg(void, card.clear_btn, "setNeedsDisplay:", .{true});
-    if (card.use_btn != null) msg(void, card.use_btn, "setNeedsDisplay:", .{true});
+    if (card.use_btn != null) {
+        const tip: [*:0]const u8 = if (prev.is_error) "Fix the argument error before activating this slot" else "";
+        msg(void, card.use_btn, "setToolTip:", .{objc.nsString(tip)});
+        msg(void, card.use_btn, "setNeedsDisplay:", .{true});
+    }
     if (card.view != null) msg(void, card.view, "setNeedsDisplay:", .{true});
 }
 
@@ -398,6 +412,7 @@ fn selectCli() void {
 
 fn activateSlot(idx: usize) void {
     if (idx >= logic.max_presets) return;
+    if (!slotValid(idx)) return;
     g_store.active = @intCast(idx);
     g_source = .preset;
     redrawAllCards();
@@ -497,7 +512,7 @@ fn cliDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const stroke_c = if (active) orange() else alpha(color("labelColor"), 0.12);
     drawRoundedRect(b, card_radius, fill_c, stroke_c, 1.0);
 
-    drawRadio(20, b.h / 2, active, g_cli_hover);
+    drawRadio(20, b.h / 2, active, g_cli_hover, true);
     drawTextInRect("CLI override:", .{ .x = 36, .y = (b.h - 15) / 2, .w = 82, .h = 15 }, sysFont(11.5, 0.30), color("labelColor"), truncate_tail, align_left);
 
     var tb: [540]u8 = undefined;
@@ -539,14 +554,16 @@ fn cardDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const idx = cardIndexOf(self) orelse return;
     const b = msg(NSRect, self, "bounds", .{});
     const active = slotIsActive(idx);
+    const valid = slotValid(idx);
     const expanded = g_expanded == idx;
     const slot = &g_store.slots[idx];
 
+    const accent = if (valid) orange() else color("systemRedColor");
     const bg = if (active)
-        alpha(orange(), 0.045)
+        alpha(accent, 0.045)
     else
         alpha(color("labelColor"), 0.032);
-    const border = if (active) orange() else alpha(color("labelColor"), 0.12);
+    const border = if (active) accent else alpha(color("labelColor"), 0.12);
     drawRoundedRect(b, card_radius, bg, border, if (active) 1.25 else 1.0);
 
     // Subtle hover highlight on collapsed header strip.
@@ -557,10 +574,10 @@ fn cardDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const hdr_bottom = b.h - card_collapsed_h;
     const hdr_mid = hdr_bottom + card_collapsed_h / 2.0;
 
-    // Radio indicator.
-    drawRadio(20, hdr_mid, active, cards[idx].hover);
+    // Radio indicator (dimmed when the slot has an argument error and cannot be activated).
+    drawRadio(20, hdr_mid, active, cards[idx].hover, valid);
 
-    // Display name + optional Active pill badge.
+    // Display name + optional Active/Error pill badge.
     var nb: [64]u8 = undefined;
     const has_custom_name = std.mem.trim(u8, slot.name.get(), " \t\r\n").len > 0;
     const disp_name = slot.displayName(idx, &nb);
@@ -573,8 +590,8 @@ fn cardDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     if (active) {
         const badge_x = 38 + name_w + 8;
         const badge_r = NSRect{ .x = badge_x, .y = b.h - 23, .w = 44, .h = 16 };
-        drawRoundedRect(badge_r, 8, alpha(orange(), 0.16), null, 0);
-        drawCenteredText("Active", badge_r, sysFont(10.0, 0.30), orange());
+        drawRoundedRect(badge_r, 8, alpha(accent, 0.16), null, 0);
+        drawCenteredText(if (valid) "Active" else "Error", badge_r, sysFont(10.0, 0.30), accent);
     }
 
     // Line 2: compact single-line monospace preview or muted empty hint.
@@ -665,27 +682,39 @@ fn actionDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
         return;
     }
 
+    const arg_err = logic.validateCustomArgs(g_store.slots[a.idx].args.get());
+    const valid = arg_err == null;
+
     if (slotIsActive(a.idx)) {
-        // Crisp orange circle with white checkmark + "Active for Next Start" label.
-        const fg = orange();
+        const fg = if (valid) orange() else color("systemRedColor");
         const d: f64 = 14.0;
         const cx: f64 = 13.0;
         const cy: f64 = b.h / 2.0;
         msg(void, fg, "setFill", .{});
         msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithOvalInRect:", .{NSRect{ .x = cx - d / 2, .y = cy - d / 2, .w = d, .h = d }}), "fill", .{});
-        drawSymbolFit("checkmark", color("whiteColor"), cx, cy, 8.5, 8.5);
-        const lbl = "Active for Next Start";
+        drawSymbolFit(if (valid) "checkmark" else "exclamationmark", color("whiteColor"), cx, cy, 8.5, 8.5);
+        const lbl = if (valid)
+            "Active for Next Start"
+        else if (arg_err.? == error.UnclosedQuote)
+            "Fix Quote Error"
+        else
+            "Fix Args Error";
         const f = sysFont(11.5, 0.25);
         const sz = measureText(lbl, f);
         drawTextInRect(lbl, .{ .x = 24, .y = (b.h - sz.height) / 2.0, .w = b.w - 24, .h = sz.height + 1.0 }, f, fg, truncate_tail, align_left);
     } else {
-        // Right-aligned compact brand-orange "Use This Slot" button.
+        // Right-aligned compact "Use This Slot" button (disabled/muted while the slot has a syntax error).
         const btn_w: f64 = 104;
         const btn_r = NSRect{ .x = b.w - btn_w, .y = 0, .w = btn_w, .h = b.h };
-        const base_c = orange();
-        const fill_c = if (hovered) msg(id, base_c, "blendedColorWithFraction:ofColor:", .{ @as(f64, 0.14), color("blackColor") }) else base_c;
-        drawRoundedRect(btn_r, 6, fill_c, null, 0);
-        drawCenteredText("Use This Slot", btn_r, sysFont(11.5, 0.30), color("whiteColor"));
+        if (valid) {
+            const base_c = orange();
+            const fill_c = if (hovered) msg(id, base_c, "blendedColorWithFraction:ofColor:", .{ @as(f64, 0.14), color("blackColor") }) else base_c;
+            drawRoundedRect(btn_r, 6, fill_c, null, 0);
+            drawCenteredText("Use This Slot", btn_r, sysFont(11.5, 0.30), color("whiteColor"));
+        } else {
+            drawRoundedRect(btn_r, 6, alpha(color("labelColor"), 0.06), alpha(color("labelColor"), 0.10), 1.0);
+            drawCenteredText("Use This Slot", btn_r, sysFont(11.5, 0.25), color("tertiaryLabelColor"));
+        }
     }
 }
 
@@ -895,6 +924,8 @@ fn build() void {
         msg(void, c.args_text, "setAutomaticDashSubstitutionEnabled:", .{false});
         msg(void, c.args_text, "setAutomaticTextReplacementEnabled:", .{false});
         msg(void, c.args_text, "setAutomaticSpellingCorrectionEnabled:", .{false});
+        msg(void, c.args_text, "setContinuousSpellCheckingEnabled:", .{false});
+        msg(void, c.args_text, "setGrammarCheckingEnabled:", .{false});
         msg(void, c.args_text, "setSmartInsertDeleteEnabled:", .{false});
         msg(void, c.args_text, "setDelegate:", .{controller});
         msg(void, c.args_box, "addSubview:", .{c.args_scroll});
@@ -950,7 +981,7 @@ pub fn open(
     g_lan = lan;
     g_server_running = server_running;
     g_callbacks = cb;
-    if (g_expanded == null and source == .preset and store.active != null) {
+    if (g_expanded == null and source == .preset and store.active != null and store.active.? < logic.max_presets) {
         g_expanded = store.active.?;
     }
     build();
@@ -1080,6 +1111,10 @@ pub fn previewTextForTest(idx: usize) []const u8 {
     return nsStringSlice(msg(id, cards[idx].preview_label, "stringValue", .{}));
 }
 
+pub fn slotCanActivateForTest(idx: usize) bool {
+    return slotValid(idx);
+}
+
 pub fn expandedForTest() ?usize {
     return g_expanded;
 }
@@ -1133,4 +1168,7 @@ pub fn teardownForTest() void {
     g_cli_tail_text = .{};
     g_has_cli_tail = false;
     g_expanded = null;
+    g_pill_hover = false;
+    g_cli_hover = false;
+    g_action_hover = @splat(false);
 }
