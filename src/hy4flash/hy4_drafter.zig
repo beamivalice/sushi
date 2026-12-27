@@ -3,6 +3,7 @@
 //! Block geometry on Hy4.1-flash: `dfly_block_size = 8`, `num_speculative_tokens = 7`,
 //! `sample_from_anchor = true` -> `query_width = 7`, `slot_offset = 0`, `verify_width = 8`.
 const std = @import("std");
+const api = @import("../tensor/api.zig");
 const model_mod = @import("../model.zig");
 const tp = @import("../tp_types.zig");
 const group_sched = @import("../group_sched.zig");
@@ -155,8 +156,25 @@ const Spec = struct {
     pub const VerifyOpenErr = error.Hy4VerifyOpen;
     pub const VerifyNotOpenErr = error.Hy4VerifyNotOpen;
 
+    /// Pure eligibility predicate for O(1) `keepRows` on partial verify accepts.
+    /// Decoupled from `widthExact` so Hy4.1-Flash keeps O(1) `keepRows` (zero 48-layer rollback
+    /// replays, zero extra TP collectives) while `widthExact` stays `false` to lock
+    /// deterministic/greedy-equivalent requests onto a fixed verify width.
+    pub fn fastKeepRowsFor(is_gpu_cooler: bool, has_stq_trunk: bool, has_stq_expert: bool, draft: u32) bool {
+        return is_gpu_cooler and has_stq_trunk and has_stq_expert and draft + 1 <= hy4_config.verify_rows_max;
+    }
+
+    pub fn fastKeepRowsModel(m: *const hy4_model.Model) bool {
+        return Spec.fastKeepRowsFor(
+            api.isStream(m.s) and api.streamIsGpu(m.s),
+            m.quant.trunk != null,
+            m.quant.expert != null,
+            m.config.dfly.draft,
+        );
+    }
+
     pub fn tryFastKeepRows(m: *hy4_model.Model, mk: *const hy4_kv.Mark, keep: usize) bool {
-        return m.keepRowsApplies(mk, keep);
+        return Spec.fastKeepRowsModel(m) and m.keepRowsApplies(mk, keep);
     }
 
     /// Hy4.1-Flash is not width-exact across `rows == 1` vs `rows >= 2`:
@@ -195,6 +213,9 @@ pub const groupEligible = Kit.groupEligible;
 pub const copyArm = Kit.Hooks.copyArm;
 pub const copy_narrow = Kit.Hooks.copy_narrow;
 pub const widthExact = Spec.widthExact;
+pub const fastKeepRowsFor = Spec.fastKeepRowsFor;
+pub const fastKeepRowsModel = Spec.fastKeepRowsModel;
+pub const tryFastKeepRows = Spec.tryFastKeepRows;
 pub const draftBlock = Kit.draftBlock;
 pub const draftBatch = Kit.draftBatch;
 pub const beginGroupVerify = Kit.beginGroupVerify;
@@ -447,10 +468,24 @@ test "hy4 free verify probes cover feasible totals and peak widths within each k
     }
 }
 
-test "hy4_drafter: widthExact is false and copyArm is null because rows==1 vs rows>=2 is not bit-exact" {
+test "hy4_drafter: widthExact is false and copyArm is null while fastKeepRows stays decoupled for STQ GPU models" {
     const t = std.testing;
     var trunk: Trunk = undefined;
     trunk.arch_state = .{};
     try t.expect(!widthExact(&trunk));
     try t.expectEqual(@as(?drafter_round.CopyArm, null), copyArm(&trunk));
+
+    // O(1) keepRows remains enabled on STQ Cooler GPU models (draft + 1 <= verify_rows_max)
+    // even though widthExact is false, preventing 48-layer rollback replays on partial accepts.
+    try t.expect(fastKeepRowsFor(true, true, true, 7));
+    try t.expect(!fastKeepRowsFor(false, true, true, 7));
+    try t.expect(!fastKeepRowsFor(true, false, true, 7));
+    try t.expect(!fastKeepRowsFor(true, true, false, 7));
+    try t.expect(!fastKeepRowsFor(true, true, true, @intCast(hy4_config.verify_rows_max)));
+
+    var m: hy4_model.Model = undefined;
+    m.s = .{};
+    m.quant = .{};
+    m.config = try hy4_config.parseText(hy4_config.release_config);
+    try t.expect(!fastKeepRowsModel(&m));
 }

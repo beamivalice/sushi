@@ -1178,7 +1178,7 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 }
                 if (keep < v.n) {
                     if (comptime @hasDecl(Spec, "tryFastKeepRows")) {
-                        if (Hooks.widthExact(xfm) and Spec.tryFastKeepRows(m, &v.mark.?, keep)) {
+                        if (Spec.tryFastKeepRows(m, &v.mark.?, keep)) {
                             try m.keepRows(&v.mark.?, keep);
                         } else {
                             if (xfm.expert_stream) |engine| engine.beginForward();
