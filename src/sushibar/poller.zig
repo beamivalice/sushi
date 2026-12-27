@@ -358,6 +358,13 @@ pub fn setProblem(text: []const u8) void {
     putNote(text, true, .other, 0);
 }
 
+/// A problem with Launch Presets configuration: clicking the note opens Launch Presets directly.
+pub fn setPresetProblem(text: []const u8) void {
+    lock();
+    defer unlock();
+    putNote(text, true, .presets, 0);
+}
+
 /// A note about the update flow: a finished check replaces it.
 fn setUpdateNote(text: []const u8, problem: bool) void {
     lock();

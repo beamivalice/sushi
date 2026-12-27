@@ -1766,6 +1766,14 @@ pub const PresetStore = struct {
 };
 
 pub const TokenizeError = error{ UnclosedQuote, TooManyArgs, BufferTooSmall };
+pub const CustomArgsError = error{
+    UnclosedQuote,
+    TooManyArgs,
+    BufferTooSmall,
+    ConflictingPortFlag,
+    ConflictingFlag,
+    EqualsJoinedFlag,
+};
 
 pub const TokenizedArgs = struct {
     tokens: [max_custom_tokens][]const u8 = undefined,
@@ -1788,17 +1796,29 @@ fn isSushiBinToken(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "sushi") or std.mem.endsWith(u8, tok, "/sushi");
 }
 
+fn isServeToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "serve") or std.mem.eql(u8, tok, "--serve");
+}
+
+/// Tokenizes user-entered custom launch arguments without home-tilde expansion.
+pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) TokenizeError!void {
+    return tokenizeCustomArgsWithHome(raw, null, out_buf, out);
+}
+
 /// Tokenizes user-entered custom launch arguments:
 /// - Handles whitespace & newlines (multi-line flags), `#` full-line comments, single quotes `'...'`,
 ///   double quotes `"..."` (with `\"` / `\\` escapes), and backslash-escaped spaces/chars outside quotes.
+/// - Expands unquoted leading `~` or `~/` tokens against `home` when non-empty (leaving quoted `"~/..."`
+///   or `'~/...'` literal).
 /// - Returns `error.UnclosedQuote` if a single or double quote is left open.
 /// - Strips a leading `sushi` (or `.../sushi`) token and any immediately following `serve` / `--serve`
-///   token so users can paste full commands or bare flags interchangeably.
-pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) TokenizeError!void {
+///   token, as well as bare leading `serve` / `--serve`, so users can paste full commands or bare flags.
+pub fn tokenizeCustomArgsWithHome(raw: []const u8, home: ?[]const u8, out_buf: []u8, out: *TokenizedArgs) TokenizeError!void {
     out.len = 0;
     var pos: usize = 0;
     var i: usize = 0;
     var at_line_start = true;
+    const home_dir = if (home) |h| (if (h.len > 0) std.mem.trimEnd(u8, h, "/") else "") else "";
 
     while (i < raw.len) {
         // Skip whitespace and full-line `#` comments.
@@ -1820,6 +1840,9 @@ pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) T
         at_line_start = false;
         const tok_start = pos;
         var has_token = false;
+        const first_char = raw[i];
+        const started_unquoted_tilde = first_char == '~' and home_dir.len > 0 and
+            (i + 1 == raw.len or raw[i + 1] == '/' or isWhitespace(raw[i + 1]));
 
         while (i < raw.len) {
             const c = raw[i];
@@ -1879,6 +1902,14 @@ pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) T
                 pos += 1;
                 i += 2;
             } else {
+                if (!has_token and started_unquoted_tilde) {
+                    has_token = true;
+                    if (pos + home_dir.len > out_buf.len) return error.BufferTooSmall;
+                    @memcpy(out_buf[pos..][0..home_dir.len], home_dir);
+                    pos += home_dir.len;
+                    i += 1;
+                    continue;
+                }
                 has_token = true;
                 if (pos >= out_buf.len) return error.BufferTooSmall;
                 out_buf[pos] = c;
@@ -1894,34 +1925,135 @@ pub fn tokenizeCustomArgs(raw: []const u8, out_buf: []u8, out: *TokenizedArgs) T
         }
     }
 
-    // Smart prefix stripping: `sushi [serve|--serve]` or `/path/to/sushi [serve|--serve]`.
-    if (out.len > 0 and isSushiBinToken(out.tokens[0])) {
-        var drop: usize = 1;
-        if (out.len > 1 and (std.mem.eql(u8, out.tokens[1], "serve") or std.mem.eql(u8, out.tokens[1], "--serve"))) {
-            drop = 2;
+    // Smart prefix stripping: `[.../sushi] [serve|--serve]`.
+    if (out.len > 0) {
+        var drop: usize = 0;
+        if (isSushiBinToken(out.tokens[0])) {
+            drop = 1;
+            if (out.len > 1 and isServeToken(out.tokens[1])) drop = 2;
+        } else if (isServeToken(out.tokens[0])) {
+            drop = 1;
         }
-        const rem = out.len - drop;
-        for (0..rem) |k| out.tokens[k] = out.tokens[k + drop];
-        out.len = rem;
+        if (drop > 0) {
+            const rem = out.len - drop;
+            for (0..rem) |k| out.tokens[k] = out.tokens[k + drop];
+            out.len = rem;
+        }
     }
 }
 
-pub fn validateCustomArgs(raw: []const u8) ?TokenizeError {
-    var tok_buf: [preset_args_max + 64]u8 = undefined;
-    var parsed: TokenizedArgs = .{};
-    tokenizeCustomArgs(raw, &tok_buf, &parsed) catch |err| return err;
+fn isConflictingPortToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "--port") or std.mem.startsWith(u8, tok, "--port=");
+}
+
+fn isConflictingServeToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "-p") or
+        std.mem.eql(u8, tok, "--prompt") or
+        std.mem.startsWith(u8, tok, "--prompt=") or
+        std.mem.eql(u8, tok, "--help") or
+        std.mem.eql(u8, tok, "-h") or
+        std.mem.eql(u8, tok, "--version") or
+        std.mem.eql(u8, tok, "-v");
+}
+
+pub fn argsHaveConflictingPort(args: []const []const u8) bool {
+    for (args) |a| {
+        if (isConflictingPortToken(a)) return true;
+    }
+    return false;
+}
+
+pub fn argsHaveConflictingServeFlag(args: []const []const u8) bool {
+    for (args) |a| {
+        if (isConflictingServeToken(a)) return true;
+    }
+    return false;
+}
+
+/// Shared tokenization capacity matching `buildServerArgv`'s `argv_str` budget so `validateCustomArgsWithHome`,
+/// `effectiveCommandPreviewWithHome`, and `startServer` always agree after `~/` expansion.
+pub const expanded_args_cap: usize = 8192;
+
+/// Validates tokenized preset arguments against flags that conflict with `sushibar`'s managed `sushi --serve`
+/// lifecycle or that `sushi`'s CLI parser refuses (`=`-joined flags).
+pub fn validateTokens(tokens: []const []const u8) ?CustomArgsError {
+    for (tokens) |tok| {
+        if (isConflictingPortToken(tok)) return error.ConflictingPortFlag;
+        if (isConflictingServeToken(tok)) return error.ConflictingFlag;
+        if (std.mem.startsWith(u8, tok, "--") and tok.len > 3) {
+            if (std.mem.indexOfScalar(u8, tok[2..], '=')) |eq| {
+                if (eq > 0 and std.ascii.isAlphabetic(tok[2])) {
+                    var flag_like = true;
+                    for (tok[2 .. 2 + eq]) |ch| {
+                        if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) {
+                            flag_like = false;
+                            break;
+                        }
+                    }
+                    if (flag_like) return error.EqualsJoinedFlag;
+                }
+            }
+        }
+    }
     return null;
 }
 
+pub fn validateCustomArgs(raw: []const u8) ?CustomArgsError {
+    return validateCustomArgsWithHome(raw, null);
+}
+
+pub fn validateCustomArgsWithHome(raw: []const u8, home: ?[]const u8) ?CustomArgsError {
+    var tok_buf: [expanded_args_cap]u8 = undefined;
+    var parsed: TokenizedArgs = .{};
+    tokenizeCustomArgsWithHome(raw, home, &tok_buf, &parsed) catch |err| return err;
+    return validateTokens(parsed.slice());
+}
+
+pub fn customArgsErrorMessage(err: CustomArgsError) []const u8 {
+    return switch (err) {
+        error.UnclosedQuote => "Unclosed quote — close \" or '",
+        error.TooManyArgs => "Too many arguments (max 64)",
+        error.BufferTooSmall => "Arguments too long",
+        error.ConflictingPortFlag => "Port is managed by the Port menu — remove --port",
+        error.ConflictingFlag => "Conflicts with --serve — remove -p/--prompt/--help/--version",
+        error.EqualsJoinedFlag => "Use space instead of '=' (e.g. --kv-quant 8)",
+    };
+}
+
+/// Concise menu note (`<= 42` chars) that fits cleanly without mid-word ellipsis and routes clicks to Launch Presets.
+pub fn customArgsShortNote(err: CustomArgsError) []const u8 {
+    return switch (err) {
+        error.UnclosedQuote => "Preset quote error — open Launch Presets",
+        error.TooManyArgs => "Preset has too many args — open Presets",
+        error.BufferTooSmall => "Preset args too long — open Presets",
+        error.ConflictingPortFlag => "Remove --port from preset — open Presets",
+        error.ConflictingFlag => "Preset flag conflict — open Launch Presets",
+        error.EqualsJoinedFlag => "Use space not '=' — open Launch Presets",
+    };
+}
+
+/// Formats why a spawned `sushi` server failed before answering: surfaces the exact stderr refusal line when
+/// available, otherwise falls back to `startedExitNote`.
+pub fn startedFailureNote(buf: []u8, st: Started, how: Exit, stderr_text: []const u8) []const u8 {
+    if (!st.answered and stderr_text.len > 0) {
+        const line = failureLine(stderr_text);
+        if (!std.mem.eql(u8, line, "no answer")) {
+            return std.fmt.bufPrint(buf, "Port {d}: {s}", .{ st.port, line }) catch startedExitNote(buf, st, how);
+        }
+    }
+    return startedExitNote(buf, st, how);
+}
+
+/// True when `args` explicitly sets `--host` (only space-separated `--host`; `sushi` rejects `--host=...`).
 pub fn argsHaveHost(args: []const []const u8) bool {
     for (args) |a| {
-        if (std.mem.eql(u8, a, "--host") or std.mem.startsWith(u8, a, "--host=")) return true;
+        if (std.mem.eql(u8, a, "--host")) return true;
     }
     return false;
 }
 
 /// Builds the NUL-terminated argv for `sushi --serve --port <port> [--host 0.0.0.0] [extra...]`.
-/// Omits `--host 0.0.0.0` when `extra` already supplies `--host` / `--host=...`.
+/// Omits `--host 0.0.0.0` when `extra` already supplies `--host`; refuses conflicting `--port` and serve flags.
 pub fn buildServerArgv(
     sushi: [*:0]const u8,
     port_z: [*:0]const u8,
@@ -1929,7 +2061,8 @@ pub fn buildServerArgv(
     extra: []const []const u8,
     str_buf: []u8,
     out_argv: [][*:0]const u8,
-) error{ BufferTooSmall, TooManyArgs }![]const [*:0]const u8 {
+) error{ BufferTooSmall, TooManyArgs, ConflictingFlag }![]const [*:0]const u8 {
+    if (argsHaveConflictingPort(extra) or argsHaveConflictingServeFlag(extra)) return error.ConflictingFlag;
     var n: usize = 0;
     const add_lan = lan and !argsHaveHost(extra);
     const base_n: usize = if (add_lan) 6 else 4;
@@ -1994,14 +2127,19 @@ pub const PreviewResult = struct {
 
 /// Formats the live single-line effective command preview for a preset slot, or a concise validation error.
 pub fn effectiveCommandPreview(buf: []u8, port: u16, lan: bool, raw_args: []const u8) PreviewResult {
-    var tok_buf: [preset_args_max + 64]u8 = undefined;
+    return effectiveCommandPreviewWithHome(buf, port, lan, raw_args, null);
+}
+
+pub fn effectiveCommandPreviewWithHome(buf: []u8, port: u16, lan: bool, raw_args: []const u8, home: ?[]const u8) PreviewResult {
+    var tok_buf: [expanded_args_cap]u8 = undefined;
     var parsed: TokenizedArgs = .{};
-    tokenizeCustomArgs(raw_args, &tok_buf, &parsed) catch |err| switch (err) {
-        error.UnclosedQuote => return .{ .text = "Unclosed quote — close \" or '", .is_error = true },
-        error.TooManyArgs => return .{ .text = "Too many arguments (max 64)", .is_error = true },
-        error.BufferTooSmall => return .{ .text = "Arguments too long", .is_error = true },
+    tokenizeCustomArgsWithHome(raw_args, home, &tok_buf, &parsed) catch |err| {
+        return .{ .text = customArgsErrorMessage(err), .is_error = true };
     };
     const extra = parsed.slice();
+    if (validateTokens(extra)) |verr| {
+        return .{ .text = customArgsErrorMessage(verr), .is_error = true };
+    }
     var w: std.Io.Writer = .fixed(buf);
     w.print("→ sushi --serve --port {d}", .{port}) catch return .{ .text = "→ sushi --serve" };
     if (lan and !argsHaveHost(extra)) {
@@ -2053,6 +2191,16 @@ pub fn presetsButtonInfo(
     cli_tail: []const []const u8,
     store: *const PresetStore,
 ) PresetsButtonInfo {
+    return presetsButtonInfoWithHome(tip_buf, source, cli_tail, store, null);
+}
+
+pub fn presetsButtonInfoWithHome(
+    tip_buf: []u8,
+    source: ActiveSource,
+    cli_tail: []const []const u8,
+    store: *const PresetStore,
+    home: ?[]const u8,
+) PresetsButtonInfo {
     switch (source) {
         .cli => if (cli_tail.len > 0) {
             var tail_b: [256]u8 = undefined;
@@ -2064,11 +2212,14 @@ pub fn presetsButtonInfo(
             const slot = &store.slots[idx];
             var nb: [64]u8 = undefined;
             const name = slot.displayName(idx, &nb);
-            if (validateCustomArgs(slot.args.get())) |err| {
+            if (validateCustomArgsWithHome(slot.args.get(), home)) |err| {
                 const why = switch (err) {
                     error.UnclosedQuote => "unclosed quote",
                     error.TooManyArgs => "too many args",
                     error.BufferTooSmall => "args too long",
+                    error.ConflictingPortFlag => "remove --port",
+                    error.ConflictingFlag => "conflicting flag",
+                    error.EqualsJoinedFlag => "use space not '='",
                 };
                 const tip = std.fmt.bufPrint(tip_buf, "Launch Presets — {s} (error: {s})", .{ name, why }) catch "Launch Presets — Active preset has invalid arguments";
                 return .{ .active = true, .tip = tip };
@@ -2239,7 +2390,7 @@ pub fn noteKept(problem: bool, at_ms: i64, open_ms: i64) bool {
 }
 
 /// Who owns a note: the update flow, a server that went away or did not start, a failed model load/unload, or anything else.
-pub const NoteKind = enum { update, server, model_load, model_unload, other };
+pub const NoteKind = enum { update, server, model_load, model_unload, presets, other };
 
 /// A finished update check replaces the notes about updates and no other: a crash note stays.
 pub fn checkReplacesNote(kind: NoteKind) bool {
@@ -2259,7 +2410,7 @@ pub fn modelStateClearsNote(kind: NoteKind, note_port: u16, port: u16, link: Lin
     return switch (kind) {
         .model_load => link == .offline or (authed and (loading or has_model)),
         .model_unload => link == .offline or (authed and !loading and !has_model),
-        .update, .server, .other => false,
+        .update, .server, .presets, .other => false,
     };
 }
 
@@ -4721,8 +4872,25 @@ test "issue 1366: tokenizeCustomArgs handles quotes, escapes, newlines, comments
     // Unclosed double or single quote returns `error.UnclosedQuote` (and validateCustomArgs reports it).
     try expectError(error.UnclosedQuote, tokenizeCustomArgs("--model \"/unclosed", &buf, &out));
     try expectError(error.UnclosedQuote, tokenizeCustomArgs("--model '/unclosed", &buf, &out));
-    try std.testing.expectEqual(@as(?TokenizeError, null), validateCustomArgs("--model /tmp/m --no-vision"));
-    try std.testing.expectEqual(@as(?TokenizeError, error.UnclosedQuote), validateCustomArgs("--model \"/unclosed"));
+    try std.testing.expectEqual(@as(?CustomArgsError, null), validateCustomArgs("--model /tmp/m --no-vision"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.UnclosedQuote), validateCustomArgs("--model \"/unclosed"));
+
+    // Bare leading `serve` / `--serve` strips cleanly too.
+    try tokenizeCustomArgs("serve --no-vision", &buf, &out);
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqualStrings("--no-vision", out.tokens[0]);
+    try tokenizeCustomArgs("--serve --kv-quant 8", &buf, &out);
+    try std.testing.expectEqual(@as(usize, 2), out.len);
+    try std.testing.expectEqualStrings("--kv-quant", out.tokens[0]);
+
+    // Unquoted leading `~` / `~/` expands against HOME; quoted or escaped stays literal.
+    try tokenizeCustomArgsWithHome("--model-dir ~/models --model ~ --system-prompt \"~/literal\" --api-key '~/lit' --log-file \\~/esc", "/Users/alice/", &buf, &out);
+    try std.testing.expectEqual(@as(usize, 10), out.len);
+    try std.testing.expectEqualStrings("/Users/alice/models", out.tokens[1]);
+    try std.testing.expectEqualStrings("/Users/alice", out.tokens[3]);
+    try std.testing.expectEqualStrings("~/literal", out.tokens[5]);
+    try std.testing.expectEqualStrings("~/lit", out.tokens[7]);
+    try std.testing.expectEqualStrings("~/esc", out.tokens[9]);
 }
 
 test "issue 1366: buildServerArgv, LAN --host dedup, effectiveCommandPreview, and presets persistence" {
@@ -4743,9 +4911,85 @@ test "issue 1366: buildServerArgv, LAN --host dedup, effectiveCommandPreview, an
     try std.testing.expectEqualStrings("--host", std.mem.span(a2[4]));
     try std.testing.expectEqualStrings("192.168.1.5", std.mem.span(a2[5]));
 
-    const a3 = try buildServerArgv("/bin/sushi", "12345", true, &.{"--host=::"}, &str_buf, &argv_buf);
-    try std.testing.expectEqual(@as(usize, 5), a3.len);
-    try std.testing.expectEqualStrings("--host=::", std.mem.span(a3[4]));
+    // `--host=...` does not satisfy `argsHaveHost` and is rejected as EqualsJoinedFlag.
+    try std.testing.expect(!argsHaveHost(&.{"--host=::"}));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.EqualsJoinedFlag), validateTokens(&.{"--host=::"}));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.EqualsJoinedFlag), validateCustomArgs("--kv-quant=8"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingPortFlag), validateCustomArgs("--port 9999"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingPortFlag), validateCustomArgs("--port=9999"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingFlag), validateCustomArgs("-p hello"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingFlag), validateCustomArgs("--prompt hello"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingFlag), validateCustomArgs("--help"));
+    try std.testing.expectEqual(@as(?CustomArgsError, error.ConflictingFlag), validateCustomArgs("--version"));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{ "--port", "9999" }, &str_buf, &argv_buf));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{"--port=9999"}, &str_buf, &argv_buf));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{"--help"}, &str_buf, &argv_buf));
+    try expectError(error.ConflictingFlag, buildServerArgv("/bin/sushi", "12345", false, &.{ "-p", "hi" }, &str_buf, &argv_buf));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--help"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"-h"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--version"}));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{ "-p", "hi" }));
+    try std.testing.expect(argsHaveConflictingServeFlag(&.{"--prompt=hi"}));
+    try std.testing.expect(!argsHaveConflictingServeFlag(&.{ "--no-vision", "--kv-quant", "8" }));
+    // Non-flag values containing `=` must not trip EqualsJoinedFlag.
+    try std.testing.expectEqual(@as(?CustomArgsError, null), validateCustomArgs("--alias foo=bar --model /path/a=b --config-overrides '{\"k\":\"v\"}'"));
+
+    // Home-expanded validation and preview share `expanded_args_cap` and stay in lockstep on long `$HOME`.
+    var long_home: [240]u8 = @splat('h');
+    long_home[0] = '/';
+    var many_tilde: [512]u8 = undefined;
+    var mt_w: std.Io.Writer = .fixed(&many_tilde);
+    for (0..36) |k| {
+        if (k > 0) try mt_w.writeByte(' ');
+        try mt_w.writeAll("~/m");
+    }
+    const mt_raw = mt_w.buffered();
+    var mt_prev_buf: [512]u8 = undefined;
+    const mt_err = validateCustomArgsWithHome(mt_raw, &long_home);
+    const mt_prev = effectiveCommandPreviewWithHome(&mt_prev_buf, 12345, false, mt_raw, &long_home);
+    try std.testing.expectEqual(@as(?CustomArgsError, error.BufferTooSmall), mt_err);
+    try std.testing.expect(mt_prev.is_error);
+    var mt_store: PresetStore = .{};
+    mt_store.slots[0].args.set(mt_raw);
+    mt_store.active = 0;
+    var mt_tip: [256]u8 = undefined;
+    const mt_info = presetsButtonInfoWithHome(&mt_tip, .preset, &.{}, &mt_store, &long_home);
+    try std.testing.expect(mt_info.active);
+    try std.testing.expect(std.mem.indexOf(u8, mt_info.tip, "args too long") != null);
+
+    // Short preset notes fit comfortably in `note_title_max`.
+    for ([_]CustomArgsError{
+        error.UnclosedQuote,
+        error.TooManyArgs,
+        error.BufferTooSmall,
+        error.ConflictingPortFlag,
+        error.ConflictingFlag,
+        error.EqualsJoinedFlag,
+    }) |e| {
+        try std.testing.expect(customArgsShortNote(e).len <= note_title_max);
+    }
+
+    // `startedFailureNote` surfaces stderr refusal line before answering, and falls back when empty or answered.
+    var nb: [160]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Port 12345: error: unknown flag --bogus",
+        startedFailureNote(&nb, .{ .pid = 42, .port = 12345, .answered = false }, .{ .code = 2 }, "[mem] init\nerror: unknown flag --bogus\n"),
+    );
+    try std.testing.expectEqualStrings(
+        "Port 12345: server did not start (exit 2)",
+        startedFailureNote(&nb, .{ .pid = 42, .port = 12345, .answered = false }, .{ .code = 2 }, ""),
+    );
+    try std.testing.expectEqualStrings(
+        "Port 12345: server exited (exit 1)",
+        startedFailureNote(&nb, .{ .pid = 42, .port = 12345, .answered = true }, .{ .code = 1 }, "error: late noise\n"),
+    );
+    try std.testing.expect(!modelStateClearsNote(.presets, 12345, 12345, .up, true, true));
+
+    // Tilde preview expands unquoted ~/ against home.
+    var hpbuf: [512]u8 = undefined;
+    const p_home = effectiveCommandPreviewWithHome(&hpbuf, 12345, false, "--model-dir ~/models", "/Users/alice");
+    try std.testing.expect(!p_home.is_error);
+    try std.testing.expectEqualStrings("→ sushi --serve --port 12345 --model-dir /Users/alice/models", p_home.text);
 
     // Overflow errors stay distinct between argv slots and string capacity.
     var small_argv: [5][*:0]const u8 = undefined;

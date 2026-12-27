@@ -15,6 +15,9 @@ const NSSize = objc.NSSize;
 extern var NSFontAttributeName: id;
 extern var NSForegroundColorAttributeName: id;
 extern var NSParagraphStyleAttributeName: id;
+extern var NSRunLoopCommonModes: id;
+
+const NSRange = extern struct { location: usize, length: usize };
 
 pub const win_w: f64 = 480;
 const pad_x: f64 = 18;
@@ -54,6 +57,7 @@ pub const RenderOpts = struct {
     port: u16 = logic.default_port,
     lan: bool = false,
     server_running: bool = false,
+    home: []const u8 = "",
 };
 
 // ── Module state (single reused window, main thread only) ──
@@ -81,6 +85,7 @@ const Card = struct {
     clear_btn: id = null,
     use_btn: id = null,
     hover: bool = false,
+    pressed: bool = false,
 };
 
 var cards: [logic.max_presets]Card = @splat(.{});
@@ -92,12 +97,18 @@ var g_expanded: ?usize = null;
 var g_port: u16 = logic.default_port;
 var g_lan: bool = false;
 var g_server_running: bool = false;
+var g_home_str: logic.FixedStr(std.fs.max_path_bytes) = .{};
 var g_callbacks: ?Callbacks = null;
 var g_suppress_notify: bool = false;
+var save_timer: id = null;
+var save_pending: bool = false;
 
 var g_pill_hover: bool = false;
+var g_pill_pressed: bool = false;
 var g_cli_hover: bool = false;
+var g_cli_pressed: bool = false;
 var g_action_hover: [logic.max_presets * 2]bool = @splat(false);
+var g_action_pressed: [logic.max_presets * 2]bool = @splat(false);
 
 var classes_registered: bool = false;
 var win_cls: id = null;
@@ -224,9 +235,13 @@ fn slotIsActive(idx: usize) bool {
     return g_source == .preset and g_store.active != null and g_store.active.? == @as(u8, @intCast(idx));
 }
 
+fn homeOpt() ?[]const u8 {
+    return if (g_home_str.len > 0) g_home_str.get() else null;
+}
+
 fn slotValid(idx: usize) bool {
     if (idx >= logic.max_presets) return false;
-    return logic.validateCustomArgs(g_store.slots[idx].args.get()) == null;
+    return logic.validateCustomArgsWithHome(g_store.slots[idx].args.get(), homeOpt()) == null;
 }
 
 fn totalContentHeight() f64 {
@@ -245,6 +260,66 @@ fn emitChange() void {
     if (g_callbacks) |cb| cb.on_change(g_store, g_source);
 }
 
+fn cancelSaveTimer() void {
+    if (save_timer != null) {
+        msg(void, save_timer, "invalidate", .{});
+        save_timer = null;
+    }
+}
+
+fn emitChangeNow() void {
+    cancelSaveTimer();
+    save_pending = false;
+    emitChange();
+}
+
+fn scheduleDebouncedSave() void {
+    if (g_suppress_notify) return;
+    save_pending = true;
+    cancelSaveTimer();
+    if (controller == null) return;
+    const timer = msg(id, objc.class("NSTimer"), "timerWithTimeInterval:target:selector:userInfo:repeats:", .{
+        @as(f64, 0.25),
+        controller,
+        objc.sel("saveDebounceTick:"),
+        @as(id, null),
+        false,
+    });
+    msg(void, timer, "setTolerance:", .{@as(f64, 0.05)});
+    msg(void, msg(id, objc.class("NSRunLoop"), "mainRunLoop", .{}), "addTimer:forMode:", .{ timer, NSRunLoopCommonModes });
+    save_timer = timer;
+}
+
+/// Immediately flushes any debounced keystroke edits so `Start` / `Quit` / `close` never lose the last 250 ms of typing.
+pub fn flushPendingSave() void {
+    cancelSaveTimer();
+    if (!save_pending) return;
+    save_pending = false;
+    emitChange();
+}
+
+fn resetHoverState() void {
+    g_pill_hover = false;
+    g_pill_pressed = false;
+    g_cli_hover = false;
+    g_cli_pressed = false;
+    g_action_hover = @splat(false);
+    g_action_pressed = @splat(false);
+    for (&cards) |*c| {
+        c.hover = false;
+        c.pressed = false;
+    }
+}
+
+fn presetStoresEqual(a: logic.PresetStore, b: logic.PresetStore) bool {
+    if (a.active != b.active) return false;
+    for (0..logic.max_presets) |i| {
+        if (!std.mem.eql(u8, a.slots[i].name.get(), b.slots[i].name.get())) return false;
+        if (!std.mem.eql(u8, a.slots[i].args.get(), b.slots[i].args.get())) return false;
+    }
+    return true;
+}
+
 fn nsStringSlice(ns: id) []const u8 {
     if (ns == null) return "";
     const ptr = msg(?[*:0]const u8, ns, "UTF8String", .{});
@@ -255,7 +330,7 @@ fn updateCardPreview(i: usize) void {
     const card = &cards[i];
     if (card.preview_label == null) return;
     var pbuf: [640]u8 = undefined;
-    const prev = logic.effectiveCommandPreview(&pbuf, g_port, g_lan, g_store.slots[i].args.get());
+    const prev = logic.effectiveCommandPreviewWithHome(&pbuf, g_port, g_lan, g_store.slots[i].args.get(), homeOpt());
     msg(void, card.preview_label, "setStringValue:", .{objc.nsText(prev.text)});
     msg(void, card.preview_label, "setToolTip:", .{objc.nsText(prev.text)});
     msg(void, card.preview_label, "setTextColor:", .{if (prev.is_error) color("systemRedColor") else color("secondaryLabelColor")});
@@ -266,8 +341,7 @@ fn updateCardPreview(i: usize) void {
     }
     if (card.clear_btn != null) msg(void, card.clear_btn, "setNeedsDisplay:", .{true});
     if (card.use_btn != null) {
-        const tip: [*:0]const u8 = if (prev.is_error) "Fix the argument error before activating this slot" else "";
-        msg(void, card.use_btn, "setToolTip:", .{objc.nsString(tip)});
+        msg(void, card.use_btn, "setToolTip:", .{if (prev.is_error) objc.nsText(prev.text) else objc.nsString("")});
         msg(void, card.use_btn, "setNeedsDisplay:", .{true});
     }
     if (card.view != null) msg(void, card.view, "setNeedsDisplay:", .{true});
@@ -299,6 +373,7 @@ fn syncEditorContents() void {
 
 fn relayout(animate: bool) void {
     if (window == null or root_view == null) return;
+    resetHoverState();
     const content_h = totalContentHeight();
 
     // Anchor window top edge when resizing vertically for accordion expand/collapse.
@@ -360,9 +435,22 @@ fn relayout(animate: bool) void {
             const box_h: f64 = 80;
             const box_y = name_y - 10 - box_h; // 60
             msg(void, card.args_box, "setFrame:", .{NSRect{ .x = inner_x, .y = box_y, .w = inner_w, .h = box_h }});
-            msg(void, card.args_scroll, "setFrame:", .{NSRect{ .x = 1, .y = 1, .w = inner_w - 2, .h = box_h - 2 }});
-            msg(void, card.args_text, "setFrameSize:", .{NSSize{ .width = inner_w - 2, .height = box_h - 2 }});
-            msg(void, card.args_ghost, "setFrame:", .{NSRect{ .x = 8, .y = 4, .w = inner_w - 14, .h = box_h - 10 }});
+            const box_content = msg(id, card.args_box, "contentView", .{});
+            const cb = if (box_content != null) msg(NSRect, box_content, "bounds", .{}) else NSRect{ .x = 0, .y = 0, .w = inner_w, .h = box_h };
+            const inset: f64 = if (cb.w >= inner_w - 0.5) 1.0 else 0.0;
+            const scroll_w = @max(cb.w - inset * 2.0, 1.0);
+            const scroll_h = @max(cb.h - inset * 2.0, 1.0);
+            msg(void, card.args_scroll, "setFrame:", .{NSRect{ .x = inset, .y = inset, .w = scroll_w, .h = scroll_h }});
+            const cur_frame = msg(NSRect, card.args_text, "frame", .{});
+            msg(void, card.args_text, "setMinSize:", .{NSSize{ .width = 0, .height = scroll_h }});
+            msg(void, card.args_text, "setFrameSize:", .{NSSize{ .width = scroll_w, .height = @max(cur_frame.h, scroll_h) }});
+            const tc = msg(id, card.args_text, "textContainer", .{});
+            if (tc != null) {
+                msg(void, tc, "setContainerSize:", .{NSSize{ .width = scroll_w, .height = 1e7 }});
+                const lm = msg(id, card.args_text, "layoutManager", .{});
+                if (lm != null) msg(void, lm, "ensureLayoutForTextContainer:", .{tc});
+            }
+            msg(void, card.args_ghost, "setFrame:", .{NSRect{ .x = inset + 7.0, .y = inset + 3.0, .w = @max(scroll_w - 12.0, 1.0), .h = @max(scroll_h - 8.0, 1.0) }});
 
             const prev_y = box_y - 20; // 40
             msg(void, card.preview_label, "setFrame:", .{NSRect{ .x = inner_x + 2, .y = prev_y, .w = inner_w - 4, .h = 16 }});
@@ -400,14 +488,14 @@ fn selectDefault() void {
     g_source = .default;
     g_store.active = null;
     redrawAllCards();
-    emitChange();
+    emitChangeNow();
 }
 
 fn selectCli() void {
     if (!g_has_cli_tail) return;
     g_source = .cli;
     redrawAllCards();
-    emitChange();
+    emitChangeNow();
 }
 
 fn activateSlot(idx: usize) void {
@@ -416,7 +504,7 @@ fn activateSlot(idx: usize) void {
     g_store.active = @intCast(idx);
     g_source = .preset;
     redrawAllCards();
-    emitChange();
+    emitChangeNow();
 }
 
 fn toggleExpand(idx: usize) void {
@@ -444,7 +532,7 @@ fn clearSlot(idx: usize) void {
     g_suppress_notify = false;
     updateCardPreview(idx);
     redrawAllCards();
-    emitChange();
+    emitChangeNow();
 }
 
 // ── ObjC custom view & controller callbacks ──
@@ -463,13 +551,17 @@ fn footerDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     msg(void, msg(id, objc.class("NSBezierPath"), "bezierPathWithRect:", .{NSRect{ .x = 0, .y = b.h - 1, .w = b.w, .h = 1 }}), "fill", .{});
 }
 
+fn acceptsFirstMouse(_: id, _: objc.SEL, _: id) callconv(.c) bool {
+    return true;
+}
+
 fn pillDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const b = msg(NSRect, self, "bounds", .{});
     const active = g_source == .default;
     const fill_c = if (active)
-        alpha(orange(), if (g_pill_hover) 0.20 else 0.14)
+        alpha(orange(), if (g_pill_pressed) 0.28 else if (g_pill_hover) 0.20 else 0.14)
     else
-        alpha(color("labelColor"), if (g_pill_hover) 0.11 else 0.06);
+        alpha(color("labelColor"), if (g_pill_pressed) 0.16 else if (g_pill_hover) 0.11 else 0.06);
     const stroke_c = if (active) orange() else alpha(color("labelColor"), 0.14);
     drawRoundedRect(b, b.h / 2.0, fill_c, stroke_c, 1.0);
     const fg = if (active) orange() else color("secondaryLabelColor");
@@ -498,17 +590,23 @@ fn pillMouseExited(self: id, _: objc.SEL, _: id) callconv(.c) void {
     msg(void, self, "setNeedsDisplay:", .{true});
 }
 
-fn pillMouseDown(_: id, _: objc.SEL, _: id) callconv(.c) void {
-    selectDefault();
+fn pillTrackMoved(self: id, inside: bool) void {
+    if (g_pill_pressed == inside) return;
+    g_pill_pressed = inside;
+    msg(void, self, "setNeedsDisplay:", .{true});
+}
+
+fn pillMouseDown(self: id, _: objc.SEL, _: id) callconv(.c) void {
+    if (objc.trackClick(self, &pillTrackMoved)) selectDefault();
 }
 
 fn cliDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const b = msg(NSRect, self, "bounds", .{});
     const active = g_source == .cli;
     const fill_c = if (active)
-        alpha(orange(), if (g_cli_hover) 0.14 else 0.10)
+        alpha(orange(), if (g_cli_pressed) 0.20 else if (g_cli_hover) 0.14 else 0.10)
     else
-        alpha(color("labelColor"), if (g_cli_hover) 0.065 else 0.035);
+        alpha(color("labelColor"), if (g_cli_pressed) 0.10 else if (g_cli_hover) 0.065 else 0.035);
     const stroke_c = if (active) orange() else alpha(color("labelColor"), 0.12);
     drawRoundedRect(b, card_radius, fill_c, stroke_c, 1.0);
 
@@ -541,8 +639,14 @@ fn cliMouseExited(self: id, _: objc.SEL, _: id) callconv(.c) void {
     msg(void, self, "setNeedsDisplay:", .{true});
 }
 
-fn cliMouseDown(_: id, _: objc.SEL, _: id) callconv(.c) void {
-    selectCli();
+fn cliTrackMoved(self: id, inside: bool) void {
+    if (g_cli_pressed == inside) return;
+    g_cli_pressed = inside;
+    msg(void, self, "setNeedsDisplay:", .{true});
+}
+
+fn cliMouseDown(self: id, _: objc.SEL, _: id) callconv(.c) void {
+    if (objc.trackClick(self, &cliTrackMoved)) selectCli();
 }
 
 fn cardIndexOf(view: id) ?usize {
@@ -566,9 +670,9 @@ fn cardDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const border = if (active) accent else alpha(color("labelColor"), 0.12);
     drawRoundedRect(b, card_radius, bg, border, if (active) 1.25 else 1.0);
 
-    // Subtle hover highlight on collapsed header strip.
-    if (cards[idx].hover and !expanded) {
-        drawRoundedRect(b, card_radius, alpha(color("labelColor"), 0.035), null, 0);
+    // Subtle hover/pressed highlight on collapsed header strip.
+    if ((cards[idx].hover or cards[idx].pressed) and !expanded) {
+        drawRoundedRect(b, card_radius, alpha(color("labelColor"), if (cards[idx].pressed) 0.075 else 0.035), null, 0);
     }
 
     const hdr_bottom = b.h - card_collapsed_h;
@@ -626,13 +730,23 @@ fn cardMouseExited(self: id, _: objc.SEL, _: id) callconv(.c) void {
     msg(void, self, "setNeedsDisplay:", .{true});
 }
 
+fn cardTrackMoved(self: id, inside: bool) void {
+    const idx = cardIndexOf(self) orelse return;
+    if (cards[idx].pressed == inside) return;
+    cards[idx].pressed = inside;
+    msg(void, self, "setNeedsDisplay:", .{true});
+}
+
 fn cardMouseDown(self: id, _: objc.SEL, ev: id) callconv(.c) void {
     const idx = cardIndexOf(self) orelse return;
     const b = msg(NSRect, self, "bounds", .{});
     const pt = msg(NSPoint, self, "convertPoint:fromView:", .{ msg(NSPoint, ev, "locationInWindow", .{}), @as(id, null) });
     // Only clicks in the 48 pt top header strip interact with radio / accordion toggle.
     if (pt.y < b.h - card_collapsed_h) return;
-    if (pt.x <= 36.0) {
+    const on_radio = pt.x <= 36.0;
+    if (on_radio and !slotValid(idx)) return;
+    if (!objc.trackClick(self, &cardTrackMoved)) return;
+    if (on_radio) {
         activateSlot(idx);
     } else {
         toggleExpand(idx);
@@ -671,18 +785,20 @@ fn actionSlot(a: ActionKind) usize {
 fn actionDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
     const a = actionOf(self) orelse return;
     const b = msg(NSRect, self, "bounds", .{});
-    const hovered = g_action_hover[actionSlot(a)];
+    const slot_i = actionSlot(a);
+    const hovered = g_action_hover[slot_i];
+    const pressed = g_action_pressed[slot_i];
     if (!a.is_use) {
         // Subtle "Clear" button on the left of the drawer action row.
         const enabled = !g_store.slots[a.idx].isEmpty();
-        const fill_a: f64 = if (!enabled) 0.03 else if (hovered) 0.14 else 0.07;
+        const fill_a: f64 = if (!enabled) 0.03 else if (pressed) 0.20 else if (hovered) 0.14 else 0.07;
         drawRoundedRect(b, 6, alpha(color("labelColor"), fill_a), null, 0);
         const fg = if (enabled) color("labelColor") else color("tertiaryLabelColor");
         drawCenteredText("Clear", b, sysFont(11.5, 0.20), fg);
         return;
     }
 
-    const arg_err = logic.validateCustomArgs(g_store.slots[a.idx].args.get());
+    const arg_err = logic.validateCustomArgsWithHome(g_store.slots[a.idx].args.get(), homeOpt());
     const valid = arg_err == null;
 
     if (slotIsActive(a.idx)) {
@@ -695,10 +811,12 @@ fn actionDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
         drawSymbolFit(if (valid) "checkmark" else "exclamationmark", color("whiteColor"), cx, cy, 8.5, 8.5);
         const lbl = if (valid)
             "Active for Next Start"
-        else if (arg_err.? == error.UnclosedQuote)
-            "Fix Quote Error"
-        else
-            "Fix Args Error";
+        else switch (arg_err.?) {
+            error.UnclosedQuote => "Fix Quote Error",
+            error.ConflictingPortFlag => "Remove --port",
+            error.EqualsJoinedFlag => "Use Space",
+            error.ConflictingFlag, error.TooManyArgs, error.BufferTooSmall => "Fix Args Error",
+        };
         const f = sysFont(11.5, 0.25);
         const sz = measureText(lbl, f);
         drawTextInRect(lbl, .{ .x = 24, .y = (b.h - sz.height) / 2.0, .w = b.w - 24, .h = sz.height + 1.0 }, f, fg, truncate_tail, align_left);
@@ -708,7 +826,12 @@ fn actionDrawRect(self: id, _: objc.SEL, _: NSRect) callconv(.c) void {
         const btn_r = NSRect{ .x = b.w - btn_w, .y = 0, .w = btn_w, .h = b.h };
         if (valid) {
             const base_c = orange();
-            const fill_c = if (hovered) msg(id, base_c, "blendedColorWithFraction:ofColor:", .{ @as(f64, 0.14), color("blackColor") }) else base_c;
+            const fill_c = if (pressed)
+                msg(id, base_c, "blendedColorWithFraction:ofColor:", .{ @as(f64, 0.24), color("blackColor") })
+            else if (hovered)
+                msg(id, base_c, "blendedColorWithFraction:ofColor:", .{ @as(f64, 0.14), color("blackColor") })
+            else
+                base_c;
             drawRoundedRect(btn_r, 6, fill_c, null, 0);
             drawCenteredText("Use This Slot", btn_r, sysFont(11.5, 0.30), color("whiteColor"));
         } else {
@@ -730,12 +853,22 @@ fn actionMouseExited(self: id, _: objc.SEL, _: id) callconv(.c) void {
     msg(void, self, "setNeedsDisplay:", .{true});
 }
 
+fn actionTrackMoved(self: id, inside: bool) void {
+    const a = actionOf(self) orelse return;
+    const slot_i = actionSlot(a);
+    if (g_action_pressed[slot_i] == inside) return;
+    g_action_pressed[slot_i] = inside;
+    msg(void, self, "setNeedsDisplay:", .{true});
+}
+
 fn actionMouseDown(self: id, _: objc.SEL, _: id) callconv(.c) void {
     const a = actionOf(self) orelse return;
     if (a.is_use) {
-        if (!slotIsActive(a.idx)) activateSlot(a.idx);
+        if (slotIsActive(a.idx) or !slotValid(a.idx)) return;
+        if (objc.trackClick(self, &actionTrackMoved)) activateSlot(a.idx);
     } else {
-        clearSlot(a.idx);
+        if (g_store.slots[a.idx].isEmpty()) return;
+        if (objc.trackClick(self, &actionTrackMoved)) clearSlot(a.idx);
     }
 }
 
@@ -743,12 +876,69 @@ fn windowCancelOperation(self: id, _: objc.SEL, _: id) callconv(.c) void {
     msg(void, self, "performClose:", .{@as(id, null)});
 }
 
+fn handleEditorCommand(command_sel: objc.SEL) bool {
+    if (command_sel == objc.sel("cancelOperation:")) {
+        if (window != null) msg(void, window, "performClose:", .{@as(id, null)});
+        return true;
+    }
+    return false;
+}
+
+fn controlDoCommand(_: id, _: objc.SEL, _: id, _: id, command_sel: objc.SEL) callconv(.c) bool {
+    return handleEditorCommand(command_sel);
+}
+
+fn textViewDoCommand(_: id, _: objc.SEL, _: id, command_sel: objc.SEL) callconv(.c) bool {
+    return handleEditorCommand(command_sel);
+}
+
+fn saveDebounceTick(_: id, _: objc.SEL, _: id) callconv(.c) void {
+    save_timer = null;
+    flushPendingSave();
+}
+
 fn doneAction(_: id, _: objc.SEL, _: id) callconv(.c) void {
     if (window != null) msg(void, window, "performClose:", .{@as(id, null)});
 }
 
 fn windowWillClose(_: id, _: objc.SEL, _: id) callconv(.c) void {
+    flushPendingSave();
+    resetHoverState();
     if (g_callbacks) |cb| if (cb.on_close) |on_close| on_close();
+}
+
+fn applyNameEdit(i: usize, obj: id) void {
+    const val = nsStringSlice(msg(id, obj, "stringValue", .{}));
+    g_store.slots[i].name.set(val);
+    if (val.len != g_store.slots[i].name.len) {
+        g_suppress_notify = true;
+        const clamped_ns = objc.nsText(g_store.slots[i].name.get());
+        msg(void, obj, "setStringValue:", .{clamped_ns});
+        const ed = msg(id, obj, "currentEditor", .{});
+        if (ed != null) {
+            const u16_len = msg(usize, clamped_ns, "length", .{});
+            msg(void, ed, "setSelectedRange:", .{NSRange{ .location = u16_len, .length = 0 }});
+        }
+        g_suppress_notify = false;
+    }
+    if (cards[i].view != null) msg(void, cards[i].view, "setNeedsDisplay:", .{true});
+    if (cards[i].clear_btn != null) msg(void, cards[i].clear_btn, "setNeedsDisplay:", .{true});
+    scheduleDebouncedSave();
+}
+
+fn applyArgsEdit(i: usize, obj: id) void {
+    const val = nsStringSlice(msg(id, obj, "string", .{}));
+    g_store.slots[i].args.set(val);
+    if (val.len != g_store.slots[i].args.len) {
+        g_suppress_notify = true;
+        const clamped_ns = objc.nsText(g_store.slots[i].args.get());
+        msg(void, obj, "setString:", .{clamped_ns});
+        const u16_len = msg(usize, clamped_ns, "length", .{});
+        msg(void, obj, "setSelectedRange:", .{NSRange{ .location = u16_len, .length = 0 }});
+        g_suppress_notify = false;
+    }
+    updateCardPreview(i);
+    scheduleDebouncedSave();
 }
 
 fn controlTextDidChange(_: id, _: objc.SEL, note: id) callconv(.c) void {
@@ -756,11 +946,7 @@ fn controlTextDidChange(_: id, _: objc.SEL, note: id) callconv(.c) void {
     const obj = msg(id, note, "object", .{});
     for (0..logic.max_presets) |i| {
         if (cards[i].name_field == obj) {
-            const val = nsStringSlice(msg(id, obj, "stringValue", .{}));
-            g_store.slots[i].name.set(val);
-            if (cards[i].view != null) msg(void, cards[i].view, "setNeedsDisplay:", .{true});
-            if (cards[i].clear_btn != null) msg(void, cards[i].clear_btn, "setNeedsDisplay:", .{true});
-            emitChange();
+            applyNameEdit(i, obj);
             return;
         }
     }
@@ -771,10 +957,7 @@ fn textDidChange(_: id, _: objc.SEL, note: id) callconv(.c) void {
     const obj = msg(id, note, "object", .{});
     for (0..logic.max_presets) |i| {
         if (cards[i].args_text == obj) {
-            const val = nsStringSlice(msg(id, obj, "string", .{}));
-            g_store.slots[i].args.set(val);
-            updateCardPreview(i);
-            emitChange();
+            applyArgsEdit(i, obj);
             return;
         }
     }
@@ -788,9 +971,12 @@ fn registerClasses() void {
 
     controller = objc.new(objc.defineClass("SushiBarPresetsController", &.{
         .{ .selector = "donePressed:", .imp = @ptrCast(&doneAction), .types = "v@:@" },
+        .{ .selector = "saveDebounceTick:", .imp = @ptrCast(&saveDebounceTick), .types = "v@:@" },
         .{ .selector = "windowWillClose:", .imp = @ptrCast(&windowWillClose), .types = "v@:@" },
         .{ .selector = "controlTextDidChange:", .imp = @ptrCast(&controlTextDidChange), .types = "v@:@" },
         .{ .selector = "textDidChange:", .imp = @ptrCast(&textDidChange), .types = "v@:@" },
+        .{ .selector = "control:textView:doCommandBySelector:", .imp = @ptrCast(&controlDoCommand), .types = "c@:@@:" },
+        .{ .selector = "textView:doCommandBySelector:", .imp = @ptrCast(&textViewDoCommand), .types = "c@:@:" },
     }));
     win_cls = objc.defineSubclass("NSWindow", "SushiBarPresetsWindow", &.{
         .{ .selector = "cancelOperation:", .imp = @ptrCast(&windowCancelOperation), .types = "v@:@" },
@@ -803,18 +989,21 @@ fn registerClasses() void {
         .{ .selector = "mouseEntered:", .imp = @ptrCast(&pillMouseEntered), .types = "v@:@" },
         .{ .selector = "mouseExited:", .imp = @ptrCast(&pillMouseExited), .types = "v@:@" },
         .{ .selector = "mouseDown:", .imp = @ptrCast(&pillMouseDown), .types = "v@:@" },
+        .{ .selector = "acceptsFirstMouse:", .imp = @ptrCast(&acceptsFirstMouse), .types = "c@:@" },
     });
     cli_cls = objc.defineSubclass("NSView", "SushiBarPresetsCliBanner", &.{
         .{ .selector = "drawRect:", .imp = @ptrCast(&cliDrawRect), .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
         .{ .selector = "mouseEntered:", .imp = @ptrCast(&cliMouseEntered), .types = "v@:@" },
         .{ .selector = "mouseExited:", .imp = @ptrCast(&cliMouseExited), .types = "v@:@" },
         .{ .selector = "mouseDown:", .imp = @ptrCast(&cliMouseDown), .types = "v@:@" },
+        .{ .selector = "acceptsFirstMouse:", .imp = @ptrCast(&acceptsFirstMouse), .types = "c@:@" },
     });
     card_cls = objc.defineSubclass("NSView", "SushiBarPresetCard", &.{
         .{ .selector = "drawRect:", .imp = @ptrCast(&cardDrawRect), .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
         .{ .selector = "mouseEntered:", .imp = @ptrCast(&cardMouseEntered), .types = "v@:@" },
         .{ .selector = "mouseExited:", .imp = @ptrCast(&cardMouseExited), .types = "v@:@" },
         .{ .selector = "mouseDown:", .imp = @ptrCast(&cardMouseDown), .types = "v@:@" },
+        .{ .selector = "acceptsFirstMouse:", .imp = @ptrCast(&acceptsFirstMouse), .types = "c@:@" },
     });
     ghost_cls = objc.defineSubclass("NSView", "SushiBarPresetGhost", &.{
         .{ .selector = "drawRect:", .imp = @ptrCast(&ghostDrawRect), .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
@@ -825,6 +1014,7 @@ fn registerClasses() void {
         .{ .selector = "mouseEntered:", .imp = @ptrCast(&actionMouseEntered), .types = "v@:@" },
         .{ .selector = "mouseExited:", .imp = @ptrCast(&actionMouseExited), .types = "v@:@" },
         .{ .selector = "mouseDown:", .imp = @ptrCast(&actionMouseDown), .types = "v@:@" },
+        .{ .selector = "acceptsFirstMouse:", .imp = @ptrCast(&acceptsFirstMouse), .types = "c@:@" },
     });
     footer_cls = objc.defineSubclass("NSView", "SushiBarPresetsFooter", &.{
         .{ .selector = "drawRect:", .imp = @ptrCast(&footerDrawRect), .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
@@ -927,11 +1117,23 @@ fn build() void {
         msg(void, c.args_text, "setContinuousSpellCheckingEnabled:", .{false});
         msg(void, c.args_text, "setGrammarCheckingEnabled:", .{false});
         msg(void, c.args_text, "setSmartInsertDeleteEnabled:", .{false});
+        // Configure vertical auto-resizing so multi-line flags past 4 lines scroll smoothly inside the NSScrollView.
+        msg(void, c.args_text, "setMinSize:", .{NSSize{ .width = 0, .height = 78 }});
+        msg(void, c.args_text, "setMaxSize:", .{NSSize{ .width = 1e7, .height = 1e7 }});
+        msg(void, c.args_text, "setVerticallyResizable:", .{true});
+        msg(void, c.args_text, "setHorizontallyResizable:", .{false});
+        msg(void, c.args_text, "setAutoresizingMask:", .{@as(usize, 2)});
+        const tc = msg(id, c.args_text, "textContainer", .{});
+        if (tc != null) {
+            msg(void, tc, "setContainerSize:", .{NSSize{ .width = 414, .height = 1e7 }});
+            msg(void, tc, "setWidthTracksTextView:", .{true});
+        }
         msg(void, c.args_text, "setDelegate:", .{controller});
-        msg(void, c.args_box, "addSubview:", .{c.args_scroll});
+        const box_content = msg(id, c.args_box, "contentView", .{});
+        msg(void, box_content, "addSubview:", .{c.args_scroll});
 
         c.args_ghost = msg(id, msg(id, ghost_cls, "alloc", .{}), "initWithFrame:", .{NSRect{ .x = 8, .y = 4, .w = 398, .h = 70 }});
-        msg(void, c.args_box, "addSubview:", .{c.args_ghost});
+        msg(void, box_content, "addSubview:", .{c.args_ghost});
 
         c.preview_label = makeLabel("", monoFont(10.5, 0.0), color("secondaryLabelColor"));
         msg(void, c.view, "addSubview:", .{c.preview_label});
@@ -970,17 +1172,37 @@ pub fn open(
     port: u16,
     lan: bool,
     server_running: bool,
+    home: []const u8,
     cb: Callbacks,
 ) void {
+    const was_visible = isVisible();
+    var tb: [512]u8 = undefined;
+    const new_cli = logic.formatCliTail(&tb, cli_tail);
+    const unchanged = was_visible and
+        g_source == source and
+        g_has_cli_tail == (cli_tail.len > 0) and
+        std.mem.eql(u8, g_cli_tail_text.get(), new_cli) and
+        g_port == port and
+        g_lan == lan and
+        g_server_running == server_running and
+        std.mem.eql(u8, g_home_str.get(), home) and
+        presetStoresEqual(g_store, store);
+    g_callbacks = cb;
+    if (unchanged) {
+        const app = msg(id, objc.class("NSApplication"), "sharedApplication", .{});
+        msg(void, app, "activateIgnoringOtherApps:", .{true});
+        msg(void, window, "makeKeyAndOrderFront:", .{@as(id, null)});
+        return;
+    }
+
     g_store = store;
     g_source = source;
     g_has_cli_tail = cli_tail.len > 0;
-    var tb: [512]u8 = undefined;
-    g_cli_tail_text.set(logic.formatCliTail(&tb, cli_tail));
+    g_cli_tail_text.set(new_cli);
     g_port = port;
     g_lan = lan;
     g_server_running = server_running;
-    g_callbacks = cb;
+    g_home_str.set(home);
     if (g_expanded == null and source == .preset and store.active != null and store.active.? < logic.max_presets) {
         g_expanded = store.active.?;
     }
@@ -991,6 +1213,13 @@ pub fn open(
     const app = msg(id, objc.class("NSApplication"), "sharedApplication", .{});
     msg(void, app, "activateIgnoringOtherApps:", .{true});
     msg(void, window, "makeKeyAndOrderFront:", .{@as(id, null)});
+    if (!was_visible) {
+        if (g_expanded) |ei| {
+            if (cards[ei].args_text != null) {
+                _ = msg(bool, window, "makeFirstResponder:", .{cards[ei].args_text});
+            }
+        }
+    }
 }
 
 pub fn syncRuntime(port: u16, lan: bool, server_running: bool) void {
@@ -1008,6 +1237,7 @@ pub fn isVisible() bool {
 }
 
 pub fn close() void {
+    flushPendingSave();
     if (window != null) msg(void, window, "orderOut:", .{@as(id, null)});
 }
 
@@ -1021,6 +1251,7 @@ pub fn renderPng(path: [*:0]const u8, dark: bool, opts: RenderOpts) bool {
     const saved_port = g_port;
     const saved_lan = g_lan;
     const saved_running = g_server_running;
+    const saved_home = g_home_str;
     const saved_cb = g_callbacks;
     defer {
         g_store = saved_store;
@@ -1031,7 +1262,10 @@ pub fn renderPng(path: [*:0]const u8, dark: bool, opts: RenderOpts) bool {
         g_port = saved_port;
         g_lan = saved_lan;
         g_server_running = saved_running;
+        g_home_str = saved_home;
         g_callbacks = saved_cb;
+        if (window != null) msg(void, window, "setAppearance:", .{@as(id, null)});
+        if (root_view != null) msg(void, root_view, "setAppearance:", .{@as(id, null)});
     }
 
     g_store = opts.store;
@@ -1043,6 +1277,7 @@ pub fn renderPng(path: [*:0]const u8, dark: bool, opts: RenderOpts) bool {
     g_port = opts.port;
     g_lan = opts.lan;
     g_server_running = opts.server_running;
+    g_home_str.set(opts.home);
     g_callbacks = null;
 
     build();
@@ -1067,6 +1302,7 @@ pub fn openForTest(store: logic.PresetStore, source: logic.ActiveSource, cli_tai
     g_port = port;
     g_lan = lan;
     g_server_running = false;
+    g_home_str.set("");
     g_callbacks = cb;
     build();
     syncEditorContents();
@@ -1083,11 +1319,63 @@ pub fn setSlotTextForTest(idx: usize, name: []const u8, args: []const u8) void {
     g_store.slots[idx].name.set(name);
     g_store.slots[idx].args.set(args);
     g_suppress_notify = true;
-    if (cards[idx].name_field != null) msg(void, cards[idx].name_field, "setStringValue:", .{objc.nsText(name)});
-    if (cards[idx].args_text != null) msg(void, cards[idx].args_text, "setString:", .{objc.nsText(args)});
+    if (cards[idx].name_field != null) msg(void, cards[idx].name_field, "setStringValue:", .{objc.nsText(g_store.slots[idx].name.get())});
+    if (cards[idx].args_text != null) msg(void, cards[idx].args_text, "setString:", .{objc.nsText(g_store.slots[idx].args.get())});
     g_suppress_notify = false;
     updateCardPreview(idx);
-    emitChange();
+    emitChangeNow();
+}
+
+pub fn simulateEditorPasteForTest(idx: usize, name: []const u8, args: []const u8) void {
+    if (idx >= logic.max_presets) return;
+    if (cards[idx].name_field != null) {
+        msg(void, cards[idx].name_field, "setStringValue:", .{objc.nsText(name)});
+        applyNameEdit(idx, cards[idx].name_field);
+    }
+    if (cards[idx].args_text != null) {
+        msg(void, cards[idx].args_text, "setString:", .{objc.nsText(args)});
+        applyArgsEdit(idx, cards[idx].args_text);
+    }
+}
+
+pub fn nameFieldTextForTest(idx: usize) []const u8 {
+    if (cards[idx].name_field == null) return "";
+    return nsStringSlice(msg(id, cards[idx].name_field, "stringValue", .{}));
+}
+
+pub fn argsEditorTextForTest(idx: usize) []const u8 {
+    if (cards[idx].args_text == null) return "";
+    return nsStringSlice(msg(id, cards[idx].args_text, "string", .{}));
+}
+
+pub fn handleCancelCommandForTest() bool {
+    return msg(bool, controller, "textView:doCommandBySelector:", .{ cards[0].args_text, objc.sel("cancelOperation:") });
+}
+
+pub fn handleControlCancelCommandForTest() bool {
+    return msg(bool, controller, "control:textView:doCommandBySelector:", .{ cards[0].name_field, cards[0].args_text, objc.sel("cancelOperation:") });
+}
+
+pub fn argsTextVerticallyResizableForTest(idx: usize) bool {
+    return cards[idx].args_text != null and msg(bool, cards[idx].args_text, "isVerticallyResizable", .{});
+}
+
+pub fn argsScrollFitsContentViewForTest(idx: usize) bool {
+    if (cards[idx].args_box == null or cards[idx].args_scroll == null) return false;
+    const box_content = msg(id, cards[idx].args_box, "contentView", .{});
+    if (box_content == null) return false;
+    const cb = msg(NSRect, box_content, "bounds", .{});
+    const sf = msg(NSRect, cards[idx].args_scroll, "frame", .{});
+    return sf.x >= 0 and sf.y >= 0 and sf.x + sf.w <= cb.w + 0.01 and sf.y + sf.h <= cb.h + 0.01;
+}
+
+pub fn setHomeForTest(home: []const u8) void {
+    g_home_str.set(home);
+    if (g_expanded) |ei| updateCardPreview(ei);
+}
+
+pub fn savePendingForTest() bool {
+    return save_pending;
 }
 
 pub fn activateSlotForTest(idx: usize) void {
@@ -1120,6 +1408,8 @@ pub fn expandedForTest() ?usize {
 }
 
 pub fn teardownForTest() void {
+    cancelSaveTimer();
+    save_pending = false;
     g_callbacks = null;
     if (window != null) {
         msg(void, window, "orderOut:", .{@as(id, null)});
@@ -1168,7 +1458,6 @@ pub fn teardownForTest() void {
     g_cli_tail_text = .{};
     g_has_cli_tail = false;
     g_expanded = null;
-    g_pill_hover = false;
-    g_cli_hover = false;
-    g_action_hover = @splat(false);
+    g_home_str = .{};
+    resetHoverState();
 }
