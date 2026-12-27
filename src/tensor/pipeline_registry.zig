@@ -128,6 +128,13 @@ pub fn inStock(key: []const u8) bool {
     return stock.contains(key);
 }
 
+/// Strictly read-only lookup of a preloaded manifest pipeline without recording its recipe.
+/// Cooler-internal (called from `stock.peekCached` inside `cooler.o` / monolith).
+pub fn peekStock(key: []const u8) ?metal.Pipeline {
+    if (comptime split.call_cooler_extern) return null;
+    return if (stock.get(key)) |e| e.pipeline else null;
+}
+
 /// Tests only: remove a preloaded stock entry so a test can re-exercise preload from a manifest.
 pub fn forgetStock(key: []const u8) void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("reg_forgetStock", @TypeOf(forgetStock), .{key});

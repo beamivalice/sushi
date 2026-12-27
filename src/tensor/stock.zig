@@ -316,6 +316,14 @@ pub fn has(name: []const u8) bool {
     return pipelines.contains(name) or registry.inStock(name);
 }
 
+/// Strictly read-only lookup of an already-compiled or manifest-preloaded pipeline (`pipelines` or
+/// `registry` stock) with zero heap allocation, zero Metal compilation, and zero recipe recording.
+/// Cooler-internal (called from `kernel.cachedPipeline` inside `cooler.o` / monolith).
+pub fn peekCached(key: []const u8) ?metal.Pipeline {
+    if (comptime split.call_cooler_extern) return null;
+    return pipelines.get(key) orelse registry.peekStock(key);
+}
+
 /// Tests only: `kernel` meets `name` next as a new process does, whatever an earlier test built. A holder of the
 /// pipeline keeps it.
 pub fn forget(name: []const u8) void {

@@ -507,6 +507,7 @@ test "mistral5 wide write_read falls back to unfused write+read when pipeline ma
     defer {
         kp.grant_cap.* = std.math.maxInt(usize);
         kp.grant_cap_name.* = "";
+        kp.refused_threads.* = 0;
     }
 
     const rows = 2;
@@ -568,6 +569,7 @@ test "mistral5 wide write_read falls back to unfused write+read when pipeline ma
     }{
         .{ .dual = true, .with_extra = false, .rot0 = false, .rot1 = false, .rot_extra = 0 },
         .{ .dual = true, .with_extra = true, .rot0 = false, .rot1 = false, .rot_extra = 3 },
+        .{ .dual = true, .with_extra = true, .rot0 = true, .rot1 = false, .rot_extra = 2 },
         .{ .dual = false, .with_extra = false, .rot0 = false, .rot1 = false, .rot_extra = 0 },
     };
 
