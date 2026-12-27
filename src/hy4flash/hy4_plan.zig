@@ -301,7 +301,9 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
     };
     errdefer p.deinit(gpa);
 
-    m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots)));
+    const base_logits: usize = @max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots));
+    const burst_logits: usize = @import("hy4_drafter.zig").burstEditMaxRows() orelse 0;
+    m.logits_rows = @intCast(@max(base_logits, burst_logits));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
 
@@ -341,6 +343,20 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
         if (replay_max >= 1) {
             try measureProbe(m, p, .{ .rows = replay_max, .readout = .none, .keep_hidden = true, .kv = kv, .n = reach -| replay_max });
             probes += 1;
+        }
+        // Opt-in BurstEdit wide copy-verify probes (`SUSHI_HY4_BURST_EDIT=1`): size arena for 16-row
+        // copy verify + 15-row rollback replay when `m.logits_rows` already accommodates them.
+        if (@import("hy4_drafter.zig").burstEditMaxRows()) |bmax| {
+            const burst_rows = @min(bmax, @as(usize, @intCast(m.logits_rows)), reach);
+            if (burst_rows > verify_max) {
+                try measureProbe(m, p, .{ .rows = burst_rows, .readout = ro_all, .keep_hidden = true, .kv = kv, .n = reach -| burst_rows });
+                probes += 1;
+                const burst_replay = burst_rows -| 1;
+                if (burst_replay > replay_max and reach > burst_replay) {
+                    try measureProbe(m, p, .{ .rows = burst_replay, .readout = .none, .keep_hidden = true, .kv = kv, .n = reach -| burst_replay });
+                    probes += 1;
+                }
+            }
         }
         if (drafter) |d| if (reach > d.queryWidth(c.dfly.draft)) {
             const draft_deep = reach -| d.queryWidth(c.dfly.draft);
@@ -1506,7 +1522,9 @@ pub noinline fn restoreFromEnvelope(
     errdefer p.deinit(gpa);
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
 
-    m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots)));
+    const base_logits: usize = @max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots));
+    const burst_logits: usize = @import("hy4_drafter.zig").burstEditMaxRows() orelse 0;
+    m.logits_rows = @intCast(@max(base_logits, burst_logits));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
     if (m.hasLmHead()) try @import("hy4_sample_plan.zig").initCached(m, p, masks);

@@ -108,7 +108,7 @@ pub const gathered_span: c_int = 32;
 /// The widest chunk a forward takes, in spans at the gathered span.
 const max_spans = hy4_config.widest_chunk / gathered_span;
 
-pub const Verify = struct { mark: ?Mark = null, ids: [16]u32, n: usize };
+pub const Verify = struct { mark: ?Mark = null, ids: [64]u32, n: usize };
 
 pub const Request = struct {
     gpa: ?std.mem.Allocator = null,

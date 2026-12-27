@@ -24,10 +24,10 @@ const Spec = struct {
     pub fn rowsMax(m: *const Model, p: *const Plans) u8 {
         return sample_arena.sampleRowsMax(
             p.drafter != null,
-            @min(@as(usize, @intCast(fwd.verify_rows_max)), Spec.max_verdict_rows),
+            @min(@as(usize, @intCast(m.logits_rows)), Spec.max_verdict_rows),
             p.joined,
             m.logits_rows,
-            Binding.max_group_verdict_rows,
+            @min(Binding.max_group_verdict_rows, @as(usize, @intCast(@max(m.logits_rows, 0)))),
         );
     }
 

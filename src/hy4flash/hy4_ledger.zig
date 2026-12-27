@@ -136,7 +136,9 @@ pub fn hiddenBytes(c: *const hy4_config.Config) u64 {
 }
 
 pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
-    const rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
+    const base_rows: u64 = @max(@as(u64, @intCast(@import("hy4_forward_call.zig").fwd.verify_rows_max)), @min(joined, @as(u64, hy4_config.max_concurrent_slots)));
+    const burst_rows: u64 = @import("hy4_drafter.zig").burstEditMaxRows() orelse 0;
+    const rows: u64 = @max(base_rows, burst_rows);
     var s: Sum = .{};
     s.add(2, rows * @as(u64, c.vocab) * f32b);
     return s.total;

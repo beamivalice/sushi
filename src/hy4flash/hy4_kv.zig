@@ -185,8 +185,21 @@ pub const KvEnv = struct {
         return self.compressed(self.engramId(id));
     }
 
+    pub fn journalRowsCap() c_int {
+        const raw = std.c.getenv("SUSHI_HY4_BURST_EDIT") orelse return fwd.verify_rows_max;
+        const v = std.mem.sliceTo(raw, 0);
+        if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "on")) {
+            if (std.c.getenv("SUSHI_HY4_BURST_MAX_ROWS")) |mr| {
+                const parsed = std.fmt.parseInt(c_int, std.mem.sliceTo(mr, 0), 10) catch 0;
+                if (parsed > fwd.verify_rows_max) return @min(parsed, 64);
+            }
+            return 16;
+        }
+        return fwd.verify_rows_max;
+    }
+
     pub fn journals(self: KvEnv, t: c_int) bool {
-        return self.keep_hidden and t >= 2 and t <= fwd.verify_rows_max;
+        return self.keep_hidden and t >= 2 and t <= journalRowsCap();
     }
 };
 
@@ -370,7 +383,7 @@ pub fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.In
         // keepSparse reads the journal only when acceptance rolls back across a group boundary.
         if (journal) |buf| {
             if (needsKeyJournal(@intCast(prior), @intCast(n - prior), @intCast(g.ratio)))
-                try fixed_ring.writeFixed(buf, keys, &.{ fwd.verify_rows_max, api.getShape(keys)[1] }, o.s);
+                try fixed_ring.writeFixed(buf, keys, &.{ KvEnv.journalRowsCap(), api.getShape(keys)[1] }, o.s);
         }
         try appendRows(&sp.pooled, &.{try fwd.pool(o, try o.slice(all, 0, 0, closed), w, g)}, o.s);
     }
@@ -621,8 +634,9 @@ pub fn keepPicks(s: api.Stream, req_: ReqMut, o: *Ops, l: usize, rows: Arr, keep
     const t = api.getShape(rows)[0];
     const width = api.getShape(rows)[1];
     if (journal) {
-        try fixed_ring.writeFixed(&req_.picks_rows[l][0], rows, &.{ fwd.verify_rows_max, width }, s);
-        try fixed_ring.writeFixed(&req_.picks_rows[l][1], keep, &.{ fwd.verify_rows_max, width }, s);
+        const jcap = KvEnv.journalRowsCap();
+        try fixed_ring.writeFixed(&req_.picks_rows[l][0], rows, &.{ jcap, width }, s);
+        try fixed_ring.writeFixed(&req_.picks_rows[l][1], keep, &.{ jcap, width }, s);
         req_.picks_cut[l] = @intCast(cut);
         req_.picks_held[l] = @intCast(t);
     }
@@ -656,7 +670,7 @@ pub fn keepHidden(env: KvEnv, req_: ReqMut, hs: Arr) !void {
     defer o.deinit();
     const t = api.getShape(hs)[0];
     if (env.journals(t)) {
-        try fixed_ring.writeFixed(req_.rows_streams, hs, &.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, env.s);
+        try fixed_ring.writeFixed(req_.rows_streams, hs, &.{ KvEnv.journalRowsCap(), @intCast(c.hc_mult), @intCast(c.dim) }, env.s);
         req_.journal_pos.* = req_.pos.*;
         req_.journal_rows.* = @intCast(t);
     }
@@ -790,12 +804,13 @@ pub fn reserveStoresAndBlocks(env: KvEnv, req_: ReqMut, reach: usize) !void {
         pf[0] = (try tensor_pages.ringBuffer(&.{width}, .uint32, env.s)).array;
         pf[1] = (try tensor_pages.ringBuffer(&.{ 1, width }, .bool_, env.s)).array;
     };
-    if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
+    const jcap = KvEnv.journalRowsCap();
+    if (req_.rows_streams.* == null) req_.rows_streams.* = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.hc_mult), @intCast(c.dim) }, .float32, env.s)).array;
     for (0..c.layers) |l| if (env.layers[l].indexer != null) {
-        if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
+        if (req_.key_journal[l] == null) req_.key_journal[l] = (try tensor_pages.ringBuffer(&.{ jcap, @intCast(c.indexer.head_dim) }, .float32, env.s)).array;
         if (req_.picks_rows[l][0] == null) {
-            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, width }, .uint32, env.s)).array;
-            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ fwd.verify_rows_max, width }, .bool_, env.s)).array;
+            req_.picks_rows[l][0] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .uint32, env.s)).array;
+            req_.picks_rows[l][1] = (try tensor_pages.ringBuffer(&.{ jcap, width }, .bool_, env.s)).array;
         }
     };
     // A drafting request's round marks the state before its verify (`mark`).
@@ -1266,7 +1281,7 @@ pub fn keepRowsApplies(env: KvEnv, req_: ReqConst, mk: *const Mark, keep: usize)
     const g: usize = env.config.indexer.group;
     if (!req_.marked or mk.epoch != req_.epoch or !env.keep_hidden or req_.rows_streams == null) return false;
     if (mk.span > 0 and (req_.pos < mk.pos or t > mk.span)) return false;
-    if (keep < 1 or keep >= t or t > @as(usize, @intCast(fwd.verify_rows_max)) or t - keep >= env.config.window) return false;
+    if (keep < 1 or keep >= t or t > @as(usize, @intCast(KvEnv.journalRowsCap())) or t - keep >= env.config.window) return false;
     if (req_.journal_rows != t or req_.journal_pos != mk.pos or req_.history.len != req_.pos) return false;
     for (req_.state[0..env.config.layers], 0..) |*st, l| if (env.layers[l].indexer != null) {
         const sp = st.asSparseConst() orelse return false;

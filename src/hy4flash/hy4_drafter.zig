@@ -23,14 +23,14 @@ const hy4_kv = @import("hy4_kv.zig");
 const hy4_tp = @import("hy4_tp.zig");
 const Trunk = trunk_mod.Trunk;
 
-/// Widest verify a round runs: anchor token plus drafts (verify_width = 8 on Hy4.1-flash, capped at 16).
-pub const max_rows: usize = 16;
+/// Widest verify a round runs: anchor token plus drafts (DFly2.1 = 8, BurstEdit copy up to 64).
+pub const max_rows: usize = 64;
 
 // ── Trunk-level drafter head surface (folded from deleted `hy4_drafter_head.zig`) ──
 
 const diag_env_name: [:0]const u8 = "SUSHI_HY4_DFLY2_ROWS";
 pub const diag_env: [:0]const u8 = diag_env_name;
-pub const max_verify_rows: u8 = 16;
+pub const max_verify_rows: u8 = 64;
 
 var diag_cache: ?drafter_rows.Diag = null;
 
@@ -143,9 +143,9 @@ const Spec = struct {
     pub const Request = hy4_model.Request;
     pub const Draft = hy4_dfly.Drafter.Draft;
     pub const Verify = hy4_state.State.Verify;
-    pub const max_rows: usize = 16;
+    pub const max_rows: usize = 64;
     pub const max_batch_slots: usize = hy4_dfly.Drafter.max_batch_slots;
-    pub const max_verdict_rows: usize = 16;
+    pub const max_verdict_rows: usize = 64;
     pub const diag_env = "SUSHI_HY4_DFLY2_ROWS";
     pub const copy_narrow: usize = @intCast(hy4_forward.verify_rows_max - 1);
     pub const ModelMissingErr = error.Hy4ModelMissing;
@@ -196,6 +196,46 @@ const Spec = struct {
         return .{ .exact_rows = @intCast(hy4_forward.verify_rows_max), .block = m.config.dfly.draft };
     }
 
+    pub fn burstEditMaxRows() ?usize {
+        const raw = std.c.getenv("SUSHI_HY4_BURST_EDIT") orelse return null;
+        const v = std.mem.sliceTo(raw, 0);
+        if (!std.mem.eql(u8, v, "1") and !std.ascii.eqlIgnoreCase(v, "true") and !std.ascii.eqlIgnoreCase(v, "on")) return null;
+        if (std.c.getenv("SUSHI_HY4_BURST_MAX_ROWS")) |mr| {
+            const parsed = std.fmt.parseInt(usize, std.mem.sliceTo(mr, 0), 10) catch 0;
+            if (parsed >= 9) return @min(parsed, Spec.max_rows);
+        }
+        return 16;
+    }
+
+    /// Opt-in BurstEdit wide copy-verify arm (`SUSHI_HY4_BURST_EDIT=1`): verifies up to 16 rows
+    /// (`15` verbatim copy drafts + `1` anchor) on resident single-node GPU loads whose logits blocks
+    /// already hold 16 rows, falling back to `verify_rows_max` (8) DFly2.1 rounds otherwise.
+    pub fn burstArm(xfm: *Trunk, _: @import("../sampler.zig").SamplingParams) ?drafter_round.BurstArm {
+        const want = Spec.burstEditMaxRows() orelse return null;
+        const m = hy4_state.ofConst(xfm).model orelse return null;
+        if (@import("../tp_types.zig").on()) return null;
+        const resident = !m.streamed or xfm.config.expert_resident or (if (xfm.expert_stream) |eng| eng.allResident() else false);
+        if (!resident or !api.isStream(m.s) or !api.streamIsGpu(m.s)) return null;
+        if (m.quant.trunk == null or m.quant.expert == null) return null;
+        const cap = @min(want, Spec.max_rows, @as(usize, @intCast(m.logits_rows)));
+        if (cap <= @as(usize, @intCast(hy4_forward.verify_rows_max))) return null;
+        return .{
+            .max_rows = cap,
+            .exact_rows = @intCast(hy4_forward.verify_rows_max),
+            .block = m.config.dfly.draft,
+            .resident = resident,
+        };
+    }
+
+    /// Opt-in BurstEdit at `temperature = 0` (`SUSHI_HY4_BURST_EXACT_T0=0`). Default `true` keeps
+    /// greedy requests locked to the exact serial width since `hy4flash` has `widthExact() == false`.
+    pub fn burstAllowsGreedy(xfm: *Trunk) bool {
+        if (Spec.burstArm(xfm, .{}) == null) return false;
+        const raw = std.c.getenv("SUSHI_HY4_BURST_EXACT_T0") orelse return false;
+        const v = std.mem.sliceTo(raw, 0);
+        return std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false") or std.ascii.eqlIgnoreCase(v, "off");
+    }
+
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
         const m = hy4_state.ofConst(xfm).model orelse return null;
         const p = m.plans orelse return null;
@@ -211,6 +251,8 @@ pub const Head = Kit.Head;
 pub const headOf = Kit.headOf;
 pub const groupEligible = Kit.groupEligible;
 pub const copyArm = Kit.Hooks.copyArm;
+pub const burstArm = Kit.Hooks.burstArm;
+pub const burstEditMaxRows = Spec.burstEditMaxRows;
 pub const copy_narrow = Kit.Hooks.copy_narrow;
 pub const widthExact = Spec.widthExact;
 pub const fastKeepRowsFor = Spec.fastKeepRowsFor;
