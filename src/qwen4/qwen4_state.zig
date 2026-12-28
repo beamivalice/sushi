@@ -848,6 +848,8 @@ pub const State = struct {
     plans: ?*Plans = null,
     /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
     loop: ?*qwen4_loop_rt.LoopRuntime = null,
+    /// Cooler-native regular (`T = 1`) LoRA runtime (`qwen4_lora_rt`); null when `--lora` is off.
+    lora: ?*qwen4_common.Qwen4LoraRuntime = null,
     /// SSD KV-offload runtime (`qwen4_offload.Runtime`); null when `--kv-offload` is off.
     kv_offload: ?*qwen4_offload.Runtime = null,
     ones_hidden: ?mlx.mlx_array = null,
@@ -963,6 +965,11 @@ pub const State = struct {
             lp.deinit();
             allocator.destroy(lp);
             self.loop = null;
+        }
+        if (self.lora) |lr| {
+            lr.deinit();
+            allocator.destroy(lr);
+            self.lora = null;
         }
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();

@@ -46,7 +46,14 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
     defer src.deinit();
     const plan = try store.Plan.initWithShard(&src, &c, load_vision and !shard.isFollower(), isStreamingActive(config), shard);
     const draft_bytes: u64 = if (shard.isFollower()) 0 else weight_bill.draftTableBytes(&c);
-    return (try plan.residentBytes()) +| draft_bytes;
+    var lora_bytes: u64 = config.lora.residentBytes();
+    if (lora_bytes == 0 and config.lora.spec.isRequested() and !config.lora.probed and !shard.isFollower()) {
+        if (config.lora.spec.dir) |dir| {
+            const pr = try @import("mistral5_lora.zig").probeHeader(allocator, io, config, dir);
+            lora_bytes = pr.resident_bytes;
+        }
+    }
+    return (try plan.residentBytes()) +| draft_bytes +| lora_bytes;
 }
 
 // ── Dynamic Vision Manifest & Unpinned F_NOCACHE Loader ──────────────────────────────────────────

@@ -31,8 +31,19 @@ const fast6 = @import("../fast6_dense.zig");
 const fast8 = @import("../fast8_dense.zig");
 const KGrainOffset = W.KGrainOffset;
 
+pub fn applyLoraConsumeBase(s: api.Stream, base: Arr, x: Arr, lora_opt: ?W.LoraGpu, out_dtype: ?api.Dtype) !Arr {
+    const l = lora_opt orelse return base;
+    return @import("../lora_rt.zig").applyLoraConsumeBase(s, base, x, .{
+        .a_t = l.a_t,
+        .b = l.b,
+        .scale = l.scale,
+        .round = l.round,
+        .out_dtype = out_dtype,
+    });
+}
+
 pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
-    return o.own(switch (w.mode) {
+    const raw = switch (w.mode) {
         .bf16 => try mlp.linear(x, w.weight),
         .fast6_g1 => try fast6.linear(o.s, x, w.weight, w.scales, w.k_offset),
         .fast8 => try fast8.linear(o.s, x, w.weight, w.scales, w.k_offset),
@@ -41,17 +52,18 @@ pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
             defer api.free(words);
             break :blk try api.quantizedMatmul(x, words, w.scales, api.none, true, 32, 8, .mxfp8);
         },
-    });
+    };
+    return o.own(try applyLoraConsumeBase(o.s, raw, x, w.lora, null));
 }
 
 fn canFuseRotate(x: Arr, w: W.DenseLin) bool {
-    if (w.mode != .fast6_g1) return false;
+    if (w.mode != .fast6_g1 or w.hasLora()) return false;
     const dims = api.getShape(x);
     return dims.len >= 2 and dims[0] <= 8 and @rem(dims[dims.len - 1], 128) == 0;
 }
 
 fn canFuseQuantDims(rows: c_int, d: c_int, w: W.DenseLin, nax: bool) bool {
-    return nax and w.mode == .fast6_g1 and rows > 8 and d > 0 and d <= 16896 and @rem(d, 128) == 0;
+    return !w.hasLora() and nax and w.mode == .fast6_g1 and rows > 8 and d > 0 and d <= 16896 and @rem(d, 128) == 0;
 }
 
 fn canFuseQuant(x: Arr, w: W.DenseLin) bool {
@@ -77,6 +89,12 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
     var weights: [n]Arr = undefined;
     var scales: [n]Arr = undefined;
     var out: [n]Arr = undefined;
+    for (layers) |w| {
+        if (w.hasLora()) {
+            for (layers, 0..) |layer, j| out[j] = try linear(o, x, layer);
+            return out;
+        }
+    }
     const mode = layers[0].mode;
     if (n == 6 and mode == .bf16) one: {
         for (layers, &weights) |w, *dst| {
@@ -362,7 +380,7 @@ const Block = struct {
 
         const t_rows = api.getShape(shortcut)[0];
         const n_exp = api.getShape(w.gate.weight)[0];
-        const fuse_router = allow_fuse_router and t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+        const fuse_router = !w.gate.hasLora() and allow_fuse_router and t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
         const routes: [2]Arr = if (fuse_router) blk: {
             const rr = try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts);
             const r0 = blk0: {
@@ -371,7 +389,8 @@ const Block = struct {
             };
             break :blk .{ r0, try ro.own(rr[1]) };
         } else blk: {
-            const logits = try ro.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+            const raw_logits = try moe_mod.gateLogits(shortcut, w.gate.weight);
+            const logits = try ro.own(try applyLoraConsumeBase(ro.s, raw_logits, shortcut, w.gate.lora, .float32));
             const rr = try moe_mod.router(logits, w.router_biases, route_opts);
             const r0 = blk0: {
                 errdefer api.free(rr[1]);
@@ -620,7 +639,8 @@ pub fn runMacroMoePhaseA(m: *model.Model, r: *model.Request, streams: Arr, li: u
         .top_k = m.config.moe.top_k,
         .clamp_scale = m.config.clamp_scale,
     };
-    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const raw_logits = try moe_mod.gateLogits(shortcut, w.gate.weight);
+    const logits = try o.own(try applyLoraConsumeBase(o.s, raw_logits, shortcut, w.gate.lora, .float32));
     const routes = try moe_mod.router(logits, w.router_biases, route_opts);
     errdefer {
         api.free(routes[0]);
@@ -1235,7 +1255,9 @@ fn idxWeights(w: W.DsaW) @import("mistral5_index.zig").Weights {
         .q_input_norm = .{ .w = i.q_input_norm, .bias = i.q_input_norm_bias },
         .k_norm = .{ .w = i.k_norm, .bias = i.k_norm_bias },
         .wk = i.wk.weight,
+        .wk_lora = i.wk.lora,
         .weights_proj = i.weights_proj.weight,
+        .weights_proj_lora = i.weights_proj.lora,
         .wq_b = i.wq_b,
     };
 }
@@ -1246,10 +1268,11 @@ fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.Dsa
 
 fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW) ![3]Arr {
     return if (w.qkv_proj) |proj| blk: {
-        const joined = if (x_rot) |xr|
-            try fast6.linearRotated(o.s, xr, proj.weight, proj.scales)
+        const raw_joined = if (x_rot != null and !proj.hasLora())
+            try fast6.linearRotated(o.s, x_rot.?, proj.weight, proj.scales)
         else
             try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
+        const joined = try applyLoraConsumeBase(o.s, raw_joined, x, proj.lora, null);
         defer api.free(joined);
         if (o.values.len - o.count < 3) return error.GraphTooLarge;
         const split = try mlp.splitQkv(joined);
@@ -1498,7 +1521,7 @@ fn canShareExpertInput(
     down: W.DenseLin,
     up: W.DenseLin,
 ) bool {
-    if (has_shared_qa or shared_rotated) return false;
+    if (has_shared_qa or shared_rotated or down.hasLora() or up.hasLora()) return false;
     if (shared.ctx == null or shared.ctx != shortcut.ctx) return false;
     return down.mode == up.mode and (down.mode == .fast6_g1 or down.mode == .fast8);
 }
@@ -1533,9 +1556,12 @@ fn expertsImpl(
         .expert_lo = tp_shard.?.expert_lo,
         .expert_hi = tp_shard.?.expert_hi,
     } else route_opts;
-    const fuse_router = @TypeOf(sink) == @TypeOf(null) and (w.bank != .streamed or tp_moe) and
+    const fuse_router = !w.gate.hasLora() and @TypeOf(sink) == @TypeOf(null) and (w.bank != .streamed or tp_moe) and
         t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
-    const logits: Arr = if (fuse_router) api.none else try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const logits: Arr = if (fuse_router) api.none else blk_lg: {
+        const raw_lg = try moe_mod.gateLogits(shortcut, w.gate.weight);
+        break :blk_lg try o.own(try applyLoraConsumeBase(o.s, raw_lg, shortcut, w.gate.lora, .float32));
+    };
     const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, eff_route_opts) else null;
     defer if (fused_routes) |r| {
         api.free(r[0]);
@@ -1867,4 +1893,113 @@ test "mistral5 split FFN AllReduce env parser and row threshold" {
     try std.testing.expect(!shouldSplitFfnAr(4, 5));
     try std.testing.expect(shouldSplitFfnAr(5, 5));
     try std.testing.expect(shouldSplitFfnAr(16, 5));
+}
+
+test "mistral5_lora GPU: 0-ULP zero-B identity, analytical BF16+FP32 delta, 3D sole in-place, and 0 late PSOs" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const lora_rt_mod = @import("../lora_rt.zig");
+    const tensor_core = @import("../tensor/core.zig");
+    const al = std.testing.allocator;
+    const k: usize = 1024;
+    const n: usize = 128;
+    const r: usize = 4;
+
+    var prng = std.Random.DefaultPrng.init(0xA5A5_1214);
+    const rng = prng.random();
+
+    const w_f32 = try al.alloc(f32, n * k);
+    defer al.free(w_f32);
+    for (w_f32) |*v| v.* = (rng.float(f32) - 0.5) * 0.1;
+    const w_arr_f32 = try api.newData(w_f32.ptr, &.{ @intCast(n), @intCast(k) }, .float32);
+    defer api.free(w_arr_f32);
+    const w_bf16 = try api.astype(w_arr_f32, .bfloat16);
+    defer api.free(w_bf16);
+
+    const a_f32 = try al.alloc(f32, r * k);
+    defer al.free(a_f32);
+    for (a_f32) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+    const a_arr = try api.newData(a_f32.ptr, &.{ @intCast(r), @intCast(k) }, .float32);
+    defer api.free(a_arr);
+
+    const b_zero = try api.zeros(&.{ @intCast(r), @intCast(n) }, .float32);
+    defer api.free(b_zero);
+
+    const b_f32 = try al.alloc(f32, r * n);
+    defer al.free(b_f32);
+    for (b_f32) |*v| v.* = (rng.float(f32) - 0.5) * 0.25;
+    const b_arr = try api.newData(b_f32.ptr, &.{ @intCast(r), @intCast(n) }, .float32);
+    defer api.free(b_arr);
+
+    try lora_rt_mod.warmLoraPipelines(s, .bfloat16, .float32, .trainer, true, true);
+    const late0 = tensor_core.testPtrs().pipelines_late.*;
+
+    for ([_]usize{ 1, 70 }) |rows| {
+        const x_f32 = try al.alloc(f32, rows * k);
+        defer al.free(x_f32);
+        for (x_f32) |*v| v.* = (rng.float(f32) - 0.5) * 1.5;
+        const x_arr_f32 = try api.newData(x_f32.ptr, &.{ @intCast(rows), @intCast(k) }, .float32);
+        defer api.free(x_arr_f32);
+        const x_bf16 = try api.astype(x_arr_f32, .bfloat16);
+        defer api.free(x_bf16);
+
+        const dl_stock: W.DenseLin = .{ .weight = w_bf16, .mode = .bf16 };
+        const dl_zero: W.DenseLin = .{
+            .weight = w_bf16,
+            .mode = .bf16,
+            .lora = .{ .a_t = a_arr, .b = b_zero, .scale = 2.0, .round = .trainer },
+        };
+        const dl_active: W.DenseLin = .{
+            .weight = w_bf16,
+            .mode = .bf16,
+            .lora = .{ .a_t = a_arr, .b = b_arr, .scale = 2.0, .round = .trainer },
+        };
+
+        var o0: Ops = .{ .s = s };
+        defer o0.deinit();
+        var o1: Ops = .{ .s = s };
+        defer o1.deinit();
+        var o2: Ops = .{ .s = s };
+        defer o2.deinit();
+
+        const y_stock = try linear(&o0, x_bf16, dl_stock);
+        const y_zero = try linear(&o1, x_bf16, dl_zero);
+        const y_active = try linear(&o2, x_bf16, dl_active);
+
+        const s_bits = try api.data(u16, y_stock);
+        const z_bits = try api.data(u16, y_zero);
+        const a_bits = try api.data(u16, y_active);
+        try std.testing.expectEqualSlices(u16, s_bits, z_bits);
+        var any_diff = false;
+        for (s_bits, a_bits) |sb, ab| {
+            if (sb != ab) any_diff = true;
+        }
+        try std.testing.expect(any_diff);
+
+        // Also test 3D `lora_rt.applyLoraConsumeBase` (`[1, rows, n]`) and `.float32` base (`gateLogits`/`lmHead`).
+        const base3 = try api.zeros(&.{ 1, @intCast(rows), @intCast(n) }, .bfloat16);
+        const x3 = try api.reshape(x_bf16, &.{ 1, @intCast(rows), @intCast(k) });
+        defer api.free(x3);
+        const y3 = try lora_rt_mod.applyLoraConsumeBase(s, base3, x3, .{
+            .a_t = a_arr,
+            .b = b_arr,
+            .scale = 2.0,
+            .round = .trainer,
+        });
+        defer api.free(y3);
+        try api.evalAll(&.{y3});
+
+        const base_f32 = try api.zeros(&.{ @intCast(rows), @intCast(n) }, .float32);
+        const yf = try applyLoraConsumeBase(s, base_f32, x_bf16, dl_active.lora, .float32);
+        defer api.free(yf);
+        try api.evalAll(&.{yf});
+    }
+
+    try std.testing.expectEqual(late0, tensor_core.testPtrs().pipelines_late.*);
 }

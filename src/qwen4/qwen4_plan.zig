@@ -20,6 +20,7 @@ const sampler = @import("../sampler.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_forward = @import("qwen4_forward_call.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_mtp = qwen4_forward;
 const qwen4_plan_exec = @import("qwen4_plan_exec.zig");
@@ -1273,6 +1274,9 @@ pub fn warmTrunkDry(xfm: *Trunk, kv: KVQuantConfig) !bool {
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(xfm.s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
     };
+    if (qwen4_state.ofConst(xfm).lora) |lr| {
+        try qwen4_attn.warmLoraPipelines(lr, xfm.s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
+    }
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
     const made0 = core.pipelineCount();
@@ -1469,6 +1473,9 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(xfm.s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
     };
+    if (qwen4_state.ofConst(xfm).lora) |lr| {
+        try qwen4_attn.warmLoraPipelines(lr, xfm.s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
+    }
 
     const dry = plan.DryMakesGuard.begin();
     defer dry.end();
@@ -1809,7 +1816,8 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
             }
         } else {
             const loop_active = if (qwen4_state.ofConst(xfm).loop) |lp| lp.isActive() else false;
-            if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
+            const lora_active = qwen4_state.ofConst(xfm).lora != null;
+            if (@import("qwen4_sched.zig").batches(cfg) and !loop_active and !lora_active) {
                 const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
                 for (2..batch_n + 1) |bn| {
                     if (!has_affine8 and bn != 2 and bn != batch_n) continue;
@@ -2019,10 +2027,13 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
         const kb: c_int = @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio);
         try qwen4_forward.makeSelectAhead(s, kb);
     }
-    // Warm every Cooler-native loop PSO before `core.seal()` so looped forwards compile `0` late pipelines.
+    // Warm every Cooler-native loop / regular LoRA PSO before `core.seal()` so forwards compile `0` late pipelines.
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
     };
+    if (qwen4_state.ofConst(xfm).lora) |lr| {
+        try qwen4_attn.warmLoraPipelines(lr, s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
+    }
     if (qwen4_state.ofConst(xfm).mtp != null) {
         const seen_penalty = @import("../seen_penalty.zig");
         const vocab: c_int = @intCast(cfg.vocab_size);
@@ -2413,7 +2424,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     } else {
         const deep = reach -| 1;
         const loop_active = if (qwen4_state.ofConst(xfm).loop) |lp| lp.isActive() else false;
-        if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
+        const lora_active = qwen4_state.ofConst(xfm).lora != null;
+        if (@import("qwen4_sched.zig").batches(cfg) and !loop_active and !lora_active) {
             const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep, .capture_hidden = p.has_mtp });
             probes += 1;
@@ -2935,6 +2947,13 @@ pub const LoopKey = struct {
     digest: u64 = 0,
 };
 
+pub const LoraKey = struct {
+    rank: u32 = 0,
+    w_dtype_tag: u8 = 0,
+    round_tag: u8 = 0,
+    digest: u64 = 0,
+};
+
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,
@@ -2992,6 +3011,7 @@ pub const EnvelopeKeyInput = struct {
     partial_rotary_bits: u32 = 0,
     layer_types_hash: [16]u8 = @splat('0'),
     loop: ?LoopKey = null,
+    lora: ?LoraKey = null,
 };
 
 fn layerTypesHash(xfm: *const Trunk) [16]u8 {
@@ -3059,6 +3079,7 @@ pub fn envelopeKeyForOffload(
     const has_mtp = qs.mtp != null;
     const runtime = if (offload.enabled) qs.kv_offload else null;
     const loop_active = if (qs.loop) |lp| lp.isActive() else false;
+    const lora_active = qs.lora != null;
     const final_span: usize = @max(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
@@ -3070,7 +3091,7 @@ pub fn envelopeKeyForOffload(
         .kv = kv,
         .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else null,
         .max_concurrent = cfg.max_concurrent,
-        .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active,
+        .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active and !lora_active,
         .has_vision = cfg.qwen_vision and cfg.visionEnabled(),
         .has_mrope = cfg.mrope_section[0] != 0,
         .encode = if (tower) |t| .{
@@ -3138,6 +3159,12 @@ pub fn envelopeKeyForOffload(
             .s_hat_mode = @backingInt(lp.s_hat_mode),
             .digest = lp.digest,
         } else null) else null,
+        .lora = if (qs.lora) |lr| LoraKey{
+            .rank = lr.rank,
+            .w_dtype_tag = lr.w_dtype_tag,
+            .round_tag = lr.round_tag,
+            .digest = lr.digest,
+        } else null,
     });
 }
 

@@ -29,6 +29,7 @@ const qwen4_plan = @import("qwen4_plan_exec.zig");
 const qwen4_store = @import("qwen4_store.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const qwen4_qsa = qwen4_attn;
 const qwen4_qsa_select = qwen4_attn;
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -129,11 +130,9 @@ const verifyLmHeadProjection = qwen4_common.verifyLmHeadProjection;
 
 const attnDecodeRows = qwen4_attn.attnDecodeRows;
 const attnVerifyRows = qwen4_attn.attnVerifyRows;
-const gatedDeltaNet = qwen4_gdn.gatedDeltaNet;
 const gatedDeltaNetWithLora = qwen4_gdn.gatedDeltaNetWithLora;
 const gdnDecodeRows = qwen4_gdn.gdnDecodeRows;
 const gdnVerifyRows = qwen4_gdn.gdnVerifyRows;
-const qwen4AttnWith = qwen4_attn.qwen4AttnWith;
 const qwen4AttnWithLora = qwen4_attn.qwen4AttnWithLora;
 
 const DeferredQwenMoe = qwen4_moe.DeferredQwenMoe;
@@ -152,11 +151,11 @@ const VisitInfo = struct {
     mixer_idx: ?usize,
 };
 
-fn visitInfo(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, visit: usize) VisitInfo {
+fn visitInfo(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lr_opt: ?*const qwen4_common.Qwen4LoraRuntime, visit: usize) VisitInfo {
     const lp = lp_opt orelse return .{
         .layer_idx = visit,
         .pass = 0,
-        .lora = null,
+        .lora = if (lr_opt) |lr| lr.layerAt(visit) else null,
         .is_core_entry = false,
         .is_core_exit = false,
         .in_core = false,
@@ -267,6 +266,10 @@ fn restoreFoldedVisit(lp_opt: ?*const qwen4_loop_rt.LoopRuntime, lw: *trunk_mod.
 fn activeLoopOf(self: *const Trunk) ?*const qwen4_loop_rt.LoopRuntime {
     const lp = qwen4_state.ofConst(self).loop orelse return null;
     return if (lp.isActive()) lp else null;
+}
+
+fn activeLoraOf(self: *const Trunk) ?*const qwen4_common.Qwen4LoraRuntime {
+    return qwen4_state.ofConst(self).lora;
 }
 
 fn thinkingMaskForCtx(ctx: *const ForwardCtx) u32 {
@@ -726,6 +729,7 @@ pub fn forwardQwen4VerifyRows(
     out_all: []mlx.mlx_array,
 ) !void {
     const loop_rt = activeLoopOf(self);
+    const lora_rt = activeLoraOf(self);
     try qwen4_hc.handOverIdsWriterBatch(self.s, token_rows);
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (token_rows, ctxs) |tokens, ctx| {
@@ -806,7 +810,7 @@ pub fn forwardQwen4VerifyRows(
         const n_layers = layerCap(cfg.num_hidden_layers);
         const total_visits = if (loop_rt) |lp| qwen4_loop.visits(lp.meta, n_layers, lp.depth) else n_layers;
         for (0..total_visits) |visit_idx| {
-            const vi = visitInfo(loop_rt, visit_idx);
+            const vi = visitInfo(loop_rt, lora_rt, visit_idx);
             const layer_idx = vi.layer_idx;
             const layer = &layers[layer_idx];
             if (loop_rt) |lp| {
@@ -943,8 +947,10 @@ pub fn forwardQwen4VerifyRows(
             // Keep whole slots together and leave LoopCD's token offsets unchanged.
             var first: usize = 0;
             while (first < initialized) {
-                const end = if (loop_rt != null and cfg.expert_layout == .trellis_k4)
+                const end = if ((loop_rt != null or vi.lora != null) and cfg.expert_layout == .trellis_k4)
                     first + qwen4_loop.moeGroupLen(rows[first..initialized], sushi_trellis.kernels.DECODE_ROWS_MAX)
+                else if (vi.lora != null)
+                    first + qwen4_loop.moeGroupLen(rows[first..initialized], loop_ops.joined_rows_cap)
                 else
                     initialized;
                 const mlp = try qwen4_moe.moeRowsWithLora(self, inputs[first..end], mw, vi.lora);
@@ -1106,6 +1112,7 @@ pub fn forwardQwen4DecodeRows(
     const n = ctxs.len;
     std.debug.assert(n == next_tokens.len and n >= 1 and n <= MAX_BATCH_ROWS);
     const loop_rt = activeLoopOf(self);
+    const lora_rt = activeLoraOf(self);
     {
         var tok_slices: [MAX_BATCH_ROWS][]const u32 = undefined;
         for (0..n) |i| tok_slices[i] = next_tokens[i .. i + 1];
@@ -1199,7 +1206,7 @@ pub fn forwardQwen4DecodeRows(
         const total_visits = if (loop_rt) |lp| qwen4_loop.visits(lp.meta, n_layers, lp.depth) else n_layers;
 
         for (0..total_visits) |visit_idx| {
-            const vi = visitInfo(loop_rt, visit_idx);
+            const vi = visitInfo(loop_rt, lora_rt, visit_idx);
             const layer_idx = vi.layer_idx;
             const layer = &layers[layer_idx];
             const li: u32 = @intCast(layer_idx);
@@ -1278,7 +1285,7 @@ pub fn forwardQwen4DecodeRows(
                 self.allocator.free(mlp);
             }
             try tpAllReduceSliceInPlace(self.s, mlp);
-            const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, visit_idx + 1) else null;
+            const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, lora_rt, visit_idx + 1) else null;
             const need_flush_after = loop_rt != null and ((vi.in_core and (vi.is_core_exit or (loop_rt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < loop_rt.?.depth))) or
                 (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
             const next_inject: mlx.mlx_array = if (next_vi != null and !need_flush_after) layers[next_vi.?.layer_idx].hc_attn.?.inject_flat else .{ .ctx = null };
@@ -1390,6 +1397,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     try qwen4_hc.handOverIdsWriter(self.s, token_ids);
 
     const loop_rt = activeLoopOf(self);
+    const lora_rt = activeLoraOf(self);
     const tok_seq: c_int = if (mlx.getShape(token_ids).len >= 2) mlx.getShape(token_ids)[1] else 1;
     if (qwen4_state.ofConst(self).plans != null and ctx.batch_slots == null) {
         const end = offset + @as(usize, @intCast(tok_seq));
@@ -1494,7 +1502,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         const ladder = if (ctx.batch_slots != null) qwen4_state.ofConst(self).decode_async_ladder else self.decode_async_ladder;
 
-        const defer_moe = !tp.on() and loop_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
+        const defer_moe = !tp.on() and loop_rt == null and lora_rt == null and self.expert_stream != null and self.imatrix == null and batch == 1 and seq_len == 1 and
             !prof.timing and !prof.ops and !dt.on and !dumping and qwen4_common.shared().qwen4_trace == null and ctx.capture_layers == null and
             @as(u16, @bitCast(qwen4Standin())) == 0 and !decodeProfileEnabled() and
             !diagEnvOnCached(&qwen4_common.expert_defer_sync_env, "SUSHI_EXPERT_DEFER_SYNC");
@@ -1506,7 +1514,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const total_visits = if (loop_rt) |lp| qwen4_loop.visits(lp.meta, n_layers, lp.depth) else n_layers;
         var visit_idx: usize = 0;
         while (visit_idx < total_visits) {
-            const vi = visitInfo(loop_rt, visit_idx);
+            const vi = visitInfo(loop_rt, lora_rt, visit_idx);
             const layer_idx = vi.layer_idx;
             const li: u32 = @intCast(layer_idx);
             if (dumping) forward_diag.moe_dump_layer = li;
@@ -1529,7 +1537,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             } else ctx;
             const kv_li: u32 = if (vi.pass >= 1) @intCast(vi.pass - 1) else li;
 
-            const next_safe = defer_moe and visit_idx + 1 < total_visits and streamedSuccessorSafe(&ml[visitInfo(loop_rt, visit_idx + 1).layer_idx]);
+            const next_safe = defer_moe and visit_idx + 1 < total_visits and streamedSuccessorSafe(&ml[visitInfo(loop_rt, lora_rt, visit_idx + 1).layer_idx]);
             if (deferred != null and !streamedSuccessorSafe(lw))
                 _ = try verifyQwenMoe(self, &deferred, &h, &pending, batch, seq_len);
             var undo: ?StreamGdnUndo = if (deferred != null) try StreamGdnUndo.init(entry) else null;
@@ -1621,7 +1629,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 linear_mod.Linear.sharedPreQuantPlan(self.linearCtx(), &.{ &lw.mlp.dense.gate, &lw.mlp.dense.up }, @as(usize, @intCast(batch)) * @as(usize, @intCast(seq_len)), @intCast(cfg.hidden_size), mlx.mlx_array_dtype(h))
             else
                 .none;
-            const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, visit_idx + 1) else null;
+            const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, lora_rt, visit_idx + 1) else null;
             const need_flush_after = loop_rt != null and ((vi.in_core and (vi.is_core_exit or (loop_rt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < loop_rt.?.depth))) or
                 (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
             const next_inject = if (!si.hc and next_vi != null and !need_flush_after) (if (ml[next_vi.?.layer_idx].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null }) else mlx.mlx_array{ .ctx = null };
@@ -2224,6 +2232,8 @@ pub fn forwardQwen4PrefillRows(
     const ml = self.moe_layers orelse return error.PackedPrefillUnsupported;
     const cfg = &self.config;
     if (activeLoopOf(self) != null) return error.PackedPrefillUnsupported;
+    const lora_rt = activeLoraOf(self);
+    const has_live_lora = if (lora_rt) |lr| lr.active_pairs > 0 else false;
     const hc: c_int = @intCast(cfg.hc_count);
     var seqs: [MAX_BATCH_ROWS]c_int = undefined;
     var starts: [MAX_BATCH_ROWS]c_int = undefined;
@@ -2250,9 +2260,11 @@ pub fn forwardQwen4PrefillRows(
     // A joined prefill can outgrow both the shared trellis row kernel and
     // the routed decode kernel while an individual prompt still fits.
     const shortest = std.mem.min(c_int, seqs[0..n]);
-    const split_moe = cfg.expert_layout == .trellis_k4 and
-        ((shortest <= sushi_trellis.kernels.DECODE_ROWS_MAX and total > sushi_trellis.kernels.DECODE_ROWS_MAX) or
-            (cfg.trunk_quant != null and shortest <= sushi_trellis.trunk.SHARED_ROWS_MAX and total > sushi_trellis.trunk.SHARED_ROWS_MAX));
+    const lora_cap: c_int = @intCast(loop_ops.joined_rows_cap);
+    const split_moe = (has_live_lora and shortest <= lora_cap and total > lora_cap) or
+        (cfg.expert_layout == .trellis_k4 and
+            ((shortest <= sushi_trellis.kernels.DECODE_ROWS_MAX and total > sushi_trellis.kernels.DECODE_ROWS_MAX) or
+                (cfg.trunk_quant != null and shortest <= sushi_trellis.trunk.SHARED_ROWS_MAX and total > sushi_trellis.trunk.SHARED_ROWS_MAX)));
     // Check before advancing any row, including callers outside PackedGroup.arrive.
     const verify_max: c_int = @intCast(mtp_mod.MAX_DEPTH + 1);
     const all_fit_small = std.mem.max(c_int, seqs[0..n]) <= verify_max;
@@ -2303,6 +2315,7 @@ pub fn forwardQwen4PrefillRows(
         const n_layers = layerCap(cfg.num_hidden_layers);
         for (0..n_layers) |layer_idx| {
             const lw = &ml[layer_idx];
+            const layer_lora = if (lora_rt) |lr| lr.layerAt(layer_idx) else null;
             if (lw.ple) |*pw| {
                 try qwen4_hc.hcFlush(self, &h, 1, total, &pending);
                 for (0..n) |i| {
@@ -2330,8 +2343,8 @@ pub fn forwardQwen4PrefillRows(
                 const entry = &ctxs[i].ssm_entries.?[layer_idx];
                 const row_is_prefill = seqs[i] > 1;
                 parts[i] = switch (lw.attn) {
-                    .linear => |*la| if (si.gdn) try standinRef(x) else try gatedDeltaNet(self, x, la, entry, layer_idx, 1, seqs[i], row_is_prefill),
-                    .full => |*fa| if (si.attn) try standinRef(x) else try qwen4AttnWith(self, ctxs[i], x, fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], row_is_prefill),
+                    .linear => |*la| if (si.gdn) try standinRef(x) else try gatedDeltaNetWithLora(self, x, la, entry, layer_idx, 1, seqs[i], row_is_prefill, layer_lora),
+                    .full => |*fa| if (si.attn) try standinRef(x) else try qwen4AttnWithLora(self, ctxs[i], x, fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], row_is_prefill, layer_lora),
                 };
                 made += 1;
             }
@@ -2348,14 +2361,14 @@ pub fn forwardQwen4PrefillRows(
                     for (0..n) |i| {
                         const x = try rowSlice(self.s, pre2.mixed, starts[i], seqs[i]);
                         defer _ = mlx.mlx_array_free(x);
-                        parts[i] = try qwen4_moe.moeMlpWithLora(self, x, mw, null, null);
+                        parts[i] = try qwen4_moe.moeMlpWithLora(self, x, mw, null, layer_lora);
                         made += 1;
                     }
                     const joined = try concatAxis1(self.s, parts[0..made]);
                     for (parts[0..made]) |part| _ = mlx.mlx_array_free(part);
                     made = 0;
                     break :blk_moe joined;
-                } else try qwen4_moe.moeMlpWithLora(self, pre2.mixed, mw, null, null),
+                } else try qwen4_moe.moeMlpWithLora(self, pre2.mixed, mw, null, layer_lora),
                 .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
             };
             defer _ = mlx.mlx_array_free(mlp_out);
@@ -2558,6 +2571,7 @@ pub fn forwardMoeBatchedDecode(
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (qwen4_state.ofConst(self).model == null) return error.BatchedRowsNeedQwen4State;
     if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
+    if (activeLoraOf(self) != null) return error.LoraUnsupportedInBatchedDecode;
 
     if (qwen4_state.ofConst(self).plans != null and plan_api.current().mode == .off) {
         for (ctxs, rope_offsets) |ctx, off| {
@@ -2663,6 +2677,7 @@ pub fn forwardMoeBatchedRows(
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (qwen4_state.ofConst(self).model == null) return error.BatchedRowsNeedQwen4State;
     if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
+    if (activeLoraOf(self) != null) return error.LoraUnsupportedInBatchedDecode;
 
     const qs = qwen4_state.of(self);
     const persist = qs.persistent_group_state_override orelse true;

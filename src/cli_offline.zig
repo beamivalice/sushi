@@ -31,6 +31,7 @@ pub fn runOfflinePrompt(
         .temperature = launch.temperature(),
         .stream_mode = launch.stream_mode,
         .max_tokens = launch.max_tokens,
+        .lora = launch.lora,
     };
     if (comptime split.call_scheduler_extern) {
         return scheduler_call.runOfflinePrompt(allocator, io, opts, config, tok, chat_config);

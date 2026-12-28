@@ -481,11 +481,11 @@ pub const LoopRuntime = struct {
 pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
     const l_one: c_int = 1;
     const l_dec: c_int = 2;
-    const l_pf: c_int = 36;
+    const l_pf: c_int = @intCast(loop_ops.joined_rows_cap + 4);
     const hc: c_int = 2;
     const d: c_int = 16;
     const r: c_int = 4;
-    var buf_x: [36 * 2 * 16]f32 = @splat(0.25);
+    var buf_x: [(loop_ops.joined_rows_cap + 4) * 2 * 16]f32 = @splat(0.25);
     var buf_g: [2 * 16]f32 = @splat(0.1);
     var buf_w: [16]f32 = @splat(0.0);
     var buf_ea: [4 * 2 * 2 * 16]f32 = @splat(0.05);

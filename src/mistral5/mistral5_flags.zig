@@ -3,6 +3,10 @@ const std = @import("std");
 const KVQuantConfig = @import("../kv_quant_config.zig").KVQuantConfig;
 const ModelConfig = @import("../model.zig").ModelConfig;
 const flags = @import("../arch/flags.zig");
+const arch_config = @import("../arch/config.zig");
+const lora_spec = @import("../lora_spec.zig");
+const cooler_side = @import("../cooler_side.zig");
+const m5_lora = @import("mistral5_lora.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
 // The combined CLI already registers this switch through Qwen.
@@ -25,6 +29,7 @@ fn setMtpHeadKvQuant(_: []const u8) bool {
 
 pub const think_rank = 1;
 pub const think_help = "Mistral 5 low|high|max (default high);\n";
+pub const supports_lora = true;
 pub const max_verify_drafts: u32 = @import("mistral5_types.zig").mtp_depth;
 pub const kv_quant_choices = [_][]const u8{"8"};
 
@@ -42,6 +47,78 @@ pub fn mtpDepthCap(config: *const ModelConfig) ?flags.MtpDepthCap {
     const head = c.mtp orelse return null;
     if (head.n_layers == 0 or head.depth == 0) return null;
     return .{ .max_depth = max_verify_drafts, .label = "Mistral 5's MTP head" };
+}
+
+/// Formats the `[mistral5] lora:` boot log line when `--lora <dir>` is active on Mistral 5.
+pub fn loraBootLine(config: *const ModelConfig, active_blocks: u32, active_pairs: u32, buf: []u8) ?[]const u8 {
+    if (!arch_config.isOf(config, "mistral5") or !config.lora.billedActive()) return null;
+    const w_name: []const u8 = switch (config.lora.w_dtype_tag) {
+        1 => "bf16",
+        2 => "f16",
+        3 => "f32",
+        else => "f32",
+    };
+    const r_name: []const u8 = if (config.lora.round_tag == 1) "trainer" else "sushi";
+    return std.fmt.bufPrint(
+        buf,
+        "[mistral5] lora: rank={d} scale={d:.3} dtype={s} round={s} blocks={d} pairs={d} ({d} KiB)",
+        .{
+            config.lora.rank,
+            config.lora.scale,
+            w_name,
+            r_name,
+            active_blocks,
+            active_pairs,
+            (config.lora.resident_bytes + 1023) / 1024,
+        },
+    ) catch null;
+}
+
+/// Probes planned Mistral 5 `--lora <dir>` geometry, header-only resident weight bytes,
+/// and content digest before streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+pub fn probeLora(io: std.Io, config: *ModelConfig, model_dir: []const u8, enabled: bool) void {
+    _ = model_dir;
+    if (config.lora.active or !enabled or !config.lora.spec.isRequested()) return;
+    const dir = config.lora.spec.dir orelse return;
+    const gpa = std.heap.c_allocator;
+    const pr = m5_lora.probeHeader(gpa, io, config, dir) catch |err| {
+        config.lora.probe_err = @errorName(err);
+        return;
+    };
+    config.lora.probe_err = null;
+    config.lora.planned_active = true;
+    config.lora.probed = true;
+    config.lora.rank = pr.rank;
+    config.lora.scale = pr.scale;
+    config.lora.resident_bytes = pr.resident_bytes;
+    config.lora.digest = pr.digest;
+    config.lora.w_dtype_tag = pr.w_dtype.tag();
+    config.lora.round_tag = pr.round.roundTag();
+}
+
+/// Launch-flag refusals specific to Mistral 5 (`--lora` + `--tp`, `--lora` + `--loop`, failed `--lora` header probe).
+pub fn refusal(config: *const ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
+    if (lora_spec.comboRefusal(use.lora, use.loop)) |why| return why;
+    if (use.lora.isRequested() and use.loop.isRequested()) return "--lora cannot be combined with --loop";
+    if (use.lora.isRequested()) {
+        const tp_rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch null;
+        const tp_active = (config.tp.size orelse 1) > 1 or config.tp.coord != null or config.tp.ibv_devices != null or
+            (if (tp_rs) |rs| rs.size > 1 else true);
+        if (tp_active) {
+            return "--lora is single-rank only (incompatible with --tp)";
+        }
+        if (cooler_side.formatGap(config) != null) {
+            return "--lora requires Sushi Cooler on mistral5; drop --lora";
+        }
+        if (config.lora.probe_err) |ename| {
+            return std.fmt.bufPrint(
+                &flags.refusal_bufs_tls.get().lora,
+                "cannot load --lora '{s}': {s}",
+                .{ use.lora.dir orelse "", ename },
+            ) catch "cannot load --lora adapter: header validation failed";
+        }
+    }
+    return null;
 }
 
 test "mistral5 flags admit only the engine kv8 setting" {

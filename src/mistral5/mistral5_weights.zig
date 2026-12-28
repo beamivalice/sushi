@@ -21,11 +21,23 @@ pub const Pair1Meta = struct {
     }
 };
 
+pub const LoraGpu = struct {
+    a_t: Arr = api.none,
+    b: Arr = api.none,
+    scale: f32 = 0.0,
+    round: @import("../tensor/loop_ops.zig").Round = .sushi,
+};
+
 pub const DenseLin = struct {
     weight: Arr,
     mode: enum { bf16, mxfp8, fast8, fast6_g1 } = .bf16,
     scales: Arr = api.none,
     k_offset: KGrainOffset = .zero,
+    lora: ?LoraGpu = null,
+
+    pub inline fn hasLora(self: DenseLin) bool {
+        return self.lora != null;
+    }
 };
 pub const WideConnW = struct { read_logit: Arr, write_logit: Arr, retention_logit: Arr };
 pub const GdpW = struct {
@@ -99,6 +111,7 @@ pub const ModelWeights = struct {
     blocks: []BlockW,
     mtp: ?MtpW = null,
     has_vision: bool,
+    lora_owned: []Arr = &.{},
 
     pub fn init(allocator: std.mem.Allocator, config: *const Config, weights: *const Weights, has_vision: bool) !ModelWeights {
         return initOpt(allocator, config, weights, has_vision, false);
@@ -114,6 +127,8 @@ pub const ModelWeights = struct {
     }
 
     pub fn deinit(self: *ModelWeights, allocator: std.mem.Allocator) void {
+        for (self.lora_owned) |arr| api.free(arr);
+        if (self.lora_owned.len > 0) allocator.free(self.lora_owned);
         allocator.free(self.blocks);
         self.* = undefined;
     }

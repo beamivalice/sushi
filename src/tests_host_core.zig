@@ -47,6 +47,8 @@ test {
     _ = @import("wired_pin.zig");
     _ = @import("fast_model.zig");
     _ = @import("loop_spec.zig");
+    _ = @import("lora_spec.zig");
+    _ = @import("lora_adapter.zig");
     _ = @import("loop_catalog.zig");
     _ = @import("loop_bundle.zig");
     _ = @import("cli_error.zig");

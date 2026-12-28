@@ -37,6 +37,12 @@ pub const BillEnv = struct {
         return out;
     }
 
+    pub fn withLora(self: BillEnv, lora: @import("../lora_spec.zig").LoraSpec) BillEnv {
+        var out = self;
+        out.flag_use.lora = lora;
+        return out;
+    }
+
     pub fn kvOffloadEligible(self: BillEnv, config: *const model.ModelConfig) bool {
         return self.kv_offload.mode != .off and arch_kv_offload.supported(config);
     }

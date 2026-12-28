@@ -143,7 +143,7 @@ pub fn pickDraftDevice(m: *Model, h: A) !DevicePick {
     const d: c_int = @intCast(m.config.dim);
     const n = try mlp.rows(h, d);
     if (n != 1) return error.TensorShape;
-    if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+    if (!o.hasLora() and supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
             const g1 = o.mode == .fast6_g1;
             const promoted = if (g1) try api.astype(h, .float32) else api.none;
@@ -282,7 +282,7 @@ pub fn pickDraftBatchDevice(m: *Model, h: A) !DevicePick {
     const n = try mlp.rows(h, d);
     if (n <= 0 or n > max_slots) return error.TensorShape;
     if (n == 1) return pickDraftDevice(m, h);
-    if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+    if (!o.hasLora() and supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
         if (try coarse(m, d, v)) |pair| {
             // Share one rotation. FAST6-G1 retains F32 for exact reranking; BF16 reranks the plain rows.
             const g1 = o.mode == .fast6_g1;

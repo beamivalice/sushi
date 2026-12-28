@@ -101,6 +101,7 @@ pub const Sigs = struct {
     pub const modelFast6GreedyHead = fn (*const ModelOpaque) bool;
     pub const modelGreedyHeadSupported = fn (*const ModelOpaque) bool;
     pub const modelGreedyVerifyEligible = fn (*const ModelOpaque, *const ForwardCtx, bool, usize) bool;
+    pub const modelLoraInfo = fn (*const ModelOpaque) types.LoraRuntimeInfo;
     pub const modelEnsureOffload = fn (*ModelOpaque, *Request) anyerror!void;
 
     // Model forward / verify / batch / warm
@@ -242,6 +243,9 @@ pub fn modelGreedyHeadSupported(m: *const ModelOpaque) bool {
 }
 pub fn modelGreedyVerifyEligible(m: *const ModelOpaque, ctx: *const ForwardCtx, masked: bool, n: usize) bool {
     return call("modelGreedyVerifyEligible", .{ m, ctx, masked, n });
+}
+pub fn modelLoraInfo(m: *const ModelOpaque) types.LoraRuntimeInfo {
+    return call("modelLoraInfo", .{m});
 }
 pub fn modelEnsureOffload(m: *ModelOpaque, r: *Request) anyerror!void {
     return call("modelEnsureOffload", .{ m, r });

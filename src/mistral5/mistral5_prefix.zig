@@ -1716,18 +1716,30 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         sp.worldSize()
     else
         1;
+    const lora_digest: ?u64 = if (config.lora.billedActive() and config.lora.digest != 0) config.lora.digest else null;
     const base = if (@import("../expert_plan_types.zig").shared().pick_tolerance > 0)
         null
     else
         try @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
-    if (tp_size <= 1) return base;
+    if (tp_size <= 1 and lora_digest == null) return base;
     defer if (base) |b| allocator.free(b);
-    if (base) |b| return try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ b, tp_size });
-    const ns = config.cacheLayoutNamespace() orelse "";
-    return if (ns.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}-tp{d}", .{ ns, tp_size })
-    else
-        try std.fmt.allocPrint(allocator, "tp{d}", .{tp_size});
+    var key = std.ArrayList(u8).empty;
+    errdefer key.deinit(allocator);
+    if (base) |b| {
+        try key.appendSlice(allocator, b);
+    } else {
+        const ns = config.cacheLayoutNamespace() orelse "";
+        if (ns.len > 0) try key.appendSlice(allocator, ns);
+    }
+    if (lora_digest) |ld| {
+        if (key.items.len > 0) try key.append(allocator, '-');
+        try key.print(allocator, "lora-v1-{x:0>16}", .{ld});
+    }
+    if (tp_size > 1) {
+        if (key.items.len > 0) try key.append(allocator, '-');
+        try key.print(allocator, "tp{d}", .{tp_size});
+    }
+    return try key.toOwnedSlice(allocator);
 }
 
 test "mistral5 prefix: defer_checkpoint_rows keeps prefill and EOS lean and donates DSA rows once at commit" {

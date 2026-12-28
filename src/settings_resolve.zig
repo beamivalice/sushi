@@ -133,6 +133,7 @@ pub const ResolveEnv = struct {
     prefill_chunk_max: ?u32 = null,
     prefill_chunk_min: ?u32 = null,
     loop_flag: loop_spec.LoopSpec = .{},
+    lora_flag: @import("lora_spec.zig").LoraSpec = .{},
     total_mem_bytes: ?u64 = null,
 
     pub fn fromProcess() ResolveEnv {
@@ -146,6 +147,7 @@ pub const ResolveEnv = struct {
             .prefill_chunk_max = shared().launch.prefill_chunk_max,
             .prefill_chunk_min = shared().launch.prefill_chunk_min,
             .loop_flag = server_state.shared().loop_flag,
+            .lora_flag = server_state.shared().lora_flag,
             .total_mem_bytes = status.getTotalMemBytes(),
         };
     }

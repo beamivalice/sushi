@@ -355,6 +355,59 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     try testing.expect(!r_small.fits);
     try testing.expect(r_small.refusal_reason != null);
     try testing.expect(r_small.min_budget_tenths != null);
+
+    // 5. Qwen4 --lora <dir>: valid adapter bills resident LoRA weight bytes; missing/invalid --lora fails closed (!fits).
+    var lora_sub = try tmp.dir.createDirPathOpen(io, "valid_lora", .{});
+    defer lora_sub.close(io);
+    const lora_hdr =
+        "{" ++
+        "\"blocks.0.mlp.gate.lora_a\":{\"dtype\":\"BF16\",\"shape\":[128,8],\"data_offsets\":[0,2048]}," ++
+        "\"blocks.0.mlp.gate.lora_b\":{\"dtype\":\"BF16\",\"shape\":[8,4],\"data_offsets\":[2048,2112]}" ++
+        "}";
+    try writeSyntheticSafetensors(a, io, lora_sub, "adapter.safetensors", lora_hdr, 2112);
+    const sf_raw = try lora_sub.readFileAlloc(io, "adapter.safetensors", a, .limited(64 * 1024));
+    defer a.free(sf_raw);
+    var sf_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(sf_raw, &sf_digest, .{});
+    const sf_hex = std.fmt.bytesToHex(sf_digest, .lower);
+    const lora_cfg_json = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"sushi-qwen4-lora-v1\",\"rank\":8,\"scale\":2.0,\"weight_dtype\":\"bfloat16\",\"adapter_sha256\":\"{s}\"}}",
+        .{&sf_hex},
+    );
+    defer a.free(lora_cfg_json);
+    try lora_sub.writeFile(io, .{ .sub_path = "adapter_config.json", .data = lora_cfg_json });
+    const lora_dir_path = try std.fmt.allocPrint(a, "{s}/valid_lora", .{dir_path});
+    defer a.free(lora_dir_path);
+
+    var r_stock = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false }, m_ultra);
+    defer r_stock.deinit(a);
+    try testing.expect(r_stock.fits);
+
+    var r_lora = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .lora = .{ .dir = lora_dir_path },
+    }, m_ultra);
+    defer r_lora.deinit(a);
+    try testing.expect(r_lora.fits);
+    try testing.expectEqual(r_stock.weights_extra_bytes + 2112, r_lora.weights_extra_bytes);
+    try testing.expectEqual(r_stock.weights_resident_total_bytes + 2112, r_lora.weights_resident_total_bytes);
+    try testing.expect(r_lora.wide_arena_bytes >= r_stock.wide_arena_bytes);
+    try testing.expect(r_lora.model_bill_bytes >= r_stock.model_bill_bytes + 2112);
+    try testing.expect(r_lora.total_need_bytes >= r_stock.total_need_bytes + 2112);
+
+    const missing_lora_path = try std.fmt.allocPrint(a, "{s}/missing_lora", .{dir_path});
+    defer a.free(missing_lora_path);
+    var r_bad_lora = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .vision_flag = false,
+        .lora = .{ .dir = missing_lora_path },
+    }, m_ultra);
+    defer r_bad_lora.deinit(a);
+    try testing.expect(!r_bad_lora.fits);
+    try testing.expect(r_bad_lora.refusal_reason != null);
+    try testing.expect(std.mem.indexOf(u8, r_bad_lora.refusal_reason.?, "cannot load --lora") != null);
 }
 
 test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tables, bills MTP and vision, and streams on explicit budget" {

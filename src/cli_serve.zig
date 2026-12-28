@@ -415,7 +415,13 @@ pub fn prepareServeEnv(
         launch.serve_mode = true;
         repl_after_serve.* = false;
     }
+    if (launch.lora.isRequested() and launch.model_dir.len == 0) {
+        log.err("--lora requires --model <path> or sushi run <model>\n", .{});
+        return error.RefusalLogged;
+    }
     runtime_state.shared().loop_flag = launch.loop;
+    runtime_state.shared().lora_flag = launch.lora;
+    runtime_state.shared().setLoraModelDir(if (launch.lora.isRequested()) launch.model_dir else "");
     effort_mod.shared().think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
     if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
@@ -508,6 +514,9 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     // from the log without having to scroll through the whole launch line in
     // the parent's process listing.
     log.info("[args] model: {s}\n", .{launch.model_dir});
+    if (launch.lora.dir) |lora_dir| {
+        log.info("[args] lora: {s}\n", .{lora_dir});
+    }
     if (launch.alias_flag) |alias| {
         log.info("[args] alias: {s}\n", .{alias});
     }
@@ -581,9 +590,12 @@ pub fn loadPrimaryCpuState(
         .ibv_devices = launch.ibv_devices_flag,
     };
     runtime_state.shared().loop_flag = launch.loop;
+    runtime_state.shared().lora_flag = launch.lora;
+    runtime_state.shared().setLoraModelDir(if (launch.lora.isRequested()) model_dir else "");
     const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
     load_settings.applyWithKv(config, model_override, launch.kv_quant_flag);
     load_settings.stampLoopAvailability(io, config, model_dir);
+    load_settings.stampLoraAvailability(io, config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.shared().think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;

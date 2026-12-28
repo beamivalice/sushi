@@ -197,6 +197,20 @@ pub const fns = struct {
         out_weights: *Weights,
         out_xfm: *Trunk,
     ) anyerror!void {
+        {
+            const st = runtime_state.shared();
+            const saved_lora = st.lora_flag;
+            var saved_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const saved_dir_len = st.lora_model_dir_len;
+            @memcpy(saved_dir_buf[0..saved_dir_len], st.loraModelDir());
+            defer {
+                st.lora_flag = saved_lora;
+                st.setLoraModelDir(saved_dir_buf[0..saved_dir_len]);
+            }
+            st.lora_flag = opts.lora;
+            st.setLoraModelDir(if (opts.lora.isRequested()) opts.model_dir else "");
+            load_settings.stampLoraAvailability(io, config, opts.model_dir);
+        }
         var launch_buf: [384]u8 = undefined;
         if (load_settings.launchRefusalFor(&launch_buf, config, opts.kv_quant_flag, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
             log.err("{s}\n", .{r.line});
@@ -392,13 +406,25 @@ pub const fns = struct {
     }
     pub fn kld_prepareConfig(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, opts: *const kld_abi.Options) anyerror!bool {
         {
-            const saved_loop_flag = runtime_state.shared().loop_flag;
-            defer runtime_state.shared().loop_flag = saved_loop_flag;
-            runtime_state.shared().loop_flag = opts.loop;
+            const st = runtime_state.shared();
+            const saved_loop_flag = st.loop_flag;
+            const saved_lora_flag = st.lora_flag;
+            var saved_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const saved_dir_len = st.lora_model_dir_len;
+            @memcpy(saved_dir_buf[0..saved_dir_len], st.loraModelDir());
+            defer {
+                st.loop_flag = saved_loop_flag;
+                st.lora_flag = saved_lora_flag;
+                st.setLoraModelDir(saved_dir_buf[0..saved_dir_len]);
+            }
+            st.loop_flag = opts.loop;
+            st.lora_flag = opts.lora;
+            st.setLoraModelDir(if (opts.lora.isRequested()) opts.model_dir else "");
             load_settings.applyKldSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir), opts);
+            if (opts.test_skip_warm) config.test_skip_warm = true;
+            load_settings.stampLoopAvailability(io, config, opts.model_dir);
+            load_settings.stampLoraAvailability(io, config, opts.model_dir);
         }
-        if (opts.test_skip_warm) config.test_skip_warm = true;
-        load_settings.stampLoopAvailability(io, config, opts.model_dir);
         var launch_buf: [384]u8 = undefined;
         if (load_settings.launchRefusalFor(&launch_buf, config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
             log.err("{s}\n", .{r.line});

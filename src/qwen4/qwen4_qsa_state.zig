@@ -1516,7 +1516,7 @@ fn stashPendingBlob(dst: *SSMCacheEntry, blob: *mlx.mlx_array) void {
     blob.* = .{ .ctx = null };
 }
 
-fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) void {
+pub fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) void {
     // 0. PLE layer in the loop core: `aux_state` is the PLE dilated-conv window (left where
     //    `ssmRestoreWith` put it) and `qsa_pooled` is the flat extra-pass GDN blob. Stash the blob
     //    for `unpackPendingLoopExtra` so it never reads as a QSA pooled bank.
@@ -1664,15 +1664,15 @@ fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.
     }
 }
 
-fn captureQsaAuxHistory(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn captureQsaAuxHistory(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     return qsaLeftoverAt(src.aux_state, qsaHistoryRows(src), @intCast(pos), src.qsa_ratio, s);
 }
 
-fn rollbackQsaAuxResult(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) @import("../err_name.zig").Result(void) {
+pub fn rollbackQsaAuxResult(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) @import("../err_name.zig").Result(void) {
     return .from(rollbackQsaAux(entry, accepted, verify_len, s));
 }
 
-fn captureQsaAuxHistoryResult(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) @import("../err_name.zig").Result(mlx.mlx_array) {
+pub fn captureQsaAuxHistoryResult(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) @import("../err_name.zig").Result(mlx.mlx_array) {
     return .from(captureQsaAuxHistory(src, pos, s));
 }
 

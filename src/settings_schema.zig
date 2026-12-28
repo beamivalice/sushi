@@ -721,6 +721,7 @@ pub const BillFlagState = struct {
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     loop: loop_spec.LoopSpec = .{},
+    lora: @import("lora_spec.zig").LoraSpec = .{},
     kv_offload_mode: kv_offload_types.Mode = .off,
     kv_offload_dir: ?[]const u8 = null,
     plan_envelope_path: ?[]const u8 = null,
@@ -783,6 +784,11 @@ fn setKvOffloadMode(s: *BillFlagState, v: []const u8) bool {
 fn setKvOffloadDir(s: *BillFlagState, v: []const u8) bool {
     if (!isValidKvOffloadDirCli(v)) return false;
     s.kv_offload_dir = v;
+    return true;
+}
+
+fn setLoraDir(s: *BillFlagState, v: []const u8) bool {
+    s.lora.dir = @import("lora_spec.zig").parseDir(v) orelse return false;
     return true;
 }
 
@@ -981,6 +987,15 @@ pub const memory_bill_flags = [_]BillFlagSpec{
         .help_synopsis = "--kv-offload-dir <dir>",
         .help_desc = "[Experimental] Directory for offloaded live .kvp pages",
         .apply = setKvOffloadDir,
+    },
+    .{
+        .name = "--lora",
+        .takes_value = true,
+        .missing_detail = "expected LoRA adapter directory",
+        .bad_detail = "expected non-empty LoRA adapter directory",
+        .help_synopsis = "--lora <dir>",
+        .help_desc = "Load non-recurrent LoRA adapter directory",
+        .apply = setLoraDir,
     },
     .{
         .name = "--mtp-head-kv-quant",

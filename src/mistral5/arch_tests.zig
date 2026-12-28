@@ -32,6 +32,7 @@ pub const tests = .{
 pub const host_tests = .{
     @import("mistral5_batch_test.zig"),
     @import("mistral5_load.zig"),
+    @import("mistral5_lora.zig"),
     @import("mistral5_pack_load_test.zig"),
     @import("mistral5_config.zig"),
     @import("mistral5_chat.zig"),

@@ -76,6 +76,7 @@ pub const Options = struct {
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
     loop: loop_spec.LoopSpec = .{},
+    lora: @import("lora_spec.zig").LoraSpec = .{},
     kv_offload_mode: kv_offload_types.Mode = .off,
     kv_offload_dir: ?[]const u8 = null,
     /// Optional synthetic free-bytes override for deterministic unit tests (null = probe host volume).
@@ -218,6 +219,9 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     if (flags.prefill_chunk_min != null and flags.prefill_chunk_max != null and flags.prefill_chunk_min.? > flags.prefill_chunk_max.?) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--prefill-chunk-min / --prefill-chunk-max", .detail = "--prefill-chunk-min cannot exceed --prefill-chunk-max" } };
     }
+    if (@import("lora_spec.zig").comboRefusal(flags.lora, flags.loop)) |why| {
+        return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--lora / --loop", .detail = why } };
+    }
     opts.ctx_size = flags.ctx_size;
     opts.memory_budget_tenths = flags.memory_budget_tenths;
     opts.weight_budget_tenths = flags.weight_budget_tenths;
@@ -237,6 +241,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     opts.wired_margin_bytes = flags.wired_margin_bytes;
     opts.drop_expert = flags.drop_expert;
     opts.loop = flags.loop;
+    opts.lora = flags.lora;
     opts.kv_offload_mode = flags.kv_offload_mode;
     opts.kv_offload_dir = flags.kv_offload_dir;
     opts.plan_envelope_path = flags.plan_envelope_path;
@@ -629,6 +634,7 @@ fn resolveEnvFor(opts: Options, machine: MachineProfile) settings_resolve.Resolv
         .prefill_chunk_max = opts.prefill_chunk_max,
         .prefill_chunk_min = opts.prefill_chunk_min,
         .loop_flag = opts.loop,
+        .lora_flag = opts.lora,
         .total_mem_bytes = if (machine.total_ram_bytes > 0) machine.total_ram_bytes else null,
     };
 }
@@ -1360,7 +1366,7 @@ pub fn compute(
     const bill_env = arch_memory_bill.BillEnv.fromOptions(opts.arch, opts.kv_quant_flag, opts.mtp_head_kv_quant, opts.drop_expert != 0, opts.loop).withKvOffload(.{
         .mode = opts.kv_offload_mode,
         .dir = opts.kv_offload_dir,
-    });
+    }).withLora(opts.lora);
     const resolve_env = resolveEnvFor(opts, machine);
     var billing_env = billingEnvFor(opts, machine, resolve_env);
     if (machine.total_ram_bytes > 0) config.host_total_mem_bytes = machine.total_ram_bytes;
@@ -1393,7 +1399,7 @@ pub fn compute(
     settings_resolve.resolveLoopWith(&config, arch_flags.supportsLoop(&config), resolve_env);
     load_settings.stampLoopAvailability(io, &config, abs_dir);
 
-    // Resolve MTP / drafter, machine ceiling, budget, vision, and KV quant toggles.
+    // Resolve MTP / drafter before probing `--lora` so `--no-mtp` skips MTP LoRA billing accurately.
     const mtp_choice = model_settings.MtpChoice.resolve(opts.mtp_flag, null, model_settings.default_mtp);
     const has_mtp_tensors = arch_memory_bill.hasMtpTensors(&config, &catalog);
     const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
@@ -1401,7 +1407,9 @@ pub fn compute(
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
     if (!mtp_on) {
         billing_env.mtp_flag = false;
+        config.overrides.mtp = false;
     }
+    load_settings.stampLoraAvailabilityWith(io, &config, abs_dir, resolve_env.lora_flag, "", resolve_env.loop_flag.anyFlagGiven());
 
     const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)

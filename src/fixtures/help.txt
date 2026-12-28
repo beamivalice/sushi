@@ -232,6 +232,9 @@ Options:
                       0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
                       decode step when passes 1 and 2 already agree (e.g. 0.999
                       strictest, 0.98 balanced, 0.95 faster).
+  --lora <dir>        Supported Cooler models only: load a non-recurrent LoRA
+                      adapter directory (adapter_config.json + adapter.safetensors).
+                      Cannot be combined with --loop.
   --qwen-gdn <32|16>  Qwen only: bits of the GatedDeltaNet recurrent state
                       between tokens (default 32 = f32; the decay gate
                       is f32 either way). 16 (bf16) halves the state in

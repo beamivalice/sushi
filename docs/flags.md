@@ -119,6 +119,14 @@ Supported on Sushi Cooler for loop-capable architectures (`supports_loop`: DeepS
 | `--loopcd-ref <prev\|first>` | `prev` | LoopCD-Hidden reference pass: `prev` (`T - 2`) or `first` (`0`). Requires `--loop`. Pins `<model>.loop_cd_ref`. | keep |
 | `--loop-exit-cos <c>` | `1` (`0.95..1`, `<= 3` decimals) | Token-level adaptive early-exit cosine threshold (`1` = off) on `supports_loop_exit` architectures (DeepSeek-V4.1 on Cooler at depth `>= 3`). Outranks `SUSHI_LOOP_EXIT_COS` and pins `<model>.loop_exit_cos`. | keep |
 
+## LoRA adapters
+
+Runtime non-recurrent (`T=1`) LoRA serving on Sushi Cooler (`supports_lora`: Qwen4 and Mistral 5); refused with `--loop*` flags and on unsupported architectures (`src/lora_spec.zig`, `src/lora_adapter.zig`, `src/lora_rt.zig`).
+
+| Flag | Default / range | Effect & settings twin | Status |
+|---|---|---|---|
+| `--lora <dir>` | off | Load a LoRA adapter directory (`adapter_config.json` + `adapter.safetensors`, `adapters.safetensors`, or PEFT `adapter_model.safetensors`). Isolates prefix-cache and static-bill plan keys by adapter digest. | keep |
+
 ## Tensor parallelism & adaptive serving
 
 | Flag | Default / range | Effect | Status |
@@ -221,7 +229,7 @@ Pair-major in-place rewrite and pack-revision stamping (zero downloads; [pack-fo
 
 Offline dry-load memory breakdown from `config.json`, safetensors headers, and optional cached `.plan.bin` without waking the GPU (`src/memory_bill.zig`, `src/settings_schema.zig`; exits `0` on fit, `1` on refusal; tested by [test_memory_bill.sh](../tests/test_memory_bill.sh)).
 
-- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-dynamic` / `--no-vision-dynamic`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`.
+- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-dynamic` / `--no-vision-dynamic`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--lora <dir>`, `--qwen-gdn`.
 - **`--plan-envelope <path>`:** read a specific checksum-verified `.plan.bin` D97 arena envelope instead of auto-discovering from the pipeline cache.
 - **`--json`:** emit machine-readable JSON instead of the text breakdown.
 
@@ -244,7 +252,7 @@ Teacher fixture capture and KLD/top-1/NLL comparison (`src/kld.zig`; see [qualit
 | `--think` / `--no-think` | off | Score with thinking on or off (passed to both chat template and `ForwardCtx.enable_thinking`). |
 | `--no-logits` | off | `capture` only: omit `logits.f32` while recording NLL, PPL, entropy, and tokens. |
 | `--ctx-size`, `--kv-quant`, `--qwen-gdn`, `--drop-expert`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch`, `--expert-pick-tolerance`, `--expert-cache-bias`, `--wired`, `--wired-margin-gib`, `--mtp` / `--no-mtp` | serve equivalents (`--kv-quant` defaults dense BF16; `--no-mtp` default) | Mirror serve flags; lossy flags (`--drop-expert`, `--expert-pick-tolerance`, `--expert-cache-bias`) are refused on `capture`. |
-| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
+| `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--lora <dir>`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
 | `--loop-sweep <spec>` | none (repeatable) | Load once and evaluate comma-separated loop arms (or `@<file>`) in-place (`stock` or `[label:]d=<1..8>[:w=<0..4>][:ref=<first\|prev>][:exit=<0.95..1>][:think=<0\|1>]`). Mutually exclusive with `--layer-major`, `--no-loop`, and individual `--loop-depth`/`--loopcd-*`/`--loop-exit-cos`. |
 | `--layer-major` | off | Native GLM BF16 teacher or streamed/resident calibration capture (`--tokens 1`, resumable). |
 | `--batch-windows <n>`, `--imatrix-windows <n>`, `--pause-file <path>`, `--no-head-rows` | auto (`<= 32`), all, none, off | Layer-major capture controls (refused without `--layer-major`; `--no-head-rows` refused on `compare`). |

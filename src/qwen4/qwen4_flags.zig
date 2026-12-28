@@ -6,7 +6,9 @@ const flags = @import("../arch/flags.zig");
 const cooler_side = @import("../cooler_side.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const trunk = @import("../trunk.zig");
+const lora_spec = @import("../lora_spec.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 
 pub const cacheGeometry = @import("qwen4_exp.zig").cacheGeometry;
 
@@ -16,6 +18,7 @@ pub fn engramKind(config: *const model.ModelConfig) flags.EngramKind {
 
 /// Flash-Next (`qwen4_exp`) accepts `--loop*` launch flags via the arch-flags capability seam.
 pub const supports_loop = true;
+pub const supports_lora = true;
 pub const default_loop_depth: u32 = qwen4_loop.default_depth;
 pub const default_loop_cd_omega: f32 = qwen4_loop.default_cd_omega;
 
@@ -192,11 +195,78 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     };
 }
 
-/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler,
-/// and `--kv-offload on` with unsupported `sym_i8` KV8).
+/// Formats the `[qwen4] lora:` boot log line when `--lora <dir>` is active on Qwen4.
+pub fn loraBootLine(config: *const model.ModelConfig, active_layers: u32, active_pairs: u32, buf: []u8) ?[]const u8 {
+    if (!arch_config.isOf(config, "qwen4") or !config.lora.billedActive()) return null;
+    const w_name: []const u8 = switch (config.lora.w_dtype_tag) {
+        1 => "bf16",
+        2 => "f16",
+        3 => "f32",
+        else => "f32",
+    };
+    const r_name: []const u8 = if (config.lora.round_tag == 1) "trainer" else "sushi";
+    return std.fmt.bufPrint(
+        buf,
+        "[qwen4] lora: rank={d} scale={d:.3} dtype={s} round={s} layers={d} pairs={d} ({d} KiB)",
+        .{
+            config.lora.rank,
+            config.lora.scale,
+            w_name,
+            r_name,
+            active_layers,
+            active_pairs,
+            (config.lora.resident_bytes + 1023) / 1024,
+        },
+    ) catch null;
+}
+
+/// Probes planned Qwen4 regular LoRA (`--lora <dir>`) geometry, header-only resident weight bytes,
+/// and content digest before streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+pub fn probeLora(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    _ = model_dir;
+    if (config.lora.active or !enabled or !config.lora.spec.isRequested()) return;
+    const dir = config.lora.spec.dir orelse return;
+    const gpa = std.heap.c_allocator;
+    const pr = qwen4_attn.probeLoraHeader(gpa, io, config, dir) catch |err| {
+        config.lora.probe_err = @errorName(err);
+        return;
+    };
+    config.lora.probe_err = null;
+    config.lora.planned_active = true;
+    config.lora.probed = true;
+    config.lora.rank = pr.rank;
+    config.lora.scale = pr.scale;
+    config.lora.resident_bytes = pr.resident_bytes;
+    config.lora.digest = pr.digest;
+    config.lora.w_dtype_tag = pr.w_dtype_tag;
+    config.lora.round_tag = pr.round_tag;
+}
+
+/// Launch-flag refusals specific to Flash-Next (invalid `--loop*` / `--lora` combos, `--loop` / `--lora` off Sushi Cooler,
+/// failed `--lora` header probe, and `--kv-offload on` with unsupported `sym_i8` KV8).
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if ((config.kv_offload_active or use.kv_offload) and use.kv_quant_config.scheme == .sym_i8)
         return "--kv-offload does not yet support sym_i8 KV8 on qwen4; pass --kv-quant 4|6|off or drop --kv-offload";
+    if (lora_spec.comboRefusal(use.lora, use.loop)) |why| return why;
+    if (use.lora.isRequested() and use.loop.isRequested()) return "--lora cannot be combined with --loop";
+    if (use.lora.isRequested()) {
+        const tp_rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch null;
+        const tp_active = (config.tp.size orelse 1) > 1 or config.tp.coord != null or config.tp.ibv_devices != null or
+            (if (tp_rs) |rs| rs.size > 1 else true);
+        if (tp_active) {
+            return "--lora is single-rank only (incompatible with --tp)";
+        }
+        if (cooler_side.formatGap(config) != null) {
+            return "--lora requires Sushi Cooler on qwen4 (STQ/EXL3 packs and the BF16 checkpoint only); drop --lora";
+        }
+        if (config.lora.probe_err) |ename| {
+            return std.fmt.bufPrint(
+                &flags.refusal_bufs_tls.get().lora,
+                "cannot load --lora '{s}': {s}",
+                .{ use.lora.dir orelse "", ename },
+            ) catch "cannot load --lora adapter: header validation failed";
+        }
+    }
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
     if (use.loop.isRequested()) {
         if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";

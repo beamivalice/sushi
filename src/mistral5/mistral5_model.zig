@@ -1074,6 +1074,7 @@ pub const Model = struct {
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
+    lora_info: types.LoraRuntimeInfo = .{},
     macro_base_step: usize = 0,
     macro_logged: bool = false,
     sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
@@ -1134,9 +1135,11 @@ pub const Model = struct {
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         const shard = try types.ShardInfo.fromModelConfig(cfg);
-        var c_full = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
+        const c_full_orig = config.Config.of(cfg) orelse return error.Mistral5ConfigMissing;
+        var c_full = c_full_orig;
         if (!cfg.stream_mtp_head or shard.isFollower()) c_full.mtp = null;
         const c = shard.localConfig(c_full);
+        if (cfg.lora.spec.isRequested() and shard.isActive()) return error.LoraUnsupportedTarget;
         if (shard.isActive()) {
             tp.setPlannedSize(shard.size);
             @import("../log.zig").info("[mistral5] tensor parallel: planned rank {d}/{d} (q_heads={d}, gdp_heads={d}, hidden={d}, shared={d}, experts=[{d}..{d}))\n", .{
@@ -1162,6 +1165,10 @@ pub const Model = struct {
         try remaining.map.ensureTotalCapacity(@intCast(vision_keys.items.len));
         var bound = try schema.ModelWeights.initWithShard(a, &c_full, w, cfg.has_vision and !shard.isFollower(), streaming, shard);
         errdefer bound.deinit(a);
+        const lora_info: types.LoraRuntimeInfo = if (cfg.lora.spec.isRequested())
+            try @import("mistral5_lora_rt.zig").loadAndBind(a, std.Io.Threaded.global_single_threaded.io(), cfg, &c_full_orig, &bound, s)
+        else
+            .{};
         const expert_stream: ?*stream_mod.StreamEngine = if (streaming) blk: {
             const dir = cfg.expert_source_dir orelse return error.MissingExpertSourceDir;
             const slots = if (cfg.expert_cache_slots > 0) cfg.expert_cache_slots else 2;
@@ -1253,6 +1260,7 @@ pub const Model = struct {
             .kv_offload = kv_off,
             .s = s,
             .greedy_head = if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| @import("../io_util.zig").diagEnvValueOn(v) else true,
+            .lora_info = lora_info,
             .mtp_enabled = c.mtp != null,
             .own = .{
                 .spec = state.Spec.fromConfig(&c),
@@ -1305,15 +1313,18 @@ pub const Model = struct {
         const mlp = @import("mistral5_mlp.zig");
         const t = try mlp.rows(x, @intCast(self.config.dim));
         const o = self.weights.output;
-        if (o.mode == .fast6_g1) return @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
-        if (o.mode == .fast8) return @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
-        const vocab: c_int = @intCast(self.config.vocab_size);
-        if (mlp.rowsShapeAny(x, o.weight)) return headRows(x, o.weight, t);
-        var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
-        try cfg.addOutput(&.{ t, vocab }, .float32);
-        try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
-        try cfg.addTemplate("V", .{ .int = vocab });
-        return api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
+        const raw = blk: {
+            if (o.mode == .fast6_g1) break :blk try @import("../fast6_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
+            if (o.mode == .fast8) break :blk try @import("../fast8_dense.zig").linearF32Out(self.s, x, o.weight, o.scales);
+            const vocab: c_int = @intCast(self.config.vocab_size);
+            if (mlp.rowsShapeAny(x, o.weight)) break :blk try headRows(x, o.weight, t);
+            var cfg: api.KernelConfig = .{ .grid = .{ 32 * vocab, t, 1 }, .group = .{ 32, 1, 1 } };
+            try cfg.addOutput(&.{ t, vocab }, .float32);
+            try cfg.addTemplate("D", .{ .int = @intCast(self.config.dim) });
+            try cfg.addTemplate("V", .{ .int = vocab });
+            break :blk try api.launch1(try mlp.kernel(@import("metallib.zig").head), &.{ x, o.weight }, &cfg);
+        };
+        return fwd.applyLoraConsumeBase(self.s, raw, x, o.lora, .float32);
     }
 
     /// `x [T, D]` against the BF16 head as FP32 logits, up to `rows_max` rows a launch.
@@ -1478,6 +1489,7 @@ pub const Model = struct {
     }
 
     pub fn verifyPlainGreedy(self: *Model, r: *Request, id: u32, suppress: ?Arr) !Arr {
+        if (!self.greedyHeadSupported()) return error.GreedyHeadUnsupported;
         if (r.verify != null) return error.Mistral5VerifyOpen;
         const keep = r.plain_keep_hidden;
         r.plain_keep_hidden = false;
@@ -1488,6 +1500,7 @@ pub const Model = struct {
     }
 
     pub fn forwardVerifyGreedy(self: *Model, r: *Request, ids: []const u32, suppress: ?Arr) !Arr {
+        if (!self.greedyHeadSupported()) return error.GreedyHeadUnsupported;
         return self.forwardChunk(r, ids, null, .greedy_rows, 0, suppress);
     }
 
@@ -1574,6 +1587,7 @@ pub const Model = struct {
     /// (verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`);
     /// `fast8` stays restricted to 262144 so 131072-vocab MXFP4 remains bit-exact on its W8A8 head.
     pub fn greedyHeadSupported(self: *const Model) bool {
+        if (self.weights.output.hasLora()) return false;
         const mode = self.weights.output.mode;
         return self.greedy_head and switch (mode) {
             .fast6_g1 => self.config.vocab_size == 131072 or self.config.vocab_size == 262144,

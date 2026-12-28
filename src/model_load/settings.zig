@@ -278,6 +278,7 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
         .mtp_min_depth = if (depth_bounds.shared().active.min > 1) depth_bounds.shared().active.min else 0,
         .mtp_max_depth = depth_bounds.shared().active.max,
         .loop = server_state.shared().loop_flag,
+        .lora = config.lora.spec,
     })) |why| return .{ .err = error.LaunchFlagUnsupported, .line = why };
     switch (bills_ledger.prefillChunkBounds(buf, config)) {
         .refused => |line| return .{ .err = if (settings_resolve.chunkBounds(config).refused.fromFile()) error.PrefillChunkSettingRefused else error.LaunchFlagUnsupported, .line = line },
@@ -316,6 +317,87 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.exit_cos = loop_spec.default_exit_cos;
         arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
     }
+}
+
+/// True iff `a` and `b` name the same model directory (by canonical `realPath` resolution when both exist on disk,
+/// avoiding cross-volume APFS per-volume inode collisions, and falling back to trailing-slash-trimmed lexical
+/// equality for synthetic/virtual paths in unit tests).
+pub fn sameModelDir(io: std.Io, a: []const u8, b: []const u8) bool {
+    const ta = std.mem.trimEnd(u8, a, "/");
+    const tb = std.mem.trimEnd(u8, b, "/");
+    if (ta.len == 0 or tb.len == 0) return false;
+    if (std.mem.eql(u8, ta, tb)) return true;
+    const cwd = std.Io.Dir.cwd();
+    var da = cwd.openDir(io, ta, .{}) catch return false;
+    defer da.close(io);
+    var db = cwd.openDir(io, tb, .{}) catch return false;
+    defer db.close(io);
+    var ba: [std.fs.max_path_bytes]u8 = undefined;
+    var bb: [std.fs.max_path_bytes]u8 = undefined;
+    const na = da.realPath(io, &ba) catch return false;
+    const nb = db.realPath(io, &bb) catch return false;
+    return std.mem.eql(u8, ba[0..na], bb[0..nb]);
+}
+
+/// Binds `--lora <dir>` onto `config.lora.spec` iff `lora_flag` is requested and applies to `model_dir`
+/// (`lora_model_dir.len == 0` or `sameModelDir(io, model_dir, lora_model_dir)`). Secondary discovered
+/// models in a multi-model registry keep `config.lora = .{}` so they load stock without failing `launchRefusal`.
+/// When `--lora` binds and no CLI `--loop*` flag was supplied (`!loop_flag_given`), clears any `model-settings.json`
+/// `"loop": true` override on `config.loop` so explicit CLI `--lora` takes precedence cleanly.
+pub fn bindLoraForModelWith(
+    io: std.Io,
+    config: *ModelConfig,
+    model_dir: []const u8,
+    lora_flag: @import("../lora_spec.zig").LoraSpec,
+    lora_model_dir: []const u8,
+    loop_flag_any_given: bool,
+) void {
+    const applies = lora_flag.isRequested() and
+        (lora_model_dir.len == 0 or sameModelDir(io, model_dir, lora_model_dir));
+    if (applies) {
+        config.lora.spec = lora_flag;
+        if (!loop_flag_any_given and !config.loop.active) {
+            config.loop = .{ .baked_available = config.loop.baked_available };
+        }
+    } else if (!config.lora.active) {
+        config.lora = .{};
+    }
+}
+
+pub fn bindLoraForModel(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
+    const st = server_state.shared();
+    bindLoraForModelWith(io, config, model_dir, st.lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
+}
+
+/// Binds `--lora` for `model_dir` and probes its manifest/safetensors headers (`arch_flags.probeLora`)
+/// ONLY when `arch_flags.supportsLora(config)` is true. Non-LoRA arches and non-Cooler packs never touch disk.
+pub fn stampLoraAvailabilityWith(
+    io: std.Io,
+    config: *ModelConfig,
+    model_dir: []const u8,
+    lora_flag: @import("../lora_spec.zig").LoraSpec,
+    lora_model_dir: []const u8,
+    loop_flag_any_given: bool,
+) void {
+    bindLoraForModelWith(io, config, model_dir, lora_flag, lora_model_dir, loop_flag_any_given);
+    const supported = arch_flags.supportsLora(config);
+    if (!config.lora.active) {
+        config.lora.planned_active = false;
+        config.lora.probed = false;
+        config.lora.probe_err = null;
+        config.lora.rank = 0;
+        config.lora.scale = 0;
+        config.lora.resident_bytes = 0;
+        config.lora.digest = 0;
+        config.lora.w_dtype_tag = 0;
+        config.lora.round_tag = 0;
+        arch_flags.probeLora(io, config, model_dir, supported and config.lora.spec.isRequested());
+    }
+}
+
+pub fn stampLoraAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
+    const st = server_state.shared();
+    stampLoraAvailabilityWith(io, config, model_dir, st.lora_flag, st.loraModelDir(), st.loop_flag.anyFlagGiven());
 }
 
 /// The load lines for each setting and flag the model takes no effect from.

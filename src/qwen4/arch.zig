@@ -313,6 +313,7 @@ pub const tpConfigDigest = qwen4_tp.tpConfigDigest;
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+    config.lora = loaded.lora;
     config.kv_offload_active = loaded.kv_offload_active;
     config.kv_offload_slab_bytes = loaded.kv_offload_slab_bytes;
     if (loaded.engram_host_bytes) |bytes| config.engram_host_bytes = bytes;
@@ -326,10 +327,9 @@ pub fn kvOffloadEffective(config: *const Config) bool {
     return mode == .on and bill.pageGeometryFor(config, 16).offloaded_layers > 0;
 }
 
-/// Resident GPU weight bytes (loop adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
+/// Resident GPU weight bytes (loop or regular LoRA adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
 pub fn residentExtra(config: *const Config) u64 {
-    const loop_bytes: u64 = if (config.loop.billedActive()) config.loop.resident_bytes else 0;
-    return qwen4_exp.ngramRowCacheBytes(config) +| loop_bytes;
+    return qwen4_exp.ngramRowCacheBytes(config) +| config.loop.residentBytes() +| config.lora.residentBytes();
 }
 
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
@@ -371,6 +371,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (qwen4_state.ofConst(&xfm).mtp != null and mlx.streamIsGpu(s) and !@import("../tensor/core.zig").planActive()) {
         xfm.mtp_chain_buffers = try @import("../mtp_gate.zig").ChainBuffers.init();
     }
+    if (xfm.config.loop.spec.isRequested() and xfm.config.lora.spec.isRequested()) {
+        return error.LoraUnsupportedFormat;
+    }
     if (xfm.config.loop.spec.isRequested()) {
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
         const model_dir = if (xfm.config.expert_source_dir) |d|
@@ -403,6 +406,16 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             }
             var loop_line_buf: [256]u8 = undefined;
             if (flags.loopBootLine(&xfm.config, .{ .loop = xfm.config.loop.spec }, rt.meta, &loop_line_buf)) |ll| {
+                @import("../log.zig").info("{s}\n", .{ll});
+            }
+        }
+    }
+    if (xfm.config.lora.spec.isRequested()) {
+        const qwen4_attn = @import("qwen4_attn_call.zig");
+        if (try qwen4_attn.loadLoraForConfig(io, allocator, &xfm.config, s)) |lr| {
+            qwen4_state.of(&xfm).lora = lr;
+            var lora_line_buf: [256]u8 = undefined;
+            if (flags.loraBootLine(&xfm.config, lr.active_layers, lr.active_pairs, &lora_line_buf)) |ll| {
                 @import("../log.zig").info("{s}\n", .{ll});
             }
         }
@@ -572,6 +585,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("loop w dtype", lp.w_dtype_tag);
         d.addInt("loop core start", lp.core_start);
         d.addInt("loop core end", lp.core_end);
+    }
+    const lr = config.lora;
+    if (lr.billedActive()) {
+        d.addInt("lora active", 1);
+        d.addInt("lora digest", lr.digest);
+        d.addInt("lora w dtype", lr.w_dtype_tag);
+        d.addInt("lora round", lr.round_tag);
     }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();

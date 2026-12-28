@@ -512,6 +512,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     };
     var streaming_resident_bytes: ?u64 = null;
     var settle_budget: bills_machine.SettleBudget = .{};
+    settings.stampLoraAvailability(sch.localIo(), params.config, params.model_dir);
     var launch_buf: [384]u8 = undefined;
     if (settings.launchRefusal(&launch_buf, params.config, params.kv_quant, sch.ctx_size_flag, Trunk.mtpHeadKvQuantFlag().*)) |r| {
         log.err("{s}\n", .{r.line});
@@ -519,6 +520,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     @import("arch/flags.zig").configureKv(params.config, params.kv_quant);
     settings.stampLoopAvailability(sch.localIo(), params.config, params.model_dir);
+    settings.stampLoraAvailability(sch.localIo(), params.config, params.model_dir);
     settings.logIgnoredSettings(params.config);
     var refusal_buf: [640]u8 = undefined;
     var refusal_len: usize = 0;
