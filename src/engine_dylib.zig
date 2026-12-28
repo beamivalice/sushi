@@ -684,6 +684,15 @@ test "engine dylib: a host is routed only a guest model type that loads on Sushi
     }
     const m5: model.ModelConfig = .{ .model_type = "mistral5" };
     try testing.expectEqual(registry.ofModelType("mistral5") != null, refusalOf(&m5) == null);
+    const hy4_stq: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .pair1 };
+    const hy4_bf16: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+    for ([_]*const model.ModelConfig{ &hy4_stq, &hy4_bf16 }) |c| {
+        try testing.expectEqual(registry.ofModelType("hy_v4_flash") != null, refusalOf(c) == null);
+    }
+    const hy4_affine: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_bits = 4 };
+    try testing.expect(refusalOf(&hy4_affine) != null);
+    const hy4_exl3: model.ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .mcg };
+    try testing.expect(refusalOf(&hy4_exl3) != null);
     const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8 };
     try testing.expect(refusalOf(&affine) != null);
     for ([_][]const u8{ "llama", "not_a_served_arch" }) |t| {
@@ -698,6 +707,61 @@ test "engine dylib: probe refuses empty or relative model_dir without crashing" 
         try testing.expect(!probe(.of(dir), .{}, &v));
         try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
         try testing.expectEqualStrings("ModelDirNotAbsolute", v.why.slice());
+    }
+}
+
+test "engine dylib: probe end-to-end admits supported guest packs and refuses unsupported formats cleanly" {
+    const arch_config = @import("arch/config.zig");
+    const raw = arch_config.fixtureConfig("hy4flash") orelse return;
+    const a = testing.allocator;
+    const test_io = testing.io;
+    const cases = [_]struct { prefix: []const u8, index: ?[]const u8, want: bool }{
+        // Valid Hy4.1 BF16 config-only dir
+        .{ .prefix = "", .index = null, .want = true },
+        // Valid Hy4.1 STQ config-only dir (pair1 + spec1)
+        .{ .prefix = "\"expert_quant\":{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":\"16+18\",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"},\"trunk_quant\":{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"},", .index = null, .want = true },
+        // MLX affine 4-bit
+        .{ .prefix = "\"quantization\":{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"},", .index = null, .want = false },
+        // MXFP4/MXFP8 mode without bits
+        .{ .prefix = "\"quantization\":{\"mode\":\"mxfp4\"},", .index = null, .want = false },
+        .{ .prefix = "\"quantization\":{\"mode\":\"mxfp8\"},", .index = null, .want = false },
+        // HF quantization_config without quantization
+        .{ .prefix = "\"quantization_config\":{\"quant_method\":\"fp8\"},", .index = null, .want = false },
+        // EXL3 mcg expert_quant
+        .{ .prefix = "\"expert_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15},", .index = null, .want = false },
+        // Sharded unsupported bf16_individual index
+        .{ .prefix = "", .index = "{\"weight_map\":{\"model.layers.1.mlp.experts.0.gate_proj.weight\":\"model.safetensors\"}}", .want = false },
+    };
+    for (cases) |tc| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try std.mem.concat(a, u8, &.{ "{", tc.prefix, raw[1..] });
+        defer a.free(cfg_json);
+        try tmp.dir.writeFile(test_io, .{ .sub_path = "config.json", .data = cfg_json });
+        if (tc.index) |idx| try tmp.dir.writeFile(test_io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(test_io, &pbuf)];
+        var v: abi.Verdict = .{};
+        try testing.expectEqual(tc.want, probe(.of(dir), .{}, &v));
+        if (!tc.want) {
+            try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+            try testing.expect(v.why.len > 0);
+        }
+    }
+    // Legacy Hy4 v4.0 (missing DFly2.1 / Hy4.1 contract) is refused cleanly at probe().
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(test_io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"hy_v4_flash\",\"vocab_size\":120000,\"hidden_size\":3072,\"num_hidden_layers\":32,\"rms_norm_eps\":1e-5,\"max_position_embeddings\":32768,\"bos_token_id\":0,\"eos_token_id\":1,\"pad_token_id\":2,\"hidden_act\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false}",
+        });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(test_io, &pbuf)];
+        var v: abi.Verdict = .{};
+        try testing.expect(!probe(.of(dir), .{}, &v));
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+        try testing.expectEqualStrings("UnsupportedHy4Config", v.why.slice());
     }
 }
 

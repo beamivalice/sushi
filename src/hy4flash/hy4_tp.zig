@@ -164,9 +164,8 @@ pub fn describeWeightSlice(
     return tp.codec_slice.ShardedSlice(codec, axis).validate(full_rows, full_cols, lo, hi);
 }
 
-/// Explicit allowlist of rank-local `OwnConfig` fields excluded from the TP handshake digest
-/// (empty: every `OwnConfig` field is cluster-wide from `config.json`).
-pub const tp_digest_rank_local_skip: []const []const u8 = &.{};
+/// Explicit allowlist of rank-local `OwnConfig` fields excluded from the TP handshake digest.
+pub const tp_digest_rank_local_skip: []const []const u8 = &.{ "unsupported_quant_config", "index_unresolved" };
 
 /// Comptime-exhaustive payload hashed by `tpConfigDigest`. Every `OwnConfig` field MUST appear here
 /// with identical name and type OR in `tp_digest_rank_local_skip`.
@@ -208,6 +207,7 @@ pub const TpDigestFields = struct {
     image_start_id: u32,
     image_end_id: u32,
     image_newline_id: u32,
+    has_expert_quant: bool,
     // Runtime ModelConfig execution-mode flags that must match across all TP ranks.
     drafter_on: bool,
     expert_resident: bool,

@@ -268,11 +268,11 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX for the shipped Cooler archs (qwen4, dsv41, mistral5), beside sushi.metallib, with
+# MLX for the shipped Cooler archs (qwen4, dsv41, mistral5, hy4flash), beside sushi.metallib, with
 # zero libwebp/libsharpyuv staging, its entry symbol exported, and zero MLX/libc++/webp linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
-check(re.search(r"zig build engine-dylib\b.*-Darchs=qwen4,dsv41,mistral5\b.*-p zig-out/engine", build_run) is not None,
-      "the release builds the engine dylib for qwen4,dsv41,mistral5 into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Darchs=qwen4,dsv41,mistral5,hy4flash\b.*-p zig-out/engine", build_run) is not None,
+      "the release builds the engine dylib for qwen4,dsv41,mistral5,hy4flash into zig-out/engine")
 check(re.search(r"zig build engine-dylib\b.*-Dno-metallib=true\b", build_run) is not None,
       "engine-dylib skips compiling a discarded second sushi.metallib")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
