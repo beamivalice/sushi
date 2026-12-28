@@ -61,6 +61,7 @@ detached-global-read src/downloads.zig:loadedModelAtLocked runs on a connection 
 detached-global-read src/downloads.zig:claimDest runs on a connection thread (handleStart), which the shutdown drain waits for
 detached-global-read src/downloads.zig:handleStart runs on a connection thread, which the shutdown drain waits for
 detached-global-read src/engine_dylib.zig:describe runs on the host's thread inside open, before any request thread exists
+detached-global-read src/engine_dylib.zig:mediaRows runs on the host's thread, on an engine the host holds open: it calls no close beside it, as with submit
 detached-global-read src/engine_dylib.zig:drive runs on a request thread of its own, which close waits out (the open engine's reqs) before it ends the serve
 detached-global-read src/downloads.zig:render runs on a connection thread (GET /v1/downloads), which the shutdown drain waits for
 detached-global-read src/loop_download.zig:begin RegistryUse is the gate: loop adapter download threads read the registry only through it, and stopServing waits on registryBusy

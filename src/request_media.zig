@@ -1488,10 +1488,7 @@ const ImageHeader = struct {
 const ImageHeaderResult = union(enum) { ok: ImageHeader, too_large, unreadable };
 const ImageUrlOutcome = union(enum) { ok: chat_mod.ImageData, too_large, unreadable };
 
-fn imageDimsWithinCap(w: u32, h: u32) bool {
-    if (w == 0 or h == 0 or w > MAX_IMAGE_EDGE or h > MAX_IMAGE_EDGE) return false;
-    return @as(u64, w) * @as(u64, h) <= MAX_IMAGE_PIXELS;
-}
+const imageDimsWithinCap = mt.imageDimsWithinCap;
 
 /// Inspects raw PNG/GIF/BMP/JPEG header dimensions when `stbi_info_from_memory`
 /// rejected an oversized image (e.g. `STBI_MAX_DIMENSIONS`), so callers return a specific 400 reason.
@@ -1560,9 +1557,9 @@ fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
     var h: c_int = 0;
     var channels: c_int = 0;
     if (stb.stbi_info_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels) != 0) {
-        if (w <= 0 or h <= 0) return .unreadable;
+        if (w <= 0 or h == 0) return .unreadable;
         const uw: u32 = @intCast(w);
-        const uh: u32 = @intCast(h);
+        const uh: u32 = @abs(h); // a BMP stored top row first reports its height negative
         if (!imageDimsWithinCap(uw, uh)) return .too_large;
         return .{ .ok = .{ .codec = .stb, .w = uw, .h = uh } };
     }
@@ -3592,6 +3589,22 @@ test "a chat history call whose arguments are a JSON object keeps them" {
     const calls = t.wire.messages.items[0].tool_calls.?;
     try std.testing.expectEqualStrings("{\"path\":\"a.txt\",\"n\":2}", calls[0].arguments);
     try std.testing.expectEqualStrings("{\"k\":1}", calls[1].arguments);
+}
+
+test "a host's RGB8 pixels come back exact from the container the tower's decode reads" {
+    const a = std.testing.allocator;
+    // Widths of every row padding; the values tell rows, columns and channels apart.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 3 }, .{ 3, 2 }, .{ 4, 5 }, .{ 21, 7 } }) |wh| {
+        const rgb = try a.alloc(u8, wh[0] * wh[1] * 3);
+        defer a.free(rgb);
+        for (rgb, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+        const bmp = try mt.bmpOfRgb(a, rgb, wh[0], wh[1]);
+        defer a.free(bmp);
+        const back = decodeRgbOwned(a, bmp) orelse return error.TestUnexpectedResult;
+        defer back.deinit(a);
+        try std.testing.expectEqual(wh, [2]u32{ back.w, back.h });
+        try std.testing.expectEqualSlices(u8, rgb, back.rgb);
+    }
 }
 
 test "a body past the image limit is refused with both counts" {

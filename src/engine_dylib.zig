@@ -21,6 +21,10 @@ const model_settings = @import("model_settings.zig");
 const cooler_side = @import("cooler_side.zig");
 const registry = @import("arch/meta.zig");
 const arch_vtable = @import("arch/vtable.zig");
+const arch_media = @import("arch/media.zig");
+const media = @import("media_types.zig");
+const chat = @import("text_chat.zig").chat;
+const prefix_cache = @import("prefix_cache_client.zig");
 const err_name = @import("err_name.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
@@ -101,10 +105,14 @@ pub const table: abi.Engine = .{
     .cancel = &cancel,
     .status = &status,
     .memory = &memory,
+    .media_rows = &mediaRows,
 };
 
 /// What it honours beyond the core (sampling, seed, EOS, cancel); the host's tokenizer and template render the prompt.
-const caps: abi.Caps = .{ .penalties = true, .batches = true, .drafts = true, .prefix_cache = true };
+/// Images only when the open pack's tower loaded.
+fn capsFor(has_tower: bool) abi.Caps {
+    return .{ .penalties = true, .images = has_tower, .batches = true, .drafts = true, .prefix_cache = true };
+}
 /// How long a request thread waits for a token before it looks for a cancel: bounds a cancel's latency in a prefill.
 const cancel_poll_ms = 50;
 
@@ -128,6 +136,7 @@ fn io() std.Io {
 const State = struct {
     arena: std.heap.ArenaAllocator,
     args: []const []const u8 = &.{},
+    caps: abi.Caps = .{},
     serve_thread: std.Thread = undefined,
     /// Set once the model serves (`loaded`) or the serve ended without it.
     ready: std.Io.Event = .unset,
@@ -159,10 +168,14 @@ const State = struct {
     }
 };
 
+/// One image of a request: where the host laid its run, and its pixels as a file the tower's turn decodes.
+const Image = struct { at: u32, width: u32, height: u32, bmp: []u8 };
+
 const Req = struct {
     id: u64,
     sink: abi.Sink,
     prompt: []u32,
+    images: []Image = &.{},
     eos: []u32,
     max_tokens: u32,
     sampling: sampler.SamplingParams,
@@ -176,6 +189,7 @@ const Req = struct {
 
     fn deinit(r: *Req) void {
         gpa.free(r.prompt);
+        freeImages(r.images);
         gpa.free(r.eos);
         gpa.destroy(r);
     }
@@ -320,13 +334,13 @@ fn start(o: *const abi.Open, captured_err: *[]const u8) !*State {
 }
 
 /// The serve's command line: the pack (an absolute folder: no other reading of `--model` serves it here), the host's
-/// context and concurrency when it names them, no image tower (no `Caps.images`), no request timeout (the host cancels),
-/// and a log file of its own.
+/// context and concurrency when it names them, an image tower that takes memory only while it encodes (a pack without
+/// one serves text), no request timeout (the host cancels), and a log file of its own.
 fn serveArgs(a: std.mem.Allocator, o: *const abi.Open) ![]const []const u8 {
     const dir = o.model_dir.slice();
     if (!std.fs.path.isAbsolute(dir)) return error.ModelDirNotAbsolute;
     var args: std.ArrayList([]const u8) = .empty;
-    try args.appendSlice(a, &.{ "sushi", "--serve", "--model", try a.dupe(u8, dir), "--no-vision", "--timeout", "0" });
+    try args.appendSlice(a, &.{ "sushi", "--serve", "--model", try a.dupe(u8, dir), "--vision-dynamic", "--timeout", "0" });
     if (o.context > 0) try args.appendSlice(a, &.{ "--ctx-size", try std.fmt.allocPrint(a, "{d}", .{o.context}) });
     if (o.max_concurrent > 0) try args.appendSlice(a, &.{ "--max-concurrent", try std.fmt.allocPrint(a, "{d}", .{o.max_concurrent}) });
     if (std.c.getenv("HOME")) |home| try args.appendSlice(a, &.{ "--log-file", try std.fmt.allocPrint(a, "{s}/.sushi/logs/sushi-engine.log", .{std.mem.span(home)}) });
@@ -359,10 +373,11 @@ fn describe(st: *State, info: *abi.Info) !void {
     defer sch.release(lm);
     const config = lm.config.?;
     const a = st.arena.allocator();
+    st.caps = capsFor(lm.vision_encoder != null);
     info.* = .{
         .name = .of("sushi"),
         .version = .of(version_mod.current()),
-        .caps = caps,
+        .caps = st.caps,
         .threading = .own_thread,
         .context_window = bills_ledger.getEffectiveContextLength(config),
         .max_concurrent = config.max_concurrent,
@@ -393,8 +408,11 @@ fn close(e: *anyopaque) callconv(.c) void {
 fn submit(e: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callconv(.c) abi.Verdict {
     if (r.size != 0 and r.size < @sizeOf(abi.Request)) return .refuse(.unsupported, "RequestStructTooSmall");
     const st: *State = @ptrCast(@alignCast(e));
-    if (abi.refusal(caps, abi.needs(r))) |v| return v;
-    const req = newReq(id, r, sink) catch return .refuse(.failed, "out of memory");
+    if (abi.refusal(st.caps, abi.needs(r))) |v| return v;
+    const req = newReq(id, r, sink) catch |err| return switch (err) {
+        error.MediaPixelsMismatch => .refuse(.unsupported, "MediaPixelsMismatch"),
+        error.OutOfMemory => .refuse(.failed, "out of memory"),
+    };
     st.mu.lockUncancelable(io());
     defer st.mu.unlock(io());
     if (st.shutting) {
@@ -419,9 +437,108 @@ fn newReq(id: u64, r: *const abi.Request, sink: abi.Sink) !*Req {
     errdefer gpa.free(prompt);
     const eos = try gpa.dupe(u32, r.eos.slice());
     errdefer gpa.free(eos);
+    const images = try keepImages(r.media.slice());
+    errdefer freeImages(images);
     const req = try gpa.create(Req);
-    req.* = .{ .id = id, .sink = sink, .prompt = prompt, .eos = eos, .max_tokens = r.max_tokens, .sampling = samplingOf(r.sampling), .no_drafts = r.no_drafts };
+    req.* = .{ .id = id, .sink = sink, .prompt = prompt, .images = images, .eos = eos, .max_tokens = r.max_tokens, .sampling = samplingOf(r.sampling), .no_drafts = r.no_drafts };
     return req;
+}
+
+/// The request's own copy of its images: the host's pixels are valid only during `submit`.
+fn keepImages(items: []const abi.Media) error{ OutOfMemory, MediaPixelsMismatch }![]Image {
+    const out = try gpa.alloc(Image, items.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |im| gpa.free(im.bmp);
+        gpa.free(out);
+    }
+    for (items, out) |m, *im| {
+        const rgb = m.data.slice();
+        if (!media.imageDimsWithinCap(m.width, m.height) or rgb.len != @as(usize, m.width) * m.height * 3) return error.MediaPixelsMismatch;
+        im.* = .{ .at = m.at, .width = m.width, .height = m.height, .bmp = try media.bmpOfRgb(gpa, rgb, m.width, m.height) };
+        n += 1;
+    }
+    return out;
+}
+
+fn freeImages(images: []Image) void {
+    for (images) |im| gpa.free(im.bmp);
+    gpa.free(images);
+}
+
+fn mediaRows(_: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
+    if (m.kind != .image) return 0;
+    const sch = server_state.shared().global_scheduler orelse return 0;
+    const lm = sch.ensureLoaded("", null) catch return 0;
+    defer sch.release(lm);
+    return placedLen(media.MediaTarget.from(lm), m.width, m.height);
+}
+
+/// The image as the request path holds an upload: still a file, at the size the arch's processor will reach.
+fn planned(config: *const model.ModelConfig, width: u32, height: u32, bmp: []const u8) ?chat.ImageData {
+    if (!media.imageDimsWithinCap(width, height)) return null;
+    const plan = arch_media.planImage(media.visionPreprocFromConfig(config), width, height) orelse return null;
+    return .{ .pixels = bmp, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w, .undecoded = true };
+}
+
+/// The prompt tokens one image takes, any break and end tokens of the arch included; 0 = not taken.
+fn placedLen(target: media.MediaTarget, width: u32, height: u32) u32 {
+    const image = planned(target.config, width, height, "") orelse return 0;
+    const messages = [_]chat.Message{.{ .role = "user", .content = "", .images = &.{image} }};
+    var flat = media.flattenMedia(gpa, &messages) catch return 0;
+    defer flat.deinit(gpa);
+    var out = media.placeRequestMedia(gpa, target, &messages, flat, &.{target.config.image_token_id}) catch return 0;
+    switch (out) {
+        .placed => |*p| {
+            defer p.deinit(gpa);
+            return @intCast(p.ids.len);
+        },
+        .refused => return 0,
+    }
+}
+
+/// `len` placeholders the host laid from `at` in place of one rendered placeholder.
+const Run = struct { at: u32, len: u32 };
+
+/// The prompt as the chat template rendered it, one placeholder an image: the request path lays each image out itself,
+/// as only the arch knows its break and end tokens.
+fn collapse(prompt: []const u32, runs: []const Run, token: u32) ![]u32 {
+    var out: std.ArrayList(u32) = try .initCapacity(gpa, prompt.len);
+    errdefer out.deinit(gpa);
+    var from: usize = 0;
+    for (runs) |r| {
+        const end = @as(usize, r.at) + r.len;
+        if (r.len == 0 or r.at < from or end > prompt.len or !std.mem.allEqual(u32, prompt[r.at..end], token)) return error.MediaPlaceholderMismatch;
+        out.appendSliceAssumeCapacity(prompt[from..r.at]);
+        out.appendAssumeCapacity(token);
+        from = end;
+    }
+    out.appendSliceAssumeCapacity(prompt[from..]);
+    return out.toOwnedSlice(gpa);
+}
+
+/// The request's images placed and keyed by the server's own request path; `req.prompt` is then the laid-out prompt.
+fn prepareMedia(req: *Req, target: media.MediaTarget, ctx: usize) !media.PreparedMedia {
+    if (req.images.len == 0) return .{};
+    const images = try gpa.alloc(chat.ImageData, req.images.len);
+    defer gpa.free(images);
+    const runs = try gpa.alloc(Run, req.images.len);
+    defer gpa.free(runs);
+    for (req.images, images, runs) |im, *image, *r| {
+        image.* = planned(target.config, im.width, im.height, im.bmp) orelse return error.MediaRefused;
+        r.* = .{ .at = im.at, .len = placedLen(target, im.width, im.height) };
+    }
+    const rendered = try collapse(req.prompt, runs, target.config.image_token_id);
+    gpa.free(req.prompt);
+    req.prompt = rendered;
+    const messages = [_]chat.Message{.{ .role = "user", .content = "", .images = images }};
+    switch (try media.prepareRequestMedia(gpa, target, &messages, &req.prompt, ctx)) {
+        .ready => |m| return m,
+        .refused => |*fault| {
+            log.warn("  media refused: {s}\n", .{fault.text()});
+            return error.MediaRefused;
+        },
+    }
 }
 
 /// The host's resolved sampling, as Sushi's sampler reads it.
@@ -487,6 +604,9 @@ fn drive(req: *Req) void {
     const effective_ctx = bills_ledger.getEffectiveContextLength(config);
     if (req.prompt.len == 0) return fail(req, error.EmptyPrompt, .{ req.prompt.len, effective_ctx });
     if (req.prompt.len >= effective_ctx) return fail(req, error.PromptExceedsContext, .{ req.prompt.len, effective_ctx });
+    // Freed after the slot completes, which reads the image files until its tower has run.
+    var prepared = prepareMedia(req, media.MediaTarget.from(lm), effective_ctx) catch |err| return fail(req, err, .{ 0, 0 });
+    defer prepared.deinit(gpa);
     const mtp_loaded = lm.mtp != null;
     const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
     const default_mtp = if (mtp_loaded and lookup_only)
@@ -512,6 +632,8 @@ fn drive(req: *Req) void {
     if (stream_mode == .mtp) log.info("  {s}=enabled (engine, depth={d}) req={d}\n", .{ request_admission.headDrafterName(lm), lm.mtp_depth, request_id });
     request_admission.noteMtpRefused(enable_mtp, request_admission.mtpCapable(lm), req.sampling);
 
+    const deferred = prepared.deferred;
+    prepared.deferred = null; // `submit` owns it, even when it refuses
     const slot = sch.submit(.{
         .request_id = request_id,
         .model = lm,
@@ -532,9 +654,9 @@ fn drive(req: *Req) void {
         .mtp = if (stream_mode == .mtp) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .return_progress = false,
-        .deferred_media = null,
-        .vision_key = 0,
-        .media_chain = &.{},
+        .deferred_media = deferred,
+        .vision_key = prefix_cache.chainKey(prepared.chain),
+        .media_chain = prepared.chain,
         .session_tag = @splat(0),
         .ablation = null,
         .cache_key = 0,
@@ -671,6 +793,7 @@ test "engine dylib: the table is the one mlx-serve reads, under its entry symbol
     try testing.expectEqual(@as(u32, @sizeOf(abi.Engine)), table.size);
     try testing.expectEqual(abi.version, table.version);
     try testing.expect(table.context_for == null and table.step == null);
+    try testing.expect(table.media_rows != null);
 }
 
 test "engine dylib: a host is routed only a guest model type that loads on Sushi Cooler" {
@@ -771,6 +894,7 @@ test "engine dylib: the serve's command line names the host's pack, context, and
     var o: abi.Open = .{ .model_dir = .of("/packs/q"), .model_type = .{}, .config_json = .{}, .context = 4096, .max_concurrent = 4, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = undefined };
     const args = try serveArgs(arena.allocator(), &o);
     try testing.expectEqualStrings("/packs/q", args[3]);
+    try testing.expectEqualStrings("--vision-dynamic", args[4]);
     try testing.expectEqualStrings("--ctx-size", args[7]);
     try testing.expectEqualStrings("4096", args[8]);
     try testing.expectEqualStrings("--max-concurrent", args[9]);
@@ -811,10 +935,96 @@ test "engine dylib: a finished stream's reason" {
     try testing.expectEqual(abi.Reason.cancelled, reasonOf(true, "length"));
 }
 
-test "engine dylib: a request that needs logprobs, grammar or an image is refused by name" {
+test "engine dylib: logprobs are refused by name, and an image only on a pack with no tower" {
     const prompt = [_]u32{1};
-    try testing.expect(abi.refusal(caps, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .sampling = .{ .repeat_penalty = 1.1 } })) == null);
-    try testing.expectEqualStrings("Caps.logprobs is not declared by this engine for this model", abi.refusal(caps, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .logprobs = 1 })).?.why.slice());
+    const image = [_]abi.Media{.{ .kind = .image, .at = 0, .width = 1, .height = 1, .data = .of(&.{ 0, 0, 0 }), .hash = 0 }};
+    const with_image = abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .media = .of(&image) });
+    for ([_]bool{ false, true }) |tower| {
+        const c = capsFor(tower);
+        try testing.expect(abi.refusal(c, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .sampling = .{ .repeat_penalty = 1.1 } })) == null);
+        try testing.expectEqualStrings("Caps.logprobs is not declared by this engine for this model", abi.refusal(c, abi.needs(&.{ .prompt = .of(&prompt), .max_tokens = 1, .logprobs = 1 })).?.why.slice());
+        try testing.expectEqual(tower, abi.refusal(c, with_image) == null);
+    }
+}
+
+/// Every built arch's committed config that has an image tower.
+fn towerConfigs(a: std.mem.Allocator, out: *std.ArrayList(model.ModelConfig)) !void {
+    const arch_config = @import("arch/config.zig");
+    inline for (registry.registered_names) |name| {
+        const raw: ?[]const u8 = if (comptime std.mem.eql(u8, name, "qwen4")) @embedFile("fixtures/model-configs/qwen4_exp.json") else arch_config.fixtureConfig(name);
+        if (raw) |json| {
+            const cfg = try model_parse.parseConfigFromJson(a, json);
+            if (arch_media.claimed(&cfg) and cfg.image_token_id != 0) try out.append(a, cfg);
+        }
+    }
+}
+
+test "engine dylib: every arch's image takes the rows the host is told, laid out as the arch's own request path does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var configs: std.ArrayList(model.ModelConfig) = .empty;
+    try towerConfigs(arena.allocator(), &configs);
+    for (configs.items) |*cfg| {
+        const target: media.MediaTarget = .{ .config = cfg, .has_vision_encoder = true };
+        const token = cfg.image_token_id;
+        const sizes = [_][2]u32{ .{ 640, 480 }, .{ 96, 300 } };
+        var rows: [sizes.len]u32 = undefined;
+        for (sizes, &rows) |s, *n| n.* = placedLen(target, s[0], s[1]);
+        try testing.expect(rows[0] > 0 and rows[1] > 0);
+
+        // What a host sends: every placeholder replaced by its run, two of them touching.
+        var laid: std.ArrayList(u32) = .empty;
+        const a = arena.allocator();
+        try laid.appendSlice(a, &.{ 1, 2 });
+        try laid.appendNTimes(a, token, rows[0] + rows[1]);
+        try laid.append(a, 3);
+        const runs = [_]Run{ .{ .at = 2, .len = rows[0] }, .{ .at = 2 + rows[0], .len = rows[1] } };
+        const rendered = try collapse(laid.items, &runs, token);
+        defer gpa.free(rendered);
+        try testing.expectEqualSlices(u32, &.{ 1, 2, token, token, 3 }, rendered);
+
+        const images = [_]chat.ImageData{ planned(cfg, sizes[0][0], sizes[0][1], "").?, planned(cfg, sizes[1][0], sizes[1][1], "").? };
+        const messages = [_]chat.Message{.{ .role = "user", .content = "", .images = &images }};
+        const flat = try media.flattenMedia(a, &messages);
+        const placed = (try media.placeRequestMedia(a, target, &messages, flat, rendered)).placed;
+        try testing.expectEqual(laid.items.len, placed.ids.len);
+        try testing.expectEqual(@as(usize, 2), placed.items.len);
+
+        try testing.expectEqual(@as(u32, 0), placedLen(.{ .config = cfg }, 640, 480));
+        try testing.expectEqual(@as(u32, 0), placedLen(target, 0, 480));
+        try testing.expectEqual(@as(u32, 0), placedLen(target, media.MAX_IMAGE_EDGE + 1, 480));
+    }
+}
+
+test "engine dylib: a host whose image runs are not where it says is refused, not read past the prompt" {
+    const prompt = [_]u32{ 1, 9, 9, 9, 2 };
+    const bad = [_][]const Run{
+        &.{.{ .at = 1, .len = 4 }},
+        &.{.{ .at = 0, .len = 3 }},
+        &.{.{ .at = 3, .len = 9 }},
+        &.{.{ .at = std.math.maxInt(u32), .len = 2 }},
+        &.{.{ .at = 1, .len = 0 }},
+        &.{ .{ .at = 1, .len = 2 }, .{ .at = 2, .len = 2 } },
+    };
+    for (bad) |runs| try expectError(error.MediaPlaceholderMismatch, collapse(&prompt, runs, 9));
+}
+
+test "engine dylib: a request keeps its own copy of the host's pixels, and refuses a buffer of another size" {
+    const prompt = [_]u32{ 1, 9 };
+    var pixels = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    var image = [_]abi.Media{.{ .kind = .image, .at = 1, .width = 2, .height = 1, .data = .of(&pixels), .hash = 0 }};
+    const r: abi.Request = .{ .prompt = .of(&prompt), .max_tokens = 1, .media = .of(&image) };
+    const req = try newReq(1, &r, undefined);
+    defer req.deinit();
+    const kept = try testing.allocator.dupe(u8, req.images[0].bmp);
+    defer testing.allocator.free(kept);
+    @memset(&pixels, 0);
+    try testing.expectEqualSlices(u8, kept, req.images[0].bmp);
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 2 }, .{ 0, 1 }, .{ std.math.maxInt(u32), std.math.maxInt(u32) } }) |wh| {
+        image[0].width = wh[0];
+        image[0].height = wh[1];
+        try expectError(error.MediaPixelsMismatch, newReq(1, &r, undefined));
+    }
 }
 
 test "engine dylib: prefilled reports settled cached tokens even when prefill_progress.cache is zero" {

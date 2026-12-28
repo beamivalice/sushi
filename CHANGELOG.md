@@ -6,6 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **Hosts can send images**: `libsushi_engine.dylib` now serves images for every model with a vision tower (Qwen, DeepSeek-V4.1, Mistral 5, Hy4.1-Flash), so a host such as mlx-serve gets vision on Sushi packs. The tower loads only while it encodes.
+- BMP images stored top row first are no longer refused as unreadable.
 - **Hosts can run Hy4.1-Flash again**: the release `libsushi_engine.dylib` builds `hy4flash` (with `coolerGap` cleanly refusing non-STQ/BF16 packs at `probe()`), so a host such as mlx-serve serves Hy4.1-Flash STQ/BF16 packs and falls back cleanly on unsupported formats.
 - The test suite builds the adaptive prefill check and runs the planning, attention and precision checks on M3 Ultra.
 - Bento supports optional FP32 WAVA and beam search for PAIR1 W18, with unchanged defaults for v2 and v3.
