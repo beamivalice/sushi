@@ -57,7 +57,7 @@ pub fn imageDimsWithinCap(w: u32, h: u32) bool {
 /// Decoded RGB8 as the one lossless file the image decode reads that is only a header and a copy (an uncompressed
 /// top-down BMP), so pixels that arrive decoded take the path of an encoded upload.
 pub fn bmpOfRgb(allocator: std.mem.Allocator, rgb: []const u8, w: u32, h: u32) ![]u8 {
-    std.debug.assert(imageDimsWithinCap(w, h) and rgb.len == @as(usize, w) * h * 3);
+    if (!imageDimsWithinCap(w, h) or rgb.len != @as(usize, w) * h * 3) return error.InvalidImage;
     const header = 54;
     const row = @as(usize, w) * 3;
     const stride = std.mem.alignForward(usize, row, 4);

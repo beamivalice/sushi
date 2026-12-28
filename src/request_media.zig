@@ -1378,7 +1378,7 @@ test "an x-mlx-pixels payload is refused by every served processor" {
     const url = "data:image/x-mlx-pixels;base64,AAAAAM3MzD3NzEw+mpmZPs3MzD4AAAA/mpkZPzMzMz/NzEw/ZmZmPwAAgD/NzIw/";
     try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, .{}) == null);
 
-    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("qwen") orelse .none } }) |vp| {
+    for ([_]chat_mod.VisionPreproc{.{ .mode = arch_media.modeNamed("qwen") orelse .none }}) |vp| {
         if (!arch_media.servesMode(vp.mode)) continue;
         try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, vp) == null);
     }
@@ -1517,9 +1517,9 @@ fn headerExceedsImageCap(encoded: []const u8) bool {
     {
         const w_i = std.mem.readInt(i32, encoded[18..22], .little);
         const h_i = std.mem.readInt(i32, encoded[22..26], .little);
-        if (w_i > 0 and h_i != 0 and h_i != std.math.minInt(i32)) {
+        if (w_i > 0 and h_i != 0) {
             const w: u32 = @intCast(w_i);
-            const h: u32 = @intCast(@abs(h_i));
+            const h: u32 = @abs(h_i);
             if (!imageDimsWithinCap(w, h)) return true;
         }
     }
@@ -1557,7 +1557,8 @@ fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
     var h: c_int = 0;
     var channels: c_int = 0;
     if (stb.stbi_info_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels) != 0) {
-        if (w <= 0 or h == 0) return .unreadable;
+        const is_bmp = encoded.len >= 2 and encoded[0] == 'B' and encoded[1] == 'M';
+        if (w <= 0 or h == 0 or (h < 0 and !is_bmp)) return .unreadable;
         const uw: u32 = @intCast(w);
         const uh: u32 = @abs(h); // a BMP stored top row first reports its height negative
         if (!imageDimsWithinCap(uw, uh)) return .too_large;
@@ -3593,8 +3594,8 @@ test "a chat history call whose arguments are a JSON object keeps them" {
 
 test "a host's RGB8 pixels come back exact from the container the tower's decode reads" {
     const a = std.testing.allocator;
-    // Widths of every row padding; the values tell rows, columns and channels apart.
-    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 3 }, .{ 3, 2 }, .{ 4, 5 }, .{ 21, 7 } }) |wh| {
+    // Widths of every row padding (including >= 16 px SIMD swapRedBlue path); values tell rows, columns and channels apart.
+    for ([_][2]u32{ .{ 1, 1 }, .{ 2, 3 }, .{ 3, 2 }, .{ 4, 5 }, .{ 17, 3 }, .{ 21, 7 } }) |wh| {
         const rgb = try a.alloc(u8, wh[0] * wh[1] * 3);
         defer a.free(rgb);
         for (rgb, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
@@ -3605,6 +3606,101 @@ test "a host's RGB8 pixels come back exact from the container the tower's decode
         try std.testing.expectEqual(wh, [2]u32{ back.w, back.h });
         try std.testing.expectEqualSlices(u8, rgb, back.rgb);
     }
+
+    // Top-down BMP preserves exact top-to-bottom row order (matches bottom-up BMP with flipped rows).
+    {
+        const w: u32 = 3;
+        const h: u32 = 2;
+        const top_down_rgb = [_]u8{
+            250, 10, 20, 240, 30, 40, 230, 50, 60, // row 0 (top)
+            10, 20, 250, 30, 40, 240, 50, 60, 230, // row 1 (bottom)
+        };
+        const td_bmp = try mt.bmpOfRgb(a, &top_down_rgb, w, h);
+        defer a.free(td_bmp);
+        const bu_bmp = try a.dupe(u8, td_bmp);
+        defer a.free(bu_bmp);
+        // Flip to positive height and swap stored rows to construct an equivalent bottom-up BMP.
+        std.mem.writeInt(i32, bu_bmp[22..26], @intCast(h), .little);
+        const stride = std.mem.alignForward(usize, w * 3, 4);
+        @memcpy(bu_bmp[54 .. 54 + stride], td_bmp[54 + stride .. 54 + 2 * stride]);
+        @memcpy(bu_bmp[54 + stride .. 54 + 2 * stride], td_bmp[54 .. 54 + stride]);
+
+        const td_out = decodeRgbOwned(a, td_bmp) orelse return error.TestUnexpectedResult;
+        defer td_out.deinit(a);
+        const bu_out = decodeRgbOwned(a, bu_bmp) orelse return error.TestUnexpectedResult;
+        defer bu_out.deinit(a);
+        try std.testing.expectEqualSlices(u8, &top_down_rgb, td_out.rgb);
+        try std.testing.expectEqualSlices(u8, bu_out.rgb, td_out.rgb);
+    }
+
+    // Invalid dims/lengths return error.InvalidImage cleanly (even in ReleaseFast).
+    const small = [_]u8{ 1, 2, 3 };
+    try expectError(error.InvalidImage, mt.bmpOfRgb(a, &small, 0, 1));
+    try expectError(error.InvalidImage, mt.bmpOfRgb(a, &small, 1, 0));
+    try expectError(error.InvalidImage, mt.bmpOfRgb(a, &small, 2, 1));
+    try expectError(error.InvalidImage, mt.bmpOfRgb(a, &small, MAX_IMAGE_EDGE + 1, 1));
+}
+
+test "top-down BMP edge cases enforce DoS caps, reject minInt(i32) height, zero dims, and truncated payloads" {
+    const a = std.testing.allocator;
+    const rgb = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    const valid = try mt.bmpOfRgb(a, &rgb, 2, 1);
+    defer a.free(valid);
+
+    // 1. Negative heights exceeding edge or megapixel cap -> .too_large without pixel allocation.
+    const too_large_cases = [_][2]i32{
+        .{ 2, -@as(i32, MAX_IMAGE_EDGE + 1) },
+        .{ 8193, -8193 }, // 67.1 MP > 64 MP cap
+        .{ 2, std.math.minInt(i32) }, // INT32_MIN must never reach C abs() UB
+    };
+    for (too_large_cases) |wh| {
+        const crafted = try a.dupe(u8, valid);
+        defer a.free(crafted);
+        std.mem.writeInt(i32, crafted[18..22], wh[0], .little);
+        std.mem.writeInt(i32, crafted[22..26], wh[1], .little);
+        try std.testing.expectEqual(ImageHeaderResult.too_large, probeImageHeader(crafted));
+        try std.testing.expect(decodeRgbOwned(std.testing.failing_allocator, crafted) == null);
+    }
+
+    // Also test INT32_MIN height on RLE-compressed BMP (stbi_info fails, falls back to headerExceedsImageCap).
+    {
+        const rle_min = try a.dupe(u8, valid);
+        defer a.free(rle_min);
+        std.mem.writeInt(i32, rle_min[18..22], 2, .little);
+        std.mem.writeInt(i32, rle_min[22..26], std.math.minInt(i32), .little);
+        std.mem.writeInt(u32, rle_min[30..34], 1, .little); // BI_RLE8
+        try std.testing.expectEqual(ImageHeaderResult.too_large, probeImageHeader(rle_min));
+    }
+
+    // 2. Zero height or non-positive width -> .unreadable.
+    for ([_][2]i32{ .{ 2, 0 }, .{ 0, -2 }, .{ -2, -2 } }) |wh| {
+        const bad = try a.dupe(u8, valid);
+        defer a.free(bad);
+        std.mem.writeInt(i32, bad[18..22], wh[0], .little);
+        std.mem.writeInt(i32, bad[22..26], wh[1], .little);
+        try std.testing.expectEqual(ImageHeaderResult.unreadable, probeImageHeader(bad));
+        try std.testing.expect(decodeRgbOwned(a, bad) == null);
+    }
+
+    // 3. Truncated top-down BMP header is unreadable; truncated pixel body never reads OOB or leaks.
+    try std.testing.expectEqual(ImageHeaderResult.unreadable, probeImageHeader(valid[0..26]));
+    try std.testing.expect(decodeRgbOwned(a, valid[0..26]) == null);
+    for ([_][]const u8{ valid[0..54], valid[0 .. valid.len - 2] }) |trunc| {
+        if (decodeRgbOwned(a, trunc)) |d| d.deinit(a);
+    }
+
+    // 4. Negative height is accepted only for BMP (never for other stb codecs like PSD).
+    const bad_psd = [_]u8{
+        '8', 'B', 'P', 'S', // magic
+        0x00, 0x01, // version 1
+        0, 0, 0, 0, 0, 0, // reserved
+        0x00, 0x03, // 3 channels
+        0xff, 0xff, 0xff, 0xff, // height = -1 (i32)
+        0x00, 0x00, 0x00, 0x02, // width = 2
+        0x00, 0x08, // 8-bit depth
+        0x00, 0x03, // RGB color mode
+    };
+    try std.testing.expectEqual(ImageHeaderResult.unreadable, probeImageHeader(&bad_psd));
 }
 
 test "a body past the image limit is refused with both counts" {

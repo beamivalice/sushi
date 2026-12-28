@@ -308,6 +308,7 @@ fn resetLaunchGlobals() void {
     runtime_state.shared().max_concurrent = 0;
     runtime_state.shared().max_concurrent_flag = null;
     model_settings.shared().launch_locks = .{};
+    model_settings.shared().vision_dynamic_flag = null;
 }
 
 fn start(o: *const abi.Open, captured_err: *[]const u8) !*State {
@@ -405,11 +406,17 @@ fn close(e: *anyopaque) callconv(.c) void {
     claimed.store(false, .release);
 }
 
+fn badSpan(s: anytype) bool {
+    return s.ptr == null and s.len > 0;
+}
+
 fn submit(e: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callconv(.c) abi.Verdict {
     if (r.size != 0 and r.size < @sizeOf(abi.Request)) return .refuse(.unsupported, "RequestStructTooSmall");
+    if (badSpan(r.prompt) or badSpan(r.media) or badSpan(r.eos)) return .refuse(.unsupported, "InvalidSpan");
     const st: *State = @ptrCast(@alignCast(e));
     if (abi.refusal(st.caps, abi.needs(r))) |v| return v;
     const req = newReq(id, r, sink) catch |err| return switch (err) {
+        error.TooManyImages => .refuse(.too_large, "TooManyImages"),
         error.MediaPixelsMismatch => .refuse(.unsupported, "MediaPixelsMismatch"),
         error.OutOfMemory => .refuse(.failed, "out of memory"),
     };
@@ -445,7 +452,8 @@ fn newReq(id: u64, r: *const abi.Request, sink: abi.Sink) !*Req {
 }
 
 /// The request's own copy of its images: the host's pixels are valid only during `submit`.
-fn keepImages(items: []const abi.Media) error{ OutOfMemory, MediaPixelsMismatch }![]Image {
+fn keepImages(items: []const abi.Media) error{ OutOfMemory, TooManyImages, MediaPixelsMismatch }![]Image {
+    if (items.len > chat.MAX_REQUEST_IMAGES) return error.TooManyImages;
     const out = try gpa.alloc(Image, items.len);
     var n: usize = 0;
     errdefer {
@@ -453,9 +461,13 @@ fn keepImages(items: []const abi.Media) error{ OutOfMemory, MediaPixelsMismatch 
         gpa.free(out);
     }
     for (items, out) |m, *im| {
+        if (m.kind != .image or badSpan(m.data)) return error.MediaPixelsMismatch;
         const rgb = m.data.slice();
         if (!media.imageDimsWithinCap(m.width, m.height) or rgb.len != @as(usize, m.width) * m.height * 3) return error.MediaPixelsMismatch;
-        im.* = .{ .at = m.at, .width = m.width, .height = m.height, .bmp = try media.bmpOfRgb(gpa, rgb, m.width, m.height) };
+        im.* = .{ .at = m.at, .width = m.width, .height = m.height, .bmp = media.bmpOfRgb(gpa, rgb, m.width, m.height) catch |err| switch (err) {
+            error.InvalidImage => return error.MediaPixelsMismatch,
+            error.OutOfMemory => return error.OutOfMemory,
+        } };
         n += 1;
     }
     return out;
@@ -466,8 +478,9 @@ fn freeImages(images: []Image) void {
     gpa.free(images);
 }
 
-fn mediaRows(_: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
-    if (m.kind != .image) return 0;
+fn mediaRows(e: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
+    const st: *State = @ptrCast(@alignCast(e));
+    if (!st.caps.images or m.kind != .image) return 0;
     const sch = server_state.shared().global_scheduler orelse return 0;
     const lm = sch.ensureLoaded("", null) catch return 0;
     defer sch.release(lm);
@@ -526,7 +539,9 @@ fn prepareMedia(req: *Req, target: media.MediaTarget, ctx: usize) !media.Prepare
     defer gpa.free(runs);
     for (req.images, images, runs) |im, *image, *r| {
         image.* = planned(target.config, im.width, im.height, im.bmp) orelse return error.MediaRefused;
-        r.* = .{ .at = im.at, .len = placedLen(target, im.width, im.height) };
+        const len = placedLen(target, im.width, im.height);
+        if (len == 0) return error.MediaRefused;
+        r.* = .{ .at = im.at, .len = len };
     }
     const rendered = try collapse(req.prompt, runs, target.config.image_token_id);
     gpa.free(req.prompt);
@@ -1024,6 +1039,121 @@ test "engine dylib: a request keeps its own copy of the host's pixels, and refus
         image[0].width = wh[0];
         image[0].height = wh[1];
         try expectError(error.MediaPixelsMismatch, newReq(1, &r, undefined));
+    }
+    // Non-image kinds and null-pointer/nonzero-len pixel spans are refused defensively.
+    image[0] = .{ .kind = .video_frame, .at = 1, .width = 2, .height = 1, .data = .of(&pixels), .hash = 0 };
+    try expectError(error.MediaPixelsMismatch, newReq(1, &r, undefined));
+    image[0] = .{ .kind = .image, .at = 1, .width = 2, .height = 1, .data = .{ .ptr = null, .len = 6 }, .hash = 0 };
+    try expectError(error.MediaPixelsMismatch, newReq(1, &r, undefined));
+}
+
+test "engine dylib: submit rejects null-ptr/nonzero-len spans, excessive image counts, and text-only mediaRows" {
+    var st: State = .{ .arena = .init(testing.allocator), .caps = capsFor(true) };
+    defer st.arena.deinit();
+    const prompt = [_]u32{ 1, 2 };
+    const dummy_sink: abi.Sink = .{ .ctx = &st, .event = &struct {
+        fn ev(_: *anyopaque, _: u64, _: *const abi.Event) callconv(.c) abi.Action {
+            return .go;
+        }
+    }.ev };
+
+    // Null pointer with non-zero length must be refused instead of silently treated as empty.
+    const bad_spans = [_]abi.Request{
+        .{ .prompt = .{ .ptr = null, .len = 1 }, .max_tokens = 1 },
+        .{ .prompt = .of(&prompt), .max_tokens = 1, .media = .{ .ptr = null, .len = 1 } },
+        .{ .prompt = .of(&prompt), .max_tokens = 1, .eos = .{ .ptr = null, .len = 1 } },
+    };
+    for (bad_spans) |req| {
+        const v = submit(&st, 1, &req, dummy_sink);
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+        try testing.expectEqualStrings("InvalidSpan", v.why.slice());
+    }
+
+    // More than MAX_REQUEST_IMAGES is refused as too_large before allocating BMP buffers.
+    const px = [_]u8{ 0, 0, 0 };
+    const many = try testing.allocator.alloc(abi.Media, chat.MAX_REQUEST_IMAGES + 1);
+    defer testing.allocator.free(many);
+    @memset(many, .{ .kind = .image, .at = 0, .width = 1, .height = 1, .data = .of(&px), .hash = 0 });
+    const over_req: abi.Request = .{ .prompt = .of(&prompt), .max_tokens = 1, .media = .of(many) };
+    const over_v = submit(&st, 1, &over_req, dummy_sink);
+    try testing.expectEqual(abi.Verdict.Code.too_large, over_v.code);
+    try testing.expectEqualStrings("TooManyImages", over_v.why.slice());
+
+    // mediaRows short-circuits to 0 when the open engine has no image tower or for non-image media.
+    var text_only: State = .{ .arena = .init(testing.allocator), .caps = capsFor(false) };
+    defer text_only.arena.deinit();
+    const img_m: abi.Media = .{ .kind = .image, .at = 0, .width = 64, .height = 64, .data = .{}, .hash = 0 };
+    const vid_m: abi.Media = .{ .kind = .video_frame, .at = 0, .width = 64, .height = 64, .data = .{}, .hash = 0 };
+    try testing.expectEqual(@as(u32, 0), mediaRows(&text_only, &img_m));
+    try testing.expectEqual(@as(u32, 0), mediaRows(&st, &vid_m));
+
+    // resetLaunchGlobals clears --vision-dynamic flag left by serveArgs.
+    const saved_vd = model_settings.shared().vision_dynamic_flag;
+    defer model_settings.shared().vision_dynamic_flag = saved_vd;
+    model_settings.shared().vision_dynamic_flag = true;
+    resetLaunchGlobals();
+    try testing.expectEqual(@as(?bool, null), model_settings.shared().vision_dynamic_flag);
+}
+
+test "engine dylib: prepareMedia keys same-size different-pixel images distinctly and unwinds cleanly on refusal" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var configs: std.ArrayList(model.ModelConfig) = .empty;
+    try towerConfigs(arena.allocator(), &configs);
+    try testing.expect(configs.items.len > 0);
+
+    const w: u32 = 32;
+    const h: u32 = 32;
+    const red = try arena.allocator().alloc(u8, w * h * 3);
+    const blue = try arena.allocator().alloc(u8, w * h * 3);
+    for (0..w * h) |p| {
+        red[p * 3 ..][0..3].* = .{ 255, 0, 0 };
+        blue[p * 3 ..][0..3].* = .{ 0, 0, 255 };
+    }
+
+    for (configs.items) |*cfg| {
+        const target: media.MediaTarget = .{ .config = cfg, .has_vision_encoder = true };
+        const token = cfg.image_token_id;
+        const rows = placedLen(target, w, h);
+        try testing.expect(rows > 0);
+
+        var prompt_buf: std.ArrayList(u32) = .empty;
+        try prompt_buf.append(arena.allocator(), 1);
+        try prompt_buf.appendNTimes(arena.allocator(), token, rows);
+        try prompt_buf.append(arena.allocator(), 2);
+
+        const mkReq = struct {
+            fn make(prompt: []const u32, px: []const u8) !*Req {
+                const imgs = [_]abi.Media{.{ .kind = .image, .at = 1, .width = w, .height = h, .data = .of(px), .hash = 0 }};
+                const r: abi.Request = .{ .prompt = .of(prompt), .max_tokens = 1, .media = .of(&imgs) };
+                return try newReq(1, &r, undefined);
+            }
+        }.make;
+
+        // Same-size different pixels -> distinct prefix-cache chain keys; identical pixels -> matching key.
+        const req_red1 = try mkReq(prompt_buf.items, red);
+        defer req_red1.deinit();
+        var prep_red1 = try prepareMedia(req_red1, target, 4096);
+        defer prep_red1.deinit(gpa);
+
+        const req_red2 = try mkReq(prompt_buf.items, red);
+        defer req_red2.deinit();
+        var prep_red2 = try prepareMedia(req_red2, target, 4096);
+        defer prep_red2.deinit(gpa);
+
+        const req_blue = try mkReq(prompt_buf.items, blue);
+        defer req_blue.deinit();
+        var prep_blue = try prepareMedia(req_blue, target, 4096);
+        defer prep_blue.deinit(gpa);
+
+        try testing.expectEqual(prompt_buf.items.len, req_red1.prompt.len);
+        try testing.expectEqual(prefix_cache.chainKey(prep_red1.chain), prefix_cache.chainKey(prep_red2.chain));
+        try testing.expect(prefix_cache.chainKey(prep_red1.chain) != prefix_cache.chainKey(prep_blue.chain));
+
+        // Text-only target (placedLen == 0) returns MediaRefused, not MediaPlaceholderMismatch.
+        const req_no_tower = try mkReq(prompt_buf.items, red);
+        defer req_no_tower.deinit();
+        try expectError(error.MediaRefused, prepareMedia(req_no_tower, .{ .config = cfg, .has_vision_encoder = false }, 4096));
     }
 }
 
