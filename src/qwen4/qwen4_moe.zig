@@ -159,8 +159,18 @@ fn moeMlpWithLoraMode(
     try qwen4_common.applyStandaloneLoraInto(self.s, &sd, act, l.shared_down);
 
     if (mw.shared_expert_gate != .absent) {
-        const gate_logit = try self.moeSharedGateLogit(x, mw);
+        var gate_logit = try self.moeSharedGateLogit(x, mw);
         defer _ = mlx.mlx_array_free(gate_logit);
+        if (l.shared_expert_gate.present()) {
+            if (mlx.getShape(gate_logit).len == 1) {
+                const xsh = mlx.getShape(x);
+                var gl3 = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&gl3, gate_logit, &[_]c_int{ xsh[0], xsh[1], 1 }, 3, self.s));
+                _ = mlx.mlx_array_free(gate_logit);
+                gate_logit = gl3;
+            }
+            try qwen4_common.applyStackedMidUpInto(self.s, &gate_logit, mid, l.shared_expert_gate);
+        }
         return sharedGateTailRows(self, routed_out, gate_logit, sd);
     }
     var sum = mlx.mlx_array_new();
@@ -237,10 +247,10 @@ pub fn applySharedGateUpSwiglu(
                     @intCast(rg),
                     l.shared_gate.b,
                     l.shared_up.b,
-                    1.0,
-                    1.0,
-                    .sushi,
-                    .sushi,
+                    l.shared_gate.scale,
+                    l.shared_up.scale,
+                    l.shared_gate.round,
+                    l.shared_up.round,
                     0.0,
                     dt,
                 );
@@ -267,10 +277,10 @@ pub fn applySharedGateUpSwiglu(
                     @intCast(rg),
                     l.shared_gate.b,
                     l.shared_up.b,
-                    1.0,
-                    1.0,
-                    .sushi,
-                    .sushi,
+                    l.shared_gate.scale,
+                    l.shared_up.scale,
+                    l.shared_gate.round,
+                    l.shared_up.round,
                     0.0,
                     dt,
                 );
@@ -309,10 +319,10 @@ pub fn applySharedGateUpSwiglu(
                 mid_u,
                 l.shared_gate.b,
                 l.shared_up.b,
-                1.0,
-                1.0,
-                .sushi,
-                .sushi,
+                l.shared_gate.scale,
+                l.shared_up.scale,
+                l.shared_gate.round,
+                l.shared_up.round,
                 0.0,
                 dt,
             );
@@ -344,10 +354,10 @@ pub fn applySharedGateUpSwiglu(
             mid_one,
             active_pair.b,
             active_pair.b,
-            if (has_g) 1.0 else 0.0,
-            if (has_u) 1.0 else 0.0,
-            .sushi,
-            .sushi,
+            if (has_g) active_pair.scale else 0.0,
+            if (has_u) active_pair.scale else 0.0,
+            active_pair.round,
+            active_pair.round,
             0.0,
             dt,
         );

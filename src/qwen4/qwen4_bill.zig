@@ -401,6 +401,14 @@ pub fn qwen4UnfusedDenseInDim(config: *const model_mod.ModelConfig, for_fp8_bloc
     if (config.hidden_act != .silu) {
         widest = @max(widest, bills_policy.prefillFfnWidth(config));
     }
+    // Live LoRA (`--lora` or `--loop`) declines producer -> INT8 pre-quantization fusion on
+    // `gdn_out` (`gdnNormGatePreQuant`), `attn_o` (`attnGatePreQuant`), and `shared_down`
+    // (`swigluDownPreQuant`), so keep their unfused INT8 scratch widths billed (`0` dense fusion credit).
+    if (config.lora.billedActive() or config.loop.billedActive()) {
+        widest = @max(widest, @as(u64, config.linear_num_value_heads) *| config.linear_value_head_dim);
+        widest = @max(widest, @as(u64, config.num_attention_heads) *| config.head_dim);
+        widest = @max(widest, bills_policy.prefillFfnWidth(config));
+    }
     return widest;
 }
 

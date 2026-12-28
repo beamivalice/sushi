@@ -264,7 +264,7 @@ fn projectKvOnly(o: *Ops, x: Arr, w: DsaW) ![2]Arr {
     const fast6 = @import("../fast6_dense.zig");
     const fast8 = @import("../fast8_dense.zig");
     if (w.qkv_proj) |proj| {
-        if (proj.mode == .fast6_g1 and fast6.isFast6G1(proj.weight, proj.scales)) {
+        if (!proj.hasLora() and proj.mode == .fast6_g1 and fast6.isFast6G1(proj.weight, proj.scales)) {
             const w_shape = api.getShape(proj.weight);
             const sc_shape = api.getShape(proj.scales);
             const x_shape = api.getShape(x);
@@ -295,7 +295,7 @@ fn projectKvOnly(o: *Ops, x: Arr, w: DsaW) ![2]Arr {
         const qkv = try projectQkv(o, x, w);
         return .{ qkv[1], qkv[2] };
     }
-    if ((w.wk.mode == .fast6_g1 or w.wk.mode == .fast8) and w.wk.mode == w.wv.mode and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
+    if (!w.wk.hasLora() and !w.wv.hasLora() and (w.wk.mode == .fast6_g1 or w.wk.mode == .fast8) and w.wk.mode == w.wv.mode and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
         if (o.values.len - o.count < 2) return error.GraphTooLarge;
         const weights = [_]Arr{ w.wk.weight, w.wv.weight };
         const scales = [_]Arr{ w.wk.scales, w.wv.scales };
@@ -313,10 +313,11 @@ fn projectQkv(o: *Ops, x: Arr, w: DsaW) ![3]Arr {
     if (o.values.len - o.count < 3) return error.GraphTooLarge;
     var qkv: [3]Arr = undefined;
     if (w.qkv_proj) |proj| {
-        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
+        const raw_joined = try fast6.linear(o.s, x, proj.weight, proj.scales, proj.k_offset);
+        const joined = try fwd.applyLoraConsumeBase(o.s, raw_joined, x, proj.lora, null);
         defer api.free(joined);
         qkv = try @import("mistral5_mlp.zig").splitQkv(joined);
-    } else if ((w.wq.mode == .fast6_g1 or w.wq.mode == .fast8) and w.wq.mode == w.wk.mode and w.wq.mode == w.wv.mode and w.wq.k_offset.isZero() and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
+    } else if (!w.wq.hasLora() and !w.wk.hasLora() and !w.wv.hasLora() and (w.wq.mode == .fast6_g1 or w.wq.mode == .fast8) and w.wq.mode == w.wk.mode and w.wq.mode == w.wv.mode and w.wq.k_offset.isZero() and w.wk.k_offset.isZero() and w.wv.k_offset.isZero()) {
         const weights = [_]Arr{ w.wq.weight, w.wk.weight, w.wv.weight };
         const scales = [_]Arr{ w.wq.scales, w.wk.scales, w.wv.scales };
         if (w.wq.mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &qkv) else try fast8.linearShared(o.s, x, &weights, &scales, &qkv);
@@ -331,7 +332,9 @@ fn idxWeights(w: DsaW) idx_mod.Weights {
         .q_input_norm = .{ .w = idx.q_input_norm, .bias = idx.q_input_norm_bias },
         .k_norm = .{ .w = idx.k_norm, .bias = idx.k_norm_bias },
         .wk = idx.wk.weight,
+        .wk_lora = idx.wk.lora,
         .weights_proj = idx.weights_proj.weight,
+        .weights_proj_lora = idx.weights_proj.lora,
         .wq_b = idx.wq_b,
     };
 }

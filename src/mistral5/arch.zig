@@ -93,6 +93,11 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
 
+/// Resident GPU weight bytes held beside the Mistral 5 trunk (`--lora <dir>` adapter pairs).
+pub fn residentExtra(config: *const Config) u64 {
+    return config.lora.residentBytes();
+}
+
 const expert_bias_contract = @import("../expert_bias/contract.zig");
 const expert_bias_preset = @import("../expert_bias/preset.zig");
 
@@ -386,7 +391,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
     };
 }
 
-pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
+pub fn init(io: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
     const s = api.stream();
     var cfg = config;
     if (cfg.tpShardSpec() catch null) |sp| if (sp.isFollower()) {
@@ -394,10 +399,31 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
         cfg.vision_dynamic = false;
         cfg.vision_attach_bytes = 0;
     };
+    if (cfg.lora.spec.isRequested() and !cfg.lora.probed) {
+        flags.probeLora(io, &cfg, cfg.expert_source_dir orelse "", true);
+    }
     var shell = try host.initHost(a, cfg, s);
     errdefer host.deinitHost(&shell);
     const m = try fwd_call.modelInit(a, &cfg, weights, s);
     errdefer fwd_call.modelDeinit(m);
+    const lr = fwd_call.modelLoraInfo(m);
+    if (lr.active) {
+        for ([_]*Config{ &cfg, &shell.config }) |dst_c| {
+            dst_c.lora.active = true;
+            dst_c.lora.planned_active = true;
+            dst_c.lora.probed = true;
+            dst_c.lora.rank = lr.rank;
+            dst_c.lora.scale = lr.scale;
+            dst_c.lora.resident_bytes = lr.resident_bytes;
+            dst_c.lora.digest = lr.digest;
+            dst_c.lora.w_dtype_tag = lr.w_dtype_tag;
+            dst_c.lora.round_tag = lr.round_tag;
+        }
+        var lora_line_buf: [256]u8 = undefined;
+        if (flags.loraBootLine(&shell.config, lr.active_blocks, lr.active_pairs, &lora_line_buf)) |ll| {
+            @import("../log.zig").info("{s}\n", .{ll});
+        }
+    }
     const st = expertStream(&cfg);
     const tp_on = @import("../tp_types.zig").on();
     const want_adaptive = st.cache_bias and cfg.expertCacheBiasAdaptive();
@@ -418,6 +444,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
 }
 
 pub fn adoptLoaded(dst: *Config, loaded: *const Config) void {
+    dst.lora = loaded.lora;
     if (!loaded.keeps_tower) dst.keeps_tower = false;
     if (!loaded.vision_dynamic) {
         dst.vision_dynamic = false;
@@ -594,6 +621,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     if (std.c.getenv("SUSHI_M5_P1_DOWN_NSG")) |v| d.add("SUSHI_M5_P1_DOWN_NSG", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_P1_SPLITK")) |v| d.add("SUSHI_M5_P1_SPLITK", std.mem.span(v));
     if (std.c.getenv("SUSHI_M5_GDP_TRACE_TILE8")) |v| d.add("SUSHI_M5_GDP_TRACE_TILE8", std.mem.span(v));
+    if (config.lora.billedActive()) {
+        d.addInt("lora active", 1);
+        d.addInt("lora rank", config.lora.rank);
+        d.addInt("lora dtype", config.lora.w_dtype_tag);
+        d.addInt("lora round", config.lora.round_tag);
+        d.addInt("lora digest", config.lora.digest);
+    }
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();

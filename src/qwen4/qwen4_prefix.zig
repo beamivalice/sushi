@@ -5,6 +5,7 @@ const mlx = @import("../tensor.zig");
 const restore_dump = @import("../restore_dump_client.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_mtp = @import("qwen4_forward_call.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 const pc = @import("../prefix_cache_client.zig");
 const log = @import("../log.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
@@ -18,8 +19,8 @@ const model_mod = @import("../model.zig");
 /// written, while the conversation goes on (docs/engine-prefix-cache.md#held-points).
 pub const holds_off_grid_points = true;
 
-/// The `qsa.safetensors` section of a hybrid record.
-pub const disk = @import("qwen4_disk_qsa.zig");
+/// The `qsa.safetensors` section of a hybrid record (hosted in `qwen4_attn.o`).
+pub const disk = qwen4_attn.disk;
 
 /// What an SSM entry carries beside the GDN pair: the PLE token window, the QSA key history and its accelerators.
 pub const aux = struct {
@@ -31,7 +32,7 @@ pub const aux = struct {
     pub const QSA_HEAD_MARKS_MAX = qsa_state.QSA_HEAD_MARKS_MAX;
     pub const QsaHeadMark = qsa_state.QsaHeadMark;
     pub const QsaHeadMarkSet = qsa_state.QsaHeadMarkSet;
-    pub const ssm_hooks: ?*const trunk_mod.ssm_cache.AuxHooks = &qsa_state.ssm_hooks;
+    pub const ssm_hooks: ?*const trunk_mod.ssm_cache.AuxHooks = &qwen4_attn.ssm_hooks;
     pub const VerifyQsaSaved = qsa_state.VerifyQsaSaved;
     pub const verifyQsaCapture = qsa_state.verifyQsaCapture;
     pub const verifyQsaRestore = qsa_state.verifyQsaRestore;
@@ -48,22 +49,22 @@ pub const aux = struct {
     pub const qsaKeyAppendPlan = qsa_state.qsaKeyAppendPlan;
     pub const qsaPooledCapacity = qsa_state.qsaPooledCapacity;
     pub const qsaLeftoverAt = qsa_state.qsaLeftoverAt;
-    pub const qsaResliceToKeep = qsa_state.qsaResliceToKeep;
-    pub const applyQsaHistoryAt = qsa_state.applyQsaHistoryAt;
-    pub const attachQsaHistoryToLatest = qsa_state.attachQsaHistoryToLatest;
+    pub const qsaResliceToKeep = qwen4_attn.qsaResliceToKeep;
+    pub const applyQsaHistoryAt = qwen4_attn.applyQsaHistoryAt;
+    pub const attachQsaHistoryToLatest = qwen4_attn.attachQsaHistoryToLatest;
     pub const checkpointHasQsaPooled = qsa_state.checkpointHasQsaPooled;
     pub const checkpointListHasQsaPooled = qsa_state.checkpointListHasQsaPooled;
     pub const checkpointQsaCoversPos = qsa_state.checkpointQsaCoversPos;
     pub const entriesHaveQsaHistory = qsa_state.entriesHaveQsaHistory;
-    pub const handoffQsaHistoryToLatest = qsa_state.handoffQsaHistoryToLatest;
-    pub const lendQsaHistoryToLatest = qsa_state.lendQsaHistoryToLatest;
-    pub const commitQsaHistoryToLatest = qsa_state.commitQsaHistoryToLatest;
-    pub const keepOnlyLatestQsaHistory = qsa_state.keepOnlyLatestQsaHistory;
-    pub const dropQsaHistory = qsa_state.dropQsaHistory;
+    pub const handoffQsaHistoryToLatest = qwen4_attn.handoffQsaHistoryToLatest;
+    pub const lendQsaHistoryToLatest = qwen4_attn.lendQsaHistoryToLatest;
+    pub const commitQsaHistoryToLatest = qwen4_attn.commitQsaHistoryToLatest;
+    pub const keepOnlyLatestQsaHistory = qwen4_attn.keepOnlyLatestQsaHistory;
+    pub const dropQsaHistory = qwen4_attn.dropQsaHistory;
     pub const qsaRestoreSatisfiesForward = qsa_state.qsaRestoreSatisfiesForward;
     pub const reserveQsaHistoryWithHead = qsa_state.reserveQsaHistoryWithHead;
-    pub const growQsaHistoryAhead = qsa_state.growQsaHistoryAhead;
-    pub const sliceQsaHistoryOntoCheckpoint = qsa_state.sliceQsaHistoryOntoCheckpoint;
+    pub const growQsaHistoryAhead = qwen4_attn.growQsaHistoryAhead;
+    pub const sliceQsaHistoryOntoCheckpoint = qwen4_attn.sliceQsaHistoryOntoCheckpoint;
     pub const snapshotHasQsaHistory = qsa_state.snapshotHasQsaHistory;
     pub const snapshotHasLoopExtraKv = qsa_state.snapshotHasLoopExtraKv;
     pub const slicedLoopExtraKvBytes = qsa_state.slicedLoopExtraKvBytes;
@@ -303,7 +304,8 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         break :blk .off;
     } else .off;
     const kv_offload_on = qs.kv_offload != null or config.kv_offload_active;
-    return layoutKeyFull(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, env_bias_hash, loop_key, kv_offload_on);
+    const lora_digest: ?u64 = if (qs.lora) |lr| lr.digest else null;
+    return layoutKeyFullWithLora(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, env_bias_hash, loop_key, lora_digest, kv_offload_on);
 }
 
 const BiasLayoutKey = @import("../expert_bias/preset.zig").BiasLayoutKey;
@@ -318,7 +320,11 @@ pub fn layoutKeyWithOffload(allocator: std.mem.Allocator, tag: []const u8, pick_
 }
 
 fn layoutKeyFull(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: BiasLayoutKey, env_bias_hash: ?u64, loop_key: ?LoopKey, kv_offload_on: bool) !?[]u8 {
-    if (!(pick_tolerance > 0) and cache_bias == .off and env_bias_hash == null and loop_key == null and !kv_offload_on) return null;
+    return layoutKeyFullWithLora(allocator, tag, pick_tolerance, cache_bias, env_bias_hash, loop_key, null, kv_offload_on);
+}
+
+fn layoutKeyFullWithLora(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: f32, cache_bias: BiasLayoutKey, env_bias_hash: ?u64, loop_key: ?LoopKey, lora_digest: ?u64, kv_offload_on: bool) !?[]u8 {
+    if (!(pick_tolerance > 0) and cache_bias == .off and env_bias_hash == null and loop_key == null and lora_digest == null and !kv_offload_on) return null;
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, tag);
@@ -333,6 +339,7 @@ fn layoutKeyFull(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: 
     // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
     // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
     if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
+    if (lora_digest) |ld| try key.print(allocator, "-lora-v1-{x:0>16}", .{ld});
     // v2 isolates trunk-only `.kvp` sidecars (RAM-only local MTP) from pre-change `kvoff1`
     // sidecars whose `.kvp` files carried an extra MTP layer.
     if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");

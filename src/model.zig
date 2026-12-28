@@ -218,6 +218,48 @@ pub const LoopConfig = struct {
         if (self.spec.isRequested()) return self.spec.depth orelse 2;
         return 1;
     }
+
+    /// Probed or loaded resident GPU weight bytes of the loop adapter (0 when off/unprobed).
+    pub fn residentBytes(self: LoopConfig) u64 {
+        return if (self.billedActive()) self.resident_bytes else 0;
+    }
+};
+
+/// Pure-CPU header probe summary returned across unit boundaries for `--lora <dir>`.
+pub const LoraProbeResult = struct {
+    rank: u32 = 0,
+    scale: f32 = 0,
+    resident_bytes: u64 = 0,
+    digest: u64 = 0,
+    w_dtype_tag: u8 = 0,
+    round_tag: u8 = 0,
+};
+
+/// Regular (`T=1`, non-looped) LoRA adapter state stamped on `ModelConfig` (`--lora <dir>`).
+/// Pure value type with no owned heap allocations (`spec.dir` borrows launch argv when set,
+/// and `probe_err` holds a static `@errorName(...)` slice when header probing failed).
+pub const LoraConfig = struct {
+    spec: @import("lora_spec.zig").LoraSpec = .{},
+    active: bool = false,
+    planned_active: bool = false,
+    probed: bool = false,
+    probe_err: ?[]const u8 = null,
+    rank: u32 = 0,
+    scale: f32 = 0,
+    resident_bytes: u64 = 0,
+    digest: u64 = 0,
+    w_dtype_tag: u8 = 0,
+    round_tag: u8 = 0,
+
+    pub fn billedActive(self: LoraConfig) bool {
+        if (self.active or self.planned_active) return true;
+        if (self.probed or self.probe_err != null) return false;
+        return self.spec.isRequested();
+    }
+
+    pub fn residentBytes(self: LoraConfig) u64 {
+        return if (self.billedActive()) self.resident_bytes else 0;
+    }
 };
 
 /// Tensor-parallel CLI/env overrides (Cooler JACCL).
@@ -657,6 +699,8 @@ pub const ModelConfig = struct {
 
     /// Looped-decoder launch/settings resolution, baked-adapter availability, and active runtime state.
     loop: LoopConfig = .{},
+    /// Regular (`T=1`, non-looped) `--lora <dir>` launch resolution, probed header summary, and active runtime state.
+    lora: LoraConfig = .{},
 
     // Explicit layer type map (true = full/global attention)
     has_explicit_layer_types: bool = false,

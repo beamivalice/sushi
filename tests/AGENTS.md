@@ -139,6 +139,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> Ã
 | `tests/test_metrics_enable.sh` | host | `--no-metrics` then `POST /metrics/enable`: 503 before, foreign Origin refused, counters after. |
 | `tests/test_prefix_cache_admin.sh` | host | Prefix-cache admin API and settings API on a private HOME and cache root. |
 | `tests/test_memory_bill.sh` | host | `sushi memory-bill <pack>` dry-load breakdown: flags, refusals, dense and static-bill fixtures, `--json`. |
+| `tests/test_lora_http.py` | host | `--lora <dir>` CLI refusals, PEFT `memory-bill --lora --json` byte accounting, and optional live HTTP `/v1/chat/completions`. |
 | `tests/test_repack_stamp.sh` | host | `sushi repack --pack-revision` stamps shards; refuses symlinks and empty patterns before writing. |
 | `tests/test_pack_update.sh` | host | Pack-revision update notice in `sushi list` against a stub Hugging Face. |
 | `tests/test_pull_integrity.sh` | host | `sushi pull` keeps a file only when its content matches the listing (`tests/hf_stub.py`). |

@@ -235,6 +235,9 @@ const shared =
     \\                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
     \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
     \\                      strictest, 0.98 balanced, 0.95 faster).
+    \\  --lora <dir>        Supported Cooler models only: load a non-recurrent LoRA
+    \\                      adapter directory (adapter_config.json + adapter.safetensors).
+    \\                      Cannot be combined with --loop.
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8 — symmetric INT8 (group_size=16, FP16 scales);
     \\                          default on every model but DeepSeek-V4.1, where

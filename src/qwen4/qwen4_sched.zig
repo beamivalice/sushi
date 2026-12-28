@@ -170,7 +170,10 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
     if (!(qwen4_forward.supportsBatchedGdnDecode(xfm) and qwen4_forward.batchedGdnReady(xfm, ctxs))) return null;
     // A per-row tick moves each slot's `moe_seq_offset` itself; the padded batch leaves it to the scheduler.
     const rows = qwen4_forward.supportsBatchedQwen4Rows(xfm);
-    if (!rows) if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) return null;
+    if (!rows) {
+        if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) return null;
+        if (qwen4_state.ofConst(xfm).lora != null) return null;
+    }
     return .{ .arm = if (rows) arm_rows else arm_padded, .moe_positions = true, .advances_offset = !rows };
 }
 

@@ -708,6 +708,8 @@ pub const LoraGpuPair = struct {
     b: mlx.mlx_array = .{ .ctx = null },
     rank: c_int = 0,
     r_off: c_int = 0,
+    scale: f32 = 1.0,
+    round: loop_ops.Round = .sushi,
 
     pub fn present(self: LoraGpuPair) bool {
         return self.b.ctx != null and self.rank > 0;
@@ -738,6 +740,7 @@ pub const LayerLoraGpu = struct {
 
     moe_in_a_t: mlx.mlx_array = .{ .ctx = null },
     moe_gate: LoraGpuPair = .{},
+    shared_expert_gate: LoraGpuPair = .{},
     shared_gate: LoraGpuPair = .{},
     shared_up: LoraGpuPair = .{},
     shared_down: LoraGpuPair = .{},
@@ -755,11 +758,15 @@ pub const LayerLoraGpu = struct {
     }
 
     pub fn hasSharedMoe(self: *const LayerLoraGpu) bool {
-        return self.shared_gate.present() or self.shared_up.present() or self.shared_down.present();
+        return self.shared_expert_gate.present() or self.shared_gate.present() or self.shared_up.present() or self.shared_down.present();
     }
 
     pub fn hasAnyMoe(self: *const LayerLoraGpu) bool {
         return self.moe_gate.present() or self.hasSharedMoe();
+    }
+
+    pub fn hasAny(self: *const LayerLoraGpu) bool {
+        return self.hasGdnIn() or self.gdn_out.present() or self.hasAttnIn() or self.attn_o.present() or self.hasAnyMoe();
     }
 
     pub fn deinit(self: *LayerLoraGpu) void {
@@ -768,10 +775,60 @@ pub const LayerLoraGpu = struct {
             a.* = .{ .ctx = null };
         }
         inline for (.{
-            &self.gdn_qkv,     &self.gdn_z,     &self.gdn_a,       &self.gdn_b,  &self.gdn_out,
-            &self.attn_q,      &self.attn_k,    &self.attn_v,      &self.attn_o, &self.moe_gate,
-            &self.shared_gate, &self.shared_up, &self.shared_down,
+            &self.gdn_qkv,            &self.gdn_z,       &self.gdn_a,     &self.gdn_b,   &self.gdn_out,
+            &self.attn_q,             &self.attn_k,      &self.attn_v,    &self.attn_o,  &self.moe_gate,
+            &self.shared_expert_gate, &self.shared_gate, &self.shared_up, &self.shared_down,
         }) |p| p.deinit();
+    }
+};
+
+/// Cooler-native GPU runtime state for Qwen4 regular (`T=1`) LoRA (`--lora <dir>`).
+/// Lightweight Tier-0 struct shared across `qwen4.o`, `qwen4_forward.o`, and `qwen4_attn.o`
+/// while keeping loader & pipeline-warming code (`qwen4_lora_rt.zig`) isolated inside `qwen4_attn.o`.
+pub const Qwen4LoraRuntime = struct {
+    gpa: std.mem.Allocator,
+    rank: u32,
+    scale: f32,
+    w_dtype: mlx.mlx_dtype,
+    w_dtype_tag: u8,
+    round: loop_ops.Round,
+    round_tag: u8,
+    digest: u64,
+    resident_bytes: u64,
+    active_layers: u32,
+    active_pairs: u32,
+    layers: []LayerLoraGpu = &.{},
+
+    pub fn deinit(self: *Qwen4LoraRuntime) void {
+        for (self.layers) |*l| l.deinit();
+        if (self.layers.len > 0) self.gpa.free(self.layers);
+        self.* = undefined;
+    }
+
+    /// Returns the GPU LoRA struct for physical `layer_idx`, or `null` when that layer has zero active pairs.
+    pub fn layerAt(self: *const Qwen4LoraRuntime, layer_idx: usize) ?*const LayerLoraGpu {
+        if (layer_idx >= self.layers.len) return null;
+        const l = &self.layers[layer_idx];
+        return if (l.hasAny()) l else null;
+    }
+
+    fn appendLayerLora(vec: mlx.mlx_vector_array, l: *const LayerLoraGpu) void {
+        inline for (.{ l.gdn_in_a_t, l.attn_in_a_t, l.moe_in_a_t }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+        inline for (.{
+            l.gdn_qkv,            l.gdn_z,       l.gdn_a,     l.gdn_b,   l.gdn_out,
+            l.attn_q,             l.attn_k,      l.attn_v,    l.attn_o,  l.moe_gate,
+            l.shared_expert_gate, l.shared_gate, l.shared_up, l.shared_down,
+        }) |pair| {
+            if (pair.a_t.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.a_t);
+            if (pair.b.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.b);
+        }
+    }
+
+    /// Appends every resident GPU weight array owned by this LoRA runtime into `vec` for Cooler slab ownership.
+    pub fn appendWeights(self: *const Qwen4LoraRuntime, vec: mlx.mlx_vector_array) void {
+        for (self.layers) |*l| appendLayerLora(vec, l);
     }
 };
 
@@ -818,7 +875,7 @@ pub fn applyStackedMidUpInto(s: mlx.mlx_stream, base: *mlx.mlx_array, mid_full: 
         _ = mlx.mlx_array_free(b2);
         b2 = reshaped;
     }
-    const updated_2d = try loop_ops.loraUpAddInto(s, b2, mid_slice, pair.b, 1.0, .sushi, null);
+    const updated_2d = try loop_ops.loraUpAddInto(s, b2, mid_slice, pair.b, pair.scale, pair.round, null);
     _ = mlx.mlx_array_free(b2);
     b2_live = false;
     errdefer _ = mlx.mlx_array_free(updated_2d);

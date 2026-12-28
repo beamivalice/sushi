@@ -37,6 +37,18 @@ pub const max_dsa_layers: usize = 33; // max_dsa (32) + 1 MTP
 
 pub const Mode = enum { last, all, hidden, greedy, greedy_rows };
 
+pub const LoraRuntimeInfo = struct {
+    active: bool = false,
+    rank: u32 = 0,
+    scale: f32 = 0,
+    resident_bytes: u64 = 0,
+    digest: u64 = 0,
+    active_blocks: u32 = 0,
+    active_pairs: u32 = 0,
+    w_dtype_tag: u8 = 0,
+    round_tag: u8 = 0,
+};
+
 // ── Pure GDP leaf geometry & cache types (copied verbatim from `mistral5_gdp.zig` / `mistral5_gdp_trace.zig`) ──
 pub const gdp_dk = 128;
 pub const gdp_dv = 64;

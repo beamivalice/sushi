@@ -132,7 +132,7 @@ pub fn runArgsRefusal(buf: []u8, rest: []const []const u8) ?[]const u8 {
     var ssd_bytes: u64 = 0;
     var i: usize = 1;
     while (i < rest.len) : (i += 1) {
-        if ((std.mem.eql(u8, rest[i], "--prompt") or std.mem.eql(u8, rest[i], "-p")) and flag_value.follows(rest, i)) {
+        if ((std.mem.eql(u8, rest[i], "--prompt") or std.mem.eql(u8, rest[i], "-p") or std.mem.eql(u8, rest[i], "--lora")) and flag_value.follows(rest, i)) {
             i += 1;
             continue;
         }
@@ -291,7 +291,7 @@ pub fn dispatchSubcommand(
         var run_hf_cache = false;
         var ri: usize = 3;
         while (ri < initial_args.len) : (ri += 1) {
-            if (std.mem.eql(u8, initial_args[ri], "--prompt") or std.mem.eql(u8, initial_args[ri], "-p")) {
+            if ((std.mem.eql(u8, initial_args[ri], "--prompt") or std.mem.eql(u8, initial_args[ri], "-p") or std.mem.eql(u8, initial_args[ri], "--lora")) and flag_value.follows(initial_args, ri)) {
                 ri += 1;
             } else if (std.mem.eql(u8, initial_args[ri], "--hf-cache")) {
                 run_hf_cache = true;

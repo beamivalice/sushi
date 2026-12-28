@@ -602,6 +602,7 @@ pub const StreamMoe = struct {
     picked: mlx.mlx_array = .{ .ctx = null },
     map: ?[]const i32,
     detail: expert_metrics.RouteDetail,
+    skip_shared: bool = false,
 
     fn retain(self: *const StreamMoe) !StreamMoe {
         var out = self.*;
@@ -649,7 +650,7 @@ fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16
     }
 }
 
-fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights) anyerror!mlx.mlx_array {
+fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, router_logits: mlx.mlx_array, mw: *const MoeMlpWeights, skip_shared: bool) anyerror!mlx.mlx_array {
     try arch_state_mod.flushDeferred(self, stream_ctx.ctx);
     const engine = self.expert_stream orelse return error.MissingExpertStream;
     var detail = expert_metrics.RouteDetail{};
@@ -664,7 +665,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
     defer if (shared_early) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .trellis_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
+    const shared_eligible = !skip_shared and streamSharedEarlyApplies(self.config.expert_layout == .trellis_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
     const swap_tolerance = expert_plan.shared().pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
@@ -681,7 +682,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         try mlx.check(mlx.mlx_take_axis(&slots, rr.map, ids_contiguous, 0, self.s));
         const none: [expert_stream_mod.quant.component_count]mlx.mlx_array = @splat(.{ .ctx = null });
         const mw_bank = moe_stream_compute.raggedMoeWeights(mw, &none, rr.bank);
-        return try self.moeMLP2WithRouter(expert_x, expert_x, &mw_bank, null, false, null, .{ .inds = slots, .norm_scores = norm_scores });
+        return try self.moeMLP2WithRouter(expert_x, expert_x, &mw_bank, null, skip_shared, null, .{ .inds = slots, .norm_scores = norm_scores });
     };
     const dry = mlx.engine.dryOn();
     if (!dry and engine.routeProbeActive()) {
@@ -741,7 +742,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
             try mlx.check(mlx.mlx_reshape(&gathered, picked_slots, shape.ptr, shape.len, self.s));
         } else try mlx.check(mlx.mlx_take_axis(&gathered, route.slots, ids_contiguous, 0, self.s));
         const mw_spec = slabMoeWeights(mw, &route.operands);
-        spec_result = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_spec, null, false, null, .{
+        spec_result = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_spec, null, skip_shared, null, .{
             .inds = gathered,
             .norm_scores = norm_scores,
             .shared_gated = shared_early,
@@ -761,6 +762,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         .picked = spec_picked,
         .map = spec_host,
         .detail = detail,
+        .skip_shared = skip_shared,
     };
     // A lossy pick defers only when the GPU made it: the host pick then runs at verify.
     if (stream_ctx.deferred) |target| if (spec_host != null and (swap_logits.ctx == null or spec_picked.ctx != null)) {
@@ -854,7 +856,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
         const slab_inds = try mlx.newData(remapped_host.ptr, inds_shape, .int32);
         defer _ = mlx.mlx_array_free(slab_inds);
         const mw_slab = if (prepared.ragged) |bank| moe_stream_compute.raggedMoeWeights(mw, &prepared.quant_raw, bank) else slabMoeWeights(mw, &prepared.quant_raw);
-        const slab_result = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_slab, null, false, null, .{
+        const slab_result = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_slab, null, work.skip_shared, null, .{
             .inds = slab_inds,
             .norm_scores = norm_scores,
             .imatrix = tap,
@@ -900,7 +902,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
         _ = mlx.mlx_array_free(expert_sum);
         expert_sum = narrowed;
     }
-    if (mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared) {
+    if (work.skip_shared or mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared) {
         if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
         try handOffStreamedResult(expert_sum, rows);
         return expert_sum;
@@ -1349,7 +1351,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         norm_scores = cast_scores;
     }
 
-    if (stream_ctx) |info| return streamedMoeResult(self, info, expert_x, inds, norm_scores, router_logits, mw);
+    if (stream_ctx) |info| return streamedMoeResult(self, info, expert_x, inds, norm_scores, router_logits, mw, skip_shared);
     if (moeDumpDir() != null) {
         moeDumpTensor(self.s, "x", forward_diag.moe_dump_layer, expert_x);
         if (router_logits.ctx != null) moeDumpTensor(self.s, "rlogits", forward_diag.moe_dump_layer, router_logits);

@@ -7,6 +7,7 @@ const std = @import("std");
 const meta = @import("meta.zig");
 const chat_vtable = @import("chat_vtable.zig");
 const loop_spec = @import("../loop_spec.zig");
+const lora_spec = @import("../lora_spec.zig");
 const model = @import("../model.zig");
 const round_cost = @import("../round_cost.zig");
 const engram_store = @import("../engram_store_types.zig");
@@ -159,6 +160,7 @@ pub const LaunchFlagUse = struct {
     mtp_min_depth: u32 = 0,
     mtp_max_depth: u32 = 0,
     loop: loop_spec.LoopSpec = .{},
+    lora: lora_spec.LoraSpec = .{},
 };
 
 /// `--help` text for one arch-only flag.

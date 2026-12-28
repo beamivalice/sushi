@@ -30,9 +30,10 @@ pub const S = mlx.mlx_stream;
 const Def = metal_def.Def;
 
 /// Row counts at or below this threshold take the 1-row-per-tile decode/verify arm (`TILE_M = 1`),
-/// maximizing threadgroup occupancy while keeping adapter weights SLC-resident. Wide prefill (`L > 32`)
-/// uses Cooler's NAX `matmul` (or `TILE_M = 4` fallback), preserving exact per-row K-reduction order.
-pub const joined_rows_cap: usize = 32;
+/// maximizing threadgroup occupancy while keeping adapter weights SLC-resident. Wide prefill (`L > 64`)
+/// uses Cooler's NAX `matmul` (or `TILE_M = 4` fallback), preserving exact per-row K-reduction order
+/// across all joined batched decode / grouped verify widths (`L = 1..64`).
+pub const joined_rows_cap: usize = 64;
 
 pub const Round = enum { trainer, sushi };
 
@@ -2053,7 +2054,7 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) Error!void {
     if (!isFloatDtype(dtype)) return core.refusing("warmLoopPipelines requires float16/bfloat16/float32 dtype", error.TensorDtype);
     const l_one: usize = 1;
     const l_dec: usize = 2;
-    const l_pf: usize = 36;
+    const l_pf: usize = joined_rows_cap + 4;
     const hc: usize = 2;
     const d: usize = 16;
     const r: usize = 4;

@@ -386,6 +386,7 @@ pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
         };
     }
     if (q.loop) |lp| lp.appendWeights(vec);
+    if (q.lora) |lr| lr.appendWeights(vec);
 }
 
 /// On a Cooler load, every weight the init built with an op moves from the engine's pool into owned slab(s)

@@ -77,6 +77,8 @@ pub const Options = struct {
     /// Looped-reasoning launch flags (`--loop [<dir>|off]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`,
     /// `--loopcd-ref`, `--loop-exit-cos`) shared with `sushi serve` (`cli_flags.LaunchArgs.loop`).
     loop: loop_spec.LoopSpec = .{},
+    /// Regular (`T=1`, non-looped) `--lora <dir>` launch flag shared with `sushi serve`.
+    lora: @import("lora_spec.zig").LoraSpec = .{},
     /// `--think` / `--no-think`: the thinking state both the rendered prompt and every scored forward carry.
     think: ?bool = null,
     /// `--no-logits` (capture only): skip writing `logits.f32` while still computing exact NLL, PPL, and entropy.

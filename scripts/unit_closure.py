@@ -145,6 +145,7 @@ def _allow_shared_cells(path):
         "src/kv_quant_config.zig",
         "src/prefix_policy.zig",
         "src/loop_spec.zig",
+        "src/lora_spec.zig",
         "src/flag_value.zig",
         "src/expert_cache_bias.zig",
         "src/mtp_lookup.zig",
@@ -518,6 +519,9 @@ QWEN4_ATTN_FILES = {
     "src/qwen4/attn_host_policy_exports.zig",
     "src/qwen4/qwen4_attn.zig",
     "src/qwen4/qwen4_attn_kernels.zig",
+    "src/qwen4/qwen4_disk_qsa.zig",
+    "src/qwen4/qwen4_lora.zig",
+    "src/qwen4/qwen4_lora_rt.zig",
     "src/qwen4/qwen4_qsa.zig",
     "src/qwen4/qwen4_qsa_attn.zig",
     "src/qwen4/qwen4_qsa_gather.zig",
@@ -645,6 +649,7 @@ MISTRAL5_FORWARD_FILES = {
     "src/mistral5/mistral5_offload.zig",
     "src/mistral5/mistral5_model.zig",
     "src/mistral5/mistral5_load.zig",
+    "src/mistral5/mistral5_lora_rt.zig",
     "src/mistral5/mistral5_calib_capture.zig",
     "src/mistral5_forward_unit.zig",
 }
@@ -1218,9 +1223,9 @@ UNITS = {
     "shared_cells": {
         "root": "src/shared_cells_unit.zig",
         "allow": _allow_shared_cells,
-        "max_files": 35,
+        "max_files": 36,
         "max_scc": 1,
-        "target_note": "<= 35 files (leaf Shared cells + err_name lookup, 0 tensor/model/arch)",
+        "target_note": "<= 36 files (leaf Shared cells + err_name lookup, 0 tensor/model/arch)",
     },
     "sushibar": {
         "root": "src/sushibar_main.zig",

@@ -169,6 +169,9 @@ pub const fns = struct {
     pub fn modelGreedyVerifyEligible(op: *const ModelOpaque, ctx: *const ForwardCtx, masked: bool, n: usize) bool {
         return asModelConst(op).greedyVerifyEligible(ctx, masked, n);
     }
+    pub fn modelLoraInfo(op: *const ModelOpaque) types.LoraRuntimeInfo {
+        return asModelConst(op).lora_info;
+    }
     pub fn modelEnsureOffload(op: *ModelOpaque, r: *Request) anyerror!void {
         return asModel(op).ensureOffload(r);
     }

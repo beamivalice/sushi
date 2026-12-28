@@ -35,37 +35,7 @@ pub fn runOfflinePrompt(
         try mlb_call.modelLoadOfflineLoadAndSetup(io, allocator, opts, config, tok, chat_config, &weights, &xfm);
     } else {
         const mlb = @import("module_root").model_load_billing_backend;
-        var launch_buf: [384]u8 = undefined;
-        if (mlb.load_settings.launchRefusalFor(&launch_buf, config, opts.kv_quant_flag, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
-            log.err("{s}\n", .{r.line});
-            return r.err;
-        }
-        mlb.load_settings.logIgnoredSettings(config);
-        log.info("Loading weights...\n", .{});
-        const load_vision = config.has_vision and !opts.no_vision;
-        try mlb.load_weights.loadTrunkCore(io, allocator, .{
-            .profile = .offline,
-            .model_dir = opts.model_dir,
-            .config = config,
-            .load_vision = load_vision,
-            .out_weights = &weights,
-            .out_xfm = &xfm,
-        });
-        errdefer {
-            xfm.deinit();
-            weights.deinit();
-        }
-        try mlb.load_weights.bindTokenizerRuntime(config, tok, chat_config, &xfm);
-        const kv_cache = mlb.billing_policy.kvCacheForLaunch(config, opts.kv_quant_flag);
-        log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
-        const mtp_choice = mlb.load_settings.mtpChoiceFor(opts.mtp_flag, config);
-        log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });
-        try mlb.load_weights.applyRuntimeSetup(.{
-            .profile = .offline,
-            .config = config,
-            .xfm = &xfm,
-            .kv_quant = kv_cache.config,
-        });
+        try mlb.offlineLoadAndSetup(io, allocator, opts, config, tok, chat_config, &weights, &xfm);
     }
     defer weights.deinit();
     defer xfm.deinit();

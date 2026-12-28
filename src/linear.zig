@@ -357,6 +357,19 @@ pub const Linear = union(enum) {
         return self.applyImpl(ctx, x, null, true);
     }
 
+    /// Generalized `x @ W + scale * (x @ A) @ B` across any `Linear` storage format (dense, affine,
+    /// FP8-block, or STQ/EXL3 trellis) on Sushi Cooler. Zero overhead when `lora == null`.
+    pub fn applyWithLora(
+        self: *const Linear,
+        ctx: Ctx,
+        x: mlx.mlx_array,
+        lora: ?@import("tensor/loop_ops.zig").LoraPair,
+    ) !mlx.mlx_array {
+        const base = try self.apply(ctx, x);
+        if (lora == null) return base;
+        return @import("lora_rt.zig").applyLoraConsumeBase(ctx.s, base, x, lora);
+    }
+
     /// Joined `17..64`-row trellis projection on Sushi Cooler: routes eligible contiguous EXL3 banks through
     /// precompiled `projectRowsI8` (`sushi_trellis_dense_row32_i8`) inside the caller's `GemmScope`, leaving
     /// `<= 16` rows, stacked banks, non-NAX hardware, and legacy MLX streams on `apply`.
@@ -814,6 +827,22 @@ pub const Linear = union(enum) {
             .fp8_block => if (!fp8_block.shared().reference_route and fp8_int8_nax.takesBlock(rows)) fp8_int8_nax.scratchBytesBlock(rows, in) else 0,
             .absent, .dense => 0,
         };
+    }
+
+    /// `scratchBytes` plus the `[rows, lora_rank] f32` low-rank intermediate pool buffer held across
+    /// `loraDown` -> `loraUpAdd` when `lora_rank > 0`.
+    pub fn scratchBytesWithLora(
+        self: *const Linear,
+        ctx: Ctx,
+        rows: u64,
+        in: u64,
+        out: u64,
+        lora_rank: u32,
+    ) u64 {
+        const base_b = self.scratchBytes(ctx, rows, in, out);
+        if (lora_rank == 0) return base_b;
+        const pool = @import("tensor/pool_class.zig").poolBytes;
+        return base_b + pool(rows * @as(u64, lora_rank) * 4);
     }
 };
 

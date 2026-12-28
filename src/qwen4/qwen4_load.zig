@@ -6,6 +6,7 @@ const model_load_streaming = @import("../model_load/streaming.zig");
 const qwen4_config = @import("qwen4_config.zig");
 const qwen4_flags = @import("qwen4_flags.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_attn = @import("qwen4_attn_call.zig");
 const qwen4_mtp = @import("qwen4_forward_call.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const mlx = @import("../tensor.zig");
@@ -36,19 +37,27 @@ pub fn residentLoadBytes(
     mtp_on: bool,
 ) !?u64 {
     const wants_bf16_bill = !config.expert_streaming and config.quant_bits == 0 and config.expert_layout == .bf16_fused;
-    if (!config.loop.spec.isRequested() and !wants_bf16_bill) return null;
+    var unprobed_lora_bytes: u64 = 0;
+    if (config.lora.spec.isRequested() and !config.lora.probed) {
+        const dir = config.lora.spec.dir orelse return error.FileNotFound;
+        const pr = try qwen4_attn.probeLoraHeader(allocator, io, config, dir);
+        unprobed_lora_bytes = pr.resident_bytes;
+    }
+    const need_unprobed_lora_bill = config.lora.spec.isRequested() and !config.lora.probed;
+    if (!config.loop.spec.isRequested() and !need_unprobed_lora_bill and !wants_bf16_bill) return null;
     const base = model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on) catch |err| {
-        if (!config.loop.spec.isRequested() and (err == error.InvalidSafetensorsIndex or err == error.NoWeightFiles or err == error.FileNotFound)) return null;
+        if (!config.loop.spec.isRequested() and !config.lora.spec.isRequested() and (err == error.InvalidSafetensorsIndex or err == error.NoWeightFiles or err == error.FileNotFound)) return null;
         return err;
     };
+    const base_plus_lora = base +| unprobed_lora_bytes;
     // When loop is inactive (e.g. `--loop --loop-depth 1`) or `config.loop.resident_bytes` was already stamped
     // (e.g. by `stampLoopAvailability`), `sushiResidentLoadBytes` already has the exact `residentExtra` — never double-count.
-    if (!config.loop.billedActive() or config.loop.resident_bytes > 0) return base;
+    if (!config.loop.billedActive() or config.loop.resident_bytes > 0) return base_plus_lora;
     const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch |err| switch (err) {
-        error.LoopMissing => return base,
+        error.LoopMissing => return base_plus_lora,
         else => return err,
     };
-    const dir = dir_opt orelse return base;
+    const dir = dir_opt orelse return base_plus_lora;
     defer allocator.free(dir);
     // Folded trunk (header-only probe) bills folded banks instead of live LoRAs when present.
     if (qwen4_loop.readMetaFromDir(allocator, io, dir)) |mt| {
@@ -72,7 +81,7 @@ pub fn residentLoadBytes(
         if (qwen4_loop.foldedProjList(allocator, mt, geom, qwen4_flags.FoldedRepCtx.rep, @ptrCast(&rep_ctx))) |projs| {
             defer allocator.free(projs);
             if (qwen4_loop.probeFoldedTrunk(allocator, io, dir, mt, geom, projs)) |fp| {
-                return base +| fp.resident_bytes +| (16 << 20);
+                return base_plus_lora +| fp.resident_bytes +| (16 << 20);
             }
         } else |_| {}
     } else |_| {}
@@ -80,7 +89,7 @@ pub fn residentLoadBytes(
         error.LoopMissing => 0,
         else => return err,
     };
-    return base +| extra;
+    return base_plus_lora +| extra;
 }
 
 /// The resident key of a streamed tensor of the native fused BF16 checkpoint; null drops it.

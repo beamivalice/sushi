@@ -27,6 +27,7 @@ const cli_mod = @import("cli_parse.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
+const lora_spec = @import("lora_spec.zig");
 const wired_pin = @import("wired_pin.zig");
 const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
@@ -173,6 +174,7 @@ pub const LaunchArgs = struct {
     ssd_budget_bytes: u64 = 0,
     ssd_budget_given: bool = false,
     loop: loop_spec.LoopSpec = .{},
+    lora: lora_spec.LoraSpec = .{},
     ban_script_flag: ?script_ban.Script = null,
     kv_offload_flag: ?kv_offload_types.Mode = null,
     kv_offload_dir_flag: ?[]const u8 = null,
@@ -718,6 +720,12 @@ pub fn tryParseLaunchArgs(
                         },
                     }
                 },
+                .lora => {
+                    i += 1;
+                    out.lora.dir = lora_spec.parseDir(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--lora: expected a LoRA adapter directory; got '{s}'", .{args[i]}) };
+                    };
+                },
                 .ban_script => {
                     i += 1;
                     out.ban_script_flag = script_ban.Script.parse(args[i]) orelse {
@@ -838,6 +846,12 @@ pub fn tryValidateAndFinalize(
     if (apiKeyStrictRefusal(server_state.shared().g_api_key_strict, server_state.shared().g_api_key orelse server_state.shared().g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
+    if (lora_spec.comboRefusal(parsed.lora, parsed.loop)) |why| {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
+    }
+    if (parsed.lora.isRequested() and !ctx.has_run_model_dir and parsed.model_dir.len == 0) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--lora requires --model <path> or sushi run <model>", .{}) };
+    }
     const mtp_flag = parsed.mtp_override.resolve() catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "--mtp and --no-mtp conflict; pass one", .{}) };
     };
@@ -911,6 +925,7 @@ pub fn tryValidateAndFinalize(
     }
 
     runtime_state.shared().loop_flag = parsed.loop;
+    runtime_state.shared().lora_flag = parsed.lora;
     server_state.shared().mcp_root = parsed.mcp_root;
     server_state.shared().mcp_root_flag = parsed.mcp_root;
     server_state.shared().mcp_root_locked = parsed.mcp_root != null;

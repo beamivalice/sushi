@@ -10,6 +10,7 @@ const shared_cell = @import("shared_cell.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
+const lora_spec = @import("lora_spec.zig");
 const flag_value = @import("flag_value.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const expert_cache_bias = @import("expert_cache_bias.zig");
@@ -19,6 +20,7 @@ const mtp_lookup = @import("mtp_lookup.zig");
 pub const ArchFlagsRefusalBufs = struct {
     mtp_depth: [192]u8 = undefined,
     loop: [192]u8 = undefined,
+    lora: [192]u8 = undefined,
 };
 pub const arch_flags_refusal_bufs_tls = shared_cell.SharedThreadLocalOwned(.shared_cells, ArchFlagsRefusalBufs, "arch_flags_refusal_bufs", .{});
 
@@ -242,6 +244,9 @@ pub const RuntimeState = struct {
     other_ready_arena_fn: ?*const fn (*const anyopaque) callconv(.c) bool = null,
     off_ledger_resident_bytes_fn: ?*const fn () callconv(.c) u64 = null,
     loop_flag: loop_spec.LoopSpec = .{},
+    lora_flag: lora_spec.LoraSpec = .{},
+    lora_model_dir_buf: [std.fs.max_path_bytes]u8 = undefined,
+    lora_model_dir_len: usize = 0,
     prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null,
     prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null,
     server_disk_cache_gb: std.atomic.Value(u32) = .init(no_server_cache_file),
@@ -268,6 +273,19 @@ pub const RuntimeState = struct {
     thinking_watchdog_chars: std.atomic.Value(usize) = .init(default_thinking_watchdog_chars),
     /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
     model_load_generation: std.atomic.Value(u64) = .init(0),
+
+    pub fn setLoraModelDir(self: *RuntimeState, path: []const u8) void {
+        if (path.len == 0 or path.len > self.lora_model_dir_buf.len) {
+            self.lora_model_dir_len = 0;
+            return;
+        }
+        @memcpy(self.lora_model_dir_buf[0..path.len], path);
+        self.lora_model_dir_len = path.len;
+    }
+
+    pub fn loraModelDir(self: *const RuntimeState) []const u8 {
+        return self.lora_model_dir_buf[0..self.lora_model_dir_len];
+    }
 };
 pub const runtime_state_cell = shared_cell.SharedOwned(.shared_cells, RuntimeState, "runtime_state", .{});
 

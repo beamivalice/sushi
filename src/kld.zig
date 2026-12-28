@@ -89,6 +89,7 @@ const ValueFlag = enum {
     imatrix_windows,
     pause_file,
     loop_sweep,
+    lora,
 };
 
 const value_flags = [_]struct { []const u8, ValueFlag }{
@@ -120,6 +121,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--imatrix-windows", .imatrix_windows },
     .{ "--pause-file", .pause_file },
     .{ "--loop-sweep", .loop_sweep },
+    .{ "--lora", .lora },
 };
 
 fn valueFlag(name: []const u8) ?ValueFlag {
@@ -237,6 +239,9 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                     o.loop_sweep_buf[o.loop_sweep_len] = v;
                     o.loop_sweep_len += 1;
                 },
+                .lora => {
+                    o.lora.dir = @import("lora_spec.zig").parseDir(v) orelse return error.BadFlagValue;
+                },
             }
         } else {
             return error.UnknownFlag;
@@ -346,6 +351,7 @@ pub const USAGE =
     \\                        comma-separated arms (or @<file> with one arm per line), each 'stock' or
     \\                        '[label:]d=<1..8>[:w=<0..4>][:ref=<first|prev>][:exit=<0.95..1>][:think=<0|1>]'
     \\                        (repeatable; writes per-arm subdirs/JSON plus sweep.json and a summary table)
+    \\  --lora <dir>          load a non-recurrent LoRA adapter directory (adapter_config.json + adapter.safetensors)
     \\  --no-logits           capture only: omit logits.f32 while still recording strict NLL, PPL, entropy, and tokens
     \\  --think / --no-think  score the prompt with thinking on or off: passes the same boolean to chat
     \\                        templating and `ForwardCtx.enable_thinking`, so `--loopcd-omega > 0` fires
@@ -403,6 +409,7 @@ fn loopComboRefusal(spec: loop_spec.LoopSpec) ?[]const u8 {
 /// Refuses flag combinations incompatible with `--loop-sweep` before loading any weights.
 fn loopSweepRefusal(opts: Options) ?[]const u8 {
     if (opts.loop_sweep_len == 0) return null;
+    if (opts.lora.isRequested()) return "--lora cannot be combined with --loop-sweep";
     if (opts.layer_major) return "--loop-sweep cannot be combined with --layer-major";
     if (opts.loop.no_loop) return "--loop-sweep cannot be combined with --no-loop or --loop off";
     if (opts.loop.depth != null or opts.loop.cd_omega != 0 or opts.loop.cd_omega_given or opts.loop.cd_ref_given or opts.loop.exit_cos != loop_spec.default_exit_cos or opts.loop.exit_cos_given) {
@@ -491,7 +498,11 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerr
     }
     try offline.refuse(&self.config, opts);
     self.config.engram_flags = opts.engram;
-    if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null, .loop = opts.loop })) |why| {
+    if (@import("lora_spec.zig").comboRefusal(opts.lora, opts.loop)) |why| {
+        log.err("{s}\n", .{why});
+        return error.LaunchFlagUnsupported;
+    }
+    if (arch_flags.archFlagRefusal(&self.config, .{ .drop_expert = opts.drop_expert != 0, .ssd_prefetch = opts.ssd_prefetch != null, .loop = opts.loop, .lora = opts.lora })) |why| {
         log.err("{s}\n", .{why});
         return error.LaunchFlagUnsupported;
     }
@@ -504,6 +515,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) anyerr
         applyKldModelSettings(io, allocator, &self.config, opts);
         if (opts.test_skip_warm) self.config.test_skip_warm = true;
         mlb.load_settings.stampLoopAvailability(io, &self.config, opts.model_dir);
+        mlb.load_settings.stampLoraAvailabilityWith(io, &self.config, opts.model_dir, opts.lora, "", opts.loop.anyFlagGiven());
         var launch_buf: [384]u8 = undefined;
         if (mlb.load_settings.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, trunk.Trunk.mtpHeadKvQuantFlag().*, .offline)) |r| {
             log.err("{s}\n", .{r.line});
@@ -1541,6 +1553,10 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     }
     if (opts.ssd_budget_bytes > 0) log.warnYellow("warning: --ssd-budget-gb is an alias for --weight-budget-gb; prefer --weight-budget-gb");
     if (opts.pick_tolerance > 0) log.warnYellow("warning: --expert-pick-tolerance is deprecated; prefer --expert-cache-bias <off|verylow|low|medium|high|max|auto|0..2>");
+    if (@import("lora_spec.zig").comboRefusal(opts.lora, opts.loop)) |why| {
+        log.err("sushi kld: {s}\n", .{why});
+        std.process.exit(1);
+    }
     if (loopComboRefusal(opts.loop)) |why| {
         log.err("sushi kld: {s}\n", .{why});
         std.process.exit(1);

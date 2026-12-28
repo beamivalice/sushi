@@ -3,8 +3,11 @@
 //! Exported by `qwen4_attn.o` under `-Dunits=true`, by `arch/registry.zig`'s `vtableFor(.qwen4)`
 //! in monolithic/GPU tests, and by `arch/registry.zig`'s `hostVtableFor(.qwen4)` in MLX-free
 //! host tests (`test-host-bills`, `test-host-core`).
+const std = @import("std");
+const model_mod = @import("../model.zig");
 const unit_call = @import("../unit_call.zig");
 const attn_call = @import("qwen4_attn_call.zig");
+const qwen4_lora = @import("qwen4_lora.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
@@ -51,6 +54,17 @@ pub const fns = struct {
     }
     pub fn qsaScoreSheetMbOverridePtr() *?u64 {
         return &qwen4_qsa_select.qsa_score_sheet_mb_override;
+    }
+    pub fn probeLoraHeader(gpa: std.mem.Allocator, io: std.Io, config: *const model_mod.ModelConfig, dir_path: []const u8) anyerror!model_mod.LoraProbeResult {
+        const pr = try qwen4_lora.probeHeader(gpa, io, config, dir_path);
+        return .{
+            .rank = pr.rank,
+            .scale = pr.scale,
+            .resident_bytes = pr.resident_bytes,
+            .digest = pr.digest,
+            .w_dtype_tag = pr.w_dtype.tag(),
+            .round_tag = pr.round.roundTag(),
+        };
     }
 };
 

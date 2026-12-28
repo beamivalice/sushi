@@ -18,3 +18,4 @@ pub const memory_bill = @import("memory_bill.zig");
 pub const model_settings = @import("model_settings.zig");
 pub const settings_resolve = @import("settings_resolve.zig");
 pub const applyServerDefaults = @import("model_load_billing_exports.zig").applyServerDefaults;
+pub const offlineLoadAndSetup = @import("model_load_billing_exports.zig").fns.model_load_offlineLoadAndSetup;

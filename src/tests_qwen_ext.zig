@@ -46,5 +46,6 @@ test {
     _ = @import("qwen4/qwen4_bill_live_test.zig");
     _ = @import("qwen4/qwen4_cache_bias_test.zig");
     _ = @import("qwen4/qwen4_loop_test.zig");
+    _ = @import("qwen4/qwen4_lora_test.zig");
     _ = @import("qwen4/qwen4_store_test.zig");
 }

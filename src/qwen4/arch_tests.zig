@@ -48,6 +48,7 @@ pub const tests = .{
     @import("qwen4_plan.zig"),
     @import("qwen4_cache_bias_test.zig"),
     @import("qwen4_loop_test.zig"),
+    @import("qwen4_lora_test.zig"),
     @import("qwen4_offload_test.zig"),
     @import("qwen4_mtp.zig"),
     @import("qwen4_encode_plan.zig"),
@@ -61,6 +62,7 @@ pub const host_tests = .{
     @import("qwen4_chat.zig"),
     @import("qwen4_hc_pick.zig"),
     @import("qwen4_loop.zig"),
+    @import("qwen4_lora.zig"),
     @import("qwen4_slab_layout.zig"),
     @import("qwen4_tp.zig"),
 };

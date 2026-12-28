@@ -2,16 +2,22 @@
 //!
 //! Compiled exclusively inside `qwen4_attn.o` (`src/qwen4/attn_unit.zig`) under `-Dunits=true`,
 //! and via `src/arch/registry.zig` under `-Dunits=false` and GPU tests.
+const std = @import("std");
 const mlx = @import("../tensor.zig");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const linear_mod = @import("../linear.zig");
 const kv_quant = @import("../kv_quant.zig");
+const kd = @import("../kv_disk_client.zig");
+const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
 const unit_call = @import("../unit_call.zig");
 const attn_call = @import("qwen4_attn_call.zig");
 const policy_exports = @import("attn_host_policy_exports.zig");
+const qwen4_common = @import("qwen4_common.zig");
 const qwen4_attn = @import("qwen4_attn.zig");
+const qwen4_disk_qsa = @import("qwen4_disk_qsa.zig");
+const qwen4_lora_rt = @import("qwen4_lora_rt.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
@@ -90,6 +96,78 @@ pub const fns = struct {
     }
     pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
         return qwen4_qsa_select.makeSelectAhead(s, kb);
+    }
+
+    // qwen4_lora_rt
+    pub fn loadLoraForConfig(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, s: mlx.mlx_stream) anyerror!?*qwen4_common.Qwen4LoraRuntime {
+        return qwen4_lora_rt.loadForConfig(io, allocator, config, s);
+    }
+    pub fn warmLoraPipelines(rt: *const qwen4_common.Qwen4LoraRuntime, s: mlx.mlx_stream, act_dtype: mlx.mlx_dtype) anyerror!void {
+        return qwen4_lora_rt.warmPipelines(rt, s, act_dtype);
+    }
+
+    // qwen4_disk_qsa
+    pub fn diskQsaHistoryRowsOf(cp: *const trunk_mod.SSMCheckpoint) c_int {
+        return qwen4_disk_qsa.qsaHistoryRowsOf(cp);
+    }
+    pub fn diskNewestQsaCheckpoint(cps: []const trunk_mod.SSMCheckpoint) ?*const trunk_mod.SSMCheckpoint {
+        return qwen4_disk_qsa.newestQsaCheckpoint(cps);
+    }
+    pub fn diskWriteQsaHistoryFile(self: *kd.DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SSMCheckpoint, s: mlx.mlx_stream) anyerror!u64 {
+        return qwen4_disk_qsa.writeQsaHistoryFile(self, dir_rel, cp, s);
+    }
+    pub fn diskLoadQsaHistoryFile(self: *kd.DiskTier, id: u64, n_layers: usize) anyerror!trunk_mod.SSMCheckpoint {
+        return qwen4_disk_qsa.loadQsaHistoryFile(self, id, n_layers);
+    }
+    pub fn diskPersistQsaHistory(self: *kd.DiskTier, dir_rel: []const u8, cps_opt: ?[]const trunk_mod.SSMCheckpoint, inherited: bool, inherited_rows: u32, held_bytes: u64, held_has_pooled: bool, prefix_rows: u32, s: mlx.mlx_stream, prev: kd.DiskTier.SegPrev) anyerror!kd.DiskTier.QsaHistoryResult {
+        return qwen4_disk_qsa.persistQsaHistory(self, dir_rel, cps_opt, inherited, inherited_rows, held_bytes, held_has_pooled, prefix_rows, s, prev);
+    }
+    pub fn diskLinkInheritedQsa(self: *kd.DiskTier, d: kd.DiskTier.ChunkDonor, id: u64) bool {
+        return qwen4_disk_qsa.linkInheritedQsa(self, d, id);
+    }
+
+    // qwen4_qsa_state
+    pub fn qsaEntryAuxBytes(e: *const SSMCacheEntry) u64 {
+        return qwen4_qsa_state.qsaEntryAuxBytes(e);
+    }
+    pub fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const trunk_mod.SSMCacheEntrySnapshot) void {
+        qwen4_qsa_state.restoreQsaAux(dst, snap);
+    }
+    pub fn rollbackQsaAuxResult(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) err_name.Result(void) {
+        return qwen4_qsa_state.rollbackQsaAuxResult(entry, accepted, verify_len, s);
+    }
+    pub fn captureQsaAuxHistoryResult(src: *const SSMCacheEntry, pos: usize, s: mlx.mlx_stream) err_name.Result(mlx.mlx_array) {
+        return qwen4_qsa_state.captureQsaAuxHistoryResult(src, pos, s);
+    }
+    pub fn attachQsaHistoryToLatest(cps: []trunk_mod.SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.attachQsaHistoryToLatest(cps, live, s);
+    }
+    pub fn handoffQsaHistoryToLatest(cps: []trunk_mod.SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.handoffQsaHistoryToLatest(cps, live, s);
+    }
+    pub fn commitQsaHistoryToLatest(cps: []trunk_mod.SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.commitQsaHistoryToLatest(cps, live, s);
+    }
+    pub fn lendQsaHistoryToLatest(cps: []trunk_mod.SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.lendQsaHistoryToLatest(cps, live, s);
+    }
+    pub fn keepOnlyLatestQsaHistory(cps: []trunk_mod.SSMCheckpoint) void {
+        qwen4_qsa_state.keepOnlyLatestQsaHistory(cps);
+    }
+    pub fn dropQsaHistory(cp: *trunk_mod.SSMCheckpoint) void {
+        qwen4_qsa_state.dropQsaHistory(cp);
+    }
+    pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const trunk_mod.SSMCheckpoint, pos: usize, s: mlx.mlx_stream, materialize: bool) anyerror!void {
+        return qwen4_qsa_state.applyQsaHistoryAt(entries, src_cp, pos, s, materialize);
+    }
+    pub fn sliceQsaHistoryOntoCheckpoint(dst: *trunk_mod.SSMCheckpoint, src: *const trunk_mod.SSMCheckpoint, pos: usize, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.sliceQsaHistoryOntoCheckpoint(dst, src, pos, s);
+    }
+    pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) anyerror!bool {
+        return qwen4_qsa_state.qsaResliceToKeep(entry, keep, s);
+    }
+    pub fn growQsaHistoryAhead(entries: ?[]SSMCacheEntry, rows: usize, s: mlx.mlx_stream) anyerror!void {
+        return qwen4_qsa_state.growQsaHistoryAhead(entries, rows, s);
     }
 };
 

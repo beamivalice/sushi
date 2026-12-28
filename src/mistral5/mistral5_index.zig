@@ -22,7 +22,15 @@ pub const batch_wave = msl.batch_wave;
 pub const specs = msl.specs;
 
 pub const Norm = struct { w: A, bias: A };
-pub const Weights = struct { q_input_norm: Norm, wq_b: @import("mistral5_weights.zig").DenseLin, wk: A, k_norm: Norm, weights_proj: A };
+pub const Weights = struct {
+    q_input_norm: Norm,
+    wq_b: @import("mistral5_weights.zig").DenseLin,
+    wk: A,
+    wk_lora: ?@import("mistral5_weights.zig").LoraGpu = null,
+    k_norm: Norm,
+    weights_proj: A,
+    weights_proj_lora: ?@import("mistral5_weights.zig").LoraGpu = null,
+};
 
 fn norm(x: A, p: Norm, eps: f32) !A {
     const dims = api.getShape(x);
@@ -69,11 +77,11 @@ pub const BatchProj = struct {
 
 /// Caller owns the normalized keys for all joined slots.
 pub fn projectKeys(s: api.Stream, x: A, w: Weights, eps: f32) !A {
-    _ = s;
     const x_dims = api.getShape(x);
     if (x_dims.len != 2 or x_dims[0] <= 0 or x_dims[1] <= 0 or api.dtype(x) != .bfloat16 or !(eps > 0)) return error.TensorShape;
     const t = x_dims[0];
-    const k = try mlp.linear(x, w.wk);
+    const k_raw = try mlp.linear(x, w.wk);
+    const k = try @import("mistral5_forward.zig").applyLoraConsumeBase(s, k_raw, x, w.wk_lora, null);
     defer api.free(k);
     try mlp.check(k, .bfloat16, &.{ t, 128 });
     return norm(k, w.k_norm, eps);
@@ -112,7 +120,8 @@ pub fn projectBatch(s: api.Stream, x: A, w: Weights, eps: f32, need_scores: bool
     try cfg.addOutput(&.{ t * n_heads, 132 }, .uint8);
     const fq = try api.launch1(try mlp.kernel(specs[1]), &.{ q, zero }, &cfg);
     errdefer api.free(fq);
-    const weights = try mlp.linear(x, w.weights_proj);
+    const weights_raw = try mlp.linear(x, w.weights_proj);
+    const weights = try @import("mistral5_forward.zig").applyLoraConsumeBase(s, weights_raw, x, w.weights_proj_lora, null);
     errdefer api.free(weights);
     try mlp.check(weights, .bfloat16, &.{ t, n_heads });
     return .{ .kn = kn, .scores = .{ .fq = fq, .weights = weights } };
