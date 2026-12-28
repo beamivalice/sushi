@@ -5614,6 +5614,145 @@ test "M-48: unauthenticated requests with large Content-Length or chunked bodies
     }
 }
 
+test "issue #1645: --admin-key enforces auth on loopback admin routes while keeping inference open and preserving unset default" {
+    const t = std.testing;
+    const prev_key = server_state.shared().g_api_key;
+    const prev_admin = server_state.shared().g_admin_key;
+    const prev_strict = server_state.shared().g_api_key_strict;
+    const prev_registry = server_state.shared().global_registry;
+    defer {
+        server_state.shared().g_api_key = prev_key;
+        server_state.shared().g_admin_key = prev_admin;
+        server_state.shared().g_api_key_strict = prev_strict;
+        server_state.shared().global_registry = prev_registry;
+    }
+
+    const reg = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer reg.deinit();
+    reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
+    server_state.shared().global_registry = reg;
+
+    const runPeer = struct {
+        fn call(peer_addr: std.Io.net.IpAddress, raw_req: []const u8) ![]u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketPairFailed;
+            defer _ = std.c.close(sv[1]);
+            var sent: usize = 0;
+            while (sent < raw_req.len) {
+                const n = std.c.write(sv[1], raw_req[sent..].ptr, raw_req.len - sent);
+                if (n <= 0) return error.WriteFailed;
+                sent += @intCast(n);
+            }
+            _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+            var conn: Conn = undefined;
+            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = peer_addr } }, t.io);
+            {
+                defer conn.close();
+                try server.handleConnection(t.allocator, &conn);
+            }
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(t.allocator);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.recv(sv[1], &buf, buf.len, 0);
+                if (n <= 0) break;
+                try out.appendSlice(t.allocator, buf[0..@intCast(n)]);
+            }
+            return out.toOwnedSlice(t.allocator);
+        }
+    }.call;
+
+    const loopback4: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const loopback6: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 10 }, .port = 12345 } };
+
+    // 1. --admin-key set (strict=false): IPv4 & IPv6 loopback admin routes MUST reject missing/wrong key with 401.
+    server_state.shared().g_api_key = null;
+    server_state.shared().g_admin_key = "adm-s3cret";
+    server_state.shared().g_api_key_strict = false;
+    for ([_]std.Io.net.IpAddress{ loopback4, loopback6 }) |peer| {
+        const no_key = try runPeer(peer, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(no_key);
+        try t.expect(std.mem.startsWith(u8, no_key, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const bad_key = try runPeer(peer, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer wrong\r\n\r\n");
+        defer t.allocator.free(bad_key);
+        try t.expect(std.mem.startsWith(u8, bad_key, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const good_key = try runPeer(peer, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-s3cret\r\n\r\n");
+        defer t.allocator.free(good_key);
+        try t.expect(std.mem.startsWith(u8, good_key, "HTTP/1.1 200 OK\r\n"));
+
+        // Non-admin read/inference route stays keyless on loopback when only --admin-key is set.
+        const models_open = try runPeer(peer, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(models_open);
+        try t.expect(std.mem.startsWith(u8, models_open, "HTTP/1.1 200 OK\r\n"));
+
+        // Mutating admin POST and DELETE-only admin route also require --admin-key on loopback.
+        const load_no_key = try runPeer(peer, "POST /v1/load-model HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nContent-Length: 2\r\n\r\n{}");
+        defer t.allocator.free(load_no_key);
+        try t.expect(std.mem.startsWith(u8, load_no_key, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const del_no_key = try runPeer(peer, "DELETE /v1/responses/resp_1645 HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(del_no_key);
+        try t.expect(std.mem.startsWith(u8, del_no_key, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const del_good_key = try runPeer(peer, "DELETE /v1/responses/resp_1645 HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-s3cret\r\n\r\n");
+        defer t.allocator.free(del_good_key);
+        try t.expect(!std.mem.startsWith(u8, del_good_key, "HTTP/1.1 401 Unauthorized\r\n"));
+    }
+
+    // Both --api-key and --admin-key (strict=false): loopback admin still requires --admin-key (never --api-key).
+    server_state.shared().g_api_key = "inf-only";
+    {
+        const api_on_admin = try runPeer(loopback4, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer inf-only\r\n\r\n");
+        defer t.allocator.free(api_on_admin);
+        try t.expect(std.mem.startsWith(u8, api_on_admin, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const adm_on_admin = try runPeer(loopback4, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer adm-s3cret\r\n\r\n");
+        defer t.allocator.free(adm_on_admin);
+        try t.expect(std.mem.startsWith(u8, adm_on_admin, "HTTP/1.1 200 OK\r\n"));
+
+        const loop_models = try runPeer(loopback4, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(loop_models);
+        try t.expect(std.mem.startsWith(u8, loop_models, "HTTP/1.1 200 OK\r\n"));
+    }
+    server_state.shared().g_api_key = null;
+
+    // Remote peer with valid --admin-key is allowed; without it gets 401.
+    {
+        const rem_no = try runPeer(remote, "GET /v1/settings HTTP/1.1\r\nHost: 192.0.2.1:12345\r\n\r\n");
+        defer t.allocator.free(rem_no);
+        try t.expect(std.mem.startsWith(u8, rem_no, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const rem_ok = try runPeer(remote, "GET /v1/settings HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer adm-s3cret\r\n\r\n");
+        defer t.allocator.free(rem_ok);
+        try t.expect(std.mem.startsWith(u8, rem_ok, "HTTP/1.1 200 OK\r\n"));
+    }
+
+    // 2. --admin-key unset: existing loopback default preserved (open with no keys, loopback-exempt with --api-key alone).
+    server_state.shared().g_admin_key = null;
+    {
+        const open_loop = try runPeer(loopback4, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(open_loop);
+        try t.expect(std.mem.startsWith(u8, open_loop, "HTTP/1.1 200 OK\r\n"));
+    }
+    server_state.shared().g_api_key = "inf-only";
+    {
+        const api_loop = try runPeer(loopback4, "GET /v1/settings HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n\r\n");
+        defer t.allocator.free(api_loop);
+        try t.expect(std.mem.startsWith(u8, api_loop, "HTTP/1.1 200 OK\r\n"));
+
+        const rem_api_no = try runPeer(remote, "GET /v1/settings HTTP/1.1\r\nHost: 192.0.2.1:12345\r\n\r\n");
+        defer t.allocator.free(rem_api_no);
+        try t.expect(std.mem.startsWith(u8, rem_api_no, "HTTP/1.1 401 Unauthorized\r\n"));
+
+        const rem_api_ok = try runPeer(remote, "GET /v1/settings HTTP/1.1\r\nHost: 192.0.2.1:12345\r\nAuthorization: Bearer inf-only\r\n\r\n");
+        defer t.allocator.free(rem_api_ok);
+        try t.expect(std.mem.startsWith(u8, rem_api_ok, "HTTP/1.1 200 OK\r\n"));
+    }
+}
+
 test "server: per-model prefix_cache_disk_gb and prefix_cache_mem_gb isolate co-loaded models and scope live SSD resizes" {
     const disk_flag_was = runtime_state.shared().prefix_cache_disk_flag;
     const mem_flag_was = runtime_state.shared().prefix_cache_mem_flag;

@@ -430,8 +430,8 @@ const shared =
     \\                        world-readable). An unset or empty VAR exits
     \\                        with an error rather than start open.
     \\  --admin-key <token> Require this key on admin, settings, model-control,
-    \\                        and download routes from non-loopback peers
-    \\                        while keeping inference keyless (unless
+    \\                        and download routes from every peer (including
+    \\                        loopback) while keeping inference keyless (unless
     \\                        --api-key is also set). Also unlocks remote
     \\                        downloads. An empty key is refused.
     \\  --admin-key-env <VAR>

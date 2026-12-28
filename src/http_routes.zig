@@ -223,6 +223,11 @@ pub fn routeIdForBoard(route: board_routes.BoardRoute) RouteId {
 }
 
 comptime {
+    for (table) |r| {
+        if (r.auth_exempt_get and (r.admin or r.admin_delete)) {
+            @compileError("http_routes admin route must never be auth_exempt_get: " ++ r.pattern);
+        }
+    }
     // Guarantee `http_routes.table` stays in lockstep with `board_routes.board_routes`
     // (pattern, allow methods, admin + cross-origin guards).
     for (board_routes.board_routes) |bs| {

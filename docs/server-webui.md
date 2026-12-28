@@ -28,7 +28,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index).
   - Finished downloads poll (`landed`: 6 polls, 1 s apart) until the pack's folder appears in `/v1/models` (or its update clears; `tests/test_webui_downloads.cjs`).
   - Chat's SSD cache meter reads `/props?model=<id>` (`readPrefixCache`, `syncPrefixCache`) on model/load changes and after turns, clears, or cache-size saves (`tests/test_webui_prefix_cache.cjs`).
   - Destructive actions (skip memory check, disabling/clearing caches) prompt via `confirmAction`.
-  - API-key overlay is modal only while 401 is active; the first authorized response hides it, and stale 401s from pre-key requests never reopen it.
+  - API-key overlay is modal only while 401 is active; keys persist in `localStorage` (`sushi-api-key`, or `sessionStorage` when Remember is unchecked), non-silent 401s clear a rejected stored key and re-prompt, the first authorized response on the triggering route hides it, and stale 401s from pre-key requests never reopen it.
 
 ## Palette
 

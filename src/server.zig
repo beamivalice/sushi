@@ -483,7 +483,7 @@ pub fn serve(
             log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health and the chat page stay open)\n", .{});
         }
         if (server_state.shared().g_admin_key != null) {
-            log.info("Admin key auth: ENABLED for non-loopback admin routes (localhost is trusted; inference stays open unless --api-key is also set)\n", .{});
+            log.info("Admin key auth: ENABLED for all admin routes including loopback (inference stays open unless --api-key is also set)\n", .{});
         }
         log.info("  GET  /, /chat (chat page)\n", .{});
         log.info("  GET  /health\n", .{});
@@ -1034,8 +1034,9 @@ pub fn handleConnection(
     //    OpenAI/Anthropic/Gemini APIs AND the metrics feed) — EXCEPT `/health`, CORS
     //    preflight and the chat page (it holds no data and asks for the key itself),
     //    which load balancers and browsers must reach unauthenticated. Loopback is
-    //    trusted (the local app connects via 127.0.0.1), so it's exempt unless
-    //    `--api-key-strict` is set. Exempt GET/HEAD routes are only exempt when they
+    //    trusted for --api-key unless `--api-key-strict` is set; explicit
+    //    `--admin-key` ALWAYS gates admin routes including loopback (reverse proxies /
+    //    tunnels cannot bypass it). Exempt GET/HEAD routes are only exempt when they
     //    declare no body (absent Content-Length or Content-Length: 0) so an
     //    unauthenticated caller cannot smuggle a multi-MB/chunked body past the gate.
     //    On failure, return 401 and let the connection close immediately without

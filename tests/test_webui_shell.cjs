@@ -1285,12 +1285,35 @@ async function main() {
       await page.keyboard.press('Enter');
       await page.waitForSelector('#keyOverlay:not([hidden])');
       assert.match(await page.textContent('#keyError'), /not accepted/);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'rejected admin key is cleared from localStorage on 401');
+      // A follow-up keyless retry 401 while the overlay is open must not clear the rejection notice.
+      const retry401 = page.waitForResponse((r) => new URL(r.url()).pathname === '/v1/settings' && r.status() === 401);
+      await page.clock.runFor(4500);
+      await retry401;
+      assert.match(await page.textContent('#keyError'), /not accepted/, 'subsequent 401 retry preserves rejection message');
 
       await page.fill('#keyInput', 'adm-sekret');
       await page.keyboard.press('Enter');
       await page.waitForSelector('#keyOverlay', { state: 'hidden' });
       assert.equal(await page.evaluate(() => document.getElementById('appShell').inert), false, 'Settings unlocks with the admin key');
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-sekret', 'valid admin key persists in localStorage');
+
+      // Reloading /settings reuses the persisted admin key from localStorage without prompting.
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => document.getElementById('settingsPanel') && !document.getElementById('settingsPanel').hidden);
+      assert.equal(await page.evaluate(() => document.getElementById('keyOverlay').hidden), true, 'persisted admin key unlocks Settings across reload');
       await context.close();
+
+      // A stale stored admin key in localStorage is cleared on 401 and re-prompts cleanly.
+      const stale = await open(browser, makeServer({ adminKey: 'adm-new' }), '/settings', { storage: { 'sushi-api-key': 'adm-old' } });
+      await stale.page.waitForSelector('#keyOverlay:not([hidden])');
+      assert.match(await stale.page.textContent('#keyError'), /not accepted/, 'stale stored admin key triggers rejection notice');
+      assert.equal(await stale.page.evaluate(() => localStorage.getItem('sushi-api-key')), null, 'stale stored admin key is cleared from localStorage');
+      await stale.page.fill('#keyInput', 'adm-new');
+      await stale.page.keyboard.press('Enter');
+      await stale.page.waitForSelector('#keyOverlay', { state: 'hidden' });
+      assert.equal(await stale.page.evaluate(() => localStorage.getItem('sushi-api-key')), 'adm-new', 'replacement admin key persists in localStorage');
+      await stale.context.close();
     }
 
     {

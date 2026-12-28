@@ -2086,12 +2086,15 @@ pub fn requestAuthorizedParsed(
     raw_path: []const u8,
 ) bool {
     if (exempt_get_no_body) return true;
-    if (peer_loopback and !strict) return true;
     if (is_admin) {
+        // Explicit `--admin-key` always gates admin routes, including loopback (so reverse
+        // proxies / tunnels terminating on 127.0.0.1 cannot bypass admin authentication).
         if (admin_key) |ak| return keyMatchesParsed(ak, parsed, raw_path);
+        if (peer_loopback and !strict) return true;
         if (api_key) |k| return keyMatchesParsed(k, parsed, raw_path);
         return true;
     }
+    if (peer_loopback and !strict) return true;
     if (api_key) |k| {
         if (keyMatchesParsed(k, parsed, raw_path)) return true;
         if (admin_key) |ak| return keyMatchesParsed(ak, parsed, raw_path);
@@ -2103,10 +2106,12 @@ pub fn requestAuthorizedParsed(
 /// Pure request-level authorization decision across `--api-key`, `--admin-key`, `--api-key-strict`,
 /// peer locality, route exemption, and admin-route classification:
 /// - Exempt GET/HEAD routes with no body (`/health`, Web UI HTML pages) stay open.
-/// - Loopback peers are exempt unless `strict` (`--api-key-strict`) is set.
-/// - Admin routes require `admin_key` when set, else `api_key` when set, else open.
-/// - Non-admin (inference/read-only) routes require `api_key` (or `admin_key`) when `api_key` is
-///   set, and stay open when only `admin_key` is set (keyless LAN inference).
+/// - Admin routes ALWAYS require `admin_key` when `--admin-key` is set (including from loopback);
+///   when `--admin-key` is unset, loopback is exempt unless `strict` (`--api-key-strict`), and
+///   non-loopback requires `api_key` when set, else open.
+/// - Non-admin (inference/read-only) routes exempt loopback unless `strict`; when `api_key` is
+///   set they require `api_key` (or `admin_key`), and stay open when only `admin_key` is set
+///   (keyless LAN inference).
 pub fn requestAuthorized(
     api_key: ?[]const u8,
     admin_key: ?[]const u8,
@@ -2118,12 +2123,13 @@ pub fn requestAuthorized(
     raw_path: []const u8,
 ) bool {
     if (exempt_get_no_body) return true;
-    if (peer_loopback and !strict) return true;
     if (is_admin) {
         if (admin_key) |ak| return keyMatches(ak, raw_headers, raw_path);
+        if (peer_loopback and !strict) return true;
         if (api_key) |k| return keyMatches(k, raw_headers, raw_path);
         return true;
     }
+    if (peer_loopback and !strict) return true;
     if (api_key) |k| {
         if (keyMatches(k, raw_headers, raw_path)) return true;
         if (admin_key) |ak| return keyMatches(ak, raw_headers, raw_path);

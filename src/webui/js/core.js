@@ -166,8 +166,14 @@ async function api(path, options = {}) {
   // A 401 judges the key the request carried: when a key was entered since, it says nothing about the new one.
   if (response.status === 401) {
     if (!silentAuth && sent === apiKey) {
-      keyOverlayPath = apiPathOnly(path);
-      showKeyOverlay(apiKey ? "That key was not accepted. Check it and try again." : "");
+      const hadKey = !!sent;
+      if (hadKey) {
+        dropStore("sushi-api-key");
+        apiKey = "";
+        renderForgetKey();
+      }
+      if ($("keyOverlay").hidden) keyOverlayPath = apiPathOnly(path);
+      showKeyOverlay(hadKey ? "That key was not accepted. Check it and try again." : "");
     }
   }
   // The server answered a request: whatever it asked for, it asks no more (it restarted without --api-key, or the key was taken).
@@ -189,11 +195,14 @@ async function apiText(path, options = {}) {
   return body;
 }
 function showKeyOverlay(error) {
-  $("keyError").textContent = error;
-  $("keyError").hidden = !error;
   const overlay = $("keyOverlay");
+  if (error || overlay.hidden) {
+    $("keyError").textContent = error;
+    $("keyError").hidden = !error;
+  }
   if (!overlay.hidden) return;
   overlay.hidden = false;
+  $("keyInput").value = "";
   // The overlay is modal: the page behind it takes no keystrokes and has no tab stops.
   $("appShell").inert = true;
   $("keyInput").focus();
