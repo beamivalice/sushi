@@ -1398,9 +1398,8 @@ pub fn compute(
     }
     settings_resolve.resolveLoopWith(&config, arch_flags.supportsLoop(&config), resolve_env);
     load_settings.stampLoopAvailability(io, &config, abs_dir);
-    load_settings.stampLoraAvailabilityWith(io, &config, abs_dir, resolve_env.lora_flag, "", resolve_env.loop_flag.anyFlagGiven());
 
-    // Resolve MTP / drafter, machine ceiling, budget, vision, and KV quant toggles.
+    // Resolve MTP / drafter before probing `--lora` so `--no-mtp` skips MTP LoRA billing accurately.
     const mtp_choice = model_settings.MtpChoice.resolve(opts.mtp_flag, null, model_settings.default_mtp);
     const has_mtp_tensors = arch_memory_bill.hasMtpTensors(&config, &catalog);
     const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
@@ -1408,7 +1407,9 @@ pub fn compute(
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
     if (!mtp_on) {
         billing_env.mtp_flag = false;
+        config.overrides.mtp = false;
     }
+    load_settings.stampLoraAvailabilityWith(io, &config, abs_dir, resolve_env.lora_flag, "", resolve_env.loop_flag.anyFlagGiven());
 
     const is_ledger = bills_ledger.ledgerArch(&config);
     const wired_margin = opts.wired_margin_bytes orelse if (is_ledger)

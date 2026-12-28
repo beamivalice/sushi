@@ -164,10 +164,15 @@ fn moeMlpWithLoraMode(
         if (l.shared_expert_gate.present()) {
             if (mlx.getShape(gate_logit).len == 1) {
                 const xsh = mlx.getShape(x);
-                var gl3 = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_reshape(&gl3, gate_logit, &[_]c_int{ xsh[0], xsh[1], 1 }, 3, self.s));
+                var gl_r = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(gl_r);
+                if (xsh.len == 3) {
+                    try mlx.check(mlx.mlx_reshape(&gl_r, gate_logit, &[_]c_int{ xsh[0], xsh[1], 1 }, 3, self.s));
+                } else {
+                    try mlx.check(mlx.mlx_reshape(&gl_r, gate_logit, &[_]c_int{ xsh[0], 1 }, 2, self.s));
+                }
                 _ = mlx.mlx_array_free(gate_logit);
-                gate_logit = gl3;
+                gate_logit = gl_r;
             }
             try qwen4_common.applyStackedMidUpInto(self.s, &gate_logit, mid, l.shared_expert_gate);
         }
@@ -506,4 +511,3 @@ pub const StreamGdnUndo = struct {
 pub fn streamedSuccessorSafe(layer: *const MoeLayerWeights) bool {
     return layer.attn == .linear and layer.ple == null and layer.mlp == .moe;
 }
-

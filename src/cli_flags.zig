@@ -957,6 +957,7 @@ pub fn tryValidateAndFinalize(
         .top_p_flag = parsed.top_p_flag,
         .top_k_flag = parsed.top_k_flag,
         .loop = parsed.loop,
+        .lora = parsed.lora,
         .ban_script = parsed.ban_script_flag,
         .kv_offload = parsed.kv_offload_flag,
         .kv_offload_dir = parsed.kv_offload_dir_flag,
@@ -1028,6 +1029,7 @@ pub fn pinLaunchFlags(given: struct {
     top_p_flag: ?f32 = null,
     top_k_flag: ?u32 = null,
     loop: loop_spec.LoopSpec = .{},
+    lora: @import("lora_spec.zig").LoraSpec = .{},
     ban_script: ?script_ban.Script = null,
     kv_offload: ?kv_offload_types.Mode = null,
     kv_offload_dir: ?[]const u8 = null,
@@ -1107,7 +1109,9 @@ pub fn pinLaunchFlags(given: struct {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
     }
-    if (given.loop.no_loop) {
+    if (given.lora.isRequested()) {
+        locks.modelMut("loop").pin("--lora", .{});
+    } else if (given.loop.no_loop) {
         locks.modelMut("loop").pin("{s}", .{if (given.loop.loop_flag_given) "--loop off" else "--no-loop"});
     } else if (given.loop.enabled) {
         if (given.loop.dir) |d| {

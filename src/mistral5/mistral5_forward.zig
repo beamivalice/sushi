@@ -639,7 +639,8 @@ pub fn runMacroMoePhaseA(m: *model.Model, r: *model.Request, streams: Arr, li: u
         .top_k = m.config.moe.top_k,
         .clamp_scale = m.config.clamp_scale,
     };
-    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const raw_logits = try moe_mod.gateLogits(shortcut, w.gate.weight);
+    const logits = try o.own(try applyLoraConsumeBase(o.s, raw_logits, shortcut, w.gate.lora, .float32));
     const routes = try moe_mod.router(logits, w.router_biases, route_opts);
     errdefer {
         api.free(routes[0]);

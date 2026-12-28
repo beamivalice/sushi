@@ -198,8 +198,9 @@ pub fn warmLoraPipelines(
         }
     }
 
-    // `rank == 1` wide prefill (`L > joined_rows_cap`) dispatches `opMatmul([L, K], [K, 1])` -> `gemv` (`n = 1`)
-    // whenever `w_dt == x_dtype`; pre-warm all 3 `K` regimes (`16`, `128`, `2048`).
+    // Wide prefill (`L > joined_rows_cap`) `opMatmul` regimes when `w_dt == act_dtype` (or `.float32`):
+    //   - `rank == 1` dispatches `gemv` (`n = 1`) across `K in {16, 128, 2048}`.
+    //   - `rank == 4, K = 2048` warms `steel_gemm_splitk_nax` on wide trunks.
     if (w_dt == act_dtype or w_dt == .float32) {
         for ([_]c_int{ 16, 128, 2048 }) |k_gemv| {
             const x_g = try api.zeros(&.{ l_pf, k_gemv }, w_dt);
@@ -210,5 +211,12 @@ pub fn warmLoraPipelines(
             defer api.free(d_r1);
             try api.evalAll(&.{d_r1});
         }
+        const x_2k = try api.zeros(&.{ l_pf, 2048 }, w_dt);
+        defer api.free(x_2k);
+        const a_2k = try api.zeros(&.{ r, 2048 }, w_dt);
+        defer api.free(a_2k);
+        const d_2k = try loop_ops.loraDown(s, x_2k, a_2k);
+        defer api.free(d_2k);
+        try api.evalAll(&.{d_2k});
     }
 }

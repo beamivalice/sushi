@@ -230,10 +230,19 @@ pub fn isSupportedTargetName(s: []const u8) bool {
     if (parseModuleSuffix(s) != null) return true;
     // Leaf names & wildcards from `--lora-targets` and HF PEFT `target_modules`
     for ([_][]const u8{
-        "all", "*",
-        "in_proj", "qkv_proj", "wq", "wk", "wv", "wo", "wo_gate", "w_beta", "w_decay",
-        "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
-        "wq_b", "weights_proj", "w1", "w2", "gate", "routed_expert_down_proj", "routed_expert_up_proj",
+        "all",                   "*",
+        "in_proj",               "qkv_proj",
+        "wq",                    "wk",
+        "wv",                    "wo",
+        "wo_gate",               "w_beta",
+        "w_decay",               "q_proj",
+        "k_proj",                "v_proj",
+        "o_proj",                "gate_proj",
+        "up_proj",               "down_proj",
+        "wq_b",                  "weights_proj",
+        "w1",                    "w2",
+        "gate",                  "routed_expert_down_proj",
+        "routed_expert_up_proj",
     }) |leaf| {
         if (std.mem.eql(u8, s, leaf)) return true;
     }
@@ -271,14 +280,39 @@ fn isAttentionKind(kind: SuffixKind) bool {
     };
 }
 
-fn resolveBaseKey(c: *const m5_cfg.Config, raw_base: []const u8) Error!ResolvedSlot {
+fn stripWrapperPrefixes(raw_base: []const u8) []const u8 {
     var base = raw_base;
-    for ([_][]const u8{ "base_model.model.", "language_model." }) |p| {
-        if (std.mem.startsWith(u8, base, p)) base = base[p.len..];
+    while (true) {
+        if (std.mem.startsWith(u8, base, "model.layers.") or
+            std.mem.startsWith(u8, base, "model.language_model.layers.") or
+            std.mem.startsWith(u8, base, "language_model.layers."))
+        {
+            break;
+        }
+        if (std.mem.startsWith(u8, base, "base_model.model.")) {
+            base = base["base_model.model.".len..];
+        } else if (std.mem.startsWith(u8, base, "model.language_model.")) {
+            base = base["model.language_model.".len..];
+        } else if (std.mem.startsWith(u8, base, "language_model.")) {
+            base = base["language_model.".len..];
+        } else if (std.mem.startsWith(u8, base, "model.")) {
+            base = base["model.".len..];
+        } else {
+            break;
+        }
     }
-    if (std.mem.startsWith(u8, base, "model.") and !std.mem.startsWith(u8, base, "model.layers.")) {
-        base = base["model.".len..];
-    }
+    return base;
+}
+
+fn isMtpKeyBase(raw_base: []const u8) bool {
+    const base = stripWrapperPrefixes(raw_base);
+    return std.mem.eql(u8, base, "mtp_linear") or
+        std.mem.eql(u8, base, "mtp_linear.weight") or
+        std.mem.startsWith(u8, base, "mtp_layers.0.");
+}
+
+fn resolveBaseKey(c: *const m5_cfg.Config, raw_base: []const u8) Error!ResolvedSlot {
+    const base = stripWrapperPrefixes(raw_base);
 
     if (std.mem.eql(u8, base, "output") or std.mem.eql(u8, base, "lm_head") or
         std.mem.eql(u8, base, "output.weight") or std.mem.eql(u8, base, "lm_head.weight"))
@@ -313,6 +347,12 @@ fn resolveBaseKey(c: *const m5_cfg.Config, raw_base: []const u8) Error!ResolvedS
     } else if (std.mem.startsWith(u8, base, "model.layers.")) {
         rest = base["model.layers.".len..];
         prefix_is_model_layers = true;
+    } else if (std.mem.startsWith(u8, base, "model.language_model.layers.")) {
+        rest = base["model.language_model.layers.".len..];
+        prefix_is_model_layers = true;
+    } else if (std.mem.startsWith(u8, base, "language_model.layers.")) {
+        rest = base["language_model.layers.".len..];
+        prefix_is_model_layers = true;
     } else {
         return error.LoraUnsupportedTarget;
     }
@@ -326,7 +366,8 @@ fn resolveBaseKey(c: *const m5_cfg.Config, raw_base: []const u8) Error!ResolvedS
     const sub_map = c.sublayerMap();
 
     var block_idx: u32 = undefined;
-    if (parsed.hf_block_index_only and prefix_is_model_layers) {
+    if (parsed.hf_block_index_only) {
+        if (!prefix_is_model_layers) return error.LoraUnsupportedTarget;
         if (raw_idx >= layers.len) return error.LoraLayerOutOfRange;
         block_idx = raw_idx;
     } else {
@@ -556,9 +597,7 @@ fn validateHeaderForMistral5(
         const stripped = la.stripFactorSuffix(key) orelse return error.LoraUnsupportedTarget;
         // If MTP was disabled at CLI (`--no-mtp`) and adapter includes `mtp_*` tensors, validate against `c` (full MTP)
         // so malformed MTP shapes still fail closed, then skip binding them!
-        const is_mtp_key = std.mem.eql(u8, stripped.base, "mtp_linear") or
-            std.mem.eql(u8, stripped.base, "mtp_linear.weight") or
-            std.mem.startsWith(u8, stripped.base, "mtp_layers.0.");
+        const is_mtp_key = isMtpKeyBase(stripped.base);
         const cfg_for_key: *const m5_cfg.Config = if (is_mtp_key and !mtp_active and c.mtp != null) c else &c_eff;
 
         const slot = try resolveBaseKey(cfg_for_key, stripped.base);
@@ -809,16 +848,20 @@ pub fn loadCpu(
 
     var out_pair = try la.decodePairFromPayload(gpa, payload, vs.output, manifest.rank, manifest.scale_f32, manifest.w_dtype);
     errdefer out_pair.deinit(gpa);
-    var mtp_lin_pair: CpuLoraPair = if (mtp_active and c.mtp != null)
-        try la.decodePairFromPayload(gpa, payload, vs.mtp_linear, manifest.rank, manifest.scale_f32, manifest.w_dtype)
-    else
-        .{};
+    var mtp_lin_pair: CpuLoraPair = .{};
     errdefer mtp_lin_pair.deinit(gpa);
-    var mtp_blk: CpuBlockLoras = if (mtp_active and c.mtp != null)
-        try decodeBlockLoras(gpa, c, c.mtp.?.dsa, payload, &vs.mtp_block, manifest.rank, manifest.scale_f32, manifest.w_dtype, uses_fused)
-    else
-        .{};
+    var mtp_blk: CpuBlockLoras = .{};
     errdefer mtp_blk.deinit(gpa);
+    if (mtp_active and c.mtp != null) {
+        mtp_lin_pair = try la.decodePairFromPayload(gpa, payload, vs.mtp_linear, manifest.rank, manifest.scale_f32, manifest.w_dtype);
+        mtp_blk = try decodeBlockLoras(gpa, c, c.mtp.?.dsa, payload, &vs.mtp_block, manifest.rank, manifest.scale_f32, manifest.w_dtype, uses_fused);
+    } else {
+        // Still validate payload finiteness fail-closed when MTP binding is skipped under `--no-mtp`.
+        try la.validatePairFinite(payload, vs.mtp_linear, manifest.rank, manifest.w_dtype);
+        for (vs.mtp_block.pairs) |ps| {
+            try la.validatePairFinite(payload, ps, manifest.rank, manifest.w_dtype);
+        }
+    }
 
     var resident_bytes: u64 = out_pair.residentBytes() + mtp_lin_pair.residentBytes() + mtp_blk.residentBytes(uses_fused);
     var active_pairs: u32 = (if (out_pair.present()) @as(u32, 1) else 0) +
@@ -919,6 +962,31 @@ test "mistral5_lora resolves Megatron 72-sublayer keys, bare Shortcut MoE target
     try t.expectEqual(dsa_blk_idx, r_idx.block.block_idx);
     try t.expectEqual(BlockTarget.idx_weights_proj, r_idx.block.target);
 
+    // VLM `model.language_model.layers.` wrapper and PEFT-wrapped MTP keys resolve cleanly.
+    const vlm_gate = try std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.gate", .{moe_mix_sub});
+    const r_vlm = try resolveBaseKey(c, vlm_gate);
+    try t.expectEqual(moe_blk_idx, r_vlm.block.block_idx);
+    try t.expectEqual(BlockTarget.moe_gate, r_vlm.block.target);
+    // HF block-indexed suffixes preserve VLM layer wrappers and reject bare `layers.` / `blocks.`.
+    const hf_vlm_gdp = try std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.self_attn.q_proj", .{moe_blk_idx});
+    const r_hf_vlm_gdp = try resolveBaseKey(c, hf_vlm_gdp);
+    try t.expectEqual(moe_blk_idx, r_hf_vlm_gdp.block.block_idx);
+    try t.expectEqual(BlockTarget.gdp_wq, r_hf_vlm_gdp.block.target);
+    const hf_peft_vlm_dsa = try std.fmt.bufPrint(&key_buf, "base_model.model.model.language_model.layers.{d}.self_attn.q_proj", .{dsa_blk_idx});
+    const r_hf_peft_vlm_dsa = try resolveBaseKey(c, hf_peft_vlm_dsa);
+    try t.expectEqual(dsa_blk_idx, r_hf_peft_vlm_dsa.block.block_idx);
+    try t.expectEqual(BlockTarget.dsa_wq, r_hf_peft_vlm_dsa.block.target);
+    const hf_peft_lm_dsa = try std.fmt.bufPrint(&key_buf, "base_model.model.language_model.layers.{d}.self_attn.q_proj", .{dsa_blk_idx});
+    const r_hf_peft_lm_dsa = try resolveBaseKey(c, hf_peft_lm_dsa);
+    try t.expectEqual(dsa_blk_idx, r_hf_peft_lm_dsa.block.block_idx);
+    try t.expectEqual(BlockTarget.dsa_wq, r_hf_peft_lm_dsa.block.target);
+    const bare_hf_layers = try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{moe_blk_idx});
+    try @import("../test_expect.zig").expectError(error.LoraUnsupportedTarget, resolveBaseKey(c, bare_hf_layers));
+    const bare_hf_blocks = try std.fmt.bufPrint(&key_buf, "blocks.{d}.self_attn.q_proj", .{moe_blk_idx});
+    try @import("../test_expect.zig").expectError(error.LoraUnsupportedTarget, resolveBaseKey(c, bare_hf_blocks));
+    try t.expect(isMtpKeyBase("base_model.model.mtp_linear"));
+    try t.expect(isMtpKeyBase("model.language_model.mtp_layers.0.attention.wq"));
+
     // End-to-end `probeHeader` + `loadCpu` with fused GDP (`wq` + `wo_gate`) and bare `gate`.
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -949,10 +1017,11 @@ test "mistral5_lora resolves Megatron 72-sublayer keys, bare Shortcut MoE target
             "\"layers.{d}.gate.lora_a\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}," ++
             "\"layers.{d}.gate.lora_b\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
         .{
-            moe_mix_sub, d, r,      o1,
-            moe_mix_sub, r, qk_dim, o1, o2,
-            moe_mix_sub, d, r,      o2, o3,
-            moe_mix_sub, r, n_exp,  o3, o4,
+            moe_mix_sub, d,           r,           o1,
+            moe_mix_sub, r,           qk_dim,      o1,
+            o2,          moe_mix_sub, d,           r,
+            o2,          o3,          moe_mix_sub, r,
+            n_exp,       o3,          o4,
         },
     );
     defer t.allocator.free(hdr_json);
@@ -995,4 +1064,80 @@ test "mistral5_lora resolves Megatron 72-sublayer keys, bare Shortcut MoE target
     try t.expectEqual(@as(u32, 2), loaded.active_pairs);
     try t.expect(loaded.blocks[moe_blk_idx].effectiveGdpInProj() != null);
     try t.expect(loaded.blocks[moe_blk_idx].get(.moe_gate) != null);
+}
+
+test "mistral5_lora: --no-mtp skips wrapped mtp_linear cleanly and still rejects NaN payloads" {
+    const t = std.testing;
+    const fixtures = @import("mistral5_fixtures.zig");
+    var mc: model.ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = false };
+    mc.overrides.mtp = false;
+    var own = try m5_cfg.Config.parseParamsJson(t.allocator, fixtures.config);
+    defer own.deinit(t.allocator);
+    m5_cfg.Config.set(&mc, own);
+
+    const c = m5_cfg.Config.ofPtr(&mc).?;
+    if (c.mtp == null) return;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const r: usize = 2;
+    const in_d: usize = c.dim * 2;
+    const out_d: usize = c.dim;
+    const out_vocab: usize = c.vocab_size;
+    const mtp_a_len = r * in_d;
+    const mtp_b_len = r * out_d;
+    const lm_a_len = r * c.dim;
+    const lm_b_len = r * out_vocab;
+    const total_f32 = mtp_a_len + mtp_b_len + lm_a_len + lm_b_len;
+    const payload = try t.allocator.alloc(f32, total_f32);
+    defer t.allocator.free(payload);
+    @memset(payload, 0.05);
+
+    const o1 = mtp_a_len * 4;
+    const o2 = o1 + mtp_b_len * 4;
+    const o3 = o2 + lm_a_len * 4;
+    const o4 = o3 + lm_b_len * 4;
+    const hdr_json = try std.fmt.allocPrint(
+        t.allocator,
+        "{{\"base_model.model.mtp_linear.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}," ++
+            "\"base_model.model.mtp_linear.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"base_model.model.output.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}," ++
+            "\"base_model.model.output.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}",
+        .{ r, in_d, o1, out_d, r, o1, o2, r, c.dim, o2, o3, out_vocab, r, o3, o4 },
+    );
+    defer t.allocator.free(hdr_json);
+
+    var sf_buf = std.ArrayList(u8).empty;
+    defer sf_buf.deinit(t.allocator);
+    var hlen_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hlen_le, hdr_json.len, .little);
+    try sf_buf.appendSlice(t.allocator, &hlen_le);
+    try sf_buf.appendSlice(t.allocator, hdr_json);
+    try sf_buf.appendSlice(t.allocator, std.mem.sliceAsBytes(payload));
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "adapter_model.safetensors", .data = sf_buf.items });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)];
+
+    const pr = try probeHeader(t.allocator, t.io, &mc, dir_path);
+    try t.expectEqual(@as(u32, 1), pr.pair_count);
+    try t.expectEqual(@as(u64, (c.dim + out_vocab) * r * 4), pr.resident_bytes);
+
+    var loaded = try loadCpu(t.allocator, t.io, &mc, dir_path);
+    defer loaded.deinit();
+    try t.expectEqual(@as(u32, 1), loaded.active_pairs);
+    try t.expect(loaded.output.present());
+    try t.expect(!loaded.mtp_linear.present());
+
+    // Inject NaN into skipped MTP payload -> must still fail closed.
+    payload[0] = std.math.nan(f32);
+    sf_buf.clearRetainingCapacity();
+    try sf_buf.appendSlice(t.allocator, &hlen_le);
+    try sf_buf.appendSlice(t.allocator, hdr_json);
+    try sf_buf.appendSlice(t.allocator, std.mem.sliceAsBytes(payload));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "adapter_model.safetensors", .data = sf_buf.items });
+    try @import("../test_expect.zig").expectError(error.LoraNonFiniteWeight, loadCpu(t.allocator, t.io, &mc, dir_path));
 }

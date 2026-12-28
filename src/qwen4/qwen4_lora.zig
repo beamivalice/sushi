@@ -183,9 +183,10 @@ pub fn targetDims(config: *const model.ModelConfig, layer_idx: u32, target: Targ
     const is_linear = config.isLinearLayer(layer_idx);
     if (target.isGdn() and !is_linear) return error.LoraUnsupportedTarget;
     if (target.isFullAttn() and is_linear) return error.LoraUnsupportedTarget;
-    if (target == .moe_gate and config.num_experts == 0) return error.LoraUnsupportedTarget;
+    const is_dense_mlp = config.num_experts == 0 or layer_idx < config.first_k_dense_replace;
+    if (target == .moe_gate and is_dense_mlp) return error.LoraUnsupportedTarget;
     if ((target == .shared_expert_gate or target == .shared_gate or target == .shared_up or target == .shared_down) and
-        config.shared_expert_intermediate_size == 0)
+        (is_dense_mlp or config.shared_expert_intermediate_size == 0))
     {
         return error.LoraUnsupportedTarget;
     }
@@ -477,6 +478,37 @@ fn parseManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!ManifestPars
         if (ust_v.array.items.len > 0) return error.LoraUnsupportedTarget;
     }
 
+    // Reject PEFT options that alter LoRA math or add unsupported modules.
+    if (o.get("use_dora")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool and v.bool) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("fan_in_fan_out")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool and v.bool) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("bias")) |v| {
+        if (v != .string and v != .null) return error.LoraHeaderMalformed;
+        if (v == .string and !std.ascii.eqlIgnoreCase(v.string, "none")) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("alpha_pattern")) |v| {
+        if (v != .object and v != .null) return error.LoraHeaderMalformed;
+        if (v == .object and v.object.count() > 0) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("rank_pattern")) |v| {
+        if (v != .object and v != .null) return error.LoraHeaderMalformed;
+        if (v == .object and v.object.count() > 0) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("modules_to_save")) |v| {
+        if (v != .array and v != .null) return error.LoraHeaderMalformed;
+        if (v == .array and v.array.items.len > 0) return error.LoraUnsupportedTarget;
+    }
+    var use_rslora = false;
+    if (o.get("use_rslora")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool) use_rslora = v.bool;
+    }
+
     const params_obj: std.json.ObjectMap = if (o.get("lora_parameters")) |lp| blk: {
         if (lp != .object) return error.LoraHeaderMalformed;
         break :blk lp.object;
@@ -503,23 +535,24 @@ fn parseManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!ManifestPars
         }
     }
     if (scale_opt == null and alpha_opt == null) return error.LoraInvalidScale;
+    const rank_denom: f64 = if (use_rslora) @sqrt(@as(f64, @floatFromInt(rank))) else @as(f64, @floatFromInt(rank));
     const scale_f64: f64 = blk_sc: {
         if (scale_opt != null and alpha_opt != null) {
             const sc = scale_opt.?;
             const al = alpha_opt.?;
             if ((sc == 0.0) != (al == 0.0)) return error.LoraScaleMismatch;
-            const expected = al / @as(f64, @floatFromInt(rank));
+            const expected = al / rank_denom;
             if (@abs(sc - expected) > 1e-5 * @max(1.0, @abs(sc))) return error.LoraScaleMismatch;
             break :blk_sc sc;
         }
         if (scale_opt) |sc| break :blk_sc sc;
-        break :blk_sc alpha_opt.? / @as(f64, @floatFromInt(rank));
+        break :blk_sc alpha_opt.? / rank_denom;
     };
     const scale_f32: f32 = @floatCast(scale_f64);
     if (!std.math.isFinite(scale_f32) or scale_f32 < 0.0) return error.LoraInvalidScale;
 
     var round: RoundMode = .sushi;
-    if (o.get("lora_round")) |rv| {
+    if (o.get("lora_round") orelse o.get("round")) |rv| {
         if (rv != .string) return error.LoraInvalidRound;
         round = RoundMode.fromManifestStr(rv.string) orelse return error.LoraInvalidRound;
     }
@@ -552,8 +585,10 @@ fn parseManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!ManifestPars
             adapter_layers[i] = bundle.jsonU32(item) orelse return error.LoraHeaderMalformed;
         }
         std.mem.sortUnstable(u32, adapter_layers, {}, std.sort.asc(u32));
-        for (1..adapter_layers.len) |i| {
-            if (adapter_layers[i] == adapter_layers[i - 1]) return error.LoraManifestMismatch;
+        if (adapter_layers.len > 1) {
+            for (1..adapter_layers.len) |i| {
+                if (adapter_layers[i] == adapter_layers[i - 1]) return error.LoraManifestMismatch;
+            }
         }
     }
 
@@ -639,7 +674,17 @@ fn resolveManifestWeightDtype(manifest: *ManifestParsed, hdr: *const bundle.Safe
     }
 }
 
-const KeyPrefix = enum { blocks, layers, model_layers, peft_layers };
+const KeyPrefix = enum {
+    blocks,
+    layers,
+    model_layers,
+    model_language_model_layers,
+    language_model_model_layers,
+    peft_model_layers,
+    peft_layers,
+    peft_model_language_model_layers,
+    peft_language_model_model_layers,
+};
 const FactorKind = enum { lora_a, lora_b };
 
 const ParsedKey = struct {
@@ -671,17 +716,23 @@ fn parseTensorKey(key: []const u8) Error!ParsedKey {
     } else if (std.mem.startsWith(u8, key, "model.layers.")) {
         prefix = .model_layers;
         rest = key["model.layers.".len..];
+    } else if (std.mem.startsWith(u8, key, "model.language_model.layers.")) {
+        prefix = .model_language_model_layers;
+        rest = key["model.language_model.layers.".len..];
     } else if (std.mem.startsWith(u8, key, "language_model.model.layers.")) {
-        prefix = .model_layers;
+        prefix = .language_model_model_layers;
         rest = key["language_model.model.layers.".len..];
+    } else if (std.mem.startsWith(u8, key, "base_model.model.model.language_model.layers.")) {
+        prefix = .peft_model_language_model_layers;
+        rest = key["base_model.model.model.language_model.layers.".len..];
     } else if (std.mem.startsWith(u8, key, "base_model.model.model.layers.")) {
-        prefix = .peft_layers;
+        prefix = .peft_model_layers;
         rest = key["base_model.model.model.layers.".len..];
     } else if (std.mem.startsWith(u8, key, "base_model.model.layers.")) {
         prefix = .peft_layers;
         rest = key["base_model.model.layers.".len..];
     } else if (std.mem.startsWith(u8, key, "base_model.model.language_model.model.layers.")) {
-        prefix = .peft_layers;
+        prefix = .peft_language_model_model_layers;
         rest = key["base_model.model.language_model.model.layers.".len..];
     } else {
         return error.LoraUnsupportedTarget;
@@ -1506,4 +1557,66 @@ test "qwen4_lora: loads HuggingFace PEFT adapter_model.safetensors with transpos
     try t.expectEqual(pr.digest, cpu.digest);
     try t.expectEqual(@as(u32, 1), cpu.active_pairs);
     try t.expect(cpu.layers[3].get(.attn_q) != null);
+
+    // Canonical HF Qwen4 VLM prefixes (`base_model.model.model.language_model.layers.` & `model.language_model.layers.`)
+    // work identically on both `qwen4_moe` and `qwen4_exp`.
+    var exp_cfg = cfg;
+    exp_cfg.model_type = "qwen4_exp";
+    const vlm_peft_specs = [_]TestTensorSpec{
+        .{ .name = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight", .shape = .{ 4, 64 }, .fill_f32 = 0.125 },
+        .{ .name = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight", .shape = .{ 128, 4 }, .fill_f32 = 0.25 },
+    };
+    _ = try writeTestSafetensors(gpa, io, tmp.dir, &vlm_peft_specs);
+    try tmp.dir.rename(weights_filename, tmp.dir, "adapter_model.safetensors", io);
+    // Empty `adapter_layers: []` must return clean `LoraManifestMismatch` (never panic/UB in `for (1..0)`).
+    try tmp.dir.writeFile(io, .{
+        .sub_path = manifest_filename,
+        .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"adapter_layers\":[]}",
+    });
+    try expectError(error.LoraManifestMismatch, probeHeader(gpa, io, &exp_cfg, dir_path));
+
+    // RS-LoRA (`alpha / sqrt(r)`) with canonical HF VLM prefix works on `qwen4_exp`.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = manifest_filename,
+        .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"use_rslora\":true}",
+    });
+    const pr_vlm = try probeHeader(gpa, io, &exp_cfg, dir_path);
+    try t.expectApproxEqAbs(@as(f32, 4.0), pr_vlm.scale, 1e-6);
+
+    const vlm_mlx_specs = [_]TestTensorSpec{
+        .{ .name = "model.language_model.layers.3.self_attn.q_proj.lora_a", .shape = .{ 64, 4 }, .fill_f32 = 0.125 },
+        .{ .name = "model.language_model.layers.3.self_attn.q_proj.lora_b", .shape = .{ 4, 128 }, .fill_f32 = 0.25 },
+    };
+    _ = try writeTestSafetensors(gpa, io, tmp.dir, &vlm_mlx_specs);
+    try tmp.dir.rename(weights_filename, tmp.dir, "adapters.safetensors", io);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = manifest_filename,
+        .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0},\"round\":\"trainer\"}",
+    });
+    const pr_mlx = try probeHeader(gpa, io, &exp_cfg, dir_path);
+    try t.expectEqual(RoundMode.trainer, pr_mlx.round);
+
+    // Unsupported PEFT modifiers fail closed.
+    for ([_][]const u8{
+        "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"use_dora\":true}",
+        "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"fan_in_fan_out\":true}",
+        "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"bias\":\"all\"}",
+        "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"alpha_pattern\":{\"q_proj\":16}}",
+        "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"rank_pattern\":{\"q_proj\":8}}",
+    }) |bad_cfg| {
+        try tmp.dir.writeFile(io, .{ .sub_path = manifest_filename, .data = bad_cfg });
+        try expectError(error.LoraUnsupportedFormat, probeHeader(gpa, io, &cfg, dir_path));
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = manifest_filename,
+        .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"modules_to_save\":[\"lm_head\"]}",
+    });
+    try expectError(error.LoraUnsupportedTarget, probeHeader(gpa, io, &cfg, dir_path));
+
+    // MoE target on a leading dense layer (`layer_idx < first_k_dense_replace`) is rejected.
+    var dense_lead = cfg;
+    dense_lead.first_k_dense_replace = 2;
+    try expectError(error.LoraUnsupportedTarget, targetDims(&dense_lead, 0, .moe_gate));
+    try expectError(error.LoraUnsupportedTarget, targetDims(&dense_lead, 1, .shared_gate));
+    _ = try targetDims(&dense_lead, 2, .moe_gate);
 }

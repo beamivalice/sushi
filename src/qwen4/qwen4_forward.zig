@@ -949,6 +949,8 @@ pub fn forwardQwen4VerifyRows(
             while (first < initialized) {
                 const end = if ((loop_rt != null or vi.lora != null) and cfg.expert_layout == .trellis_k4)
                     first + qwen4_loop.moeGroupLen(rows[first..initialized], sushi_trellis.kernels.DECODE_ROWS_MAX)
+                else if (vi.lora != null)
+                    first + qwen4_loop.moeGroupLen(rows[first..initialized], loop_ops.joined_rows_cap)
                 else
                     initialized;
                 const mlp = try qwen4_moe.moeRowsWithLora(self, inputs[first..end], mw, vi.lora);

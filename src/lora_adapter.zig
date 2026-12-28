@@ -356,6 +356,37 @@ pub fn parseGenericManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!G
         if (ust_v.array.items.len > 0) return error.LoraUnsupportedTarget;
     }
 
+    // Reject PEFT options that alter LoRA math or add unsupported modules.
+    if (o.get("use_dora")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool and v.bool) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("fan_in_fan_out")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool and v.bool) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("bias")) |v| {
+        if (v != .string and v != .null) return error.LoraHeaderMalformed;
+        if (v == .string and !std.ascii.eqlIgnoreCase(v.string, "none")) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("alpha_pattern")) |v| {
+        if (v != .object and v != .null) return error.LoraHeaderMalformed;
+        if (v == .object and v.object.count() > 0) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("rank_pattern")) |v| {
+        if (v != .object and v != .null) return error.LoraHeaderMalformed;
+        if (v == .object and v.object.count() > 0) return error.LoraUnsupportedFormat;
+    }
+    if (o.get("modules_to_save")) |v| {
+        if (v != .array and v != .null) return error.LoraHeaderMalformed;
+        if (v == .array and v.array.items.len > 0) return error.LoraUnsupportedTarget;
+    }
+    var use_rslora = false;
+    if (o.get("use_rslora")) |v| {
+        if (v != .bool and v != .null) return error.LoraHeaderMalformed;
+        if (v == .bool) use_rslora = v.bool;
+    }
+
     // Extract rank + scale/alpha from top-level or MLX `lora_parameters`.
     const params_obj: std.json.ObjectMap = if (o.get("lora_parameters")) |lp| blk: {
         if (lp != .object) return error.LoraHeaderMalformed;
@@ -383,17 +414,18 @@ pub fn parseGenericManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!G
         }
     }
     if (scale_opt == null and alpha_opt == null) return error.LoraInvalidScale;
+    const rank_denom: f64 = if (use_rslora) @sqrt(@as(f64, @floatFromInt(rank))) else @as(f64, @floatFromInt(rank));
     const scale_f64: f64 = blk_sc: {
         if (scale_opt != null and alpha_opt != null) {
             const sc = scale_opt.?;
             const al = alpha_opt.?;
             if ((sc == 0.0) != (al == 0.0)) return error.LoraScaleMismatch;
-            const expected = al / @as(f64, @floatFromInt(rank));
+            const expected = al / rank_denom;
             if (@abs(sc - expected) > 1e-5 * @max(1.0, @abs(sc))) return error.LoraScaleMismatch;
             break :blk_sc sc;
         }
         if (scale_opt) |sc| break :blk_sc sc;
-        break :blk_sc alpha_opt.? / @as(f64, @floatFromInt(rank));
+        break :blk_sc alpha_opt.? / rank_denom;
     };
     const scale_f32: f32 = @floatCast(scale_f64);
     if (!std.math.isFinite(scale_f32) or scale_f32 < 0.0) return error.LoraInvalidScale;
@@ -435,8 +467,10 @@ pub fn parseGenericManifestJson(gpa: std.mem.Allocator, raw: []const u8) Error!G
             adapter_layers[i] = bundle.jsonU32(item) orelse return error.LoraHeaderMalformed;
         }
         std.mem.sortUnstable(u32, adapter_layers, {}, std.sort.asc(u32));
-        for (1..adapter_layers.len) |i| {
-            if (adapter_layers[i] == adapter_layers[i - 1]) return error.LoraManifestMismatch;
+        if (adapter_layers.len > 1) {
+            for (1..adapter_layers.len) |i| {
+                if (adapter_layers[i] == adapter_layers[i - 1]) return error.LoraManifestMismatch;
+            }
         }
     }
 
@@ -635,8 +669,42 @@ fn readScalarF32(bytes: []const u8, dt: SourceDtype, idx: usize) f32 {
     };
 }
 
+fn isFiniteU16(bits: u16, w_dtype: WeightDtype) bool {
+    return switch (w_dtype) {
+        .bfloat16 => (bits & 0x7F80) != 0x7F80,
+        .float16 => (bits & 0x7C00) != 0x7C00,
+        .float32 => true,
+    };
+}
+
+/// Validates finiteness of a pair's payload (including post-narrowing overflow for `w_dtype`)
+/// without allocating CPU buffers. Used when a validated target (e.g. MTP under `--no-mtp`) is skipped.
+pub fn validatePairFinite(payload: []const u8, ps: PairSpan, rank: u32, w_dtype: WeightDtype) Error!void {
+    if (!ps.a.present or !ps.b.present) return;
+    const r: usize = rank;
+    const a_bytes = payload[ps.a.start..ps.a.end];
+    const b_bytes = payload[ps.b.start..ps.b.end];
+    for (0..r * ps.in_dim) |idx| {
+        const vf = readScalarF32(a_bytes, ps.a.dtype, idx);
+        if (!std.math.isFinite(vf)) return error.LoraNonFiniteWeight;
+        if (w_dtype != .float32) {
+            const bits = if (w_dtype == .bfloat16) f32ToBf16(vf) else f32ToF16(vf);
+            if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
+        }
+    }
+    for (0..r * ps.out_dim) |idx| {
+        const vf = readScalarF32(b_bytes, ps.b.dtype, idx);
+        if (!std.math.isFinite(vf)) return error.LoraNonFiniteWeight;
+        if (w_dtype != .float32) {
+            const bits = if (w_dtype == .bfloat16) f32ToBf16(vf) else f32ToF16(vf);
+            if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
+        }
+    }
+}
+
 /// Decodes a validated `PairSpan` from `payload` into `CpuLoraPair`:
-///   - Verifies finiteness of every element in both `A` and `B` (even when `scale == 0` or `B == 0`!).
+///   - Verifies finiteness of every element in both `A` and `B` (including post-narrowing overflow,
+///     even when `scale == 0` or `B == 0`).
 ///   - Elides pairs where `scale == 0` or every element of `B` is `0.0` (`rank = 0`, `0` resident bytes).
 ///   - Produces pre-transposed `a_t [rank, in_dim]` and `b [rank, out_dim]` in `w_dtype`.
 pub fn decodePairFromPayload(
@@ -659,11 +727,19 @@ pub fn decodePairFromPayload(
     for (0..a_elems) |idx| {
         const v = readScalarF32(a_bytes, ps.a.dtype, idx);
         if (!std.math.isFinite(v)) return error.LoraNonFiniteWeight;
+        if (w_dtype != .float32) {
+            const bits = if (w_dtype == .bfloat16) f32ToBf16(v) else f32ToF16(v);
+            if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
+        }
     }
     var any_b_nonzero = false;
     for (0..b_elems) |idx| {
         const v = readScalarF32(b_bytes, ps.b.dtype, idx);
         if (!std.math.isFinite(v)) return error.LoraNonFiniteWeight;
+        if (w_dtype != .float32) {
+            const bits = if (w_dtype == .bfloat16) f32ToBf16(v) else f32ToF16(v);
+            if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
+        }
         if (v != 0.0) any_b_nonzero = true;
     }
     if (scale_f32 == 0.0 or !any_b_nonzero) return .{};
@@ -698,7 +774,9 @@ pub fn decodePairFromPayload(
             for (0..in_d) |ci| {
                 const src_idx = if (ps.a.transposed) (ri * in_d + ci) else (ci * r + ri);
                 const vf = readScalarF32(a_bytes, ps.a.dtype, src_idx);
-                out.a_t_u16[ri * in_d + ci] = if (w_dtype == .bfloat16) f32ToBf16(vf) else f32ToF16(vf);
+                const bits = if (w_dtype == .bfloat16) f32ToBf16(vf) else f32ToF16(vf);
+                if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
+                out.a_t_u16[ri * in_d + ci] = bits;
             }
         }
         for (0..r) |ri| {
@@ -706,6 +784,7 @@ pub fn decodePairFromPayload(
                 const src_idx = if (ps.b.transposed) (co * r + ri) else (ri * out_d + co);
                 const vf = readScalarF32(b_bytes, ps.b.dtype, src_idx);
                 const bits = if (w_dtype == .bfloat16) f32ToBf16(vf) else f32ToF16(vf);
+                if (!isFiniteU16(bits, w_dtype)) return error.LoraNonFiniteWeight;
                 out.b_u16[ri * out_d + co] = bits;
                 if ((bits & 0x7FFF) != 0) rounded_b_nonzero = true;
             }
@@ -805,8 +884,7 @@ test "lora_adapter: parseGenericManifestJson accepts LayerStream, MLX-LM, and HF
     const gpa = testing.allocator;
 
     // 1. LayerStream manifest (including legacy `sushi_compatible: false` stamp)
-    var m1 = try parseGenericManifestJson(
-        gpa,
+    var m1 = try parseGenericManifestJson(gpa,
         \\{"format":"layerstream-sushi-wide1","rank":16,"alpha":32.0,"scale":2.0,
         \\ "weight_dtype":"bfloat16","lora_round":"trainer","sushi_compatible":false,
         \\ "adapter_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -821,8 +899,7 @@ test "lora_adapter: parseGenericManifestJson accepts LayerStream, MLX-LM, and HF
     try testing.expect(m1.sha256 != null);
 
     // 2. MLX-LM manifest
-    var m2 = try parseGenericManifestJson(
-        gpa,
+    var m2 = try parseGenericManifestJson(gpa,
         \\{"fine_tune_type":"lora","lora_parameters":{"rank":8,"scale":1.5}}
     );
     defer m2.deinit(gpa);
@@ -831,8 +908,7 @@ test "lora_adapter: parseGenericManifestJson accepts LayerStream, MLX-LM, and HF
     try testing.expectEqual(LayoutFlavor.layerstream_mlx, m2.layout);
 
     // 3. HuggingFace PEFT manifest
-    var m3 = try parseGenericManifestJson(
-        gpa,
+    var m3 = try parseGenericManifestJson(gpa,
         \\{"peft_type":"LORA","r":16,"lora_alpha":24}
     );
     defer m3.deinit(gpa);
@@ -842,6 +918,41 @@ test "lora_adapter: parseGenericManifestJson accepts LayerStream, MLX-LM, and HF
 
     // 4. Loop manifest rejected
     try expectError(error.LoopManifestInLoraFlag, parseGenericManifestJson(gpa, "{\"loop\":{\"depth\":2}}"));
+
+    // 5. Empty adapter_layers does not panic/UB
+    var m_empty = try parseGenericManifestJson(gpa,
+        \\{"peft_type":"LORA","r":4,"lora_alpha":8,"adapter_layers":[]}
+    );
+    defer m_empty.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), m_empty.adapter_layers.len);
+
+    // 6. RS-LoRA scaling (`alpha / sqrt(r)`) and unsupported PEFT options fail closed
+    var m_rs = try parseGenericManifestJson(gpa,
+        \\{"peft_type":"LORA","r":16,"lora_alpha":32,"use_rslora":true}
+    );
+    defer m_rs.deinit(gpa);
+    try testing.expectApproxEqAbs(@as(f32, 8.0), m_rs.scale_f32, 1e-6);
+
+    try expectError(error.LoraUnsupportedFormat, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"use_dora\":true}"));
+    try expectError(error.LoraUnsupportedFormat, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"fan_in_fan_out\":true}"));
+    try expectError(error.LoraUnsupportedFormat, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"bias\":\"lora_only\"}"));
+    try expectError(error.LoraUnsupportedFormat, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"alpha_pattern\":{\"q_proj\":16}}"));
+    try expectError(error.LoraUnsupportedFormat, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"rank_pattern\":{\"q_proj\":8}}"));
+    try expectError(error.LoraUnsupportedTarget, parseGenericManifestJson(gpa, "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"modules_to_save\":[\"lm_head\"]}"));
+}
+
+test "lora_adapter: decodePairFromPayload rejects post-cast FP16 overflow to Inf" {
+    const gpa = testing.allocator;
+    const vals = [_]f32{ 100000.0, 1.0, 1.0, 1.0 };
+    const payload = std.mem.sliceAsBytes(&vals);
+    const ps: PairSpan = .{
+        .in_dim = 2,
+        .out_dim = 2,
+        .a = .{ .present = true, .start = 0, .end = 8, .dtype = .f32 },
+        .b = .{ .present = true, .start = 8, .end = 16, .dtype = .f32 },
+    };
+    try expectError(error.LoraNonFiniteWeight, decodePairFromPayload(gpa, payload, ps, 1, 1.0, .float16));
+    try expectError(error.LoraNonFiniteWeight, validatePairFinite(payload, ps, 1, .float16));
 }
 
 test "lora_adapter: assembleFusedCpuPair produces exact block-diagonal B across sparse active components" {

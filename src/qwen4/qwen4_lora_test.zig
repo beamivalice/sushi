@@ -501,7 +501,6 @@ test "qwen4_lora GPU: 0-ULP zero-B identity, 14-target Cooler seal (0 late PSOs)
                     try testing.expectEqual(@as(f32, 0.0), maxAbsDiff(solo_b_f32, j1_f32));
 
                     // 4c. Grouped verify rows (`forwardQwen4VerifyRows`, 2 slots x 3 tokens = 6 rows) vs solo verify!
-                    if (qwen4_forward.qwen4VerifyRowsEligible(ld.xfm, &.{ t0, t1 }, &dummy_ctxs)) {}
                     const v_ids0 = [3]i32{ dec_toks[1], dec_toks[2], dec_toks[3] };
                     const v_ids1 = [3]i32{ dec_toks[2], dec_toks[3], dec_toks[0] };
 
@@ -531,7 +530,8 @@ test "qwen4_lora GPU: 0-ULP zero-B identity, 14-target Cooler seal (0 late PSOs)
                     };
                     defer _ = mlx.mlx_array_free(vt1);
                     const v_toks = [_]mlx.mlx_array{ vt0, vt1 };
-                    if (qwen4_forward.qwen4VerifyRowsEligible(ld.xfm, &v_toks, &dummy_ctxs)) {
+                    try testing.expect(qwen4_forward.qwen4VerifyRowsEligible(ld.xfm, &v_toks, &dummy_ctxs));
+                    {
                         var out_lg: [2]mlx.mlx_array = undefined;
                         var out_last: [2]mlx.mlx_array = undefined;
                         var out_all: [2]mlx.mlx_array = undefined;
@@ -597,6 +597,118 @@ test "qwen4_lora GPU: 0-ULP zero-B identity, 14-target Cooler seal (0 late PSOs)
             // ZERO late Metal PSOs compiled across narrow prefill, wide prefill (L=72), solo decode,
             // joined batched decode, grouped verify rows, packed prefill, and B=2 MoE!
             try testing.expectEqual(late_before, tensor_core.testPtrs().pipelines_late.*);
+        }
+    }.run);
+}
+
+test "qwen4_lora: numerical parity against CPU reference across f32/bf16/f16, rank=1, trainer/sushi, and wide prefill" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, _: []const u32) !void {
+            const a = testing.allocator;
+            var ld: contract.Load = undefined;
+            try ld.prepare(Q, dir, true);
+            try ld.loadServed(dir);
+            defer ld.close();
+            const s = ld.xfm.s;
+            const loop_ops = @import("../tensor/loop_ops.zig");
+            const qwen4_common = @import("qwen4_common.zig");
+            const qwen4_lora_rt = @import("qwen4_lora_rt.zig");
+
+            const rows_cases = [_]usize{ 1, 72 };
+            const ranks = [_]usize{ 1, 4 };
+            const dtypes = [_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 };
+            const rounds = [_]loop_ops.Round{ .sushi, .trainer };
+            const in_dim: usize = 32;
+            const out_dim: usize = 24;
+            const scale: f32 = 2.5;
+
+            for (dtypes) |w_dt| {
+                for (rounds) |rnd| {
+                    var rt_dummy: qwen4_common.Qwen4LoraRuntime = .{
+                        .gpa = a,
+                        .rank = 1,
+                        .scale = scale,
+                        .w_dtype = w_dt,
+                        .w_dtype_tag = 0,
+                        .round = rnd,
+                        .round_tag = 0,
+                        .digest = 0,
+                        .resident_bytes = 0,
+                        .active_layers = 0,
+                        .active_pairs = 0,
+                        .layers = &.{},
+                    };
+                    try qwen4_lora_rt.warmPipelines(&rt_dummy, s, .bfloat16);
+
+                    for (ranks) |r| {
+                        for (rows_cases) |rows| {
+                            const x_f32 = try a.alloc(f32, rows * in_dim);
+                            defer a.free(x_f32);
+                            const base_f32 = try a.alloc(f32, rows * out_dim);
+                            defer a.free(base_f32);
+                            const at_f32 = try a.alloc(f32, r * in_dim);
+                            defer a.free(at_f32);
+                            const b_f32 = try a.alloc(f32, r * out_dim);
+                            defer a.free(b_f32);
+                            for (x_f32, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.125;
+                            for (base_f32, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
+                            for (at_f32, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 9)) - 4)) * 0.0625;
+                            for (b_f32, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.0625;
+
+                            // CPU oracle: y = base + scale * (x @ A) @ B
+                            const ref = try a.alloc(f32, rows * out_dim);
+                            defer a.free(ref);
+                            for (0..rows) |row_i| {
+                                var mid_cpu: [4]f32 = @splat(0);
+                                for (0..r) |ri| {
+                                    var acc: f32 = 0;
+                                    for (0..in_dim) |k| acc += x_f32[row_i * in_dim + k] * at_f32[ri * in_dim + k];
+                                    mid_cpu[ri] = acc;
+                                }
+                                for (0..out_dim) |j| {
+                                    var acc: f32 = 0;
+                                    for (0..r) |ri| acc += mid_cpu[ri] * b_f32[ri * out_dim + j];
+                                    ref[row_i * out_dim + j] = base_f32[row_i * out_dim + j] + scale * acc;
+                                }
+                            }
+
+                            const mk = struct {
+                                fn f(st: mlx.mlx_stream, data: []const f32, sh: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+                                    const raw = blk: {
+                                        const hs = mlx.engine.enter(st);
+                                        defer hs.end();
+                                        break :blk try mlx.newData(data.ptr, sh, .float32);
+                                    };
+                                    if (dt == .float32) return raw;
+                                    defer _ = mlx.mlx_array_free(raw);
+                                    var cast = mlx.mlx_array_new();
+                                    errdefer _ = mlx.mlx_array_free(cast);
+                                    try mlx.check(mlx.mlx_astype(&cast, raw, dt, st));
+                                    return cast;
+                                }
+                            }.f;
+
+                            const x_arr = try mk(s, x_f32, &.{ @intCast(rows), @intCast(in_dim) }, .bfloat16);
+                            defer _ = mlx.mlx_array_free(x_arr);
+                            const base_arr = try mk(s, base_f32, &.{ @intCast(rows), @intCast(out_dim) }, .bfloat16);
+                            defer _ = mlx.mlx_array_free(base_arr);
+                            const at_arr = try mk(s, at_f32, &.{ @intCast(r), @intCast(in_dim) }, w_dt);
+                            defer _ = mlx.mlx_array_free(at_arr);
+                            const b_arr = try mk(s, b_f32, &.{ @intCast(r), @intCast(out_dim) }, w_dt);
+                            defer _ = mlx.mlx_array_free(b_arr);
+
+                            const mid_gpu = try loop_ops.loraDown(s, x_arr, at_arr);
+                            defer _ = mlx.mlx_array_free(mid_gpu);
+                            const y_gpu = try loop_ops.loraUpAdd(s, base_arr, mid_gpu, b_arr, scale, rnd, .bfloat16);
+                            defer _ = mlx.mlx_array_free(y_gpu);
+                            const got = try readF32Owned(a, y_gpu, s);
+                            defer a.free(got);
+
+                            try testing.expect(maxAbsDiff(ref, got) <= 0.03);
+                        }
+                    }
+                }
+            }
         }
     }.run);
 }

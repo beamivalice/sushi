@@ -139,7 +139,8 @@ pub fn loadAndBind(
     if (!cfg.lora.spec.isRequested()) return .{};
     const dir = cfg.lora.spec.dir orelse return error.FileNotFound;
 
-    // Ensure `c` matches runtime MTP setting (`c.mtp == null` when `--no-mtp`).
+    // Pass the full checkpoint config (with `mtp` preserved so `--no-mtp` validates and skips
+    // adapter `mtp_*` tensors cleanly; `cfg.stream_mtp_head` governs whether MTP LoRA binds).
     var mc_copy = cfg.*;
     m5_cfg.Config.set(&mc_copy, c.*);
 
@@ -186,6 +187,7 @@ pub fn loadAndBind(
         const scope = api.enter(s);
         defer scope.end();
         try api.evalAll(owned.items);
+        try @import("../model_weights.zig").ownInPlaceBatch(gpa, owned.items);
     }
 
     if (cpu.active_pairs > 0 and api.streamIsGpu(s)) {

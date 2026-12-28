@@ -25,91 +25,124 @@ pub const Qwen4LoraRuntime = qwen4_common.Qwen4LoraRuntime;
 /// `K >= 1024` (`sushi_loop_lora_down_splitk`), `L = joined_rows_cap + 4` (`68`, `TILE_M=4` / `opMatmul`),
 /// `act_dtype` + `.float32` base activations (router/shared_expert_gate), and fused `loraUpPairSwiglu*`.
 pub fn warmPipelines(self: *const Qwen4LoraRuntime, s: S, act_dtype: mlx.mlx_dtype) !void {
-        const l_pf: c_int = @intCast(loop_ops.joined_rows_cap + 4);
-        const d: c_int = 16;
-        const r: c_int = 4;
+    const l_pf: c_int = @intCast(loop_ops.joined_rows_cap + 4);
+    const d: c_int = 16;
+    const r: c_int = 4;
 
-        var buf_x: [(loop_ops.joined_rows_cap + 4) * 16]f32 = @splat(0.125);
-        var buf_a: [4 * 16]f32 = @splat(0.05);
-        var buf_b: [4 * 16]f32 = @splat(0.05);
+    var buf_x: [(loop_ops.joined_rows_cap + 4) * 16]f32 = @splat(0.125);
+    var buf_a: [4 * 16]f32 = @splat(0.05);
+    var buf_b: [4 * 16]f32 = @splat(0.05);
 
-        const mk = struct {
-            fn f(st: S, data: []const f32, shape: []const c_int, dt: mlx.mlx_dtype) !A {
-                const raw = blk: {
-                    const host = mlx.engine.enter(st);
-                    defer host.end();
-                    break :blk try mlx.newData(data.ptr, shape, .float32);
-                };
-                if (dt == .float32) return raw;
-                defer _ = mlx.mlx_array_free(raw);
-                var cast = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(cast);
-                try mlx.check(mlx.mlx_astype(&cast, raw, dt, st));
-                return cast;
-            }
-        }.f;
-
-        const x1_act = try mk(s, buf_x[0..16], &.{ 1, d }, act_dtype);
-        defer _ = mlx.mlx_array_free(x1_act);
-        const xp_act = try mk(s, &buf_x, &.{ l_pf, d }, act_dtype);
-        defer _ = mlx.mlx_array_free(xp_act);
-
-        const x1_f32 = try mk(s, buf_x[0..16], &.{ 1, d }, .float32);
-        defer _ = mlx.mlx_array_free(x1_f32);
-        const xp_f32 = try mk(s, &buf_x, &.{ l_pf, d }, .float32);
-        defer _ = mlx.mlx_array_free(xp_f32);
-
-        const la = try mk(s, &buf_a, &.{ r, d }, self.w_dtype);
-        defer _ = mlx.mlx_array_free(la);
-        const lb = try mk(s, &buf_b, &.{ r, d }, self.w_dtype);
-        defer _ = mlx.mlx_array_free(lb);
-
-        // 1. Standard 2D `loraDown` + `loraUpAdd` across `L = 1` (`TILE_M=1`) and `L = l_pf` (`TILE_M=4`).
-        for ([_]A{ x1_act, xp_act }) |x_act| {
-            const mid = try loop_ops.loraDown(s, x_act, la);
-            defer _ = mlx.mlx_array_free(mid);
-            const y_act = try loop_ops.loraUpAdd(s, x_act, mid, lb, 0.5, self.round, act_dtype);
-            _ = mlx.mlx_array_free(y_act);
-
-            const sw = try loop_ops.loraUpPairSwiglu(s, x_act, x_act, mid, mid, lb, lb, 0.5, 0.5, self.round, self.round, 0.0, act_dtype);
-            _ = mlx.mlx_array_free(sw);
+    const mk = struct {
+        fn f(st: S, data: []const f32, shape: []const c_int, dt: mlx.mlx_dtype) !A {
+            const raw = blk: {
+                const host = mlx.engine.enter(st);
+                defer host.end();
+                break :blk try mlx.newData(data.ptr, shape, .float32);
+            };
+            if (dt == .float32) return raw;
+            defer _ = mlx.mlx_array_free(raw);
+            var cast = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(cast);
+            try mlx.check(mlx.mlx_astype(&cast, raw, dt, st));
+            return cast;
         }
+    }.f;
 
-        // 2. `.float32` base `loraUpAdd` (`mlp.gate` router logits / `shared_expert_gate` f32 logits) at `L = 1` and `L = l_pf`.
-        for ([_]A{ x1_f32, xp_f32 }) |xf| {
-            const l_cur = mlx.getShape(xf)[0];
-            var mid_f = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(mid_f);
-            try mlx.check(mlx.mlx_zeros(&mid_f, &[_]c_int{ l_cur, r }, 2, .float32, s));
+    const x1_act = try mk(s, buf_x[0..16], &.{ 1, d }, act_dtype);
+    defer _ = mlx.mlx_array_free(x1_act);
+    const xp_act = try mk(s, &buf_x, &.{ l_pf, d }, act_dtype);
+    defer _ = mlx.mlx_array_free(xp_act);
 
-            const y_f32 = try loop_ops.loraUpAdd(s, xf, mid_f, lb, 0.5, self.round, .float32);
-            _ = mlx.mlx_array_free(y_f32);
-            if (act_dtype != .float32) {
-                const y_cast = try loop_ops.loraUpAdd(s, xf, mid_f, lb, 0.5, self.round, act_dtype);
-                _ = mlx.mlx_array_free(y_cast);
-                const sw_f32 = try loop_ops.loraUpPairSwiglu(s, xf, xf, mid_f, mid_f, lb, lb, 0.5, 0.5, self.round, self.round, 0.0, act_dtype);
-                _ = mlx.mlx_array_free(sw_f32);
-            }
+    const x1_f32 = try mk(s, buf_x[0..16], &.{ 1, d }, .float32);
+    defer _ = mlx.mlx_array_free(x1_f32);
+    const xp_f32 = try mk(s, &buf_x, &.{ l_pf, d }, .float32);
+    defer _ = mlx.mlx_array_free(xp_f32);
+
+    const la = try mk(s, &buf_a, &.{ r, d }, self.w_dtype);
+    defer _ = mlx.mlx_array_free(la);
+    const lb = try mk(s, &buf_b, &.{ r, d }, self.w_dtype);
+    defer _ = mlx.mlx_array_free(lb);
+
+    // 1. Standard 2D `loraDown` + `loraUpAdd` across `L = 1` (`TILE_M=1`) and `L = l_pf` (`TILE_M=4`).
+    for ([_]A{ x1_act, xp_act }) |x_act| {
+        const mid = try loop_ops.loraDown(s, x_act, la);
+        defer _ = mlx.mlx_array_free(mid);
+        const y_act = try loop_ops.loraUpAdd(s, x_act, mid, lb, 0.5, self.round, act_dtype);
+        defer _ = mlx.mlx_array_free(y_act);
+
+        const sw = try loop_ops.loraUpPairSwiglu(s, x_act, x_act, mid, mid, lb, lb, 0.5, 0.5, self.round, self.round, 0.0, act_dtype);
+        defer _ = mlx.mlx_array_free(sw);
+        try mlx.check(mlx.mlx_array_eval(y_act));
+        try mlx.check(mlx.mlx_array_eval(sw));
+    }
+
+    // 2. `.float32` base `loraUpAdd` (`mlp.gate` router logits / `shared_expert_gate` f32 logits) at `L = 1` and `L = l_pf`.
+    for ([_]A{ x1_f32, xp_f32 }) |xf| {
+        const l_cur = mlx.getShape(xf)[0];
+        var mid_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mid_f);
+        try mlx.check(mlx.mlx_zeros(&mid_f, &[_]c_int{ l_cur, r }, 2, .float32, s));
+
+        const y_f32 = try loop_ops.loraUpAdd(s, xf, mid_f, lb, 0.5, self.round, .float32);
+        defer _ = mlx.mlx_array_free(y_f32);
+        try mlx.check(mlx.mlx_array_eval(y_f32));
+        if (act_dtype != .float32) {
+            const y_cast = try loop_ops.loraUpAdd(s, xf, mid_f, lb, 0.5, self.round, act_dtype);
+            defer _ = mlx.mlx_array_free(y_cast);
+            const sw_f32 = try loop_ops.loraUpPairSwiglu(s, xf, xf, mid_f, mid_f, lb, lb, 0.5, 0.5, self.round, self.round, 0.0, act_dtype);
+            defer _ = mlx.mlx_array_free(sw_f32);
+            try mlx.check(mlx.mlx_array_eval(y_cast));
+            try mlx.check(mlx.mlx_array_eval(sw_f32));
         }
+    }
 
-        // 3. Counted split-K `loraDown` (`K >= 1024`, `L <= joined_rows_cap`) for `(act_dtype, w_dtype)` and `(.float32, w_dtype)`.
-        {
-            var x_act_1k = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x_act_1k);
-            try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dtype, s));
-            var a_1k = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(a_1k);
-            try mlx.check(mlx.mlx_zeros(&a_1k, &[_]c_int{ r, 1024 }, 2, self.w_dtype, s));
-            const d_act = try loop_ops.loraDown(s, x_act_1k, a_1k);
-            _ = mlx.mlx_array_free(d_act);
-            if (act_dtype != .float32) {
-                var x_f32_1k = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(x_f32_1k);
-                try mlx.check(mlx.mlx_zeros(&x_f32_1k, &[_]c_int{ 1, 1024 }, 2, .float32, s));
-                const d_f32 = try loop_ops.loraDown(s, x_f32_1k, a_1k);
-                _ = mlx.mlx_array_free(d_f32);
-            }
+    // 3. Counted split-K `loraDown` (`K >= 1024`, `L <= joined_rows_cap`) for `(act_dtype, w_dtype)` and `(.float32, w_dtype)`.
+    {
+        var x_act_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_act_1k);
+        try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dtype, s));
+        var a_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_1k);
+        try mlx.check(mlx.mlx_zeros(&a_1k, &[_]c_int{ r, 1024 }, 2, self.w_dtype, s));
+        const d_act = try loop_ops.loraDown(s, x_act_1k, a_1k);
+        defer _ = mlx.mlx_array_free(d_act);
+        try mlx.check(mlx.mlx_array_eval(d_act));
+        if (act_dtype != .float32) {
+            var x_f32_1k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_f32_1k);
+            try mlx.check(mlx.mlx_zeros(&x_f32_1k, &[_]c_int{ 1, 1024 }, 2, .float32, s));
+            const d_f32 = try loop_ops.loraDown(s, x_f32_1k, a_1k);
+            defer _ = mlx.mlx_array_free(d_f32);
+            try mlx.check(mlx.mlx_array_eval(d_f32));
         }
+    }
+
+    // 4. Wide prefill (`L > joined_rows_cap`) `opMatmul` regimes when `w_dtype == act_dtype` (or `.float32`):
+    //    - `rank == 1` dispatches `gemv` (`n = 1`) across `K in {16, 128, 2048}`.
+    //    - `rank == 4, K = 2048` warms `steel_gemm_splitk_nax` on wide trunks.
+    if (self.w_dtype == act_dtype or self.w_dtype == .float32) {
+        for ([_]c_int{ 16, 128, 2048 }) |k_gemv| {
+            var x_g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_g);
+            try mlx.check(mlx.mlx_zeros(&x_g, &[_]c_int{ l_pf, k_gemv }, 2, self.w_dtype, s));
+            var a_r1 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_r1);
+            try mlx.check(mlx.mlx_zeros(&a_r1, &[_]c_int{ 1, k_gemv }, 2, self.w_dtype, s));
+            const d_r1 = try loop_ops.loraDown(s, x_g, a_r1);
+            defer _ = mlx.mlx_array_free(d_r1);
+            try mlx.check(mlx.mlx_array_eval(d_r1));
+        }
+        var x_2k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_2k);
+        try mlx.check(mlx.mlx_zeros(&x_2k, &[_]c_int{ l_pf, 2048 }, 2, self.w_dtype, s));
+        var a_2k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_2k);
+        try mlx.check(mlx.mlx_zeros(&a_2k, &[_]c_int{ r, 2048 }, 2, self.w_dtype, s));
+        const d_2k = try loop_ops.loraDown(s, x_2k, a_2k);
+        defer _ = mlx.mlx_array_free(d_2k);
+        try mlx.check(mlx.mlx_array_eval(d_2k));
+    }
 }
 
 fn uploadF32(s: S, data: []const f32, shape: []const c_int, eval_list: *std.ArrayList(A), gpa: std.mem.Allocator) !A {

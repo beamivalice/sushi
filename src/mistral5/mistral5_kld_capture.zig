@@ -59,7 +59,7 @@ fn encodeInputs(a: Allocator, prompts: []const fixture.Prompt, tok: *const token
     return lm.encodePrompts(a, prompts, tok, vocab, max_pos, error.InvalidMistral5Input, error.Mistral5ContextExceeded, error.MissingTokenIds);
 }
 
-fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk: usize) ![64]u8 {
+fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk: usize, lora_digest: ?u64) ![64]u8 {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -80,6 +80,10 @@ fn sourceKey(a: Allocator, io: Io, path: []const u8, inputs_hash: [64]u8, chunk:
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(&inputs_hash);
     hash.update(std.mem.asBytes(&chunk));
+    if (lora_digest) |d| {
+        hash.update("lora-v1:");
+        hash.update(std.mem.asBytes(&d));
+    }
     for (names.items) |name| {
         const stat = try dir.statFile(io, name, .{});
         hash.update(name);
@@ -123,7 +127,8 @@ pub fn run(a: Allocator, io: Io, opts: kld.Options, out: *kld.Out) !void {
     const inputs = try encodeInputs(temp, prompts, &loaded.tok, c.vocab_size, max_pos);
     const chunk = kld.promptChunk(&loaded.config);
     if (chunk == 0) return error.InvalidMistral5Input;
-    const key = try sourceKey(temp, io, opts.model_dir, util.inputsSha(prompts, inputs), chunk);
+    const lora_digest: ?u64 = if (loaded.config.lora.billedActive()) loaded.config.lora.digest else null;
+    const key = try sourceKey(temp, io, opts.model_dir, util.inputsSha(prompts, inputs), chunk, lora_digest);
     const path = try std.fs.path.join(temp, &.{ opts.out_dir, "calib" });
     var dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
     defer dir.close(io);

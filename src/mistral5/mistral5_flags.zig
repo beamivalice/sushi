@@ -101,7 +101,10 @@ pub fn refusal(config: *const ModelConfig, use: flags.LaunchFlagUse) ?[]const u8
     if (lora_spec.comboRefusal(use.lora, use.loop)) |why| return why;
     if (use.lora.isRequested() and use.loop.isRequested()) return "--lora cannot be combined with --loop";
     if (use.lora.isRequested()) {
-        if ((config.tp.size orelse 1) > 1 or config.tp.coord != null or config.tp.ibv_devices != null) {
+        const tp_rs = @import("../tp/slice_plan.zig").resolveRankSize(config.tp.rank, config.tp.size, config.tp.ibv_devices) catch null;
+        const tp_active = (config.tp.size orelse 1) > 1 or config.tp.coord != null or config.tp.ibv_devices != null or
+            (if (tp_rs) |rs| rs.size > 1 else true);
+        if (tp_active) {
             return "--lora is single-rank only (incompatible with --tp)";
         }
         if (cooler_side.formatGap(config) != null) {

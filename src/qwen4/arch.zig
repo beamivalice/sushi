@@ -371,6 +371,9 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (qwen4_state.ofConst(&xfm).mtp != null and mlx.streamIsGpu(s) and !@import("../tensor/core.zig").planActive()) {
         xfm.mtp_chain_buffers = try @import("../mtp_gate.zig").ChainBuffers.init();
     }
+    if (xfm.config.loop.spec.isRequested() and xfm.config.lora.spec.isRequested()) {
+        return error.LoraUnsupportedFormat;
+    }
     if (xfm.config.loop.spec.isRequested()) {
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
         const model_dir = if (xfm.config.expert_source_dir) |d|
