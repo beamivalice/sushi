@@ -196,6 +196,10 @@ echo "[8/8] parallel multi-connection WebUI download, stop, and resume"
 stop_server
 rm -rf "$DEST"
 SIZE8=$(cat "$REPO"/* | wc -c | tr -d ' ')
+mkdir -p "$MODELS/org/loop"
+printf '{"model_type":"qwen4_moe","num_hidden_layers":40,"hidden_size":2048}\n' > "$MODELS/org/loop/config.json"
+printf '{}\n' > "$MODELS/org/loop/tokenizer.json"
+printf 'stub\n' > "$MODELS/org/loop/model.safetensors"
 SUSHI_PULL_PARALLEL_MIN_BYTES=500000 SUSHI_PULL_CHUNK_BYTES=500000 boot || exit 1
 until_d "d['catalog'] == 'ready' and not d['refreshing']" 30
 check "set connections=4 via /v1/downloads/settings" "$(ok test "$(post /settings '{"connections":4}')" = 200)"
@@ -216,6 +220,37 @@ check "parallel WebUI download issued bounded chunk ranges" "$(ok grep -E 'model
 check "parallel WebUI download bytes match repo" "$(ok cmp "$REPO/model-00001.safetensors" "$DEST/model-00001.safetensors")"
 check "parallel WebUI download second shard matches repo" "$(ok cmp "$REPO/model-00002.safetensors" "$DEST/model-00002.safetensors")"
 check "parallel WebUI download cleaned up all .state files" "$(ok test -z "$(ls "$DEST"/*.state 2>/dev/null)")"
+
+# Once the loop job reports failure, a retry can use the same staging directory immediately.
+PYTHONOPTIMIZE= PYTHONPATH="$HERE/lib" python3 -B - "$BASE" "$MODELS/org/loop" "$HF" <<'PYTHON'
+from pathlib import Path
+import sys, time
+from sushi_boot import request
+
+base, model, hf = sys.argv[1:]
+
+def fail_on(missing):
+    code, result = request(base, "/v1/models/loop/download", {"model": "org/loop"}, timeout=5)
+    assert code == 202 and result["started"], (code, result)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        rows = request(base, "/v1/models", timeout=5)[1]["data"]
+        loop = next(row["meta"]["loop"] for row in rows if row["id"] == "org/loop")
+        if loop["download_state"] == "failed":
+            break
+        time.sleep(0.005)
+    else:
+        raise AssertionError(f"loop download never failed on {missing}")
+    assert missing in loop["download_error"] and "HTTP 404" in loop["download_error"], loop
+    assert not (Path(model) / ".loop-download-tmp").exists()
+
+fail_on("loop_adapter_mlx.json")
+repo = Path(hf) / "sliderforthewin/Looped-Qwen4-35B-A3B/loop"
+repo.mkdir(parents=True)
+(repo / "loop_adapter_mlx.json").write_bytes(b"{}")
+fail_on("loop_adapter_mlx.safetensors")
+PYTHON
+check "failed loop downloads release the staging directory for an immediate retry" "$(( $? == 0 ))"
 
 stop_server
 echo ""
