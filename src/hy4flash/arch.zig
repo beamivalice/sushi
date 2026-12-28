@@ -104,7 +104,69 @@ pub const tpConfigDigest = hy4_tp.tpConfigDigest;
 
 pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     try config_file.parseFamily(config, root, cfg_obj);
-    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try @import("sushi_trellis").parseQuantBlock(b)).rate;
+    if (config_file.ofMut(config)) |c| {
+        if (root.get("quantization")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+        if (root.get("quantization_config")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+        if (cfg_obj.get("quantization_config")) |q| if (q != .null) {
+            c.unsupported_quant_config = true;
+        };
+    }
+    if (root.get("trunk_quant")) |b| {
+        const spec = try @import("sushi_trellis").parseQuantBlock(b);
+        if (!spec.codebook.hasTable()) return error.UnsupportedHy4Config;
+        config.trunk_quant_rate = spec.rate;
+    }
+    if (root.get("expert_quant") != null) {
+        const spec = try @import("sushi_trellis").parseExpertQuant(root);
+        if (!spec.codebook.hasTable()) return error.UnsupportedHy4Config;
+        if (config_file.ofMut(config)) |c| c.has_expert_quant = true;
+    }
+}
+
+pub fn parseDir(config: *Config, _: std.mem.Allocator, model_dir: []const u8) !void {
+    const c = config_file.ofMut(config) orelse return;
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return;
+    if (config.first_k_dense_replace >= config.num_hidden_layers) return;
+    if (@import("../checkpoint_catalog.zig").CheckpointCatalog.currentFor(model_dir)) |cat| {
+        c.index_unresolved = cat.has_index;
+        return;
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return;
+    defer dir.close(io);
+    for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |name| {
+        if (dir.statFile(io, name, .{})) |_| {
+            c.index_unresolved = true;
+            return;
+        } else |_| {}
+    }
+}
+
+pub fn adoptLayout(config: *Config) void {
+    const c = config_file.ofMut(config) orelse return;
+    const expected_match = if (c.has_expert_quant)
+        config.expert_layout == .trellis_k4
+    else
+        config.expert_layout == .bf16_fused;
+    c.index_unresolved = !expected_match;
+}
+
+const cooler_gap_msg = "Sushi Cooler runs Hy4.1-Flash STQ packs and BF16 checkpoints only";
+
+/// Hy4.1-Flash runs STQ packs and BF16 checkpoints on Sushi Cooler; refuse affine, MXFP4/8, and non-STQ formats cleanly.
+pub fn coolerGap(config: *const Config) ?[]const u8 {
+    if (config.quant_bits != 0 or config.quant_mode != .affine or config.quant_overrides_hash != 0) return cooler_gap_msg;
+    if (config_file.ofPtr(config)) |c| if (c.unsupported_quant_config or c.index_unresolved) return cooler_gap_msg;
+    if (config.trunk_quant) |t| if (!t.codebook.hasTable()) return cooler_gap_msg;
+    return switch (config.expert_layout) {
+        .bf16_fused => null,
+        .trellis_k4 => if (config.expert_quant_codebook.hasTable()) null else cooler_gap_msg,
+        else => cooler_gap_msg,
+    };
 }
 
 pub fn releaseOwn() !OwnConfig {

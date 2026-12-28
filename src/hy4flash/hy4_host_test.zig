@@ -1518,3 +1518,188 @@ test "hy4 BurstArm invariants: envelopeKey, coveringProbes, ledger journal/logit
     try testing.expect(!hy4_kv.keepRowsApplies(env8, req_c, &mark, 16));
     try testing.expect(hy4_kv.keepRowsApplies(env64, req_c, &mark, 16));
 }
+
+test "hy4flash coolerGap and parseConfig: admit Hy4.1 STQ/BF16 and refuse affine, MXFP4, non-STQ, and legacy Hy4 configs" {
+    const cooler_side = @import("../cooler_side.zig");
+    const hy4_arch = @import("arch.zig");
+    const model_parse = @import("../model_parse.zig");
+    const ModelConfig = @import("../model.zig").ModelConfig;
+
+    // 1. coolerGap admits Hy4.1 STQ (with STQ codebook) and BF16 checkpoints.
+    const stq: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .pair1 };
+    try testing.expect(cooler_side.formatGap(&stq) == null);
+    const stq_spec1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
+    try testing.expect(cooler_side.formatGap(&stq_spec1) == null);
+    const stq_std1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .std1 };
+    try testing.expect(cooler_side.formatGap(&stq_std1) == null);
+    const bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+    try testing.expect(cooler_side.formatGap(&bf16) == null);
+
+    // 2. coolerGap refuses affine/MXFP4/MXFP8 quantization, per-tensor overrides, non-STQ codebooks, and unsupported layouts.
+    const affine4: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_bits = 4 };
+    try testing.expect(cooler_side.formatGap(&affine4) != null);
+    const mxfp4: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .mxfp4_individual, .quant_bits = 4 };
+    try testing.expect(cooler_side.formatGap(&mxfp4) != null);
+    const mxfp4_nobits: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_mode = .mxfp4 };
+    try testing.expect(cooler_side.formatGap(&mxfp4_nobits) != null);
+    const mxfp8_nobits: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_mode = .mxfp8 };
+    try testing.expect(cooler_side.formatGap(&mxfp8_nobits) != null);
+    const override_only: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .quant_overrides_hash = 1 };
+    try testing.expect(cooler_side.formatGap(&override_only) != null);
+    const exl3_exp: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .mcg };
+    try testing.expect(cooler_side.formatGap(&exl3_exp) != null);
+    const exl3_mul1: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .mul1 };
+    try testing.expect(cooler_side.formatGap(&exl3_mul1) != null);
+    const exl3_alpha: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .trellis_k4, .expert_quant_codebook = .alpha };
+    try testing.expect(cooler_side.formatGap(&exl3_alpha) != null);
+    const exl3_trunk: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .trunk_quant = .{ .codebook = .mcg } };
+    try testing.expect(cooler_side.formatGap(&exl3_trunk) != null);
+    const indiv_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_individual };
+    try testing.expect(cooler_side.formatGap(&indiv_bf16) != null);
+
+    // 3. parseConfig admits valid mixed-rate STQ blocks (with tile_order) and refuses non-STQ codebooks,
+    //    bad tile_order, HF quantization_config, and legacy Hy4 (non-Hy4.1) configs.
+    const parsed_rel = try std.json.parseFromSlice(std.json.Value, testing.allocator, hy4_config.release_config, .{});
+    defer parsed_rel.deinit();
+    const rel_root = parsed_rel.value.object;
+    const rel_text = rel_root.get("text_config").?.object;
+
+    // Valid mixed-rate PAIR1 W16+18 expert_quant (with pair_major tile_order) + SPEC1 trunk_quant succeeds.
+    {
+        var stq_root = try rel_root.clone(testing.allocator);
+        defer stq_root.deinit(testing.allocator);
+        const good_eq = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":\"16+18\",\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}", .{});
+        defer good_eq.deinit();
+        const good_tq = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}", .{});
+        defer good_tq.deinit();
+        try stq_root.put(testing.allocator, "expert_quant", good_eq.value);
+        try stq_root.put(testing.allocator, "trunk_quant", good_tq.value);
+        var cfg_ok: ModelConfig = .{};
+        try hy4_arch.parseConfig(&cfg_ok, stq_root, rel_text);
+        try testing.expect(cooler_side.formatGap(&cfg_ok) == null);
+    }
+
+    // Invalid expert_quant tile_order is refused at parseConfig time.
+    {
+        var bad_to_root = try rel_root.clone(testing.allocator);
+        defer bad_to_root.deinit(testing.allocator);
+        const bad_to = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"tile_order\":\"pack\",\"format\":\"stq\",\"k\":4,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}", .{});
+        defer bad_to.deinit();
+        try bad_to_root.put(testing.allocator, "expert_quant", bad_to.value);
+        var cfg_bad_to: ModelConfig = .{};
+        try expectError(error.TrellisTileOrderUnsupported, hy4_arch.parseConfig(&cfg_bad_to, bad_to_root, rel_text));
+    }
+
+    // Non-STQ expert_quant (EXL3 mcg/mul1/alpha) and trunk_quant are refused at parseConfig time.
+    for ([_][]const u8{
+        "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}",
+        "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mul1\",\"window\":16}",
+        "{\"format\":\"exl3\",\"k\":2,\"codebook\":\"alpha\",\"window\":15}",
+    }) |bad_json| {
+        const bad_q = try std.json.parseFromSlice(std.json.Value, testing.allocator, bad_json, .{});
+        defer bad_q.deinit();
+        var bad_exp_root = try rel_root.clone(testing.allocator);
+        defer bad_exp_root.deinit(testing.allocator);
+        try bad_exp_root.put(testing.allocator, "expert_quant", bad_q.value);
+        var cfg_bad_exp: ModelConfig = .{};
+        try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_bad_exp, bad_exp_root, rel_text));
+
+        var bad_trunk_root = try rel_root.clone(testing.allocator);
+        defer bad_trunk_root.deinit(testing.allocator);
+        try bad_trunk_root.put(testing.allocator, "trunk_quant", bad_q.value);
+        var cfg_bad_trunk: ModelConfig = .{};
+        try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_bad_trunk, bad_trunk_root, rel_text));
+    }
+
+    // HF quantization_config (e.g. FP8/MXFP4/AWQ without `quantization`) is refused cleanly by coolerGap.
+    {
+        var qcfg_root = try rel_root.clone(testing.allocator);
+        defer qcfg_root.deinit(testing.allocator);
+        const qc = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"quant_method\":\"fp8\"}", .{});
+        defer qc.deinit();
+        try qcfg_root.put(testing.allocator, "quantization_config", qc.value);
+        var cfg_qc: ModelConfig = .{};
+        try hy4_arch.parseConfig(&cfg_qc, qcfg_root, rel_text);
+        try testing.expect(cooler_side.formatGap(&cfg_qc) != null);
+    }
+
+    // Legacy Hy4 v4.0 (missing DFly2.1 / Hy4.1 contract fields) is refused with UnsupportedHy4Config.
+    const legacy = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model_type\":\"hy_v4_flash\",\"vocab_size\":120000,\"hidden_size\":3072,\"num_hidden_layers\":32,\"rms_norm_eps\":1e-5,\"max_position_embeddings\":32768,\"bos_token_id\":0,\"eos_token_id\":1,\"pad_token_id\":2,\"hidden_act\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false}", .{});
+    defer legacy.deinit();
+    var cfg_legacy: ModelConfig = .{};
+    try expectError(error.UnsupportedHy4Config, hy4_arch.parseConfig(&cfg_legacy, legacy.value.object, legacy.value.object));
+
+    // 4. End-to-end TempDir parseConfig + coolerGap: config-only BF16/STQ and sharded BF16/STQ pass,
+    //    while sharded bf16_individual, contradictory STQ+BF16, and mode-only MXFP4/8 are refused cleanly.
+    const io = testing.io;
+    const a = testing.allocator;
+    const stq_prefix = "{\"expert_quant\":{\"tile_order\":\"pair_major\",\"format\":\"stq\",\"k\":4,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"},\"trunk_quant\":{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"},";
+    const stq_cfg_json = try std.mem.concat(a, u8, &.{ stq_prefix, hy4_config.release_config[1..] });
+    defer a.free(stq_cfg_json);
+
+    // 4a. Config-only BF16 & STQ dirs (no index) both pass.
+    for ([_][]const u8{ hy4_config.release_config, stq_cfg_json }) |cfg_text| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_text });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        var parsed_cfg = try model_parse.parseConfig(io, a, dir);
+        defer parsed_cfg.deinit(a);
+        try testing.expect(cooler_side.formatGap(&parsed_cfg) == null);
+    }
+
+    // Build complete 41-layer (layers 1..41) sharded indices for BF16 fused, STQ pair-major, and BF16 individual.
+    var fused_idx: std.ArrayList(u8) = .empty;
+    defer fused_idx.deinit(a);
+    var stq_idx: std.ArrayList(u8) = .empty;
+    defer stq_idx.deinit(a);
+    var indiv_idx: std.ArrayList(u8) = .empty;
+    defer indiv_idx.deinit(a);
+    try fused_idx.appendSlice(a, "{\"weight_map\":{");
+    try stq_idx.appendSlice(a, "{\"weight_map\":{");
+    try indiv_idx.appendSlice(a, "{\"weight_map\":{");
+    var f_first = true;
+    var s_first = true;
+    var i_first = true;
+    for (1..42) |l| {
+        for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
+            if (!f_first) try fused_idx.append(a, ',');
+            f_first = false;
+            try fused_idx.print(a, "\"model.layers.{d}.mlp.experts.{s}\":\"model.safetensors\"", .{ l, part });
+        }
+        for ([_][]const u8{ "gate", "up", "down" }) |proj| {
+            if (!i_first) try indiv_idx.append(a, ',');
+            i_first = false;
+            try indiv_idx.print(a, "\"model.layers.{d}.mlp.experts.0.{s}_proj.weight\":\"model.safetensors\"", .{ l, proj });
+            for ([_][]const u8{ "trellis_pm", "suh", "svh" }) |leaf| {
+                if (!s_first) try stq_idx.append(a, ',');
+                s_first = false;
+                try stq_idx.print(a, "\"model.layers.{d}.mlp.switch_mlp.{s}_proj.g0.{s}\":\"model.safetensors\"", .{ l, proj, leaf });
+            }
+        }
+    }
+    try fused_idx.appendSlice(a, "}}");
+    try stq_idx.appendSlice(a, "}}");
+    try indiv_idx.appendSlice(a, "}}");
+
+    // 4b. Sharded BF16 fused + release config -> passes; sharded STQ pair_major + STQ config -> passes.
+    for ([_]struct { cfg: []const u8, idx: []const u8, want_gap: bool }{
+        .{ .cfg = hy4_config.release_config, .idx = fused_idx.items, .want_gap = false },
+        .{ .cfg = stq_cfg_json, .idx = stq_idx.items, .want_gap = false },
+        // Sharded bf16_individual index -> refused cleanly by coolerGap!
+        .{ .cfg = hy4_config.release_config, .idx = indiv_idx.items, .want_gap = true },
+        // Contradictory STQ expert_quant over bf16_fused index -> refused cleanly by coolerGap!
+        .{ .cfg = stq_cfg_json, .idx = fused_idx.items, .want_gap = true },
+    }) |tc| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = tc.cfg });
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = tc.idx });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        var parsed_cfg = try model_parse.parseConfig(io, a, dir);
+        defer parsed_cfg.deinit(a);
+        try testing.expectEqual(tc.want_gap, cooler_side.formatGap(&parsed_cfg) != null);
+    }
+}

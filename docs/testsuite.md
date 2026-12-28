@@ -178,7 +178,7 @@ Compare full-suite test totals against the previous full run: an unexplained dro
 
 Live scripts default to packs under `${SUSHI_MODELS_DIR:-$HOME/.sushi/models}`, skip loudly (exit 3) when missing, and must have a row in [tests/AGENTS.md](../tests/AGENTS.md).
 
-**Header.** Line after shebang (`#` for sh/py, `//` for cjs/mjs): `sushi-test: key=value ...` (optional second line: `needs=<cmd,...>`). Scope is the folder (`tests/qwen4`, `dsv41`; root is shared).
+**Header.** Line after shebang (`#` for sh/py, `//` for cjs/mjs): `sushi-test: key=value ...` (optional second line: `needs=<cmd,...>`). The runner uses the folder for model scope (`qwen4`, `dsv41`, `mistral5`). Root scripts are shared. The `hy4flash` folder accepts only `tier=tool` scripts until it has a model pass.
 
 | key | values |
 |---|---|

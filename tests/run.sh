@@ -134,15 +134,22 @@ scan() {
         rel="${f#"$TESTS_DIR"/}"
         folder=
         case "$rel" in */*) folder="${rel%%/*}" ;; esac
-        case "$folder" in
-            "" | qwen4 | dsv41 | mistral5 | lib) ;;
-            *) echo "$rel: folder '$folder' is not qwen4|dsv41|mistral5|lib" >> "$ERRORS"; continue ;;
-        esac
         parse_header "$f"
         if [ -n "$H_ERR" ]; then
             echo "$rel: $H_ERR" >> "$ERRORS"
             continue
         fi
+        case "$folder" in
+            "" | qwen4 | dsv41 | mistral5 | lib) ;;
+            hy4flash)
+                # There is no Hy4 runner pass. A runnable tier here would disappear from every plan.
+                if [ "$H_TIER" != tool ]; then
+                    echo "$rel: hy4flash only supports tier=tool" >> "$ERRORS"
+                    continue
+                fi
+                ;;
+            *) echo "$rel: folder '$folder' is not qwen4|dsv41|mistral5|hy4flash|lib" >> "$ERRORS"; continue ;;
+        esac
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$rel" "${folder:--}" "$H_TIER" "${H_BOOT:--}" "${H_PACK:--}" "${H_BOOTS:--}" "${H_NEEDS:--}" >> "$ENTRIES"
     done < "$WORK/files.txt"
 }

@@ -70,6 +70,7 @@ fx_list() {
     mk "$r" test_own_def.sh tier=live boot=own
     mk "$r" bench_x.sh tier=bench
     mk "$r" tool_y.py tier=tool
+    mk "$r" hy4flash/inspect.py tier=tool
     mk "$r" lib/helper.sh tier=lib
     mk "$r" qwen4/test_q_api.sh tier=live boot=api
     mk "$r" qwen4/test_q_own.sh tier=live boot=own boots=2
@@ -84,7 +85,7 @@ fx_list "$FX"
 out=$(SUSHI_TESTS_DIR="$FX" "$RUN" --check 2>&1)
 rc=$?
 eq "a valid tree passes --check" "$rc" "0"
-has "the pass line counts the scripts" "$out" "20 scripts with headers, no problems"
+has "the pass line counts the scripts" "$out" "21 scripts with headers, no problems"
 
 refused() { # name, expected text, then the mutation as a function name
     local d="$WORK/mut-$1"
@@ -104,6 +105,7 @@ m_bootnotlive() { mk "$1" bench_z.sh tier=bench boot=api; }
 m_packonapi() { mk "$1" test_x.sh tier=live boot=api pack=Some-Pack-4bpw; }
 m_second() { mk "$1" test_x.sh tier=host; printf '# sushi-test: boots=2\n' >> "$1/test_x.sh"; }
 m_folder() { mk "$1" other/test_x.sh tier=host; }
+m_hy4_host() { mk "$1" hy4flash/test_x.sh tier=host; matrix "$1"; }
 m_norow() { mk "$1" test_new.sh tier=host; }
 m_rowgone() { printf '| `./tests/test_gone.sh` | gone |\n' >> "$1/AGENTS.md"; }
 m_attachboots() { mk "$1" test_boots.sh tier=live boot=api; printf '"$SUSHI_BIN" --serve --model x\n' >> "$1/test_boots.sh"; matrix "$1"; }
@@ -116,6 +118,7 @@ refused "boot= on a bench" "boot= is for tier=live only" m_bootnotlive
 refused "pack= on an api script" "pack= is for boot=own and tier=pack" m_packonapi
 refused "a second line that is not needs=" "a second header line may only hold needs=" m_second
 refused "an unknown folder" "folder 'other' is not" m_folder
+refused "a runnable script without a Hy4 pass" "hy4flash/test_x.sh: hy4flash only supports tier=tool" m_hy4_host
 refused "a script with no matrix row" "test_new.sh: no row in tests/AGENTS.md" m_norow
 refused "a row whose file is gone" "test_gone.sh: a tests/AGENTS.md row names a file that is gone" m_rowgone
 refused "an attach script that launches sushi" "test_boots.sh: boot=api is an attach script but launches sushi" m_attachboots
@@ -205,6 +208,7 @@ refuses_sel "--only naming a live script under the default tiers" "test_api_a.sh
 refuses_sel "  in run mode" "pass --tier live" --no-build --out "$WORK/out-tier" --only test_api_a.sh
 refuses_sel "--only naming a pack script under --tier live" "test_pack.sh is tier=pack, which --tier live did not select; pass --tier pack" --list --tier live --only test_pack.sh
 refuses_sel "--only naming a bench script" "bench_x.sh is tier=bench, which run.sh does not run" --list --tier all --only bench_x.sh
+refuses_sel "--only naming a Hy4 tool" "hy4flash/inspect.py is tier=tool, which run.sh does not run" --list --tier all --only hy4flash/inspect.py
 refuses_sel "a glob reaching a tier the run did not select" "test_api_a.sh is tier=live" --list --only 'test_a*'
 refuses_sel "a selected tier with no script for the --model" "nothing selected (--tier hermetic --model qwen4)" --list --tier hermetic --model qwen4
 refuses_sel "--only outside the --model pass" "nothing selected (--tier host --model mistral5 --only qwen4/test_q_host.sh)" --list --tier host --model mistral5 --only qwen4/test_q_host.sh

@@ -6,8 +6,8 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- **Hosts can run Hy4.1-Flash again**: the release `libsushi_engine.dylib` builds `hy4flash` (with `coolerGap` cleanly refusing non-STQ/BF16 packs at `probe()`), so a host such as mlx-serve serves Hy4.1-Flash STQ/BF16 packs and falls back cleanly on unsupported formats.
 - The test suite builds the adaptive prefill check and runs the planning, attention and precision checks on M3 Ultra.
-
 - Bento supports optional FP32 WAVA and beam search for PAIR1 W18, with unchanged defaults for v2 and v3.
 - Bento speeds up dense PAIR1 W18 encoding by sharing a lookup table across tiles and keeping the same packed output.
 - Bento and Sushi now support `pair1-w18-v3` for routed experts from K2 through K5, including mixed rates.
