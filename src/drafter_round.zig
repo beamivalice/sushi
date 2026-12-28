@@ -38,14 +38,52 @@ pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 /// What a copy round may verify: the widest verify whose rows are the serial step's, and the stage block.
 pub const CopyArm = struct { exact_rows: usize, block: usize };
 
-/// What a BurstEdit round may verify (`SUSHI_DSV41_BURST_EDIT=1`): wide verify cap, exact cap, stage block, and
-/// whether routed experts are resident (bypassing SSD-streamed `copy_narrow` throttling).
+/// Wide verify row ceiling for BurstEdit on resident single-node GPU loads (matches NAX_ROWS_MAX).
+pub const burst_wide_rows_max: usize = 64;
+
+/// What a BurstEdit round may verify: wide verify cap, exact cap, stage block, and whether routed
+/// experts are resident (bypassing SSD-streamed `copy_narrow` throttling).
 pub const BurstArm = struct {
     max_rows: usize,
     exact_rows: usize,
     block: usize,
     resident: bool,
 };
+
+/// True when `sampling` must stay on a strictly width-exact verify width (`T=0` greedy, seeded,
+/// or greedy-equivalent `top_k == 1` / `top_p <= 1e-4` / `min_p >= 1.0`).
+pub fn burstStrictExact(sampling: sampler.SamplingParams) bool {
+    return sampler.isGreedyTemperature(sampling.temperature) or
+        sampling.seed != null or
+        spec_commit_core.isGreedyEquivalent(sampling);
+}
+
+/// Standard arch-neutral BurstEdit arm policy:
+/// - Unseeded genuinely stochastic requests on resident single-node GPU loads (`resident`) may verify
+///   up to `min(wide_max_rows, burst_wide_rows_max)` (e.g. 64 rows on NAX);
+/// - Deterministic (`T=0`, seeded, greedy-equivalent) requests ALWAYS stay strictly at `exact_rows`
+///   when `width_exact` holds, and return `null` when `!width_exact` (e.g. Hy4.1-Flash);
+/// - Streamed / TP / non-resident loads (`!resident`) stay capped at `exact_rows` with zero extra memory.
+pub fn resolveBurstArm(
+    sampling: sampler.SamplingParams,
+    width_exact: bool,
+    resident: bool,
+    exact_rows: usize,
+    wide_max_rows: usize,
+    block: usize,
+) ?BurstArm {
+    const strict_exact = burstStrictExact(sampling);
+    if (strict_exact and !width_exact) return null;
+    const wide_cap = @min(wide_max_rows, burst_wide_rows_max);
+    const max_rows = if (strict_exact or !resident) exact_rows else @max(exact_rows, wide_cap);
+    if (max_rows <= 1) return null;
+    return .{
+        .max_rows = max_rows,
+        .exact_rows = exact_rows,
+        .block = block,
+        .resident = resident,
+    };
+}
 
 /// Default sliding attention window for block drafters that opt into blind-zone PLD via `drafterWindow`.
 pub const default_drafter_window: usize = 4096;
@@ -152,8 +190,10 @@ pub fn Rounds(comptime A: type) type {
             return null;
         }
 
+        const has_burst_arm: bool = @hasDecl(A, "burstArm") and (!@hasDecl(A, "has_burst_arm") or A.has_burst_arm);
+
         fn burstArmFor(xfm: *Trunk, sampling: sampler.SamplingParams) ?BurstArm {
-            if (comptime @hasDecl(A, "burstArm")) return A.burstArm(xfm, sampling);
+            if (comptime has_burst_arm) return A.burstArm(xfm, sampling);
             return null;
         }
 
@@ -273,9 +313,13 @@ pub fn Rounds(comptime A: type) type {
             return lookup_spec.hsaFallbackDraft(hist, drafts, cap);
         }
 
-        /// BurstEdit arm (`SUSHI_DSV41_BURST_EDIT=1`): dual-order prompt/history/prediction cursor + AIMD burst sizing.
+        /// Test hook exposing `drafterBurstDrafts` for unit tests verifying BurstArm integration.
+        pub const drafterBurstDraftsForTest = drafterBurstDrafts;
+
+        /// BurstEdit arm: dual-order prompt/history/prediction cursor + AIMD burst sizing.
         /// Returns `{ .drafts, .cap }` when BurstEdit is active, or `null` when inactive (falling back to stock `drafterCopyDrafts`).
         fn drafterBurstDrafts(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []u32, think_room: ?u32) !?struct { drafts: usize, cap: usize } {
+            if (comptime !has_burst_arm) return null;
             const ba = burstArmFor(self.xfm, self.sampling) orelse return null;
             const remaining = self.max_tokens -| self.completion_tokens;
             var rows: usize = self.drafter_copy_rows orelse ba.max_rows;
@@ -4353,4 +4397,123 @@ test "drafter_round: drafterFixedRows locks greedy-equivalent filters (top_p<=1e
     try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_p = 1e-6 }, range, true, true));
     try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .top_k = 1 }, range, true, true));
     try t.expectEqual(@as(?usize, null), R.drafterFixedRows(.{ .temperature = 1.0, .min_p = 1.0 }, range, true, true));
+}
+
+test "drafter_round: resolveBurstArm enforces strict exactness on T=0/seeded/greedy-equivalent and unlocks wide verify on resident sampled" {
+    const t = std.testing;
+    const sampled: sampler.SamplingParams = .{ .temperature = 0.8 };
+    const greedy: sampler.SamplingParams = .{ .temperature = 0.0 };
+    const seeded: sampler.SamplingParams = .{ .temperature = 0.8, .seed = 99 };
+    const topk1: sampler.SamplingParams = .{ .temperature = 0.8, .top_k = 1 };
+    const topp0: sampler.SamplingParams = .{ .temperature = 0.8, .top_p = 1e-5 };
+    const minp1: sampler.SamplingParams = .{ .temperature = 0.8, .min_p = 1.0 };
+
+    // Width-exact arch (DSv4.1): resident sampled widens to 64; T=0/seeded/greedy-equivalent & streamed cap at exact_rows (16).
+    const ds_res_s = resolveBurstArm(sampled, true, true, 16, 64, 5).?;
+    try t.expectEqual(@as(usize, 64), ds_res_s.max_rows);
+    try t.expectEqual(@as(usize, 16), ds_res_s.exact_rows);
+    try t.expect(ds_res_s.resident);
+    for ([_]sampler.SamplingParams{ greedy, seeded, topk1, topp0, minp1 }) |det| {
+        const arm = resolveBurstArm(det, true, true, 16, 64, 5).?;
+        try t.expectEqual(@as(usize, 16), arm.max_rows);
+    }
+    const ds_stream = resolveBurstArm(sampled, true, false, 16, 64, 5).?;
+    try t.expect(!ds_stream.resident);
+    try t.expectEqual(@as(usize, 16), ds_stream.max_rows);
+
+    // Non-width-exact arch (Hy4.1): resident sampled widens to 64; T=0/seeded/greedy-equivalent MUST return null.
+    const hy_res_s = resolveBurstArm(sampled, false, true, 8, 64, 7).?;
+    try t.expectEqual(@as(usize, 64), hy_res_s.max_rows);
+    try t.expectEqual(@as(usize, 8), hy_res_s.exact_rows);
+    try t.expect(hy_res_s.resident);
+    for ([_]sampler.SamplingParams{ greedy, seeded, topk1, topp0, minp1 }) |det| {
+        try t.expectEqual(@as(?BurstArm, null), resolveBurstArm(det, false, true, 8, 64, 7));
+    }
+    const hy_stream = resolveBurstArm(sampled, false, false, 8, 64, 7).?;
+    try t.expect(!hy_stream.resident);
+    try t.expectEqual(@as(usize, 8), hy_stream.max_rows);
+
+    // Wide ceiling clamps strictly to burst_wide_rows_max (64).
+    try t.expectEqual(burst_wide_rows_max, resolveBurstArm(sampled, false, true, 8, 128, 7).?.max_rows);
+}
+
+test "drafter_round: burstArm engages on unseeded sampled requests even when widthExact is false and copyArm is null" {
+    const t = std.testing;
+    const StubNonExact = struct {
+        pub const max_verify_rows: u8 = 8;
+        pub const copy_narrow: usize = 7;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_NONEXACT_BURST_ROWS";
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const row_grammar = @import("text_chat.zig").row_grammar;
+
+        pub fn widthExact(_: *Trunk) bool {
+            return false;
+        }
+        pub fn copyArm(_: *Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn burstArm(_: *Trunk, sampling: sampler.SamplingParams) ?BurstArm {
+            return resolveBurstArm(sampling, false, true, 8, 64, 7);
+        }
+        pub fn stageBlock(_: *Trunk) u32 {
+            return 7;
+        }
+        pub fn vocab(_: *Trunk) usize {
+            return 256;
+        }
+    };
+    const R = Rounds(StubNonExact);
+
+    // Verify adaptive / fixed_rows + burstArm contract directly (pure CPU, no Metal needed).
+    const range: drafter_rows.Range = .{ .min_rows = 1, .max_rows = 8 };
+    const sampled: sampler.SamplingParams = .{ .temperature = 0.8 };
+    const greedy: sampler.SamplingParams = .{ .temperature = 0.0 };
+    const seeded: sampler.SamplingParams = .{ .temperature = 0.8, .seed = 42 };
+    const topk1: sampler.SamplingParams = .{ .temperature = 0.8, .top_k = 1 };
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    try t.expect(!StubNonExact.widthExact(&xfm));
+    try t.expectEqual(@as(?CopyArm, null), StubNonExact.copyArm(&xfm));
+
+    // Unseeded sampled: adaptive (`fixed_rows == null`) AND `burstArm` engages up to 64 rows.
+    try t.expectEqual(@as(?usize, null), R.drafterFixedRows(sampled, range, false, false));
+    const sampled_arm = StubNonExact.burstArm(&xfm, sampled).?;
+    try t.expectEqual(@as(usize, 64), sampled_arm.max_rows);
+    try t.expect(sampled_arm.resident);
+
+    // Build a generator with a repeating prompt so drafterBurstDrafts proposes wide drafts on sampled.
+    var empty_tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(t.allocator);
+    defer empty_tok.deinit();
+    var cache = try @import("trunk.zig").KVCache.init(t.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+    var gen = Generator.initForTest(&xfm, .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null }, &.{}, t.io);
+    defer gen.deinit(t.allocator);
+    gen.tok = &empty_tok;
+    gen.drafter_on = true;
+    gen.drafter_copy = true;
+    gen.max_tokens = 128;
+    // Prompt containing a 40-token sequence followed by its 8-token prefix so matchBurst locks and proposes > 8 drafts.
+    var prompt: [48]u32 = undefined;
+    for (0..40) |i| prompt[i] = @intCast(10 + i);
+    for (0..8) |i| prompt[40 + i] = @intCast(10 + i);
+    gen.prompt_ids_owned = &prompt;
+    var drafts_buf: [63]u32 = undefined;
+
+    gen.sampling = sampled;
+    const br = (try R.drafterBurstDraftsForTest(&gen, t.allocator, 18, &drafts_buf, null)).?;
+    try t.expect(br.drafts > 8);
+    try t.expectEqual(@as(usize, 63), br.cap);
+
+    // Greedy T=0, seeded, and greedy-equivalent: locked to fixed_rows (3) AND burstArm returns null.
+    for ([_]sampler.SamplingParams{ greedy, seeded, topk1 }) |det| {
+        try t.expectEqual(@as(?usize, 3), R.drafterFixedRows(det, range, false, false));
+        try t.expectEqual(@as(?BurstArm, null), StubNonExact.burstArm(&xfm, det));
+        gen.sampling = det;
+        try t.expectEqual(@as(?usize, null), if (try R.drafterBurstDraftsForTest(&gen, t.allocator, 18, &drafts_buf, null)) |x| x.drafts else null);
+    }
 }

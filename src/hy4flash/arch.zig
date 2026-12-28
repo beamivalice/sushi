@@ -236,6 +236,13 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         // Ensure host router biases and per-layer q05 anchors are always ready even when `--ssd-prefetch 0`.
         try st.model.?.initPrefetchBias();
     }
+    const all_resident = if (shell.expert_stream) |eng| eng.allResident() else !config.expert_streaming;
+    st.model.?.verify_rows_cap = config_file.burstVerifyRowsFor(
+        all_resident,
+        tp_shard != null or tp_mod.on(),
+        st.drafter != null,
+        @import("sushi_trellis").kernels.gemmNaxOn(),
+    );
     arch_host.finishCoolerBoot(&config);
     return shell;
 }
@@ -330,6 +337,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("dfly fusion", @backingInt(c.dfly.mtp_fusion));
         d.addInt("dfly conf", @intFromBool(c.dfly.enable_confidence_head));
         d.addInt("dfly anchor", @intFromBool(c.dfly.sample_from_anchor));
+        const burst_rows = config_file.burstVerifyRowsFor(
+            config_file.isResidentConfig(config),
+            tp_rs.size > 1 or tp_mod.on(),
+            true,
+            @import("sushi_trellis").kernels.gemmNaxOn(),
+        );
+        if (burst_rows > config_file.verify_rows_max) d.addInt("burst verify rows", burst_rows);
     }
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
@@ -355,6 +369,12 @@ fn archWarmMarkerFor(
     const dfly_on = drafterOn(config);
     d.addInt("dfly21", @intFromBool(dfly_on));
     d.addInt("drafts", if (dfly_on) config_file.ofPtr(config).?.dfly.draft else 0);
+    if (dfly_on) {
+        const res = if (engine) |e| e.allResident() else config_file.isResidentConfig(config);
+        const tp_rs = hy4_tp.resolvedRankSizeOrSingle(config);
+        const burst_rows = config_file.burstVerifyRowsFor(res, tp_rs.size > 1 or tp_mod.on(), true, @import("sushi_trellis").kernels.gemmNaxOn());
+        if (burst_rows > config_file.verify_rows_max) d.addInt("burst verify rows", burst_rows);
+    }
     if (dfly_on) if (drafter_banks) |h| d.add("dfly banks", &h);
     if (trunk_rates) |h| d.add("trunk banks", &h);
     return d.hex();

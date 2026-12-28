@@ -181,7 +181,7 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
             v.pend_kv[li] = .{ .ctx = null };
             v.pend_gate[li] = .{ .ctx = null };
-            const vslack = cfg_mod.verifySlack();
+            const vslack = m.verifySlack();
             if (st.verify_pend_kv[li] == null) {
                 st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + vslack), @intCast(c.head_dim) }, .float32, s)).array;
             }
@@ -192,7 +192,7 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
         }
         if (m.drafting(st)) {
-            const vslack = cfg_mod.verifySlack();
+            const vslack = m.verifySlack();
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = .{ .ctx = null };
             if (st.verify_mh == null) {
@@ -1571,11 +1571,11 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
     }
 
-    // Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // Wide BurstEdit verify + finish_verify (`m.verifySlack() > ring_slack`):
     // fold full-vocab wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify` into
     // `wideNeed` so wide solo verify rounds never overflow the wide arena.
-    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
-        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+    if (m.hasVerifySlack() and m.verifySlack() > cfg_mod.ring_slack) {
+        const burst_v: usize = @min(@as(usize, m.verifySlack()), p.reach);
         if (burst_v > cfg_mod.ring_slack) {
             const bv_hi = p.reach -| burst_v;
             const bv_pend = pendPos(bv_hi, max_r);
@@ -3687,10 +3687,10 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         probes += try @import("dsv41_macro.zig").dryWarmMergedMoe(m, gpa, e, wide_chunk);
     }
 
-    // 2b. Wide BurstEdit verify + finish_verify (`SUSHI_DSV41_BURST_EDIT=1`, `verifySlack() > ring_slack`):
+    // 2b. Wide BurstEdit verify + finish_verify (`m.verifySlack() > ring_slack`):
     // dry-discover Metal pipelines for wide verify (`want = .all, verify = true`) and rollback/commit `finish_verify`.
-    if (cfg_mod.burstEditConfig().enabled and m.hasVerifySlack()) {
-        const burst_v: usize = @min(@as(usize, cfg_mod.verifySlack()), p.reach);
+    if (m.hasVerifySlack() and m.verifySlack() > cfg_mod.ring_slack) {
+        const burst_v: usize = @min(@as(usize, m.verifySlack()), p.reach);
         if (burst_v > cfg_mod.ring_slack) {
             const n_deep = p.reach -| burst_v;
             const n_short = @min(@as(usize, 1), n_deep);
@@ -3880,6 +3880,7 @@ pub const EnvelopeKeyInput = struct {
     serves_rows: bool = false,
     joined_rows_cap: usize = 0,
     verify_max: usize = 0,
+    verify_slack: u32 = cfg_mod.ring_slack,
     logits_rows: c_int = cfg_mod.ring_slack,
     model_flags: u32 = 0,
     index_nax_keys: usize = 0,
@@ -4044,6 +4045,7 @@ pub fn envelopeKeyFor(
         .serves_rows = m.serves_rows,
         .joined_rows_cap = m.joined_rows_cap,
         .verify_max = verifyMax(m),
+        .verify_slack = m.verifySlack(),
         .logits_rows = m.logits_rows,
         .model_flags = modelFlagsMask(m, cache_bias_on, tight_residency),
         .index_nax_keys = m.index_nax_keys,

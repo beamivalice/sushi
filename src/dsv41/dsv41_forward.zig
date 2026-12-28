@@ -69,7 +69,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     defer projection.shared().spans = previous;
     var total_rows: usize = 0;
     for (segs, 0..) |sg, i| {
-        if (sg.ids.len == 0 or sg.ids.len > cfg_mod.verifySlack()) return error.Dsv41RowsWidth;
+        if (sg.ids.len == 0 or sg.ids.len > m.verifySlack()) return error.Dsv41RowsWidth;
         total_rows += sg.ids.len;
         if (sg.request.state == null) return error.Dsv41NoLiveState;
         variants[i] = .{ .active = sg.request.ablation, .rows = sg.ids.len };
@@ -1204,7 +1204,7 @@ pub fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
         if (p.st.verify) |*v| {
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = none;
-            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(cfg_mod.verifySlack()), ci(c.dspark.n_targets * c.dim) }, sc.s);
+            try store_mod.writeFixed(&p.st.verify_mh, main_rows, &.{ ci(p.st.verifySlackRows()), ci(c.dspark.n_targets * c.dim) }, sc.s);
             v.mh = try store_mod.headRows(p.st.verify_mh.?, p.ids.len, sc.s);
         } else {
             parts[pi] = main_rows;
@@ -2031,7 +2031,7 @@ fn initVerify(gpa: std.mem.Allocator, st: *const State, nl: usize, rows: usize) 
 pub fn beginVerifyState(m: *Model, st: *State, rows: usize) !void {
     if (st.verify != null) return error.Dsv41VerifyOpen;
     if (rows <= 1) return;
-    if (rows > cfg_mod.verifySlack() or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1) or
+    if (rows > m.verifySlack() or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1) or
         (st.extra_rings.len > 0 and st.extra_rings[0].win.cap < m.extraRingWindow() + rows - 1)) return error.Dsv41VerifyTooWide;
     st.verify = try initVerify(m.gpa, st, m.cfg.layers, rows);
     errdefer st.dropVerify();

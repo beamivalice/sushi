@@ -1365,6 +1365,160 @@ test "hy4.1 macro: 4*H*4 poolBytes footprint, chunksWithin headroom, minTail cla
     try testing.expect(!macro_math.macroSpansPoints(true, 16384, 4096, false, true, 4096, 8192, 1024));
 }
 
+test "hy4 BurstArm invariants: envelopeKey, coveringProbes, ledger journal/logits billing, and KvEnv journalRowsCap" {
+    const device = @import("sushi_device");
+    const hy4_ledger = @import("hy4_ledger.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const hy4_kv = @import("hy4_kv.zig");
+    const hy4_weights = @import("hy4_forward_call.zig").weights;
+    const manifest = @import("../pipeline_manifest.zig");
+    const model_mod = @import("../model.zig");
+
+    const c = try hy4_config.parseText(hy4_config.release_config);
+
+    // 1. EnvelopeKeyInput distinguishes verify_rows_cap=8 vs verify_rows_cap=64 so cached 8-row
+    //    wide/sample envelopes can never be restored for a 64-row BurstEdit load.
+    const mk: manifest.Key = .{ .scope = "hy4-burst-test01".*, .build = @splat('1') };
+    const base_env: hy4_plan.EnvelopeKeyInput = .{
+        .manifest_key = mk,
+        .reach = 4096,
+        .joined = 16,
+        .kv = kv_quant.KVQuantConfig.symI8(),
+        .verify_rows_cap = hy4_config.verify_rows_max,
+    };
+    var wide_env = base_env;
+    wide_env.verify_rows_cap = hy4_config.burst_verify_rows_max;
+    const k8 = hy4_plan.envelopeKey(base_env);
+    const k64 = hy4_plan.envelopeKey(wide_env);
+    try testing.expect(!std.mem.eql(u8, &k8, &k64));
+
+    // 2. coveringProbesWithBurst covers BurstController cliff widths (16, 32, 33, 40, 64) on `.wide`
+    //    + rollback replay widths (15, 31, 39, 63) when burst_verify_cap=64, and omits them when burst_verify_cap=8.
+    const specs8 = try hy4_plan.coveringProbesWithBurst(testing.allocator, &c, 4096, 1024, 256, true, true, hy4_config.verify_rows_max);
+    defer testing.allocator.free(specs8);
+    const specs64 = try hy4_plan.coveringProbesWithBurst(testing.allocator, &c, 4096, 1024, 256, true, true, hy4_config.burst_verify_rows_max);
+    defer testing.allocator.free(specs64);
+    for ([_]usize{ 16, 32, 33, 40, 64 }) |vr| {
+        var found_all_64 = false;
+        var found_rep_64 = false;
+        for (specs64) |sp| {
+            if (sp.rows == vr and sp.readout == .all and sp.phase == .wide) found_all_64 = true;
+            if (sp.rows == vr - 1 and sp.readout == .none and sp.phase == .wide) found_rep_64 = true;
+        }
+        try testing.expect(found_all_64);
+        try testing.expect(found_rep_64);
+        for (specs8) |sp| {
+            try testing.expect(!(sp.rows == vr and sp.readout == .all));
+        }
+    }
+
+    // 3. hy4_ledger bills expanded journal rings + logits ONLY on resident single-node NAX GPU with DFly2.1,
+    //    adding ZERO bytes on streamed (e.g. 32 GB M1 Max), TP, or non-NAX loads.
+    var base_cfg: model_mod.ModelConfig = .{
+        .model_type = "hy_v4_flash",
+        .hidden_size = c.dim,
+        .num_hidden_layers = c.layers,
+        .vocab_size = c.vocab,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .stream_mtp_head = true,
+        .expert_layout = .trellis_k4,
+    };
+    hy4_config.set(&base_cfg, c);
+    var res_cfg = base_cfg;
+    res_cfg.expert_resident = true;
+    var tp_cfg = res_cfg;
+    tp_cfg.tp = .{ .rank = 0, .size = 2 };
+
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&base_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&tp_cfg, true));
+    }
+    {
+        const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax.end();
+        try testing.expectEqual(@as(u64, hy4_config.burst_verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&res_cfg, false));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&base_cfg, true));
+        try testing.expectEqual(@as(u64, hy4_config.verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&tp_cfg, true));
+        // Non-streamed resident packs (`expert_streaming == false`) agree with `arch.init` and bill 64 rows.
+        var non_stream_cfg = base_cfg;
+        non_stream_cfg.expert_streaming = false;
+        non_stream_cfg.expert_resident = false;
+        try testing.expect(hy4_config.isResidentConfig(&non_stream_cfg));
+        try testing.expectEqual(@as(u64, hy4_config.burst_verify_rows_max), hy4_ledger.burstVerifyRowsForConfig(&non_stream_cfg, true));
+
+        const pick8 = hy4_ledger.pickBytesFor(&c, 8);
+        const pick64 = hy4_ledger.pickBytesFor(&c, 64);
+        const lg16 = hy4_ledger.logitsBytesFor(&c, 16, 8);
+        const lg64 = hy4_ledger.logitsBytesFor(&c, 16, 64);
+        try testing.expect(pick64 > pick8);
+        try testing.expect(lg64 > lg16);
+
+        const res_terms = hy4_ledger.ledgerTerms(&res_cfg, 8, 4096).?;
+        const tp_terms = hy4_ledger.ledgerTerms(&tp_cfg, 8, 4096).?;
+        const expected_delta = (pick64 - pick8) + (lg64 - lg16) +
+            res_terms.per_token * ((hy4_config.burst_verify_rows_max - 1) - (@import("../sampler_draw.zig").max_rows - 1));
+        try testing.expectEqual(tp_terms.fixed + expected_delta, res_terms.fixed);
+    }
+
+    // 4. hy4_kv.KvEnv.journalRowsCap / journals / keepRowsApplies respect per-model cap without getenv.
+    var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+    layers[0].indexer = null;
+    var tiny_c = c;
+    tiny_c.layers = 1; // 1 sliding layer (indexer == null)
+    const env8: hy4_kv.KvEnv = .{
+        .gpa = testing.allocator,
+        .config = tiny_c,
+        .s = .{},
+        .layers = &layers,
+        .head_mix = std.mem.zeroes(@import("hy4_forward_call.zig").fwd.Mix),
+        .keep_hidden = true,
+        .token_map = &.{},
+        .journal_rows_cap = 8,
+    };
+    var env64 = env8;
+    env64.journal_rows_cap = 64;
+    try testing.expectEqual(@as(usize, 8), env8.journalRowsCap());
+    try testing.expectEqual(@as(usize, 64), env64.journalRowsCap());
+    try testing.expect(env8.journals(8));
+    try testing.expect(!env8.journals(9));
+    try testing.expect(env64.journals(64));
+    try testing.expect(!env64.journals(65));
+
+    const states: [hy4_config.max_layers]hy4_kv.LayerState = @splat(.empty);
+    const key_j: [hy4_config.max_layers]?@import("../tensor/api.zig").Arr = @splat(null);
+    const picks_r: [hy4_config.max_layers][2]?@import("../tensor/api.zig").Arr = @splat(.{ null, null });
+    const picks_h: [hy4_config.max_layers]u8 = @splat(0);
+    const pt_f: [hy4_kv.point_slots][hy4_config.max_layers][hy4_kv.point_arrays]?@import("../tensor/api.zig").Arr = @splat(@splat(@splat(null)));
+    const pt_h: [hy4_kv.point_slots]?@import("../tensor/api.zig").Arr = @splat(null);
+    const pt_t: [hy4_kv.point_slots]u32 = @splat(0);
+    const dummy_hist: [132]u32 = @splat(0);
+    const req_c: hy4_kv.ReqConst = .{
+        .state = &states,
+        .history = &dummy_hist,
+        .pos = 132,
+        .kv = kv_quant.KVQuantConfig.symI8(),
+        .rows_streams = .{ .ctx = @ptrFromInt(0x1000) },
+        .key_journal = &key_j,
+        .picks_rows = &picks_r,
+        .picks_held = &picks_h,
+        .journal_pos = 100,
+        .journal_rows = 32,
+        .marked = true,
+        .epoch = 1,
+        .point_fixed = &pt_f,
+        .point_hidden = &pt_h,
+        .point_take = &pt_t,
+    };
+    const mark: hy4_kv.Mark = .{ .pos = 100, .epoch = 1, .hidden = true, .span = 32 };
+    try testing.expect(!hy4_kv.keepRowsApplies(env8, req_c, &mark, 16));
+    try testing.expect(hy4_kv.keepRowsApplies(env64, req_c, &mark, 16));
+}
+
 test "hy4flash coolerGap and parseConfig: admit Hy4.1 STQ/BF16 and refuse affine, MXFP4, non-STQ, and legacy Hy4 configs" {
     const cooler_side = @import("../cooler_side.zig");
     const hy4_arch = @import("arch.zig");

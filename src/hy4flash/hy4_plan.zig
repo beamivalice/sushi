@@ -301,7 +301,8 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
     };
     errdefer p.deinit(gpa);
 
-    m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots)));
+    const solo_verify_max: usize = @min(@max(@as(usize, @intCast(fwd.verify_rows_max)), @as(usize, m.verify_rows_cap)), reach);
+    m.logits_rows = @intCast(@max(solo_verify_max, @min(p.joined, hy4_config.max_concurrent_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
 
@@ -423,8 +424,12 @@ pub noinline fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter:
 }
 
 noinline fn measureWide(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize, n: usize, readout: Readout, image_rows: u32) !void {
+    return measureWideKeep(m, p, most, rows, n, readout, m.keep_hidden, image_rows);
+}
+
+noinline fn measureWideKeep(m: *Model, p: *const Plans, most: *plan.region.Need, rows: usize, n: usize, readout: Readout, keep_hidden: bool, image_rows: u32) !void {
     if (rows == 0) return;
-    var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide, .image_rows = image_rows }, p.reach);
+    var passes = try recordChecked(m, p.gpa, .{ .rows = rows, .readout = readout, .keep_hidden = keep_hidden, .kv = p.kv, .n = n, .phase = .wide, .image_rows = image_rows }, p.reach);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, most, &passes, p.alignment, p.guard);
 }
@@ -525,6 +530,39 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
             }
         }
     }
+    // Wide BurstEdit verify & rollback replay (`m.verify_rows_cap > fwd.verify_rows_max`):
+    // 9..64-row solo verify rounds run on `.wide` with `GemmScope` (matching DSv4.1 `wideNeed` and
+    // keeping `p.narrow` / hosted narrow ticks strictly <= 8 rows). Fold full-vocab `.all` verify
+    // cliffs (including `33`/`40` unaligned multi-span `prep_o == false` tails and interior depths)
+    // and `.none` rollback replays into `most` so wide solo verify never overflows the wide arena.
+    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), p.reach);
+    const solo_verify_max: usize = @min(@max(verify_max, @as(usize, m.verify_rows_cap)), p.reach);
+    if (p.verify_on and solo_verify_max > verify_max) {
+        const ro_all: Readout = if (m.hasLmHead()) .all else .none;
+        const burst_cliffs = [_]usize{ 16, 32, 33, 40, 64, solo_verify_max };
+        for (burst_cliffs, 0..) |vr, bi| {
+            if (vr <= verify_max or vr > solo_verify_max) continue;
+            var dup = false;
+            for (burst_cliffs[0..bi]) |prev| if (prev == vr) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            const n_deep = p.reach -| vr;
+            try measureWideKeep(m, p, &most, vr, n_deep, ro_all, true, 0);
+            if (straddleDepth(&m.config, p.reach, vr)) |n_straddle| if (n_straddle != n_deep) {
+                try measureWideKeep(m, p, &most, vr, n_straddle, ro_all, true, 0);
+            };
+            var interior_buf: [8]usize = undefined;
+            for (wideInteriorProbeDepths(&m.config, p.reach, vr, &interior_buf)) |n_mid| {
+                try measureWideKeep(m, p, &most, vr, n_mid, ro_all, true, 0);
+            }
+            const rep = vr - 1;
+            if (rep > verify_max and rep < p.reach) {
+                try measureWideKeep(m, p, &most, rep, p.reach -| rep, .none, true, 0);
+            }
+        }
+    }
     try p.wide_cache.put(p.gpa, rows, most);
     p.envelope_dirty = true;
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
@@ -543,6 +581,7 @@ const ExecSpec = struct {
     pub const Draft = @import("hy4_dfly.zig").Drafter.Draft;
     pub const log_tag = "[plan]";
     pub const verify_rows_max = fwd.verify_rows_max;
+    pub const burst_verify_rows_max = hy4_config.burst_verify_rows_max;
     pub const max_joined_slots: usize = hy4_config.max_concurrent_slots;
     pub const ModelMissingErr = error.Hy4ModelMissing;
     pub const JoinedKvUnplannedErr = error.Hy4JoinedKvUnplanned;
@@ -618,6 +657,19 @@ pub fn coveringProbes(
     beside: usize,
     keep_hidden: bool,
     drafts: bool,
+) ![]WarmSpec {
+    return coveringProbesWithBurst(gpa, c, reach, chunk, beside, keep_hidden, drafts, hy4_config.verify_rows_max);
+}
+
+pub fn coveringProbesWithBurst(
+    gpa: std.mem.Allocator,
+    c: *const hy4_config.Config,
+    reach: usize,
+    chunk: usize,
+    beside: usize,
+    keep_hidden: bool,
+    drafts: bool,
+    burst_verify_cap: usize,
 ) ![]WarmSpec {
     if (reach == 0) return gpa.alloc(WarmSpec, 0);
     var list: std.ArrayList(WarmSpec) = .empty;
@@ -730,6 +782,34 @@ pub fn coveringProbes(
         if (reach >= 2) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = reach - 2, .readout = .last, .keep_hidden = false });
     }
 
+    // 3b. Wide BurstEdit verify & rollback replay widths (16, 32, 33, 40, 64 up to burst_verify_cap) when active.
+    if (drafts) {
+        const solo_v_max: usize = @min(@max(verify_max, burst_verify_cap), reach);
+        if (solo_v_max > verify_max) {
+            const burst_cliffs = [_]usize{ 16, 32, 33, 40, 64, solo_v_max };
+            for (burst_cliffs, 0..) |vr, bi| {
+                if (vr <= verify_max or vr > solo_v_max) continue;
+                var dup = false;
+                for (burst_cliffs[0..bi]) |prev| if (prev == vr) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                const n_deep = reach -| vr;
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = @min(@as(usize, 1), n_deep), .readout = .all, .phase = .wide, .keep_hidden = true });
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = n_deep, .readout = .all, .phase = .wide, .keep_hidden = true });
+                if (straddleDepth(c, reach, vr)) |ns| {
+                    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = ns, .readout = .all, .phase = .wide, .keep_hidden = true });
+                }
+                const rep = vr - 1;
+                if (rep > verify_max -| 1 and rep < reach) {
+                    const rep_ph: Phase = if (rep <= verify_max) .forward else .wide;
+                    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rep, .n = reach -| rep, .readout = .none, .phase = rep_ph, .keep_hidden = true });
+                }
+            }
+        }
+    }
+
     // 4. Wide prefill widths covering unaligned tails, pooled/dense span switches, DECODED_MIN_ROWS, Class.d MoE INT8 cutover, beside, and chunk.
     const decoded_min: usize = @intCast(@import("sushi_trellis").trunk_gemm.DECODED_MIN_ROWS);
     const moe_cut = trellis.policy.moeI8CutoverWarmRowsFor(wide_chunk, c.experts, @intCast(c.top_k), trellis.device.current().class);
@@ -786,7 +866,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
     if (m.plans) |pl| try pl.host.releaseAliasLease();
     const drafts = p.drafter != null;
     const keep_h = drafts or m.keep_hidden;
-    const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
+    const specs = try coveringProbesWithBurst(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts, m.verify_rows_cap);
     defer gpa.free(specs);
 
     const dry = plan.DryMakesGuard.begin();
@@ -1220,6 +1300,7 @@ pub const EnvelopeKeyInput = struct {
     joined: usize,
     kv: KVQuantConfig,
     drafter: ?DrafterKey = null,
+    verify_rows_cap: u32 = hy4_config.verify_rows_max,
     keep_hidden: bool = false,
     serves_requests: bool = true,
     encode: ?VisionEncodeKey = null,
@@ -1435,6 +1516,7 @@ pub noinline fn envelopeKeyFor(
             .enable_confidence_head = m.config.dfly.enable_confidence_head,
             .banks_hash = drafterBanksHash(dr),
         } else null,
+        .verify_rows_cap = m.verify_rows_cap,
         .keep_hidden = m.keep_hidden,
         .serves_requests = m.serves_requests,
         .encode = if (has_encode) .{
@@ -1506,7 +1588,8 @@ pub noinline fn restoreFromEnvelope(
     errdefer p.deinit(gpa);
     try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
 
-    m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), @min(p.joined, hy4_config.max_concurrent_slots)));
+    const solo_verify_max: usize = @min(@max(@as(usize, @intCast(fwd.verify_rows_max)), @as(usize, m.verify_rows_cap)), reach);
+    m.logits_rows = @intCast(@max(solo_verify_max, @min(p.joined, hy4_config.max_concurrent_slots)));
     try m.makeLogitsBlocks();
     try m.makeIdsBlock();
     if (m.hasLmHead()) try @import("hy4_sample_plan.zig").initCached(m, p, masks);

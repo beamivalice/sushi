@@ -600,7 +600,11 @@ pub fn PlanExec(comptime Spec: type) type {
             spec: WarmSpecT,
         ) !void {
             if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
-            if (spec.readout == .all and spec.rows > @as(usize, @intCast(Spec.verify_rows_max))) return;
+            const max_all: usize = if (comptime @hasDecl(Spec, "burst_verify_rows_max"))
+                @intCast(Spec.burst_verify_rows_max)
+            else
+                @intCast(Spec.verify_rows_max);
+            if (spec.readout == .all and spec.rows > max_all) return;
             for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
             try list.append(gpa, spec);
         }
@@ -1058,7 +1062,9 @@ pub fn CoolerDrafter(comptime Spec: type) type {
                 defer scope.endForward();
                 const r = m.req();
                 if (r.pos != ctx.cache.step) return Spec.CachePositionMismatchErr;
-                if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
+                const verify_limit: usize = if (comptime @hasDecl(Spec, "verifyRowsCap")) Spec.verifyRowsCap(m) else max_rows;
+                const ids_cap: usize = @typeInfo(@FieldType(VerifyT, "ids")).array.len;
+                if (ids.len == 0 or ids.len > verify_limit or ids.len > ids_cap) return error.SpecDecodeUnsupported;
                 if (r.verify != null) return Spec.VerifyOpenErr;
                 if (comptime @hasDecl(Spec, "ensureVerifyReserve")) {
                     try Spec.ensureVerifyReserve(m, r, ctx, ids.len);
@@ -1211,7 +1217,11 @@ pub fn CoolerDrafter(comptime Spec: type) type {
             pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
                 const host = mlx.engine.enter(s);
                 defer host.end();
-                if (rows == 0 or rows > Spec.max_verdict_rows or !host.own) return error.SpecDecodeUnsupported;
+                const verdict_limit: usize = if (comptime @hasDecl(Spec, "burst_max_rows"))
+                    @max(Spec.max_verdict_rows, Spec.burst_max_rows)
+                else
+                    Spec.max_verdict_rows;
+                if (rows == 0 or rows > verdict_limit or !host.own) return error.SpecDecodeUnsupported;
                 var masked = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(masked);
                 if (sampling.suppress_mask) |mk| try sampler.applySuppressMask(&masked, logits, mk, s);
@@ -1230,6 +1240,13 @@ pub fn CoolerDrafter(comptime Spec: type) type {
 
             pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
                 return Spec.copyArm(xfm, Hooks.widthExact(xfm));
+            }
+
+            pub const has_burst_arm: bool = @hasDecl(Spec, "burstArm");
+
+            pub fn burstArm(xfm: *Trunk, sampling: sampler.SamplingParams) ?drafter_round.BurstArm {
+                if (comptime has_burst_arm) return Spec.burstArm(xfm, sampling);
+                return null;
             }
 
             pub fn narrowVerifyMax(xfm: *Trunk) ?usize {

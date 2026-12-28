@@ -320,7 +320,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         if (!cfg_mod.isValidWindowCap(ew, base_extra_win)) return error.Dsv41CheckpointMismatch;
         break :blk ew;
     } else base_extra_win;
-    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) @as(usize, cfg_mod.verifySlack()) else 0);
+    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) @as(usize, m.verifySlack()) else 0);
     for (slots[saved_base..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -2438,10 +2438,6 @@ test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->
     const wide = mlx.engine.widePhase();
     defer wide.end();
 
-    const seam = &@import("../test_seam_cells.zig").state().burst_edit_override;
-    const saved_ov = seam.*;
-    defer seam.* = saved_ov;
-
     var c: cfg_mod.Config = .{
         .layers = 2,
         .window = 4,
@@ -2480,7 +2476,8 @@ test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->
                 .layers = &.{},
                 .rope_plain = undefined,
                 .rope_yarn = undefined,
-                .dec_state = .{ .gpa = testing.allocator, .layers = layers, .n = pos },
+                .verify_slack = slack,
+                .dec_state = .{ .gpa = testing.allocator, .layers = layers, .n = pos, .verify_slack_rows = slack },
             };
             try store.reserveStateWith(&mdl.dec_state.?, cfg, .float32, false, true, 8, stream);
             // Populate each layer's live window slots `p % cap` for p in [pos - window .. pos).
@@ -2538,7 +2535,6 @@ test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->
         .{ .src_slack = 16, .dst_slack = 64 },
     };
     for (cases) |tc| {
-        seam.* = .{ .enabled = tc.src_slack > cfg_mod.ring_slack, .max_rows = tc.src_slack, .exact_t0 = true };
         var src_m = try seedModel(&c, s, tc.src_slack);
         defer if (src_m.dec_state) |*ds| ds.deinit();
         defer if (src_m.placeholder) |ph| {
@@ -2547,7 +2543,6 @@ test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->
         var cp = try capture(testing.allocator, &src_m, pos);
         defer cp.deinit(testing.allocator);
 
-        seam.* = .{ .enabled = tc.dst_slack > cfg_mod.ring_slack, .max_rows = tc.dst_slack, .exact_t0 = true };
         var dst_m = try seedModel(&c, s, tc.dst_slack);
         defer if (dst_m.dec_state) |*ds| ds.deinit();
         defer if (dst_m.placeholder) |ph| {
@@ -2556,5 +2551,25 @@ test "dsv41 prefix: RAM capture/restore remaps across verify slacks 64->64, 64->
         dst_m.dec_state.?.reset();
         try restore(&dst_m, &cp, &ids);
         try verifyLiveRows(&dst_m, tc.dst_slack);
+    }
+
+    // copyCheckpointIntoFixedSlot rejects a mismatched ring cap (16-slack into 64-slack live state)
+    // instead of silently writing a narrower ring into a wider Points slot.
+    {
+        var src_16 = try seedModel(&c, s, 16);
+        defer if (src_16.dec_state) |*ds| ds.deinit();
+        defer if (src_16.placeholder) |ph| {
+            _ = mlx.mlx_array_free(ph);
+        };
+        var dst_64 = try seedModel(&c, s, 64);
+        defer if (dst_64.dec_state) |*ds| ds.deinit();
+        defer if (dst_64.placeholder) |ph| {
+            _ = mlx.mlx_array_free(ph);
+        };
+        var cp_16 = try capture(testing.allocator, &src_16, pos);
+        defer cp_16.deinit(testing.allocator);
+        var live: Live = .{};
+        defer live.deinit(testing.allocator);
+        try expectError(error.Dsv41CheckpointMismatch, live.keep(testing.allocator, &dst_64, &cp_16, null));
     }
 }
