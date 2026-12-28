@@ -48,6 +48,52 @@ pub const shared = ms.shared;
 pub const MAX_DATA_URL_HEADER: usize = 256;
 pub const MAX_IMAGE_EDGE: u32 = 16384;
 pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+pub fn imageDimsWithinCap(w: u32, h: u32) bool {
+    if (w == 0 or h == 0 or w > MAX_IMAGE_EDGE or h > MAX_IMAGE_EDGE) return false;
+    return @as(u64, w) * @as(u64, h) <= MAX_IMAGE_PIXELS;
+}
+
+/// Decoded RGB8 as the one lossless file the image decode reads that is only a header and a copy (an uncompressed
+/// top-down BMP), so pixels that arrive decoded take the path of an encoded upload.
+pub fn bmpOfRgb(allocator: std.mem.Allocator, rgb: []const u8, w: u32, h: u32) ![]u8 {
+    if (!imageDimsWithinCap(w, h) or rgb.len != @as(usize, w) * h * 3) return error.InvalidImage;
+    const header = 54;
+    const row = @as(usize, w) * 3;
+    const stride = std.mem.alignForward(usize, row, 4);
+    const out = try allocator.alloc(u8, header + stride * h);
+    @memset(out[0..header], 0);
+    out[0..2].* = "BM".*;
+    std.mem.writeInt(u32, out[2..6], @intCast(out.len), .little);
+    std.mem.writeInt(u32, out[10..14], header, .little);
+    std.mem.writeInt(u32, out[14..18], 40, .little);
+    std.mem.writeInt(i32, out[18..22], @intCast(w), .little);
+    std.mem.writeInt(i32, out[22..26], -@as(i32, @intCast(h)), .little); // negative: top row first
+    std.mem.writeInt(u16, out[26..28], 1, .little);
+    std.mem.writeInt(u16, out[28..30], 24, .little);
+    for (0..h) |y| {
+        const dst = out[header + y * stride ..][0..stride];
+        swapRedBlue(dst[0..row], rgb[y * row ..][0..row]);
+        @memset(dst[row..], 0);
+    }
+    return out;
+}
+
+fn swapRedBlue(noalias dst: []u8, noalias src: []const u8) void {
+    const lanes = 48;
+    const swap: @Vector(lanes, i32) = comptime blk: {
+        var m: [lanes]i32 = undefined;
+        for (&m, 0..) |*v, i| v.* = i - i % 3 + (2 - i % 3);
+        break :blk m;
+    };
+    var i: usize = 0;
+    while (i + lanes <= src.len) : (i += lanes) {
+        const v: @Vector(lanes, u8) = src[i..][0..lanes].*;
+        dst[i..][0..lanes].* = @shuffle(u8, v, undefined, swap);
+    }
+    while (i < src.len) : (i += 3) dst[i..][0..3].* = .{ src[i + 2], src[i + 1], src[i] };
+}
+
 pub const MAX_VIDEO_FRAMES: usize = 256;
 pub const MAX_REQUEST_VIDEO_FRAMES: usize = 256;
 pub const MAX_VIDEO_SOURCE_PIXELS: u64 = 256 * 1024 * 1024;

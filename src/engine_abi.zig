@@ -116,10 +116,10 @@ pub const MediaKind = enum(u8) { image, video_frame, audio };
 
 pub const Media = extern struct {
     kind: MediaKind,
-    at: u32,
+    at: u32, // the first token of its run in the prompt
     width: u32,
     height: u32,
-    data: Span(u8),
+    data: Span(u8), // an image: RGB8, row-major
     hash: u64,
 };
 
@@ -213,7 +213,8 @@ pub const Engine = extern struct {
     memory: *const fn (e: *anyopaque, out: *Memory) callconv(.c) void,
     report_json: ?*const anyopaque = null,
     trim: ?*const anyopaque = null,
-    media_rows: ?*const anyopaque = null,
+    /// The prompt tokens one media item takes in place of its placeholder; 0 = this model does not take it.
+    media_rows: ?*const fn (e: *anyopaque, m: *const Media) callconv(.c) u32 = null,
     embed: ?*const anyopaque = null,
     decide: ?*const anyopaque = null,
     tokenize: ?*const anyopaque = null,
