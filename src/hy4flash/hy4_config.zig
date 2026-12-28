@@ -357,6 +357,13 @@ pub const Config = struct {
     image_start_id: u32 = 0,
     image_end_id: u32 = 0,
     image_newline_id: u32 = 0,
+    /// True when `config.json` stamps an `expert_quant` block (validated as STQ in `arch.parseConfig`).
+    has_expert_quant: bool = false,
+    /// True when `config.json` carries a non-null `quantization` or `quantization_config` block.
+    unsupported_quant_config: bool = false,
+    /// Set by `arch.parseDir` when a sharded index exists on disk and cleared by `arch.adoptLayout`
+    /// once `model_parse` resolves it to a supported Hy4.1 layout matching `has_expert_quant`.
+    index_unresolved: bool = false,
 
     pub fn qkDim(self: Config) u32 {
         return self.nope_dim + self.rope_dim;
