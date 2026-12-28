@@ -76,12 +76,28 @@ pub const linear_rows_f32_source = msl.linear_rows_f32_source;
 pub const mxfp8_rows_source = msl.mxfp8_rows_source;
 pub const specs = msl.specs;
 
-pub fn launchQuantized(k: api.Kernel, inputs: []const A, cfg: *api.KernelConfig, n: c_int, d: c_int) !fast6.QuantizedActivation {
+pub const QuantizedOutputSpec = struct { pad: c_int, bytes: c_int };
+
+pub fn prepareQuantizedOutput(cfg: *api.KernelConfig, n: c_int, d: c_int) !QuantizedOutputSpec {
     if (n <= 8 or d <= 0 or @rem(d, 128) != 0 or d > 16896) return error.TensorShape;
     const pad = try fast6.paddedRowsG1(n);
     const bytes = std.math.cast(c_int, @as(i64, pad) * (d + 4)) orelse return error.TensorShape;
-    cfg.grid[0] = std.math.mul(c_int, pad, cfg.group[0]) catch return error.TensorShape;
     try cfg.addOutput(&.{bytes}, .int8);
+    return .{ .pad = pad, .bytes = bytes };
+}
+
+pub fn launchQuantized(k: api.Kernel, inputs: []const A, cfg: *api.KernelConfig, n: c_int, d: c_int) !fast6.QuantizedActivation {
+    const qout: QuantizedOutputSpec = if (cfg.n_out == 0)
+        try prepareQuantizedOutput(cfg, n, d)
+    else blk: {
+        if (n <= 8 or d <= 0 or @rem(d, 128) != 0 or d > 16896) return error.TensorShape;
+        const pad = try fast6.paddedRowsG1(n);
+        const bytes = std.math.cast(c_int, @as(i64, pad) * (d + 4)) orelse return error.TensorShape;
+        break :blk .{ .pad = pad, .bytes = bytes };
+    };
+    const pad = qout.pad;
+    const bytes = qout.bytes;
+    cfg.grid[0] = std.math.mul(c_int, pad, cfg.group[0]) catch return error.TensorShape;
     const buf = try api.launch1(k, inputs, cfg);
     defer api.free(buf);
     const q = try api.slice(buf, &.{0}, &.{pad * d}, &.{1});
@@ -97,19 +113,33 @@ pub fn launchQuantized(k: api.Kernel, inputs: []const A, cfg: *api.KernelConfig,
     return .{ .xq = xq, .xs = try api.reshape(xs, &.{ 1, pad }), .batch = 1, .rows = n, .rpad = pad, .k = d };
 }
 
+/// Largest 32-aligned threadgroup width `<= min(default, granted)` whose `float4 rot[5]` tiles cover `d`.
+/// Returns the default width when `granted` already fits or is too small to cover `d` in 5 vector passes.
+pub fn relu2QuantThreads(granted: usize, d: c_int) c_int {
+    const want: c_int = if (d <= 4096) 256 else if (d <= 8192) 512 else 1024;
+    const want_u: usize = @intCast(want);
+    if (granted >= want_u) return want;
+    const min_thr: c_int = @divTrunc(@divTrunc(d + 19, 20) + 31, 32) * 32;
+    const fit: c_int = @intCast(@min(granted, want_u) & ~@as(usize, 31));
+    return if (fit >= min_thr) fit else want;
+}
+
 pub fn activateScaledQuantized(x: A, clamp_scale: f32, k_offset: KGrainOffset) !fast6.QuantizedActivation {
     const dims = api.getShape(x);
     if (dims.len != 2 or api.dtype(x) != .bfloat16 or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
     const d = dims[1];
     if (d <= 0) return error.TensorShape;
-    const threads: c_int = if (d <= 4096) 256 else if (d <= 8192) 512 else 1024;
     const k_off_i32 = k_offset.fcIntForWidth(@intCast(d)) catch return error.TensorShape;
-    var cfg: api.KernelConfig = .{ .grid = .{ 1, 1, 1 }, .group = .{ threads, 1, 1 } };
+    var cfg: api.KernelConfig = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
+    _ = try prepareQuantizedOutput(&cfg, dims[0], d);
     try cfg.addTemplate("ROTATE", .{ .boolean = true });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
     try cfg.addTemplate("D", .{ .int = d });
     try cfg.addTemplate("K_OFFSET", .{ .int = k_off_i32 });
-    return launchQuantized(try kernel(specs[0]), &.{x}, &cfg, dims[0], d);
+    const k = try kernel(specs[0]);
+    const threads = relu2QuantThreads(try api.maxThreads(k, &.{x}, &cfg), d);
+    cfg.group = .{ threads, 1, 1 };
+    return launchQuantized(k, &.{x}, &cfg, dims[0], d);
 }
 
 pub const rows_max: c_int = msl.rows_max;
@@ -581,4 +611,19 @@ test "mistral5 rows kernels match the stock products and give a row the same bit
             try std.testing.expectEqualSlices(u16, try api.data(u16, want), try api.data(u16, got));
         }
     }
+}
+
+test "mistral5 relu2QuantThreads clamps to pipeline grant when rot[5] covers width" {
+    try std.testing.expectEqual(@as(c_int, 256), relu2QuantThreads(1024, 4096));
+    try std.testing.expectEqual(@as(c_int, 224), relu2QuantThreads(224, 4096));
+    try std.testing.expectEqual(@as(c_int, 256), relu2QuantThreads(192, 4096));
+    try std.testing.expectEqual(@as(c_int, 512), relu2QuantThreads(1024, 8192));
+    try std.testing.expectEqual(@as(c_int, 448), relu2QuantThreads(448, 8192));
+    try std.testing.expectEqual(@as(c_int, 512), relu2QuantThreads(384, 8192));
+    try std.testing.expectEqual(@as(c_int, 1024), relu2QuantThreads(1024, 12288));
+    try std.testing.expectEqual(@as(c_int, 832), relu2QuantThreads(832, 12288));
+    try std.testing.expectEqual(@as(c_int, 640), relu2QuantThreads(640, 12288));
+    try std.testing.expectEqual(@as(c_int, 1024), relu2QuantThreads(608, 12288));
+    try std.testing.expectEqual(@as(c_int, 864), relu2QuantThreads(864, 16896));
+    try std.testing.expectEqual(@as(c_int, 1024), relu2QuantThreads(832, 16896));
 }

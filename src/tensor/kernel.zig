@@ -1166,5 +1166,41 @@ test "kernel.cachedPipeline honors cached pipeline max_threads without compiling
         const preloaded_hit = cachedPipeline(wr_def, &wr_inputs, &wr_cfg) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(usize, 576), grantedThreads(wr_def.name, preloaded_hit));
         try t.expectEqual(gen_before, reg.generationCount());
+
+        // Same warm-restart stock peek check for `sushi_m5_gdp_step1` (M1 Ultra 832-thread grant across COLD=true/false, #1643).
+        const gdp_def = try Def.createPrecompiled(
+            "sushi_m5_gdp_step1",
+            &.{ "packed_in", "filter", "hist", "alog", "bias", "weight" },
+            &.{ "state", "out", "next_hist" },
+            &.{},
+            true,
+        );
+        defer gdp_def.destroy();
+        const gdp_inputs = [_]*Tensor{ &t_bf, &t_bf, &t_f32, &t_f32, &t_f32, &t_bf };
+        for ([_]bool{ true, false }) |cold| {
+            var gdp_cfg: Config = .{ .grid = .{ 40 * 1024, 1, 1 }, .group = .{ 1024, 1, 1 } };
+            try gdp_cfg.addOutput(&.{ 40, 64, 128 }, .float32);
+            try gdp_cfg.addOutput(&.{ 1, 2560 }, .bfloat16);
+            try gdp_cfg.addOutput(&.{ 3, 28160 }, .float32);
+            try gdp_cfg.addTemplate("HEADS", .{ .int = 40 });
+            try gdp_cfg.addTemplate("COLD", .{ .boolean = cold });
+            try gdp_cfg.addTemplate("BOUNDED", .{ .boolean = true });
+            try gdp_cfg.addTemplate("LOWER", .{ .int = @bitCast(@as(f32, -20.0)) });
+            try gdp_cfg.addTemplate("BEFORE", .{ .boolean = false });
+            try gdp_cfg.addTemplate("EPS", .{ .int = @bitCast(@as(f32, 1e-5)) });
+
+            var gdp_res: custom.Resolved = .{};
+            try t.expect(resolveForPeek(gdp_def, &gdp_inputs, &gdp_cfg, &gdp_res));
+            const gdp_key = if (gdp_res.n_flags == 0 and gdp_res.n_ints == 0) gdp_res.fnName() else gdp_res.hashKey();
+            try t.expectEqual(@as(?metal.Pipeline, null), cachedPipeline(gdp_def, &gdp_inputs, &gdp_cfg));
+
+            const gdp_gen = reg.generationCount();
+            try t.expect(try stock.preload(.{ .kind = .stock_flags, .function = gdp_res.fnName(), .key = gdp_key }, .{ .raw = null, .max_threads = 832 }));
+            defer stock.forget(gdp_key);
+
+            const gdp_hit = cachedPipeline(gdp_def, &gdp_inputs, &gdp_cfg) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(usize, 832), grantedThreads(gdp_def.name, gdp_hit));
+            try t.expectEqual(gdp_gen, reg.generationCount());
+        }
     }
 }
